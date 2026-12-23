@@ -37,7 +37,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 | `tufty2350-u03-settings` | The Settings menu (display, boot apps, clock) and the file browser | [Settings and files](docs/settings-files.md) |
 | `tufty2350-u04-refapps` | The worker network facade, screen off and sleep | [Reference apps](docs/reference-apps.md) |
 | `tufty2350-v1-candidate` | All of the above in one image | [V1 qualification](docs/v1-qualification.md) |
-| `tufty2350-ctf` | An experiment outside V1: the native networking image with an HTTP server | [CTF networking image](docs/ctf-network.md) |
+- [CTF settings and score store](docs/ctf-store.md)
 | `tufty2350-ctf-badge` | The candidate plus settings saves, scores and the visitors' mailbox for the CTF. Not a V1 image. | [CTF store](docs/ctf-store.md) |
 
 ## Documentation
@@ -72,6 +72,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Model Citizens CTF design](docs/ctf.md) and its [interfaces and tasks](docs/ctf-interfaces.md)
 - [CTF phone rounds](docs/ctf-rounds.md) and the [phone page](docs/ctf-page.md) that plays them
 - [CTF settings and score store](docs/ctf-store.md) and the [visitors' mailbox](docs/ctf-mailbox.md)
+- [CTF networking image](docs/ctf-network.md) and its [access point](docs/ctf-radio.md)
 - [CTF worker](docs/ctf-worker.md) and its [web server](docs/ctf-web.md) for the badge's own network
 - [CTF Controls](docs/ctf-controls.md)
 - [CTF in Citizen](docs/ctf-citizen.md)

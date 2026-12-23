@@ -170,7 +170,8 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.i
     'poll_skips_admission' 'join_arms_refused' 'join_arms_without_save'
     'settle_skipped_in_poll' 'profile_hook_after_leave' 'failed_save_keeps_record'
     'attach_keeps_record' 'reset_keeps_record' 'disable_keeps_record'
-    'select_always_forgets' 'attach_keeps_pending' 'reset_keeps_pending' 'cancel_settle_skipped')
+    'select_always_forgets' 'attach_keeps_pending' 'reset_keeps_pending' 'cancel_settle_skipped'
+    'swap_skips_admission' 'swap_refused_no_reboot' 'swap_runs_after_refusal' 'swap_count_not_released')
   region_edits=(
     's/if \(znr_adm_settings_enter\(\)\) \{/if (1) {/g'
     's/znr_adm_settings_leave\(\);/(void)0;/g'
@@ -187,6 +188,10 @@ if [ "${NO_MUTANTS:-0}" != 1 ] && [ "$status" -eq 0 ] && [ -f "$work/lk_region.i
     's/(real_rules->attach\(service\);\n    ZNR_SAVED_CHANGED\(\);\n    )ZNR_SAVED_JOIN_DROP\(\);/$1(void)0;/'
     's/(real_rules->reset\(\);\n    ZNR_SAVED_CHANGED\(\);\n    )ZNR_SAVED_JOIN_DROP\(\);/$1(void)0;/'
     's/(r = real_rules->cancel_join\(out, err\);\n        zwn_trial_t t;\n        memset\(&t, 0, sizeof t\);\n        bool have = real_rules->trial\(&t\) != 0;\n        )znr_lifecycle_saved_join_settle\(have, t\.n, t\.phase\);/$1(void)have;/'
+    's/(static bool swap_enter\(void\) \{\n    if \()znr_adm_settings_enter\(\)/$1true/; s/#define SWAP_LEAVE\(\) znr_adm_settings_leave\(\)/#define SWAP_LEAVE() ((void)0)/'
+    's/    znr_port_reboot\(\);\n    return false;/    return false;/'
+    's/    znr_port_reboot\(\);\n    return false;/    znr_port_reboot();\n    return true;/'
+    's/#define SWAP_LEAVE\(\) znr_adm_settings_leave\(\)/#define SWAP_LEAVE() ((void)0)/'
   )
   cp "$work/lk_region.inc" "$work/lk_region.orig"
   for m in "${!region_edits[@]}"; do

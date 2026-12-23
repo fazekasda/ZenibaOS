@@ -26,8 +26,9 @@ static struct {
     volatile bool in_call;
     uint32_t owner;      // the core inside the current entry
     bool waiting;        // an asynchronous action waits for poll
-    // A switch the rules accepted and have not yet reported. With waiting, it
-    // is the radio transition that holds station admission (N91).
+    // The rules have a switch that they have not yet reported: set by an accepted
+    // request and by every action. With waiting, it is the radio transition that
+    // holds station admission (N91).
     bool switch_open;
     uint8_t pending;     // ZNX_RADIO_ACT_* of the waiting action
     uint32_t pending_epoch;
@@ -63,6 +64,12 @@ static int enter(bool transition) {
 // Admission ends with the transition: no driver action waits and no switch is
 // open. Until then it stays with the radio, so a Settings station call is refused.
 static bool transition_active(void) {
+    #if ZNR_HOTSPOT_ONLY
+    // The access point has the interface too, for as long as it is up.
+    if (R.published && R.last.mode == ZN_LINK_MODE_HOTSPOT) {
+        return true;
+    }
+    #endif
     return R.waiting || R.switch_open;
 }
 
@@ -265,6 +272,7 @@ static void carry(znx_radio_action_t act) {
         R.pending = act.kind;
         R.pending_epoch = act.epoch;
         R.waiting = true;
+        R.switch_open = true;
         R.stats.actions++;
         R.ports.run(R.ports.ctx, act.kind, act.epoch, act.protected, start_argument(act.kind));
         if (is_start(act.kind)) {
@@ -326,6 +334,16 @@ static int svc_switch(void *ctx, const znr_grant_t *grant, const znr_target_t *t
         return rc;
     }
     R.stats.switches++;
+    #if ZNR_HOTSPOT_ONLY
+    // Nothing to stop. The rules would still take the station down when a scan runs.
+    if (target->kind == ZNR_TARGET_OFF && !transition_active()) {
+        znx_radio_grant_t live;
+        to_rules(grant, &live);
+        rc = znx_radio_check_live(&live);
+        leave();
+        return rc;
+    }
+    #endif
     uint8_t checked = R.ports.check_target(R.ports.ctx, target) ? 1 : 0;
     uint8_t reserved = checked && R.ports.reserve(R.ports.ctx, target) ? 1 : 0;
     uint8_t protected_hotspot = (target->kind == ZNR_TARGET_HOTSPOT && target->has_key) ? 1 : 0;
@@ -491,7 +509,19 @@ const znr_service_t *znr_radio_service_table(void) {
 }
 
 void znr_radio_service_step(void) {
-    if (!R.init || enter(true) != ZNR_OK) {
+    if (!R.init) {
+        return;
+    }
+    // A step takes no admission (CTF12). An open switch has held it since it began,
+    // and only the end of the switch gives it back. Without a switch the rules have
+    // no action and no deadline, so the step has nothing to do and refuses no
+    // Settings call.
+    if (enter(false) != ZNR_OK) {
+        return;
+    }
+    if (!transition_active()) {
+        settle();
+        leave();
         return;
     }
     if (R.waiting) {

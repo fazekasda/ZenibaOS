@@ -76,7 +76,7 @@ mutant_edit=(
   's/    if \(!atomic_load_explicit\(&M\.admit, memory_order_seq_cst\)\) \{\n        return;/    if (0) {\n        return;/'
   's/    atomic_fetch_add_explicit\(&M\.inflight, 1, memory_order_seq_cst\);/    (void)0;/; s/    atomic_fetch_sub_explicit\(&M\.inflight, 1, memory_order_seq_cst\);/    (void)0;/'
   's/        atomic_store_explicit\(&M\.state, ST_IDLE, memory_order_seq_cst\);/        atomic_store_explicit(&M.state, ST_DONE, memory_order_seq_cst);/'
-  's/\} else if \(time_reached\(now, taken_deadline\)\) \{/} else if (time_reached(now, taken_deadline) \&\& taken_seen \&\& 0) {/'
+  's/\} else if \(ms_reached\(now, taken_deadline\)\) \{/} else if (ms_reached(now, taken_deadline) \&\& taken_seen \&\& 0) {/'
 )
 
 # The tree is a copy of the directories the tests read, laid out as in the

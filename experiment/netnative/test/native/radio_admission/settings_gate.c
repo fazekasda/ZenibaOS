@@ -226,6 +226,11 @@ static const zwn_rules_t fake_rules = {
 };
 
 /* The wrappers under test: the real region of zeniba_wifi_native.c. */
+static int reboots;
+void znr_port_reboot(void) {
+    reboots++;
+}
+
 #include "lk_region.inc"
 
 static void reset_fake(void) {
@@ -764,8 +769,9 @@ static void check_profile_writes_sync(void) {
 }
 
 /* A new service and a reset drop the saved record, so a USB edit of the profile is
- * never joined from a stale record. Neither waits on admission: they run while a
- * radio transition holds the station (the gap the lifecycle quiesce must close). */
+ * never joined from a stale record. Each holds a Settings count inside the rule call
+ * (CTF12). While a radio transition holds the station the swap does not run: the radio
+ * was not shown to be down, so the badge reboots. */
 static void check_attach_reset(void) {
     static int service;
     reset_fake();
@@ -787,9 +793,21 @@ static void check_attach_reset(void) {
     reset_fake();
     CHECK(znr_adm_radio_begin());
     lk_attach(NULL);
-    CHECK(calls == 1);
-    CHECK(hook_forget == (GATED ? 1 : 0));
+    CHECK(calls == (GATED ? 0 : 1) && reboots == (GATED ? 1 : 0));
+    CHECK(hook_forget == 0 && port_depth == 0);
+    lk_reset();
+    CHECK(calls == (GATED ? 0 : 2) && reboots == (GATED ? 2 : 0));
+    CHECK(hook_forget == 0 && port_depth == 0);
     znr_adm_radio_end();
+    reboots = 0;
+
+    reset_fake();
+    lk_attach(&service);
+    CHECK(seen_count == (GATED ? 1u : 0u) && znr_adm_settings_count() == 0);
+    reset_fake();
+    lk_reset();
+    CHECK(seen_count == (GATED ? 1u : 0u) && znr_adm_settings_count() == 0);
+    CHECK(reboots == 0);
 }
 
 int main(int argc, char **argv) {

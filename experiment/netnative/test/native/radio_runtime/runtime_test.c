@@ -27,6 +27,7 @@ static struct {
     int dhcp_deinits;
     uint32_t xfer_live, xfer_held, scan_running;
     // Lock trace: 2*id for a take and 2*id+1 for a release; a held lock is a bug.
+    // The mutex is id 3.
     int trace[32];
     int trace_len;
 } F;
@@ -78,6 +79,31 @@ void spin_unlock(spin_lock_t *lock, uint32_t saved) {
     }
     held[lock->id] = false;
     F.trace[F.trace_len++] = 2 * lock->id + 1;
+}
+
+// The serial lock is a mutex: a real one leaves interrupts on, so it must never be
+// taken with a spin lock held.
+void mutex_init(mutex_t *m) {
+    m->ready = true;
+    m->held = false;
+}
+
+void mutex_enter_blocking(mutex_t *m) {
+    if (!m->ready || m->held || held[0] || held[1] || held[2] || held[3]) {
+        fprintf(stderr, "FAIL the mutex is taken before init, while held or inside a spin lock\n");
+        exit(1);
+    }
+    m->held = true;
+    F.trace[F.trace_len++] = 6;
+}
+
+void mutex_exit(mutex_t *m) {
+    if (!m->held) {
+        fprintf(stderr, "FAIL the mutex is released without its take\n");
+        exit(1);
+    }
+    m->held = false;
+    F.trace[F.trace_len++] = 7;
 }
 
 void cyw43_stub_enter(void) {
@@ -163,8 +189,8 @@ static void s_init_once(void) {
     memset(&F, 0, sizeof F);
     check(znr_radio_runtime_init(), "first init");
     check(!znr_radio_runtime_init(), "second init refused");
-    check(R.serial != R.saved_lock, "the two locks are distinct");
-    puts("ok   init claims the two locks once");
+    check(locks_claimed == 1 && R.serial.ready, "one spin lock and the mutex");
+    puts("ok   init claims its locks once");
 }
 
 static void s_init_claim_fails(void) {
@@ -201,7 +227,7 @@ static void s_lock_order(void) {
     (void)zrb_saved_selection(&out);
     zrb_serial_unlock();
     // serial +, saved + -, saved + -, serial -
-    const int want[] = {0, 2, 3, 2, 3, 1};
+    const int want[] = {6, 0, 1, 0, 1, 7};
     check(F.trace_len == 6, "six lock events");
     for (int i = 0; i < 6; i++) {
         check(F.trace[i] == want[i], "lock order is serial, then saved, then serial");
@@ -395,9 +421,9 @@ static void s_serial_pairing(void) {
     zrb_serial_unlock();
     check(F.trace_len == 0, "an unpaired unlock after init releases nothing");
     zrb_serial_lock();
-    check(F.trace_len == 1 && F.trace[0] == 2 * 0, "the lock takes the serial lock");
+    check(F.trace_len == 1 && F.trace[0] == 6, "the lock takes the serial lock");
     zrb_serial_unlock();
-    check(F.trace_len == 2 && F.trace[1] == 2 * 0 + 1, "the unlock releases it once");
+    check(F.trace_len == 2 && F.trace[1] == 7, "the unlock releases it once");
     puts("ok   the serial lock pairs its unlock: nothing is touched before init");
 }
 

@@ -256,7 +256,7 @@
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
         # Task CTF11. The native image with the HTTP server and its lwIP
-        # transport only. Experimental; no radio binding and never the default.
+        # transport and the access point. Experimental and never the default.
         tufty2350-ctf = project.${system}.netnative.ctfImage;
         # TEST ONLY. The native image with a network shutdown that never
         # returns, for the bench run of the watchdog cover. Nothing depends
@@ -548,6 +548,7 @@
           # Task CTF11. The CTF image's network service, HTTP server and lwIP
           # transport with real TCP clients on the unix port, and mutants.
           netnative-http-transport-tests = netnative.httpTransportTests;
+          netnative-ctf-radio-tests = netnative.ctfRadioTests;
           # Task N46. The native path compared with the V1 legacy and system
           # traces, Settings mutants, time beside a transfer, two transfers
           # and TLS fail-closed cases; undocumented differences fail.

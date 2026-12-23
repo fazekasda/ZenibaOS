@@ -44,12 +44,12 @@
 // separate things are involved, and they are not the same:
 //  - The N50 baseline is the driver-owned AP-only server: the patch
 //    experiment/netnative/patches/n50-ap-dhcp-server.patch on the pinned netutils
-//    server. No image applies it. The pinned CYW43 driver's own AP bring-up
+//    server. Only the CTF images apply it. The pinned CYW43 driver's own AP bring-up
 //    starts the stock netutils server when CYW43_NETUTILS is 1. That stock start
 //    is the baseline an image has today.
 //  - N88 is the runtime-owned experimental integration: zrb_dhcp_start() and
-//    zrb_dhcp_stop() call the N50 server API from the runtime. It is not linked
-//    into any image. An image that uses it must turn the driver's stock start off
+//    zrb_dhcp_stop() call the N50 server API from the runtime. Only the CTF
+//    images link it (CTF12). An image that uses it must turn the driver's stock start off
 //    first. The runtime refuses to compile with CYW43_NETUTILS=1 unless
 //    ZRB_STOCK_AP_DHCP_OFF is also defined (run.sh checks the refusal). Defining
 //    that macro is a claim that the stock start is removed, and the image audit

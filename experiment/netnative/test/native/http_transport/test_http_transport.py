@@ -29,7 +29,7 @@ EIO, EBADF, ENOMEM, ENODEV, EADDRINUSE = 5, 9, 12, 19, 98
 UP = 2
 PORT = 8080
 # _nhttest.transport() indices.
-OPENED, REFUSED, REMOTE, WITHDRAWN, EXPIRED, ENDED, ACCEPTED, FULL, STALLED, CUT, SMALL, HALF_OPEN = range(12)
+OPENED, REFUSED, REMOTE, WITHDRAWN, EXPIRED, ENDED, ACCEPTED, FULL, STALLED, CUT, SMALL, HALF_OPEN, REMSS = range(13)
 
 failed = []
 count = 0
@@ -396,29 +396,47 @@ def small_segments():
 
 
 def late_mss():
-    """Clients that send the MSS option again after the handshake. lwIP takes it
-    from every segment."""
-    def small(name, before):
-        check(c.transport()[SMALL] == before[SMALL] + 1 and c.server_pcbs()[0] == 0, name + ": the client is reset")
-        check(not streams and c.binding()[1] == c.binding()[2], name + ": the app and the binding are rid of it")
-        c.connect(1, PORT, False)
-        c.send(1, get("/700"))
-        run(1000)
-        check(body(1) == LONG[:700], name + ": another client is served")
-        c.end(0, 1)
-        c.end(1, 0)
+    """Clients that send the MSS option again after the handshake, and others that
+    send it in their name. lwIP takes it from every segment."""
+    def served(name, before, size):
+        t = c.transport()
+        check(body(0) == LONG[:size], name + ": the client gets every byte")
+        check(c.state(0)[2] == 0 and t[SMALL] == before[SMALL] and t[REMSS] > before[REMSS],
+              name + ": the accepted MSS is back and nobody is reset")
+        c.end(0, 0)
         run(200)
 
     a.handler = stream
     for mss in (17, 16, 1, 600):
+        name = "MSS %d with the request" % mss
         t = c.transport()
         c.connect(0, PORT, False)
         until(lambda: c.state(0)[0], "a client connects with a full MSS")
         run(100)
         c.late_mss(0, mss)
         c.send(0, get("/long"))
-        run(100)
-        small("MSS %d with the request" % mss, t)
+        most = 0
+        for _ in range(80):
+            run(50)
+            most = max(most, c.queued()[1])
+        check(most <= 8, name + ": its bytes are not cut into more pbufs")
+        served(name, t, len(LONG))
+    # A raised one: the bytes that wait for a shut window would fill segments
+    # longer than the client takes.
+    for mss in (800, 1460):
+        name = "MSS %d after 600" % mss
+        t = c.transport()
+        c.shape(600, 0)
+        c.connect(0, PORT, True)
+        c.shape(0, 0)
+        until(lambda: c.state(0)[0], "a client connects with an MSS of 600")
+        c.late_mss(0, mss)
+        c.send(0, get("/long"))
+        run(2000)
+        c.release(0)
+        run(4000)
+        check(c.longest(0) == 600, name + ": no segment is longer than the client first said")
+        served(name, t, len(LONG))
     # Bytes in segments of 800 are already queued, some of them not yet sent.
     for mss in (17, 600):
         t = c.transport()
@@ -426,7 +444,9 @@ def late_mss():
         c.late_mss(0, mss)
         c.trickle(0, 1)
         run(100)
-        small("MSS %d with an acknowledgment" % mss, t)
+        c.release(0)
+        run(4000)
+        served("MSS %d with an acknowledgment" % mss, t, len(LONG))
     # The option repeated: not allowed either, but harmless.
     c.connect(0, PORT, False)
     until(lambda: c.state(0)[0], "a client connects to repeat its MSS")
@@ -436,6 +456,58 @@ def late_mss():
     run(1000)
     check(body(0) == LONG[:2000], "the same MSS again changes nothing")
     c.end(0, 0)
+    run(200)
+
+    # Somebody else sends it every 100 ms, with a sequence number that lwIP drops.
+    for mss in (1, 17):
+        name = "a forged MSS %d" % mss
+        t = c.transport()
+        c.connect(0, PORT, False)
+        until(lambda: c.state(0)[0], "a client connects")
+        c.send(0, get("/long"))
+        ms = 0
+        while body(0) != LONG and ms < 5000:
+            if ms % 100 == 0:
+                c.forge(0, mss)
+            pump()
+            flow()
+            ms += 5
+        print("%s every 100 ms: 30,000 bytes took %d ms" % (name, ms))
+        served(name, t, len(LONG))
+    # It does not keep a client that reads nothing.
+    t = c.transport()
+    held([0], "/long")
+    ms = most = 0
+    while c.server_pcbs()[0] and ms < 30000:
+        c.forge(0, 17)
+        pump(1, 100)
+        flow()
+        ms += 100
+        most = max(most, c.queued()[1])
+    print("a client that reads nothing beside a forged MSS: cut after %.1f s, at most %d pbufs" % (ms / 1000, most))
+    check(ms <= 16000 and most <= 8 and c.transport()[STALLED] == t[STALLED] + 1, "a forged MSS does not hold a client that reads nothing")
+    c.end(0, 1)
+    streams.clear()
+    run(200)
+
+    # lwIP repeats lost bytes with it: with an MSS of 1 no segment would fit.
+    c.connect(0, PORT, False)
+    until(lambda: c.state(0)[0], "a client connects before it goes away")
+    c.send(0, get("/k700"))
+    run(1000)
+    at = len(c.received(0))
+    c.send(0, get("/1000"))
+    n.advance(5)
+    c.deaf(0)
+    run(6000)
+    c.hear(0)
+    for _ in range(1600):
+        c.forge(0, 1)
+        pump()
+        flow()
+    check(c.received(0)[at:].endswith(LONG[:1000]), "lost bytes are repeated beside a forged MSS")
+    c.end(0, 1)
+    streams.clear()
     run(200)
 
     # A closed connection sends nothing new, so the option is of no use there.
@@ -837,6 +909,34 @@ def heap(srv):
     print("the first of four stalled clients ends after %.1f s, the last after %.1f s" % (seen[0] / 1000, ms / 1000))
     check(ms <= 32000, "none of them needs more than two deadlines")
     gone(range(4), "four stalled clients on the badge's heap")
+
+    # A healthy client that comes while the four stall.
+    waits = []
+    for after in range(0, 20000, 2500):
+        for i in range(4):
+            c.connect(i, PORT, True)
+            c.send(i, get("/long"))
+            run(1500)
+        run(after)
+        c.connect(5, PORT, False)
+        # The clients of the test share the badge's heap; a phone has its own.
+        # So this one asks again until its request finds memory.
+        ms, asked = 0, False
+        while body(5) != LONG[:2000] and not c.state(5)[2] and ms < 60000:
+            asked = asked or c.send(5, get("/2000")) == 0
+            pump()
+            flow()
+            ms += 5
+        waits.append((after, ms, body(5) == LONG[:2000]))
+        c.end(5, 1)
+        for i in range(4):
+            c.end(i, 1)
+        streams.clear()
+        run(300)
+    print("a healthy client beside four stalled ones: " + ", ".join(
+        "%s %.1f s after it came %.1f s later" % ("served" if ok else "cut", ms / 1000, after / 1000)
+        for after, ms, ok in waits))
+    check(max(ms for _, ms, _ in waits) <= 20000, "a healthy client is served or cut within 20 s")
     for i in range(4):
         c.connect(i, PORT, False)
         c.send(i, get("/"))

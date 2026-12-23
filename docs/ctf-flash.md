@@ -24,24 +24,22 @@ if `CTF_SHORT` still states one. A shortfall needs the maintainer's agreement.
 | CTF11 image | 1,824,612 B | 272,540 B | -55,140 B |
 | Session table in `.bss`, Rust library with `opt-level = "s"` | 1,751,588 B | 345,564 B | +17,884 B |
 | 48 frozen Python modules left out | 1,621,884 B | 475,268 B | +147,588 B |
-| Rust library as one unit with link-time optimization (this image) | 1,609,376 B | 487,776 B | +160,096 B |
+| Rust library as one unit with link-time optimization (the image of CTF20) | 1,609,376 B | 487,776 B | +160,096 B |
 
 Saved in total: 215,236 bytes.
 
-What later tasks add, from a throwaway local link of this image:
+Later tasks:
 
 | Build | Free | Distance to the reserve |
 | --- | --- | --- |
-| This image | 487,776 B | +160,096 B |
-| With the radio parts of CTF12 | 466,368 B | +138,688 B |
-| With the radio parts and the CTF store (`zeniba_ctfstore`) | 459,500 B | +131,820 B |
-| With both and the mailbox at its limit of 15,788 B (arithmetic, no link) | 443,712 B | +116,032 B |
+| The image of CTF20 | 487,776 B | +160,096 B |
+| With the access point of CTF12 (the current image) | 466,568 B | +138,888 B |
+| With the CTF store (`zeniba_ctfstore`) as well (arithmetic) | 459,700 B | +132,020 B |
+| With the mailbox at its limit of 15,788 B as well (arithmetic) | 443,912 B | +116,232 B |
 
-The radio link has the parts named in the
-[radio estimate](ctf-network.md#radio-estimate). They take 21,408 bytes here
-against 24,472 before, because the Rust part is smaller too. The open items of
-CTF12 will add to that. Pages and services of CTF08, CTF14 and CTF19 are not in
-the estimate.
+The [access point](ctf-radio.md) takes 21,208 bytes. The store took 6,868 bytes in a
+local link of CTF20. Pages and services of CTF08, CTF14 and CTF19 are not in the
+estimate.
 
 ## What changed
 
@@ -57,8 +55,8 @@ Three settings and one patch apply to this image's library only
   it. A reset frees the slots in place.
 
 `opt-level = "z"` in place of `"s"` makes the library 3,844 bytes smaller. It
-needs more stack in the Wi-Fi calls (11,280 bytes against 9,832), so it is not
-used.
+needs more stack in the Wi-Fi calls (about 11,270 bytes against 9,824), so it is
+not used.
 
 ### Frozen Python
 
@@ -136,19 +134,21 @@ use matters:
 
 Core 0 has 12 KiB of stack. Core 1 has 16 KiB. The table has the deepest path
 through the Rust code of each call, from the disassembly. The C and Python
-frames above it, and the C callbacks below it, are not counted.
+frames above it, and the C callbacks below it, are not counted. A function that
+frees its frame before it jumps on, as the `memcpy` stub does, adds nothing. The
+access point of CTF12 did not change these figures.
 
 | Call | CTF11 build | This build |
 | --- | --- | --- |
-| `znx_http_server_reset` (frame of 22,264 B and the memory copy) | 22,360 B | 8 B |
-| `znx_wifi_join_network` | 11,200 B | 9,152 B |
-| `znx_wifi_forget_network` | 11,064 B | 9,824 B |
-| `znx_wifi_forget_all` | 11,048 B | 9,832 B |
-| `znx_wifi_poll` | 10,208 B | 9,064 B |
-| `znx_wifi_reset` | 56 B | 6,832 B |
-| `znx_http_server_open` | 112 B | 3,496 B |
-| `zeniba_sv_launch_foreground` | 104 B | 400 B |
-| `zeniba_sv_acknowledge` | 112 B | 392 B |
+| `znx_http_server_reset` (frame of 22,264 B and the memory copy) | 22,344 B | 8 B |
+| `znx_wifi_join_network` | 11,192 B | 9,144 B |
+| `znx_wifi_forget_network` | 11,056 B | 9,816 B |
+| `znx_wifi_forget_all` | 11,040 B | 9,824 B |
+| `znx_wifi_poll` | 10,200 B | 9,056 B |
+| `znx_wifi_reset` | 56 B | 6,816 B |
+| `znx_http_server_open` | 112 B | 3,488 B |
+| `zeniba_sv_launch_foreground` | 88 B | 240 B |
+| `zeniba_sv_acknowledge` | 96 B | 232 B |
 
 Two findings:
 
@@ -170,8 +170,12 @@ The count for the second finding:
 | Sum, at least | 13,768 B | 12,528 B |
 | Core 0 stack | 12,288 B | 12,288 B |
 
-Interrupts use the same stack. The radio's poll (`cyw43_poll_func`) can add 1,320
-to 1,408 bytes.
+Interrupts use the same stack, and they are not in this sum. PendSV runs the radio's
+poll (`cyw43_poll_func`) with lwIP. On the station it can add up to 4,528 bytes: 3,504
+for one packet, and more if others come in while the driver waits for the radio. About
+2,600 bytes of that are the stock mDNS responder. One more interrupt can add 288. The
+processor saves 108 bytes for each of the two.
+[ctf-radio.md](ctf-radio.md#stack-of-core-0) has the measurement.
 
 Nothing reports the overflow:
 
@@ -182,7 +186,9 @@ Nothing reports the overflow:
   unused and the overflow does no harm. Without PSRAM it holds the end of the
   Python heap, and the overflow overwrites objects there.
 - `stack_peak` in `_zeniba.stats()` cannot show more than 12,288. That value means
-  that the stack overflowed.
+  that the stack was used to its end or overflowed. A lower value does not rule an
+  overflow out: it is the deepest word that was changed, and a function does not write
+  to every word of its frame.
 
 No V1 image has this path. V1's Wi-Fi settings are Python code. V1 badge runs used
 up to 4,864 bytes of this stack.
@@ -194,7 +200,7 @@ None of these has run:
 - Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
   both cores.
 - Join, save, forget one and forget all networks in Settings, then the core 0
-  watermark, `stack_peak`. 12,288 means overflow.
+  watermark, `stack_peak`. 12,288 means the end was reached. Less proves nothing.
 - Worker start times against `WORKER_START_MS`.
 - Soft reset, Sleep and USB entry during a transfer, with the watchdog cover
   armed.
