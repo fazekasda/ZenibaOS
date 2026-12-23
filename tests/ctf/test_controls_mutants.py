@@ -36,11 +36,12 @@ MUTANTS = tuple([m + (MAIN,) for m in (
     ("an old answer is used", [("        if rid == self.rid:\n", "        if True:\n"), ("            ipc.cancel(self.rid)\n", "            pass\n")],
      "case_late"),
     # Secrets.
-    ("the key stays after its screen", [("        self.data = self.rev = None\n", "        self.rev = None\n")], "hides the key"),
+    ("the key stays behind the question", [("        self.data = self.rev = None\n", "        self.rev = None\n        if kind != \"stop\":\n            self.data = None\n")],
+     "Stop drops the key"),
     ("the ticket is printed", [("        t = ticket()\n", "        t = ticket()\n        print(t)\n")], "nothing is printed"),
-    ("the Wi-Fi code is not escaped", [('"\\\\" + c if c in "\\\;,:\\"" else c', "c")], "the codes"),
+    ("the Wi-Fi code is not escaped", [(r'"\\" + c if c in', "c if c in")], "the codes"),
     # Time and memory.
     ("a save has five seconds", [("FLASH_MS = 15000", "FLASH_MS = 5000")], "has more than 10 seconds"),
-    ("no memory ends Controls", [("    if not no_memory(e):\n        raise e\n", "    raise e\n")], "case_memory"),
+    ("no memory ends Controls", [("    if not no_memory(e):\n        raise e\n", "    raise e\n")], "a change that was not made says so"),
     ("busy is not repeated", [("TRIES = 10", "TRIES = 0")], "busy is asked"),
 )])
