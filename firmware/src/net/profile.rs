@@ -36,6 +36,7 @@
 //!
 //! No `Debug` output contains an SSID or a key, and no `Display` output either.
 
+use core::borrow::BorrowMut;
 use core::fmt;
 use core::hint::black_box;
 
@@ -151,6 +152,24 @@ struct Text<const N: usize> {
 }
 
 impl<const N: usize> Text<N> {
+    const EMPTY: Self = Self {
+        bytes: [0; N],
+        len: 0,
+    };
+
+    /// `bytes` in place of the old text. False, and no change, if they do not
+    /// fit.
+    fn set(&mut self, bytes: &[u8]) -> bool {
+        let (Ok(len), true) = (u8::try_from(bytes.len()), bytes.len() <= N) else {
+            return false;
+        };
+        let (text, rest) = self.bytes.split_at_mut(bytes.len());
+        text.copy_from_slice(bytes);
+        rest.fill(0);
+        self.len = len;
+        true
+    }
+
     /// `None` if `bytes` does not fit.
     fn new(bytes: &[u8]) -> Option<Self> {
         const { assert!(N <= u8::MAX as usize) };
@@ -226,21 +245,34 @@ pub(super) fn chars(bytes: &[u8], mut each: impl FnMut(u32)) -> Option<usize> {
 pub struct Ssid(Text<SSID_MAX>);
 
 impl Ssid {
+    /// No name yet. Only for a place that `set` fills.
+    pub(super) const BLANK: Self = Self(Text::EMPTY);
+
+    /// Puts a name that passed `check` in place.
+    pub(super) fn set(&mut self, ssid: &[u8]) {
+        self.0.set(ssid);
+    }
+
     /// `ssid` is the text as MicroPython stores it. The length is checked
     /// first, so the start of an overlong SSID gives the same problem as all of
     /// it, if that start is itself longer than 32 bytes.
     pub fn new(ssid: &[u8]) -> Result<Self, NetworkProblem> {
-        if ssid.is_empty() {
+        Self::check(ssid)?;
+        Text::new(ssid).map(Self).ok_or(NetworkProblem::SsidLength)
+    }
+
+    /// The rules of `new`, without a copy of the name.
+    pub fn check(ssid: &[u8]) -> Result<(), NetworkProblem> {
+        if ssid.is_empty() || ssid.len() > SSID_MAX {
             return Err(NetworkProblem::SsidLength);
         }
-        let text = Text::new(ssid).ok_or(NetworkProblem::SsidLength)?;
         let mut control = false;
         chars(ssid, |value| control |= value < 0x20 || value == 0x7f)
             .ok_or(NetworkProblem::SsidNotString)?;
         if control {
             return Err(NetworkProblem::SsidControl);
         }
-        Ok(Self(text))
+        Ok(())
     }
 
     /// The name. Not for logs.
@@ -264,10 +296,24 @@ const KEY_BYTES: usize = PASSPHRASE_MAX * 4;
 pub struct Key(Text<KEY_BYTES>);
 
 impl Key {
+    /// An open network's key, or the place that `set` fills.
+    pub(super) const BLANK: Self = Self(Text::EMPTY);
+
+    /// Puts a key that passed `check` in place.
+    pub(super) fn set(&mut self, key: &[u8]) {
+        self.0.set(key);
+    }
+
     /// `key` is the text as MicroPython stores it. Characters are counted as V1
     /// counts them, so a passphrase may hold overlong forms of printable ASCII.
     /// They are kept as they are.
     pub fn new(key: &[u8]) -> Result<Self, NetworkProblem> {
+        Self::check(key)?;
+        Text::new(key).map(Self).ok_or(NetworkProblem::KeyForm)
+    }
+
+    /// The rules of `new`, without a copy of the key.
+    pub fn check(key: &[u8]) -> Result<(), NetworkProblem> {
         let mut printable = true;
         let count = chars(key, |value| printable &= (0x20..=0x7e).contains(&value));
         let valid = match count {
@@ -277,10 +323,10 @@ impl Key {
             Some(PSK_DIGITS) => key.iter().all(u8::is_ascii_hexdigit),
             _ => false,
         };
-        if !valid {
+        if !valid || key.len() > KEY_BYTES {
             return Err(NetworkProblem::KeyForm);
         }
-        Text::new(key).map(Self).ok_or(NetworkProblem::KeyForm)
+        Ok(())
     }
 
     /// Whether the network has no key.
@@ -307,6 +353,11 @@ pub struct Network {
 }
 
 impl Network {
+    const BLANK: Self = Self {
+        ssid: Ssid::BLANK,
+        key: Key::BLANK,
+    };
+
     pub fn ssid(&self) -> &Ssid {
         &self.ssid
     }
@@ -337,6 +388,14 @@ impl Record {
             networks: [const { None }; MAX_NETWORKS],
             selected: None,
         }
+    }
+
+    /// Empties the record in place and erases the names and keys it held.
+    pub fn clear(&mut self) {
+        for slot in &mut self.networks {
+            *slot = None;
+        }
+        self.selected = None;
     }
 
     /// The networks in the order of the file.
@@ -389,8 +448,11 @@ impl fmt::Debug for Value<'_> {
 /// of the list, through `network` or `refuse_network`.
 ///
 /// A record is changed by building its successor from its networks.
-pub struct Builder {
-    networks: [Option<Network>; MAX_NETWORKS],
+///
+/// `Builder::new` holds the record it builds. `Builder::on` builds in a record
+/// of the caller, so that no name and no key passes over the stack.
+pub struct Builder<R = Record> {
+    record: R,
     /// Networks reported so far, refused ones included. Stops at `MAX_NETWORKS`.
     count: usize,
     refused: Option<Malformed>,
@@ -399,12 +461,36 @@ pub struct Builder {
 impl Builder {
     pub const fn new() -> Self {
         Self {
-            networks: [const { None }; MAX_NETWORKS],
+            record: Record::empty(),
             count: 0,
             refused: None,
         }
     }
 
+    /// The record, or the one reason to report, as `settle`.
+    pub fn finish(
+        mut self,
+        version: Option<u32>,
+        selected: Value<'_>,
+    ) -> Result<Record, Malformed> {
+        self.settle(version, selected)?;
+        Ok(self.record)
+    }
+}
+
+impl<'a> Builder<&'a mut Record> {
+    /// Builds in `record`, which loses what it held.
+    pub fn on(record: &'a mut Record) -> Self {
+        record.clear();
+        Self {
+            record,
+            count: 0,
+            refused: None,
+        }
+    }
+}
+
+impl<R: BorrowMut<Record>> Builder<R> {
     /// Report a problem the codec found. `finish` then fails.
     pub fn refuse(&mut self, reason: Malformed) {
         self.refused = Some(match self.refused {
@@ -419,16 +505,17 @@ impl Builder {
             let Value::Text(ssid) = ssid else {
                 return Err(NetworkProblem::SsidNotString);
             };
-            let ssid = Ssid::new(ssid)?;
+            Ssid::check(ssid)?;
             let key = match key {
-                Value::Missing => Key::new(b"")?,
-                Value::Text(key) => Key::new(key)?,
+                Value::Missing => &[][..],
+                Value::Text(key) => key,
                 Value::Null | Value::Other => return Err(NetworkProblem::KeyNotString),
             };
-            if earlier.iter().flatten().any(|network| network.ssid == ssid) {
+            Key::check(key)?;
+            if earlier.networks().any(|n| n.ssid.as_bytes() == ssid) {
                 return Err(NetworkProblem::Repeated);
             }
-            Ok(Network { ssid, key })
+            Ok((ssid, key))
         });
     }
 
@@ -437,17 +524,24 @@ impl Builder {
         self.place(|_| Err(problem));
     }
 
-    fn place(&mut self, make: impl FnOnce(&[Option<Network>]) -> Result<Network, NetworkProblem>) {
+    /// `make` gives a checked name and key, which go straight into their slot.
+    fn place<'v>(
+        &mut self,
+        make: impl FnOnce(&Record) -> Result<(&'v [u8], &'v [u8]), NetworkProblem>,
+    ) {
         let index = self.count;
         if index >= MAX_NETWORKS {
             self.refuse(Malformed::TooManyNetworks);
             return;
         }
         self.count += 1;
-        match make(&self.networks) {
-            Ok(network) => {
-                if let Some(slot) = self.networks.get_mut(index) {
-                    *slot = Some(network);
+        let record = self.record.borrow_mut();
+        match make(record) {
+            Ok((ssid, key)) => {
+                if let Some(slot) = record.networks.get_mut(index) {
+                    let network = slot.insert(Network::BLANK);
+                    network.ssid.set(ssid);
+                    network.key.set(key);
                 }
             }
             Err(problem) => self.refuse(Malformed::Network {
@@ -458,13 +552,9 @@ impl Builder {
         }
     }
 
-    /// The record, or the one reason to report. `version` is `None` if `v` is
-    /// missing or not a whole number.
-    pub fn finish(
-        mut self,
-        version: Option<u32>,
-        selected: Value<'_>,
-    ) -> Result<Record, Malformed> {
+    /// Completes the record, or gives the one reason to report and empties it.
+    /// `version` is `None` if `v` is missing or not a whole number.
+    pub fn settle(&mut self, version: Option<u32>, selected: Value<'_>) -> Result<(), Malformed> {
         if version != Some(VERSION) {
             self.refuse(Malformed::Version);
         }
@@ -475,19 +565,25 @@ impl Builder {
             Value::Other => Some(&[][..]),
         };
         let index = wanted.and_then(|ssid| {
-            self.networks
+            self.record
+                .borrow()
+                .networks
                 .iter()
                 .position(|slot| slot.as_ref().is_some_and(|n| n.ssid.as_bytes() == ssid))
         });
         if wanted.is_some() && index.is_none() {
             self.refuse(Malformed::Selection);
         }
+        let record = self.record.borrow_mut();
         match self.refused {
-            Some(reason) => Err(reason),
-            None => Ok(Record {
-                networks: self.networks,
-                selected: index,
-            }),
+            Some(reason) => {
+                record.clear();
+                Err(reason)
+            }
+            None => {
+                record.selected = index;
+                Ok(())
+            }
         }
     }
 }
@@ -498,7 +594,7 @@ impl Default for Builder {
     }
 }
 
-impl fmt::Debug for Builder {
+impl<R> fmt::Debug for Builder<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Builder")
             .field("networks", &self.count)
@@ -1327,6 +1423,25 @@ mod tests {
         assert_eq!(key.0.bytes, [0; KEY_BYTES]);
         assert_eq!(key.0.len, 0);
         assert!(core::mem::needs_drop::<Record>());
+    }
+
+    #[test]
+    fn a_record_filled_in_place_keeps_nothing_of_the_old_one() {
+        let mut record = rec(text(NAME_A), &[(NAME_A, KEY_A), (NAME_B, PSK)]).unwrap();
+        let mut builder = Builder::on(&mut record);
+        builder.network(text(b"n"), text(b"8 digits"));
+        builder.settle(Some(VERSION), text(b"n")).unwrap();
+        assert_eq!(record.networks().count(), 1);
+        let network = record.selected().unwrap();
+        assert_eq!(network.ssid.0.bytes[1..], [0; SSID_MAX - 1]);
+        assert_eq!(network.key.secret(), b"8 digits");
+        assert_eq!(network.key.0.bytes[8..], [0; KEY_BYTES - 8]);
+        // A refused one is empty.
+        let mut builder = Builder::on(&mut record);
+        builder.network(text(NAME_A), text(KEY_A));
+        assert_eq!(builder.settle(None, Null), Err(Malformed::Version));
+        assert_eq!(record.networks().count(), 0);
+        assert!(record.selected().is_none());
     }
 
     /// The way N20 will change a record: feed the networks to a new builder.

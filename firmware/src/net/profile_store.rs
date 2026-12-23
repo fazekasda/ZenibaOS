@@ -61,8 +61,8 @@
 use core::fmt;
 use core::hint::black_box;
 
-use super::profile::{Failure, MAX_BYTES, READ_ATTEMPTS, Record, Source, Summary};
-use super::profile_codec::{Scratch, decode, encode};
+use super::profile::{Failure, MAX_BYTES, READ_ATTEMPTS, Record, Source, State, Summary};
+use super::profile_codec::{Scratch, decode_into, encode};
 
 /// The two files, as `zpv_name_t`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -153,6 +153,14 @@ impl fmt::Debug for Loaded {
     }
 }
 
+/// What `load_into` found, without the record.
+#[derive(Debug)]
+pub struct Found {
+    pub summary: Summary,
+    /// As `Loaded::promote`.
+    pub promote: bool,
+}
+
 /// Why a commit failed. V1 raises `OSError` with the same number, or
 /// `MemoryError`. Whatever the step, the files then hold the old record or
 /// the new one.
@@ -208,12 +216,25 @@ impl Store {
 
     /// V1 `_load`. Never writes, never fails: every problem is in the summary.
     pub fn load(&mut self, volume: &mut impl Volume) -> Loaded {
-        let loaded = self.load_inner(volume);
-        self.erase();
-        loaded
+        let mut record = Record::empty();
+        let Found { summary, promote } = self.load_into(volume, &mut record);
+        Loaded {
+            record: (summary.state() == State::Ok).then_some(record),
+            summary,
+            promote,
+        }
     }
 
-    fn load_inner(&mut self, volume: &mut impl Volume) -> Loaded {
+    /// `load` into a record of the caller, which is empty unless the summary's
+    /// state is `Ok`.
+    pub fn load_into(&mut self, volume: &mut impl Volume, record: &mut Record) -> Found {
+        record.clear();
+        let found = self.load_inner(volume, record);
+        self.erase();
+        found
+    }
+
+    fn load_inner(&mut self, volume: &mut impl Volume, record: &mut Record) -> Found {
         if let Some(state) = volume.unavailable() {
             return failed(Failure::Unavailable(state));
         }
@@ -237,10 +258,9 @@ impl Store {
             Read::Failed(e) => return failed(Failure::Unreadable(source, e.kind())),
         };
         let data = self.read.get(..len).unwrap_or(&[]);
-        match decode(data, &mut self.scratch) {
-            Ok(record) => Loaded {
-                summary: Summary::loaded(&record, source),
-                record: Some(record),
+        match decode_into(data, &mut self.scratch, record) {
+            Ok(()) => Found {
+                summary: Summary::loaded(record, source),
                 promote: source == Source::Temporary,
             },
             Err(reason) => failed(Failure::Malformed(source, reason)),
@@ -312,7 +332,7 @@ impl Store {
     }
 
     /// Zero the buffers. Best effort, as `profile`'s erase.
-    fn erase(&mut self) {
+    pub fn erase(&mut self) {
         self.read.fill(0);
         self.out.fill(0);
         black_box(&*self);
@@ -337,9 +357,8 @@ impl fmt::Debug for Store {
     }
 }
 
-fn failed(failure: Failure) -> Loaded {
-    Loaded {
-        record: None,
+fn failed(failure: Failure) -> Found {
+    Found {
         summary: Summary::failed(failure),
         promote: false,
     }
@@ -362,7 +381,7 @@ mod tests {
     //! synthetic.
 
     use super::*;
-    use crate::net::profile::State;
+    use crate::net::profile_codec::decode;
     use std::collections::VecDeque;
     use std::format;
     use std::string::String;

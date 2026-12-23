@@ -1,0 +1,63 @@
+ZenibaOS K03: 14 KiB more stack for core 0 below Python's limit.
+
+The native images. Python's recursion limit stays at 12 KiB less the port's
+margin. Native calls and interrupts at that depth went on below the stack, into
+the SRAM heap that this badge does not use. That range is now part of the stack.
+The two 4 KiB buffers of a FAT format come from the heap.
+
+--- a/ports/rp2/CMakeLists.txt
++++ b/ports/rp2/CMakeLists.txt
+@@ -563,7 +563,7 @@
+
+ if(PICO_RP2350)
+     target_link_options(${MICROPY_TARGET} PRIVATE
+-        -Wl,--defsym=__micropy_extra_stack__=4096
++        -Wl,--defsym=__micropy_extra_stack__=18432
+     )
+ endif()
+
+--- a/ports/rp2/main.c
++++ b/ports/rp2/main.c
+@@ -145,7 +145,10 @@
+     mp_hal_time_ns_set_from_rtc();
+
+     // Initialise stack extents and GC heap.
+-    mp_cstack_init_with_top(&__StackTop, &__StackTop - &__StackBottom);
++    // ZenibaOS K03: Python may recurse through the upper 12 KiB, as before.
++    // The stack goes on below them for the native calls and the interrupts at
++    // that depth, and ends at the guard (zeniba_stack_guard.h).
++    mp_cstack_init_with_top(&__StackTop, 12 * 1024);
+
+     #if MICROPY_HW_ENABLE_PSRAM
+     size_t psram_size = psram_get_size(); // 0 if PSRAM was not brought up
+--- a/extmod/vfs_fat.c
++++ b/extmod/vfs_fat.c
+@@ -105,11 +105,13 @@
+     fs_user_mount_t *vfs = MP_OBJ_TO_PTR(fat_vfs_make_new(&mp_fat_vfs_type, 1, 0, &bdev_in));
+
+     // make the filesystem
+-    uint8_t working_buf[FF_MAX_SS];
+-    FRESULT res = f_mkfs(&vfs->fatfs, FM_FAT | FM_SFD, 0, working_buf, sizeof(working_buf));
++    // ZenibaOS K03: 4 KiB on the heap, not in the frame.
++    uint8_t *working_buf = m_new(uint8_t, FF_MAX_SS);
++    FRESULT res = f_mkfs(&vfs->fatfs, FM_FAT | FM_SFD, 0, working_buf, FF_MAX_SS);
+     if (res == FR_MKFS_ABORTED) { // Probably doesn't support FAT16
+-        res = f_mkfs(&vfs->fatfs, FM_FAT32, 0, working_buf, sizeof(working_buf));
++        res = f_mkfs(&vfs->fatfs, FM_FAT32, 0, working_buf, FF_MAX_SS);
+     }
++    m_del(uint8_t, working_buf, FF_MAX_SS);
+     if (res != FR_OK) {
+         mp_raise_OSError(fresult_to_errno_table[res]);
+     }
+@@ -392,8 +394,9 @@
+     // check if we need to make the filesystem
+     FRESULT res = (self->blockdev.flags & MP_BLOCKDEV_FLAG_NO_FILESYSTEM) ? FR_NO_FILESYSTEM : FR_OK;
+     if (res == FR_NO_FILESYSTEM && mp_obj_is_true(mkfs)) {
+-        uint8_t working_buf[FF_MAX_SS];
+-        res = f_mkfs(&self->fatfs, FM_FAT | FM_SFD, 0, working_buf, sizeof(working_buf));
++        uint8_t *working_buf = m_new(uint8_t, FF_MAX_SS); // ZenibaOS K03
++        res = f_mkfs(&self->fatfs, FM_FAT | FM_SFD, 0, working_buf, FF_MAX_SS);
++        m_del(uint8_t, working_buf, FF_MAX_SS);
+     }
+     if (res != FR_OK) {
+         mp_raise_OSError(fresult_to_errno_table[res]);

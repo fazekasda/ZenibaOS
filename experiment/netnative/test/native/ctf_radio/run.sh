@@ -6,7 +6,7 @@
 #               <pinned Mbed TLS source tree> <work directory>
 #
 # Stages the firmware tree, the driver and MicroPython's DHCP server as the CTF
-# image has them: every ctf11, ctf12 and ctf20 patch and the N50 patch. Builds the
+# image has them: every ctf11 and ctf12 patch and the N50 patch. Builds the
 # Rust rules (HTTP server and radio FFI) for size, as the image does, the pinned
 # lwIP core with the pools of the image, Mbed TLS, and the pinned MicroPython unix
 # port (variant zeniba-netctfradio, AddressSanitizer and UBSan) with the network
@@ -38,12 +38,13 @@ mkdir -p "$stage/experiment"
 cp -R --no-preserve=mode "$root/firmware" "$stage/firmware"
 cp -R --no-preserve=mode "$root/experiment/netnative" "$stage/experiment/netnative"
 cp "$root/experiment/netnative/ctf/"znet_*.[ch] "$stage/firmware/runtime/"
+# K03: znet_ctf_guard.c is called from the stack guard's fault handler.
+cp "$root/experiment/netnative/stack/zeniba_stack_guard.h" "$stage/firmware/runtime/"
 apply() {
   patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$1" < "$patches/$2.patch"
 }
 apply "$stage" ctf11-service-http
 apply "$stage" ctf12-service-radio
-apply "$stage" ctf20-session-zero
 cp -R --no-preserve=mode "$cyw43" "$work/cyw43"
 apply "$work/cyw43" ctf12-cyw43-ap
 # The driver keeps two pointers in its state, which take two words more on this host.

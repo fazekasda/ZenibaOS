@@ -1,0 +1,39 @@
+ZenibaOS K03: Request.header() takes its 2 KiB buffer from the heap.
+
+The images with the HTTP server. It was in the frame, on core 0's stack.
+
+--- a/firmware/runtime/znet_http_server.c
++++ b/firmware/runtime/znet_http_server.c
+@@ -1224,7 +1224,10 @@
+     size_t name_len;
+     text_arg(args[1], &name, &name_len);
+     mp_obj_t fallback = n_args > 2 ? args[2] : mp_const_none;
+-    uint8_t buf[2048];
++    // On the heap, not in the frame (K03). An exception below leaves it to
++    // the collector.
++    const size_t cap = 2048;
++    uint8_t *buf = m_new(uint8_t, cap);
+     s = lock_state();
+     p = request_peer_locked(self, REQ_NORMAL);
+     if (p == NULL) {
+@@ -1232,15 +1235,18 @@
+         mp_raise_OSError(MP_EBADF);
+     }
+     int32_t n = znx_http_server_header(service_gen, self->peer_slot, self->peer_generation,
+-        self->sequence, name, (uint32_t)name_len, buf, (uint32_t)sizeof(buf));
++        self->sequence, name, (uint32_t)name_len, buf, (uint32_t)cap);
+     unlock_state(s);
+     if (n == ZNHT_E_NOTFOUND) {
++        m_del(uint8_t, buf, cap);
+         return fallback;
+     }
+     if (n < 0) {
+         raise_ffi(n);
+     }
+-    return mp_obj_new_str((const char *)buf, (size_t)n);
++    mp_obj_t value = mp_obj_new_str((const char *)buf, (size_t)n);
++    m_del(uint8_t, buf, cap);
++    return value;
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(request_header_obj, 2, 3, request_header);
+ 

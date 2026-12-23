@@ -556,6 +556,9 @@ let
             ./patches/n14a-runtime-port-lock.patch
             ./patches/n45-runtime-service.patch
             ./patches/runtime-shutdown-cover.patch
+            ./patches/k03-runtime-stack.patch
+            ./patches/k03-http-header.patch
+            ./stack
           ];
         };
         nativeBuildInputs = [ pkgs.patch ];
@@ -569,6 +572,12 @@ let
         cp "$src/firmware/net/net_abi.h" "$out/runtime/"
         for p in n13-runtime-net-life n14a-runtime-port-lock n45-runtime-service runtime-shutdown-cover; do
           (cd "$out/runtime" && patch -s -p3 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
+        done
+        # K03: the guard below core 0's stack and what reports it, and Request.header()'s
+        # buffer off that stack.
+        cp "$src/experiment/netnative/stack/"zeniba_stack_guard.[ch] "$out/runtime/"
+        for p in k03-runtime-stack k03-http-header; do
+          (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
         done
         grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
@@ -590,6 +599,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_service.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_net_cover.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -681,6 +691,9 @@ CMAKE
       # its callers hold locks across the wait (zeniba_cyw43_hook.c).
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/cyw43-event-hook.patch}
       grep -q '^#define CYW43_EVENT_POLL_HOOK zeniba_cyw43_event_hook()$' micropython/extmod/cyw43_config_common.h
+
+      # K03: 14 KiB more stack for core 0, below Python's limit.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/k03-port-stack.patch}
 
       # The Python orchestration the native service replaces.
       for m in ${pkgs.lib.concatStringsSep " " replacedFrozen}; do
@@ -898,12 +911,9 @@ CMAKE
 
   # The runtime library with the HTTP server and radio FFI and no other
   # optional one.
-  # CTF20: built with that profile, and with the HTTP session table in .bss.
-  # Both hold for this library only, so no other image moves.
+  # CTF20: built with that profile, which holds for this library only.
   ctfRuntimeLib = netRuntimeLib.overrideAttrs (old: ctfRustProfile // {
     pname = "zenibaos-runtime-net-ctf-${rustTarget}";
-    patches = [ ./patches/ctf20-session-zero.patch ];
-    patchFlags = [ "-p2" "--fuzz=0" ];
     buildPhase =
       assert pkgs.lib.hasInfix "-- --cfg zeniba_net_service\n" old.buildPhase;
       builtins.replaceStrings
@@ -1200,13 +1210,32 @@ CMAKE
       '';
 
   # The audit of the access point (CTF12), with its stack reader beside it.
+  # ctf/stack.py also reads the station image (K03).
   ctfAudit = fs.toSource {
     root = ./ctf;
     fileset = fs.unions [
       ./ctf/ap.py
       ./ctf/stack.py
+      ./ctf/stack_natives.py
     ];
   };
+
+  # K03: the guard below core 0's stack on QEMU's Cortex-M33, with planted
+  # defects (test/stack_guard/run.sh).
+  stackGuardTests =
+    pkgs.runCommand "check-netnative-stack-guard"
+      {
+        nativeBuildInputs = [
+          pkgs.gcc-arm-embedded
+          pkgs.qemu
+        ];
+      }
+      ''
+        bash ${./test/stack_guard}/run.sh ${./stack}/zeniba_stack_guard.c work > log || { cat log; exit 1; }
+        cat log
+        mkdir "$out"
+        cp log "$out/"
+      '';
 
   # CTF11: the HTTP subset image against the N45 image and the V1 candidate.
   # Three mutants must fail: the N45 image and the full image under the CTF
@@ -1261,7 +1290,7 @@ CMAKE
         mutant full "transport start is linked" "transport step is linked" \
           "no WebSocket symbol is linked" "no mDNS symbol is linked" \
           "no portal symbol is linked" "no discovery symbol is linked" \
-          "no frozen module that was left out is back" "the HTTP session table is in .bss" \
+          "no frozen module that was left out is back" \
           "the image keeps 384 KiB free, less the stated shortfall"
         ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
         mutant map "http_static is the pinned measurement"
@@ -1286,7 +1315,7 @@ CMAKE
             || { echo "mutant $1: not $2 alone"; cat "ap-$1.txt"; exit 1; }
         }
         mkdir ap-planted
-        cp ${ctfImage}/zenibaos-ctf.elf ap-planted/
+        cp ${ctfImage}/zenibaos-ctf.elf ${ctfImage}/zenibaos-ctf.elf.map ap-planted/
         awk '/<dhcp_server_process>:$/ { on = 1 }
              on && sub(/sub(\.w|w)?[ \t]+sp, sp, #[0-9]+/, "sub.w\tsp, sp, #4000") { on = 0; done = 1 }
              { print } END { exit !done }' ${ctfImage}/zenibaos-ctf.dis > ap-planted/zenibaos-ctf.dis
@@ -1352,6 +1381,7 @@ CMAKE
         test -f ${./patches/n45-shell-native-service.patch}
         test -f ${./patches/n45-volumes-attach.patch}
         test -f ${./patches/cyw43-event-hook.patch}
+        test -f ${./patches/k03-port-stack.patch}
         test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
@@ -1371,6 +1401,24 @@ CMAKE
           --candidate-pins candidate-pins.txt \
           --out "$out"
         cp audit-tests.txt netnative-pins.txt candidate-pins.txt "$out/"
+
+        # K03: core 0's stack, its guard and the frame limit, and a planted
+        # frame of 4,000 bytes that must fail.
+        stack() {
+          python3 -I ${ctfAudit}/stack.py --station "$1" \
+            ${image}/zenibaos-netnative.elf ${image}/zenibaos-netnative.elf.map
+        }
+        stack ${image}/zenibaos-netnative.dis > stack.txt || { cat stack.txt; exit 1; }
+        cat stack.txt
+        awk '/<znx_wifi_forget_all>:$/ { on = 1 }
+             on && sub(/sub(\.w|w)?[ \t]+sp, (sp, )?#[0-9]+/, "sub.w\tsp, sp, #4000") { on = 0; done = 1 }
+             { print } END { exit !done }' ${image}/zenibaos-netnative.dis > planted.dis
+        if stack planted.dis > stack-planted.txt; then
+          echo "stack.py passed a frame of 4000 bytes"; cat stack-planted.txt; exit 1
+        fi
+        grep -q '^FAIL znx_wifi_forget_all takes a frame of' stack-planted.txt
+        cp stack.txt stack-planted.txt "$out/"
+
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"
 
@@ -1723,15 +1771,13 @@ PYDUP
   };
 
   # CTF20: the supervisor and the network rules as the CTF image builds them,
-  # with its patch and its profile. The crate's tests, then the C host tests
+  # with its profile. The crate's tests, then the C host tests
   # of the supervisor, the relay, the safepoint, the heap sampling, the
   # operation table and the IPC table that runtime-host-abi runs on the
   # default build.
   ctfRustTests = pkgs.stdenv.mkDerivation (ctfRustProfile // {
     name = "check-netnative-ctf-rust-tests";
     src = ../../firmware;
-    patches = [ ./patches/ctf20-session-zero.patch ];
-    patchFlags = [ "-p2" "--fuzz=0" ];
     nativeBuildInputs = [ rust ];
     dontConfigure = true;
     buildPhase = ''
@@ -3395,9 +3441,9 @@ PYDUP
       root = ../..;
       fileset = fs.unions [
         ./ctf
+        ./stack/zeniba_stack_guard.h
         ./patches/ctf11-service-http.patch
         ./patches/ctf12-service-radio.patch
-        ./patches/ctf20-session-zero.patch
         ./patches/ctf12-cyw43-ap.patch
         ./patches/ctf12-network-cyw43.patch
         ./patches/n50-ap-dhcp-server.patch
@@ -3451,7 +3497,6 @@ PYDUP
       fileset = fs.unions [
         ./ctf
         ./patches/ctf11-service-http.patch
-        ./patches/ctf20-session-zero.patch
         ./patches/lwip-dns-flush.patch
         ./test/native/http_transport
         ./test/native/service_host
@@ -5384,6 +5429,7 @@ in
     poolsTests
     dhcpTests
     profileTests
+    stackGuardTests
     queueTests
     resolverTests
     stationTests

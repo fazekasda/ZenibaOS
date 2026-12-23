@@ -106,12 +106,24 @@ impl core::fmt::Debug for Scratch {
 /// Reads `data` as V1 reads the file. A file of more than `MAX_BYTES` bytes is
 /// `TooLarge`, counting a byte order mark, which is then skipped.
 pub fn decode(data: &[u8], scratch: &mut Scratch) -> Result<Record, Malformed> {
+    let mut record = Record::empty();
+    decode_into(data, scratch, &mut record)?;
+    Ok(record)
+}
+
+/// `decode` into a record of the caller. It is empty after an error.
+pub fn decode_into(
+    data: &[u8],
+    scratch: &mut Scratch,
+    record: &mut Record,
+) -> Result<(), Malformed> {
+    record.clear();
     if data.len() > MAX_BYTES {
         return Err(Malformed::TooLarge);
     }
     let body = data.strip_prefix(BOM).unwrap_or(data);
     let result = match parse(body, scratch) {
-        Some(doc) => doc.record(&scratch.text),
+        Some(doc) => doc.record(&scratch.text, record),
         None => Err(Malformed::NotJson),
     };
     scratch.erase();
@@ -393,11 +405,11 @@ impl Doc {
         }
     }
 
-    fn record(&self, text: &[u8]) -> Result<Record, Malformed> {
+    fn record(&self, text: &[u8], record: &mut Record) -> Result<(), Malformed> {
         if !self.root_is_object {
             return Err(Malformed::NotObject);
         }
-        let mut builder = Builder::new();
+        let mut builder = Builder::on(record);
         if self.unknown {
             builder.refuse(Malformed::UnknownField);
         }
@@ -422,7 +434,7 @@ impl Doc {
             }
         }
         let version = if self.one { Some(VERSION) } else { None };
-        builder.finish(version, self.selected.value(text))
+        builder.settle(version, self.selected.value(text))
     }
 }
 

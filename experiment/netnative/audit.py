@@ -1596,10 +1596,10 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # 7,140 bytes. K02 changes nothing here: this image already left the bench
 # modules out.
 CTF_PINS = {
-    "firmware_use": 1654180,
-    "free": 442972,
-    "static_sram": 365024,
-    "gc_heap": 146972,
+    "firmware_use": 1659384,
+    "free": 437768,
+    "static_sram": 367840,
+    "gc_heap": 129820,
     "http_static": 43888,
     "transport_static": 3668,
 }

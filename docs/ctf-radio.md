@@ -246,15 +246,17 @@ cut and the badge rebooted".
 **A hard fault.** A fault runs at priority -1, above the timer's interrupt, and both
 cores use one vector table, in SRAM. The SDK's handler is a `bkpt`, so a fault on core
 0 would hold the interrupt off for good, and after a fault on core 1 core 0 would go on
-renewing the timer. The access point would stay on. So the image has its own handler.
+renewing the timer. The access point would stay on. So the handler of the native
+images, the stack guard's (`stack/zeniba_stack_guard.h`), hands every fault that is
+not a stack overflow to this image.
 With the guard armed it sets the stack limit to 0 and the stack pointer to a small stack
 of its own, since the fault may be a bad stack pointer, and goes on as the timer does.
 Without, it stays a `bkpt`, as before. No other fault handler is enabled, so bus,
 memory and usage faults end up here too.
 
-- The image sets no stack limit, so a stack that overruns does not fault by itself.
-  It writes into the memory below, and the access point can stay on.
-  [CTF21](ctf-interfaces.md#tasks) adds the limit.
+- A stack that overruns on core 0 faults at the stack limit (K03). The guard writes
+  its record, then, with the radio guard armed, goes on as the timer does, and the
+  radio's power is cut before the restart. The next boot reports both.
 - The guard is armed late in a start, before the network can be on the air. If core 1
   faults earlier in the start, core 0 can finish it with a dead worker. Sleep, USB disk
   mode or switching the badge off then ends the access point.
@@ -378,7 +380,8 @@ model. The full values would cost about 13,000 bytes more.
 
 ## Stack of core 0
 
-Core 0 has 12,288 bytes of stack and nothing stops at its end. The access point runs
+Core 0 has 26,624 bytes of stack and a guard below it (K03,
+[ctf-flash.md](ctf-flash.md#stack)). It had 12,288 and no guard. The access point runs
 there. `experiment/netnative/ctf/stack.py` reads the disassembly of the linked image,
 so C, Rust, inlining and link time optimization are all as they are in the image. It
 follows every branch and every call, knows where each call through a pointer goes, and
@@ -386,24 +389,28 @@ fails for one it does not know.
 
 | Path | Deepest | Deepest where PendSV can come in |
 | --- | --- | --- |
-| Boot and wake | 5,144 B | 1,120 B |
-| Each step, with the start and the stop of the access point | 5,016 B | 992 B |
-| Sleep, USB disk mode, shutdown | 5,088 B | 1,064 B |
-| Soft reset | 5,088 B | 1,064 B |
+| Boot and wake | 5,672 B | 1,216 B |
+| Each step, with the start and the stop of the access point | 5,544 B | 1,088 B |
+| Sleep, USB disk mode, shutdown | 5,616 B | 1,160 B |
+| Soft reset | 5,616 B | 1,160 B |
+| Any call from Python, the Wi-Fi settings included | 7,280 B | 4,256 B |
+| The vendor's code outside those calls | 5,696 B | 3,792 B |
 
 PendSV runs the driver, lwIP and the DHCP server on the same stack:
 
 | On top | Deepest |
 | --- | --- |
-| PendSV, station | 4,528 B |
+| PendSV, station | 5,040 B |
 | PendSV, access point, the DHCP server included | 2,960 B |
 | Another interrupt | 288 B |
 
-**The largest chain takes 8,760 of 12,288 bytes.** It is 2,608 bytes for the runtime
-and nine nested Python calls above the service, 1,120 bytes at boot or wake, 4,528
-bytes of PendSV, 288 bytes of one more interrupt and twice the 108 bytes that the
-processor saves when an interrupt comes in. The check fails if less than
-3,072 bytes are left, or if one part grows past its limit in `LIMITS`.
+**The largest chain takes 22,112 of 26,624 bytes.** It is Python at its limit of
+12,032 bytes with 280 for the last call over it, 4,256 bytes of a native call where
+PendSV can come in, 5,040 bytes of PendSV, 288 bytes of one more interrupt and twice
+the 108 bytes that the processor saves when an interrupt comes in. 4,512 bytes stay
+free. The check fails if less than 3,072 bytes are left, if one part grows past its
+limit in `LIMITS`, or if one function takes a frame over 1,024 bytes that `FRAMES`
+does not list.
 
 - The deepest point of the first table lies inside a driver call that holds PendSV
   off, so the two are not added.
@@ -417,28 +424,22 @@ processor saves when an interrupt comes in. The check fails if less than
 - Not counted: a third IPv6 packet about a duplicate address that comes in while two
   others are at work. This is so on the station of each image.
 
-### What CTF21 can use
-
-The check covers the access point's paths and nothing else of core 0. The Settings
-calls for Wi-Fi take up to 9,824 bytes in Rust alone and do not fit
-([ctf-flash.md](ctf-flash.md#stack)). [CTF21](ctf-interfaces.md#tasks) owns them, the
-stack limit and the check of all call chains. This task did not change those calls,
-except that attach and reset take admission first.
+### What holds for any path
 
 These parts hold for any path of core 0 in this image:
 
 | Part | Bytes | Holds for |
 | --- | --- | --- |
-| PendSV, station | 4,528 | Every path on which PendSV can come in while the station is on. 3,504 of it are one packet, the rest are packets that come in while the driver waits. |
+| PendSV, station | 5,040 | Every path on which PendSV can come in while the station is on. It is one packet and the packets that come in while the driver waits. |
 | PendSV, access point | 2,960 | The same while the access point is up |
 | Another interrupt | 288 | Every path |
 | Saved by the processor | 108 | Each of the two interrupts |
-| Above a call of the service | 2,608 | Port startup 216, nine Python calls of 264, one builtin 16. Another binding has its own frame in place of the last one. |
+| Python | 12,312 | Its limit of 12,032 and the last call over it |
 
 - They change with lwIP, the driver or the mDNS responder. Without the responder about
   2,600 bytes of the first row go away.
 - `stack.py` reads the image after link time optimization, Rust included. A new path
-  is an entry in `ROOTS`, and its calls through pointers go into `CALLS`.
+  is an entry in `ROOTS`, and its calls through pointers go into `CALLS` or `stack_natives.py`.
 - The first table is not for reuse. It holds for the access point's paths only.
 
 ## The list of CTF11
@@ -611,8 +612,8 @@ pairs, separated by a space. A value has no space.
     press Ctrl-D, which starts the shell again and begins a new measurement, and launch the
     worker for the next step. Read it before step 5, after step 10, and before each row of step
     11 that resets the badge. Read it before step 12, since the Settings calls go deeper.
-    Expected: at most 8,760. 12,288 means that the stack was used to its end. A lower
-    value does not prove that nothing overran.
+    Expected: at most 22,112, and `_zeniba.stats()["stack_fault"]` is `None`. An
+    overflow restarts the badge and `stack_fault` names the address after it.
 17. **bench.** Look for the line `ZenibaOS: the radio was not shown to be off; rebooting` in
     the console log of the whole session. Each one is a finding, although the badge did
     the right thing.

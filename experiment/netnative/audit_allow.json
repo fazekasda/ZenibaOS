@@ -194,6 +194,20 @@
     },
     {
       "attr": "postUnpack",
+      "reason": "K03: core 0's stack gets 14 KiB more below Python's limit, and the FAT format buffers go to the heap, by the reviewed k03-port-stack.patch",
+      "lines": [
+        {
+          "line": "# K03: 14 KiB more stack for core 0, below Python's limit.",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-k03-port-stack.patch",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "attr": "postUnpack",
       "reason": "N45, K02: remove the replaced V1 Python modules and the bench modules from the image",
       "lines": [
         {
@@ -428,11 +442,11 @@
     },
     {
       "attr": "postUnpack",
-      "reason": "N03/N45: blank separator line in the netnative postUnpack additions (one more for the cyw43 wait hook block)",
+      "reason": "N03/N45: blank separator line in the netnative postUnpack additions (one more for the cyw43 wait hook block, one for K03's)",
       "lines": [
         {
           "line": "",
-          "count": 6
+          "count": 7
         }
       ]
     },
@@ -471,6 +485,13 @@
       "sha256": "9982f0d2c75e30017aac2b68403f0028ce914c8cc31b43d452ec1df52730dc9e",
       "repo_file": "experiment/netnative/patches/cyw43-event-hook.patch",
       "reason": "Shutdown hang fix: MicroPython cyw43 configuration patch, the driver's wait hook raises nothing and runs no Python; byte-identical copy of experiment/netnative/patches/cyw43-event-hook.patch"
+    },
+    {
+      "kind": "source",
+      "name": "k03-port-stack.patch",
+      "sha256": "098720ca85109fa6a1ef422e46b36b96a5fb1775b0d0b368d19f22fa74aab9ba",
+      "repo_file": "experiment/netnative/patches/k03-port-stack.patch",
+      "reason": "K03: MicroPython rp2 stack size, Python's limit and FAT format buffers; byte-identical copy of experiment/netnative/patches/k03-port-stack.patch"
     },
     {
       "kind": "source",

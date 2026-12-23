@@ -357,6 +357,42 @@ impl RequestParser {
         }
     }
 
+    /// `new` in place, with every byte of the old connection erased. A whole
+    /// parser is 2.4 KB, too much for a frame on core 0's stack.
+    pub fn renew(&mut self) {
+        self.reset();
+        self.fields.fill(Field::EMPTY);
+        self.buf.fill(0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_like_new(&self) -> bool {
+        self.state == State::Head
+            && (self.len, self.line_at, self.count, self.meta) == (0, 0, 0, 0)
+            && (self.target_at, self.target_len) == (0, 0)
+            && (self.left, self.size, self.received) == (0, 0, 0)
+            && !(self.started || self.head_ok || self.line_empty)
+            && !(self.known.chunked || self.known.close)
+            && self.known.host.is_none()
+            && self.known.length.is_none()
+            && self.method == Method::Get
+            && self.framing == Framing::Length(0)
+            && self.phase == Phase::Length
+            && self.buf.iter().all(|&byte| byte == 0)
+            && self
+                .fields
+                .iter()
+                .all(|f| (f.name_at, f.name_len) == (0, 0) && (f.value_at, f.value_len) == (0, 0))
+    }
+
+    /// A refused parser of zero bytes, for storage that nobody reads before
+    /// `renew`. A static that holds it is .bss and not .data.
+    pub(super) const VACANT: Self = {
+        let mut parser = Self::new();
+        parser.state = State::Failed(RequestError::HeadTooLarge);
+        parser
+    };
+
     /// Starts over for a new connection, whatever the state.
     pub fn reset(&mut self) {
         self.state = State::Head;

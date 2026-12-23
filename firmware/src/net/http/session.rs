@@ -346,38 +346,116 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(class: Class, now: u32) -> Self {
-        Self {
-            class,
-            state: State::ReadingHead,
-            parser: RequestParser::new(),
-            request_seq: 1,
-            request_started: now,
-            body_progress: now,
-            keepalive_since: now,
-            head: [0; reply::MAX_HEAD],
-            body: [0; reply::MAX_ONE_SHOT],
-            body_len: 0,
-            body_off: 0,
-            output: None,
-            reply_was_valid: false,
-            reply_streamed: false,
-            waiting_for_consumer: false,
-            pending_close_reason: None,
+    /// What a free slot holds. Nothing reads it before `renew`, so each field
+    /// takes the value whose bytes are zero: that keeps the table, 22 KiB, in
+    /// .bss and out of flash.
+    const VACANT: Self = Self {
+        class: Class::Legacy,
+        state: State::ReadingHead,
+        parser: RequestParser::VACANT,
+        request_seq: 0,
+        request_started: 0,
+        body_progress: 0,
+        keepalive_since: 0,
+        head: [0; reply::MAX_HEAD],
+        body: [0; reply::MAX_ONE_SHOT],
+        body_len: 0,
+        body_off: 0,
+        output: Some(Output::VACANT),
+        reply_was_valid: false,
+        reply_streamed: false,
+        waiting_for_consumer: false,
+        pending_close_reason: Some(CloseReason::HeadTimeout),
+    };
+
+    /// A new peer in place of an old one, field by field. A whole peer is
+    /// 4.4 KB, too much for a frame on core 0's stack.
+    fn renew(&mut self, class: Class, now: u32) {
+        let Self {
+            class: own_class,
+            state,
+            parser,
+            request_seq,
+            request_started,
+            body_progress,
+            keepalive_since,
+            head,
+            body,
+            body_len,
+            body_off,
+            output,
+            reply_was_valid,
+            reply_streamed,
+            waiting_for_consumer,
+            pending_close_reason,
+        } = self;
+        *own_class = class;
+        *state = State::ReadingHead;
+        parser.renew();
+        *request_seq = 1;
+        *request_started = now;
+        *body_progress = now;
+        *keepalive_since = now;
+        head.fill(0);
+        body.fill(0);
+        *body_len = 0;
+        *body_off = 0;
+        *output = None;
+        *reply_was_valid = false;
+        *reply_streamed = false;
+        *waiting_for_consumer = false;
+        *pending_close_reason = None;
+    }
+}
+
+/// The peer of a slot, in place also while the slot is free.
+struct Place {
+    taken: bool,
+    peer: Peer,
+}
+
+impl Place {
+    const FREE: Self = Self {
+        taken: false,
+        peer: Peer::VACANT,
+    };
+
+    fn take(&mut self, class: Class, now: u32) {
+        self.peer.renew(class, now);
+        self.taken = true;
+    }
+
+    fn free(&mut self) {
+        self.taken = false;
+    }
+
+    const fn as_ref(&self) -> Option<&Peer> {
+        if self.taken { Some(&self.peer) } else { None }
+    }
+
+    const fn as_mut(&mut self) -> Option<&mut Peer> {
+        if self.taken {
+            Some(&mut self.peer)
+        } else {
+            None
         }
+    }
+
+    const fn is_none(&self) -> bool {
+        !self.taken
     }
 }
 
 struct Slot {
     generation: u32,
-    peer: Option<Peer>,
+    peer: Place,
 }
 
 impl Slot {
     const fn new() -> Self {
         Self {
             generation: 0,
-            peer: None,
+            peer: Place::FREE,
         }
     }
 }
@@ -385,6 +463,7 @@ impl Slot {
 /// Fixed peer table and fair round-robin cursor. See the module comment.
 pub struct Sessions {
     slots: [Slot; MAX_PEERS],
+    /// The slot at which the next turn starts looking.
     turn_cursor: usize,
 }
 
@@ -393,8 +472,18 @@ impl Sessions {
     pub const fn new() -> Self {
         Self {
             slots: [const { Slot::new() }; MAX_PEERS],
-            turn_cursor: MAX_PEERS - 1,
+            turn_cursor: 0,
         }
+    }
+
+    /// Back to `new()`, one slot at a time. Core 0 has 12 KiB of stack and the
+    /// table is 22 KiB, so a new table must never be built there first.
+    pub fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.generation = 0;
+            slot.peer.free();
+        }
+        self.turn_cursor = 0;
     }
 
     fn index(&self, peer: PeerId) -> Option<usize> {
@@ -431,7 +520,7 @@ impl Sessions {
             .ok_or(Error::Full(class))?;
         let slot = &mut self.slots[index];
         slot.generation = slot.generation.wrapping_add(1);
-        slot.peer = Some(Peer::new(class, now));
+        slot.peer.take(class, now);
         Ok(PeerId {
             slot: index as u8,
             generation: slot.generation,
@@ -441,7 +530,7 @@ impl Sessions {
     /// Free a slot after its PCB is gone. A repeated call is stale.
     pub fn closed(&mut self, peer: PeerId) -> Result<(), Error> {
         let index = self.index(peer).ok_or(Error::StalePeer)?;
-        self.slots[index].peer = None;
+        self.slots[index].peer.free();
         Ok(())
     }
 
@@ -486,12 +575,12 @@ impl Sessions {
     /// One fair turn: the next occupied, non-closing slot after the last
     /// one, going around. Every such peer gets one turn in every rotation.
     pub fn next_turn(&mut self) -> Option<PeerId> {
-        for step in 1..=MAX_PEERS {
+        for step in 0..MAX_PEERS {
             let index = (self.turn_cursor + step) % MAX_PEERS;
             let slot = &self.slots[index];
-            if let Some(peer) = &slot.peer {
+            if let Some(peer) = slot.peer.as_ref() {
                 if peer.state != State::Closing {
-                    self.turn_cursor = index;
+                    self.turn_cursor = (index + 1) % MAX_PEERS;
                     return Some(PeerId {
                         slot: index as u8,
                         generation: slot.generation,
@@ -1027,6 +1116,42 @@ mod tests {
             panic!("no request event: {got:?}");
         };
         (peer, request)
+    }
+
+    #[test]
+    fn a_reused_slot_keeps_nothing_of_the_old_peer() {
+        let mut sessions = Sessions::new();
+        let peer = sessions.open(Class::Transient, 5).unwrap();
+        let index = usize::from(peer.slot());
+        {
+            let old = &mut sessions.slots[index].peer.peer;
+            old.parser
+                .feed(b"GET /secret HTTP/1.1\r\nHost: badge\r\n", &mut []);
+            old.head.fill(b'h');
+            old.body.fill(b'b');
+            old.body_len = 9;
+            old.body_off = 3;
+            old.request_seq = 7;
+            old.reply_was_valid = true;
+            old.reply_streamed = true;
+            old.waiting_for_consumer = true;
+            old.pending_close_reason = Some(CloseReason::ReplyClose);
+            old.state = State::Closing;
+        }
+        sessions.closed(peer).unwrap();
+        assert!(sessions.state(peer).is_none());
+        let next = sessions.open(Class::Transient, 80).unwrap();
+        assert_eq!(usize::from(next.slot()), index);
+        assert_eq!(next.generation(), peer.generation() + 1);
+        let new = &mut sessions.slots[index].peer.peer;
+        assert_eq!(new.state, State::ReadingHead);
+        assert_eq!((new.request_seq, new.request_started), (1, 80));
+        assert_eq!((new.body_progress, new.keepalive_since), (80, 80));
+        assert_eq!((new.body_len, new.body_off), (0, 0));
+        assert!(new.head.iter().chain(&new.body).all(|&byte| byte == 0));
+        assert!(new.output.is_none() && new.pending_close_reason.is_none());
+        assert!(!new.reply_was_valid && !new.reply_streamed && !new.waiting_for_consumer);
+        assert!(new.parser.is_like_new());
     }
 
     #[test]

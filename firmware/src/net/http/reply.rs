@@ -372,6 +372,14 @@ pub struct Output {
 }
 
 impl Output {
+    /// Zero bytes, for storage that nobody reads.
+    pub(super) const VACANT: Self = Self {
+        head_length: 0,
+        head_left: 0,
+        body_left: 0,
+        close: false,
+    };
+
     /// Head bytes still to send.
     pub const fn head_left(&self) -> usize {
         self.head_left
