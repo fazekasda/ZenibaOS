@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Wed, 23 Dec 2026 19:11:38 +0100
-Subject: [PATCH 2/5] rp2350: set EP_ABORT_DONE when an endpoint is aborted
+Subject: [PATCH 2/6] rp2350: set EP_ABORT_DONE when an endpoint is aborted
 
 Hardware: software revokes a buffer with USB EP_ABORT and waits for the
 same bit in EP_ABORT_DONE before it modifies the buffer control register.
