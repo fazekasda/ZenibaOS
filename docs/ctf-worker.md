@@ -2,7 +2,7 @@
 
 [`apps/ctf/worker.py`](../apps/ctf/worker.py) is the IPC service `ctf` of the [Model Citizens CTF](ctf.md). It joins the [rules](ctf-game.md), the [rounds](ctf-rounds.md), the [settings](ctf-settings.md) and the firmware's [store](ctf-store.md). The [contract](ctf-interfaces.md#the-service-ctf) defines its requests. This page adds what the authors of its clients and of the hotspot need to know.
 
-It plays the offline and phone modes. The hotspot is not built: `start` answers `radio` for it, and the live rounds are listed as not available. Everything here was tested on the host. Nothing has run on a badge.
+It plays the offline, phone and hotspot modes. The badge's own network and its web server are in [`web.py`](../apps/ctf/web.py) and have [a page of their own](ctf-web.md). The live rounds are listed as not available. Everything here was tested on the host. Nothing has run on a badge.
 
 [CTF Controls](ctf-controls.md) is the wearer's app in the same package. Only it gets a ticket, so only it can start a game.
 
@@ -15,9 +15,11 @@ It plays the offline and phone modes. The hotspot is not built: `start` answers 
 | `nostore` | `other scoring rules` | Stays. Something else wrote the season during a game, and the game has ended. |
 | `invalid` | `no settings.json`, `larger than 2048 bytes`, or the field and reason from `settings.py` | Stays until the file is corrected over USB and the badge restarts |
 | `off` | `cannot read the scores` | The season is damaged or cannot be read, after four tries or at a `start`. Controls can start again, reset the season or save another season name. |
+| `off` | `starting the hotspot` | Passes within a minute. `start` has not replied yet. |
+| `off` | `the radio refused`, `the network did not start`, `the server did not start`, `cannot read the pages`, `badge.js is missing` or another file, `the radio did not go down` | A start of the hotspot failed. Controls can start again. |
+| `on` | `the hotspot went down` | The network ended during the game. Admissions are closed and phones cannot reach the badge. Nothing starts it again: stop the worker, start it with B and select Start. |
 | `off`, `on` | Empty | |
-
-`stopping` is an answer nobody sees in these two modes, because `stop` ends everything within one callback. The hotspot will need time for it.
+| `stopping` | Empty | The hotspot is being taken down, for about three seconds at most. The other modes stop within one callback, so nobody sees this state there. |
 
 `hello` works in every state. Without valid settings its `mode` and `season` are `None`.
 
@@ -35,7 +37,7 @@ It plays the offline and phone modes. The hotspot is not built: `start` answers 
 - If the reply to `join` is lost, `taken` is the answer to the next try. The session is in `players` of `hello`, with its ID, so a client can go on with it. A client that was replaced finds its session the same way.
 - A wrong answer is `{"ok": False, "new": False, "points": total}`. The fourth try after three wrong ones is `wait` with `ms`.
 - `store` and `full` after a right answer mean that there are no points. After `store` the award may still be on flash. The same answer is then `busy` until the worker has read the season again, which it tries every 5 seconds, and after that either a repeat or a new award.
-- `invite` has `on` only in phone mode, during a game and with open admissions. `qr` is the address of the page without a seed, and `line` is the same without `https://`, or `scan the code` if it is longer than 52 characters. Otherwise `on` is false, `qr` is empty and `line` says why.
+- `invite` has `on` only in phone and hotspot mode, during a game and with open admissions. In hotspot mode `qr` is `http://192.168.4.1/` and `line` is `192.168.4.1`. A phone can open it only inside the badge's network, whose key is in `key`. In phone mode `qr` is the address of the page without a seed, and `line` is the same without `https://`, or `scan the code` if it is longer than 52 characters. Otherwise `on` is false, `qr` is empty and `line` says why.
 - A page or picture index outside the round is `args`. Get the number of pages from `n`.
 
 ### Controls (CTF08)
@@ -43,20 +45,24 @@ It plays the offline and phone modes. The hotspot is not built: `start` answers 
 [CTF Controls](ctf-controls.md) follows these. It does not use `site` and does not offer phone mode.
 
 - Every verb is `denied` without a valid ticket, whatever the state, also a verb that does not exist.
-- `ready` has the rows `Settings`, `Changes`, `Scores`, `Mode` and `Rounds`, and only the first without valid settings. They describe the saved settings and not the draft. `Rounds` is not `ok` if the settings select only live rounds. `start` does not refuse this.
+- `ready` has the rows `Settings`, `Changes`, `Scores`, `Mode` and `Rounds`, and only the first without valid settings. In hotspot mode an image with a working radio adds `Radio`, which is not `ok` after the network went down or did not go down. They describe the saved settings and not the draft. `Rounds` is not `ok` if the settings select only live rounds. `start` does not refuse this.
 - `set` with a value that the settings refuse is `args`, and the draft stays. That includes setting the last challenge to 0. To exchange the only challenge, add the new one first.
 - `save` goes to the store also without a change, so it notices a file that was edited meanwhile. An unchanged file is not written.
 - After `save` and `reset`, the worker reads the file and the season again and replies then. It does the same after `store` because of a changed file or an uncertain write. For other errors the draft is kept. After such a reply, get the state from `hello`: the new file can be `invalid`.
 - These two and `set`, `revert` and `start` are `busy` until that reply, although `state` is `nostore` while the worker reads. A client whose `save` timed out can send it again: `busy` means that the first one still runs. `get` and `site` answer `state` in that time.
+- In hotspot mode `start` replies once phones can connect, or once the radio is down again after a failure. That usually takes a few seconds. If the radio keeps refusing it can take half a minute. `hello` works meanwhile. To give up, send `stop`.
+- `start` is `busy` if the radio did not answer in time, and `Mode` in `ready` then says `the radio is busy`. Send it again.
 - `start` checks in this order: `dirty`, `radio`, then the season: `store` if it cannot be read, `season` if its rules are others. `reset` with the season's name removes the old rules and scores. A new season name keeps them. `reset` is `dirty` while the draft is not saved, because the draft would be gone.
 - `accept` in `get` is the draft in `off` and the running game's own value in `on`. It goes back to the saved one at the next start.
+- `key` and `open` with `True` answer `radio` once the network went down.
+- `stop` in hotspot mode can take three seconds, so give it a timeout of 5 or more. A field that is false in its reply means that this part was not seen to end, and `why` names it. The worker exits then too, and the firmware takes the network down with it, but nobody has checked that. A second `stop` during the first gets the reply, and the first gets `busy`.
 - `stop` does not wait for the store. An award that the store has not begun is dropped. The client gets `PEER_GONE` and can send the answer again in the next game.
 - In `nostore` only `ready` and `stop` work, once a save or reset is over.
 - With a season that cannot be read, the state is `off`, the row `Scores` is not `ok`, and `why` is not empty. `start` reads the season again and answers `store` while that fails. `reset` deletes a damaged record. The reason goes away with the next season that can be read.
 
 ## Inside
 
-The worker does three things, all in callbacks: it answers a request, handles an event of the store, or runs its timer once a second. It uses two of its eight operation entries, for the service and the timer. The third is for the network.
+The worker does three things, all in callbacks: it answers a request, handles an event of the store, or runs its timer once a second. It uses two of its eight operation entries, for the service and the timer. In hotspot mode it uses two more: one for the network, and one for a short timer while a reply is being written.
 
 Work for the store is a list of jobs, and one job at a time has a request there. A job stays in the list until its reply is sent. If a step raises for lack of memory, the job repeats that step at the next tick. A late, doubled or lost event changes nothing, because the result is taken once and the timer looks for it, too.
 
@@ -70,9 +76,9 @@ One case remains. A request is decoded before the worker's handler is called. If
 
 All imports are at the top of the module, and the only later one is `import zeniba_ctfstore`, which the module cache answers. Do not add an import inside a function, a `_zeniba.read` or a call in `os` that takes a path. This holds for the private volume too: core 0 works on both, and neither has a lock. The tests mount both volumes through layers that record every call made by the worker after its `start()` has returned, found or not. Every case ends by checking that there was none.
 
-### Where the hotspot goes (CTF14, CTF19)
+### The hotspot
 
-`grep HOTSPOT apps/ctf/worker.py` lists the places: the rounds that the image has, the reason why the mode is not available, the sixth row of `ready`, the join credential, the network before the game begins, and closing the listeners and the radio in `end_game()`. The pages of a hotspot game have to be read through the store's `page()` before admissions open. One request to the store is outstanding at a time, so three are left for the server.
+The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `grep HOTSPOT apps/ctf/worker.py` finds the place where the live rounds become available.
 
 `mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store of CTF05 does not. The worker makes no other mail call yet.
 
@@ -80,7 +86,8 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 24,111 bytes, limit 65,536 |
+| `worker.py` | 27,569 bytes, limit 65,536 |
+| `web.py` | 16,110 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
@@ -96,6 +103,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 ```
 
 - [`test_worker.py`](../tests/ctf/test_worker.py) runs the worker under the real shell with the real store on the fake flash. Two players play at once. It covers every request and verb in every state, each error of the store at each point, a changed or damaged settings file, lost and doubled events, clients that vanish, USB disk mode, malformed requests and the size of every reply. The players share one client, because the badge has one foreground.
+- [`test_web.py`](../tests/ctf/test_web.py) does the same for the hotspot mode, see [there](ctf-web.md#tests).
 - [`test_worker_memory.py`](../tests/ctf/test_worker_memory.py) plays a whole game again and again. The worker's calls find a heap with only a few bytes free, from none up to where nothing fails any more: first requests and events, then the events alone. The replies must be those of a game without shortage, there must be one game, and the state after a `busy` must be the state before it.
 - [`test_worker_mutants.py`](../tests/ctf/test_worker_mutants.py) and [`worker_memory_mutants.py`](../tests/ctf/worker_memory_mutants.py) plant one defect at a time and require the tests to fail for its reason.
 

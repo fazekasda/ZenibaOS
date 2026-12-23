@@ -1,7 +1,7 @@
 # CTF Controls (docs/ctf-controls.md). test_controls.py uses the app by button
 # presses under the shell of the CTF badge image, with the real worker and
-# store and with a fake worker for the hotspot, on the unix port `port` of the
-# shell fixtures. Planted defects must fail it.
+# store and with a fake worker, on the unix port `port` of the shell fixtures.
+# The hotspot of the real worker runs on a fake `znet`. Planted defects must fail it.
 {
   pkgs,
   port,
@@ -14,6 +14,7 @@ pkgs.stdenv.mkDerivation {
   src = fs.toSource {
     root = ../..;
     fileset = fs.unions [
+      ./fake_znet.py
       ./test_controls.py
       ./test_controls_mutants.py
       ../../apps/citizen/cqr.py
@@ -23,7 +24,9 @@ pkgs.stdenv.mkDerivation {
       ../../apps/ctf/main.py
       ../../apps/ctf/rounds.py
       ../../apps/ctf/settings.py
+      ../../apps/ctf/web.py
       ../../apps/ctf/worker.py
+      ../../apps/ctf/www
       ../../experiment/ctf/zeniba_ctfstore.py
       ../../experiment/launcher/main.py
       ../../experiment/launcher/zeniba_shell.py

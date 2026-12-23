@@ -1,5 +1,6 @@
 # The phone page of the CTF (docs/ctf-page.md) in a real browser without a
 # window, against rounds.py and the test vectors, then with planted defects.
+# test_badge_page.py plays the badge's own copy against the worker's route code.
 #
 # The check uses Chromium, the smallest of the three engines Playwright has.
 # `nix build .#checks.x86_64-linux.ctf-page-tests.webkit` and `.firefox` run
@@ -32,10 +33,17 @@ let
           src = fs.toSource {
             root = ../..;
             fileset = fs.unions [
+              ./badge_site.py
+              ./fake_znet.py
               ./page_mutants.py
+              ./test_badge_page.py
               ./test_page.py
               ./vectors.json
+              ../../apps/ctf/game.py
               ../../apps/ctf/rounds.py
+              ../../apps/ctf/settings.py
+              ../../apps/ctf/web.py
+              ../../apps/ctf/worker.py
               ../../apps/ctf/www
             ];
           };
@@ -74,6 +82,7 @@ let
         }
         run python3 tests/ctf/test_page.py
         run python3 tests/ctf/page_mutants.py
+        run python3 tests/ctf/test_badge_page.py
         cat "$log"
       '';
 in

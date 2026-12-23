@@ -41,6 +41,7 @@ PATIENCE_MS = 200  # a screen waits this long for its data before it says so
 READ_MS = 3000
 QUICK_MS = 5000  # requests of the running game, and stop
 FLASH_MS = 15000  # save, reset and start wait for flash
+RADIO_MS = 45000  # a start of the hotspot, which has up to 30 seconds of tries
 AGAIN_MS = 1000  # after "busy"
 TRIES = 10
 CONFIRM_MS = 30000  # an open question goes away
@@ -73,6 +74,10 @@ USB = "Changed over USB only, in settings.json."
 CHANGES = "The settings have changes. Save or undo them first."
 DOING = {"start": "Starting. This can take 15 seconds.", "save": "Saving. This can take 15 seconds.",
          "reset": "Resetting. This can take 15 seconds.", "stop": "Stopping."}
+# What the worker says in "why" about its hotspot (docs/ctf-worker.md).
+STARTING, WENT_DOWN, STILL_UP = "starting the hotspot", "the hotspot went down", "the radio did not go down"
+TURN_ON = "Starting the hotspot. This can take 30 seconds."
+BRING_BACK = "B STOP, then start again to bring it back."
 REFUSED = {
     "start": {"dirty": CHANGES,
               "radio": "This mode cannot be played now. The row Mode says why.",
@@ -85,6 +90,7 @@ REFUSED = {
               "store": "The reset failed or is not certain. Try again.",
               "args": "The season has changed. Nothing was reset."},
     "end": {"sid": "This session had ended already."},
+    "open": {"radio": "The hotspot went down. " + BRING_BACK},
     "set": {"args": "The worker refused this value. Nothing was changed."},
 }
 # What to do about a row of "ready" that is not fine.
@@ -93,9 +99,11 @@ ADVICE = {
     "Changes": "Save or undo them in Settings.",
     "Scores": "Take the next season in Settings, or reset this one.",
     "Mode": "Choose another mode in Settings.",
+    "Radio": "B STOP, or switch the badge off.",
     "Rounds": "Turn on lease, cache or route in Settings.",
 }
 WHY = {
+    STARTING: "This can take 30 seconds. B STOP ends it.",
     "waiting for the store": "If this stays, the image has no CTF store.",
     "cannot read the settings": "Restart the badge. If it stays, copy the file again over USB.",
     "other scoring rules": "Something else wrote this season, so the game was ended. B STOP, then start again.",
@@ -124,6 +132,16 @@ def ticket():
     except ImportError:
         return None
     return zeniba_ctfcontrols.ticket()
+
+
+def no_start(err, why):
+    """Why a start failed: the worker's code, or None if only its reason is
+    known, and the reason."""
+    if not why or err == "store" and why == "cannot read the scores":
+        return REFUSED["start"].get(err, "")
+    if why == STILL_UP:
+        return "The radio did not go down after the start. B STOP, or switch the badge off."
+    return "The hotspot did not start: %s. Try again." % why
 
 
 def next_season(name):
@@ -253,6 +271,7 @@ class App:
         self.late = False  # it should be
         self.died = False  # the worker was there before
         self.unsure = False  # a stop was cut off before its result was clean
+        self.failed = ""  # the code of a start whose reason is not known yet
         # The screen.
         self.screen = HOME
         self.sel = self.top = 0
@@ -353,7 +372,7 @@ class App:
         elif err:
             self.due = after(POLL_MS)
             self.rev = None  # load it again
-            if err != "state" and not (self.screen == JOIN and self.data):  # the code stays
+            if err not in ("state", "radio") and not (self.screen == JOIN and self.data):  # the code stays
                 self.say(DENIED if err == "denied" else BUSY)
         else:
             self.due = after(POLL_MS)
@@ -383,6 +402,14 @@ class App:
         if old is None or old["state"] != state or old["why"] != v["why"]:
             self.fresh = True
             self.rev = None
+        if v["why"] != STARTING and (self.failed or old is not None and old["why"] == STARTING):
+            text = no_start(self.failed, v["why"])
+            self.failed = ""
+            if state == "off" and self.screen == HOME and text:
+                self.say(text)
+        if self.screen == JOIN and self.down():
+            self.data = None  # the key of a network that is gone
+            return
         if v["rev"] == self.rev:
             return
         self.rev = v["rev"]
@@ -424,6 +451,10 @@ class App:
     def refused(self, verb, err):
         if self.screen != SETTINGS:
             self.show(HOME)
+        if verb == "start" and err in ("radio", "store"):
+            self.failed = err  # the next hello has the reason
+            self.say("The game did not start.")
+            return
         self.say(REFUSED.get(verb, {}).get(err) or {
             "busy": BUSY_LONG, "denied": "The firmware does not know Controls yet. Try again.",
             "state": "The state has changed. Nothing was done."}.get(err, "Refused: %s." % err))
@@ -527,6 +558,10 @@ class App:
     def say(self, text, good=False):
         self.msg, self.good, self.fresh = text, good, True
 
+    def down(self):
+        """Whether the game goes on without its network."""
+        return self.state() == "on" and self.info["why"] == WENT_DOWN
+
     def state(self):
         return self.info["state"] if self.info else ""
 
@@ -542,7 +577,8 @@ class App:
         if state == "on":
             hotspot = v["mode"] == "hotspot"
             if hotspot:
-                out.append(("join", "Join screen", "", SOFT, "The codes, the name and the key for a phone."))
+                out.append(("join", "Join screen", "GONE", KEY, "The hotspot went down. " + BRING_BACK) if self.down() else
+                           ("join", "Join screen", "", SOFT, "The codes, the name and the key for a phone."))
             out.append(("scores", "Scores", "", SOFT, "All players of this season, with ranks."))
             out.append(("open", "New players", "open" if v["open"] else "paused", FOCUS if v["open"] else KEY,
                         "A pauses or resumes. Running sessions go on."))
@@ -551,13 +587,16 @@ class App:
                             "A pauses or resumes what visitors send, for this game."))
             for p in v["players"]:
                 out.append((p, "End " + p[1], str(p[2]), SOFT, "A ends this session, after a question."))
+        elif state == "off" and v["why"] == STARTING:
+            pass  # HOME came during the start: only Stop is left
         elif state == "off" or state == "invalid":
             rows = d["rows"] if d else ()
             for name, ok, text in rows:
                 if not ok:
                     if state == "invalid":
                         text = v["why"]
-                    out.append(("", name, "NO", KEY, text + ". " + ADVICE.get(name, "")))
+                    advice = "Try again in a moment." if text == "the radio is busy" else ADVICE.get(name, "")
+                    out.append(("", name, "NO", KEY, text + ". " + advice))
             if state == "off":
                 out.append(("settings", "Change settings", "", SOFT, "Mode, season, points and players."))
                 out.append(("start", "Start game", v["mode"], SOFT, "Nothing starts by itself."))
@@ -647,7 +686,8 @@ class App:
                 self.do("end", self.about[0])
             elif k == "start":
                 if self.data:
-                    self.do("start", ms=FLASH_MS)
+                    self.do("start", ms=RADIO_MS)
+                    self.doing = TURN_ON
             else:
                 self.presses += 1
                 self.seen = False  # the next one counts once this one is drawn
@@ -769,6 +809,10 @@ class App:
             keys(("A", "LOOK AGAIN"))
         elif s == ASK:
             self.draw_question()
+        elif s == JOIN and self.down():
+            lines(24, "The hotspot went down. Its key is no longer valid.", TEXT)
+            lines(DETAIL_Y, BRING_BACK)
+            keys(("B", "STOP"), ("C", "BACK"))
         elif self.info is None or d is None and s != HOME:
             lines(24, "Asking the CTF worker.", TEXT)
             keys(*((("B", "STOP"),) if s != SETTINGS else (("C", "BACK"),)))

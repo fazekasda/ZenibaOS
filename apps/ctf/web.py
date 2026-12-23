@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The badge's own network and the game over HTTP, a part of the CTF's worker
+# (docs/ctf-web.md). rise() brings the network up, one step at a time, and
+# fall() takes it down. Off means that znet.info() says so, never that a call
+# returned. turn() works on the requests and never waits for a client.
+#
+# As in worker.py, everything is imported here, and a step that runs out of
+# memory has changed nothing and is made again.
+import json
+import os
+import time
+
+import _zeniba as z
+
+try:
+    import znet
+except ImportError:
+    znet = None  # an image without the network
+if not hasattr(znet, "claim_radio"):
+    znet = None  # an image without the radio
+
+HOST = "192.168.4.1"
+URL = "http://" + HOST + "/"
+HOSTS = (HOST, HOST + ":80")
+ORIGIN = "http://" + HOST
+
+EAGAIN, EBUSY, EPERM = 11, 16, 1
+PAUSE_MS = 1000  # before a step of the start is made again
+TRIES = 5  # of each step of the start
+UP_TRIES = 10  # looks at a network that is starting
+
+ITEMS = 5  # requests at once, as many as the server has places
+BODY_MAX = 256
+READ_MS = 5000  # for the body of a request
+ACT_MS = 5000  # to act on it, while memory is short
+ANSWER_MS = 10000  # for the store to save an award
+WRITE_MS = 30000  # for a reply
+PIECE = 1024  # of a reply: the most reply() and write() take
+TURN_MS = 20  # between two pieces
+
+# Easy to type on a phone and to tell apart. There are 32, so 5 bits each.
+LETTERS = "abcdefghijkmnpqrstuvwxyz23456789"
+KEY_LENGTH = 12
+
+HTML, CSS, JS = "text/html; charset=utf-8", "text/css; charset=utf-8", "text/javascript; charset=utf-8"
+JSON = "application/json"
+# The whole site: no name from a request ever becomes the name of a file.
+PAGES = {"/": ("badge.html", HTML), "/style.css": ("style.css", CSS), "/rounds.js": ("rounds.js", JS),
+         "/badge.js": ("badge.js", JS), "/page.js": ("page.js", JS)}
+FILES = [name for name, kind in PAGES.values()]
+# The game. The form for a message to the wearer gets its route here.
+ROUTES = {"/api/board": "GET", "/api/me": "GET", "/api/join": "POST", "/api/answer": "POST"}
+
+READ, ACT, WAIT, WRITE = 0, 1, 2, 3
+
+# Made once: "except (A, B)" makes its tuple when the exception arrives. If that
+# fails, a page that the store gives only once is lost.
+REFUSED = (OSError, ValueError)
+
+_ticks = time.ticks_ms
+
+
+def no_memory(e):
+    """Whether e says that memory ran out. MicroPython then leaves out the
+    arguments of whatever exception it had to raise."""
+    return isinstance(e, MemoryError) or not e.args
+
+
+BUSY = "the radio is busy"
+
+
+def missing():
+    """Why the network cannot be started, or None. BUSY passes."""
+    if znet is None:
+        return "hotspot not in this image"
+    try:
+        if znet.capabilities()["hotspot_protected"]:
+            return None
+        return "hotspot not in this image"
+    except OSError as e:
+        if no_memory(e):
+            raise
+        return BUSY if e.args[0] == EBUSY else "the radio does not work"
+
+
+def token_of(cookies):
+    """The session token in a Cookie header, or None."""
+    for part in (cookies or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == "ctf" and len(value) == 32 and not [c for c in value if c not in "0123456789abcdef"]:
+            return value
+    return None
+
+
+class Item:
+    """A request until its reply is written."""
+
+    def __init__(self, req):
+        self.req = req
+        self.body = bytearray(BODY_MAX + 1)
+        self.n = 0
+        self.stage = READ
+        self.due = time.ticks_add(_ticks(), READ_MS)
+        self.status, self.kind = 200, JSON
+        self.out = None  # the reply as a dict
+        self.data = None  # or as bytes
+        self.at = 0
+
+    def answer(self, out):
+        """From the worker, once the store has the award or refused it."""
+        if self.out is None:
+            self.out = out
+
+
+class Web:
+    def __init__(self, worker, errors, playable):
+        self.w = worker
+        self.err = errors
+        self.playable = playable
+        self.radio = self.server = self.watch = self.key = None
+        self.up = False  # requests are served
+        self.falling = False  # the network has to go and was not yet seen down
+        self.phase = self.epoch = self.tries = self.n = 0
+        self.stored = False  # the store failed and not the radio
+        self.files = {}
+        self.items = []
+        self.timer = False
+        self.tokens = [None, None]  # of the sessions in sids
+        self.sids = [0, 0]
+
+    # ---- the network ----
+
+    def begin(self):
+        self.phase = self.tries = self.n = 0
+        self.stored = False
+
+    def rise(self, s, store):
+        """The next step of the start: True when requests can come, a text if
+        it failed, None while the store reads a page, or the time after which
+        to call again."""
+        try:
+            return self.climb(s, store)
+        except REFUSED as e:
+            if no_memory(e):
+                raise
+            if self.phase != 3 and e.args[0] == EBUSY or self.phase == 4:
+                self.tries += 1
+                if self.tries < TRIES:
+                    return PAUSE_MS
+            if self.phase == 3:
+                self.stored = True
+                return "cannot read the pages"
+            return "the radio refused" if self.phase < 4 else "the server did not start"
+
+    def climb(self, s, store):
+        if self.phase == 0:
+            if self.radio is not None and not self.down():
+                return "the radio did not go down"
+            if self.watch is None:
+                self.watch = znet.watch(self.woken)
+            self.radio = znet.claim_radio(takeover=True)
+            self.phase = 1
+        if self.phase == 1:
+            key = "".join([LETTERS[b & 31] for b in os.urandom(KEY_LENGTH)])
+            self.radio.hotspot(s.ssid, key=key, channel=s.channel)
+            self.key = key
+            self.phase, self.tries = 2, 0
+        if self.phase == 2:
+            i = znet.info()
+            if i["mode"] != znet.MODE_HOTSPOT or i["phase"] != znet.PHASE_UP:
+                self.tries += 1
+                if i["mode"] == znet.MODE_OFF or self.tries >= UP_TRIES:
+                    return "the network did not start"
+                return PAUSE_MS
+            self.epoch = i["epoch"]
+            self.phase = 3
+        if self.phase == 3:
+            for name in FILES:
+                if name not in self.files:
+                    return self.load(name, store)
+            self.phase, self.tries = 4, 0
+        self.server = znet.http_listen(80, 4)
+        self.up = True
+        self.look()  # the network may have gone while the pages were read
+        return self.up or "the hotspot went down"
+
+    def load(self, name, store):
+        try:
+            if not self.n:
+                self.n = store.page(name)
+                return None
+            data = store.result(self.n)
+        except OSError as e:
+            if not no_memory(e) and e.args[0] in (EAGAIN, EBUSY):
+                return None
+            raise
+        self.n = 0
+        if data is None:
+            self.stored = True
+            return name + " is missing"
+        self.files[name] = data
+        return 0
+
+    def look(self):
+        """Ends the network's part if the network is no longer the one that
+        was started. Nothing starts it again but the wearer."""
+        i = znet.info()
+        if i["mode"] != znet.MODE_HOTSPOT or i["phase"] != znet.PHASE_UP or i["epoch"] != self.epoch:
+            w = self.w
+            if w.state == "on":
+                w.open, w.why = False, "the hotspot went down"
+                w.rev += 1
+            self.fall()
+
+    def fall(self):
+        """Takes everything down. True once that was seen. Otherwise tick()
+        goes on trying."""
+        self.up = False
+        self.falling = True
+        return self.down()
+
+    def down(self):
+        self.items.clear()
+        self.tokens[0] = self.tokens[1] = None
+        if self.server is not None and not self.server.closed:
+            self.server.close()
+        refused = False
+        if self.radio is not None:
+            try:
+                self.radio.off()
+            except OSError as e:
+                if no_memory(e):
+                    raise
+                # Without the right to the radio, the firmware has ended the
+                # network. After any other refusal it may still come.
+                refused = e.args[0] != EPERM
+        if refused or not self.is_down():
+            return False
+        if self.radio is not None:
+            try:
+                self.radio.release()
+            except OSError as e:
+                if no_memory(e):
+                    raise
+        self.radio = self.server = self.key = None
+        self.falling = False
+        return True
+
+    def is_down(self):
+        if znet is None:
+            return True
+        # A station is not the CTF's. off() leaves it alone if the hotspot was
+        # never started.
+        i = znet.info()
+        if self.radio is None or i["mode"] == znet.MODE_STATION:
+            return i["mode"] != znet.MODE_HOTSPOT
+        return i["mode"] == znet.MODE_OFF and i["phase"] == znet.PHASE_DOWN
+
+    def row(self, on):
+        """The row of ready."""
+        if self.falling:
+            return ["Radio", False, "did not go down"]
+        if self.up:
+            return ["Radio", True, "hotspot is on"]
+        return ["Radio", not on, "hotspot went down" if on else "off"]
+
+    def tick(self):
+        if self.falling:
+            self.down()
+        elif self.up:
+            self.look()
+
+    def woken(self, ctx, handle):
+        return self.w.go()
+
+    def turned(self, ctx, handle):
+        self.timer = False
+        return self.w.go()
+
+    # ---- requests ----
+
+    def turn(self):
+        """Works on every request as far as it goes without waiting. True if
+        the worker got a job for the store."""
+        if not self.up or self.w.state != "on":
+            return False
+        jobs = len(self.w.jobs)
+        # If memory runs out in here, a request can be lost. Its client is
+        # disconnected and asks again.
+        for e in znet.events(self.watch):
+            if e.kind == znet.REQUEST and e.source is self.server and len(self.items) < ITEMS:
+                self.items.append(Item(e.value))
+            elif e.kind != znet.REQUEST:
+                self.look()  # the link has changed
+        soon = False
+        for item in self.items[:]:
+            try:
+                end = self.step(item)
+                soon = soon or item.stage == WRITE and not end
+            except Exception as e:  # noqa: BLE001
+                if no_memory(e):
+                    soon, end = True, False
+                elif isinstance(e, OSError):
+                    end = True  # the client has gone
+                else:
+                    raise
+            if end:
+                self.items.remove(item)
+        if soon and not self.timer:
+            z.after(TURN_MS, self.turned)
+            self.timer = True
+        return len(self.w.jobs) > jobs
+
+    def step(self, item):
+        """True once nothing is left to do for the request."""
+        late = time.ticks_diff(_ticks(), item.due) >= 0
+        saving = item.stage == WAIT and item.out is None and item.data is None
+        # No stage is made again for ever, whatever fails in it.
+        if late and not saving:
+            item.req.close()
+            return True
+        while item.stage == READ:
+            if item.n > BODY_MAX:
+                item.req.close()
+                return True
+            n = item.req.readinto(memoryview(item.body)[item.n:])
+            if n is None:
+                return False
+            due = time.ticks_add(_ticks(), ACT_MS)
+            item.n += n
+            if n == 0:
+                item.stage, item.due = ACT, due
+        if item.stage == ACT:
+            due = time.ticks_add(_ticks(), ANSWER_MS)
+            try:
+                item.out = self.act(item)
+            except UnicodeError:  # it has no arguments and is no lack of memory
+                item.out = self.refuse(item, 400, "args")
+            item.stage, item.due = WAIT, due
+        if item.stage == WAIT:
+            if item.data is None:
+                if item.out is None:
+                    if not late:
+                        return False
+                    item.out = self.err["busy"]
+                item.data = json.dumps(item.out).encode()
+            if len(item.data) <= PIECE:
+                item.req.reply(item.status, item.data, content_type=item.kind)
+                return True
+            due = time.ticks_add(_ticks(), WRITE_MS)
+            item.req.reply(item.status, length=len(item.data), content_type=item.kind)
+            item.stage, item.due = WRITE, due
+        item.at += item.req.write(memoryview(item.data)[item.at:item.at + PIECE])
+        return item.at == len(item.data)
+
+    def refuse(self, item, status, code):
+        item.status = status
+        return self.err[code]
+
+    def act(self, item):
+        """The reply as a dict. None if it is in item.data, or if the worker
+        answers later."""
+        req = item.req
+        path, method = req.path, req.method
+        page = PAGES.get(path)
+        want = "GET" if page else ROUTES.get(path)
+        if want is None:
+            return self.refuse(item, 404, "unknown")
+        if method != want:
+            return self.refuse(item, 405, "args")
+        # A name that somebody else points at the badge is refused, and so is a
+        # change that the page of another site sends.
+        if req.header("host") not in HOSTS or want == "POST" and req.header("origin") != ORIGIN:
+            return self.refuse(item, 403, "denied")
+        if page:
+            item.kind = page[1]
+            item.data = self.files[page[0]]
+            return None
+        if path == "/api/board":
+            return self.board()
+        token = token_of(req.header("cookie"))
+        if path == "/api/me":
+            return self.me(self.slot(token))
+        try:
+            value = json.loads(bytes(item.body[:item.n]))
+        except ValueError as e:
+            if no_memory(e):
+                raise
+            value = None
+        if type(value) is not dict:
+            return self.refuse(item, 400, "args")
+        if path == "/api/join":
+            return self.join(token, value.get("nick"))
+        return self.submit(item, self.slot(token), value)
+
+    def slot(self, token):
+        """The place of the token's session, or None. The session is over when
+        its place is empty or has another one."""
+        for i in (0, 1):
+            if token is not None and self.tokens[i] == token and self.sids[i] and self.sids[i] == self.w.sids[i]:
+                return i
+        return None
+
+    def board(self):
+        n, rows = self.w.game.board(0, 64)
+        return {"season": self.w.settings.season, "open": self.w.open, "rows": rows}
+
+    def me(self, i):
+        if i is None:
+            return self.err["sid"]
+        w, sid = self.w, self.sids[i]
+        ch = [[id, points, done, "%08x" % w.game.seed(sid, id)]
+              for id, points, done in w.game.progress(sid) if id in self.playable]
+        return {"nick": w.names[i], "points": w.points(sid, w.names[i]), "ch": ch}
+
+    def join(self, token, nick):
+        """The browser made the token before it asked. So it can ask again if
+        the reply is lost, and gets the session it has."""
+        if token is None:
+            return self.err["sid"]
+        i = self.slot(token)
+        if i is None:
+            r = self.w.join(nick)
+            if "err" in r:
+                return r
+            i = self.w.sids.index(r["sid"])
+            self.tokens[i], self.sids[i] = token, r["sid"]
+        return self.me(i)
+
+    def submit(self, item, i, value):
+        if i is None:
+            return self.err["sid"]
+        id, sid = value.get("id"), self.sids[i]
+        seed = self.w.game.seed(sid, id)
+        if type(seed) is str:
+            return self.err[seed]
+        if id not in self.playable:
+            return self.err["off"]
+        # An answer to a round of another session is no wrong try.
+        if value.get("seed") != "%08x" % seed:
+            return self.err["args"]
+        return self.w.submit(item, sid, id, "pick", value.get("answer"))

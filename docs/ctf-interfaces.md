@@ -7,10 +7,10 @@ This page fixes what the parts of the [Model Citizens CTF](ctf.md) agree on, so 
 | Part | Where | Runs on |
 | --- | --- | --- |
 | Phone round rules | `apps/ctf/rounds.py` | Worker, core 1 |
-| Phone round page | `apps/ctf/www/` | A phone browser. The same files are the static HTTPS site and the badge's own pages. |
+| Phone round page | `apps/ctf/www/` | A phone browser. `index.html` is the static HTTPS site and `badge.html` the badge's own page. |
 | Settings schema | `apps/ctf/settings.py` | Worker |
 | Sessions, awards and ranking | `apps/ctf/game.py` | Worker |
-| Service `ctf` | `apps/ctf/worker.py` | Worker, independent, started at boot or with B in the launcher |
+| Service `ctf` | `apps/ctf/worker.py`, with the badge's network and web server in `apps/ctf/web.py` | Worker, independent, started at boot or with B in the launcher |
 | CTF Controls | `apps/ctf/main.py` | Foreground, core 0 |
 | Citizen CTF view and inbox | `apps/citizen/` | Foreground, core 0 |
 | Settings saves, scores, mailbox and unlock | `experiment/ctf/zeniba_ctfstore.py`, `experiment/ctf/zeniba_mailbox.py` | Frozen shell extensions |
@@ -130,7 +130,7 @@ When `award` raises anything but `EIO`, nothing was written: the worker calls `f
 - The season cannot be read: neither is called. The award keeps waiting and its submissions stay refused with `busy`. The worker repeats the read every 5 seconds until it succeeds or the game stops. The next start reads the season from flash.
 - `reload` raises `ValueError("season")`: something else wrote the season, which no part of this design does. The worker ends the sessions, listeners and hotspot as `stop` does, but goes to `nostore` with the reason in `why` and stays there until the wearer stops it. The store object is there, so `ready` and `stop` still work. It does not return to `off`, so one run of the worker never has two games.
 
-Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
+Over the badge's own network a session is bound to a random 128-bit token in a cookie, which a reconnecting browser sends again. The page draws the token and sets the cookie with `SameSite=Strict` before it asks to join, so a lost reply does not lose the session. The cookie is not `HttpOnly`, because the firmware's HTTP server sends no `Set-Cookie`. The nickname alone never takes over a live session: `join` answers `taken`, and the wearer can end the old one. The IPC service uses session IDs, because the wearer's own screen is the only client.
 
 ## The service `ctf`
 
@@ -164,18 +164,18 @@ The handler of an IPC service cannot see who sent a request. Requests that chang
 | `"save"` | `off` | `ok`. `store` if the file changed since it was read. The worker then loads it again and the draft is gone, as after an uncertain write. After any other error the draft is kept. |
 | `"revert"` | `off` | `dirty` |
 | `"start"` | `off` | `state`. `season` if the season's frozen rules differ, `radio` if the mode is not available, `dirty` if the draft is not saved. Admissions are open. |
-| `"key"` | `on`, hotspot only | `ssid`, `key` (at most 16 characters) and `url` for the join screen. The key is drawn at each start and kept in memory only. |
-| `"open", bool` | `on` | `open`. Admissions only, running sessions go on. |
+| `"key"` | `on`, hotspot only | `ssid`, `key` (12 characters of `a`-`z` without `l` and `o`, and `2`-`9`) and `url` for the join screen. `radio` after the network went down. The key is drawn at each start and kept in memory only. |
+| `"open", bool` | `on` | `open`. Admissions only, running sessions go on. `True` is `radio` after the network went down. |
 | `"accept", bool` | `on` | `accept`. Visitor messages, until the worker stops. |
 | `"end", sid` | `on` | `ok` |
 | `"reset", season` | `off` | `ok`. The name must be the current season's, or the reply is `args`. `dirty` if the draft is not saved, as it would be gone. |
-| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. It does not wait for the store. |
+| `"stop"` | Any state, once the store object is there | `sessions`, `listeners` and `radio`: what was verified as ended, `why` if something was not. Then the worker exits. It does not wait for the store. A second `stop` gets the reply, and the first is `busy`. |
 
 `set`, `save`, `revert`, `start` and `reset` are `busy` while a save, a start or a reset is under way. `save` and `reset` reply after the file and the season were read again. `state` is `nostore` meanwhile, and these five verbs are still `busy` and not `state`.
 
 The network address, channel and site change over USB only. Settings never change during a game: `set` and `save` work in `off`, and a file edited over USB is read at the next boot.
 
-A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer and one for the network, of the eight an instance has.
+A foreground has one request outstanding and one timer. The worker uses one operation entry for the service, one for its timer, one for the network and one for a second timer while it writes replies, of the eight an instance has.
 
 `state` is `invalid` (settings, with the reason in `why`), `nostore`, `off`, `on` or `stopping`. The worker is in `nostore` until the store object has arrived and it has read the settings and the season, so a view sees that state for a moment at every start. It stays there in an image without the object, if four tries, one or two seconds apart, cannot read the settings (`EIO` or `ENODEV`), and after a [season with other rules](#gamepy) during a game. `why` says which. If only the season cannot be read, the state is `off` with the reason in `why`, also when a `start` finds that out: `start` reads it again and answers `store` while that fails, `reset` deletes a damaged record, and another season name can be saved. No settings file, one over 2,048 bytes (`EINVAL`) and one that `parse` refuses are `invalid`. Without the object no ticket can be checked, so every admin verb is `denied` and the wearer stops the worker in Processes. `rev` changes with every award, session and settings change, so a view knows when to ask for more. A session ID is valid for one run of the worker. A foreground therefore gets a token from `lookup("ctf")`, sends every request to that token and not to the name, and forgets its session, seeds and invitation when it hears `MISSING` or `PEER_GONE`. A new token starts from `hello`.
 
@@ -185,7 +185,9 @@ The worker starts in `off` after every boot and the hotspot is down. Station Wi-
 
 The worker's own cleanup is not enough, because a crash or a Processes stop gives it no chance to run. In the hotspot image the firmware takes down the listeners and the access point whenever the worker's instance ends, and on sleep, USB entry and soft reset.
 
-The badge's HTTP routes are a fixed list: the page files, join, the player requests above, the leaderboard and sending a message. None of them reaches an admin verb or reads a message.
+If the hotspot goes down during a game, the worker closes admissions and takes the server and the radio down. `state` stays `on` with the reason in `why`, and sessions can go on at the badge. Nothing starts the network again before the wearer has stopped the worker and started a new game.
+
+The badge's [HTTP routes](ctf-web.md#routes) are a fixed list: the page files, join, the player's rounds, an answer, the leaderboard and, later, sending a message. None of them reaches an admin verb or reads a message.
 
 ## Frozen services
 

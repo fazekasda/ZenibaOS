@@ -6,10 +6,11 @@
 #
 #   micropython -X heapsize=96M test_controls.py <src> <fakes> <volumes test dir>
 #
-# Most cases run the real worker with the real store on the fake flash. The
-# worker has no hotspot yet, so the cases about it, and those about a worker
-# that is slow, busy or wrong, run FAKE instead: a small service with the
-# replies of docs/ctf-interfaces.md that the fixture can disturb.
+# Most cases run the real worker with the real store on the fake flash, one of
+# them with a hotspot on fake_znet.py. The other cases about the hotspot, and
+# those about a worker that is slow, busy or wrong, run FAKE instead: a small
+# service with the replies of docs/ctf-interfaces.md that the fixture can
+# disturb.
 #
 # Every frame of Controls is checked for its fit: no text leaves the panel,
 # is cut, or lies on another one. The ticket must never be in a frame or be
@@ -38,20 +39,23 @@ def _clocked(name):
 
 
 FILES = dict([("apps/ctf/" + n, _read(n)) for n in ("app.json", "cqr.py", "game.py", "rounds.py", "settings.py")])
-for name in ("main.py", "worker.py"):
+for name in ("main.py", "web.py", "worker.py"):
     FILES["apps/ctf/" + name] = _clocked(name)
+WWW = dict([("apps/ctf/www/" + n, _read("www/" + n)) for n in ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")])
 sys.path.insert(0, APP[:-1])
 import settings as schema  # noqa: E402
 
 sys.path.pop(0)
 del sys.modules["settings"]
 
+import fake_znet  # noqa: E402
 import shellkit as k  # noqa: E402
 from shellkit import A, B, C, DOWN, FG, HOME, UP, WK, board, check, h, press, run, select, volume, z  # noqa: E402
 
 import zeniba_ipc as ipc  # noqa: E402
 
 k.EXTRA = k.EXTRA + ("zeniba_procman", "zeniba_ctfstore")
+NET = fake_znet.install(z, WK)
 JSON = "apps/ctf/settings.json"
 SECRET = "k7-SECRET;x,y\\9"  # the fake hotspot's key, with characters to escape
 
@@ -330,6 +334,7 @@ def done():
     check(printed == [], "nothing is printed (%r)" % (printed[:2],))
     del bad[:], printed[:]
     h.down()
+    NET[0] = None
 
 
 # ---- the real worker ----
@@ -728,6 +733,106 @@ def case_hotspot():
     done()
 
 
+def real_hotspot(**fail):
+    """The real worker in hotspot mode, with a radio that fails as told."""
+    net = NET[0] = fake_znet.shell_net(z)
+    net.fail = fail
+    return boot(json=document(mode="hotspot", channel=9), **WWW), net
+
+
+def ask_start(sh):
+    go(sh, "Start game")
+    tap(sh, A)
+    check(has("START THE HOTSPOT?", "ParcelDesk-7", "Channel 9"), "the question (%s)" % text())
+
+
+def case_real_hotspot():
+    h.case("a hotspot game with the real worker")
+    sh, net = real_hotspot()
+    ask_start(sh)
+    check(net.calls == [], "nothing has started")
+    tap(sh, UP)
+    run(sh, 500)
+    check(has("1 OF 2", "JOIN") and net.mode == net.MODE_HOTSPOT and worker().W.open, "UP starts it (%s)" % text())
+    tap(sh, A, A)
+    check(has("ParcelDesk-7", net.key, "http://192.168.4.1/"), "the key of the radio (%s)" % text())
+    tap(sh, B, A)
+    run(sh, 200)
+    check(net.mode == net.MODE_OFF and z.occupant(WK) == 0 and has("Hotspot", "off", "To play again:"), "B and A stop it (%s)" % text())
+    done()
+
+    h.case("the network goes away")
+    sh, net = real_hotspot()
+    ask_start(sh)
+    tap(sh, UP)
+    run(sh, 500)
+    tap(sh, A, A)
+    key = net.key
+    check(has(key), "the key is shown (%s)" % text())
+    net.gone()
+    run(sh, 2500)
+    check(has("The hotspot went down.", "B STOP") and not has(key) and app().data is None, "the key goes with it (%s)" % text())
+    shot("join-gone")
+    tap(sh, C)
+    check(has(">Join screen", "GONE", "start again"), "the first screen says so (%s)" % text())
+    go(sh, "New players")
+    tap(sh, A)
+    check(has("The hotspot went down."), "nobody can be let in (%s)" % text())
+    go(sh, "Join screen")
+    tap(sh, A)
+    run(sh, 1500)
+    check(has("The hotspot went down.") and not has("busy"), "the join screen again (%s)" % text())
+    tap(sh, B, A)
+    run(sh, 200)
+    check(has("To play again:"), "Stop works (%s)" % text())
+    done()
+
+    h.case("a start that takes longer than 15 seconds")
+    sh, net = real_hotspot(claim=[fake_znet.EBUSY] * 4, hotspot=["never"], listen=[fake_znet.EIO] * 4)
+    ask_start(sh)
+    tap(sh, UP)
+    check(has("Starting the hotspot.", "30 seconds", "STOP"), "it says what it does (%s)" % text())
+    shot("starting")
+    run(sh, 12500)
+    net.phase = net.PHASE_UP
+    run(sh, 3000)
+    check(has("Starting the hotspot."), "it still waits (%s)" % text())
+    resume(sh)
+    check(has("starting the hotspot", "STOP") and not has("Start game"), "also after HOME (%s)" % text())
+    run(sh, 4000)
+    check(worker().W.state == "on" and has("GAME ON", "Join screen"), "then the game is there (%s)" % text())
+    done()
+
+    h.case("starts that fail")
+    for fail, words in (({"hotspot": [fake_znet.EBUSY] * 9}, ("the radio refused.", "Try again.")),
+                        ({"hotspot": ["silent"]}, ("the network did not start.",)),
+                        ({"listen": [fake_znet.EIO] * 9, "off": ["stuck"] * 99}, ("The radio did not go down", "switch the badge off"))):
+        sh, net = real_hotspot(**fail)
+        ask_start(sh)
+        tap(sh, UP)
+        run(sh, 12000)
+        check(has("NO GAME") and has(*words) and not has("row Mode"), "%r: the reason (%s)" % (fail, text()))
+        done()
+
+    h.case("Stop during a start")
+    sh, net = real_hotspot(hotspot=[fake_znet.EBUSY] * 9)
+    ask_start(sh)
+    tap(sh, UP)
+    run(sh, 1500)
+    tap(sh, B)
+    check(has("STOP CTF?"), "B asks (%s)" % text())
+    tap(sh, A)
+    run(sh, 300)
+    check(has("Hotspot", "off", "To play again:") and z.occupant(WK) == 0 and net.mode != net.MODE_HOTSPOT, "and A stops it (%s)" % text())
+    done()
+
+    h.case("a radio that is busy")
+    sh, net = real_hotspot(capabilities=[fake_znet.EBUSY])
+    go(sh, "Mode")
+    check(has("NO", "the radio is busy", "Try again in a moment.") and not has("Choose another mode"), "it passes (%s)" % text())
+    done()
+
+
 def case_stop():
     h.case("Stop from every screen")
     ways = (("home", (C,)), ("join", ()), ("join 2", (A,)), ("join text", (A, A)), ("scores", (C, DOWN, A)), ("a message", (C, DOWN, DOWN, A)))
@@ -766,7 +871,7 @@ def case_stop():
     F.MUTE.append("start")
     go(sh, "Start game")
     tap(sh, A, UP)
-    check(has("Starting.", "STOP"), "a start that takes long (%s)" % text())
+    check(has("Starting the hotspot.", "STOP"), "a start that takes long (%s)" % text())
     shot("starting")
     tap(sh, B, A)
     run(sh, 50)
@@ -886,7 +991,7 @@ def case_errors():
         tap(sh, *masks)
         run(sh, 5000 if verb == "set" else 9900)
         check(verb == "set" or app().doing != "", "%s has more than 10 seconds" % verb)
-        run(sh, 6000)
+        run(sh, 36000 if verb == "start" else 6000)  # a hotspot start gets 45 seconds
         check(has("No answer in time."), "%s without an answer (%s)" % (verb, text()))
         F.MUTE.remove(verb)
 

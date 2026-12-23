@@ -2,7 +2,7 @@
 
 [`apps/ctf/main.py`](../apps/ctf/main.py) is the wearer's app for the [Model Citizens CTF](ctf.md). It starts and stops the game, changes the settings and shows how a phone joins. It is a client of the [worker](ctf-worker.md) and uses only the requests of the [contract](ctf-interfaces.md#the-service-ctf).
 
-It offers the modes `hotspot` and `offline`. The worker cannot start a hotspot yet and answers `radio`, which Controls explains. The hotspot screens were tested against a fake worker that follows the contract. Everything here was tested on the host. Nothing has run on a badge.
+It offers the modes `hotspot` and `offline`. A hotspot start can take 30 seconds. Controls says that the hotspot is starting, waits up to 45 seconds and keeps B for Stop. If the start fails, Controls shows the worker's reason. If the network is lost during a game, the join screen drops the key and says that Stop and a new start bring it back. Everything here was tested on the host, the hotspot with a fake radio. Nothing has run on a badge.
 
 ## For the wearer
 
@@ -37,7 +37,7 @@ A press counts only if the question was on the display before it. A held button 
 
 - One request is outstanding at a time, and leaving a screen cancels it. An answer therefore always belongs to the screen that is shown. After HOME, a full event queue or a lack of memory, Controls drops everything, looks the service up again and asks `hello`.
 - `hello` is asked once a second. The first screen loads `ready` without a game and `get` in a hotspot game.
-- A change that is answered with `busy` is sent again up to ten times, one second apart. `save`, `reset` and `start` get 15 seconds, other changes and `stop` get 5. After that Controls says that it may still be done and shows the state.
+- A change that is answered with `busy` is sent again up to ten times, one second apart. `save`, `reset` and `start` get 15 seconds, a hotspot start 45, other changes and `stop` get 5. After that Controls says that it may still be done and shows the state.
 - `stop` counts as clean only if `sessions`, `listeners` and `radio` are all true and the service is gone within 3 seconds. `why` is shown under the rows.
 - A sixth row of `ready` is shown without a change here. `ADVICE` can hold a line about what to do.
 - The Wi-Fi code has two pixels a module if its text is longer than 42 bytes, and three up to there. 18 bytes are fixed, so a name and a key of 12 characters each just fit. That matters for the choice of the key's length, because [codes with two-pixel modules](citizen-qr.md) are the ones in doubt.
@@ -51,13 +51,13 @@ A press counts only if the question was on the display before it. A held button 
 nix build -L .#checks.x86_64-linux.ctf-controls-tests
 ```
 
-[`test_controls.py`](../tests/ctf/test_controls.py) presses the buttons under the real shell, with the real worker and store on the fake flash. A fake worker plays the hotspot and gives late, wrong and missing answers. Every frame is checked: no text leaves the panel, is cut or covers another. With `PICTURES=<file>` in the environment it writes the draw calls of the named screens. [`test_controls_mutants.py`](../tests/ctf/test_controls_mutants.py) plants about one defect for each safety rule.
+[`test_controls.py`](../tests/ctf/test_controls.py) presses the buttons under the real shell, with the real worker and store on the fake flash, and for the hotspot also on [`fake_znet.py`](../tests/ctf/fake_znet.py). A fake worker gives late, wrong and missing answers. Every frame is checked: no text leaves the panel, is cut or covers another. With `PICTURES=<file>` in the environment it writes the draw calls of the named screens. [`test_controls_mutants.py`](../tests/ctf/test_controls_mutants.py) plants about one defect for each safety rule.
 
 ## Open badge evidence
 
 None of these has been measured.
 
-- A real hotspot start and Stop, once the worker has them, and that the access point is gone after Stop.
+- A real hotspot start and Stop, how long the start takes, and that the access point is gone after Stop.
 - The time from B and A to the end of the worker, also during a start, an award and a save.
 - Scans of both codes with an Android phone and an iPhone, with a short and a long name.
 - The time to draw a code. Buttons wait for it.

@@ -155,6 +155,12 @@ input[type="range"]::-moz-range-thumb { box-sizing: border-box; width: 28px; hei
 .bits b { padding: .1em 0; background: var(--mark); color: var(--on-mark); font-weight: 400; }
 @media (min-width: 40rem) { .bits { font-size: 1.1rem; } }
 
+/* The badge's own copy */
+input[type="text"] { display: block; width: 100%; min-height: 3rem; margin: .35rem 0; padding: .6rem .75rem; border: 2px solid var(--line); border-radius: .5rem; background: var(--back); color: var(--text); font: inherit; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: .3rem .35rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+h2, th, td { word-break: break-word; }
+
 /* Hint and result */
 details { margin: 1rem 0; border: 1px solid var(--line); border-radius: .5rem; }
 summary { min-height: 2.75rem; padding: .6rem .75rem; font-weight: 700; color: var(--main); }

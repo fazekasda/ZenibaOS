@@ -44,7 +44,7 @@ Illustrative defaults, with a placeholder site address to replace before deploym
   "mode": "offline",
   "site": "https://game.example/",
   "ssid": "ParcelDesk-7",
-  "channel": 1,
+  "channel": 9,
   "maxPlayers": 2,
   "inbox": {"acceptMessages": true, "capacity": 50},
   "challenges": [
