@@ -30,7 +30,10 @@ jobs:
   build:
     name: ${{ matrix.group }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A change to the shell repeats almost every check. That took up to 70
+    # minutes for host-tests in December 2026. A run that reuses results is
+    # much shorter.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

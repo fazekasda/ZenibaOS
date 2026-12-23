@@ -276,6 +276,9 @@ def case_launcher():
     volume(FILES, ("clock", "ticker"))
     sh = shell()
     press(sh, HOME)
+    # An entry that cannot run says why where a reason would stand.
+    check(select(sh, "clock"), "clock listed")
+    run(sh, 200)
     grid_screen("launcher-home")
     check(sh.reason == "Home" and "ZenibaOS Home" in texts() and len([s for s in texts() if "Home" in s]) == 1,
           "Home is said in the masthead and takes no row (%r %r)" % (sh.reason, texts()))

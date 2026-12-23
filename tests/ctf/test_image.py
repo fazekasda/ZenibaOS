@@ -218,7 +218,7 @@ check(r.get("new") is True and r.get("points") == 10, "one round is solved (%r)"
 status, r = http(sh, net, "/api/message", {"note": "hello"})
 check((status, r) == (200, {"err": "args"}), "an incomplete message is refused")
 status, r = http(sh, net, "/api/message", {"note": "hello", "contact": "", "sub": "00000000000000a1"})
-check((status, r) == (200, {"err": "off"}), "messages are off (%r, %r)" % (status, r))
+check((status, r) == (200, {"err": "state"}), "messages are paused (%r, %r)" % (status, r))
 
 leave(sh)
 check(open_setting(sh, "Citizen inbox") and has("Set PIN", "Messages 0, unread 0"),
