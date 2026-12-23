@@ -80,14 +80,14 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `grep HOTSPOT apps/ctf/worker.py` finds the place where the live rounds become available.
 
-`mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store has had it since CTF06 ([mailbox](ctf-mailbox.md)). The worker makes no other mail call yet.
+`mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store has had it since CTF06 ([mailbox](ctf-mailbox.md)). A visitor's message from the [web server](ctf-web.md#messages) is a job that calls `mail_append`, at most one at a time. No IPC request leaves a message.
 
 ## Size and memory
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 28,202 bytes, limit 65,536 |
-| `web.py` | 16,266 bytes, limit 65,536 |
+| `worker.py` | 29,905 bytes, limit 65,536 |
+| `web.py` | 17,827 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 55,000 bytes |
 | A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
