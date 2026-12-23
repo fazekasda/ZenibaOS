@@ -193,12 +193,12 @@ mutant pinunread $r 's/^    bool off = .*$/    bool off = true;/' \
 mutant dhcpleft $r '/^void zrb_dhcp_stop/,/^}/s/^    dhcp_server_deinit(&R.dhcp);$//' \
   'off(): no DHCP server and no interface'
 # Protected, or not at all.
-mutant unread $g 's/^    if ((le32(buf) & 0xffu) != WSEC_AES) {$/    if (false) {/' \
+mutant unread $g 's/^    return ok ? 0 : differs(s->name);$/    return ok || s == \&settings[0] ? 0 : differs(s->name);/' \
   'bsscfg:wsec is 0: nothing on the air'
 mutant unlimited $g 's/^    buf\[n\] = ZNRC_CLIENTS;$/    buf[n] = 10;/' \
   'the access point comes up'
 mutant initerror $d 's/ && cyw43_wifi_ap_init(self) != 0) {/ \&\& cyw43_wifi_ap_init(self) == 1) {/' \
-  'the start failed'
+  'ends: an access point without protection went on the air'
 mutant uperror $d 's/if (cyw43_wifi_ap_set_up(self, true) != 0) {/if (cyw43_wifi_ap_set_up(self, true) == 1) {/' \
   'bss failed: is it up?'
 # The station, the interface and Settings.
@@ -222,6 +222,19 @@ mutant nodhcp $b 's/^            snapshot->dhcp = ZN_LINK_DHCP_SERVER;$//' \
   'as asked'
 mutant settingsin $v 's/^    if (R.published && R.last.mode == ZN_LINK_MODE_HOTSPOT) {$/    if (false) {/' \
   'off() ends it'
+# The rates and the check of them (CTF26).
+mutant slowrate $g 's/^    static const uint8_t allowed\[\] = {24, /    static const uint8_t allowed[] = {22, 24, /' \
+  'chip 8: three attempts'
+mutant nobasic $g 's/^    return basic;$/    return basic || n != 0;/' \
+  'chip 512: three attempts'
+mutant talksintosilence $g 's/^    if (rc != 0 \&\& zeniba_ap_answer() == 0) {$/    if (false) {/' \
+  'rates failed: is it up?'
+mutant unreadonair $g 's/^    int rc = rates_in_use(ll, false);$/    int rc = rates_in_use(ll, false) \&\& 0;/' \
+  'current? failed: is it up?'
+mutant untimed $g 's/>= CHECK_MS;$/>= 100u * CHECK_MS;/' \
+  'not on the air'
+mutant untold $g 's/^        tell(ll, self);$/        if (!self) tell(ll, self);/' \
+  'bsscfg:wsec: the console has every setting, also bsscfg:wsec want 0x4 got'
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'

@@ -39,6 +39,8 @@ GUARD, GUARD_MS = 79, 20000
 # from there on, refuses everything from there on, refuses with the error flag alone,
 # does what it is told and does not say so.
 REFUSED, LOST, DEAD, REFUSES, FLAGGED, UNHEARD = range(1, 7)
+# The bits of _ctfradio.quirk() (chip.h).
+STALE, IOVAR, NEEDS_DOWN, KEEPS_11M, REBUILT, NO_114, NO_CUR, OTHER, SLOW, NO_BASIC = (1 << i for i in range(10))
 # _ctfradio.chip() indices.
 POWER, LOADED, AP_UP, ITF, AP_UPS, POWER_UPS, CALLS, CHANNEL, MAXASSOC, RX_LOST, FAULT, DEFECT = range(12)
 # _ctfradio.radio() indices.
@@ -554,9 +556,10 @@ GENERAL = ("leave", "firmware download", "cur_etheraddr?", "country", "antenna",
 ACCESS_POINT = ("bss?", "down", "nmode", "up", "bsscfg:ssid", "channel", "bsscfg:wsec", "ap mfp", "bsscfg:wpa_auth",
                 "ap key", "dtim", "bsscfg:wsec?", "bsscfg:wpa_auth?", "bsscfg:ssid?", "channel?",
                 "bsscfg:maxassoc", "bsscfg:maxassoc?", "ap gmode", "protection", "2g_mrate", "beacon",
-                "qtxpower", "rates", "gmode?", "protection?", "beacon?", "rates?", "nmode?", "2g_mrate?", "qtxpower?",
-                "chanspec?", "bss")
+                "qtxpower", "rates", "current?", "rates?", "gmode?", "protection?", "beacon?", "nmode?",
+                "2g_mrate?", "qtxpower?", "chanspec?", "bss", "current?")
 START = GENERAL + ACCESS_POINT + ("bsscfg:maxassoc?",)
+AFTER_UP = len(START) - 2  # the rates once more, on the air
 
 
 def stops(k, kind):
@@ -565,6 +568,9 @@ def stops(k, kind):
     as long as none is up, so only no answer at all stops the start there."""
     what = START[k]
     if k == len(START) - 1:
+        return False
+    # A refused read has another to stand in, and a refused command 72 the next attempt.
+    if what in ("current?", "rates?", "rates") and kind == REFUSED:
         return False
     if k < len(GENERAL):
         return kind in (DEAD, REFUSES) or what == "firmware download"
@@ -602,7 +608,7 @@ def start_with_a_failed_command(k, kind):
         core1(app.radio.off)
         pump(2)
     else:
-        check(c.chip()[AP_UPS] == 0, "%s failed: nothing was on the air" % hit)
+        check(c.chip()[AP_UPS] == (k == AFTER_UP), "%s failed: nothing was on the air" % hit)
         check(info()["cause"] == DRIVER, "%s: the cause is the driver" % hit)
         if k >= len(GENERAL) and k < len(START) - 1 and kind == REFUSED:
             check("the radio refused" in c.printed(), "%s: the console says so" % hit)
@@ -673,13 +679,97 @@ def setting_not_kept(what, value):
     core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     pump(5)
     check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s is %d: nothing on the air" % (what, value))
-    check("did not keep" in c.printed() and KEY.decode() not in c.printed(), "%s: the console names it" % what)
+    printed = c.printed()
+    check("did not keep" in printed and KEY.decode() not in printed and NAME not in printed, "%s: the console names it" % what)
     verified_down("not kept: %s" % what)
+    for line in ("bsscfg:wsec want 0x4 got", "gmode want 0x2 got", "chanspec want 0x1009 got", "want rates count 6: 98 24 b0 48 60 6c",
+                 "got rates(71) count", "got rates(114) count", "got cur_rateset count"):
+        check(line in printed, "%s: the console has every setting, also %s" % (what, line))
     if what == "rates":
-        check("rate count 6" in c.printed() and "rate[0] = 140" in c.printed(), "the console shows the rates read back")
+        check("got rates(114) count 6: 8c 24 b0 48 60 6c" in printed, "the console shows the rates read back")
         c.lie(what, 152)
         core1(app.radio.hotspot, NAME, key=KEY, channel=9)
         until(is_up, "the next start works after the rate readback matches")
+
+
+# ---- chips that do not keep the rates as told --------------------------------------
+
+def attempt(app):
+    """A start, and its commands. The radio is off again after it."""
+    app.claim()
+    return commands_of(lambda: (core1(app.radio.hotspot, NAME, key=KEY, channel=9), pump(5)))
+
+
+@scenario(cases=[(STALE, 1), (IOVAR, 2), (NEEDS_DOWN, 3), (OTHER, 1), (STALE | NO_114, 1), (NO_114 | NO_CUR, 1),
+                 (IOVAR | NO_114, 2), (NEEDS_DOWN | STALE, 3)])
+def rates_of_a_chip(quirks, attempts):
+    """On the air after the first attempt whose rates in use pass."""
+    app = App()
+    c.quirk(quirks)
+    sent = attempt(app)
+    until(is_up, "chip %d: on the air" % quirks)
+    check(sent.count("rates") + sent.count("rateset") == attempts, "chip %d: %d attempts, not %r" % (quirks, attempts, sent))
+    check(("rateset" in sent) == (attempts > 1) and (sent.count("down") == 2) == (attempts == 3), "chip %d: in their order" % quirks)
+    check(sent.count("ap key") == (2 if attempts == 3 else 1), "chip %d: down and up set all again" % quirks)
+    check(("accepted, but rates(71)" in c.printed()) == bool(quirks & STALE), "chip %d: a stale command 71 is logged" % quirks)
+    check(KEY.decode() not in c.printed(), "the console has no key")
+    phone(0)
+
+
+@scenario(cases=[(KEEPS_11M,), (KEEPS_11M | STALE,), (NO_114 | NO_CUR | STALE,), (NO_BASIC,)])
+def never_with_slow_rates(quirks):
+    app = App()
+    c.quirk(quirks)
+    sent = attempt(app)
+    check(sent.count("rates") == 2 and sent.count("rateset") == 1 and sent.count("bss") == 0, "chip %d: three attempts" % quirks)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "chip %d: never on the air" % quirks)
+    printed = c.printed()
+    check("chanspec want 0x1009 got 0x1009" in printed and KEY.decode() not in printed and NAME not in printed,
+          "chip %d: the console has all settings" % quirks)
+    verified_down("chip %d" % quirks)
+
+
+@scenario()
+def rates_rebuilt_on_the_air():
+    app = App()
+    c.quirk(REBUILT)
+    sent = attempt(app)
+    check(sent[-2:] == ("bss", "current?"), "read once more on the air, and nothing after: %r" % (sent[-2:],))
+    check(c.chip()[AP_UPS] == 1 and info()["cause"] == DRIVER, "it was on the air and the start failed")
+    check("got rates(114) count 12:" in c.printed(), "the console shows them")
+    verified_down("rebuilt")
+    n.advance(3 * GUARD_MS)
+    pump(3)
+
+
+# The radio stops answering in each attempt: command 72, the variable, and each command
+# of the attempt with the MAC down.
+@scenario(cases=[(q, what, nth) for q, what, nth in (
+    (0, "rates", 1), (0, "current?", 1), (IOVAR, "rateset", 1), (NEEDS_DOWN, "down", 2), (NEEDS_DOWN, "rates", 2),
+    (NEEDS_DOWN, "up", 2), (NEEDS_DOWN, "ap key", 2), (NEEDS_DOWN, "current?", 2))])
+def silent_in_an_attempt(quirks, what, nth):
+    c.quirk(quirks)
+    app = App()
+    sent = attempt(app)[1:]  # without the station's "leave", which a later start has not
+    where = [i for i, s in enumerate(sent) if s == what][nth - 1]
+    core1(app.radio.off)
+    until(is_off, "off")
+    c.fault(where + 1, LOST)
+    again = commands_of(lambda: (core1(app.radio.hotspot, NAME, key=KEY, channel=9), pump(5)))
+    check(c.chip()[FAULT] == what and again == sent[:where + 1], "%s unanswered: no command after it" % what)
+    check(c.chip()[AP_UPS] == 1 and info()["cause"] == DRIVER, "%s unanswered: not on the air again" % what)
+    verified_down("silent: %s" % what)
+
+
+@scenario(cases=[(0,), (NEEDS_DOWN,)])
+def a_slow_radio(quirks):
+    """A radio that answers slowly gets no command once the check took its time."""
+    app = App()
+    c.quirk(quirks | SLOW)
+    sent = attempt(app)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "not on the air")
+    check(len(sent) - sent.index("bsscfg:wsec?") <= 13, "%d commands in 10 s" % (len(sent) - sent.index("bsscfg:wsec?")))
+    verified_down("slow")
 
 
 @scenario()

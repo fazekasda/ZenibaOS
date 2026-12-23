@@ -3750,8 +3750,8 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qE '^ctf radio: ok \(347 scenarios, ' test-log
-      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 24
+      grep -qE '^ctf radio: ok \(378 scenarios, ' test-log
+      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 30
       grep -qx 'ctf radio mutants: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
