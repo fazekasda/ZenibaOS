@@ -56,7 +56,7 @@ A request that is over a limit gets no reply, and the connection is closed. Only
 
 ### Session
 
-A session belongs to a random 128-bit token, sent as the cookie `ctf` with 32 lowercase hex digits. The client draws the token and sends it with `join`. The badge binds it to the session. A `join` that is repeated with the same token gets the same session, so a lost reply costs nothing.
+A session belongs to a random 128-bit token, sent as the cookie `ctf` with 32 lowercase hex digits. The client draws the token and sends it with `join`. The badge binds it to the session. A `join` that is repeated with the same token gets the same session, so a lost reply costs nothing. The page also sends `n`, a random text of one try to join. After the wearer has ended that session, a copy of the same try that arrives late is refused with `ended` and gives no new session; the next press of Join sends another `n`. The badge remembers the last eight.
 
 The page sets the cookie itself, with `SameSite=Strict`, for one day. It keeps a token that the browser has, so a second tab or a second try joins the same session. A cookie without a time could go away when a phone closes the browser, and the nickname would be `taken` until the wearer ends the old session. **It is not `HttpOnly`**, because the firmware's HTTP server can set no header but the type and length. Any script on the page could read it. The page therefore has a Content-Security-Policy that allows only the badge's own files, in a meta tag for the same reason, and it shows every name as text.
 
@@ -81,6 +81,7 @@ A refused request has `{"err": code}`. What the game refuses has the status 200,
 | --- | --- | --- |
 | 200 | `sid` | No session, or no complete token |
 | 200 | `nick`, `taken`, `full`, `state` | `join`: a nickname that is not allowed or in use, no place left, admissions closed |
+| 200 | `ended` | `join`: a late copy of a try whose session was ended on the badge |
 | 200 | `args` | `answer`: the seed is not this session's, or the answer has the wrong form |
 | 200 | `off` | `answer`: this challenge is not selected or not a phone round |
 | 200 | `wait` | Three wrong answers. `ms` says how long to wait. |

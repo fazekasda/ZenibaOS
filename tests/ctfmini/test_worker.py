@@ -125,6 +125,56 @@ w.job, w.server, w.watch = 0, None, None
 w.store.mail_limit = raises(MemoryError())
 w.tick(None, 0)
 
+# A request is not lost, and a text is not cut, when memory runs short.
+w.store = Store()
+w.enabled, w.job, w.sender, w.last, w.server, w.watch = True, 0, None, None, object(), object()
+
+# The reply is tried again until it goes out.
+req = Request(b'["kept",""]')
+pending.append(types.SimpleNamespace(kind=znet.REQUEST, source=w.server, value=req))
+while not w.job:
+    w.tick(None, 0)
+assert w.sender is req
+good, fails = req.reply, [MemoryError()]
+
+
+def reply_once_short(*args, **kw):
+    if fails:
+        raise fails.pop()
+    good(*args, **kw)
+
+
+req.reply = reply_once_short
+w.tick(None, 0)
+assert req.status is None and w.sender is req and not w.job
+other = Request(b'["other",""]')
+pending.append(types.SimpleNamespace(kind=znet.REQUEST, source=w.server, value=other))
+w.tick(None, 0)
+assert req.status == 200 and w.sender is None
+w.requests.clear()
+pending.clear()
+
+# No memory to keep a request: it is closed.
+w.requests.clear()
+w.bytearray = raises(MemoryError())
+req = Request(b'["a",""]')
+pending.append(types.SimpleNamespace(kind=znet.REQUEST, source=w.server, value=req))
+w.serve()
+del w.bytearray
+assert req.closed and not w.requests
+
+
+class Short(bytearray):
+    def extend(self, data):
+        raise MemoryError()
+
+
+# No memory for a chunk of the body: closed, not answered 400 for the rest.
+req = Request(b'["a",""]')
+w.requests.append((req, Short(), now[0]))
+w.serve()
+assert req.closed and req.status is None and not w.requests
+
 # The screen says when the hotspot has dropped.
 w.server, w.state = object(), "Hotspot active"
 w.tick(None, 0)
@@ -132,6 +182,9 @@ assert w.state == "Hotspot active"
 up["mode"] = 0
 w.tick(None, 0)
 assert w.state == "Hotspot down. A to stop" and len(w.state) <= 25
+up["mode"] = 2
+w.tick(None, 0)
+assert w.state == "Hotspot active"
 
 # The store is imported only once the firmware has handed it over.
 w.store = None

@@ -307,6 +307,18 @@ class Contact(unittest.TestCase):
         b = Badge(raw=json.dumps(config).encode())
         self.assertEqual(self.codes(b, UP, DOWN), [("code", config["contacts"][0]["payload"])] * 2)
 
+    def test_hint_goes_away_by_itself(self):
+        for motion in (True, False):
+            b = Badge(contacts=0, motion=motion)
+            b.press(UP)
+            self.assertEqual(b.key, "A BACK")
+            b.run(4900)
+            self.assertEqual(b.key, "A BACK", motion)
+            b.run(200)
+            self.assertEqual(b.key, "A TOPIC", motion)
+            if not motion:
+                self.assertFalse(b.timers, "a still card waits for nothing again")
+
     def test_none_one_and_two(self):
         b = Badge(contacts=0)
         b.press(UP, DOWN)

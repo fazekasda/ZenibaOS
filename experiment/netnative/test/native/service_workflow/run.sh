@@ -190,6 +190,8 @@ patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" \
   < "$root/experiment/netnative/patches/k09-shell-tick.patch"
 patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" \
   < "$root/experiment/netnative/patches/k16-shell-stuck.patch"
+patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" \
+  < "$root/experiment/netnative/patches/launch-pending-shell.patch"
 ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
 grep -q 'import zeniba_netsvc as zn' "$src/zeniba_shell.py"
 grep -q 'def _znet(' "$src/zeniba_volumes.py"

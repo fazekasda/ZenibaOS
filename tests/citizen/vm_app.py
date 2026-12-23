@@ -30,6 +30,7 @@ def fits(name):
 def card(b, name, topic, frame, key):
     b.fill(0, 0, 160, 120, 0)
     b.text(0, 0, "CARD", 1, 1)
+    b.text(0, 10, key, 1, 1)
 
 
 def quiet(b, name):
@@ -86,6 +87,8 @@ def launch(motion=True, comma=b""):
     k.press(sh, A)
     z._s["instances"][0].time = Clock()
     k.run(sh, 50)
+    if not comma:  # else the app shows the setup screen, not the card
+        check("A TOPIC" in board._frames(0, 0)[-1][2], "the name card draws its footer")
     return sh
 
 

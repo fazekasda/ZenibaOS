@@ -248,12 +248,16 @@ def _github(p):
     return _only(user, ALNUM + "-_") and len(user) <= 39 and user[0] in ALNUM and user[-1] in ALNUM
 
 
+# Paths of instagram.com that are pages of the site and not profiles.
+INSTAGRAM_PAGES = ("p", "explore", "reel", "reels", "stories", "accounts", "direct", "about", "developer", "legal")
+
+
 def _instagram(p):
     user = _after(p, "https://www.instagram.com/", "https://instagram.com/")
     if user.endswith("/"):
         user = user[:-1]
     return (1 <= len(user) <= 30 and _only(user, ALNUM + "._")
-            and user[0] != "." and user[-1] != "." and ".." not in user)
+            and user[0] != "." and user[-1] != "." and ".." not in user and user.lower() not in INSTAGRAM_PAGES)
 
 
 def _signal(p):

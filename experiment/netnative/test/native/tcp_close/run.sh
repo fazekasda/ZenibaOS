@@ -41,6 +41,7 @@ mutants=(
   "tcp_close.c|open, half-closed and half-open connections are never cut|s/if ((pcb->flags \& TF_RXCLOSED) == 0)/if (0)/"
   "tcp_close.c|a PCB used again starts its own deadline|s/return l->pcb == pcb .*;/return l->pcb == pcb;/"
   "tcp_close.c|a stop cuts every closed connection at once and no open one|/^uint32_t zn_tcp_close_cut/,/^}/s/linger(c, 0, 1)/0/"
+  "tcp_close.c|a closed connection's deadline crosses the millisecond wrap|s/now_ms - l->progress_ms >= ZN_TCP_CLOSE_STALL_MS/now_ms >= l->progress_ms + ZN_TCP_CLOSE_STALL_MS/"
   "tcp_rx.c|arguments, stale and repeated close|/^zn_status_t zn_tcp_rx_detach/,/^}/s/^        detach(pcb);/        (void)0;/"
   "tcp_rx.c|unread bytes turn the close into a reset|/^zn_status_t zn_tcp_rx_detach/,/^}/s/^    drop_chain(rx, e);/    (void)0;/"
 )

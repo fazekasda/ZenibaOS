@@ -1061,6 +1061,26 @@ static bool cut_at_deadline(const struct tcp_pcb *pcb) {
     return true;
 }
 
+/* Runs first: the clock still stands CLOCK_START below the u32 wrap, so the
+ * deadline of the closed connection lies past it. */
+static void case_wrap(void) {
+    start("a closed connection's deadline crosses the millisecond wrap");
+    CHECK(now_ms >= CLOCK_START);
+    zn_identity_t id = ident(9, 7);
+    CHECK(open_stream(&id) >= 0);
+    zn_tcp_tx_t tx;
+    zn_tcp_tx_init(&tx);
+    drop_tx = true;
+    CHECK(stream_write(&id, &tx, 3000) == 3000);
+    struct tcp_pcb *pcb = close_at_once(&id);
+    CHECK(pcb != NULL && pcb->state == FIN_WAIT_1);
+    CHECK(cut_at_deadline(pcb));
+    CHECK(now_ms < CLOCK_START);
+    drain();
+    CHECK(no_leak());
+    finish();
+}
+
 static void case_silent(void) {
     start("a closed connection to a silent peer is freed at the deadline");
     /* FIN_WAIT_1 with bytes the peer never acknowledges. */
@@ -1308,6 +1328,7 @@ static void case_cut(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("tcp close host tests: lwIP %s\n", LWIP_VERSION_STRING);
+    case_wrap();
     case_args();
     case_fin();
     case_after_peer_fin();

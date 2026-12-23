@@ -32,7 +32,11 @@ REFUSED = {
     "Instagram": ["https://instagram.com/", "https://instagram.com.example/pixel", "http://instagram.com/pixel",
                   "https://instagram.com/p/abc", "https://instagram.com/@pixel", "https://instagram.com/a..b",
                   "https://instagram.com/.a", "https://instagram.com/a.", "https://instagram.com/a-b",
-                  "https://instagram.com/pixel?x=y", "https://instagram.com/" + "a" * 31],
+                  "https://instagram.com/pixel?x=y", "https://instagram.com/" + "a" * 31] + [
+                  "https://%s/%s%s" % (host, path, end)
+                  for host in ("instagram.com", "www.instagram.com") for end in ("", "/")
+                  for path in ("p", "Explore", "reel", "REELS", "stories", "accounts", "direct", "About",
+                               "developer", "legal")],
     "Email": ["", "mailto:", "pixel@example.org", "MAILTO:a@example.org", "mailto:pixel", "mailto:@example.org",
               "mailto:a@", "mailto:a@b@c.org", "mailto:a@example.org?subject=x", "mailto:a?@example.org",
               "mailto:a@b..c", "mailto:a@example.org,b", "mailto:.@-", "mailto:.@example.org",

@@ -193,6 +193,19 @@ def stack_tests(s):
     check(guard(boot="other"), "a start that nothing calls fails (mutant)")
     check(guard(handler="other"), "a hard fault that does not go to the guard fails (mutant)")
 
+    # K06: lwIP calls through these callbacks, and the walk has no targets for them.
+    def callbacks(*extra):
+        code = Code().add("PendSV_Handler", "bx lr")
+        for name in s.IRQS + extra:
+            code.add(name, "bx lr")
+        symbols = dict.fromkeys(("__StackBottom", "__StackTop", "__GcHeapEnd", "__vectors",
+                                 "__init_array_start", "__init_array_end"), 0)
+        problems = s.measure(code.lines(), elf_file(symbols, {}), "", ap=False)[2]
+        return "TCP extension callbacks are linked without stack call targets" in problems
+
+    check(not callbacks(), "an image without TCP extension callbacks has no such problem")
+    check(callbacks("tcp_ext_arg_set_callbacks"), "one with them does (mutant)")
+
 
 def elf_file(symbols, words):
     """An ELF file with nothing but these symbols and words of the data, as far as

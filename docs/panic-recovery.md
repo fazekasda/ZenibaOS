@@ -52,7 +52,7 @@ simulated RP2350 registers. It checks both core IDs, reset mode, record
 consumption, repeat reads, a timer reset and a damaged record.
 
 The bench image is `result/zenibaos-netnative-test-panic.uf2`. The
-`netnative-service-link` check builds it and checks that the native and full
+`netnative-service-link` check builds it and checks that the native, full, CTF and stuck-shutdown
 images have no injector. On an authorized
 retail Tufty test, reach the REPL over USB serial and confirm
 `__import__("_zeniba").last_panic() is None` on a normal boot. Run
