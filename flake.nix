@@ -263,6 +263,7 @@
         # returns, for the bench run of the watchdog cover. Nothing depends
         # on it; never a release image.
         tufty2350-netnative-test-stuck-shutdown = project.${system}.netnative.stuckShutdownImage;
+        tufty2350-netnative-test-panic = project.${system}.netnative.panicTestImage;
         # Task CTF19. The files of the CTF for the badge's USB drive.
         ctf-drive = import ./experiment/ctf/drive.nix { inherit (project.${system}) pkgs; };
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
@@ -408,6 +409,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # The request handling of the CTF Mini worker on CPython.
+          ctfmini-tests = pkgs.runCommand "ctfmini-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            mkdir "$out"
+            python3 -I ${./tests/ctfmini/test_worker.py} ${./apps/ctfmini/worker.py} > "$out/test-log"
+            cat "$out/test-log"
+          '';
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Tasks CTF05 and CTF06. The CTF's settings, score and message
@@ -519,6 +526,8 @@
           netnative-tcp-tx-tests = netnative.tcpTxTests;
           # Task N33. Raw TCP stream close over the pinned lwIP core.
           netnative-tcp-close-tests = netnative.tcpCloseTests;
+          # Task K06. The receive pool of the native image over the pinned lwIP core.
+          netnative-rx-pool-tests = netnative.rxPoolTests;
           # Task N54. The raw TCP listener over the pinned lwIP core.
           netnative-tcp-listen-tests = netnative.tcpListenTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.
@@ -638,6 +647,15 @@
                 cat "$out/test-log.txt"
               '';
           tufty2350-boardtest = boardServices.check;
+          panic-recovery-tests = pkgs.runCommandCC "check-panic-recovery" { } ''
+            cc -std=c11 -Wall -Wextra -Werror \
+              -I ${./experiment/netnative/panic} \
+              -I ${./experiment/netnative/test/native/shutdown_cover/fakehw} \
+              ${./experiment/netnative/panic/host_panic.c} \
+              -o host-panic
+            ./host-panic
+            touch "$out"
+          '';
           # Host unit tests for the device-independent supervisor. A separate
           # native build, so the firmware package and its inputs are unchanged.
           supervisor-tests = pkgs.stdenv.mkDerivation {

@@ -61,6 +61,7 @@
 #include "../net/tls_bio.h"
 #include "../net/tls_client.h"
 #include "../net/profile_vfs.h"
+#include "../net/znet_pools.h"
 
 #include "modznet.h"
 #include "zeniba_net_cover.h"
@@ -80,6 +81,10 @@
 #define ZNS_SLOTS 2u
 #define ZNS_SYSTEM 0xFFu
 #define ZNS_CLOSE_MS 1000u
+
+// The image's lwipopts.h sizes the pool by the rule of znet_pools.h.
+_Static_assert(PBUF_POOL_SIZE >= ZNS_RX_PBUFS + 2 * MEMP_NUM_TCP_PCB + 2,
+    "the pool holds what the receive table may keep, with room left");
 
 // ---- the Rust side (firmware/src/net/ffi) ----------------------------------
 
@@ -213,6 +218,9 @@ typedef struct {
 
 static struct {
     bool running;
+    // A shutdown began and has steps left: stop_next is the first of them.
+    bool stopping;
+    uint8_t stop_next;
     // The radio configuration. The only copy of the SSID and the key.
     struct {
         bool set;
@@ -336,8 +344,26 @@ static void observe(uint32_t now) {
     zn_station_observation_t o = zn_station_observe(&S.st, &snap);
     CYW43_THREAD_EXIT
     S.reading = o.reading;
-    int refused = o.refused ? (S.last_action == 2 ? 2 : 1) : 0;
+    int refused = o.refused ? (o.unanswered ? 3 : S.last_action == 2 ? 2 : 1) : 0;
     run_action(znx_station_step(now, 6, o.reading, refused, 0));
+    // K08: the radio stopped answering. The link fails, which ends the
+    // connections of its epoch, and the chip is powered off. The station rules
+    // start it again after their usual pause. Not while the service stops: its
+    // leave already ends the link.
+    if (S.running && !S.stopping && zn_station_silent(&S.st)) {
+        S.stats.radio_resets++;
+        zn_station_mute(&S.st);
+        (void)znx_station_step(now, 7, 0, 0, 0);
+        znx_station_link(&S.link);
+        if (S.link.interface_epoch != S.epoch) {
+            new_interface_epoch(S.link.interface_epoch);
+        }
+        zn_station_power_off(&S.st);
+        memset(&snap, 0, sizeof snap);
+        CYW43_THREAD_ENTER
+        S.reading = zn_station_observe(&S.st, &snap).reading;
+        CYW43_THREAD_EXIT
+    }
     znx_station_link(&S.link);
     if (S.link.interface_epoch != S.epoch) {
         new_interface_epoch(S.link.interface_epoch);
@@ -935,6 +961,8 @@ static int scan_set_active(void *ctx, int on) {
     CYW43_THREAD_ENTER
     cyw43_wifi_set_up(&cyw43_state, CYW43_ITF_STA, on != 0, ZNS_COUNTRY);
     CYW43_THREAD_EXIT
+    // A scan of a dead chip must not keep the bus claimed (K08).
+    (void)zn_station_release_bus(&cyw43_state);
     return 0;
 }
 
@@ -998,7 +1026,7 @@ static bool start_service(void) {
     znx_time_reset();
     zn_time_init(&S.tm, &time_rules, &tp, &S.res, &S.udp);
     zn_tcp_connect_init(&S.tcn, signal_none, NULL);
-    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, 2u * (TCP_WND / TCP_MSS) + 8u);
+    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, ZNS_RX_PBUFS);
     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
     zn_tcp_rx_hooks(&S.rx, &hooks);
     zn_tcp_close_init(&S.cl);
@@ -1017,50 +1045,100 @@ static bool start_service(void) {
 }
 
 // Order: transfers, time query, scan, link, the handover, the bindings.
+// A step that raises ends the shutdown there: the next call starts again with
+// that step, so each one runs once to completion, and until the last one has,
+// the service polls nothing and cannot be started.
+enum {
+    STOP_SETTINGS,
+    STOP_LEGACY,
+    STOP_TRANSFERS,
+    STOP_TIME,
+    STOP_SCAN,
+    STOP_LINK,
+    STOP_OBSERVE,
+    STOP_SOCKETS,
+    STOP_HANDOVER,
+    STOP_WIPE,
+};
+
 // Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
 // recorded, so a hang reboots the badge and names the step it stopped in.
 static void stop_service(void) {
     if (!S.running) {
         return;
     }
+    S.stopping = true;
+    switch (S.stop_next) {
+        case STOP_SETTINGS:
+            znc_step(ZNC_STEP_SETTINGS);
+            zwn_attach(NULL);
+            S.stop_next++;
+            // fall through
+        case STOP_LEGACY:
+            znc_step(ZNC_STEP_LEGACY);
+            znlg_shutdown();
+            S.stop_next++;
+            // fall through
+        case STOP_TRANSFERS:
+            znc_step(ZNC_STEP_TRANSFERS);
+            znx_xfer_shutdown();
+            S.stop_next++;
+            // fall through
+        case STOP_TIME:
+            znc_step(ZNC_STEP_TIME);
+            zn_time_shutdown(&S.tm);
+            S.stop_next++;
+            // fall through
+        case STOP_SCAN:
+            znc_step(ZNC_STEP_SCAN);
+            zn_scansvc_reset(mp_hal_ticks_ms());
+            S.stop_next++;
+            // fall through
+        case STOP_LINK:
+            znc_step(ZNC_STEP_LEAVE);
+            run_action(znx_station_step(mp_hal_ticks_ms(), 2, 0, 0, 0));
+            S.stop_next++;
+            // fall through
+        case STOP_OBSERVE:
+            znc_step(ZNC_STEP_OBSERVE);
+            // The link is offline now: publish it, so a restart continues from it.
+            observe(mp_hal_ticks_ms());
+            S.stop_next++;
+            // fall through
+        case STOP_SOCKETS:
+            znc_step(ZNC_STEP_SOCKETS);
+            CYW43_THREAD_ENTER
+            zn_tcp_close_reset(&S.cl, znl_epoch() + 1u);
+            // No poll comes any more to end a closed connection at its deadline.
+            zn_tcp_close_cut(&S.cl);
+            zn_tcp_rx_reset(&S.rx, znl_epoch() + 1u);
+            zn_tcp_connect_reset(&S.tcn, znl_epoch() + 1u);
+            zn_udp_reset(&S.udp, znl_epoch() + 1u);
+            zn_resolver_reset(&S.res);
+            CYW43_THREAD_EXIT
+            S.stop_next++;
+            // fall through
+        case STOP_HANDOVER:
+            znc_step(ZNC_STEP_HANDOVER);
+            znh_service_stopped();
+            znlg_bind(NULL, NULL);
+            S.stop_next++;
+            // fall through
+        case STOP_WIPE:
+            znc_step(ZNC_STEP_WIPE);
+            wipe_config();
+            mbedtls_ctr_drbg_free(&S.drbg);
+            mbedtls_entropy_free(&S.entropy);
+            zt_clear(&S.anchor);
+            S.anchor_ok = false;
+            S.stop_next++;
+    }
     S.running = false;
-    znc_step(ZNC_STEP_SETTINGS);
-    zwn_attach(NULL);
-    znc_step(ZNC_STEP_LEGACY);
-    znlg_shutdown();
-    znc_step(ZNC_STEP_TRANSFERS);
-    znx_xfer_shutdown();
-    znc_step(ZNC_STEP_TIME);
-    zn_time_shutdown(&S.tm);
-    znc_step(ZNC_STEP_SCAN);
-    zn_scansvc_reset(mp_hal_ticks_ms());
-    znc_step(ZNC_STEP_LEAVE);
-    run_action(znx_station_step(mp_hal_ticks_ms(), 2, 0, 0, 0));
-    // The link is offline now: publish it, so a restart continues from it.
-    znc_step(ZNC_STEP_OBSERVE);
-    observe(mp_hal_ticks_ms());
-    znc_step(ZNC_STEP_SOCKETS);
-    CYW43_THREAD_ENTER
-    zn_tcp_close_reset(&S.cl, znl_epoch() + 1u);
-    zn_tcp_rx_reset(&S.rx, znl_epoch() + 1u);
-    zn_tcp_connect_reset(&S.tcn, znl_epoch() + 1u);
-    zn_udp_reset(&S.udp, znl_epoch() + 1u);
-    zn_resolver_reset(&S.res);
-    CYW43_THREAD_EXIT
-    znc_step(ZNC_STEP_HANDOVER);
-    znh_service_stopped();
-    znlg_bind(NULL, NULL);
-    znc_step(ZNC_STEP_WIPE);
-    wipe_config();
-    mbedtls_ctr_drbg_free(&S.drbg);
-    mbedtls_entropy_free(&S.entropy);
-    zt_clear(&S.anchor);
-    S.anchor_ok = false;
     S.stats.shutdowns++;
 }
 
 static void step(void) {
-    if (!S.running) {
+    if (!S.running || S.stopping) {
         return;
     }
     uint32_t now = mp_hal_ticks_ms();
@@ -1259,6 +1337,10 @@ static mp_obj_t zns_start(mp_obj_t z) {
     require_system();
     if (!vm_started) {
         mp_raise_OSError(MP_ENODEV);
+    }
+    if (S.stopping && S.running) {
+        // shutdown() has to finish first.
+        mp_raise_OSError(MP_EBUSY);
     }
     if (S.running) {
         return MP_OBJ_FROM_PTR(&service_obj);

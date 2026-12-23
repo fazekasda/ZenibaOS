@@ -62,7 +62,9 @@ void znsvc_core_locked(void);
 #define TCP_WND                         (8 * TCP_MSS)
 #define TCP_SND_BUF                     (8 * TCP_MSS)
 #define MEMP_NUM_TCP_SEG                (32)
-#define PBUF_POOL_SIZE                  16
 #define sys_jiffies                     sys_now
+
+/* The pool and the out-of-order limit of the native image (K06). */
+#include "../../../../../../firmware/net/znet_pools.h"
 
 #endif

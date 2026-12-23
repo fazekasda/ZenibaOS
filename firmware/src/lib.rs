@@ -34,10 +34,13 @@ pub extern "C" fn zeniba_main() -> ! {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "panic_record")))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         core::hint::spin_loop();
     }
 }
+
+#[cfg(all(not(test), feature = "panic_record"))]
+mod panic_record;

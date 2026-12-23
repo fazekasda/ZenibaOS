@@ -31,14 +31,15 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` | Default V1 image. Keeps 410,620 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `3cd69fc34528b80d899da388606d2d058895f4a11c5447f7c8c0dffc80dd7d75` | Experimental native service image (N45). Hardware gate H01 open. Keeps 361,748 bytes free, 34,068 above the 320 KiB reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `37023fa9c8a552bbbd2b12b495a13c4d325de93f3d669d7eb2da2116243181fd` | Experimental native service image (N45). Hardware gate H01 open. Keeps 360,488 bytes free, 32,808 above the 320 KiB reserve. |
 | Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `3d811182eb06b97796df76723ec126be13c31a04cfc9f6702cc6ea85fa848bba` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 236,104 bytes free, 91,576 bytes short of the reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `382e66a80c68022d840c0d1553fd8579b33e586f6470225ccfc468ac6256c999` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 233,952 bytes free, 93,728 bytes short of the reserve. |
 
 The native and full digests above and their memory figures below were measured
 with the launcher icon grid of GH03, without the bench modules (K02), with the
-stack of core 0 of K03, with the HTTP server changes of K10 and with the service
-fixes of K04, K05 and K07 (23 December 2026). The V1 digest and V1 figures are those of GH01. The current V1
+stack of core 0 of K03, with the HTTP server changes of K10, with the service
+fixes of K04, K05 and K07, and with K06, K08, K09, K11 and the independent
+launches (23 December 2026). The V1 digest and V1 figures are those of GH01. The current V1
 digest is in [v1-qualification.md](v1-qualification.md).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
@@ -152,6 +153,46 @@ finds a new access point after roaming. `zeniba_wifi.status()` shows a new
 signal within about a second. A change of signal alone publishes no link event,
 so a `znet` watcher sees none for it, and `znet.events()` and `znet.info()` keep
 the RSSI of the last published event.
+
+## A radio that stops answering
+
+The pinned driver reports a command the chip did not answer as a timeout, or as
+an I/O error when the chip or its bus did not come up. A command the chip
+answers reports success, also when the answer is an error, so a wrong key, a
+missing network, a refused association or a lost signal never count. Only the
+RSSI, BSSID and leave commands show that the chip is alive, because the driver
+drops the results of the join and power management commands.
+
+A join asks a radio that did not answer before it starts the station interface,
+which sends many commands whose results the driver ignores. When the bus of a
+chip does not start, the driver keeps its PIO state machine and DMA channels.
+The station then releases them with `cyw43_ll_deinit` and drives the chip's
+power pin low, so a retry claims them again and nothing leaks.
+
+After three unanswered commands in a row the service reports the link as
+failed, with the `radio` failure, ends the connections and powers the chip off
+through `cyw43_deinit`. The station rules join again after their usual pauses
+of 5, 15, 30 and 60 s. A join that system code left or a single attempt is not
+repeated. While a command is unanswered the next follows after 200 ms. Each
+command blocks for up to about 2 s, so a link that is up is reported down
+within about 8 s by host timing. The service counts these restarts in
+`radio_resets` of its statistics.
+
+One retry of a chip that stays dead blocks for the start of the bus and one
+command: about 2 s for a command that is not answered, plus up to about 2 s of
+the driver's waits during the start, and the firmware download, which has not
+been measured. A user join that such a chip refuses does not end the recovery.
+
+A network shutdown that raises in one of its steps stays unfinished. The next
+`shutdown` starts with that step, the service polls nothing meanwhile and
+`zeniba_netsvc.start` raises `OSError(EBUSY)` until it has finished.
+
+The access point has no such check: it sends no periodic command. A chip that
+dies while the access point is up is not detected.
+
+This is tested on the host with a fake driver. The 50 injected failures on a
+badge of [kernel plan row K08](kernel-stability-plan.md#phase-1-correctness)
+have not run.
 
 ## Who may call the service
 
@@ -321,6 +362,75 @@ The pinned values are in `experiment/netnative/audit.py`: `FULL_PINS`,
 `FREE_MIN_NETNATIVE = 320 * 1024` (327,680 bytes) and `FULL_RESERVE_VERDICT`.
 Changing a pin needs a measured value and a reason in the same change.
 
+## Memory of the network
+
+lwIP keeps every received frame in one pool of fixed buffers until somebody takes
+it. `firmware/net/znet_pools.h` sets the size of the pool and the limit for
+segments out of order, for the netnative and the netnative-full image. The CTF
+image sets its own figures first and takes the same pool rule
+([ctf-radio.md](ctf-radio.md#memory-of-the-network)). V1 keeps the figures of the
+MicroPython port.
+
+| Part of the pool | Buffers |
+| --- | --- |
+| Data that the app did not read yet (the receive table of the service) | 24 |
+| 2 for each of the 5 TCP connections | 10 |
+| The frame at work | 2 |
+| Pool, 16 before | 36 |
+
+A buffer takes 892 bytes, so the 20 more take 17,840 bytes of static SRAM. They
+come out of the SRAM range of the GC heap, which the badge uses when PSRAM does
+not start. With PSRAM the GC heap is in PSRAM. The stack of core 0 stays at
+26,624 bytes. A compile-time check in `zeniba_net_service.c` fails the build when
+the pool is smaller than the rule.
+
+**Segments out of order.** All connections together keep at most 7 buffers of
+them, `TCP_WND / TCP_MSS - 1`, a window without its first segment. lwIP asks
+`zn_ooseq_limit()` (`firmware/net/tcp_rx.c`) when a segment arrives out of order.
+The peer sends the others again. Before this limit, one connection could take the
+whole pool.
+
+What the host test `netnative-rx-pool-tests` measures with the unmodified lwIP:
+
+| Case | Buffers in use | A DNS reply arrives |
+| --- | --- | --- |
+| Two streams that the app does not read, 8 byte segments | 27 of 36 | yes |
+| Five such streams | 33 of 36 | yes |
+| Segments out of order on all five connections | 7 of 36 | yes |
+| Two unread streams and segments out of order on the other three | 34 of 36 | yes |
+
+**A lossy link.** The same test downloads 400 KiB with 20 ms each way and drops
+frames of the sender at random. The times are the mean of 8 runs of a simulation,
+not of a radio.
+
+| Frames lost | No limit | 7 shared (this) | 2 for each connection |
+| --- | --- | --- | --- |
+| 0 % | 2.9 s | 2.9 s | 2.9 s |
+| 1 % | 4.3 s | 4.3 s | 11.0 s |
+| 3 % | 10.3 s | 10.3 s | 29.0 s |
+| 10 % | 51.3 s | 51.3 s | 79.5 s |
+
+One download loses nothing against no limit. Several connections that lose frames
+at the same time share the 7 buffers, and their peers send more again.
+
+**This is no bound against a peer that wants to fill the pool.** The sum has no
+place for the first segment of each stream together with a refused one on every
+connection, for fragments of IP packets (lwIP's reassembly stays on in these
+images), for the raw sockets of the `socket` module, or for answers that wait for
+ARP. Such peers can take all 36. Frames are lost then and sent again, and lwIP
+takes back segments out of order. In the host test a DNS lookup gets no first
+reply and succeeds with lwIP's own retry.
+
+**Closed connections.** A connection that was closed holds its PCB until the peer
+acknowledged everything. lwIP alone waits without end for a peer that answers and
+takes nothing. The poll of the service (`zn_tcp_close_poll()`) aborts a closed
+connection after 20 s without an acknowledgement of new data, or 120 s after the
+close. A stop of the service aborts all of them at once, because no poll comes
+later. The poll attaches each deadline record to its lwIP PCB allocation through
+an extension slot. lwIP clears the slot when it allocates a PCB, so reuse starts
+a new deadline even when the ports and send sequence match. A half-close leaves
+the receive side active and outside this sweep.
+
 ## Memory profile
 
 All figures are from the image audit on the host, read from the ELF, the link
@@ -328,25 +438,25 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,735,404 | 1,861,048 | 1,686,532 |
-| Firmware free | 361,748 | 236,104 | 410,620 |
-| Free against the 320 KiB native reserve (327,680) | +34,068 | -91,576 | n/a (V1 floor 384 KiB) |
-| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 293,568 | 422,612 | 232,744 |
-| SRAM GC heap (linker symbols) | 204,092 | 75,048 | 279,252 |
-| lwIP static total (pools, heap) | 27,595 | not in the full report (pool and heap checks pass) | 27,595 |
+| Firmware partition use (of 2,097,152) | 1,736,664 | 1,863,200 | 1,686,532 |
+| Firmware free | 360,488 | 233,952 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +32,808 | -93,728 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 311,640 | 440,668 | 232,744 |
+| SRAM GC heap (linker symbols) | 186,020 | 56,992 | 279,252 |
+| lwIP static total (pools, heap) | 45,539 | not in the full report (pool and heap checks pass) | 27,595 |
 | lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
 | WebSocket static SRAM | not linked | 35,370 | not linked |
 | HTTP server static SRAM | not linked | 45,409 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
 | Frozen Python modules | 70 | 70 | 83 |
-| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 75,048) | 40,960 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 56,992) | 40,960 |
 
-Full against the candidate: firmware use +125,644, static SRAM +129,044, GC heap
--129,044, frozen modules unchanged.
+Full against the candidate: firmware use +126,536, static SRAM +129,028, GC heap
+-129,028, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1861048, `free` 236104, `static_sram` 422612, `gc_heap` 75048,
-`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 91,576 bytes, and the audit pins
+`firmware_use` 1863200, `free` 233952, `static_sram` 440668, `gc_heap` 56992,
+`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 93,728 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). On this change,
 `nix build .#checks.x86_64-linux.tufty2350-netnative-full` reran the N81 audit, and every pinned value above matched its measurement.
 

@@ -1301,7 +1301,7 @@ def config(source, options=None):
     target = {n: str(v) for n, (v, _, _) in TARGET_MACROS.items()}
     lwip_defs = preprocess(root, LWIP_HEADERS, target)
     if options is not None:
-        lwip_defs = preprocess(options.parent, (options.name,), lwip_defs)
+        lwip_defs = preprocess(options.parent, (options.name, "znet_pools.h"), lwip_defs)
     tls_defs = preprocess(root, TLS_HEADERS, target)
     return {"lwip": values(lwip_defs, LWIP_REPORT), "tls": values(tls_defs, TLS_REPORT)}
 
@@ -1353,11 +1353,14 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # the network service, zeniba_wifi and the volume owner, the radio reading cache
 # and the files lock): firmware use +1,152 bytes, static SRAM +16 bytes, GC heap
 # -16 bytes. The scheduler lock around the files lock: firmware use +48 bytes.
+# Remeasured for K06, K08, K09, K11 and the independent launches together:
+# firmware use +2,152 bytes, static SRAM +18,056 bytes, GC heap -18,056 bytes. The
+# SRAM is mostly the larger pool of receive buffers of K06.
 FULL_PINS = {
-    "firmware_use": 1861048,
-    "free": 236104,
-    "static_sram": 422612,
-    "gc_heap": 75048,
+    "firmware_use": 1863200,
+    "free": 233952,
+    "static_sram": 440668,
+    "gc_heap": 56992,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1573,7 +1576,7 @@ def full_main(args):
 # ---- CTF11: the HTTP subset image ----
 
 CTF_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS CTF)"
-CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf"
+CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf-20261223.1"
 # The server is useful only with its transport: znhl_start binds the table,
 # znhl_step runs the server, and zn_tcp_listen_open is reachable from the
 # image only through that table. The full image has the first symbol and none
@@ -1608,11 +1611,13 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # K04, K05 and K07 on top: firmware use +600 bytes, static SRAM +16 bytes, which
 # also leave the GC heap. The scheduler lock around the files lock: firmware use
 # +48 bytes. The rate readback diagnostics of the radio: firmware use +200 bytes.
+# K06, K08, K09, K11 and the independent launches together: firmware use +3,032
+# bytes, static SRAM +352 bytes, GC heap -352 bytes.
 CTF_PINS = {
-    "firmware_use": 1660576,
-    "free": 436576,
-    "static_sram": 367856,
-    "gc_heap": 129804,
+    "firmware_use": 1663608,
+    "free": 433544,
+    "static_sram": 368208,
+    "gc_heap": 129452,
     "http_static": 43889,
     "transport_static": 3668,
 }

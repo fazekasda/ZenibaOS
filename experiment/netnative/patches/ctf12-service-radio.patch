@@ -1,15 +1,15 @@
 --- a/firmware/runtime/zeniba_net_service.c
 +++ b/firmware/runtime/zeniba_net_service.c
-@@ -72,6 +72,8 @@
+@@ -75,6 +75,8 @@
  #include "zeniba_wifi_native.h"
  #include "znet_http_lwip.h"
  #include "znet_http_server.h"
 +#include "znet_ctf_radio.h"
 +#include "znet_radio.h"
-
+ 
  #ifndef ZNS_COUNTRY
  #define ZNS_COUNTRY ((uint32_t)'X' | ((uint32_t)'X' << 8)) // worldwide, revision 0
-@@ -229,6 +231,10 @@
+@@ -239,6 +241,10 @@
      bool published;
      zn_link_snapshot_t last;
      znx_link_t link;
@@ -20,9 +20,9 @@
      zn_resolver_t res;
      zn_udp_t udp;
      zn_time_t tm;
-@@ -313,6 +319,12 @@
+@@ -323,6 +329,12 @@
  }
-
+ 
  static void publish(const zn_link_snapshot_t *snap, uint32_t sequence) {
 +    if (S.resumed) {
 +        if (sequence == S.resumed_sequence) {
@@ -33,19 +33,19 @@
      zn_link_snapshot_t a = *snap, b = S.last;
      a.rssi = b.rssi = 0;
      if (S.published && S.published_sequence == sequence && memcmp(&a, &b, sizeof a) == 0) {
-@@ -322,7 +334,7 @@
+@@ -334,7 +346,7 @@
      S.published_sequence = sequence;
      S.last = *snap;
      S.stats.publishes++;
 -    znb_publish(snap, ZN_STATUS_OK);
 +    znr_publish_link(snap, ZN_STATUS_OK);
  }
-
+ 
  // One observation of the radio, its rules, the action, the epoch and the
-@@ -350,6 +362,44 @@
+@@ -380,6 +392,44 @@
      publish(&snap, S.link.sequence);
  }
-
+ 
 +// ---- the station and the access point (CTF12, znet_ctf_radio.h) --------------
 +
 +static void radio_station_off(void) {
@@ -85,18 +85,9 @@
 +};
 +
  // ---- the stream calls of the transfer table ---------------------------------
-
+ 
  int32_t zns_utc_year(void) {
-@@ -978,7 +1028,7 @@
-     znx_time_reset();
-     zn_time_init(&S.tm, &time_rules, &tp, &S.res, &S.udp);
-     zn_tcp_connect_init(&S.tcn, signal_none, NULL);
--    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, 2u * (TCP_WND / TCP_MSS) + 8u);
-+    zn_tcp_rx_init(&S.rx, signal_none, NULL, TCP_WND, ZNS_RX_PBUFS); // znet_ctf_lwip.h
-     zn_tcp_rx_hooks_t hooks = {tx_sent, tx_poll, NULL};
-     zn_tcp_rx_hooks(&S.rx, &hooks);
-     zn_tcp_close_init(&S.cl);
-@@ -993,13 +1043,15 @@
+@@ -1051,17 +1101,20 @@
      znhl_start(&http);
      znh_service_started();
      zwn_attach(&settings_service);
@@ -105,26 +96,34 @@
      S.stats.starts++;
      return true;
  }
-
+ 
 -// Order: transfers, HTTP servers, time query, scan, link, the handover, the
 -// bindings. The servers end while the link is up, so their peers see it.
 +// Order: the access point, transfers, HTTP servers, time query, scan, link, the
 +// handover, the bindings. The servers end while the station is up, so their peers
 +// see it. Those of the access point end with its power.
- // Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
- // recorded, so a hang reboots the badge and names the step it stopped in.
- static void stop_service(void) {
-@@ -1007,6 +1059,9 @@
-         return;
+ // A step that raises ends the shutdown there: the next call starts again with
+ // that step, so each one runs once to completion, and until the last one has,
+ // the service polls nothing and cannot be started.
+ enum {
++    STOP_RADIO,
+     STOP_SETTINGS,
+     STOP_LEGACY,
+     STOP_TRANSFERS,
+@@ -1082,6 +1135,12 @@
      }
-     S.running = false;
-+    // Before the Settings service goes: it changes only with the access point down.
-+    znc_step(ZNC_STEP_RADIO);
-+    znrc_stop();
-     znc_step(ZNC_STEP_SETTINGS);
-     zwn_attach(NULL);
-     znc_step(ZNC_STEP_LEGACY);
-@@ -1049,8 +1104,13 @@
+     S.stopping = true;
+     switch (S.stop_next) {
++        case STOP_RADIO:
++            // Before the Settings service goes: it changes only with the access point down.
++            znc_step(ZNC_STEP_RADIO);
++            znrc_stop();
++            S.stop_next++;
++            // fall through
+         case STOP_SETTINGS:
+             znc_step(ZNC_STEP_SETTINGS);
+             zwn_attach(NULL);
+@@ -1157,8 +1216,13 @@
      }
      uint32_t now = mp_hal_ticks_ms();
      S.stats.steps++;
@@ -140,7 +139,7 @@
      zn_time_step(&S.tm, (uint8_t)link, link == 2);
      zn_scansvc_step(now);
      CYW43_THREAD_ENTER
-@@ -1104,6 +1164,9 @@
+@@ -1212,6 +1276,9 @@
      bool earlier;
      if (!hang_logged && znc_report(&caller, &step, &earlier)) {
          hang_logged = true;

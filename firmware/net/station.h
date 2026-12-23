@@ -43,6 +43,9 @@
 #define ZN_STATION_ACTION_JOIN   2
 #define ZN_STATION_ACTION_REJOIN 3
 
+// Unanswered radio commands in a row after which the radio is silent (K08).
+#define ZN_STATION_SILENT_LIMIT 3u
+
 // The bounds the adapter checks before it touches the radio.
 #define ZN_STATION_SSID_MAX 32u
 #define ZN_STATION_KEY_MAX  64u
@@ -64,6 +67,7 @@ typedef struct {
 typedef struct {
     int8_t reading; // ZN_STATION_*
     bool refused;   // the driver refused the join of the last run
+    bool unanswered; // ... because the chip did not answer (K08)
 } zn_station_observation_t;
 
 // Adapter state. One per radio, in static storage; zero it with
@@ -82,6 +86,12 @@ typedef struct {
     uint32_t rssi_ms, bssid_ms;
     int16_t rssi;
     uint8_t bssid[6];
+    // K08: unanswered commands in a row, when the last one failed (sys_now()),
+    // and whether the chip has not answered since it was powered off.
+    uint8_t silent;
+    bool suspect;
+    bool unanswered; // the refusal that waits is a silent chip's
+    uint32_t silent_ms;
     // Static IPv4 of ipconfig.c, network order. static_address 0 is DHCP.
     uint32_t static_address;
     uint32_t static_netmask;
@@ -115,6 +125,27 @@ zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t
 // zn_station_observe(); an up link without one reads CYW43_LINK_NOIP. Other
 // readings pass through. The caller holds the port lock.
 int zn_station_scan_link_locked(const zn_station_t *st);
+
+// K08. Whether the radio stopped answering: ZN_STATION_SILENT_LIMIT commands in
+// a row got no answer. With one outstanding and the link not up it asks the
+// chip itself. Never while the access point is up. The caller then calls
+// zn_station_mute(), retires the link and calls zn_station_power_off(). Core 0,
+// outside lwIP and driver callbacks.
+bool zn_station_silent(zn_station_t *st);
+
+// With the driver down, frees what a failed bus start still holds and drives
+// WL_REG_ON low, and returns true. With the driver up it does nothing. Safe to
+// repeat and on a bus that was never started. Call it after anything that can
+// start the bus.
+bool zn_station_release_bus(cyw43_t *cyw);
+
+// Drops the station netif's output, so that closing its connections sends
+// nothing to a chip that does not answer.
+void zn_station_mute(zn_station_t *st);
+
+// Powers the chip off through cyw43_deinit() and forgets the join. The power
+// policy and a static address stay. The next join starts the radio again.
+void zn_station_power_off(zn_station_t *st);
 
 // Fills the snapshot fields of zn_station_observe() without consuming
 // anything: the refusal, the renumber signal and the address last reported up

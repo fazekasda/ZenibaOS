@@ -645,8 +645,9 @@ def git_commit():
 def identity(driver, expect):
     driver.fresh()
     version, machine = ctfbadge.tagged(driver.link.run(ctfbadge.IDENTITY), "ID")
-    # The whole name: zenibaos-ctf is not zenibaos-ctf-badge.
-    if not re.search(re.escape(expect) + r"(?![\w-])", version):
+    # The whole name, with or without its release date: zenibaos-ctf-20261223.1 is
+    # zenibaos-ctf, zenibaos-ctf-badge is not.
+    if not re.search(re.escape(expect) + r"(?:-\d{8}\.\d+)?(?![\w-])", version):
         raise Refused("the badge runs %r, expected %r: flash the image first" % (version, expect))
     return version, machine
 

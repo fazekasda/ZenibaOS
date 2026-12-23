@@ -334,6 +334,11 @@ bool zrb_radio_off(void) {
     CYW43_THREAD_ENTER;
     cyw43_t *self = zrb_cyw43();
     cyw43_deinit(self);
+    // A bus start that failed keeps its PIO and DMA claims past cyw43_deinit(),
+    // which returns at once then. A released bus is left alone,
+    cyw43_ll_deinit(&self->cyw43_ll);
+    // and the next start must not use the window and counters of the failed one.
+    cyw43_ll_init(&self->cyw43_ll, self);
     cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
     zeniba_ll_wipe(&self->cyw43_ll);
     bool off = self->itf_state == 0 && cyw43_hal_pin_read(CYW43_PIN_WL_REG_ON) == 0;

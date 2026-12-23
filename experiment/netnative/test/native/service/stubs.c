@@ -38,7 +38,8 @@ mp_obj_t mp_load_attr(mp_obj_t base, qstr attr) { (void)base;(void)attr; return 
 mp_obj_t mp_call_function_0(mp_obj_t f) { (void)f; return 0; }
 mp_obj_t mp_call_function_1(mp_obj_t f, mp_obj_t a) { (void)f;(void)a; return 0; }
 mp_obj_t mp_call_function_n_kw(mp_obj_t f, size_t n_args, size_t n_kw, const mp_obj_t *args) { (void)f;(void)n_args;(void)n_kw;(void)args; return 0; }
-void mp_raise_OSError(int code) { (void)code; }
+int fake_oserror;
+void mp_raise_OSError(int code) { fake_oserror = code; }
 void mp_raise_msg(const mp_obj_type_t *t, const char *s) { (void)t;(void)s; }
 void mp_raise_TypeError(const char *s) { (void)s; }
 void mp_raise_ValueError(const char *s) { (void)s; }
@@ -82,7 +83,8 @@ void cyw43_wifi_set_up(cyw43_t *self, int itf, bool up, uint32_t country) { (voi
 /* mbedtls */
 void mbedtls_ctr_drbg_init(mbedtls_ctr_drbg_context *ctx) { (void)ctx; }
 int mbedtls_ctr_drbg_seed(mbedtls_ctr_drbg_context *ctx, int (*f_entropy)(void *, unsigned char *, size_t), void *p_entropy, const unsigned char *custom, size_t len) { (void)ctx;(void)f_entropy;(void)p_entropy;(void)custom;(void)len; return 0; }
-void mbedtls_ctr_drbg_free(mbedtls_ctr_drbg_context *ctx) { (void)ctx; }
+uint32_t fake_drbg_frees;
+void mbedtls_ctr_drbg_free(mbedtls_ctr_drbg_context *ctx) { (void)ctx; fake_drbg_frees++; }
 int mbedtls_ctr_drbg_random(void *ctx, unsigned char *output, size_t len) { (void)ctx;(void)output;(void)len; return 0; }
 void mbedtls_entropy_init(mbedtls_entropy_context *ctx) { (void)ctx; }
 void mbedtls_entropy_free(mbedtls_entropy_context *ctx) { (void)ctx; }
@@ -91,7 +93,9 @@ int mbedtls_entropy_func(void *ctx, unsigned char *output, size_t len) { (void)c
 /* station C leaf stub: the test sets the reading */
 zn_station_observation_t fake_obs = {0, false};
 void zn_station_init(zn_station_t *st, cyw43_t *cyw) { memset(st, 0, sizeof *st); st->cyw = cyw; }
-int zn_station_run(zn_station_t *st, int action, const zn_station_config_t *cfg) { (void)st;(void)action;(void)cfg; return 0; }
+uint32_t zn_station_joins, zn_station_leaves;
+int zn_station_run(zn_station_t *st, int action, const zn_station_config_t *cfg) { (void)st;(void)cfg; if (action == ZN_STATION_ACTION_JOIN || action == ZN_STATION_ACTION_REJOIN) zn_station_joins++; if (action == ZN_STATION_ACTION_LEAVE) zn_station_leaves++; return 0; }
+bool zn_station_release_bus(cyw43_t *cyw) { (void)cyw; return false; }
 int zn_station_set_power_save(zn_station_t *st, bool on) { (void)st;(void)on; return 0; }
 zn_station_observation_t zn_station_observe(zn_station_t *st, zn_link_snapshot_t *snap) { (void)st;(void)snap; return fake_obs; }
 int zn_station_scan_link_locked(const zn_station_t *st) { (void)st; return 0; }
@@ -110,7 +114,8 @@ uint32_t zn_udp_reset(zn_udp_t *t, uint32_t e) { (void)t;(void)e; return 0; }
 
 zn_status_t zn_time_init(zn_time_t *t, const zn_time_rules_t *r, const zn_time_port_t *p, zn_resolver_t *res, zn_udp_t *u) { memset(t, 0, sizeof *t); (void)r;(void)p;(void)res;(void)u; return ZN_STATUS_OK; }
 void zn_time_step(zn_time_t *t, uint8_t link, bool up) { (void)t;(void)link;(void)up; }
-void zn_time_shutdown(zn_time_t *t) { (void)t; }
+uint32_t fake_time_shutdowns;
+void zn_time_shutdown(zn_time_t *t) { (void)t; fake_time_shutdowns++; }
 int zn_time_query(zn_time_t *t, const zn_identity_t *i, const char *h, size_t l, uint16_t p, uint32_t *id, uint32_t *w) { (void)t;(void)i;(void)h;(void)l;(void)p;(void)id;(void)w; return 1; }
 bool zn_time_result(zn_time_t *t, uint32_t id, uint8_t *c, uint32_t *d) { (void)t;(void)id;(void)c;(void)d; return false; }
 bool zn_time_utc(zn_time_t *t, uint32_t id, uint32_t *s) { (void)t;(void)id;(void)s; return false; }
@@ -121,7 +126,8 @@ uint32_t zn_time_wait_ms(zn_time_t *t) { (void)t; return 0; }
 
 void zn_scansvc_init(const zn_scan_rules_t *r, const zn_scan_station_port_t *p) { (void)r;(void)p; }
 void zn_scansvc_step(uint32_t now) { (void)now; }
-void zn_scansvc_reset(uint32_t now) { (void)now; }
+void (*fake_scan_reset_hook)(void);
+void zn_scansvc_reset(uint32_t now) { (void)now; if (fake_scan_reset_hook) fake_scan_reset_hook(); }
 
 zn_status_t zn_tcp_connect_init(zn_tcp_connect_t *t, void (*s)(void *, uint16_t, uint32_t, uint32_t), void *c) { memset(t, 0, sizeof *t); (void)s;(void)c; return ZN_STATUS_OK; }
 uint32_t zn_tcp_connect_poll(zn_tcp_connect_t *t, uint32_t now) { (void)t;(void)now; return 0; }
@@ -144,6 +150,8 @@ uint32_t zn_tcp_tx_poll(zn_tcp_tx_t *tx, struct tcp_pcb *pcb) { (void)tx;(void)p
 void zn_tcp_close_init(zn_tcp_close_t *c) { memset(c, 0, sizeof *c); }
 uint32_t zn_tcp_close_poll(zn_tcp_close_t *c, uint32_t now) { (void)c;(void)now; return 0; }
 uint32_t zn_tcp_close_reset(zn_tcp_close_t *c, uint32_t e) { (void)c;(void)e; return 0; }
+uint32_t zn_tcp_close_cuts;
+uint32_t zn_tcp_close_cut(zn_tcp_close_t *c) { (void)c; zn_tcp_close_cuts++; return 0; }
 uint32_t zn_tcp_close_interface(zn_tcp_close_t *c, uint32_t e) { (void)c;(void)e; return 0; }
 zn_status_t zn_tcp_close_stream(zn_tcp_close_t *c, zn_tcp_rx_t *rx, const zn_identity_t *i, uint32_t now, uint32_t timeout) { (void)c;(void)rx;(void)i;(void)now;(void)timeout; return ZN_STATUS_OK; }
 

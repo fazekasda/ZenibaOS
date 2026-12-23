@@ -55,4 +55,7 @@ typedef uint32_t sys_prot_t;
 #define MEMP_NUM_TCP_SEG                (32)
 #define sys_jiffies                     sys_now
 
+/* The TCP close poll uses one lwIP extension per PCB for its lifetime. */
+#define LWIP_TCP_PCB_NUM_EXT_ARGS 1
+
 #endif

@@ -532,7 +532,7 @@ let
           "$3 ~ /^zeniba_sv_/"
         ]
         [
-          "cargo rustc --frozen --release --lib --features vm,net_native --target ${rustTarget} --target-dir \"$TMPDIR/target\" -- --cfg zeniba_net_service\n"
+          "cargo rustc --frozen --release --lib --features vm,net_native,panic_record --target ${rustTarget} --target-dir \"$TMPDIR/target\" -- --cfg zeniba_net_service\n"
           "$3 ~ /^(zeniba_sv_|znx_)/"
         ]
         old.buildPhase;
@@ -558,7 +558,11 @@ let
             ./patches/runtime-shutdown-cover.patch
             ./patches/k03-runtime-stack.patch
             ./patches/k03-http-header.patch
+            ./patches/k11-runtime-panic.patch
+            ./patches/launch-pending-runtime.patch
             ./stack
+            ./panic/zeniba_panic.c
+            ./panic/zeniba_panic.h
           ];
         };
         nativeBuildInputs = [ pkgs.patch ];
@@ -579,6 +583,12 @@ let
         for p in k03-runtime-stack k03-http-header; do
           (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/$p.patch")
         done
+        # K11: a Rust panic reboots the badge and the next boot reports it.
+        cp "$src/experiment/netnative/panic/"zeniba_panic.[ch] "$out/runtime/"
+        (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/k11-runtime-panic.patch")
+        # A pending launch blocks only the registry entry that it uses.
+        (cd "$out/runtime" && patch -s -p3 --fuzz=0 --no-backup-if-mismatch < "$src/experiment/netnative/patches/launch-pending-runtime.patch")
+        grep -q 'zeniba_sv_launch_pending_for((uint32_t)app)' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_start();' "$out/runtime/zeniba_runtime.c"
         grep -q 'zns_vm_end();' "$out/runtime/zeniba_runtime.c"
         test "$(grep -c 'znlg_owner_stopped(' "$out/runtime/zeniba_runtime.c")" -eq 2
@@ -601,6 +611,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_cyw43_hook.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_stack_guard.c
     ''${CMAKE_CURRENT_LIST_DIR}/zeniba_files_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_panic.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/station.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ipconfig.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/resolver.c
@@ -701,6 +712,15 @@ CMAKE
       # K03: 14 KiB more stack for core 0, below Python's limit.
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/k03-port-stack.patch}
 
+      # K06: the receive pool holds what the receive table may keep, and
+      # segments out of order have a limit. The CTF image puts its own figures
+      # in front of these.
+      cp ${netRuntime}/net/znet_pools.h micropython/ports/rp2/lwip_inc/znet_pools.h
+      substituteInPlace micropython/ports/rp2/lwip_inc/lwipopts.h --replace-fail \
+        '#include "pico/rand.h"' '#include "pico/rand.h"
+      #include "znet_pools.h"'
+      grep -qx '#include "znet_pools.h"' micropython/ports/rp2/lwip_inc/lwipopts.h
+
       # The Python orchestration the native service replaces.
       for m in ${pkgs.lib.concatStringsSep " " replacedFrozen}; do
         if [ "$m" = zeniba_net_device.py ]; then rm -f tufty2350/modules/zeniba/$m; continue; fi
@@ -711,6 +731,9 @@ CMAKE
       # owner tells it when /system comes and goes.
       patch -s tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/n45-shell-native-service.patch}
       patch -s tufty2350/modules/zeniba/zeniba_volumes.py < ${./patches/n45-volumes-attach.patch}
+      # K09, on the N45 shell; the V1 images keep the shell without it.
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k09-shell-tick.patch}
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_power.py < ${./patches/k09-power-message.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
       # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
@@ -855,7 +878,7 @@ CMAKE
     done
     # Every caller duty that znet_radio_lifecycle.h lists has its call.
     for call in 'znrc_start(&radio_port);' 'znrc_stop();' 'znrc_step();'; do
-      test "$(grep -cxF "    $call" "$out/runtime/zeniba_net_service.c")" -eq 1
+      test "$(sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -cxF "$call")" -eq 1
     done
     for call in znr_lifecycle_boot znr_lifecycle_resume znr_lifecycle_quiesce \
       znr_lifecycle_poll znr_radio_service_step; do
@@ -866,7 +889,7 @@ CMAKE
     test "$(grep -c '^    znht_owner_stopped(' "$out/runtime/zeniba_net_service.c")" -eq 1
     for call in 'znhl_start(&http);' 'znhl_stop(mp_hal_ticks_ms());' 'znhl_step(now);' \
       'znhl_interface(S.epoch, address);' 'znht_reset();'; do
-      grep -qxF "    $call" "$out/runtime/zeniba_net_service.c"
+      sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -xF "$call" > /dev/null
     done
     cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
 
@@ -963,8 +986,8 @@ CMAKE
   # taken for the netnative candidate.
   ctfImage = image.overrideAttrs (old: {
     pname = "tufty2350-zeniba-ctf";
-    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf";
-    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf";
+    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf-20261223.1";
+    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf-20261223.1";
     objectSeed = image.objects;
     passthru = old.passthru // {
       inherit ctfRuntime ctfRuntimeLib;
@@ -1098,6 +1121,60 @@ CMAKE
     };
   });
 
+  # ---- TEST ONLY: an injected Rust panic (K11) -------------------------------
+
+  # The bench image of panic recovery: the module _zeniba_panic_test and the
+  # Rust function it calls exist in this runtime copy and library alone.
+  # serviceLink checks that the normal and full images have neither.
+  panicTestRuntime = pkgs.runCommand "netnative-test-panic-runtime" { } ''
+    mkdir -p "$out"
+    cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
+    chmod -R u+w "$out"
+    cp ${./panic/zeniba_panic_test.c} "$out/runtime/zeniba_panic_test.c"
+    cat >> "$out/runtime/micropython.cmake" <<'CMAKE'
+
+# TEST ONLY (tufty2350-netnative-test-panic): an injected Rust panic.
+target_sources(usermod_zeniba INTERFACE
+    ''${CMAKE_CURRENT_LIST_DIR}/zeniba_panic_test.c
+)
+CMAKE
+  '';
+
+  panicTestLib = netRuntimeLib.overrideAttrs (old: {
+    pname = "zenibaos-runtime-net-test-panic-${rustTarget}";
+    buildPhase =
+      assert pkgs.lib.hasInfix "net_native,panic_record " old.buildPhase;
+      assert pkgs.lib.hasInfix "(zeniba_sv_|znx_)/" old.buildPhase;
+      builtins.replaceStrings
+        [ "net_native,panic_record " "(zeniba_sv_|znx_)/" ]
+        [ "net_native,panic_test " "(zeniba_sv_|znx_|zeniba_panic_test_inject$)/" ]
+        old.buildPhase;
+  });
+
+  panicTestImage = image.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-netnative-test-panic";
+    objectSeed = image.objects;
+    postUnpack = old.postUnpack + ''
+
+      # TEST ONLY: the panic injector, and a board name that says so.
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        "include(${netRuntime}/runtime/micropython.cmake)" \
+        "include(${panicTestRuntime}/runtime/micropython.cmake)"
+      substituteInPlace $board/usermodules.cmake --replace-fail \
+        'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' \
+        'set(ZENIBA_RUST_LIB ${panicTestLib}/lib/libzenibaos.a)'
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|"Pimoroni Tufty 2350 (ZenibaOS netnative TEST Rust panic)"|' $board/mpconfigboard.h
+      grep -q 'ZenibaOS netnative TEST Rust panic' $board/mpconfigboard.h
+    '';
+    installPhase =
+      builtins.replaceStrings [ "zenibaos-netnative" "${netRuntimeLib}" ]
+        [ "zenibaos-netnative-test-panic" "${panicTestLib}" ]
+        old.installPhase;
+    meta = old.meta // {
+      description = "TEST ONLY: the native image with an injected Rust panic, for the K11 bench run";
+    };
+  });
+
   # N46 wiring negative test (a): a netnative-only different lwIP input
   # injected through an env attribute on the image derivation, not through
   # src. The shared src still carries the pinned lwIP, so the pin itself is
@@ -1217,6 +1294,14 @@ CMAKE
 
   # The audit of the access point (CTF12), with its stack reader beside it.
   # ctf/stack.py also reads the station image (K03).
+  # The CTF image's lwIP options and the pool rule it includes (K06), side by
+  # side as in the image.
+  ctfLwip = pkgs.runCommand "netnative-ctf-lwip" { } ''
+    mkdir "$out"
+    cp ${./ctf/znet_ctf_lwip.h} "$out/znet_ctf_lwip.h"
+    cp ${../../firmware/net/znet_pools.h} "$out/znet_pools.h"
+  '';
+
   ctfAudit = fs.toSource {
     root = ./ctf;
     fileset = fs.unions [
@@ -1267,7 +1352,7 @@ CMAKE
           python3 -I ${./audit.py} --ctf --ctf-image "$1" --image ${image} \
             --candidate ${cand} --source ${image.src} \
             --layout ${../storage/layout.py} --layout-header ${layoutHeader} \
-            --lwip-options ${./ctf/znet_ctf_lwip.h} --out "$2" > "$2.txt" 2>&1
+            --lwip-options ${ctfLwip}/znet_ctf_lwip.h --out "$2" > "$2.txt" 2>&1
         }
         # mutant NAME LABEL...: the audit must fail, on each of these labels.
         mutant() {
@@ -1306,7 +1391,7 @@ CMAKE
         ap() {
           dir=$1; shift
           python3 -I ${ctfAudit}/ap.py --image "$dir" --name zenibaos-ctf \
-            --audit ${./audit.py} --lwip-options ${./ctf/znet_ctf_lwip.h} "$@"
+            --audit ${./audit.py} --lwip-options ${ctfLwip}/znet_ctf_lwip.h "$@"
         }
         ap ${ctfImage} --without ${cand}/zenibaos-v1-candidate.elf \
           --without ${image}/zenibaos-netnative.elf --without ${fullImage}/zenibaos-netnative.elf \
@@ -1386,6 +1471,8 @@ CMAKE
         test -f ${./patches/lwip-dns-flush.patch}
         test -f ${./patches/n45-shell-native-service.patch}
         test -f ${./patches/n45-volumes-attach.patch}
+        test -f ${./patches/k09-shell-tick.patch}
+        test -f ${./patches/k09-power-message.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
         test -f ${lwipContentMutantPatch}
@@ -2394,12 +2481,12 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 32
+        test "$(grep -c '^ok   ' test-log)" -eq 47
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 14
+        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 21
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -2641,7 +2728,37 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 13 cases, 2 builds, 14 mutants and
+  # K06. The receive pool and out-of-order limit of znet_pools.h: 5 cases,
+  # 2 builds and 4 mutants. Needs no image and no unix port.
+  rxPoolTests =
+    pkgs.runCommandCC "check-netnative-rx-pool-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/pool
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/pool/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/native/pool/include" "$TMPDIR/pool" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 11
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 4
+        grep -qx 'pool host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
+  # Needs no image and no unix port. 20 cases, 2 builds, 21 mutants and
   # two Arm compiles.
   tcpCloseTests =
     pkgs.runCommandCC "check-netnative-tcp-close-tests"
@@ -2663,12 +2780,12 @@ PYDUP
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 31
+        test "$(grep -c '^ok   ' test-log)" -eq 45
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
           grep -qx "note $b random: 8 seeds, 1200 steps, [0-9]* streams, 0 mismatches" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 14
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 21
         test "$(grep -c '^ok   arm compile ' test-log)" -eq 2
         grep -qx 'tcp close host tests: ok' test-log
         mkdir "$out"
@@ -3210,6 +3327,7 @@ PYDUP
         ../../firmware/runtime/zeniba_net_service.h
         ../../firmware/runtime/zeniba_op_open.h
         ../../firmware/runtime/zeniba_ops.h
+        ../../firmware/runtime/zeniba_relay.h
         ../../firmware/runtime/zeniba_supervisor.h
         ../../firmware/runtime/zeniba_wifi_native.h
         ../../firmware/runtime/znet_radio_lifecycle.h
@@ -3231,6 +3349,10 @@ PYDUP
       ! grep -q '^FAIL ' test-log
       grep -qx 'ok   service restart test (status 0)' test-log
       grep -qx 'ok   mutant seeding 1, 1 caught by: service_restart' test-log
+      grep -qx 'ok   mutant without the stop cut caught by: service_restart' test-log
+      grep -qx 'ok   mutant without the power off caught by: radio_recovery' test-log
+      grep -qx 'ok   mutant without the resume caught by: resumable_shutdown' test-log
+      grep -qx 'ok   a pool of 16 does not compile' test-log
       grep -qx 'service restart host tests: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
@@ -3350,6 +3472,7 @@ PYDUP
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
         ./patches/n45-shell-native-service.patch
+        ./patches/k09-shell-tick.patch
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -3589,6 +3712,7 @@ PYDUP
         ./test/profile/usermod/zpvtest/modzpvtest.c
         ./patches/lwip-dns-flush.patch
         ./patches/n45-shell-native-service.patch
+        ./patches/k09-shell-tick.patch
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -5009,6 +5133,21 @@ CMAKE
         arm-none-eabi-strings -n 8 "$stuck" | grep -q 'Pimoroni Tufty 2350 (ZenibaOS netnative TEST stuck shutdown)' \
           || { say "FAIL the stuck-shutdown image lacks its board name"; exit 1; }
         say "ok   the stuck-shutdown image has the stall and its test board name"
+        # K11: the images reboot on a Rust panic; only the test image can
+        # raise one on demand.
+        for e in "$elf" ${fullImage}/zenibaos-netnative.elf; do
+          arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
+            || { say "FAIL $e lacks panic recovery"; exit 1; }
+          if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
+            say "FAIL $e contains the test-only panic injector"; exit 1
+          fi
+        done
+        say "ok   the native and full images recover from a panic and have no injector"
+        for s in zeniba_panic_test_inject zeniba_panic_test_module zeniba_panic_reboot; do
+          arm-none-eabi-nm ${panicTestImage}/zenibaos-netnative-test-panic.elf | grep -qE " [TtRrDd] $s\$" \
+            || { say "FAIL the panic test image lacks $s"; exit 1; }
+        done
+        say "ok   the panic test image has the injector"
         say "netnative service link: ok"
         mkdir "$out"
         cp test-log "$out/"
@@ -5035,6 +5174,8 @@ CMAKE
           ''
             patch -s "$src/zeniba_shell.py" < ${./patches/n45-shell-native-service.patch}
             patch -s "$src/zeniba_volumes.py" < ${./patches/n45-volumes-attach.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k09-shell-tick.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < ${./patches/k09-power-message.patch}
             ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
             # The fixtures re-import the shell's modules at each boot from the
             # frozen set, so the adapter is one of them.
@@ -5085,6 +5226,11 @@ CMAKE
               grep -qx "netsvc: $want" test-log || { echo "FAIL the shell side never called $want"; exit 1; }
             done
             echo "ok   zeniba_netsvc start, attach_volume and detach_volume were called" | tee -a test-log
+            MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${v1Ports.shell}/bin/micropython -X heapsize=96M \
+              ${./test/shell/k09_tick.py} "$src" "$fakes" experiment/volumes/test > k09-log 2>&1 \
+              || { cat k09-log; exit 1; }
+            cat k09-log | tee -a test-log
+            grep -qx 'k09_tick: ok' k09-log
             # CI stores this output''
         ]
         old.buildPhase;
@@ -5424,6 +5570,7 @@ in
     fullImage
     ctfImage
     stuckShutdownImage
+    panicTestImage
     fullCheck
     ctfCheck
     ctfRustTests
@@ -5463,6 +5610,7 @@ in
     portalDnsTests
     tcpRxTests
     tcpCloseTests
+    rxPoolTests
     tcpListenTests
     netOpsTests
     netLifeTests

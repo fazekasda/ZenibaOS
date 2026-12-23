@@ -258,7 +258,7 @@ mutant ownerstop $s 's|^    znht_owner_stopped(.*$||' \
   'a stopped instance loses its server, the other keeps its own'
 mutant oldepoch $t 's|^    T.stats.ended += .*$||' \
   'no queued connection outlives the link'
-mutant unstopped $s 's|^    znhl_stop(mp_hal_ticks_ms());$||' \
+mutant unstopped $s 's|^ *znhl_stop(mp_hal_ticks_ms());$||' \
   'shutdown closes the server and its socket'
 mutant stopstep $t '/^void znhl_stop/,/^}/s|^    znht_step(now);$||' \
   'and no peer slot'
