@@ -1,0 +1,21 @@
+# Pimoroni Tufty 2350. Pins: docs/hardware.md.
+boards:
+  - id: tufty
+    name: Tufty 2350
+    package: qfn80
+    psram: { size_mb: 8, cs: 8 }
+    # The 320x240 picture is the 240x320 panel memory turned by 90 degrees.
+    lcd: { kind: st7789p8, data0: 32, wr: 30, rd: 31, cs: 27, dc: 28, te: 21, backlight: 26, width: 320, height: 240, rotation: 90 }
+    i2c_presets:
+      # The oscillator-stop flag is set at power-on: "clock unset".
+      - { bus: 0, preset: pcf85063, addr: 0x51 }
+    inputs:
+      - { kind: button, id: up, pin: 11 }
+      - { kind: button, id: down, pin: 6 }
+      - { kind: button, id: a, pin: 7 }
+      - { kind: button, id: b, pin: 9 }
+      - { kind: button, id: c, pin: 10 }
+      - { kind: button, id: home, pin: 22 }
+      # USB power present (VBUS_DETECT), and the power button released.
+      - { kind: switch, id: vbus, pin: 12, active_low: false, initial: true }
+      - { kind: switch, id: reset, pin: 14 }
