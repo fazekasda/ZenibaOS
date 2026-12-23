@@ -2658,6 +2658,36 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # K06. The receive pool and out-of-order limit of znet_pools.h: 5 cases,
+  # 2 builds and 4 mutants. Needs no image and no unix port.
+  rxPoolTests =
+    pkgs.runCommandCC "check-netnative-rx-pool-tests"
+      {
+        src = fs.toSource {
+          root = ../..;
+          fileset = fs.unions [
+            ../../firmware/net
+            ./test/lwip/include
+            ./test/native/pool
+          ];
+        };
+      }
+      ''
+        status=0
+        bash "$src/experiment/netnative/test/native/pool/run.sh" "$src/firmware/net" \
+          ${lwipSrc} "$src/experiment/netnative/test/native/pool/include" "$TMPDIR/pool" \
+          > test-log 2>&1 || status=$?
+        cat test-log
+        [ "$status" -eq 0 ]
+        test "$(grep -c '^ok   ' test-log)" -eq 11
+        for b in sanitized plain; do
+          grep -qx "ok   build $b (status 0)" test-log
+        done
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 4
+        grep -qx 'pool host tests: ok' test-log
+        mkdir "$out"
+        cp test-log "$out/"
+      '';
   # Needs no image and no unix port. 20 cases, 2 builds, 21 mutants and
   # two Arm compiles.
   tcpCloseTests =
@@ -5482,6 +5512,7 @@ in
     portalDnsTests
     tcpRxTests
     tcpCloseTests
+    rxPoolTests
     tcpListenTests
     netOpsTests
     netLifeTests

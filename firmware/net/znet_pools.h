@@ -11,9 +11,9 @@
  *
  *   ZNS_RX_PBUFS   what the connections of the service keep together until the
  *                  app reads it (the pool limit of zn_tcp_rx_init());
- *   2 for each     the segment that lwIP holds after a connection refused it,
- *   connection     or its segments that arrived out of order. A segment longer
- *                  than our MSS takes two buffers;
+ *   2 for each     what a connection holds outside that limit (the first segment
+ *   connection     of an empty stream and the segment that lwIP keeps after a
+ *                  refusal), or segments that arrived out of order;
  *   2              the frame at work.
  *
  * DNS, DHCP and UDP keep nothing here: lwIP and the service copy a datagram and
@@ -34,10 +34,16 @@
 #endif
 
 /* Segments that arrive out of order wait in the same pool, without a limit in
- * lwIP's default. Each connection keeps its 2 of the sum; the peer sends the
- * others again. */
-#ifndef TCP_OOSEQ_MAX_PBUFS
-#define TCP_OOSEQ_MAX_PBUFS 2
+ * lwIP's default. All connections share the room for one window without its
+ * first segment: one download over a lossy link keeps what arrived after a
+ * loss, and no number of connections keeps more. The peer sends the others
+ * again. An image with its own limit defines TCP_OOSEQ_PBUFS_LIMIT before
+ * this. */
+#ifndef TCP_OOSEQ_PBUFS_LIMIT
+#define ZN_OOSEQ_PBUFS (TCP_WND / TCP_MSS - 1)
+struct tcp_pcb;
+unsigned short zn_ooseq_limit(const struct tcp_pcb *pcb); /* tcp_rx.c */
+#define TCP_OOSEQ_PBUFS_LIMIT(pcb) zn_ooseq_limit(pcb)
 #endif
 
 #endif

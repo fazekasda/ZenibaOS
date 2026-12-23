@@ -517,6 +517,8 @@
           netnative-tcp-tx-tests = netnative.tcpTxTests;
           # Task N33. Raw TCP stream close over the pinned lwIP core.
           netnative-tcp-close-tests = netnative.tcpCloseTests;
+          # Task K06. The receive pool of the native image over the pinned lwIP core.
+          netnative-rx-pool-tests = netnative.rxPoolTests;
           # Task N54. The raw TCP listener over the pinned lwIP core.
           netnative-tcp-listen-tests = netnative.tcpListenTests;
           # Task N27. Raw UDP endpoints over the pinned lwIP core.

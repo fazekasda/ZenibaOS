@@ -439,3 +439,18 @@ zn_status_t zn_tcp_rx_detach(zn_tcp_rx_t *rx, const zn_identity_t *id, struct tc
     *out = pcb;
     return ZN_STATUS_OK;
 }
+
+#if defined(ZN_OOSEQ_PBUFS) && TCP_QUEUE_OOSEQ
+// lwIP asks how many pbufs this connection may keep out of order (K06,
+// znet_pools.h): what the other connections leave of the shared room.
+unsigned short zn_ooseq_limit(const struct tcp_pcb *pcb) {
+    unsigned others = 0;
+    for (const struct tcp_pcb *p = tcp_active_pcbs; p != NULL; p = p->next) {
+        if (p == pcb)
+            continue;
+        for (const struct tcp_seg *s = p->ooseq; s != NULL; s = s->next)
+            others += pbuf_clen(s->p);
+    }
+    return (unsigned short)(others < ZN_OOSEQ_PBUFS ? ZN_OOSEQ_PBUFS - others : 0);
+}
+#endif
