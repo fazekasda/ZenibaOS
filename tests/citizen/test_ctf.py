@@ -204,7 +204,7 @@ z._detail = detail
 
 asked = []  # operations sent by the app
 faults = []  # rules it broke
-allowed = ("hello", "board", "join", "list", "round", "cards", "picks", "pick", "text", "invite")
+allowed = ("hello", "board", "join", "list", "round", "cards", "picks", "pick", "code", "text", "invite")
 _request, _spawn, _stop = ipc.request, z.spawn_worker, z.stop
 
 
@@ -219,7 +219,7 @@ def request(service, value, callback, timeout_ms=2000):
             faults.append("a request to %r" % (service,))
         if value[0] not in allowed:
             faults.append("the request %r" % (value,))
-        if value[0] == "pick" and timeout_ms < 10000:
+        if value[0] in ("pick", "code") and timeout_ms < 10000:
             faults.append("an answer with a timeout of %d" % timeout_ms)
         if len(ipc._records((FG, z.occupant(FG)))) > 0:
             faults.append("two requests at a time")
@@ -1560,6 +1560,279 @@ def case_hotspot():
             else:
                 see("no worker", "NO CTF RUNS")
             tap(sh, A, A)
+    done(sh)
+
+
+# ---- a phone game ----
+
+BUTTON = {"U": UP, "D": DOWN, "A": A, "B": B}
+
+
+def address(sid, id):
+    """What the worker sends for the round, with the badge's address in it."""
+    url = direct("round", sid, id)["url"]
+    check1(url.startswith(SITE + "#" + id + ".") and len(url) == len(SITE) + len(id) + 10, "the address (%r)" % url)
+    return url
+
+
+def phone(url):
+    """The six buttons that a phone shows after a right answer: all it knows is the address."""
+    id, seed = url.split("#")[1].split(".")
+    seed = int(seed, 16)
+    return rounds.code(id, seed, rounds.solve(id, rounds.make(id, seed)))
+
+
+def press_code(sh, code):
+    for ch in code:
+        tap(sh, BUTTON[ch])
+
+
+def send(sh, code):
+    """From the address of a round to the reply to a code."""
+    tap(sh, B)
+    press_code(sh, code)
+    tap(sh, B)
+    k.run(sh, 100)
+
+
+def scanned(sh, sid, id, nick):
+    url = address(sid, id)
+    shows_code("round %s of %s" % (id, nick), url)
+    see("what to do", id.upper(), "SCAN,", "SOLVE,", "B CODE", "UP OR", "CARDS", "A LIST", "C HIDE")
+    check(nick not in url and not sees(nick), "without the nickname")
+    return url
+
+
+def phone_game(*names, **changes):
+    changes["mode"] = "phone"
+    sh = boot(document(**changes), names=names or ("Ada", "Bob"))
+    enter(sh)
+    return sh
+
+
+def nothing_left(what):
+    v = app().view
+    check(v is None or (v.url, v.code, v.value, v.data) == ("", "", None, None) and not sees("SOLVE,"),
+          "%s: no address, seed or code is left (%r)" % (what, v and (v.url, v.code, v.value)))
+
+
+def case_phone():
+    h.case("phone: the answer view without six presses")
+    sh = phone_game()
+    choose(sh, "Ada", "LEASE")
+    shown = PANEL.ops
+    tap(sh, B, UP, A, B)
+    see("three are in", "3 OF 6")
+    wait(sh, 14000)
+    tap(sh, DOWN)
+    wait(sh, 14000)
+    see("a press starts the time again", "4 OF 6")
+    wait(sh, 1100)
+    check(PANEL.ops == shown, "without a press the address shows again (%r)" % (words(),))
+    check(app().view.code == "", "and the presses are gone")
+    tap(sh, B)
+    see("from the start", "0 OF 6")
+    press_code(sh, "UDABUD")
+    tap(sh, A)
+    see("A enters it again", "0 OF 6")
+    press_code(sh, "UDABUD")
+    for mask in (UP, DOWN):
+        tap(sh, mask)
+        check(PANEL.ops == shown and app().view.code == "", "UP and DOWN leave it (%r)" % (words(),))
+        tap(sh, B)
+        press_code(sh, "UDABUD")
+    count = len(asked)
+    wait(sh, 20000)
+    check(asked[count:] == [["hello"]] * 4, "it looks every 5 seconds (%r)" % (asked[count:],))
+    see("and keeps the code", "U D A B U D")
+    done(sh)
+
+    h.case("phone: two players solve all rounds through the address and the code")
+    sh = phone_game()
+    on_menu("players take turns, as offline", "Ada", "Bob", "NEW PLAYER")
+    total = 0
+    for id in PHONE:
+        total += POINTS[id]
+        for sid, nick in ((1, "Ada"), (2, "Bob")):
+            choose(sh, nick, id.upper())
+            url = scanned(sh, sid, id, nick)
+            code = phone(url)
+            tap(sh, B)
+            see("the answer view, and its press does not count", "PHONE CODE", "0 OF 6 ARE IN", "NO PRESS FOR 15 S",
+                "C HIDE", nick)
+            for n, ch in enumerate(code[:5]):
+                tap(sh, BUTTON[ch])
+                see("press %d" % (n + 1), "%d OF 6 ARE IN" % (n + 1))
+            tap(sh, BUTTON[code[5]])
+            see("the entered code", "THE CODE YOU ENTERED", " ".join(code), "A AGAIN", "B SEND", "UP OR DOWN")
+            check(asked[-1][0] != "code", "nothing is sent yet")
+            tap(sh, B)
+            k.run(sh, 100)
+            check(asked[-1] == ["code", sid, id, code], "the code goes to the player's session (%r)" % (asked[-1],))
+            see("solved", "SOLVED", FLAGS[id], "YOU NOW HAVE %d POINTS" % total, nick)
+            tap(sh, A, A)
+    on_menu("both have all points", "45 P")
+    choose(sh, "Ada", "LEASE")
+    send(sh, phone(address(1, "lease")))
+    see("again", "SOLVED BEFORE", "45 POINTS")
+    tap(sh, A)
+    choose(sh, "LEASE")
+    tap(sh, UP)
+    see("the round of a solved one", "SCAN WITH A PHONE", "CODE FROM THE PHONE", "READ THE CARDS", "ANSWER", "HINT",
+        "LESSON")
+    choose(sh, "SCAN")
+    shows_code("the address again", address(1, "lease"))
+    tap(sh, A)
+    see("A goes to the list", "LEASE", "45 P")
+    nothing = app().view
+    check(nothing.url == "", "which drops the address (%r)" % nothing.url)
+    done(sh)
+
+    h.case("phone: the badge's cards as the second way")
+    sh = phone_game()
+    choose(sh, "Ada", "LEASE")
+    for mask in (UP, DOWN):
+        tap(sh, mask)
+        check(chosen() == "READ THE CARDS" and not sees("SOLVE,"), "the cards are marked (%r)" % chosen())
+        check(z.operations(FG) == 1, "and nothing looks after the address (%d)" % z.operations(FG))
+        choose(sh, "SCAN")
+    tap(sh, UP)
+    choose(sh, "ANSWER")
+    take(sh, answer_of(1, "lease"))
+    tap(sh, B)
+    k.run(sh, 100)
+    see("they count, too", "SOLVED", "10 POINTS")
+    done(sh)
+
+    h.case("phone: a code of another round, seed or player")
+    sh = phone_game()
+    choose(sh, "Ada", "LEASE")
+    url = address(1, "lease")
+    seed_text = url.split(".")[-1]
+    right = phone(url)
+    others = (("round", phone(address(1, "cache"))), ("player", phone(address(2, "lease"))),
+              ("seed", phone(url.replace(seed_text, "%08x" % (int(seed_text, 16) ^ 1)))))
+    for what, code in others:
+        check1(code != right, "the codes differ")
+        send(sh, code)
+        see("a code of another %s" % what, "NOT RIGHT", "CHECK THE CODE ON THE PHONE", "THREE WRONG", "B AGAIN")
+        tap(sh, B)
+        see("B enters again", "0 OF 6")
+        wait(sh, 15100)
+    check(worker().points(1, "") == 0, "no points")
+    send(sh, right)
+    see("then the player waits", "PLEASE WAIT", "NOT CHECKED", "B SEND" if sees("SEND IT NOW") else "A ROUND")
+    wait(sh, 31000)
+    tap(sh, B)
+    k.run(sh, 100)
+    see("the same code counts", "SOLVED", "10 POINTS")
+    check(asked[-1] == ["code", 1, "lease", right] and asked[-2] == asked[-1], "it was sent again (%r)" % (asked[-2:],))
+    done(sh)
+
+    h.case("phone: every reply to a code")
+    sh = phone_game("Ada")
+    choose(sh, "Ada", "LEASE")
+    code = phone(address(1, "lease"))
+    before = len(asked)
+    Failing(EBUSY + 100)
+    send(sh, code)
+    see("not saved", "NO POINTS YET", "COULD NOT SAVE", "B SEND")
+    Say("code", {"err": "full"})
+    tap(sh, B)
+    k.run(sh, 100)
+    see("no room", "NO POINTS YET", "TELL THE WEARER", "B SEND")
+    held = Hold("code")
+    tap(sh, B)
+    k.run(sh, 400)
+    see("it takes a while", "CHECKING YOUR ANSWER", "SAVING", "A STOP")
+    wait(sh, 15000)
+    see("no reply yet", "NO REPLY YET", "COUNTS ONLY ONCE", "A ROUND", "B SEND")
+    held.end()
+    tap(sh, B)
+    k.run(sh, 100)
+    check([a for a in asked[before:] if a[0] == "code"] == [["code", 1, "lease", code]] * 4, "a repeat sends the same code")
+    see("then it counts", "SOLVED", "10 POINTS")
+    tap(sh, A)
+    choose(sh, "CACHE")
+    tap(sh, B)
+    press_code(sh, "UUUUUU")
+    Say("code", *[{"err": "busy"}] * 6)
+    tap(sh, B)
+    wait(sh, 6100)
+    see("busy", "STILL SAVING", "B SEND")
+    tap(sh, A)
+    choose(sh, "SCAN")
+    tap(sh, B)
+    press_code(sh, "UUUUUU")
+    held = Hold("code")
+    tap(sh, B)
+    tap(sh, A)
+    see("A stops waiting", "U U U U U U", "B SEND")
+    count = len(asked)
+    wait(sh, 5200)
+    check(asked[count:] == [["hello"]], "and the view looks on (%r)" % (asked[count:],))
+    held.end()
+    direct_end(1)
+    tap(sh, B)
+    see("the session is over", "SESSION ENDED")
+    nothing_left("an ended session")
+    done(sh)
+
+    h.case("phone: the longest texts")
+    long = ("W" * 16, "X" * 16)
+    site = "https://" + "a" * 60 + ".dev/" + "p" * 6 + "/"
+    check1(len(site) == 80, "the longest site")
+    sh = phone_game(*long, site=site, season="s" * 24)
+    choose(sh, long[0], "ROUTE")
+    url = direct("round", 1, "route")["url"]
+    shows_code("the longest address of a round", url)
+    cqr_ = z.modules(FG)["cqr"]
+    real, cqr_.draw = cqr_.draw, lambda b, payload: False
+    tap(sh, UP)
+    choose(sh, "SCAN")
+    see("without a code", "NO CODE COULD BE MADE", url[:26], url[78:], "A LIST", "B CODE", "CARDS")
+    cqr_.draw = real
+    send(sh, phone(url))
+    see("the longest name", "SOLVED", long[0])
+    done(sh)
+
+    h.case("phone: the game or the session ends behind the view")
+    views = (("address", ()), ("answer view", (B, UP)), ("entered", (B, UP, UP, UP, UP, UP, UP)))
+    sh = phone_game("Ada")
+    for name, masks in views:
+        for what in ("session", "mode", "state", "worker", "restart"):
+            to_name(sh)
+            end_worker(sh)
+            begin(sh)
+            game(sh)
+            enter(sh)
+            choose(sh, "Ada", "LEASE")
+            tap(sh, *masks)
+            if what == "session":
+                direct_end(1)
+            elif what == "mode":
+                worker().settings.mode = "offline"
+            elif what == "state":
+                worker().state, worker().why = "off", ""
+            else:
+                end_worker(sh)
+                if what == "restart":
+                    begin(sh)
+                    game(sh, "Eve")
+            wait(sh, 5100)
+            want = {"session": "LEADERBOARD", "mode": "LEADERBOARD", "state": "NO GAME YET"}.get(what, "CTF STOPPED")
+            see("%s, %s" % (name, what), want)
+            nothing_left("%s, %s" % (name, what))
+    done(sh)
+
+    h.case("phone: hide, HOME, a full queue and time")
+    sh = phone_game()
+
+    def way(*masks):
+        return lambda sh: (choose(sh, "Ada", "LEASE"), tap(sh, *masks) if masks else None)
+
+    every_screen(sh, (("address", way(), "SOLVE,"), ("answer view", way(B, UP), "1 OF 6"),
+                      ("entered", way(B, UP, UP, UP, UP, UP, UP), "B SEND")))
     done(sh)
 
 

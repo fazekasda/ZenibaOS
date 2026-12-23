@@ -5,9 +5,8 @@ The [Citizen app](citizen-app.md) is where players see the [Model Citizens CTF](
 | Mode | What Citizen shows |
 | --- | --- |
 | Offline | Two players take turns on the badge: nicknames, rounds, leaderboard |
+| Phone | The same, plus the invitation. A round can also be solved on a [phone](#phone-games). |
 | Hotspot | The leaderboard and the invitation. Players join and play in the browsers of their phones. The key of the badge's Wi-Fi is in CTF Controls and not here. |
-
-In a phone game, which the settings still allow, Citizen is the same as offline plus the invitation. It shows no address of a round and takes no code from a phone.
 
 Nothing here has run on a badge. [What still needs a badge](#what-still-needs-a-badge) lists the open checks.
 
@@ -15,7 +14,7 @@ Nothing here has run on a badge. [What still needs a badge](#what-still-needs-a-
 
 1. Install both apps, and start the CTF worker in the launcher with B on CTF Controls. The game itself is started in CTF Controls.
 2. In Citizen press B for Games, DOWN until **Capture the flag** shows and B to open it.
-3. In an offline game hand over the badge. Each player takes one of three pseudonyms or writes a name. The screen before it says that name and points are public. There is no password: who types a name gets its points.
+3. In an offline or phone game hand over the badge. Each player takes one of three pseudonyms or writes a name. The screen before it says that name and points are public. There is no password: who types a name gets its points.
 
 | Screen | Up / Down | A | B |
 | --- | --- | --- | --- |
@@ -25,6 +24,9 @@ Nothing here has run on a badge. [What still needs a badge](#what-still-needs-a-
 | Questions | Choose | Previous question | Take it, then the next |
 | Last look at an answer | Leave it | Change it | Send |
 | Invitation | Code or text | Menu | |
+| Address of a round (phone game) | The badge's cards | Rounds | Answer view |
+| Answer view (phone game) | A button of the code | A button of the code | A button of the code |
+| Entered code (phone game) | Leave it | Enter again | Send |
 | Leaderboard | Page | Menu | |
 
 C hides everything at once and leaves the game running. HOME and the return to Citizen lead to the name card. Players then find their session in the menu under their name.
@@ -43,13 +45,26 @@ After an answer the badge says one of these:
 
 The invitation is a QR code with the address of the game and the same address as text. It exists only during a game and while new players are allowed, and goes away within 5 seconds after that ends. Offline there is none.
 
+### Phone games
+
+The phone page is a [static site](ctf-page.md), and the points are earned on the badge.
+
+1. The player opens a round. The badge shows its address, `site` with the round and its seed after `#`, as a QR code. The player scans it.
+2. The player solves the puzzle on the phone, which then shows six button presses.
+3. On the badge the player presses B on the QR code (or takes **Code from the phone** on the round's list) and presses the six buttons. The view shows how many are in and not which. UP, DOWN, A and B all belong to the code here. C hides and HOME leaves, as everywhere. 15 seconds without a press give the code up and show the address again.
+4. After the sixth press the badge shows the code once. B sends it, A enters it again, UP or DOWN leaves it.
+
+The site may be out of reach. UP or DOWN on the QR code leads to the round's list, with the badge's own cards as a second way, the same as offline. The replies to a code are those to an answer below; after `NOT RIGHT`, B opens the answer view again.
+
+While the address or the code is shown, Citizen asks `hello` every 5 seconds. When the game, the worker, the mode or the session has ended, the view drops the address and the code and says so.
+
 If no worker runs, no game is on or the settings are not valid, the entry says so and the rest of Citizen works.
 
 ### Privacy
 
-- The QR code holds the address that the worker sends and nothing else, so never a nickname.
+- A QR code holds the address that the worker sends and nothing else, so never a nickname.
 - Names and points are on the leaderboard, which anybody with the badge in hand can open.
-- When the worker ends or restarts, the app forgets session, answers and invitation. It never keeps a seed. It does the same when the view is left, and that includes C and HOME.
+- When the worker ends or restarts, the app forgets session, answers, invitation and the address and code of a phone round. It keeps a seed only inside that address, while the round is open. It does the same when the view is left, and that includes C and HOME.
 
 ## The inbox
 
@@ -136,7 +151,8 @@ The idle time is 180 seconds, not 30, because reading cards and typing a name ta
 - One request is outstanding. An answer has a timeout of 15 seconds, everything else 4.
 - After `busy` the same request goes out again each second, five times. Then the player decides.
 - A button, C or a new request cancels the old one. A reply counts only if its number is the current one.
-- The leaderboard asks `hello` every 5 seconds and reads its page again if `rev` has changed. The invitation asks `invite` every 5 seconds. Both happen only while they are shown, and nothing is drawn without a change. No other screen asks by itself, except up to five times while the worker is not ready.
+- The address of a phone round, its answer view and the entered code ask `hello` every 5 seconds.
+- The leaderboard asks `hello` every 5 seconds and reads its page again if `rev` has changed. The invitation asks `invite` every 5 seconds. All of these happen only while they are shown, and nothing is drawn without a change. No other screen asks by itself, except up to five times while the worker is not ready.
 
 ### Lack of memory
 
@@ -150,7 +166,7 @@ One case remains, as for every client in V1: a reply is decoded before the app i
 nix build -L .#checks.x86_64-linux.citizen-ctf-tests
 ```
 
-[`test_ctf.py`](../tests/citizen/test_ctf.py) runs Citizen under the real shell with the real worker and store on the fake flash. Two players solve every round with buttons. One hotspot game runs the real worker on [`fake_znet.py`](../tests/ctf/fake_znet.py). For the other hotspot cases a small service that follows the [contract](ctf-interfaces.md#the-service-ctf) stands in for the worker. Each presented frame must fit the panel. [`ctf_frames.py`](../tests/citizen/ctf_frames.py) reads every QR code with ZXing-C++ and ZBar. `--pictures DIR` writes the fullest frame of each kind of screen as a PNG:
+[`test_ctf.py`](../tests/citizen/test_ctf.py) runs Citizen under the real shell with the real worker and store on the fake flash. Two players solve every round with buttons, also in a phone game through the address and the code. One hotspot game runs the real worker on [`fake_znet.py`](../tests/ctf/fake_znet.py). For the other hotspot cases a small service that follows the [contract](ctf-interfaces.md#the-service-ctf) stands in for the worker. Each presented frame must fit the panel. [`ctf_frames.py`](../tests/citizen/ctf_frames.py) reads every QR code with ZXing-C++ and ZBar. `--pictures DIR` writes the fullest frame of each kind of screen as a PNG:
 
 ```sh
 python3 tests/citizen/ctf_frames.py <log of test_ctf.py> --pictures <folder outside the repository>
@@ -174,6 +190,7 @@ nix build -L .#checks.x86_64-linux.citizen-inbox-tests
 - `hello` and a right answer with real flash, with the worker on the other core.
 - The free heap with a full season and two sessions.
 - The invitation scanned with Android and iOS, and the same view with the worker's real hotspot game (CTF14).
+- The QR code of a round scanned with an iPhone and an Android phone, with the real site, and a whole round played: solve it, then enter the six buttons (CTF29). Whether 15 seconds without a press are right.
 - Whether first-time players can write a name and read the cards, and whether 180 seconds are right.
 - HOME, sleep, a dimmed display and USB disk mode during a round.
 - Inbox: the time to load `inbox.py` and to draw, and how long `unlock()`, `mark()` and `delete()` hold up the buttons.
