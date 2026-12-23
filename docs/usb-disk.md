@@ -17,6 +17,8 @@ No badge has run this image. Everything below comes from the linked image, the p
 | RESET pressed once in disk mode, or power restored after a complete power loss | The badge boots normally. An interrupted write can leave the public FAT inconsistent. S03 attempts to mount it and offers recovery if the mount fails. |
 | HOME/BOOT held while tapping RESET | The RP2350 boot ROM's `RP2350` drive, before any firmware runs. S05 links nothing that can change this. |
 
+The badge leaves disk mode only on a real eject: the SCSI START STOP UNIT command with the eject bit set. The file manager's Eject, the `eject` command and UDisks `Drive.Eject` send it. `udisksctl power-off` removes the device on the computer without sending that command, so the badge stays in disk mode.
+
 ## Ownership
 
 The public partition has one owner at a time. [`zeniba_disk.h`](../firmware/usbdisk/zeniba_disk.h) holds the state, which only moves forward within a boot:

@@ -4,8 +4,9 @@
 // watchdog, PSM and power manager words it touches, as plain memory. The bit
 // values are the pinned pico-sdk's (src/rp2350/hardware_regs/include/
 // hardware/regs/watchdog.h, psm.h, powman.h and platform_defs.h). The load
-// register is write-only on the chip; here it keeps the last value written,
-// and ctrl's TIME field is whatever the test puts there.
+// register is write-only on the chip; here it keeps the last value written
+// and stands for the count from that write on. ctrl's TIME field is whatever
+// the test or znc_fake_chip_reset() puts there.
 
 #ifndef ZNC_FAKE_HW_H
 #define ZNC_FAKE_HW_H
@@ -51,6 +52,25 @@ extern uint32_t znc_fake_now_us;
 
 // zeniba_net_cover.c, host builds only: what a chip reset does to its RAM.
 void znc_fake_reboot(void);
+
+// A chip reset as measured on the badge, registers then RAM (znc_fake_reboot).
+// Scratch registers survive all but the power-on.
+//   POWER_ON  CTRL 0x07000000, REASON 0, everything else 0, HAD_POR
+//   RUN_PIN   CTRL 0x07000000, REASON 0, HAD_RUN_LOW (a RESET press)
+//   FORCE     CTRL 0, REASON FORCE (machine.reset(), a TRIGGER write)
+//   TIMER     CTRL ENABLE with TIME 0 and no pause bits, REASON TIMER: the
+//             spent watchdog of a delayed watchdog_reboot(), a guest's
+//             expired machine.WDT or the cover's own reset
+// FORCE and TIMER go through the PSM only and leave chip_reset alone.
+#define ZNC_FAKE_POWER_ON 0
+#define ZNC_FAKE_RUN_PIN 1
+#define ZNC_FAKE_FORCE 2
+#define ZNC_FAKE_TIMER 3
+void znc_fake_chip_reset(int kind);
+
+// Whether the watchdog resets the chip within us microseconds of the last
+// load write. LOAD 0 with ENABLE does not fire, as on the badge.
+int znc_fake_fires_within(uint32_t us);
 
 #define watchdog_hw (&znc_fake_watchdog)
 #define psm_hw (&znc_fake_psm)

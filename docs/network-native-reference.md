@@ -10,10 +10,17 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 
 ## Status
 
-- Nothing on this page was measured on a badge. Hardware gates H01 (retail V1
-  parity), H02 (retail AP) and H03 (retail capacity and interoperability) are
-  open. Every "works" statement below is host evidence, unless a row says the
-  image audit or the binary inspection proved it.
+- H01 (retail V1 parity) ran on one retail Tufty 2350 on 21 and 22 December
+  2026. On image `2a905dc8` (commit `8c0f497`) every H01 case passed in one
+  session on 21 December. On image `7ad1a19f` (commit `0813df3`) every case
+  passed on 22 December, but the session found a watchdog fault. The
+  proof-of-concept image `cd5d47c3` (commit `a7f2639`) fixes it and has not
+  run on a badge. The [H01 report](evidence/station-rc1-h01-report.md)
+  lists the cases, the shutdown hang found on 22 December and its fix, and
+  what was not measured. H02 (retail AP) and H03 (retail capacity and
+  interoperability) are open. Every other "works" statement below is host
+  evidence, unless a row says the image audit or the binary inspection proved
+  it.
 - The default firmware is still V1. `nix build` and `nix build .#tufty2350-v1-candidate`
   build the V1 candidate, UF2 sha256 `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8`.
 - The native image is not promoted. Promotion is a later row (N83) and a
@@ -24,11 +31,13 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` | Default V1 image. Keeps 410,620 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `01342648d05eebb5c5a3d13b66df937b9c2f218e7e7aeb18fdd5bf83a77edece` | Experimental native service image (N45). Hardware gate H01 open. Keeps 331,768 bytes free, 4,088 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `12efcc3cda7f0c4c6a2ec33870562aa43d923877e30bae4c80f2318aa2efb1c9` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 179,944 bytes free, 147,736 bytes short of the reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `49acb233602e2b0fe66d4dd8d606f3ef4457b8abb8f2ac5a7df8136474fa6dd8` | Experimental native service image (N45). Hardware gate H01 open. Keeps 331,768 bytes free, 4,088 above the 320 KiB reserve. |
+| Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `9934f0ec7d2a6764335115fc716f917cfa2691e1daf094226e8def0225177274` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 179,944 bytes free, 147,736 bytes short of the reserve. |
 
 The digests above and the memory figures below were rebuilt and measured
-with the launcher icons of GH01 (23 December 2026).
+with the launcher icons of GH01 (23 December 2026). The native and full digests
+include the spent watchdog fix.
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
 walk-up features. Only the full-feature image links them, and it is not
@@ -66,14 +75,26 @@ The published offline link is the same as before.
 On one retail Tufty 2350 on 22 December 2026, the longest soft reset took
 65.8 ms and the longest `Service.shutdown()` 62.0 ms. A soft reset with a
 half-started driver took 1,417 ms, which matches a leave that powered the radio
-up. That bench run used the image before this change, and the radio-down stop
-has not been timed on a badge since.
+up. That bench run used image `2a905dc8`, before this change. The
+radio-down stop has not been timed on its own since. The longest stops in the
+hang loops on image `7ad1a19f` are in the
+[H01 report](evidence/station-rc1-h01-report.md#hang-loops).
 
-A watchdog a guest armed (`machine.WDT`) keeps its deadline when that deadline
-is earlier, and is enabled again with its remaining time after the stop. A
-guest's words in watchdog scratch 0 and 1 (`machine.mem_backup`) are saved when
-the cover arms and put back after the stop. After a normal stop the cover is
-off.
+A watchdog a guest armed (`machine.WDT`) that is still counting keeps its
+deadline when that deadline is earlier, and is enabled again with its remaining
+time after the stop. A guest's words in watchdog scratch 0 and 1
+(`machine.mem_backup`) are saved when the cover arms and put back after the
+stop. After a normal stop the cover is off.
+
+After any watchdog timer reset the badge boots with the watchdog spent: CTRL
+keeps ENABLE with a count of 0, and such a watchdog never fires. That is the
+boot state after the USB disk eject (a delayed `watchdog_reboot()`), after a
+guest's `machine.WDT` ran out and after the cover's own reboot. After
+`machine.reset()` CTRL reads 0. The cover treats a spent watchdog as off: it
+loads its full 12 seconds, does not mark the record `earlier`, and leaves the
+watchdog disabled after the stop. The image before this fix took the spent
+watchdog for a guest's: the stop ran with no cover and the badge reset right
+after it, on the first soft reset or Sleep after such a boot.
 
 When the cover reboots the badge, the next boot reports it once. The first VM
 prints this line on the console:
@@ -84,8 +105,8 @@ ZenibaOS: network shutdown (<caller>) hung at step <step>; the watchdog rebooted
 
 `<caller>` is `soft reset`, `shutdown` or `vm end`. `zeniba_netsvc.shutdown_hang()`
 returns `(caller, step, earlier)` for the rest of that boot, and `None` on any
-other boot. `earlier` is `True` when a guest's earlier watchdog deadline was
-kept. The record lives in watchdog scratch registers 0 and 1 and carries a
+other boot. `earlier` is `True` when a running guest watchdog's earlier
+deadline was kept; a spent watchdog never sets it. The record lives in watchdog scratch registers 0 and 1 and carries a
 magic and a check word. The next boot clears it, and leaves other words in
 those registers alone. It is reported only when the watchdog's timer caused the
 reset. A power-on or a RESET press clears the watchdog's reset reason, so an old
@@ -116,6 +137,10 @@ normally (not a safe boot) first. About 12 seconds after the stall the badge
 restarts into ZenibaOS. Read `zeniba_netsvc.shutdown_hang()` at the REPL then.
 The console line is printed at the first VM start, which can come before a
 host opens the serial port.
+
+The bench run of this image on one retail badge is in the
+[H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
+Sleep and USB disk mode each rebooted after about 12 s and were reported once.
 
 ## Compatibility matrix
 
@@ -288,23 +313,28 @@ targets, not measurements.
 These are not measured on any image. Treat each as unknown until a device run
 or a measured host run says otherwise:
 
-- Heap and stack high-water marks under load, per-pool peaks, and
-  allocation failures.
+- Separate SRAM and PSRAM peaks, stack high-water marks under load, per-pool
+  peaks, and allocation failures. H01 did not sample them.
 - Per-peer and per-transfer memory at runtime.
 - Handshake time and TLS throughput on the badge, and the time one `poll()`
   blocks core 0.
-- Latency, input-to-display time, and any stall in the radio service or the
-  foreground.
+- Latency, input-to-display time, and any stall or service gap in the radio
+  service or the foreground.
 - Power draw, GC pause times and PSRAM behavior.
+- Behavior over a long run. No overnight soak has run.
 - Association limits, DHCP behavior and the station and client counts on a
   radio (H02, H03).
 
+The [known limits](evidence/station-rc1-h01-report.md#known-limits) of the
+station RC list what H01 did not cover.
+
 ## Rollback procedure
 
-This procedure is documented, not run on a badge. Reflashing requires a
-separate maintainer request ([AGENTS.md](../AGENTS.md) and
-[network-implementation-plan.md](network-implementation-plan.md), the
-rollback paragraph).
+Reflashing requires a separate maintainer request ([AGENTS.md](../AGENTS.md)
+and the RC2 section of
+[network-implementation-plan.md](network-implementation-plan.md#rc2--validate-those-bytes-on-one-retail-badge-h01)).
+The reflash part of this procedure ran on one retail badge. The record is
+at the end of this section.
 
 1. Rebuild the V1 package from the checkout you are rolling back to. It is not a stored artifact, so the UF2 comes from that build. Check its digest and its flash address range before you flash it:
 
@@ -312,8 +342,8 @@ rollback paragraph).
    sha256sum "$(nix build --no-link --print-out-paths .#tufty2350-v1-candidate)/zenibaos-v1-candidate.uf2"
    ```
 
-   The digest must be `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8`.
-   Check the UF2 address ranges before you flash. `docs/board-services.md` (section 3, step 2) states the rule for its board-test image: "The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries." The E10 block is the one exception. It lies outside that window and is expected. Its end is read as `binary end` from `nix develop -c picotool info -a` on the file. That rule is for the board-test image, not this one. The netnative audit runs `layout.py` on the V1 and netnative UF2s against the V1 table, and this page does not restate that rule. The address-range check of the rebuilt V1 UF2 was not run. The build and the digest check ran for this change. The flash did not.
+   The digest must be `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` on `main`, and `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` at the proof-of-concept commit `a7f2639`.
+   Check the UF2 address ranges before you flash. `docs/board-services.md` (section 3, step 2) states the rule for its board-test image: "The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries." The E10 block is the one exception. It lies outside that window and is expected. Its end is read as `binary end` from `nix develop -c picotool info -a` on the file. That rule is for the board-test image, not this one. The netnative audit runs `layout.py` on the V1 and netnative UF2s against the V1 table, and this page does not restate that rule. The address-range check of the rebuilt V1 UF2 was not run. The build and the digest check ran for N82. The flash ran later, on a badge, with image `4b10b217` (see below).
 2. Keep the user files. The native image uses the V1 partition table and the
    V1 volume offsets (the layout check), and it writes the saved network
    profile in the V1 format through the profile adapter. The parity check
@@ -323,12 +353,29 @@ rollback paragraph).
    explicit request"). Afterwards run the rollback drill: ordinary boot, profile loading, the original Minutely app, Settings,
    and USB recovery.
 
-Neither the drill nor the reflash has been run on a badge.
+On one retail Tufty 2350 between 21 and 23 December 2026, both volumes were backed
+up and verified against flash before each flashing session. Each time
+picotool reflashed the V1 image `4b10b217` and verified it, and the badge
+booted V1. On 21 December the original Wi-Fi settings, CA certificate and
+Minutely source were read back byte for byte. The drill's steps after the
+reflash of the RC test:
+
+| Step | Result |
+| --- | --- |
+| Ordinary boot | Pass |
+| Files on both volumes identical to the backup | Pass |
+| Profile loading, Minutely and Settings | Not checked separately |
+| USB disk mode and eject | Pass |
+
+The [H01 report](evidence/station-rc1-h01-report.md#rollback) has the details.
 
 ## Hardware gates
 
 - H01: retail V1 parity (same board and peers, paced foreground swap, two TLS
-  transfers, retry, trial, time, scan, flash save, Sleep, USB and GC). Open.
+  transfers, retry, trial, time, scan, flash save, Sleep, USB and GC). Run on
+  one retail badge. Every case passed on images `2a905dc8` and
+  `7ad1a19f`. Open on the proof-of-concept image. See the
+  [H01 report](evidence/station-rc1-h01-report.md).
 - H02: retail AP evidence (four physical clients, negotiated protected mode
   and open mode, DHCP renewal, unsupported-channel behavior, deliberate takeover
   of a transfer, clean release, crash and offline boot). Open.
@@ -337,4 +384,5 @@ Neither the drill nor the reflash has been run on a badge.
   fallback, slow peer, two outbound HTTPS transfers on LAN, multicast, power,
   recovery and GC). Open. Promotion (N83) needs it.
 
-Until these gates pass, no row above is hardware-verified.
+Until these gates pass, a row above is hardware-verified only where the H01
+report names it.
