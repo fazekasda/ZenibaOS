@@ -80,7 +80,7 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `grep HOTSPOT apps/ctf/worker.py` finds the place where the live rounds become available.
 
-`mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store of CTF05 does not. The worker makes no other mail call yet.
+`mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store of `tufty2350-ctf-badge` has had it since CTF06 ([mailbox](ctf-mailbox.md)). The worker makes no other mail call yet.
 
 ## Size and memory
 

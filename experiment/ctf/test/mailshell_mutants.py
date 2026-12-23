@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Defects that mailshell.py must catch (experiment/launcher/test/run.py
+# describes the format).
+P, Q = "zeniba_ctfstore.py", "zeniba_mailbox.py"
+MUTANTS = (
+    ("any package gets the mailbox", [(" or (p.pkg_id or \"\").lower() != package or \\\n", " or \\\n")],
+     "get no mailbox", P),
+    ("the package is judged by its name", [("(p.pkg_id or \"\").lower() != package",
+                                          "(p.label if package == \"citizen\" else p.pkg_id or \"\").lower() != package")], "get no mailbox", P),
+    ("the worker's slot counts too", [("    gen = cs.hand(sh, FG, PACKAGE, NAME, _hand, Mailbox)\n",
+                                       "    gen = cs.hand(sh, FG, PACKAGE, NAME, _hand, Mailbox)\n"
+                                       "    cs.hand(sh, cs.WORKER, PACKAGE, NAME, _other, Mailbox)\n"),
+                                      ("_hand = [0, 0, None]  #", "_other = [0, 0, None]\n_hand = [0, 0, None]  #")],
+     "get no mailbox", Q),
+    # mail_mutants.py removes the check in step(), which hides behind this one.
+    ("HOME does not lock at once", [("    sh.home = home\n", "")], "HOME and A in one poll", Q),
+    ("the unlock has no end", [("        if self._t is None or not 0 <= _diff(now, self._t) < OPEN_MS:\n", "        if self._t is None:\n"),
+                               (" or _diff(_ticks(), box._t) >= OPEN_MS):", "):")], "then it is locked", Q),
+    ("an ended instance stays unlocked until the next step", [("    sh.on(\"notice\", lambda n: expire(sh))\n    sh.on(\"step\", lambda: step(sh))\n    sh.add_screen",
+                                                              "    sh.on(\"step\", lambda: step(sh))\n    sh.add_screen")],
+     "a stop ends it", Q),
+    ("an ended instance stays unlocked", [("        _hand[2].lock()\n", "")], "quiesce() ends it", Q),
+    ("every instance shares one object", [("_hand, Mailbox)\n", "_hand, lambda: _one)\n"), ("_hand = [0, 0, None]  #", "_one = Mailbox()\n_hand = [0, 0, None]  #")],
+     "a new instance of Citizen starts locked", Q),
+    ("a page name may be a path", [("or c in \"-_.\" for c in s)", "or c in \"-_./\" for c in s)"), (" and s[0] != \".\" and", " and")],
+     "no page and no season is called '../mail/index'", P),
+    # the page
+    ("the old PIN is not asked for", [("                        self.stage = OLD if now[0] else NEW\n", "                        self.stage = NEW\n")],
+     "a change asks for the old PIN first", Q),
+    ("a wrong old PIN is good enough", [("            if r == 0:\n                self.stage = NEW\n", "            if r <= 0:\n                self.stage = NEW\n")],
+     "a wrong one goes no further", Q),
+    ("the second entry is not compared", [("            if pin == self.first:\n", "            if True:\n")], "a second entry that differs sets nothing", Q),
+    ("three presses are a PIN", [("            if len(self.pin) < PIN_MIN:\n                self.close()\n", "            if not self.pin:\n                self.close()\n")],
+     "C with three presses goes back", Q),
+    ("a ninth press is taken", [(" and len(self.pin) < PIN_MAX:", ":")], "a ninth press is not taken", Q),
+    ("the page shows the PIN", [("\"*\" * len(self.pin), ui.FOCUS", "self.pin, ui.FOCUS")], "the screen shows a star for each press and no PIN", Q),
+    ("the page does not count attempts", [("                r = _do(attempt, pin)\n",
+                                           "                p = cs.mailbox()[cs.PIN]\n                r = 0 if _hash(p[0], pin) == p[1] else -1\n")],
+     "two on the page lock both", Q),
+    ("the page keeps what was entered", [(" or sh.idle_ms() >= OPEN_MS):", "):")], "after 60 seconds without a press the page forgets it", Q),
+    ("a reset does not ask", [("                    self.stage = RESET\n", "                    self.finish(sh, \"reset\", reset, \"\")\n")], "a reset asks first", Q),
+    ("any button confirms the reset", [("            elif keys & 0x10:\n                self.finish(sh, \"reset\"", "            elif keys:\n                self.finish(sh, \"reset\"")],
+     "other buttons do nothing", Q),
+    ("a held button repeats on the page", [("    def __init__(self):\n        self.close()\n", "    repeat = 0x13\n\n    def __init__(self):\n        self.close()\n"),
+                                           ("            elif keys & 0x10:\n                if self.sel:\n", "            elif keys & 0x10:\n                if self.sel or sh.repeating:\n")],
+     "an A held from the page before does not confirm", Q),
+    ("a reset keeps the messages", [("        box = [1, box[cs.MIDS], [], old", "        box = [1, box[cs.MIDS], box[cs.MSGS], old")],
+     "A deletes the PIN and every message", Q),
+    ("a PIN is set over a damaged index", [("                    if now is None:\n                        self.text, self.good = \"Cannot read the PIN.\", False\n                    else:\n                        self.stage = OLD if now[0] else NEW\n",
+                                            "                    self.stage = OLD if now and now[0] else NEW\n")],
+     "and sets no PIN over it", Q),
+    ("the page logs the PIN", [("        self.close(text, True)\n", "        sh.log(\"inbox %s\" % self.first)\n        self.close(text, True)\n")],
+     "no log line has text", Q),
+)

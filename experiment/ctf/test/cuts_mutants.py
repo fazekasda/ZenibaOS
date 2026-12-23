@@ -16,8 +16,7 @@ MUTANTS = (
      [("    _write(SETTINGS_TMP, raw)\n", "    _remove(SETTINGS)\n    _write(SETTINGS_TMP, raw)\n")],
      "the next boot has a whole document", P),
     ("a record is removed before it is replaced",
-     [("    os.rename(SCORES_TMP, _score_file(name))\n",
-       "    _remove(_score_file(name))\n    os.rename(SCORES_TMP, _score_file(name))\n")],
+     [("    os.rename(tmp, path)\n", "    _remove(path)\n    os.rename(tmp, path)\n")],
      "the next boot has the old or the new record", P),
     ("an award is acknowledged before it is stored",
      [("    _commit(_store, name, rec)\n",
@@ -29,3 +28,7 @@ MUTANTS = (
        "        except OSError:\n            pass\n")],
      "a save that returned is kept", P),
 )
+
+# The line that ends a mutant's run at its first right failure (ctfkit.py).
+_TOP = "# SPDX-License-Identifier: Apache-2.0\n"
+MUTANTS = tuple((m[0], m[1] + [(_TOP, _TOP + "# must: " + m[2] + "\n")]) + m[2:] for m in MUTANTS)
