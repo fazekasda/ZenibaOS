@@ -23,7 +23,7 @@ The test image was an earlier build of the native network image (`tufty2350-netn
 | Storage | Works | A 16 MiB file. First boot wrote to flash 70 times and created the private volume. The second boot mounted the same contents and wrote nothing. |
 | Screen | Works with a small addition | The launcher and app list are readable in a screenshot. The picture comes out with x and y swapped. |
 | Buttons | Work from scripts | Presses opened the clock app, started the Minutely worker and returned Home. Live keyboard input was not tried. |
-| USB serial | Works through a small bridge script | `mpremote exec` ran on the V1 candidate, and a 20,000-byte file was copied to the badge and back unchanged. |
+| USB serial | Works through a small bridge script | `mpremote exec` ran on the V1 candidate, and a 20,000-byte file was copied to the emulated badge and back unchanged. |
 | USB disk | Missing | The firmware enters disk mode, but the emulator only probes the drive. Linux cannot mount it. This is the largest gap. |
 
 ### Changes to rp2350sim
@@ -35,7 +35,7 @@ The test image was an earlier build of the native network image (`tufty2350-netn
 | `FDEBUG.TXSTALL` is set again while a state machine is stalled | The display driver clears the bit and waits for it | 14 |
 | The `LAST` bit is kept when a USB packet arrives | Without it, a full 64-byte packet stops USB input | 1 |
 | The POWMAN disk mode flag survives a watchdog reset | Without it, a request for disk mode restarts into the launcher | 2 |
-| 8-bit parallel input for the ST7789 model | The project's panel is SPI only | about 25 |
+| 8-bit parallel input for the ST7789 model | rp2350sim's own ST7789 model is SPI only | about 25 |
 | Backlight and rear light PWM no longer ticks every cycle | Speed, see below | 3 |
 
 These are experiments that let the firmware proceed. Each one needs a proper version with a test.
@@ -101,7 +101,7 @@ Any emulator has to satisfy these, whichever base we choose:
 - **Public volume.** The firmware does not format a blank public FAT. It reports it as corrupt and opens recovery. The image builder must create it with 4,096-byte sectors at `0x300000`, for example with `mkfs.fat -F 12 -S 4096 -s 1 -f 1 -r 512 -n TUFTY`. A blank private volume is formatted on first boot.
 - **RTC bus.** The vendor startup code writes to the RTC with no timeout. I2C0 must finish each transfer even if no RTC answers.
 - **Button levels.** Button inputs must read high when idle. If they read low, C counts as held and the shell opens recovery.
-- **DMA access bit.** `ACCESSCTRL.DMA` must keep the value written to it. Otherwise every flash write returns busy.
+- **DMA access bit.** The DMA bit of `ACCESSCTRL.DMA` must read as zero after the firmware clears it. If it reads as one, every flash write returns busy.
 - **Resets.** Disk mode is a watchdog reset with a flag in POWMAN, so the flag has to survive that reset.
 - **Radio.** A missing radio does not affect boot unless a Wi-Fi profile is saved.
 - **RCP.** Our image contains no RCP instruction. Only the real boot ROM needs that coprocessor.

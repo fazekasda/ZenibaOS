@@ -28,7 +28,7 @@ These runs used rp2350sim `1caf801` with experimental patches, on an i7-12700H.
 | Recovery, C held at reset | The recovery screen appears. |
 | Python prompt on the V1 candidate | Works after Ctrl-C stops the shell. |
 | Disk mode | Failed at first: the badge restarted into the launcher. rp2350sim clears the POWMAN flag on a watchdog reset. With two added lines the firmware enters disk mode. |
-| `mpremote` through a pseudo-terminal | `exec` worked at once. `cp` hung, because any full 64-byte packet stopped USB input for good. rp2350sim drops the `LAST` bit that the firmware checks. After a one-line fix, a 20,000-byte file went to the badge and back unchanged. |
+| `mpremote` through a pseudo-terminal | `exec` worked at once. `cp` hung, because any full 64-byte packet stopped USB input for good. rp2350sim drops the `LAST` bit that the firmware checks. After a one-line fix, a 20,000-byte file went to the emulated badge and back unchanged. |
 | rp2350sim's own tests | `internal/rp2350` and `internal/devices` pass with these two fixes. |
 
 This leaves five register fixes, a display input and a PWM change. All are small. Not tried: the desktop window, the debugger port, Wi-Fi, `hwbench`, and mounting the drive in Linux.
@@ -41,10 +41,10 @@ This leaves five register fixes, a display input and a PWM change. All are small
 | --- | --- |
 | First boot, V1 candidate | Launcher reached. 10 virtual seconds took 34 s. |
 | First boot, native image | Launcher reached. 10 virtual seconds took 35 s. The new stack guard did not get in the way. |
-| Second boot, V1 candidate | Launcher, clock and HOME took 12 s in total. The rest of the 14 virtual seconds, with the launcher waiting, took 22 s more. |
+| Second boot, V1 candidate | 14 virtual seconds took 34 s. Boot, launcher, clock and HOME were done after the first 12 s. The launcher then waited for the rest. |
 
 - The launcher is now a paged grid of icons with a short bounce on selection. It draws more, so speed figures from before and after are not comparable.
-- The flash layout, `ci/` and the image names are unchanged. There is a third native image now, `tufty2350-ctf`. E05 does not cover it.
+- The flash layout, `ci/` and the names of the two images for E05 are unchanged. There are new images, `tufty2350-netnative-full` and `tufty2350-ctf`. E05 does not cover them.
 - `ui-preview` can serve as the reference for `clock-unset` and `recovery-gesture`. Its launcher screens show made-up packages, so E05 has to draw its own launcher reference with the same tools.
 - `ACCESSCTRL.DMA` has no model in rp2350sim. It reads as zero, which is what the firmware's flash check wants. A real image that forgot to write it would pass here and fail on a badge.
 
@@ -66,7 +66,7 @@ nix run .#sim ──> tools/sim/badgesim.py
                           └─ USB/IP server      disk mode (phase 2)
 ```
 
-**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. This differs from the research, which proposed a fork at once. The patches are small today, and this way the first gate needs no new repository. Move to a fork when phase 2 starts, because the USB/IP server is too large to review as a patch.
+**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. The patches are small today, and this way the first gate needs no new repository. Move to a fork when phase 2 starts, because the USB/IP server is too large to review as a patch.
 
 **Go stays out of the firmware.** The emulator is its own package. No firmware derivation depends on it, so image digests do not change. The locked nixpkgs has Go 1.27.4, and rp2350sim needs 1.27.3.
 
@@ -104,12 +104,12 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
 | E10 | M | Separate the USB controller from rp2350sim's built-in host, so that another host can drive it. | The existing USB tests pass through the new interface. |
-| E11 | L | Add a USB/IP server that listens on localhost only. The [prototype](emulator-research.md#usb-to-the-linux-host) is 168 lines of Python. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
+| E11 | L | Add a USB/IP server that listens on localhost only. The prototype behind the [research result](emulator-research.md#usb-to-the-linux-host) was 168 lines of Python and is not in this repository. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
 | E12 | M | Test disk mode in a NixOS virtual machine: mount, copy an app to the drive, eject, restart, start that app. Also pull the cable during a copy. | The test passes in CI, or runs on demand if the runners cannot do it. |
 
 Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. Until E12 is done, `mkflash.py` puts files into a stopped badge.
 
-### Phase 3: replace manual checks
+### Phase 3: more regression tests
 
 | Task | Size | Work |
 | --- | --- | --- |
@@ -122,10 +122,11 @@ First candidates for E13:
 
 | Steps | Subject |
 | --- | --- |
-| H4.02, H4.03, H4.06, H5.11 | Recovery, formatting the settings volume, safe start |
+| H4.02, H4.03, H5.11 | Recovery, formatting the settings volume, safe start |
+| H4.06 | Punctuation on the recovery screens |
 | H5.02, H5.05, H5.06, H5.07 | Boot apps, HOME, stopping a worker, deleting a package |
 | H5.10, H5.13 | A broken app returns to the launcher, the repaired app starts |
-| H8.02, H8.03, H8.04, H8.06 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.02 to H8.04 need E12. |
+| H8.2, H8.3, H8.4, H8.6 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.2 to H8.4 need E12. |
 
 An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
 
@@ -139,7 +140,7 @@ An emulator pass finds regressions early. It does not replace the recorded badge
 | E06, E07, E09 | E05 and the gate |
 | E08 | E06 |
 | E10, E11, E12 | E07, one after the other |
-| E13 | E05 for the first steps, E12 for the disk steps |
+| E13 | E05 and the gate for the first steps, E12 for the disk steps |
 | E14, E15, E16 | E09 |
 
 E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 change `flake.nix` by a few lines each, so conflicts with the kernel work stay small.
