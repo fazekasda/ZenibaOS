@@ -23,6 +23,7 @@ pkgs.runCommand "citizen-app-tests"
         ../../experiment/launcher/main.py
         ../../experiment/launcher/zeniba_shell.py
         ../../experiment/launcher/zeniba_ui.py
+        ../../experiment/launcher/zeniba_icons.py
         ../../experiment/launcher/test/shellkit.py
         ../../experiment/launcher/test/fake
         ../../experiment/packages/zeniba_packages.py

@@ -320,6 +320,7 @@ class Shell:
         self.reason = ""
         self.message = ""
         self.good = False  # message reports a success; say() sets both
+        self.moved = False  # the selection moved since say(): the grid drops it
         self.reason_good = False  # the same for reason, on the launcher
         self.items = []
         self.sel = 0
@@ -1371,6 +1372,7 @@ class Shell:
         the caller says it reports a success."""
         self.message = text
         self.good = good
+        self.moved = False
 
     def open_launcher(self, why="", good=False):
         """Opens the launcher with why it opened. good marks why as the
@@ -1489,9 +1491,11 @@ class Shell:
             self.text(ui.X, NAME_Y, ui.clip(">" + it.label, room), ui.TEXT)
             if tag:
                 self.text(ui.right_x(tag), NAME_Y, tag, ui.SOFT)
-        end = ui.message(self, self.message, self.good, 3, ui.KEYS_Y - 1)
+        # A message is about the entry it was said on. The panel keeps it.
+        message = "" if self.moved else self.message
+        end = ui.message(self, message, self.good, 3, ui.KEYS_Y - 1)
         if n:
-            self.draw_note(self.items[self.sel], end)
+            self.draw_note(self.items[self.sel], message, end)
             ui.keys(self, self.launcher_keys(self.items[self.sel]))
         self.present()
 
@@ -1511,7 +1515,7 @@ class Shell:
         if p is not None and p.status() != "ok":
             zeniba_icons.draw(self, zeniba_icons.warning(), x + 3, y + 2)
 
-    def draw_note(self, item, end):
+    def draw_note(self, item, message, end):
         """Below the name and above end: why the selected package cannot
         run, else why the launcher opened and why no worker runs, else the
         selected entry's detail."""
@@ -1528,7 +1532,7 @@ class Shell:
         if self.reason and self.reason != HOME_REASON:
             y = ui.paragraph(self, y, self.reason, ui.KEY, lines)
         left = (end - y) // ui.LINE
-        if left and self.worker_note and not self.wk_gen and self.worker_note not in self.message:
+        if left and self.worker_note and not self.wk_gen and self.worker_note not in message:
             y = ui.paragraph(self, y, "Worker: " + self.worker_note, rows=left)
         if y == NOTE_Y:
             ui.paragraph(self, y, self.detail(item), rows=min(2, lines))
@@ -1584,8 +1588,10 @@ class Shell:
         n = len(self.items)
         if keys & UP:
             self.sel = self.lsel = (self.sel - 1) % n
+            self.moved = True
         elif keys & DOWN:
             self.sel = self.lsel = (self.sel + 1) % n
+            self.moved = True
         elif keys & C:
             self.scan()
         elif keys & (A | B):

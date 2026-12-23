@@ -264,6 +264,9 @@ def case_launcher():
         press(sh, DOWN, 1)
         if faults(shown()) or not picked():
             break
+    # Moving put the message away; a new one shows beside the notices.
+    sh.say("cannot register: OSError(19, 'a driver message that goes on and on and on')")
+    redraw(sh)
     grid_screen("launcher-crowded")
     check([s for s in texts() if s.endswith("..")], "text that was cut says so")
     press(sh, HOME)
@@ -757,7 +760,7 @@ def case_files():
     goto(b"combo")
     press(sh, B)
     press(sh, A)
-    list_screen("launcher-deleted")
+    grid_screen("launcher-deleted")
     check(band(RAIL) == "Deleted combo" and not band(DANGER), "deleted (%r)" % (texts(),))
     h.down()
 
@@ -845,7 +848,7 @@ def case_format():
     check(sh.mode == "recovery" and band(DANGER).startswith("App volume format failed:") and not band(RAIL),
           "a failed app volume format is an error in recovery (%r %r)" % (sh.mode, texts()))
     erase(sh, "Format the app volume")
-    list_screen("format-apps-done")
+    grid_screen("format-apps-done")
     check(sh.mode == "launcher" and band(RAIL).startswith("Formatted.") and not band(DANGER),
           "a good one is a result on the launcher, with no error left (%r %r)" % (sh.mode, texts()))
     press(sh, DOWN)
@@ -874,7 +877,7 @@ def case_format():
     check(sh.mode == "recovery" and band(DANGER).startswith("Settings format failed:") and not band(RAIL),
           "a failed settings format is an error and claims nothing (%r %r)" % (sh.mode, texts()))
     erase(sh, "Format settings volume")
-    list_screen("format-settings-done")
+    grid_screen("format-settings-done")
     check(sh.mode == "launcher" and band(RAIL) == "Boot apps and preferences erased. Apps kept." and not band(DANGER),
           "a good one is a result on the launcher that names the preferences (%r %r)" % (sh.mode, texts()))
     h.down()

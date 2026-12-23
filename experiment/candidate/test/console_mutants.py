@@ -34,7 +34,7 @@ MUTANTS = (
      "B is dim and says BUSY",
      "zeniba_shell.py"),
     ("a started worker reported as an error",
-     [("self.good, 3, ui.KEYS_Y - 1)", "False, 3, ui.KEYS_Y - 1)")],
+     [("message, self.good, 3, ui.KEYS_Y - 1)", "message, False, 3, ui.KEYS_Y - 1)")],
      "reported as a result",
      "zeniba_shell.py"),
     ("notices push the list off the panel",
