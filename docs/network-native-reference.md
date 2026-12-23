@@ -343,7 +343,7 @@ at the end of this section.
    sha256sum "$(nix build --no-link --print-out-paths .#tufty2350-v1-candidate)/zenibaos-v1-candidate.uf2"
    ```
 
-   The digest must be `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8` on `main`, and `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` at the proof-of-concept commit `a7f2639`.
+   The [qualified rollback](v1-qualification.md#qualified-rollback) comes from revision `da31188d` and has digest `e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b`. The current checkout builds its own candidate. The proof-of-concept commit `a7f2639` builds rollback image `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
    Check the UF2 address ranges before you flash. `docs/board-services.md` (section 3, step 2) states the rule for its board-test image: "The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries." The E10 block is the one exception. It lies outside that window and is expected. Its end is read as `binary end` from `nix develop -c picotool info -a` on the file. That rule is for the board-test image, not this one. The netnative audit runs `layout.py` on the V1 and netnative UF2s against the V1 table, and this page does not restate that rule. The address-range check of the rebuilt V1 UF2 was not run. The build and the digest check ran for N82. The flash ran later, on a badge, with image `4b10b217` (see below).
 2. Keep the user files. The native image uses the V1 partition table and the
    V1 volume offsets (the layout check), and it writes the saved network

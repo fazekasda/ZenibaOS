@@ -12,7 +12,8 @@ Manual checks, other desktop hosts, battery measurements and repeat runs of earl
 
 The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Session 3 used two builds. The 11 December image remains here for comparison.
 
-- **the current build** below with launcher resume
+- **the current build** below with K09 shell polling
+- **the qualified rollback** below with the GH01 launcher icon grid
 - **the HF15 candidate** `26ea7b5e…`, used for the targeted boot and Wi-Fi recheck
 - **the pre-HF15 candidate** `316c8dbd…`, used for the [session 3 P08 runs](evidence/v1-hw-session-3.md)
 - **the bench image of 11 December 2026**, which sessions 1 and 2 ran. Its table further down is historical and its digest no longer comes out of the current sources.
@@ -26,11 +27,15 @@ nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
 grep 'image sha256' v1-audit/report.txt
 ```
 
-The digest `sha256sum` prints and the one the audit records must match each other and the current build's row. A different digest means different sources: name the commit with the digest wherever you record it.
+The digest `sha256sum` prints and the one the audit records must match each other. Record the source commit with each image digest.
 
 ### Current build
 
-The current candidate adds direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on this image. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place. The build below also freezes the launcher icons of [GH01](launcher-icons.md) and was rebuilt for it. No badge has run it: the automated run used the build before GH01, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+The K09 candidate polls the network during shell waits and retries incomplete shutdown on a later stop request. Its UF2 SHA-256 is `6d380a7250bce0ce20c0a4c717556b1bbe495114cb1cbb35e7f49cff49077a5e`. Verification used host fixtures and the built image.
+
+### Qualified rollback
+
+The `v1-rollback` flake input pins revision `da31188d8f82469a1fda533c22a9d7b61d434ce2` and its build inputs. `nix build .#checks.x86_64-linux.tufty2350-v1-rollback` rebuilds and checks that revision's UF2 against the digest below. The earlier [automated Home and resume run](evidence/v1-automated-resume.md) used the build before [GH01](launcher-icons.md), UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
 
 | Item | Value |
 | --- | --- |

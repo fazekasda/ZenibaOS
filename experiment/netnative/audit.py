@@ -133,9 +133,9 @@ import struct
 import subprocess
 import sys
 
-# The current-build table of docs/v1-qualification.md records this UF2
-# digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"
+# The qualified rollback in docs/v1-qualification.md comes from da31188d,
+# pinned by the v1-rollback flake input.
+ROLLBACK_UF2_SHA256 = "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -570,13 +570,19 @@ def module_checks(tag, elf, nn_frozen, cand_frozen):
 
 
 def digest_checks(cand_sha, nn_sha):
-    """The V1 rollback digest and distinct native digest as triples."""
+    """Keep the native image distinct from the current and rollback V1 images."""
     return [
-        (cand_sha == V1_UF2_SHA256,
-         "candidate UF2 digest matches docs/v1-qualification.md", cand_sha),
         (nn_sha != cand_sha,
-         "netnative UF2 digest differs from the V1 digest", nn_sha),
+         "netnative UF2 digest differs from the current candidate digest", nn_sha),
+        (nn_sha != ROLLBACK_UF2_SHA256,
+         "netnative UF2 digest differs from the qualified rollback digest", nn_sha),
     ]
+
+
+def rollback_digest_check(digest):
+    return (digest == ROLLBACK_UF2_SHA256,
+            "rollback UF2 digest matches docs/v1-qualification.md",
+            f"measured {digest}, pinned {ROLLBACK_UF2_SHA256}")
 
 
 def binary_info_string(elf, wanted_id):
@@ -1801,7 +1807,9 @@ def main():
     p.add_argument("--image", type=pathlib.Path,
                    help="the netnative image derivation")
     p.add_argument("--candidate", type=pathlib.Path,
-                   help="the V1 candidate image derivation")
+                   help="the current V1 candidate image derivation")
+    p.add_argument("--rollback-uf2", type=pathlib.Path,
+                   help="verify the qualified V1 rollback UF2")
     p.add_argument("--source", type=pathlib.Path,
                    help="the netnative image's source tree")
     p.add_argument("--candidate-source", type=pathlib.Path,
@@ -1844,6 +1852,11 @@ def main():
     p.add_argument("--lwip-options", type=pathlib.Path,
                    help="ctf/znet_ctf_lwip.h, which the --ctf image includes in its lwipopts.h")
     args = p.parse_args()
+
+    if args.rollback_uf2 is not None:
+        ok, label, detail = rollback_digest_check(sha256(args.rollback_uf2))
+        print(f"{'ok' if ok else 'FAIL':4}  {label}  {detail}")
+        return int(not ok)
 
     if args.full:
         for name in ("full_image", "image", "candidate", "source", "layout", "layout_header", "out"):
