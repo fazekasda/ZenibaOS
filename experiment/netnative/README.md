@@ -621,8 +621,13 @@ covers the service restart transition with its mutant.
 `netnative-service-host-tests` runs the production service on the pinned
 unix port against DHCP and DNS test peers and a RAM FAT volume, proving the
 service's station, resolver, lwIP and Mbed TLS path up to the published up
-link and clean shutdown. Nothing yet runs the native service against a
-radio; that is hardware evidence.
+link and clean shutdown. `netnative-service-workflow` also calls every
+state-changing `zeniba_netsvc` entry from a foreground app and a worker,
+which must raise `RuntimeError`, and checks that the service reads the trust
+anchor under the files lock
+([who may call the service](../../docs/network-native-reference.md#who-may-call-the-service)).
+Nothing yet runs the native service against a radio; that is hardware
+evidence.
 
 
 ## N46 parity and expected differences

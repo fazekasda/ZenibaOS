@@ -82,9 +82,9 @@
      zwn_init(&settings_rules);
  }
  
-@@ -1162,6 +1178,7 @@
- static mp_obj_t sv_instance_stopped(mp_obj_t self, mp_obj_t slot, mp_obj_t generation) {
+@@ -1175,6 +1191,7 @@ static mp_obj_t sv_instance_stopped(mp_obj_t self, mp_obj_t slot, mp_obj_t generation) {
      (void)self;
+     require_system();
      znlg_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
 +    znht_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
      return mp_const_none;

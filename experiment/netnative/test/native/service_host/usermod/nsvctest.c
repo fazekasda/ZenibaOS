@@ -77,6 +77,7 @@
 #include "zeniba_net_cover.h"
 #include "zeniba_net_life.h"
 #include "zeniba_net_service.h"
+#include "zeniba_relay.h"
 #include "znc_fake_hw.h"
 #include "zeniba_ops.h"
 #include "zeniba_supervisor.h"
@@ -200,8 +201,10 @@ void znsvc_core_locked(void) {
 }
 
 #ifndef ZNSVC_CHIP
+// `_nsvctest.set_core` moves the thread; every other port stays on core 0.
+static int test_core;
 int get_core_num(void) {
-    return 0;
+    return test_core;
 }
 #endif
 
@@ -242,6 +245,57 @@ void zi_port_bound(uint8_t *slot, uint32_t *generation) {
     *generation = wf_bound_generation;
 }
 #endif // ZNSVC_CHIP
+
+// What the service asks of the runtime (zeniba_loader.h, zeniba_relay.h). The
+// workflow port takes the first three from zeniba_loader.c's test binding.
+#ifndef ZSVC_WORKFLOW
+int zl_port_current_slot(void) {
+#ifdef ZNSVC_CHIP
+    // The access point test keeps its app entered while it plays the shell.
+    return -1;
+#else
+    return wf_bound ? wf_bound_slot : -1;
+#endif
+}
+
+void zl_port_files_lock(void) {
+}
+
+void zl_port_files_unlock(void) {
+}
+#endif
+
+bool zr_worker_ready(void) {
+    return true;
+}
+
+#ifdef ZSVC_WORKFLOW
+// zns_tls_start() reads the trust anchor under the files lock. The linker wraps
+// count the anchor loads and those made with the lock held.
+void __real_zl_port_files_lock(void);
+void __real_zl_port_files_unlock(void);
+zt_result_t __real_zt_load(zt_anchor_t *a);
+static uint32_t files_depth, trust_loads, trust_loads_locked;
+
+void __wrap_zl_port_files_lock(void);
+void __wrap_zl_port_files_lock(void) {
+    __real_zl_port_files_lock();
+    files_depth++;
+}
+
+void __wrap_zl_port_files_unlock(void);
+void __wrap_zl_port_files_unlock(void) {
+    files_depth--;
+    __real_zl_port_files_unlock();
+}
+
+zt_result_t __wrap_zt_load(zt_anchor_t *a);
+zt_result_t __wrap_zt_load(zt_anchor_t *a) {
+    trust_loads++;
+    trust_loads_locked += files_depth != 0;
+    return __real_zt_load(a);
+}
+#endif
 
 mp_obj_t *zi_port_roots(uint8_t slot) {
     return &MP_STATE_VM(nsvctest_roots)[slot * ZO_PER_SLOT];
@@ -1969,6 +2023,21 @@ static mp_obj_t t_cleanup(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(t_cleanup_obj, t_cleanup);
 #endif // ZSVC_WORKFLOW
 
+#ifdef ZSVC_WORKFLOW
+static mp_obj_t t_set_core(mp_obj_t core_in) {
+    test_core = (int)mp_obj_get_int(core_in);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_set_core_obj, t_set_core);
+
+// (anchor loads of the service, those made under the files lock)
+static mp_obj_t t_trust_loads(void) {
+    mp_obj_t items[2] = {int_u(trust_loads), int_u(trust_loads_locked)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_trust_loads_obj, t_trust_loads);
+#endif
+
 // Link faults for the scan adapter, as the driver and lwIP leave them after a
 // link event. Nothing advances the clock here, so the service does not react
 // until the test polls it. Modes:
@@ -2093,6 +2162,8 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_peer_stop), MP_ROM_PTR(&t_peer_stop_obj)},
     {MP_ROM_QSTR(MP_QSTR_peer_sha256), MP_ROM_PTR(&t_peer_sha256_obj)},
     {MP_ROM_QSTR(MP_QSTR_cleanup), MP_ROM_PTR(&t_cleanup_obj)},
+    {MP_ROM_QSTR(MP_QSTR_set_core), MP_ROM_PTR(&t_set_core_obj)},
+    {MP_ROM_QSTR(MP_QSTR_trust_loads), MP_ROM_PTR(&t_trust_loads_obj)},
 #endif
 };
 static MP_DEFINE_CONST_DICT(t_globals, t_globals_table);

@@ -63,6 +63,12 @@ void mp_thread_mutex_lock(mp_thread_mutex_t *m, int wait) { (void)m;(void)wait; 
 void mp_thread_mutex_unlock(mp_thread_mutex_t *m) { (void)m; }
 int get_core_num(void) { return 0; }
 
+/* the runtime the service asks (zeniba_loader.h, zeniba_relay.h) */
+int zl_port_current_slot(void) { return -1; }
+void zl_port_files_lock(void) {}
+void zl_port_files_unlock(void) {}
+bool zr_worker_ready(void) { return false; }
+
 /* clock controlled by the test */
 uint32_t fake_now_ms = 1000;
 uint32_t mp_hal_ticks_ms(void) { return fake_now_ms; }

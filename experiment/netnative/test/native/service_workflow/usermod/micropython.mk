@@ -63,5 +63,7 @@ CFLAGS_USERMOD += -I$(ZSVC_FW)/usbdisk -I$(ZSVC_FW)/storage
 CFLAGS_USERMOD += -I$(ZSVC_CYW43_DIR)/src -I$(ZSVC_LWIP_DIR)/src/include
 CFLAGS_USERMOD += -I$(ZSVC_MPY)/ports/rp2/mbedtls -I$(ZSVC_MBED)/include -I$(ZSVC_MBED)/library
 CFLAGS_USERMOD += -DMBEDTLS_CONFIG_FILE='"mbedtls_config_port.h"' -DZWN_NETERROR_FROM_LEGACY
+# nsvctest.c observes the files lock around the trust anchor read.
+LDFLAGS_USERMOD += -Wl,--wrap=zt_load -Wl,--wrap=zl_port_files_lock -Wl,--wrap=zl_port_files_unlock
 LDFLAGS_USERMOD += $(ZSVC_RUST_LIB) $(ZSVC_LWIP_LIB) $(ZSVC_MBED_LIB)
 LDFLAGS_USERMOD += -lpthread -ldl -lm -lrt -lutil -lgcc_s

@@ -143,6 +143,33 @@ The bench run of this image on one retail badge is in the
 [H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
 Sleep and USB disk mode each rebooted after about 12 s and were reported once.
 
+## Who may call the service
+
+Every app can import `zeniba_netsvc`, and the module has one service object.
+So these calls raise `RuntimeError("system code only")` unless they run on
+core 0 with no app instance bound:
+
+- `start`, `attach_volume`, `detach_volume`;
+- `Service.poll`, `shutdown`, `instance_stopped`, `time_wait_ms`,
+  `query_time`.
+
+The shell, its Settings pages and the volume owner run that way. A foreground
+app and a worker do not. The REPL runs that way too.
+
+`shutdown_hang`, `LINK_NAMES`, `Service.link` and `Service.power_save` only
+read and stay open to apps. Apps use `znet` and the `zeniba_net` facade for
+the network.
+
+This keeps an app's mistake away from the other apps. It is not a security
+boundary ([instance-loader.md](instance-loader.md)). A callback that an app
+registers with the scheduler, a timer or an interrupt runs with no instance
+bound, so the check lets it through.
+
+The service reads `/system/ca.der` on core 0 under the loader's files lock,
+because a worker on core 1 reads the same FAT volume for its imports and
+assets. Other core 0 reads of `/system`, by the shell and the Settings pages,
+do not take that lock.
+
 ## Compatibility matrix
 
 "Candidate" is `tufty2350-netnative`. "Full" is `tufty2350-netnative-full`. "Yes"

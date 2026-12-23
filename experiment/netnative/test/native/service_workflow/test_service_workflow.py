@@ -22,6 +22,7 @@ import sys
 
 from shellkit import (A, DOWN, FG, HOME, RUNNING, WK, board, check, h, shell, volume, z)
 import _nsvctest as n
+import _zpvtest as zp
 sys.modules["_nsvctest"] = n
 
 SRC, FAKES, HARNESS, FIXTURES, ROOT = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
@@ -35,8 +36,17 @@ EXPECT_REQ = (b"GET /paced/native-001 HTTP/1.1\r\nHost: tls.test\r\n"
 SSID = "lab-net"
 KEY = "synthetic-key-1"
 WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
-OTHER = b'''import _zeniba_board as b
+OTHER = b'''import _zeniba as z
+import _zeniba_board as b
+import zeniba_netsvc as netsvc
 OUT = [0]
+PROBE = [None]
+
+
+def tick(ctx, h):
+    f, PROBE[0] = PROBE[0], None
+    if f is not None:
+        f(netsvc)
 
 
 def start(ctx):
@@ -44,6 +54,7 @@ def start(ctx):
     b.text(4, 50, "OTHER", 2, 0xFFFF)
     b.present()
     OUT[0] += 1
+    z.after(100, tick, 100)
 
 
 def on_event(ctx, kind, arg):
@@ -296,6 +307,102 @@ check(st[P_ACCEPTED] == 1 and st[P0_GETS] == 1 and st[P1_GETS] == 0,
 check(len(wmod.STARTS) == 1 and wmod.LATEST["seq"] == 1,
       "Minutely started no second fetch")
 check(z.occupant(WK) == wk_gen, "the worker generation stayed the same throughout")
+
+# ---- only system code controls the service (kernel task K05) ----------------
+
+# Every entry that changes the service or hands it out. An app can reach
+# `zeniba_netsvc`, and here it holds the shell's service object too.
+refusals = {}
+
+
+def attempt(netsvc, out):
+    svc = sh.svc
+    before = (n.stats(), n.published(), n.runtime()[5], n.running(), zp.attached())
+    for name, call in (
+        ("start", lambda: netsvc.start(None)),
+        ("attach_volume", lambda: netsvc.attach_volume(object())),
+        ("poll", svc.poll),
+        ("instance_stopped", lambda: svc.instance_stopped(WK, wk_gen)),
+        ("time_wait_ms", svc.time_wait_ms),
+        ("query_time", lambda: svc.query_time("tls.test")),
+        ("detach_volume", netsvc.detach_volume),
+        ("shutdown", svc.shutdown),
+        ("Service.shutdown", lambda: type(svc).shutdown(svc)),
+    ):
+        try:
+            call()
+            out[name] = "ran"
+        except Exception as e:  # noqa: BLE001 - the report names what was raised
+            out[name] = "%s: %s" % (type(e).__name__, e)
+    out["unchanged"] = before == (n.stats(), n.published(), n.runtime()[5], n.running(), zp.attached())
+    out["read"] = (netsvc.shutdown_hang(), netsvc.LINK_NAMES[svc.link])
+
+
+def check_refused(who, out):
+    for name in ("start", "attach_volume", "poll", "instance_stopped", "time_wait_ms",
+                 "query_time", "detach_volume", "shutdown", "Service.shutdown"):
+        check(out.get(name) == "RuntimeError: system code only",
+              "%s: %s raises RuntimeError (%s)" % (who, name, out.get(name)))
+    check(out.get("unchanged"), "%s: the service state is unchanged" % who)
+    check(out.get("read") == (None, "up"), "%s: the read-only names still answer" % who)
+
+
+# The foreground app, from its own timer callback.
+fg_out = {}
+z.modules(FG)["main"].PROBE[0] = lambda netsvc: attempt(netsvc, fg_out)
+for _ in range(400):
+    wire_step(sh)
+    if "read" in fg_out:
+        break
+check_refused("foreground app", fg_out)
+
+# The worker, from Minutely's tick. Its fetch() is a global of the worker, so
+# the probe takes its place.
+wk_out = {}
+
+
+def worker_attempt():
+    if "read" not in wk_out:
+        import zeniba_netsvc
+
+        attempt(zeniba_netsvc, wk_out)
+
+
+wmod.fetch = worker_attempt
+for _ in range(1500):
+    wire_step(sh)
+    if "read" in wk_out:
+        break
+check_refused("worker", wk_out)
+
+# Core 1 with no instance bound is refused too.
+n.set_core(1)
+for name, call in (("start", lambda: native_svc.start(None)), ("poll", sh.svc.poll),
+                   ("shutdown", sh.svc.shutdown), ("detach_volume", native_svc.detach_volume)):
+    try:
+        call()
+        out = "ran"
+    except RuntimeError as e:
+        out = str(e)
+    check(out == "system code only", "core 1: %s is refused (%s)" % (name, out))
+n.set_core(0)
+check(n.running() is True and zp.attached() is True and n.stats()[2] == 0,
+      "nothing stopped the service or detached the volume")
+
+# The shell's own calls go through: it polls on every step, and the Settings
+# Date & time page reads the wait and starts a query.
+steps = n.stats()[0]
+wire_step(sh)
+check(n.stats()[0] == steps + 1, "the shell's poll still steps the service")
+check(isinstance(sh.svc.time_wait_ms(), int), "system code reads the time wait")
+query = sh.svc.query_time("tls.test")
+check(query is not None, "system code starts a time query")
+query.cancel()
+
+# The trust anchor is on /system, which core 1 reads under the files lock.
+loads, locked = n.trust_loads()
+check(loads >= 1 and locked == loads,
+      "the trust anchor is read under the files lock (%d of %d loads)" % (locked, loads))
 
 # ---- clean shutdown ---------------------------------------------------------
 
