@@ -628,6 +628,12 @@ CMAKE
     "zeniba_s02.py"
     "zeniba_net_cases.py"
     "zeniba_net_experiment.py"
+    # K02: bench modules of P04, P05 and P08. No shipped path imports them.
+    # They made room in the firmware partition.
+    "zeniba_experiment.py"
+    "zeniba_p05.py"
+    "zeniba_p08_apps.py"
+    "zeniba_p08_trace.py"
   ];
 
   image = renamed.overrideAttrs (old: {
@@ -925,12 +931,6 @@ CMAKE
     "common/secrets.py"
     "common/wifi.py"
     "python/hardware_test.py"
-    # Bench experiments of P04, P05 and P08. The driver of the last one is
-    # gone from the native images already.
-    "zeniba/zeniba_experiment.py"
-    "zeniba/zeniba_p05.py"
-    "zeniba/zeniba_p08_apps.py"
-    "zeniba/zeniba_p08_trace.py"
   ];
   # The manifest without micropython-lib and asyncio.
   ctfManifest = pkgs.writeText "manifest.py" ''

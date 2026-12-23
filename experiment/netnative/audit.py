@@ -179,6 +179,8 @@ FROZEN_ADDED = ()
 FROZEN_REMOVED = (
     "zeniba_net.py", "zeniba_net_device.py", "zeniba_netapi.py", "zeniba_wifi.py", "zeniba_wifiscan.py",
     "zeniba_p08.py", "zeniba_s02.py", "zeniba_net_cases.py", "zeniba_net_experiment.py",
+    # K02: bench modules that no shipped path imports.
+    "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )
 # Native replacements the built ELF must carry. Each name is a module the
 # image's frozen Python imports or injects: the module object symbols and
@@ -1339,9 +1341,12 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # (firmware/runtime/zeniba_net_cover.c, zeniba_cyw43_hook.c), which both
 # images link: firmware use +1,328 bytes, static SRAM +40 bytes (the cover's
 # state, with the two guest scratch words it saves), GC heap -40 bytes.
+# Remeasured for the launcher icon grid (GH03: the bounce and the icon cache
+# added 920 bytes after its pins were taken) and for K02, which removed the
+# four bench modules: firmware use -44,792 bytes.
 FULL_PINS = {
-    "firmware_use": 1918232,
-    "free": 178920,
+    "firmware_use": 1874360,
+    "free": 222792,
     "static_sram": 419756,
     "gc_heap": 92240,
     "ws_static": 35370,
@@ -1587,11 +1592,12 @@ CTF_ABSENT_PREFIXES = (
     ("WLAN alias", ("znw_",)),
 )
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
-# The upstream measurement of CTF19, taken without GH03's launcher icon grid:
-# firmware_use and free are to be measured again on the combined image.
+# Measured on the image of CTF19 with the launcher icon grid (GH03), which adds
+# 7,140 bytes. K02 changes nothing here: this image already left the bench
+# modules out.
 CTF_PINS = {
-    "firmware_use": 1647040,
-    "free": 450112,
+    "firmware_use": 1654180,
+    "free": 442972,
     "static_sram": 365024,
     "gc_heap": 146972,
     "http_static": 43888,
@@ -1622,8 +1628,6 @@ CTF_UNFROZEN = (
     "qwstpad.py", "screenshot.py", "secrets.py", "wifi.py", "badgeware/__init__.py",
     "badgeware/badge.py", "badgeware/filesystem.py", "badgeware/math.py", "badgeware/memory.py",
     "badgeware/rtc.py", "badgeware/state.py", "badgeware/text.py",
-    # bench experiments
-    "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )
 # The CTF's own frozen modules (CTF19): the store and the mailbox.
 CTF_FROZEN = ("zeniba_ctfstore.py", "zeniba_mailbox.py")
