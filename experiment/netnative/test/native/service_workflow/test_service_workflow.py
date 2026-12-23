@@ -404,6 +404,52 @@ loads, locked = n.trust_loads()
 check(loads >= 1 and locked == loads,
       "the trust anchor is read under the files lock (%d of %d loads)" % (locked, loads))
 
+# ---- a stop ends a transfer that is on the wire (kernel task K04) ------------
+
+# The stopped owner's only transfer sits in the second slot, with the first one
+# free, which is where a stop used to miss it. The service host test covers a
+# transfer that never left `open`; only this port has a TLS peer.
+for _ in range(3000):
+    wire_step(sh)
+    snap = n.published()
+    if sh.svc.link == LINK_UP and snap is not None and (snap[2] & HAS_ADDRESS):
+        break
+check(sh.svc.link == LINK_UP and n.runtime()[6] == 0, "the link is up and no transfer is held")
+
+
+def stop_while(stage, reached):
+    n.peer_stop()
+    n.peer_start(FIXTURES + "/good.der", FIXTURES + "/good.key", FIXTURES + "/body.bin", 128)
+    opened = []
+
+    def open_two():
+        if not opened:
+            import zeniba_net
+
+            first = zeniba_net.open(URL)
+            opened.append(zeniba_net.open(URL))
+            first.close()
+
+    wmod.fetch = open_two
+    for _ in range(3000):
+        wire_step(sh)
+        if opened and reached(n.peer_state()):
+            break
+    st = n.peer_state()
+    check(opened and reached(st) and n.runtime()[5] == 1 and n.runtime()[6] == 1,
+          "%s: the worker's one transfer is on the wire" % stage)
+    sh.svc.instance_stopped(WK, wk_gen)
+    check(n.runtime()[5] == 0 and n.runtime()[6] == 0, "%s: the stop of its owner ends it" % stage)
+    for _ in range(400):
+        wire_step(sh)
+    st = n.peer_state()
+    check(st[P_ACCEPTED] == 1 and (not st[P0_ACTIVE] or st[P0_BROKEN]),
+          "%s: the peer lost the connection" % stage)
+
+
+stop_while("TLS handshake", lambda st: st[P_ACCEPTED] == 1 and not st[P0_READY])
+stop_while("receiving", lambda st: st[P0_RESPONDED] and 0 < st[P0_OFF] < st[P0_LEN])
+
 # ---- clean shutdown ---------------------------------------------------------
 
 check(sh.stop_guests() is True, "sh.stop_guests stopped both slots and shut the service down")

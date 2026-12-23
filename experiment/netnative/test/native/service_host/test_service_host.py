@@ -140,7 +140,8 @@ check(held() == 1 and not other.closed, "stopping one owner leaves the other's t
 svc.instance_stopped(1, 22)
 check(held() == 0, "and the other owner's stop ends it")
 
-# Another owner in the second slot, the first slot empty.
+# Another owner in the second slot, the first slot empty. A regression guard:
+# the old code passed this one too.
 mine = opened(0, 13, "gone.test")
 other = opened(1, 23, "other.test")
 mine.close()
