@@ -27,7 +27,7 @@ def fits(name):
     return True
 
 
-def card(b, name, topic, frame):
+def card(b, name, topic, frame, key):
     b.fill(0, 0, 160, 120, 0)
     b.text(0, 0, "CARD", 1, 1)
 
