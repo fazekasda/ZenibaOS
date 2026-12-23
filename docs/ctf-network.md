@@ -50,7 +50,7 @@ SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
 network](ctf-radio.md#memory-of-the-network).
 
 The image names itself `Pimoroni Tufty 2350 (ZenibaOS CTF)`, version
-`bw-1.29.0-gc-zenibaos-ctf`, and its files are `zenibaos-ctf.*`. The V1
+`bw-1.29.0-gc-zenibaos-ctf-20261223.1`, and its files are `zenibaos-ctf.*`. The V1
 candidate, the networking candidate and the full image keep the digests in
 [network-native-reference.md](network-native-reference.md#images).
 

@@ -505,11 +505,13 @@ class CommandTest(unittest.TestCase):
 
     def test_wrong_image(self):
         driver = mock.Mock()
-        for name in ("zenibaos-v1", "zenibaos-ctf-badge", "zenibaos-ctf-badge on 2026-12-23"):
+        for name in ("zenibaos-v1", "zenibaos-ctf-badge", "zenibaos-ctf-badge on 2026-12-23",
+                     "zenibaos-ctf-2026", "zenibaos-ctf-20261223.1-badge"):
             driver.link.run.return_value = 'ID ["bw-1.29.0-gc-%s", "Tufty"]\n' % name
             with self.assertRaises(ctfbench.Refused, msg=name):
                 ctfbench.identity(driver, ctfbench.VERSION_TAG)
-        for name in ("zenibaos-ctf", "zenibaos-ctf on 2026-12-23"):
+        for name in ("zenibaos-ctf", "zenibaos-ctf on 2026-12-23",
+                     "bw-1.29.0-gc-zenibaos-ctf-20261223.1 on 2026-12-23"):
             driver.link.run.return_value = 'ID ["bw-1.29.0-gc-%s", "Tufty"]\n' % name
             ctfbench.identity(driver, ctfbench.VERSION_TAG)
 

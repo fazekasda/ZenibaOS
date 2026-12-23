@@ -4,7 +4,7 @@
 
 ## What it needs
 
-- A badge with the image `tufty2350-ctf` (its version is `zenibaos-ctf`, not `zenibaos-ctf-badge`) that has the radio and web tasks (CTF12, CTF19, CTF14), and the CTF packages with the page installed.
+- A badge with the image `tufty2350-ctf` (its version is `zenibaos-ctf` with a release date, such as `zenibaos-ctf-20261223.1`, not `zenibaos-ctf-badge`) that has the radio and web tasks (CTF12, CTF19, CTF14), and the CTF packages with the page installed.
 - No saved Wi-Fi network on the badge: `wifi.json` renamed as in [Install and play](ctf-install.md#back-up). The game needs none, and the run is written for a badge that joins nothing.
 - `settings.json` as [below](#set-the-badge-for-a-run): mode hotspot, 2 players, the rounds lease, cache and route, and a season of its own.
 - **Boot apps**, in Settings, with the worker slot at `None`. Another boot worker would hold the slot that CTF Controls needs, and a CTF worker started at each boot changes what the run sees after a restart.
@@ -83,7 +83,7 @@ Options of `run`:
 | `--keep-capture` | Keep `$BENCH/ctf-air.pcap` |
 | `--hands` | A person presses the buttons |
 | `--image FILE.uf2` | Record the digest of the file you flashed. The badge cannot confirm it. |
-| `--expect-version NAME` | The image name in `os.uname().version` to insist on, `zenibaos-ctf` by default |
+| `--expect-version NAME` | The image name in `os.uname().version` to insist on, `zenibaos-ctf` by default. A release date after the name is accepted |
 
 The backup covers every file of both volumes and says how many files and bytes each gave. It fails if a volume is not mounted or gives nothing. A badge that changed since then needs a new one.
 

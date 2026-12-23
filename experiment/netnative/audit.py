@@ -1573,7 +1573,7 @@ def full_main(args):
 # ---- CTF11: the HTTP subset image ----
 
 CTF_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS CTF)"
-CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf"
+CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf-20261223.1"
 # The server is useful only with its transport: znhl_start binds the table,
 # znhl_step runs the server, and zn_tcp_listen_open is reachable from the
 # image only through that table. The full image has the first symbol and none
