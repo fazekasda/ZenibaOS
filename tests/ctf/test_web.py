@@ -336,6 +336,21 @@ def case_abandoned():
     done(sh)
 
 
+def case_late_join():
+    h.case("a late copy of a join after the session was ended")
+    # The copy can wait for a place while the wearer ends the session.
+    sh = up()
+    body = {"nick": "Ada", "n": "0123456789abcdef"}
+    a = api(sh, "/api/join", body, T1)
+    check(a.get("nick") == "Ada" and api(sh, "/api/join", body, T1) == a, "a repeat gets the same session")
+    check(admin(sh, "end", 1) == {"ok": True}, "the wearer ends it")
+    check(api(sh, "/api/join", body, T1) == {"err": "ended"} and api(sh, "/api/me", token=T1) == {"err": "sid"},
+          "the copy brings nothing back")
+    b = api(sh, "/api/join", {"nick": "Ada", "n": "fedcba9876543210"}, T1)
+    check(b.get("nick") == "Ada", "a new try joins (%r)" % (b,))
+    done(sh)
+
+
 def case_bad_requests():
     h.case("malformed, large and slow requests")
     sh = up()

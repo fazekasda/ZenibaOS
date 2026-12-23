@@ -57,6 +57,10 @@ MESSAGE = "/api/message"
 ROUTES = {"/api/board": "GET", "/api/me": "GET", "/api/join": "POST", "/api/answer": "POST", MESSAGE: "POST"}
 
 READ, ACT, WAIT, WRITE = 0, 1, 2, 3
+# Joins that have given a session are kept, so that a copy that arrives late
+# cannot bring back a session that was ended on the badge.
+SPENT = 8
+ENDED = {"err": "ended"}
 
 # Made once: "except (A, B)" makes its tuple when the exception arrives. If that
 # fails, a page that the store gives only once is lost.
@@ -132,6 +136,8 @@ class Web:
         self.timer = False
         self.tokens = [None, None]  # of the sessions in sids
         self.sids = [0, 0]
+        self.spent = [None] * SPENT  # their "n", a ring
+        self.spot = 0
 
     # ---- the network ----
 
@@ -409,7 +415,7 @@ class Web:
             return self.message(item, value)
         token = token_of(req.header("cookie"))
         if path == "/api/join":
-            return self.join(token, value.get("nick"))
+            return self.join(token, value.get("nick"), value.get("n"))
         return self.submit(item, self.slot(token), value)
 
     def slot(self, token):
@@ -444,18 +450,25 @@ class Web:
               for id, points, done in w.game.progress(sid) if id in self.playable]
         return {"nick": w.names[i], "points": w.points(sid, w.names[i]), "ch": ch}
 
-    def join(self, token, nick):
+    def join(self, token, nick, n):
         """The browser made the token before it asked. So it can ask again if
-        the reply is lost, and gets the session it has."""
+        the reply is lost, and gets the session it has. n names one try of the
+        page, so a copy of a try that has had its session gets no other one."""
         if token is None:
             return self.err["sid"]
         i = self.slot(token)
         if i is None:
+            if type(n) is not str or len(n) > 32:
+                n = None
+            if n is not None and n in self.spent:
+                return ENDED
             r = self.w.join(nick)
             if "err" in r:
                 return r
             i = self.w.sids.index(r["sid"])
             self.tokens[i], self.sids[i] = token, r["sid"]
+            if n is not None:
+                self.spent[self.spot], self.spot = n, (self.spot + 1) % SPENT
         return self.me(i)
 
     def submit(self, item, i, value):

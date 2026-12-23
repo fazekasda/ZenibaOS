@@ -27,6 +27,7 @@ window.Badge = function (page) {
     taken: "Somebody plays with this nickname now. Take another one. If it is yours, the wearer of the badge can end the old game.",
     full: "All places are taken. Ask the wearer of the badge, or wait for a place.",
     state: "No new players at the moment.",
+    ended: "This game was ended on the badge. Join again if you like.",
     sid: "This browser refuses the cookie that the game needs. Allow it, then join again."
   };
 
@@ -143,7 +144,7 @@ window.Badge = function (page) {
     form.asks.textContent = "";
     form.says.textContent = "Joining.";
     document.cookie = "ctf=" + token() + "; path=/; max-age=86400; samesite=strict";
-    call("/api/join", { nick: nick }, teller(form.says), function (reply) {
+    call("/api/join", { nick: nick, n: random(8) }, teller(form.says), function (reply) {
       if (!reply.err) {
         take(reply);
         page.rest();
