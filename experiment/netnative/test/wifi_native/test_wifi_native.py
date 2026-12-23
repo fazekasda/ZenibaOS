@@ -303,12 +303,19 @@ for bad in (0, 99, "1", None):
         check(str(e) == "no such reconnect request", n + ": result of %r" % (bad,))
 # a guest cannot change the radio
 zt.set("system", 0)
-for call in (lambda: w.join_network(LAB, LAB_KEY), w.disable, lambda: w.forget_network(LAB), lambda: w.reconnect()):
+for call in (lambda: w.join_network(LAB, LAB_KEY), w.disable, lambda: w.forget_network(LAB), lambda: w.reconnect(),
+             w.start, w.poll, w.cancel_join, lambda: w.forget_all(True), lambda: w.set_power_save(True)):
     try:
         call()
         check(False, n + ": guest call")
     except w.WifiError as e:
         check(e.state == "refused" and "system code" in str(e), n + ": guest refused: " + str(e))
+check(w.power_save() is False, n + ": guest changed no power saving")
+try:
+    w.svc.time_wait_ms()
+    check(False, n + ": guest wait")
+except w.NetError:
+    check(True, n + ": guest wait refused")
 zt.set("system", 1)
 done(n)
 

@@ -404,6 +404,154 @@ loads, locked = n.trust_loads()
 check(loads >= 1 and locked == loads,
       "the trust anchor is read under the files lock (%d of %d loads)" % (locked, loads))
 
+# ---- only system code controls the network through zeniba_wifi (K05) --------
+
+# `zeniba_wifi` reaches the same service. An app may ask for a reconnect through
+# the facade, which only queues the request, and may read. Nothing else.
+SYSTEM_CALLS = "WifiError: network changes run in system code"
+WIFI_REFUSALS = (
+    ("svc.time_wait_ms", "NetError: system code only"),
+    ("svc.query_time", "NetError: system code only"),
+    ("poll", SYSTEM_CALLS),
+    ("start", SYSTEM_CALLS),
+    ("set_power_save", SYSTEM_CALLS),
+    ("cancel_join", SYSTEM_CALLS),
+    ("join_network", SYSTEM_CALLS),
+    ("reconnect", "WifiError: reconnect runs in system code"),
+    ("disable", SYSTEM_CALLS),
+    ("forget_network", SYSTEM_CALLS),
+    ("forget_all", SYSTEM_CALLS),
+)
+
+
+def wifi_calls(w):
+    return {
+        "svc.time_wait_ms": lambda: w.svc.time_wait_ms(),
+        "svc.query_time": lambda: w.svc.query_time("tls.test"),
+        "poll": w.poll,
+        "start": w.start,
+        "set_power_save": lambda: w.set_power_save(True),
+        "cancel_join": w.cancel_join,
+        "join_network": lambda: w.join_network(SSID, KEY),
+        "reconnect": w.reconnect,
+        "disable": w.disable,
+        "forget_network": lambda: w.forget_network(SSID),
+        "forget_all": lambda: w.forget_all(True),
+    }
+
+
+def wifi_state():
+    st = native_wifi.status()
+    return (read("/system/wifi.json"), st["link"], st["ssid"], st["target"], st["transfers"],
+            st["power_save"], native_wifi.trial(), n.driver()[0], n.stats(), n.running(), zp.attached())
+
+
+def refused(w, name):
+    try:
+        wifi_calls(w)[name]()
+        return "ran"
+    except Exception as e:  # noqa: BLE001 - the report names what was raised
+        return "%s: %s" % (type(e).__name__, e)
+
+
+def attempt_wifi(w, out):
+    before = wifi_state()
+    facade = w.facade()
+    request = facade.reconnect()
+    for name, _ in WIFI_REFUSALS:
+        out[name] = refused(w, name)
+        if name == "poll":
+            out["pending"] = facade.result(request) is None
+    out["unchanged"] = before == wifi_state()
+    out["read"] = (w.power_save(), w.current()["state"], facade.link())
+    out["request"] = request
+
+
+def check_wifi_refused(who, out):
+    for name, want in WIFI_REFUSALS:
+        check(out.get(name) == want,
+              "%s: zeniba_wifi %s is refused (%s)" % (who, name, out.get(name)))
+    check(out.get("pending"), "%s: poll left the queued reconnect request pending" % who)
+    check(out.get("unchanged"), "%s: the network and the saved file are unchanged" % who)
+
+
+def served(request):
+    """The shell's own poll serves a request an app queued."""
+    result = None
+    for _ in range(400):
+        wire_step(sh)
+        result = native_wifi.facade().result(request)
+        if result is not None:
+            break
+    check(result is not None and result[0] == "joining",
+          "the shell served the app's reconnect request (%s)" % (result,))
+
+
+fg_wifi = {}
+
+
+def fg_wifi_attempt(netsvc):
+    import zeniba_wifi
+
+    attempt_wifi(zeniba_wifi, fg_wifi)
+
+
+z.modules(FG)["main"].PROBE[0] = fg_wifi_attempt
+for _ in range(400):
+    wire_step(sh)
+    if "request" in fg_wifi:
+        break
+check_wifi_refused("foreground app", fg_wifi)
+served(fg_wifi.get("request", 0))
+
+wk_wifi = {}
+
+
+def worker_wifi_attempt():
+    if "request" not in wk_wifi:
+        import zeniba_wifi
+
+        attempt_wifi(zeniba_wifi, wk_wifi)
+
+
+wmod.fetch = worker_wifi_attempt
+for _ in range(1500):
+    wire_step(sh)
+    if "request" in wk_wifi:
+        break
+check_wifi_refused("worker", wk_wifi)
+served(wk_wifi.get("request", 0))
+
+# Core 1 with no instance bound is refused too.
+before = wifi_state()
+n.set_core(1)
+for name, want in WIFI_REFUSALS:
+    out = refused(native_wifi, name)
+    check(out == want, "core 1: zeniba_wifi %s is refused (%s)" % (name, out))
+n.set_core(0)
+check(wifi_state() == before, "core 1: the network and the saved file are unchanged")
+
+# System code on core 0 keeps the calls: the Power page sets power saving.
+check(native_wifi.set_power_save(True) is True and native_wifi.set_power_save(False) is False,
+      "system code sets radio power saving")
+check(isinstance(native_wifi.svc.time_wait_ms(), int), "system code reads the wait through zeniba_wifi")
+
+# The volume owner asks the service before it forgets the mounted volume, so a
+# refused caller leaves the record and the mount as they were.
+import zeniba_volumes as volumes
+
+record = volumes._s["fs"]
+n.set_core(1)
+try:
+    volumes._unmount()
+    out = "ran"
+except RuntimeError as e:
+    out = str(e)
+n.set_core(0)
+check(out == "system code only" and record is not None and volumes._s["fs"] is record
+      and volumes._at(volumes.PUBLIC_ROOT) is record,
+      "a refused unmount keeps the volume recorded and mounted (%s)" % out)
+
 # ---- a stop ends a transfer that is on the wire (kernel task K04) ------------
 
 # The stopped owner's only transfer sits in the second slot, with the first one
@@ -461,6 +609,18 @@ hs = n.handover()
 check(hs[H_POSTS] == 1, "no further EV_NET after shutdown")
 rt = n.runtime()
 check(rt[5] == 0, "no live transfer after shutdown")
+
+# With no service attached the saved networks and the power saving choice are
+# still system code's alone.
+check(native_wifi.status()["link"] == "off", "no service is attached after shutdown")
+saved = read("/system/wifi.json")
+n.set_core(1)
+for name in ("poll", "set_power_save", "disable", "forget_network", "forget_all"):
+    out = refused(native_wifi, name)
+    check(out == SYSTEM_CALLS, "no service: zeniba_wifi %s is refused (%s)" % (name, out))
+n.set_core(0)
+check(read("/system/wifi.json") == saved and native_wifi.power_save() is False,
+      "no service: the saved file and the power saving choice are unchanged")
 
 # Close the test peer and let lwIP drop any TIME_WAIT state, then require
 # nothing left of either side.

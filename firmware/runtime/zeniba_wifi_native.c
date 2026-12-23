@@ -24,12 +24,15 @@
 // - join_network(timeout_ms) treats a negative value as the default, and a
 //   value over 2^31 - 1 as 2^31 - 1, because the rules take a u32 that
 //   stays below half the wrapping clock.
-// - Authority is V1's. A guest can call the module's profile functions and
-//   the Scanner, as in V1. The network-changing calls (start, reconnect,
-//   join_network, cancel_join, trial, disable, forget_network, forget_all)
-//   are refused by the rules through zwn_service_t.system(). Service.query_time
-//   and TimeQuery.cancel check it here and raise NetError. zwn_attach and
-//   zwn_reset are C calls that no script can reach.
+// - Authority. Every app can import this module, which V1 apps could not do
+//   with V1's. A guest can call the profile functions, the reads and the
+//   Scanner. The calls that change or steer the network (start, poll,
+//   reconnect, join_network, cancel_join, disable, forget_network, forget_all,
+//   set_power_save) raise WifiError here unless zwn_port_system(), so they are
+//   refused with no service attached too. The rules check
+//   zwn_service_t.system() as well. Service.time_wait_ms, Service.query_time
+//   and TimeQuery.cancel raise NetError. zwn_attach and zwn_reset are C calls
+//   that no script can reach.
 // - power_save survives zwn_reset (Sleep and USB) and is cleared by zwn_init.
 // - NetError is this module's own class. N41 keeps its own static type, so
 //   an except clause on one does not catch the other. The pages catch
@@ -435,6 +438,14 @@ static MP_NORETURN void raise_err(const zwn_err_t *e) {
     nlr_raise(mp_obj_new_exception_arg1(type, mp_obj_new_str(e->text, e->len)));
 }
 
+// The message of every refused call but reconnect (join.rs).
+static void require_system(void) {
+    if (!zwn_port_system()) {
+        static const char why[] = "network changes run in system code";
+        raise_wifi(why, sizeof(why) - 1, ZWN_REFUSED, 0);
+    }
+}
+
 // ---- values ----
 
 static const char *const STATE_NAMES[] = {"ok", "absent", "malformed", "unreadable", "unavailable"};
@@ -727,6 +738,7 @@ static MP_DEFINE_CONST_FUN_OBJ_2(zw_rekey_obj, zw_rekey);
 // ---- boot, reconnect and the queue ----
 
 static mp_obj_t zw_start(void) {
+    require_system();
     must_be_ready();
     zwn_err_t e;
     int rc = R->start(&e);
@@ -738,6 +750,10 @@ static mp_obj_t zw_start(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zw_start_obj, zw_start);
 
 static mp_obj_t zw_reconnect(void) {
+    if (!zwn_port_system()) {
+        static const char why[] = "reconnect runs in system code";
+        raise_wifi(why, sizeof(why) - 1, ZWN_REFUSED, 0);
+    }
     must_be_ready();
     zwn_outcome_t o;
     R->reconnect(&o);
@@ -749,6 +765,7 @@ static mp_obj_t zw_reconnect(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zw_reconnect_obj, zw_reconnect);
 
 static mp_obj_t zw_poll(void) {
+    require_system();
     must_be_ready();
     zwn_op_t op;
     return R->poll(&op) ? op_obj(&op) : mp_const_none;
@@ -780,6 +797,7 @@ static mp_obj_t trial_or_none(void) {
 static mp_obj_t zw_join_network(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     KW(6, ARG_REQ(ssid), ARG_OBJ(key, MP_OBJ_NEW_QSTR(MP_QSTR_)), ARG_OBJ(save, mp_const_false),
         ARG_OBJ(replace, mp_const_none), ARG_OBJ(discard_malformed, mp_const_false), ARG_OBJ(timeout_ms, mp_const_none));
+    require_system();
     must_be_ready();
     size_t sl, kl, rl = 0;
     const uint8_t *s = ssid_arg(a[0].u_obj, &sl);
@@ -804,6 +822,7 @@ static mp_obj_t zw_join_network(size_t n_args, const mp_obj_t *pos_args, mp_map_
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_join_network_obj, 1, zw_join_network);
 
 static mp_obj_t zw_cancel_join(void) {
+    require_system();
     must_be_ready();
     zwn_trial_t t;
     zwn_err_t e;
@@ -823,6 +842,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(zw_trial_obj, zw_trial);
 // ---- off, forget, power ----
 
 static mp_obj_t zw_disable(void) {
+    require_system();
     must_be_ready();
     zwn_disabled_t d;
     zwn_err_t e;
@@ -838,6 +858,7 @@ static mp_obj_t zw_disable(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(zw_disable_obj, zw_disable);
 
 static mp_obj_t zw_forget_network(mp_obj_t ssid) {
+    require_system();
     must_be_ready();
     size_t sl;
     const uint8_t *s = loose_text(ssid, &sl);
@@ -852,6 +873,7 @@ static MP_DEFINE_CONST_FUN_OBJ_1(zw_forget_network_obj, zw_forget_network);
 
 static mp_obj_t zw_forget_all(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
     KW(1, ARG_OBJ(confirm, mp_const_false));
+    require_system();
     must_be_ready();
     zwn_forgot_t f;
     zwn_err_t e;
@@ -864,6 +886,7 @@ static mp_obj_t zw_forget_all(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
 static MP_DEFINE_CONST_FUN_OBJ_KW(zw_forget_all_obj, 0, zw_forget_all);
 
 static mp_obj_t zw_set_power_save(mp_obj_t on) {
+    require_system();
     power_save = mp_obj_is_true(on);
     if (S != NULL) {
         S->set_power_save(power_save);
@@ -1121,6 +1144,9 @@ static MP_NORETURN void net_error(const char *text) {
 
 static mp_obj_t sv_time_wait_ms(mp_obj_t self) {
     (void)self;
+    if (!zwn_port_system()) {
+        net_error("system code only");
+    }
     return S == NULL ? MP_OBJ_NEW_SMALL_INT(0) : mp_obj_new_int_from_uint(S->time_wait_ms());
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(sv_time_wait_ms_obj, sv_time_wait_ms);

@@ -153,20 +153,29 @@ so a `znet` watcher sees none for it.
 
 ## Who may call the service
 
-Every app can import `zeniba_netsvc`, and the module has one service object.
-So these calls raise `RuntimeError("system code only")` unless they run on
-core 0 with no app instance bound:
+Every app can import `zeniba_netsvc` and `zeniba_wifi`, and each has one
+service object. So these calls are for system code, which means core 0 with no
+app instance bound. In `zeniba_netsvc` they raise
+`RuntimeError("system code only")` anywhere else:
 
 - `start`, `attach_volume`, `detach_volume`;
 - `Service.poll`, `shutdown`, `instance_stopped`, `time_wait_ms`,
   `query_time`.
 
-The shell, its Settings pages and the volume owner run that way. A foreground
-app and a worker do not. The REPL runs that way too.
+In `zeniba_wifi`, `start`, `poll`, `reconnect`, `join_network`, `cancel_join`,
+`disable`, `forget_network`, `forget_all` and `set_power_save` raise
+`WifiError`, also while no service is attached, and `svc.time_wait_ms` and
+`svc.query_time` raise `NetError`.
 
-`shutdown_hang`, `LINK_NAMES`, `Service.link` and `Service.power_save` only
-read and stay open to apps. Apps use `znet` and the `zeniba_net` facade for
-the network.
+The shell, its Settings pages, the volume owner and the REPL run as system code,
+so they can call all of these. A foreground app and a worker cannot.
+
+`shutdown_hang`, `LINK_NAMES`, `Service.link`, `Service.power_save`,
+`zeniba_wifi.status()` and the other reads stay open to apps. So do the
+saved-network calls of `zeniba_wifi` (`save`, `select`, `forget`, `replace`,
+`edit`, `rekey`), which change only the file, and the scanner of
+`zeniba_wifiscan`. The facade's `reconnect()` only queues a request that the
+shell serves. Apps use `znet` and the `zeniba_net` facade for the network.
 
 This keeps an app's mistake away from the other apps. It is not a security
 boundary ([instance-loader.md](instance-loader.md)). A callback that an app

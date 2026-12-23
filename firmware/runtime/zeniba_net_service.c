@@ -738,8 +738,10 @@ static const znlg_service_t legacy_service = {
 
 // ---- the Settings service table (N43) ---------------------------------------
 
-static int sv_system(void) {
-    return get_core_num() == 0;
+// System code (zeniba_wifi_native.h): core 0 with no instance bound. An app
+// runs on core 0 too while it is in the foreground.
+int zwn_port_system(void) {
+    return get_core_num() == 0 && zl_port_current_slot() < 0;
 }
 
 static int sv_interrupt(uint32_t *ended, int32_t *err) {
@@ -879,7 +881,7 @@ static void sv_time_cancel(uint32_t id) {
 }
 
 static const zwn_service_t settings_service = {
-    sv_system, sv_interrupt, sv_leave, sv_configure, sv_join, sv_off, sv_fail, sv_link, sv_joins,
+    zwn_port_system, sv_interrupt, sv_leave, sv_configure, sv_join, sv_off, sv_fail, sv_link, sv_joins,
     sv_network, sv_failure, sv_details, sv_live_transfers, sv_set_power_save, sv_time_wait_ms,
     sv_time_query, sv_time_result, sv_time_utc, sv_time_rtt, sv_time_ignored, sv_time_cancel,
 };
@@ -1148,12 +1150,12 @@ typedef struct {
 } service_obj_t;
 
 // One object serves every caller, and every app can import this module. Only
-// system code may change the service or get that object: core 0 with no
-// instance bound. This isolates apps from each other's mistakes and is not a
-// security boundary (docs/instance-loader.md): a callback an app registers
-// with the scheduler, a timer or an interrupt runs with no instance bound.
+// system code may change the service or get that object (zwn_port_system).
+// This isolates apps from each other's mistakes and is not a security
+// boundary (docs/instance-loader.md): a callback an app registers with the
+// scheduler, a timer or an interrupt runs with no instance bound.
 static void require_system(void) {
-    if (get_core_num() != 0 || zl_port_current_slot() >= 0) {
+    if (!zwn_port_system()) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("system code only"));
     }
 }

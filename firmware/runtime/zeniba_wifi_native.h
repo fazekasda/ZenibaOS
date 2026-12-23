@@ -27,12 +27,12 @@
 // in a log or an exception text. Keys never leave the rules at all, except
 // into the service's configure call.
 //
-// Callers. The system calls (start, poll, reconnect, join_network,
-// cancel_join, disable, forget_network, forget_all, status, the scanner and
-// the time query) run on core 0 in system code, as in V1. The facade
-// (saved, reload, save, select, forget, reconnect, result, link) is for
-// guests. zwn_system() in the service decides which of the two the running
-// caller is.
+// Callers. The calls that change or steer the network (start, poll,
+// reconnect, join_network, cancel_join, disable, forget_network, forget_all,
+// set_power_save and the time query) are for system code: core 0 with no app
+// instance bound (zwn_port_system). The facade (saved, reload, save, select,
+// forget, reconnect, result, link), the reads and the scanner are open to
+// guests, as in V1.
 #ifndef ZENIBA_WIFI_NATIVE_H
 #define ZENIBA_WIFI_NATIVE_H
 
@@ -241,6 +241,13 @@ typedef struct {
 // be taken again by the holder.
 void zwn_port_lock(void);
 void zwn_port_unlock(void);
+
+// 1 when the caller is system code: core 0 with no app instance bound. An app
+// runs on core 0 too while it is in the foreground, and every app can import
+// the module. The module asks before each call that changes or steers the
+// network, with or without a service; zwn_service_t.system() answers the same
+// for the rules. Supplied by the runtime (zeniba_net_service.c) or the test.
+int zwn_port_system(void);
 
 void zwn_init(const zwn_rules_t *rules);
 // Binds the network service, or NULL when it is gone (Sleep, USB disk
