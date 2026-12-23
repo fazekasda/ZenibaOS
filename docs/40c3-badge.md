@@ -31,7 +31,7 @@ Motion off freezes idle artwork. No flashing. The [stock Tufty badge](https://gi
 | Result | Ignore | Games | Next level or replay | Hide |
 | Break | Ignore | Ignore | Ignore | Name |
 
-With all six enabled, Up opens Email and Down opens GitHub. From GitHub, Down continues through Signal, Discord, Telegram, Matrix and Email. With one entry both arrows open it. With none, stay on the name. Never enter an empty carousel. An empty topic list hides the prompt and disables A on the name card.
+With all seven enabled, Up opens Email and Down opens GitHub. From GitHub, Down continues through Signal, Discord, Telegram, Matrix, Instagram and Email. With one entry both arrows open it. With none, stay on the name. Never enter an empty carousel. An empty topic list hides the prompt and disables A on the name card.
 
 Use single press events. C wins simultaneous presses. Ignore other ambiguous combinations. HOME belongs to ZenibaOS. Return to the name after 30 seconds of inactivity on contacts, the game picker and results. Allow 90 seconds of inactivity during play so visitors can think through a puzzle. On resume discard any contact or game and return to the name unless already on a break. A fresh launch shows the name. A wake press may be consumed by the OS. Check [display settings](display-settings.md) before wearing.
 
@@ -77,13 +77,14 @@ The name, topics and ordered contacts come only from this file. For a contact to
 | Discord | Configured HTTPS profile or invite URL |
 | Telegram | HTTPS t.me link |
 | Matrix | Full matrix.to user permalink including the fragment |
+| Instagram | HTTPS profile URL on instagram.com or www.instagram.com |
 
 No URL rewriting, shortening or automatic contact discovery. Display the service, enabled index and A BACK beside the symbol. Offer the badge for scanning away from faces in keeping with the [Congress photo rules](https://events.ccc.de/congress/2026/infos/fundamentals-and-faq/).
 
 ## Implementation and acceptance order
 
 1. **Prove on-device QR generation first.** Test a pinned, license-compatible MicroPython encoder against the actual VM and heap. No documented app QR API. Generate one matrix at a time from the exact string, ECC M. Draw solid black runs on white, no animation, with the [four-module margin](https://www.qrcode.com/en/howto/code.html). For N modules use floor(120 / (N + 8)) logical pixels per module. Prefer at least three, validate two on hardware, reject smaller scales with a clear error. Never truncate a payload. Measure latency and Home responsiveness for the longest real link.
-2. **Build the foreground package.** Add main.py, the display manifest, settings reader, reusable glyphs and citizen frames. Test empty, malformed and changed settings, unsupported glyphs, long names, zero/one/six contacts, disabled entries and exact decoded payloads. Keep real settings outside source control.
+2. **Build the foreground package.** Add main.py, the display manifest, settings reader, reusable glyphs and citizen frames. Test empty, malformed and changed settings, unsupported glyphs, long names, zero/one/seven contacts, disabled entries and exact decoded payloads. Keep real settings outside source control.
 3. **Build the picker and shared controls.** Test both wrap directions, start, replay, timeout, suspend and C from every screen. Confirm quiet mode suppresses all other input and timers. Check the first wake press.
 4. **Implement each game separately.** Start with Escape the Model, then Packet Runner, then Circuit Breaker. Run the acceptance cases above with repeatable maps and input sequences. Cycle through all three games and a QR screen repeatedly, checking for retained memory, stray timers and unintended contact exposure.
 5. **Qualify on a retail Tufty 2350.** Verify changes after USB eject without rebuilding. Read the name at two metres. Scan every enabled code with Android and iOS at 20–40 cm under dim and bright light, including off-axis. Check the destination with the wearer. Play each game through a win or loss and replay. Measure Packet Runner frame times and input response under load. Measure runtime at chosen brightness and confirm OS blanking settings. Record image and results separately from browser tests.

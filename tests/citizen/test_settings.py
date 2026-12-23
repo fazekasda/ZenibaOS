@@ -83,8 +83,8 @@ class Fields(unittest.TestCase):
 
 
 class Contacts(unittest.TestCase):
-    def test_all_six_in_file_order(self):
-        order = ["Matrix", "Email", "Telegram", "GitHub", "Discord", "Signal"]
+    def test_all_seven_in_file_order(self):
+        order = ["Matrix", "Email", "Instagram", "Telegram", "GitHub", "Discord", "Signal"]
         self.assertEqual(parse(contacts=[entry(s) for s in order]).contacts, [(s, GOOD[s]) for s in order])
 
     def test_enabled_needs_a_literal_true(self):

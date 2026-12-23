@@ -4,6 +4,7 @@ on CPython and vm_settings.py on the badge's pinned MicroPython."""
 
 TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz012345-_9876543210zYxWvUtSrQpOnMlKjIhG"  # 48 bytes
 GOOD = {
+    "Instagram": "https://www.instagram.com/pixel_40.c3/",
     "Email": "mailto:pixel@example.org",
     "GitHub": "https://github.com/pixel",
     "Signal": "https://signal.me/#eu/" + TOKEN,
@@ -13,6 +14,7 @@ GOOD = {
 }
 
 ACCEPTED = {
+    "Instagram": ["https://instagram.com/Pixel", "https://www.instagram.com/" + "a" * 30],
     "Email": ["mailto:a.b+c@mail.example.org", "mailto:o'b_c-d@xn--bcher-kva.example", "mailto:a%26b@example.org",
               "mailto:A@EXAMPLE.ORG"],
     "GitHub": ["https://github.com/a-b", "https://github.com/pixel/", "https://github.com/pixel_corp"],
@@ -27,6 +29,10 @@ ACCEPTED = {
 }
 
 REFUSED = {
+    "Instagram": ["https://instagram.com/", "https://instagram.com.example/pixel", "http://instagram.com/pixel",
+                  "https://instagram.com/p/abc", "https://instagram.com/@pixel", "https://instagram.com/a..b",
+                  "https://instagram.com/.a", "https://instagram.com/a.", "https://instagram.com/a-b",
+                  "https://instagram.com/pixel?x=y", "https://instagram.com/" + "a" * 31],
     "Email": ["", "mailto:", "pixel@example.org", "MAILTO:a@example.org", "mailto:pixel", "mailto:@example.org",
               "mailto:a@", "mailto:a@b@c.org", "mailto:a@example.org?subject=x", "mailto:a?@example.org",
               "mailto:a@b..c", "mailto:a@example.org,b", "mailto:.@-", "mailto:.@example.org",

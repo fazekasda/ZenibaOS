@@ -4,7 +4,7 @@
 # returns (settings, None) or (None, reason). A reason is a fixed text: no
 # value from the file is ever put in a message or printed.
 
-SERVICES = ("Email", "GitHub", "Signal", "Discord", "Telegram", "Matrix")
+SERVICES = ("Email", "GitHub", "Signal", "Discord", "Telegram", "Matrix", "Instagram")
 TOPIC_MAX = 26  # characters of the 5 x 7 font on one 160-pixel line
 NO_FILE = "NO SETTINGS.JSON FOUND"
 BAD_FILE = "SETTINGS.JSON NOT VALID"
@@ -248,6 +248,14 @@ def _github(p):
     return _only(user, ALNUM + "-_") and len(user) <= 39 and user[0] in ALNUM and user[-1] in ALNUM
 
 
+def _instagram(p):
+    user = _after(p, "https://www.instagram.com/", "https://instagram.com/")
+    if user.endswith("/"):
+        user = user[:-1]
+    return (1 <= len(user) <= 30 and _only(user, ALNUM + "._")
+            and user[0] != "." and user[-1] != "." and ".." not in user)
+
+
 def _signal(p):
     # A username link holds 48 bytes in base64url. A number link holds the
     # international number.
@@ -293,7 +301,7 @@ def _matrix(p):
     return True
 
 
-CHECKS = (_email, _github, _signal, _discord, _telegram, _matrix)
+CHECKS = (_email, _github, _signal, _discord, _telegram, _matrix, _instagram)
 
 
 def valid(service, payload):
