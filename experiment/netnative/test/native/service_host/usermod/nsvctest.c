@@ -1070,9 +1070,27 @@ static mp_obj_t t_wdt_guest(mp_obj_t us_in) {
     uint32_t us = (uint32_t)mp_obj_get_int(us_in) & WATCHDOG_CTRL_TIME_BITS;
     znc_fake_watchdog.scratch[4] = us != 0 ? 0x6ab73121u : 0;
     znc_fake_watchdog.ctrl = us != 0 ? WATCHDOG_CTRL_ENABLE_BITS | us : 0;
+    znc_fake_watchdog.load = us;
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_wdt_guest_obj, t_wdt_guest);
+
+// watchdog_reboot(0, SRAM_END, us) on its way, as zd_port_reboot() starts
+// it for the USB disk eject: scratch 4 is 0 and the watchdog runs.
+static mp_obj_t t_wdt_reboot(mp_obj_t us_in) {
+    uint32_t us = (uint32_t)mp_obj_get_int(us_in) & WATCHDOG_CTRL_TIME_BITS;
+    znc_fake_watchdog.scratch[4] = 0;
+    znc_fake_watchdog.ctrl = WATCHDOG_CTRL_ENABLE_BITS | us;
+    znc_fake_watchdog.load = us;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_wdt_reboot_obj, t_wdt_reboot);
+
+// Whether the watchdog as it stands resets the chip within us microseconds.
+static mp_obj_t t_wdt_fires(mp_obj_t us_in) {
+    return mp_obj_new_bool(znc_fake_fires_within((uint32_t)mp_obj_get_int(us_in)));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_wdt_fires_obj, t_wdt_fires);
 
 // A guest's words in watchdog scratch 0 and 1, as machine.mem_backup
 // writes them.
@@ -1121,22 +1139,16 @@ static mp_obj_t t_dhcp_hold(mp_obj_t on_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_dhcp_hold_obj, t_dhcp_hold);
 
-// A chip reset: the watchdog's timer (True) or a RESET press (False).
-// Scratch registers survive; the watchdog stops; the cover's RAM and the
-// service's once-per-boot state start over as after a reboot. The
-// watchdog's reset goes through the PSM only, so powman's chip_reset keeps
-// the HAD_POR or HAD_RUN_LOW of the reset that started the boot chain; a
-// RESET press clears REASON and sets HAD_RUN_LOW.
-static mp_obj_t t_hw_reset(mp_obj_t timer_in) {
-    bool timer = mp_obj_is_true(timer_in);
-    znc_fake_watchdog.reason = timer ? WATCHDOG_REASON_TIMER_BITS : 0;
-    if (!timer) {
-        znc_fake_powman.chip_reset = POWMAN_CHIP_RESET_HAD_RUN_LOW_BITS;
-    }
-    znc_fake_watchdog.ctrl = WATCHDOG_CTRL_PAUSE_DBG0_BITS | WATCHDOG_CTRL_PAUSE_DBG1_BITS |
-        WATCHDOG_CTRL_PAUSE_JTAG_BITS;
-    znc_fake_watchdog.load = 0;
-    znc_fake_reboot();
+// A chip reset as the badge shows it (znc_fake_chip_reset): True is the
+// watchdog's timer, which leaves the watchdog spent (ENABLE, TIME 0); False
+// a RESET press; 2 a forced reset (machine.reset()). Scratch registers
+// survive; the cover's RAM and the service's once-per-boot state start over
+// as after a reboot. powman's chip_reset keeps the HAD_POR or HAD_RUN_LOW of
+// the reset that started the boot chain across a watchdog reset.
+static mp_obj_t t_hw_reset(mp_obj_t kind_in) {
+    int kind = mp_obj_is_bool(kind_in) ? (kind_in == mp_const_true ? ZNC_FAKE_TIMER : ZNC_FAKE_RUN_PIN) :
+        (int)mp_obj_get_int(kind_in);
+    znc_fake_chip_reset(kind);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(t_hw_reset_obj, t_hw_reset);
@@ -2015,6 +2027,8 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_wdt), MP_ROM_PTR(&t_wdt_obj)},
     {MP_ROM_QSTR(MP_QSTR_wdt_guest), MP_ROM_PTR(&t_wdt_guest_obj)},
     {MP_ROM_QSTR(MP_QSTR_hw_reset), MP_ROM_PTR(&t_hw_reset_obj)},
+    {MP_ROM_QSTR(MP_QSTR_wdt_reboot), MP_ROM_PTR(&t_wdt_reboot_obj)},
+    {MP_ROM_QSTR(MP_QSTR_wdt_fires), MP_ROM_PTR(&t_wdt_fires_obj)},
     {MP_ROM_QSTR(MP_QSTR_guest_scratch), MP_ROM_PTR(&t_guest_scratch_obj)},
     {MP_ROM_QSTR(MP_QSTR_radio_down), MP_ROM_PTR(&t_radio_down_obj)},
     {MP_ROM_QSTR(MP_QSTR_radio), MP_ROM_PTR(&t_radio_obj)},

@@ -54,6 +54,22 @@ if [ "$rc" -ne 0 ]; then
   echo "FAIL shutdown cover test (exit $rc)"
   exit 1
 fi
+# Mutant: a spent watchdog (ENABLE with TIME 0, as a timer reset leaves it)
+# counts as another watchdog again. Its log stays apart: a FAIL is expected.
+sed 's|^        ctrl &= ~WATCHDOG_CTRL_ENABLE_BITS;$|        (void)0;|' \
+  "$root/firmware/runtime/zeniba_net_cover.c" > "$work/cover-spent.c"
+if cmp -s "$root/firmware/runtime/zeniba_net_cover.c" "$work/cover-spent.c"; then
+  echo "FAIL cover mutant spent did not apply"
+  exit 1
+fi
+"$cc" -std=gnu11 -O1 -g -Wall -Wextra -Werror -I "$cover/fakehw" -I "$root/firmware/runtime" \
+  "$cover/test_cover.c" "$work/cover-spent.c" "$cover/fakehw/znc_fake_hw.c" -o "$work/test_cover_spent"
+if "$work/test_cover_spent" > "$work/cover-spent-log" 2>&1; then
+  cat "$work/cover-spent-log"
+  echo "FAIL cover mutant spent was not caught"
+  exit 1
+fi
+echo "ok   cover mutant spent caught by: $(grep -m1 '^FAIL ' "$work/cover-spent-log" | cut -c6-)"
 
 # The N36/N40 certificate fixtures: ca.der is copied into the test volume.
 PATH=$PATH bash "$here/../tls_client/gen.sh" "$work/fixtures"
