@@ -19,6 +19,7 @@ pkgs.stdenv.mkDerivation {
     fileset = fs.unions [
       ./fake_znet.py
       ./test_web.py
+      ./test_web_mutants.py
       ./test_worker.py
       ./test_worker_memory.py
       ./test_worker_mutants.py
@@ -80,7 +81,8 @@ pkgs.stdenv.mkDerivation {
     grep -qx "test_worker host tests: ok" test-log
     python3 -I experiment/launcher/test/run.py --upy ${port}/bin/micropython \
       --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
-      --fixture tests/ctf/test_web.py --log logs/test_web 2>&1 | tee web-log
+      --fixture tests/ctf/test_web.py --mutants tests/ctf/test_web_mutants.py \
+      --log logs/test_web --jobs "$NIX_BUILD_CORES" 2>&1 | tee web-log
     grep -qx "test_web host tests: ok" web-log
     cat web-log >> test-log
     python3 tests/ctf/worker_memory_mutants.py ${noBuffer}/bin/micropython experiment/ctf | tee memory-log
