@@ -226,7 +226,7 @@ patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$overlay" \
 grep -q 'def _native():' "$overlay/experiment/launcher/test/fake/_zeniba.py"
 grep -q '^NATIVE = ' "$overlay/experiment/launcher/test/shellkit.py"
 cp "$overlay/experiment/launcher/test/fake/_zeniba.py" "$fakes/"
-cat "$here/test/shell/k16_fake.py" >> "$fakes/_zeniba.py"
+cat "$root/experiment/netnative/test/shell/k16_fake.py" >> "$fakes/_zeniba.py"
 cp "$overlay/experiment/launcher/test/shellkit.py" "$work/pylib/shellkit.py"
 
 else

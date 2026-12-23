@@ -84,7 +84,7 @@ CALLS = {
     "enter" + S: ["p_lock", "p_unlock", "p_caller"],
     "leave": ["p_unlock"],
     "now" + S: ["p_now"],
-    "probe": ["p_probe"],
+    "probe" + S: ["p_probe"],
     "publish_now": ["p_fill", "p_publish"],
     "carry": ["p_run", "p_poll", "p_reboot"],
     "znr_radio_service_step": ["p_poll"],

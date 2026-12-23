@@ -3770,6 +3770,8 @@ PYDUP
         ./patches/lwip-dns-flush.patch
         ./patches/n45-shell-native-service.patch
         ./patches/k09-shell-tick.patch
+        ./patches/k16-shell-stuck.patch
+        ./test/shell/k16_fake.py
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
