@@ -4,10 +4,11 @@
 # and the maintainer's request for that run. It is no part of the game.
 #
 # Launching it starts one access point. It prints the key, which is new each time,
-# then what it sees. The end is /off, /crash or Stop in Processes. A call that finds
+# then what it sees. The end is /off, /crash, /fault or Stop in Processes. A call that finds
 # core 0 busy (EBUSY) is reported and made again.
 #   /      a short page        /big   30,000 bytes        /off   takes it down
 #   /crash raises an error in the worker
+#   /fault reads an address that nothing answers: a hard fault on core 1
 #
 # Each line is "H02 <ms> event=<name>" and then key=value, without spaces in a value:
 #   call     name, ms                     how long core 1 waited for the call
@@ -71,6 +72,10 @@ def answer(request):
         OPEN.append([request, BIG])
     elif path == "/crash":
         raise RuntimeError("asked to crash")
+    elif path == "/fault":
+        import machine
+
+        machine.mem32[0x30000000]
     else:
         if path == "/off":
             S["off"] = time.ticks_ms()

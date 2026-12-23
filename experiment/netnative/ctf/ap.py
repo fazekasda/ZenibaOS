@@ -6,6 +6,9 @@
            and the way down are linked. In each --without image none of them is.
   guard    The interrupt that ends an access point nobody looks after runs from SRAM,
            calls nothing and branches to nothing outside of itself.
+  fault    Vector 3, the hard fault of both cores, leads to a handler in SRAM that,
+           with the guard armed, sets a stack of its own and goes on into that
+           interrupt. Nothing sets the vector again.
   port 67  One function starts the DHCP server, the radio runtime's, and no other
            code binds a socket to a port that it knows to be 67. The callers of
            udp_bind() are listed by name, so a new one fails.
@@ -28,6 +31,11 @@ SYMBOLS = ("zeniba_ap_before_up", "znrc_start", "znrc_step", "znrc_stop", "znrc_
 # The driver's part. Images with the stock network.WLAN have it too.
 DRIVER = ("cyw43_ll_wifi_ap_init", "cyw43_ll_wifi_ap_set_up", "dhcp_server_init", "dhcp_server_deinit")
 SRAM = range(0x20000000, 0x20082000)
+# The hard fault handler of ctf/znet_ctf_guard.c, instruction by instruction: the flag,
+# today's bkpt, the stack limit, a stack of its own, and on into the interrupt's code.
+FAULT = (("ldr", "r0, [pc"), ("ldrb", "r0, [r0"), ("cbnz", "r0, "), ("bkpt", "0x0000"), ("movs", "r0, #0"),
+         ("msr", "MSPLIM, r0"), ("ldr", "r0, [pc"), ("msr", "MSP, r0"), ("b.w", ""))
+FAULT_STACK = 128  # bytes, znrc_fault_stack
 DHCP_START = {"zrb_dhcp_start"}
 UDP_BIND = {
     "dhcp_server_init": "the access point's DHCP server, port 67",
@@ -73,6 +81,34 @@ def guard_checks(stack, lines):
         m = stack.TARGET.search(ops)
         if op.split(".")[0] in ("bl", "blx", "bx") or (op.startswith(("b", "cb")) and m and int(m.group(1), 16) not in inside):
             wrong.append("%x: %s %s" % (at, op, ops))
+    return [(not wrong, label, "; ".join(wrong))]
+
+
+def fault_checks(stack, lines, elf):
+    label = "a hard fault ends the access point, from SRAM"
+    functions, _ = stack.parse(lines, {})
+    want = ["__vectors", "znrc_guard_armed", "znrc_fault_stack", "runtime_init_install_ram_vector_table"]
+    missing = [s for s in want if s not in elf.symbols]
+    if missing:
+        return [(False, label, "missing %s" % missing)]
+    vector = int.from_bytes(elf.read(elf.symbols["__vectors"][0] + 12, 4), "little")
+    f = next((f for f in functions.values() if f.start == vector & ~1), None)
+    if f is None or f.start not in SRAM:
+        return [(False, label, "vector 3 is %x" % vector)]
+    wrong = []
+    code = [(op, ops) for _, _, op, ops in f.code]
+    if len(code) != len(FAULT) or any(op != o or not ops.startswith(p) for (op, ops), (o, p) in zip(code, FAULT)):
+        wrong.append("it is %s" % "; ".join("%s %s" % c for c in code))
+    else:
+        m = stack.TARGET.search(code[-1][1])
+        expired = functions.get("guard_expired")
+        if expired is None or not m or int(m.group(1), 16) != expired.start:
+            wrong.append("it does not go on into guard_expired")
+        words = [elf.symbols["znrc_guard_armed"][0], elf.symbols["znrc_fault_stack"][0] + FAULT_STACK]
+        if [w for _, w in sorted(f.words.items())] != words or not set(words) <= set(SRAM):
+            wrong.append("its flag or its stack is another: %s" % ["%x" % w for w in f.words.values()])
+    if "exception_set_exclusive_handler" in elf.symbols:
+        wrong.append("something can set the vector again")
     return [(not wrong, label, "; ".join(wrong))]
 
 
@@ -151,8 +187,8 @@ def main():
     blob = (args.image / (args.name + ".elf")).read_bytes()
     lines = (args.image / (args.name + ".dis")).read_text().splitlines()
     elf = audit.Elf(blob)
-    checks = (code_checks(elf.symbols) + guard_checks(stack, lines) + port_checks(stack, lines, blob)
-              + lwip_checks(audit, elf, args.lwip_options))
+    checks = (code_checks(elf.symbols) + guard_checks(stack, lines) + fault_checks(stack, lines, elf)
+              + port_checks(stack, lines, blob) + lwip_checks(audit, elf, args.lwip_options))
     for other in args.without:
         checks += without_checks("%s/%s" % (other.parent.name[33:], other.name), audit.Elf(other.read_bytes()).symbols)
     report, problems = stack.check(lines, blob)

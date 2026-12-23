@@ -1589,10 +1589,10 @@ CTF_ABSENT_PREFIXES = (
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of this change (CTF12 and CTF13).
 CTF_PINS = {
-    "firmware_use": 1630584,
-    "free": 466568,
-    "static_sram": 364836,
-    "gc_heap": 147160,
+    "firmware_use": 1630680,
+    "free": 466472,
+    "static_sram": 365024,
+    "gc_heap": 146972,
     "http_static": 43888,
     "transport_static": 3668,
 }
