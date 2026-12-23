@@ -42,7 +42,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 
 ### Controls (CTF08)
 
-[CTF Controls](ctf-controls.md) follows these. It does not use `site` and does not offer phone mode.
+[CTF Controls](ctf-controls.md) follows these.
 
 - Every verb is `denied` without a valid ticket, whatever the state, also a verb that does not exist.
 - `ready` has the rows `Settings`, `Changes`, `Scores`, `Mode` and `Rounds`, and only the first without valid settings. In hotspot mode an image with a working radio adds `Radio`, which is not `ok` after the network went down or did not go down. They describe the saved settings and not the draft. `Rounds` is not `ok` if the settings select only live rounds. `start` does not refuse this.

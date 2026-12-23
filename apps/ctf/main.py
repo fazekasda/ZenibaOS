@@ -71,6 +71,7 @@ START_AGAIN = "Press HOME. In the launcher, press B on CTF Controls, then A."
 BY_HAND = "Not verified. Press HOME. In Processes, select WK and press B. Or switch the badge off."
 SWITCH_OFF = "Not verified, and the worker has ended. Switch the badge off to be sure."
 USB = "Changed over USB only, in settings.json."
+NEEDS_SITE = "Phone mode needs a real site address in settings.json, over USB."
 CHANGES = "The settings have changes. Save or undo them first."
 DOING = {"start": "Starting. This can take 15 seconds.", "save": "Saving. This can take 15 seconds.",
          "reset": "Resetting. This can take 15 seconds.", "stop": "Stopping."}
@@ -266,6 +267,7 @@ class App:
         self.info = None
         self.rev = None
         self.data = None  # of this screen
+        self.site = None  # its site address, for Settings and a phone game
         self.ended = None  # the reply to stop
         self.gone = False  # the worker's service is gone after it
         self.late = False  # it should be
@@ -386,11 +388,18 @@ class App:
             else:
                 if verb == "board":
                     v["at"] = self.sel
+                elif verb == "site":
+                    v = v["site"]
                 # The rows of the first screen can move, and a question has
                 # said nothing before its data is drawn.
                 self.seen = self.seen and self.screen != HOME and self.data is not None
-                self.data = v
+                if verb == "site":
+                    self.site = v
+                else:
+                    self.data = v
                 self.fresh = True
+                if verb == "get" and self.screen == SETTINGS:
+                    self.admin("site")
 
     def heard(self, v):
         """The answer to hello."""
@@ -427,6 +436,8 @@ class App:
             self.admin("key")
         elif s == SETTINGS or s == ASK and self.kind == "start" or s == HOME and state == "on" and v["mode"] == "hotspot":
             self.admin("get")
+        elif s == HOME and state == "on" and v["mode"] == "phone":
+            self.admin("site")
         elif s == HOME and state in ("off", "invalid"):
             self.admin("ready")
 
@@ -436,6 +447,9 @@ class App:
             self.info["state"] = v["state"]
             if self.info["mode"] == "hotspot":
                 self.show(JOIN)
+            elif self.info["mode"] == "phone":
+                self.show(HOME)
+                self.say("The game is on. Citizen on this badge shows the invitation.", True)
             else:
                 self.show(HOME)
                 self.say("The game is on. Players join in Citizen on this badge.", True)
@@ -457,6 +471,8 @@ class App:
     def refused(self, verb, err):
         if self.screen != SETTINGS:
             self.show(HOME)
+        if verb == "start" and err == "radio" and self.info and self.info["mode"] == "phone":
+            return self.say(NEEDS_SITE)  # the site is a placeholder
         if verb == "start" and err in ("radio", "store"):
             self.failed = err  # the next hello has the reason
             self.say("The game did not start.")
@@ -555,7 +571,7 @@ class App:
         self.drop()
         self.screen, self.kind = screen, kind
         self.sel = self.top = 0
-        self.data = self.rev = None
+        self.data = self.site = self.rev = None
         self.msg = ""
         self.presses = 0
         self.seen = False
@@ -586,6 +602,11 @@ class App:
             if hotspot:
                 out.append(("join", "Join screen", "GONE", KEY, "The hotspot went down. " + BRING_BACK) if self.down() else
                            ("join", "Join screen", "", SOFT, "The codes, the name and the key for a phone."))
+            elif v["mode"] == "phone":
+                out.append(("", "Invitation", "Citizen" if v["open"] else "paused", SOFT,
+                            "In Citizen: B, Capture the flag, then INVITATION." if v["open"] else
+                            "No new players, so Citizen shows no invitation."))
+                out.append(("", "Site address", "", SOFT, self.site or "Asking the CTF worker."))
             out.append(("scores", "Scores", "", SOFT, "All players of this season, with ranks."))
             out.append(("open", "New players", "open" if v["open"] else "paused", FOCUS if v["open"] else KEY,
                         "A pauses or resumes. Running sessions go on."))
@@ -603,7 +624,7 @@ class App:
                     if state == "invalid":
                         text = v["why"]
                     advice = "Try again in a moment." if text == "the radio is busy" else ADVICE.get(name, "")
-                    out.append(("", name, "NO", KEY, text + ". " + advice))
+                    out.append(("", name, "NO", KEY, NEEDS_SITE if text == "site is a placeholder" else text + ". " + advice))
             if state == "off":
                 out.append(("settings", "Change settings", "", SOFT, "Mode, season, points and players."))
                 out.append(("start", "Start game", v["mode"], SOFT, "Nothing starts by itself."))
@@ -616,7 +637,7 @@ class App:
     def fields(self):
         d = self.data
         fixed = "A changes the points. At least one stays on."
-        out = [("mode", "Mode", d["mode"], FOCUS, "hotspot: phones join the badge. offline: only on this badge."),
+        out = [("mode", "Mode", d["mode"], FOCUS, "hotspot: phones join the badge. phone: a web site. offline: only here."),
                ("season", "Season", d["season"] if len(d["season"]) < 18 else "", FOCUS, d["season"] + ". A takes the next one. It starts without scores."),
                ("players", "Players at once", str(d["players"]), FOCUS, "1 or 2 sessions at a time."),
                ("accept", "Messages", "yes" if d["accept"] else "no", FOCUS, "Visitors can leave a message, in hotspot mode.")]
@@ -626,6 +647,7 @@ class App:
             out.append(("revert", "Undo all changes", "", FOCUS, "Back to the saved settings."))
         out.append(("", "Hotspot name", "", FOCUS, d["ssid"] + " " + USB))
         out.append(("", "Channel", str(d["channel"]), FOCUS, USB))
+        out.append(("", "Site address", "", FOCUS, self.site or "Asking the CTF worker."))
         return out
 
     def stops(self):
@@ -724,10 +746,8 @@ class App:
         elif what == "start":
             if self.info["mode"] == "hotspot":
                 self.show(ASK, "start")
-            elif self.info["mode"] == "offline":
+            else:  # offline and phone: the radio stays off, nothing to ask
                 self.do("start", ms=FLASH_MS)
-            else:
-                self.say("Choose hotspot or offline in Settings first.")
         elif what == "reset":
             self.about = self.info["season"]
             self.show(ASK, "reset")
@@ -743,7 +763,7 @@ class App:
         elif what == "revert":
             self.do("revert")
         elif what == "mode":
-            self.do("set", what, "offline" if d["mode"] == "hotspot" else "hotspot")
+            self.do("set", what, {"hotspot": "phone", "phone": "offline"}.get(d["mode"], "hotspot"))
         elif what == "season":
             self.do("set", what, next_season(d["season"]))
         elif what == "players":
