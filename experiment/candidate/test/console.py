@@ -386,6 +386,10 @@ def case_display():
     check(focus() == [">Auto brightness", "Off"] and "Reset display" not in texts() and "6/6" not in texts(),
           "the sixth row scrolls the list (%r)" % (texts(),))
     press(sh, DOWN)
+    list_screen("display-motion-row")
+    check(focus() == [">Home motion", "On"] and labels()[0] == ("A", "SWITCH") and "Icon motion on Home. Off" in texts() and "keeps it still." in texts(),
+          "Home motion is the next row (%r)" % (texts(),))
+    press(sh, DOWN)
     check(">Reset display" in texts() and "Brightness" not in " ".join(texts()), "and the last one (%r)" % (texts(),))
     press(sh, A)
     shot("display-reset")

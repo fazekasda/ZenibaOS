@@ -17,6 +17,8 @@
 #   Auto brightness  SET07's screen in zeniba_power_page, if the image has
 #                 it. Its two fields are in this section, so Reset display
 #                 clears them; Brightness is its fallback level.
+#   Home motion   on or off, on unless switched off. The graphical Home
+#                 reads it with home_motion(); this module moves nothing.
 #   Reset display the defaults, after a confirmation.
 #
 # The shell owns the wearer's level (set_level()) and the auto blank. This
@@ -67,6 +69,7 @@ PREFS = zeniba_device.Section("display", {
     "auto": (False, (True, False)),
     "cal": (None, lambda v: v is None or (isinstance(v, list) and len(v) == 2 and _reading(v[0])
                                           and _reading(v[1]))),
+    "motion": (True, (True, False)),  # GH02: the Home screen may move
 })
 
 A = 0x10
@@ -105,6 +108,12 @@ def save(sh, **changes):
         return True, "Unchanged; nothing written."
     sh.log("display settings saved: " + ", ".join("%s=%r" % c for c in sorted(changes.items())))
     return True, "Saved."
+
+
+def home_motion():
+    """True unless the wearer switched Home motion off. The value in use:
+    no file read, so it is safe in a redraw."""
+    return PREFS.get("motion")
 
 
 def apply(sh):
@@ -198,6 +207,8 @@ class Page:
              "On USB power the screen does not dim or go off."),
             ("Auto brightness", auto[0].value(sh) if auto else "N/A", "OPEN",
              "Follows the light sensor. Off unless you turn it on." if auto else "Not in this image."),
+            ("Home motion", "On" if home_motion() else "Off", "SWITCH",
+             "Icon motion on Home. Off keeps it still."),
             ("Reset display", "", "SELECT", "Back to the defaults. Asks first."),
         )
 
@@ -219,7 +230,7 @@ class Page:
         if keys & C:
             return zeniba_prefs.back(sh)
         if keys & (UP | DOWN):
-            self.sel = (self.sel + (1 if keys & DOWN else -1)) % 6
+            self.sel = (self.sel + (1 if keys & DOWN else -1)) % 7
             self.message = ""
         elif keys & A:
             if self.sel == 0:
@@ -236,6 +247,8 @@ class Page:
                     auto[0].open(sh)
                 else:
                     self.good, self.message = False, "Not in this image."
+            elif self.sel == 5:
+                self.good, self.message = save(sh, motion=not home_motion())
             else:
                 sh.open_screen(MODE_RESET)
 
@@ -373,7 +386,7 @@ class Reset:
     def draw(self, sh):
         ui.screen(sh, "RESET?", rail=ui.DANGER)
         sh.text(ui.X, 18, "DISPLAY", ui.DANGER, 2)
-        ui.paragraph(sh, 40, "Brightness 3/5, auto off, no dim, no screen off, awake on USB.", ui.TEXT, 3, 9)
+        ui.paragraph(sh, 40, "Brightness 3/5, auto off, no dim, no screen off, awake on USB, motion on.", ui.TEXT, 3, 9)
         ui.paragraph(sh, 72, "Boot apps, Wi-Fi and the clock are kept.", rows=2)
         ui.keys(sh, (("A", "RESET"), ("B", "KEEP"), ("C", "KEEP")), danger="A")
         sh.present()

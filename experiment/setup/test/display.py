@@ -17,7 +17,7 @@ from shellkit import (A, B, BASE, C, DOWN, FG, HELD, HOME, RUNNING, UP, WIFI, WK
 
 shellkit.EXTRA = shellkit.EXTRA + ("zeniba_prefs", "zeniba_files", "zeniba_display", "zeniba_device", "zeniba_power_page")
 FILE = "/zeniba/device.json"
-DEFAULTS = {"level": 128, "dim": 0, "off": 0, "usb": True, "auto": False, "cal": None}
+DEFAULTS = {"level": 128, "dim": 0, "off": 0, "usb": True, "auto": False, "cal": None, "motion": True}
 
 
 def lit():
@@ -446,9 +446,9 @@ def case_preview():
 
 def case_reset():
     h.case("reset: asks first, then only the display settings go")
-    sh = boot(saved=dict(DEFAULTS, level=230, dim=15, off=30, usb=False))
+    sh = boot(saved=dict(DEFAULTS, level=230, dim=15, off=30, usb=False, motion=False))
     sel = h.read("/zeniba/selection.json")
-    scr = page(sh, 5)
+    scr = page(sh, 6)
     before = h.read(FILE)
     for key in (B, C, UP, A | B):
         press(sh, A)
@@ -462,9 +462,106 @@ def case_reset():
     check(scr.message == "Display settings reset." and prefs().values == DEFAULTS and stored() == {"v": 1},
           "A resets the settings and the file (%r)" % (stored(),))
     check(lit() == 128 and sh.level == 128 and sh.auto_blank_ms == 0, "in use at once (%r)" % (lit(),))
+    check(motion() is True, "Home motion is on again")
     run(sh, 60000)
     check(lit() == 128, "no dim and no screen off after it")
     check(h.read("/zeniba/selection.json") == sel, "the boot selection stays")
+    h.down()
+
+
+# ---- Home motion (GH02) ----
+
+# Everything another choice or page keeps, none of it at its default.
+OTHERS = {"level": 96, "dim": 60, "off": 300, "usb": False, "auto": False, "cal": [100, 9000]}
+REST = {"profile": {"n": "Ada", "s": False}, "future": {"x": 1}}
+
+
+def motion():
+    return sys.modules["zeniba_display"].home_motion()
+
+
+def saved_file(display):
+    """A badge whose file has that display section and other pages' ones."""
+    volume(BASE, ("clock", None), wifi=WIFI)
+    shellkit.boot()
+    store(dict(REST, v=1, display=display))
+    h.down()
+    return shell()
+
+
+def case_motion():
+    h.case("home motion: on by default, switched on the page, kept over a reboot")
+    sh = boot(wifi=WIFI)
+    check(motion() is True and stored() is None, "on without a file, and none is made")
+    sel, wifi, public = h.read("/zeniba/selection.json"), h.read("/system/wifi.json"), h.digest(h.PUBLIC)
+    scr = page(sh, 5)
+    check(">Home motion On" in last_shell_text(), "the row says On (%r)" % last_shell_text())
+    for want, word in ((False, "Off"), (True, "On"), (False, "Off")):
+        press(sh, A)
+        check(scr.message == "Saved." and motion() is want and stored()["display"]["motion"] is want
+              and (">Home motion " + word) in last_shell_text(),
+              "A switches Home motion %s (%r)" % (word, stored()))
+        sh = shell()
+        check(motion() is want and prefs().reason == "", "a reboot keeps Home motion %s" % word)
+        scr = page(sh, 5)
+    check(h.read("/zeniba/selection.json") == sel and h.read("/system/wifi.json") == wifi
+          and h.digest(h.PUBLIC) == public, "the boot selection, Wi-Fi file and apps are untouched")
+    h.down()
+
+    h.case("home motion: a file from before it reads as on; a switch keeps every other preference")
+    sh = saved_file(dict(OTHERS, newer=[1]))
+    before = h.read(FILE)
+    check(motion() is True and prefs().reason == "" and prefs().values == dict(DEFAULTS, **OTHERS),
+          "a legacy file: on, its choices loaded (%r %r)" % (prefs().values, prefs().reason))
+    check(h.read(FILE) == before, "and not rewritten")
+    page(sh, 5)
+    press(sh, A)
+    check(stored() == dict(REST, v=1, display=dict(OTHERS, newer=[1], motion=False)),
+          "only motion changes (%r)" % (stored(),))
+    check(prefs().save(level=128) is True and stored()["display"]["motion"] is False,
+          "another choice keeps Home motion off")
+    h.down()
+
+    h.case("home motion: an invalid value reads as on and is not rewritten")
+    for bad in (0, 1, "false", None, [], {}):
+        sh = saved_file(dict(OTHERS, motion=bad))
+        before = h.read(FILE)
+        check(motion() is True and "motion" in prefs().reason and prefs().values == dict(DEFAULTS, **OTHERS),
+              "invalid %r: on, the rest loaded (%r %r)" % (bad, prefs().values, prefs().reason))
+        check(h.read(FILE) == before, "invalid %r: the file stays" % (bad,))
+        h.down()
+    sh = saved_file(dict(OTHERS, motion="off"))
+    page(sh, 5)
+    press(sh, A)
+    check(stored() == dict(REST, v=1, display=dict(OTHERS, motion=False)),
+          "a switch replaces the invalid value (%r)" % (stored(),))
+    h.down()
+
+    h.case("home motion: a failed save keeps the choice; recovery and a settings format")
+    sh = saved_file(dict(OTHERS, motion=False))
+    before = h.read(FILE)
+    scr = page(sh, 5)
+    rp2.refuse["after"], rp2.refuse["count"] = 0, 10 ** 6
+    press(sh, A)
+    rp2.refuse["count"] = 0
+    check(scr.message.startswith("Not saved") and motion() is False and h.read(FILE) == before,
+          "a refused write changes nothing (%r)" % (scr.message,))
+    sh = shell(held=C)
+    check(sh.mode == "recovery" and "zeniba_display" not in sh.extensions and h.read(FILE) == before,
+          "a recovery boot runs no settings code and leaves the file")
+    sh = shell()
+    check(motion() is False, "the next ordinary boot reads it again")
+    h.down()
+    # Both littlefs superblocks zeroed: the settings volume cannot be mounted.
+    rp2.FLASH[h.PRIVATE[0]:h.PRIVATE[0] + 8192] = b"\x00" * 8192
+    sh = shell()
+    check(motion() is True and prefs().reason == "private volume not mounted", "an unusable settings volume: on")
+    shellkit.to_recovery(sh, "Format settings volume")
+    press(sh, A)
+    for _ in range(3):
+        press(sh, B)
+    sh = shell()
+    check(stored() is None and motion() is True, "after a settings format: on")
     h.down()
 
 
@@ -626,6 +723,7 @@ case_bad_files()
 case_save_fails()
 case_preview()
 case_reset()
+case_motion()
 case_idle()
 case_awake()
 h.finish("display")

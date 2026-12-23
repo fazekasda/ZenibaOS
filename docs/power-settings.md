@@ -46,7 +46,7 @@ With the choice Off the module never calls `lights()`, so the pins stay as the b
 
 ## Automatic brightness
 
-The Display page has a sixth row, Auto brightness, which opens this module's screen. The Display list scrolls, five rows at a time.
+The Display page has a row, Auto brightness, which opens this module's screen. The Display list scrolls, five rows at a time.
 
 | Row | A |
 | --- | --- |
@@ -110,7 +110,7 @@ The two automatic brightness fields are in Display's section, so Reset display c
 
 | Call | Effect |
 | --- | --- |
-| `zeniba_display.reset(sh)` | Display's defaults in the file and in use: level 3/5, no dim, no screen off, awake on USB, automatic brightness off and both readings gone |
+| `zeniba_display.reset(sh)` | Display's defaults in the file and in use: level 3/5, no dim, no screen off, awake on USB, Home motion on, automatic brightness off and both readings gone |
 | `zeniba_power_page.reset(sh)` | Removes the `power` section: Wi-Fi power saving off on the radio, rear lights off |
 
 Both raise `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with the file unchanged. Reset preferences on the [System page](system-page.md#reset-preferences) calls both, and its Reset display calls the first.
