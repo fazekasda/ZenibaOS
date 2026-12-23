@@ -49,6 +49,7 @@ LIVE_MS = 40  # a game that runs by itself
 SHORT_MS = 100  # until the next try after memory ran out
 RETRY_MS = 10  # until the panel can take a new screen; a frame needs about 8
 IDLE_MS = 30000  # contacts, the picker and results
+HINT_MS = 5000  # the hint on the name card, when no contact is valid
 PLAY_IDLE_MS = 90000
 # The queue holds eight events. The shell posts EV_RESUMED once and does not
 # see that a full queue refused it. The first event out of a full queue
@@ -191,8 +192,8 @@ class App:
     def touch(self):
         """Starts the inactivity time of the current screen again."""
         s = self.screen
-        ms = PLAY_IDLE_MS if s == PLAY else self.view.IDLE_MS if s == VIEW else IDLE_MS
-        idle = s in (CONTACT, PICKER, PLAY, RESULT, VIEW)
+        ms = PLAY_IDLE_MS if s == PLAY else self.view.IDLE_MS if s == VIEW else HINT_MS if s == NAME else IDLE_MS
+        idle = s in (CONTACT, PICKER, PLAY, RESULT, VIEW) or s == NAME and self.contact_hint
         self.deadline = time.ticks_add(time.ticks_ms(), ms) if idle else None
 
     # ---- events ----

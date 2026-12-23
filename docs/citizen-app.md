@@ -33,7 +33,7 @@ The file is UTF-8 JSON, read strictly. A missing or extra comma, or a field give
 | `motion` | `true` moves the artwork, and so does leaving the field out. Any other value keeps it still. |
 | `contacts` | A list of entries with `service`, `enabled` and `payload`, in the order the badge shows them |
 
-The example and the CTF drive start with every contact disabled. In `apps/citizen/settings.json`, replace the example payload with your own link and set that entry to `"enabled": true`. Eject the drive and relaunch the app. If no enabled contact is valid, Up or Down shows a hint on the name card. Press A to dismiss it.
+The example and the CTF drive start with every contact disabled. In `apps/citizen/settings.json`, replace the example payload with your own link and set that entry to `"enabled": true`. Eject the drive and relaunch the app. If no enabled contact is valid, Up or Down shows a hint on the name card. It goes away after a few seconds, or when you press A.
 
 The badge shows a contact only if `enabled` is the literal `true` and `payload` has the form of its service. It never trims or changes a payload.
 
@@ -45,7 +45,7 @@ The badge shows a contact only if `enabled` is the literal `true` and `payload` 
 | `Discord` | `https://discord.gg/` or `https://discord.com/invite/` and the code, or `https://discord.com/users/` and the 17 to 20 digit ID |
 | `Telegram` | `https://t.me/` and a username, a `+` invite, `joinchat/` and an invite, or a number from `+` on |
 | `Matrix` | `https://matrix.to/#/@pixel:example.org`, with a port or `?via=` servers if the link has them |
-| `Instagram` | `https://www.instagram.com/pixel_40.c3/`, with or without `www.` or the final slash. Remove any query string from a shared link. |
+| `Instagram` | `https://www.instagram.com/pixel_40.c3/`, with or without `www.` or the final slash. Remove any query string from a shared link. Pages of the site such as `/p/`, `/reels/` or `/explore/` are not profiles and are refused. |
 
 A mail or Matrix server must be a domain name such as `example.org`, not an IP address. The check covers the form only. Scan each code to find out whether it leads to you.
 
