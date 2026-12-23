@@ -21,7 +21,7 @@ class Machine:
 
 
 def boot():
-    volume(BASE, ("ticker", "clock"))
+    volume(BASE, ("clock", "ticker"))
     sh = shell()
     check(sh.mode == "app" and z.occupant(FG), "a saved foreground runs")
     return sh
