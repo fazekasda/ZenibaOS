@@ -27,7 +27,7 @@ Both parts are in `tufty2350-ctf`. V1 and `tufty2350-netnative` stay byte-identi
 
 `Request.reply(status, body, content_type=None, length=None, keep_alive=False, headers=())`
 
-`headers` is a tuple or list of `(name, value)` pairs of `str`, at most 8 pairs and at most 512 bytes in all. The names that [`reply.rs`](../firmware/src/net/http/reply.rs) reserves, a name that is no token and a value with a control character raise `ValueError`, and nothing is sent. The request can then still be answered. Without `headers` the bytes on the wire are those of before.
+`headers` is a tuple or list of `(name, value)` pairs of `str`, at most 8 pairs, each pair a tuple or list. The names and values together are at most 512 bytes; the `: ` and the line ends do not count. Each name is at most 64 bytes and each value at most 256. A value is visible ASCII with spaces or tabs inside only, and may be empty. More pairs, more bytes or a longer name or value raise `ValueError`, and a wrong type raises `TypeError`. The names that [`reply.rs`](../firmware/src/net/http/reply.rs) reserves, a name that is no token and a value with a control character raise `ValueError`, and nothing is sent. The request can then still be answered. Without `headers` the bytes on the wire are those of before.
 
 ### Datagrams (CTF16)
 
