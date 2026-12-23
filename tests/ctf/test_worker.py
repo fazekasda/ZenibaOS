@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The CTF's worker (apps/ctf/worker.py, docs/ctf-worker.md) under the shell of
-# the CTF badge image, with the real rules, rounds, settings and store on the
+# the CTF image, with the real rules, rounds, settings and store on the
 # fake flash. experiment/launcher/test/run.py starts it:
 #
 #   micropython -X heapsize=96M test_worker.py <src> <fakes> <volumes test dir>
@@ -1357,10 +1357,11 @@ def case_mailbox():
     sh = boot("ctf", "ctf", 0)
     sh.step()
     limits = []
+    real = store().mail_limit
 
     def mail_limit(accept, capacity):
         limits.append((accept, capacity))
-        return store()._request(lambda: None)
+        return real(accept, capacity)
 
     store().mail_limit = mail_limit
     run(sh, 100)
@@ -1371,7 +1372,24 @@ def case_mailbox():
     admin(sh, "accept", False)
     run(sh, 50)
     check(limits == [(True, 50), (False, 50)] and worker().W.jobs == [], "and a change of accept (%r)" % (limits,))
+    check(tuple(store()._mail) == (False, 50), "the store has taken them (%r)" % (store()._mail,))
     check(solve(sh, a, "lease")["new"] is True, "the game goes on")
+    done()
+
+
+def case_no_mailbox():
+    h.case("a store without a mailbox")
+    sh = boot("ctf", "ctf", 0)
+    sh.step()
+    real = cs().Store.mail_limit
+    del cs().Store.mail_limit
+    try:
+        run(sh, 100)
+        a, b = begin(sh)
+        run(sh, 50)
+        check(solve(sh, a, "lease")["new"] is True and worker().W.jobs == [], "the game needs no mailbox")
+    finally:
+        cs().Store.mail_limit = real
     done()
 
 

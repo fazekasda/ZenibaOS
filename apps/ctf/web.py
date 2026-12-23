@@ -32,6 +32,9 @@ UP_TRIES = 10  # looks at a network that is starting
 
 ITEMS = 5  # requests at once, as many as the server has places
 BODY_MAX = 256
+# A message: the page sends at most 849 bytes (docs/ctf-web.md).
+MESSAGE_MAX = 1024
+NOTE_MAX, CONTACT_MAX = 280, 120  # bytes in UTF-8, as the store takes them
 READ_MS = 5000  # for the body of a request
 ACT_MS = 5000  # to act on it, while memory is short
 ANSWER_MS = 10000  # for the store to save an award
@@ -49,8 +52,9 @@ JSON = "application/json"
 PAGES = {"/": ("badge.html", HTML), "/style.css": ("style.css", CSS), "/rounds.js": ("rounds.js", JS),
          "/badge.js": ("badge.js", JS), "/page.js": ("page.js", JS)}
 FILES = [name for name, kind in PAGES.values()]
-# The game. The form for a message to the wearer gets its route here.
-ROUTES = {"/api/board": "GET", "/api/me": "GET", "/api/join": "POST", "/api/answer": "POST"}
+# The game, and the message to the wearer. No route reads a message.
+MESSAGE = "/api/message"
+ROUTES = {"/api/board": "GET", "/api/me": "GET", "/api/join": "POST", "/api/answer": "POST", MESSAGE: "POST"}
 
 READ, ACT, WAIT, WRITE = 0, 1, 2, 3
 
@@ -98,7 +102,7 @@ class Item:
 
     def __init__(self, req):
         self.req = req
-        self.body = bytearray(BODY_MAX + 1)
+        self.body = None  # made for its path, and dropped once acted on
         self.n = 0
         self.stage = READ
         self.due = time.ticks_add(_ticks(), READ_MS)
@@ -108,7 +112,7 @@ class Item:
         self.at = 0
 
     def answer(self, out):
-        """From the worker, once the store has the award or refused it."""
+        """From the worker, once the store has done its work or refused."""
         if self.out is None:
             self.out = out
 
@@ -307,10 +311,15 @@ class Web:
                     raise
             if end:
                 self.items.remove(item)
-        if soon and not self.timer:
+        if soon:
+            self.later()
+        return len(self.w.jobs) > jobs
+
+    def later(self):
+        """Has the worker go on in a moment, without an event."""
+        if not self.timer:
             z.after(TURN_MS, self.turned)
             self.timer = True
-        return len(self.w.jobs) > jobs
 
     def step(self, item):
         """True once nothing is left to do for the request."""
@@ -321,7 +330,13 @@ class Web:
             item.req.close()
             return True
         while item.stage == READ:
-            if item.n > BODY_MAX:
+            if item.body is None:
+                try:
+                    most = MESSAGE_MAX if item.req.path == MESSAGE else BODY_MAX
+                except UnicodeError:  # act() refuses it
+                    most = BODY_MAX
+                item.body = bytearray(most + 1)
+            if item.n == len(item.body):
                 item.req.close()
                 return True
             n = item.req.readinto(memoryview(item.body)[item.n:])
@@ -337,6 +352,7 @@ class Web:
                 item.out = self.act(item)
             except UnicodeError:  # it has no arguments and is no lack of memory
                 item.out = self.refuse(item, 400, "args")
+            item.body = None  # a message's text does not stay here
             item.stage, item.due = WAIT, due
         if item.stage == WAIT:
             if item.data is None:
@@ -379,9 +395,8 @@ class Web:
             return None
         if path == "/api/board":
             return self.board()
-        token = token_of(req.header("cookie"))
         if path == "/api/me":
-            return self.me(self.slot(token))
+            return self.me(self.slot(token_of(req.header("cookie"))))
         try:
             value = json.loads(bytes(item.body[:item.n]))
         except ValueError as e:
@@ -390,6 +405,9 @@ class Web:
             value = None
         if type(value) is not dict:
             return self.refuse(item, 400, "args")
+        if path == MESSAGE:  # no session: a visitor may leave one
+            return self.message(item, value)
+        token = token_of(req.header("cookie"))
         if path == "/api/join":
             return self.join(token, value.get("nick"))
         return self.submit(item, self.slot(token), value)
@@ -404,7 +422,19 @@ class Web:
 
     def board(self):
         n, rows = self.w.game.board(0, 64)
-        return {"season": self.w.settings.season, "open": self.w.open, "rows": rows}
+        return {"season": self.w.settings.season, "open": self.w.open, "rows": rows,
+                "messages": self.w.accept and hasattr(self.w.store, "mail_append")}
+
+    def message(self, item, value):
+        """Only what the store cannot do itself: browsers and clients end lines
+        in three ways, and the limits are those of the text after that."""
+        note, contact, sub = value.get("note"), value.get("contact"), value.get("sub")
+        if type(note) is not str or type(contact) is not str or type(sub) is not str:
+            return self.err["args"]
+        note = note.replace("\r\n", "\n").replace("\r", "\n")
+        if len(note.encode()) > NOTE_MAX or len(contact.encode()) > CONTACT_MAX:
+            return self.err["args"]
+        return self.w.message(item, note, contact, sub)
 
     def me(self, i):
         if i is None:

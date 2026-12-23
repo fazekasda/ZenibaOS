@@ -17,10 +17,7 @@ This page fixes what the parts of the [Model Citizens CTF](ctf.md) agree on, so 
 
 `apps/ctf/app.json` is `{"v": 1, "name": "CTF Controls", "worker": "worker.py", "service": "ctf", "display": {"width": 160, "height": 120, "format": "rgb565"}}`.
 
-Two images carry the frozen parts, and neither changes V1:
-
-- `tufty2350-ctf-badge` is the V1 candidate with the two frozen modules. It can play the offline and phone modes.
-- `tufty2350-ctf` is the native networking image with the two frozen modules, the HTTP server and the radio binding. Nothing may turn its radio on for the public before the gates in the [design](ctf.md#can-we-run-it-at-congress) pass.
+One image carries the frozen parts, and it does not change V1. `tufty2350-ctf` is the native networking image with the two frozen modules, the HTTP server and the radio binding ([install and play](ctf-install.md)). Nothing may turn its radio on for the public before the gates in the [design](ctf.md#can-we-run-it-at-congress) pass.
 
 App code runs on MicroPython 1.29 and on CPython 3 in tests. It uses no module outside the [built-ins an app may import](author-guide.md#imports-and-files). Every file stays under 64 KiB. All text for the badge is printable ASCII, at most 26 characters a line.
 
@@ -191,7 +188,7 @@ The worker's own cleanup is not enough, because a crash or a Processes stop give
 
 If the hotspot goes down during a game, the worker closes admissions and takes the server and the radio down. `state` stays `on` with the reason in `why`, and sessions can go on at the badge. Nothing starts the network again before the wearer has stopped the worker and started a new game.
 
-The badge's [HTTP routes](ctf-web.md#routes) are a fixed list: the page files, join, the player's rounds, an answer, the leaderboard and, later, sending a message. None of them reaches an admin verb or reads a message.
+The badge's [HTTP routes](ctf-web.md#routes) are a fixed list: the page files, join, the player's rounds, an answer, the leaderboard and [sending a message](ctf-web.md#messages). None of them reaches an admin verb or reads a message.
 
 ## Frozen services
 
@@ -201,11 +198,11 @@ Both cores run Python at once and the file systems have no lock of their own, so
 
 Loading itself can still overlap work on core 0 that does not take the mutex: a launcher rescan, a settings write, or the read of `/system/ca.der` when a boot or a wake starts the network. (`tufty2350-ctf` reads that file later, [at the start of a verified transfer](ctf-flash.md#when-the-trust-anchor-is-read), which cannot fall into the load of the CTF worker.) The shell waits up to 1 second (`WORKER_START_MS`) for a worker it starts and does none of these meanwhile, so only a slower load is exposed. That is so for every worker the shell starts in V1 and not special to the CTF. A worker that a foreground starts gets no such wait, so Controls never starts the CTF worker itself. The load time of the CTF worker on a badge is evidence to collect. Closing it means that the shell takes the loader's mutex, which changes V1 and is the maintainer's decision. The CTF tasks do not depend on it and do not claim that it is closed.
 
-`EINVAL`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` from a write mean that it was refused before anything was written. The store checks sizes, limits and free space first. Any error after the first operation that may have changed flash is raised as `EIO`, whatever the file system called it. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
+`EINVAL`, `EACCES`, `ESTALE`, `ENOSPC`, `EBUSY` and `ENODEV` from a write mean that it was refused before anything was written. The store checks sizes, limits and free space first. Any error after the first operation that may have changed flash is raised as `EIO`, whatever the file system called it. `EIO` from a write is uncertain: the old or the new record may be on flash. The caller reads again before it decides, and never reports success.
 
 ### `zeniba_ctfstore`, for the worker of the package `ctf`
 
-Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, or an `OSError` without an errno, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats neither as a refused write. If the worker stops, those not yet started are dropped.
+Each call returns a request number. When the work is done, `EV_STORE` arrives with that number, and `result(n)` returns the value or raises the error, once. At most 4 requests are outstanding, and a fifth is `OSError(EBUSY)`. Requests run in order. A request runs from start to end in one step of the shell. A `MemoryError`, an `OSError` without an errno, or a `ValueError` without arguments, from any of these calls means that memory ran out and says nothing about the request: a call that makes a request has then queued nothing, and `result(n)` still has the result. The worker calls again later. It treats none of them as a refused write. If the worker stops, those not yet started are dropped.
 
 | Call | Result |
 | --- | --- |
@@ -215,8 +212,8 @@ Each call returns a request number. When the work is done, `EV_STORE` arrives wi
 | `season(name)` | `{"rules": [[id, points], ...] or None, "players": [[nick, [id, ...]], ...]}`. A record that is damaged, oversized or cannot be read is `OSError(EIO)`. `OSError(ENODEV)` while the private volume is not mounted. |
 | `award(name, rules, nick, id)` | `True` for a new award. `False`, with nothing written, if this season, nickname key and challenge have one. The first award of a season stores its rules in the same commit. `ValueError` if they differ later. |
 | `reset_season(name)` | Deletes that season's awards and rules |
-| `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already |
-| `mail_limit(accept, capacity)` | Sets what `mail_append` accepts. A lower capacity discards nothing. |
+| `mail_append(note, contact, sub)` | `True` when stored, `False` if this submission is stored already. `OSError(EACCES)` while paused, `OSError(ENOSPC)` when the mailbox is full. Malformed text or a malformed `sub` is `OSError(EINVAL)` at the call. The only control character allowed is a line feed in the note, so the form handler turns CR LF into LF first. |
+| `mail_limit(accept, capacity)` | Sets what `mail_append` accepts, for this instance of the worker only. A new worker accepts nothing until its first call. `capacity` is 1 to 50. A lower capacity discards nothing. |
 | `controls(ticket)` | At once, not as a request: whether the ticket belongs to the Controls instance in the foreground slot. Core 0 keeps the current ticket in one field of the object and clears it when that instance ends. The call only compares, and asks the supervisor nothing. |
 
 Limits: 8 seasons, 64 players a season and 6 awards each. The scores are in `/zeniba/ctf/` on the private volume, where a record is replaced in one commit.
@@ -253,11 +250,13 @@ In the last case the boot offers V1's recovery if it finds the volume corrupt, a
 | `read(mid)` | `(note, contact)`. Changes nothing. |
 | `mark(mid)`, `delete(mid)` | Commit, then return |
 
+The object arrives with `EV_STORE` and 0, like the store. An unknown `mid` is `OSError(ENOENT)`, a malformed argument `OSError(EINVAL)`, and a malformed PIN is not counted as an attempt. A damaged record or a failed write is `OSError(EIO)`. `EV_MAIL` carries 0. It also arrives, once, when the count cannot be read. [CTF mailbox](ctf-mailbox.md) has the details.
+
 The PIN is 4 to 8 presses of UP, DOWN, A and B, passed as a string of `U`, `D`, `A` and `B`. The wearer sets it on the Settings page **Citizen inbox**, which asks for the old one first. The badge stores a salted hash. A forgotten PIN can only be reset together with deleting all messages, after a confirmation.
 
-Five wrong attempts in a row lock the inbox for 5 minutes. An attempt is counted on flash before its result is known, and a right PIN clears the count. If the count cannot be written, `unlock` raises and the inbox stays locked. The 5 minutes run on the monotonic clock, because the badge's date may be unset or changed. A restart during a lockout starts the 5 minutes again.
+Five wrong attempts in a row lock the inbox for 5 minutes. An attempt is counted on flash before its result is known, and a right PIN clears the count. If the count cannot be written, `unlock` raises and the inbox stays locked. The 5 minutes run on the monotonic clock, because the badge's date may be unset or changed. A restart starts the 5 minutes again, during a lockout and also after one, as long as no attempt followed it.
 
-The unlock belongs to one instance and ends after 60 seconds without a call, with `lock()`, and in the firmware on HOME, sleep, USB mode and the end of the instance. HOME holds the app with its memory intact and without running it. The launcher covers the screen at once. After a resume Citizen drops the text it still has before it handles a press or draws. A full queue can swallow `EV_RESUMED`, so its [full-queue rule](citizen-app.md#modules) does the same.
+The unlock belongs to one instance and ends after 60 seconds without a call that needs the unlock, with `lock()`, and in the firmware on HOME, sleep, USB mode and the end of the instance. HOME holds the app with its memory intact and without running it. The launcher covers the screen at once. After a resume Citizen drops the text it still has before it handles a press or draws. A full queue can swallow `EV_RESUMED`, so its [full-queue rule](citizen-app.md#modules) does the same.
 
 A message is at most 280 bytes of note and 120 of contact. Control characters other than a line break in the note are refused before anything is written.
 
@@ -272,7 +271,7 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF02 | - | `settings.py`, `docs/ctf-settings.example.json` | Every rule of the table has an accepting and a refusing fixture on both Pythons |
 | CTF03 | CTF01 | `apps/ctf/www/` | The JavaScript matches the vectors, and the three rounds can be solved by touch with no request after loading |
 | CTF04 | CTF01, CTF02 | `game.py` | Two sessions, repeats, stale sessions, mix-ups, a full store and ranking with ties are covered |
-| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
+| CTF05 | - | `zeniba_ctfstore.py` without mail, `zeniba_ctfcontrols`, `tufty2350-ctf-badge` (retired by CTF19) | Host tests cut the power at every erase and program of a save and find what the [settings table](#zeniba_ctfstore-for-the-worker-of-the-package-ctf) says, scores are old or new at every cut, a failure after the first write is `EIO`, and the image audit passes with V1 unchanged. Badge: flash pauses. |
 | CTF06 | CTF05 | `zeniba_mailbox.py`, the mail calls, the Settings page | The storage cases of the [design](ctf.md#storage-and-acceptance) pass on the host |
 | CTF07 | CTF01, CTF02, CTF04, CTF05 | `worker.py`, `app.json` | The offline and phone modes run under the real shell with two clients. A test fails if the worker looks at the public volume after `start()`, by an import or otherwise. Counting the files it reads is not enough. Badge: load time. |
 | CTF08 | CTF07 | Controls | Settings, readiness, start, admissions, messages, ending a session, season reset, scores, the join screen and Stop work from the buttons for the hotspot and offline modes, with confirmations. The hotspot is tested against a fake worker. |
@@ -286,6 +285,15 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF16 | CTF11 | Datagram API, Relay Desk | Measured socket budget. A reference client recovers the omission and real loss. |
 | CTF17 | CTF16 | Split Jurisdiction | A standard DNS client can follow the hierarchy, and every answer stays on the badge |
 | CTF18 | CTF10, CTF19 | Bench and rehearsal procedure | Numbered steps for the maintainer, with the evidence each gate needs |
-| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20, CTF21 | Frozen services in `tufty2350-ctf`, hotspot in the worker | The hotspot screens of [Controls](ctf-controls.md) work with the real worker: access point start, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image is above the flash reserve. Badge: only after the evidence of CTF12 and CTF13. |
+| CTF19 | CTF06, CTF08, CTF12, CTF13, CTF14, CTF20, CTF21 | Frozen services in `tufty2350-ctf`, hotspot in the worker | The hotspot screens of [Controls](ctf-controls.md) work with the real worker: access point start, the join credential, pausing messages, and a Stop that reports each verified step or its failure. The finished image leaves at least 384 KiB of the firmware partition free. Badge: only after the evidence of CTF12 and CTF13. |
 | CTF20 | CTF11 | Flash reductions in `tufty2350-ctf` only | The image with HTTP is above the reserve, which stays as it is, and the distance with the radio parts is measured. Whatever is left out is shown to be unused. Changes to shared code apply through a patch or a build switch for this image, so the other images stay byte-identical. Badge: timing, if the Rust library is built for size. |
-| CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. Badge: stack peak. |
+| CTF21 | CTF20 | The stack of core 0 in `tufty2350-ctf` | The longest static chain of every native call stays below the 12 KiB with a stated margin for Python frames and interrupts. An overflow of core 0's stack faults instead of writing below it. An audit limits the frame size. Other images stay as they are. The stack of core 0 is enlarged or guarded, so that [Set PIN and an award](ctf-flash.md#the-store-and-the-mailbox) cannot overrun it. Badge: stack peak, with `stack_peak` of `_zeniba.stats()` read after Set PIN and after an award. |
+| CTF22 | CTF12, CTF14, CTF19 | Automated hotspot bench test, `tools/hwbench/ctfbench.py`, [ctf-bench.md](ctf-bench.md) | Host tests with fakes cover the backup, the refusals, the game over HTTP and the restore of the laptop's Wi-Fi. A run refuses a badge, image or backup that does not match. Badge: the bench run. |
+| CTF23 | CTF06, CTF14, CTF19 | The message form on the badge's page and `POST /api/message` | Host tests cover a visitor while both places are taken, paused and full, a failing store, a repeat after a lost reply, the largest body, five at once with an award between them, and script-like text, which stays text. Badge: phones, after CTF12 and CTF13 and their gates. |
+
+CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 2,928 bytes of core 0's stack free with the hotspot up and 1,360 with a saved network.
+
+CTF19 lands before CTF21, which its row lists as needed. CTF21 stays open. This is acceptable for an experimental image that has not run on a badge, for two reasons:
+
+- The badge is used with no saved network ([Install and play](ctf-install.md#back-up)). Nothing joins a station, and there is no network to forget, which is the call that overflows.
+- On the [hand count](ctf-flash.md#the-store-and-the-mailbox), with the hotspot up, Set PIN leaves 2,736 bytes of core 0's stack free and an award leaves 3,200. With a saved network they would leave 1,168 and 1,632. The count leaves out a garbage collection, and nothing was measured.

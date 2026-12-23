@@ -4,12 +4,14 @@
 # screens, the buttons, the one timer and every present(). It draws the
 # contact, picker, result and setup screens. The rest is imported when first
 # needed: cart (name card and break), cqr (QR codes), the games escape,
-# runner and circuit, and ctf, the players' view of the CTF.
+# runner and circuit, ctf, the players' view of the CTF, and inbox, the
+# wearer's messages.
 #
 # The CTF is a view and not a game: it has several screens, asks a worker and
 # waits for the replies. main.py passes it buttons, ticks and replies, asks it
-# to draw and closes it when anything else is shown. Another entry of the menu
-# can bring its own view.
+# to draw and closes it when anything else is shown. The inbox is a view too.
+# It exists only in an image that gives Citizen the mailbox, zeniba_mailbox,
+# which also tells the name card how many messages are unread.
 #
 # If memory runs out in a callback, the app drops what it was doing and shows
 # the name card, or the break if C was pressed.
@@ -32,6 +34,8 @@ import settings
 
 EV_BUTTONS = 0x4201
 EV_RESUMED = 0x4202
+EV_STORE = 0x4230  # a frozen service has put its object here
+EV_MAIL = 0x4231  # the number of unread messages has changed
 A, B, C, UP, DOWN = 0x10, 0x08, 0x04, 0x02, 0x01
 
 # RGB565 of #031202, #DFEED5, #75B54B and #FAB93E.
@@ -53,6 +57,8 @@ FULL = 7
 # Noted among the button masks: the timer fired, a request ended.
 TICK, REPLY = 0, 0x100
 OPEN = 0x200  # the first step of a view
+MAIL = 0x400  # EV_MAIL
+DONE = 0x800  # the call that a view left pending has ended
 
 # The columns beside a QR code hold six characters.
 SIDE = {"Discord": ("DIS-", "CORD"), "Telegram": ("TELE-", "GRAM")}
@@ -69,6 +75,9 @@ GAMES = (
     ("CAPTURE", "THE FLAG", "FIND THE MISSING PARCEL IN", "THREE NETWORK PUZZLES",
      "UP/DOWN: CHOOSE", "A: BACK  B: GO ON", None),
 )
+# Listed after the games if the mailbox is there.
+INBOX = ("CITIZEN", "INBOX", "MESSAGES THAT VISITORS", "LEFT FOR YOU", "OPENS WITH YOUR PIN",
+         "UP, DOWN, A AND B", None)
 
 
 def load_game(i):
@@ -78,8 +87,11 @@ def load_game(i):
         import runner as m
     elif i == 2:
         import circuit as m
-    else:
+    elif i == 3:
         import ctf as m
+        return m.View
+    else:
+        import inbox as m
         return m.View
     return m.Game
 
@@ -121,6 +133,10 @@ class App:
         self.missing = ""  # why the picked game could not be loaded
         self.retry = RETRY_MS
         self.view = None
+        self.box = None  # the mailbox
+        self.store = False  # EV_STORE came and it is not looked for yet
+        self.unread = 0  # on the name card
+        self.looked = False  # that number is read since the card came
         self.drop_game()
         self.cfg, self.reason = settings.load(z.read)
         if self.cfg is not None:
@@ -230,6 +246,8 @@ class App:
             self.noted = []
         if left:
             return
+        if self.store:
+            self.find_box()
         if self.back:
             if self.screen not in (SETUP, BREAK):
                 self.show(BREAK if self.hide else NAME)
@@ -243,6 +261,10 @@ class App:
         for item in noted:
             if item == TICK:
                 self.step()
+            elif item == MAIL:
+                self.looked = False
+                if self.screen == VIEW:
+                    self.feed(MAIL)
             elif item != REPLY:
                 self.press(item)
             elif self.screen == VIEW:
@@ -268,8 +290,44 @@ class App:
             self.frame = (self.frame + 1) % FRAMES
             self.moving = True
 
+    # ---- the mailbox ----
+
+    def find_box(self):
+        """The mailbox is in the module cache once EV_STORE has come. An
+        image without it sends the event for other services."""
+        try:
+            import zeniba_mailbox
+
+            self.box = zeniba_mailbox
+            self.looked = False
+            self.fresh = self.fresh or self.screen == PICKER
+        except ImportError:
+            pass
+        self.store = False
+
+    def look(self):
+        """Reads the number of unread messages for the card and asks to hear
+        when it changes. A number that cannot be read is not asked about."""
+        self.looked = True
+        try:
+            n = self.box.unread()
+            self.box.watch(n)
+        except Exception as e:  # noqa: BLE001
+            if not (isinstance(e, OSError) or no_memory(e)):
+                raise
+            n = 0
+        if n != self.unread:
+            self.unread = n
+            self.fresh = True
+
+    def games(self):
+        """The entries of the Games menu."""
+        return GAMES + (INBOX,) if self.box else GAMES
+
     def settle(self):
         """Draws once for all that was handled, then sets the timer."""
+        if self.screen == NAME and self.box and not self.looked:
+            self.look()
         # While the last frame is on its way to the panel, drawing would wait
         # for it and hold up the buttons. A new screen is then drawn by the
         # retry timer, as whatever the screen is by that time. A moving frame
@@ -297,6 +355,9 @@ class App:
         self.screen = screen
         if screen not in (PLAY, RESULT):
             self.drop_game()
+        self.looked = False
+        if self.box and screen != NAME:
+            self.box.unwatch()
         self.fresh = True
 
     def paint(self):
@@ -304,6 +365,8 @@ class App:
         try:
             self.draw()
             self.dirty = b.present() != 0
+            if self.screen == VIEW:
+                self.view.seen = not self.dirty
         except OSError:  # the panel did not finish the frame before this one
             self.dirty = True
         except Exception as e:  # noqa: BLE001
@@ -317,6 +380,8 @@ class App:
         if s == NAME:
             topics = self.cfg.topics
             self.cart.card(b, self.cfg.name, topics[self.topic] if topics else None, self.frame)
+            if self.unread:
+                self.cart.envelope(b, self.unread)
         elif s == BREAK:
             clear()
             self.cart.quiet(b, self.cfg.name)
@@ -363,10 +428,11 @@ class App:
         b.text(123, 108, "C HIDE", 1, LIGHT)
 
     def draw_picker(self):
-        g = GAMES[self.pick]
+        games = self.games()
+        g = games[self.pick]
         clear()
         b.text(4, 4, "GAMES", 1, GREEN)
-        b.text(139, 4, "%d/%d" % (self.pick + 1, len(GAMES)), 1, LIGHT)
+        b.text(139, 4, "%d/%d" % (self.pick + 1, len(games)), 1, LIGHT)
         b.text(4, 18, g[0], 2, AMBER)
         b.text(4, 35, g[1], 2, AMBER)
         if self.missing:
@@ -376,7 +442,7 @@ class App:
             b.text(4, 65, g[3], 1, LIGHT)
             b.text(4, 80, g[4], 1, GREEN)
             b.text(4, 89, g[5], 1, GREEN)
-        footer("A BACK", "B PLAY", "C HIDE")
+        footer("A BACK", "B OPEN" if g is INBOX else "B PLAY", "C HIDE")
 
     def draw_result(self):
         won, lines = self.result
@@ -414,7 +480,7 @@ class App:
                 raise
             self.show(PICKER)
             return
-        if GAMES[self.pick][-1] is None:
+        if self.games()[self.pick][-1] is None:
             self.view = game(time, replied)
             self.show(VIEW)
             self.touch()
@@ -434,8 +500,9 @@ class App:
             self.game.advance(ms)
         return self.ended()
 
-    def feed(self, item):
-        """Passes a button, TICK, REPLY or OPEN to the view."""
+    def feed(self, item, result=None):
+        """Passes a button, TICK, REPLY, MAIL, OPEN or DONE with the result
+        of the view's pending call to the view."""
         view = self.view
         try:
             if item == TICK:
@@ -444,6 +511,10 @@ class App:
                 view.answer()
             elif item == OPEN:
                 view.open()
+            elif item == MAIL:
+                view.mail()
+            elif item == DONE:
+                view.worked(result)
             else:
                 view.press(item)
         except Exception as e:  # noqa: BLE001
@@ -455,6 +526,10 @@ class App:
         elif view.fresh:
             view.fresh = False
             self.fresh = True
+
+    def worked(self, result):
+        self.feed(DONE, result)
+        self.settle()
 
     def ended(self):
         result = self.game.result()
@@ -470,6 +545,10 @@ class App:
     def press(self, mask):
         s = self.screen
         if s == SETUP:
+            return
+        if s == VIEW and self.view.raw:  # a PIN is entered: C ends it
+            self.touch()
+            self.feed(mask)
             return
         if mask & C:  # wins over anything pressed with it
             self.show(NAME if s == BREAK else BREAK)
@@ -491,7 +570,7 @@ class App:
                 self.begin(1, self.new_seed())
             else:
                 self.missing = ""
-                self.pick = (self.pick + (1 if mask == DOWN else -1)) % len(GAMES)
+                self.pick = (self.pick + (1 if mask == DOWN else -1)) % len(self.games())
                 self.show(PICKER)
         elif s == PLAY:
             self.press_play(mask)
@@ -537,7 +616,24 @@ APP = None
 
 def tick(ctx, handle):
     try:
-        APP.tick(handle)
+        view = APP.view
+        call = view and view.pending
+        # As everything, the call waits until no event is queued, and a press
+        # that hides the view or HOME drops it.
+        if call and handle == APP.timer and not (APP.back or z.queued(0)):
+            APP.timer = None
+            view.pending = None
+            try:
+                # The call writes to flash on core 0, whose stack is short
+                # (docs/ctf-flash.md). It is made here and no deeper.
+                result = call[0](call[1])
+            except Exception as e:  # noqa: BLE001
+                if not (isinstance(e, OSError) or no_memory(e)):
+                    raise
+                result = e
+            APP.worked(result)
+        else:
+            APP.tick(handle)
     except Exception as e:  # noqa: BLE001
         if not no_memory(e):
             raise
@@ -565,7 +661,11 @@ def on_event(ctx, kind, arg):
             APP.note(arg)
         elif kind == EV_RESUMED:
             APP.resumed()
+        elif kind == EV_MAIL:
+            APP.note(MAIL)
         else:
+            if kind == EV_STORE:
+                APP.store = True
             APP.drain()
     except Exception as e:  # noqa: BLE001
         if not no_memory(e):

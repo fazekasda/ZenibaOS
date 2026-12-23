@@ -55,6 +55,7 @@ def attach(sh):
 | 40 | Date & time; Set clock only without that page | `zeniba_time_page` ([date and time](date-time.md)); `zeniba_prefs` |
 | 50 | Profile | `zeniba_profile` ([profile](profile.md)) |
 | 60 | Boot apps | `zeniba_prefs` |
+| 70 | Citizen inbox, only in `tufty2350-ctf` | `zeniba_mailbox` ([CTF mailbox](ctf-mailbox.md)) |
 | 90 | System | `zeniba_system` ([system page](system-page.md)) |
 
 `zeniba_prefs.PAGES` names these modules. At the end of its

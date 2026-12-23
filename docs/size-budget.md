@@ -64,13 +64,9 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 `GROWTH_MAX` is relative to U01, so it cannot see U01 itself growing. `FREE_MIN` is an absolute floor on the partition. With U01 as measured, a candidate at the full 98,304 B of growth would use 1,690,644 B and leave 406,508 B free, which passes the 393,216 B floor. The floor therefore fails first only if U01 also grows by more than 13,292 B. Either check failing means the budget needs a new decision. Do not raise a limit to make a page fit without one.
 
-## The CTF badge image
+## The CTF image
 
-`tufty2350-ctf-badge` has the floor only: its [audit](../experiment/ctf/audit.py) fails below 393,216 B free and reports the growth over U01 without a limit. The maintainer decided this on 22 December 2026, because the growth limit is a tripwire for V1's frozen Python and V1 already uses 88,660 B of the 98,304 B. V1 and every other image keep their limits.
-
-## The CTF networking image
-
-`tufty2350-ctf` is outside these budgets. Its limit is the 327,680 B reserve of the native networking images, which its [audit](../experiment/netnative/audit.py) checks on the linked image. It is 138,792 B above it. Every later change keeps the image above the reserve or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
+`tufty2350-ctf` is outside the growth limit. It keeps at least 393,216 B (384 KiB) of the partition free, which its [audit](../experiment/netnative/audit.py) checks on the linked image. The other native networking images keep 327,680 B. With the CTF store and mailbox frozen in, the image leaves 450,112 B free, 56,896 B above its floor. Every later change keeps it above the floor or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
 
 ## Tests
 

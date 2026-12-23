@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The CTF's hotspot mode (apps/ctf/web.py and worker.py, docs/ctf-web.md)
-# under the shell of the CTF badge image, with the real rules, settings, store
+# under the shell of the CTF image, with the real rules, settings, store
 # and page files. fake_znet.py stands in for the radio and the HTTP server. It
 # starts like test_worker.py, whose helpers it uses:
 #
@@ -21,6 +21,8 @@ HOST, ORIGIN = "192.168.4.1", "http://192.168.4.1"
 FILES = {"/": "badge.html", "/style.css": "style.css", "/rounds.js": "rounds.js", "/badge.js": "badge.js", "/page.js": "page.js"}
 WWW = dict([(n, t.VOLUME["apps/ctf/www/" + n]) for n in FILES.values()])
 T1, T2, T3 = "1" * 32, "2" * 32, "0123456789abcdef" * 2
+MARK = "synthetic-7f3a"  # in texts that must not turn up anywhere else
+S1, S2, S3, S4, S5 = ["%016x" % n for n in range(0xa1, 0xa6)]
 UP = "hotspot"
 ALL = {"sessions": True, "listeners": True, "radio": True}
 
@@ -32,6 +34,7 @@ def launch(slot, gen, app):
     r = _launch(slot, gen, app)
     if slot == WK and worker() and hasattr(worker(), "W"):
         worker().web._ticks = z._ticks_ms
+        worker().web.print = lambda *args, **kw: t.printed.append(" ".join([str(a) for a in args]))
     return r
 
 
@@ -106,6 +109,36 @@ def solution(me, which, **changes):
     return out
 
 
+def message(sh, note="", contact="", sub=S1, token=None):
+    return api(sh, "/api/message", {"note": note, "contact": contact, "sub": sub}, token)
+
+
+def begin_at_once(sh):
+    """A game whose messages follow each other without the pause, which
+    case_message_quiet has."""
+    begin(sh)
+    worker().QUIET_MS = 0
+
+
+def mail():
+    """What the flash says: (note, contact) of each stored message."""
+    cs = t.cs()
+    out = []
+    for m in cs.mailbox()[cs.MSGS]:
+        contact, note = str(cs._read(cs.mail_file(m[0]), 500), "utf-8").split("\n", 1)
+        out.append((note, contact))
+    return out
+
+
+def escaped(note, contact, sub):
+    """A body as JSON.stringify() writes it, for quotes, backslashes and line
+    feeds, which is all it escapes of a text that the store takes."""
+    def text(s):
+        return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+    return ('{"note":"%s","contact":"%s","sub":"%s"}' % (text(note), text(contact), sub)).encode()
+
+
 def is_down():
     return N[0].mode == N[0].MODE_STATION or N[0].mode == N[0].MODE_OFF and N[0].phase == N[0].PHASE_DOWN
 
@@ -148,7 +181,7 @@ def case_game():
     check(["Radio", True, "hotspot is on"] in admin(sh, "ready").get("rows", ()), "ready says that it is on")
     check(ask(sh, "invite") == {"on": True, "qr": "http://192.168.4.1/", "line": "192.168.4.1"}, "the invitation")
     r = api(sh, "/api/board")
-    check(r == {"season": "hamburg-1", "open": True, "rows": []}, "a visitor reads the leaderboard (%r)" % (r,))
+    check(r == {"season": "hamburg-1", "open": True, "rows": [], "messages": True}, "a visitor reads the leaderboard (%r)" % (r,))
     check(api(sh, "/api/me") == {"err": "sid"}, "and has no rounds")
 
     a, b = join(sh, " Ada ", T1), join(sh, "<b>Bob</b>", T2)
@@ -580,6 +613,222 @@ def case_memory():
     wait(sh, q)
     check(q[3] == (0, ALL) and is_down() and web is not None, "Stop goes on until it knows")
     run(sh, 30)
+    done(sh)
+
+
+def case_message():
+    h.case("a message to the wearer")
+    sh = up()
+    begin_at_once(sh)
+    a = join(sh, "Ada", T1)
+    join(sh, "Bob", T2)
+    check(api(sh, "/api/board")["messages"] is True and join(sh, "Cyd", T3) == {"err": "full"}, "both places are taken")
+    ok = {"ok": True}
+    check(message(sh, note="note only " + MARK) == ok, "a visitor leaves a note")
+    check(message(sh, contact="contact only " + MARK, sub=S2) == ok, "or a contact")
+    check(message(sh, "both " + MARK, MARK + "@example.org", S3, T1) == ok, "or both, also as a player")
+    script = '<script>x()</script>\' " & \\ \u00e9\u20ac'
+    check(message(sh, script, "<img src=x onerror=y>", S4) == ok, "markup is text")
+    check(mail() == [("note only " + MARK, ""), ("", "contact only " + MARK), ("both " + MARK, MARK + "@example.org"),
+                     (script, "<img src=x onerror=y>")], "they are on flash, as sent (%r)" % (mail(),))
+    check(message(sh, note="note only " + MARK) == ok and len(mail()) == 4, "a repeat is a success and stores nothing")
+    check(admin(sh, "open", False) == {"open": False} and message(sh, "no new players", sub=S5) == ok, "also without admissions")
+    seen = [hello(sh), api(sh, "/api/board"), api(sh, "/api/me", token=T1), saved(sh), admin(sh, "ready"), t.printed]
+    check(MARK not in repr(seen) and t.printed == [], "nothing printed, and no text in a reply, event or score")
+
+    # What is no message.
+    before = mail()
+    for change in ({"note": "\u00e9" * 140 + "x"}, {"note": "x" * 281}, {"contact": "x" * 121}, {"contact": "\u20ac" * 41},
+                   {"note": "a\tb"}, {"note": "a\x00b"}, {"contact": "a\nb"}, {"note": " ", "contact": " "}, {"note": None},
+                   {"contact": 5}, {"note": ["x"]}, {"sub": None}, {"sub": 5}, {"sub": ""}, {"sub": "0" * 15}, {"sub": "0" * 17},
+                   {"sub": "g" * 16}, {"sub": " " + "0" * 15}):
+        value = {"note": "x", "contact": "", "sub": "f" * 16}
+        value.update(change)
+        check(api(sh, "/api/message", value) == {"err": "args"}, "%r is args" % (change,))
+    for body in (b"", b"[]", b'{"note":"\xff","contact":"","sub":"' + b"0" * 16 + b'"}', b'{"note":"x"'):
+        check(http(sh, "/api/message", body) == (400, {"err": "args"}), "%r is no request" % body[:20])
+    check(http(sh, "/api/message", b'{"note":"\\ud800","contact":"","sub":"' + b"0" * 16 + b'"}')[1] == {"err": "args"},
+          "a surrogate alone is no text")
+    full = {"note": "x", "contact": "", "sub": "f" * 16}
+    for host in ("evil.example", None):
+        check(http(sh, "/api/message", full, Host=host)[0] == 403, "Host %r leaves nothing" % host)
+    for origin in ("http://evil.example", "null", None):
+        check(http(sh, "/api/message", full, Origin=origin)[0] == 403, "Origin %r does not leave a message" % origin)
+    check(http(sh, "/api/message")[0] == 405 and http(sh, "/api/message", method="DELETE")[0] == 405, "one method")
+    for path in ("/api/messages", "/api/message/1", "/api/mail", "/api/inbox"):
+        check(http(sh, path)[0] == 404 and http(sh, path, full)[0] == 404, "%s is no route" % path)
+    check(mail() == before, "none of this is stored")
+
+    # Lines, and the largest message.
+    check(message(sh, "a\r\nb\rc\n\nd", sub="1" * 16) == ok and mail()[-1] == ("a\nb\nc\n\nd", ""), "lines end in LF")
+    check(message(sh, "x" * 278 + "\r\ny", sub="2" * 16) == ok and len(mail()[-1][0]) == 280, "280 bytes after that")
+    note, contact = '"' * 279 + "\n", "\\" * 120
+    body = escaped(note, "\\" * 120, "3" * 16)
+    check(len(body) == 849 and json.loads(body)["note"] == note, "the longest the page can send (%d)" % len(body))
+    check(api(sh, "/api/message", body) == ok and mail()[-1] == (note, contact), "is stored")
+    body = escaped("padded", "", "4" * 16)
+    check(api(sh, "/api/message", body + b" " * (1024 - len(body))) == ok, "1024 bytes are read")
+    body = escaped("one more byte", "", "5" * 16)
+    check(http(sh, "/api/message", body + b" " * (1025 - len(body))) == (None, None), "1025 bytes are not")
+    check(http(sh, "/api/join", b'{"nick": "Cyd"}' + b" " * 242, T3) == (None, None), "the other routes keep their 256")
+    check(len(mail()) == len(before) + 4, "nothing else was stored")
+    done(sh)
+
+
+def case_message_refused():
+    h.case("messages paused and a full mailbox")
+    sh = up(inbox={"acceptMessages": False, "capacity": 1})
+    begin_at_once(sh)
+    ok = {"ok": True}
+    check(api(sh, "/api/board")["messages"] is False and message(sh, "x") == {"err": "state"} and mail() == [], "paused at the start")
+    check(admin(sh, "accept", True) == {"accept": True} and api(sh, "/api/board")["messages"] is True and message(sh, "x") == ok,
+          "the wearer opens them")
+    check(message(sh, "y", sub=S2) == {"err": "full"} and message(sh, "x") == ok, "full, but a repeat is a success")
+    check(admin(sh, "accept", False) == {"accept": False} and message(sh, "y", sub=S2) == {"err": "state"} and message(sh, "x") == ok,
+          "and so while paused")
+    check(mail() == [("x", "")], "one message")
+    done(sh)
+
+    h.case("the store fails a message")
+    sh = up()
+    begin_at_once(sh)
+    for errors, late in (((t.EIO,), False), ((t.ENODEV,), False), ((t.EIO,), True)):
+        f = Failing("mail_append", *errors, late=late)
+        check(message(sh, "x") == {"err": "store"}, "no success before the store has it (%r, %r)" % (errors, late))
+        f.end()
+    check(len(mail()) == 1 and message(sh, "x") == {"ok": True} and len(mail()) == 1, "the repeat of a stored one adds nothing")
+
+    # A reply that is lost, and a slow store.
+    c = asks(sh, client("/api/message", {"note": "lost", "contact": "", "sub": S2}))
+    c.takes = False
+    run(sh, 60)
+    check(c.replied and not c.data, "the reply is lost")
+    c.leave()
+    check(message(sh, "lost", sub=S2) == {"ok": True} and len(mail()) == 2, "the repeat stores one message")
+    real = t.store().result
+
+    def never(n):
+        raise OSError(11)
+
+    t.store().result = never
+    c = asks(sh, client("/api/message", {"note": "slow " + MARK, "contact": "", "sub": S3}))
+    run(sh, 300)
+    check([j.text for j in worker().W.jobs] == [None] and [i.body for i in worker().W.web.items] == [None],
+          "the store has the text, and the worker keeps no copy")
+    check(message(sh, "other", sub=S4) == {"err": "busy"}, "one message at a time")
+    t0 = z._ticks_ms()
+    ended(sh, c)
+    check(c.whole and json.loads(c.data) == {"err": "busy"} and 9000 < z._ticks_ms() - t0 + 1500 < 13000, "a slow store is busy")
+    t.store().result = real
+    run(sh, 2000)
+    check(worker().W.jobs == [] and message(sh, "slow " + MARK, sub=S3) == {"ok": True} and len(mail()) == 3, "and the message was not lost")
+    done(sh)
+
+    h.case("a store without a mailbox")
+    sh = up()
+    real = t.cs().Store.mail_append
+    del t.cs().Store.mail_append
+    begin_at_once(sh)
+    check(api(sh, "/api/board")["messages"] is False and message(sh, "x") == {"err": "off"}, "off")
+    t.cs().Store.mail_append = real
+    done(sh)
+
+
+def case_message_burst():
+    h.case("five at once, with an award between them")
+    sh = up()
+    begin_at_once(sh)
+    a = join(sh, "Ada", T1)
+    subs = (S1, S2, S3, S4)
+    bodies = [{"note": "burst", "contact": "", "sub": s} for s in subs]
+    qs = [asks(sh, client("/api/message", bodies[0])), asks(sh, client("/api/message", bodies[1])),
+          asks(sh, client("/api/answer", solution(a, "lease"), T1)),
+          asks(sh, client("/api/message", bodies[2])), asks(sh, client("/api/message", bodies[3]))]
+    out = [json.loads(ended(sh, c).data) for c in qs]
+    award, rest = out.pop(2), out
+    check(award.get("new") is True and saved(sh) == {"Ada": ["lease"]}, "the award is not held up (%r)" % (award,))
+    check(rest.count({"ok": True}) == 1 and rest.count({"err": "busy"}) == 3 and len(mail()) == 1, "one message job (%r)" % (rest,))
+    check([message(sh, "burst", sub=s) for s in subs] == [{"ok": True}] * 4 and len(mail()) == 4, "the others come again")
+
+    # Messages whose body is slow.
+    c = client("/api/message", {"note": "never", "contact": "", "sub": S5})
+    c.pace = 0
+    t0 = z._ticks_ms()
+    ended(sh, asks(sh, c))
+    check(c.status is None and 4900 < z._ticks_ms() - t0 < 7000 and len(mail()) == 4, "is given up")
+    c = client("/api/message", {"note": "in pieces", "contact": "", "sub": S5})
+    c.pace = 7
+    ended(sh, asks(sh, c))
+    check(c.whole and json.loads(c.data) == {"ok": True} and mail()[-1] == ("in pieces", ""), "or read in pieces")
+    idle = [client("/api/message", {"note": "never", "contact": "", "sub": S5}) for _ in range(5)]
+    for c in idle:
+        c.pace = 0
+        asks(sh, c)
+    check(api(sh, "/api/me", token=T1)["nick"] == "Ada" and worker().W.web.items == [], "five such hold the places for a time only")
+    done(sh)
+
+
+def case_message_quiet():
+    h.case("a pause after each new message")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    ok, busy = {"ok": True}, {"err": "busy"}
+    check(message(sh, "a") == ok and message(sh, "b", sub=S2) == busy and len(mail()) == 1, "the next one has to wait")
+    check(message(sh, "a") == busy, "also a repeat of the stored one, for now")
+    check(api(sh, "/api/answer", solution(a, "lease"), T1)["new"] is True, "awards do not wait")
+    run(sh, 4000)
+    check(message(sh, "b", sub=S2) == busy, "4 seconds are not enough")
+    run(sh, 1000)
+    check(message(sh, "a") == ok and message(sh, "b", sub=S2) == ok and len(mail()) == 2, "5 are, and a repeat starts no pause")
+    run(sh, 5000)
+    check(admin(sh, "accept", False) == {"accept": False} and message(sh, "c", sub=S3) == {"err": "state"} and
+          admin(sh, "accept", True) == {"accept": True} and message(sh, "c", sub=S3) == ok, "nor does a refused one")
+    worker().W.taken = worker().time.ticks_add(worker()._ticks(), 60000)
+    check(message(sh, "d", sub=S4) == ok, "ticks that have gone round keep nobody out")
+    done(sh)
+
+
+def case_message_flood():
+    h.case("messages that are refused at once, without an end")
+    sh = up()
+    begin(sh)
+    w, net = worker().W, N[0]
+    turn, job, events = w.web.turn, w.run, net.events
+    flood, turns, most = [], [0], [0]
+
+    def refused():
+        return client("/api/message", {"note": "a\tb", "contact": "", "sub": S1})
+
+    def counted_turn():
+        turns[0] += 1
+        return turn()
+
+    def counted_run():
+        turns[0] = 0
+        job()
+        most[0] = max(most[0], turns[0])
+
+    def another(handle, limit=8):
+        # A new request at every look, and no signal with it: only the
+        # worker's own timer can go on with what is left.
+        if len(flood) < 40:
+            signal, net.signal = net.signal, lambda: None
+            flood.append(refused())
+            net.connect(flood[-1])
+            net.step()
+            net.signal = signal
+        return events(handle, limit)
+
+    w.web.turn, w.run, net.events = counted_turn, counted_run, another
+    first = asks(sh, refused())
+    run(sh, 1500)
+    w.web.turn, w.run, net.events = turn, job, events
+    check(most[0] == 4, "4 rounds in one callback (%d)" % most[0])
+    out = [json.loads(c.data) if c.whole else None for c in [first] + flood]
+    check(len(flood) == 40 and not [x for x in out if x not in ({"err": "args"}, {"err": "busy"})] and w.jobs == [],
+          "and the rest is soon done, every request of it (%d, %r)" % (len(flood), out[-6:]))
+    check(message(sh, "real", sub=S2) == {"ok": True} and mail() == [("real", "")], "then a message is taken")
     done(sh)
 
 

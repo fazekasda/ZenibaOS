@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # CTF Controls (apps/ctf/main.py, docs/ctf-controls.md) under the shell of the
-# CTF badge image, used by button presses only. experiment/launcher/test/run.py
+# CTF image, used by button presses only. experiment/launcher/test/run.py
 # starts it:
 #
 #   micropython -X heapsize=96M test_controls.py <src> <fakes> <volumes test dir>
@@ -814,8 +814,38 @@ def case_real_hotspot():
         check(has("NO GAME") and has(*words) and not has("row Mode"), "%r: the reason (%s)" % (fail, text()))
         done()
 
+    h.case("a start that fails while nobody looks")
+    for name, hide, back in (("HOME", lambda sh: tap(sh, HOME), resume),
+                             ("the Stop question", lambda sh: tap(sh, B), lambda sh: tap(sh, C))):
+        sh, net = real_hotspot(hotspot=[fake_znet.EBUSY] * 9)
+        ask_start(sh)
+        tap(sh, UP)
+        hide(sh)
+        run(sh, 12000)
+        check(worker().W.state == "off" and worker().W.why == "the radio refused", "%s: it has failed" % name)
+        back(sh)
+        run(sh, 1500)
+        check(has("the radio refused.", "Try again."), "%s: the reason is there (%s)" % (name, text()))
+        # A refusal for another reason does not repeat it.
+        net.protected = False
+        go(sh, "Start game")
+        tap(sh, A, UP)
+        run(sh, 1500)
+        check(has("This mode cannot be played now.") and not has("the radio refused"), "%s: the next refusal (%s)" % (name, text()))
+        done()
+
+    h.case("a start the worker never took")
+    sh = boot(fake=True)
+    worker().S["why"] = "the radio refused"  # an older start
+    worker().MUTE.append("start")
+    go(sh, "Start game")
+    tap(sh, A, UP, B, C)
+    run(sh, 1500)
+    check(has("Start game") and not has("the radio refused"), "the older reason is not said (%s)" % text())
+    done()
+
     h.case("Stop during a start")
-    sh, net = real_hotspot(hotspot=[fake_znet.EBUSY] * 9)
+    sh, net = real_hotspot(hotspot=["never"])
     ask_start(sh)
     tap(sh, UP)
     run(sh, 1500)

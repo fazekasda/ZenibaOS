@@ -7,8 +7,9 @@ measured on a badge.
 
 ## Rule
 
-The reserve is 327,680 bytes (320 KiB) free in the 2 MiB firmware partition. It
-did not change.
+The reserve is 393,216 bytes (384 KiB) free in the 2 MiB firmware partition, the
+floor of V1. CTF19 raised it from the 327,680 bytes (320 KiB) of the other native
+networking images. The tables up to CTF19 count against 327,680.
 
 From this change on, every change to this image either keeps it above the
 reserve or says by how much it is short. The audit computes the free space from
@@ -33,13 +34,11 @@ Later tasks:
 | Build | Free | Distance to the reserve |
 | --- | --- | --- |
 | The image of CTF20 | 487,776 B | +160,096 B |
-| With the access point of CTF12 (the current image) | 466,472 B | +138,792 B |
-| With the CTF store (`zeniba_ctfstore`) as well (arithmetic) | 459,604 B | +131,924 B |
-| With the mailbox at its limit of 15,788 B as well (arithmetic) | 443,816 B | +116,136 B |
+| With the access point of CTF12 | 466,472 B | +138,792 B |
+| With the store and the mailbox of CTF19 (the current image), against 393,216 B | 450,112 B | +56,896 B |
 
-The [access point](ctf-radio.md) takes 21,304 bytes. The store took 6,868 bytes in a
-local link of CTF20. Pages and services of CTF08, CTF14 and CTF19 are not in the
-estimate.
+The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
+of CTF19 together 16,360.
 
 ## What changed
 
@@ -193,12 +192,61 @@ Nothing reports the overflow:
 No V1 image has this path. V1's Wi-Fi settings are Python code. V1 badge runs used
 up to 4,864 bytes of this stack.
 
+### The store and the mailbox
+
+Both run on core 0 and write files: the store in the shell's step, the mailbox in
+the step, in Citizen's calls and on the Settings page. Their deepest call is a rename
+on the private volume. From `os.rename` down it takes 2,576 bytes: through the VFS,
+`mp_vfs_lfs2_rename`, `lfs2_rename`, the repair of orphans
+(`lfs2_fs_deorphan`), a compaction with a split (`lfs2_dir_split`,
+`lfs2_dir_compact`), a program with its read back (`lfs2_bd_prog`, `lfs2_bd_cmp`)
+and the block device. A rename on the public FAT takes 2,296.
+
+The deepest ways to that rename:
+
+- Set PIN in Settings: 15 Python frames, from `main.py` to the mailbox's `_put`.
+- An award: 12 Python frames, through the store's `step` hook.
+- `unlock()` and `delete()` in [Citizen's inbox](ctf-citizen.md#the-inbox): 12 Python
+  frames, from `main.py` to the mailbox's `_put`. `mark()` takes 11. Citizen's
+  `main.py` makes each of these calls from its timer callback.
+
+| Part, in bytes | Set PIN | Award | Citizen |
+| --- | --- | --- | --- |
+| Port startup | 216 | 216 | 216 |
+| Python frames, 184 to 248 each | 3,056 | 2,504 | 2,504 |
+| Closure, method and `fn(*args)` calls, and for Citizen the C under its callback | 240 | 328 | 600 |
+| The rename | 2,576 | 2,576 | 2,576 |
+| One other interrupt, with what the processor saves | 396 | 396 | 396 |
+| PendSV on the station, with what the processor saves | 4,636 | 4,636 | 4,636 |
+| **Sum on the station** | 11,120 | 10,656 | 10,928 |
+| Free of 12,288 on the station | 1,168 | 1,632 | 1,360 |
+| Sum with the hotspot up, where PendSV takes 3,068 | 9,552 | 9,088 | 9,360 |
+| Free of 12,288 with the hotspot up | 2,736 | 3,200 | 2,928 |
+
+The audit of the access point asks for 3,072 free bytes. Only an award with the hotspot
+up leaves more, by 128 bytes. V1 writes its settings with the same rename.
+
+Citizen's 12 frames are taken at the award's figure for 12 frames, not one by one.
+At 248 bytes each they would take 472 bytes more. One branch of `delete()`, which
+removes a file left from an earlier write, is 13 frames deep and only opens a file.
+Citizen's `list()`, `read()` and `unread()` are up to about 19 frames deep, write
+nothing and are not summed. The [inbox test](../tests/citizen/test_inbox.py) checks the
+number of frames down to the write, not the bytes.
+
+This is a hand count from the disassembly and the compiled Python of this image. No
+check repeats it. It leaves out a garbage collection inside the call, its finalisers,
+and raising or printing an exception. None of these sums has room for much of that.
+Core 0 does not fault on an overrun: it writes below its stack, and nothing reports it.
+Nothing was measured on a badge.
+
 ### Open bench runs
 
 None of these has run:
 
 - Boot, launcher, Clock and Minutely with this image, and the stack watermarks of
   both cores.
+- The stack watermark after a settings save, an award, a PIN change, and an unlock
+  and a delete in Citizen.
 - Join, save, forget one and forget all networks in Settings, then the core 0
   watermark, `stack_peak`. 12,288 means the end was reached. Less proves nothing.
 - Worker start times against `WORKER_START_MS`.

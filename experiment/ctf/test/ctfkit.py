@@ -8,7 +8,7 @@ import os
 import sys
 
 import shellkit
-from shellkit import check, h, rp2, zdc
+from shellkit import h, rp2, zdc
 
 import vfs
 
@@ -21,6 +21,29 @@ RULES = [["lease", 10], ["cache", 20], ["route", 30]]
 ONE = b'{"version": 1, "season": "one"}'
 TWO = b'{"version": 1, "season": "two", "note": "\xc3\xa9"}'
 ADA, BOB = ["ada", ["lease"]], ["bob", ["lease"]]
+
+
+def _must():
+    """What a mutant's failing check must mention, from the line that its
+    table adds to the module, or None."""
+    for name in ("zeniba_ctfstore.py", "zeniba_mailbox.py"):
+        with open(sys.argv[1] + "/" + name) as f:
+            f.readline()
+            line = f.readline()
+        if line.startswith("# must: "):
+            return line[8:-1]
+    return None
+
+
+MUST = _must()
+
+
+def check(ok, text):
+    """A mutant has shown what it must with its first such failure, and the
+    rest of the fixture would only take time."""
+    h.check(ok, text)
+    if not ok and MUST and MUST in text:
+        sys.exit(1)
 
 
 class Sv:
@@ -92,6 +115,13 @@ class Bed:
         """The value of one request, or its errno, or "ValueError"."""
         try:
             n = getattr(self.st, name)(*args)
+        except OSError as e:
+            return Err(e.errno)
+        return self.run(n)
+
+    def run(self, n):
+        """The same for a request that is already made."""
+        try:
             self.sh.step()
             return self.st.result(n)
         except OSError as e:

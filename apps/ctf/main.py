@@ -272,6 +272,7 @@ class App:
         self.died = False  # the worker was there before
         self.unsure = False  # a stop was cut off before its result was clean
         self.failed = ""  # the code of a start whose reason is not known yet
+        self.pending = False  # a hotspot start whose end nobody has said yet
         # The screen.
         self.screen = HOME
         self.sel = self.top = 0
@@ -292,6 +293,8 @@ class App:
         self.rid = 0
         self.have = False
         self.value = self.what = self.again = None
+        if self.doing == TURN_ON:  # after HOME, or behind the question of B
+            self.pending = [self.info and self.info["rev"]]  # before the start
         self.doing = ""
 
     def send(self, verb, what, ms=READ_MS):
@@ -402,9 +405,12 @@ class App:
         if old is None or old["state"] != state or old["why"] != v["why"]:
             self.fresh = True
             self.rev = None
-        if v["why"] != STARTING and (self.failed or old is not None and old["why"] == STARTING):
-            text = no_start(self.failed, v["why"])
-            self.failed = ""
+        if v["why"] == STARTING:
+            self.pending = True
+        elif (self.failed or self.pending) and self.screen != ASK:  # a question shows no message
+            # The same rev as before the start: the worker never took it.
+            text = "" if self.pending == [v["rev"]] and not self.failed else no_start(self.failed, v["why"])
+            self.failed, self.pending = "", False
             if state == "off" and self.screen == HOME and text:
                 self.say(text)
         if self.screen == JOIN and self.down():
@@ -466,6 +472,7 @@ class App:
         self.unsure = False
         self.gone = self.late = False
         self.show(STOPPED)
+        self.pending = False  # Stop ends it, and the next worker did not try
         self.do("stop")
 
     def leaving(self):

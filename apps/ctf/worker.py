@@ -27,9 +27,11 @@ import web
 from web import no_memory
 
 EV_STORE = 0x4230
-EIO, EAGAIN, EBUSY, EINVAL, ENOSPC, ESTALE = 5, 11, 16, 22, 28, 116
+EIO, EAGAIN, EACCES, EBUSY, EINVAL, ENOSPC, ESTALE = 5, 11, 13, 16, 22, 28, 116
 
 TICK_MS = 1000
+ROUNDS = 4  # of jobs and requests in one callback
+QUIET_MS = 5000  # after a new message, before the next one is taken
 REREAD_MS = 5000  # after an award with an uncertain end
 DOWN_TRIES = 4  # to see the radio down, a tick apart
 READS = 4  # of the settings and of the season, one or two ticks apart
@@ -48,6 +50,7 @@ ERR = dict([(code, {"err": code}) for code in (
     "args", "state", "full", "taken", "nick", "sid", "off", "busy", "dirty", "store", "season", "radio", "denied",
     "unknown")])
 OK = {"ok": True}
+MAIL_REFUSED = {EINVAL: ERR["args"], EACCES: ERR["state"], ENOSPC: ERR["full"]}  # any other: "store"
 STOPPED = {"sessions": True, "listeners": True, "radio": True}
 # Made once: "except (A, B)" makes its tuple when the exception arrives. If that
 # fails, a result that the store gives only once is lost.
@@ -86,7 +89,7 @@ class Job:
     """Work with the store. One job at a time has a request there."""
 
     def __init__(self, kind, rid=0):
-        self.kind = kind  # settings, season, save, start, hotspot, fall, stop, reset, award, check or mail
+        self.kind = kind  # settings, season, save, start, hotspot, fall, stop, reset, award, check, mail or message
         self.rid = rid  # the request to answer, a web.Item, or 0 for none
         self.out = None  # the answer once the settings are loaded
         self.due = None  # not before this time
@@ -97,6 +100,7 @@ class Job:
         self.error = 0  # an errno, or "season" for other rules
         self.sid = self.nick = self.id = None  # of an award
         self.season = None  # of a start, until the network is up
+        self.text = None  # (note, contact, sub) of a message, until the store has it
 
 
 class Worker:
@@ -113,6 +117,7 @@ class Worker:
         self.game = None  # one for each run: a stop ends the worker
         self.open = False
         self.accept = False
+        self.taken = None  # when the last new message was stored
         self.limits = False  # to be passed on to the mailbox
         self.sids = [0, 0]
         self.names = ["", ""]
@@ -250,6 +255,22 @@ class Worker:
             return self.solved(sid, "", id, False)
         return wrong
 
+    def message(self, rid, note, contact, sub):
+        """A visitor's message for the wearer. The store takes or refuses it."""
+        if not hasattr(self.store, "mail_append"):
+            return ERR["off"]
+        for job in self.jobs:
+            if job.kind == "message":  # one at a time, so awards go on
+                return ERR["busy"]
+        # A script must not fill the mailbox in seconds. A difference below 0
+        # means that the ticks have gone round since, long ago.
+        if self.taken is not None and 0 <= time.ticks_diff(_ticks(), self.taken) < QUIET_MS:
+            return ERR["busy"]
+        job = Job("message", rid)
+        job.text = (note, contact, sub)
+        self.jobs.append(job)
+        return None
+
     def points(self, sid, name):
         """A player's total. Without the session, which can end while its
         award is saved, the board has it."""
@@ -299,10 +320,10 @@ class Worker:
             return out
         if verb == "start":
             if not self.draft == s:
-                return ERR["dirty"]
+                return self.refuse("dirty")
             why = unavailable(s)
             if why:
-                return ERR["busy" if why == web.BUSY else "radio"]
+                return self.refuse("busy" if why == web.BUSY else "radio")
             self.jobs.append(Job("start", rid))
             return None
         if verb == "reset":
@@ -333,6 +354,15 @@ class Worker:
             self.limits = True
         self.rev += 1
         return out
+
+    def refuse(self, code):
+        """A start that is refused at once. The reason of an earlier start of
+        the hotspot must not be read as this one's. Without scores "why" says
+        what is wrong with them and stays."""
+        if self.why and self.scores:
+            self.why = ""
+            self.rev += 1
+        return ERR[code]
 
     def ready(self):
         s = self.settings
@@ -427,13 +457,15 @@ class Worker:
 
     def run(self):
         """Goes on with the jobs until each waits for the store, the clock or
-        memory."""
+        memory. Requests can bring new jobs without an end, so the rest of
+        them waits for a moment after some rounds."""
         try:
-            more = True
-            while more and not self.gone:
+            for _ in range(ROUNDS):
                 while self.step():
                     pass
-                more = self.web.turn()
+                if self.gone or not self.web.turn():
+                    return
+            self.web.later()
         except Exception as e:  # noqa: BLE001
             if not no_memory(e):
                 raise
@@ -491,6 +523,10 @@ class Worker:
             return self.store.reset_season(s.season)
         if kind == "mail":
             return self.store.mail_limit(self.accept, s.inbox["capacity"])
+        if kind == "message":
+            n = self.store.mail_append(*job.text)
+            job.text = None  # the store has it now, and no copy stays here
+            return n
         return self.store.season(s.season)
 
     def call(self, job):
@@ -562,6 +598,10 @@ class Worker:
                 self.begin(job)
         elif kind == "mail":
             self.finish(job, None)  # messages are refused or kept without it, too
+        elif kind == "message":  # True or False: it is on flash, now or before
+            if not error and job.value:
+                self.taken = _ticks()
+            self.finish(job, MAIL_REFUSED.get(error, ERR["store"]) if error else OK)
         elif not error:  # save and reset
             self.load(job, OK)
         elif error == ESTALE or error == EIO:

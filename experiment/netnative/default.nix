@@ -401,6 +401,7 @@
   candidate,
   reference,
   netconfig,
+  ctf,
 }:
 let
   fs = pkgs.lib.fileset;
@@ -997,6 +998,13 @@ CMAKE
       freeze("../modules/common/")
       freeze("../modules/zeniba/")'
       cp ${ctfManifest} $board/manifest.py
+
+      # ZenibaOS CTF19: freeze the store and the mailbox and attach them.
+      ${pkgs.lib.concatMapStrings (m: ''
+        test ! -e tufty2350/modules/zeniba/${baseNameOf m}
+        install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
+      '') ctf.modules}
+      ${ctf.patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
     '';
     # The sources and the built-in names go beside the image, so that the
     # check can plant defects in a copy.
@@ -1024,7 +1032,7 @@ CMAKE
         ]
         old.installPhase;
     meta = old.meta // {
-      description = "The native image with the HTTP server and its transport and no other network feature (CTF11); an experimental image, never the default";
+      description = "The native image with the HTTP server, the access point and the CTF's store and mailbox (CTF11, CTF12, CTF19); an experimental image, never the default";
     };
   });
 
@@ -1254,7 +1262,7 @@ CMAKE
           "no WebSocket symbol is linked" "no mDNS symbol is linked" \
           "no portal symbol is linked" "no discovery symbol is linked" \
           "no frozen module that was left out is back" "the HTTP session table is in .bss" \
-          "the image keeps the 320 KiB reserve, less the stated shortfall"
+          "the image keeps 384 KiB free, less the stated shortfall"
         ! grep -qF 'FAIL  ctf: HTTP server reply is linked' out-full.txt
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
@@ -1296,6 +1304,10 @@ CMAKE
           python3 -I ${./ctf/frozen.py} --sources "$1" \
             --builtins ${ctfImage}/share/zenibaos/builtins.txt
         }
+        # CTF19: the frozen store and mailbox are the tested sources.
+        ${pkgs.lib.concatMapStrings (m: ''
+          cmp ${m} ${ctfImage}/share/zenibaos/frozen/${baseNameOf m}
+        '') ctf.modules}
         frozen ${ctfImage}/share/zenibaos/frozen > frozen.txt || { cat frozen.txt; exit 1; }
         : > frozen-mutants.txt
         # planted FILE LINE PROBLEM: that line at the end of a copy of FILE.

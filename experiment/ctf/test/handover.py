@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# CTF05 fixture: zeniba_ctfstore in the shell of the CTF badge image, with
+# CTF05 fixture: zeniba_ctfstore in the shell of the CTF image, with
 # every V1 extension (docs/ctf-store.md). Real packages run in both slots:
 # which instance gets what and when, the Controls ticket, and requests
 # across a stop, quiesce() and USB disk mode.
@@ -16,7 +16,7 @@ from shellkit import A, BASE, FG, HOME, WK, check, h, press, run, select, shell,
 V1 = ("zeniba_procman", "zeniba_prefs", "zeniba_files", "zeniba_netapi", "zeniba_power")
 shellkit.EXTRA = shellkit.EXTRA + V1 + ("zeniba_wifi_page", "zeniba_keyboard", "zeniba_display", "zeniba_device",
                                         "zeniba_power_page", "zeniba_time_page", "zeniba_profile", "zeniba_system",
-                                        "zeniba_ctfstore")
+                                        "zeniba_ctfstore", "zeniba_mailbox")
 EV_STORE = 0x4230
 FULL = -5
 
@@ -104,8 +104,8 @@ def open_app(sh, label):
 
 h.case("both slots of the package ctf")
 sh = boot("ctf", "ctf")
-check([e for e in sh.extensions if e in V1] == list(V1) and sh.extensions[-1] == "zeniba_ctfstore",
-      "the shell attaches the V1 extensions, then this one (%r)"
+check([e for e in sh.extensions if e in V1] == list(V1) and sh.extensions[-2:] == ["zeniba_ctfstore", "zeniba_mailbox"],
+      "the shell attaches the V1 extensions, then the CTF's two (%r)"
       % (sh.extensions,))
 check(out(WK) == [("start", []), (0, ["store"]), (1, ["store"]), True],
       "the worker gets the store after start(), with one event, and its award's result by event (%r)" % (out(WK),))

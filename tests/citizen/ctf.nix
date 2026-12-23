@@ -1,5 +1,5 @@
 # The CTF view of the citizen app (docs/ctf-citizen.md): test_ctf.py runs the
-# whole app under the shell of the CTF badge image, with the real worker and
+# whole app under the shell of the CTF image, with the real worker and
 # store, on the unix port `port` of the shell fixtures. ctf_frames.py then
 # reads the QR codes in its log with two other decoders. Planted defects must
 # fail the fixture.
