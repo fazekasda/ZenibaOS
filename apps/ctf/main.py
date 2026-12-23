@@ -885,7 +885,9 @@ class App:
     def draw_question(self):
         k, d = self.kind, self.data
         if k == "stop":
-            lines(18, "Ends the hotspot, every session and the CTF worker.", TEXT)
+            other = self.info and self.info["mode"] != "hotspot"  # unknown: it may be up
+            lines(18, "Ends every session and the CTF worker." if other else
+                  "Ends the hotspot, every session and the CTF worker.", TEXT)
             lines(44, "Saved scores stay. Nothing starts again by itself.")
             keys(("A", "STOP NOW"), ("C", "BACK"))
         elif k == "end":
