@@ -8,8 +8,9 @@ general socket compatibility claim.
 
 ## Starting point
 
-The image is frozen at upstream `main` commit
-`0813df35d3f7bd5c76ec5aeb6d8de20f88e4e439` (PR #196, 22 December 2026).
+The current image is a proof of concept, built from commit `a7f2639` on 23
+December 2026. It is the image tested on 22 December (`0813df3`, PR #196) plus
+the fix for the fault that test found. The fixed image has not run on a badge.
 
 - N45 and N46 merged production service wiring, image inspection and
   [host parity checks](../experiment/netnative/README.md). Station candidates
@@ -30,7 +31,7 @@ The image is frozen at upstream `main` commit
 
 ## RC1 — Verify and freeze the image
 
-The image is frozen at `0813df3`. To reproduce it, use a clean checkout of
+The image is frozen at `a7f2639`. To reproduce it, use a clean checkout of
 that commit and record its SHA.
 Run the locked builds and checks on x86_64 Linux. The explicit native build
 keeps the candidate separate from the default V1 output.
@@ -64,10 +65,10 @@ Git with the commit, digests and check results. **This completes image
 creation.** Label the candidate awaiting retail validation.
 
 The frozen image is `tufty2350-netnative`, UF2 SHA-256
-`7ad1a19f4cf1bb0eefe76ef7009666e03038975aa31506000c3cf24ed74c162f`.
+`cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b`.
 V1 stays the default and the rollback image, UF2 SHA-256
 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
-The release is the source tag `station-rc1`. No UF2 is published, because
+The release will be the source tag `station-rc1`. It has not been pushed. No UF2 is published, because
 PicoVector has no license. Build the image with the commands above and
 compare its digest.
 
@@ -96,7 +97,8 @@ H01 open.
 
 The [H01 report](evidence/station-rc1-h01-report.md) records the runs on one
 retail badge and the [known limits](evidence/station-rc1-h01-report.md#known-limits)
-of this RC. Outcome of H01 on the frozen image: RC1-PENDING.
+of this RC. H01 is open on
+the proof-of-concept image.
 
 [Full-image qualification](network-full-qualification.md) remains separate.
 H02, H03, promotion, inbound TLS and new examples have no jobs in this RC.

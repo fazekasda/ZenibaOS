@@ -12,8 +12,10 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 
 - H01 (retail V1 parity) ran on one retail Tufty 2350 on 21 and 22 December
   2026. On image `2a905dc8` (commit `8c0f497`) every H01 case passed in one
-  session on 21 December. On the frozen RC image `7ad1a19f` (commit `0813df3`)
-  the outcome is RC1-PENDING. The [H01 report](evidence/station-rc1-h01-report.md)
+  session on 21 December. On image `7ad1a19f` (commit `0813df3`) every case
+  passed on 22 December, but the session found a watchdog fault. The
+  proof-of-concept image `cd5d47c3` (commit `a7f2639`) fixes it and has not
+  run on a badge. The [H01 report](evidence/station-rc1-h01-report.md)
   lists the cases, the shutdown hang found on 22 December and its fix, and
   what was not measured. H02 (retail AP) and H03 (retail capacity and
   interoperability) are open. Every other "works" statement below is host
@@ -29,8 +31,8 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` | Default V1 image. Keeps 415,776 bytes free. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `7ad1a19f4cf1bb0eefe76ef7009666e03038975aa31506000c3cf24ed74c162f` | Experimental native service image (N45), frozen for the station RC. H01 on this image: RC1-PENDING ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `a1b51930205b12a11f7af2f9a3ce8ecfd90624dab989775e850208d4abdefa21` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 185,092 bytes free, 142,588 bytes short of the reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), the station proof of concept. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `be87f434d1b9d234406c2a6c807685963381464c885822dc1b99f907f44bf0f6` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 185,092 bytes free, 142,588 bytes short of the reserve. |
 
 The digests above and the memory figures below were rebuilt and measured
 with the network shutdown watchdog cover (22 December 2026).
@@ -71,9 +73,9 @@ The published offline link is the same as before.
 On one retail Tufty 2350 on 22 December 2026, the longest soft reset took
 65.8 ms and the longest `Service.shutdown()` 62.0 ms. A soft reset with a
 half-started driver took 1,417 ms, which matches a leave that powered the radio
-up. That bench run used image `2a905dc8`, before this change. On the frozen
-image `7ad1a19f`, the radio-down stop: RC1-PENDING. The longest stops in the
-hang loops on that image are in the
+up. That bench run used image `2a905dc8`, before this change. The
+radio-down stop has not been timed on its own since. The longest stops in the
+hang loops on image `7ad1a19f` are in the
 [H01 report](evidence/station-rc1-h01-report.md#hang-loops).
 
 A watchdog a guest armed (`machine.WDT`) that is still counting keeps its
@@ -135,7 +137,8 @@ The console line is printed at the first VM start, which can come before a
 host opens the serial port.
 
 The bench run of this image on one retail badge is in the
-[H01 report](evidence/station-rc1-h01-report.md#watchdog-proof): RC1-PENDING.
+[H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
+Sleep and USB disk mode each rebooted after about 12 s and were reported once.
 
 ## Compatibility matrix
 
@@ -309,8 +312,7 @@ These are not measured on any image. Treat each as unknown until a device run
 or a measured host run says otherwise:
 
 - Separate SRAM and PSRAM peaks, stack high-water marks under load, per-pool
-  peaks, and allocation failures. H01 took only a combined MicroPython heap
-  sample.
+  peaks, and allocation failures. H01 did not sample them.
 - Per-peer and per-transfer memory at runtime.
 - Handshake time and TLS throughput on the badge, and the time one `poll()`
   blocks core 0.
@@ -349,8 +351,8 @@ at the end of this section.
    explicit request"). Afterwards run the rollback drill: ordinary boot, profile loading, the original Minutely app, Settings,
    and USB recovery.
 
-On one retail Tufty 2350 on 21 and 22 December 2026, both volumes were backed
-up and verified against flash before each flashing session. On both days
+On one retail Tufty 2350 between 21 and 23 December 2026, both volumes were backed
+up and verified against flash before each flashing session. Each time
 picotool reflashed the V1 image `4b10b217` and verified it, and the badge
 booted V1. On 21 December the original Wi-Fi settings, CA certificate and
 Minutely source were read back byte for byte. The drill's steps after the
@@ -358,11 +360,10 @@ reflash of the RC test:
 
 | Step | Result |
 | --- | --- |
-| Ordinary boot | RC1-PENDING |
-| Profile loading | RC1-PENDING |
-| Original Minutely app | RC1-PENDING |
-| Settings | RC1-PENDING |
-| USB recovery | RC1-PENDING |
+| Ordinary boot | Pass |
+| Files on both volumes identical to the backup | Pass |
+| Profile loading, Minutely and Settings | Not checked separately |
+| USB disk mode and eject | Pass |
 
 The [H01 report](evidence/station-rc1-h01-report.md#rollback) has the details.
 
@@ -370,8 +371,8 @@ The [H01 report](evidence/station-rc1-h01-report.md#rollback) has the details.
 
 - H01: retail V1 parity (same board and peers, paced foreground swap, two TLS
   transfers, retry, trial, time, scan, flash save, Sleep, USB and GC). Run on
-  one retail badge. Every case passed on image `2a905dc8`. Outcome on the
-  frozen RC image `7ad1a19f`: RC1-PENDING. See the
+  one retail badge. Every case passed on images `2a905dc8` and
+  `7ad1a19f`. Open on the proof-of-concept image. See the
   [H01 report](evidence/station-rc1-h01-report.md).
 - H02: retail AP evidence (four physical clients, negotiated protected mode
   and open mode, DHCP renewal, unsupported-channel behavior, deliberate takeover
