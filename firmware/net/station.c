@@ -255,6 +255,9 @@ bool zn_station_release_bus(cyw43_t *cyw) {
     if (down) {
         // Does nothing to a bus that was never started or is released already.
         cyw43_ll_deinit(&cyw->cyw43_ll);
+        // As cyw43_deinit() does: the next start must not use the backplane
+        // window and the packet counters of the one that failed.
+        cyw43_ll_init(&cyw->cyw43_ll, cyw);
         cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
     }
     CYW43_THREAD_EXIT;

@@ -593,6 +593,11 @@ void cyw43_ll_deinit(cyw43_ll_t *self) {
     (void)self;
 }
 
+void cyw43_ll_init(cyw43_ll_t *self, void *cb_data) {
+    (void)self;
+    (void)cb_data;
+}
+
 void harness_pin_low(int pin) {
     (void)pin;
 }

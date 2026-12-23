@@ -80,6 +80,7 @@ mutants=(
   "join asks a silent radio first|if (st->silent != 0 .. st->suspect) {|if (0) {"
   "restart the radio|n->linkoutput = drop_output;|n->linkoutput = 0 ? drop_output : n->linkoutput;"
   "silent for good|cyw43_ll_deinit(\\&cyw->cyw43_ll);|(void)0;"
+  "silent for good|cyw43_ll_init(\\&cyw->cyw43_ll, cyw);|(void)0;"
   "access point|if (ap) {|if (0) {"
   "leave with the driver down|if (driver_up) {|if (true) {"
 )

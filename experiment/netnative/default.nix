@@ -2481,12 +2481,12 @@ PYDUP
           "$src/firmware/net" ${cyw43Src} ${lwipSrc} "$TMPDIR/station" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 46
+        test "$(grep -c '^ok   ' test-log)" -eq 47
         grep -qx 'station host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
-        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 20
+        test "$(grep -c '^ok   mutant [0-9][0-9]* caught by: ' test-log)" -eq 21
         grep -qx 'station harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"

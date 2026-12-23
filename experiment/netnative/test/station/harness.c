@@ -130,6 +130,7 @@ static struct {
     int deinits;
     bool bus_held;       /* the driver's bus_data: what a release can find */
     int claims;          /* PIO and DMA sets claimed and not released */
+    bool stale;          /* a failed start left its window and counters */
     int calls;
     int rssi_calls, bssid_calls; /* radio commands, past LOG_MAX too */
     const char *log[LOG_MAX];
@@ -176,7 +177,8 @@ static bool ensure_up(void) {
     }
     drv.bus_held = true;
     drv.claims++;
-    if (drv.power_fail) {
+    if (drv.power_fail || drv.stale) {
+        drv.stale = true;
         return false;
     }
     drv.powered = true;
@@ -194,6 +196,13 @@ void harness_pin_low(int pin) {
 void cyw43_ll_deinit(cyw43_ll_t *self) {
     (void)self;
     bus_release();
+}
+
+void cyw43_ll_init(cyw43_ll_t *self, void *cb_data) {
+    (void)self;
+    if (cb_data == &cyw43_state) {
+        drv.stale = false;
+    }
 }
 
 static const char *logged(int i) {
