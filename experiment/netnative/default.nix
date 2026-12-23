@@ -2904,12 +2904,12 @@ PYDUP
           > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 45
+        test "$(grep -c '^ok   ' test-log)" -eq 47
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
           grep -qx "note $b random: 8 seeds, 1200 steps, [0-9]* streams, 0 mismatches" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 21
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 22
         test "$(grep -c '^ok   arm compile ' test-log)" -eq 2
         grep -qx 'tcp close host tests: ok' test-log
         mkdir "$out"
