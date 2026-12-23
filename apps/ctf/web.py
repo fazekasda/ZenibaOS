@@ -54,6 +54,10 @@ ROUTES = {"/api/board": "GET", "/api/me": "GET", "/api/join": "POST", "/api/answ
 
 READ, ACT, WAIT, WRITE = 0, 1, 2, 3
 
+# Made once: "except (A, B)" makes its tuple when the exception arrives. If that
+# fails, a page that the store gives only once is lost.
+REFUSED = (OSError, ValueError)
+
 _ticks = time.ticks_ms
 
 
@@ -137,7 +141,7 @@ class Web:
         to call again."""
         try:
             return self.climb(s, store)
-        except (OSError, ValueError) as e:
+        except REFUSED as e:
             if no_memory(e):
                 raise
             if self.phase != 3 and e.args[0] == EBUSY or self.phase == 4:

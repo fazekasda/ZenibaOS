@@ -3,8 +3,16 @@
 # Model Citizens, the 40C3 badge (docs/citizen-app.md). This module owns the
 # screens, the buttons, the one timer and every present(). It draws the
 # contact, picker, result and setup screens. The rest is imported when first
-# needed: cart (name card and break), cqr (QR codes) and the games escape,
-# runner and circuit.
+# needed: cart (name card and break), cqr (QR codes), the games escape,
+# runner and circuit, and ctf, the players' view of the CTF.
+#
+# The CTF is a view and not a game: it has several screens, asks a worker and
+# waits for the replies. main.py passes it buttons, ticks and replies, asks it
+# to draw and closes it when anything else is shown. Another entry of the menu
+# can bring its own view.
+#
+# If memory runs out in a callback, the app drops what it was doing and shows
+# the name card, or the break if C was pressed.
 #
 # One timer exists at a time, and none on a screen that waits for nothing, so
 # a break runs no code until a button is pressed.
@@ -29,11 +37,12 @@ A, B, C, UP, DOWN = 0x10, 0x08, 0x04, 0x02, 0x01
 # RGB565 of #031202, #DFEED5, #75B54B and #FAB93E.
 DARK, LIGHT, GREEN, AMBER = 0x0080, 0xDF7A, 0x75A9, 0xFDC7
 
-SETUP, NAME, CONTACT, PICKER, PLAY, RESULT, BREAK = range(7)
+SETUP, NAME, CONTACT, PICKER, PLAY, RESULT, BREAK, VIEW = range(8)
 
 FRAME_MS = 125  # the name card, 8 updates a second
 FRAMES = 40  # one cycle of its artwork, five seconds
 LIVE_MS = 40  # a game that runs by itself
+SHORT_MS = 100  # until the next try after memory ran out
 RETRY_MS = 10  # until the panel can take a new screen; a frame needs about 8
 IDLE_MS = 30000  # contacts, the picker and results
 PLAY_IDLE_MS = 90000
@@ -41,12 +50,15 @@ PLAY_IDLE_MS = 90000
 # see that a full queue refused it. The first event out of a full queue
 # leaves this many behind.
 FULL = 7
-TICK = 0  # noted among the button masks when the timer fires
+# Noted among the button masks: the timer fired, a request ended.
+TICK, REPLY = 0, 0x100
+OPEN = 0x200  # the first step of a view
 
 # The columns beside a QR code hold six characters.
 SIDE = {"Discord": ("DIS-", "CORD"), "Telegram": ("TELE-", "GRAM")}
 
-# Title, goal and controls, two lines each, then whether time moves the game.
+# Title, goal and controls, two lines each, then whether time moves the game,
+# or None for a view.
 GAMES = (
     ("ESCAPE", "THE MODEL", "COLLECT THE ID FRAGMENTS", "AND REACH THE CITY EXIT",
      "UP/DOWN: MOVE", "A: LEFT  B: RIGHT", False),
@@ -54,6 +66,8 @@ GAMES = (
      "UP/DOWN: CHANGE LANE", "A: SHIELD  B: BOOST", True),
     ("CIRCUIT", "BREAKER", "POWER EVERY CITIZEN", "BEFORE MOVES RUN OUT",
      "UP/DOWN: CHANGE ROW", "A: COLUMN  B: ROTATE", False),
+    ("CAPTURE", "THE FLAG", "FIND THE MISSING PARCEL IN", "THREE NETWORK PUZZLES",
+     "UP/DOWN: CHOOSE", "A: BACK  B: GO ON", None),
 )
 
 
@@ -62,9 +76,18 @@ def load_game(i):
         import escape as m
     elif i == 1:
         import runner as m
-    else:
+    elif i == 2:
         import circuit as m
+    else:
+        import ctf as m
+        return m.View
     return m.Game
+
+
+def no_memory(e):
+    """Whether e says that memory ran out. MicroPython then leaves out the
+    arguments of whatever exception it had to raise."""
+    return isinstance(e, MemoryError) or not e.args
 
 
 def footer(a, bb, c):
@@ -95,7 +118,9 @@ class App:
         self.frame = 0
         self.contact = 0
         self.pick = 0
-        self.missing = False  # the picked game could not be loaded
+        self.missing = ""  # why the picked game could not be loaded
+        self.retry = RETRY_MS
+        self.view = None
         self.drop_game()
         self.cfg, self.reason = settings.load(z.read)
         if self.cfg is not None:
@@ -128,11 +153,15 @@ class App:
         if self.live:
             period = LIVE_MS
         elif self.dirty:
-            ms = RETRY_MS
+            ms = self.retry
         elif self.screen == NAME and self.cfg.motion:
             period = FRAME_MS
         elif self.deadline is not None:
-            ms = max(1, time.ticks_diff(self.deadline, time.ticks_ms()))
+            now = time.ticks_ms()
+            ms = time.ticks_diff(self.deadline, now)
+            if self.screen == VIEW and self.view.due is not None:
+                ms = min(ms, time.ticks_diff(self.view.due, now))
+            ms = max(1, ms)
         if period and self.timer is not None and self.period == period:
             return  # it already repeats at this rate
         self.cancel()
@@ -144,8 +173,9 @@ class App:
 
     def touch(self):
         """Starts the inactivity time of the current screen again."""
-        ms = PLAY_IDLE_MS if self.screen == PLAY else IDLE_MS
-        idle = self.screen in (CONTACT, PICKER, PLAY, RESULT)
+        s = self.screen
+        ms = PLAY_IDLE_MS if s == PLAY else self.view.IDLE_MS if s == VIEW else IDLE_MS
+        idle = s in (CONTACT, PICKER, PLAY, RESULT, VIEW)
         self.deadline = time.ticks_add(time.ticks_ms(), ms) if idle else None
 
     # ---- events ----
@@ -168,6 +198,27 @@ class App:
         self.back = True
         self.drain()
 
+    def replied(self, rid, status, value):
+        if self.view:
+            self.view.hold(rid, status, value)
+        self.note(REPLY)
+
+    def short(self, mask):
+        """Memory ran out in a callback, so a press may be lost and a timer
+        missing. The next drain() that has memory treats this as a full
+        queue. Nothing here needs any, but a new timer can."""
+        if mask & C:
+            self.hide = True
+        self.flood = True
+        self.back = True
+        if (self.timer is None or not self.period) and not z.queued(0):
+            self.cancel()
+            self.period = 0
+            try:
+                self.timer = z.after(SHORT_MS, tick)
+            except Exception:  # then the next press goes on
+                pass
+
     def drain(self):
         left = z.queued(0)
         if left >= FULL:
@@ -179,17 +230,24 @@ class App:
             self.noted = []
         if left:
             return
-        noted, self.noted = self.noted, []
         if self.back:
             if self.screen not in (SETUP, BREAK):
                 self.show(BREAK if self.hide else NAME)
             self.back = self.flood = self.hide = False
             self.fresh = True
+        # If memory runs out below, the next drain() still knows of a C.
+        for item in self.noted:
+            if item & C:
+                self.hide = True
+        noted, self.noted = self.noted, []
         for item in noted:
             if item == TICK:
                 self.step()
-            else:
+            elif item != REPLY:
                 self.press(item)
+            elif self.screen == VIEW:
+                self.feed(REPLY)
+        self.hide = False
         self.settle()
 
     def step(self):
@@ -201,6 +259,9 @@ class App:
             return
         if self.deadline is not None and time.ticks_diff(self.deadline, now) <= 0:
             self.show(NAME)
+            return
+        if self.screen == VIEW:
+            self.feed(TICK)
             return
         self.moving = self.live
         if self.screen == NAME and self.cfg.motion and not self.dirty:
@@ -220,24 +281,35 @@ class App:
             self.dirty = True
         if self.fresh or new and not self.dirty:
             # The inactivity time starts once the screen is up: a QR code can
-            # take a while to make.
-            self.touch()
+            # take a while to make. A view also draws without a press, so there
+            # only a press starts it.
+            if self.screen != VIEW:
+                self.touch()
         self.fresh = self.moving = False
         self.arm()
 
     # ---- drawing ----
 
     def show(self, screen):
+        if screen != VIEW and self.view:
+            self.view.close()
+            self.view = None
         self.screen = screen
         if screen not in (PLAY, RESULT):
             self.drop_game()
         self.fresh = True
 
     def paint(self):
+        self.retry = RETRY_MS
         try:
             self.draw()
             self.dirty = b.present() != 0
         except OSError:  # the panel did not finish the frame before this one
+            self.dirty = True
+        except Exception as e:  # noqa: BLE001
+            if not no_memory(e):
+                raise
+            self.retry = SHORT_MS
             self.dirty = True
 
     def draw(self):
@@ -256,6 +328,8 @@ class App:
             self.draw_picker()
         elif s == RESULT:
             self.draw_result()
+        elif s == VIEW:
+            self.view.draw(b)
         else:
             self.draw_setup()
 
@@ -296,7 +370,7 @@ class App:
         b.text(4, 18, g[0], 2, AMBER)
         b.text(4, 35, g[1], 2, AMBER)
         if self.missing:
-            b.text(4, 58, "THIS GAME IS NOT INSTALLED", 1, LIGHT)
+            b.text(4, 58, self.missing, 1, LIGHT)
         else:
             b.text(4, 56, g[2], 1, LIGHT)
             b.text(4, 65, g[3], 1, LIGHT)
@@ -331,9 +405,20 @@ class App:
         self.drop_game()
         try:
             game = load_game(self.pick)
-        except (ImportError, OSError):
-            self.missing = True
+        except Exception as e:  # noqa: BLE001
+            if no_memory(e):
+                self.missing = "NOT ENOUGH MEMORY JUST NOW"
+            elif isinstance(e, (ImportError, OSError)):
+                self.missing = "THIS GAME IS NOT INSTALLED"
+            else:
+                raise
             self.show(PICKER)
+            return
+        if GAMES[self.pick][-1] is None:
+            self.view = game(time, replied)
+            self.show(VIEW)
+            self.touch()
+            self.feed(OPEN)
             return
         self.level, self.seed = level, seed
         self.game = game(level, seed)
@@ -348,6 +433,28 @@ class App:
         if ms > 0:
             self.game.advance(ms)
         return self.ended()
+
+    def feed(self, item):
+        """Passes a button, TICK, REPLY or OPEN to the view."""
+        view = self.view
+        try:
+            if item == TICK:
+                view.tick()
+            elif item == REPLY:
+                view.answer()
+            elif item == OPEN:
+                view.open()
+            else:
+                view.press(item)
+        except Exception as e:  # noqa: BLE001
+            if not no_memory(e):
+                raise
+            view.fail()
+        if view.left:
+            self.show(PICKER)
+        elif view.fresh:
+            view.fresh = False
+            self.fresh = True
 
     def ended(self):
         result = self.game.result()
@@ -383,13 +490,16 @@ class App:
             elif mask == B:
                 self.begin(1, self.new_seed())
             else:
-                self.missing = False
+                self.missing = ""
                 self.pick = (self.pick + (1 if mask == DOWN else -1)) % len(GAMES)
                 self.show(PICKER)
         elif s == PLAY:
             self.press_play(mask)
+        elif s == VIEW:
+            self.touch()  # also a press that changes nothing
+            self.feed(mask)
         elif mask == A:
-            self.missing = False
+            self.missing = ""
             self.show(PICKER)
         elif mask == B:
             if self.result[0]:
@@ -404,7 +514,7 @@ class App:
                 self.fresh = True
         elif mask == B:
             self.pick = 0
-            self.missing = False
+            self.missing = ""
             self.show(PICKER)
         elif self.cfg.contacts:
             self.contact = 0 if mask == UP else 1 % len(self.cfg.contacts)
@@ -426,7 +536,22 @@ APP = None
 
 
 def tick(ctx, handle):
-    APP.tick(handle)
+    try:
+        APP.tick(handle)
+    except Exception as e:  # noqa: BLE001
+        if not no_memory(e):
+            raise
+        APP.short(0)
+
+
+def replied(ctx, rid, status, value):
+    """The callback of a view's requests."""
+    try:
+        APP.replied(rid, status, value)
+    except Exception as e:  # noqa: BLE001
+        if not no_memory(e):
+            raise
+        APP.short(0)
 
 
 def start(ctx):
@@ -435,9 +560,14 @@ def start(ctx):
 
 
 def on_event(ctx, kind, arg):
-    if kind == EV_BUTTONS and arg:
-        APP.note(arg)
-    elif kind == EV_RESUMED:
-        APP.resumed()
-    else:
-        APP.drain()
+    try:
+        if kind == EV_BUTTONS and arg:
+            APP.note(arg)
+        elif kind == EV_RESUMED:
+            APP.resumed()
+        else:
+            APP.drain()
+    except Exception as e:  # noqa: BLE001
+        if not no_memory(e):
+            raise
+        APP.short(arg if kind == EV_BUTTONS else 0)

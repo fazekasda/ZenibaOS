@@ -4,7 +4,7 @@
 
 It plays the offline, phone and hotspot modes. The badge's own network and its web server are in [`web.py`](../apps/ctf/web.py) and have [a page of their own](ctf-web.md). The live rounds are listed as not available. Everything here was tested on the host. Nothing has run on a badge.
 
-CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. The launcher can start and stop the worker with B, but A has nothing to open. The settings can be checked and the worker answers `hello`, `text` and `invite`, but no game can start, because only Controls gets a ticket.
+[CTF Controls](ctf-controls.md) is the wearer's app in the same package. Only it gets a ticket, so only it can start a game.
 
 ## States
 
@@ -41,6 +41,8 @@ CTF Controls is task CTF08. Until it is merged, the package has no `main.py`. Th
 - A page or picture index outside the round is `args`. Get the number of pages from `n`.
 
 ### Controls (CTF08)
+
+[CTF Controls](ctf-controls.md) follows these. It does not use `site` and does not offer phone mode.
 
 - Every verb is `denied` without a valid ticket, whatever the state, also a verb that does not exist.
 - `ready` has the rows `Settings`, `Changes`, `Scores`, `Mode` and `Rounds`, and only the first without valid settings. In hotspot mode an image with a working radio adds `Radio`, which is not `ok` after the network went down or did not go down. They describe the saved settings and not the draft. `Rounds` is not `ok` if the settings select only live rounds. `start` does not refuse this.

@@ -41,6 +41,8 @@ MUTANTS = (
        "            self.finish(self.jobs[-1], self.solved(job.sid, job.nick, job.id, job.value))\n")], "Error"),
     ("the result is asked for twice", [("            job.value = self.store.result(job.n)\n            job.error = 0\n", "            job.value = self.store.result(job.n)\n            job.error = 0\n            bytearray(4096)\n")],
      "Error"),
+    ("the errors that call() expects are put together when one arrives",
+     [("        except REFUSED as e:\n", "        except (OSError, ValueError) as e:\n")], "an error of the store was lost"),
     ("no memory in a tick stops the worker", [("            if not no_memory(e):\n                raise\n\n    def go", "            raise\n\n    def go")], "Error"),
     ("no memory in a request stops the worker", [("        if not no_memory(e):\n            raise\n        out = ERR[\"busy\"]\n", "        raise\n")], "Error"),
     ("the error for no memory needs memory", [("        out = ERR[\"busy\"]\n", "        out = {\"err\": \"busy\"}\n")], "Error"),
