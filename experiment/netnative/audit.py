@@ -106,7 +106,7 @@ not changed by N81.
 
 The CTF image audit (CTF11) runs with `--ctf`, against the N45 image, the V1
 candidate and the HTTP subset image (`tufty2350-ctf`, which links the HTTP
-server and its lwIP transport). It checks the flash layout, the V1 digest and
+server and its lwIP transport). It keeps CTF_FREE_MIN, 384 KiB, free. It checks the flash layout, the V1 digest and
 the image's own version string and board name, that the server, the
 transport that feeds it and the radio binding are linked, and that no
 WebSocket, mDNS, portal, discovery or WLAN alias symbol is. lwIP's pools must
@@ -1589,20 +1589,23 @@ CTF_ABSENT_PREFIXES = (
 CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # Measured on the image of this change (CTF12 and CTF13).
 CTF_PINS = {
-    "firmware_use": 1630680,
-    "free": 466472,
+    "firmware_use": 1647040,
+    "free": 450112,
     "static_sram": 365024,
     "gc_heap": 146972,
     "http_static": 43888,
     "transport_static": 3668,
 }
-# The bytes that the image may be short of FREE_MIN_NETNATIVE. The audit works
+# What this image keeps free (CTF19): the V1 floor of 384 KiB, which is more
+# than the reserve of the other native networking images.
+CTF_FREE_MIN = FREE_MIN
+# The bytes that the image may be short of CTF_FREE_MIN. The audit works
 # out the verdict from the image. A change that takes the image below the reserve
 # fails until it states here by how many bytes, and in docs/ctf-flash.md why.
 CTF_SHORT = 0
 # The same words with and without a stated shortfall: the check in default.nix
 # looks for them.
-CTF_RESERVE_LABEL = "ctf: the image keeps the 320 KiB reserve, less the stated shortfall"
+CTF_RESERVE_LABEL = "ctf: the image keeps 384 KiB free, less the stated shortfall"
 # The frozen modules of the N45 image that this one leaves out (CTF20), because
 # nothing in it reaches them. ctf/frozen.py checks that on the sources.
 CTF_UNFROZEN = (
@@ -1623,6 +1626,8 @@ CTF_UNFROZEN = (
     # bench experiments
     "zeniba_experiment.py", "zeniba_p05.py", "zeniba_p08_apps.py", "zeniba_p08_trace.py",
 )
+# The CTF's own frozen modules (CTF19): the store and the mailbox.
+CTF_FROZEN = ("zeniba_ctfstore.py", "zeniba_mailbox.py")
 # The session table of the HTTP server. It starts as zeros, so it must not
 # have a copy in flash.
 CTF_SESSION_TABLE = "_ZN8zenibaos3net3ffi11http_server4HTTP"
@@ -1649,10 +1654,10 @@ def ctf_feature_checks(elf, frozen_ctf, frozen_n45):
                 f"undefined {sorted(elf.undefined)[:5]}"))
     back = sorted(set(frozen_ctf) & set(CTF_UNFROZEN))
     out.append((not back, "ctf: no frozen module that was left out is back", f"present {back[:5]}"))
-    expected = sorted(m for m in frozen_n45 if m not in CTF_UNFROZEN)
+    expected = sorted([m for m in frozen_n45 if m not in CTF_UNFROZEN] + list(CTF_FROZEN))
     out.append((sorted(m for m in frozen_ctf if m not in back) == expected
                 and set(CTF_UNFROZEN) <= set(frozen_n45),
-                "ctf: the other frozen modules are those of the N45 image",
+                "ctf: the other frozen modules are those of the N45 image, the store and the mailbox",
                 f"ctf {len(frozen_ctf)}, N45 {len(frozen_n45)}, left out {len(CTF_UNFROZEN)}, "
                 f"differing {sorted(set(expected) ^ set(frozen_ctf))[:5]}"))
     return out
@@ -1669,9 +1674,9 @@ def ctf_table_checks(elf):
 
 def ctf_verdict(measured):
     """The free space against the reserve, in words."""
-    distance = measured["free"] - FREE_MIN_NETNATIVE
-    verdict = reserve_verdict(measured["free"], FREE_MIN_NETNATIVE)
-    return f"{measured['free']} bytes free, {verdict} the 320 KiB reserve, distance {distance:+d} bytes"
+    distance = measured["free"] - CTF_FREE_MIN
+    verdict = reserve_verdict(measured["free"], CTF_FREE_MIN)
+    return f"{measured['free']} bytes free, {verdict} the 384 KiB reserve, distance {distance:+d} bytes"
 
 
 def ctf_pin_checks(measured):
@@ -1682,7 +1687,7 @@ def ctf_pin_checks(measured):
         got = measured[name]
         out.append((got == value, f"ctf: {name} is the pinned measurement",
                     f"measured {got}, pinned {value}"))
-    short = max(0, FREE_MIN_NETNATIVE - measured["free"])
+    short = max(0, CTF_FREE_MIN - measured["free"])
     out.append((short == CTF_SHORT, CTF_RESERVE_LABEL,
                 f"{ctf_verdict(measured)}, stated shortfall {CTF_SHORT}"))
     return out

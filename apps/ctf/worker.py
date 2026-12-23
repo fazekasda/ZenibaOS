@@ -299,10 +299,10 @@ class Worker:
             return out
         if verb == "start":
             if not self.draft == s:
-                return ERR["dirty"]
+                return self.refuse("dirty")
             why = unavailable(s)
             if why:
-                return ERR["busy" if why == web.BUSY else "radio"]
+                return self.refuse("busy" if why == web.BUSY else "radio")
             self.jobs.append(Job("start", rid))
             return None
         if verb == "reset":
@@ -333,6 +333,15 @@ class Worker:
             self.limits = True
         self.rev += 1
         return out
+
+    def refuse(self, code):
+        """A start that is refused at once. The reason of an earlier start of
+        the hotspot must not be read as this one's. Without scores "why" says
+        what is wrong with them and stays."""
+        if self.why and self.scores:
+            self.why = ""
+            self.rev += 1
+        return ERR[code]
 
     def ready(self):
         s = self.settings

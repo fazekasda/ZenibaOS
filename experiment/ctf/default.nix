@@ -1,33 +1,29 @@
-# ZenibaOS CTF badge image and the host tests of its two modules (tasks
-# CTF05 and CTF06).
+# The CTF's two frozen modules and their host tests (tasks CTF05, CTF06 and
+# CTF19). The image tufty2350-ctf freezes them (experiment/netnative).
 #
-# image:     the V1 candidate with zeniba_ctfstore and zeniba_mailbox frozen
-#            beside the shell and named last in the shell's EXTENSIONS. Those
-#            edits and the board name are the whole difference. The
-#            candidate's derivation is not touched, so the V1 UF2 stays what
-#            it is.
-# hostTests: run.py from experiment/launcher/test with ten fixtures and
-#            their mutants. On U01's unix port: store.py, cuts.py, mail.py
-#            and mailcuts.py (FAT and littlefs on the fake flash) and
-#            handover.py and mailshell.py (the whole shell). On the S02
-#            port, which has real threads and no GIL: threads.py. On U01's
-#            port with nomem-port.patch: nomem.py, memory.py and mailmem.py.
-# noBuffer:  that last port, also for the worker's tests (tests/ctf/worker.nix).
-# check:     size_budget.py on the audit, then audit.py against the V1
-#            candidate and U01 images.
+# modules:    zeniba_ctfstore.py and zeniba_mailbox.py.
+# patchShell: names them last in the EXTENSIONS of a shell and checks that
+#             nothing else in the file moved. For the image and for the tests
+#             that run a shell as the image has it.
+# hostTests:  run.py from experiment/launcher/test with ten fixtures and
+#             their mutants, under the V1 shell. On U01's unix port: store.py,
+#             cuts.py, mail.py and mailcuts.py (FAT and littlefs on the fake
+#             flash) and handover.py and mailshell.py (the whole shell). On
+#             the S02 port, which has real threads and no GIL: threads.py. On
+#             U01's port with nomem-port.patch: nomem.py, memory.py and
+#             mailmem.py.
+# noBuffer:   that last port, also for the worker's tests (tests/ctf/worker.nix).
 #
 # docs/ctf-store.md and docs/ctf-mailbox.md describe the modules and the
 # evidence.
 {
   pkgs,
   launcher,
-  candidate,
   reference,
 }:
 let
   inherit (pkgs) lib;
   fs = lib.fileset;
-  v1 = candidate.image;
   ports = import ../unix-ports.nix { inherit pkgs reference; };
   # The port of nomem.py, memory.py and mailmem.py: like the badge without the
   # static buffer for exceptions raised without memory, and with a switch that
@@ -44,42 +40,13 @@ let
     ./zeniba_ctfstore.py
     ./zeniba_mailbox.py
   ];
-  moduleArgs = lib.concatMapStringsSep " " (m: "--module ${m}") modules;
   extensions = ''"zeniba_netapi", "zeniba_power")'';
   withStore = ''"zeniba_netapi", "zeniba_power", "zeniba_ctfstore", "zeniba_mailbox")'';
-  # Adds the modules to the shell in file and checks that nothing else moved.
   patchShell = file: ''
+    cp ${file} "$TMPDIR/shell.before"
     substituteInPlace ${file} --replace-fail '${extensions}' '${withStore}'
-    sed 's/${withStore}/${extensions}/' ${file} | cmp - ${../launcher/zeniba_shell.py}
+    sed 's/${withStore}/${extensions}/' ${file} | cmp - "$TMPDIR/shell.before"
   '';
-
-  image = v1.overrideAttrs (old: {
-    pname = "tufty2350-zeniba-ctf-badge";
-    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf-badge";
-    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf-badge";
-    objectSeed = v1.objects;
-    passthru = old.passthru // {
-      candidate = v1;
-    };
-    postUnpack = old.postUnpack + ''
-
-      # ZenibaOS CTF05 and CTF06: rename the image, freeze the store and the
-      # mailbox and attach them.
-      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"|"Pimoroni Tufty 2350 (ZenibaOS CTF badge)"|' $board/mpconfigboard.h
-      grep -q 'ZenibaOS CTF badge' $board/mpconfigboard.h
-      ${lib.concatMapStrings (m: ''
-        test ! -e tufty2350/modules/zeniba/${baseNameOf m}
-        install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
-      '') modules}
-      ${patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
-    '';
-    installPhase =
-      builtins.replaceStrings [ "zenibaos-v1-candidate" ] [ "zenibaos-ctf-badge" ]
-        old.installPhase;
-    meta = old.meta // {
-      description = "The V1 candidate with the CTF's settings, score and message store";
-    };
-  });
 
   hostTests = pkgs.stdenv.mkDerivation {
     name = "ctf-store-tests";
@@ -135,8 +102,8 @@ let
       runHook preBuild
       src=$(mktemp -d "$TMPDIR/src.XXXXXX")
       fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
-      # What the image freezes: the candidate's modules, the CTF's two and
-      # the shell with their names.
+      # The candidate's frozen modules, the CTF's two and the shell with
+      # their names.
       cp experiment/volumes/*.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
         experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py experiment/network-service/*.py \
         experiment/launcher/*.py experiment/setup/*.py experiment/procman/zeniba_procman.py \
@@ -180,29 +147,12 @@ let
     '';
   };
 
-  check =
-    pkgs.runCommand "check-tufty2350-ctf-badge"
-      {
-        nativeBuildInputs = [
-          pkgs.picotool
-          pkgs.gcc-arm-embedded
-          pkgs.python3
-        ];
-      }
-      ''
-        python3 -I ${./test/size_budget.py} ${./audit.py} ${../candidate/audit.py}
-        python3 -I ${./audit.py} --image ${image} --v1 ${v1} --u01 ${launcher.image} \
-          --layout ${../storage/layout.py} --layout-header ${../../firmware/storage/zeniba_layout.h} \
-          --p07-audit ${../network-service/audit.py} --s05-audit ${../usbdisk/audit.py} \
-          --candidate-audit ${../candidate/audit.py} --qualification ${../../docs/v1-qualification.md} \
-          ${moduleArgs} --shell ${../launcher/zeniba_shell.py} --out "$out"
-      '';
 in
 {
   inherit
-    image
+    modules
+    patchShell
     hostTests
-    check
     noBuffer
     ;
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# CTF05 fixture: zeniba_ctfstore in the shell of the CTF badge image, with
+# CTF05 fixture: zeniba_ctfstore in the shell of the CTF image, with
 # every V1 extension (docs/ctf-store.md). Real packages run in both slots:
 # which instance gets what and when, the Controls ticket, and requests
 # across a stop, quiesce() and USB disk mode.

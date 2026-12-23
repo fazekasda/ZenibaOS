@@ -29,7 +29,7 @@ Nothing here has run on a badge. All of it is host work.
   wakes or restarts.
 - It takes 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM, 24,484
   bytes are for more connections and network memory.
-- With it the image is 138,792 bytes above its [flash reserve](ctf-flash.md#rule).
+- With it the image was 138,792 bytes above the [flash reserve](ctf-flash.md#rule) of that time. The store and the mailbox came with CTF19.
 
 ## Which image can start it
 
@@ -49,7 +49,7 @@ keeps an access point from starting unasked is in the firmware:
 `tufty2350-netnative` and `tufty2350-netnative-full` have none of this code, and this
 change leaves their files as they were.
 
-One thing is not new and not changed here: those images and `tufty2350-ctf-badge` have
+One thing is not new and not changed here: those images have
 MicroPython's own `network.WLAN`, as Pimoroni's firmware does. It includes the stock
 access point. No code of ZenibaOS uses it. In `tufty2350-ctf` it is taken out.
 
@@ -463,7 +463,7 @@ The numbers in brackets are the requirements in
 | 13. Teardown | Closed on the host | Test: `ends`. On a badge: H02 |
 | 14. Memory | Closed on the host | [Above](#memory-of-the-network). With real phones: H02 |
 | 15. Move out of `experiment/` | Open | When the image is no longer an experiment |
-| 16. Reserve, pins and absent symbols | Closed | 138,792 bytes above the reserve, `CTF_SHORT` is 0. See [ctf-network.md](ctf-network.md#figures) |
+| 16. Reserve, pins and absent symbols | Closed | 138,792 bytes above the reserve of CTF12, `CTF_SHORT` is 0. For the image of today see [ctf-network.md](ctf-network.md#figures) |
 | Mailbox and step times [7] | Gate | H02, step 10 |
 
 ## H02: the bench run

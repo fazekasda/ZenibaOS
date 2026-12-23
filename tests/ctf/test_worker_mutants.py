@@ -186,7 +186,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
 
     # The draft.
     ("a draft is in force before the save", [("        self.draft = d\n        self.rev += 1\n", "        self.draft = self.settings = d\n        self.rev += 1\n")], "get shows the draft"),
-    ("start with a draft", [("            if not self.draft == s:\n                return ERR[\"dirty\"]\n", "")], "no start with a draft"),
+    ("start with a draft", [("            if not self.draft == s:\n                return self.refuse(\"dirty\")\n", "")], "no start with a draft"),
     ("a placeholder is played", [("    if s.mode == \"phone\" and s.placeholder:\n        return \"site is a placeholder\"\n", "")], "no phone mode with a placeholder"),
     ("the hotspot starts", [("        return web.missing()\n", "        return None\n")], "but not started"),
     ("a value that is refused is ignored", [("        except ValueError:  # also without arguments it is a refusal\n            return ERR[\"args\"]\n        out", "        except ValueError:\n            pass\n        out")],

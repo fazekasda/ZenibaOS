@@ -155,13 +155,12 @@
               reference
               ;
           };
-          # Tasks CTF05 and CTF06. The V1 candidate plus the CTF's settings,
-          # score and message store. The candidate itself is unchanged.
+          # Tasks CTF05 and CTF06. The CTF's settings, score and message store,
+          # which tufty2350-ctf freezes, and its host tests.
           ctf = import ./experiment/ctf {
             inherit
               pkgs
               launcher
-              candidate
               reference
               ;
           };
@@ -176,6 +175,7 @@
               candidate
               reference
               netconfig
+              ctf
               ;
           };
         in
@@ -249,21 +249,22 @@
         tufty2350-u03-settings = project.${system}.setup.image;
         tufty2350-u04-refapps = project.${system}.refapps.image;
         tufty2350-v1-candidate = project.${system}.candidate.image;
-        # Tasks CTF05 and CTF06. The V1 candidate plus the CTF's store.
-        tufty2350-ctf-badge = project.${system}.ctf.image;
         # Task N03. The V1 candidate under the netnative name; the default
         # package and the V1 image are unchanged.
         tufty2350-netnative = project.${system}.netnative.image;
         # Task N81. The native image with every feature enabled together; the
         # N45 image above and the V1 candidate are unchanged.
         tufty2350-netnative-full = project.${system}.netnative.fullImage;
-        # Task CTF11. The native image with the HTTP server and its lwIP
-        # transport and the access point. Experimental and never the default.
+        # Tasks CTF11, CTF12 and CTF19. The CTF image: the native image with
+        # the HTTP server, the access point and the CTF's store and mailbox.
+        # Experimental and never the default.
         tufty2350-ctf = project.${system}.netnative.ctfImage;
         # TEST ONLY. The native image with a network shutdown that never
         # returns, for the bench run of the watchdog cover. Nothing depends
         # on it; never a release image.
         tufty2350-netnative-test-stuck-shutdown = project.${system}.netnative.stuckShutdownImage;
+        # Task CTF19. The files of the CTF for the badge's USB drive.
+        ctf-drive = import ./experiment/ctf/drive.nix { inherit (project.${system}) pkgs; };
         # Every UI01 screen as a PNG, from the draw calls. Not a check.
         ui-preview = project.${system}.candidate.preview;
         # The SET02 keyboard's frames as PNG files. Not a check.
@@ -402,9 +403,16 @@
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Tasks CTF05 and CTF06. The CTF's settings, score and message
-          # store, and its image.
+          # store.
           ctf-store-tests = ctf.hostTests;
-          tufty2350-ctf-badge = ctf.check;
+          # Task CTF19. One game over the parts as tufty2350-ctf has them.
+          ctf-image-tests = import ./tests/ctf/image.nix {
+            inherit pkgs ctf;
+            inherit (launcher) port;
+          };
+          # The files for the badge's drive: its build parses the example
+          # hotspot settings.
+          ctf-drive = self.packages.${system}.ctf-drive;
           # Task N03. The renamed netnative image audit and the image ABI
           # check. The image audit is named tufty2350* so CI routes it with
           # the other image audits; the ABI check is a host check.

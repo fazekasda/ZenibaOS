@@ -1,5 +1,5 @@
 # The CTF's worker (docs/ctf-worker.md). test_worker.py runs it under the shell
-# of the CTF badge image with the real rules, rounds, settings and store, on
+# of the CTF image with the real rules, rounds, settings and store, on
 # the unix port `port` of the shell fixtures. test_web.py does the same for the
 # hotspot mode (docs/ctf-web.md), with a fake `znet`. test_worker_memory.py runs it on
 # `noBuffer`, where memory runs out as on the badge. Planted defects must fail

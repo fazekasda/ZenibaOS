@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The CTF's worker (apps/ctf/worker.py, docs/ctf-worker.md) under the shell of
-# the CTF badge image, with the real rules, rounds, settings and store on the
+# the CTF image, with the real rules, rounds, settings and store on the
 # fake flash. experiment/launcher/test/run.py starts it:
 #
 #   micropython -X heapsize=96M test_worker.py <src> <fakes> <volumes test dir>

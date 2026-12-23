@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The CTF view of the citizen app (apps/citizen/ctf.py, docs/ctf-citizen.md)
-# under the shell of the CTF badge image: the real app, the real worker with
+# under the shell of the CTF image: the real app, the real worker with
 # its rules and rounds, and the real store on the fake flash.
 # experiment/launcher/test/run.py starts it:
 #
