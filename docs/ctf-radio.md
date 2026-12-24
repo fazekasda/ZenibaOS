@@ -20,17 +20,19 @@ error with Model Citizens skipped for that boot. The USB console printed
 `[CYW43] access point: the radio did not keep the rates`. The driver accepted
 `WLC_SET_RATESET` and answered `WLC_GET_RATESET`, but the count or rate bytes
 differed from the requested list. Startup stopped before the access point went
-on air. The console did not report the returned bytes. The retry procedure
-below captures the count and rates with the existing profile and validation.
+on air. The console did not report the returned bytes, and no setting after the
+rates was read. CTF26 changed the check: see [the rates](#the-rates) and
+[the retry on a badge](#retry-on-a-badge). No badge has run the change.
 
 ## In short
 
 - The access point starts only when the worker of `/system/apps/ctf` asks for it. It
   never starts after a boot, a wake, a soft reset or a crash.
 - It needs a WPA2 key. There is no open network and no WPA.
-- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s, power limit set to
-  6 dBm. Each setting is read back. If one is refused or reads back wrong, nothing
-  goes on the air.
+- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s in what the radio
+  reports, power limit set to 6 dBm. Only a capture shows what is on the air. Each setting is read back. If one is refused or reads back wrong, nothing
+  goes on the air. The rates get up to [three attempts](#the-rates), and are read once
+  more when the network is up.
 - It ends with the worker, however the worker ends, and on Sleep, USB disk mode,
   shutdown and soft reset. If core 0 stops looking after it, a timer ends it after
   20 seconds. A hard fault on either core ends it at once, with a restart.
@@ -53,6 +55,7 @@ keeps an access point from starting unasked is in the firmware:
 | Only a call of `hotspot()` starts it. No boot, wake or restart does | The host test looks for one after each |
 | WPA2 with AES or nothing | The binding, the driver's start and the check before the air |
 | Every setting is read back before it goes on the air | `zeniba_ap_before_up()` |
+| The rates in use are read again once the network is up | `zeniba_ap_after_up()` |
 | Off is shown by the power pin | `zrb_radio_off()` |
 | A timer that core 0 renews, and the same way out of a hard fault | `znet_ctf_guard.c` |
 
@@ -117,6 +120,8 @@ Rules for the caller:
   with the network, but the object stays open.
 - To start again, call `hotspot()` again. Each network has a new epoch and needs a
   new `http_listen()`.
+- After `EBUSY` from `hotspot()`, do not call it again while `info()` has the hotspot
+  mode, and give every call of one start the same key. The CTF's worker does both.
 - Do not keep the key. The firmware copies it for the start and overwrites its
   copies. It is never in `info()`, in a log or in a file. The driver keeps it in
   its own memory until the power goes off. Then that and the buffer of the bus are
@@ -165,9 +170,9 @@ the setting.
 | Channel | 1, 5, 9 or 13, others raise `EINVAL` | `WLC_SET_CHANNEL` (30) | `WLC_GET_CHANNEL` (29) |
 | Width | 20 MHz | Follows from the channel command | `chanspec`, which has channel, band and width |
 | 802.11n | Off. Its lowest rate is 6.5 Mbit/s | `nmode` 0, with the radio's MAC down | `nmode` |
-| 802.11b | Off | `WLC_SET_GMODE` (110), 2 for G only | `WLC_GET_GMODE` (109) |
+| 802.11b rates | None, see [the rates](#the-rates) | `WLC_SET_GMODE` (110), 2 for G only, and the rate list | `WLC_GET_GMODE` (109) and the rates |
 | Protection for 802.11b neighbors | Off. It would send at 802.11b rates | `WLC_SET_GMODE_PROTECTION_OVERRIDE` (151), 0 | 150 |
-| Rates | 12 and 24 Mbit/s basic, 18, 36, 48 and 54 | `WLC_SET_RATESET` (72) | `WLC_GET_RATESET` (71) |
+| Rates | 12 and 24 Mbit/s basic, 18, 36, 48 and 54 | `WLC_SET_RATESET` (72), `rateset` | `WLC_GET_CURR_RATESET` (114), `cur_rateset` or `WLC_GET_RATESET` (71) |
 | Multicast rate | 12 Mbit/s. The driver used 11, an 802.11b rate | `2g_mrate` | `2g_mrate` |
 | Beacon interval | 100 units of 1.024 ms, 102.4 ms | `WLC_SET_BCNPRD` (76) | `WLC_GET_BCNPRD` (75) |
 | Power limit | 6 dBm, as 24 quarters. The bit that lifts the limits of the country and the board stays 0 | `qtxpower` | `qtxpower`. 6 dBm or a lower step passes |
@@ -176,6 +181,85 @@ The rules of the venue ask for the channels, the width, the rates, the interval 
 power. 802.11n, the protection and the multicast rate had to be set as well, because
 each of them brings in rates below 12 Mbit/s. The fastest rate is then 54 Mbit/s.
 The badge sends about 100 KB/s at most, so nothing is lost.
+
+**G only is not a proof.** In Broadcom's open driver `brcmsmac`, the G mode "G only"
+keeps the 802.11b rates in the rate set and only makes the OFDM rates basic. So reading
+back `gmode` 2 does not show that 802.11b is off. What shows it on the badge is the rate
+list, and what proves it is a capture.
+
+### The rates
+
+One rule holds for every set of rates that the radio reports: 1 to 16 rates, each of
+them 12, 18, 24, 36, 48 or 54 Mbit/s, and at least one of them basic. The order and
+which ones are basic do not matter. No rate below 12 Mbit/s ever passes.
+
+The rates **in use** are read with `WLC_GET_CURR_RATESET` (114). If the radio refuses it,
+with the variable `cur_rateset`, and if it refuses that too, with `WLC_GET_RATESET`
+(71). The reason is that command 71 may keep the old list on this chip while the radio
+uses the new one, as reported for another Infineon chip in
+[wifi-host-driver issue 23](https://github.com/Infineon/wifi-host-driver/issues/23).
+That is not proven for the CYW43439. If 114 or `cur_rateset` passes and 71 says
+something else, the start goes on and the console says `accepted, but rates(71) …`.
+
+Up to three attempts are made in one start, all before the network is on the air. After
+each, the rates in use have to pass:
+
+1. `WLC_SET_RATESET` with the list above.
+2. The variable `rateset` as the `wl` tool sets it: a count, 16 rates and 16 MCS bytes.
+3. `WLC_DOWN`, `nmode` 0, `gmode` 2, `WLC_SET_RATESET`, `WLC_UP`. Down and up may put
+   settings back, so then every other setting is made again, the key included, and
+   read back.
+
+`gmode` stays 2 in all three. After a command that got no answer no other is sent, so
+there is no further attempt. If all attempts fail, the radio loses its power and
+`info()` says `DRIVER`.
+
+**Once on the air.** A radio could rebuild its rates when the network comes up. So the
+rates in use are read once more then. If they fail the rule, or nothing answers, the
+radio loses its power at once and the start ends with `DRIVER`. After that the console
+says which reads failed or which rates were wrong. Every other setting had passed
+before the network came up. The guard timer and the
+teardown cover this window. **A few beacons may already have been sent by then.** So the
+independent capture of H02 stays a gate before any use at a venue.
+
+**The console.** A start that fails at a later part, the DHCP server or the interface for
+example, has the line `access point: the start failed at …`, which names that part.
+Each failed attempt prints one line with the rates that were read, in
+hex, in the radio's units of 500 kbit/s with bit 7 for a basic rate. Before a start
+gives up, the console gets one line for each setting with what was wanted and what the
+radio says, and one for each of the three rate reads. It has no key and no network name.
+For example:
+
+```
+[CYW43] access point: rates, attempt 2: the variable rateset
+[CYW43] access point: gmode want 0x2 got 0x2
+[CYW43] access point: nmode want 0x0 got refused
+[CYW43] access point: want rates count 6: 98 24 b0 48 60 6c
+[CYW43] access point: got rates(114) count 8: 82 84 8b 96 0c 12 18 24
+```
+
+If the check reached its time limit, the line `access point: the check reached its time
+limit` comes before the settings.
+
+If a command got no answer, these lines stop there. A radio that is only slow has its
+own time for this log: the line then says `out of time`, and the log stops.
+
+### Time
+
+Each radio command can block about 2 s when the chip is silent: 1 s for room on the bus
+and 1 s for the answer. The first command without an answer ends the check, and nothing
+else is sent, so a chip that goes silent adds at most 2 s. A chip that answers but
+slowly gets no command from the check once it has run for 10 s. The third attempt can
+then still be inside the driver's seven settings of an access point, at most 14 s more,
+so the check takes at most 24 s plus the 50 ms after `WLC_UP`. The log of a failed check
+then has up to 3 s, and none of its commands starts later than 26 s after the check
+began, so check and log together take at most 28 s. A start that passes the check has no
+log, and its read on the air takes at most 6 s. Core 1 waits up to 30 s for `hotspot()`.
+That wait also covers the radio's firmware load and the driver's own commands, so a chip
+that answers every command slowly can still make `hotspot()` raise `EBUSY`. The call
+then runs to its end. The shutdown cover is not affected, since a stop sends no command
+to the radio. The guard timer is armed after the check, and the read on the air takes at
+most 6 of its 20 s.
 
 **The rate of the beacon.** No command that we found covers it: neither Infineon's
 driver nor the `wl` tool has one that sets or reads it. The radio should take the lowest
@@ -192,8 +276,8 @@ warns that it can crash the firmware. So only the measurement in H02, step 6, co
 
 **What is not proven.** The radio's own firmware is a binary, and its table of commands is
 in the chip's ROM. So the host cannot see whether this version (7.95.61) accepts every
-command above. If it refuses one, no access point starts and the console says which:
-`access point: the radio refused …` or `the radio did not keep …`. That is the first
+command above. If it refuses one that has no stand-in, no access point starts and the
+console says which: `access point: the radio refused …` or `the radio did not keep …`. That is the first
 thing that H02 shows.
 
 The image uses the worldwide country code `XX`. The radio may restrict channel 13 under
@@ -339,6 +423,35 @@ image's copies only:
 `ap.py` checks in the linked image that only the radio runtime starts a DHCP
 server and that nothing else binds port 67.
 
+## UDP endpoints
+
+`znet.udp_listen(port)` (CTF16) gives the holder of the claim a UDP endpoint on
+192.168.4.1. The calls and their errors are those of
+[ctf-live-rounds.md](ctf-live-rounds.md#datagrams-ctf16). The code is
+`experiment/netnative/ctf/znet_ctf_udp.c`, and two `ctf16-*.patch` files connect it to the
+network service, the supervisor and the `znet` module. No other image has it.
+
+- **Cores.** lwIP's callback on core 0 copies a datagram into the endpoint's ring of two
+  and frees the buffer at once, so an endpoint never holds a buffer of the receive pool.
+  `recvfrom()` copies it out. `sendto()` puts the datagram into a queue of four, and the
+  next step of core 0 sends what was queued before it began, so a guest that sends without
+  end does not keep core 0 there. So `True` means that the badge took it, not that it left.
+  The guest's heap is in PSRAM, so no copy from or to it happens under the port lock.
+- **Signals.** Each queued datagram signals the owner's watch, and so does a `recvfrom()`
+  that leaves one behind. A dropped datagram signals nothing, so a flood cannot make more
+  signals than the worker reads datagrams.
+- **ARP.** A datagram for an address that ARP does not know waits in the queue, not in
+  lwIP, and is dropped after 500 ms, the oldest already after 100 ms while the queue is
+  full of such. So replies to made up addresses hold no lwIP heap.
+- **Memory of lwIP.** A datagram that lwIP has no memory for is tried again in each step
+  and dropped after 500 ms.
+- **Ends.** `close()` and the finaliser send what was queued before them, in the next step,
+  and then free the port. A datagram that waits for ARP or memory then is dropped. Every
+  other end drops the queue: the instance's, the claim's, the access point's, a new
+  interface epoch and the stop of the service.
+- **Memory.** About 5.3 KB of static SRAM for the rings and the queue, and three more UDP
+  PCBs (`MEMP_NUM_UDP_PCB` 5 to 8).
+
 ## Memory of the network
 
 `experiment/netnative/ctf/znet_ctf_lwip.h` sets lwIP's memory for this image alone. The
@@ -352,6 +465,10 @@ the badge's, so the badge has a little more left.
 | Segments | 32 | 48 | |
 | lwIP heap | 8,000 B | 12,000 B | |
 | Together | | | 24,484 B |
+
+CTF16 adds three UDP PCBs on top, for 8. The heap stays at 12,000 bytes: an endpoint
+keeps nothing in it between two steps. A datagram that finds no room is sent in a later
+step.
 
 What the test measures:
 
@@ -547,9 +664,9 @@ pairs, separated by a space. A value has no space.
 
 5. **bench.** Launch the worker. Expected: `event=state mode=2 phase=2`, then `event=up
    address=192.168.4.1 channel=9 max_clients=4`. Note `ms` of `claim_radio` and `hotspot`.
-   If it says `event=state mode=0 … cause=8` instead, look on the console for the line
-   with `access point: the radio`. It names the setting that the radio refused or did not
-   keep. Record it and stop here: that setting needs another way.
+   If it says `event=state mode=0 … cause=8` instead, record every line of the console
+   with `access point:`, as in [the retry on a badge](#retry-on-a-badge), and stop here.
+   Record the same lines after a start that worked: they say which attempt did it.
 6. **bench.** Check in the capture, for every frame that the badge sent since the start:
    - Channel 9, 20 MHz. No HT or VHT element in the beacon.
    - The beacon is sent at 12 Mbit/s. This is the value that the radio cannot report.
@@ -642,11 +759,11 @@ It stays with the general network image.
 
 | Check | What it shows |
 | --- | --- |
-| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 347 scenarios, and 24 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
+| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 408 scenarios, and 50 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
 | `tufty2350-ctf` | `ap.py` on the image, the fault vector and its handler included, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
 | `netnative-radio-runtime-tests`, `-lifecycle-tests`, `-service-tests`, `-admission-tests`, `-board-tests` | The parts of the runtime by themselves, with their planted defects |
 
-What the tests cannot show: the model answers each command at once or fails it. Real
+What the tests cannot show: the model is a guess at how a chip may behave. Real
 timing, the power pin, the radio's own firmware and two cores that really run at once
 need the badge. The reader of the stack was compared with the compiler's own figures
 (`-fstack-usage`) for 5,763 C functions, in a build before CTF20. 5,744 agree. The other 19 are
@@ -659,14 +776,19 @@ nix build -L .#checks.x86_64-linux.tufty2350-ctf
 python3 experiment/netnative/ctf/stack.py ctf/zenibaos-ctf.dis ctf/zenibaos-ctf.elf chains
 ```
 
-### Rate check and retry
+### Retry on a badge
 
 Start a hotspot game with the [hotspot example settings](ctf-hotspot.example.json)
-as they are. `ctf-drive` installs this file as `settings.json`.
-Build the experimental image with `nix build .#tufty2350-ctf -o result-ctf`.
-It writes the rates after multicast, beacon and power settings to test whether
-a later write reset them. The expected rates and security checks stay the same.
-A mismatch logs the count and up to 16 encoded rates on USB. Bit 7 marks a
-basic rate. Divide the remaining seven bits by two for Mbit/s. The expected
-bytes in decimal are 152, 36, 176, 72, 96 and 108. A settings file alone
-cannot change the radio commands. A retail retry and beacon check are pending.
+as they are. `ctf-drive` installs this file as `settings.json`. Build the experimental
+image with `nix build .#tufty2350-ctf -o result-ctf`. A settings file alone cannot
+change the radio commands.
+
+1. Flash the image and keep the USB console open from before the start.
+2. Start the game in hotspot mode from CTF Controls.
+3. Save every console line that has `access point:` or `do_ioctl`. One start is enough,
+   whether it works or not.
+4. If it works, note whether there is a line `rates, attempt 2` or `attempt 3`, or
+   `accepted, but rates(71)`. Then check the beacons with a capture as in step 6 of
+   [H02](#h02-the-bench-run) before any use.
+5. If it fails, the wearer sees "the radio failed, the USB log says why". Do not try
+   other rates. Record the lines.

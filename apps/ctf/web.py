@@ -27,6 +27,7 @@ HOSTS = (HOST, HOST + ":80")
 ORIGIN = "http://" + HOST
 
 EAGAIN, EBUSY, EPERM = 11, 16, 1
+DRIVER = 8  # the cause in znet.info() of a radio that failed
 PAUSE_MS = 1000  # before a step of the start is made again
 TRIES = 5  # of each step of the start
 UP_TRIES = 10  # looks at a network that is starting
@@ -174,16 +175,20 @@ class Web:
             self.radio = znet.claim_radio(takeover=True)
             self.phase = 1
         if self.phase == 1:
-            key = "".join([LETTERS[b & 31] for b in os.urandom(KEY_LENGTH)])
-            self.radio.hotspot(s.ssid, key=key, channel=s.channel)
-            self.key = key
+            # A call that raised EBUSY may still have run. A network that is
+            # coming up keeps its key, and every call of a start has the same.
+            if znet.info()["mode"] != znet.MODE_HOTSPOT:
+                if self.key is None:
+                    self.key = "".join([LETTERS[b & 31] for b in os.urandom(KEY_LENGTH)])
+                self.radio.hotspot(s.ssid, key=self.key, channel=s.channel)
             self.phase, self.tries = 2, 0
         if self.phase == 2:
             i = znet.info()
             if i["mode"] != znet.MODE_HOTSPOT or i["phase"] != znet.PHASE_UP:
                 self.tries += 1
                 if i["mode"] == znet.MODE_OFF or self.tries >= UP_TRIES:
-                    return "the network did not start"
+                    failed = i["mode"] == znet.MODE_OFF and i["cause"] == DRIVER
+                    return "the radio failed, the USB log says why" if failed else "the network did not start"
                 return PAUSE_MS
             self.epoch = i["epoch"]
             self.phase = 3

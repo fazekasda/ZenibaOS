@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """A stand-in for `znet` as the image tufty2350-ctf has it: the radio binding
-of docs/ctf-radio.md and the HTTP server of docs/ctf-network.md and
-firmware/runtime/znet_http_server.h. It keeps their rules: a switch returns
+of docs/ctf-radio.md, the HTTP server of docs/ctf-network.md and
+firmware/runtime/znet_http_server.h, and the UDP endpoints of
+docs/ctf-live-rounds.md. It keeps their rules: a switch returns
 before anybody knows whether it worked, info() is the only truth, a reply
 needs the whole body, write() takes nothing before the head is sent and at
 most 1,024 bytes after that, 512 bytes go out in a step, and a request whose
@@ -9,9 +10,18 @@ client has gone raises EBADF.
 
 It runs on MicroPython under the shell (test_web.py) and on CPython behind a
 real server for the browser (badge_site.py). A test is on the other side: it
-makes the clients, sets what fails in `fail` and calls step()."""
+makes the clients, sets what fails in `fail` and calls step().
+
+For UDP the test calls datagram() to send one to the badge and finds what the
+badge sent in `sent`, one (port, data, (address, port)) for each, after a
+step(). without_udp() makes the module that of an image without udp_listen."""
 
 EPERM, EIO, EBADF, EBUSY, ENODEV, EADDRINUSE, ENOTSUP, EINVAL = 1, 5, 9, 16, 19, 98, 95, 22
+ENOMEM = 12
+ENDPOINTS = 3
+QUEUED = 2
+DATAGRAM = 512
+OUT = 4
 PLACES = 5
 STEP = 512
 ONE_SHOT = 1024
@@ -194,6 +204,74 @@ class Server:
         self.clients = []
 
 
+def _inside(address):
+    """A host of the access point's network in dotted decimal, or False."""
+    parts = address.split(".")
+    if len(parts) != 4:
+        return False
+    for p in parts:
+        if not p or len(p) > 3 or any(ch not in "0123456789" for ch in p) or (len(p) > 1 and p[0] == "0") or int(p) > 255:
+            return False
+    return parts[:3] == ["192", "168", "4"] and parts[3] not in ("0", "255")
+
+
+class Endpoint:
+    def __init__(self, net, port):
+        self._net, self._port = net, port
+        self._closed = False
+        self.queue = []
+
+    def _open(self):
+        if self._closed:
+            raise OSError(EBADF)
+
+    @property
+    def port(self):
+        self._open()
+        return self._port
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def recvfrom(self):
+        self._open()
+        if not self.queue:
+            return None
+        got = self.queue.pop(0)
+        if self.queue and self._net.signal:
+            self._net.signal()
+        return got
+
+    def sendto(self, data, to):
+        self._open()
+        if len(data) > DATAGRAM:
+            raise ValueError("at most 512 bytes")
+        if type(to) not in (tuple, list):
+            raise TypeError("to")
+        address, port = to  # ValueError for another length
+        if type(address) is bytes:
+            address = str(address, "utf-8")
+        if type(address) is not str:
+            raise TypeError("address")
+        if type(port) not in (int, bool):
+            raise TypeError("port")
+        port = int(port)
+        if not _inside(address) or address == "192.168.4.1" or not 0 < port <= 0xffff:
+            raise OSError(EINVAL)
+        if len(self._net.outgoing) >= OUT:
+            return False
+        self._net.outgoing.append((self._port, bytes(data), (address, port)))
+        return True
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self.queue = []
+            if self in self._net.endpoints:
+                self._net.endpoints.remove(self)
+
+
 class Radio:
     def __init__(self, net):
         self._net = net
@@ -214,11 +292,14 @@ class Radio:
         if channel not in (1, 5, 9, 13):
             raise OSError(EINVAL)
         net.ssid, net.key, net.channel = ssid, key, channel
+        net.keys.append(key)
         net.epoch += 1
         if what == "silent":  # carried out, but the radio failed
             return net.set(net.MODE_OFF, net.PHASE_DOWN, 8)
-        net.pending = 3 if what == "slow" else 0
+        net.pending = 3 if what in ("slow", "late") else 0
         net.set(net.MODE_HOTSPOT, net.PHASE_STARTING if net.pending or what == "never" else net.PHASE_UP)
+        if what == "late":  # the caller gave up, and the call runs to its end
+            raise OSError(EBUSY)
 
     def off(self):
         net = self._held()
@@ -236,6 +317,7 @@ class Radio:
         net.calls.append("release")
         if net.mode == net.MODE_HOTSPOT:
             net.gone()
+        net.end_endpoints()
         net.holder = None
 
 
@@ -255,12 +337,17 @@ class Net:
         self.holder = self.server = None
         self.mode, self.phase, self.cause, self.epoch = self.MODE_STATION, self.PHASE_UP, 0, 7
         self.ssid = self.key = self.channel = None
+        self.keys = []  # of the calls of hotspot() that were carried out
         self.pending = 0
         self.records = []
         self.signal = None
         self.waiting = []  # clients without a place
         self.watches = 0
         self.most = 0  # requests at once
+        self.endpoints = []
+        self.outgoing = []  # datagrams that wait for a step
+        self.sent = []
+        self.udp_listen = self._udp_listen
 
     def next(self, call):
         todo = self.fail.get(call)
@@ -282,7 +369,14 @@ class Net:
                 c.closed = True
             self.server.clients = []
         self.server = None
+        self.end_endpoints()
         self.set(self.MODE_OFF, self.PHASE_DOWN)
+
+    def end_endpoints(self):
+        """Also what the end of the instance does. Their datagrams are lost."""
+        for e in list(self.endpoints):
+            e.close()
+        self.outgoing = []
 
     # ---- the module's calls ----
 
@@ -331,7 +425,46 @@ class Net:
         self.server = Server(self)
         return self.server
 
+    def _udp_listen(self, port):
+        self.calls.append("udp_listen")
+        if type(port) not in (int, bool):
+            raise TypeError("port")
+        port = int(port)
+        if not 1024 <= port <= 0xffff:
+            raise ValueError("port 1024..65535")
+        what = self.next("udp_listen")
+        if what:
+            raise OSError(what)
+        if self.holder is None:
+            raise OSError(EPERM)
+        if self.mode != self.MODE_HOTSPOT or self.phase != self.PHASE_UP:
+            raise OSError(ENODEV)
+        if any(e._port == port for e in self.endpoints):
+            raise OSError(EADDRINUSE)
+        if len(self.endpoints) >= ENDPOINTS:
+            raise OSError(ENOMEM)
+        if port == 5353:  # the mDNS responder's
+            raise OSError(EADDRINUSE)
+        e = Endpoint(self, port)
+        self.endpoints.append(e)
+        return e
+
     # ---- the other side ----
+
+    def without_udp(self):
+        del self.udp_listen
+
+    def datagram(self, port, data, address="192.168.4.16", source_port=5000):
+        """One datagram for the badge. False if it is dropped."""
+        if len(data) > DATAGRAM or not _inside(address) or address == "192.168.4.1" or not source_port:
+            return False
+        for e in self.endpoints:
+            if e._port == port and len(e.queue) < QUEUED:
+                e.queue.append((bytes(data), (address, source_port)))
+                if self.signal:
+                    self.signal()
+                return True
+        return False
 
     def connect(self, client):
         """False if nobody listens. A client without a place waits for one."""
@@ -342,6 +475,8 @@ class Net:
 
     def step(self):
         """One step of core 0."""
+        self.sent += self.outgoing
+        self.outgoing = []
         s = self.server
         if s is None or s.closed:
             self.waiting = []

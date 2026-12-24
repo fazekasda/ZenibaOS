@@ -27,6 +27,7 @@ import zeniba_wifi as w
 
 WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
 EPERM, EIO, ENODEV, EBUSY, EINVAL, ENOTSUP = 1, 5, 19, 16, 22, 95
+EBADF, ENOMEM, EADDRINUSE = 9, 12, 98
 NAME, KEY = "ctf-test", b"synthetic-key-2"
 OFF, STATION, HOTSPOT = znet.MODE_OFF, znet.MODE_STATION, znet.MODE_HOTSPOT
 DOWN, STARTING, UP = znet.PHASE_DOWN, znet.PHASE_STARTING, znet.PHASE_UP
@@ -39,6 +40,8 @@ GUARD, GUARD_MS = 79, 20000
 # from there on, refuses everything from there on, refuses with the error flag alone,
 # does what it is told and does not say so.
 REFUSED, LOST, DEAD, REFUSES, FLAGGED, UNHEARD = range(1, 7)
+# The bits of _ctfradio.quirk() (chip.h).
+STALE, IOVAR, NEEDS_DOWN, KEEPS_11M, REBUILT, NO_114, NO_CUR, OTHER, SLOW, NO_BASIC, COUNT_17, SHORT, EMPTY, NO_DHCP = (1 << i for i in range(14))
 # _ctfradio.chip() indices.
 POWER, LOADED, AP_UP, ITF, AP_UPS, POWER_UPS, CALLS, CHANNEL, MAXASSOC, RX_LOST, FAULT, DEFECT = range(12)
 # _ctfradio.radio() indices.
@@ -554,9 +557,10 @@ GENERAL = ("leave", "firmware download", "cur_etheraddr?", "country", "antenna",
 ACCESS_POINT = ("bss?", "down", "nmode", "up", "bsscfg:ssid", "channel", "bsscfg:wsec", "ap mfp", "bsscfg:wpa_auth",
                 "ap key", "dtim", "bsscfg:wsec?", "bsscfg:wpa_auth?", "bsscfg:ssid?", "channel?",
                 "bsscfg:maxassoc", "bsscfg:maxassoc?", "ap gmode", "protection", "2g_mrate", "beacon",
-                "qtxpower", "rates", "gmode?", "protection?", "beacon?", "rates?", "nmode?", "2g_mrate?", "qtxpower?",
-                "chanspec?", "bss")
+                "qtxpower", "rates", "current?", "rates?", "gmode?", "protection?", "beacon?", "nmode?",
+                "2g_mrate?", "qtxpower?", "chanspec?", "bss", "current?")
 START = GENERAL + ACCESS_POINT + ("bsscfg:maxassoc?",)
+AFTER_UP = len(START) - 2  # the rates once more, on the air
 
 
 def stops(k, kind):
@@ -565,6 +569,9 @@ def stops(k, kind):
     as long as none is up, so only no answer at all stops the start there."""
     what = START[k]
     if k == len(START) - 1:
+        return False
+    # A refused read has another to stand in, and a refused command 72 the next attempt.
+    if what in ("current?", "rates?", "rates") and kind == REFUSED:
         return False
     if k < len(GENERAL):
         return kind in (DEAD, REFUSES) or what == "firmware download"
@@ -602,7 +609,7 @@ def start_with_a_failed_command(k, kind):
         core1(app.radio.off)
         pump(2)
     else:
-        check(c.chip()[AP_UPS] == 0, "%s failed: nothing was on the air" % hit)
+        check(c.chip()[AP_UPS] == (k == AFTER_UP), "%s failed: nothing was on the air" % hit)
         check(info()["cause"] == DRIVER, "%s: the cause is the driver" % hit)
         if k >= len(GENERAL) and k < len(START) - 1 and kind == REFUSED:
             check("the radio refused" in c.printed(), "%s: the console says so" % hit)
@@ -673,13 +680,124 @@ def setting_not_kept(what, value):
     core1(app.radio.hotspot, NAME, key=KEY, channel=9)
     pump(5)
     check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s is %d: nothing on the air" % (what, value))
-    check("did not keep" in c.printed() and KEY.decode() not in c.printed(), "%s: the console names it" % what)
+    printed = c.printed()
+    check("did not keep" in printed and KEY.decode() not in printed and NAME not in printed, "%s: the console names it" % what)
     verified_down("not kept: %s" % what)
+    for line in ("bsscfg:wsec want 0x4 got", "gmode want 0x2 got", "chanspec want 0x1009 got", "want rates count 6: 98 24 b0 48 60 6c",
+                 "got rates(71) count", "got rates(114) count", "got cur_rateset count"):
+        check(line in printed, "%s: the console has every setting, also %s" % (what, line))
     if what == "rates":
-        check("rate count 6" in c.printed() and "rate[0] = 140" in c.printed(), "the console shows the rates read back")
+        check("got rates(114) count 6: 8c 24 b0 48 60 6c" in printed, "the console shows the rates read back")
         c.lie(what, 152)
         core1(app.radio.hotspot, NAME, key=KEY, channel=9)
         until(is_up, "the next start works after the rate readback matches")
+
+
+# ---- chips that do not keep the rates as told --------------------------------------
+
+def attempt(app):
+    """A start, and its commands. The radio is off again after it."""
+    app.claim()
+    return commands_of(lambda: (core1(app.radio.hotspot, NAME, key=KEY, channel=9), pump(5)))
+
+
+@scenario(cases=[(STALE, 1), (IOVAR, 2), (NEEDS_DOWN, 3), (OTHER, 1), (STALE | NO_114, 1), (NO_114 | NO_CUR, 1),
+                 (IOVAR | NO_114, 2), (NEEDS_DOWN | STALE, 3)])
+def rates_of_a_chip(quirks, attempts):
+    """On the air after the first attempt whose rates in use pass."""
+    app = App()
+    c.quirk(quirks)
+    sent = attempt(app)
+    until(is_up, "chip %d: on the air" % quirks)
+    check(sent.count("rates") + sent.count("rateset") == attempts, "chip %d: %d attempts, not %r" % (quirks, attempts, sent))
+    check(("rateset" in sent) == (attempts > 1) and (sent.count("down") == 2) == (attempts == 3), "chip %d: in their order" % quirks)
+    check(sent.count("ap key") == (2 if attempts == 3 else 1), "chip %d: down and up set all again" % quirks)
+    check(("accepted, but rates(71)" in c.printed()) == bool(quirks & STALE), "chip %d: a stale command 71 is logged" % quirks)
+    check(KEY.decode() not in c.printed(), "the console has no key")
+    phone(0)
+
+
+@scenario(cases=[(KEEPS_11M,), (KEEPS_11M | STALE,), (NO_114 | NO_CUR | STALE,), (NO_BASIC,)])
+def never_with_slow_rates(quirks):
+    app = App()
+    c.quirk(quirks)
+    sent = attempt(app)
+    check(sent.count("rates") == 2 and sent.count("rateset") == 1 and sent.count("bss") == 0, "chip %d: three attempts" % quirks)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "chip %d: never on the air" % quirks)
+    printed = c.printed()
+    check("chanspec want 0x1009 got 0x1009" in printed and KEY.decode() not in printed and NAME not in printed,
+          "chip %d: the console has all settings" % quirks)
+    verified_down("chip %d" % quirks)
+
+
+@scenario(cases=[(COUNT_17, "a count of 17"), (SHORT, "a short answer"), (EMPTY, "an empty answer")])
+def a_bad_answer(quirks, what):
+    app = App()
+    c.quirk(quirks)
+    attempt(app)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s: nothing on the air" % what)
+    verified_down(what)
+
+
+@scenario(cases=[("the DHCP server", NO_DHCP, None), ("the driver", 0, "bss")])
+def a_late_failure_names_its_part(part, quirks, what):
+    app = App()
+    c.quirk(quirks)
+    if what:
+        c.fault(what, REFUSED)
+    attempt(app)
+    check(info()["cause"] == DRIVER, "%s: the cause is the driver" % part)
+    printed = c.printed()
+    check("access point: the start failed at " + part in printed and KEY.decode() not in printed,
+          "the console names %s" % part)
+    verified_down(part)
+
+
+@scenario()
+def rates_rebuilt_on_the_air():
+    app = App()
+    c.quirk(REBUILT)
+    sent = attempt(app)
+    check(sent[-2:] == ("bss", "current?"), "read once more on the air, and nothing after: %r" % (sent[-2:],))
+    check(c.chip()[AP_UPS] == 1 and info()["cause"] == DRIVER, "it was on the air and the start failed")
+    check("got rates(114) count 12:" in c.printed(), "the console shows them")
+    verified_down("rebuilt")
+    n.advance(3 * GUARD_MS)
+    pump(3)
+
+
+# The radio stops answering in each attempt: command 72, the variable, and each command
+# of the attempt with the MAC down.
+@scenario(cases=[(q, what, nth) for q, what, nth in (
+    (0, "rates", 1), (0, "current?", 1), (IOVAR, "rateset", 1), (NEEDS_DOWN, "down", 2), (NEEDS_DOWN, "rates", 2),
+    (NEEDS_DOWN, "up", 2), (NEEDS_DOWN, "ap key", 2), (NEEDS_DOWN, "current?", 2))])
+def silent_in_an_attempt(quirks, what, nth):
+    c.quirk(quirks)
+    app = App()
+    sent = attempt(app)[1:]  # without the station's "leave", which a later start has not
+    where = [i for i, s in enumerate(sent) if s == what][nth - 1]
+    core1(app.radio.off)
+    until(is_off, "off")
+    c.fault(where + 1, LOST)
+    again = commands_of(lambda: (core1(app.radio.hotspot, NAME, key=KEY, channel=9), pump(5)))
+    check(c.chip()[FAULT] == what and again == sent[:where + 1], "%s unanswered: no command after it" % what)
+    check(c.chip()[AP_UPS] == 1 and info()["cause"] == DRIVER, "%s unanswered: not on the air again" % what)
+    verified_down("silent: %s" % what)
+
+
+@scenario(cases=[(0,), (NEEDS_DOWN,)])
+def a_slow_radio(quirks):
+    """A radio that answers slowly gets no command once the check took its time."""
+    app = App()
+    c.quirk(quirks | SLOW)
+    sent = attempt(app)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "not on the air")
+    check(len(sent) - sent.index("bsscfg:wsec?") <= 18, "%d commands in 13 s" % (len(sent) - sent.index("bsscfg:wsec?")))
+    printed = c.printed()
+    check("bsscfg:wsec want 0x4 got 0x4" in printed, "the log has a time of its own")
+    check("out of time" in printed and "no answer" not in printed, "and says why it stops")
+    check("the check reached its time limit" in printed, "and that the check did")
+    verified_down("slow")
 
 
 @scenario()
@@ -1131,6 +1249,511 @@ def no_http_on_the_station():
     check(reconnect(), "Reconnect")
     until(lambda: svc.link == 2, "the station is up")
     check(c.stack()[0] == 0, "no listener of the game is left")
+
+
+# ---- UDP, znet.udp_listen() (CTF16) ----------------------------------------------
+
+def addr(i):
+    return "192.168.4.%d" % c.phone(i)[2][3]
+
+
+def listen(port):
+    return core1(znet.udp_listen, port)
+
+
+def recv(ep):
+    return core1(ep.recvfrom)
+
+
+def send(ep, data, to):
+    return core1(ep.sendto, data, to)
+
+
+def got(i, turns=100):
+    for _ in range(turns):
+        d = c.got(i)
+        if d:
+            return d
+        pump()
+    return None
+
+
+def game(players=1):
+    """The access point with phones that have their lease, and the worker."""
+    app = App()
+    up(app)
+    for i in range(players):
+        phone(i)
+    return app
+
+
+def stale(ep, name):
+    """Every call of an ended endpoint but close() and closed."""
+    check(ep.closed, name + ": closed")
+    check(errno(recv, ep) == EBADF, name + ": recvfrom raises EBADF")
+    check(errno(send, ep, b"x", ("192.168.4.16", 9)) == EBADF, name + ": sendto raises EBADF")
+    check(errno(lambda: ep.port) == EBADF, name + ": port raises EBADF")
+    ep.close()
+    ep.close()
+
+
+@scenario()
+def udp_listen_rules():
+    app = App()
+    check(errno(listen, 4210) == EPERM, "no claim: EPERM")
+    app.claim()
+    check(errno(listen, 4210) == ENODEV, "no access point: ENODEV")
+    core1(app.radio.hotspot, NAME, key=KEY, channel=9)
+    until(is_up, "up")
+    for port in (0, 1023, 65536, -1):
+        try:
+            listen(port)
+            check(False, "port %d" % port)
+        except ValueError:
+            check(True, "port %d" % port)
+    a = listen(4210)
+    check(a.port == 4210 and not a.closed, "an endpoint")
+    check(errno(listen, 4210) == EADDRINUSE, "a second on the port: EADDRINUSE")
+    b, d = listen(1024), listen(65535)
+    check(errno(listen, 5000) == ENOMEM, "a fourth: ENOMEM")
+    check(sorted(c.ports()) == [1024, 4210, 65535], "three PCBs")
+    b.close()
+    check(b.closed, "closed at once")
+    stale(b, "a closed one")
+    e = listen(1024)
+    check(e.port == 1024, "its port is free")
+    check(b.closed and errno(recv, b) == EBADF, "the old object does not reach the new one")
+    b.close()
+    check(not e.closed, "nor close it")
+    for ep in (a, d, e):
+        ep.close()
+    pump()
+    check(c.ports() == [], "no PCB is left")
+
+
+@scenario()
+def udp_on_core0():
+    app = App()
+    up(app)
+    app.enter()
+    ep = znet.udp_listen(4210)
+    check(ep.recvfrom() is None, "nothing waits")
+    ep.close()
+    pump()
+    check(c.ports() == [], "gone")
+
+
+@scenario()
+def udp_ends_with_the_instance():
+    app = game()
+    ep = listen(4210)
+    app.end()
+    check(ep.closed, "closed as the instance ends")
+    pump(3)
+    check(c.ports() == [], "and its port is free")
+
+
+@scenario()
+def udp_ends_with_the_network():
+    app = game()
+    ep = listen(4210)
+    epoch = info()["epoch"]
+    app.enter()
+    core1(app.radio.hotspot, NAME, key=KEY, channel=5)
+    until(is_up, "the next network comes up")
+    check(info()["epoch"] != epoch, "with an epoch of its own")
+    check(ep.closed, "closed with the access point's network")
+    check(c.ports() == [], "and its port is free")
+
+
+@scenario()
+def udp_order_wraps():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+    app.enter()
+    c.order(0xfffffffd)  # the four get fffffffe, ffffffff, 0 and 1
+    check([ep.sendto(b"%d" % k, who) for k in range(4)] == [True] * 4, "four wait")
+    pump()
+    arrived = [got(0) for _ in range(4)]
+    check([d and d[2] for d in arrived] == [b"0", b"1", b"2", b"3"], "in order across the wrap")
+    # Entries that wait across the wrap are dropped as others are.
+    app.enter()
+    c.order(0xfffffffd)
+    for k in range(4):
+        ep.sendto(b"x", ("192.168.4.%d" % (200 + k), 9))
+    pump(150)
+    app.enter()
+    check([ep.sendto(b"%d" % k, who) for k in range(4)] == [True] * 4, "the queue is empty again")
+    pump()
+    arrived = [got(0) for _ in range(4)]
+    check([d and d[2] for d in arrived] == [b"0", b"1", b"2", b"3"], "and sends")
+
+
+@scenario()
+def udp_exchange():
+    app = game(2)
+    ep = listen(4210)
+    check(recv(ep) is None, "nothing waits")
+    pump()
+    c.signals(1)
+    c.udp(0, 5000, 4210, b"HELLO 1")
+    for _ in range(4):
+        n.advance(5)
+        svc.poll()  # without the events() of pump()
+    check(c.signals(1) == 1, "a datagram signals the watch")
+    app.enter()
+    check(list(znet.events(app.handle)) == [], "and brings no record")
+    data, who = recv(ep)
+    check(data == b"HELLO 1" and who == (addr(0), 5000), "the datagram and its source")
+    check(recv(ep) is None, "taken")
+    check(send(ep, b"part 1", who) is True, "sendto takes it")
+    check(got(0) == (4210, 5000, b"part 1"), "and it arrives from the endpoint's port")
+    check(c.got(1) is None, "only at the phone that asked")
+    check(send(ep, b"", who) is True and got(0) == (4210, 5000, b""), "an empty datagram")
+    # 512 bytes pass, 513 are dropped and never cut.
+    c.udp(1, 6000, 4210, bytes(512))
+    c.udp(1, 6000, 4210, bytes(513))
+    c.udp(1, 6000, 4210, b"after")
+    pump()
+    check(recv(ep)[0] == bytes(512), "512 bytes")
+    check(recv(ep)[0] == b"after", "513 bytes are dropped")
+    check(send(ep, LONG, (addr(1), 6000)) is True and got(1)[2] == LONG, "512 bytes go out")
+    try:
+        send(ep, bytes(513), who)
+        check(False, "513 bytes")
+    except ValueError:
+        check(True, "513 bytes: ValueError")
+    for to in ("192.168.5.16", "10.0.0.1", "192.168.4.255", "192.168.4.0", "255.255.255.255", "224.0.0.1",
+               "192.168.4.1", "192.168.4.016", "192.168.4", "192.168.4.16.", "192.168.4.256", ""):
+        check(errno(send, ep, b"x", (to, 5000)) == EINVAL, "sendto %r: EINVAL" % to)
+    for port in (0, 65536, -1):
+        check(errno(send, ep, b"x", (addr(0), port)) == EINVAL, "to port %d" % port)
+    check(c.got(0) is None and c.got(1) is None, "nothing of those left")
+    # Sources outside the network, broadcast and multicast are not taken.
+    for source in (0x0a000001, 0xc0a80501, 0xc0a804ff, 0xc0a80400, 0xc0a80401, 0xe0000001, 0, 0xffffffff):
+        if source:
+            c.udp(0, 5000, 4210, b"bad", source)
+    c.udp(0, 0, 4210, b"no port")
+    c.udp(0, 5000, 4210, b"broadcast", 0, 0xffffffff)
+    c.udp(0, 5000, 4210, b"subnet broadcast", 0, 0xc0a804ff)
+    pump(3)
+    check(recv(ep) is None, "none of them waits")
+
+
+@scenario()
+def udp_rings_and_signals():
+    app = game()
+    ep, other = listen(4210), listen(4211)
+    c.signals(1)
+    total = 0
+    for k in range(40):
+        c.udp(0, 5000, 4210, b"n%d" % k)
+        pump(1)
+        total += c.signals(1)
+    pump()
+    total += c.signals(1)
+    # One for each of the two that are kept, or one for both.
+    check(1 <= total <= 2, "a flood that nobody reads makes no more signals")
+    c.udp(0, 5000, 4210, b"more")
+    pump()
+    check(c.signals(1) == 0, "none for a dropped datagram")
+    c.udp(0, 5000, 4211, b"mine")
+    pump()
+    check(recv(other)[0] == b"mine", "the other endpoint is not touched")
+    c.signals(1)
+    check(recv(ep)[0] == b"n0", "the oldest first")
+    check(c.signals(1) == 1, "one that is left signals again")
+    check(recv(ep)[0] == b"n1" and recv(ep) is None, "two are kept, the next ones are dropped")
+
+
+@scenario()
+def udp_send_queue():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    app.enter()
+    # On core 0 no step runs between the calls, so the queue fills.
+    took = [ep.sendto(b"%d" % k, who) for k in range(6)]
+    check(took == [True] * 4 + [False] * 2, "four wait, then False: %r" % took)
+    pump()
+    arrived = [got(0) for _ in range(4)]
+    check([d and d[2] for d in arrived] == [b"0", b"1", b"2", b"3"], "all four arrive in order")
+    check(send(ep, b"again", who) and got(0)[2] == b"again", "room again")
+    # Addresses that nobody has do not wait in lwIP and hold no heap.
+    heap = pool("heap")[1]
+    app.enter()
+    for k in range(4):
+        ep.sendto(LONG, ("192.168.4.%d" % (200 + k), 9))
+    pump(1)
+    check(pool("heap")[1] == heap, "nothing of it is in lwIP's heap")
+    pump(30)
+    check(send(ep, b"known", who) is True and got(0)[2] == b"known", "a full queue of them makes room after 100 ms")
+    pump(150)
+    app.enter()
+    check([ep.sendto(b"x", who) for _ in range(4)] == [True] * 4, "they are dropped in the end")
+    pump()
+    for _ in range(4):
+        got(0)
+    # close() sends what was queued.
+    app.enter()
+    ep.sendto(b"last", who)
+    ep.close()
+    check(got(0)[2] == b"last", "queued before close() still goes out")
+    check(c.ports() == [], "and the port is free")
+
+
+def baseline():
+    p = c.pools(False)
+    return (p["udp"][0], p["heap"][0], p["receive"][0])
+
+
+def end_supervisor(app):
+    """The supervisor's Stop or replacement, with the instance still counted."""
+    app.stop()
+    pump()
+
+
+def end_replaced(app):
+    apps.remove(app)
+    c.instance(1, 8, RUNNING, app.root)
+
+
+def end_radio_release(app):
+    core1(app.radio.release)
+
+
+def end_radio_off(app):
+    core1(app.radio.off)
+
+
+UDP_ENDS = (end_radio_off, end_radio_release, end_worker, end_stop, end_supervisor, end_replaced, end_sleep,
+            end_shutdown, end_soft_reset)
+
+
+@scenario(cases=[(e,) for e in UDP_ENDS])
+def udp_ends(cause):
+    global svc, fs
+    app = game()
+    before = baseline()
+    ep, other = listen(4210), listen(4211)
+    c.udp(0, 5000, 4210, b"waits")
+    pump()
+    app.enter()
+    ep.sendto(b"queued", (addr(0), 5000))
+    cause(app)
+    if cause in RESTARTS:
+        svc_was, svc = svc, None
+        check(c.ports() == [], "the service has stopped: no PCB")
+        if app in apps:
+            apps.remove(app)
+        new_service(cause)
+    pump(30)
+    check(c.ports() == [], "the ports are free")
+    stale(ep, "after the end")
+    stale(other, "after the end, the other")
+    if cause is not end_soft_reset:
+        check(c.pools(False)["udp"][0] <= before[0], "PCBs are back")
+    if app in apps:
+        app.end()
+        pump(2)
+    # The next game has all three places, and the old objects reach none.
+    again = App(gen=9)
+    up(again)
+    eps = [listen(p) for p in (4210, 4211, 4212)]
+    check(ep.closed and errno(recv, ep) == EBADF, "the old object stays ended")
+    ep.close()
+    check(not any(e.closed for e in eps), "and closes nothing")
+    again.end()
+    pump(3)
+    check(c.ports() == [], "gone with the worker")
+
+
+@scenario()
+def udp_dropped_object():
+    app = game()
+
+    def make():
+        listen(4210)
+    make()
+    import gc
+    for _ in range(5):
+        gc.collect()
+        pump(2)
+    check(c.ports() == [], "the finaliser of a dropped object frees the port")
+    listen(4210).close()
+
+
+@scenario()
+def udp_memory_returns():
+    app = game()
+    pump(400)
+    before = baseline()
+    for k in range(30):
+        ep = listen(4210)
+        c.udp(0, 5000, 4210, LONG)
+        pump()
+        send(ep, LONG, (addr(0), 5000))
+        check(got(0) is not None, "round %d" % k)
+        ep.close()
+        pump(2)
+    check(baseline() == before, "lwIP's memory is back: %r, was %r" % (baseline(), before))
+
+
+@scenario()
+def udp_flood_during_a_reply():
+    app = Pages()
+    app.size = 12000
+    up(app)
+    app.server = znet.http_listen(80)
+    phone(0)
+    phone(1)
+    ep = listen(4210)
+    listen(4211)
+    listen(4212)
+    c.pools(True)
+    check(dial(0, 0), "the player's connection opens")
+    c.send(0, BIG, 0, 0)
+    ms = 0
+    while not c.conn(0)[1] and ms < 3000:
+        for port in (4210, 4211, 4212):
+            for k in range(4):
+                c.udp(1, 5000, port, LONG)
+        pump()
+        ms += 1
+    check(c.conn(0)[1] and len(c.received(0)) > app.size, "the reply arrives during the flood")
+    check(c.join(2), "a third phone associates during the flood")
+    c.lease(2)
+    ms = 0
+    while c.phone(2)[1] != 3 and ms < 3000:
+        for port in (4210, 4211, 4212):
+            c.udp(1, 5000, port, LONG)
+        pump()
+        ms += 1
+    check(c.phone(2)[1] == 3, "it gets a lease during the flood")
+    check(pool("receive")[3] == 0 and pool("heap")[3] == 0 and pool("udp")[3] == 0, "nothing ran out")
+    check(recv(ep)[0] == LONG, "the endpoint has its own two")
+
+
+@scenario()
+def udp_sends_while_core0_drains():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+    app.enter()
+    ep.sendto(b"0", who)
+    added = [0]
+
+    def more():
+        added[0] += 1
+        if added[0] < 20:
+            # Two, so that one lands in an entry that the pass has not been to.
+            ep.sendto(b"x", who)
+            ep.sendto(b"y", who)
+            c.hook("udp-drain", more)
+
+    c.hook("udp-drain", more)
+    svc.poll()
+    check(added[0] == 1, "one pass takes only what was queued")
+    c.hook("none", more)
+    check(got(0)[2] == b"0" and got(0)[2] == b"x", "the next step takes the rest")
+
+
+@scenario()
+def udp_close_during_a_step():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+
+    def late():
+        ep.sendto(b"late", who)
+        ep.close()
+
+    app.enter()
+    c.hook("udp-sent", late)
+    svc.poll()
+    check(got(0) == (4210, 5000, b"late"), "a datagram sent before close() goes out")
+    pump()
+    check(c.ports() == [], "and the port is free")
+
+
+@scenario()
+def udp_end_during_a_copy():
+    app = game()
+    ep, other = listen(4210), listen(4211)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+
+    def step():
+        pump()
+        check(c.got(0) is None, "half an entry is not sent")
+
+    app.enter()
+    c.hook("udp-fill", step)
+    check(ep.sendto(b"whole", who) is True, "sendto after a step in its copy")
+    check(got(0)[2] == b"whole", "and it arrives")
+    app.enter()
+    c.hook("udp-fill", ep.close)
+    check(errno(ep.sendto, b"gone", who) == EBADF, "closed while sendto copies: EBADF")
+    pump(3)
+    check(c.got(0) is None, "nothing of it is sent")
+    app.enter()
+    check([other.sendto(b"%d" % k, who) for k in range(4)] == [True] * 4, "its entry is free")
+    pump()
+    for _ in range(4):
+        got(0)
+    c.udp(0, 5000, 4211, b"in")
+    pump()
+    app.enter()
+    c.hook("udp-copy", other.close)
+    check(errno(other.recvfrom) == EBADF, "closed while recvfrom copies: EBADF")
+
+
+@scenario()
+def udp_without_memory():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+    c.short(True)
+    app.enter()
+    check([ep.sendto(b"old", who) for _ in range(4)] == [True] * 4, "four wait")
+    pump(20)
+    check(send(ep, b"more", who) is False, "no room while they wait")
+    pump(120)
+    c.short(False)
+    check(send(ep, b"after", who) is True, "a queue without memory is dropped in the end")
+    check(got(0)[2] == b"after", "and nothing old arrives")
+
+
+@scenario()
+def udp_with_readers_that_stop():
+    """Five stalled readers and three endpoints: the heap, DHCP and the sends."""
+    app = Pages()
+    up(app)
+    app.server = znet.http_listen(80)
+    for i in range(3):
+        phone(i)
+    eps = [listen(p) for p in (4210, 4211, 4212)]
+    for k in range(5):
+        check(dial(k, k % 3), "connection %d opens" % k)
+        c.send(k, BIG, 0, 0)
+        until(lambda: len(c.received(k)) > 2000, "reader %d reads" % k)
+        c.deaf(k, True)
+    pump(40)
+    c.pools(True)
+    for n, ep in enumerate(eps):
+        check(send(ep, LONG, (addr(n), 5000)) is True, "sendto %d" % n)
+    for n in range(3):
+        d = got(n)
+        check(d is not None and d[2] == LONG, "reply %d arrives beside stalled readers" % n)
+    show("5 readers stopped and three replies")
+    print("     refused heap allocations: %d" % pool("heap")[3])
+    check(pool("udp")[3] == 0, "no PCB was refused")
+    phone(3)
 
 
 # ---- interrupts and resets ----------------------------------------------------------------

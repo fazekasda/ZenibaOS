@@ -177,6 +177,15 @@ static void run_start_station(const znr_target_t *t) {
 
 // ---- access point start ----------------------------------------------------------
 
+// CTF26: the CTF's screen sends the wearer to the USB log for a start that failed, so
+// each way out of one names its part there, and nothing of the target. Only that image
+// has ZNR_HOTSPOT_ONLY.
+#if ZNR_HOTSPOT_ONLY
+#define AP_FAILED_AT(...) CYW43_WARN("access point: the start failed at " __VA_ARGS__)
+#else
+#define AP_FAILED_AT(...) ((void)0)
+#endif
+
 // Starts the hotspot. Fails closed: a protected start needs its key, an open
 // start must have none, and the adapter's recorded mode must match the
 // request. zn_ap_start reads the driver's auth back before it activates; the
@@ -185,6 +194,7 @@ static void run_start_ap(uint8_t protected_request, const znr_target_t *t) {
     bool want_protected = protected_request != 0;
     if (t == NULL || t->kind != ZNR_TARGET_HOTSPOT || want_protected != (t->has_key != 0)) {
         B.stats.ap_refused++;
+        AP_FAILED_AT("the request\n");
         ap_failed(ZN_LINK_CAUSE_DRIVER, 0);
         return;
     }
@@ -196,7 +206,9 @@ static void run_start_ap(uint8_t protected_request, const znr_target_t *t) {
     cfg.key_length = want_protected ? t->key_len : 0;
     cfg.channel = t->channel;
     cfg.country = zrb_country();
-    if (zn_ap_start(&B.ap, &cfg) != ZN_AP_OK) {
+    int started = zn_ap_start(&B.ap, &cfg);
+    if (started != ZN_AP_OK) {
+        AP_FAILED_AT("%s (%d)\n", started == ZN_AP_ADDRESS ? "the interface" : "the driver", started);
         ap_failed(ZN_LINK_CAUSE_DRIVER, 0);
         return;
     }
@@ -204,6 +216,7 @@ static void run_start_ap(uint8_t protected_request, const znr_target_t *t) {
         // The adapter recorded another security mode: close it again.
         (void)zn_ap_stop(&B.ap);
         B.stats.ap_refused++;
+        AP_FAILED_AT("the security mode\n");
         ap_failed(ZN_LINK_CAUSE_DRIVER, 0);
         return;
     }
@@ -211,6 +224,7 @@ static void run_start_ap(uint8_t protected_request, const znr_target_t *t) {
     if (dhcp != 0) {
         B.stats.dhcp_failed++;
         (void)zn_ap_stop(&B.ap);
+        AP_FAILED_AT("the DHCP server (%d)\n", dhcp);
         ap_failed(ZN_LINK_CAUSE_DRIVER, dhcp);
         return;
     }

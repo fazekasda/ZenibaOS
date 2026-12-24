@@ -41,6 +41,7 @@ int ctr_core_now(void);
 void ctr_chip_fault(uint32_t in_calls, const char *name, uint8_t kind);
 void ctr_chip_stuck(void);
 void ctr_chip_lie(const char *what, uint32_t value);
+void ctr_chip_quirk(uint32_t quirks);
 char *ctr_chip_log(void);
 const void *ctr_driver(size_t *len);
 const char *ctr_printed(void);
@@ -56,6 +57,11 @@ ctr_phone_t ctr_phone(uint32_t i);
 
 void ctr_connect(uint32_t k, uint32_t phone, uint16_t port, uint16_t window);
 void ctr_send(uint32_t k, const uint8_t *p, size_t len, uint32_t gap, uint8_t flags);
+// A datagram of phone i, from a source address (host order, 0 for its own) to
+// one (0 for the access point's).
+void ctr_udp(uint32_t i, uint16_t sport, uint16_t dport, uint32_t from, uint32_t to, const uint8_t *p, size_t len);
+// The oldest datagram of the badge to phone i: false if none. to is its address.
+bool ctr_udp_got(uint32_t i, uint16_t *from, uint16_t *to, const uint8_t **p, size_t *len);
 void ctr_fragments(uint32_t i, uint32_t n);
 void ctr_pings(uint32_t i, uint32_t n);
 void ctr_watchdog(int before);

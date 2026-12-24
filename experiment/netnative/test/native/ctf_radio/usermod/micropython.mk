@@ -27,6 +27,7 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/znet_radio_admission.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/znet_saved_join.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_radio.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_guard.c
+SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_udp.c
 SRC_USERMOD += $(ZSVC_NET)/ap.c
 SRC_USERMOD += $(CTR_DRIVER)/cyw43_ctrl.c
 SRC_USERMOD += $(CTR_DRIVER)/cyw43_lwip.c
@@ -39,3 +40,5 @@ CFLAGS_USERMOD += -I$(ZSVC_MPY)/shared/netutils -include $(CTR_DIR)/seams.h \
 CFLAGS_USERMOD += -DZNET_WITH_HTTP_SERVER -DZNHT_ANSWER_DEADLINE -DZNET_WITH_RADIO
 CFLAGS_USERMOD += -DZNR_RADIO_LIFECYCLE=1 -DZNR_HOTSPOT_ONLY=1 -DZRB_STOCK_AP_DHCP_OFF=1
 CFLAGS_USERMOD += $(CTR_FLAGS)
+# The model looks at the power when the hook on the air returns (chip.h).
+LDFLAGS_USERMOD += -Wl,--wrap=zeniba_ap_after_up -Wl,--wrap=zrb_dhcp_start
