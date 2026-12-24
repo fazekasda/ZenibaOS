@@ -10,6 +10,8 @@ void ctr_race(void);
 void ctr_guard_spins(void);
 #define ZNHL_CORE() get_core_num()
 #define ZNHL_RELAX() ctr_relax()
+#define ZNU_CORE() get_core_num()
+#define ZNU_RELAX() ctr_relax()
 #define ZRD_HOOK(point) ctr_hook(point)
 #define ZNR_ADM_RACE_POINT() ctr_race()
 #define ZNRC_GUARD_SPIN() ctr_guard_spins()

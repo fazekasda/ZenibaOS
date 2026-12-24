@@ -46,6 +46,7 @@ apply() {
 }
 apply "$stage" ctf11-service-http
 apply "$stage" ctf12-service-radio
+apply "$stage" ctf16-service-udp
 cp -R --no-preserve=mode "$cyw43" "$work/cyw43"
 apply "$work/cyw43" ctf12-cyw43-ap
 # The driver keeps two pointers in its state, which take two words more on this host.
@@ -225,4 +226,12 @@ mutant settingsin $v 's/^    if (R.published && R.last.mode == ZN_LINK_MODE_HOTS
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'
+# UDP (CTF16): the peers, the signals and lwIP's heap.
+u=znet_ctf_udp.c
+mutant udpsource $u 's/^    return own != 0 \&\& ((address ^ own) \& mask) == 0 \&\& .*$/    return own != 0 \&\& host + mask != 0;/' \
+  "sendto '192.168.5.16': EINVAL"
+mutant udpsignal $u 's/^        signal_owner(slot, generation);$/        (void)(slot + generation);/' \
+  'one that is left signals again'
+mutant udparp $u 's/^    if ((netif->flags \& NETIF_FLAG_ETHARP) != 0 \&\& /    if (false \&\& /' \
+  "all four arrive in order"
 echo "ctf radio mutants: ok"

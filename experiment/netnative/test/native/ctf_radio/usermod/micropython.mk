@@ -27,6 +27,7 @@ SRC_USERMOD += $(ZSVC_RUNTIME)/znet_radio_admission.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/znet_saved_join.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_radio.c
 SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_guard.c
+SRC_USERMOD += $(ZSVC_RUNTIME)/znet_ctf_udp.c
 SRC_USERMOD += $(ZSVC_NET)/ap.c
 SRC_USERMOD += $(CTR_DRIVER)/cyw43_ctrl.c
 SRC_USERMOD += $(CTR_DRIVER)/cyw43_lwip.c
