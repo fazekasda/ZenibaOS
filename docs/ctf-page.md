@@ -42,9 +42,9 @@ Anyone can read the rules in the page's source. The design accepts that for thes
 | --- | --- | --- |
 | `index.html` | 1,217 | The frame, the policy and the notice |
 | `rounds.js` | 10,377 | Generator, solver, codes and texts, the same as `apps/ctf/rounds.py` |
-| `page.js` | 18,188 | The views |
-| `style.css` | 8,364 | Layout, light and dark |
-| Together | 38,146 | About 13 KB if a server compresses them |
+| `page.js` | 18,321 | The views |
+| `style.css` | 8,757 | Layout, light and dark |
+| Together | 38,672 | About 13 KB if a server compresses them |
 
 There is no build step and no dependency. The files are ASCII, and their names and sizes fit the store's `page(name)` in the [interfaces](ctf-interfaces.md).
 

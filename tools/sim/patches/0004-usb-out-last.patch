@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Wed, 23 Dec 2026 19:11:38 +0100
-Subject: [PATCH 4/5] rp2350: keep the LAST bit of a USB OUT buffer
+Subject: [PATCH 4/6] rp2350: keep the LAST bit of a USB OUT buffer
 
 Hardware: in the DPRAM buffer control register the CPU sets LAST on the
 last buffer of a transfer. When a packet arrives, the controller writes the

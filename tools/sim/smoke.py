@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Boots one firmware image in the emulator, presses buttons and checks the
+screen (emulator task E05). See README.md, "Smoke check".
+
+Three emulator runs on one flash file:
+
+  first     fresh flash: launcher, open the clock, HOME, save a setting
+  second    the setting is read back and nothing is formatted
+  recovery  C held at reset: the recovery screen, the setting is still there
+
+The expected screens are PPM files that replay.c drew from our own draw calls
+(smoke_screens.py). Screens are compared pixel by pixel in RGB565, with no
+tolerance. Every wait has a limit in virtual time.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+import mkflash
+
+WIDTH, HEIGHT = 320, 240
+CLOCK_HZ = 150_000_000
+# Virtual time, about three times what a good run needs, so that a failing run
+# ends early. A good first run is done after 5.3 s, the others after 2 s.
+CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
+PIXEL_LIMIT = "4s"
+RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6}
+SETTLE = "300ms"  # after the first pixels of a new screen arrive
+DONE = "smoke-done"
+# Exit codes of rp2350sim.
+EXITS = {3: "a core halted", 4: "the last line never came, so a step did not finish", 5: "wall-clock limit",
+         6: "the script failed"}
+
+
+# ---- pictures ----
+# A picture is a list of WIDTH * HEIGHT RGB565 values, row by row.
+
+def read_ppm(path):
+    """A panel picture as replay.c writes it: RGB565 scaled to 8 bits."""
+    with open(path, "rb") as f:
+        data = f.read()
+    head = b"P6 %d %d 255\n" % (WIDTH, HEIGHT)
+    if not data.startswith(head) or len(data) != len(head) + WIDTH * HEIGHT * 3:
+        raise ValueError("%s: not a %dx%d panel image" % (path, WIDTH, HEIGHT))
+    p = data[len(head):]
+    return [round(p[i] * 31 / 255) << 11 | round(p[i + 1] * 63 / 255) << 5 | round(p[i + 2] * 31 / 255)
+            for i in range(0, len(p), 3)]
+
+
+def _paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if pa <= pb and pa <= pc else b if pb <= pc else c
+
+
+def read_png(path):
+    """An emulator screenshot: 8-bit RGB or RGBA, which holds RGB565 shifted
+    into the high bits."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("%s: not a PNG" % path)
+    at, header, idat = 8, None, b""
+    while at < len(data):
+        size, kind = struct.unpack_from(">I4s", data, at)
+        body = data[at + 8:at + 8 + size]
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + size
+    width, height, depth, colour, _, _, interlace = header
+    if (width, height, depth, interlace) != (WIDTH, HEIGHT, 8, 0) or colour not in (2, 6):
+        raise ValueError("%s: unexpected PNG format %r" % (path, header))
+    step = 3 if colour == 2 else 4
+    raw, stride = zlib.decompress(idat), width * step
+    previous, pixels = bytearray(stride), []
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        row = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = row[i - step] if i >= step else 0
+            b = previous[i]
+            c = previous[i - step] if i >= step else 0
+            row[i] = (row[i] + (0, a, b, (a + b) // 2, _paeth(a, b, c))[kind]) & 255
+        previous = row
+        pixels += [row[i] >> 3 << 11 | row[i + 1] >> 2 << 5 | row[i + 2] >> 3 for i in range(0, stride, step)]
+    return pixels
+
+
+def difference(expected, found):
+    """(number of differing pixels, (x0, y0, x1, y1) around them), or None."""
+    at = [i for i in range(len(expected)) if expected[i] != found[i]]
+    if not at:
+        return None
+    xs, ys = [i % WIDTH for i in at], [i // WIDTH for i in at]
+    return len(at), (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+
+
+def text_view(expected, found, box, cols=72, rows=30):
+    """The differing region as letters, one per cell of the picture, expected
+    and found. A letter is a colour. The cell shows the pixel that differs if
+    one does, so a single wrong pixel stays visible."""
+    x0, y0, x1, y1 = box
+    step = max(2, -(-(x1 - x0) // cols), -(-(y1 - y0) // rows))
+    colours = {}
+
+    def letter(c):
+        if c not in colours:
+            colours[c] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[min(len(colours), 61)]
+        return colours[c]
+
+    lines = {"expected": [], "found": []}
+    for y in range(y0, y1, step):
+        row = {"expected": "", "found": ""}
+        for x in range(x0, x1, step):
+            cell = [j * WIDTH + i for j in range(y, min(y + step, y1)) for i in range(x, min(x + step, x1))]
+            i = next((i for i in cell if expected[i] != found[i]), cell[0])
+            row["expected"] += letter(expected[i])
+            row["found"] += letter(found[i])
+        for k in row:
+            lines[k].append(row[k])
+    out = ["one letter is %d x %d pixels, colours in RGB565: %s"
+           % (step, step, " ".join("%s=%04x" % (v, k) for k, v in colours.items()))]
+    for k in ("expected", "found"):
+        out += ["%s:" % k] + ["  |%s|" % line for line in lines[k]]
+    return "\n".join(out)
+
+
+def wait_points(before, after, count=3):
+    """Pixels that tell the screen `after` from the screen `before`, spread
+    over the region that changes."""
+    at = [i for i in range(len(after)) if before[i] != after[i]]
+    if not at:
+        return []
+    return [(at[k] % WIDTH, at[k] // WIDTH, after[at[k]]) for k in
+            sorted({len(at) * (n + 1) // (count + 1) for n in range(count)})]
+
+
+# ---- one emulator run ----
+
+def hex888(c):
+    """The 8-bit colour the emulator reports for an RGB565 value."""
+    return "#%02x%02x%02x" % (c >> 11 << 3, (c >> 5 & 63) << 2, (c & 31) << 3)
+
+
+class Script:
+    def __init__(self, run, screens, keep):
+        self.run, self.screens, self.keep = run, screens, keep
+        self.steps, self.shots, self.at = [], [], []
+        self.last = [0] * (WIDTH * HEIGHT)
+
+    def add(self, kind, value, waiting_for=None):
+        self.steps.append({kind: value})
+        self.at.append(waiting_for)
+
+    def console(self, text):
+        self.add("wait_console", {"text": text, "timeout": CONSOLE_LIMIT})
+
+    def screen(self, name):
+        picture = self.screens[name]
+        for x, y, c in wait_points(self.last, picture):
+            self.add("wait_pixel", {"x": x, "y": y, "color": hex888(c), "tolerance": 0, "timeout": PIXEL_LIMIT}, name)
+        self.add("wait", SETTLE, name)
+        path = os.path.join(self.keep, "%s-%d-%s.png" % (self.run, len(self.shots), name))
+        self.add("screenshot", path, name)
+        self.shots.append((name, path))
+        self.last = picture
+
+    def button(self, name):
+        self.add("button", {"id": name, "hold": "200ms"})
+
+    def repl(self, *lines):
+        """Stops the shell with Ctrl-C and runs Python lines. The last one
+        prints DONE, spelled so that the echo of the typing does not match."""
+        self.add("console", "\x03")
+        self.console(">>> ")
+        for line in lines + ("print('smoke-' + 'done')",):
+            self.add("console", line + "\r")
+            self.add("wait", "200ms")
+
+
+def build_script(run, screens, keep):
+    s = Script(run, screens, keep)
+    storage = "import zeniba_storage as t, zeniba_settings as s, os"
+    if run == "first":
+        s.console("launcher: 1 packages")
+        s.screen("launcher")
+        s.button("a")
+        s.screen("clock-unset")
+        s.button("home")
+        s.screen("launcher-home")
+        s.repl(storage, "print('private', t.private_state())", "print('saved', s.save(None, None))",
+               "f = open('/smoke.txt', 'w'); f.write('kept-7391'); f.close()")
+    elif run == "second":
+        s.console("launcher: 1 packages")
+        s.screen("launcher")
+        # A name, saved after the screenshot: recovery reads it back, and
+        # starts no saved app.
+        s.repl(storage, "print('private', t.private_state())", "print('marker', open('/smoke.txt').read())",
+               "print('saved', s.save(None, 'smoke-worker'))")
+    else:
+        s.add("press", "c")
+        s.console("recovery gesture (C held)")
+        s.screen("recovery")
+        s.add("release", "c")
+        s.repl(storage, "print('private', t.private_state())", "print('kept', s.load())",
+               "print('apps', os.listdir('/system/apps'))")
+    return s
+
+
+# The extensions each image attaches on a normal boot: the shell's EXTENSIONS and
+# the settings pages that zeniba_prefs adds (experiment/candidate/default.nix,
+# modules and libs). The native image drops zeniba_netapi, which its native
+# facade replaces (replacedFrozen in experiment/netnative/default.nix). The
+# shell skips an absent module without a word, so each line is required, and an
+# unlisted one fails too, so that dropping it later is noticed.
+_PAGES = ("procman", "prefs", "files", "power", "display", "wifi_page", "power_page", "time_page", "profile",
+          "system")
+EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES}
+
+
+def expected(image, run):
+    """What the firmware must have printed in this run."""
+    attached = ["extension zeniba_%s attached" % n for n in EXTENSIONS[image]]
+    return {
+        "first": attached + ["boot selection foreground=None worker=None (default, no saved selection)",
+                             "private ('formatted', 'partition was erased')", "saved {"],
+        "second": attached + ["boot selection foreground=None worker=None (saved)", "private ('mounted', '')",
+                              "marker kept-7391", "saved {"],
+        "recovery": ["private ('mounted', '')", "'source': 'saved'", "'worker': 'smoke-worker'", "apps ['clock']"],
+    }[run]
+
+
+# What no run may print.
+FORBIDDEN = ["failed to import", "attach() raised"]
+
+
+# The first line of a crash report of the emulator, a Go program. It can follow
+# console text on the same line, such as the Python prompt.
+CRASH = re.compile(r"(panic:|fatal error:|unexpected fault|runtime: |.*SIG[A-Z]+: |\[signal )")
+
+
+def failed_step(log):
+    """The 0-based index of the script step that failed, or None."""
+    m = re.search(r" step=(\d+) steps=", log)
+    return int(m.group(1)) if m else None
+
+
+def tail(log, lines=30):
+    """The last console lines, without the emulator's closing figures. After a
+    crash, the lines before the report and the start of it."""
+    skip = ('msg="run finished"', "msg=core", "msg=runtime", "msg=lcd")
+    kept = [x for x in log.splitlines() if not any(s in x for s in skip)]
+    at = next((i for i, x in enumerate(kept) if CRASH.match(x)), len(kept))
+    return "\n".join("    " + line for line in kept[:at][-lines:] + kept[at:at + 10])
+
+
+def regular(path):
+    """Whether path is a plain file. The emulator can write to the folder, so it
+    could have left a symlink or a pipe there."""
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def compare(name, screens, png):
+    """A failure text for the picture in the file png, or None."""
+    if not regular(png):
+        return "screen %s: the emulator wrote no picture" % name
+    found = read_png(png)
+    d = difference(screens[name], found)
+    if d is None:
+        return None
+    count, box = d
+    return ("screen %s differs from the reference in %d pixels, bounding box x %d..%d, y %d..%d\n%s"
+            % (name, count, box[0], box[2] - 1, box[1], box[3] - 1, text_view(screens[name], found, box)))
+
+
+def sandbox(bwrap, keep):
+    """The command prefix that runs the emulator, third-party code, without
+    network. Of the host's files it sees only the Nix store and the folder
+    keep: a read-only bind of more would still let it connect to Unix sockets.
+    Empty without bwrap, as in the Nix build, which is a sandbox itself."""
+    if not bwrap:
+        return []
+    return [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/nix/store",
+            "/nix/store", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", keep, keep]
+
+
+def emulate(a, run, flash, screens, keep):
+    """One run. Returns (failure texts, log, wall seconds, virtual seconds)."""
+    s = build_script(run, screens, keep)
+    board = os.path.join(keep, run + ".yaml")
+    last = os.path.join(keep, run + "-final.png")
+    summary = os.path.join(keep, run + ".json")
+    # A file left by an earlier run must not stand in for one of this run. The
+    # emulator can write to this folder, so a path here may be a symlink it
+    # planted: remove it and create the file anew, never write through it.
+    for path in [board, last, summary] + [png for _, png in s.shots]:
+        if os.path.lexists(path):
+            os.remove(path)
+    with open(a.board) as f:
+        text = f.read().rstrip("\n")
+    with open(board, "x") as f:
+        # JSON is YAML. The scenario belongs to the last board in the file.
+        f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
+    command = sandbox(a.sandbox, keep) + [a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "smoke",
+               "-seconds", str(RUN_SECONDS[run]), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
+               "-summary-file", summary, "-wall-timeout", "600s", "-log-format", "text"]
+    start = time.monotonic()
+    # No stdin: through an inherited one the emulator could use the terminal.
+    p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    wall = time.monotonic() - start
+    log = p.stdout.decode(errors="replace").replace("\r", "")
+    figures = {}
+    if regular(summary):
+        with open(summary) as f:
+            figures = json.load(f)
+    virtual = figures["cycles"] / CLOCK_HZ if "cycles" in figures else None
+    failures = []
+    if figures.get("boots") != 1:
+        failures.append("the badge booted %s times in this run, expected once" % figures.get("boots", "an unknown number of"))
+    stopped_at = None
+    if p.returncode:
+        failures.append("the emulator exited with code %d: %s" % (p.returncode, EXITS.get(p.returncode, "error")))
+        for line in log.splitlines():
+            if "scenario failed" in line or "scenario incomplete" in line:
+                failures.append(line)
+        step = failed_step(log)
+        if step is not None and step < len(s.steps):
+            failures.append("waiting at step %d: %s" % (step + 1, json.dumps(s.steps[step])))
+            stopped_at = s.at[step]
+    for name, png in s.shots:
+        # A run that stopped early has not taken its later screenshots.
+        if not p.returncode or os.path.exists(png):
+            failures.append(compare(name, screens, png))
+    if stopped_at is not None:
+        # The wait for this screen gave up: show what was there instead.
+        failures.append(compare(stopped_at, screens, last))
+    if not p.returncode:
+        failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
+    listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}
+    attached = set(re.findall(r"^ZenibaOS: extension (\S+) attached", log, re.M))
+    failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"
+                 " tools/sim/smoke.py" % n for n in sorted(attached - listed)]
+    failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
+    return [f for f in failures if f], log, wall, virtual
+
+
+def scrub(text):
+    """No store path may make an image part of the report's closure."""
+    return re.sub(r"/nix/store/[0-9a-z]{32}-", "/nix/store/...-", text)
+
+
+def keep_folder(wanted):
+    """The folder for the flash file and the pictures, created if needed."""
+    # The real path: the sandbox has no symlinks of the host.
+    keep = os.path.realpath(wanted or tempfile.mkdtemp(prefix="smoke-"))
+    home = os.path.realpath(os.path.expanduser("~"))
+    if os.path.commonpath([keep, home]) == keep:
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: the emulator could write to your home folder" % wanted)
+    try:
+        os.makedirs(keep, exist_ok=True)
+    except OSError as e:
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: %s" % (wanted, e.strerror))
+    if not os.access(keep, os.W_OK):
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: it is not writable" % wanted)
+    return keep
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--name", required=True, choices=sorted(EXTENSIONS), help="the image")
+    p.add_argument("--emulator", required=True)
+    p.add_argument("--board", required=True, help="tufty.yaml")
+    p.add_argument("--uf2", required=True)
+    p.add_argument("--apps", required=True)
+    p.add_argument("--layout", required=True)
+    p.add_argument("--screens", required=True, help="folder with the expected .ppm files")
+    p.add_argument("--reproduce", required=True, help="command that runs this again, for the failure text")
+    p.add_argument("--report", help="folder for report.txt and the console logs")
+    p.add_argument("--keep", help="keep the flash file and every screenshot in this folder")
+    p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
+    p.add_argument("--fault", choices=("wrong-reference", "no-public", "fresh-second-boot"),
+                   help="break something on purpose, to see the check fail")
+    a = p.parse_args(argv)
+
+    start = time.monotonic()
+    screens = {f[:-4]: read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens) if f.endswith(".ppm")}
+    if a.fault == "wrong-reference":
+        # A few pixels of the clock screen, away from the points waited for.
+        screens["clock-unset"] = list(screens["clock-unset"])
+        for y in range(2, 6):
+            screens["clock-unset"][y * WIDTH + 300:y * WIDTH + 304] = [0xF800] * 4
+    keep = keep_folder(a.keep)
+    if a.report:
+        os.makedirs(a.report, exist_ok=True)
+    if a.sandbox:
+        probe = subprocess.run(sandbox(a.sandbox, keep) + [sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True)
+        if probe.returncode:
+            sys.exit("sim-smoke: cannot start the sandbox, so the emulator is not run. Unprivileged user namespaces"
+                     " may be disabled.\n" + probe.stderr.strip())
+    flash = os.path.join(keep, "flash.bin")
+
+    def fresh():
+        mkflash.build(a.uf2, flash, apps=a.apps, layout=a.layout)
+        if a.fault == "no-public":
+            _, defs = mkflash.read_layout(a.layout)
+            with open(flash, "r+b") as f:
+                f.seek(defs["ZF_PUBLIC_OFFSET"])
+                f.write(b"\xff" * defs["ZF_PUBLIC_BYTES"])
+
+    report = ["tufty2350-sim-smoke: %s" % a.name]
+    failed = False
+    fresh()
+    for run in ("first", "second", "recovery"):
+        if run == "second" and a.fault == "fresh-second-boot":
+            fresh()
+        failures, log, wall, virtual = emulate(a, run, flash, screens, keep)
+        line = "%-8s %s  wall %.1f s, virtual %s" % (
+            run, "FAIL" if failures else "ok  ", wall, "unknown" if virtual is None else "%.1f s" % virtual)
+        report.append(line)
+        print(line, flush=True)
+        if a.report:
+            with open(os.path.join(a.report, run + ".log"), "w") as f:
+                f.write(scrub(log[-200_000:]))
+        if failures:
+            failed = True
+            text = "\n".join(failures + ["last console lines:", tail(log), "reproduce with:",
+                                         "    " + a.reproduce])
+            report.append(text)
+            print(scrub(text), flush=True)
+            break  # the next run builds on this one
+    report.append("total %.1f s wall" % (time.monotonic() - start))
+    report.append("result: %s" % ("FAIL" if failed else "ok"))
+    print("\n".join(report[-2:]))
+    if a.report:
+        with open(os.path.join(a.report, "report.txt"), "w") as f:
+            f.write(scrub("\n".join(report) + "\n"))
+    if not a.keep:
+        shutil.rmtree(keep, ignore_errors=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

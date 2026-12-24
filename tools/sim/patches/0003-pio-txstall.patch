@@ -1,13 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Wed, 23 Dec 2026 19:11:38 +0100
-Subject: [PATCH 3/5] rp2350: keep PIO FDEBUG.TXSTALL set while a state machine
+Subject: [PATCH 3/6] rp2350: keep PIO FDEBUG.TXSTALL set while a state machine
  stays stalled
 
 Hardware: TXSTALL says that a state machine has stalled on an empty TX
 FIFO, in a blocking PULL or an OUT with autopull. It is write-1-to-clear
-(PIO chapter of the RP2350 datasheet) and a stall that goes on sets it
-again.
+(PIO chapter of the RP2350 datasheet). That a stall which goes on sets it
+again is inferred from how the driver uses the flag and from the flag's
+description. The datasheet does not say it outright.
 
 Firmware: the display driver clears the flag and then waits for it to know
 that the last byte has left, with no timeout. The state machine was
@@ -17,12 +18,12 @@ Test: TestFDebugTXStallReasserts stalls on PULL and on autopull OUT, clears
 the flag through both write paths and expects it back, then feeds a word
 and expects the flag to stay clear.
 ---
- internal/rp2350/pio.go            | 21 +++++++++++++++
+ internal/rp2350/pio.go            | 23 ++++++++++++++++
  internal/rp2350/pio_stall_test.go | 44 +++++++++++++++++++++++++++++++
- 2 files changed, 65 insertions(+)
+ 2 files changed, 67 insertions(+)
 
 diff --git a/internal/rp2350/pio.go b/internal/rp2350/pio.go
-index c3a8dfb..f545b62 100644
+index c3a8dfb..e4a03bc 100644
 --- a/internal/rp2350/pio.go
 +++ b/internal/rp2350/pio.go
 @@ -311,6 +311,7 @@ func newPIO(c *Chip, base uint32, id int) *pioBlock {
@@ -41,15 +42,17 @@ index c3a8dfb..f545b62 100644
  		p.block.regs[off/4] = p.fdebug
  		return
  	case off >= 0x010 && off < 0x020: // TXF0..3
-@@ -2793,3 +2795,22 @@ func (p *pioBlock) advanceCycles(cycles uint64, raw uint64) {
+@@ -2793,3 +2795,24 @@ func (p *pioBlock) advanceCycles(cycles uint64, raw uint64) {
  func (p *pioBlock) tick() {
  	p.tickWithInputs(p.chip.pioInputLevels())
  }
 +
 +// reassertTXStall sets FDEBUG.TXSTALL again for state machines that are still
-+// stalled on an empty TX FIFO. Hardware raises the flag on every stalled cycle,
-+// so clearing it cannot hide a stall that goes on. Here the flag is only set
-+// when the stall begins, and a blocked state machine may not be ticked again.
++// stalled on an empty TX FIFO. The flag is taken to come back while the stall
++// goes on, so that clearing it cannot hide the stall. This is inferred from how
++// the driver uses the flag and from its description; the datasheet does not say
++// it outright. Here the flag is only set when the stall begins, and a blocked
++// state machine may not be ticked again.
 +func (p *pioBlock) reassertTXStall() {
 +	for i := range p.sm {
 +		s := &p.sm[i]

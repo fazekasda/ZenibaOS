@@ -16,7 +16,7 @@ import ranges
 import relay
 import test_page as t
 import zones
-from test_page import ENGINE, LIMIT, NAMES, PRESS, SMALL, fits, heading, looks_right, rounds, seen, text, until, wake
+from test_page import ENGINE, LIMIT, NAMES, SMALL, fits, heading, looks_right, rounds, seen, text, until, wake
 
 
 def files():
@@ -317,15 +317,17 @@ def test_names_are_text(env):
 
 
 def test_a_round_from_the_badges_screen(env):
-    """Its address opens the round without a session, and gives the code."""
+    """Its address opens the round without a session. It gets no points, and no
+    code, as the badge takes none in hotspot mode."""
     badge = env.badge()
     page = env.phone(badge, "#lease.0000000b")
     facts = rounds.make("lease", 11)
     answer = rounds.solve("lease", facts)
     t.answer_with(page, "lease", facts, answer)
-    shows(page, "This phone does not play this round")
-    assert t.shown_code(page) == [[key, PRESS[key]] for key in rounds.code("lease", 11, answer)]
-    assert text(page).count(rounds.lesson("lease")) == 1
+    shows(page, "This phone does not play this round, so it gets no points here. Join the game here, "
+          "then open the round from your list.")
+    assert page.locator("ol.code").count() == 0
+    assert rounds.lesson("lease") not in page.locator("main").inner_text()
     # Another player's round costs no try.
     home(page)
     joined(page, "Ada")

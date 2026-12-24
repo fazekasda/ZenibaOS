@@ -417,9 +417,9 @@ window.Badge = function (page) {
       button("Refresh the leaderboard", "plain", refresh), talk.node);
   }
 
-  // What follows a right answer. code() makes the section with the six
-  // buttons, for a round that is played on the badge itself.
-  function solved(id, seed, answer, code) {
+  // What follows a right answer. This page is served in hotspot mode only,
+  // where the badge offers no round and takes no code.
+  function solved(id, seed, answer) {
     const heading = el("h2", { tabindex: "-1" }, "Your points");
     const says = el("p", { role: "status" });
     const more = el("div", {});
@@ -433,9 +433,8 @@ window.Badge = function (page) {
             " You have " + reply.points + " points.";
           more.append(el("p", {}, "Your flag: " + reply.flag));
         } else if (reply.err === "sid" || reply.err === "args") {
-          says.textContent = "This phone does not play this round, so it gets no points here. If you play on the badge itself, use the code.";
+          says.textContent = "This phone does not play this round, so it gets no points here. Join the game here, then open the round from your list.";
           lesson.hidden = true;
-          more.append(code().node);
         } else {
           says.textContent = reply.err === "full" ? "The badge has no room for more points. Tell its wearer."
             : "The badge did not accept this answer.";
