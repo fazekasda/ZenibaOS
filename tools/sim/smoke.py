@@ -246,8 +246,9 @@ def expected(image, run):
 FORBIDDEN = ["failed to import", "attach() raised"]
 
 
-# The first line of a crash report of the emulator, a Go program.
-CRASH = re.compile(r"(panic:|fatal error:|unexpected fault|runtime: |SIG[A-Z]+: |\[signal )")
+# The first line of a crash report of the emulator, a Go program. It can follow
+# console text on the same line, such as the Python prompt.
+CRASH = re.compile(r"(panic:|fatal error:|unexpected fault|runtime: |.*SIG[A-Z]+: |\[signal )")
 
 
 def failed_step(log):
@@ -265,9 +266,15 @@ def tail(log, lines=30):
     return "\n".join("    " + line for line in kept[:at][-lines:] + kept[at:at + 10])
 
 
+def regular(path):
+    """Whether path is a plain file. The emulator can write to the folder, so it
+    could have left a symlink or a pipe there."""
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
 def compare(name, screens, png):
     """A failure text for the picture in the file png, or None."""
-    if not os.path.exists(png):
+    if not regular(png):
         return "screen %s: the emulator wrote no picture" % name
     found = read_png(png)
     d = difference(screens[name], found)
@@ -310,11 +317,12 @@ def emulate(a, run, flash, screens, keep):
                "-seconds", str(RUN_SECONDS[run]), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
                "-summary-file", summary, "-wall-timeout", "600s", "-log-format", "text"]
     start = time.monotonic()
-    p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # No stdin: through an inherited one the emulator could use the terminal.
+    p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     wall = time.monotonic() - start
     log = p.stdout.decode(errors="replace").replace("\r", "")
     figures = {}
-    if os.path.exists(summary):
+    if regular(summary):
         with open(summary) as f:
             figures = json.load(f)
     virtual = figures["cycles"] / CLOCK_HZ if "cycles" in figures else None
@@ -341,8 +349,9 @@ def emulate(a, run, flash, screens, keep):
     if not p.returncode:
         failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
     listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}
+    attached = set(re.findall(r"^ZenibaOS: extension (\S+) attached", log, re.M))
     failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"
-                 " tools/sim/smoke.py" % n for n in sorted(set(re.findall(r"extension (\S+) attached", log)) - listed)]
+                 " tools/sim/smoke.py" % n for n in sorted(attached - listed)]
     failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
     return [f for f in failures if f], log, wall, virtual
 
@@ -350,6 +359,22 @@ def emulate(a, run, flash, screens, keep):
 def scrub(text):
     """No store path may make an image part of the report's closure."""
     return re.sub(r"/nix/store/[0-9a-z]{32}-", "/nix/store/...-", text)
+
+
+def keep_folder(wanted):
+    """The folder for the flash file and the pictures, created if needed."""
+    # The real path: the sandbox has no symlinks of the host.
+    keep = os.path.realpath(wanted or tempfile.mkdtemp(prefix="smoke-"))
+    home = os.path.realpath(os.path.expanduser("~"))
+    if os.path.commonpath([keep, home]) == keep:
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: the emulator could write to your home folder" % wanted)
+    try:
+        os.makedirs(keep, exist_ok=True)
+    except OSError as e:
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: %s" % (wanted, e.strerror))
+    if not os.access(keep, os.W_OK):
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: it is not writable" % wanted)
+    return keep
 
 
 def main(argv=None):
@@ -376,16 +401,12 @@ def main(argv=None):
         screens["clock-unset"] = list(screens["clock-unset"])
         for y in range(2, 6):
             screens["clock-unset"][y * WIDTH + 300:y * WIDTH + 304] = [0xF800] * 4
-    # The real path: the sandbox has no symlinks of the host.
-    keep = os.path.realpath(a.keep or tempfile.mkdtemp(prefix="smoke-"))
-    try:
-        os.makedirs(keep, exist_ok=True)
-    except OSError as e:
-        sys.exit("sim-smoke: cannot use %s as the folder to keep: %s" % (a.keep, e.strerror))
+    keep = keep_folder(a.keep)
     if a.report:
         os.makedirs(a.report, exist_ok=True)
     if a.sandbox:
-        probe = subprocess.run(sandbox(a.sandbox, keep) + [sys.executable, "-c", "pass"], capture_output=True, text=True)
+        probe = subprocess.run(sandbox(a.sandbox, keep) + [sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True)
         if probe.returncode:
             sys.exit("sim-smoke: cannot start the sandbox, so the emulator is not run. Unprivileged user namespaces"
                      " may be disabled.\n" + probe.stderr.strip())

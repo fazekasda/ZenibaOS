@@ -108,7 +108,7 @@ class Pictures(unittest.TestCase):
 # Stands in for rp2350sim: writes the pictures the scenario asks for, prints a
 # log and a summary, as plan.json says.
 FAKE = """#!%s
-import json, shutil, sys
+import json, os, shutil, sys
 args = sys.argv[1:]
 def value(name):
     return args[args.index(name) + 1]
@@ -119,9 +119,12 @@ with open(PLAN) as f:
 for step in steps:
     if "screenshot" in step and plan["pictures"]:
         shutil.copy(PICTURE, step["screenshot"])
-with open(value("-summary-file"), "w") as f:
-    json.dump({"cycles": 1, "boots": plan["boots"]}, f)
-print(plan["log"])
+if plan.get("symlink"):
+    os.symlink(plan["symlink"], value("-summary-file"))
+else:
+    with open(value("-summary-file"), "w") as f:
+        json.dump({"cycles": 1, "boots": plan["boots"]}, f)
+print((sys.stdin.read() if plan.get("stdin") else "") + plan["log"])
 sys.exit(plan["exit"])
 """
 
@@ -180,11 +183,37 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.failures(boots=2), ["the badge booted 2 times in this run, expected once"])
 
     def test_unlisted_extension_fails(self):
-        log = "\n".join(smoke.expected("v1-candidate", "first") + ["extension zeniba_new attached"])
+        log = "\n".join(smoke.expected("v1-candidate", "first") + ["ZenibaOS: extension zeniba_new attached"])
         found = self.failures(log=log)
         self.assertEqual(len(found), 1)
         self.assertIn("zeniba_new attached", found[0])
         self.assertIn("EXTENSIONS", found[0])
+
+    def test_an_apps_own_text_is_no_extension(self):
+        log = "\n".join(smoke.expected("v1-candidate", "first") + ["app: extension cord attached"])
+        self.assertEqual(self.failures(log=log), [])
+
+    def test_the_emulator_gets_no_stdin(self):
+        # The fake prints what it can read. Give this process a stdin with text.
+        read, write = os.pipe()
+        os.write(write, b"failed to import\n")
+        os.close(write)
+        saved = os.dup(0)
+        try:
+            os.dup2(read, 0)
+            self.assertEqual(self.failures(stdin=True), [])
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(read)
+
+    def test_planted_summary_symlink_is_not_read(self):
+        target = os.path.join(self.dir, "host.json")
+        with open(target, "w") as f:
+            json.dump({"cycles": 1, "boots": "private text"}, f)
+        found = self.failures(symlink=target)
+        self.assertEqual(len(found), 1)
+        self.assertNotIn("private text", found[0])
 
     def test_planted_symlink_is_not_written_through(self):
         target = os.path.join(self.dir, "host-file")
@@ -207,6 +236,15 @@ class Runner(unittest.TestCase):
         log = "ZenibaOS: here\nSIGSEGV: segmentation violation\n" + "rax 0x0\n" * 100
         self.assertIn("ZenibaOS: here", smoke.tail(log))
         self.assertIn("SIGSEGV", smoke.tail(log))
+        log = "ZenibaOS: here\n>>> SIGQUIT: quit\n" + "rax 0x0\n" * 100
+        self.assertIn("ZenibaOS: here", smoke.tail(log))
+        self.assertIn("SIGQUIT", smoke.tail(log))
+
+    def test_keep_refuses_the_home_folder_and_its_parents(self):
+        for folder in (os.path.expanduser("~"), os.path.dirname(os.path.realpath(os.path.expanduser("~"))), "/"):
+            with self.assertRaises(SystemExit) as stopped:
+                smoke.keep_folder(folder)
+            self.assertIn("home folder", str(stopped.exception))
 
 
 if __name__ == "__main__":
