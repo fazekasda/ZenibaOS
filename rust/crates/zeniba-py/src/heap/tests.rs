@@ -392,7 +392,8 @@ fn raw_prefixes_are_not_traced() {
     let mut words = [0; 2048];
     for kind in [Kind::List, Kind::Dict] {
         let mut heap = Heap::new(&mut words).unwrap();
-        let owner = heap.alloc(kind, 2).unwrap();
+        // The raw words of a dict and one value.
+        let owner = heap.alloc(kind, 7).unwrap();
         let kept = heap.alloc(Kind::Cell, 1).unwrap();
         let dropped = heap.alloc(Kind::Cell, 1).unwrap();
         // A number that happens to look like a reference keeps nothing.
