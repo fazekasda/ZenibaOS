@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod codec;
 mod events;
 mod id;
 mod ops;
