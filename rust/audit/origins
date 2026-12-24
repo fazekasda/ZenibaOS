@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Files copied from elsewhere must be listed in origins.tsv. See README.md in
+# this folder for the marker. Needs git.
+#   audit/origins [ROOT]     ROOT is the workspace folder, default rust/
+set -euo pipefail
+export LC_ALL=C
+
+audit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "${1:-$audit/..}" && pwd)
+list=$root/audit/origins.tsv
+
+bad=0
+fail() {
+  echo "audit/origins: $*" >&2
+  bad=1
+}
+
+declare -A listed=()
+while IFS=$'\t' read -r path url revision licence extra; do
+  [[ -z $path || $path == '#'* ]] && continue
+  if [[ -z $url || -z $revision || -z $licence || -n $extra ]]; then
+    fail "$path: a line needs path, URL, revision and licence, split by tabs"
+  fi
+  listed[$path]=1
+  [[ -f $root/$path ]] || fail "$path is listed but missing"
+done <"$list"
+
+marker='^[[:space:]]*(//[/!]?|#|/?\*|--|;|<!--)[[:space:]]*Origin:'
+notice='(copyright[[:space:]]+(\(c\)|©|[0-9]{4})|SPDX-FileCopyright[T]ext)'
+
+# Tracked and new files; ignored ones, such as target/, are left out.
+files=$(git -C "$root" ls-files --cached --others --exclude-standard)
+[[ -n $files ]] || fail "no files found under $root"
+while read -r path; do
+  file=$root/$path
+  [[ -f $file && -s $file && -z ${listed[$path]-} ]] || continue
+  if ! grep -Iq '' "$file"; then
+    fail "$path is binary and not listed"
+  elif grep -Eq "$marker" "$file"; then
+    fail "$path has an origin marker and is not listed"
+  elif grep -Eiq "$notice" "$file"; then
+    fail "$path has a copyright notice and is not listed"
+  fi
+done <<<"$files"
+
+((bad == 0)) || exit 1
+echo "audit/origins: ${#listed[@]} listed files"

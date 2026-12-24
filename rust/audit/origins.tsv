@@ -1,0 +1,2 @@
+# path (from rust/)	origin URL	revision	licence
+crates/zeniba-image/memory.x	https://github.com/embassy-rs/embassy/blob/8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f/examples/rp235x/memory.x	8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f	MIT OR Apache-2.0

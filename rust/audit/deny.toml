@@ -1,0 +1,28 @@
+# cargo-deny settings for the licence and source audit.
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "0BSD",
+  "Zlib",
+  "Unlicense",
+  "Unicode-3.0",
+]
+unused-allowed-license = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Embassy, and the two repositories of the same project that the pinned
+# revision itself depends on by revision.
+allow-git = [
+  "https://github.com/embassy-rs/embassy",
+  "https://github.com/embassy-rs/rp-pac",
+  "https://github.com/embassy-rs/unitrait",
+]
+unused-allowed-source = "allow"
