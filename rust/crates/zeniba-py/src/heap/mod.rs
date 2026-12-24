@@ -412,7 +412,8 @@ impl<'m> Heap<'m> {
         Ok(())
     }
 
-    /// As [`Self::copy_values`], for the bytes of `str` and `bytes` blocks.
+    /// As [`Self::copy_values`], for the bytes of `str` and `bytes` blocks, but
+    /// also allowed during a collection, since bytes hold no references.
     pub fn copy_bytes(
         &mut self,
         from: Value,

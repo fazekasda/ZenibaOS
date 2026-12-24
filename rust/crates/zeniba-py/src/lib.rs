@@ -7,6 +7,8 @@
 
 mod fault;
 pub mod heap;
+pub mod names;
+pub mod string;
 mod value;
 
 pub use fault::Fault;
