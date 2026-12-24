@@ -17,6 +17,8 @@ pub use gc::Progress;
 pub use kind::Kind;
 use kind::Layout;
 
+use core::ops::Range;
+
 use crate::{Class, Fault, Value};
 
 const _: () = assert!(cfg!(target_endian = "little"));
@@ -190,7 +192,7 @@ impl<'m> Heap<'m> {
     /// A block with a zeroed payload, so values start as `NULL`. Zeroing takes
     /// time in proportion to the size: a large block of values is made with
     /// [`Self::alloc_filling`], a large raw one with [`Self::alloc_uninit`].
-    /// `str` and `bytes` come from [`Self::alloc_bytes`].
+    /// `str` and `bytes` come from [`Self::alloc_bytes_uninit`].
     pub fn alloc(&mut self, kind: Kind, payload_words: usize) -> Result<Value, Fault> {
         if kind == Kind::Free || matches!(kind.layout(), Layout::Bytes | Layout::Filling) {
             return Err(Fault::Corrupt);
@@ -207,9 +209,10 @@ impl<'m> Heap<'m> {
         reference(block.offset)
     }
 
-    /// A `str` or `bytes` block of `len` bytes. As with [`Self::alloc_uninit`],
-    /// the caller writes all the bytes, in as many pieces as it likes.
-    pub fn alloc_bytes(&mut self, kind: Kind, len: usize) -> Result<Value, Fault> {
+    /// A `str` or `bytes` block of `len` bytes with unspecified contents. As
+    /// with [`Self::alloc_uninit`], the caller writes all of them before Python
+    /// can see them, in as many pieces as it likes.
+    pub fn alloc_bytes_uninit(&mut self, kind: Kind, len: usize) -> Result<Value, Fault> {
         if kind.layout() != Layout::Bytes {
             return Err(Fault::Corrupt);
         }
@@ -242,8 +245,9 @@ impl<'m> Heap<'m> {
 
     /// Writes the next values of a block from [`Self::alloc_filling`]. `true`
     /// means that the block is complete. More values than it has room for are
-    /// [`Fault::Corrupt`].
+    /// [`Fault::Corrupt`], and so is a call during a collection.
     pub fn fill(&mut self, block: Value, values: &[Value]) -> Result<bool, Fault> {
+        self.check_idle()?;
         let block = self.block(block)?;
         if block.kind != Kind::Filling {
             return if values.is_empty() {
@@ -303,6 +307,10 @@ impl<'m> Heap<'m> {
         self.check_idle()?;
         let block = self.block(value)?;
         let bytes = self.bytes_mut(value)?;
+        // Before any arithmetic on `len`, which a huge one would overflow.
+        if len > bytes.len() {
+            return Err(Fault::Corrupt);
+        }
         // The bytes after the new end, in its last word, become zero.
         let padded = len.next_multiple_of(4).min(bytes.len());
         bytes.get_mut(len..padded).ok_or(Fault::Corrupt)?.fill(0);
@@ -355,7 +363,10 @@ impl<'m> Heap<'m> {
         Ok(Values(self.words_ref(start, end)?))
     }
 
+    /// The values of a block, to change. Not during a collection, which would
+    /// miss a value stored in a block that it has scanned.
     pub fn values_mut(&mut self, value: Value) -> Result<ValuesMut<'_>, Fault> {
+        self.check_idle()?;
         let (start, end) = self.value_range(value)?;
         Ok(ValuesMut(self.words_mut(start, end)?))
     }
@@ -373,6 +384,55 @@ impl<'m> Heap<'m> {
         bytemuck::cast_slice_mut::<u32, u8>(self.words_mut(start, end)?)
             .get_mut(..len)
             .ok_or(Fault::Corrupt)
+    }
+
+    /// Copies `count` values from one block to another, or within one block,
+    /// where the ranges may overlap. Indices count from the first value, after
+    /// any raw words. Not during a collection.
+    pub fn copy_values(
+        &mut self,
+        from: Value,
+        from_index: usize,
+        to: Value,
+        to_index: usize,
+        count: usize,
+    ) -> Result<(), Fault> {
+        self.check_idle()?;
+        let (from_start, from_end) = self.value_range(from)?;
+        let (to_start, to_end) = self.value_range(to)?;
+        let source = part(
+            from_start as usize,
+            from_end - from_start,
+            from_index,
+            count,
+        )?;
+        let target = part(to_start as usize, to_end - to_start, to_index, count)?;
+        // Both ranges lie inside blocks, so this cannot panic.
+        self.words.copy_within(source, target.start);
+        Ok(())
+    }
+
+    /// As [`Self::copy_values`], for the bytes of `str` and `bytes` blocks.
+    pub fn copy_bytes(
+        &mut self,
+        from: Value,
+        from_index: usize,
+        to: Value,
+        to_index: usize,
+        count: usize,
+    ) -> Result<(), Fault> {
+        let source = self.byte_part(from, from_index, count)?;
+        let target = self.byte_part(to, to_index, count)?;
+        bytemuck::cast_slice_mut::<u32, u8>(self.words).copy_within(source, target.start);
+        Ok(())
+    }
+
+    /// Where a range of a block's bytes lies, counted in bytes of the arena.
+    fn byte_part(&self, value: Value, index: usize, count: usize) -> Result<Range<usize>, Fault> {
+        // Checks that the length in the block fits the block.
+        let len = self.bytes(value)?.len();
+        let (start, _, _) = self.byte_range(value)?;
+        part(start as usize * 4, len as u32, index, count)
     }
 
     pub fn stats(&self) -> Stats {
@@ -491,6 +551,15 @@ impl<'m> Heap<'m> {
             .get_mut(start as usize..end as usize)
             .ok_or(Fault::Corrupt)
     }
+}
+
+/// `count` items from `index` on, of the `len` items that start at `start`.
+fn part(start: usize, len: u32, index: usize, count: usize) -> Result<Range<usize>, Fault> {
+    index
+        .checked_add(count)
+        .filter(|&end| end <= len as usize)
+        .map(|end| start + index..start + end)
+        .ok_or(Fault::Corrupt)
 }
 
 fn reference(offset: u32) -> Result<Value, Fault> {

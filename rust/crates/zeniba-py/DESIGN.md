@@ -29,13 +29,15 @@ Every block starts with two header words.
 
 An arena therefore holds at most 2^21 words, 8 MB, and at least 1024 words.
 
-The one exception is a gap of one word, left when a split or a shrink has a single word over. It is a free block with word 0 only, on no list, until a sweep merges it. So a block is always exactly as large as was asked for, and a tuple's length is its payload's.
+The one exception to the two header words is a gap of one word, left when a split or a shrink has a single word over. It is a free block with word 0 only, on no list, until a sweep merges it. So a block is always exactly as large as was asked for, and a tuple's length is its payload's.
 
 The arena starts with two tables: the heads of the free lists, and a bitmap with one bit for each word of the arena, set where a block starts. No block is at offset 0 because the tables are there. Every use of a reference checks that it is in range, that a block starts there and that the block is not free. A header alone could not tell, because payload words can look like one. The bitmap costs a 32nd of the arena.
 
 A block's payload starts with a fixed number of raw words that depends on its kind. The rest is `Value`s, or raw bytes for a kind without references. One table gives this for each kind, and the collector uses nothing else. `str` and `bytes` blocks keep their exact length in bytes in their first raw word. A growing object (list, dict, bytearray) is a small fixed block that refers to a payload block, so its identity stays when it grows.
 
-A large block is not zeroed or copied in one piece. A raw block can be taken unzeroed and written in pieces; what it held before can come from an earlier process, so it is written in full before Python sees it. A large `Values` or `Tuple` block is taken as kind `FILLING`, whose last payload word counts the values written so far. The collector scans only those, so what the block already holds stays alive while the rest is made. The last value takes the counter's place and the block gets its kind.
+A large block is not zeroed or copied in one piece. A raw block (`alloc_uninit`) or a `str` or `bytes` block (`alloc_bytes_uninit`) is taken unzeroed and written in pieces. What it held before can come from an earlier process, so it is written in full before Python sees it. A large `Values` or `Tuple` block is taken as kind `FILLING`, whose last payload word counts the values written so far. The collector scans only those, so what the block already holds stays alive while the rest is made. The last value takes the counter's place and the block gets its kind.
+
+Safe code cannot borrow two payloads at once, so the heap itself copies values or bytes between blocks, or within one.
 
 ## Allocation never collects
 
@@ -45,11 +47,11 @@ This is the most important rule. `alloc` either returns a block or fails with `F
 - **The VM collects and repeats.** On `NoSpace` the dispatch loop keeps the instruction pointer and the operands, runs a full collection, and runs the same step again. If it fails again, the VM raises `MemoryError`. That exception is a static object, so raising it needs no memory.
 - **All live values are in known places** between two steps: the value stack, the frames, the VM's own named registers, and what they reach.
 
-Free blocks lie in lists by size class (two levels, as in TLSF), so an allocation takes a bounded time. The sweep merges neighbours and rebuilds the lists. An operation may free a payload block that only it can know, such as the old storage of a list that grew, or give back the end of a block. Neither merges: the lists are singly linked, and the collection that follows a failed allocation merges everything.
+Free blocks lie in lists by size class (two levels, as in TLSF), so an allocation takes a bounded time. The price is that it can miss a block that would fit: in the class of the request itself it looks at the first block only. So only a block less than about 6 % larger than the request can be missed. The sweep merges neighbours and rebuilds the lists. An operation may free a payload block that only it can know, such as the old storage of a list that grew, or give back the end of a block. Neither merges: the lists are singly linked, and the collection that follows a failed allocation merges everything.
 
 ## Collection
 
-Mark and sweep, without moving anything. The process does not run between the start and the end of a collection, so no write barrier is needed, but the collector is a state machine and can pause: `gc_step(fuel)` returns "more" or "done". The list of blocks to scan runs through the link words and needs no memory and no recursion. A large block is scanned in pieces. The time is linear in the size of the arena. Allocating or freeing during a collection is `Corrupt`. A collection pauses once between marking and sweeping, so that weak references can be dropped.
+Mark and sweep, without moving anything. The process does not run between the start and the end of a collection, so no write barrier is needed, but the collector is a state machine and can pause: `gc_step(fuel)` returns "more" or "done". The list of blocks to scan runs through the link words and needs no memory and no recursion. A large block is scanned in pieces. The time is linear in the size of the arena. Allocating, freeing, filling a block or changing its values during a collection is `Corrupt`. The raw words stay writable, which is how the table of names drops its entries. A collection pauses once between marking and sweeping, so that weak references can be dropped.
 
 Two things are weak. The table of interned names drops names that nothing refers to. A block that stands for a system object (a handle) is reported to the host when it dies, so that a forgotten file or socket is closed.
 

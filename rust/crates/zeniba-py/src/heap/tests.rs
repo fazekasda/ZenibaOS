@@ -139,7 +139,10 @@ fn exhaustion_is_no_space_and_the_heap_goes_on() {
     assert!(count > 0);
     assert_eq!(heap.alloc(Kind::Raw, 30), Err(Fault::NoSpace));
     assert_eq!(heap.alloc(Kind::Raw, usize::MAX), Err(Fault::NoSpace));
-    assert_eq!(heap.alloc_bytes(Kind::Str, usize::MAX), Err(Fault::NoSpace));
+    assert_eq!(
+        heap.alloc_bytes_uninit(Kind::Str, usize::MAX),
+        Err(Fault::NoSpace)
+    );
     collect(&mut heap, &[], 8);
     check(&heap);
     assert_eq!(heap.stats().free, empty.free);
@@ -194,7 +197,7 @@ fn shrinking_gives_back_the_end_even_one_word() {
     assert_eq!(heap.stats().used, used - 8);
     assert_eq!(heap.shrink(block, 3), Err(Fault::Corrupt));
 
-    let text = heap.alloc_bytes(Kind::Str, 11).unwrap();
+    let text = heap.alloc_bytes_uninit(Kind::Str, 11).unwrap();
     heap.bytes_mut(text)
         .unwrap()
         .copy_from_slice(b"hello world");
@@ -319,8 +322,8 @@ fn dead_handles_are_reported_once() {
 fn weak_references_can_be_dropped_after_marking() {
     let mut words = [0; 2048];
     let mut heap = Heap::new(&mut words).unwrap();
-    let kept = heap.alloc_bytes(Kind::Str, 0).unwrap();
-    let dropped = heap.alloc_bytes(Kind::Str, 0).unwrap();
+    let kept = heap.alloc_bytes_uninit(Kind::Str, 0).unwrap();
+    let dropped = heap.alloc_bytes_uninit(Kind::Str, 0).unwrap();
     heap.gc_start().unwrap();
     heap.mark_root(kept).unwrap();
     assert!(heap.is_marked(kept).is_err());
@@ -357,4 +360,142 @@ fn bad_references_are_noticed() {
     }
     assert_eq!(heap.kind(Value::NONE), Err(Fault::Corrupt));
     assert_eq!(heap.values(block).map(|_| ()), Err(Fault::Corrupt));
+}
+
+#[test]
+fn values_cannot_change_during_a_collection() {
+    let mut words = [0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let filling = heap.alloc_filling(Kind::Tuple, 1).unwrap();
+    let list = heap.alloc(Kind::Values, 2).unwrap();
+    heap.gc_start().unwrap();
+    for marked in [false, true] {
+        if marked {
+            while heap.gc_step(1, |_| {}).unwrap() != Progress::Marked {}
+        } else {
+            heap.mark_root(filling).unwrap();
+            heap.mark_root(list).unwrap();
+        }
+        assert_eq!(heap.fill(filling, &[Value::NONE]), Err(Fault::Corrupt));
+        assert!(heap.values_mut(list).is_err());
+        assert_eq!(heap.copy_values(list, 0, list, 1, 1), Err(Fault::Corrupt));
+        // The raw words stay writable, for weak tables.
+        assert!(heap.raw_mut(list).is_ok());
+    }
+    while heap.gc_step(1, |_| {}).unwrap() != Progress::Done {}
+    assert_eq!(heap.fill(filling, &[Value::NONE]), Ok(true));
+    assert!(heap.values_mut(list).is_ok());
+}
+
+#[test]
+fn raw_prefixes_are_not_traced() {
+    let mut words = [0; 2048];
+    for kind in [Kind::List, Kind::Dict] {
+        let mut heap = Heap::new(&mut words).unwrap();
+        let owner = heap.alloc(kind, 2).unwrap();
+        let kept = heap.alloc(Kind::Cell, 1).unwrap();
+        let dropped = heap.alloc(Kind::Cell, 1).unwrap();
+        // A number that happens to look like a reference keeps nothing.
+        heap.raw_mut(owner).unwrap()[0] = dropped.bits();
+        assert!(heap.values_mut(owner).unwrap().set(0, kept));
+        collect(&mut heap, &[owner], 1);
+        check(&heap);
+        assert_eq!(heap.kind(kept), Ok(Kind::Cell));
+        assert_eq!(heap.kind(dropped), Err(Fault::Corrupt));
+        assert_eq!(heap.payload(owner).unwrap()[0], dropped.bits());
+    }
+}
+
+#[test]
+fn a_handle_is_reported_once_by_a_sweep_that_pauses() {
+    let mut words = [0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let mut live = [Value::NULL; 40];
+    for (i, block) in live.iter_mut().enumerate() {
+        *block = heap.alloc(Kind::Raw, 1).unwrap();
+        if i == 20 {
+            heap.alloc(Kind::Handle, 1).unwrap();
+        }
+    }
+    let mut reports = 0;
+    let mut pauses = 0;
+    heap.gc_start().unwrap();
+    for &block in &live {
+        heap.mark_root(block).unwrap();
+    }
+    loop {
+        match heap.gc_step(1, |_| reports += 1).unwrap() {
+            Progress::More => pauses += 1,
+            Progress::Marked => {}
+            Progress::Done => break,
+        }
+    }
+    assert!(pauses > 5);
+    assert_eq!(reports, 1);
+    check(&heap);
+}
+
+#[test]
+fn alloc_looks_at_the_first_block_of_its_own_class() {
+    let mut words = [0; 4096];
+    let mut heap = Heap::new(&mut words).unwrap();
+    // Two blocks of the class from 992 to 1023 words, kept apart.
+    let larger = heap.alloc(Kind::Raw, 998).unwrap();
+    heap.alloc(Kind::Raw, 0).unwrap();
+    let smaller = heap.alloc(Kind::Raw, 990).unwrap();
+    heap.alloc(Kind::Raw, 0).unwrap();
+    let rest = heap.stats().largest_free - HEADER_WORDS;
+    heap.alloc(Kind::Raw, rest as usize).unwrap();
+    heap.free(larger).unwrap();
+    // The only free block fits and no higher class has one.
+    assert_eq!(heap.alloc(Kind::Raw, 996), Ok(larger));
+    heap.free(larger).unwrap();
+    heap.free(smaller).unwrap();
+    // The smaller block is first now and hides the larger one.
+    assert_eq!(heap.alloc(Kind::Raw, 996), Err(Fault::NoSpace));
+    check(&heap);
+}
+
+#[test]
+fn copies_between_blocks_and_within_one() {
+    let mut words = [0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let list = heap.alloc(Kind::Values, 5).unwrap();
+    let other = heap.alloc(Kind::Tuple, 2).unwrap();
+    for i in 0..4 {
+        assert!(
+            heap.values_mut(list)
+                .unwrap()
+                .set(i, Value::int(i as i32).unwrap())
+        );
+    }
+    heap.copy_values(list, 0, list, 1, 4).unwrap();
+    heap.copy_values(list, 3, other, 0, 2).unwrap();
+    let ints = |values: Values<'_>| {
+        let mut out = [0; 5];
+        for (slot, value) in out.iter_mut().zip(values.iter()) {
+            *slot = value.as_int().unwrap();
+        }
+        out
+    };
+    assert_eq!(ints(heap.values(list).unwrap()), [0, 0, 1, 2, 3]);
+    assert_eq!(ints(heap.values(other).unwrap()), [2, 3, 0, 0, 0]);
+    for (from, to, count) in [(4, 0, 2), (0, 4, 2), (1, 0, usize::MAX)] {
+        assert_eq!(
+            heap.copy_values(list, from, list, to, count),
+            Err(Fault::Corrupt)
+        );
+    }
+
+    let text = heap.alloc_bytes_uninit(Kind::Str, 7).unwrap();
+    let start = heap.alloc_bytes_uninit(Kind::Bytes, 3).unwrap();
+    heap.bytes_mut(text).unwrap().copy_from_slice(b"abcdefg");
+    heap.copy_bytes(text, 0, text, 2, 5).unwrap();
+    assert_eq!(heap.bytes(text), Ok(&b"ababcde"[..]));
+    heap.copy_bytes(text, 4, start, 0, 3).unwrap();
+    assert_eq!(heap.bytes(start), Ok(&b"cde"[..]));
+    assert_eq!(heap.copy_bytes(text, 0, start, 1, 3), Err(Fault::Corrupt));
+    assert_eq!(heap.copy_bytes(list, 0, start, 0, 1), Err(Fault::Corrupt));
+    assert_eq!(heap.shrink_bytes(text, usize::MAX), Err(Fault::Corrupt));
+    check(&heap);
 }
