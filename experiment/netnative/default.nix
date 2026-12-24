@@ -236,7 +236,7 @@
 # httpTransportTests: the CTF image's service, HTTP server binding, Rust
 #            rules and lwIP transport (CTF11) on their own unix port with
 #            TCP clients over a fake netif, a part with lwIP's heap at the
-#            badge's 8,000 bytes, and 50 mutants.
+#            badge's 8,000 bytes, and 61 mutants.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -927,7 +927,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/znet_http_lwip.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_listen.c
 )
-target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER)
+target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER ZNHT_ANSWER_DEADLINE)
 # For the qstr pass and for the one downgraded warning, see netFullRuntime.
 list(APPEND MICROPY_CPP_DEF_EXTRA ZNET_WITH_HTTP_SERVER)
 set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPERTIES
