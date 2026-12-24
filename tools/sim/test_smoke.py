@@ -189,6 +189,16 @@ class Runs(unittest.TestCase):
         self.assertIn("zeniba_new attached", found[0])
         self.assertIn("EXTENSIONS", found[0])
 
+    def test_an_exception_of_a_running_ctf_app_fails(self):
+        self.args.name = "ctf"
+        log = "\n".join(smoke.expected("ctf", "boot") + ["ZenibaOS: worker CTF Controls raised: an exception at line 1"])
+        with open(self.plan, "w") as f:
+            json.dump({"pictures": False, "boots": 1, "exit": 0, "log": log}, f)
+        screens = dict.fromkeys(("name", "games", "games-ctf", "ctf-off", "launcher-controls", "controls",
+                                 "controls-rounds"), PICTURE)
+        found = smoke.emulate(self.args, "boot", "flash.bin", screens, self.dir)[0]
+        self.assertIn("the console shows 'raised: '", found)
+
     def test_an_apps_own_text_is_no_extension(self):
         log = "\n".join(smoke.expected("v1-candidate", "first") + ["app: extension cord attached"])
         self.assertEqual(self.failures(log=log), [])

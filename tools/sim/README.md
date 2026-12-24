@@ -67,8 +67,8 @@ settings. It is the case that froze a badge
 | save | Fresh flash. Ctrl-C, then save `citizen` and `ctf` in the boot slots. | The image boots and takes the selection. |
 | boot | Both apps start. Name card, B, the games menu, **Capture the flag**, HOME, CTF Controls, then the row **Rounds**. | The worker is spawned and Citizen launched, the worker has its store, Citizen draws, and the worker answers: **NO GAME YET** in Citizen and **6 of 6 can be played** in Controls. |
 
-The boot run also fails on `failed to start`, `Traceback` or `MemoryError` on
-the console, and on a core that halts. No
+The boot run also fails on `failed to start`, `raised: `, `Traceback` or
+`MemoryError` on the console, and on a core that halts. No
 game is started, so the radio stays off; the example settings are for the
 hotspot and are used unchanged. `smoke_ctf_screens.py` draws the expected
 screens with the shell of this image and the files of `ctf-drive`. The name
@@ -92,7 +92,7 @@ back, which CI does not build:
 
 ```bash
 nix build .#ctf-test-parse-arena -o arena
-nix run .#sim-smoke -- ctf --uf2 "$(realpath arena)/zenibaos-ctf.uf2"
+nix run .#sim-smoke -- ctf --uf2 "$(realpath arena)/zenibaos-ctf-test-parse-arena.uf2"
 ```
 
 It is a separate package and not a `--fault` kind, so that neither CI nor the

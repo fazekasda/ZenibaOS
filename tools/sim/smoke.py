@@ -297,7 +297,7 @@ def expected(image, run):
 # What no run may print.
 FORBIDDEN = ["failed to import", "attach() raised"]
 # Nor may a run of the CTF image print these: an app or the worker failed.
-FORBIDDEN_CTF = ["failed to start", "Traceback", "MemoryError"]
+FORBIDDEN_CTF = ["failed to start", "raised: ", "Traceback", "MemoryError"]
 # What our own Ctrl-C prints, if the shell was in a call when it came.
 INTERRUPTED = re.compile(r"^Traceback \(most recent call last\):\n(  .*\n)*KeyboardInterrupt:.*$", re.M)
 
