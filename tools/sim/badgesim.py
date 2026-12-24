@@ -11,6 +11,9 @@ The state folder holds the badge:
   console.log  what the last run printed
   state.json   the image and the apps the flash file was made with
 
+Beside it, while the badge runs, STATE.usb is the badge's USB serial port, a
+link to a pseudo-terminal (usbserial.py).
+
 The emulator is third-party code and runs in the sandbox of smoke.py: no
 network, /nix/store read-only and the state folder. So it can write anything
 to that folder. Nothing here follows a link in it, and only plain files are
@@ -26,6 +29,7 @@ import json
 import os
 import queue
 import selectors
+import shlex
 import signal
 import stat
 import subprocess
@@ -35,6 +39,7 @@ import time
 
 import mkflash
 import smoke
+import usbserial
 
 PROGRAM = "sim"
 # The image NAME is the package tufty2350-NAME with zenibaos-NAME.uf2.
@@ -162,7 +167,9 @@ def open_state(wanted):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SimError("%s is in use by another run" % folder) from None
-        if os.listdir(folder) and (read_record(folder) or {}).get(MARKER) != 1:
+        # Leftovers of a killed write of ours may be all that a first run left.
+        others = any(not name.startswith(LEFTOVERS) for name in os.listdir(folder))
+        if others and (read_record(folder) or {}).get(MARKER) != 1:
             raise SimError("%s is not a state folder of this command: it is not empty, and it has no state.json"
                            " that this command wrote. Nothing in it was changed. Give an empty or new folder, or, if it"
                            " is a damaged state folder, remove it first; that discards the badge's data." % folder)
@@ -263,8 +270,7 @@ def prepare(folder, uf2, apps, apps_given, fresh, layout):
     parts, defs = mkflash.read_layout(layout)
     with open(uf2, "rb") as f:
         firmware = sha256(f.read())
-    # What is true whatever the flash file holds. It is the record while the
-    # file is replaced: then the next run writes the firmware again.
+    # What is true before there is a flash file.
     unknown = {MARKER: 1, "layout": [list(p) for p in parts]}
     new = dict(unknown, firmware=firmware, apps=apps_digest(apps))
     record = read_record(folder)
@@ -279,11 +285,14 @@ def prepare(folder, uf2, apps, apps_given, fresh, layout):
         built = os.path.join(folder, ".mkflash-new")
         try:
             mkflash.build(uf2, built, apps=apps, layout=layout)
-            write_record(folder, unknown)
+            # The old file goes before the record changes, so that the record
+            # never describes another file than the one in place. A run that is
+            # interrupted here leaves no file, and the next one builds it.
+            remove(flash)
+            write_record(folder, new)
             os.replace(built, flash)
         finally:
             remove(built)
-        write_record(folder, new)
         say("%s: made a new flash file" % PROGRAM)
         return
     if len(old) != defs["ZF_FLASH_BYTES"] or record.get("layout") != new["layout"]:
@@ -423,15 +432,22 @@ def run(a, folder):
         # "x" creates the file and follows no link.
         with open(console, "xb") as log:
             out.say("%s: screen: %s (refreshed while the badge runs)" % (PROGRAM, screen))
-            out.say("%s: stop with Ctrl-C" % PROGRAM)
-            emulator = Emulator(command(a, folder), folder, a.bwrap)
-            try:
-                code = serve(emulator, [out, log], stopping, report=errors.say)
-            finally:
-                if emulator.process.poll() is None:
-                    emulator.kill()
-                    emulator.process.wait()
-                emulator.output.close()
+            # Beside the state folder, not in it: the emulator can write the
+            # folder, and could point the port at a real device.
+            with usbserial.UsbSerial(folder + ".usb", report=errors.say) as usb:
+                out.say("%s: USB serial: %s" % (PROGRAM, usb.link))
+                out.say("%s: once the launcher is up: mpremote connect %s exec 'print(6 * 7)'"
+                        % (PROGRAM, shlex.quote(usb.link)))
+                out.say("%s: stop with Ctrl-C" % PROGRAM)
+                emulator = Emulator(command(a, folder), folder, a.bwrap, usb.args, usb.pass_fds)
+                usb.started()
+                try:
+                    code = serve(emulator, [out, log], stopping, report=errors.say)
+                finally:
+                    if emulator.process.poll() is None:
+                        emulator.kill()
+                        emulator.process.wait()
+                    emulator.output.close()
         if code:
             errors.say("%s: the emulator ended with code %d: %s" % (PROGRAM, code, EXITS.get(code, "error")))
         else:

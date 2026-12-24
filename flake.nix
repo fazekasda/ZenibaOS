@@ -349,6 +349,11 @@
           citizenQr = import ./tests/citizen/test_qr.nix { inherit pkgs rust reference; };
         in
         project.${system}.simSmoke.checks
+        # Task E07. The emulator's USB serial port with mpremote and hwbench.
+        // (import ./tools/sim/usbcheck.nix {
+          inherit pkgs;
+          images.v1-candidate = project.${system}.candidate.image;
+        }).checks
         // {
           board-services-tests = boardServices.hostTests;
           network-service-tests = networkService.hostTests;

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Unit tests of the emulator's flash file builder (tools/sim/mkflash.py), of the
-# smoke check's picture handling (tools/sim/smoke.py) and of the command that
-# runs a badge (tools/sim/badgesim.py). The output is the test log only; no image
-# is stored.
+# smoke check's picture handling (tools/sim/smoke.py), of the command that runs
+# a badge (tools/sim/badgesim.py) and of the USB serial relay
+# (tools/sim/usbserial.py). The output is the test log only; no image is stored.
 { pkgs }:
 pkgs.runCommand "check-sim-mkflash"
   {
@@ -21,6 +21,8 @@ pkgs.runCommand "check-sim-mkflash"
     cp ${./test_smoke.py} tools/sim/test_smoke.py
     cp ${./badgesim.py} tools/sim/badgesim.py
     cp ${./test_badgesim.py} tools/sim/test_badgesim.py
+    cp ${./usbserial.py} tools/sim/usbserial.py
+    cp ${./test_usbserial.py} tools/sim/test_usbserial.py
     cp ${../../experiment/storage/layout.py} experiment/storage/layout.py
     cp ${../../firmware/storage/zeniba_layout.h} firmware/storage/zeniba_layout.h
     cp -r ${../../apps/clock} apps/clock
