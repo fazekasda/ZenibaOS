@@ -339,6 +339,27 @@ class Elf:
         raise ValueError(f"no file contents at 0x{addr:08x}")
 
 
+# Thumb "bx lr": the body of an empty function.
+RETURN_ONLY = b"\x70\x47"
+
+
+def returns_at_once(elf, name):
+    """True when the named function of the ELF is a bare return."""
+    addr, size = elf.symbols.get(name, (0, 0))
+    return size == len(RETURN_ONLY) and elf.read(addr & ~1, size) == RETURN_ONLY
+
+
+def parse_arena_checks(tag, elf, cand):
+    """CTF30: core 1 compiles too, so the parser may take no shared arena.
+    mp_parse_set_arena() is the arena's only writer. V1 keeps it, which shows
+    that the check can fail."""
+    name = "mp_parse_set_arena"
+    return [(returns_at_once(elf, name), f"{tag}: the parser takes no shared arena",
+             f"{name} is a bare return"),
+            (name in cand.symbols and not returns_at_once(cand, name),
+             f"{tag}: V1's parser still takes one", f"{name} has a body in the candidate")]
+
+
 def memp_pools(elf):
     """{pool: (element size, count, base)} from the lwIP memp descriptors.
 
@@ -1556,7 +1577,8 @@ def full_main(args):
         check(False, "the configuration headers resolve", str(e))
         return finish(args.out)
     for ok, label, detail in (budget_checks("full", full_facts, cfg["lwip"], cfg["tls"], free, None)
-                              + full_feature_checks(full_elf, full_facts["frozen"], nn_facts["frozen"])):
+                              + full_feature_checks(full_elf, full_facts["frozen"], nn_facts["frozen"])
+                              + parse_arena_checks("full", full_elf, Elf(cand_elf_path.read_bytes()))):
         check(ok, label, detail)
     measured = {
         "firmware_use": use, "free": free,
@@ -1737,7 +1759,8 @@ def ctf_main(args):
     nn_elf_path = args.image / "zenibaos-netnative.elf"
     nn_map_path = args.image / "zenibaos-netnative.elf.map"
     cand_uf2 = args.candidate / "zenibaos-v1-candidate.uf2"
-    for path in (ctf_uf2, ctf_elf_path, ctf_map_path, nn_uf2, nn_elf_path, nn_map_path, cand_uf2):
+    cand_elf_path = args.candidate / "zenibaos-v1-candidate.elf"
+    for path in (ctf_uf2, ctf_elf_path, ctf_map_path, nn_uf2, nn_elf_path, nn_map_path, cand_uf2, cand_elf_path):
         check(path.is_file(), f"artifact exists: {path}")
     if failures:
         return finish(args.out)
@@ -1794,6 +1817,7 @@ def ctf_main(args):
             budget_checks("ctf", ctf_facts, cfg["lwip"], cfg["tls"], measured["free"], None)
             + ctf_feature_checks(ctf_elf, ctf_facts["frozen"], nn_facts["frozen"])
             + ctf_table_checks(ctf_elf)
+            + parse_arena_checks("ctf", ctf_elf, Elf(cand_elf_path.read_bytes()))
             + ctf_pin_checks(measured)):
         check(ok, label, detail)
     budget = ctf_budget_lines(measured, n45)
@@ -2052,7 +2076,8 @@ def main():
                               + target_checks("candidate", args.candidate_source,
                                               cand_elf.symbols)
                               + module_checks("netnative", nn_elf, nn_facts["frozen"],
-                                              cand_facts["frozen"])):
+                                              cand_facts["frozen"])
+                              + parse_arena_checks("netnative", nn_elf, cand_elf)):
         check(ok, label, detail)
     try:
         nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)
