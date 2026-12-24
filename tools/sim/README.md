@@ -39,20 +39,64 @@ result/bin/rp2350sim -boards result/share/rp2350sim/tufty.yaml -board tufty \
 
 `tufty2350-sim-smoke-v1-candidate` and `tufty2350-sim-smoke-netnative` boot the
 image in the emulator with `apps/clock` installed, press buttons and compare the
-screen.
+screen. `tufty2350-sim-smoke-ctf` does the same for the CTF image with its own
+apps ([below](#the-ctf-image)).
 
 ```bash
 nix build -L .#checks.x86_64-linux.tufty2350-sim-smoke-v1-candidate
 cat result/report.txt   # wall and virtual time of every run
 ```
 
-Each check does three runs on one flash file:
+Each of these two does three runs on one flash file:
 
 | Run | Steps | What it shows |
 | --- | --- | --- |
 | first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
+
+### The CTF image
+
+`tufty2350-sim-smoke-ctf` (task CTF32) boots `tufty2350-ctf` with the drive as
+`nix build .#ctf-drive` makes it: Citizen, the CTF app and their example
+settings. It is the case that froze a badge
+([Boot freeze](../../docs/ctf-stability-performance.md#boot-freeze)).
+
+| Run | Steps | What it shows |
+| --- | --- | --- |
+| save | Fresh flash. Ctrl-C, then save `citizen` and `ctf` in the boot slots. | The image boots and takes the selection. |
+| boot | Both apps start. Name card, B, the games menu, **Capture the flag**, HOME, CTF Controls, then the row **Rounds**. | The worker is spawned and Citizen launched, the worker has its store, Citizen draws, and the worker answers: **NO GAME YET** in Citizen and **6 of 6 can be played** in Controls. |
+
+The boot run also fails on `failed to start`, `raised: `, `Traceback` or
+`MemoryError` on the console, and on a core that halts. No
+game is started, so the radio stays off; the example settings are for the
+hotspot and are used unchanged. `smoke_ctf_screens.py` draws the expected
+screens with the shell of this image and the files of `ctf-drive`. The name
+card moves, so any one of its frames matches.
+
+The boot run uses a PSRAM delay of 20 (`psram: { ..., latency: 20 }` in the
+board file). Without a delay the old image did not fail. The number is a guess
+that made the fault show. It is not a measured timing of the badge's PSRAM, and
+a pass is no proof that the badge boots. The check takes about 2 minutes on a
+desktop PC, most of it the boot run (25 simulated seconds).
+
+The hotspot is not part of the check. In a trial on 24 December 2026 with the
+emulator's CYW43439 model in the board file, **Start game** asked its question
+and the start then failed at the driver (`access point: the start failed at the
+driver (-3)`). Controls showed the failure and the badge went on. The model
+has a network that the badge can join, and nothing was found in it for an
+access point of the badge's own.
+
+To see the check fail, give it the same image with the parser's shared memory
+back, which CI does not build:
+
+```bash
+nix build .#ctf-test-parse-arena -o arena
+nix run .#sim-smoke -- ctf --uf2 "$(realpath arena)/zenibaos-ctf-test-parse-arena.uf2"
+```
+
+It is a separate package and not a `--fault` kind, so that neither CI nor the
+other runs of `sim-smoke` build a second image.
 
 A run also fails if a screenshot is missing, if the badge booted more than
 once, if one of the shell extensions did not attach, or if one failed to import
@@ -94,7 +138,9 @@ What it does not cover:
 - Radio and USB behaviour. The check uses USB serial only to reach the Python
   prompt.
 - The real boot ROM, flashing, power, battery and the backlight.
-- Screens other than the four above, and buttons other than A, C and HOME.
+- Screens other than those above. The buttons pressed are A, B, C, UP, DOWN and
+  HOME.
+- A running game: the hotspot, DHCP, DNS, the web server and the rounds.
 
 ## Refresh a patch
 
