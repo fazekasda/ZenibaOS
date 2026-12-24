@@ -25,6 +25,8 @@ done < <(sed -n '/^allow = \[/,/^\]/s/^ *"\(.*\)",$/\1/p' "$audit/deny.toml")
 # One allowed side of an "OR" expression is enough. An "AND" needs every part.
 licence_allowed() {
   local side part ok
+  # Brackets would change what "OR" and "AND" bind to.
+  [[ $1 != *[\(\)]* ]] || return 1
   while read -r side; do
     ok=1
     while read -r part; do
