@@ -56,7 +56,8 @@ Each check does three runs on one flash file:
 
 A run also fails if a screenshot is missing, if the badge booted more than
 once, if one of the shell extensions did not attach, or if one failed to import
-or attach. `smoke.py` lists the expected extensions. Each run has a limit in
+or attach. `smoke.py` lists the expected extensions of each image; a change to an
+image's extension set needs the same change there. Each run has a limit in
 virtual time, so a failing run ends early.
 
 `smoke_screens.py` draws the expected screens with our own shell on the unix

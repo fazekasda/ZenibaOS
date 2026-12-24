@@ -141,11 +141,11 @@ class Runs(unittest.TestCase):
         board = os.path.join(self.dir, "board.yaml")
         with open(board, "w") as f:
             f.write("boards:\n  - id: tufty\n")
-        self.args = argparse.Namespace(emulator=fake, board=board, sandbox=None)
+        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None)
         self.screens = {name: PICTURE for name in ("launcher", "clock-unset", "launcher-home", "recovery")}
 
     def failures(self, **plan):
-        plan = dict({"pictures": True, "boots": 1, "exit": 0, "log": "\n".join(smoke.EXPECT["first"])}, **plan)
+        plan = dict({"pictures": True, "boots": 1, "exit": 0, "log": "\n".join(smoke.expected("v1-candidate", "first"))}, **plan)
         with open(self.plan, "w") as f:
             json.dump(plan, f)
         return smoke.emulate(self.args, "first", "flash.bin", self.screens, self.dir)[0]
@@ -163,12 +163,18 @@ class Runs(unittest.TestCase):
         self.assertIn("exited with code 6", self.failures(exit=6)[0])
 
     def test_missing_console_text_fails(self):
-        log = "\n".join(t for t in smoke.EXPECT["first"] if "netapi" not in t)
+        log = "\n".join(t for t in smoke.expected("v1-candidate", "first") if "netapi" not in t)
         self.assertEqual(self.failures(log=log), ["the console lacks 'extension zeniba_netapi attached'"])
 
     def test_extension_error_fails(self):
-        log = "\n".join(smoke.EXPECT["first"] + ["extension zeniba_x attach() raised OSError()"])
+        log = "\n".join(smoke.expected("v1-candidate", "first") + ["extension zeniba_x attach() raised OSError()"])
         self.assertEqual(self.failures(log=log), ["the console shows 'attach() raised'"])
+
+    def test_native_image_needs_no_netapi(self):
+        self.args.name = "netnative"
+        log = "\n".join(smoke.expected("netnative", "first"))
+        self.assertNotIn("netapi", log)
+        self.assertEqual(self.failures(log=log), [])
 
     def test_reboot_fails(self):
         self.assertEqual(self.failures(boots=2), ["the badge booted 2 times in this run, expected once"])

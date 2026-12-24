@@ -219,22 +219,29 @@ def build_script(run, screens, keep):
     return s
 
 
-# The extensions both images attach on a normal boot: the shell's EXTENSIONS and
+# The extensions each image attaches on a normal boot: the shell's EXTENSIONS and
 # the settings pages that zeniba_prefs adds (experiment/candidate/default.nix,
-# modules and libs). The shell skips an absent module without a word, so each
-# line is required.
-ATTACHED = ["extension zeniba_%s attached" % n for n in (
-    "procman", "prefs", "files", "netapi", "power", "display", "wifi_page", "power_page", "time_page", "profile",
-    "system")]
+# modules and libs). The native image drops zeniba_netapi, which its native
+# facade replaces (replacedFrozen in experiment/netnative/default.nix). The
+# shell skips an absent module without a word, so each line is required.
+_PAGES = ("procman", "prefs", "files", "power", "display", "wifi_page", "power_page", "time_page", "profile",
+          "system")
+EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES}
 
-# What the firmware must have printed, and what no run may print.
-EXPECT = {
-    "first": ATTACHED + ["boot selection foreground=None worker=None (default, no saved selection)",
-                         "private ('formatted', 'partition was erased')", "saved {"],
-    "second": ATTACHED + ["boot selection foreground=None worker=None (saved)", "private ('mounted', '')",
-                          "marker kept-7391", "saved {"],
-    "recovery": ["private ('mounted', '')", "'source': 'saved'", "'worker': 'smoke-worker'", "apps ['clock']"],
-}
+
+def expected(image, run):
+    """What the firmware must have printed in this run."""
+    attached = ["extension zeniba_%s attached" % n for n in EXTENSIONS[image]]
+    return {
+        "first": attached + ["boot selection foreground=None worker=None (default, no saved selection)",
+                             "private ('formatted', 'partition was erased')", "saved {"],
+        "second": attached + ["boot selection foreground=None worker=None (saved)", "private ('mounted', '')",
+                              "marker kept-7391", "saved {"],
+        "recovery": ["private ('mounted', '')", "'source': 'saved'", "'worker': 'smoke-worker'", "apps ['clock']"],
+    }[run]
+
+
+# What no run may print.
 FORBIDDEN = ["failed to import", "attach() raised"]
 
 
@@ -321,7 +328,7 @@ def emulate(a, run, flash, screens, keep):
         # The wait for this screen gave up: show what was there instead.
         failures.append(compare(stopped_at, screens, last))
     if not p.returncode:
-        failures += ["the console lacks %r" % t for t in EXPECT[run] if t not in log]
+        failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
     failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
     return [f for f in failures if f], log, wall, virtual
 
@@ -333,7 +340,7 @@ def scrub(text):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--name", required=True, help="image name, for the report")
+    p.add_argument("--name", required=True, choices=sorted(EXTENSIONS), help="the image")
     p.add_argument("--emulator", required=True)
     p.add_argument("--board", required=True, help="tufty.yaml")
     p.add_argument("--uf2", required=True)
