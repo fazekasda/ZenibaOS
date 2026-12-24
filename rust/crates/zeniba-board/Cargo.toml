@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+cortex-m.workspace = true
 critical-section.workspace = true
 embassy-executor.workspace = true
 embassy-rp.workspace = true

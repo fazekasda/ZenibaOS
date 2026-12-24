@@ -6,9 +6,10 @@
 
 use core::panic::PanicInfo;
 
+use cortex_m_rt::{ExceptionFrame, exception};
 use embassy_executor::Spawner;
 use embassy_rp::binary_info::{self, EntryAddr};
-use zeniba_board::{clock, core1, log, psram};
+use zeniba_board::{clock, core1, log, psram, reset};
 
 /// What `picotool info` shows.
 // SAFETY: the section holds only binary info entries, which is what the linker
@@ -51,8 +52,22 @@ async fn core1_task() {
     log!("core 1: started");
 }
 
-// RS20 replaces this with a panic record and a fault page.
+// RS20 replaces these three with a panic record and a fault page. cortex-m-rt's
+// own fault handlers loop, which would leave one core stuck for good.
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    cortex_m::peripheral::SCB::sys_reset()
+    reset::chip()
+}
+
+// SAFETY: it does not return and uses nothing of the interrupted code.
+#[exception]
+unsafe fn HardFault(_frame: &ExceptionFrame) -> ! {
+    reset::chip()
+}
+
+/// Every other exception or interrupt that nothing handles.
+// SAFETY: as for `HardFault`.
+#[exception]
+unsafe fn DefaultHandler(_number: i16) -> ! {
+    reset::chip()
 }

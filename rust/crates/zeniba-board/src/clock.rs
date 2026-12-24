@@ -1,17 +1,26 @@
 //! System clock and core voltage.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embassy_rp::clocks::ClockConfig;
 use embassy_rp::{Peripherals, pac};
 
 use crate::config;
 
+/// Set by the first call of [`init`].
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 /// Raises the clock to [`config::SYS_HZ`] and hands out the peripherals.
 ///
-/// The first thing `main` does. Order: flash timing while the clock is still
-/// slow, then core voltage, then PLL and clock switch (the last two inside
-/// Embassy). Panics if called twice.
+/// The first thing `main` does, before core 1 starts. Order: flash timing while
+/// the clock is still slow, then core voltage, then PLL and clock switch (the
+/// last two inside Embassy). Panics if called twice.
 pub fn init() -> Peripherals {
-    set_flash_timing();
+    // A second call leaves the flash alone and panics inside Embassy. Core 1
+    // cannot be running at the first one: its peripheral comes from here.
+    if !STARTED.swap(true, Ordering::AcqRel) {
+        cortex_m::interrupt::free(|_| set_flash_timing());
+    }
 
     let mut clocks = ClockConfig::crystal(config::XOSC_HZ);
     if let Some(xosc) = &mut clocks.xosc {
@@ -26,21 +35,30 @@ pub fn init() -> Peripherals {
 ///
 /// The boot ROM chose the read command and a divider for a slower system clock.
 /// The command stays. Runs from SRAM, so that no instruction fetch is on the
-/// flash pins while the timing changes.
+/// flash pins while the timing changes. The caller has interrupts off, and
+/// core 1 has not been started.
 #[unsafe(link_section = ".data.ram_func")]
 #[inline(never)]
 fn set_flash_timing() {
     const FAST: u32 = config::SYS_HZ.div_ceil(config::FLASH_MAX_HZ);
     const SLOW: u32 = config::SYS_HZ.div_ceil(config::FLASH_SLOW_READ_MAX_HZ);
     const PLAIN_READ: u8 = 0x03;
+    /// Far longer than the QMI keeps the flash selected after a transfer.
+    const DESELECT_POLLS: u32 = 10_000;
     let divider = if pac::QMI.mem(0).rcmd().read().prefix() == PLAIN_READ {
         SLOW
     } else {
         FAST
     } as u8;
 
-    // As MicroPython's rp2 port: wait until the flash is deselected.
-    while !pac::IO_QSPI.gpio(1).status().read().outtopad() {}
+    // As MicroPython's rp2 port: wait until the flash is deselected. `gpio(3)`
+    // is GPIO_QSPI_SS_STATUS, offset 0x18: two USB PHY pins and SCLK come first
+    // on the RP2350. At the bound the timing is written all the same, because a
+    // raised clock with the old divider is certainly too fast for the flash.
+    let mut polls = DESELECT_POLLS;
+    while polls > 0 && !pac::IO_QSPI.gpio(3).status().read().outtopad() {
+        polls -= 1;
+    }
     pac::QMI.mem(0).timing().write(|w| {
         w.set_cooldown(1);
         w.set_rxdelay(divider);

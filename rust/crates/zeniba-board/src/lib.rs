@@ -9,3 +9,4 @@ pub mod config;
 pub mod core1;
 pub mod log;
 pub mod psram;
+pub mod reset;
