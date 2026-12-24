@@ -360,8 +360,7 @@
         tries++;
         status.textContent = "Try " + tries + " is not right. Look at the facts again, change your answer and check once more.";
       } else {
-        const code = function () { return solved(id, seed, answer, practice); };
-        const result = badge && !practice ? badge.solved(id, seed, answer, code) : code();
+        const result = badge && !practice ? badge.solved(id, seed, answer) : solved(id, seed, answer, practice);
         round.locks.forEach(function (node) { node.disabled = true; });
         check.hidden = true;
         status.textContent = badge && !practice ? "Right." : "Right. The code follows.";

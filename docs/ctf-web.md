@@ -13,7 +13,7 @@ Only `start` in Controls opens the network. The worker then goes through these s
 1. Claim the radio. This ends a connection to a saved network.
 2. Draw a new key and start the network with WPA2 on the channel from the [settings](ctf-settings.md).
 3. Look at `znet.info()` until it reports an access point that is up. A call that returned is no proof.
-4. Load the five files through the store. They stay in memory, about 63 KB.
+4. Load the five files through the store. They stay in memory, about 62 KB.
 5. Listen on port 80.
 6. Begin the game, open admissions and answer `start`.
 
@@ -120,10 +120,10 @@ curl -b ctf=$T -H "Origin: $B" -d '{"id": "lease", "seed": "d46b2c28", "answer":
 {"season": "hamburg-1", "open": true, "rows": [[1, "Ada", 10]], "messages": true}
 ```
 
-`POST /api/join` and `GET /api/me` have the ID, points, whether it is solved, and seed of each selected phone round:
+`POST /api/join` and `GET /api/me` have the ID, points, whether it is solved, and seed of each selected round that can be played, the [live rounds](ctf-live-rounds.md) included:
 
 ```json
-{"nick": "Ada", "points": 0, "ch": [["lease", 10, false, "d46b2c28"], ["cache", 15, false, "b22a1040"], ["route", 20, false, "652f86e1"]]}
+{"nick": "Ada", "points": 0, "ch": [["lease", 10, false, "d46b2c28"], ["cache", 10, false, "b22a1040"], ["route", 10, false, "652f86e1"], ["relay", 30, false, "5c0e9a44"], ["ranges", 30, false, "9d31f7b0"], ["zones", 30, false, "1a44c2de"]]}
 ```
 
 Without a session `GET /api/me` is `{"err": "sid"}`.
@@ -172,7 +172,7 @@ The firmware's HTTP server takes up to 64 KiB and holds 2 KiB of each body until
 `badge.html` loads the same [rounds](ctf-page.md) as the static site and adds `badge.js`:
 
 - the notice that nickname and points are public, with the advice to take a pseudonym
-- the nickname, the player's three rounds and points, and the leaderboard, which needs no session
+- the nickname, the player's rounds (all six if selected) and points, and the leaderboard, which needs no session
 - the right answer goes to the badge by itself, and the page says that it is saved only after the badge has said so
 - a note that this network has no internet
 - **Leave a message**, after the leaderboard, for players and visitors: a text field, an optional contact, a count of the UTF-8 bytes of each and a send button. It says before sending that the wearer keeps the message on the badge until they delete it, that it is stored as plain text, that the hotspot is shared, that the contact is optional and that no reply comes through the page. While messages are paused one line says so instead. The page learns that from the leaderboard, so **Refresh the leaderboard** updates it.
@@ -180,7 +180,7 @@ The firmware's HTTP server takes up to 64 KiB and holds 2 KiB of each body until
 
 The page draws the `sub` of a message and keeps it until the badge says that it has the message. Then it empties the form. If the text is changed before that, it is another message with another `sub`. What is typed stays when the view changes, and a reload forgets it.
 
-After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. For a round that is not the phone's own, the page shows the six buttons to press, as the static site does.
+After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. For a phone round that is not the phone's own, the page says that it gets no points and asks the player to join and open the round from their list. It shows no code, since the badge takes none in hotspot mode.
 
 A practice round exists in this copy only as an address, for example `http://192.168.4.1/#lease.0000000b`. In a hotspot game Citizen shows no round, so a phone gets its rounds from its own list on the page.
 

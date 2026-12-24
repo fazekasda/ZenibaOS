@@ -42,7 +42,7 @@ The drive is not the whole badge. Boot apps, preferences, scores and the PIN are
 
 The example game has the hotspot name `ParcelDesk-7` on channel 9, all six rounds and messages off. The three phone rounds give 10 points each and the three laptop rounds 30. [The phone example](ctf-phone.example.json) is the same file in phone mode, where you replace `site`. To change the name or channel, edit `apps/ctf/settings.json` ([ctf-settings.md](ctf-settings.md)).
 
-The `ctf` folder of `ctf-drive` has 20 files, 236,787 bytes in all: 19 files of the tree (236,357 bytes) and the example `settings.json` (430 bytes).
+The `ctf` folder of `ctf-drive` has 20 files, 236,693 bytes in all: 19 files of the tree (236,263 bytes) and the example `settings.json` (430 bytes).
 
 ## Set the PIN
 

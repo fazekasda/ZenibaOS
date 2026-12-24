@@ -8,10 +8,10 @@ A short list for the wearer. The full run is in [the rehearsal guide](ctf-rehear
 2. `apps/ctf/settings.json`: the event `season`, `mode`, `channel` and, for phone mode, your real `site`. It must not be a rehearsal season.
 3. Season: a new one, or **Reset season** if it has old test scores.
 4. **Settings**, **Boot apps**: as tested in [step 6](ctf-rehearsal.md#6-boot-with-citizen-and-the-ctf-worker), or `None`.
-5. Restart. Citizen's name card shows. CTF Controls (launcher, B then A) has no row that is not ready.
+5. Restart. With the slots of step 6, Citizen's name card shows; with `None`, the launcher does. CTF Controls (launcher, B then A) has no row that is not ready.
 6. Messages: PIN set, and `on` only if you want them.
-7. Hotspot: **Start game**, UP. Join with one phone, open the page, **Stop CTF**, start again. Phones must forget the old network, since the key is new.
-8. Phone mode: **Start game**. Open one round in Citizen and scan its code with a phone on mobile data.
+7. Hotspot: **Start game**, A, UP. Join with one phone, open the page, **Stop CTF**. Press HOME, B and A on CTF Controls and start again. Phones must forget the old network, since the key is new.
+8. Phone mode: **Start game**, A. Open one round in Citizen and scan its code with a phone on mobile data.
 9. You know where **Stop CTF** is: B on CTF Controls, then A. Stop at once if the NOC or anyone with a rule asks.
 10. Do not show the join screen to people who are not playing. It shows the key.
 
@@ -30,7 +30,7 @@ A short list for the wearer. The full run is in [the rehearsal guide](ctf-rehear
 | A phone does not stay connected | Choose to stay on the network without internet. Turn mobile data off if the page does not load. |
 | A phone asks for the old password | Forget the network and scan the new code |
 | A third player cannot join | Two players at once is the limit. End a finished session in Controls. |
-| A player lost their session | They join with the same nickname. Points stay. If it says `taken`, end that session first. |
+| A player lost their session | They join with the same nickname. Points stay. If the page says `Somebody plays with this nickname now`, end that session first. |
 
 ## Switch to phone mode
 
