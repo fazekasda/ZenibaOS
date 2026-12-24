@@ -43,9 +43,9 @@ import zlib
 import mkflash
 
 WIDTH, HEIGHT = 320, 240
-CLOCK_HZ = 150_000_000
+CLOCK_HZ = 250_000_000  # clk_sys of the badge and of the emulator, patch 0013
 # Virtual time, about three times what a good run needs, so that a failing run
-# ends early. A good first run is done after 5.3 s, the others after 2 s.
+# ends early. A good first run is done after 4.4 s, the others after 2.2 s.
 CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
 PIXEL_LIMIT = "4s"
 RUN_SECONDS = {"first": 16, "reset": 12, "second": 6, "recovery": 6, "save": 12, "boot": 60, "pair-save": 12, "pair-boot": 60}
