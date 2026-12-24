@@ -167,7 +167,9 @@ def open_state(wanted):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SimError("%s is in use by another run" % folder) from None
-        if os.listdir(folder) and (read_record(folder) or {}).get(MARKER) != 1:
+        # Leftovers of a killed write of ours may be all that a first run left.
+        others = any(not name.startswith(LEFTOVERS) for name in os.listdir(folder))
+        if others and (read_record(folder) or {}).get(MARKER) != 1:
             raise SimError("%s is not a state folder of this command: it is not empty, and it has no state.json"
                            " that this command wrote. Nothing in it was changed. Give an empty or new folder, or, if it"
                            " is a damaged state folder, remove it first; that discards the badge's data." % folder)
@@ -268,8 +270,7 @@ def prepare(folder, uf2, apps, apps_given, fresh, layout):
     parts, defs = mkflash.read_layout(layout)
     with open(uf2, "rb") as f:
         firmware = sha256(f.read())
-    # What is true whatever the flash file holds. It is the record while the
-    # file is replaced: then the next run writes the firmware again.
+    # What is true before there is a flash file.
     unknown = {MARKER: 1, "layout": [list(p) for p in parts]}
     new = dict(unknown, firmware=firmware, apps=apps_digest(apps))
     record = read_record(folder)
@@ -284,11 +285,14 @@ def prepare(folder, uf2, apps, apps_given, fresh, layout):
         built = os.path.join(folder, ".mkflash-new")
         try:
             mkflash.build(uf2, built, apps=apps, layout=layout)
-            write_record(folder, unknown)
+            # The old file goes before the record changes, so that the record
+            # never describes another file than the one in place. A run that is
+            # interrupted here leaves no file, and the next one builds it.
+            remove(flash)
+            write_record(folder, new)
             os.replace(built, flash)
         finally:
             remove(built)
-        write_record(folder, new)
         say("%s: made a new flash file" % PROGRAM)
         return
     if len(old) != defs["ZF_FLASH_BYTES"] or record.get("layout") != new["layout"]:

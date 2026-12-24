@@ -151,6 +151,15 @@ class Folders(Sim):
                 badgesim.open_state(os.path.join(self.dir, "project"))
             self.assertEqual((self.read(record), self.read(mine)), (text, b"mine"))
 
+    def test_a_folder_with_only_our_leftovers_is_taken(self):
+        # A kill during the very first write of state.json leaves only this.
+        self.write("state/.mkflash-x1y2", b"{")
+        self.open(self.state)
+        self.write("other/.mkflash-x1y2", b"{")
+        self.write("other/thesis.txt", b"")
+        with self.assertRaisesRegex(badgesim.SimError, "not a state folder"):
+            badgesim.open_state(os.path.join(self.dir, "other"))
+
     def test_new_and_used_folders(self):
         folder = self.open(self.state)
         self.assertEqual(os.listdir(folder), [])
@@ -269,6 +278,39 @@ class Replacing(Sim):
                 self.prepare(image=self.newer, fresh=True)
         self.assertEqual((self.flash(), self.record()), (marked, record))
         self.assertEqual(sorted(os.listdir(self.state)), ["flash.bin", "state.json"])
+
+    def interrupted(self, step, **kwargs):
+        """Prepares with a KeyboardInterrupt in place of one step: the last
+        record write or the rename of the new flash file."""
+        write, replace = badgesim.write_record, os.replace
+        flash = os.path.join(self.state, "flash.bin")
+
+        def write_or_die(folder, record):
+            if step == "record" and "apps" in record:
+                raise KeyboardInterrupt
+            write(folder, record)
+
+        def replace_or_die(source, target):
+            if step == "rename" and target == flash:
+                raise KeyboardInterrupt
+            replace(source, target)
+
+        with mock.patch.object(badgesim, "write_record", write_or_die), mock.patch.object(os, "replace", replace_or_die):
+            with self.assertRaises(KeyboardInterrupt):
+                self.prepare(**kwargs)
+
+    def test_interrupted_new_flash_file(self):
+        self.write("other/clock/main.py", b"print('two')\n")
+        other = os.path.join(self.dir, "other")
+        flash = os.path.join(self.state, "flash.bin")
+        for step in ("record", "rename"):
+            self.interrupted(step, image=self.newer, apps=other, fresh=True)
+            # No record beside a file that it was not written for.
+            self.assertFalse(os.path.exists(flash))
+            self.prepare(image=self.newer, apps=other, given=True)
+            self.assertEqual(self.record()["apps"], badgesim.apps_digest(other))
+            self.prepare(image=self.newer, apps=other, given=True)
+            self.assertIn("kept the flash file", self.out.getvalue())
 
     def test_on_disk_before_the_rename(self):
         calls = []
