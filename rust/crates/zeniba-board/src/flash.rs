@@ -107,14 +107,13 @@ impl Flash {
         Self(Driver::new_blocking(flash))
     }
 
-    /// Erases whole sectors. Core 0 only, from thread mode.
+    /// Erases whole sectors. Core 0 only.
     pub fn erase(&mut self, part: Partition, offset: u32, len: u32) -> Result<(), Error> {
         let at = part.locate(offset, len, SECTOR).ok_or(Error::Range)?;
         self.run(|driver| driver.blocking_erase(at, at + len))
     }
 
-    /// Programs whole erased pages from a buffer in SRAM. Core 0 only, from
-    /// thread mode.
+    /// Programs whole erased pages from a buffer in SRAM. Core 0 only.
     pub fn program(&mut self, part: Partition, offset: u32, data: &[u8]) -> Result<(), Error> {
         let len = u32::try_from(data.len()).map_err(|_| Error::Range)?;
         let at = part.locate(offset, len, PAGE).ok_or(Error::Range)?;
