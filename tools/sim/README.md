@@ -331,14 +331,14 @@ Limits:
 - The terminal has no modem lines. The badge sees a host with DTR set from the
   start, whether or not a program has the port open.
 - Speed depends on the emulator, not on USB. Measured on an i7-12700H on 24
-  December 2026, with the V1 candidate:
+  December 2026, with the V1 candidate, the clock at 250 MHz and patch 0014:
 
   | 1 MiB | Time | Rate |
   | --- | --- | --- |
-  | `sys.stdout` to the host | 3.3 s | 322 kB/s |
+  | `sys.stdout` to the host | 3.3 s | 321 kB/s |
   | `sys.stdin` to the badge | 34 s | 31 kB/s |
-  | `mpremote cp` to `/system` | 152 s | 6.9 kB/s |
-  | `mpremote cp` from `/system` | 109 s | 9.6 kB/s |
+  | `mpremote cp` to `/system` | 149 s | 7.0 kB/s |
+  | `mpremote cp` from `/system` | 99 s | 11 kB/s |
 
   The private volume at `/` is too small for 1 MiB.
 - The relay looks every 20 ms whether a program has the port open. A program
@@ -359,6 +359,52 @@ reader. It takes about 1 minute on a desktop PC. For the 1 MiB
 figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
 `--sandbox "$(command -v bwrap)" --size 1048576 --cp-size 1048576
 --cp-target /system/usbcheck.bin`.
+
+## USB host socket
+
+`-usb-host-fd N` replaces the emulator's built-in USB host (patches 0014 and
+0015). A program outside the sandbox then drives the badge's USB controller
+over an inherited `SOCK_STREAM` socket. It submits transfers, as a Linux kernel
+does with URBs, and gets the result of each. The USB/IP server of task E11 is
+meant to be that program; `nix run .#sim` does not use the flag yet. The
+message format is in the comment at the top of `internal/devices/usbhost.go`.
+
+The program does everything a host does above the packets: `SET_ADDRESS`,
+`SET_CONFIGURATION`, the descriptors, the serial line state and the drive's
+SCSI commands. The emulator only resets the bus when a device attaches.
+
+Measured on an i7-12700H on 24 December 2026 with the V1 candidate and
+`-realtime`, in three hand runs, as wall time at the program:
+
+| | Time |
+| --- | --- |
+| The first control transfer after an attach: boot, disk-mode boot, boot after eject | 3.2 to 3.8 s |
+| Later control transfers at the launcher (median, longest) | 0.6 ms, 1.3 ms |
+| Control transfers while the drive is written (median, longest) | 50 ms, 65 ms |
+| Write of 4 KiB to the drive | 25 ms |
+| Write of 120 KiB to the drive | 0.70 to 0.80 s |
+| Read of 120 KiB from the drive | 0.09 s |
+
+Linux ends a control transfer after 5 s. The firmware enables the pull-up long
+before it first services USB, so send the first request with no such limit,
+and only then give the device to a kernel. A slower or busier computer makes
+all of these longer. The write times say nothing about a badge: the emulator's
+flash does not take the time of the real one.
+
+Limits:
+
+- No `-usb-serial-fd`, `-input`, `-input-file`, `-stdin`, MCP, USB HID, USB
+  MIDI, USB serial over TCP, snapshots or `send` steps in a script. They need
+  the built-in host, and the emulator refuses them.
+- Data toggles are not checked, and there is no suspend, resume or remote
+  wakeup. A firmware that gets these wrong passes here.
+- The socket is read only while a device is attached. A program treats every
+  open transfer as gone when the device detaches.
+- The program must read while it writes. While it does not read, virtual time
+  stops, as for [USB serial](#usb-serial).
+- The fused scanline engine has no test with this host. The Tufty board does
+  not reach it: it needs an RGB display with a data-enable signal, and the V1
+  candidate engaged it 0 times in 25 virtual seconds.
 
 ## Refresh a patch
 
