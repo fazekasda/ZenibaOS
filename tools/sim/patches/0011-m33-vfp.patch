@@ -1,18 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Thu, 24 Dec 2026 16:58:11 +0100
-Subject: [PATCH] m33: run the FPv5 instructions that our images use, and
- run them right
+Subject: [PATCH] m33: run the FPv5 instructions that our images use, and run
+ them right
 
 Five groups halted the core: VMAXNM and VMINNM, VNMUL, VCMPE with #0.0,
 VCVT with fixed point, and VCVTA, VCVTN, VCVTP and VCVTM.
 
-Three others ran and gave wrong results:
+Four others ran and gave wrong results:
 
 - VMOV.F32 with an immediate negated every constant whose exponent bit 6
   is set, so #1.0 loaded -1.0.
 - VFNMA and VFNMS were swapped. A test asserted the swapped results.
 - VFMA, VFMS, VFNMA and VFNMS rounded twice and could be one unit off.
+- VNMLA and VNMLS negated the sum, so an exact cancellation gave -0.
 
 VMAXNM and VMINNM follow FPMaxNum and FPMinNum of the Armv8-M manual: a
 quiet NaN loses against a number, a signalling NaN gives a quiet NaN and
@@ -21,16 +22,16 @@ sets IOC, +0 is above -0, and FPSCR.DN and FZ apply.
 Tests: exact cases, and random operands against references that work on bit
 patterns or with math/big. The other decoder tests follow the new forms.
 ---
- internal/m33/vfp.go             | 200 ++++++++++++++++++++++++++++--
- internal/m33/vfp_images_test.go | 212 ++++++++++++++++++++++++++++++++
- internal/m33/vfp_minmax_test.go | 206 +++++++++++++++++++++++++++++++
- internal/m33/vfp_test.go        |  16 ++-
- 4 files changed, 618 insertions(+), 16 deletions(-)
+ internal/m33/vfp.go             | 208 +++++++++++++++++++++++--
+ internal/m33/vfp_images_test.go | 260 ++++++++++++++++++++++++++++++++
+ internal/m33/vfp_minmax_test.go | 206 +++++++++++++++++++++++++
+ internal/m33/vfp_test.go        |  16 +-
+ 4 files changed, 670 insertions(+), 20 deletions(-)
  create mode 100644 internal/m33/vfp_images_test.go
  create mode 100644 internal/m33/vfp_minmax_test.go
 
 diff --git a/internal/m33/vfp.go b/internal/m33/vfp.go
-index 5899b8f..33b91c8 100644
+index 5899b8f..e79f01d 100644
 --- a/internal/m33/vfp.go
 +++ b/internal/m33/vfp.go
 @@ -25,6 +25,9 @@ const (
@@ -53,6 +54,22 @@ index 5899b8f..33b91c8 100644
  	case h1n == 0xEE80 && h2n == 0x0A00:
  		c.vfpSetS(sd, c.vfpDiv(c.vfpS(sn), c.vfpS(sm)))
  		return
+@@ -98,11 +104,11 @@ func (c *CPU) vfpExecute(hw1, hw2 uint16) {
+ 	case h1n == 0xEE00 && h2n == 0x0A40: // VMLS (chained)
+ 		c.vfpSetS(sd, c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, false))
+ 		return
+-	case h1n == 0xEE10 && h2n == 0x0A40: // VNMLA: -(Sd + Sn*Sm)
+-		c.vfpSetS(sd, -c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, false))
++	case h1n == 0xEE10 && h2n == 0x0A40: // VNMLA: -Sd - Sn*Sm
++		c.vfpSetS(sd, c.vfpFMA(-c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, false))
+ 		return
+-	case h1n == 0xEE10 && h2n == 0x0A00: // VNMLS: -(Sd - Sn*Sm)
+-		c.vfpSetS(sd, -c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, false))
++	case h1n == 0xEE10 && h2n == 0x0A00: // VNMLS: -Sd + Sn*Sm
++		c.vfpSetS(sd, c.vfpFMA(-c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, false))
+ 		return
+ 	case h1n == 0xEEA0 && h2n == 0x0A00: // VFMA (fused)
+ 		c.vfpSetS(sd, c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, true))
 @@ -110,11 +116,11 @@ func (c *CPU) vfpExecute(hw1, hw2 uint16) {
  	case h1n == 0xEEA0 && h2n == 0x0A40: // VFMS (fused)
  		c.vfpSetS(sd, c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, true))
@@ -295,10 +312,10 @@ index 5899b8f..33b91c8 100644
  	} else {
 diff --git a/internal/m33/vfp_images_test.go b/internal/m33/vfp_images_test.go
 new file mode 100644
-index 0000000..be05fb7
+index 0000000..2569692
 --- /dev/null
 +++ b/internal/m33/vfp_images_test.go
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,260 @@
 +package m33
 +
 +import (
@@ -509,6 +526,54 @@ index 0000000..be05fb7
 +	}
 +	if ties == 0 {
 +		t.Fatal("no case where rounding twice differs: the test does not test it")
++	}
++}
++
++// VNMLA and VNMLS negate before they add, so that an exact cancellation gives
++// +0. Negating the sum would give -0.
++func TestVFPNegatedChainedZeroSign(t *testing.T) {
++	one, minus := math.Float32bits(1), math.Float32bits(-1)
++	for _, tc := range []struct {
++		name   string
++		hw2    uint16
++		sm     uint32
++		result uint32
++	}{
++		{"vnmla -1 - 1*-1", 0x0A41, minus, 0},
++		{"vnmls -1 + 1*1", 0x0A01, one, 0},
++		{"vnmla -1 - 1*1", 0x0A41, one, math.Float32bits(-2)},
++		{"vnmls -1 + 1*-1", 0x0A01, minus, math.Float32bits(-2)},
++	} {
++		cpu := run3(one, one, tc.sm, 0xEE10, tc.hw2)
++		if cpu.Halted || cpu.S[0] != tc.result {
++			t.Errorf("%s = %#08x, want %#08x", tc.name, cpu.S[0], tc.result)
++		}
++	}
++}
++
++// With FPSCR.FZ the conversions to integers read a denormal as zero: the
++// result is exact and IDC is set.
++func TestVFPConvertFlushToZero(t *testing.T) {
++	const denormal = 1
++	for _, tc := range []struct {
++		name     string
++		hw1, hw2 uint16
++	}{
++		{"vcvt.s32.f32 #30", 0xEEBE, 0x0AC1},
++		{"vcvt.u32.f32 #30", 0xEEBF, 0x0AC1},
++		{"vcvta.s32.f32", 0xFEBC, 0x0AC0},
++		{"vcvtn.s32.f32", 0xFEBD, 0x0AC0},
++		{"vcvtp.s32.f32", 0xFEBE, 0x0AC0},
++		{"vcvtm.s32.f32", 0xFEBF, 0x0AC0},
++	} {
++		for _, sign := range []uint32{0, 0x80000000} {
++			cpu := New(newTestBus())
++			cpu.S[0], cpu.FPSCR = sign|denormal, fpscrFZ
++			cpu.exec32Coproc(tc.hw1, tc.hw2)
++			if cpu.Halted || cpu.S[0] != 0 || cpu.FPSCR != fpscrFZ|fpscrIDC {
++				t.Errorf("%s of %#08x: %#08x, FPSCR %#08x", tc.name, sign|denormal, cpu.S[0], cpu.FPSCR)
++			}
++		}
 +	}
 +}
 diff --git a/internal/m33/vfp_minmax_test.go b/internal/m33/vfp_minmax_test.go

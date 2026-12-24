@@ -7,7 +7,7 @@ of which fixes or adds something the firmware depends on and has a test. One of
 them calculates PWM counters, so that the backlight PWM no longer stops the
 emulator from skipping idle time. No firmware image depends on the emulator.
 
-One patch adds the FPv5 instructions that the images use and fixes three that
+One patch adds the FPv5 instructions that the images use and fixes some that
 gave wrong results. A chip reset restarts the cycle counter, as on the badge.
 Scripts, the summary, `-snapshot-at`, `-touch-at` and the RTC count from the
 start of the run, so a wait or a held button goes on over a restart.
@@ -225,8 +225,11 @@ What it does not cover:
 - Radio and USB behaviour. The check uses USB serial only to reach the Python
   prompt.
 - The real boot ROM, flashing, power, battery and the backlight.
-- Float corner cases. Compared with QEMU, some `.F32` instructions give other
-  NaN payloads and signs, and some set other FPSCR exception flags.
+- Float corner cases. Some `.F32` values and FPSCR flags differ from an M33:
+  NaN payloads and signs, and some exception flags. Arithmetic, `VNMUL`
+  included, ignores FPSCR.FZ and the rounding mode. `VCVT.F32.S32` and `.U32`
+  ignore the rounding mode. Our three images have no instruction that writes
+  FPSCR, so they run with the reset values.
 - Screens other than those above. The buttons pressed are A, B, C, UP, DOWN and
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.
