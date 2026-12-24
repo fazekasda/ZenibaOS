@@ -63,4 +63,8 @@ kinds! {
     Handle = 11 => Layout::Raw,
     /// A `Values` or `Tuple` block that is still being written.
     Filling = 12 => Layout::Filling,
+    /// A function of a module: see `code`.
+    Code = 13 => Layout::Values { prefix: 9 },
+    /// What all functions of a module share: see `code`.
+    ModuleContext = 14 => Layout::Values { prefix: 0 },
 }
