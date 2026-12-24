@@ -1618,10 +1618,10 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
 CTF_PINS = {
-    "firmware_use": 1666656,
-    "free": 430496,
-    "static_sram": 368364,
-    "gc_heap": 129296,
+    "firmware_use": 1669008,
+    "free": 428144,
+    "static_sram": 368376,
+    "gc_heap": 129284,
     "http_static": 43889,
     "transport_static": 3668,
 }
