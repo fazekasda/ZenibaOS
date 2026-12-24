@@ -8,23 +8,24 @@ time is not skipped. -stop-on-signal ends the run on SIGINT or SIGTERM
 and writes flash and the picture. -lcd-png-every also writes the picture
 during the run.
 
-Flash and the picture at exit are now written to a temporary file and
-renamed, so neither is ever half written. That needs write access to the
-folder.
+In such a live run, flash and the picture are written to a temporary file
+and renamed, so neither is ever half written. That needs write access to
+the folder. A last save of flash that fails ends the run with code 7.
+Without the flags nothing changes.
 ---
- cmd/rp2350sim/live.go      | 109 +++++++++++++++++++++++++++++++++
- cmd/rp2350sim/live_test.go | 119 +++++++++++++++++++++++++++++++++++++
- cmd/rp2350sim/main.go      |  29 ++++++++-
- 3 files changed, 254 insertions(+), 3 deletions(-)
+ cmd/rp2350sim/live.go      | 110 +++++++++++++++++++++
+ cmd/rp2350sim/live_test.go | 192 +++++++++++++++++++++++++++++++++++++
+ cmd/rp2350sim/main.go      |  46 ++++++++-
+ 3 files changed, 345 insertions(+), 3 deletions(-)
  create mode 100644 cmd/rp2350sim/live.go
  create mode 100644 cmd/rp2350sim/live_test.go
 
 diff --git a/cmd/rp2350sim/live.go b/cmd/rp2350sim/live.go
 new file mode 100644
-index 000000000000..4618b7881cb3
+index 000000000000..80516edea8d8
 --- /dev/null
 +++ b/cmd/rp2350sim/live.go
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +package main
 +
 +// Support for running a badge by hand: -realtime, -stop-on-signal and
@@ -34,9 +35,11 @@ index 000000000000..4618b7881cb3
 +	"bytes"
 +	"image/png"
 +	"io/fs"
++	"math/rand/v2"
 +	"os"
 +	"os/signal"
 +	"path/filepath"
++	"strconv"
 +	"sync/atomic"
 +	"syscall"
 +	"time"
@@ -85,21 +88,20 @@ index 000000000000..4618b7881cb3
 +// path never holds part of the data. Something at path that is not a plain
 +// file, such as /dev/null, is written in place.
 +func writeFileAtomic(path string, data []byte) error {
-+	mode := fs.FileMode(0o644)
-+	if info, err := os.Stat(path); err == nil {
-+		if !info.Mode().IsRegular() {
-+			return os.WriteFile(path, data, mode)
-+		}
-+		mode = info.Mode().Perm()
++	info, serr := os.Stat(path)
++	if serr == nil && !info.Mode().IsRegular() {
++		return os.WriteFile(path, data, 0o644)
 +	}
-+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
++	// Not os.CreateTemp: a new file gets the mode the umask allows.
++	name := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"-"+strconv.FormatUint(rand.Uint64(), 36))
++	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fs.FileMode(0o644))
 +	if err != nil {
 +		return err
 +	}
 +	defer func() { _ = os.Remove(f.Name()) }() // fails after the rename
 +	_, err = f.Write(data)
-+	if err == nil {
-+		err = f.Chmod(mode)
++	if err == nil && serr == nil {
++		err = f.Chmod(info.Mode().Perm()) // keep the mode of the old file
 +	}
 +	if err == nil {
 +		err = f.Sync()
@@ -136,15 +138,18 @@ index 000000000000..4618b7881cb3
 +}
 diff --git a/cmd/rp2350sim/live_test.go b/cmd/rp2350sim/live_test.go
 new file mode 100644
-index 000000000000..59d7f30ebf93
+index 000000000000..e026cdf951be
 --- /dev/null
 +++ b/cmd/rp2350sim/live_test.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,192 @@
++//go:build unix
++
 +package main
 +
 +import (
 +	"bytes"
 +	"encoding/binary"
++	"errors"
 +	"os"
 +	"os/exec"
 +	"path/filepath"
@@ -203,26 +208,89 @@ index 000000000000..59d7f30ebf93
 +	if err := writeFileAtomic(os.DevNull, []byte("x")); err != nil {
 +		t.Fatal(err)
 +	}
++	defer syscall.Umask(syscall.Umask(0o077))
++	fresh := filepath.Join(dir, "new")
++	if err := writeFileAtomic(fresh, []byte("x")); err != nil {
++		t.Fatal(err)
++	}
++	if info, err := os.Stat(fresh); err != nil || info.Mode().Perm() != 0o600 {
++		t.Fatalf("new file under umask 077: %v %v", info.Mode(), err)
++	}
 +}
 +
-+// A run by hand: SIGINT and SIGTERM end it, flash is written, and the emulated
-+// clock is not ahead of the wall clock.
-+func TestCLILiveRun(t *testing.T) {
++// idleFirmware writes a firmware that only sleeps and returns its path.
++func idleFirmware(t *testing.T, dir string) string {
 +	fw := make([]byte, 512)
 +	binary.LittleEndian.PutUint32(fw[0:4], rp2350.SRAMBase+0x1000)
 +	binary.LittleEndian.PutUint32(fw[4:8], rp2350.FlashBase+0x101)
 +	binary.LittleEndian.PutUint16(fw[0x100:0x102], 0xBF30) // wfi: idle, so faster than real time
 +	binary.LittleEndian.PutUint16(fw[0x102:0x104], 0xE7FD) // b back to wfi
++	path := filepath.Join(dir, "idle.bin")
++	if err := os.WriteFile(path, fw, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++// emulator runs main in a process of its own.
++func emulator(args ...string) *exec.Cmd {
++	cmd := exec.Command(os.Args[0], append(args, "-log-format", "text")...)
++	cmd.Env = append(os.Environ(), "RP2350SIM_GDB_TEST_HELPER=1")
++	return cmd
++}
++
++// Without the flags of a live run, files are written as before: through a
++// symlink, and a failed save does not change the exit code.
++func TestCLIScriptedRunKeepsOldWrites(t *testing.T) {
++	dir := t.TempDir()
++	target, link := filepath.Join(dir, "target"), filepath.Join(dir, "link")
++	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, link); err != nil {
++		t.Fatal(err)
++	}
++	fw := idleFirmware(t, dir)
++	for _, out := range []string{link, filepath.Join(dir, "no", "such", "folder")} {
++		if b, err := emulator("-fw", fw, "-seconds", "0.01", "-flash-out", out).CombinedOutput(); err != nil {
++			t.Fatalf("%s: %v\n%s", out, err, b)
++		}
++	}
++	info, err := os.Lstat(link)
++	data, rerr := os.ReadFile(target)
++	if err != nil || rerr != nil || info.Mode()&os.ModeSymlink == 0 || len(data) <= 3 {
++		t.Fatalf("symlink %v, target %d bytes, %v %v", info.Mode(), len(data), err, rerr)
++	}
++}
++
++// -stop-on-signal: a last save that fails is an error.
++func TestCLILiveRunFailedSave(t *testing.T) {
++	dir := t.TempDir()
++	b, err := emulator("-fw", idleFirmware(t, dir), "-seconds", "0.01", "-stop-on-signal",
++		"-flash-out", filepath.Join(dir, "no", "such", "folder")).CombinedOutput()
++	var exit *exec.ExitError
++	if !errors.As(err, &exit) || exit.ExitCode() != 7 {
++		t.Fatalf("%v, want exit code 7\n%s", err, b)
++	}
++}
++
++// A run by hand: SIGINT and SIGTERM end it, the picture is written while it
++// runs, flash is replaced, and the emulated clock is not ahead of the wall clock.
++func TestCLILiveRun(t *testing.T) {
 +	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 +		dir := t.TempDir()
-+		fwPath := filepath.Join(dir, "loop.bin")
-+		if err := os.WriteFile(fwPath, fw, 0o644); err != nil {
++		flashPath, oldPath := filepath.Join(dir, "flash.bin"), filepath.Join(dir, "old")
++		if err := os.WriteFile(flashPath, []byte("old"), 0o644); err != nil {
 +			t.Fatal(err)
 +		}
-+		flashPath := filepath.Join(dir, "flash.bin")
-+		cmd := exec.Command(os.Args[0], "-fw", fwPath, "-seconds", "1000", "-hang-cycles", "0",
-+			"-realtime", "-stop-on-signal", "-flash-out", flashPath, "-log-format", "text")
-+		cmd.Env = append(os.Environ(), "RP2350SIM_GDB_TEST_HELPER=1")
++		// A second name of the old file: a save in place would change it.
++		if err := os.Link(flashPath, oldPath); err != nil {
++			t.Fatal(err)
++		}
++		pngPath := filepath.Join(dir, "screen.png")
++		cmd := emulator("-fw", idleFirmware(t, dir), "-seconds", "1000", "-hang-cycles", "0",
++			"-realtime", "-stop-on-signal", "-flash-out", flashPath,
++			"-lcd", "-lcd-png", pngPath, "-lcd-png-every", "100ms")
 +		var stderr bytes.Buffer
 +		cmd.Stderr = &stderr
 +		start := time.Now()
@@ -230,6 +298,10 @@ index 000000000000..59d7f30ebf93
 +			t.Fatal(err)
 +		}
 +		time.Sleep(time.Second)
++		if _, err := os.Stat(pngPath); err != nil {
++			_ = cmd.Process.Kill()
++			t.Fatalf("no picture during the run: %v", err)
++		}
 +		if err := cmd.Process.Signal(sig); err != nil {
 +			t.Fatal(err)
 +		}
@@ -245,8 +317,11 @@ index 000000000000..59d7f30ebf93
 +			t.Fatalf("%v did not end the run", sig)
 +		}
 +		wall := time.Since(start).Seconds()
-+		if info, err := os.Stat(flashPath); err != nil || info.Size() == 0 {
++		if info, err := os.Stat(flashPath); err != nil || info.Size() <= 3 {
 +			t.Fatalf("%v: no flash written: %v\n%s", sig, err, stderr.String())
++		}
++		if old, err := os.ReadFile(oldPath); err != nil || string(old) != "old" {
++			t.Fatalf("%v: flash written in place: %d bytes, %v", sig, len(old), err)
 +		}
 +		var virtual string
 +		for _, field := range strings.Fields(stderr.String()) {
@@ -260,7 +335,7 @@ index 000000000000..59d7f30ebf93
 +	}
 +}
 diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
-index 3022bab19788..d916fe0a6e5e 100644
+index 3022bab19788..ed5913bd6241 100644
 --- a/cmd/rp2350sim/main.go
 +++ b/cmd/rp2350sim/main.go
 @@ -331,6 +331,9 @@ func main() {
@@ -287,16 +362,31 @@ index 3022bab19788..d916fe0a6e5e 100644
  	if *mcpStdio && *mcpHTTP != "" {
  		fmt.Fprintln(os.Stderr, "-mcp-stdio and -mcp-http are mutually exclusive")
  		exit(2)
-@@ -1059,7 +1069,7 @@ func main() {
+@@ -1047,6 +1057,7 @@ func main() {
+ 		flashPath = *flashIn
+ 	}
+ 	savedWrites := ^uint64(0)
++	saveFailed := false // the last attempt to save flash
+ 	saveFlash := func() {
+ 		if flashPath == "" {
+ 			return
+@@ -1059,7 +1070,14 @@ func main() {
  		}
  		data := c.FlashCopy()
  		debugMu.Unlock()
 -		if err := os.WriteFile(flashPath, data, 0o644); err != nil {
-+		if err := writeFileAtomic(flashPath, data); err != nil {
++		var err error
++		if *stopSignals {
++			err = writeFileAtomic(flashPath, data)
++		} else {
++			err = os.WriteFile(flashPath, data, 0o644)
++		}
++		saveFailed = err != nil
++		if err != nil {
  			log.Error("flash save", slog.String("path", flashPath), slog.Any("err", err))
  			return
  		}
-@@ -2117,6 +2127,7 @@ func main() {
+@@ -2117,6 +2135,7 @@ func main() {
  	}
  	start := time.Now()
  	timedOut := false
@@ -304,7 +394,7 @@ index 3022bab19788..d916fe0a6e5e 100644
  	if *sampleN == 0 {
  		runCycles := uint64(*steps)
  		if *secs > 0 {
-@@ -2149,7 +2160,9 @@ func main() {
+@@ -2149,7 +2168,9 @@ func main() {
  			}
  			queueConsole(inputData)
  		}
@@ -315,7 +405,7 @@ index 3022bab19788..d916fe0a6e5e 100644
  			if *stopExpect && expects.all {
  				break
  			}
-@@ -2200,6 +2213,15 @@ func main() {
+@@ -2200,6 +2221,15 @@ func main() {
  			if *stdinFlag {
  				drainStdin()
  			}
@@ -331,13 +421,29 @@ index 3022bab19788..d916fe0a6e5e 100644
  			if stopped && done == 0 {
  				// The GDB client is in control; poll cheaply instead of
  				// spinning the interpreter while it is stopped.
-@@ -2485,7 +2507,8 @@ func main() {
+@@ -2328,6 +2358,9 @@ func main() {
+ 	case halted && !*allowHalt:
+ 		exitCode = 3
+ 	}
++	if saveFailed && *stopSignals {
++		exitCode = 7 // whoever runs the badge by hand must learn of this
++	}
+ 	if scriptFailed != "" {
+ 		log.Error("scenario failed",
+ 			slog.String("name", scriptName),
+@@ -2485,7 +2518,14 @@ func main() {
  		}
  	}
  	if lcd != nil && *lcdPNG != "" {
 -		if err := lcd.WritePNG(*lcdPNG); err != nil {
-+		view.last = nil // write at exit even if unchanged
-+		if err := view.write(lcd); err != nil {
++		var err error
++		if *stopSignals || *lcdPNGEvery > 0 {
++			view.last = nil // write at exit even if unchanged
++			err = view.write(lcd)
++		} else {
++			err = lcd.WritePNG(*lcdPNG)
++		}
++		if err != nil {
  			log.Error("lcd png", slog.String("path", *lcdPNG), slog.Any("err", err))
  		}
  	}
