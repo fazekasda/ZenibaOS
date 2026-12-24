@@ -4338,7 +4338,7 @@ PYDUP
       ! grep -q '^FAIL ' test-log
       for c in design_example method_path_headers_and_body replies_head_and_bodyless \
         malformed_request concurrency_and_transient stale_generations_and_peer_close \
-        server_close_frees_peers arguments_and_lifecycle keep_alive_and_pipelining \
+        reply_headers server_close_frees_peers arguments_and_lifecycle keep_alive_and_pipelining \
         streamed_close_and_finalisers body_size_and_413 events_overflow_and_resignal \
         cross_core_interleave teardown_lifecycle peer_slot_reuse transport_reentry \
         body_backpressure_and_chunked lock_coverage listener_close_overflow \
@@ -4348,7 +4348,7 @@ PYDUP
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
       grep -qx 'http server: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 40
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 42
       test "$(tail -n 1 test-log)" = "http server host tests: ok"
     '';
     installPhase = ''

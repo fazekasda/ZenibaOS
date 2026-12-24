@@ -907,4 +907,46 @@ mod tests {
             assert_eq!(o.finish(), Ok(End::Close));
         }
     }
+
+    /// The limits of `Request.reply(headers=...)`: 8 pairs and 512 bytes of
+    /// names and values, with the longest reason and Content-Type, fit a head.
+    #[test]
+    fn largest_app_head_fits() {
+        let kind = "k".repeat(MAX_VALUE);
+        let value = "v".repeat(63);
+        let headers = [("n", value.as_str()); 8];
+        assert_eq!(headers.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>(), 512);
+        for status in 200..=599 {
+            let bodyless = matches!(status, 204 | 205 | 304);
+            let r = Reply {
+                status,
+                method: Method::Get,
+                content_type: Some(&kind),
+                headers: &headers,
+                body: if bodyless {
+                    Body::None
+                } else {
+                    Body::Declared(u32::MAX)
+                },
+                keep_alive: false,
+                request_close: false,
+            };
+            let n = head(&r).unwrap().0.len();
+            assert!(n <= MAX_HEAD, "{status}: {n}");
+        }
+    }
+
+    #[test]
+    fn range_reply_headers() {
+        let headers = [("Content-Range", "bytes */3200"), ("ETag", "\"a\"")];
+        let r = Reply {
+            headers: &headers,
+            ..reply(416, Body::None)
+        };
+        assert_eq!(
+            text(&r),
+            "HTTP/1.1 416 \r\nContent-Range: bytes */3200\r\nETag: \"a\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
 }

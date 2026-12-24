@@ -25,6 +25,10 @@ OUT = 4
 PLACES = 5
 STEP = 512
 ONE_SHOT = 1024
+MAX_HEADERS, MAX_HEADER_BYTES, MAX_NAME, MAX_VALUE = 8, 512, 64, 256
+RESERVED = ("content-length", "transfer-encoding", "connection", "keep-alive",
+            "proxy-connection", "te", "trailer", "upgrade", "content-type")
+TOKEN = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 BODY = 2048
 
 
@@ -76,6 +80,7 @@ class Client:
         self.pace = pace  # bytes of the body for each step, None for all
         self.takes = True  # reads what comes
         self.status = self.kind = None
+        self.sent_headers = []  # of the reply, as (name, value) pairs
         self.data = b""
         self.length = None
         self.closed = False  # by the badge
@@ -89,6 +94,35 @@ class Client:
 
     def leave(self):
         self.closed = True
+
+
+def _pairs(headers):
+    """The headers of reply() as a list of pairs, with the binding's errors."""
+    if type(headers) not in (tuple, list):
+        raise TypeError("headers must be a tuple or list")
+    if len(headers) > MAX_HEADERS:
+        raise ValueError("too many headers")
+    out, size = [], 0
+    for pair in headers:
+        if type(pair) not in (tuple, list):
+            raise TypeError("header must be a (name, value) pair")
+        if len(pair) != 2:
+            raise ValueError("header must be a (name, value) pair")
+        name, value = pair
+        if type(name) is not str or type(value) is not str:
+            raise TypeError("header name and value must be str")
+        size += len(name.encode()) + len(value.encode())
+        if size > MAX_HEADER_BYTES:
+            raise ValueError("headers too long")
+        out.append((name, value))
+    # The reply rules of reply.rs, after all the pairs are copied.
+    for name, value in out:
+        if not 0 < len(name) <= MAX_NAME or any(c not in TOKEN for c in name) or name.lower() in RESERVED:
+            raise ValueError("invalid reply")
+        if (len(value.encode()) > MAX_VALUE or any(c != "\t" and not " " <= c <= "~" for c in value)
+                or value[:1] in (" ", "\t") or value[-1:] in (" ", "\t")):
+            raise ValueError("invalid reply")
+    return out
 
 
 class Request:
@@ -128,12 +162,13 @@ class Request:
         c.buffer = c.buffer[n:]
         return n
 
-    def reply(self, status, body=b"", content_type=None, length=None, keep_alive=False):
+    def reply(self, status, body=b"", content_type=None, length=None, keep_alive=False, headers=()):
         c = self._live()
         if c.coming or c.buffer:
             raise RuntimeError("request body not complete")
         if len(body) > (0 if length is not None else ONE_SHOT):
             raise ValueError("body over one-shot limit")
+        c.sent_headers = _pairs(headers)
         c.replied, c.status, c.kind = True, status, content_type
         c.length = len(body) if length is None else length
         c.tx, c.left = bytes(body), length
