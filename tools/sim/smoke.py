@@ -32,7 +32,7 @@ WIDTH, HEIGHT = 320, 240
 CLOCK_HZ = 150_000_000
 # Virtual time, about three times what a good run needs, so that a failing run
 # ends early. A good first run is done after 5.3 s, the others after 2 s.
-CONSOLE_LIMIT = "10s"
+CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
 PIXEL_LIMIT = "4s"
 RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6}
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
@@ -223,7 +223,8 @@ def build_script(run, screens, keep):
 # the settings pages that zeniba_prefs adds (experiment/candidate/default.nix,
 # modules and libs). The native image drops zeniba_netapi, which its native
 # facade replaces (replacedFrozen in experiment/netnative/default.nix). The
-# shell skips an absent module without a word, so each line is required.
+# shell skips an absent module without a word, so each line is required, and an
+# unlisted one fails too, so that dropping it later is noticed.
 _PAGES = ("procman", "prefs", "files", "power", "display", "wifi_page", "power_page", "time_page", "profile",
           "system")
 EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES}
@@ -245,6 +246,10 @@ def expected(image, run):
 FORBIDDEN = ["failed to import", "attach() raised"]
 
 
+# The first line of a crash report of the emulator, a Go program.
+CRASH = re.compile(r"(panic:|fatal error:|unexpected fault|runtime: |SIG[A-Z]+: |\[signal )")
+
+
 def failed_step(log):
     """The 0-based index of the script step that failed, or None."""
     m = re.search(r" step=(\d+) steps=", log)
@@ -252,9 +257,12 @@ def failed_step(log):
 
 
 def tail(log, lines=30):
-    """The last console lines, without the emulator's closing figures."""
+    """The last console lines, without the emulator's closing figures. After a
+    crash, the lines before the report and the start of it."""
     skip = ('msg="run finished"', "msg=core", "msg=runtime", "msg=lcd")
-    return "\n".join("    " + line for line in [x for x in log.splitlines() if not any(s in x for s in skip)][-lines:])
+    kept = [x for x in log.splitlines() if not any(s in x for s in skip)]
+    at = next((i for i, x in enumerate(kept) if CRASH.match(x)), len(kept))
+    return "\n".join("    " + line for line in kept[:at][-lines:] + kept[at:at + 10])
 
 
 def compare(name, screens, png):
@@ -272,29 +280,32 @@ def compare(name, screens, png):
 
 def sandbox(bwrap, keep):
     """The command prefix that runs the emulator, third-party code, without
-    network and with only the folder keep writable. Empty without bwrap, as
-    in the Nix build, which is a sandbox itself."""
+    network. Of the host's files it sees only the Nix store and the folder
+    keep: a read-only bind of more would still let it connect to Unix sockets.
+    Empty without bwrap, as in the Nix build, which is a sandbox itself."""
     if not bwrap:
         return []
-    return [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/", "/",
-            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind", keep, keep]
+    return [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/nix/store",
+            "/nix/store", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", keep, keep]
 
 
 def emulate(a, run, flash, screens, keep):
     """One run. Returns (failure texts, log, wall seconds, virtual seconds)."""
     s = build_script(run, screens, keep)
     board = os.path.join(keep, run + ".yaml")
-    with open(a.board) as f:
-        text = f.read().rstrip("\n")
-    with open(board, "w") as f:
-        # JSON is YAML. The scenario belongs to the last board in the file.
-        f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
     last = os.path.join(keep, run + "-final.png")
     summary = os.path.join(keep, run + ".json")
-    # A file left by an earlier run must not stand in for one of this run.
-    for path in [last, summary] + [png for _, png in s.shots]:
-        if os.path.exists(path):
+    # A file left by an earlier run must not stand in for one of this run. The
+    # emulator can write to this folder, so a path here may be a symlink it
+    # planted: remove it and create the file anew, never write through it.
+    for path in [board, last, summary] + [png for _, png in s.shots]:
+        if os.path.lexists(path):
             os.remove(path)
+    with open(a.board) as f:
+        text = f.read().rstrip("\n")
+    with open(board, "x") as f:
+        # JSON is YAML. The scenario belongs to the last board in the file.
+        f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
     command = sandbox(a.sandbox, keep) + [a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "smoke",
                "-seconds", str(RUN_SECONDS[run]), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
                "-summary-file", summary, "-wall-timeout", "600s", "-log-format", "text"]
@@ -329,6 +340,9 @@ def emulate(a, run, flash, screens, keep):
         failures.append(compare(stopped_at, screens, last))
     if not p.returncode:
         failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
+    listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}
+    failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"
+                 " tools/sim/smoke.py" % n for n in sorted(set(re.findall(r"extension (\S+) attached", log)) - listed)]
     failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
     return [f for f in failures if f], log, wall, virtual
 
@@ -362,8 +376,12 @@ def main(argv=None):
         screens["clock-unset"] = list(screens["clock-unset"])
         for y in range(2, 6):
             screens["clock-unset"][y * WIDTH + 300:y * WIDTH + 304] = [0xF800] * 4
-    keep = os.path.abspath(a.keep or tempfile.mkdtemp(prefix="smoke-"))
-    os.makedirs(keep, exist_ok=True)
+    # The real path: the sandbox has no symlinks of the host.
+    keep = os.path.realpath(a.keep or tempfile.mkdtemp(prefix="smoke-"))
+    try:
+        os.makedirs(keep, exist_ok=True)
+    except OSError as e:
+        sys.exit("sim-smoke: cannot use %s as the folder to keep: %s" % (a.keep, e.strerror))
     if a.report:
         os.makedirs(a.report, exist_ok=True)
     if a.sandbox:

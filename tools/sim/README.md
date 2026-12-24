@@ -56,8 +56,9 @@ Each check does three runs on one flash file:
 
 A run also fails if a screenshot is missing, if the badge booted more than
 once, if one of the shell extensions did not attach, or if one failed to import
-or attach. `smoke.py` lists the expected extensions of each image; a change to an
-image's extension set needs the same change there. Each run has a limit in
+or attach. `smoke.py` lists the extensions of each image. An extension that
+attaches and is not listed fails too, so a change to an image's set needs the
+same change there. Each run has a limit in
 virtual time, so a failing run ends early.
 
 `smoke_screens.py` draws the expected screens with our own shell on the unix
@@ -77,12 +78,13 @@ nix run .#sim-smoke -- v1-candidate --keep /tmp/sim-smoke/v1-candidate   # or ne
 ```
 
 rp2350sim is third-party code, so this command runs it in
-[bubblewrap](https://github.com/containers/bubblewrap): no network, the file
-system read-only except the kept folder, and a private `/tmp` and `/run`. It can
-still read your files. If your system does not allow unprivileged user
-namespaces, the command stops with a message and does not run the emulator. The
-kept files contain the firmware: do not publish them. `--fault wrong-reference`, `--fault no-public` and
-`--fault fresh-second-boot` break one thing on purpose, to see the check fail.
+[bubblewrap](https://github.com/containers/bubblewrap): no network, and of your
+files it sees only `/nix/store`, read-only, and the kept folder. `/tmp` is
+private. If your system does not allow unprivileged user namespaces, the
+command stops with a message and does not run the emulator. The kept files
+contain the firmware: do not publish them. `--fault wrong-reference`,
+`--fault no-public` and `--fault fresh-second-boot` break one thing on purpose,
+to see the check fail.
 
 What it does not cover:
 

@@ -179,6 +179,35 @@ class Runs(unittest.TestCase):
     def test_reboot_fails(self):
         self.assertEqual(self.failures(boots=2), ["the badge booted 2 times in this run, expected once"])
 
+    def test_unlisted_extension_fails(self):
+        log = "\n".join(smoke.expected("v1-candidate", "first") + ["extension zeniba_new attached"])
+        found = self.failures(log=log)
+        self.assertEqual(len(found), 1)
+        self.assertIn("zeniba_new attached", found[0])
+        self.assertIn("EXTENSIONS", found[0])
+
+    def test_planted_symlink_is_not_written_through(self):
+        target = os.path.join(self.dir, "host-file")
+        with open(target, "w") as f:
+            f.write("mine")
+        os.symlink(target, os.path.join(self.dir, "first.yaml"))
+        self.assertEqual(self.failures(), [])
+        with open(target) as f:
+            self.assertEqual(f.read(), "mine")
+
+
+class Runner(unittest.TestCase):
+    def test_sandbox_binds_only_the_store_and_the_keep_folder(self):
+        command = smoke.sandbox("bwrap", "/k")
+        binds = [command[i:i + 3] for i, x in enumerate(command) if x.startswith("--") and "bind" in x]
+        self.assertEqual(binds, [["--ro-bind", "/nix/store", "/nix/store"], ["--bind", "/k", "/k"]])
+        self.assertIn("--unshare-all", command)
+
+    def test_crash_keeps_the_console_lines(self):
+        log = "ZenibaOS: here\nSIGSEGV: segmentation violation\n" + "rax 0x0\n" * 100
+        self.assertIn("ZenibaOS: here", smoke.tail(log))
+        self.assertIn("SIGSEGV", smoke.tail(log))
+
 
 if __name__ == "__main__":
     unittest.main()
