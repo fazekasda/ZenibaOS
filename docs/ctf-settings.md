@@ -2,11 +2,13 @@
 
 `apps/ctf/settings.json` holds the settings of the Model Citizens CTF, an educational networking game for the badge. This page is for the person who edits the file. `apps/ctf/settings.py` checks it.
 
-So far the reader and the [worker](ctf-worker.md) that uses the settings exist, with host tests. No badge has run them.
+The [worker](ctf-worker.md) reads it, and [CTF Controls](ctf-controls.md) changes some of its fields. All of this has host tests. No badge has run the present code.
+
+Three complete examples have all six rounds: [offline](ctf-settings.example.json), [hotspot](ctf-hotspot.example.json), which `ctf-drive` installs, and [phone](ctf-phone.example.json). Their `site` is a placeholder.
 
 ## Edit the file
 
-1. Copy the example into the app folder:
+1. Copy an example into the app folder, here the offline one:
 
    ```sh
    cp docs/ctf-settings.example.json apps/ctf/settings.json

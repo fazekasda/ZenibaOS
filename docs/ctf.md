@@ -1,6 +1,6 @@
 # Model Citizens CTF for Tufty 2350
 
-Design proposal, 22 December 2026. The research baseline is [3023c7a](https://github.com/fazekasda/ZenibaOS/tree/3023c7a). No badge has run any of it and this page claims no retail results. The [interfaces and task table](ctf-interfaces.md) turn this design into separately reviewed changes.
+Design proposal, 22 December 2026. The parts it proposes have since been built: [install and play](ctf-install.md) and the [rehearsal guide](ctf-rehearsal.md) describe them as they are. The section below on what is available is the state at the research baseline. The research baseline is [3023c7a](https://github.com/fazekasda/ZenibaOS/tree/3023c7a). This page claims no retail results. The [interfaces and task table](ctf-interfaces.md) turn this design into separately reviewed changes.
 
 ## Can we run it at Congress?
 
@@ -35,7 +35,7 @@ Recheck the rules before use. Verify the actual behavior on an isolated bench wi
 3. Save through the worker and return to Citizen. An optional invitation in Citizen's Games menu uses the existing QR renderer, with a short readable alternative. Keep all existing games and contacts. Hide conceals the invitation and leaves the worker running. Only Controls or the OS stops it.
 4. USB mode quiesces sessions and releases the radio before mounting. The computer can then edit the same file. On eject, reload the new file without merging stale in-memory edits.
 
-Illustrative defaults, with a placeholder site address to replace before deployment:
+Illustrative defaults, with a placeholder site address to replace before deployment. The complete examples are listed in [the settings file](ctf-settings.md):
 
 ```json
 {

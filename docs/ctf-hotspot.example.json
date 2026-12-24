@@ -9,7 +9,10 @@
   "inbox": {"acceptMessages": false, "capacity": 50},
   "challenges": [
     {"id":"lease","points":10},
-    {"id":"cache","points":15},
-    {"id":"route","points":20}
+    {"id":"cache","points":10},
+    {"id":"route","points":10},
+    {"id":"relay","points":30},
+    {"id":"ranges","points":30},
+    {"id":"zones","points":30}
   ]
 }

@@ -6,7 +6,7 @@
 
 - A badge with the image `tufty2350-ctf` (its version is `zenibaos-ctf` with a release date, such as `zenibaos-ctf-20261223.1`, not `zenibaos-ctf-badge`) that has the radio and web tasks (CTF12, CTF19, CTF14), and the CTF packages with the page installed.
 - No saved Wi-Fi network on the badge: `wifi.json` renamed as in [Install and play](ctf-install.md#back-up). The game needs none, and the run is written for a badge that joins nothing.
-- `settings.json` as [below](#set-the-badge-for-a-run): mode hotspot, 2 players, the rounds lease, cache and route, and a season of its own.
+- `settings.json` as [below](#set-the-badge-for-a-run): mode hotspot, 2 players, at least the rounds lease, cache and route, and a season of its own. The run plays only those three.
 - **Boot apps**, in Settings, with the worker slot at `None`. Another boot worker would hold the slot that CTF Controls needs, and a CTF worker started at each boot changes what the run sees after a restart.
 - The badge on USB, and the laptop with a Wi-Fi adapter that NetworkManager manages.
 - `sudo` for `iw`, `ip` and `tcpdump`. The run asks for the password at the start. If `sudo` forgets it during the run, the scans fail and the cases are "not checked".
@@ -38,7 +38,7 @@ lsblk -o PATH,LABEL,TRAN,SERIAL,MOUNTPOINTS    # the USB disk with the badge's s
 udisksctl mount -b /dev/sdX                  # it prints the mount point
 ```
 
-In `apps/ctf/settings.json` on the drive set `"season": "bench-1"`, `"mode": "hotspot"`, `"maxPlayers": 2` and the three rounds. Eject the drive (the file manager's eject, or `eject /dev/sdX`), which restarts the badge. Then make another backup: the run compares the badge with the newest one.
+In `apps/ctf/settings.json` on the drive set `"season": "bench-1"`, `"mode": "hotspot"`, `"maxPlayers": 2` and at least the three phone rounds. Eject the drive (the file manager's eject, or `eject /dev/sdX`), which restarts the badge. Then make another backup: the run compares the badge with the newest one.
 
 **Another run.** The season now has scores. In CTF Controls, **Change settings**, select **Season** and press A, so that `bench-1` becomes `bench-2`, then B to save. Or edit the file over USB as above. Then make a new backup. The badge keeps at most 8 seasons with scores. **Reset season**, while the settings name a bench season, removes that one.
 

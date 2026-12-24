@@ -1,6 +1,6 @@
 # Install and play the CTF
 
-How to put the image `tufty2350-ctf` on a badge, start the [Model Citizens CTF](ctf.md) and go back to V1. Everything here comes from the sources and host tests. **Nothing has run on a badge.** The image is experimental. Flashing it is the maintainer's decision.
+How to put the image `tufty2350-ctf` on a badge, start the [Model Citizens CTF](ctf.md) and go back to V1. Everything here comes from the sources and host tests. **Nothing of the present code has run on a badge.** An earlier image did, and [its hotspot start failed](ctf-radio.md). To rehearse a whole game, follow [the rehearsal guide](ctf-rehearsal.md). The image is experimental. Flashing it is the maintainer's decision.
 
 **Warning.** Use this image with no saved Wi-Fi network: rename `wifi.json`, and `wifi.new` if there is one, before you flash ([Back up](#back-up)). The game needs none, and no saved network path of this image has run on a badge. Do not join, save or remove a network in Settings on this image. Before K03 those calls could use more than the whole stack of core 0. They fit now, by a static count ([ctf-flash.md](ctf-flash.md#stack)).
 
@@ -40,7 +40,9 @@ The drive is not the whole badge. Boot apps, preferences, scores and the PIN are
 4. To change your name and contacts, edit `apps/citizen/settings.json` ([citizen-app.md](citizen-app.md#settings)). The copies from the Nix store may be read only on your computer. That does not matter on the drive.
 5. Eject the drive. The badge restarts.
 
-The example game has the hotspot name `ParcelDesk-7` on channel 9, three rounds (`lease`, `cache`, `route`) and messages off. To change the name or channel, edit `apps/ctf/settings.json` ([ctf-settings.md](ctf-settings.md)).
+The example game has the hotspot name `ParcelDesk-7` on channel 9, all six rounds and messages off. The three phone rounds give 10 points each and the three laptop rounds 30. [The phone example](ctf-phone.example.json) is the same file in phone mode, where you replace `site`. To change the name or channel, edit `apps/ctf/settings.json` ([ctf-settings.md](ctf-settings.md)).
+
+The `ctf` folder of `ctf-drive` has 20 files, 236,693 bytes in all: 19 files of the tree (236,263 bytes) and the example `settings.json` (430 bytes).
 
 ## Set the PIN
 
@@ -107,7 +109,7 @@ To play again, press HOME, then B and A on CTF Controls. The scores stay. **Rese
 ## Go back to V1
 
 1. Stop the game.
-2. If CTF Controls is set in **Settings**, **Boot apps**, set it to None there and save.
+2. In **Settings**, **Boot apps**, set the CTF Controls worker to `none` and save. V1 still has the [boot fault](threaded-vm.md#the-parsers-arena-native-images) of an app and a worker that load together, so set the foreground slot to `none` too, unless you have tried it.
 3. Hold HOME, press RESET and let go.
 4. Copy `v1/zenibaos-v1-candidate.uf2` to the drive `RP2350`. The badge restarts.
 5. Press RESET twice within a second. The drive appears.
