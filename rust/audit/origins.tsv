@@ -2,3 +2,4 @@
 crates/zeniba-image/memory.x	https://github.com/embassy-rs/embassy/blob/8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f/examples/rp235x/memory.x	8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f	MIT OR Apache-2.0
 crates/zeniba-py/src/opcode.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc0.h	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/loader/function.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.h	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/names/mod.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/makeqstrdata.py	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

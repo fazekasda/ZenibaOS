@@ -250,8 +250,9 @@ fn keys_that_python_compares() {
 fn rebuilding(heap: &mut Heap<'_>) -> (Value, usize) {
     let dict = new_dict(heap).unwrap();
     let mut n = 0;
+    // `set` finishes the rebuilds on the way, which take several steps.
     while n < 1000 {
-        assert!(set_step(heap, dict, int(n), int(n)).unwrap());
+        set(heap, dict, int(n), int(n)).unwrap();
         n += 1;
     }
     while set_step(heap, dict, int(n), int(n)).unwrap() {

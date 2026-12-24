@@ -5,6 +5,10 @@
 //! number. Number 0 is MicroPython's null name and is not used. Our own names
 //! follow and may be added in any order.
 
+// The list is MicroPython's `static_qstr_list`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/makeqstrdata.py, MIT.
+// Copyright (c) 2013-2026 Damien P. George
+
 mod table;
 #[cfg(test)]
 mod tests;
