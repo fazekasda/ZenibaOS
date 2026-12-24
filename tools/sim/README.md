@@ -17,9 +17,15 @@ start of the run, so a wait or a held button goes on over a restart.
 The emulated clk_sys is 250 MHz, as on the badge. It is a constant: the
 emulator does not follow the PLL registers. A firmware that runs clk_sys from
 PLL_SYS at another frequency gets one warning in the log, and its timing is
-wrong. Other sources are not checked and give no warning, for example
-`machine.freq(48_000_000)`, which uses the USB PLL, and the step to 48 MHz
-before the badge powers itself off.
+wrong. On these images that includes `machine.freq(48_000_000)`. Other sources
+are not checked and give no warning, for example the step to 48 MHz from the USB
+PLL before the badge powers itself off. Loading a snapshot does not repeat the
+warning.
+
+Memory delays are fixed numbers of cycles, so they are shorter in time than at
+150 MHz. A flash cache miss (16 cycles) went from 107 to 64 ns, a PSRAM access
+(4) from 27 to 16 ns, and the PSRAM delay of 20 in the CTF check from 133 to
+80 ns.
 
 Instruction timing is still not cycle exact. Do not take timing measurements
 from the emulator. A snapshot saved by an emulator that ran at 150 MHz is
