@@ -1505,13 +1505,60 @@ n.set_ticks(0x100000000 - 20000)
 pump(5)
 kept.clear()
 ask(0)
-later(ANSWER_MS - 5)
+pump(1)  # a step before the wrap
+later(ANSWER_MS - 10)
 check(not freed(), "the wrap does not end a request early")
 later(5)
 pump(5)
 check(freed() and c.state(0)[1], "nor late")
 c.end(0, 0)
 pump(20)
+idle()
+
+# An app that takes no events for long. Its ended requests stay queued, 16 at
+# most, and give way to a live event.
+take = a.events
+
+
+def unheard(count):
+    """count requests that the app never takes, each ended by the deadline."""
+    a.events = lambda: None
+    for k in range(count):
+        c.connect(k % 5, PORT, False)
+        c.send(k % 5, get("/"))
+        pump(20)
+        if k % 5 == 4 or k == count - 1:
+            later(ANSWER_MS)
+            pump(5)
+            for i in range(k % 5 + 1):
+                c.end(i, 0)
+            pump(20)
+
+
+kept.clear()
+unheard(16)
+check(freed(), "16 requests that the app never took are ended")
+c.connect(0, PORT, False)
+c.send(0, get("/"))
+pump(20)
+check(not c.state(0)[1] and not freed(), "a full queue of ended requests does not refuse a new one")
+a.events = take
+pump(2)
+check(len(kept) == 1, "and only the new one reaches the app")
+kept[0].reply(200, b"Hello from Tufty")
+run(200)
+check(body(0) == b"Hello from Tufty", "with its reply")
+c.end(0, 0)
+pump(20)
+idle()
+unheard(16)
+a.enter()
+closes = a.closed
+srv.close()
+a.events = take
+pump(2)
+check(a.closed == closes + 1, "a full queue of ended requests does not lose CLOSED")
+srv = znet.http_listen(PORT)
 idle()
 kept.clear()
 a.requests.clear()

@@ -295,4 +295,6 @@ mutant answerwrap $b 's|(uint32_t)(now - p->answer_ms) >= ZNHT_ANSWER_MS|now >= 
   'a client that reads nothing gets one window'
 mutant anyplace $b '/^static peer_t \*request_peer_locked/,/^}/s|peer_t \*p = peer_by_token_locked(self->peer_slot, self->peer_generation);|peer_t *p = peers[self->peer_slot].used ? \&peers[self->peer_slot] : NULL;|' \
   'a client holds a connection for so long: 30,000 bytes read slowly'
+mutant endedqueued $b '/^static void queue_drop_ended_locked/s|$|\n    return;|' \
+  'a full queue of ended requests does not refuse a new one'
 echo "http transport mutants: ok"

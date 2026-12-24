@@ -277,12 +277,20 @@ checks it with the other deadlines.
   `write()` of no bytes does not count.
 - Why 45 s: the longest legitimate wait in the CTF is what
   [`web.py`](../apps/ctf/web.py) allows a complete request before its reply: 5 s
-  to act on it while memory is short, 10 s for the store to save an award or a
-  message (`ANSWER_MS`) and 5 s more once that has passed. The worker looks at
-  least once a second, so it answers or closes after about 21 s. The store's own
-  waits, such as an erase of flash, are inside those limits. 45 s is more than
-  twice that. The page gives up after 15 s and asks again, so a player is not
-  kept waiting by it.
+  for the buffer of its body while memory is short (`READ_MS`), 5 s to act on it
+  while memory is short, 10 s for the store to save an award or a message
+  (`ANSWER_MS`) and 5 s more once that has passed. That is 25 s, and the worker
+  looks at least once a second. The store's own waits, such as an erase of flash,
+  are inside those limits. 45 s is well above it. The page gives up after 15 s
+  and asks again, so a player is not kept waiting by it.
+- While the worker is dead or stuck for long, every request is closed after 45 s
+  and its place serves the next one. A request that the app never took stays in
+  its queue of 16 events until `znet.events()` is called. When the queue is full,
+  the ended ones are dropped to make room. So new requests are still queued, and
+  a server's `CLOSED` event is not lost to them. An app gets `CLOSED` only for
+  its own `Server.close()`, and `web.py` does not depend on it: it learns that
+  the network ended from `znet.info()`, which it reads on a link event and once a
+  second.
 - The limit holds only in `tufty2350-ctf` and the host tests that define
   `ZNHT_ANSWER_DEADLINE`. The full image links the server but has no transport,
   and stays as it was.
@@ -398,7 +406,7 @@ limits do by themselves:
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 584 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, the answer deadline, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 60 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 589 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, the answer deadline, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 61 planted faults are caught. |
 | Access point | `netnative-ctf-radio-tests` | The same parts over the game's access point, with this image's memory: [ctf-radio.md](ctf-radio.md#tests). |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the computed reserve verdict. It rejects a left-out frozen module that is back, the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. `ap.py` then looks at the access point: [ctf-radio.md](ctf-radio.md#tests). |
 | Rust build | `netnative-ctf-rust-tests` | The crate's 707 tests and the C host tests of the supervisor, with this image's patch and size settings. |

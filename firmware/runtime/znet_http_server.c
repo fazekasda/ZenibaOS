@@ -382,11 +382,42 @@ static void signal_owner(uint8_t slot, uint32_t generation) {
 
 // ---- event queue ---------------------------------------------------------
 
+#ifdef ZNHT_ANSWER_MS
+static peer_t *peer_by_token_locked(uint32_t slot, uint32_t generation);
+static void server_root_refresh_locked(uint8_t index);
+
+// A request that was ended before the app took it stays queued. Drops those, so
+// that an app that takes no events for long loses no live one to them.
+static void queue_drop_ended_locked(event_queue_t *q) {
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < q->count; ++i) {
+        http_event_t ev = q->items[(q->head + i) % ZNHT_EVENTS_MAX];
+        if (ev.kind == ZNHT_EVENT_REQUEST) {
+            const peer_t *p = peer_by_token_locked(ev.peer_slot, ev.peer_generation);
+            if (p == NULL || p->close_requested || !p->has_request ||
+                p->request_sequence != ev.request_sequence) {
+                continue;
+            }
+        }
+        q->items[(q->head + kept++) % ZNHT_EVENTS_MAX] = ev;
+    }
+    q->count = kept;
+    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
+        server_root_refresh_locked(i);
+    }
+}
+#endif
+
 static bool queue_push_locked(const http_event_t *event) {
     if (event->owner_slot >= ZO_SLOTS) {
         return false;
     }
     event_queue_t *q = &queues[event->owner_slot];
+#ifdef ZNHT_ANSWER_MS
+    if (q->count + q->reserved >= ZNHT_EVENTS_MAX) {
+        queue_drop_ended_locked(q);
+    }
+#endif
     if (q->count + q->reserved >= ZNHT_EVENTS_MAX) {
         stats.events_dropped++;
         return false;
