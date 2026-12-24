@@ -35,12 +35,14 @@ Both parts are in `tufty2350-ctf`. V1 and `tufty2350-netnative` stay byte-identi
 | --- | --- |
 | `znet.udp_listen(port)` | An `Endpoint` on the access point's address. Only the holder of the radio claim, while the access point is up, or `OSError(EPERM)` or `OSError(ENODEV)`. `OSError(EADDRINUSE)` for a port in use, `OSError(ENOMEM)` with no free place, `ValueError` for a port outside of 1024 to 65535. At most 3 at once. |
 | `Endpoint.recvfrom()` | `(data, (address, port))` with `bytes`, `str` and `int`, or `None` if nothing waits. A datagram of more than 512 bytes is dropped and never cut. |
-| `Endpoint.sendto(data, to)` | `True` if the network took it, `False` if there is no room now. At most 512 bytes, or `ValueError`. `to` is an address inside the access point's network, or `OSError(EINVAL)`. No broadcast and no multicast. |
+| `Endpoint.sendto(data, to)` | `True` if the badge took it for sending, `False` if there is no room now. At most 512 bytes, or `ValueError`. `to` is `(address, port)` with an address inside the access point's network and a port of 1 to 65535, or `OSError(EINVAL)`. No broadcast and no multicast. |
 | `Endpoint.port`, `Endpoint.closed`, `Endpoint.close()` | A second `close()` does nothing. |
 
-A datagram that arrives signals the owner's `znet.watch()`. `znet.events()` can then be empty. Each endpoint keeps two datagrams and drops the next ones.
+A datagram that arrives signals the owner's `znet.watch()`, and so does a `recvfrom()` that leaves one waiting. `znet.events()` can then be empty. Each endpoint keeps two datagrams and drops the next ones.
 
-An endpoint ends with its instance however that ends, with the access point, on sleep, USB disk mode and soft reset. After that every call but `close()` and `closed` raises `OSError(EBADF)`. Calls come from core 1. lwIP runs on core 0 only.
+`sendto()` cannot wait for core 0, so the badge queues up to four datagrams for all endpoints and sends them in its next step. An address that answers no ARP request within 500 ms gets nothing. [ctf-radio.md](ctf-radio.md#udp-endpoints) has the details.
+
+An endpoint ends with its instance however that ends, with the access point, on sleep, USB disk mode and soft reset. After that `recvfrom()`, `sendto()` and `port` raise `OSError(EBADF)`, and `closed` is true. The same holds after `close()`. Calls come from core 1. lwIP runs on core 0 only.
 
 The attribute `znet.udp_listen` tells the worker that the image has the live rounds. Both firmware parts are in the image or neither is.
 
