@@ -4,6 +4,7 @@ browser, against the worker's own route code (badge_site.py). The rounds
 themselves are tested in test_page.py, whose helpers play them here. The check
 ctf-page-tests runs this file."""
 
+import json
 import re
 import sys
 
@@ -515,7 +516,17 @@ def test_live_rounds(env):
             page.get_by_label("Your answer").fill(long)
             send.tap()
             shows(page, "That answer is too long for the badge.")
+        # The edge: BODY_MAX bytes of the encoded request are sent, one more
+        # is not.
+        empty = len(json.dumps({"id": id, "seed": seed, "answer": ""}, separators=(",", ":")))
+        page.get_by_label("Your answer").fill("a" * (257 - empty))
+        send.tap()
+        shows(page, "That answer is too long for the badge.")
         assert len(badge.asked) == count, badge.asked[count:]
+        page.get_by_label("Your answer").fill("a" * (256 - empty))
+        send.tap()
+        shows(page, "That is not right.")
+        assert len(badge.asked) == count + 1, badge.asked[count:]
         with badge.lock:
             round_ = badge.worker.W.web.live.round(1, id, int(seed, 16))
             answer = {"relay": lambda: round_._text, "ranges": lambda: round_._marks[1],

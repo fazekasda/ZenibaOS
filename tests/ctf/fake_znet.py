@@ -500,7 +500,7 @@ class Net:
         which requests the app still has."""
         held = [r._c for r in self.held()]
         for c in self.server.clients:
-            if c.taken and (not c.replied or c.left or c.headed) and c not in held:
+            if c.taken and not c.closed and (not c.replied or c.left or c.headed) and c not in held:
                 c.closed = True
                 self.dropped.append(c)
 

@@ -54,6 +54,23 @@ MUTANTS = (
      "                self.ends[i].close()\n                self.ends[i] = None\n",
      "                if i:\n                    self.ends[i].close()\n                self.ends[i] = None\n",
      "no port is left open"),
+    ("a stream is stored before its datagrams", "live.py",
+     "                self.streams[sid] = Stream(to, round_.stream(), now)\n",
+     "                st = self.streams[sid] = Stream(to, [], now)\n                st.datagrams = round_.stream()\n",
+     "stream has left something half made"),
+    ("the other replies that wait are dropped", "live.py",
+     "                self.waiting.pop(at)\n", "                del self.waiting[at:]\n", "both replies are sent, in order"),
+    ("close() needs memory before the ports are shut", "live.py",
+     '        """Ends the ports, the streams and the rounds. It needs no memory."""\n',
+     '        """Ends the ports, the streams and the rounds. It needs no memory."""\n        bytearray(64)\n',
+     "close() shuts the ports without memory"),
+    ("a close without memory is not caught", "web.py",
+     "            if not isinstance(e, OSError) and not no_memory(e):\n", "            if not isinstance(e, OSError):\n",
+     "the close of a request has let a lack of memory out"),
+    ("a request without memory is forgotten", "web.py",
+     "            soon = soon or end is None or item.stage >= WRITE and not end\n            if end:\n",
+     "            soon = soon or end is None or item.stage >= WRITE and not end\n            if end is not False:\n",
+     "a request was forgotten"),
 )
 
 

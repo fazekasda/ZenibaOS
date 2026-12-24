@@ -20,6 +20,10 @@ stand-ins that fail on demand:
   cannot be taken in is closed;
 - a start of the ports that fails part way is finished by the next one, and
   close() leaves none open;
+- what take() and send() make is whole or not there when it cannot be made;
+- all replies that wait are sent, in their order;
+- close() shuts the ports before it could run out of memory, and so does the
+  close of a request that has none;
 - these need no memory at all: a look at idle ports and streams, the replies
   that wait, a round that is made and drop().
 
@@ -321,7 +325,148 @@ assert part.waiting, "the reply still waits"
 drop = part.drop
 no_memory_needed("drop()", lambda: drop(1))
 # close() only makes things smaller, which cannot fail. A locked heap refuses
-# that too, so it is not asked for here.
+# that too, in the last lines of close(). So close() may raise here, but only
+# once the ports are shut.
+part = fresh()
+ports = part.ends[:]
+locked(part.close)
+assert [p.shut for p in ports] == [True] * 3, "close() shuts the ports without memory (%r)" % [p.shut for p in ports]
+
+
+# Each thing that take() and send() make. Whatever fails, nothing is left half
+# made: a stream is whole or not there, and the next datagram works.
+class Finds(Owner):
+    class game:
+        @staticmethod
+        def find(id, seed):
+            return 1
+
+
+class Once:
+    """Calls `made`, but not the first time: there is no memory then."""
+
+    def __init__(self, made):
+        self.made, self.short = made, True
+
+    def __call__(self, *args):
+        if self.short:
+            self.short = False
+            raise MemoryError()
+        return self.made(*args)
+
+
+class Full:
+    """A list or dict that is empty and can take nothing."""
+
+    def __len__(self):
+        return 0
+
+    def __iter__(self):
+        return iter(())
+
+    def get(self, key):
+        return None
+
+    def append(self, item):
+        raise MemoryError()
+
+    def __setitem__(self, key, value):
+        raise MemoryError()
+
+
+class Round:
+    failing = None  # the call that has no memory, once
+
+    def __init__(self, seed, secret):
+        Round.fail("round")
+        self.secret = secret
+
+    @staticmethod
+    def fail(what):
+        if Round.failing == what:
+            Round.failing = None
+            raise MemoryError()
+
+    def stream(self):
+        Round.fail("stream")
+        return [b"one", b"two"]
+
+    def part(self, n):
+        return b"part"
+
+
+def take(part, data):
+    try:
+        part.take(0, data, TO, NOW[0])
+        return False
+    except MemoryError:
+        return True
+
+
+class Rules:
+    pass
+
+
+Rules.Round = Round
+HELLO, AGAIN = b"HELLO 00000001", b"AGAIN 00000001 1"
+relay_rules, stream_class = worker.live.RULES["relay"], worker.live.Stream
+worker.live.RULES["relay"] = Rules
+for what in ("round", "stream", "Stream()"):
+    part = fresh()
+    part.w = Finds()
+    part.made[1] = (b"k" * 16, {})
+    if what == "Stream()":
+        worker.live.Stream = Once(stream_class)
+    else:
+        Round.failing = what
+    assert take(part, HELLO), what + " was not made to fail"
+    worker.live.Stream = stream_class
+    assert not part.streams and part.made[1][0] == b"k" * 16, what + " has left something half made"
+    survives("the stream after " + what, lambda: part.pump(NOW[0]))
+    assert not take(part, HELLO), what
+    part.pump(NOW[0])
+    assert part.ends[0].sent == [b"one"], what + ": the next HELLO starts the stream"
+for what in ("the dict of the AGAIN times", "the list of the AGAIN times"):
+    part = fresh()
+    part.w = Finds()
+    if what.startswith("the dict"):
+        part.asked = Full()
+    else:
+        part.asked[1] = Full()
+    assert take(part, AGAIN), what + " was not made to fail"
+    part.asked = {}
+    assert not take(part, AGAIN) and part.ends[0].sent == [b"part"], what + ": the next AGAIN is answered"
+worker.live.RULES["relay"] = relay_rules
+
+part = fresh()
+part.ends[1].takes = False
+full = part.waiting = Full()
+try:
+    part.send(1, b"reply", TO, NOW[0])
+except MemoryError:
+    pass
+part.waiting = []
+part.pump(NOW[0])
+part.send(1, b"next", TO, NOW[0])
+assert len(part.waiting) == 1, "a reply waits after one that could not"
+
+# All replies that wait are sent, in their order.
+part = fresh()
+part.ends[1].takes = False
+part.send(1, b"one", TO, NOW[0])
+part.send(1, b"two", TO, NOW[0])
+part.ends[1].takes = True
+part.flush(NOW[0])
+assert part.ends[1].sent == [b"one", b"two"] and not part.waiting, "both replies are sent, in order"
+
+
+# A request whose close() has no memory: it is gone.
+class Deaf:
+    def close(self):
+        raise MemoryError()
+
+
+survives("the close of a request", lambda: web.close(Deaf()))
 print("ok   each place that can fail")
 
 # ---- the shortage ----
@@ -402,6 +547,9 @@ def ask(*value):
     raise AssertionError("no reply to %r" % (value,))
 
 
+# A request that the app lets go of unfinished is aborted, as in the firmware,
+# and noted in net.dropped. There must be none.
+net.held = lambda: [item.req for item in worker.W.web.items]
 drive(200)
 assert ask("admin", "12345678", "start") == {"state": "on"}
 assert ask("join", "Ada")["sid"] == 1
@@ -436,6 +584,10 @@ def play_once():
     return clients
 
 
+def none_forgotten():
+    assert not net.dropped, "a request was forgotten: %r" % ([c.path for c in net.dropped],)
+
+
 def works():
     NOW[0] += 2000  # past the quiet after a stream
     clients = play_once()
@@ -445,6 +597,7 @@ def works():
     ports = [to[1] for port, data, to in net.sent]
     counts = [ports.count(n) for n in (5001, 5002, 5003, 5004)]
     assert counts == [14, 1, 1, 1], counts
+    none_forgotten()
     w = worker.W
     assert w.state == "on" and w.sids == [1, 0] and len(net.endpoints) == 3, (w.state, w.sids)
 
@@ -474,6 +627,7 @@ while free <= 40 * 1024:
         print("FAIL in a live round with %d bytes free" % free)
         raise
     short[0] = None
+    none_forgotten()
     if len(net.sent) != 17 or [c for c in clients if not c.whole]:
         lost += 1
     settle(clients)
