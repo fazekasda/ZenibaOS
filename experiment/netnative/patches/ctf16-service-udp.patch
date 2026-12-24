@@ -1,0 +1,70 @@
+--- a/firmware/runtime/zeniba_net_service.c
++++ b/firmware/runtime/zeniba_net_service.c
+@@ -76,6 +76,7 @@
+ #include "znet_http_lwip.h"
+ #include "znet_http_server.h"
+ #include "znet_ctf_radio.h"
++#include "znet_ctf_udp.h"
+ #include "znet_radio.h"
+ 
+ #ifndef ZNS_COUNTRY
+@@ -419,6 +420,7 @@
+         new_interface_epoch(epoch);
+     }
+     znhl_interface(epoch, address);
++    znu_interface(epoch, address);
+ }
+ 
+ static void radio_published(uint32_t *epoch, uint32_t *sequence) {
+@@ -1099,6 +1101,7 @@
+     znlg_bind(&legacy_service, NULL);
+     const znhl_port_t http = {&S.rx, &S.cl, make_identity};
+     znhl_start(&http);
++    znu_start();
+     znh_service_started();
+     zwn_attach(&settings_service);
+     znrc_start(&radio_port);
+@@ -1155,6 +1158,7 @@
+             znc_step(ZNC_STEP_TRANSFERS);
+             znx_xfer_shutdown();
+             znhl_stop(mp_hal_ticks_ms());
++            znu_stop();
+             S.stop_next++;
+             // fall through
+         case STOP_TIME:
+@@ -1231,6 +1235,7 @@
+     CYW43_THREAD_EXIT
+     znx_xfer_poll(link, now);
+     znhl_step(now);
++    znu_step(now);
+     znh_step();
+ }
+ 
+@@ -1368,6 +1373,7 @@
+     require_system();
+     znlg_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
+     znht_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
++    znu_owner_stopped((uint8_t)mp_obj_get_int(slot), (uint32_t)mp_obj_get_int(generation));
+     return mp_const_none;
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_3(sv_instance_stopped_obj, sv_instance_stopped);
+--- a/firmware/runtime/modznet.c
++++ b/firmware/runtime/modznet.c
+@@ -106,6 +106,9 @@
+ #define ZNET_PORTAL_HOOK(snapshot) ((void)0)
+ #endif
+ 
++// UDP on the access point (task CTF16). Only the CTF image has this include.
++#include "znet_ctf_udp.h"
++
+ // The unix test build runs a publish here to force the race with watch().
+ #ifndef ZNB_BEFORE_WATCH
+ #define ZNB_BEFORE_WATCH() ((void)0)
+@@ -453,6 +456,7 @@
+     ZNET_HTTP_SERVER_MODULE_ENTRIES
+     ZNET_DISCOVERY_MODULE_ENTRIES
+     ZNET_WS_MODULE_ENTRIES
++    ZNET_UDP_MODULE_ENTRIES
+ };
+ static MP_DEFINE_CONST_DICT(znet_globals, znet_globals_table);
+ 

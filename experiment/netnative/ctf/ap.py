@@ -29,7 +29,9 @@ import sys
 
 # The game's access point: how it starts and how it goes down.
 SYMBOLS = ("zeniba_ap_before_up", "znrc_start", "znrc_step", "znrc_stop", "znrc_guard_arm", "guard_expired",
-           "znr_bind", "zrb_radio_off", "zrb_dhcp_start")
+           "znr_bind", "zrb_radio_off", "zrb_dhcp_start",
+           # CTF16: UDP exists only on the game's access point.
+           "znu_step", "znu_bind_pcb")
 # The driver's part. Images with the stock network.WLAN have it too.
 DRIVER = ("cyw43_ll_wifi_ap_init", "cyw43_ll_wifi_ap_set_up", "dhcp_server_init", "dhcp_server_deinit")
 SRAM = range(0x20000000, 0x20082000)
@@ -47,9 +49,11 @@ UDP_BIND = {
     "udp_connect": "a socket without a port, any free one",
     "udp_sendto_if_src": "a socket without a port, any free one",
     "zn_udp_open": "the network service, any free one",
+    "znu_bind_pcb": "znet.udp_listen() on the access point, 1024 and up (CTF16)",
     "lwip_socket_bind": "MicroPython's socket.bind()",
 }
-POOLS = {"MEMP_NUM_TCP_PCB": "TCP_PCB", "MEMP_NUM_TCP_SEG": "TCP_SEG", "PBUF_POOL_SIZE": "PBUF_POOL"}
+POOLS = {"MEMP_NUM_TCP_PCB": "TCP_PCB", "MEMP_NUM_TCP_SEG": "TCP_SEG", "PBUF_POOL_SIZE": "PBUF_POOL",
+         "MEMP_NUM_UDP_PCB": "UDP_PCB"}
 NO_REASSEMBLY = ("ip4_reass", "ip6_reass", "ip_reass_tmr", "ip6_reass_tmr")
 
 
