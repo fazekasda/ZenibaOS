@@ -3,8 +3,44 @@
 use embassy_rp::clocks::{CoreVoltage, PllConfig};
 use embassy_rp::peripherals;
 
-/// PSRAM chip select, QMI CS1. Pin map in docs/hardware.md.
+// Pins: the pin map in docs/hardware.md, which is verified from the vendor's
+// board files.
+
+/// PSRAM chip select, QMI CS1.
 pub type PsramCsPin = peripherals::PIN_8;
+
+// Buttons, active low with the internal pull-up.
+pub type ButtonDownPin = peripherals::PIN_6;
+pub type ButtonAPin = peripherals::PIN_7;
+pub type ButtonBPin = peripherals::PIN_9;
+pub type ButtonCPin = peripherals::PIN_10;
+pub type ButtonUpPin = peripherals::PIN_11;
+pub type ButtonHomePin = peripherals::PIN_22;
+
+// ST7789 on an 8-bit parallel bus.
+pub type BacklightPin = peripherals::PIN_26;
+pub type BacklightSlice = peripherals::PWM_SLICE5;
+pub type LcdCsPin = peripherals::PIN_27;
+pub type LcdDcPin = peripherals::PIN_28;
+/// Write strobe.
+pub type LcdWrPin = peripherals::PIN_30;
+/// Read strobe, held high.
+pub type LcdRdPin = peripherals::PIN_31;
+pub type LcdD0Pin = peripherals::PIN_32;
+pub type LcdD1Pin = peripherals::PIN_33;
+pub type LcdD2Pin = peripherals::PIN_34;
+pub type LcdD3Pin = peripherals::PIN_35;
+pub type LcdD4Pin = peripherals::PIN_36;
+pub type LcdD5Pin = peripherals::PIN_37;
+pub type LcdD6Pin = peripherals::PIN_38;
+pub type LcdD7Pin = peripherals::PIN_39;
+/// Its PIO block. The data pins need the window from GPIO16, so the radio gets
+/// another block.
+pub type LcdPio = peripherals::PIO1;
+pub type LcdDma = peripherals::DMA_CH0;
+
+/// Switched rail of the panel and the I2C devices, high is on.
+pub type PowerEnPin = peripherals::PIN_41;
 
 /// Crystal of the RP2350 reference design.
 pub const XOSC_HZ: u32 = 12_000_000;
@@ -46,3 +82,22 @@ pub const CORE1_STACK_BYTES: usize = 8 * 1024;
 /// firmware's ID would claim that this is MicroPython.
 pub const USB_VID: u16 = 0x2e8a;
 pub const USB_PID: u16 = 0x000a;
+
+/// Time from the rail coming on to the first command, docs/hardware.md
+/// "Bring-up checklist".
+pub const POWER_SETTLE_MS: u64 = 50;
+
+/// PIO clock limit of the panel writes, the cap of the vendor driver. Two PIO
+/// cycles send one byte.
+pub const LCD_PIO_MAX_HZ: u32 = 44_000_000;
+
+/// The lowest backlight level of the vendor driver. Below about 11% duty some
+/// boards stay dark, docs/hardware.md "Display".
+pub const BACKLIGHT_MIN_DUTY: u16 = 8192;
+
+/// Flash size and the parts of it that software may write: the two volumes of
+/// docs/storage.md. Firmware and recovery are written by UF2 only, the last
+/// 8 KiB never.
+pub const FLASH_BYTES: u32 = 16 * 1024 * 1024;
+pub const FLASH_WRITABLE_START: u32 = 0x30_0000;
+pub const FLASH_WRITABLE_END: u32 = 0xff_e000;
