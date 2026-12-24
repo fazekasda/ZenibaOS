@@ -253,7 +253,12 @@ slowly gets no command from the check once it has run for 10 s. The third attemp
 then still be inside the driver's seven settings of an access point, at most 14 s more,
 so the check takes at most 24 s plus the 50 ms after `WLC_UP`. The log of a failed check
 then has up to 3 s, and none of its commands starts later than 26 s after the check
-began, so check and log together take at most 28 s. A start that passes the check has no
+began, so check and log together take at most 28 s, apart from the time to print. A
+print does not wait while the 2 KiB buffer of the USB console has room, or while no
+program on the computer has the port open. If a program has it open and does not read,
+each piece of a line can wait 500 ms once the buffer is full. From the code, a failed
+start could then hold core 0 for about 30 s. It ends by itself. So keep the reading
+program running, or close the port. A start that passes the check has no
 log, and its read on the air takes at most 6 s. Core 1 waits up to 30 s for `hotspot()`.
 That wait also covers the radio's firmware load and the driver's own commands, so a chip
 that answers every command slowly can still make `hotspot()` raise `EBUSY`. The call
