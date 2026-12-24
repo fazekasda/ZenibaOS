@@ -1,0 +1,40 @@
+# zeniba-core: shared rules
+
+These rules hold for every structure in this crate. New ways of communication follow them.
+
+## Shape
+
+- A structure is a state machine with `&mut self` methods. It has no clock, waker, lock or allocator, and no `unsafe`.
+- Time comes in as `Time`, milliseconds since start. Only `expire` and the calls that set a deadline take it.
+- The board puts the structures behind a lock that both cores use. Every method does a small, fixed amount of work and copies little.
+- All sizes are constants. All storage is inside the structure, and `new` is `const`.
+- Nothing panics or loops without an end, whatever the arguments are.
+
+## Identities
+
+- `Slot` names one of the `PROCESSES` places. `Generations` issues a `ProcessId` for a slot. Generation 0 does not exist. The counter skips it when it wraps.
+- Per-process state lives in `PerProcess`. It is the only place that compares generations. Every public method that names a process or an id goes through it and returns `Stale` for an ended process. `start` is the exception: it trusts its caller to pass a fresh id from `Generations`.
+- The supervisor calls `start` on each structure for a new process, and `close_all` when it ends. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
+- Entries that come and go live in `table::Table`. Its key holds the index and a sequence number, so a key of a freed entry is `Stale`. An id is a `ProcessId` and such a key.
+
+## Endings
+
+- What is opened ends exactly once: by its result, by `cancel`, or with its process.
+- A caller that brings something too late gets `Stale`. It then releases what it brought.
+- When a result that nobody took is thrown away by `cancel`, `cancel` returns it.
+- `close_all` does not report what it throws away. A structure whose entries own shared memory must free that memory itself when a process is closed.
+
+## Wake-ups
+
+- A method that may let a process go on returns a `WakeSet`. The caller wakes those processes.
+- A woken process looks again. So an extra wake-up is harmless, and a method never has to know whether the process waits.
+
+## Full queues
+
+- A bounded queue refuses with `Busy`, and a table of things that the caller holds with `Limit`. Nothing that was accepted is pushed out.
+- An event that the queue refuses is also counted (`Events::dropped`).
+
+## Operations and timers
+
+- An operation holds a result of a status and two words. The table never reads the words.
+- A due timer is marked, not queued. A late periodic timer is marked once and keeps its phase. A periodic timer ends when its next time cannot be written in a `u64`.
