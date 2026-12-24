@@ -220,6 +220,15 @@
 // Events retained per owner slot waiting for znet.events().
 #define ZNHT_EVENTS_MAX 16u
 
+// The answer deadline (CTF28), for the images and test ports that define
+// ZNHT_ANSWER_DEADLINE. A complete request without a reply head, and a length
+// reply whose app has bytes left to write, are closed this long after the
+// request's completion or the last byte the app gave. Why 45 s:
+// docs/ctf-network.md#the-answer-deadline.
+#ifdef ZNHT_ANSWER_DEADLINE
+#define ZNHT_ANSWER_MS 45000u
+#endif
+
 // Event kinds exposed as znet.REQUEST and znet.CLOSED. 0 to 2 are the modznet
 // kinds in modznet.h.
 #define ZNHT_EVENT_REQUEST 3
