@@ -16,7 +16,11 @@ bytemuck = "1.25"
 cortex-m = { version = "0.7.7", features = ["inline-asm"] }
 cortex-m-rt = "0.7.5"
 embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f" }
-embassy-rp = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f", features = ["rp235xb", "time-driver", "critical-section-impl", "binary-info", "executor-thread"] }
+embassy-rp = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f", features = ["unstable-pac", "rp235xb", "time-driver", "critical-section-impl", "binary-info", "executor-thread"] }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f" }
+embassy-usb = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f", default-features = false, features = ["device"] }
+critical-section = "1.2"
+static_cell = "2.1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -6,5 +6,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+cortex-m.workspace = true
+critical-section.workspace = true
+embassy-executor.workspace = true
+embassy-rp.workspace = true
+embassy-sync.workspace = true
+embassy-usb.workspace = true
+static_cell.workspace = true
+
 [lints]
 workspace = true
