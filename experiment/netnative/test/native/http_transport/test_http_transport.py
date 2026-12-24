@@ -52,6 +52,14 @@ def errno(fn, *args, **kw):
     return 0
 
 
+def raised(fn, *args, **kw):
+    try:
+        fn(*args, **kw)
+    except Exception as e:  # noqa: BLE001
+        return e
+    return None
+
+
 def scrub(depth=40):
     pad = [0] * 8
     return scrub(depth - 1) + len(pad) if depth else 0
@@ -1682,6 +1690,29 @@ last.close()
 pump()
 idle()
 check(c.pcbs() == (0, 0, 0), "and no TCP PCB is left again")
+# The app's headers on the wire, after a call that was refused.
+def part(req):
+    check(type(raised(req.reply, 206, b"ab", headers=(("Content-Length", "9"),))) is ValueError,
+          "a reserved header raises ValueError")
+    req.reply(206, b"ab", headers=(("Content-Range", "bytes 0-1/3200"), ("ETag", '"e1"'),
+                                   ("Accept-Ranges", "bytes")))
+
+
+d.enter()
+d.handler = part
+last = znet.http_listen(PORT)
+c.connect(0, PORT, False)
+c.send(0, get("/"))
+until(lambda: c.state(0)[1], "a partial reply is sent")
+check(c.received(0) == b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/3200\r\nETag: "e1"\r\n'
+      b"Accept-Ranges: bytes\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab",
+      "the headers arrive as given")
+c.end(0, 0)
+d.enter()
+last.close()
+pump()
+idle()
+check(c.pcbs() == (0, 0, 0), "and no TCP PCB is left after it")
 rt = n.runtime()
 check(rt[3] == 0, "every lwIP call held the port lock")
 check(rt[4] == 0, "no wire frame was dropped")

@@ -549,11 +549,42 @@ pub unsafe extern "C" fn znx_http_server_header(
     })
 }
 
+/// Most app headers of one reply, equal to `ZNHT_APP_HEADERS_MAX`.
+const MAX_APP_HEADERS: usize = 8;
+
+/// One app header: its name and then its value in the header text.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ZHeader {
+    name_len: u32,
+    value_len: u32,
+}
+
+/// The names and values that `entries` cut from `text` in order, or `None` if
+/// the text is too short or not UTF-8.
+fn header_pairs<'a>(
+    entries: &[ZHeader],
+    mut text: &'a [u8],
+    pairs: &mut [(&'a str, &'a str); MAX_APP_HEADERS],
+) -> Option<()> {
+    for (pair, entry) in pairs.iter_mut().zip(entries) {
+        let (name, rest) = text.split_at_checked(entry.name_len as usize)?;
+        let (value, rest) = rest.split_at_checked(entry.value_len as usize)?;
+        text = rest;
+        *pair = (
+            core::str::from_utf8(name).ok()?,
+            core::str::from_utf8(value).ok()?,
+        );
+    }
+    Some(())
+}
+
 /// Queue a reply. `declared` is 0 for a body/None reply, 3 for a
 /// `Body::Declared(declared_length)` reply, 2 for a bytes/None reply.
 ///
 /// # Safety
-/// The content type and body buffers are valid for their lengths.
+/// The content type, body and header text buffers are valid for their lengths
+/// and `headers` for `header_count` records.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn znx_http_server_reply(
     service: u32,
@@ -568,6 +599,10 @@ pub unsafe extern "C" fn znx_http_server_reply(
     declared: u32,
     declared_length: u32,
     keep_alive: u32,
+    headers: *const ZHeader,
+    header_count: u32,
+    header_text: *const u8,
+    header_text_len: u32,
 ) -> i32 {
     let Ok(req) = request_of(slot, generation, sequence) else {
         return E_INVAL;
@@ -591,11 +626,25 @@ pub unsafe extern "C" fn znx_http_server_reply(
     } else {
         Body::None
     };
+    let count = header_count as usize;
+    if count > MAX_APP_HEADERS || (count != 0 && headers.is_null()) {
+        return E_REPLY;
+    }
+    let entries: &[ZHeader] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller passes `header_count` valid records.
+        unsafe { core::slice::from_raw_parts(headers, count) }
+    };
+    let mut pairs = [("", ""); MAX_APP_HEADERS];
+    if header_pairs(entries, slices(header_text, header_text_len), &mut pairs).is_none() {
+        return E_REPLY;
+    }
     let reply = Reply {
         status: status as u16,
         method: crate::net::http::server_parse::Method::Get,
         content_type: ctype,
-        headers: &[],
+        headers: &pairs[..count],
         body,
         keep_alive: keep_alive != 0,
         request_close: false,

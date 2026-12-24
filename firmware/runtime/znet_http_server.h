@@ -60,7 +60,7 @@
 //       body is complete (readinto() returned 0); replying earlier raises
 //       RuntimeError, not OSError(EBADF).
 //   Request.reply(status, body=b"", content_type=None, length=None,
-//                 keep_alive=False)
+//                 keep_alive=False, headers=())
 //       Queues a reply through the N66 rules. Without `length`, `body` is
 //       empty (no body) or at most 1024 bytes (one-shot). With `length`, the
 //       reply declares that many body bytes and `body` must be empty; the
@@ -69,6 +69,17 @@
 //       the eighth request or when the peer asked to close. HEAD and bodyless
 //       statuses follow N66. An explicit empty content_type raises ValueError.
 //       Reply errors raise ValueError; stale requests raise OSError(EBADF).
+//       `headers` is a tuple or list of (name, value) pairs of str, each pair a
+//       tuple or list, at most 8 pairs. The names and values together are at
+//       most 512 bytes; the ": " and CRLF of the lines do not count. They are
+//       sent in order, after Content-Type and before Content-Length. A name is
+//       an HTTP token of at most 64 bytes and not Content-Length,
+//       Transfer-Encoding, Connection, Keep-Alive, Proxy-Connection, TE,
+//       Trailer, Upgrade or Content-Type, in any case. A value is at most 256
+//       bytes of visible ASCII, with spaces or tabs inside only; it may be
+//       empty. A breach raises ValueError and a wrong type TypeError. Nothing
+//       is sent then and the request can still be answered. The largest head
+//       fits the peer's head buffer.
 //   Request.write(data) -> int
 //       Accepts up to the next part of a length-declared reply into the
 //       peer's bounded transmit buffer and returns how many bytes were taken
@@ -203,6 +214,9 @@
 #define ZNHT_BODY_BUF 2048u
 // Largest one-shot reply body, equal to reply::MAX_ONE_SHOT.
 #define ZNHT_REPLY_MAX 1024u
+// App headers of one reply: pairs, and bytes of names and values together.
+#define ZNHT_APP_HEADERS_MAX 8u
+#define ZNHT_APP_HEADER_BYTES 512u
 // Events retained per owner slot waiting for znet.events().
 #define ZNHT_EVENTS_MAX 16u
 

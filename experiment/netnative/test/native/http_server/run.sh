@@ -28,6 +28,10 @@ jobs=${JOBS:-4}
 mutants=(
   # The watch is not signalled when an HTTP event is queued.
   'znet_http_server.c|design_example|s/    if \(zno_watching\(slot, generation, &handle\)\) \{\n        \(void\)zo_signal\(handle\);\n    \}/    (void)handle;/'
+  # The headers of reply() never reach the head.
+  'http_server.rs|reply_headers|s/headers: &pairs\[\.\.count\],/headers: \&[],/'
+  # A pair of three items is taken for a header.
+  'znet_http_server.c|reply_headers|s/if \(n != 2\) \{/if (n < 2) {/'
   # A request head is marked so its REQUEST event is dropped.
   'znet_http_server.c|method_path_headers_and_body|s/            p->request_sequence = ev->sequence;\n            p->has_request = true;/            p->request_sequence = ev->sequence;\n            p->has_request = false;/'
   # readinto copies the same first body bytes over and over.
