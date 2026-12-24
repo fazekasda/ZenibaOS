@@ -2,6 +2,10 @@
 //! of the parameters, the line numbers, the closure cells, every instruction
 //! and then every jump. It ends with the code block.
 
+// The prelude decoding follows two macros of MicroPython.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.h, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
 use super::{
     Field, LoadError, MAX_DEPTH, Phase, Reader, Stop, deliver, get, module, number, pop, push,
     remaining, set, set_number, set_phase,
