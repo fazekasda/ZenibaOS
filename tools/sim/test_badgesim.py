@@ -37,7 +37,17 @@ signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "stuck" else stop)
 with open(value("-lcd-png"), "wb") as f:
     f.write(b"picture")
 print("console: up", flush=True)
-if mode == "flood":
+if mode == "window":
+    # Waits for the window to go, then goes on for a while.
+    import socket
+    panel = socket.socket(fileno=int(value("-panel-fd")))
+    while panel.recv(100):
+        pass
+    print("panel closed", flush=True)
+    time.sleep(2)
+    print("still running", flush=True)
+    os.kill(os.getppid(), signal.SIGTERM)
+elif mode == "flood":
     # Far more than a pipe holds.
     for _ in range(4000):
         print("x" * 99)
@@ -64,6 +74,19 @@ if info is not None:
     os.write(info, json.dumps({"child-pid": os.getpid()}).encode())
     os.close(info)
 os.execv(args[0], args)
+"""
+
+
+# Stands in for the Python that runs window.py.
+FAKE_WINDOW = """#!%s
+import os, sys, time
+# The emulator listens for its stop signal once it has drawn a picture.
+while not os.path.exists(os.environ["WINDOW_WAITS_FOR"]):
+    time.sleep(0.01)
+with open(os.environ["WINDOW_LOG"], "w") as f:
+    f.write(repr((sys.argv[1:], os.getpid() == os.getsid(0))))
+os.fstat(int(sys.argv[sys.argv.index("--fd") + 1]))
+sys.exit(int(os.environ["WINDOW_CODE"]))
 """
 
 
@@ -470,6 +493,62 @@ class Runs(Sim):
         code, text = self.run_sim()
         self.assertEqual(code, 0, text)
         self.assertEqual(self.read(victim), b"precious")
+
+
+class Windows(Runs):
+    def setUp(self):
+        super().setUp()
+        self.window = self.write("window-python", (FAKE_WINDOW % sys.executable).encode())
+        os.chmod(self.window, 0o755)
+        self.log = os.path.join(self.dir, "window.log")
+
+    def run_window(self, code, *extra, display="DISPLAY", window=None, mode="window"):
+        env = {"FAKE_MODE": mode, "WINDOW_CODE": str(code), "WINDOW_LOG": self.log,
+               "WINDOW_WAITS_FOR": os.path.join(self.state, "screen.png")}
+        env.update({"DISPLAY": "", "WAYLAND_DISPLAY": ""})
+        if display:
+            env[display] = ":77"
+        with mock.patch.dict(os.environ, env):
+            return self.run_sim("--window-python", window or self.window, *extra)
+
+    def test_closing_the_window_saves_and_ends_the_badge(self):
+        code, text = self.run_window(10)
+        self.assertEqual(code, 0, text)
+        self.assertIn("state saved", text)
+        self.assertNotIn("still running", text)
+        self.assertEqual(self.flash()[-1], 0x42)
+        with open(self.log) as f:
+            args, own_session = eval(f.read())
+        self.assertEqual(os.path.basename(args[0]), "window.py")
+        self.assertEqual(args[-2:], ["--title", "ZenibaOS sim - " + os.path.basename(self.image)])
+        self.assertTrue(own_session)
+
+    def test_a_failed_window_leaves_the_badge_running(self):
+        for code_of_window in (1, 3):
+            code, text = self.run_window(code_of_window)
+            self.assertEqual(code, 0, text)
+            self.assertIn("the window failed (code %d)" % code_of_window, text)
+            self.assertEqual(text.count("the window failed"), 1)
+            self.assertIn("still running", text)
+            self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_window_that_cannot_start(self):
+        code, text = self.run_window(0, window=os.path.join(self.dir, "none"))
+        self.assertEqual(code, 0, text)
+        self.assertIn("no window", text)
+        self.assertIn("still running", text)
+
+    def test_wayland_alone_is_a_display(self):
+        code, text = self.run_window(10, display="WAYLAND_DISPLAY")
+        self.assertEqual(code, 0, text)
+        self.assertTrue(os.path.exists(self.log))
+
+    def test_no_window_without_a_display_or_with_the_option(self):
+        for extra, display in ((("--no-window",), "DISPLAY"), ((), None)):
+            code, text = self.run_window(10, *extra, display=display, mode="")
+            self.assertEqual(code, 0, text)
+            self.assertNotIn("close the window", text)
+            self.assertFalse(os.path.exists(self.log))
 
 
 if __name__ == "__main__":

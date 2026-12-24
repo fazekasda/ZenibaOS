@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """An emulated badge to work with (emulator task E06). See README.md.
 
-  nix run .#sim -- [--image NAME|FILE.uf2] [--apps DIR] [--state DIR] [--fresh]
+  nix run .#sim -- [--image NAME|FILE.uf2] [--apps DIR] [--state DIR] [--fresh] [--no-window]
 
 The state folder holds the badge:
 
@@ -12,7 +12,8 @@ The state folder holds the badge:
   state.json   the image and the apps the flash file was made with
 
 Beside it, while the badge runs, STATE.usb is the badge's USB serial port, a
-link to a pseudo-terminal (usbserial.py).
+link to a pseudo-terminal (usbserial.py). With a display, a window shows the
+screen and takes the keys (window.py).
 
 The emulator is third-party code and runs in the sandbox of smoke.py: no
 network, /nix/store read-only and the state folder. So it can write anything
@@ -31,6 +32,7 @@ import queue
 import selectors
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -40,6 +42,7 @@ import time
 import mkflash
 import smoke
 import usbserial
+import window
 
 PROGRAM = "sim"
 # The image NAME is the package tufty2350-NAME with zenibaos-NAME.uf2.
@@ -410,6 +413,67 @@ def serve(emulator, sinks, stopping, selector=None, report=say):
                     sinks.remove(sink)  # a closed pipe or a full disk must not end the badge
 
 
+class Window:
+    """window.py as a process of its own, on the host side of a socket whose
+    other end the emulator gets. Nothing that happens to it ends the badge,
+    except that a person closes it."""
+
+    def __init__(self, a, report):
+        self.report = report
+        self.process = None
+        self.args, self.pass_fds, self._host, self._child = [], (), None, None
+        if not a.window:
+            return
+        self._host, self._child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.args = ["-panel-fd", str(self._child.fileno())]
+        self.pass_fds = (self._child.fileno(),)
+        self.command = [a.window, os.path.join(os.path.dirname(os.path.abspath(__file__)), "window.py"),
+                        "--fd", str(self._host.fileno()), "--title",
+                        "ZenibaOS sim - %s" % os.path.basename(a.image)]
+
+    def started(self):
+        """Call once the emulator has its end of the socket."""
+        if self._host is None:
+            return
+        try:
+            # A session of its own, like the emulator: Ctrl-C ends the badge,
+            # and the window follows it.
+            self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, pass_fds=(self._host.fileno(),),
+                                            start_new_session=True)
+        except OSError as e:
+            self.report("%s: no window: %s. The badge goes on without it." % (PROGRAM, e))
+        self.close_sockets()
+
+    def closed(self):
+        """True once a person closed the window. A window that failed is
+        reported once."""
+        if self.process is None:
+            return False
+        code = self.process.poll()
+        if code == window.CLOSED:
+            return True
+        if code:
+            self.report("%s: the window failed (code %d). The badge goes on without it; screen.png is still written."
+                        % (PROGRAM, code))
+            self.process = None
+        return False
+
+    def close_sockets(self):
+        for end in (self._host, self._child):
+            if end is not None:
+                end.close()
+
+    def close(self):
+        """Ends the window, after the emulator."""
+        self.close_sockets()
+        if self.process is not None:
+            try:
+                self.process.wait(5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
 def run(a, folder):
     """Runs the badge until it ends or a signal arrives."""
     if a.bwrap:
@@ -425,7 +489,11 @@ def run(a, folder):
         if name.startswith(LEFTOVERS):
             remove(os.path.join(folder, name))
     stop = []
-    stopping = lambda: bool(stop)
+    shown = None
+
+    def stopping():
+        return bool(stop) or shown is not None and shown.closed()
+
     previous = {s: signal.signal(s, lambda *_: stop.append(True)) for s in STOP_SIGNALS}
     out, errors = Terminal(sys.stdout), Terminal(sys.stderr)
     try:
@@ -438,16 +506,24 @@ def run(a, folder):
                 out.say("%s: USB serial: %s" % (PROGRAM, usb.link))
                 out.say("%s: once the launcher is up: mpremote connect %s exec 'print(6 * 7)'"
                         % (PROGRAM, shlex.quote(usb.link)))
-                out.say("%s: stop with Ctrl-C" % PROGRAM)
-                emulator = Emulator(command(a, folder), folder, a.bwrap, usb.args, usb.pass_fds)
+                out.say("%s: stop with Ctrl-C%s" % (PROGRAM, " or close the window" if a.window else ""))
+                shown = Window(a, errors.say)
+                try:
+                    emulator = Emulator(command(a, folder), folder, a.bwrap, usb.args + shown.args,
+                                        usb.pass_fds + shown.pass_fds)
+                except BaseException:
+                    shown.close()
+                    raise
                 usb.started()
                 try:
+                    shown.started()
                     code = serve(emulator, [out, log], stopping, report=errors.say)
                 finally:
                     if emulator.process.poll() is None:
                         emulator.kill()
                         emulator.process.wait()
                     emulator.output.close()
+                    shown.close()
         if code:
             errors.say("%s: the emulator ended with code %d: %s" % (PROGRAM, code, EXITS.get(code, "error")))
         else:
@@ -469,14 +545,18 @@ def parser():
     p.add_argument("--state", metavar="DIR", help="the badge's state (default: zenibaos-sim/IMAGE under"
                                                   " XDG_STATE_HOME or ~/.local/state)")
     p.add_argument("--fresh", action="store_true", help="make a new flash file; the badge's data is lost")
+    p.add_argument("--no-window", action="store_true", help="no window, even with a display")
     # Set by the Nix wrapper (run.nix) and the tests.
-    for name in ("--emulator", "--board", "--layout", "--default-apps", "--flake", "--bwrap"):
+    for name in ("--emulator", "--board", "--layout", "--default-apps", "--flake", "--bwrap", "--window-python"):
         p.add_argument(name, help=argparse.SUPPRESS)
     return p
 
 
 def main(argv=None, env=os.environ):
     a = parser().parse_args(argv)
+    # The window needs a display; CI and the checks have none.
+    display = env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")
+    a.window = a.window_python if display and not a.no_window else None
     lock = None
     try:
         folder, lock = open_state(a.state or default_state(a.image, env))

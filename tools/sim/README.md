@@ -55,9 +55,10 @@ This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C. You need
 Nix, with the `nix-command` and `flakes` features enabled, and a Linux user
 namespace. Nothing else. The first run builds the image
 and the emulator, which takes long. The badge's console appears in the
-terminal. There is no window yet (task E08): open `screen.png` in the state
-folder, whose path the command prints. It is rewritten up to once a second.
-The buttons cannot be pressed yet. The Python prompt and files are reached over
+terminal. With a display (`WAYLAND_DISPLAY` or `DISPLAY`) a [window](#the-window)
+shows the screen and takes the keys. Without one, open `screen.png` in the
+state folder, whose path the command prints. It is rewritten up to once a
+second, also beside the window. The Python prompt and files are reached over
 [USB serial](#usb-serial).
 
 ```bash
@@ -66,6 +67,7 @@ nix run .#sim -- --image my.uf2        # any UF2 of this flash layout
 nix run .#sim -- --apps ./myapps       # apps folder for a new public volume
 nix run .#sim -- --state ~/badge2      # another badge
 nix run .#sim -- --fresh               # new flash file; the badge's data is lost
+nix run .#sim -- --no-window           # as without a display
 ```
 
 - **State.** The default folder is `~/.local/state/zenibaos-sim/IMAGE`, under
@@ -73,8 +75,8 @@ nix run .#sim -- --fresh               # new flash file; the badge's data is los
   `screen.png`, `console.log` (the last run) and `state.json`. It contains the
   firmware: do not publish it. While the badge runs, its
   [serial port](#usb-serial) is beside the folder, at `STATE.usb`.
-- **Saving.** The flash file is written at Ctrl-C, SIGTERM, a closed terminal
-  and a badge reset. If the program is killed with SIGKILL or the computer goes
+- **Saving.** The flash file is written at Ctrl-C, SIGTERM, a closed terminal,
+  a closed window and a badge reset. If the program is killed with SIGKILL or the computer goes
   down, what the badge saved since then is lost. The file is never half
   written.
 - **Apps.** By default `apps/clock` and `apps/minutely`, and for `ctf` the files
@@ -95,6 +97,59 @@ The emulator is third-party code. It runs in the same sandbox as the
 [smoke check](#smoke-check): no network, and of your files only `/nix/store`,
 read-only, and the state folder. A UF2 of yours is read outside the sandbox.
 
+## The window
+
+| Key | Button |
+| --- | --- |
+| Up, Down | UP, DOWN |
+| A, B, C | A, B, C |
+| H, Escape, Home | HOME |
+| R | RESET |
+
+The key list is also in the window's margin. Keys are read by the character the
+layout gives, and A, B, C, H and R are in the same place on US and Hungarian
+keyboards. A held key holds the button, and key repeat presses nothing again.
+When the window loses the focus, all buttons are released, and keys count
+only while it has it. The mouse does nothing.
+
+- **Hold at reset.** Hold C, press R and keep C until the recovery screen.
+- **Disk mode.** Press R twice within a second, as on the badge. The badge
+  shows its disk mode screen, but no computer sees a drive ([limits](#usb-serial)).
+- **Close.** Closing the window ends the badge as Ctrl-C does: the flash file is
+  saved and a failed save is reported.
+- **A window that fails**, for example because the display goes away, leaves
+  the badge running without it, with a message. Ctrl-C then ends it.
+- **Picture.** The window shows the badge's picture at a whole multiple of
+  320 x 240 with sharp pixels, two or three times at the start. It can be
+  resized. With the backlight off it is black. Any other backlight level shows
+  the picture at full brightness.
+
+Limits:
+
+- The badge often runs slower than your clock, mostly during a boot. A press or
+  release lasts at least 30 ms of the badge's time, so that a short tap counts.
+  Times that the badge measures, such as the second for a double press of
+  RESET, are in its own time, which gives you longer.
+- There is no real boot ROM. HOME held at reset shows no `RP2350` drive, and the
+  badge starts as usual.
+- Holding RESET for about two seconds of the badge's time turns the badge off,
+  as on the badge. The window goes black. Only R wakes the emulated badge. The
+  other buttons and the clock's alarm are not wired to wake it.
+- pygame and SDL add about 760 MiB to what `nix run .#sim` downloads and keeps.
+
+`window.py` runs as a process of its own, outside the sandbox, and is the only
+part that connects to the display. The emulator (`-panel-fd`, patch 0016) sends
+it frames and takes button events over an inherited socket. A slow or stopped
+window never stops the badge: one unsent frame is kept and a newer one replaces
+it.
+
+`tufty2350-sim-window-v1-candidate` (`windowcheck.py`) runs the V1 candidate
+with `badgesim.py` under Xvfb and presses keys with `xdotool`: it opens the
+clock, goes home, holds C over a reset and compares what the window shows with
+the screens of the smoke check. It then closes the window and finds in the
+flash file what the badge saved last. It takes about half a minute on a desktop
+PC, most of it the first boot.
+
 ## The emulator itself
 
 `nix run .#sim` is the command above. `nix build .#sim` builds the emulator
@@ -106,8 +161,8 @@ nix build .#checks.x86_64-linux.sim-tests
 cat result/test-log.txt
 ```
 
-Three flags serve `nix run .#sim` and are off by default: `-realtime`,
-`-stop-on-signal` and `-lcd-png-every`. In such a run, flash and the picture are
+The flags that serve `nix run .#sim` are off by default: `-realtime`,
+`-stop-on-signal`, `-lcd-png-every`, `-usb-serial-fd` and `-panel-fd`. In such a run, flash and the picture are
 written to a temporary file and renamed, and a failed last save of the flash
 file ends with code 7.
 
@@ -130,8 +185,8 @@ result/bin/rp2350sim -boards result/share/rp2350sim/tufty.yaml -board tufty \
 - The tearing signal is 60 Hz with a 1.2 ms pulse. The real pulse width is not
   known.
 - Known gap: while CS stays low, a new frame does not change the model's
-  `VisualGeneration()` until the next RAMWR, so a live view can show the old
-  picture. `-lcd-png` and `screenshot:` are not affected.
+  `VisualGeneration()` until the next RAMWR. The window, `-lcd-png` and
+  `screenshot:` read the framebuffer and are not affected.
 
 ## Smoke check
 
