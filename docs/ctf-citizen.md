@@ -56,7 +56,9 @@ The phone page is a [static site](ctf-page.md), and the points are earned on the
 
 The site may be out of reach. UP or DOWN on the QR code leads to the round's list, with the badge's own cards as a second way, the same as offline. The replies to a code are those to an answer below; after `NOT RIGHT`, B opens the answer view again.
 
-While the address or the code is shown, Citizen asks `hello` every 5 seconds. When the game, the worker, the mode or the session has ended, the view drops the address and the code and says so.
+While the address or the code is shown, Citizen asks `hello` every 5 seconds. A look that gets no reply changes nothing, and the next one follows. When the game, the worker or the session has ended, the view drops the address and the code and says so. After a changed mode it drops them and shows the menu. Presses are ignored for 1.5 seconds after that, so that a button that was meant for the code does nothing.
+
+After 180 seconds without a press the view goes back to the name card, also while a player solves on the phone. The way back: B for Games, **Capture the flag**, the player's name and the round. That shows the QR code again, and B there, or **Code from the phone** on the round's list, opens the answer view. A round keeps its seed until the session ends, so the code on the phone still counts.
 
 If no worker runs, no game is on or the settings are not valid, the entry says so and the rest of Citizen works.
 

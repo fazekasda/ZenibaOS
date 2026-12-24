@@ -1632,6 +1632,14 @@ def case_phone():
     check(app().view.code == "", "and the presses are gone")
     tap(sh, B)
     see("from the start", "0 OF 6")
+    tap(sh, UP)
+    wait(sh, 181000)
+    check(PANEL.ops == CARD, "three minutes on the phone: the name card (%r)" % (words(),))
+    enter(sh)
+    choose(sh, "Ada", "LEASE")
+    check(PANEL.ops == shown, "the way back shows the same address (%r)" % (words(),))
+    tap(sh, B)
+    see("and the answer view", "0 OF 6")
     press_code(sh, "UDABUD")
     tap(sh, A)
     see("A enters it again", "0 OF 6")
@@ -1695,6 +1703,9 @@ def case_phone():
         tap(sh, mask)
         check(chosen() == "READ THE CARDS" and not sees("SOLVE,"), "the cards are marked (%r)" % chosen())
         check(z.operations(FG) == 1, "and nothing looks after the address (%d)" % z.operations(FG))
+        count = len(asked)
+        wait(sh, 6000)
+        check(asked[count:] == [] and sees("READ THE CARDS"), "the list stays (%r %r)" % (asked[count:], words()))
         choose(sh, "SCAN")
     tap(sh, UP)
     choose(sh, "ANSWER")
@@ -1820,9 +1831,41 @@ def case_phone():
                     begin(sh)
                     game(sh, "Eve")
             wait(sh, 5100)
-            want = {"session": "LEADERBOARD", "mode": "LEADERBOARD", "state": "NO GAME YET"}.get(what, "CTF STOPPED")
+            want = {"session": "SESSION ENDED", "mode": "LEADERBOARD", "state": "NO GAME YET"}.get(what, "CTF STOPPED")
             see("%s, %s" % (name, what), want)
             nothing_left("%s, %s" % (name, what))
+            shown, count = PANEL.ops, len(asked)
+            tap(sh, B, UP, DOWN, A, B)
+            check(PANEL.ops == shown and len(asked) == count,
+                  "%s, %s: a press meant for the code does nothing (%r)" % (name, what, words()))
+            if what == "session":
+                wait(sh, 1500)
+                tap(sh, B)
+                on_menu("%s: then B leads to the menu" % name)
+    done(sh)
+
+    h.case("phone: a look that gets no reply")
+    sh = phone_game("Ada")
+    choose(sh, "Ada", "LEASE")
+    for name, masks, text in (("address", (), "SOLVE,"), ("answer view", (B, UP), "1 OF 6"),
+                              ("entered", (B, UP, UP, UP, UP, UP, UP), "U U U U U U")):
+        tap(sh, *masks)
+        shown = PANEL.ops
+        held = Hold("hello")
+        wait(sh, 9500)
+        check(PANEL.ops == shown, "%s, no reply: the view stays (%r)" % (name, words()))
+        held.end()
+        if name == "answer view":
+            tap(sh, UP)  # its time starts again
+            text = "2 OF 6"
+        Say("hello", *[{"err": "busy"}] * 6)
+        wait(sh, 11500)
+        see("%s, busy" % name, text)
+        count = len(asked)
+        wait(sh, 5100)
+        check(asked[count:] == [["hello"]], "%s: it looks on (%r)" % (name, asked[count:]))
+        if name == "answer view":
+            wait(sh, 15000)  # given up, for the next part
     done(sh)
 
     h.case("phone: hide, HOME, a full queue and time")

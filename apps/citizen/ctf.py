@@ -38,6 +38,7 @@ AGAIN_MS = 1000  # after "busy"
 TRIES = 5
 POLL_MS = 5000  # the board, the invitation and a phone round, while they are shown
 ENTRY_MS = 15000  # without a press, the code from a phone is given up
+DEAF_MS = 1500  # no press counts after a phone view was taken away
 
 # Screens.
 (ASKING, MENU, NOTICE, NAMES, KEYS, ROUNDS, ROUND, CARDS, PICKS, CHECK, QR, BOARD, TEXT, MESSAGE,
@@ -134,6 +135,7 @@ class View:
         self.a_text = self.b_text = ""
         self.until = 0  # another answer is allowed
         self.give_up = 0  # a code that is not finished
+        self.deaf = None  # until then a press does nothing
         self.up = BACK  # A on a page of text
         self.forget()
 
@@ -217,7 +219,9 @@ class View:
         self.tries += 1
         if self.tries > TRIES:
             self.drop()
-            if self.value[0] in SOLVING:
+            if self.quiet and self.screen in PHONE:
+                self.watch()  # the next look may work
+            elif self.value[0] in SOLVING:
                 self.say("STILL SAVING", "THE BADGE IS NOT DONE WITH THIS ANSWER. NO POINTS YET. SEND IT AGAIN SOON.",
                          BACK, "ROUND", SEND, "SEND")
             else:
@@ -305,6 +309,8 @@ class View:
     def gone(self):
         """The worker has stopped, or there is none."""
         ran = self.token is not None
+        if self.screen in PHONE:
+            self.taken()
         self.drop()
         self.forget()
         self.token = None
@@ -315,7 +321,9 @@ class View:
     def silent(self):
         self.drop()
         op = self.value[0]
-        if op in SOLVING:
+        if self.quiet and self.screen in PHONE:
+            self.watch()  # the next look may work
+        elif op in SOLVING:
             self.say("NO REPLY YET", "THE ANSWER MAY HAVE ARRIVED. SEND IT AGAIN: A ROUND COUNTS ONLY ONCE.",
                      BACK, "ROUND", SEND, "SEND")
         elif op == "join":
@@ -488,10 +496,18 @@ class View:
 
     def watched(self, r):
         """A phone round is shown. Is it still this game and this session?"""
-        if r["state"] != "on" or r["mode"] != "phone" or self.sid not in [p[0] for p in r["players"]]:
+        if r["state"] != "on" or r["mode"] != "phone":
+            self.taken()
             self.hello(r)
+        elif self.sid not in [p[0] for p in r["players"]]:
+            self.taken()
+            self.refused("sid", r)
         else:
             self.watch()
+
+    def taken(self):
+        """A phone view goes away while the player may be pressing its code."""
+        self.deaf = self.time.ticks_add(self.now(), DEAF_MS)
 
     def invited(self, r):
         if not r["on"]:
@@ -625,6 +641,10 @@ class View:
 
     def press(self, mask):
         s = self.screen
+        if self.deaf is not None:
+            if self.time.ticks_diff(self.deaf, self.now()) > 0:
+                return
+            self.deaf = None
         if self.waiting:
             if mask == A:  # stop waiting
                 joining = self.value[0] == "join"
