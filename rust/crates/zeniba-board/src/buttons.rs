@@ -54,9 +54,11 @@ impl Buttons {
     }
 
     pub fn read(&self) -> Snapshot {
-        let bits = self.0.iter().enumerate().fold(0, |bits, (i, pin)| {
-            bits | (u8::from(pin.is_low()) << i)
-        });
+        let bits = self
+            .0
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, pin)| bits | (u8::from(pin.is_low()) << i));
         Snapshot(bits)
     }
 }

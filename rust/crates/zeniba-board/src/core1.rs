@@ -7,9 +7,9 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cortex_m::interrupt::InterruptNumber;
 use embassy_executor::Spawner;
 use embassy_rp::executor::Executor;
-use cortex_m::interrupt::InterruptNumber;
 use embassy_rp::interrupt::Interrupt;
 use embassy_rp::multicore::{Stack, spawn_core1};
 use embassy_rp::peripherals::CORE1;
@@ -40,7 +40,9 @@ pub fn start(core1: Peri<'static, CORE1>, init: impl FnOnce(Spawner) + Send + 's
         VECTORS_IN_USE.store(true, Ordering::Release);
         EXECUTOR.init(Executor::new()).run(init)
     });
-    while !VECTORS_IN_USE.load(Ordering::Acquire) {}
+    while !VECTORS_IN_USE.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
 }
 
 /// Copies this core's vector table to SRAM, with [`fifo_interrupt`] in place of

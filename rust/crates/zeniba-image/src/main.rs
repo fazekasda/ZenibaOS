@@ -6,13 +6,14 @@
 
 use core::panic::PanicInfo;
 
+use cortex_m_rt::{ExceptionFrame, exception};
 use embassy_executor::Spawner;
 use embassy_rp::binary_info::{self, EntryAddr};
 use embassy_time::Timer;
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
 use zeniba_board::panel::{self, Panel};
-use zeniba_board::{clock, core1, log, psram};
+use zeniba_board::{clock, core1, log, psram, reset};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
@@ -109,8 +110,13 @@ async fn draw(panel: &mut Panel, strip: &mut [u16]) -> Result<(), panel::BadArea
         if y < panel::HEIGHT / 2 {
             strip.fill(PLAIN);
         } else {
-            for row in strip.chunks_exact_mut(panel::WIDTH) {
-                for (bar, colour) in row.chunks_exact_mut(panel::WIDTH / BARS.len()).zip(BARS) {
+            for row in strip.as_chunks_mut::<{ panel::WIDTH }>().0 {
+                for (bar, colour) in row
+                    .as_chunks_mut::<{ panel::WIDTH / BARS.len() }>()
+                    .0
+                    .iter_mut()
+                    .zip(BARS)
+                {
                     bar.fill(colour);
                 }
             }
@@ -136,18 +142,34 @@ async fn core1_task(memory: Option<&'static mut [u8]>) {
 /// free for it. The reserved tail is never written, and the volumes hold data.
 fn pattern(memory: &mut [u8]) -> usize {
     let word = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9).to_le_bytes();
-    for (i, place) in memory.chunks_exact_mut(4).enumerate() {
-        place.copy_from_slice(&word(i));
+    for (i, place) in memory.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *place = word(i);
     }
     memory
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .filter(|&(i, place)| place != word(i))
+        .filter(|&(i, place)| *place != word(i))
         .count()
 }
 
-// RS20 replaces this with a panic record and a fault page.
+// RS20 replaces these three with a panic record and a fault page. cortex-m-rt's
+// own fault handlers loop, which would leave one core stuck for good.
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    cortex_m::peripheral::SCB::sys_reset()
+    reset::chip()
+}
+
+// SAFETY: it does not return and uses nothing of the interrupted code.
+#[exception]
+unsafe fn HardFault(_frame: &ExceptionFrame) -> ! {
+    reset::chip()
+}
+
+/// Every other exception or interrupt that nothing handles.
+// SAFETY: as for `HardFault`.
+#[exception]
+unsafe fn DefaultHandler(_number: i16) -> ! {
+    reset::chip()
 }

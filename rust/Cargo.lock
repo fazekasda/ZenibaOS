@@ -1296,10 +1296,12 @@ version = "0.0.0"
 name = "zeniba-board"
 version = "0.0.0"
 dependencies = [
+ "cortex-m",
  "critical-section",
  "embassy-executor",
  "embassy-rp",
  "embassy-sync",
+ "embassy-time",
  "embassy-usb",
  "static_cell",
 ]
@@ -1324,6 +1326,8 @@ dependencies = [
  "cortex-m-rt",
  "embassy-executor",
  "embassy-rp",
+ "embassy-time",
+ "static_cell",
  "zeniba-board",
 ]
 

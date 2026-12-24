@@ -12,3 +12,4 @@ pub mod flash;
 pub mod log;
 pub mod panel;
 pub mod psram;
+pub mod reset;

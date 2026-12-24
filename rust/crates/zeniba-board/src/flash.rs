@@ -11,7 +11,8 @@
 //! admission rule, one sector or page for each masked section, read-back.
 
 use embassy_rp::Peri;
-use embassy_rp::flash::{Blocking, ERASE_SIZE, Flash as Driver, PAGE_SIZE};
+use embassy_rp::flash::{ERASE_SIZE, Flash as Driver, PAGE_SIZE};
+use embassy_rp::mode::Blocking;
 use embassy_rp::multicore::{CoreId, current_core, pause_core1, resume_core1};
 use embassy_rp::{pac, peripherals::FLASH};
 
@@ -88,13 +89,18 @@ const _: () = {
     let Some(part) = Partition::new(0x30_0000, 2 * SECTOR) else {
         panic!("a sector of the public volume");
     };
-    assert!(matches!(part.locate(SECTOR, SECTOR, SECTOR), Some(0x30_1000)));
+    assert!(matches!(
+        part.locate(SECTOR, SECTOR, SECTOR),
+        Some(0x30_1000)
+    ));
     assert!(part.locate(SECTOR, 2 * SECTOR, SECTOR).is_none());
     assert!(part.locate(1, SECTOR, SECTOR).is_none());
     assert!(part.locate(0xffff_f000, 2 * SECTOR, SECTOR).is_none());
 };
 
-pub struct Flash(Driver<'static, FLASH, Blocking, { config::FLASH_BYTES as usize }>);
+const SIZE: usize = config::FLASH_BYTES as usize;
+
+pub struct Flash(Driver<'static, Blocking, SIZE>);
 
 impl Flash {
     pub fn new(flash: Peri<'static, FLASH>) -> Self {
@@ -126,7 +132,7 @@ impl Flash {
     fn run(
         &mut self,
         operation: impl FnOnce(
-            &mut Driver<'static, FLASH, Blocking, { config::FLASH_BYTES as usize }>,
+            &mut Driver<'static, Blocking, SIZE>,
         ) -> Result<(), embassy_rp::flash::Error>,
     ) -> Result<(), Error> {
         // Embassy refuses core 1 too, but the pause below would hang there.
@@ -140,7 +146,7 @@ impl Flash {
         let result = operation(&mut self.0).map_err(|_| Error::Driver);
         // Core 1 must not fetch from flash while the timing changes.
         pause_core1();
-        clock::write_flash_timing(timing);
+        cortex_m::interrupt::free(|_| clock::write_flash_timing(timing));
         resume_core1();
         result
     }

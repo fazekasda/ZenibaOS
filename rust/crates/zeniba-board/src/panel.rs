@@ -5,6 +5,7 @@
 
 use embassy_rp::dma;
 use embassy_rp::gpio::{Level, Output};
+use embassy_rp::mode::Async;
 use embassy_rp::peripherals::{DMA_CH0, PIO1};
 use embassy_rp::pio::program::pio_asm;
 use embassy_rp::pio::{
@@ -93,10 +94,10 @@ pub struct Parts {
     pub d7: Peri<'static, config::LcdD7Pin>,
 }
 
-/// The panel. Dropping it switches the rail off.
+/// The panel. Keep it: dropping it releases the pins, the one of the rail too.
 pub struct Panel {
     sm: StateMachine<'static, PIO1, 0>,
-    dma: dma::Channel<'static, dma::Async>,
+    dma: dma::Channel<'static, Async>,
     cs: Output<'static>,
     dc: Output<'static>,
     _rd: Output<'static>,
@@ -216,10 +217,10 @@ impl Panel {
         // The panel is turned, so its memory fills column by column of the
         // picture.
         for x in 0..WIDTH {
-            let lines = pixels.chunks_exact(WIDTH);
-            for (to, line) in self.column.chunks_exact_mut(2).zip(lines) {
+            let (lines, _) = pixels.as_chunks::<WIDTH>();
+            for (to, line) in self.column.as_chunks_mut::<2>().0.iter_mut().zip(lines) {
                 if let Some(pixel) = line.get(x) {
-                    to.copy_from_slice(&pixel.to_be_bytes());
+                    *to = pixel.to_be_bytes();
                 }
             }
             if let Some(column) = self.column.get(..rows * 2) {
@@ -279,13 +280,18 @@ impl Panel {
 
     fn push(&mut self, byte: u8) {
         // The state machine shifts out the top byte first.
-        while !self.sm.tx().try_push(u32::from(byte) << 24) {}
+        while !self.sm.tx().try_push(u32::from(byte) << 24) {
+            core::hint::spin_loop();
+        }
     }
 
     /// Waits until the last byte is on the bus.
     fn drain(&mut self) {
-        // Reading clears the flag. It comes back when the machine runs dry.
-        let _ = self.sm.tx().stalled();
-        while !self.sm.tx().stalled() {}
+        while !self.sm.tx().empty() {
+            core::hint::spin_loop();
+        }
+        // The last byte may still be on its way. It takes two PIO cycles, and
+        // this is far longer.
+        cortex_m::asm::delay(200);
     }
 }
