@@ -8,7 +8,7 @@ Nothing here has been compared with a physical badge. Passing in an emulator is 
 
 ## Recommendation
 
-1. Start from a pinned rp2350sim and build it through Nix. The [implementation plan](emulator-implementation-plan.md) begins with patches in this repository and moves to a fork later.
+1. Start from a pinned rp2350sim and build it through Nix. The [implementation plan](emulator-implementation-plan.md) keeps the changes as patches in this repository.
 2. Add a proper Tufty board: the 8-bit display, the buttons and an image builder.
 3. Give USB serial a pseudo-terminal, then add a USB/IP server so that Linux sees a real device and can mount the public volume.
 4. Keep a QEMU machine as the fallback. Reconsider it if CPU-heavy work is too slow or if rp2350sim stops being maintainable.
