@@ -71,10 +71,12 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Model Citizens badge app](docs/citizen-app.md) and its [proposal](docs/40c3-badge.md)
 - [Model Citizens CTF design](docs/ctf.md) and its [interfaces and tasks](docs/ctf-interfaces.md)
 - [CTF phone rounds](docs/ctf-rounds.md) and the [phone page](docs/ctf-page.md) that plays them
-- [Install and play the CTF](docs/ctf-install.md)
+- [Install and play the CTF](docs/ctf-install.md), the [rehearsal](docs/ctf-rehearsal.md) and [the hour before the event](docs/ctf-event-hour.md)
 - [CTF settings and score store](docs/ctf-store.md) and the [visitors' mailbox](docs/ctf-mailbox.md)
 - [CTF networking image](docs/ctf-network.md) and its [access point](docs/ctf-radio.md)
 - [CTF worker](docs/ctf-worker.md) and its [web server](docs/ctf-web.md) for the badge's own network
+- [CTF live rounds](docs/ctf-live-rounds.md)
+- [Stability and performance of the CTF](docs/ctf-stability-performance.md)
 - [CTF Controls](docs/ctf-controls.md)
 - [CTF in Citizen](docs/ctf-citizen.md)
 - [Board services for the Tufty experiment](docs/board-services.md)
