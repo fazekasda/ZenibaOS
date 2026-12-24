@@ -517,13 +517,13 @@ def test_live_rounds(env):
             send.tap()
             shows(page, "That answer is too long for the badge.")
         # The edge: BODY_MAX bytes of the encoded request are sent, one more
-        # is not.
+        # is not. The field takes 200 characters, so some take two bytes.
         empty = len(json.dumps({"id": id, "seed": seed, "answer": ""}, separators=(",", ":")))
-        page.get_by_label("Your answer").fill("a" * (257 - empty))
+        page.get_by_label("Your answer").fill("\u00e4" * 20 + "a" * (217 - empty))
         send.tap()
         shows(page, "That answer is too long for the badge.")
         assert len(badge.asked) == count, badge.asked[count:]
-        page.get_by_label("Your answer").fill("a" * (256 - empty))
+        page.get_by_label("Your answer").fill("\u00e4" * 20 + "a" * (216 - empty))
         send.tap()
         shows(page, "That is not right.")
         assert len(badge.asked) == count + 1, badge.asked[count:]
