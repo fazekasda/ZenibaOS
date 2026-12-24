@@ -22,6 +22,7 @@ MEMORY {
 /* At least 256 KB of the partition stay free (RS71). */
 __flash_limit = 2048K - 256K;
 /* Striped SRAM less the 40 KB that the memory table keeps for stacks. */
+/* Counted up to the end of .uninit. A RAM section placed after it is not counted. */
 __sram_limit = 512K - 40K;
 
 SECTIONS {
@@ -62,11 +63,15 @@ PROVIDE(start_to_end = __end_block_addr - __start_block_addr);
 PROVIDE(end_to_start = __start_block_addr - __end_block_addr);
 
 /*
- * .end_block sits between .uninit and the place where link.x defines __sheap,
- * which would put __sheap into flash. Set it to the end of static data here.
+ * .end_block sits between .uninit and the place where link.x defines __sheap
+ * and _stack_end, which would put both into flash. Set them to the end of
+ * static data here.
  */
 __sheap = __euninit;
+_stack_end = __euninit;
 __flash_used = __flash_end - ORIGIN(FLASH);
 __sram_used = __euninit - ORIGIN(RAM);
 ASSERT(__flash_used <= __flash_limit, "the image is over the flash limit");
 ASSERT(__sram_used <= __sram_limit, "the image is over the static SRAM limit");
+ASSERT(__sheap >= ORIGIN(RAM) && __sheap <= ORIGIN(RAM) + LENGTH(RAM), "__sheap is not in RAM");
+ASSERT(_stack_end >= ORIGIN(RAM) && _stack_end <= ORIGIN(RAM) + LENGTH(RAM), "_stack_end is not in RAM");
