@@ -25,9 +25,9 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("the settings are read as a file", after_start("z.read('settings.json')"), "did not look at a volume"),
     ("a file is looked for", after_start("os.stat('/system/apps/ctf')"), "did not look at a volume"),
     ("the free space is read", after_start("os.statvfs('/system')"), "did not look at a volume"),
-    ("a round's module is imported when it is played",
+    ("the app's module is imported by the worker",
      [("        s = self.settings\n        site = ",
-       "        try:\n            import relay\n        except ImportError:\n            pass\n        s = self.settings\n        site = ")], "did not look at a volume"),
+       "        try:\n            import main\n        except ImportError:\n            pass\n        s = self.settings\n        site = ")], "did not look at a volume"),
     ("the store is imported before it is given", [("            if not self.given:\n                return False\n", "")],
      "it stays in nostore"),
 
