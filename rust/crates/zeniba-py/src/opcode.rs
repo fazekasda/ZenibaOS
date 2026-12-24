@@ -213,8 +213,9 @@ opcodes! {
 /// The integer of the first opcode of `LOAD_CONST_SMALL_INT_MULTI`, negated.
 const SMALL_INT_EXCESS: i32 = 16;
 
-// `bc0.h` draws one letter for each opcode that it defines, in rows of 16.
-// These are the numbers of letters in the rows.
+// The numbers of opcodes that `bc0.h` defines in each row of 16. Its comments
+// draw a letter for each, except in row 0xd0: they draw 16 there, 7 for the
+// unary operators, of which only 4 exist.
 #[allow(
     clippy::indexing_slicing,
     reason = "evaluated by the compiler, which rejects an index out of range"
