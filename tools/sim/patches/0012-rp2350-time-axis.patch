@@ -1,0 +1,809 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 17:01:38 +0100
+Subject: [PATCH] rp2350: one time axis over chip resets
+
+Chip.Cycles restarts at zero on a chip reset, as the counters the firmware
+sees must. The scenario runner compared it with a deadline from before the
+reset, so a wait that spanned a reset ended late or never.
+
+The chip now also counts the cycles before the last reset. TotalCycles and
+Elapsed (6 GHz ticks, a whole number per cycle at 12, 48, 150 and 250 MHz)
+never go back. The scenario runner, script stamps, the summary, -snapshot-at,
+-touch-at, the machine's cycle count and the PCF85063 model use them.
+
+Periodic hooks keep their grid over a reset, and host deadlines
+(AddHostDeadline) stay armed. Device deadlines are disarmed as before.
+TIMER0/1, SysTick, the POWMAN timer and the watchdog are not changed.
+---
+ cmd/rp2350sim/main.go                  |  20 ++---
+ cmd/rp2350sim/script.go                |   2 +-
+ cmd/rp2350sim/time_axis_test.go        |  95 ++++++++++++++++++++++
+ internal/automation/automation_test.go |   2 +-
+ internal/automation/runner.go          |  38 +++++----
+ internal/devices/preset_pcf85063.go    |   3 +-
+ internal/devices/rtc_reset_test.go     |  21 +++++
+ internal/rp2350/chip.go                |  63 +++++++++++++--
+ internal/rp2350/snapshot.go            |   3 +
+ internal/rp2350/time_axis_test.go      | 104 +++++++++++++++++++++++++
+ internal/sim/api.go                    |   2 +-
+ internal/sim/debug.go                  |   6 +-
+ internal/sim/machine.go                |  10 +--
+ internal/sim/script.go                 |  13 +++-
+ 14 files changed, 333 insertions(+), 49 deletions(-)
+ create mode 100644 cmd/rp2350sim/time_axis_test.go
+ create mode 100644 internal/devices/rtc_reset_test.go
+ create mode 100644 internal/rp2350/time_axis_test.go
+
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 3022bab..e8f8b8a 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -1081,7 +1081,7 @@ func main() {
+ 	snapshotSaved := false
+ 	snapshotTarget := uint64(0)
+ 	if *snapshotAt > 0 {
+-		snapshotTarget = uint64((*snapshotAt).Seconds() * 150_000_000)
++		snapshotTarget = uint64((*snapshotAt).Seconds() * rp2350.TicksPerSecond)
+ 	}
+ 	saveSnapshot := func(reason string) {
+ 		if *snapshotSave == "" {
+@@ -1089,7 +1089,7 @@ func main() {
+ 		}
+ 		debugMu.Lock()
+ 		err := c.SaveSnapshot(*snapshotSave)
+-		cycles := c.Cycles
++		cycles := c.TotalCycles()
+ 		debugMu.Unlock()
+ 		if err != nil {
+ 			log.Error("snapshot save", slog.String("path", *snapshotSave), slog.Any("err", err))
+@@ -1561,11 +1561,11 @@ func main() {
+ 		if end <= at {
+ 			end = at + 1
+ 		}
+-		c.AddDeadline(func() {
++		c.AddHostDeadline(func() {
+ 			log.Debug("inject touch", "x", x, "y", y, "cycles", c.Cycles)
+ 			touch.SetTouch(x, y, true)
+ 		}).Schedule(at)
+-		c.AddDeadline(func() {
++		c.AddHostDeadline(func() {
+ 			log.Debug("release touch", "cycles", c.Cycles)
+ 			touch.SetTouch(x, y, false)
+ 		}).Schedule(end)
+@@ -2183,7 +2183,7 @@ func main() {
+ 			if snapshotSignal.Swap(false) {
+ 				saveSnapshot("signal")
+ 			}
+-			if snapshotTarget > 0 && !snapshotSaved && c.Cycles >= snapshotTarget {
++			if snapshotTarget > 0 && !snapshotSaved && c.Elapsed() >= snapshotTarget {
+ 				saveSnapshot("at")
+ 			}
+ 			runCycles -= done
+@@ -2236,7 +2236,7 @@ func main() {
+ 			if snapshotSignal.Swap(false) {
+ 				saveSnapshot("signal")
+ 			}
+-			if snapshotTarget > 0 && !snapshotSaved && c.Cycles >= snapshotTarget {
++			if snapshotTarget > 0 && !snapshotSaved && c.Elapsed() >= snapshotTarget {
+ 				saveSnapshot("at")
+ 			}
+ 			if c.Hang != nil {
+@@ -2353,8 +2353,8 @@ func main() {
+ 
+ 	if !*quiet {
+ 		log.Info("run finished",
+-			slog.Uint64("cycles", c.Cycles),
+-			slog.Float64("virtual_seconds", float64(c.Cycles)/150e6),
++			slog.Uint64("cycles", c.TotalCycles()),
++			slog.Float64("virtual_seconds", float64(c.Elapsed())/rp2350.TicksPerSecond),
+ 			slog.Float64("wall_seconds", wall.Seconds()))
+ 		log.Info("core0",
+ 			slog.String("pc", hex(c.CPU0.R[15])), slog.String("sp", hex(c.CPU0.R[13])), slog.String("lr", hex(c.CPU0.R[14])))
+@@ -2572,8 +2572,8 @@ func main() {
+ 		}{
+ 			Firmware:       *path,
+ 			Format:         fwFormat,
+-			Cycles:         c.Cycles,
+-			VirtualSeconds: float64(c.Cycles) / 150e6,
++			Cycles:         c.TotalCycles(),
++			VirtualSeconds: float64(c.Elapsed()) / rp2350.TicksPerSecond,
+ 			WallSeconds:    wall.Seconds(),
+ 			Halted:         halted,
+ 			Core0PC:        c.CPU0.R[15],
+diff --git a/cmd/rp2350sim/script.go b/cmd/rp2350sim/script.go
+index 444c0bd..8129e3b 100644
+--- a/cmd/rp2350sim/script.go
++++ b/cmd/rp2350sim/script.go
+@@ -135,7 +135,7 @@ type cliScriptHost struct {
+ 	logf     func(string)
+ }
+ 
+-func (h *cliScriptHost) Cycles() uint64 { return h.chip.Cycles }
++func (h *cliScriptHost) Now() uint64 { return h.chip.Elapsed() }
+ 
+ func (h *cliScriptHost) Touch(x, y int, pressed bool) {
+ 	if h.touch != nil {
+diff --git a/cmd/rp2350sim/time_axis_test.go b/cmd/rp2350sim/time_axis_test.go
+new file mode 100644
+index 0000000..16637b1
+--- /dev/null
++++ b/cmd/rp2350sim/time_axis_test.go
+@@ -0,0 +1,95 @@
++package main
++
++import (
++	"encoding/binary"
++	"testing"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/automation"
++	"github.com/akhenakh/rp2350sim/internal/board"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++const testMs = rp2350.CyclesPerMicrosecond * 1000
++
++// scriptOverReset boots a chip whose firmware only sleeps, runs the steps on it
++// and lets the watchdog reset it after resetMs.
++func scriptOverReset(t *testing.T, resetMs uint64, steps ...automation.Step) (*rp2350.Chip, *automation.Runner) {
++	t.Helper()
++	c := rp2350.New()
++	image := make([]byte, 0x104)
++	binary.LittleEndian.PutUint32(image, 0x20040000) // SP
++	binary.LittleEndian.PutUint32(image[4:], rp2350.FlashBase+0x101)
++	binary.LittleEndian.PutUint16(image[0x100:], 0xBF30) // wfi
++	binary.LittleEndian.PutUint16(image[0x102:], 0xE7FD) // b . - 2
++	c.LoadImage(image)
++	activeLow := true
++	controls := newBoardControls(c, &board.BoardDef{
++		Inputs: []board.InputDef{{Kind: "button", ID: "c", Pin: 9, ActiveLow: &activeLow}},
++	}, false)
++	c.Boot()
++	host := &cliScriptHost{chip: c, controls: controls, console: func([]byte) {}, logf: func(string) {}}
++	runner := automation.New(host, automation.Geometry{}, steps)
++	c.AddPeriodicHook(automation.CyclesPerMillisecond, runner.Tick)
++	c.AddHostDeadline(func() {
++		const watchdogCtrl, trigger = 0x400d8000, 1 << 31
++		c.Write32(watchdogCtrl, trigger)
++	}).Schedule(resetMs * testMs)
++	return c, runner
++}
++
++// runUntil runs to the given time since the start of the run.
++func runUntil(c *rp2350.Chip, ms uint64) {
++	for c.TotalCycles() < ms*testMs {
++		c.Run(min(ms*testMs-c.TotalCycles(), testMs))
++	}
++}
++
++func checkRebooted(t *testing.T, c *rp2350.Chip) {
++	t.Helper()
++	if c.BootCount() != 2 || c.LastResetReason() != "watchdog" || c.Cycles >= c.TotalCycles() {
++		t.Fatalf("boots=%d reason=%q cycles=%d of %d, want one watchdog reset",
++			c.BootCount(), c.LastResetReason(), c.Cycles, c.TotalCycles())
++	}
++}
++
++func TestScriptWaitOverReset(t *testing.T) {
++	c, r := scriptOverReset(t, 20, automation.Step{Kind: automation.KindWait, Wait: 30 * time.Millisecond})
++	runUntil(c, 29)
++	if r.Done() {
++		t.Fatal("the wait ended early")
++	}
++	runUntil(c, 32)
++	checkRebooted(t, c)
++	if !r.Done() {
++		t.Fatalf("the wait of 30 ms has not ended after 32 ms: %+v", r.State())
++	}
++}
++
++func TestScriptWaitConsoleTimeoutOverReset(t *testing.T) {
++	c, r := scriptOverReset(t, 20, automation.Step{Kind: automation.KindWaitConsole, Text: "never", Timeout: 30 * time.Millisecond})
++	runUntil(c, 29)
++	if r.Failed() != "" {
++		t.Fatalf("timed out early: %s", r.Failed())
++	}
++	runUntil(c, 32)
++	checkRebooted(t, c)
++	if r.Failed() == "" {
++		t.Fatal("the timeout of 30 ms has not passed after 32 ms")
++	}
++}
++
++func TestScriptButtonHeldOverReset(t *testing.T) {
++	c, r := scriptOverReset(t, 10, automation.Step{Kind: automation.KindButton, Input: "c", Hold: 30 * time.Millisecond})
++	for _, ms := range []uint64{9, 15, 29} {
++		runUntil(c, ms)
++		if c.Pins.Level(9) {
++			t.Fatalf("at %d ms: the button is not held", ms)
++		}
++	}
++	checkRebooted(t, c)
++	runUntil(c, 33)
++	if !c.Pins.Level(9) || !r.Done() {
++		t.Fatalf("at 33 ms: the button of 30 ms is still held, or the script is not done: %+v", r.State())
++	}
++}
+diff --git a/internal/automation/automation_test.go b/internal/automation/automation_test.go
+index 82ec7d3..6566bc2 100644
+--- a/internal/automation/automation_test.go
++++ b/internal/automation/automation_test.go
+@@ -23,7 +23,7 @@ func newFakeHost() *fakeHost {
+ 	return &fakeHost{pixels: map[[2]int][3]uint8{}}
+ }
+ 
+-func (h *fakeHost) Cycles() uint64 { return h.cycles }
++func (h *fakeHost) Now() uint64 { return h.cycles * (TicksPerMillisecond / CyclesPerMillisecond) }
+ 
+ func (h *fakeHost) Touch(x, y int, pressed bool) {
+ 	h.events = append(h.events, fmt.Sprintf("%dms touch %d,%d %v", h.cycles/150_000, x, y, pressed))
+diff --git a/internal/automation/runner.go b/internal/automation/runner.go
+index 2e3ef2c..0b6dd6e 100644
+--- a/internal/automation/runner.go
++++ b/internal/automation/runner.go
+@@ -6,10 +6,13 @@ import (
+ 	"time"
+ )
+ 
+-// CyclesPerMillisecond is the emulated system clock rate the scenarios
+-// schedule against: 150 MHz.
++// CyclesPerMillisecond is the emulated system clock rate, 150 MHz. Hosts use it
++// to choose how often they tick a runner.
+ const CyclesPerMillisecond = 150_000
+ 
++// TicksPerMillisecond is the unit of Host.Now, rp2350.TicksPerSecond.
++const TicksPerMillisecond = 6_000_000
++
+ // NRF24Status is the scripted radio state a Runner reads. Present is false
+ // when the board has no nRF24 model.
+ type NRF24Status struct {
+@@ -26,8 +29,9 @@ type NRF24Status struct {
+ // Host is the machine surface a Runner drives. Implementations must be safe to
+ // call from the emulator thread while the chip is stepping.
+ type Host interface {
+-	// Cycles is the current virtual cycle count.
+-	Cycles() uint64
++	// Now is the virtual time since the start of the run, in ticks. It does
++	// not go back when the chip resets.
++	Now() uint64
+ 	// Touch injects a CST816D contact in native panel coordinates.
+ 	Touch(x, y int, pressed bool)
+ 	// Gesture sets the controller's gesture register.
+@@ -188,7 +192,7 @@ func (r *Runner) Tick() {
+ 	if r.done || r.failed != "" {
+ 		return
+ 	}
+-	now := r.host.Cycles()
++	now := r.host.Now()
+ 	if !r.started {
+ 		r.started = true
+ 		r.start = now
+@@ -231,7 +235,7 @@ func (r *Runner) runStep(now uint64) bool {
+ 	switch s.Kind {
+ 	case KindWait:
+ 		r.pc++
+-		r.nextAt = now + durationCycles(s.Wait)
++		r.nextAt = now + durationTicks(s.Wait)
+ 		return true
+ 
+ 	case KindWaitConsole:
+@@ -263,7 +267,7 @@ func (r *Runner) runStep(now uint64) bool {
+ 			r.host.Gesture(s.Gesture)
+ 		}
+ 		r.pc++
+-		r.act = &activeState{kind: activeRelease, end: now + durationCycles(s.Hold), x: nx, y: ny}
++		r.act = &activeState{kind: activeRelease, end: now + durationTicks(s.Hold), x: nx, y: ny}
+ 		r.logf("tap %d,%d (native %d,%d), hold %s", s.Point.X, s.Point.Y, nx, ny, FormatDuration(s.Hold))
+ 		return false
+ 
+@@ -276,10 +280,10 @@ func (r *Runner) runStep(now uint64) bool {
+ 		}
+ 		r.pc++
+ 		r.act = &activeState{
+-			kind: activeDrag, start: now, end: now + durationCycles(s.Duration),
+-			dur:  durationCycles(s.Duration),
++			kind: activeDrag, start: now, end: now + durationTicks(s.Duration),
++			dur:  durationTicks(s.Duration),
+ 			next: now, fromX: fx, fromY: fy, toX: tx, toY: ty,
+-			interval: max(uint64(1), durationCycles(s.Interval)),
++			interval: max(uint64(1), durationTicks(s.Interval)),
+ 		}
+ 		r.logf("drag %d,%d -> %d,%d over %s", s.Point.X, s.Point.Y, s.To.X, s.To.Y, FormatDuration(s.Duration))
+ 		return false
+@@ -305,7 +309,7 @@ func (r *Runner) runStep(now uint64) bool {
+ 			return stepErr("unknown input %q", s.Input)
+ 		}
+ 		r.pc++
+-		r.act = &activeState{kind: activeInputRelease, end: now + durationCycles(s.Hold), id: s.Input}
++		r.act = &activeState{kind: activeInputRelease, end: now + durationTicks(s.Hold), id: s.Input}
+ 		r.logf("button %s for %s", s.Input, FormatDuration(s.Hold))
+ 		return false
+ 
+@@ -330,7 +334,7 @@ func (r *Runner) runStep(now uint64) bool {
+ 		}
+ 		r.act = &activeState{
+ 			kind: activeEncoder, id: s.Input, delta: delta, left: left,
+-			next: now, interval: max(uint64(1), durationCycles(s.Interval)),
++			next: now, interval: max(uint64(1), durationTicks(s.Interval)),
+ 		}
+ 		r.logf("encoder %s %+d steps", s.Input, s.Steps)
+ 		return true
+@@ -349,7 +353,7 @@ func (r *Runner) runStep(now uint64) bool {
+ 				return stepErr("board has no BOOTSEL input")
+ 			}
+ 			r.pc++
+-			r.act = &activeState{kind: activeInputRelease, end: now + durationCycles(s.Hold), id: "bootsel"}
++			r.act = &activeState{kind: activeInputRelease, end: now + durationTicks(s.Hold), id: "bootsel"}
+ 			r.logf("bootsel held for %s", FormatDuration(s.Hold))
+ 			return false
+ 		}
+@@ -599,7 +603,7 @@ func (r *Runner) logf(format string, args ...any) {
+ 	line := fmt.Sprintf(format, args...)
+ 	stamp := "0.0ms"
+ 	if r.started {
+-		stamp = fmt.Sprintf("%.1fms", float64(r.host.Cycles()-r.start)/CyclesPerMillisecond)
++		stamp = fmt.Sprintf("%.1fms", float64(r.host.Now()-r.start)/TicksPerMillisecond)
+ 	}
+ 	r.logs = append(r.logs, stamp+" "+line)
+ 	if len(r.logs) > 200 {
+@@ -625,18 +629,18 @@ func absDiff(a, b uint8) int {
+ 	return int(b - a)
+ }
+ 
+-func durationCycles(d time.Duration) uint64 {
++func durationTicks(d time.Duration) uint64 {
+ 	if d <= 0 {
+ 		return 0
+ 	}
+-	return uint64(d * CyclesPerMillisecond / time.Millisecond)
++	return uint64(d * TicksPerMillisecond / time.Millisecond)
+ }
+ 
+ func deadline(now uint64, d time.Duration) uint64 {
+ 	if d <= 0 {
+ 		return 0
+ 	}
+-	return now + durationCycles(d)
++	return now + durationTicks(d)
+ }
+ 
+ func levelName(high bool) string {
+diff --git a/internal/devices/preset_pcf85063.go b/internal/devices/preset_pcf85063.go
+index 321ef55..5759cd5 100644
+--- a/internal/devices/preset_pcf85063.go
++++ b/internal/devices/preset_pcf85063.go
+@@ -39,7 +39,8 @@ const (
+ func newPCF85063(chip *rp2350.Chip, opts PresetOptions) *pcf85063 {
+ 	d := &pcf85063{chip: chip, pin: -1}
+ 	if chip != nil {
+-		d.now = chip.NowMicros
++		// The RTC is a chip of its own: a reset of the MCU does not touch it.
++		d.now = chip.ElapsedMicros
+ 	} else {
+ 		d.now = func() uint64 { return 0 }
+ 	}
+diff --git a/internal/devices/rtc_reset_test.go b/internal/devices/rtc_reset_test.go
+new file mode 100644
+index 0000000..27189e9
+--- /dev/null
++++ b/internal/devices/rtc_reset_test.go
+@@ -0,0 +1,21 @@
++package devices
++
++import (
++	"testing"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// The RTC is a chip of its own: a reset of the MCU does not stop or rewind it.
++func TestPCF85063RunsOverChipReset(t *testing.T) {
++	c := rp2350.New()
++	c.Paused = true // time passes, no instructions
++	d := newPCF85063(c, PresetOptions{})
++	const second = rp2350.CyclesPerMicrosecond * 1_000_000
++	c.Run(3 * second)
++	c.Reset()
++	c.Run(2 * second)
++	if got := d.current().Second(); got != 5 {
++		t.Fatalf("seconds = %d after 3 s, a reset and 2 s, want 5", got)
++	}
++}
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 64dee32..0e2ef8c 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -105,8 +105,11 @@ type Chip struct {
+ 	ppb  [2]*NVIC
+ 	NVIC *NVIC
+ 
+-	// Cycles is the master clock counter, in CPU cycles at 150 MHz.
++	// Cycles is the master clock counter, in CPU cycles at 150 MHz. A chip
++	// reset restarts it, like every counter the firmware sees.
+ 	Cycles uint64
++	// runCycles is what Cycles had counted before the last reset.
++	runCycles uint64
+ 	// lastMicros is the last microsecond tick applied to the slow
+ 	// peripherals. nextMicros is the cycle count of the next boundary, kept
+ 	// as a multiplication-free fast path for tickPeripherals.
+@@ -586,8 +589,8 @@ func (c *Chip) refreshPeriodicNext() {
+ 	}
+ }
+ 
+-// rewindPeriodicHooks restores the grid after the virtual clock restarts at
+-// zero, so a reset cannot leave a sampler waiting on a stale deadline.
++// rewindPeriodicHooks restarts the grid after Restore has replaced the virtual
++// clock, so that no sampler waits on a stale deadline.
+ func (c *Chip) rewindPeriodicHooks() {
+ 	for i := range c.periodicHooks {
+ 		c.periodicHooks[i].next = c.Cycles + c.periodicHooks[i].every
+@@ -595,6 +598,23 @@ func (c *Chip) rewindPeriodicHooks() {
+ 	c.refreshPeriodicNext()
+ }
+ 
++// carryHostClock moves what is timed by the host over a reset, which restarted
++// Cycles after old cycles: periodic hooks and host deadlines stay as far from
++// now as they were. Other deadlines belong to devices and are disarmed; they
++// re-arm from their reset hook, next edge or periodic tick.
++func (c *Chip) carryHostClock(old uint64) {
++	for i := range c.periodicHooks {
++		h := &c.periodicHooks[i]
++		h.next -= min(h.next, old)
++	}
++	for _, d := range c.deadlines {
++		d.live = d.live && d.host
++		d.at -= min(d.at, old)
++	}
++	c.refreshPeriodicNext()
++	c.refreshDeadlines()
++}
++
+ // Deadline is a reschedulable one-shot callback on the virtual clock. Unlike a
+ // per-cycle hook it does not forbid the idle fast-forward: Run stops on the
+ // earliest live deadline, fires it, and carries on. Devices use it for events
+@@ -604,6 +624,8 @@ type Deadline struct {
+ 	fn   func()
+ 	at   uint64
+ 	live bool
++	// host marks a deadline that a chip reset does not disarm.
++	host bool
+ }
+ 
+ // AddDeadline registers fn and returns its handle. Arm it with Schedule.
+@@ -616,6 +638,16 @@ func (c *Chip) AddDeadline(fn func()) *Deadline {
+ 	return d
+ }
+ 
++// AddHostDeadline is AddDeadline for an event that the host has planned, such
++// as a scripted touch. It stays armed over a chip reset.
++func (c *Chip) AddHostDeadline(fn func()) *Deadline {
++	d := c.AddDeadline(fn)
++	if d != nil {
++		d.host = true
++	}
++	return d
++}
++
+ // Schedule arms the deadline. A time at or before the current cycle moves to
+ // the next cycle so the callback cannot re-enter the step that scheduled it.
+ func (d *Deadline) Schedule(at uint64) {
+@@ -1803,6 +1835,8 @@ func codeMapping(addr uint32) bool {
+ }
+ 
+ func (c *Chip) Reset() {
++	old := c.Cycles
++	c.runCycles += old
+ 	c.Cycles = 0
+ 	c.lastMicros = 0
+ 	c.nextMicros = cyclesPerMicrosecond
+@@ -1823,8 +1857,7 @@ func (c *Chip) Reset() {
+ 	c.Paused = false
+ 	c.usbPoll = 0
+ 	c.pioLogN = 0
+-	c.rewindPeriodicHooks()
+-	c.cancelDeadlines()
++	c.carryHostClock(old)
+ 	c.CPU0.Reset()
+ 	c.CPU1.Reset()
+ 	c.CPU0.Parked = false
+@@ -2969,7 +3002,23 @@ func (c *Chip) SendUART(idx int, data []byte) {
+ 	c.uart[idx].send(data)
+ }
+ 
+-// NowMicros returns the current virtual time in microseconds.
++// TicksPerSecond is the unit of Elapsed. A cycle of a 12, 48, 150 or 250 MHz
++// clock is a whole number of these ticks.
++const TicksPerSecond = 6_000_000_000
++
++// TotalCycles counts the cycles since the start of the run. Unlike Cycles it
++// does not restart on a chip reset.
++func (c *Chip) TotalCycles() uint64 { return c.runCycles + c.Cycles }
++
++// Elapsed is the virtual time since the start of the run, in ticks. It never
++// goes back. Host-side things use it: scripts, models of external chips and
++// reports. What the firmware reads counts from the last reset.
++func (c *Chip) Elapsed() uint64 { return c.TotalCycles() * (TicksPerSecond / sysClkHz) }
++
++// ElapsedMicros is Elapsed in microseconds.
++func (c *Chip) ElapsedMicros() uint64 { return c.Elapsed() / (TicksPerSecond / 1_000_000) }
++
++// NowMicros returns the virtual time since the last reset in microseconds.
+ func (c *Chip) NowMicros() uint64 { return c.Cycles / cyclesPerMicrosecond }
+ 
+ // rebootSwitchedCore restarts the switched-core domain while retaining the
+@@ -2996,6 +3045,8 @@ func (c *Chip) rebootSwitchedCore() {
+ 	if sleepState&(1<<0) == 0 && len(c.SRAM) > 0x40000 {
+ 		clear(c.SRAM[0x40000:]) // SRAM bank 1 and upper SRAM
+ 	}
++	// This reset keeps the clock: nothing to count or to carry over.
++	c.Cycles = 0
+ 	c.Reset()
+ 	c.Cycles, c.lastMicros, c.nextMicros = cycles, lastMicros, nextMicros
+ 	if c.powman != nil {
+diff --git a/internal/rp2350/snapshot.go b/internal/rp2350/snapshot.go
+index 6d64d6e..9bdafc8 100644
+--- a/internal/rp2350/snapshot.go
++++ b/internal/rp2350/snapshot.go
+@@ -18,6 +18,7 @@ type ChipSnapshot struct {
+ 	Version uint32
+ 
+ 	Cycles        uint64
++	RunCycles     uint64 // counted before the last reset
+ 	Flash         []byte
+ 	SRAM          []byte
+ 	PSRAM         []byte
+@@ -135,6 +136,7 @@ func (c *Chip) Snapshot() ChipSnapshot {
+ 	s := ChipSnapshot{
+ 		Version:       snapshotVersion,
+ 		Cycles:        c.Cycles,
++		RunCycles:     c.runCycles,
+ 		Flash:         append([]byte(nil), c.Flash...),
+ 		SRAM:          append([]byte(nil), c.SRAM...),
+ 		PSRAM:         append([]byte(nil), c.PSRAM...),
+@@ -255,6 +257,7 @@ func (c *Chip) Validate(s ChipSnapshot) error {
+ // the layout) unless the snapshot came from Snapshot on a compatible machine.
+ func (c *Chip) Restore(s ChipSnapshot) {
+ 	c.Cycles = s.Cycles
++	c.runCycles = s.RunCycles
+ 	copy(c.Flash, s.Flash)
+ 	copy(c.SRAM, s.SRAM)
+ 	if len(c.PSRAM) != len(s.PSRAM) {
+diff --git a/internal/rp2350/time_axis_test.go b/internal/rp2350/time_axis_test.go
+new file mode 100644
+index 0000000..0f9faf2
+--- /dev/null
++++ b/internal/rp2350/time_axis_test.go
+@@ -0,0 +1,104 @@
++package rp2350
++
++import "testing"
++
++const tickCycle = TicksPerSecond / sysClkHz
++
++// bootSleeper boots a chip whose firmware only sleeps.
++func bootSleeper(t *testing.T) *Chip {
++	t.Helper()
++	c := New()
++	copy(c.Flash, []byte{
++		0x00, 0x00, 0x04, 0x20, // SP 0x20040000
++		0x09, 0x00, 0x00, 0x10, // reset vector 0x10000009
++		0x30, 0xBF, // wfi
++		0xFD, 0xE7, // b . - 2
++	})
++	c.Boot()
++	return c
++}
++
++func TestTimeAxisOverReset(t *testing.T) {
++	c := bootSleeper(t)
++	var hooks, host []uint64
++	start := c.Cycles // the grid of the hook starts here
++	c.AddPeriodicHook(1000, func() { hooks = append(hooks, c.TotalCycles()) })
++	c.AddHostDeadline(func() { host = append(host, c.TotalCycles()) }).Schedule(5300)
++	device := c.AddDeadline(func() { t.Error("a device deadline fired after the reset") })
++	device.Schedule(5300)
++	c.Run(2500)
++	ran := c.Cycles // a little over 2500
++	c.Boot()
++	if c.Cycles > 100 || c.TotalCycles() != ran+c.Cycles || c.Elapsed() != c.TotalCycles()*tickCycle {
++		t.Fatalf("after reset: Cycles=%d total=%d elapsed=%d", c.Cycles, c.TotalCycles(), c.Elapsed())
++	}
++	if device.Live() {
++		t.Fatal("the device deadline is still armed")
++	}
++	c.Run(3500)
++	if len(host) != 1 || host[0] != 5300 {
++		t.Fatalf("host deadline at %v, want [5300]", host)
++	}
++	want := []uint64{1000, 2000, 3000, 4000, 5000, 6000}
++	for i := range want {
++		want[i] += start
++	}
++	if len(hooks) != len(want) {
++		t.Fatalf("hook at %v, want %v", hooks, want)
++	}
++	for i := range want {
++		if hooks[i] != want[i] {
++			t.Fatalf("hook at %v, want %v", hooks, want)
++		}
++	}
++}
++
++// What the firmware reads counts from the reset, as before: a chip that was
++// reset is at the same state as one that has just booted.
++func TestTimersRestartOnReset(t *testing.T) {
++	const timer0RawL, run = 0x400b0028, 7 * cyclesPerMillisecond
++	fresh, reset := bootSleeper(t), bootSleeper(t)
++	reset.Run(3*cyclesPerMillisecond + 17)
++	reset.Boot()
++	fresh.Run(run)
++	reset.Run(run)
++	if fresh.Cycles != reset.Cycles || fresh.NowMicros() != reset.NowMicros() ||
++		fresh.Read32(timer0RawL) != reset.Read32(timer0RawL) {
++		t.Fatalf("fresh: %d cycles, %d us, TIMER0 %d; reset: %d, %d, %d",
++			fresh.Cycles, fresh.NowMicros(), fresh.Read32(timer0RawL),
++			reset.Cycles, reset.NowMicros(), reset.Read32(timer0RawL))
++	}
++	if reset.ElapsedMicros() != fresh.ElapsedMicros()+3000 {
++		t.Fatalf("elapsed %d us, want %d", reset.ElapsedMicros(), fresh.ElapsedMicros()+3000)
++	}
++}
++
++// A switched-core power-up keeps the clock, so nothing may be counted twice.
++func TestTimeAxisOverPstateReboot(t *testing.T) {
++	c := bootSleeper(t)
++	var host []uint64
++	c.AddHostDeadline(func() { host = append(host, c.TotalCycles()) }).Schedule(5000)
++	c.Run(2000)
++	ran := c.Cycles
++	c.rebootSwitchedCore()
++	if c.Cycles > ran+100 || c.TotalCycles() != c.Cycles {
++		t.Fatalf("Cycles=%d total=%d, want both equal, a little over %d", c.Cycles, c.TotalCycles(), ran)
++	}
++	c.Run(4000)
++	if len(host) != 1 || host[0] != 5000 {
++		t.Fatalf("host deadline at %v, want [5000]", host)
++	}
++}
++
++func TestTimeAxisInSnapshot(t *testing.T) {
++	c := bootSleeper(t)
++	c.Run(2000)
++	c.Boot()
++	c.Run(300)
++	s, cycles, total := c.Snapshot(), c.Cycles, c.TotalCycles()
++	other := New()
++	other.Restore(s)
++	if other.Cycles != cycles || other.TotalCycles() != total || total <= cycles {
++		t.Fatalf("restored Cycles=%d total=%d, want %d and %d", other.Cycles, other.TotalCycles(), cycles, total)
++	}
++}
+diff --git a/internal/sim/api.go b/internal/sim/api.go
+index acdbd0d..c518312 100644
+--- a/internal/sim/api.go
++++ b/internal/sim/api.go
+@@ -245,7 +245,7 @@ func (e *Machine) RunState() (cycles uint64, running, halted, stopped bool, hang
+ 	}
+ 	stopped = e.chip.Debug != nil && e.chip.Debug.Stopped
+ 	running = e.running && e.runnableLocked() && e.chip.Hang == nil && !stopped
+-	return e.chip.Cycles, running, e.chip.Halted, stopped, e.hangText
++	return e.chip.TotalCycles(), running, e.chip.Halted, stopped, e.hangText
+ }
+ 
+ // PinVoltage returns the analog voltage the ADC/scope sees on one GPIO.
+diff --git a/internal/sim/debug.go b/internal/sim/debug.go
+index 5901a4b..aa4c25e 100644
+--- a/internal/sim/debug.go
++++ b/internal/sim/debug.go
+@@ -134,12 +134,12 @@ func (e *Machine) RunCycles(n uint64) {
+ func (e *Machine) RunToCycle(target uint64) {
+ 	e.mu.Lock()
+ 	defer e.mu.Unlock()
+-	if target <= e.chip.Cycles {
++	if target <= e.chip.TotalCycles() {
+ 		return
+ 	}
+ 	e.running = false
+ 	e.debugger.Resume()
+-	e.chip.Run(target - e.chip.Cycles)
++	e.chip.Run(target - e.chip.TotalCycles())
+ 	if !e.debugger.Stopped {
+ 		e.debugger.Pause(0, e.chip.CPU0.R[15], e.chip.Cycles)
+ 	}
+@@ -204,7 +204,7 @@ func (e *Machine) DebugSnapshot() DebugSnapshot {
+ 		HFSR:       hfsr,
+ 		MMFAR:      mmfar,
+ 		BFAR:       bfar,
+-		Cycles:     e.chip.Cycles,
++		Cycles:     e.chip.TotalCycles(),
+ 		Stopped:    e.debugger.Stopped,
+ 		StopReason: e.debugger.StopReason,
+ 		StopPC:     e.debugger.StopPC,
+diff --git a/internal/sim/machine.go b/internal/sim/machine.go
+index e842e45..f8f3f89 100644
+--- a/internal/sim/machine.go
++++ b/internal/sim/machine.go
+@@ -754,7 +754,7 @@ func (e *Machine) QueueEncoder(id string, steps int) {
+ 		return
+ 	}
+ 	if e.encNextCycle == 0 && e.chip != nil {
+-		e.encNextCycle = e.chip.Cycles + 20*cyclesPerMillisecond
++		e.encNextCycle = e.chip.TotalCycles() + 20*cyclesPerMillisecond
+ 	}
+ 	e.encQueue[id] += steps
+ }
+@@ -768,9 +768,9 @@ func (e *Machine) advanceScheduledInputsLocked() {
+ 		return
+ 	}
+ 	if e.encNextCycle == 0 {
+-		e.encNextCycle = e.chip.Cycles + 20*cyclesPerMillisecond
++		e.encNextCycle = e.chip.TotalCycles() + 20*cyclesPerMillisecond
+ 	}
+-	if e.chip.Cycles < e.encNextCycle {
++	if e.chip.TotalCycles() < e.encNextCycle {
+ 		return
+ 	}
+ 	ids := make([]string, 0, len(e.encQueue))
+@@ -793,7 +793,7 @@ func (e *Machine) advanceScheduledInputsLocked() {
+ 		if e.encQueue[id] == 0 {
+ 			delete(e.encQueue, id)
+ 		}
+-		e.encNextCycle = e.chip.Cycles + 20*cyclesPerMillisecond
++		e.encNextCycle = e.chip.TotalCycles() + 20*cyclesPerMillisecond
+ 		return
+ 	}
+ }
+@@ -3591,7 +3591,7 @@ func (e *Machine) Snapshot() MachineState {
+ 	e.mu.Lock()
+ 	defer e.mu.Unlock()
+ 	var s MachineState
+-	s.Cycles = e.chip.Cycles
++	s.Cycles = e.chip.TotalCycles()
+ 	s.PC = e.chip.CPU0.R[15]
+ 	s.SP = e.chip.CPU0.R[13]
+ 	s.Halted = e.chip.Halted
+diff --git a/internal/sim/script.go b/internal/sim/script.go
+index 83c5616..2b4a365 100644
+--- a/internal/sim/script.go
++++ b/internal/sim/script.go
+@@ -5,6 +5,7 @@ import (
+ 	"log/slog"
+ 
+ 	"github.com/akhenakh/rp2350sim/internal/automation"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ )
+ 
+ // uiScriptHost adapts Emu's internals to the automation runner. Every method
+@@ -14,7 +15,11 @@ type uiScriptHost struct {
+ 	e *Machine
+ }
+ 
+-func (h *uiScriptHost) Cycles() uint64 { return h.e.chip.Cycles }
++func (h *uiScriptHost) Now() uint64 { return h.e.chip.Elapsed() }
++
++// The runner divides Host.Now by its own unit.
++const _ = uint(rp2350.TicksPerSecond/1000-automation.TicksPerMillisecond) +
++	uint(automation.TicksPerMillisecond-rp2350.TicksPerSecond/1000)
+ 
+ func (h *uiScriptHost) Touch(x, y int, pressed bool) {
+ 	if h.e.touch != nil {
+@@ -206,15 +211,15 @@ func (e *Machine) ScriptSteps() []automation.Step {
+ 	return append([]automation.Step(nil), e.scriptSteps...)
+ }
+ 
+-// Cycles returns the current virtual cycle count. The UI recorder timestamps
+-// manual actions with it.
++// Cycles returns the cycles run since the machine was built, over chip resets.
++// The UI recorder timestamps manual actions with it.
+ func (e *Machine) Cycles() uint64 {
+ 	e.mu.Lock()
+ 	defer e.mu.Unlock()
+ 	if e.chip == nil {
+ 		return 0
+ 	}
+-	return e.chip.Cycles
++	return e.chip.TotalCycles()
+ }
+ 
+ func (e *Machine) advanceScriptLocked() {
