@@ -167,7 +167,20 @@ def fill(free):
     """Fills the heap up to one hole of about that many bytes. A collection
     makes the next search for free blocks start at the bottom, so there is one
     before the small sizes and none for every size that does not fit."""
-    hole = bytearray(free) if free else None
+    try:
+        hole = bytearray(free) if free else None
+    except MemoryError:
+        gc.collect()
+        low, high = 0, free  # the largest block that can still be made
+        while high - low > 16:
+            try:
+                bytearray((low + high) // 2)
+                low = (low + high) // 2
+            except MemoryError:
+                high = (low + high) // 2
+            gc.collect()
+        print("FAIL no gap of %d bytes: %d free, the largest block about %d" % (free, gc.mem_free(), low))
+        raise
     gc.disable()
     n = 0
     for size in (1 << 16, 1 << 13, 1 << 10, 256, 64, 0):

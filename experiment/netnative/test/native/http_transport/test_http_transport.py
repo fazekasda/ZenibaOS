@@ -1562,6 +1562,36 @@ srv = znet.http_listen(PORT)
 idle()
 kept.clear()
 a.requests.clear()
+
+# The same full queue with a live request and a CLOSED among the ended ones:
+# another event takes only the ended ones out.
+other = znet.http_listen(PORT + 1)
+unheard(14)
+c.connect(0, PORT, False)
+c.send(0, get("/live"))
+pump(20)
+other.close()
+pump(2)
+c.connect(1, PORT, False)
+c.send(1, get("/new"))
+pump(20)
+a.events = take
+seen = []
+a.enter()
+for _ in range(3):
+    for e in znet.events(a.handle):
+        if e.kind == znet.REQUEST:
+            seen.append(e.value.path)
+            e.value.reply(200)
+        elif e.kind == znet.CLOSED:
+            seen.append("closed")
+check(seen == ["/live", "closed", "/new"], "a full queue keeps a live request and CLOSED, in order")
+run(200)
+c.end(0, 0)
+c.end(1, 0)
+pump(20)
+other = None
+idle()
 a.handler = hello
 
 # ---- no TCP PCB left --------------------------------------------------------

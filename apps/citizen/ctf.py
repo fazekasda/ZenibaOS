@@ -56,7 +56,6 @@ SLOW, AGAIN, POLL, LOOK, SECOND = range(5)
 (LEAVE, OPEN, SEND, GO_ON, NEW, JOIN, WRITE, SCORES, INVITE, LIST, PLAY, BACK, READ, ANSWER, HINT,
  LESSON, PHOTO, CODE, LAPTOP) = range(19)
 
-LIVE = ("ranges", "relay", "zones")  # the rounds that are played on a laptop
 # The address of the badge's page in its own Wi-Fi (docs/ctf-web.md).
 ON_LAPTOP = "PLAY IT ON A LAPTOP IN THE BADGE'S WI-FI. THE PAGE IS AT 192.168.4.1"
 
@@ -432,6 +431,12 @@ class View:
             if self.looks <= TRIES:
                 self.wake(LOOK, AGAIN_MS)
 
+    def laptop(self, r):
+        if r.get("live"):
+            self.say("ON A LAPTOP", ON_LAPTOP, OPEN, "MENU", OPEN, "MENU")
+        else:
+            self.say("NOT NOW", "THE EXPERT ROUNDS CANNOT BE PLAYED. " + r["why"].upper(), OPEN, "MENU", OPEN, "MENU")
+
     def names(self):
         n = self.now()
         rows = []
@@ -622,11 +627,9 @@ class View:
         elif action == LIST:
             self.rounds()
         elif action == LAPTOP:
-            self.say("ON A LAPTOP", ON_LAPTOP, OPEN, "MENU", OPEN, "MENU")
+            self.ask(["hello"], self.laptop)  # the hotspot may have gone down
         elif action == PLAY:
-            if arg[1] and arg[0] in LIVE:
-                self.say("ON A LAPTOP", ON_LAPTOP, LIST, "LIST", LIST, "LIST")
-            elif arg[1]:
+            if arg[1]:
                 self.ask(["round", self.sid, arg[0]], self.opened)
             else:
                 self.say("NOT HERE", "THIS ROUND NEEDS THE BADGE'S OWN WI-FI. IT IS NOT PART OF THIS GAME.",
