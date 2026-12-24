@@ -34,7 +34,9 @@ def launch(slot, gen, app):
     r = _launch(slot, gen, app)
     if slot == WK and worker() and hasattr(worker(), "W"):
         worker().web._ticks = z._ticks_ms
+        worker().live._ticks = z._ticks_ms
         worker().web.print = lambda *args, **kw: t.printed.append(" ".join([str(a) for a in args]))
+        worker().live.print = worker().web.print
     return r
 
 
@@ -88,8 +90,8 @@ def http(sh, *args, **kw):
     c = ended(sh, asks(sh, client(*args, **kw)))
     if not c.whole:
         return c.status, None
-    check(c.length == len(c.data), "the length is right")
-    return c.status, json.loads(c.data) if c.kind == "application/json" else c.data
+    check(c.method == "HEAD" or c.length == len(c.data), "the length is right")
+    return c.status, json.loads(c.data) if c.kind == "application/json" and c.data else c.data
 
 
 def api(sh, *args, **kw):
@@ -174,7 +176,7 @@ def case_game():
           "nothing starts by itself (%r)" % (net.calls,))
     check(admin(sh, "key") == {"err": "state"}, "no key without a game")
     begin(sh)
-    check(net.calls == ["claim", "hotspot", "listen"], "claimed, started, then listened (%r)" % (net.calls,))
+    check(net.calls == ["claim", "hotspot", "listen"] + ["udp_listen"] * 3, "claimed, started, listened, ports last (%r)" % (net.calls,))
     k = admin(sh, "key")
     check(k == {"ssid": "ParcelDesk-7", "key": net.key, "url": "http://192.168.4.1/"} and net.channel == 9, "the join credential (%r)" % (k,))
     check(8 <= len(k["key"]) <= 16 and not [c for c in k["key"] if c not in "abcdefghijkmnpqrstuvwxyz23456789"], "a key that is easy to type")
@@ -186,7 +188,8 @@ def case_game():
 
     a, b = join(sh, " Ada ", T1), join(sh, "<b>Bob</b>", T2)
     check(a["nick"] == "Ada" and a["points"] == 0 and [c[:3] for c in a["ch"]] ==
-          [["lease", 10, False], ["cache", 15, False], ["route", 20, False]], "a player gets the phone rounds (%r)" % (a,))
+          [["lease", 10, False], ["cache", 15, False], ["route", 20, False], ["relay", 30, False]],
+          "a player gets the rounds (%r)" % (a,))
     check(b["nick"] == "<b>Bob</b>" and not set([c[3] for c in a["ch"]]) & set([c[3] for c in b["ch"]]), "each player has own seeds")
     check(join(sh, "Cyd", T3) == {"err": "full"} and api(sh, "/api/me", token=T3) == {"err": "sid"}, "no place for a third player")
     check(ask(sh, "round", 1, "lease") == {"seed": a["ch"][0][3], "done": False, "url": "http://192.168.4.1/#lease." + a["ch"][0][3]},
@@ -378,7 +381,7 @@ def case_bad_requests():
     check(c.closed and c.status is None and worker().W.web.items == [], "a request that cannot be worked on is given up")
     for nick in (None, 5, "", " ", "x" * 17, "é", ["Bob"], {"a": 1}):
         check(join(sh, nick, T2) == {"err": "nick"}, "%r is no nickname" % (nick,))
-    for change, code in (({"id": "nope"}, "off"), ({"id": "relay"}, "off"), ({"id": None}, "off"), ({"id": ["lease"]}, "off"),
+    for change, code in (({"id": "nope"}, "off"), ({"id": "ranges"}, "off"), ({"id": None}, "off"), ({"id": ["lease"]}, "off"),
                          ({"seed": "00000000"}, "args"), ({"seed": None}, "args"), ({"answer": None}, "args"),
                          ({"answer": "UUUUUU"}, "args"), ({"answer": [1.5]}, "args"), ({"answer": [True]}, "args")):
         check(api(sh, "/api/answer", solution(a, "lease", **change), T1) == {"err": code}, "%r is %s" % (change, code))
@@ -490,7 +493,8 @@ def case_start_fails():
     check(q[3] is None and hello(sh)["open"] is False and state(sh) == ("off", "starting the hotspot"), "no admissions before it is up")
     check(admin(sh, "start") == {"err": "busy"} and admin(sh, "set", "players", 1) == {"err": "busy"}, "the start is under way")
     wait(sh, q)
-    check(q[3] == (0, {"state": "on"}) and N[0].calls == ["claim", "claim", "hotspot", "hotspot", "listen", "listen"], "it works in the end")
+    check(q[3] == (0, {"state": "on"}) and N[0].calls == ["claim", "claim", "hotspot", "hotspot", "listen", "listen"] + ["udp_listen"] * 3,
+          "it works in the end")
     done(sh)
 
     h.case("a start that raises EBUSY and still runs")
@@ -1062,6 +1066,402 @@ def case_message_flood():
           "and the rest is soon done, every request of it (%d, %r)" % (len(flood), out[-6:]))
     check(message(sh, "real", sub=S2) == {"ok": True} and mail() == [("real", "")], "then a message is taken")
     done(sh)
+
+
+
+# ---- the live rounds ----
+
+LIVE_IDS = ("ranges", "relay", "zones")
+SIX = [{"id": id, "points": n} for id, n in (("lease", 10), ("cache", 15), ("route", 20), ("relay", 30),
+                                            ("ranges", 30), ("zones", 30))]
+LIVE_FLAGS = {"relay": "CTF{sequence_numbers_restore_order}", "ranges": "CTF{one_etag_one_edition}",
+              "zones": "CTF{the_lowest_priority_goes_first}"}
+SEEN = []  # everything that the badge sent, to look for a secret
+
+
+def live_game(sh=None, **changes):
+    sh = up(challenges=SIX, **changes)
+    begin(sh)
+    return sh
+
+
+def lv():
+    return worker().W.web.live
+
+
+def datagram(sh, port, data, who=5001, ms=100):
+    """Sends one datagram and returns what comes back to `who` within ms."""
+    del N[0].sent[:]
+    N[0].datagram(port, data, source_port=who)
+    run(sh, ms)
+    out = [(p, d) for p, d, to in N[0].sent if to[1] == who]
+    SEEN.extend([d for p, d in out])
+    return [d for p, d in out]
+
+
+def fetch(sh, path, method=None, **headers):
+    c = ended(sh, asks(sh, client(path, method=method, **headers)))
+    SEEN.append(c.data)
+    SEEN.extend([(n + ": " + v).encode() for n, v in c.sent_headers])
+    return c
+
+
+def header(c, name):
+    for n, v in c.sent_headers:
+        if n == name:
+            return v
+
+
+def solve_ranges(sh, seed):
+    path = "/ranges/" + seed
+    while True:
+        h_ = fetch(sh, path, method="HEAD")
+        check(h_.whole and h_.status == 200 and h_.data == b"" and header(h_, "Accept-Ranges") == "bytes",
+              "HEAD is answered and has no body (%r %r)" % (h_.status, h_.whole))
+        size, tag, data = h_.length, header(h_, "ETag"), b""
+        while len(data) < size:
+            c = fetch(sh, path, Range="bytes=%d-%d" % (len(data), len(data) + 511), **{"If-Match": tag})
+            if c.status == 412:
+                break
+            check(c.status == 206 and c.whole and header(c, "ETag") == tag, "a part (%r)" % (c.status,))
+            data += c.data
+        else:
+            return "".join([line[-1] for line in str(data, "ascii").split("\n")[:-1]])
+
+
+def gather(parts, got):
+    for d in got:
+        head, _, text = str(d, "ascii").strip().partition(" ")
+        if "/" in head:
+            parts[int(head.split("/")[0])] = text
+
+
+def solve_relay(sh, seed, who):
+    parts = {}
+    gather(parts, datagram(sh, 4210, ("HELLO %s\n" % seed).encode(), who, 800))
+    missing = [n for n in range(1, 13) if n not in parts]
+    check(len(missing) == 1, "one part is missing (%r)" % (missing,))
+    for n in missing:
+        gather(parts, datagram(sh, 4210, ("AGAIN %s %d" % (seed, n)).encode(), who))
+    return "".join([parts[n] for n in range(1, 13)])
+
+
+def query(name, qtype):
+    wire = b"".join([bytes((len(x),)) + x.encode() for x in name.split(".")]) + b"\0"
+    return b"\x12\x34\0\0\0\1\0\0\0\0\0\0" + wire + bytes((0, qtype, 0, 1))
+
+
+def dns_name(data, at):
+    labels = []
+    while True:
+        n = data[at]
+        if n == 0:
+            return ".".join(labels), at + 1
+        if n & 0xC0:
+            return ".".join(labels + [dns_name(data, (n & 0x3F) << 8 | data[at + 1])[0]]), at + 2
+        labels.append(str(data[at + 1:at + 1 + n], "ascii"))
+        at += 1 + n
+
+
+def dns(sh, port, name, qtype, who=5300):
+    """(rcode, answer, authority, additional) with (owner, type, rdata)."""
+    got = datagram(sh, port, query(name, qtype), who)
+    check(len(got) == 1, "one reply to %s (%d)" % (name, len(got)))
+    d = got[0]
+    _, at = dns_name(d, 12)
+    at += 4
+    sections = []
+    for count in (d[7], d[9], d[11]):
+        records = []
+        for _ in range(count):
+            owner, at = dns_name(d, at)
+            kind, length = d[at + 1], d[at + 8] << 8 | d[at + 9]
+            at += 10
+            rdata = d[at:at + length]
+            if kind == 5:
+                rdata = dns_name(d, at)[0]
+            elif kind == 33:
+                rdata = (d[at] << 8 | d[at + 1], d[at + 4] << 8 | d[at + 5], dns_name(d, at + 6)[0])
+            elif kind == 16:
+                rdata = str(rdata[1:], "ascii")
+            records.append((owner, kind, rdata))
+            at += length
+        sections.append(records)
+    return (d[3] & 15,) + tuple(sections)
+
+
+def solve_zones(sh, seed, who):
+    name = "_parcel._tcp.%s.example" % seed
+    rcode, answer_, authority, additional = dns(sh, 5300, name, 33, who)
+    check(not answer_ and authority[0][1] == 2 and ("port=5301" in [r for _, k, r in additional if k == 16]),
+          "a referral to the other server")
+    _, answer_, _, _ = dns(sh, 5301, name, 33, who)
+    check(answer_[0][1] == 5, "an alias")
+    _, answer_, _, _ = dns(sh, 5300, answer_[0][2], 33, who)
+    records = sorted([r for _, k, r in answer_ if k == 33])
+    target = records[0][2]
+    path = dns(sh, 5300, target, 16, who)[1][0][2]
+    check(path.startswith("path=/zones/"), "a path (%r)" % (path,))
+    c = fetch(sh, path[5:])
+    check(c.status == 200 and c.whole, "the receipt (%r)" % (c.status,))
+    return str(c.data, "ascii").split()[-1]
+
+
+SOLVE = {"ranges": lambda sh, seed, who: solve_ranges(sh, seed), "relay": solve_relay, "zones": solve_zones}
+
+
+def seed_in(me, id):
+    return [c[3] for c in me["ch"] if c[0] == id][0]
+
+
+def secrets_stay_in():
+    """No reply, datagram or log has a secret."""
+    text = b"".join(SEEN) + " ".join(t.printed).encode()
+    keys = [made[0] for made in lv().made.values()]
+    check(keys, "there are secrets to look for")
+    for key in keys:
+        hex_ = "".join(["%02x" % b for b in key])
+        check(key not in text and hex_.encode() not in text and hex_.upper().encode() not in text,
+              "a secret is in nothing that the badge sends or logs")
+
+
+def case_live_game():
+    h.case("live: two players solve all six rounds")
+    del SEEN[:]
+    sh = live_game()
+    a, b = join(sh, "Ada", T1), join(sh, "Bob", T2)
+    check([c[0] for c in a["ch"]] == ["lease", "cache", "route", "relay", "ranges", "zones"], "all six (%r)" % (a["ch"],))
+    check(not set([c[3] for c in a["ch"]]) & set([c[3] for c in b["ch"]]), "each player has own seeds")
+    check(hello(sh).get("live") is True, "hello says that a live round is played")
+    for id in LIVE_IDS:
+        r = ask(sh, "round", 1, id)
+        check(r == {"seed": seed_in(a, id), "done": False, "url": "http://192.168.4.1/#%s.%s" % (id, seed_in(a, id))},
+              "the badge shows the round (%r)" % (r,))
+        check(ask(sh, "text", id, "hint") == {"text": worker().live.RULES[id].HINT} and
+              ask(sh, "text", id, "lesson") == {"text": worker().live.RULES[id].LESSON}, "hint and lesson")
+        for op, value in (("cards", 0), ("picks", 0), ("code", "XXXXXX"), ("pick", [1])):
+            check(ask(sh, op, 1, id, value) == {"err": "off"}, "%s is off for %s" % (op, id))
+    for n, (me, token, who) in enumerate(((a, T1, 5001), (b, T2, 5002))):
+        points = 0
+        for id in PHONE_IDS:
+            points += dict([(c["id"], c["points"]) for c in SIX])[id]
+            r = api(sh, "/api/answer", solution(me, id), token)
+            check(r["ok"] and r["points"] == points, "%s (%r)" % (id, r))
+        for id in LIVE_IDS:
+            seed = seed_in(me, id)
+            wrong = api(sh, "/api/answer", {"id": id, "seed": seed, "answer": "nonsense"}, token)
+            check(wrong == {"ok": False, "new": False, "points": points}, "a wrong %s (%r)" % (id, wrong))
+            check(api(sh, "/api/answer", {"id": id, "seed": seed, "answer": [1]}, token) == {"err": "args"},
+                  "an answer that is no text")
+            text = SOLVE[id](sh, seed, who)
+            points += 30
+            r = api(sh, "/api/answer", {"id": id, "seed": seed, "answer": " %s %s\n" % (text[:4].lower(), text[4:])}, token)
+            check(r == {"ok": True, "new": True, "points": points, "flag": LIVE_FLAGS[id]}, "%s is solved (%r)" % (id, r))
+            SEEN.append(json.dumps(r).encode())
+    check(api(sh, "/api/board")["rows"] == [[1, "Ada", 135], [1, "Bob", 135]], "both have all points")
+    every = sorted([c["id"] for c in SIX])
+    check({n: sorted(ids) for n, ids in saved(sh).items()} == {"Ada": every, "Bob": every}, "and they are on flash")
+    check(len(lv().made) == 2 and len(lv().streams) == 2 and lv().waiting == [], "bounded state")
+    secrets_stay_in()
+    check(stop(sh) == ALL, "Stop")
+    check(N[0].endpoints == [], "no port is left")
+    done(sh)
+
+
+def case_live_wrong():
+    h.case("live: three wrong answers wait, as in a phone round")
+    sh = live_game()
+    a = join(sh, "Ada", T1)
+    body = {"id": "relay", "seed": seed_in(a, "relay"), "answer": "no"}
+    for _ in range(3):
+        check(api(sh, "/api/answer", body, T1)["ok"] is False, "wrong")
+    check(api(sh, "/api/answer", body, T1)["err"] == "wait", "then a wait")
+    done(sh)
+
+
+def stamped(sh, ms):
+    """(virtual time, datagram) of each that leaves in the next ms."""
+    out, seen = [], len(N[0].sent)
+    for _ in range(ms // 5):
+        sh.loop(1)
+        for p, d, to in N[0].sent[seen:]:
+            out.append((z._ticks_ms(), d))
+        seen = len(N[0].sent)
+    return out
+
+
+def case_live_stream():
+    h.case("live: the pace of the stream and of AGAIN")
+    sh = live_game()
+    a = join(sh, "Ada", T1)
+    seed = seed_in(a, "relay").encode()
+    del N[0].sent[:]
+    N[0].datagram(4210, b"HELLO " + seed)
+    sh.loop(10)
+    N[0].datagram(4210, b"HELLO " + seed)  # during the stream
+    got = stamped(sh, 800)
+    check(len(N[0].sent) == 14 and N[0].sent[-1][1] == b"END 12\n", "one stream of 14 (%d)" % len(N[0].sent))
+    times = [t_ for t_, d in got]
+    check(min([y - x for x, y in zip(times, times[1:])]) >= 40, "40 ms apart (%r)" % (times,))
+    check(datagram(sh, 4210, b"HELLO " + seed, ms=50) == [], "none within 1 s after it")
+    run(sh, 1100)
+    check(len(datagram(sh, 4210, b"HELLO " + seed, ms=800)) == 14, "then the next one")
+    part = b"AGAIN " + seed + b" 1"
+    count = 0
+    for _ in range(14):
+        count += len(datagram(sh, 4210, part, ms=20))
+    check(count == 10, "10 parts a second for AGAIN (%d)" % count)
+    run(sh, 1100)
+    check(len(datagram(sh, 4210, part)) == 1, "and again after a second")
+    # A seed of no session is nobody's.
+    check(datagram(sh, 4210, b"HELLO 00000000") == [] and datagram(sh, 4210, b"AGAIN 00000000 1") == [] and
+          datagram(sh, 4210, b"junk") == [], "no reply to a seed of no session")
+    r = dns(sh, 5300, "_parcel._tcp.00000000.example", 33)
+    check(r[0] == 3 and fetch(sh, "/ranges/00000000").status == 404 and fetch(sh, "/zones/aaaaaaaa").status == 404,
+          "nor a round for it")
+    check(list(lv().made) == [1], "one set of rounds (%r)" % (list(lv().made),))
+    done(sh)
+
+
+def case_live_callback():
+    h.case("live: 4 datagrams for each callback, then the web server")
+    sh = live_game()
+    join(sh, "Ada", T1)
+    w = worker().W
+    live_, per = lv(), []
+    real_run, real_take = w.run, live_.take
+
+    def run_():
+        per.append(0)
+        return real_run()
+
+    def take(*args):
+        per[-1] += 1
+        return real_take(*args)
+
+    w.run, live_.take = run_, take
+    for n in range(2):
+        for port in (4210, 5300, 5301):
+            N[0].datagram(port, query("example", 6), source_port=6000 + n)
+    c = asks(sh, client("/api/board"))
+    run(sh, 100)
+    w.run, live_.take = real_run, real_take
+    check(sum(per) == 6 and max(per) <= 4 and 4 in per, "at most 4 in one (%r)" % (per,))
+    check(c.whole, "and the web server went on")
+    done(sh)
+
+
+def case_live_busy_radio():
+    h.case("live: sendto without room")
+    sh = live_game()
+    a = join(sh, "Ada", T1)
+    seed = seed_in(a, "relay").encode()
+    name = "_parcel._tcp.%s.example" % seed_in(a, "zones")
+    N[0].fail = {"sendto": ["full"] * 3}
+    check(len(datagram(sh, 5300, query(name, 33))) == 1, "a reply is sent again")
+    N[0].fail = {"sendto": ["full"] * 5}
+    check(len(datagram(sh, 4210, b"HELLO " + seed, ms=1500)) == 14, "so is a part of the stream")
+    run(sh, 2000)
+    N[0].fail = {"sendto": ["full"] * 100000}
+    check(datagram(sh, 5300, query(name, 33), ms=2000) == [] and lv().waiting == [], "a reply is given up")
+    check(datagram(sh, 4210, b"HELLO " + seed, ms=2000) == [] and lv().streams[1].datagrams is None, "and a stream")
+    for _ in range(8):
+        N[0].datagram(5300, query(name, 33))
+        sh.loop(3)
+    check(len(lv().waiting) <= 4, "a bounded list (%d)" % len(lv().waiting))
+    N[0].fail = {}
+    run(sh, 100)
+    done(sh)
+
+
+def case_live_ports():
+    h.case("live: the ports end with the hotspot")
+    sh = live_game()
+    a = join(sh, "Ada", T1)
+    datagram(sh, 4210, b"HELLO " + seed_in(a, "relay").encode(), ms=50)
+    live_ = lv()
+    check(len(N[0].endpoints) == 3 and live_.made and live_.streams, "three ports and a round")
+    check(admin(sh, "end", 1) == {"ok": True}, "the session ends")
+    check(not live_.made and not live_.streams and datagram(sh, 4210, b"HELLO " + seed_in(a, "relay").encode()) == [],
+          "and its rounds with it")
+    N[0].gone()
+    run(sh, 1500)
+    check(live_.ends == [None] * 3 and not live_.made and N[0].endpoints == [], "a network that goes down")
+    check(stop(sh) == ALL, "Stop")
+    done(sh)
+    sh = live_game()
+    join(sh, "Ada", T1)
+    live_, calls = lv(), N[0].calls
+    del calls[:]
+    check(stop(sh) == ALL, "Stop")
+    check(calls.count("udp_close") == 3 and calls.index("udp_close") < calls.index("off") and live_.ends == [None] * 3,
+          "Stop closes the ports before the radio goes (%r)" % (calls,))
+    done(sh)
+
+
+def case_live_listen():
+    h.case("live: a port that cannot be opened")
+    for errors, ok, opens in (([5, 5], True, 5), ([None, None, 5], True, 4), ([5] * 5, False, 5),
+                              ([None, fake_znet.EADDRINUSE], False, 2), ([fake_znet.ENOMEM], False, 1)):
+        sh = up(challenges=SIX)
+        N[0].fail = {"udp_listen": list(errors)}
+        q = send(["admin", ticket(), "start"], 60000)
+        wait(sh, q)
+        check(N[0].calls.count("udp_listen") == opens, "%r: %d tries (%r)" % (errors, opens, N[0].calls))
+        if ok:
+            check(q[3] == (0, {"state": "on"}) and len(N[0].endpoints) == 3, "%r: it starts (%r)" % (errors, q[3]))
+        else:
+            check(q[3] == (0, {"err": "radio"}) and N[0].endpoints == [] and N[0].holder is None and
+                  state(sh) == ("off", "the server did not start"), "%r: no game (%r %r)" % (errors, q[3], state(sh)))
+        check(stop(sh) == ALL, "Stop")
+        done(sh)
+
+
+def case_live_head():
+    h.case("live: HEAD, and the routes without a cookie")
+    sh = live_game()
+    a = join(sh, "Ada", T1)
+    path = "/ranges/" + seed_in(a, "ranges")
+    c = asks(sh, client(path, method="HEAD"))
+    c.takes = False
+    run(sh, 300)
+    check(c.replied and not c.closed, "a slow client keeps its request")
+    check(http(sh, "/api/board")[0] == 200, "others are served meanwhile")
+    c.takes = True
+    ended(sh, c)
+    check(c.whole and c.data == b"" and c.length > 3000 and header(c, "ETag"), "then the head is out")
+    tag = header(c, "ETag")
+    c = fetch(sh, path, method="HEAD", **{"If-Match": '"x"'})
+    check(c.whole and c.status == 412 and header(c, "ETag") == tag, "412")
+    c = fetch(sh, path, method="HEAD", **{"If-None-Match": tag})
+    check(c.whole and c.status == 304, "304")
+    c = fetch(sh, path, method="POST")
+    check(c.status == 405 and header(c, "Allow") == "GET, HEAD", "405 with Allow")
+    check(fetch(sh, path, Host="evil.example").status == 403 and fetch(sh, "/zones/x", Host="evil.example").status == 403,
+          "the Host is checked")
+    check(fetch(sh, "/ranges/ABCDEF12").status == 404 and fetch(sh, "/ranges/1").status == 404 and
+          fetch(sh, "/zones/x", method="POST").status == 405, "no other paths")
+    done(sh)
+
+
+def case_live_off():
+    h.case("live: an image without UDP, and another mode")
+    sh = up(challenges=SIX)
+    N[0].without_udp()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    check([c[0] for c in a["ch"]] == ["lease", "cache", "route"] and "live" not in hello(sh), "not listed (%r)" % (a,))
+    r = ask(sh, "list", 1)
+    check([c[3] for c in r["ch"]] == [True, True, True, False, False, False], "listed as not available (%r)" % (r,))
+    check(ask(sh, "text", "relay", "hint") == {"err": "off"} and ask(sh, "round", 1, "relay") == {"err": "off"}, "off")
+    check(http(sh, "/ranges/00000000")[0] == 404 and http(sh, "/zones/aaaaaaaa")[0] == 404, "no routes")
+    check(api(sh, "/api/answer", {"id": "relay", "seed": "00000000", "answer": "x"}, T1) == {"err": "off"}, "no answer")
+    check(["Rounds", True, "3 of 6 can be played"] in admin(sh, "ready").get("rows", ()), "ready counts three")
+    check(N[0].calls.count("udp_listen") == 0, "no port")
+    done(sh)
+
+
+PHONE_IDS = ("lease", "cache", "route")
 
 
 if __name__ == "__main__":

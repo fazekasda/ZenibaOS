@@ -57,7 +57,7 @@ MUTANTS = (
     ("a changed address is ignored", [(PAGE, '  window.addEventListener("hashchange", show);\n', ""),
                                       (PAGE, '  window.addEventListener("popstate", show);\n', "")],
      "test_a_changed_fragment_loads_the_new_round"),
-    ("the title keeps its first text", [(PAGE, '(match ? NAMES[match[1]] + " - " : "") + ', "")],
+    ("the title keeps its first text", [(PAGE, '(name ? name + " - " : "") + ', "")],
      "test_a_changed_fragment_loads_the_new_round"),
     ("a practice round looks like a badge's", [(PAGE, "{ practice: true }", "null")], "test_practice_rounds"),
     ("practice always has the same seed", [(PAGE, "Math.floor(Math.random() * 0x100000000)", "7")], "test_practice_rounds"),

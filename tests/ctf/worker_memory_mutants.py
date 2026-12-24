@@ -73,7 +73,7 @@ def run(source, tmp, micropython, store, number):
         source = source.replace(old, new)
     app = os.path.join(tmp, str(number))
     os.mkdir(app)
-    for name in ("game.py", "rounds.py", "settings.py", "web.py"):
+    for name in ("game.py", "live.py", "ranges.py", "relay.py", "rounds.py", "settings.py", "web.py", "zones.py"):
         shutil.copy(os.path.join(APP, name), app)
     with open(os.path.join(app, "worker.py"), "w") as f:
         f.write(source)

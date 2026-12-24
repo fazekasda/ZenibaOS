@@ -28,7 +28,8 @@ def _read(path):
 
 
 # Read and imported now, while the host root is still mounted.
-FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "rounds.py", "settings.py", "web.py", "worker.py")])
+FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "live.py", "ranges.py", "relay.py", "rounds.py",
+                                               "settings.py", "web.py", "worker.py", "zones.py")])
 VOLUME = dict([("apps/ctf/www/" + n, _read(APP + "www/" + n)) for n in os.listdir(APP + "www")])  # for test_web.py
 sys.path.insert(0, APP[:-1])
 import rounds  # noqa: E402

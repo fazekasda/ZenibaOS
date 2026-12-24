@@ -33,7 +33,8 @@ def _read(path):
 
 CITIZEN = ("app.json", "cart.py", "circuit.py", "cqr.py", "ctf.py", "escape.py", "jersey10.bin", "main.py", "runner.py",
            "settings.py")
-WORKER = ("app.json", "game.py", "rounds.py", "settings.py", "web.py", "worker.py")
+WORKER = ("app.json", "game.py", "live.py", "ranges.py", "relay.py", "rounds.py", "settings.py", "web.py", "worker.py",
+          "zones.py")
 WWW = ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")
 
 # Read and imported now, while the host root is still mounted.
@@ -1424,6 +1425,11 @@ def case_hotspot():
     enter(sh)
     choose(sh, "INVITATION")
     shows_code("the invitation", BADGE)
+    tap(sh, A)
+    choose(sh, "EXPERT ROUNDS")
+    see("the rounds for a laptop", "ON A LAPTOP", "BADGE'S WI-FI. THE PAGE IS", "192.168.4.1")
+    tap(sh, A)
+    choose(sh, "INVITATION")
     NET[0].gone()
     wait(sh, 7000)
     see("without the network", "NO INVITATION")

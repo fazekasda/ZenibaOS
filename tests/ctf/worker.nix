@@ -18,6 +18,7 @@ pkgs.stdenv.mkDerivation {
     root = ../..;
     fileset = fs.unions [
       ./fake_znet.py
+      ./test_live_memory.py
       ./test_web.py
       ./test_web_mutants.py
       ./test_worker.py
@@ -26,11 +27,15 @@ pkgs.stdenv.mkDerivation {
       ./worker_memory_mutants.py
       ../../apps/ctf/app.json
       ../../apps/ctf/game.py
+      ../../apps/ctf/live.py
+      ../../apps/ctf/ranges.py
+      ../../apps/ctf/relay.py
       ../../apps/ctf/rounds.py
       ../../apps/ctf/settings.py
       ../../apps/ctf/web.py
       ../../apps/ctf/www
       ../../apps/ctf/worker.py
+      ../../apps/ctf/zones.py
       ../../experiment/ctf/zeniba_ctfstore.py
       ../../experiment/launcher/main.py
       ../../experiment/launcher/zeniba_shell.py
@@ -86,6 +91,9 @@ pkgs.stdenv.mkDerivation {
       --log logs/test_web --jobs "$NIX_BUILD_CORES" 2>&1 | tee web-log
     grep -qx "test_web host tests: ok" web-log
     cat web-log >> test-log
+    ${noBuffer}/bin/micropython -X heapsize=2M tests/ctf/test_live_memory.py apps/ctf experiment/ctf | tee live-memory-log
+    grep -qx "test_live_memory: ok" live-memory-log
+    grep -v "^figure: " live-memory-log >> test-log
     python3 tests/ctf/worker_memory_mutants.py ${noBuffer}/bin/micropython experiment/ctf | tee memory-log
     grep -Eqx 'mutants: ([1-9][0-9]*) caught of \1' memory-log
     cat memory-log >> test-log

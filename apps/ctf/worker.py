@@ -21,6 +21,7 @@ import _zeniba as z
 import zeniba_ipc as ipc
 
 import game
+import live
 import rounds
 import settings as schema
 import web
@@ -38,11 +39,13 @@ READS = 4  # of the settings and of the season, one or two ticks apart
 ROWS = 5  # of the board in one reply
 LINE = 52
 
-PLAYABLE = rounds.PHONE  # with the live rounds, once an image has them
 FLAGS = {
     "lease": "CTF{four_messages_one_xid}",
     "cache": "CTF{cached_until_the_ttl}",
     "route": "CTF{longest_prefix_wins}",
+    "ranges": "CTF{one_etag_one_edition}",
+    "relay": "CTF{sequence_numbers_restore_order}",
+    "zones": "CTF{the_lowest_priority_goes_first}",
 }
 
 # Made once: an error can be sent without memory.
@@ -121,7 +124,7 @@ class Worker:
         self.limits = False  # to be passed on to the mailbox
         self.sids = [0, 0]
         self.names = ["", ""]
-        self.web = web.Web(self, ERR, PLAYABLE)
+        self.web = web.Web(self, ERR, self.playable)
         self.gone = False  # after a stop
         self.made = {}  # {sid: {what + id: cards or picks}}, as making a round is slow
 
@@ -155,14 +158,16 @@ class Worker:
             r = self.game.progress(a[1])
             if type(r) is str:
                 return ERR[r]
-            return {"ch": [[id, points, done, id in PLAYABLE] for id, points, done in r]}
+            return {"ch": [[id, points, done, self.playable(id)] for id, points, done in r]}
         seed = self.game.seed(a[1], a[2])
         if type(seed) is str:
             return ERR[seed]
-        if a[2] not in PLAYABLE:  # HOTSPOT: only there the game allows it
+        if not self.playable(a[2]):
             return ERR["off"]
         if op == "round":
             return self.round(a[1], a[2], seed)
+        if a[2] in live.LIVE:  # there are no cards: it is played on a laptop
+            return ERR["off"]
         if op == "code" or op == "pick":
             return self.submit(rid, a[1], a[2], op, a[3])
         pages = self.pages(op, a[1], a[2], seed)
@@ -173,11 +178,23 @@ class Worker:
             return {"n": len(pages), "lines": page}
         return {"n": len(pages), "prompt": page[0], "labels": page[1]}
 
+    def playable(self, id):
+        """Whether the challenge can be played with the settings in force. The
+        live rounds need the badge's own network and an image with UDP."""
+        if id in rounds.PHONE:
+            return True
+        s = self.settings
+        return id in live.LIVE and s is not None and s.mode == "hotspot" and web.live_ready()
+
     def hello(self):
         s = self.settings
         players = [[sid, name, self.points(sid, name)] for sid, name in zip(self.sids, self.names) if sid]
-        return {"v": 1, "state": self.state, "why": self.why, "mode": s and s.mode, "season": s and s.season,
-                "open": self.open, "rev": self.rev, "players": players}
+        out = {"v": 1, "state": self.state, "why": self.why, "mode": s and s.mode, "season": s and s.season,
+               "open": self.open, "rev": self.rev, "players": players}
+        # Only there, so that every other reply stays as it was.
+        if s is not None and [1 for id, points in s.rules() if id in live.LIVE and self.playable(id)]:
+            out["live"] = True
+        return out
 
     def invite(self):
         s = self.settings
@@ -197,8 +214,11 @@ class Worker:
     def text(self, id, which):
         if type(id) is not str or which not in ("hint", "lesson"):
             return ERR["args"]
-        if id not in PLAYABLE:
+        if not self.playable(id):
             return ERR["off"]
+        if id in live.LIVE:
+            rules = live.RULES[id]
+            return {"text": rules.HINT if which == "hint" else rules.LESSON}
         return {"text": rounds.hint(id) if which == "hint" else rounds.lesson(id)}
 
     def join(self, nick):
@@ -371,7 +391,7 @@ class Worker:
         if not s:
             return rows
         why = unavailable(s)
-        playable = len([1 for id, points in s.rules() if id in PLAYABLE])
+        playable = len([1 for id, points in s.rules() if self.playable(id)])
         rows += [
             ["Changes", self.draft == s, "saved" if self.draft == s else "not saved"],
             ["Scores", bool(self.scores), s.season if self.scores else self.why or "other scoring rules"],
@@ -422,6 +442,7 @@ class Worker:
         i = self.sids.index(sid)
         self.sids[i], self.names[i] = 0, ""
         self.made.pop(sid, None)
+        self.web.live.drop(sid)
         self.rev += 1
         return OK
 
@@ -461,6 +482,7 @@ class Worker:
         memory. Requests can bring new jobs without an end, so the rest of
         them waits for a moment after some rounds."""
         try:
+            self.web.live.budget = live.EACH
             for _ in range(ROUNDS):
                 while self.step():
                     pass

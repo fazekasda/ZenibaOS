@@ -54,7 +54,11 @@ SLOW, AGAIN, POLL, LOOK, SECOND = range(5)
 
 # What a button or a row does.
 (LEAVE, OPEN, SEND, GO_ON, NEW, JOIN, WRITE, SCORES, INVITE, LIST, PLAY, BACK, READ, ANSWER, HINT,
- LESSON, PHOTO, CODE) = range(18)
+ LESSON, PHOTO, CODE, LAPTOP) = range(19)
+
+LIVE = ("ranges", "relay", "zones")  # the rounds that are played on a laptop
+# The address of the badge's page in its own Wi-Fi (docs/ctf-web.md).
+ON_LAPTOP = "PLAY IT ON A LAPTOP IN THE BADGE'S WI-FI. THE PAGE IS AT 192.168.4.1"
 
 TITLES = {
     "lease": "LEASE LOST",
@@ -411,6 +415,8 @@ class View:
                 about = "NO NEW PLAYERS CAN JOIN JUST NOW"
             rows.append((SCORES, None, "LEADERBOARD", "", LIGHT, "THE POINTS OF ALL PLAYERS"))
             rows.append((INVITE, None, "INVITATION", "", LIGHT, about))
+            if r["mode"] == "hotspot" and r.get("live"):
+                rows.append((LAPTOP, None, "EXPERT ROUNDS", "", LIGHT, "THESE ARE PLAYED ON A LAPTOP"))
             self.show_rows(MENU, rows)
         elif state == "invalid":
             self.say("SETTINGS", "THE CTF CANNOT USE ITS SETTINGS FILE: " + why, LEAVE, "BACK", OPEN, "AGAIN")
@@ -615,8 +621,12 @@ class View:
             self.ask(["invite"], self.invited)
         elif action == LIST:
             self.rounds()
+        elif action == LAPTOP:
+            self.say("ON A LAPTOP", ON_LAPTOP, OPEN, "MENU", OPEN, "MENU")
         elif action == PLAY:
-            if arg[1]:
+            if arg[1] and arg[0] in LIVE:
+                self.say("ON A LAPTOP", ON_LAPTOP, LIST, "LIST", LIST, "LIST")
+            elif arg[1]:
                 self.ask(["round", self.sid, arg[0]], self.opened)
             else:
                 self.say("NOT HERE", "THIS ROUND NEEDS THE BADGE'S OWN WI-FI. IT IS NOT PART OF THIS GAME.",

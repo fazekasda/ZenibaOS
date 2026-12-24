@@ -15,7 +15,7 @@ They need a laptop, or a phone with a terminal. They run in hotspot mode only. `
 - **An answer cannot be worked out from this repository.** The worker draws 16 random bytes for each session, the secret. It never leaves the badge. The contents of a round follow from the secret, the ID and the seed. The generator has 32 bits of state, so someone with this code could search for a skipped step from what they see; this is accepted because it is more work than the round.
 - **Every round ends with a text answer.** The player enters it on the badge's page. The page sends it to `POST /api/answer` with the seed, as for a phone round, and `answer` is a string. So the session, the three tries before a wait, the award and the flag are those of the phone rounds.
 - An answer is compared without spaces and without regard to case.
-- Nobody joins over UDP. A datagram with the seed of no running session gets no reply.
+- Nobody joins over UDP. The relay gives no reply to a datagram with the seed of no running session. The name servers answer `NXDOMAIN` for it, as the table of [Split Jurisdiction](#split-jurisdiction) says.
 - A reply goes only to the address that asked. One datagram brings one reply of at most 512 bytes, except `HELLO` of the relay, whose stream is bounded below.
 - Every end of the hotspot ends the ports and the rounds with it.
 
@@ -28,6 +28,8 @@ Both parts are in `tufty2350-ctf`. V1 and `tufty2350-netnative` stay byte-identi
 `Request.reply(status, body, content_type=None, length=None, keep_alive=False, headers=())`
 
 `headers` is a tuple or list of `(name, value)` pairs of `str`, at most 8 pairs, each pair a tuple or list. The names and values together are at most 512 bytes; the `: ` and the line ends do not count. Each name is at most 64 bytes and each value at most 256. A value is visible ASCII with spaces or tabs inside only, and may be empty. More pairs, more bytes or a longer name or value raise `ValueError`, and a wrong type raises `TypeError`. The names that [`reply.rs`](../firmware/src/net/http/reply.rs) reserves, a name that is no token and a value with a control character raise `ValueError`, and nothing is sent. The request can then still be answered. Without `headers` the bytes on the wire are those of before.
+
+A reply to `HEAD` with a `length` sends no body, and the server does not know when the head has gone out. Call `reply(200, length=N, headers=...)`, keep the `Request` referenced and call `write(b"")` at each turn until it raises `OSError(EBADF)`. That means done. If the request is closed or dropped earlier, the client gets nothing. A 304, and a `HEAD` reply without a `length`, can be dropped at once.
 
 ### Datagrams (CTF16)
 
@@ -132,5 +134,12 @@ A standard DNS client can take every step. Replies are at most 512 bytes and nev
 - One callback of the worker handles at most 4 datagrams and then lets the web server go on.
 - The three rounds are playable when the mode is `hotspot` and the image has `znet.udp_listen`. Otherwise they are listed as not available, as before.
 - `GET /api/me` lists them with their seed like the phone rounds. The page shows the task, the address, one example command for macOS, Linux and Windows, the hint, a field for the answer and, after the award, the lesson. The page's texts and those of the modules are the same, and a test compares them.
-- The IPC calls `round` and `text` work for them. `cards`, `picks`, `code` and `pick` answer `off`. Citizen shows that the round is played on a laptop, with the address of the page.
-- `GET` and `HEAD` for `/ranges/SEED` and `GET` for `/zones/CODE` need no cookie. The `Host` check is that of the other routes.
+- The IPC calls `round` and `text` work for them. `cards`, `picks`, `code` and `pick` answer `off`. Citizen shows that the round is played on a laptop, with the address of the page. In a hotspot game it has no list of rounds, so `hello` has `live: True` while a selected challenge is a live round that can be played, and Citizen then shows **Expert rounds** in its menu.
+- `GET` and `HEAD` for `/ranges/SEED` and `GET` for `/zones/CODE` need no cookie. The `Host` check is that of the other routes. A seed or a code of no running session is 404 `unknown`, and so is every path of the two routes when the live rounds are not available.
+- A wrong text answer counts as a wrong try. An `answer` that is no string is `args` and counts none.
+
+### Bounds in the worker
+
+[`live.py`](../apps/ctf/live.py) keeps, for each of the two sessions at most, one secret, three rounds, one stream and the times of the last 10 replies to `AGAIN`, and for all together at most 4 replies that `sendto()` had no room for. Each of these, and a datagram of a stream that was refused, is tried again for 1 second and then given up. The rest of a stream is then given up too, and the next `HELLO` brings it again. A datagram that arrives when the worker has no memory is lost, as UDP allows.
+
+`udp_listen()` that raises `EIO` is tried 5 times, one second apart, like a step of the start of the hotspot.

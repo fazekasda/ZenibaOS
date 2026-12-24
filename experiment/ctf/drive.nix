@@ -27,6 +27,7 @@ pkgs.stdenvNoCC.mkDerivation {
       ../../apps/ctf/assets/icon.bin
       ../../apps/ctf/cqr.py
       ../../apps/ctf/game.py
+      ../../apps/ctf/live.py
       ../../apps/ctf/main.py
       ../../apps/ctf/ranges.py
       ../../apps/ctf/relay.py

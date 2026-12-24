@@ -385,6 +385,7 @@ def test_zones_table():
     zone = "00c0ffee.example"
     far = dns_ask(find, 1, round_.name, zones.SRV)[2][0][2]
     word_zone = far[len("_parcel._tcp."):]
+    assert len(word_zone.split("-")[0]) == 8, word_zone
     spelled = query("_PARCEL._Tcp.00C0FFEE.Example", zones.SRV)
     assert zones.answer(1, spelled, find)[12:len(spelled)] == spelled[12:]
     assert parse(zones.answer(1, spelled, find))[2][0][2] == far

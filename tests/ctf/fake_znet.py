@@ -6,7 +6,9 @@ docs/ctf-live-rounds.md. It keeps their rules: a switch returns
 before anybody knows whether it worked, info() is the only truth, a reply
 needs the whole body, write() takes nothing before the head is sent and at
 most 1,024 bytes after that, 512 bytes go out in a step, and a request whose
-client has gone raises EBADF.
+client has gone raises EBADF. A reply to HEAD sends no body. With a length,
+the request has to be kept and write(b"") called until it raises EBADF: only
+then is the reply whole for the client.
 
 It runs on MicroPython under the shell (test_web.py) and on CPython behind a
 real server for the browser (badge_site.py). A test is on the other side: it
@@ -90,6 +92,7 @@ class Client:
         self.tx = b""
         self.left = None  # bytes of a reply with a length that write() may still bring
         self.replied = self.head = False
+        self.headed = False  # a reply to HEAD with a length, not yet seen out
         self.server = None
 
     def leave(self):
@@ -172,9 +175,18 @@ class Request:
         c.replied, c.status, c.kind = True, status, content_type
         c.length = len(body) if length is None else length
         c.tx, c.left = bytes(body), length
+        if c.method == "HEAD":
+            c.tx, c.left, c.headed = b"", None, length is not None
 
     def write(self, data):
         c = self._live(True)
+        if c.headed:
+            if len(data):
+                raise OSError(EINVAL)
+            if not c.head:
+                return 0
+            c.closed = c.whole = True
+            raise OSError(EBADF)
         if not c.left:
             raise OSError(EBADF)
         if len(data) > c.left:
@@ -186,7 +198,7 @@ class Request:
 
     def close(self):
         c = self._c
-        if c.closed or c.replied and not c.left:
+        if c.closed or c.replied and not c.left and not c.headed:
             raise OSError(EBADF)
         c.closed = True
 
@@ -259,13 +271,14 @@ class Endpoint:
         port = int(port)
         if not _inside(address) or address == "192.168.4.1" or not 0 < port <= 0xffff:
             raise OSError(EINVAL)
-        if len(self._net.outgoing) >= OUT:
+        if len(self._net.outgoing) >= OUT or self._net.next("sendto"):
             return False
         self._net.outgoing.append((self._port, bytes(data), (address, port)))
         return True
 
     def close(self):
         if not self._closed:
+            self._net.calls.append("udp_close")
             self._closed = True
             self.queue = []
             if self in self._net.endpoints:
@@ -498,5 +511,5 @@ class Net:
                 c.head = True
                 c.data += c.tx[:STEP]
                 c.tx = c.tx[STEP:]
-                if not c.tx and not c.left:
+                if not c.tx and not c.left and not c.headed:
                     c.closed = c.whole = True

@@ -29,9 +29,10 @@ def _clocked(path):
 FILES = dict([(n, _read(n)) for n in
               ["apps/citizen/" + n for n in ("app.json", "cart.py", "circuit.py", "cqr.py", "ctf.py", "escape.py",
                                              "jersey10.bin", "main.py", "runner.py", "settings.py")] +
-              ["apps/ctf/" + n for n in ("app.json", "cqr.py", "game.py", "rounds.py", "settings.py")] +
+              ["apps/ctf/" + n for n in ("app.json", "cqr.py", "game.py", "ranges.py", "relay.py", "rounds.py",
+                                       "settings.py", "zones.py")] +
               ["apps/ctf/www/" + n for n in ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")]])
-for name in ("main.py", "web.py", "worker.py"):
+for name in ("live.py", "main.py", "web.py", "worker.py"):
     FILES["apps/ctf/" + name] = _clocked("apps/ctf/" + name)
 FILES["apps/citizen/settings.json"] = b"""{"name": "PIXEL", "topics": ["ONE"], "motion": false,
 "contacts": [{"service": "Email", "enabled": true, "payload": "mailto:pixel@example.org"}]}"""

@@ -136,7 +136,7 @@ Over the badge's own network a session is bound to a random 128-bit token in a c
 
 | Request | Reply |
 | --- | --- |
-| `["hello"]` | `v` (1), `state`, `why` (empty if there is nothing to say), `mode` and `season` (`None` without valid settings), `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]` |
+| `["hello"]` | `v` (1), `state`, `why` (empty if there is nothing to say), `mode` and `season` (`None` without valid settings), `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]`, and `live: True` only while a selected challenge is a live round that can be played |
 | `["board", offset]` | `n`, `rows` with at most 5 entries |
 | `["join", nick]` | `sid`, `nick`, `points` |
 | `["list", sid]` | `ch` as `[[id, points, done, available], ...]` |

@@ -14,6 +14,8 @@ import time
 
 import _zeniba as z
 
+import live
+
 try:
     import znet
 except ImportError:
@@ -26,7 +28,7 @@ URL = "http://" + HOST + "/"
 HOSTS = (HOST, HOST + ":80")
 ORIGIN = "http://" + HOST
 
-EAGAIN, EBUSY, EPERM = 11, 16, 1
+EAGAIN, EBUSY, EPERM, EIO = 11, 16, 1, 5
 DRIVER = 8  # the cause in znet.info() of a radio that failed
 PAUSE_MS = 1000  # before a step of the start is made again
 TRIES = 5  # of each step of the start
@@ -48,6 +50,7 @@ TURN_MS = 5  # between two pieces
 LETTERS = "abcdefghijkmnpqrstuvwxyz23456789"
 KEY_LENGTH = 12
 
+TEXT = "text/plain; charset=us-ascii"
 HTML, CSS, JS = "text/html; charset=utf-8", "text/css; charset=utf-8", "text/javascript; charset=utf-8"
 JSON = "application/json"
 # The whole site: no name from a request ever becomes the name of a file.
@@ -59,6 +62,7 @@ MESSAGE = "/api/message"
 ROUTES = {"/api/board": "GET", "/api/me": "GET", "/api/join": "POST", "/api/answer": "POST", MESSAGE: "POST"}
 
 READ, ACT, WAIT, WRITE = 0, 1, 2, 3
+HEADED = 4  # a reply to HEAD with a length, which write() still has to see out
 # Joins that have given a session are kept, so that a copy that arrives late
 # cannot bring back a session that was ended on the badge.
 SPENT = 8
@@ -94,6 +98,18 @@ def missing():
         return BUSY if e.args[0] == EBUSY else "the radio does not work"
 
 
+def live_ready():
+    """Whether the image has what the live rounds need."""
+    return znet is not None and hasattr(znet, "udp_listen")
+
+
+def seed_of(text):
+    """The number of 8 lowercase hex digits, or None."""
+    if len(text) != 8 or [c for c in text if c not in "0123456789abcdef"]:
+        return None
+    return int(text, 16)
+
+
 def token_of(cookies):
     """The session token in a Cookie header, or None."""
     for part in (cookies or "").split(";"):
@@ -116,6 +132,8 @@ class Item:
         self.late = False  # its answer has had one more deadline
         self.out = None  # the reply as a dict
         self.data = None  # or as bytes
+        self.headers = ()  # of a round's reply
+        self.head = False  # it answers a HEAD with the length of its data
         self.at = 0
 
     def answer(self, out):
@@ -128,7 +146,8 @@ class Web:
     def __init__(self, worker, errors, playable):
         self.w = worker
         self.err = errors
-        self.playable = playable
+        self.playable = playable  # a function of a challenge ID
+        self.live = live.Live(worker)
         self.radio = self.server = self.watch = self.key = None
         self.up = False  # requests are served
         self.falling = False  # the network has to go and was not yet seen down
@@ -157,7 +176,9 @@ class Web:
         except REFUSED as e:
             if no_memory(e):
                 raise
-            if self.phase != 3 and e.args[0] == EBUSY or self.phase == 4:
+            # The ports are tried again only after EIO (docs/ctf-live-rounds.md).
+            if self.phase == 5 and e.args[0] == EIO or self.phase != 5 and (
+                    self.phase != 3 and e.args[0] == EBUSY or self.phase == 4):
                 self.tries += 1
                 if self.tries < TRIES:
                     return PAUSE_MS
@@ -197,7 +218,11 @@ class Web:
                 if name not in self.files:
                     return self.load(name, store)
             self.phase, self.tries = 4, 0
-        self.server = znet.http_listen(80, 4)
+        if self.phase == 4:
+            self.server = znet.http_listen(80, 4)
+            self.phase, self.tries = 5, 0
+        if live_ready():
+            self.live.listen(znet)
         self.up = True
         self.look()  # the network may have gone while the pages were read
         return self.up or "the hotspot went down"
@@ -238,6 +263,7 @@ class Web:
         return self.down()
 
     def down(self):
+        self.live.close()
         self.items.clear()
         self.tokens[0] = self.tokens[1] = None
         if self.server is not None and not self.server.closed:
@@ -313,9 +339,10 @@ class Web:
                 link = True
             elif e.source is not self.server or not self.admit(e.value):
                 self.close(e.value)
+        soon = self.live.turn() or soon
         for item in self.items[:]:
             end = self.advance(item)
-            soon = soon or end is None or item.stage == WRITE and not end
+            soon = soon or end is None or item.stage >= WRITE and not end
             if end:
                 self.items.remove(item)
         if soon:
@@ -347,7 +374,7 @@ class Web:
     def gone(self, item):
         """Whether the client of a request without a reply has gone. step()
         does not look while the store has the request."""
-        if item.stage != WRITE:
+        if item.stage < WRITE:
             try:
                 item.req.method
             except OSError as e:
@@ -425,12 +452,22 @@ class Web:
                 if item.out is None:
                     return False
                 item.data = json.dumps(item.out).encode()
-            if len(item.data) <= PIECE:
-                item.req.reply(item.status, item.data, content_type=item.kind)
-                return True
             due = time.ticks_add(_ticks(), WRITE_MS)
-            item.req.reply(item.status, length=len(item.data), content_type=item.kind)
-            item.stage, item.due = WRITE, due
+            if item.head:
+                item.req.reply(item.status, length=len(item.data), content_type=item.kind, headers=item.headers)
+                item.data = None
+                item.stage, item.due = HEADED, due
+            elif len(item.data) <= PIECE:
+                item.req.reply(item.status, item.data, content_type=item.kind, headers=item.headers)
+                return True
+            else:
+                item.req.reply(item.status, length=len(item.data), content_type=item.kind)
+                item.stage, item.due = WRITE, due
+        if item.stage == HEADED:
+            # Until this raises EBADF, which says that the head is out, the
+            # request has to be kept. Dropped earlier, the client gets nothing.
+            item.req.write(b"")
+            return False
         item.at += item.req.write(memoryview(item.data)[item.at:item.at + PIECE])
         return item.at == len(item.data)
 
@@ -443,6 +480,8 @@ class Web:
         answers later."""
         req = item.req
         path, method = req.path, req.method
+        if live_ready() and (path.startswith("/ranges/") or path.startswith("/zones/")):
+            return self.round_page(item, path, method)
         page = PAGES.get(path)
         want = "GET" if page else ROUTES.get(path)
         if want is None:
@@ -476,6 +515,28 @@ class Web:
             return self.join(token, value.get("nick"), value.get("n"))
         return self.submit(item, self.slot(token), value)
 
+    def round_page(self, item, path, method):
+        """The two live rounds that are played over HTTP, without a cookie."""
+        req = item.req
+        if req.header("host") not in HOSTS:
+            return self.refuse(item, 403, "denied")
+        if path.startswith("/zones/"):
+            if method != "GET":
+                return self.refuse(item, 405, "args")
+            text = self.live.page(path[7:])
+            if text is None:
+                return self.refuse(item, 404, "unknown")
+            item.kind, item.data = TEXT, text.encode()
+            return None
+        seed = seed_of(path[8:])
+        round_ = None if seed is None else self.live.find("ranges", seed)
+        if round_ is None:
+            return self.refuse(item, 404, "unknown")
+        item.status, body, item.kind, item.headers = round_.reply(method, req.header)
+        item.head = method == "HEAD" and item.status == 200
+        item.data = body
+        return None
+
     def slot(self, token):
         """The place of the token's session, or None. The session is over when
         its place is empty or has another one."""
@@ -505,7 +566,7 @@ class Web:
             return self.err["sid"]
         w, sid = self.w, self.sids[i]
         ch = [[id, points, done, "%08x" % w.game.seed(sid, id)]
-              for id, points, done in w.game.progress(sid) if id in self.playable]
+              for id, points, done in w.game.progress(sid) if self.playable(id)]
         return {"nick": w.names[i], "points": w.points(sid, w.names[i]), "ch": ch}
 
     def join(self, token, nick, n):
@@ -536,9 +597,17 @@ class Web:
         seed = self.w.game.seed(sid, id)
         if type(seed) is str:
             return self.err[seed]
-        if id not in self.playable:
+        if not self.playable(id):
             return self.err["off"]
         # An answer to a round of another session is no wrong try.
         if value.get("seed") != "%08x" % seed:
             return self.err["args"]
-        return self.w.submit(item, sid, id, "pick", value.get("answer"))
+        answer = value.get("answer")
+        if id not in live.LIVE:
+            return self.w.submit(item, sid, id, "pick", answer)
+        if type(answer) is not str:
+            return self.err["args"]
+        # The game counts the tries. It takes the round's seed for a right
+        # answer, and no seed is below 0.
+        right = self.live.round(sid, id, seed).check(answer)
+        return self.w.submit(item, sid, id, "solved", seed if right else -1)
