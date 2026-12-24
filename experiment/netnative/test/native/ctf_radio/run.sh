@@ -114,7 +114,7 @@ build() {
     ZSVC_LWIP_LIB="$work/liblwip.a" \
     ZSVC_MBED_LIB="$work/libmbedtls.a" \
     ZSVC_RUST_LIB="$rustlib" \
-    > "$1" 2>&1 || { grep -m20 -A6 'error' "$1" || cat "$1"; exit 1; }
+    > "$1" 2>&1 || { grep -m20 -A6 'error' "$1" || cat "$1"; return 1; }
 }
 
 # run <log>
@@ -138,28 +138,35 @@ echo "ok   test run (status 0)"
 if [ -n "${NO_MUTANTS:-}" ]; then exit 0; fi
 
 # mutant <name> <file> <sed expression> <first failure>
+# A bad mutant does not stop the run. All of them are listed at the end.
+bad=()
 mutant() {
-  local file="$stage/firmware/runtime/$2"
+  local file="$stage/firmware/runtime/$2" why= changed
   case $2 in cyw43*) file="$work/cyw43/src/$2" ;; esac
   cp "$file" "$work/original"
   sed -i "$3" "$file"
-  if cmp -s "$file" "$work/original"; then
-    echo "FAIL mutant $1 changed nothing"
-    exit 1
-  fi
-  build "$work/build-$1.log"
-  if run "$work/test-$1.log"; then
-    echo "FAIL mutant $1 passed"
-    exit 1
-  fi
-  if [ "$(grep -m1 '^FAIL ' "$work/test-$1.log")" != "FAIL $4" ]; then
-    echo "FAIL mutant $1 failed for another reason"
+  # The lines that are gone or new, whichever are more.
+  changed=$(diff "$work/original" "$file" | awk '/^</ { a++ } /^>/ { b++ } END { print (a > b ? a : b) + 0 }')
+  if [ "$changed" -eq 0 ]; then
+    why='changed nothing'
+  elif [ "$changed" -gt 10 ]; then
+    why="changed $changed lines"
+  elif ! build "$work/build-$1.log"; then
+    why='did not build'
+  elif run "$work/test-$1.log"; then
+    why='passed'
+  elif [ "$(grep -m1 '^FAIL ' "$work/test-$1.log")" != "FAIL $4" ]; then
+    why='failed for another reason'
     cat "$work/test-$1.log"
-    exit 1
   fi
   cp "$work/original" "$file"
   touch "$file"
-  echo "ok   mutant $1 caught"
+  if [ -n "$why" ]; then
+    echo "FAIL mutant $1 $why"
+    bad+=("$1")
+  else
+    echo "ok   mutant $1 caught"
+  fi
 }
 
 g=znet_ctf_radio.c
@@ -229,27 +236,31 @@ mutant nobasic $g 's/^    return basic;$/    return basic || n != 0;/' \
   'chip 512: three attempts'
 mutant talksintosilence $g 's/^    if (rc != 0 \&\& zeniba_ap_answer() == 0) {$/    if (false) {/' \
   'rates failed: is it up?'
-mutant unreadonair $g 's/^    int rc = rates_in_use(ll, false);$/    int rc = rates_in_use(ll, false) \&\& 0;/' \
+mutant unreadonair $g 's/^    if (rc == 0 \&\& rates_pass(set)) {$/    if (1) {/' \
   'current? failed: is it up?'
-mutant untimed $g 's/>= CHECK_MS;$/>= 100u * CHECK_MS;/' \
+mutant untimed $g 's/>= G.limit;$/>= 100u * G.limit;/' \
   'not on the air'
-mutant untold $g 's/^        tell(ll, self);$/        if (!self) tell(ll, self);/' \
+mutant untold $g 's/^            tell(ll, self);$/            if (!self) tell(ll, self);/' \
   'bsscfg:wsec: the console has every setting, also bsscfg:wsec want 0x4 got'
-mutant limitlost $g 's/^    if ((rc = security(ll, self)) != 0 \|\| (rc = set_profile(ll)) != 0) {$/    if ((rc = set_profile(ll)) != 0) {/' \
+mutant limitlost $g 's/^    if ((rc = security(ll, self)) != 0 || (rc = set_profile(ll)) != 0) {$/    if ((rc = set_profile(ll)) != 0) {/' \
   'rates_of_a_chip: an access point with another client limit'
 mutant loguntimed $g 's/^            begin(left < TELL_MS ? left : TELL_MS); .*$/            (void)left;/' \
   'the log has a time of its own'
-mutant onairpowered $g 's/^    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);$/    (void)0;/' \
+mutant onairpowered $g '/^int zeniba_ap_after_up/,/^}/s/^    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);$/    (void)0;/' \
   'start_with_a_failed_command: the radio has power after a failed read on the air'
-mutant count17 $g 's/^    if (n < 1 \|\| n > RATES_MAX) {$/    if (n < 1 \|\| n > RATES_MAX + 1) {/' \
+mutant count17 $g 's/^    if (n < 1 || n > RATES_MAX) {$/    if (n < 1 || n > RATES_MAX + 1) {/' \
   'a count of 17: nothing on the air'
 mutant shortanswer $g 's/^    for (uint32_t i = 0; i < n; ++i) {$/    for (uint32_t i = 0; i < n \&\& set[4 + i] != 0; ++i) {/' \
   'a short answer: nothing on the air'
-mutant emptyanswer $g 's/^    if (n < 1 \|\| n > RATES_MAX) {$/    if (n > RATES_MAX) {/;s/^    return basic;$/    return basic \|\| n == 0;/' \
+mutant emptyanswer $g 's/^    if (n < 1 || n > RATES_MAX) {$/    if (n > RATES_MAX) {/;s/^    return basic;$/    return basic || n == 0;/' \
   'an empty answer: nothing on the air'
 mutant dhcpsilent $b 's/^        AP_FAILED_AT("the DHCP server.*$//' \
   'the console names the DHCP server'
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'
+if [ "${#bad[@]}" -ne 0 ]; then
+  echo "FAIL ctf radio mutants: ${bad[*]}"
+  exit 1
+fi
 echo "ctf radio mutants: ok"
