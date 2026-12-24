@@ -26,9 +26,44 @@ jobs:
       - name: Test the guard that keeps images out of caches and artifacts
         run: ci/results.sh self-test
 
+  # Is there anything for the two long jobs to build? A change to nothing but
+  # the all-Rust experiment has its own workflow, rust.yml.
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.changes.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request is checked out as a merge commit, whose first
+          # parent is the base.
+          fetch-depth: 2
+      # Whatever goes wrong here, the output stays unset and the jobs run.
+      - id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            push)
+              git fetch --quiet --depth=1 origin "$BEFORE"
+              base=$BEFORE
+              ;;
+            *) exit 0 ;;
+          esac
+          changed=$(git diff --name-only --no-renames "$base" HEAD)
+          if [ -n "$changed" ] && ! grep -qvE '^(rust/|\.github/workflows/rust\.yml$)' <<<"$changed"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # ci/default.nix puts every flake check into one of these two groups.
   build:
     name: ${{ matrix.group }}
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.build != 'false' }}
     runs-on: ubuntu-latest
     # A change to the shell repeats almost every check. That took up to 70
     # minutes for host-tests in December 2026. A run that reuses results is
