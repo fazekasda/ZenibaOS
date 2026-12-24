@@ -6,7 +6,7 @@
 | --- | --- |
 | `objects` | An object in the image that `rustc` did not build and that `objects.allow` does not name. A native library that a build script links |
 | `licences` | A crate under a licence or from a source that `deny.toml` does not allow |
-| `origins` | A listed file that is missing. An unlisted file with an origin marker or a copyright notice. An unlisted binary file |
+| `origins` | A listed file that is missing or whose licence `deny.toml` does not allow. An unlisted file with an origin marker or a copyright notice. An unlisted binary file |
 
 ## Copied files
 

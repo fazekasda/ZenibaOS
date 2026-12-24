@@ -55,7 +55,7 @@ while read -r input; do
       continue
     fi
     ar p "$archive" "$member" >"$member_file"
-    made=$(compilers "$member_file")
+    made=$(compilers "$member_file") || made=
     if [[ $member != *.rcgu.o || $made != 'rustc version '* || $made == *$'\n'* ]]; then
       fail "not built by rustc: $name (${made:-no compiler named, likely assembly})"
     fi
@@ -68,9 +68,13 @@ while read -r input; do
   fi
 done <<<"$inputs"
 
-# A second look: the image collects the compiler names of all its objects.
-others=$(compilers "$elf" | grep -vE '^(rustc version |Linker: LLD )' || true)
-if [[ -n $others && ${#allow[@]} -eq 0 ]]; then
+# A second look: the image collects the compiler names of all its objects. The
+# radio blobs are data and bring none, so this holds with an allow list too.
+if ! names=$(compilers "$elf"); then
+  fail "cannot read the compiler names of $elf"
+elif ! grep -q '^rustc version ' <<<"$names"; then
+  fail "the image does not name rustc"
+elif others=$(grep -vE '^(rustc version |Linker: LLD )' <<<"$names"); then
   fail "the image names another compiler: $others"
 fi
 
