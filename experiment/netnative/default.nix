@@ -3283,7 +3283,7 @@ PYDUP
         for b in sanitized plain; do
           grep -qx "ok   build $b (status 0)" test-log
         done
-        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 37
+        test "$(grep -c '^ok   mutant [0-9]* ' test-log)" -eq 50
         test "$(grep -c '^ok   [a-z]' test-log | tr -d ' ')" -eq 71
         grep -qx 'ok   a browse collects PTR, SRV, TXT and A from one packet' test-log
         grep -qx 'ok   repeated answers update in place and only changed data bumps the sequence' test-log
