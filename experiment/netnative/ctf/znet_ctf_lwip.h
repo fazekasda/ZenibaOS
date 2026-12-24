@@ -22,6 +22,11 @@
  * of lwIP's own range, keep four. Fragments of IP packets are dropped. Nothing
  * here needs them, and they would wait in the same pool.
  *
+ * UDP PCBs. MicroPython has 4 and one for mDNS. The access point's DHCP server, the
+ * mDNS responder and the three endpoints of znet.udp_listen() (CTF16) take five, so
+ * without more the guest's endpoints could leave none for anything else. 8 keeps the
+ * three of before.
+ *
  * Heap and segments. Everything the badge sends takes from them. Five readers that
  * stopped hold up to 1,952 bytes and 4 segments each (ZNHL_SEND_MAX and the
  * headers), 9,760 bytes together. 2,240 are left for leases, the next page and
@@ -36,6 +41,9 @@
 
 #undef MEMP_NUM_TCP_PCB
 #define MEMP_NUM_TCP_PCB 10
+
+#undef MEMP_NUM_UDP_PCB
+#define MEMP_NUM_UDP_PCB 8
 
 #undef MEMP_NUM_TCP_SEG
 #define MEMP_NUM_TCP_SEG 48

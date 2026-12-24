@@ -63,6 +63,13 @@ typedef struct {
     uint32_t heard; // frames of the access point
 } phone_t;
 
+#define UDP_LOG 32u
+typedef struct {
+    uint8_t phone;
+    uint16_t from, to, len;
+    uint8_t data[600];
+} udp_log_t;
+
 typedef struct {
     bool used, connected, fin, rst;
     bool deaf;     // acknowledges nothing
@@ -106,6 +113,8 @@ static struct {
     uint32_t head, n, rx_lost;
     phone_t phones[PHONES];
     conn_t conns[CONNS];
+    udp_log_t udp[UDP_LOG]; // datagrams of the badge to the phones
+    uint32_t udp_head, udp_n;
 } chip;
 
 static const uint8_t badge_mac[6] = {0x28, 0xcd, 0xc1, 0x00, 0x00, 0x01};
@@ -1203,6 +1212,20 @@ static void phone_hears(uint32_t i, const uint8_t *f, size_t len) {
         }
         return;
     }
+    if (p[9] == 17 && len >= 34 + 8 && be16(t + 4) >= 8 && be16(t + 4) - 8u <= sizeof chip.udp[0].data) {
+        if (memcmp(f, mac, 6) != 0) {
+            defect("a datagram of the badge was not for one phone");
+        }
+        if (chip.udp_n < UDP_LOG) {
+            udp_log_t *u = &chip.udp[(chip.udp_head + chip.udp_n++) % UDP_LOG];
+            u->phone = (uint8_t)i;
+            u->from = be16(t);
+            u->to = be16(t + 2);
+            u->len = (uint16_t)(be16(t + 4) - 8u);
+            memcpy(u->data, t + 8, u->len);
+        }
+        return;
+    }
     if (p[9] != 6) {
         return;
     }
@@ -1414,6 +1437,39 @@ void ctr_send(uint32_t k, const uint8_t *p, size_t len, uint32_t gap, uint8_t fl
     if (gap == 0) {
         c->seq += (uint32_t)len + (flags & 1u);
     }
+}
+
+void ctr_udp(uint32_t i, uint16_t sport, uint16_t dport, uint32_t from, uint32_t to, const uint8_t *p, size_t len) {
+    static uint8_t u[8 + 1400];
+    if (len > sizeof u - 8) {
+        defect("a phone's datagram is too long");
+        return;
+    }
+    put16(u, sport);
+    put16(u + 2, dport);
+    put16(u + 4, (uint16_t)(8 + len));
+    put16(u + 6, 0); // no checksum, which IPv4 allows
+    memcpy(u + 8, p, len);
+    phone_ip(i, 17, from != 0 ? from : chip.phones[i].ip, to != 0 ? to : AP_IP, u, 8 + len);
+}
+
+bool ctr_udp_got(uint32_t i, uint16_t *from, uint16_t *to, const uint8_t **p, size_t *len) {
+    for (uint32_t k = 0; k < chip.udp_n; ++k) {
+        udp_log_t *u = &chip.udp[(chip.udp_head + k) % UDP_LOG];
+        if (u->phone == i && u->from != 0) {
+            *from = u->from;
+            *to = u->to;
+            *p = u->data;
+            *len = u->len;
+            u->from = 0; // taken
+            while (chip.udp_n != 0 && chip.udp[chip.udp_head % UDP_LOG].from == 0) {
+                chip.udp_head = (chip.udp_head + 1) % UDP_LOG;
+                chip.udp_n--;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 // The first parts of n packets whose last parts never come.

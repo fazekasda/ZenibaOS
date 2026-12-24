@@ -87,6 +87,35 @@ static mp_obj_t t_core(mp_obj_t n, mp_obj_t f) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_core_obj, t_core);
 
+static bool udp_short;
+int ctr_short(void) {
+    return udp_short;
+}
+
+// short(on): lwIP has no memory for a UDP datagram of the badge.
+static mp_obj_t t_short(mp_obj_t on) {
+    udp_short = mp_obj_is_true(on);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_short_obj, t_short);
+
+static uint32_t order_next;
+static bool order_set;
+void ctr_order(uint32_t *counter) {
+    if (order_set) {
+        order_set = false;
+        *counter = order_next;
+    }
+}
+
+// order(n): the send queue counts on from n at the next sendto().
+static mp_obj_t t_order(mp_obj_t n) {
+    order_next = (uint32_t)mp_obj_get_int_truncated(n);
+    order_set = true;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_order_obj, t_order);
+
 // hook(point, f): core 0 runs f once when a radio call of core 1 is at that point.
 static mp_obj_t t_hook(mp_obj_t point, mp_obj_t f) {
     hook_at = mp_obj_str_get_qstr(point);
@@ -299,6 +328,57 @@ static mp_obj_t t_event(mp_obj_t type, mp_obj_t status, mp_obj_t reason) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(t_event_obj, t_event);
 
+// udp(phone, source port, port, data, source=0, destination=0): addresses as ints.
+static mp_obj_t t_udp(size_t n_args, const mp_obj_t *a) {
+    mp_buffer_info_t b;
+    mp_get_buffer_raise(a[3], &b, MP_BUFFER_READ);
+    ctr_udp(index_of(a[0], CTR_PHONES), (uint16_t)mp_obj_get_int(a[1]), (uint16_t)mp_obj_get_int(a[2]),
+        n_args > 4 ? (uint32_t)mp_obj_get_int_truncated(a[4]) : 0,
+        n_args > 5 ? (uint32_t)mp_obj_get_int_truncated(a[5]) : 0, b.buf, b.len);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(t_udp_obj, 4, 6, t_udp);
+
+// got(phone): (source port, destination port, data) of the oldest datagram, or None.
+static mp_obj_t t_got(mp_obj_t i) {
+    uint16_t from, to;
+    const uint8_t *p;
+    size_t len;
+    if (!ctr_udp_got(index_of(i, CTR_PHONES), &from, &to, &p, &len)) {
+        return mp_const_none;
+    }
+    mp_obj_t items[] = {MP_OBJ_NEW_SMALL_INT(from), MP_OBJ_NEW_SMALL_INT(to), mp_obj_new_bytes(p, len)};
+    return mp_obj_new_tuple(3, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_got_obj, t_got);
+
+// signals(slot): how many operations of the slot were signalled, taking them.
+static mp_obj_t t_signals(mp_obj_t slot) {
+    uint8_t s = (uint8_t)mp_obj_get_int(slot);
+    uint32_t generation, handle, n = 0;
+    uint8_t kind;
+    while (zo_next_ready(s, 0, &generation, &handle)) {
+        (void)zo_deliver(handle, s, generation, 0, &kind);
+        n++;
+    }
+    return MP_OBJ_NEW_SMALL_INT(n);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_signals_obj, t_signals);
+
+// UDP PCBs of lwIP on a port of the guest's range.
+static mp_obj_t t_ports(void) {
+    mp_obj_t list = mp_obj_new_list(0, NULL);
+    znsvc_lock_enter();
+    for (struct udp_pcb *p = udp_pcbs; p != NULL; p = p->next) {
+        if (p->local_port >= 1024 && p->local_port != 5353) {
+            mp_obj_list_append(list, MP_OBJ_NEW_SMALL_INT(p->local_port));
+        }
+    }
+    znsvc_lock_exit();
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_ports_obj, t_ports);
+
 static mp_obj_t t_fragments(mp_obj_t i, mp_obj_t n) {
     ctr_fragments(index_of(i, CTR_PHONES), (uint32_t)mp_obj_get_int(n));
     return mp_const_none;
@@ -366,8 +446,9 @@ static mp_obj_t t_pools(mp_obj_t reset) {
     static const struct {
         const char *name;
         int pool;
-    } pools[] = {{"pcb", MEMP_TCP_PCB}, {"segment", MEMP_TCP_SEG}, {"receive", MEMP_PBUF_POOL}};
-    mp_obj_t d = mp_obj_new_dict(4);
+    } pools[] = {{"pcb", MEMP_TCP_PCB}, {"segment", MEMP_TCP_SEG}, {"receive", MEMP_PBUF_POOL},
+        {"udp", MEMP_UDP_PCB}};
+    mp_obj_t d = mp_obj_new_dict(5);
     znsvc_lock_enter();
     for (uint32_t i = 0; i <= MP_ARRAY_SIZE(pools); ++i) {
         bool heap = i == MP_ARRAY_SIZE(pools);
@@ -476,6 +557,8 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__ctfradio)},
     {MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&t_core_obj)},
     {MP_ROM_QSTR(MP_QSTR_hook), MP_ROM_PTR(&t_hook_obj)},
+    {MP_ROM_QSTR(MP_QSTR_short), MP_ROM_PTR(&t_short_obj)},
+    {MP_ROM_QSTR(MP_QSTR_order), MP_ROM_PTR(&t_order_obj)},
     {MP_ROM_QSTR(MP_QSTR_race), MP_ROM_PTR(&t_race_obj)},
     {MP_ROM_QSTR(MP_QSTR_fork), MP_ROM_PTR(&t_fork_obj)},
     {MP_ROM_QSTR(MP_QSTR_quit), MP_ROM_PTR(&t_quit_obj)},
@@ -499,6 +582,10 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_send), MP_ROM_PTR(&t_send_obj)},
     {MP_ROM_QSTR(MP_QSTR_event), MP_ROM_PTR(&t_event_obj)},
     {MP_ROM_QSTR(MP_QSTR_fragments), MP_ROM_PTR(&t_fragments_obj)},
+    {MP_ROM_QSTR(MP_QSTR_udp), MP_ROM_PTR(&t_udp_obj)},
+    {MP_ROM_QSTR(MP_QSTR_got), MP_ROM_PTR(&t_got_obj)},
+    {MP_ROM_QSTR(MP_QSTR_signals), MP_ROM_PTR(&t_signals_obj)},
+    {MP_ROM_QSTR(MP_QSTR_ports), MP_ROM_PTR(&t_ports_obj)},
     {MP_ROM_QSTR(MP_QSTR_deaf), MP_ROM_PTR(&t_deaf_obj)},
     {MP_ROM_QSTR(MP_QSTR_conn), MP_ROM_PTR(&t_conn_obj)},
     {MP_ROM_QSTR(MP_QSTR_received), MP_ROM_PTR(&t_received_obj)},

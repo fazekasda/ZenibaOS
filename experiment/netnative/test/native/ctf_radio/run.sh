@@ -46,6 +46,7 @@ apply() {
 }
 apply "$stage" ctf11-service-http
 apply "$stage" ctf12-service-radio
+apply "$stage" ctf16-service-udp
 cp -R --no-preserve=mode "$cyw43" "$work/cyw43"
 apply "$work/cyw43" ctf12-cyw43-ap
 # The driver keeps two pointers in its state, which take two words more on this host.
@@ -225,4 +226,36 @@ mutant settingsin $v 's/^    if (R.published && R.last.mode == ZN_LINK_MODE_HOTS
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'
+# UDP (CTF16): the peers, the signals and lwIP's heap.
+u=znet_ctf_udp.c
+mutant udpsource $u 's/^    return own != 0 \&\& ((address ^ own) \& mask) == 0 \&\& .*$/    return own != 0 \&\& host + mask != 0;/' \
+  "sendto '192.168.5.16': EINVAL"
+mutant udpsignal $u 's/^        signal_owner(slot, generation);$/        (void)(slot + generation);/' \
+  'one that is left signals again'
+mutant udparp $u 's/^    if ((netif->flags \& NETIF_FLAG_ETHARP) != 0 \&\& /    if (false \&\& /' \
+  "all four arrive in order"
+# The bound of a pass, a close during a step, a lack of memory, the badge's own
+# address, the signal of a queued datagram and the finaliser.
+mutant udpbound $u 's/(int32_t)(last - o->order) >= 0 \&\&/((int32_t)(last - o->order) >= 0 || last != UINT32_MAX) \&\&/' \
+  'one pass takes only what was queued'
+mutant udpclose $u 's/^        if ((closing >> i \& 1u) != 0) {$/        if ((closing >> i \& 1u) != 0 || U.places[i].state == CLOSING) {/' \
+  'a datagram sent before close() goes out'
+mutant udpmemory $u 's/^    return (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;$/    return false \&\& (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;/' \
+  'a queue without memory is dropped in the end'
+mutant udpown $u 's/address != U.address \&\& port > 0/address != 0 \&\& port > 0/' \
+  "sendto '192.168.4.1': EINVAL"
+mutant udpready $u '/^        e->ready = false;$/d' \
+  'a flood that nobody reads makes no more signals'
+mutant udpfinaliser $u '/MP_QSTR___del__/d' \
+  'the finaliser of a dropped object frees the port'
+# The wrap of the order counter, the end with the instance and with the access
+# point's network, and a sendto() that an end overtakes.
+mutant udpwrap $u 's/(int32_t)(o->order - found->order) < 0/o->order < found->order/' \
+  'in order across the wrap'
+mutant udpinstance $u 's/^            e->state = ENDING;$/            (void)0;/' \
+  'closed as the instance ends'
+mutant udpnetwork $u 's/^    if (epoch != U.epoch || address == 0) {$/    if (false \&\& (epoch != U.epoch || address == 0)) {/' \
+  "closed with the access point's network"
+mutant udpcommit $u 's/^        if (open) {$/        if (open || mine) {/' \
+  'nothing of it is sent'
 echo "ctf radio mutants: ok"

@@ -1594,6 +1594,9 @@ CTF_FEATURE_SYMBOLS = (
     ("radio start", "znrc_start"),
     ("radio step", "znrc_step"),
     ("radio stop", "znrc_stop"),
+    # CTF16: znet.udp_listen().
+    ("UDP endpoints", "znu_udp_listen_obj"),
+    ("UDP step", "znu_step"),
 )
 # Symbols of what the image leaves out, by the prefix of each source file's
 # exported names. The stock mDNS responder of lwIP (mdns_resp_*) is part of
