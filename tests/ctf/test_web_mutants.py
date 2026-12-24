@@ -15,6 +15,7 @@ MUTANTS = tuple([m + (WEB,) for m in (
     ("a full list is not looked through", [("                self.reap()\n", "                pass\n")], "hold no place"),
     ("a saved answer that is late is dropped", [("            if item.stage != WAIT or item.late:\n", "            if item.stage != WAIT or item.out is not None:\n")], "is still sent"),
     ("every key is the same", [("LETTERS[b & 31]", "LETTERS[0]")], "every game has a new key"),
+    ("a network that is coming up is started again", [("            if znet.info()[\"mode\"] != znet.MODE_HOTSPOT:\n", "            if True:\n")], "it is not started again"),
     ("a radio that stays up passes for down", [("        if refused or not self.is_down():\n", "        if refused:\n")], "the wearer is told"),
     ("another network passes for the one started", [(" or i[\"epoch\"] != self.epoch:", ":")], "a network that is not the one started"),
 )]) + (
