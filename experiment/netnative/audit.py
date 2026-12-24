@@ -1380,10 +1380,10 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
 FULL_PINS = {
-    "firmware_use": 1866528,
-    "free": 230624,
-    "static_sram": 440824,
-    "gc_heap": 56836,
+    "firmware_use": 1866416,
+    "free": 230736,
+    "static_sram": 440704,
+    "gc_heap": 56956,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1640,10 +1640,10 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
 CTF_PINS = {
-    "firmware_use": 1666656,
-    "free": 430496,
-    "static_sram": 368364,
-    "gc_heap": 129296,
+    "firmware_use": 1666544,
+    "free": 430608,
+    "static_sram": 368244,
+    "gc_heap": 129416,
     "http_static": 43889,
     "transport_static": 3668,
 }

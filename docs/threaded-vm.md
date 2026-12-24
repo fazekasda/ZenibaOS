@@ -146,7 +146,7 @@ Until step 4 `core1_entry` is set, so flash writes lock core 1 out while it can 
 
 The pinned MicroPython fork can build parse trees in one static arena. It takes one parse at a time: each parse starts again at its beginning. The vendor's boot code lends it PicoVector's 80 KiB working buffer in SRAM. Core 0 and core 1 both compile, so when an app and a worker loaded at boot, each overwrote the other's tree and core 1 jumped to a wild address. PicoVector drawing during a parse could damage a tree too.
 
-In the native images (`tufty2350-netnative`, `-full` and `tufty2350-ctf`) `mp_parse_set_arena()` does nothing ([ctf30-parse-arena.patch](../experiment/netnative/patches/ctf30-parse-arena.patch)). It is the arena's only writer, so neither the boot code nor `micropython.parse_arena(buffer)` can set one. The image audits require the empty function. V1 keeps the arena.
+In the native images (`tufty2350-netnative`, `-full` and `tufty2350-ctf`) `mp_parse_set_arena()` does nothing ([ctf30-parse-arena.patch](../experiment/netnative/patches/ctf30-parse-arena.patch)). It is the arena's only writer, so neither the boot code nor `micropython.parse_arena(buffer)` can set one. The image audits require the empty function. V1 keeps the arena, and with it this fault.
 
 The cost: parse trees go to the GC heap in PSRAM, so loading an app is somewhat slower. This has not been measured.
 
