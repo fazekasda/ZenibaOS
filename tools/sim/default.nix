@@ -48,7 +48,8 @@ in
       doCheck = false;
       buildPhase = ''
         runHook preBuild
-        if ! go test -v -p "$NIX_BUILD_CORES" ./internal/rp2350/ ./internal/devices/ ./internal/board/ ./cmd/rp2350sim/ > test-log.txt 2>&1; then
+        if ! go test -v -p "$NIX_BUILD_CORES" ./internal/m33/ ./internal/rp2350/ ./internal/devices/ ./internal/board/ \
+            ./internal/automation/ ./internal/sim/ ./cmd/rp2350sim/ > test-log.txt 2>&1; then
           cat test-log.txt
           exit 1
         fi

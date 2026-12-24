@@ -6,6 +6,8 @@ screen (emulator task E05). See README.md, "Smoke check".
 Emulator runs on one flash file. For v1-candidate and netnative:
 
   first     fresh flash: launcher, open the clock, HOME, save a setting
+  reset     machine.reset() at the prompt: the launcher comes back, and the
+            script goes on across the restart
   second    the setting is read back and nothing is formatted
   recovery  C held at reset: the recovery screen, the setting is still there
 
@@ -46,8 +48,11 @@ CLOCK_HZ = 150_000_000
 # ends early. A good first run is done after 5.3 s, the others after 2 s.
 CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
 PIXEL_LIMIT = "4s"
-RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6, "save": 12, "boot": 60, "pair-save": 12, "pair-boot": 60}
-RUNS = {"ctf": ("save", "boot")}  # the other images: first, second, recovery
+RUN_SECONDS = {"first": 16, "reset": 12, "second": 6, "recovery": 6, "save": 12, "boot": 60, "pair-save": 12, "pair-boot": 60}
+RUNS = {"ctf": ("save", "boot")}  # the other images: ALL_RUNS
+ALL_RUNS = ("first", "reset", "second", "recovery")
+# A run boots once, except the one that resets the badge.
+BOOTS = {"reset": 2}
 # The CTF image parses in PSRAM, so it waits longer.
 LIMITS = {"boot": "20s", "pair-boot": "20s"}
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
@@ -226,6 +231,14 @@ def build_script(run, screens, keep):
         s.screen("launcher-home")
         s.repl(storage, "print('private', t.private_state())", "print('saved', s.save(None, None))",
                "f = open('/smoke.txt', 'w'); f.write('kept-7391'); f.close()")
+    elif run == "reset":
+        s.console("launcher: 1 packages")
+        s.add("console", "\x03")
+        s.console(">>> ")
+        s.add("console", "import machine; machine.reset()\r")
+        s.console("launcher: 1 packages")
+        s.screen("launcher")
+        s.repl("print('after reset')")
     elif run == "second":
         s.console("launcher: 1 packages")
         s.screen("launcher")
@@ -311,6 +324,7 @@ def expected(image, run):
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched", "still here"]
     return {
+        "reset": attached + ["boot selection foreground=None worker=None (saved)", "after reset"],
         "first": attached + ["boot selection foreground=None worker=None (default, no saved selection)",
                              "private ('formatted', 'partition was erased')", "saved {"],
         "second": attached + ["boot selection foreground=None worker=None (saved)", "private ('mounted', '')",
@@ -416,8 +430,10 @@ def emulate(a, run, flash, screens, keep):
             figures = json.load(f)
     virtual = figures["cycles"] / CLOCK_HZ if "cycles" in figures else None
     failures = []
-    if figures.get("boots") != 1:
-        failures.append("the badge booted %s times in this run, expected once" % figures.get("boots", "an unknown number of"))
+    boots = BOOTS.get(run, 1)
+    if figures.get("boots") != boots:
+        failures.append("the badge booted %s times in this run, expected %s"
+                        % (figures.get("boots", "an unknown number of"), "once" if boots == 1 else boots))
     stopped_at = None
     if p.returncode:
         failures.append("the emulator exited with code %d: %s" % (p.returncode, EXITS.get(p.returncode, "error")))
@@ -523,13 +539,13 @@ def main(argv=None):
     report = ["tufty2350-sim-smoke: %s" % a.name]
     failed = False
     fresh()
-    runs = RUNS.get(a.name, ("first", "second", "recovery"))
+    runs = RUNS.get(a.name, ALL_RUNS)
     if a.pair_apps:
         runs += ("pair-save", "pair-boot")
     for run in runs:
         if run == "pair-save":
             fresh(a.pair_apps)
-        if run == runs[1] and a.fault == "fresh-second-boot":
+        if run in ("second", "boot") and a.fault == "fresh-second-boot":
             fresh()
         failures, log, wall, virtual = emulate(a, run, flash, screens, keep)
         line = "%-9s %s  wall %.1f s, virtual %s" % (

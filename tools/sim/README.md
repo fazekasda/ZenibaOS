@@ -7,6 +7,11 @@ of which fixes or adds something the firmware depends on and has a test. One of
 them calculates PWM counters, so that the backlight PWM no longer stops the
 emulator from skipping idle time. No firmware image depends on the emulator.
 
+One patch adds the FPv5 instructions that the images use and fixes some that
+gave wrong results. A chip reset restarts the cycle counter, as on the badge.
+Scripts, the summary, `-snapshot-at`, `-touch-at` and the RTC count from the
+start of the run, so a wait or a held button goes on over a restart.
+
 ## Run a badge
 
 ```bash
@@ -107,18 +112,19 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-smoke-v1-candidate
 cat result/report.txt   # wall and virtual time of every run
 ```
 
-Each of these two does three runs on one flash file. The V1 candidate then does
+Each of these two does four runs on one flash file. The V1 candidate then does
 two more ([both slots](#both-slots-on-v1)).
 
 | Run | Steps | What it shows |
 | --- | --- | --- |
 | first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
+| reset | `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
 
 ### Both slots on V1
 
-After its three runs, `tufty2350-sim-smoke-v1-candidate` makes a new flash file
+After its four runs, `tufty2350-sim-smoke-v1-candidate` makes a new flash file
 with the drive of `nix build .#ctf-drive`, saves `citizen` and `ctf` in the boot
 slots and boots with a PSRAM delay of 20 (task HF16). Both apps are compiled at
 the same time, one on each core. The run needs the worker to finish loading
@@ -179,8 +185,8 @@ nix run .#sim-smoke -- ctf --uf2 "$(realpath arena)/zenibaos-ctf-test-parse-aren
 It is a separate package and not a `--fault` kind, so that neither CI nor the
 other runs of `sim-smoke` build a second image.
 
-A run also fails if a screenshot is missing, if the badge booted more than
-once, if one of the shell extensions did not attach, or if one failed to import
+A run also fails if a screenshot is missing, if the badge booted more often
+than the run asks for (once, or twice in `reset`), if one of the shell extensions did not attach, or if one failed to import
 or attach. `smoke.py` lists the extensions of each image. An extension that
 attaches and is not listed fails too, so a change to an image's set needs the
 same change there. Each run has a limit in
@@ -219,6 +225,11 @@ What it does not cover:
 - Radio and USB behaviour. The check uses USB serial only to reach the Python
   prompt.
 - The real boot ROM, flashing, power, battery and the backlight.
+- Float corner cases. Some `.F32` values and FPSCR flags differ from an M33:
+  NaN payloads and signs, and some exception flags. Arithmetic, `VNMUL`
+  included, ignores FPSCR.FZ and the rounding mode. `VCVT.F32.S32` and `.U32`
+  ignore the rounding mode. Our three images have no instruction that writes
+  FPSCR, so they run with the reset values.
 - Screens other than those above. The buttons pressed are A, B, C, UP, DOWN and
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.

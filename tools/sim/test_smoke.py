@@ -182,6 +182,13 @@ class Runs(unittest.TestCase):
     def test_reboot_fails(self):
         self.assertEqual(self.failures(boots=2), ["the badge booted 2 times in this run, expected once"])
 
+    def test_reset_run_expects_two_boots(self):
+        log = "\n".join(smoke.expected("v1-candidate", "reset"))
+        for boots, found in ((2, []), (1, ["the badge booted 1 times in this run, expected 2"])):
+            with open(self.plan, "w") as f:
+                json.dump({"pictures": True, "boots": boots, "exit": 0, "log": log}, f)
+            self.assertEqual(smoke.emulate(self.args, "reset", "flash.bin", self.screens, self.dir)[0], found)
+
     def test_unlisted_extension_fails(self):
         log = "\n".join(smoke.expected("v1-candidate", "first") + ["ZenibaOS: extension zeniba_new attached"])
         found = self.failures(log=log)

@@ -1,0 +1,835 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 16:58:11 +0100
+Subject: [PATCH] m33: run the FPv5 instructions that our images use, and run
+ them right
+
+Five groups halted the core: VMAXNM and VMINNM, VNMUL, VCMPE with #0.0,
+VCVT with fixed point, and VCVTA, VCVTN, VCVTP and VCVTM.
+
+Four others ran and gave wrong results:
+
+- VMOV.F32 with an immediate negated every constant whose exponent bit 6
+  is set, so #1.0 loaded -1.0.
+- VFNMA and VFNMS were swapped. A test asserted the swapped results.
+- VFMA, VFMS, VFNMA and VFNMS rounded twice and could be one unit off.
+- VNMLA and VNMLS negated the sum, so an exact cancellation gave -0.
+
+VMAXNM and VMINNM follow FPMaxNum and FPMinNum of the Armv8-M manual: a
+quiet NaN loses against a number, a signalling NaN gives a quiet NaN and
+sets IOC, +0 is above -0, and FPSCR.DN and FZ apply.
+
+Tests: exact cases, and random operands against references that work on bit
+patterns or with math/big. The other decoder tests follow the new forms.
+---
+ internal/m33/vfp.go             | 208 +++++++++++++++++++++++--
+ internal/m33/vfp_images_test.go | 260 ++++++++++++++++++++++++++++++++
+ internal/m33/vfp_minmax_test.go | 206 +++++++++++++++++++++++++
+ internal/m33/vfp_test.go        |  16 +-
+ 4 files changed, 670 insertions(+), 20 deletions(-)
+ create mode 100644 internal/m33/vfp_images_test.go
+ create mode 100644 internal/m33/vfp_minmax_test.go
+
+diff --git a/internal/m33/vfp.go b/internal/m33/vfp.go
+index 5899b8f..e79f01d 100644
+--- a/internal/m33/vfp.go
++++ b/internal/m33/vfp.go
+@@ -25,6 +25,9 @@ const (
+ 	fpscrOFC = 1 << 2
+ 	fpscrUFC = 1 << 3
+ 	fpscrIXC = 1 << 4
++	fpscrIDC = 1 << 7
++	fpscrFZ  = 1 << 24
++	fpscrDN  = 1 << 25
+ )
+ 
+ func (c *CPU) vfpS(i int) float32       { return math.Float32frombits(c.S[i&31]) }
+@@ -89,6 +92,9 @@ func (c *CPU) vfpExecute(hw1, hw2 uint16) {
+ 	case h1n == 0xEE20 && h2n == 0x0A00:
+ 		c.vfpSetS(sd, c.vfpMul(c.vfpS(sn), c.vfpS(sm)))
+ 		return
++	case h1n == 0xEE20 && h2n == 0x0A40: // VNMUL
++		c.vfpSetS(sd, -c.vfpMul(c.vfpS(sn), c.vfpS(sm)))
++		return
+ 	case h1n == 0xEE80 && h2n == 0x0A00:
+ 		c.vfpSetS(sd, c.vfpDiv(c.vfpS(sn), c.vfpS(sm)))
+ 		return
+@@ -98,11 +104,11 @@ func (c *CPU) vfpExecute(hw1, hw2 uint16) {
+ 	case h1n == 0xEE00 && h2n == 0x0A40: // VMLS (chained)
+ 		c.vfpSetS(sd, c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, false))
+ 		return
+-	case h1n == 0xEE10 && h2n == 0x0A40: // VNMLA: -(Sd + Sn*Sm)
+-		c.vfpSetS(sd, -c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, false))
++	case h1n == 0xEE10 && h2n == 0x0A40: // VNMLA: -Sd - Sn*Sm
++		c.vfpSetS(sd, c.vfpFMA(-c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, false))
+ 		return
+-	case h1n == 0xEE10 && h2n == 0x0A00: // VNMLS: -(Sd - Sn*Sm)
+-		c.vfpSetS(sd, -c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, false))
++	case h1n == 0xEE10 && h2n == 0x0A00: // VNMLS: -Sd + Sn*Sm
++		c.vfpSetS(sd, c.vfpFMA(-c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, false))
+ 		return
+ 	case h1n == 0xEEA0 && h2n == 0x0A00: // VFMA (fused)
+ 		c.vfpSetS(sd, c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, true))
+@@ -110,11 +116,11 @@ func (c *CPU) vfpExecute(hw1, hw2 uint16) {
+ 	case h1n == 0xEEA0 && h2n == 0x0A40: // VFMS (fused)
+ 		c.vfpSetS(sd, c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, true))
+ 		return
+-	case h1n == 0xEE90 && h2n == 0x0A40: // VFNMA: -Sd + Sn*Sm
+-		c.vfpSetS(sd, -c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, true))
++	case h1n == 0xEE90 && h2n == 0x0A40: // VFNMA: -Sd - Sn*Sm
++		c.vfpSetS(sd, c.vfpFMA(-c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), true, true))
+ 		return
+-	case h1n == 0xEE90 && h2n == 0x0A00: // VFNMS: -Sd - Sn*Sm
+-		c.vfpSetS(sd, -c.vfpFMA(c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, true))
++	case h1n == 0xEE90 && h2n == 0x0A00: // VFNMS: -Sd + Sn*Sm
++		c.vfpSetS(sd, c.vfpFMA(-c.vfpS(sd), c.vfpS(sn), c.vfpS(sm), false, true))
+ 		return
+ 	}
+ 
+@@ -141,8 +147,10 @@ func (c *CPU) vfpExecute(hw1, hw2 uint16) {
+ 		c.vfpCompare(c.vfpS(sd), c.vfpS(sm))
+ 	case a == 0xEE80 && b == 0x0AC0 && op == 4:
+ 		c.vfpCompare(c.vfpS(sd), c.vfpS(sm))
+-	case a == 0xEE80 && b == 0x0A40 && op == 5:
+-		c.vfpCompare(c.vfpS(sd), 0)
++	case a == 0xEE80 && (b == 0x0A40 || b == 0x0AC0) && op == 5:
++		c.vfpCompare(c.vfpS(sd), 0) // VCMP and VCMPE with #0.0
++	case a == 0xEE80 && hw2&0x0F50 == 0x0A40 && op&0xA == 0xA:
++		c.vfpConvertFixed(hw1, hw2, sd)
+ 	case hw1&0xFF80 == 0xEE80 && hw2&0x0FF0 == 0x0A00:
+ 		// VMOV.F32 Sd, #imm8: imm8 = hw1[3:0]<<4 | hw2[3:0].
+ 		imm := uint32(hw1&0xF)<<4 | uint32(hw2&0xF)
+@@ -208,9 +216,158 @@ func (c *CPU) vfpSelect(hw1, hw2 uint16) {
+ 	}
+ }
+ 
++// vfpMinMaxNum handles VMAXNM.F32 and VMINNM.F32 (FPMaxNum and FPMinNum in the
++// Armv8-M manual). A quiet NaN loses against a number. A signalling NaN gives a
++// quiet NaN and sets IOC. +0 is above -0. FPSCR.FZ flushes denormal inputs and
++// FPSCR.DN replaces a NaN result with the default NaN.
++func (c *CPU) vfpMinMaxNum(hw1, hw2 uint16) {
++	// Only the .F32 form exists on FPv5-SP (hw2[11:8] == 0xA), bit 4 is zero.
++	if hw2&0x0F10 != 0x0A00 {
++		c.Halt(fmt.Sprintf("undefined VFP minmax encoding (%04x %04x)", hw1, hw2))
++		return
++	}
++	sd := int((hw2>>11)&0x1E) | int((hw1>>6)&1)
++	sn := int((hw1&0xF)<<1) | int((hw2>>7)&1)
++	sm := int((hw2&0xF)<<1) | int((hw2>>5)&1)
++	minimum := hw2&0x0040 != 0
++	a, b := c.vfpFlush(c.S[sn]), c.vfpFlush(c.S[sm])
++
++	// A single quiet NaN is replaced by the infinity that always loses.
++	loser := uint32(0xFF800000)
++	if minimum {
++		loser = 0x7F800000
++	}
++	switch {
++	case vfpQuietNaN(a) && !vfpQuietNaN(b):
++		a = loser
++	case vfpQuietNaN(b) && !vfpQuietNaN(a):
++		b = loser
++	}
++
++	fa, fb := math.Float32frombits(a), math.Float32frombits(b)
++	var r uint32
++	switch {
++	case vfpSignalingNaN(fa):
++		c.FPSCR |= fpscrIOC
++		r = a | 0x00400000
++	case vfpSignalingNaN(fb):
++		c.FPSCR |= fpscrIOC
++		r = b | 0x00400000
++	case fa != fa: // both quiet: the first operand
++		r = a
++	case fa == fb && minimum: // equal, or two zeros: the sign decides
++		r = a | b
++	case fa == fb:
++		r = a & b
++	case (fa > fb) != minimum:
++		r = a
++	default:
++		r = b
++	}
++	if c.FPSCR&fpscrDN != 0 && vfpQuietNaN(r) {
++		r = 0x7FC00000
++	}
++	c.S[sd] = r
++}
++
++func vfpQuietNaN(x uint32) bool { return x&0x7FC00000 == 0x7FC00000 }
++
++// vfpFlush applies FPSCR.FZ to a single precision input operand.
++func (c *CPU) vfpFlush(x uint32) uint32 {
++	if c.FPSCR&fpscrFZ != 0 && x&0x7F800000 == 0 && x&0x007FFFFF != 0 {
++		c.FPSCR |= fpscrIDC
++		return x & 0x80000000
++	}
++	return x
++}
++
++// vfpConvertFixed handles VCVT between F32 and a 16 or 32 bit fixed point
++// number, both in Sd. To fixed point rounds toward zero and saturates, to
++// float rounds to nearest.
++func (c *CPU) vfpConvertFixed(hw1, hw2 uint16, sd int) {
++	toFixed, unsigned := hw1&4 != 0, hw1&1 != 0
++	size := 16
++	if hw2&0x0080 != 0 {
++		size = 32
++	}
++	frac := size - int((hw2&0xF)<<1|(hw2>>5)&1)
++	if frac < 0 {
++		c.Halt(fmt.Sprintf("unimplemented VFP instruction (%04x %04x)", hw1, hw2))
++		return
++	}
++	if !toFixed {
++		raw := c.S[sd] << (32 - size)
++		var v float64
++		if unsigned {
++			v = float64(raw >> (32 - size))
++		} else {
++			v = float64(int32(raw) >> (32 - size))
++		}
++		v = math.Ldexp(v, -frac)
++		r := float32(v)
++		if float64(r) != v {
++			c.FPSCR |= fpscrIXC
++		}
++		c.vfpSetS(sd, r)
++		return
++	}
++	v := math.Ldexp(float64(math.Float32frombits(c.vfpFlush(c.S[sd]))), frac)
++	low, high := -math.Ldexp(1, size-1), math.Ldexp(1, size-1)-1
++	if unsigned {
++		low, high = 0, math.Ldexp(1, size)-1
++	}
++	c.S[sd] = uint32(int64(c.vfpSaturate(v, math.Trunc(v), low, high)))
++}
++
++// vfpSaturate turns the rounded form r of v into an integer in [low, high],
++// with the flags of FPToFixed.
++func (c *CPU) vfpSaturate(v, r, low, high float64) float64 {
++	switch {
++	case math.IsNaN(v):
++		c.FPSCR |= fpscrIOC
++		return 0
++	case r > high:
++		c.FPSCR |= fpscrIOC
++		return high
++	case r < low:
++		c.FPSCR |= fpscrIOC
++		return low
++	case r != v:
++		c.FPSCR |= fpscrIXC
++	}
++	return r
++}
++
++// vfpConvertDirected handles VCVTA, VCVTN, VCVTP and VCVTM, which convert F32
++// to a 32 bit integer with a rounding mode of their own.
++func (c *CPU) vfpConvertDirected(hw1, hw2 uint16) {
++	if hw2&0x0F50 != 0x0A40 {
++		c.Halt(fmt.Sprintf("undefined VFP convert encoding (%04x %04x)", hw1, hw2))
++		return
++	}
++	sd := int((hw2>>11)&0x1E) | int((hw1>>6)&1)
++	sm := int((hw2&0xF)<<1) | int((hw2>>5)&1)
++	round := [4]func(float64) float64{math.Round, math.RoundToEven, math.Ceil, math.Floor}[hw1&3]
++	low, high := 0.0, float64(math.MaxUint32)
++	if hw2&0x0080 != 0 { // signed
++		low, high = math.MinInt32, math.MaxInt32
++	}
++	v := float64(math.Float32frombits(c.vfpFlush(c.S[sm])))
++	c.S[sd] = uint32(int64(c.vfpSaturate(v, round(v), low, high)))
++}
++
+ // vfpRound handles the ARMv8 VRINTA/N/P/M forms, which live in the FE
+-// instruction space rather than the EE data-processing space.
++// instruction space rather than the EE data-processing space, and hands the
++// VMAXNM and VMINNM forms of the same space to vfpMinMaxNum.
+ func (c *CPU) vfpRound(hw1, hw2 uint16) {
++	if hw1&0x00B0 == 0x0080 {
++		c.vfpMinMaxNum(hw1, hw2)
++		return
++	}
++	if hw1&0x00BC == 0x00BC {
++		c.vfpConvertDirected(hw1, hw2)
++		return
++	}
+ 	// Only the .F32 form exists on FPv5-SP: hw2[11:8] selects the size
+ 	// (0xA for F32, 0x9 for F16, 0xB for F64) and bit 4 must be clear.
+ 	if hw1&0x00B0 != 0x00B0 || hw2&0x0FD0 != 0x0A40 {
+@@ -340,18 +497,37 @@ func (c *CPU) vfpFMA(a, b, addend float32, subtract, fused bool) float32 {
+ 	}
+ 	recordResult := result
+ 	if fused {
+-		recordResult = float32(exact)
++		factor := b
++		if subtract {
++			factor = -b
++		}
++		result = vfpFused(a, factor, addend)
++		recordResult = result
+ 	}
+ 	c.vfpRecord(a, b, recordResult, exact, invalid, false)
+ 	if vfpSignalingNaN(addend) {
+ 		c.FPSCR |= fpscrIOC
+ 	}
+-	if fused {
+-		return float32(exact)
+-	}
+ 	return result
+ }
+ 
++// vfpFused returns a + b*c rounded once to single precision. b*c is exact in
++// float64. Their sum is rounded to odd, so that converting it to float32 does
++// not round a second time.
++func vfpFused(a, b, c float32) float32 {
++	x, p := float64(a), float64(b)*float64(c)
++	s := x + p
++	if math.IsInf(s, 0) || math.IsNaN(s) {
++		return float32(s)
++	}
++	v := s - x
++	rest := (x - (s - v)) + (p - v) // s + rest is the exact sum
++	if rest != 0 && math.Float64bits(s)&1 == 0 {
++		s = math.Nextafter(s, math.Copysign(math.Inf(1), rest))
++	}
++	return float32(s)
++}
++
+ // vfpToInt32 converts with the Arm rules: NaN gives zero, out-of-range values
+ // saturate, and a fractional value raises IXC. Go's float-to-integer
+ // conversion is host-dependent for NaN and out-of-range inputs, so it cannot
+@@ -415,7 +591,7 @@ func (c *CPU) vfpCompare(a, b float32) {
+ 
+ // vfpExpandImm expands the 8-bit VFP immediate encoding to a float.
+ func vfpExpandImm(imm8 uint32) float32 {
+-	bits := (imm8&0x80)<<24 | ((imm8 & 0x40) << 25) | (imm8&0x3F)<<19
++	bits := (imm8&0x80)<<24 | (imm8&0x3F)<<19
+ 	if imm8&0x40 == 0 {
+ 		bits |= 0x40000000
+ 	} else {
+diff --git a/internal/m33/vfp_images_test.go b/internal/m33/vfp_images_test.go
+new file mode 100644
+index 0000000..2569692
+--- /dev/null
++++ b/internal/m33/vfp_images_test.go
+@@ -0,0 +1,260 @@
++package m33
++
++import (
++	"math"
++	"math/big"
++	"math/rand/v2"
++	"testing"
++)
++
++// The instructions here are encoded with Sd = s0, Sn = s1 and Sm = s2.
++func run3(sd, sn, sm uint32, hw1, hw2 uint16) *CPU {
++	cpu := New(newTestBus())
++	cpu.S[0], cpu.S[1], cpu.S[2] = sd, sn, sm
++	cpu.exec32Coproc(hw1, hw2)
++	return cpu
++}
++
++func TestVFPImmediate(t *testing.T) {
++	// imm8 = sign, one exponent bit, two more, four fraction bits.
++	for _, tc := range []struct {
++		imm8 uint32
++		want float32
++	}{{0x00, 2}, {0x70, 1}, {0x60, 0.5}, {0x40, 0.125}, {0x3F, 31}, {0x80, -2}, {0xF0, -1}, {0x78, 1.5}} {
++		cpu := run3(0, 0, 0, uint16(0xEEB0|tc.imm8>>4), uint16(0x0A00|tc.imm8&0xF))
++		if got := math.Float32frombits(cpu.S[0]); cpu.Halted || got != tc.want {
++			t.Errorf("vmov.f32 imm8 %#02x = %v, want %v", tc.imm8, got, tc.want)
++		}
++	}
++}
++
++func TestVFPSmallForms(t *testing.T) {
++	two, three := math.Float32bits(2), math.Float32bits(3)
++	if cpu := run3(0, two, three, 0xEE20, 0x0AC1); math.Float32frombits(cpu.S[0]) != -6 {
++		t.Errorf("vnmul 2*3 = %v", math.Float32frombits(cpu.S[0]))
++	}
++	for _, tc := range []struct {
++		value float32
++		nzcv  uint32
++	}{{-1, fpscrN}, {0, fpscrZ | fpscrC}, {1, fpscrC}, {float32(math.NaN()), fpscrC | fpscrV}} {
++		cpu := run3(math.Float32bits(tc.value), 0, 0, 0xEEB5, 0x0AC0) // vcmpe.f32 s0, #0.0
++		if got := cpu.FPSCR & 0xF0000000; cpu.Halted || got != tc.nzcv {
++			t.Errorf("vcmpe %v, #0.0: flags %#x, want %#x", tc.value, got, tc.nzcv)
++		}
++	}
++}
++
++// refToInt rounds x*2^frac to an integer of the given size and saturates, with
++// math/big. mode: 'a' ties away, 'n' ties even, 'p' up, 'm' down, 'z' to zero.
++func refToInt(x float32, frac, size int, unsigned bool, mode byte) (result, flags uint32) {
++	low, high := big.NewInt(0), new(big.Int).Lsh(big.NewInt(1), uint(size))
++	if !unsigned {
++		high.Rsh(high, 1)
++		low.Neg(high)
++	}
++	high.Sub(high, big.NewInt(1))
++	clamp := func(v *big.Int, inexact bool) (uint32, uint32) {
++		switch {
++		case v.Cmp(high) > 0:
++			return uint32(high.Int64()), fpscrIOC
++		case v.Cmp(low) < 0:
++			return uint32(low.Int64()), fpscrIOC
++		case inexact:
++			return uint32(v.Int64()), fpscrIXC
++		}
++		return uint32(v.Int64()), 0
++	}
++	switch f := float64(x); {
++	case math.IsNaN(f):
++		return 0, fpscrIOC
++	case math.IsInf(f, 1):
++		r, _ := clamp(new(big.Int).Lsh(big.NewInt(1), 200), false)
++		return r, fpscrIOC
++	case math.IsInf(f, -1):
++		r, _ := clamp(new(big.Int).Lsh(big.NewInt(-1), 200), false)
++		return r, fpscrIOC
++	}
++	v := new(big.Rat).SetFloat64(float64(x))
++	v.Mul(v, new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(frac))))
++	// floor, and the part above it
++	floor := new(big.Int).Div(v.Num(), v.Denom())
++	above := new(big.Rat).Sub(v, new(big.Rat).SetInt(floor))
++	half := above.Cmp(big.NewRat(1, 2))
++	up := false
++	switch mode {
++	case 'a':
++		up = half > 0 || half == 0 && v.Sign() > 0
++	case 'n':
++		up = half > 0 || half == 0 && floor.Bit(0) == 1
++	case 'p':
++		up = above.Sign() != 0
++	case 'z':
++		up = above.Sign() != 0 && v.Sign() < 0
++	}
++	if up {
++		floor.Add(floor, big.NewInt(1))
++	}
++	return clamp(floor, above.Sign() != 0)
++}
++
++// convertibleBits adds values near the limits and ties to randomFloatBits.
++func convertibleBits(r *rand.Rand) uint32 {
++	sign := r.Uint32() & (1 << 31)
++	switch r.IntN(4) {
++	case 0:
++		return sign | 0x3F000000 + r.Uint32N(8)<<21
++	case 1:
++		return sign | (126+r.Uint32N(36))<<23 | r.Uint32N(1<<23)
++	case 2:
++		return sign | []uint32{0x47000000, 0x47800000, 0x4F000000, 0x4F800000}[r.IntN(4)] + r.Uint32N(5) - 2
++	}
++	return randomFloatBits(r)
++}
++
++func TestVFPConvertDirectedRandom(t *testing.T) {
++	r := rand.New(rand.NewPCG(5, 6))
++	for range 200_000 {
++		x, rm, signed := convertibleBits(r), r.IntN(4), r.IntN(2)
++		cpu := run3(0, 0, x, uint16(0xFEBC|rm), uint16(0x0A41|signed<<7))
++		want, flags := refToInt(math.Float32frombits(x), 0, 32, signed == 0, "anpm"[rm])
++		if cpu.Halted || cpu.S[0] != want || cpu.FPSCR != flags {
++			t.Fatalf("vcvt%c signed=%d %#08x: got %#x FPSCR %#x, want %#x %#x (%s)",
++				"anpm"[rm], signed, x, cpu.S[0], cpu.FPSCR, want, flags, cpu.HaltReason)
++		}
++	}
++}
++
++func TestVFPConvertFixedRandom(t *testing.T) {
++	r := rand.New(rand.NewPCG(7, 8))
++	for range 200_000 {
++		toFixed, unsigned, sx := r.IntN(2), r.IntN(2), r.IntN(2)
++		size := 16 << sx
++		frac := r.IntN(min(size, 31) + 1)
++		if size == 32 && frac == 0 {
++			frac = 32
++		}
++		imm := size - frac
++		x := convertibleBits(r)
++		if toFixed == 0 {
++			x = r.Uint32() >> r.IntN(32)
++			if r.IntN(2) == 0 {
++				x = -x
++			}
++		}
++		hw1 := uint16(0xEEBA | toFixed<<2 | unsigned)
++		hw2 := uint16(0x0A40 | sx<<7 | (imm&1)<<5 | imm>>1)
++		cpu := run3(x, 0, 0, hw1, hw2)
++		var want, flags uint32
++		if toFixed != 0 {
++			want, flags = refToInt(math.Float32frombits(x), frac, size, unsigned != 0, 'z')
++		} else {
++			v := int64(x) & (1<<size - 1)
++			if unsigned == 0 && v>>(size-1) != 0 {
++				v -= 1 << size
++			}
++			exact := new(big.Rat).SetFrac(big.NewInt(v), new(big.Int).Lsh(big.NewInt(1), uint(frac)))
++			f, ok := exact.Float32()
++			want = math.Float32bits(f)
++			if !ok {
++				flags = fpscrIXC
++			}
++		}
++		if cpu.Halted || cpu.S[0] != want || cpu.FPSCR != flags {
++			t.Fatalf("%04x %04x (frac %d) on %#08x: got %#x FPSCR %#x, want %#x %#x (%s)",
++				hw1, hw2, frac, x, cpu.S[0], cpu.FPSCR, want, flags, cpu.HaltReason)
++		}
++	}
++}
++
++// The fused forms round once. math/big is the reference, on finite operands.
++func TestVFPFusedRandom(t *testing.T) {
++	forms := []struct {
++		hw1, hw2       uint16
++		negSd, negProd float64
++	}{
++		{0xEEA0, 0x0A81, 1, 1},   // VFMA
++		{0xEEA0, 0x0AC1, 1, -1},  // VFMS
++		{0xEE90, 0x0A81, -1, 1},  // VFNMS
++		{0xEE90, 0x0AC1, -1, -1}, // VFNMA
++	}
++	r := rand.New(rand.NewPCG(9, 10))
++	// Operands close in size, so that the sum needs rounding and can cancel.
++	operand := func() float32 {
++		if r.IntN(10) == 0 {
++			return math.Float32frombits(r.Uint32N(1 << 24)) // small and denormal
++		}
++		v := math.Float32frombits(r.Uint32()&0x807FFFFF | (100+r.Uint32N(56))<<23)
++		if r.IntN(2) == 0 {
++			v = math.Float32frombits(math.Float32bits(v) &^ 0x000FFFFF) // short, for ties
++		}
++		return v
++	}
++	ties := 0
++	for range 1_000_000 {
++		a, b, c := operand(), operand(), operand()
++		form := forms[r.IntN(len(forms))]
++		cpu := run3(math.Float32bits(a), math.Float32bits(b), math.Float32bits(c), form.hw1, form.hw2)
++		exact := new(big.Float).SetPrec(600).SetFloat64(form.negProd * float64(b))
++		exact.Mul(exact, big.NewFloat(float64(c)))
++		exact.Add(exact, big.NewFloat(form.negSd*float64(a)))
++		want, _ := exact.Float32()
++		got := math.Float32frombits(cpu.S[0])
++		if got != want {
++			t.Fatalf("%04x %04x with Sd=%x Sn=%x Sm=%x: got %x, want %x", form.hw1, form.hw2, a, b, c, got, want)
++		}
++		if want != float32(float64(float32(form.negSd)*a)+float64(float32(form.negProd)*b)*float64(c)) {
++			ties++
++		}
++	}
++	if ties == 0 {
++		t.Fatal("no case where rounding twice differs: the test does not test it")
++	}
++}
++
++// VNMLA and VNMLS negate before they add, so that an exact cancellation gives
++// +0. Negating the sum would give -0.
++func TestVFPNegatedChainedZeroSign(t *testing.T) {
++	one, minus := math.Float32bits(1), math.Float32bits(-1)
++	for _, tc := range []struct {
++		name   string
++		hw2    uint16
++		sm     uint32
++		result uint32
++	}{
++		{"vnmla -1 - 1*-1", 0x0A41, minus, 0},
++		{"vnmls -1 + 1*1", 0x0A01, one, 0},
++		{"vnmla -1 - 1*1", 0x0A41, one, math.Float32bits(-2)},
++		{"vnmls -1 + 1*-1", 0x0A01, minus, math.Float32bits(-2)},
++	} {
++		cpu := run3(one, one, tc.sm, 0xEE10, tc.hw2)
++		if cpu.Halted || cpu.S[0] != tc.result {
++			t.Errorf("%s = %#08x, want %#08x", tc.name, cpu.S[0], tc.result)
++		}
++	}
++}
++
++// With FPSCR.FZ the conversions to integers read a denormal as zero: the
++// result is exact and IDC is set.
++func TestVFPConvertFlushToZero(t *testing.T) {
++	const denormal = 1
++	for _, tc := range []struct {
++		name     string
++		hw1, hw2 uint16
++	}{
++		{"vcvt.s32.f32 #30", 0xEEBE, 0x0AC1},
++		{"vcvt.u32.f32 #30", 0xEEBF, 0x0AC1},
++		{"vcvta.s32.f32", 0xFEBC, 0x0AC0},
++		{"vcvtn.s32.f32", 0xFEBD, 0x0AC0},
++		{"vcvtp.s32.f32", 0xFEBE, 0x0AC0},
++		{"vcvtm.s32.f32", 0xFEBF, 0x0AC0},
++	} {
++		for _, sign := range []uint32{0, 0x80000000} {
++			cpu := New(newTestBus())
++			cpu.S[0], cpu.FPSCR = sign|denormal, fpscrFZ
++			cpu.exec32Coproc(tc.hw1, tc.hw2)
++			if cpu.Halted || cpu.S[0] != 0 || cpu.FPSCR != fpscrFZ|fpscrIDC {
++				t.Errorf("%s of %#08x: %#08x, FPSCR %#08x", tc.name, sign|denormal, cpu.S[0], cpu.FPSCR)
++			}
++		}
++	}
++}
+diff --git a/internal/m33/vfp_minmax_test.go b/internal/m33/vfp_minmax_test.go
+new file mode 100644
+index 0000000..5a83d11
+--- /dev/null
++++ b/internal/m33/vfp_minmax_test.go
+@@ -0,0 +1,206 @@
++package m33
++
++import (
++	"math/rand/v2"
++	"testing"
++)
++
++const (
++	encMaxNM = 0xFE80 // VMAXNM.F32 and VMINNM.F32: hw1, then hw2 bits 11..8 = 0xA
++	bitsNeg0 = 0x80000000
++	bitsInf  = 0x7F800000
++	bitsOne  = 0x3F800000
++	bitsTwo  = 0x40000000
++	bitsDNaN = 0x7FC00000
++	bitsQNaN = 0x7FC00123
++	bitsSNaN = 0x7F800456
++)
++
++// minmax runs one instruction with Sd, Sn and Sm given as register numbers.
++func minmax(cpu *CPU, minimum bool, sd, sn, sm int) {
++	hw1 := uint16(encMaxNM | (sd&1)<<6 | sn>>1)
++	hw2 := uint16((sd>>1)<<12 | 0x0A00 | (sn&1)<<7 | (sm&1)<<5 | sm>>1)
++	if minimum {
++		hw2 |= 0x40
++	}
++	cpu.exec32Coproc(hw1, hw2)
++}
++
++func TestVFPMinMaxNum(t *testing.T) {
++	const fz, dn, ioc, idc = fpscrFZ, fpscrDN, fpscrIOC, fpscrIDC
++	cases := []struct {
++		name     string
++		fpscr    uint32
++		a, b     uint32
++		max, min uint32
++		flags    uint32
++	}{
++		{"numbers", 0, bitsOne, bitsTwo, bitsTwo, bitsOne, 0},
++		{"negative", 0, bitsNeg0 | bitsOne, bitsNeg0 | bitsTwo, bitsNeg0 | bitsOne, bitsNeg0 | bitsTwo, 0},
++		{"zeros", 0, 0, bitsNeg0, 0, bitsNeg0, 0},
++		{"zeros swapped", 0, bitsNeg0, 0, 0, bitsNeg0, 0},
++		{"infinities", 0, bitsInf, bitsNeg0 | bitsInf, bitsInf, bitsNeg0 | bitsInf, 0},
++		{"quiet first", 0, bitsQNaN, bitsOne, bitsOne, bitsOne, 0},
++		{"quiet second", 0, bitsOne, bitsQNaN, bitsOne, bitsOne, 0},
++		{"quiet and -inf", 0, bitsQNaN, bitsNeg0 | bitsInf, bitsNeg0 | bitsInf, bitsNeg0 | bitsInf, 0},
++		{"two quiet", 0, bitsQNaN, bitsNeg0 | bitsDNaN, bitsQNaN, bitsQNaN, 0},
++		{"signalling first", 0, bitsSNaN, bitsOne, bitsSNaN | 0x400000, bitsSNaN | 0x400000, ioc},
++		{"signalling second", 0, bitsOne, bitsSNaN, bitsSNaN | 0x400000, bitsSNaN | 0x400000, ioc},
++		{"quiet then signalling", 0, bitsQNaN, bitsSNaN, bitsSNaN | 0x400000, bitsSNaN | 0x400000, ioc},
++		{"default NaN", dn, bitsSNaN, bitsOne, bitsDNaN, bitsDNaN, ioc},
++		{"default NaN, two quiet", dn, bitsQNaN, bitsQNaN, bitsDNaN, bitsDNaN, 0},
++		{"denormals", 0, 1, bitsNeg0 | 1, 1, bitsNeg0 | 1, 0},
++		{"flush to zero", fz, 1, bitsNeg0 | 1, 0, bitsNeg0, idc},
++		{"flush against number", fz, bitsNeg0 | 5, 0, 0, bitsNeg0, idc},
++	}
++	for _, tc := range cases {
++		for _, minimum := range []bool{false, true} {
++			cpu := New(newTestBus())
++			cpu.FPSCR = tc.fpscr
++			cpu.S[1], cpu.S[2] = tc.a, tc.b
++			minmax(cpu, minimum, 0, 1, 2)
++			want := tc.max
++			if minimum {
++				want = tc.min
++			}
++			if cpu.Halted || cpu.S[0] != want || cpu.FPSCR != tc.fpscr|tc.flags {
++				t.Errorf("%s (min=%v): got %#08x FPSCR %#x, want %#08x FPSCR %#x (halted %q)",
++					tc.name, minimum, cpu.S[0], cpu.FPSCR, want, tc.fpscr|tc.flags, cpu.HaltReason)
++			}
++		}
++	}
++}
++
++// refMinMax is FPMaxNum and FPMinNum worked out on the bit patterns only. A
++// non-NaN value gets an integer key whose order is the numeric order with -0
++// below +0.
++func refMinMax(fpscr, a, b uint32, minimum bool) (result, flags uint32) {
++	const exp, frac = 0x7F800000, 0x007FFFFF
++	kind := func(x uint32) int { // 0 number, 1 quiet NaN, 2 signalling NaN
++		switch {
++		case x&exp != exp || x&frac == 0:
++			return 0
++		case x&0x00400000 != 0:
++			return 1
++		}
++		return 2
++	}
++	ops := [2]uint32{a, b}
++	for i, x := range ops {
++		if fpscr&(1<<24) != 0 && x&exp == 0 && x&frac != 0 {
++			ops[i] = x & (1 << 31)
++			flags |= 1 << 7
++		}
++	}
++	nan := func(x uint32) (uint32, uint32) {
++		if kind(x) == 2 {
++			flags |= 1
++			x |= 0x00400000
++		}
++		if fpscr&(1<<25) != 0 {
++			x = 0x7FC00000
++		}
++		return x, flags
++	}
++	for _, want := range []int{2, 1} {
++		for i := range ops {
++			// A lone quiet NaN next to a number does not count.
++			if kind(ops[i]) == want && (want == 2 || kind(ops[1-i]) == 1) {
++				return nan(ops[i])
++			}
++		}
++	}
++	if kind(ops[0]) == 1 {
++		return ops[1], flags
++	}
++	if kind(ops[1]) == 1 {
++		return ops[0], flags
++	}
++	key := func(x uint32) int64 {
++		if x>>31 != 0 {
++			return -int64(x&0x7FFFFFFF) - 1
++		}
++		return int64(x)
++	}
++	if (key(ops[0]) > key(ops[1])) != minimum {
++		return ops[0], flags
++	}
++	return ops[1], flags
++}
++
++// randomFloatBits favours the values where the rules differ.
++func randomFloatBits(r *rand.Rand) uint32 {
++	sign := r.Uint32() & (1 << 31)
++	switch r.IntN(8) {
++	case 0:
++		return sign // zero
++	case 1:
++		return sign | 1 + r.Uint32N(0x007FFFFF) // denormal
++	case 2:
++		return sign | 0x7F800000 // infinity
++	case 3:
++		return sign | 0x7FC00000 | r.Uint32N(4) // quiet NaN
++	case 4:
++		return sign | 0x7F800001 + r.Uint32N(4) // signalling NaN
++	case 5:
++		return sign | 0x3F800000 + r.Uint32N(3) // close numbers
++	default:
++		return r.Uint32()
++	}
++}
++
++func TestVFPMinMaxNumRandom(t *testing.T) {
++	r := rand.New(rand.NewPCG(1, 2))
++	cpu := New(newTestBus())
++	for i := range 2_000_000 {
++		// Any registers, also the same one twice.
++		sd, sn, sm := r.IntN(32), r.IntN(32), r.IntN(32)
++		cpu.S[sn], cpu.S[sm] = randomFloatBits(r), randomFloatBits(r)
++		if r.IntN(4) == 0 {
++			cpu.S[sm] = cpu.S[sn]
++		}
++		a, b := cpu.S[sn], cpu.S[sm]
++		// Rounding mode and the sticky flags must not matter or get lost.
++		fpscr := r.Uint32() & (fpscrFZ | fpscrDN | 3<<22 | fpscrN | 0x9F)
++		cpu.FPSCR = fpscr
++		minimum := r.IntN(2) == 0
++		before := cpu.S
++		minmax(cpu, minimum, sd, sn, sm)
++		want, flags := refMinMax(fpscr, a, b, minimum)
++		before[sd] = want
++		if cpu.Halted || cpu.S != before || cpu.FPSCR != fpscr|flags {
++			t.Fatalf("case %d: s%d, s%d=%#08x, s%d=%#08x, min=%v, FPSCR %#x: got %#08x FPSCR %#x, want %#08x FPSCR %#x",
++				i, sd, sn, a, sm, b, minimum, fpscr, cpu.S[sd], cpu.FPSCR, want, fpscr|flags)
++		}
++	}
++}
++
++// The FE space must still halt on what is neither a VRINT nor a VMAXNM or
++// VMINNM of single precision.
++func TestVFPMinMaxNumOtherSizes(t *testing.T) {
++	for _, hw2 := range []uint16{0x0B00 /* F64 */, 0x0900 /* F16 */, 0x0A10} {
++		cpu := New(newTestBus())
++		cpu.exec32Coproc(0xFE80, hw2)
++		if !cpu.Halted {
++			t.Errorf("fe80 %04x did not halt", hw2)
++		}
++	}
++}
++
++// An IT block skips the instruction like any other.
++func TestVFPMinMaxNumInITBlock(t *testing.T) {
++	bus := newTestBus()
++	cpu := New(bus)
++	cpu.R[15] = 0x100
++	// cmp r0, r0; it ne; vmaxnm.f32 s0, s1, s2
++	for i, hw := range []uint16{0x4280, 0xBF18, 0xFE80, 0x0A81} {
++		bus.Write16(0x100+uint32(2*i), hw)
++	}
++	cpu.S[1], cpu.S[2] = bitsOne, bitsTwo
++	for range 3 {
++		cpu.Step()
++	}
++	if cpu.Halted || cpu.S[0] != 0 || cpu.R[15] != 0x108 {
++		t.Fatalf("skipped VMAXNM: s0=%#x pc=%#x halt=%q", cpu.S[0], cpu.R[15], cpu.HaltReason)
++	}
++}
+diff --git a/internal/m33/vfp_test.go b/internal/m33/vfp_test.go
+index 1d72627..bbe4852 100644
+--- a/internal/m33/vfp_test.go
++++ b/internal/m33/vfp_test.go
+@@ -16,8 +16,8 @@ func TestVFPFused(t *testing.T) {
+ 	}{
+ 		{"vfma", 0xEEA0, 0x0A81, 7},   // 1 + 2*3
+ 		{"vfms", 0xEEA0, 0x0AC1, -5},  // 1 - 2*3
+-		{"vfnma", 0xEE90, 0x0AC1, 5},  // -1 + 2*3
+-		{"vfnms", 0xEE90, 0x0A81, -7}, // -1 - 2*3
++		{"vfnma", 0xEE90, 0x0AC1, -7}, // -1 - 2*3
++		{"vfnms", 0xEE90, 0x0A81, 5},  // -1 + 2*3
+ 		{"vnmla", 0xEE10, 0x0AC1, -7}, // -(1 + 2*3)
+ 		{"vnmls", 0xEE10, 0x0A81, 5},  // -(1 - 2*3)
+ 	}
+@@ -469,7 +469,7 @@ func TestVFPSelectRejectsInvalidEncoding(t *testing.T) {
+ }
+ 
+ // TestVFPDispatchFESpace exhausts the FE instruction-space low byte. Bit 7
+-// selects VRINT (1) from VSEL (0); every valid form must execute and every
++// selects VRINT, VMAXNM and VMINNM (1) from VSEL (0); every valid form must execute and every
+ // reserved encoding must halt instead of falling into the wrong decoder.
+ func TestVFPDispatchFESpace(t *testing.T) {
+ 	for low := 0; low <= 0xFF; low++ {
+@@ -484,11 +484,19 @@ func TestVFPDispatchFESpace(t *testing.T) {
+ 			continue
+ 		}
+ 		validRound := low&0xB0 == 0xB0 && low&0xF >= 8 && low&0xF <= 11
++		validMinMax := low&0xB0 == 0x80  // hw2 0x0A40 is VMINNM
++		validConvert := low&0xBC == 0xBC // hw2 0x0A40 is VCVT{A,N,P,M}.U32
++		if validConvert && cpu.Halted {
++			t.Fatalf("VCVT %04x halted: %s", hw1, cpu.HaltReason)
++		}
++		if validMinMax && cpu.Halted {
++			t.Fatalf("VMINNM %04x halted: %s", hw1, cpu.HaltReason)
++		}
+ 		cpu.exec32Coproc(hw1, 0x0A40)
+ 		if validRound && cpu.Halted {
+ 			t.Fatalf("VRINT %04x halted: %s", hw1, cpu.HaltReason)
+ 		}
+-		if !validRound && !cpu.Halted {
++		if !validRound && !validMinMax && !validConvert && !cpu.Halted {
+ 			t.Fatalf("reserved %04x did not halt", hw1)
+ 		}
+ 	}
