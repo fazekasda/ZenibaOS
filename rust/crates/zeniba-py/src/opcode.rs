@@ -6,6 +6,9 @@
 //! byte. The groups that keep their argument in the opcode byte itself are
 //! decoded to the first opcode of the group and the argument.
 
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc0.h, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
 use crate::Value;
 
 /// How the argument of an opcode is written.
