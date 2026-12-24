@@ -102,13 +102,27 @@ Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` 
 
 A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
 
-The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats, complex numbers or integers too large for a small integer are refused until `str` and numbers exist. Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats, complex numbers or integers too large for a small integer are refused until RS12. Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+
+## What the loader leaves to the VM
+
+The loader checks what one instruction shows by itself. The VM checks the rest as it runs. Where nothing else is said, a failed check is `Corrupt`. This is the whole list; a change to the loader or the VM keeps it whole.
+
+- **Operand depth.** No instruction reads below the first operand slot of its frame or writes behind the `n_state` slots. This holds for every count (`BUILD_*`, `UNPACK_*`, calls, `MAKE_CLOSURE`), for the depth in `STORE_COMP`, for the iterator slots of `GET_ITER_STACK` and `FOR_ITER`, and for the iterator that `UNWIND_JUMP` drops.
+- **Handler depth.** `SETUP_*` stays within `n_exc_stack`. `POP_EXCEPT_JUMP`, `END_FINALLY`, `WITH_CLEANUP` and `UNWIND_JUMP` never leave more handlers than are active.
+- **`NULL` operands.** `NULL` is an operand only where an instruction expects one: the self slot of a method pair, a missing default tuple or dictionary, the key before an unpacked `**` argument and the unused iterator slot. Any other instruction that gets it is `Corrupt`. A local that is `NULL` is unset, and loading it is a `NameError`.
+- **Cells.** `LOAD_DEREF`, `STORE_DEREF` and `DELETE_DEREF` check that the local holds a cell.
+- **Counts in instructions.** The closed-over values of `MAKE_CLOSURE` are among the operands and are no more than the positional parameters of the child. The handlers that the extra byte of `UNWIND_JUMP` counts are active.
+- **Defaults.** When a function is made, the default tuple has exactly `n_def_pos_args` values of the child, and is `NULL` when that is 0. The dictionary of keyword defaults is there exactly when the child has `DEFKWARGS`, else `NULL`. This also holds for `MAKE_FUNCTION` and `MAKE_CLOSURE`, which pass neither.
+- **Operand types that MicroPython assumes.** The target of `STORE_COMP` is a list, dictionary or set as its argument says. The target of `STORE_MAP` is a dictionary. The iterator slots that `FOR_ITER` reads are what `GET_ITER_STACK` left there. The bitmap of a `*_VAR_KW` call is a small integer. `END_FINALLY` and `WITH_CLEANUP` get `None`, an exception or the marker below.
+- **Errors of the program.** A key of a keyword argument that is not a `str`, and a class operand of `LOAD_SUPER_METHOD` that is not a class, raise `TypeError`.
+- **Pending jumps and returns.** A `finally` body, and the `__exit__` call of a `with`, can run on behalf of a jump or a return, which goes on afterwards. MicroPython keeps the destination on the operand stack, where bytecode could push any number and jump into an instruction. Here the destination and the number of handlers still to leave, or the return value, are kept in the slots of the handler that runs, which no instruction can read or write. The operand stack gets only a marker without data. `END_FINALLY` and `WITH_CLEANUP` take the data from the frame's own running handler, and a marker without data is `Corrupt`. Leaving the handler drops the data. The slots are there: `compile.c` counts a level from `SETUP_*` to the `END_FINALLY` that closes it, so `n_exc_stack` includes the handler while its body runs, and a `try` inside that body counts one more. The destination of `UNWIND_JUMP` itself is a jump that the loader has checked.
 
 ## Frames
 
 The frame table holds one small record for each active call, and the value stack holds everything a frame refers to. There are two kinds of frame.
 
-- A **Python frame**: the function, the instruction offset, and a region of the value stack. The region has the `n_state` slots of the prelude, with locals and operands where MicroPython has them, followed by three slots for each exception handler (target, operand depth, saved exception).
+- A **Python frame**: the function, the instruction offset, and a region of the value stack. The region has the `n_state` slots of the prelude, with locals and operands where MicroPython has them, followed by five slots for each exception handler: target, operand depth, saved exception, and two for a pending jump or return.
 - A **native frame**: an operation of ours that calls Python, waits, or takes many steps. It has a number for the operation, a small step counter and a region with as many slots as the operation asks for. All its state is in there.
 
 A popped or finished slot is set to `NULL`, so the collector can take the whole stack up to its top as roots.

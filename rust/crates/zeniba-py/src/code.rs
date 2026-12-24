@@ -5,6 +5,10 @@
 //! the image. The loader has checked the image, so a read that fails here is
 //! [`Fault::Corrupt`].
 
+// The line numbers are read as `mp_bytecode_get_source_line` reads them.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.h, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
 use core::ops::Range;
 
 use crate::heap::{Heap, Kind};

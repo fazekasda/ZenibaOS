@@ -187,9 +187,10 @@ fn a_function_with_constants_and_line_numbers() {
 
 #[test]
 fn no_space_is_repeated_after_a_collection() {
-    // Smaller and smaller room beside the image and the loader.
-    let mut repeated = false;
-    for garbage in (0..1400).step_by(20) {
+    // Smaller and smaller room beside the image and the loader, down to too
+    // little for the first piece.
+    let mut repeated = 0_u32;
+    for garbage in 0..2048 {
         let mut words = [0; 2048];
         let mut vm = Vm::new(&mut words);
         let image = new_bytes(&mut vm.heap, FUNCTION).unwrap();
@@ -205,7 +206,7 @@ fn no_space_is_repeated_after_a_collection() {
                 Err(Fault::NoSpace) if !collected => {
                     vm.collect(&[loader]);
                     collected = true;
-                    repeated = true;
+                    repeated |= 1 << number(&vm.heap, loader, Field::Phase).unwrap();
                 }
                 other => panic!("{other:?}"),
             }
@@ -213,7 +214,9 @@ fn no_space_is_repeated_after_a_collection() {
         let module = code::read(&vm.heap, code).unwrap();
         assert!(module.child(&vm.heap, 0).is_ok());
     }
-    assert!(repeated);
+    for phase in [Phase::Header, Phase::Names] {
+        assert_ne!(repeated & (1 << phase as u32), 0);
+    }
 }
 
 #[test]
@@ -341,6 +344,9 @@ fn names_and_constants() {
         ]),
         LoadError::LongInteger,
     );
+    // A long text is not read at all.
+    let long = [&[7, 33][..], &[b'1'; 33]].concat();
+    fails(&constant(&long), LoadError::LongInteger);
     fails(&constant(&[7, 2, b'1', b'x']), LoadError::BadConstant);
     fails(&constant(&[7, 0]), LoadError::BadConstant);
     fails(&constant(&[11, 0]), LoadError::BadConstant);
@@ -479,4 +485,69 @@ fn every_shortened_or_changed_image_ends_in_an_answer() {
             assert!(!matches!(load(&image), Load::More));
         }
     }
+}
+
+#[test]
+fn line_numbers_of_two_bytes() {
+    // One entry: after 0 bytes, 300 lines further, 0x100 of them from the
+    // first byte.
+    let image = image(0, &[], &[0x08, 0x06, 0x01, 0x90, 0x2c, 0x51, 0x63]);
+    let mut words = std::vec![0; 8192];
+    let mut vm = Vm::new(&mut words);
+    let code = vm.code(&image);
+    assert_eq!(code.source_line(&vm.heap, 0), Ok(301));
+    assert_eq!(code.source_line(&vm.heap, 1), Ok(301));
+}
+
+#[test]
+fn a_large_prelude() {
+    // n_state 20, 2 handlers, `*args` and `**kwargs`, 1 positional and 2
+    // keyword-only parameters, 70 bytes of names and line numbers.
+    let mut function = std::vec![0x99, 0x92, 0xc8, 0x40, 0x8c, 0x02];
+    // Its name, then those of the parameters.
+    function.extend_from_slice(&[0x01, 0x02, 0x02, 0x02]);
+    // 66 times one line further.
+    function.extend_from_slice(&[0x20; 66]);
+    function.extend_from_slice(&[0x51, 0x63]);
+    let image = image(0, &[], &function);
+    let mut words = std::vec![0; 8192];
+    let mut vm = Vm::new(&mut words);
+    let code = vm.code(&image);
+    assert_eq!(
+        code.prelude,
+        code::Prelude {
+            n_state: 20,
+            n_exc_stack: 2,
+            scope_flags: code::VARARGS | code::VARKEYWORDS,
+            n_pos_args: 1,
+            n_kwonly_args: 2,
+            n_def_pos_args: 0,
+        }
+    );
+    for n in 0..3 {
+        let name = code.parameter(&vm.heap, n).unwrap();
+        assert_eq!(vm.text(name), b"x");
+    }
+    assert_eq!(code.source_line(&vm.heap, 0), Ok(67));
+    assert_eq!(code.bytecode(&vm.heap).unwrap(), &[0x51, 0x63]);
+}
+
+#[test]
+fn scope_flags_above_15() {
+    // Flag 16 is in the fifth byte after the first.
+    let function = [0x88, 0x80, 0x80, 0x80, 0x80, 0x40, 0x02, 0x01, 0x51, 0x63];
+    fails(&image(0, &[], &function), LoadError::BadPrelude);
+}
+
+#[test]
+fn the_null_name_as_an_operand() {
+    // The names `f` and number 0; a function `f` that loads the latter.
+    #[rustfmt::skip]
+    let image = [
+        b'M', 6, 0, 31, 2, 0,
+        0x02, b'f', 0,
+        0x01,
+        0x30, 0x08, 0x02, 0x00, 0x11, 0x01, 0x63,
+    ];
+    fails(&image, LoadError::BadIndex);
 }
