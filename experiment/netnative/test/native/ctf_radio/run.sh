@@ -247,6 +247,8 @@ mutant shortanswer $g 's/^    for (uint32_t i = 0; i < n; ++i) {$/    for (uint3
   'a short answer: nothing on the air'
 mutant emptyanswer $g 's/^    if (n < 1 \|\| n > RATES_MAX) {$/    if (n > RATES_MAX) {/;s/^    return basic;$/    return basic \|\| n == 0;/' \
   'an empty answer: nothing on the air'
+mutant dhcpsilent $b 's/^        AP_FAILED_AT("the DHCP server.*$//' \
+  'the console names the DHCP server'
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'

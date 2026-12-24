@@ -40,7 +40,7 @@ GUARD, GUARD_MS = 79, 20000
 # does what it is told and does not say so.
 REFUSED, LOST, DEAD, REFUSES, FLAGGED, UNHEARD = range(1, 7)
 # The bits of _ctfradio.quirk() (chip.h).
-STALE, IOVAR, NEEDS_DOWN, KEEPS_11M, REBUILT, NO_114, NO_CUR, OTHER, SLOW, NO_BASIC, COUNT_17, SHORT, EMPTY = (1 << i for i in range(13))
+STALE, IOVAR, NEEDS_DOWN, KEEPS_11M, REBUILT, NO_114, NO_CUR, OTHER, SLOW, NO_BASIC, COUNT_17, SHORT, EMPTY, NO_DHCP = (1 << i for i in range(14))
 # _ctfradio.chip() indices.
 POWER, LOADED, AP_UP, ITF, AP_UPS, POWER_UPS, CALLS, CHANNEL, MAXASSOC, RX_LOST, FAULT, DEFECT = range(12)
 # _ctfradio.radio() indices.
@@ -736,6 +736,20 @@ def a_bad_answer(quirks, what):
     attempt(app)
     check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s: nothing on the air" % what)
     verified_down(what)
+
+
+@scenario(cases=[("the DHCP server", NO_DHCP, None), ("the driver", 0, "bss")])
+def a_late_failure_names_its_part(part, quirks, what):
+    app = App()
+    c.quirk(quirks)
+    if what:
+        c.fault(what, REFUSED)
+    attempt(app)
+    check(info()["cause"] == DRIVER, "%s: the cause is the driver" % part)
+    printed = c.printed()
+    check("access point: the start failed at " + part in printed and KEY.decode() not in printed,
+          "the console names %s" % part)
+    verified_down(part)
 
 
 @scenario()

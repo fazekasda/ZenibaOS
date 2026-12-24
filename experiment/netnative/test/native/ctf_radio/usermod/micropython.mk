@@ -40,4 +40,4 @@ CFLAGS_USERMOD += -DZNET_WITH_HTTP_SERVER -DZNET_WITH_RADIO
 CFLAGS_USERMOD += -DZNR_RADIO_LIFECYCLE=1 -DZNR_HOTSPOT_ONLY=1 -DZRB_STOCK_AP_DHCP_OFF=1
 CFLAGS_USERMOD += $(CTR_FLAGS)
 # The model looks at the power when the hook on the air returns (chip.h).
-LDFLAGS_USERMOD += -Wl,--wrap=zeniba_ap_after_up
+LDFLAGS_USERMOD += -Wl,--wrap=zeniba_ap_after_up -Wl,--wrap=zrb_dhcp_start

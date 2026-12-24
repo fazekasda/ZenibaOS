@@ -222,7 +222,9 @@ before the network came up. The guard timer and the
 teardown cover this window. **A few beacons may already have been sent by then.** So the
 independent capture of H02 stays a gate before any use at a venue.
 
-**The console.** Each failed attempt prints one line with the rates that were read, in
+**The console.** A start that fails at a later part, the DHCP server or the interface for
+example, has the line `access point: the start failed at …`, which names that part.
+Each failed attempt prints one line with the rates that were read, in
 hex, in the radio's units of 500 kbit/s with bit 7 for a basic rate. Before a start
 gives up, the console gets one line for each setting with what was wanted and what the
 radio says, and one for each of the three rate reads. It has no key and no network name.
@@ -721,7 +723,7 @@ It stays with the general network image.
 
 | Check | What it shows |
 | --- | --- |
-| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 381 scenarios, and 36 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
+| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 383 scenarios, and 37 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
 | `tufty2350-ctf` | `ap.py` on the image, the fault vector and its handler included, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
 | `netnative-radio-runtime-tests`, `-lifecycle-tests`, `-service-tests`, `-admission-tests`, `-board-tests` | The parts of the runtime by themselves, with their planted defects |
 

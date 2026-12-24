@@ -722,6 +722,7 @@ static const struct {
 #define QUIRK_COUNT_17 1024u
 #define QUIRK_SHORT 2048u
 #define QUIRK_EMPTY 4096u
+#define QUIRK_NO_DHCP 8192u
 
 static const uint8_t own_rates[20] = "\x0c\0\0\0\x82\x84\x8b\x96\x0c\x12\x18\x24\x30\x48\x60\x6c";
 
@@ -1603,4 +1604,11 @@ int __wrap_zeniba_ap_after_up(cyw43_ll_t *ll) {
         defect("the radio has power after a failed read on the air");
     }
     return rc;
+}
+
+// NO_DHCP: the access point's DHCP server does not start.
+int __real_zrb_dhcp_start(void);
+int __wrap_zrb_dhcp_start(void);
+int __wrap_zrb_dhcp_start(void) {
+    return chip.quirks & QUIRK_NO_DHCP ? -1 : __real_zrb_dhcp_start();
 }
