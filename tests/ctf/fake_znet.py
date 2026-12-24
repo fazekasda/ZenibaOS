@@ -214,11 +214,14 @@ class Radio:
         if channel not in (1, 5, 9, 13):
             raise OSError(EINVAL)
         net.ssid, net.key, net.channel = ssid, key, channel
+        net.keys.append(key)
         net.epoch += 1
         if what == "silent":  # carried out, but the radio failed
             return net.set(net.MODE_OFF, net.PHASE_DOWN, 8)
-        net.pending = 3 if what == "slow" else 0
+        net.pending = 3 if what in ("slow", "late") else 0
         net.set(net.MODE_HOTSPOT, net.PHASE_STARTING if net.pending or what == "never" else net.PHASE_UP)
+        if what == "late":  # the caller gave up, and the call runs to its end
+            raise OSError(EBUSY)
 
     def off(self):
         net = self._held()
@@ -255,6 +258,7 @@ class Net:
         self.holder = self.server = None
         self.mode, self.phase, self.cause, self.epoch = self.MODE_STATION, self.PHASE_UP, 0, 7
         self.ssid = self.key = self.channel = None
+        self.keys = []  # of the calls of hotspot() that were carried out
         self.pending = 0
         self.records = []
         self.signal = None

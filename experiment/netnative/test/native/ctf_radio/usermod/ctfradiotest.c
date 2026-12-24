@@ -220,6 +220,13 @@ static mp_obj_t t_lie(mp_obj_t what, mp_obj_t value) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_lie_obj, t_lie);
 
+// quirk(bits): how this chip differs from the plain one (QUIRK_* in chip.h).
+static mp_obj_t t_quirk(mp_obj_t bits) {
+    ctr_chip_quirk((uint32_t)mp_obj_get_int(bits));
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_quirk_obj, t_quirk);
+
 // holds(data): the driver has it somewhere in its memory.
 static mp_obj_t t_holds(mp_obj_t data) {
     mp_buffer_info_t b;
@@ -489,6 +496,7 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_commands), MP_ROM_PTR(&t_commands_obj)},
     {MP_ROM_QSTR(MP_QSTR_stuck), MP_ROM_PTR(&t_stuck_obj)},
     {MP_ROM_QSTR(MP_QSTR_lie), MP_ROM_PTR(&t_lie_obj)},
+    {MP_ROM_QSTR(MP_QSTR_quirk), MP_ROM_PTR(&t_quirk_obj)},
     {MP_ROM_QSTR(MP_QSTR_holds), MP_ROM_PTR(&t_holds_obj)},
     {MP_ROM_QSTR(MP_QSTR_printed), MP_ROM_PTR(&t_printed_obj)},
     {MP_ROM_QSTR(MP_QSTR_join), MP_ROM_PTR(&t_join_obj)},

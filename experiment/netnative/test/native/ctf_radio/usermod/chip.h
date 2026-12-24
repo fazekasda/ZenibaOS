@@ -83,7 +83,10 @@ static struct {
     size_t ssid_len, key_len;
     uint32_t channel, wsec, wpa_auth, maxassoc;
     uint32_t nmode, gmode, protection, mrate, beacon, limit; // the radio profile
-    uint8_t rates[20];
+    uint8_t rates[20];   // what command 71 says
+    uint8_t current[20]; // what is in use: command 114, cur_rateset and the air
+    uint32_t quirks;     // QUIRK_*: how this chip differs
+    bool slowing;        // QUIRK_SLOW: the check of the settings has begun
     struct {
         uint32_t wsec, wpa_auth;
         size_t key_len;
@@ -679,7 +682,7 @@ static const struct {
     {26, true, "join"}, {29, false, "channel"}, {30, true, "channel"}, {52, true, "leave"},
     {64, true, "antenna"}, {78, true, "dtim"}, {86, true, "pm"}, {110, true, "gmode"},
     {127, false, "rssi"}, {134, true, "wsec"}, {142, true, "band"}, {159, false, "clients"},
-    {165, true, "wpa_auth"}, {268, true, "key"},
+    {165, true, "wpa_auth"}, {268, true, "key"}, {114, false, "current"},
 };
 
 // The variables, and which of the two interfaces the command is for. Those of an
@@ -693,8 +696,64 @@ static const struct {
     {"bcn_li_dtim", 0}, {"assoc_listen", 0}, {"cur_etheraddr", 0}, {"mcast_list", 0}, {"escan", 0}, {"mfp", 2},
     {"bsscfg:sup_wpa", 0}, {"bsscfg:sup_wpa2_eapver", 0}, {"bsscfg:sup_wpa_tmo", 0}, {"bss", 0},
     {"bsscfg:ssid", 0}, {"bsscfg:wsec", 0}, {"bsscfg:wpa_auth", 0}, {"bsscfg:maxassoc", 0}, {"2g_mrate", 1},
-    {"nmode", 0}, {"qtxpower", 0}, {"chanspec", 0},
+    {"nmode", 0}, {"qtxpower", 0}, {"chanspec", 0}, {"rateset", 1}, {"cur_rateset", 1},
 };
+
+// How a chip may differ from the plain one, which does what it is told. STALE:
+// command 71 keeps the old rates. IOVAR: command 72 is accepted and changes nothing,
+// only the variable rateset does. DOWN: command 72 takes effect only with the MAC down,
+// which puts back every other setting, and it has no variable rateset. KEEPS: 11 Mbit/s
+// stays in the set. REBUILT: the rates of its own come back once the access point is
+// up. NO_114 and NO_CUR: it cannot say what is in use. OTHER: it keeps the rates in
+// another order with other basic ones. SLOW: each command takes 0.9 s, from the check
+// of the settings on. NO_BASIC: no rate of the set stays basic.
+// COUNT_17, SHORT and EMPTY change the answer to command 114: a count of 17 with good
+// rates behind it, only the count and two rates, or nothing.
+#define QUIRK_STALE 1u
+#define QUIRK_IOVAR 2u
+#define QUIRK_DOWN 4u
+#define QUIRK_KEEPS 8u
+#define QUIRK_REBUILT 16u
+#define QUIRK_NO_114 32u
+#define QUIRK_NO_CUR 64u
+#define QUIRK_OTHER 128u
+#define QUIRK_SLOW 256u
+#define QUIRK_NO_BASIC 512u
+#define QUIRK_COUNT_17 1024u
+#define QUIRK_SHORT 2048u
+#define QUIRK_EMPTY 4096u
+#define QUIRK_NO_DHCP 8192u
+
+static const uint8_t own_rates[20] = "\x0c\0\0\0\x82\x84\x8b\x96\x0c\x12\x18\x24\x30\x48\x60\x6c";
+
+// The rates the radio was given by command 72 or by the variable rateset.
+static void take_rates(const uint8_t *p) {
+    uint8_t set[20];
+    memcpy(set, p, 20);
+    set[4] = (uint8_t)(chip.lie != NULL && strcmp(chip.lie, "rates") == 0 ? chip.lie_value : set[4]);
+    uint32_t n = set[0];
+    if (chip.quirks & QUIRK_KEEPS) {
+        set[4 + n] = 0x96;
+        set[0] = (uint8_t)++n;
+    }
+    if (chip.quirks & QUIRK_OTHER) {
+        for (uint32_t i = 0; i < n / 2; ++i) {
+            uint8_t r = set[4 + i];
+            set[4 + i] = set[4 + n - 1 - i];
+            set[4 + n - 1 - i] = r;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            set[4 + i] = (uint8_t)((set[4 + i] & 127) | (i == 1 ? 128 : 0));
+        }
+    }
+    for (uint32_t i = 0; (chip.quirks & QUIRK_NO_BASIC) && i < n; ++i) {
+        set[4 + i] &= 127;
+    }
+    memcpy(chip.current, set, 20);
+    if (!(chip.quirks & QUIRK_STALE)) {
+        memcpy(chip.rates, set, 20);
+    }
+}
 
 // What the radio keeps of a value.
 static uint32_t kept(const char *what, uint32_t v) {
@@ -748,19 +807,25 @@ static int32_t ap_set_up(bool up) {
         }
         // The rules of the venue (docs/ctf.md) and the maintainer's channels.
         bool slow = chip.nmode != 0 || chip.gmode != 2 || chip.protection != 0 || chip.mrate < 24;
-        for (uint32_t i = 0; i < chip.rates[0]; ++i) {
-            slow = slow || (chip.rates[4 + i] & 127) < 24;
+        for (uint32_t i = 0; i < chip.current[0]; ++i) {
+            slow = slow || (chip.current[4 + i] & 127) < 24;
         }
-        if (slow || chip.rates[0] == 0) {
+        if (slow || chip.current[0] == 0) {
             defect("an access point with rates below 12 Mbit/s");
         }
         if (chip.beacon < 98 || chip.limit > 24 || chip.channel > 13 || chip.channel % 4 != 1) {
             defect("an access point outside of its profile");
         }
+        if (chip.maxassoc != 4) {
+            defect("an access point with another client limit");
+        }
         if (drv.associated || (cyw43_state.itf_state & 1u << CYW43_ITF_STA) != 0) {
             defect("the access point and the station share the radio");
         }
         chip.ap_ups += !chip.ap_up;
+        if (chip.quirks & QUIRK_REBUILT) {
+            memcpy(chip.current, own_rates, 20);
+        }
         event(CYW43_ITF_AP, CYW43_EV_LINK, 0, 1);
     } else {
         for (uint32_t i = 0; i < PHONES; ++i) {
@@ -790,6 +855,21 @@ static int32_t variable(bool set, const char *name, uint8_t *p, size_t n) {
         if (strcmp(name, saving[i]) == 0) {
             chip.pm[i] = get_le32(v);
         }
+    }
+    if (strcmp(name, "rateset") == 0) {
+        if ((chip.quirks & QUIRK_DOWN) || n < skip + 36) {
+            return UNSUPPORTED;
+        }
+        take_rates(v);
+        return 0;
+    }
+    if (strcmp(name, "cur_rateset") == 0) {
+        if ((chip.quirks & QUIRK_NO_CUR) || n < 36) {
+            return UNSUPPORTED;
+        }
+        memset(p, 0, n);
+        memcpy(p, chip.current, 20);
+        return 0;
     }
     static const char *const numbers[] = {"nmode", "2g_mrate", "qtxpower"};
     uint32_t *const profile[] = {&chip.nmode, &chip.mrate, &chip.limit};
@@ -862,13 +942,35 @@ static int32_t command(uint32_t number, uint8_t itf, uint8_t *p, size_t n) {
             return 0;
         case 3:
             chip.up = false;
+            if (chip.quirks & QUIRK_DOWN) {
+                chip.ssid_len = chip.key_len = 0;
+                memset(chip.key, 0, sizeof chip.key);
+                chip.channel = chip.wsec = chip.wpa_auth = 0;
+                chip.maxassoc = 10;
+                chip.protection = UINT32_MAX;
+                chip.mrate = 2;
+                chip.beacon = 100;
+                chip.limit = 127;
+            }
             return 0;
         case 71:
             memcpy(p, chip.rates, 20);
             return 0;
         case 72:
-            memcpy(chip.rates, p, 20);
-            chip.rates[4] = (uint8_t)kept("rates", chip.rates[4]);
+            if ((chip.quirks & QUIRK_IOVAR) || ((chip.quirks & QUIRK_DOWN) && chip.up)) {
+                return 0;
+            }
+            take_rates(p);
+            return 0;
+        case 114:
+            if (chip.quirks & QUIRK_NO_114) {
+                return UNSUPPORTED;
+            }
+            memcpy(p, chip.current, 20);
+            if (chip.quirks & QUIRK_COUNT_17) {
+                memset(p + 4, 0x98, n - 4);
+                p[0] = 17;
+            }
             return 0;
         case 75:
             put_le32(p, chip.beacon);
@@ -883,7 +985,8 @@ static int32_t command(uint32_t number, uint8_t itf, uint8_t *p, size_t n) {
             // The G mode puts the rates of the radio's own back, as in Linux's
             // brcms_c_set_gmode().
             chip.gmode = kept("gmode", get_le32(p));
-            memcpy(chip.rates, "\x0c\0\0\0\x82\x84\x8b\x96\x0c\x12\x18\x24\x30\x48\x60\x6c\0\0\0\0", 20);
+            memcpy(chip.rates, own_rates, 20);
+            memcpy(chip.current, own_rates, 20);
             return 0;
         case 150:
             put_le32(p, chip.protection);
@@ -981,6 +1084,10 @@ static void take_command(const uint8_t *b, size_t n) {
     snprintf(what, sizeof what, "%s%s%s", both && ap ? "ap " : "", name, set ? "" : "?");
     int32_t status = 0;
     uint8_t kind = fault(what);
+    chip.slowing = chip.slowing || strcmp(what, "bsscfg:wsec?") == 0;
+    if ((chip.quirks & QUIRK_SLOW) && chip.slowing) {
+        pass(900);
+    }
     if (kind == FAULT_LOST || kind == FAULT_DEAD) {
         return;
     }
@@ -990,7 +1097,11 @@ static void take_command(const uint8_t *b, size_t n) {
     // The answer comes before the events of the command, so it is made first and
     // filled in afterwards.
     static uint8_t unheard[16 + sizeof p];
-    uint8_t *a = kind == FAULT_UNHEARD ? unheard : frame(0, 12, 16 + n);
+    size_t m = n; // of the answer
+    if (strcmp(what, "current?") == 0 && (chip.quirks & (QUIRK_SHORT | QUIRK_EMPTY))) {
+        m = chip.quirks & QUIRK_SHORT ? 6 : 0;
+    }
+    uint8_t *a = kind == FAULT_UNHEARD ? unheard : frame(0, 12, 16 + m);
     if (a == NULL) {
         return;
     }
@@ -998,10 +1109,10 @@ static void take_command(const uint8_t *b, size_t n) {
         status = var ? variable(set, name, p, n) : command(number, itf, p, n);
     }
     put_le32(a, number);
-    put_le32(a + 4, (uint32_t)n);
+    put_le32(a + 4, (uint32_t)m);
     put_le32(a + 8, flags | (status != 0 || kind == FAULT_FLAGGED ? 1u : 0u));
     put_le32(a + 12, (uint32_t)status);
-    memcpy(a + 16, p, n);
+    memcpy(a + 16, p, m);
 }
 
 static void take_packet(uint8_t itf, const uint8_t *f, size_t len);
@@ -1323,6 +1434,10 @@ void ctr_chip_stuck(void) {
     chip.stuck = true;
 }
 
+void ctr_chip_quirk(uint32_t quirks) {
+    chip.quirks = quirks;
+}
+
 void ctr_chip_lie(const char *what, uint32_t value) {
     chip.lie = what;
     chip.lie_value = value;
@@ -1476,4 +1591,24 @@ ctr_conn_t ctr_conn(uint32_t k) {
     conn_t *c = &chip.conns[k];
     ctr_conn_t r = {c->connected, c->fin, c->rst, c->seq - c->una, c->in, c->in_len};
     return r;
+}
+
+// ---- the read on the air ------------------------------------------------------------
+
+// Linked with --wrap (micropython.mk): once the hook has failed, the radio has no power.
+int __real_zeniba_ap_after_up(cyw43_ll_t *ll);
+int __wrap_zeniba_ap_after_up(cyw43_ll_t *ll);
+int __wrap_zeniba_ap_after_up(cyw43_ll_t *ll) {
+    int rc = __real_zeniba_ap_after_up(ll);
+    if (rc != 0 && chip.power && !chip.stuck) {
+        defect("the radio has power after a failed read on the air");
+    }
+    return rc;
+}
+
+// NO_DHCP: the access point's DHCP server does not start.
+int __real_zrb_dhcp_start(void);
+int __wrap_zrb_dhcp_start(void);
+int __wrap_zrb_dhcp_start(void) {
+    return chip.quirks & QUIRK_NO_DHCP ? -1 : __real_zrb_dhcp_start();
 }

@@ -41,6 +41,7 @@ int ctr_core_now(void);
 void ctr_chip_fault(uint32_t in_calls, const char *name, uint8_t kind);
 void ctr_chip_stuck(void);
 void ctr_chip_lie(const char *what, uint32_t value);
+void ctr_chip_quirk(uint32_t quirks);
 char *ctr_chip_log(void);
 const void *ctr_driver(size_t *len);
 const char *ctr_printed(void);
