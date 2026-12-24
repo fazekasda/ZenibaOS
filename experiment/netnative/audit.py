@@ -135,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"
+V1_UF2_SHA256 = "3f8092fb3b4e354090046ca5c363216ff9a4a914792e57979fa7036311102207"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -349,15 +349,13 @@ def returns_at_once(elf, name):
     return size == len(RETURN_ONLY) and elf.read(addr & ~1, size) == RETURN_ONLY
 
 
-def parse_arena_checks(tag, elf, cand):
+def parse_arena_checks(tag, elf):
     """CTF30: core 1 compiles too, so the parser may take no shared arena.
-    mp_parse_set_arena() is the arena's only writer. V1 keeps it, which shows
-    that the check can fail."""
+    mp_parse_set_arena() is the arena's only writer. The empty function comes
+    with the V1 candidate (HF16), which this image is built on."""
     name = "mp_parse_set_arena"
     return [(returns_at_once(elf, name), f"{tag}: the parser takes no shared arena",
-             f"{name} is a bare return"),
-            (name in cand.symbols and not returns_at_once(cand, name),
-             f"{tag}: V1's parser still takes one", f"{name} has a body in the candidate")]
+             f"{name} is a bare return")]
 
 
 def memp_pools(elf):
@@ -1578,7 +1576,7 @@ def full_main(args):
         return finish(args.out)
     for ok, label, detail in (budget_checks("full", full_facts, cfg["lwip"], cfg["tls"], free, None)
                               + full_feature_checks(full_elf, full_facts["frozen"], nn_facts["frozen"])
-                              + parse_arena_checks("full", full_elf, Elf(cand_elf_path.read_bytes()))):
+                              + parse_arena_checks("full", full_elf)):
         check(ok, label, detail)
     measured = {
         "firmware_use": use, "free": free,
@@ -1820,7 +1818,7 @@ def ctf_main(args):
             budget_checks("ctf", ctf_facts, cfg["lwip"], cfg["tls"], measured["free"], None)
             + ctf_feature_checks(ctf_elf, ctf_facts["frozen"], nn_facts["frozen"])
             + ctf_table_checks(ctf_elf)
-            + parse_arena_checks("ctf", ctf_elf, Elf(cand_elf_path.read_bytes()))
+            + parse_arena_checks("ctf", ctf_elf)
             + ctf_pin_checks(measured)):
         check(ok, label, detail)
     budget = ctf_budget_lines(measured, n45)
@@ -2080,7 +2078,7 @@ def main():
                                               cand_elf.symbols)
                               + module_checks("netnative", nn_elf, nn_facts["frozen"],
                                               cand_facts["frozen"])
-                              + parse_arena_checks("netnative", nn_elf, cand_elf)):
+                              + parse_arena_checks("netnative", nn_elf)):
         check(ok, label, detail)
     try:
         nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)

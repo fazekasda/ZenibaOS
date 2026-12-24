@@ -182,6 +182,15 @@ let
     (toString (if name == "ctf" then 20 else 0))
     "--reproduce"
     reproduce
+  ]
+  # V1 also loads Citizen and the CTF app at boot, one on each core (HF16).
+  ++ lib.optionals (name == "v1-candidate") [
+    "--pair-apps"
+    "${ctfDrive}/apps"
+    "--pair-screens"
+    "${ctfScreens}"
+    "--pair-latency"
+    "20"
   ];
   tools = with pkgs; [
     python3

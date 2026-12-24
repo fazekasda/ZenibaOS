@@ -12,7 +12,8 @@ Manual checks, other desktop hosts, battery measurements and repeat runs of earl
 
 The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Session 3 used two builds. The 11 December image remains here for comparison.
 
-- **the current build** below with launcher resume
+- **the current build** below, with launcher resume, the launcher icons and [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time)
+- **the launcher icon build** `e14e78a3…`, the build before HF16. No badge ran it, and it has the parser fault of HF16.
 - **the HF15 candidate** `26ea7b5e…`, used for the targeted boot and Wi-Fi recheck
 - **the pre-HF15 candidate** `316c8dbd…`, used for the [session 3 P08 runs](evidence/v1-hw-session-3.md)
 - **the bench image of 11 December 2026**, which sessions 1 and 2 ran. Its table further down is historical and its digest no longer comes out of the current sources.
@@ -30,12 +31,12 @@ The digest `sha256sum` prints and the one the audit records must match each othe
 
 ### Current build
 
-The current candidate adds direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on this image. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place. The build below also freezes the launcher icons of [GH01](launcher-icons.md) and was rebuilt for it. No badge has run it: the automated run used the build before GH01, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+The current candidate adds [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time) to the build before it. **No badge has run it**, so no hardware evidence on this page belongs to it. It has direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on an earlier build with it. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place. It also freezes the launcher icons of [GH01](launcher-icons.md). The automated run used the build before GH01, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b` |
+| UF2 sha256 | `3f8092fb3b4e354090046ca5c363216ff9a4a914792e57979fa7036311102207` |
 | UF2 size | 3,377,664 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `cab7121557d77a07d967a0b12ca5239fb95f007d991636ceed67987f3a9e9682` |
@@ -44,7 +45,7 @@ The current candidate adds direct resume from the launcher. [An automated run on
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |
 | Reference app `apps/minutely/worker.py` sha256 | `e48ae9f2f5caeff7faf5134f3b1be523861e9c23718a08c1a62b4f6e16aa9165` |
-| Image audit | 58 checks, ok |
+| Image audit | 60 checks, ok |
 
 The bench verifies these digests against `IMAGES` in [phases.py](../tools/hwbench/phases.py) before flashing.
 
@@ -149,17 +150,18 @@ Inspect `result/test-log` for the candidate and console results. Each fixture re
 
 ## Image audit
 
-`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py). On the current build it runs 58 checks and passes. The 11 December run on the bench image ran 36 checks. The audit inspects the built ELF and UF2 without running them and covers:
+`nix build .#checks.x86_64-linux.tufty2350-v1-candidate` runs [`audit.py`](../experiment/candidate/audit.py). On the current build it runs 60 checks and passes. The 11 December run on the bench image ran 36 checks. The audit inspects the built ELF and UF2 without running them and covers:
 
 - identity: the board name and version string;
 - layout: the S02 layout tool on the candidate and the U01, U02, U03 and U04 images, firmware growth of at most 96 KiB and at least 384 KiB left free in the firmware partition ([size budget](size-budget.md));
 - the frozen code is the tested source: every string constant of the five extension modules, of `zeniba_shell.py` and of the three P08 gate modules is in the image, and every name in the shell's `EXTENSIONS` tuple is frozen;
-- no function changed size and none was added, and static SRAM is U01's;
+- `mp_parse_set_arena()` is empty, and U01's is not ([HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time));
+- no function changed size but that one and the parser functions that lose their arena paths, none was added, and static SRAM is U01's less the 120 bytes that HF16 saves;
 - the candidate's growth over U01 is the U02, U03 and U04 images' growth added up, within a slack of 256 bytes, so it adds nothing they do not;
 - the reference apps the bench installs: each Python file compiles, the worker's `app.json` names its entry and service, and their sha256 digests are pinned;
 - glyph coverage: every character the shell and the extensions draw, and every package and manifest name the S04 fixture uses, is a letter, a digit or a glyph of the clockface font.
 
-The figures below describe the 11 December bench image. The current candidate uses 1,686,532 B of flash, 88,652 B over U01, leaving 410,620 B free. Static SRAM use is 232,472 B on both images.
+The figures below describe the 11 December bench image. The current candidate uses 1,688,356 B of flash, 88,652 B over U01, leaving 408,796 B free. Its static SRAM use is 232,352 B, and U01's is 232,472 B. The build before HF16 used 1,688,468 B of flash and 232,472 B of static SRAM.
 
 | Quantity | U01 | Candidate | Change |
 | --- | --- | --- | --- |
@@ -182,7 +184,7 @@ nix flake check                                             # everything
 
 ## Open hardware gates
 
-Every earlier task left gates open until an authorized run on a retail badge recorded them. Sessions [1](evidence/v1-hw-session-1.md) and [2](evidence/v1-hw-session-2.md) ran most of them on 10 and 11 December 2026. [Session 3](evidence/v1-hw-session-3.md) repeated selected gates. Rows without a new measurement retain the earlier evidence.
+Every earlier task left gates open until an authorized run on a retail badge recorded them. Sessions [1](evidence/v1-hw-session-1.md) and [2](evidence/v1-hw-session-2.md) ran most of them on 10 and 11 December 2026. [Session 3](evidence/v1-hw-session-3.md) repeated selected gates. Rows without a new measurement retain the earlier evidence. All of it belongs to the images that ran: none of it was measured on the current build, and [the bench procedure](v1-bench.md#what-to-repeat-for-hf16) says what to repeat.
 
 | Task | Where | Items | Summary | Through session 3 |
 | --- | --- | --- | --- | --- |

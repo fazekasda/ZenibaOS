@@ -199,6 +199,14 @@ class Runs(unittest.TestCase):
         found = smoke.emulate(self.args, "boot", "flash.bin", screens, self.dir)[0]
         self.assertIn("the console shows 'raised: '", found)
 
+    def test_a_lost_worker_of_the_pair_fails(self):
+        log = "\n".join(t for t in smoke.expected("v1-candidate", "pair-boot") if "handed to worker" not in t)
+        self.args.pair_latency = 0
+        with open(self.plan, "w") as f:
+            json.dump({"pictures": False, "boots": 1, "exit": 0, "log": log}, f)
+        found = smoke.emulate(self.args, "pair-boot", "flash.bin", {"name": PICTURE}, self.dir)[0]
+        self.assertIn("the console lacks 'netapi: zeniba_net handed to worker 1'", found)
+
     def test_an_apps_own_text_is_no_extension(self):
         log = "\n".join(smoke.expected("v1-candidate", "first") + ["app: extension cord attached"])
         self.assertEqual(self.failures(log=log), [])

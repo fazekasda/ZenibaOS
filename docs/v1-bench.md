@@ -11,7 +11,7 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#tufty2350-v1-candidate
    sha256sum result/zenibaos-v1-candidate.uf2
    ```
-   Plain `nix build` and `nix build .#tufty2350-v1-candidate` select the same firmware. Compare the candidate with the [current build](v1-qualification.md#current-build). Its SHA-256 is `254b7412fd32e850f2e6d4412f758aab44007a4de54c05325d4d922fe849def8`.
+   Plain `nix build` and `nix build .#tufty2350-v1-candidate` select the same firmware. Compare the candidate with the [current build](v1-qualification.md#current-build). Its SHA-256 is `3f8092fb3b4e354090046ca5c363216ff9a4a914792e57979fa7036311102207`.
 
    H0.01 checks every digest against `IMAGES` in `tools/hwbench/phases.py`. Record the commit and digest for each image used.
 2. Build the audit and record its `memory.txt` and `apps.txt`:
@@ -19,10 +19,20 @@ The candidate's identity, digests and host evidence are in [V1 qualification](v1
    nix build .#checks.x86_64-linux.tufty2350-v1-candidate -o v1-audit
    cat v1-audit/memory.txt v1-audit/apps.txt
    ```
-   On the current build the audit runs 58 checks (36 on the 11 December bench image). Check that every check line in `v1-audit/report.txt` reads `ok` and that its `image sha256` line matches step 1. It pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
+   On the current build the audit runs 60 checks (36 on the 11 December bench image). Check that every check line in `v1-audit/report.txt` reads `ok` and that its `image sha256` line matches step 1. It pins the three reference app digests (`APP_SHA256` in `experiment/candidate/audit.py`) and records them in `apps.txt`. The audit also checks that the P08 gate modules are still frozen in the image, so the repeat below can run on it.
 3. Back up the badge as in [board services](board-services.md#1-back-up-the-badge), then record the private volume with `bench record` as in [the lifecycle gate](lifecycle-gate.md#bench-procedure). `record` writes `root-before.txt`, copies every root entry and reads each copy back, and once complete it refuses to run again.
 4. Flash: hold HOME (BOOT), press RESET and copy `result/zenibaos-v1-candidate.uf2` to the `RP2350` drive. The candidate boots the shell directly; the `COLD BOOT` screen belongs to the P08 image's own `main.py` and does not appear here.
 5. On a badge that last ran stock 3.x firmware, open Storage and recovery (launcher row 910), choose Format settings volume and confirm. The candidate leaves a stock LittleFS volume [unmounted](storage.md#boot-mount), and the confirmation screen erases only after three presses of B, as described in [the launcher](launcher.md#screens). Until the format, Boot apps reports `Not saved` and `bench install` has no volume to write. After this format, the owner's stock files come back from the board backup taken in step 3 ([board services](board-services.md#1-back-up-the-badge)), reflashed with the stock firmware, not through `bench restore`, which would stop at its `root-before.txt` comparison. Record that the format was done.
+
+## What to repeat for HF16
+
+[HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time) changed how every file is compiled. No badge has run the current build, so before it counts as tested on hardware:
+
+1. Copy the drive of `nix build .#ctf-drive` to the badge, set **Boot apps** to Citizen and CTF Controls, and boot five times from power off. Each boot shows the name card, with no freeze, no `failed to start` and no `raised:` line. The CTF app is made for the CTF image; on V1 only its load is tested here.
+2. Repeat the four P08 runs below, which record memory under load.
+3. Repeat H5.03 (boot lines), H5.05 (hook times) and the H7 worker runs of the [validation plan](v1-hardware-validation.md), and time how long an app takes to load.
+
+Name the digest with every result. Evidence from older builds stays with those builds.
 
 ## Repeat P08 on the candidate
 

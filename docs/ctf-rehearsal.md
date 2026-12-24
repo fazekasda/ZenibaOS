@@ -101,7 +101,7 @@ Gate: worker load time and Controls on a badge ([CTF07, CTF08](ctf-interfaces.md
 
 ### 6. Boot with Citizen and the CTF worker
 
-This is the boot that froze on 23 December 2026. The [cause and fix](threaded-vm.md#the-parsers-arena-native-images) are in the image. The fix is not confirmed on a badge.
+This is the boot that froze on 23 December 2026. The [cause and fix](threaded-vm.md#the-parsers-arena) are in the image. The fix is not confirmed on a badge.
 
 Do: **Settings**, **Boot apps**: `FG: citizen`, `WK: ctf`, save. Press RESET. Repeat at least ten times, and once after the battery and cable were both off.
 
@@ -304,7 +304,7 @@ Gate: battery drain and heat ([exit criteria](ctf.md#implementation-order-and-ex
 
 ### 17. Go back to V1
 
-Do: **Stop CTF**. Check that both **Boot apps** slots are `none`. **V1 still has the boot fault of step 6**, so a CTF worker and Citizen at boot can freeze it. Then follow [Go back to V1](ctf-install.md#go-back-to-v1).
+Do: **Stop CTF**. Check that both **Boot apps** slots are `none`. A V1 file built before [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time) (`e14e78a3…` and older) still has the boot fault of step 6, so a CTF worker and Citizen at boot can freeze it. From `3f8092fb…` on the fix is in, but no badge has run it. Then follow [Go back to V1](ctf-install.md#go-back-to-v1).
 
 See: V1 starts, your files are there, saved networks work after the renaming. **Format settings volume** is not needed.
 

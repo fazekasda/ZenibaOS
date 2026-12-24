@@ -60,6 +60,8 @@ SET10's System page, measured on `v1/SET10-system` from `main` at `10ef699` (the
 
 "Over `main`" is against the Date & time figures above. That leaves 9,628 B under 96 KiB for the guest API, and 22,920 B above the 393,216 B free floor.
 
+HF16 (the parser takes no shared arena) changed C code, not the frozen modules. Against the candidate before it, firmware use fell by 112 B, from 1,688,468 B to 1,688,356 B, and static SRAM by 120 B, to 232,352 B. The candidate keeps 408,796 B free, 15,580 B above the floor, and its growth over U01 is 88,652 B of the 98,304 B allowed.
+
 ## Why the free-space floor
 
 `GROWTH_MAX` is relative to U01, so it cannot see U01 itself growing. `FREE_MIN` is an absolute floor on the partition. With U01 as measured, a candidate at the full 98,304 B of growth would use 1,690,644 B and leave 406,508 B free, which passes the 393,216 B floor. The floor therefore fails first only if U01 also grows by more than 13,292 B. Either check failing means the budget needs a new decision. Do not raise a limit to make a page fit without one.

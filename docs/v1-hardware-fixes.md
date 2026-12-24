@@ -1,6 +1,6 @@
 # Fixes for the V1 hardware findings
 
-[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF13 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 recorded power draw above the original ten-hour budget. The shell now runs the backlight at 128 (PR #44), and the maintainer left the other options open. HF11 was a Wi-Fi link that never came back after an outage, fixed in PR #43. HF12 collected small things on the launcher's screens, fixed in PR #42. HF13 was a Home hook that took seven times its budget. PR #40 removed a collection that was not the cost, session 3 found the hook still slow, and PR #59 fixes it again. Session 3 also found HF14: the runtime walked the whole 8 MB heap every 50 ms and at every `stats()` call. It is fixed in PR #60. HF15, also from session 3, lost boot lines that the badge printed before the host reopened the USB console after a reset. It is fixed in PR #61. [Session 3](evidence/v1-hw-session-3.md) records the hardware checks. V1 has no battery runtime requirement.
+[Session 1](evidence/v1-hw-session-1.md) found four firmware defects on a retail Tufty 2350 that the host fixtures could not show. This page is the work list for fixing them. All four are implemented and on `main`: HF1 in PR #28, HF2 in PR #30, HF3 in PR #31 and HF4 in PR #29, each with host tests and an independent review. Session 2 found three more. HF5 and HF6 are state that a MicroPython soft reset takes away from board services, and HF5 is the other half of what HF1 set out to fix. HF7 is a wrong measurement in the network service. HF8 to HF13 were found on the candidate. HF8 is an app stopped for a callback it does not have, and HF9 a counter that missed refusals; both are fixed. HF10 recorded power draw above the original ten-hour budget. The shell now runs the backlight at 128 (PR #44), and the maintainer left the other options open. HF11 was a Wi-Fi link that never came back after an outage, fixed in PR #43. HF12 collected small things on the launcher's screens, fixed in PR #42. HF13 was a Home hook that took seven times its budget. PR #40 removed a collection that was not the cost, session 3 found the hook still slow, and PR #59 fixes it again. Session 3 also found HF14: the runtime walked the whole 8 MB heap every 50 ms and at every `stats()` call. It is fixed in PR #60. HF15, also from session 3, lost boot lines that the badge printed before the host reopened the USB console after a reset. It is fixed in PR #61. [Session 3](evidence/v1-hw-session-3.md) records the hardware checks. V1 has no battery runtime requirement. HF16 came later, from the CTF work: a boot that froze a badge with the CTF image, in code that V1 shares. It was found and fixed in the emulator.
 
 Each task below follows the shape of the [implementation plan](v1-implementation-plan.md): one reviewable PR, host tests that fail before the change and pass after it, and the hardware steps that must pass again on the rebuilt image. HF1 to HF3 block hardware gates; HF4 is legibility. They touch different files and can land in any order.
 
@@ -246,6 +246,31 @@ The fix lives in the shell. `Shell.text()` draws each character outside printabl
 **Host test.** The P04 audit reads the linked ELF with `nm -S` and checks that `_cdcd_itf` is 1,792 bytes larger than the reference's 604, that is, carries a 2048-byte TX FIFO. The candidate audit checks that its `_cdcd_itf` is 2,396 bytes. On `main`'s P04 image the check fails (`reference 604 bytes, experiment 604, expected 2396`); with this change it passes. The audits that compare static SRAM with the previous image of the chain still pass, since each image and its base carry the same FIFO.
 
 **Hardware re-check.** H5.03 receives every boot line in order after the reset, without a soft reset. H5.08, H5.12 and H6.13, which wait for boot lines after a reset or an eject, also pass on the rebuilt candidate.
+
+## HF16 · An app and a worker can load at the same time
+
+**Status.** Found on 23 December 2026 on a badge with the CTF image, which froze with a black screen when its foreground app and its worker loaded at boot. V1 has the same code. The fault was then reproduced with the V1 candidate in the emulator, and the fix was tested there. **No badge has run this build.**
+
+**Defect.** The pinned MicroPython fork can build parse trees in one static arena, which the vendor's boot code lends: PicoVector's 80 KiB working buffer in SRAM. It takes one parse at a time, and each parse starts at its beginning. ZenibaOS compiles on both cores, so an app and a worker that load together overwrite each other's trees. With Citizen and the CTF app in the two boot slots, the candidate `e14e78a3…` did this in the emulator:
+
+| PSRAM delay | Result |
+| --- | --- |
+| 0 | Both load. |
+| 10 | Core 0 halts on an instruction it does not have, at `0xd0000008`. The worker never finishes loading. |
+| 15 | Citizen fails to start with `NameError at line 714`, and the worker never finishes loading. |
+| 20 | Core 1 runs at a wild address, `0xbcdf4fc6`. The worker never finishes loading. |
+
+The emulator repeats a run exactly, so more runs at one delay add nothing. The delay is a setting of the model and not a measured timing of the badge's PSRAM. The reference apps `clock` and `minutely` booted at delays 0, 5, 10, 15, 20, 30, 40, 60 and 100: they are small, and that shows nothing about larger apps.
+
+**Change.** [`hf16-parse-arena.patch`](../experiment/candidate/patches/hf16-parse-arena.patch) makes `mp_parse_set_arena()` do nothing. It is the arena's only writer, so neither the boot code nor `micropython.parse_arena(buffer)` can set one, and every parse tree comes from the GC heap. The candidate applies it, and the native images inherit it from the candidate. Before this, they carried their own copy (CTF30). Their UF2 files did not change.
+
+**Image impact.** The candidate's digest changes from `e14e78a3…` to `3f8092fb…`. The UF2 has the same size. Firmware use falls by 112 bytes to 1,688,356 bytes and leaves 408,796 bytes free, 15,580 above the [floor](size-budget.md). Static SRAM falls by 120 bytes to 232,352 bytes. The compiler drops the arena paths of `mp_parse`, `parser_alloc`, `build_tuple_from_stack` and `mp_parse_gc_scan_arena`; the candidate audit names these functions and the 120 bytes.
+
+**Cost.** Loading a file now takes its parse tree from the heap in PSRAM. On the 64-bit unix port the smallest heap that compiles a file grew from 141 to 195 KiB for Citizen's `main.py`, from 211 to 294 KiB for `ctf.py` and from 163 to 245 KiB for the CTF worker. These are not badge figures: pointers there are twice as wide. The badge's GC heap is 8 MB. How much slower an app loads on a badge has not been measured.
+
+**Host tests.** The candidate audit requires the empty function and checks that the U01 image still has a body, so the check can fail. The emulator's check `tufty2350-sim-smoke-v1-candidate` boots [both slots with a PSRAM delay of 20](../tools/sim/README.md#both-slots-on-v1); the candidate `e14e78a3…` fails it.
+
+**Hardware re-check.** On a badge with `3f8092fb…`: with Citizen and the CTF app on the drive and both in the boot slots, five cold boots each show the name card with no freeze and no failed app. Then the runs that the new digest has not had: [V1 bench procedure](v1-bench.md#what-to-repeat-for-hf16).
 
 ## Procedure and bench fixes already made
 
