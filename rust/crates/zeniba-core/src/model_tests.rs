@@ -524,8 +524,14 @@ fn run_requests(seed: u64) {
                 let Some((id, ..)) = random.pick(&ids) else {
                     continue;
                 };
-                let got = requests.take_reply(id, &mut into);
-                let Some(at) = model.find(id) else {
+                // Mostly the client, sometimes someone else.
+                let caller = if random.below(4) != 0 {
+                    id.client()
+                } else {
+                    process
+                };
+                let got = requests.take_reply(caller, id, &mut into);
+                let Some(at) = model.find(id).filter(|_| caller == id.client()) else {
                     assert_eq!(got, Err(Error::Stale));
                     continue;
                 };
@@ -542,12 +548,18 @@ fn run_requests(seed: u64) {
                 let Some((id, ..)) = random.pick(&ids) else {
                     continue;
                 };
-                match model.find(id) {
+                let caller = if random.below(4) != 0 {
+                    id.client()
+                } else {
+                    process
+                };
+                let got = requests.cancel(caller, id);
+                match model.find(id).filter(|_| caller == id.client()) {
                     Some(at) => {
-                        assert_eq!(requests.cancel(id), Ok(()));
+                        assert_eq!(got, Ok(()));
                         model.requests.remove(at);
                     }
-                    None => assert_eq!(requests.cancel(id), Err(Error::Stale)),
+                    None => assert_eq!(got, Err(Error::Stale)),
                 }
             }
             // Time passes, and `expire` does not always follow at once.

@@ -21,7 +21,7 @@ pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
 pub use ops::{Completion, OPERATIONS, OpId, Operations};
 pub use requests::{
     MESSAGE, NAME_MAX, OPEN_REQUESTS, QUEUE_DEPTH, RequestId, Requests, TIMEOUT_DEFAULT_MS,
-    TIMEOUT_MAX_MS, Target, Token,
+    TIMEOUT_MAX_MS, Target, Token, valid_name,
 };
 pub use timers::{TIMERS, TimerId, Timers};
 

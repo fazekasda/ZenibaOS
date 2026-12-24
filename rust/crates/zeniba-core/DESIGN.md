@@ -5,7 +5,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 ## Shape
 
 - A structure is a state machine with `&mut self` methods. It has no clock, waker, lock or allocator, and no `unsafe`.
-- Time comes in as `Time`, milliseconds since start. Only `expire` and the calls that set a deadline take it.
+- Time comes in as `Time`, milliseconds since start. Only `expire`, the calls that set a deadline and the calls that must refuse a late one, `take` and `reply`, take it.
 - The board puts the structures behind a lock that both cores use. Every method does a small, fixed amount of work and copies little.
 - All sizes are constants. All storage is inside the structure, and `new` is `const`.
 - Nothing panics or loops without an end, whatever the arguments are.
@@ -17,6 +17,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 - `Generations` is the only source of ids, and an id is never passed to `start` twice. A new table restarts its sequence numbers, so ids of the first life would match again.
 - The supervisor calls `start` on each structure for a new process, and `close_all` when it ends. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
 - Entries that come and go live in `table::Table`. Its key holds the index and a sequence number, so a key of a freed entry is `Stale`. An id is a `ProcessId` and such a key.
+- A method on something that two processes can name takes the caller and checks it. The server of a request learns its `RequestId`, so `take_reply` and `cancel` are refused to all but the client, and `reply` to all but the server.
 
 ## Endings
 

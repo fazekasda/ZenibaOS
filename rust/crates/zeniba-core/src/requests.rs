@@ -59,14 +59,22 @@ impl RequestId {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Name([u8; NAME_MAX]);
 
+/// Whether a service can have this name: 1 to [`NAME_MAX`] bytes of `a` to
+/// `z`, `0` to `9`, `_`, `-` and `.`, starting with a letter.
+pub fn valid_name(name: &str) -> bool {
+    Name::parse(name).is_some()
+}
+
 impl Name {
-    /// 1 to [`NAME_MAX`] bytes of `a` to `z`, `0` to `9`, `_`, `-` and `.`,
-    /// starting with a letter.
     fn parse(text: &str) -> Option<Self> {
         let allowed = |byte: u8| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
         };
         let bytes = text.as_bytes();
+        // Before the scan, which runs under the lock.
+        if bytes.len() > NAME_MAX {
+            return None;
+        }
         if !bytes.first()?.is_ascii_lowercase() || !bytes.iter().all(|byte| allowed(*byte)) {
             return None;
         }
@@ -148,6 +156,7 @@ impl Requests {
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
+    /// It moves the empty records of the process, about 2 KB.
     pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         let empty = Process {
             service: Table::new(),
@@ -158,7 +167,7 @@ impl Requests {
 
     /// Drops the registration and the requests of the process. What it had not
     /// answered ends with `PeerGone`. A request holds only bytes, so nothing
-    /// comes back.
+    /// comes back. It moves the records of the process, about 2 KB.
     pub fn close_all(&mut self, process: ProcessId) -> Result<WakeSet, Error> {
         self.processes.close(process)?;
         Ok(self.fail_requests(process))
@@ -307,24 +316,33 @@ impl Requests {
 
     /// The ending of the request, which frees it. `None` while it has not
     /// ended. A reply is copied to `into` and its length returned, else the
-    /// ending is `Timeout` or `PeerGone`.
+    /// ending is `Timeout` or `PeerGone`. `Stale` unless the caller is the
+    /// client.
     pub fn take_reply(
         &mut self,
+        caller: ProcessId,
         id: RequestId,
         into: &mut [u8; MESSAGE],
     ) -> Result<Option<Result<usize, Error>>, Error> {
+        if caller != id.client {
+            return Err(Error::Stale);
+        }
         let request = self.get_mut(id)?;
         let State::Ended(status) = request.state else {
             return Ok(None);
         };
         let ending = status.map(|()| request.copy_to(into));
-        self.cancel(id)?;
+        self.cancel(caller, id)?;
         Ok(Some(ending))
     }
 
     /// Forgets the request and any reply to it. The server never sees it if it
-    /// has not taken it, and its reply gets `Stale` if it has.
-    pub fn cancel(&mut self, id: RequestId) -> Result<(), Error> {
+    /// has not taken it, and its reply gets `Stale` if it has. `Stale` unless
+    /// the caller is the client.
+    pub fn cancel(&mut self, caller: ProcessId, id: RequestId) -> Result<(), Error> {
+        if caller != id.client {
+            return Err(Error::Stale);
+        }
         let sent = &mut self.processes.get_mut(id.client)?.sent;
         sent.remove(id.key).map(drop).ok_or(Error::Stale)
     }

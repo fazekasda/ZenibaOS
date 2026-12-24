@@ -75,6 +75,49 @@ fn the_bytes_are_those_of_v1() {
 }
 
 #[test]
+fn the_bytes_of_single_values() {
+    let handle = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let cases: [(Item<'_>, &[u8]); 6] = [
+        (Item::None, &[0]),
+        (Item::Bool(false), &[1]),
+        (Item::Bool(true), &[2]),
+        (Item::Float(1.5), &[4, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f]),
+        (Item::Bytes(&[0, 255]), &[8, 2, 0, 0, 255]),
+        (
+            Item::Handle(handle),
+            &[9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        ),
+    ];
+    for (item, bytes) in cases {
+        let mut buffer = [0; 16];
+        let length = write(&[item], &mut buffer).unwrap();
+        assert_eq!(&buffer[..length], bytes);
+        assert_eq!(read(bytes), Ok(Vec::from([item])));
+    }
+}
+
+/// The header is whole, and only the count says that too little follows.
+#[test]
+fn a_count_beyond_the_bytes_is_refused_at_once() {
+    for bytes in [&[LIST, 2, 0, NONE][..], &[DICT, 2, 0, 0]] {
+        assert_eq!(Reader::new(bytes).read(), Err(CodecError::Malformed));
+    }
+}
+
+#[test]
+fn a_reader_stays_failed() {
+    for bytes in [&[10][..], &[INT], &[NONE, NONE]] {
+        let mut reader = Reader::new(bytes);
+        let mut result = reader.read();
+        while let Ok(Some(_)) = result {
+            result = reader.read();
+        }
+        assert_eq!(result, Err(CodecError::Malformed));
+        assert_eq!(reader.read(), result);
+    }
+}
+
+#[test]
 fn floats_keep_their_bits() {
     let values = [
         f64::from(f32::MAX),

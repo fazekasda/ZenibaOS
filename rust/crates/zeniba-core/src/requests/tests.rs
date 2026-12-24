@@ -69,7 +69,7 @@ impl Bench {
 
     fn result(&mut self, id: RequestId) -> Result<Ending, Error> {
         let mut into = [0; MESSAGE];
-        let ending = self.requests.take_reply(id, &mut into)?;
+        let ending = self.requests.take_reply(id.client(), id, &mut into)?;
         Ok(ending.map(|ending| ending.map(|length| (into[0], length))))
     }
 }
@@ -88,6 +88,7 @@ fn names() {
     for good in ["weather", "a.b-c_9", "abcdefghijklmnop"] {
         assert!(Name::parse(good).is_some(), "{good}");
     }
+    assert!(valid_name("weather") && !valid_name("Weather"));
     for bad in [
         "",
         "Weather",
@@ -316,9 +317,9 @@ fn cancel_and_unregister() {
     let taken = bench.send(client, token, 1, 1, 5000).unwrap();
     let queued = bench.send(client, token, 2, 1, 5000).unwrap();
     assert_eq!(bench.take(server), Some((taken, 1, 1)));
-    assert_eq!(bench.requests.cancel(taken), Ok(()));
-    assert_eq!(bench.requests.cancel(taken), Err(Error::Stale));
-    assert_eq!(bench.requests.cancel(queued), Ok(()));
+    assert_eq!(bench.requests.cancel(client, taken), Ok(()));
+    assert_eq!(bench.requests.cancel(client, taken), Err(Error::Stale));
+    assert_eq!(bench.requests.cancel(client, queued), Ok(()));
     assert_eq!(bench.reply(server, taken, 3, 1), Err(Error::Stale));
     assert_eq!(bench.take(server), None);
 
@@ -336,4 +337,27 @@ fn only_the_server_replies() {
     assert!(bench.take(server).is_some());
     assert_eq!(bench.reply(client, id, 2, 1), Err(Error::Stale));
     assert!(bench.reply(server, id, 2, 1).is_ok());
+}
+
+#[test]
+fn a_server_cannot_end_the_request_of_its_client() {
+    let (mut bench, client, server, token) = pair();
+    let id = bench.send(client, token, 1, 1, 5000).unwrap();
+    assert_eq!(bench.take(server), Some((id, 1, 1)));
+    let mut into = [0; MESSAGE];
+    let requests = &mut bench.requests;
+    assert_eq!(requests.cancel(server, id), Err(Error::Stale));
+    assert_eq!(
+        requests.take_reply(server, id, &mut into),
+        Err(Error::Stale)
+    );
+    assert!(bench.reply(server, id, 2, 1).is_ok());
+    let requests = &mut bench.requests;
+    assert_eq!(requests.cancel(server, id), Err(Error::Stale));
+    assert_eq!(
+        requests.take_reply(server, id, &mut into),
+        Err(Error::Stale)
+    );
+    assert_eq!(into, [0; MESSAGE]);
+    assert_eq!(bench.result(id), Ok(Some(Ok((2, 1)))));
 }

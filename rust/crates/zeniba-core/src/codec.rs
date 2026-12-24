@@ -244,6 +244,7 @@ fn length_of(bytes: &[u8]) -> Result<[u8; 2], CodecError> {
 pub struct Reader<'a> {
     rest: &'a [u8],
     nesting: Nesting,
+    failed: Option<CodecError>,
 }
 
 impl<'a> Reader<'a> {
@@ -251,13 +252,23 @@ impl<'a> Reader<'a> {
         Self {
             rest: bytes,
             nesting: Nesting::new(),
+            failed: None,
         }
     }
 
     /// The next item, or `None` after a complete value that used all bytes.
-    /// Stop at the first error. A count never exceeds the bytes that are left,
-    /// so it is safe to reserve room for it.
+    /// After an error every call returns that error. A count never exceeds the
+    /// bytes that are left, so it is safe to reserve room for it.
     pub fn read(&mut self) -> Result<Option<Item<'a>>, CodecError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let item = self.step();
+        self.failed = item.err();
+        item
+    }
+
+    fn step(&mut self) -> Result<Option<Item<'a>>, CodecError> {
         let item = match self.nesting.expect() {
             Expect::Nothing if self.rest.is_empty() => return Ok(None),
             Expect::Nothing => return Err(CodecError::Malformed),
