@@ -1227,6 +1227,54 @@ def udp_on_core0():
 
 
 @scenario()
+def udp_ends_with_the_instance():
+    app = game()
+    ep = listen(4210)
+    app.end()
+    check(ep.closed, "closed as the instance ends")
+    pump(3)
+    check(c.ports() == [], "and its port is free")
+
+
+@scenario()
+def udp_ends_with_the_network():
+    app = game()
+    ep = listen(4210)
+    epoch = info()["epoch"]
+    app.enter()
+    core1(app.radio.hotspot, NAME, key=KEY, channel=5)
+    until(is_up, "the next network comes up")
+    check(info()["epoch"] != epoch, "with an epoch of its own")
+    check(ep.closed, "closed with the access point's network")
+    check(c.ports() == [], "and its port is free")
+
+
+@scenario()
+def udp_order_wraps():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+    app.enter()
+    c.order(0xfffffffd)  # the four get fffffffe, ffffffff, 0 and 1
+    check([ep.sendto(b"%d" % k, who) for k in range(4)] == [True] * 4, "four wait")
+    pump()
+    arrived = [got(0) for _ in range(4)]
+    check([d and d[2] for d in arrived] == [b"0", b"1", b"2", b"3"], "in order across the wrap")
+    # Entries that wait across the wrap are dropped as others are.
+    app.enter()
+    c.order(0xfffffffd)
+    for k in range(4):
+        ep.sendto(b"x", ("192.168.4.%d" % (200 + k), 9))
+    pump(150)
+    app.enter()
+    check([ep.sendto(b"%d" % k, who) for k in range(4)] == [True] * 4, "the queue is empty again")
+    pump()
+    arrived = [got(0) for _ in range(4)]
+    check([d and d[2] for d in arrived] == [b"0", b"1", b"2", b"3"], "and sends")
+
+
+@scenario()
 def udp_exchange():
     app = game(2)
     ep = listen(4210)
@@ -1483,8 +1531,10 @@ def udp_sends_while_core0_drains():
 
     def more():
         added[0] += 1
-        if added[0] < 20:  # a step without a bound stops here
+        if added[0] < 20:
+            # Two, so that one lands in an entry that the pass has not been to.
             ep.sendto(b"x", who)
+            ep.sendto(b"y", who)
             c.hook("udp-drain", more)
 
     c.hook("udp-drain", more)

@@ -22,9 +22,10 @@
 //             was queued before it began.
 //   close     marks the place. znu_step() sends what was queued before, then
 //             removes the PCB. What still waits for ARP or memory is dropped.
-//             No copy from or to the guest's heap happens under the port lock.
 //   listen    on core 1 goes through a one-place mailbox as
 //             znet_http_lwip.c's listen_open() does, with the same bound.
+//
+// No copy from or to the guest's heap happens under the port lock.
 //
 // Peers. Only sources of the access point's /24 are taken, and only datagrams
 // to its own address. A datagram goes only to an address of that network,
@@ -64,6 +65,10 @@
 #endif
 #ifndef ZNU_MEM_MS
 #define ZNU_MEM_MS 500u
+#endif
+// A test moves the order counter of the send queue here.
+#ifndef ZNU_ORDER_SEAM
+#define ZNU_ORDER_SEAM(counter) ((void)0)
 #endif
 // A test says here that lwIP has no memory.
 #ifndef ZNU_SHORT

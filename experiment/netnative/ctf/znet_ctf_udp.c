@@ -118,6 +118,14 @@ static place_t *open_place(uint32_t token) {
     return e != NULL && e->state == OPEN ? e : NULL;
 }
 
+// Either core marks an end, so core 0 reads the state under the lock too.
+static uint8_t state_of(const place_t *e) {
+    uint32_t irq = zno_port_lock();
+    uint8_t state = e->state;
+    zno_port_unlock(irq);
+    return state;
+}
+
 // ---- receive, core 0 with the lwIP lock held --------------------------------
 
 static bool in_network(uint32_t address, uint32_t own) {
@@ -171,7 +179,7 @@ static void release(place_t *e) {
 
 static void release_all(void) {
     for (uint32_t i = 0; i < ZNU_ENDPOINTS; i++) {
-        if (U.places[i].state != FREE) {
+        if (state_of(&U.places[i]) != FREE) {
             release(&U.places[i]);
         }
     }
@@ -202,18 +210,33 @@ static void drop(out_t *o) {
 
 // Ends what has no right to live any more.
 static void check_owners(void) {
-    // An instance that was reset in the middle of sendto() left its entry.
+    // An instance that was reset in the middle of sendto() left its entry. Core
+    // 1 writes these fields, so they are read and compared under the lock.
     for (uint32_t i = 0; i < ZNU_OUT; i++) {
         out_t *o = &U.out[i];
-        if (o->filling && zeniba_sv_occupant(o->slot) != o->generation) {
-            drop(o);
+        uint32_t irq = zno_port_lock();
+        bool filling = o->filling;
+        uint32_t token = o->token, generation = o->generation;
+        uint8_t slot = o->slot;
+        zno_port_unlock(irq);
+        if (filling && zeniba_sv_occupant(slot) != generation) {
+            irq = zno_port_lock();
+            if (o->filling && o->token == token && o->slot == slot && o->generation == generation) {
+                o->token = 0;
+                o->filling = false;
+            }
+            zno_port_unlock(irq);
         }
     }
     for (uint32_t i = 0; i < ZNU_ENDPOINTS; i++) {
         place_t *e = &U.places[i];
+        uint32_t irq = zno_port_lock();
+        uint8_t state = e->state, slot = e->slot;
+        uint32_t generation = e->generation, claimed = e->claim;
+        zno_port_unlock(irq);
         uint32_t claim = 0;
-        if (e->state == ENDING || (e->state != FREE &&
-            (!znrc_engaged() || !udp_holds(e->slot, e->generation, &claim) || claim != e->claim))) {
+        if (state == ENDING || (state != FREE &&
+            (!znrc_engaged() || !udp_holds(slot, generation, &claim) || claim != claimed))) {
             release(e);
         }
     }
@@ -221,12 +244,14 @@ static void check_owners(void) {
 
 // ---- send, core 0 -----------------------------------------------------------
 
-static out_t *oldest(uint32_t after, uint32_t last) {
+// The oldest entry that is not in `done` and was queued at `last` or before.
+// The order counter wraps, so ages are compared as differences.
+static out_t *oldest(uint32_t done, uint32_t last) {
     out_t *found = NULL;
     for (uint32_t i = 0; i < ZNU_OUT; i++) {
         out_t *o = &U.out[i];
-        if (o->token != 0 && !o->filling && o->order > after && o->order <= last &&
-            (found == NULL || o->order < found->order)) {
+        if (o->token != 0 && !o->filling && (done >> i & 1u) == 0 && (int32_t)(last - o->order) >= 0 &&
+            (found == NULL || (int32_t)(o->order - found->order) < 0)) {
             found = o;
         }
     }
@@ -278,7 +303,7 @@ static bool try_send(out_t *o, struct udp_pcb *pcb, uint32_t now) {
 // without end cannot keep core 0 here. Only core 0 frees a filled entry, and a
 // sender fills only free ones, so its contents hold still without the lock.
 static void send_queued(uint32_t now) {
-    uint32_t after = 0, waiting = 0;
+    uint32_t done = 0, waiting = 0;
     out_t *first = NULL;
     uint32_t irq = zno_port_lock();
     uint32_t last = U.order;
@@ -286,14 +311,14 @@ static void send_queued(uint32_t now) {
     CYW43_THREAD_ENTER
     for (;;) {
         irq = zno_port_lock();
-        out_t *o = oldest(after, last);
+        out_t *o = oldest(done, last);
         place_t *e = o != NULL ? place_of(o->token) : NULL;
         struct udp_pcb *pcb = e != NULL && (e->state == OPEN || e->state == CLOSING) ? e->pcb : NULL;
         zno_port_unlock(irq);
         if (o == NULL) {
             break;
         }
-        after = o->order;
+        done |= 1u << (o - U.out);
         if (pcb == NULL || try_send(o, pcb, now)) {
             drop(o);
         } else {
@@ -348,11 +373,11 @@ static int udp_open(uint16_t port, uint8_t slot, uint32_t generation, uint32_t *
     place_t *e = NULL;
     for (uint32_t i = 0; i < ZNU_ENDPOINTS; i++) {
         place_t *p = &U.places[i];
-        if (p->state == CLOSING) {
+        if (state_of(p) == CLOSING) {
             send_queued(mp_hal_ticks_ms());
             release(p);
         }
-        if (p->state == FREE) {
+        if (state_of(p) == FREE) {
             e = e == NULL ? p : e;
         } else if (p->port == port) {
             return MP_EADDRINUSE;
@@ -743,6 +768,7 @@ static mp_obj_t endpoint_sendto(mp_obj_t self, mp_obj_t data_in, mp_obj_t to_in)
         q->filling = false;
         if (open) {
             q->asked = q->stuck = false;
+            ZNU_ORDER_SEAM(U.order);
             q->order = ++U.order;
         } else {
             q->token = 0;

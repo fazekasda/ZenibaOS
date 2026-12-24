@@ -44,7 +44,7 @@ A datagram that arrives signals the owner's `znet.watch()`, and so does a `recvf
 
 An endpoint ends with its instance however that ends, with the access point, on sleep, USB disk mode and soft reset. After that `recvfrom()`, `sendto()` and `port` raise `OSError(EBADF)`, and `closed` is true. The same holds after `close()`. Calls come from core 1. lwIP runs on core 0 only.
 
-`udp_listen()` raises `OSError(EIO)` when core 0 does not take the call within 200 ms, for example while it writes flash, when the network service stops during the call, or when lwIP refuses the address. Nothing is left behind. The worker treats it as temporary: it keeps the round closed and tries again at its next tick.
+`udp_listen()` raises `OSError(EIO)` when core 0 does not take the call within 200 ms, for example while it writes flash, when the network service stops during the call, or when lwIP refuses the address. Nothing is left behind. On this `EIO` the round stays closed and the worker tries again at its next ticks, at most as often as a start of the hotspot is retried. After that, and for any other error, the start ends as it does when the web server fails.
 
 `True` from `sendto()` is not a delivery. `close()` sends what was queued before it, in the next step of core 0. A datagram that then still waits for an ARP answer or for memory is dropped. So is one that lwIP has no memory for during 500 ms.
 
@@ -130,7 +130,7 @@ A standard DNS client can take every step. Replies are at most 512 bytes and nev
 - The rounds of a session are made at the first request that needs them and dropped with the session. The secret belongs to the session.
 - The worker opens the three ports as the last step of the start, after the web server. A port that cannot be opened ends the start as a failed web server does.
 - One callback of the worker handles at most 4 datagrams and then lets the web server go on.
-- The three rounds are playable when the mode is `hotspot` and the image has `znet.udp_listen`. Otherwise they are listed as not available, as before.
+- The three rounds are playable when the mode is `hotspot` and the image has `znet.udp_listen`. Otherwise they are listed as not available, as before. An error of `udp_listen()` is handled as [Datagrams](#datagrams-ctf16) says.
 - `GET /api/me` lists them with their seed like the phone rounds. The page shows the task, the address, one example command for macOS, Linux and Windows, the hint, a field for the answer and, after the award, the lesson. The page's texts and those of the modules are the same, and a test compares them.
 - The IPC calls `round` and `text` work for them. `cards`, `picks`, `code` and `pick` answer `off`. Citizen shows that the round is played on a laptop, with the address of the page.
 - `GET` and `HEAD` for `/ranges/SEED` and `GET` for `/zones/CODE` need no cookie. The `Host` check is that of the other routes.

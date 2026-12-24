@@ -236,7 +236,7 @@ mutant udparp $u 's/^    if ((netif->flags \& NETIF_FLAG_ETHARP) != 0 \&\& /    
   "all four arrive in order"
 # The bound of a pass, a close during a step, a lack of memory, the badge's own
 # address, the signal of a queued datagram and the finaliser.
-mutant udpbound $u 's/o->order <= last \&\&/(o->order <= last || last != UINT32_MAX) \&\&/' \
+mutant udpbound $u 's/(int32_t)(last - o->order) >= 0 \&\&/((int32_t)(last - o->order) >= 0 || last != UINT32_MAX) \&\&/' \
   'one pass takes only what was queued'
 mutant udpclose $u 's/^        if ((closing >> i \& 1u) != 0) {$/        if ((closing >> i \& 1u) != 0 || U.places[i].state == CLOSING) {/' \
   'a datagram sent before close() goes out'
@@ -248,4 +248,14 @@ mutant udpready $u '/^        e->ready = false;$/d' \
   'a flood that nobody reads makes no more signals'
 mutant udpfinaliser $u '/MP_QSTR___del__/d' \
   'the finaliser of a dropped object frees the port'
+# The wrap of the order counter, the end with the instance and with the access
+# point's network, and a sendto() that an end overtakes.
+mutant udpwrap $u 's/(int32_t)(o->order - found->order) < 0/o->order < found->order/' \
+  'in order across the wrap'
+mutant udpinstance $u 's/^            e->state = ENDING;$/            (void)0;/' \
+  'closed as the instance ends'
+mutant udpnetwork $u 's/^    if (epoch != U.epoch || address == 0) {$/    if (false \&\& (epoch != U.epoch || address == 0)) {/' \
+  "closed with the access point's network"
+mutant udpcommit $u 's/^        if (open) {$/        if (open || mine) {/' \
+  'nothing of it is sent'
 echo "ctf radio mutants: ok"

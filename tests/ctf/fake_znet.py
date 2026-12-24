@@ -254,8 +254,9 @@ class Endpoint:
             address = str(address, "utf-8")
         if type(address) is not str:
             raise TypeError("address")
-        if type(port) is not int:
+        if type(port) not in (int, bool):
             raise TypeError("port")
+        port = int(port)
         if not _inside(address) or address == "192.168.4.1" or not 0 < port <= 0xffff:
             raise OSError(EINVAL)
         if len(self._net.outgoing) >= OUT:
@@ -422,8 +423,9 @@ class Net:
 
     def _udp_listen(self, port):
         self.calls.append("udp_listen")
-        if type(port) is not int:
+        if type(port) not in (int, bool):
             raise TypeError("port")
+        port = int(port)
         if not 1024 <= port <= 0xffff:
             raise ValueError("port 1024..65535")
         what = self.next("udp_listen")
