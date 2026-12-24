@@ -13,7 +13,7 @@ For the hour before the event, use [the short checklist](ctf-event-hour.md).
 
 ## Boot apps and restarts
 
-A restart, also by ejecting the USB drive, starts whatever is in **Settings**, **Boot apps**. A worker there starts by itself. The game's worker starts with the radio off, but [step 8](#8-radio-bench-run-permitted-place-only) puts a bench worker in the same folder that goes on the air as soon as it starts. So both slots are `None` at every step except during the boot test of step 6.
+A restart, also by ejecting the USB drive, starts whatever is in **Settings**, **Boot apps**. A worker there starts by itself. The game's worker starts with the radio off, but [step 8](#8-radio-bench-run-permitted-place-only) puts a bench worker in the same folder that goes on the air as soon as it starts. So both slots are `none` at every step except during the boot test of step 6. The screen writes this as `FG: none` and `WK: none (slot free)`.
 
 ## Equipment
 
@@ -55,9 +55,9 @@ Gate: none. This is the host build. CI runs the image audit.
 
 ### 2. Flash and copy the apps
 
-Do: on a badge that already runs ZenibaOS, first set both **Boot apps** slots to `None` and save. Then follow [Back up](ctf-install.md#back-up), [Flash](ctf-install.md#flash) and [Copy the apps](ctf-install.md#copy-the-apps). Check that `wifi.json` and `wifi.new` are renamed before you flash.
+Do: on a badge that already runs ZenibaOS, first set both **Boot apps** slots to `none` and save. Then follow [Back up](ctf-install.md#back-up), [Flash](ctf-install.md#flash) and [Copy the apps](ctf-install.md#copy-the-apps). Check that `wifi.json` and `wifi.new` are renamed before you flash.
 
-See: the launcher. It lists **CTF Controls** and **Model Citizens**. **Settings**, **Boot apps** shows `None` in both slots. If it does not, set them and save. **Settings**, **System** shows the image `ZenibaOS CTF` and a build that begins `bw-1.29.0-gc-zenibaos-ctf`.
+See: the launcher. It lists **CTF Controls** and **Model Citizens**. **Settings**, **Boot apps** shows `FG: none` and `WK: none (slot free)`. If it does not, set them and save. **Settings**, **System** shows the image `ZenibaOS CTF` and a build that begins `bw-1.29.0-gc-zenibaos-ctf`.
 
 Write: the build line, and that the backup is complete.
 
@@ -67,7 +67,7 @@ Gate: none.
 
 Do: in **USB disk mode**, look at `apps/ctf/settings.json`. [Copy the apps](ctf-install.md#copy-the-apps) keeps a file that was there before. If there was one, save a copy on your computer and replace it with [the hotspot example](ctf-hotspot.example.json), which has all six rounds. Set `season` to `rehearsal-1`, so that the event season stays clean. Fields are in [the settings file](ctf-settings.md). Set your name in `apps/citizen/settings.json` ([citizen-app.md](citizen-app.md#settings)). Eject.
 
-See: the badge restarts into the launcher. Boot slots are `None`.
+See: the badge restarts into the launcher. Boot slots are `none`.
 
 Write: season, mode, channel, SSID.
 
@@ -118,11 +118,11 @@ Ctrl-D restarts the shell afterwards, which starts the boot slots. A freeze that
 
 Gate: [CTF30](ctf-interfaces.md#tasks). If the badge freezes, stop.
 
-**Afterwards, in every case:** set both boot slots to `None` and save (hold C at start to reach recovery if needed). From here on a restart starts the launcher only.
+**Afterwards, in every case:** set both boot slots to `none` and save (hold C at start to reach recovery if needed). From here on a restart starts the launcher only.
 
 ### 7. Play the badge rounds, radio off
 
-Do: press B on **CTF Controls** in the launcher if no worker runs, then A. **Change settings**, set **Mode** to `offline`, save, **Start game**. Press HOME and set the [PIN](ctf-install.md#set-the-pin). In Citizen press B, DOWN to **Capture the flag**, B, take a nickname and solve `lease`, `cache` and `route`. Press HOME, open CTF Controls with A, then press B and A to stop. Then set **Mode** back to `hotspot`: press HOME, B and A on CTF Controls, **Change settings**, save, then HOME.
+Do: press B on **CTF Controls** in the launcher if no worker runs, then A. **Change settings**, set **Mode** to `offline`, save, press C to leave **Change settings**, **Start game**. Press HOME and set the [PIN](ctf-install.md#set-the-pin). Open **Model Citizens** from the launcher, press B, DOWN to **Capture the flag**, B, take a nickname and solve `lease`, `cache` and `route`. Press HOME, open CTF Controls with A, then press B and A to stop. Then set **Mode** back to `hotspot`: press HOME, B and A on CTF Controls, **Change settings**, save, C, then HOME.
 
 See: each round says `SOLVED` and the total grows by 10. The three live rounds show as not available. **Stop CTF** shows all four parts ended.
 
@@ -132,9 +132,9 @@ Gate: Citizen on a badge ([CTF09, CTF10](ctf-citizen.md#what-still-needs-a-badge
 
 ### 8. Radio bench run (permitted place only)
 
-**First, before anything is copied:** **Settings**, **Boot apps**, both slots `None`, save. The bench worker starts an access point as soon as it starts. In a boot slot it would go on the air at the restart after the eject, before the capture runs, and at every boot after.
+**First, before anything is copied:** **Settings**, **Boot apps**, both slots `none`, save. The bench worker starts an access point as soon as it starts. In a boot slot it would go on the air at the restart after the eject, before the capture runs, and at every boot after.
 
-Do: the whole [H02 run](ctf-radio.md#h02-the-bench-run), in one session with its capture running. Start the capture before you launch the worker. H02 step 4 ("then with one") and step 12 use a saved Wi-Fi network. [Install and play](ctf-install.md) warns against one on this image, since no saved network path has run on a badge. Leave both parts out, and write them down as not run, unless you decide to try them. Step 9 below is its part with separate equipment. It uses its own small worker in place of `apps/ctf`. Keep a copy of your settings file. Do not flash another image at H02's end: stay on the CTF image. Afterwards remove the bench folder, copy `ctf` from `ctf-drive`, then your `settings.json` over its example. Check that the launcher shows **CTF Controls** again (not the bench worker) before any boot slot is set. Start from [retry on a badge](ctf-radio.md#retry-on-a-badge) if the start fails.
+Do: the whole [H02 run](ctf-radio.md#h02-the-bench-run), in one session with its capture running. Start the capture before you launch the worker. H02 step 4 ("then with one") and steps 12 and 14 use a saved Wi-Fi network. [Install and play](ctf-install.md) warns against one on this image, since no saved network path has run on a badge. Leave these out, and record them as not run, unless you decide to try them. Step 9 below is its part with separate equipment: measure the power before the clean-up described here. It uses its own small worker in place of `apps/ctf`. Keep a copy of your settings file. Do not flash another image at H02's end: stay on the CTF image. Afterwards remove the bench folder, copy `ctf` from `ctf-drive`, then your `settings.json` over its example. Check that the launcher shows **CTF Controls** again (not the bench worker) before any boot slot is set. Start from [retry on a badge](ctf-radio.md#retry-on-a-badge) if the start fails.
 
 See: `event=state mode=2 phase=2` and `event=up address=192.168.4.1 channel=9 max_clients=4`. No beacon before a start and none after each end.
 
@@ -152,7 +152,7 @@ Gate: H02, [CTF12](ctf-radio.md#the-list-of-ctf11) and [CTF26](ctf-radio.md#retr
 
 ### 9. Check the radio with separate equipment
 
-**Needs equipment the badge does not have.** Do: in the same session, H02 steps 3, 4, 6 and 13: capture every channel, and measure the power.
+**Needs equipment the badge does not have.** Do: in the same session, before the clean-up of step 8, H02 steps 3, 4, 6 and 13: capture every channel, and measure the power.
 
 See: channel 9 and 20 MHz only, beacons at 12 Mbit/s, no frame below 12 Mbit/s, beacon interval 102.4 ms, CCMP and PSK, at most 6 dBm. Also the channels that you may use at the venue.
 
@@ -277,16 +277,16 @@ Gate: [Controls](ctf-controls.md#open-badge-evidence), [CTF08](ctf-interfaces.md
 
 ### 15. Restart in the middle of a game, then phone mode
 
-**Restart.** Start the game again (the worker still runs after step 14), join both phones with the new key, solve a round, note the points, press RESET. See: no network after the restart, nothing starts by itself, scores stay. With the boot slots at `None` no worker runs after the restart: press B, then A on CTF Controls, and start the game (A, then UP). The key is new, so each phone forgets the old network and joins with the new code. The player joins with the same nickname and sees the points. Sessions and unsaved answers are gone. Write the recovery time.
+**Restart.** Start the game again (the worker still runs after step 14), join both phones with the new key, solve a round, note the points, press RESET. See: no network after the restart, nothing starts by itself, scores stay. With the boot slots at `none` no worker runs after the restart: press B, then A on CTF Controls, and start the game (A, then UP). The key is new, so each phone forgets the old network and joins with the new code. The player joins with the same nickname and sees the points. Sessions and unsaved answers are gone. Write the recovery time.
 
 **Phone mode** uses no radio. Host `index.html`, `rounds.js`, `page.js` and `style.css` from `apps/ctf/www` at an `https://` address that ends in `/` ([hosting](ctf-page.md#hosting)).
 
 1. **Stop CTF** first: B in Controls, then A. **Change settings** shows only with no game.
 2. In **USB disk mode**, set `site` to your address in `apps/ctf/settings.json`. Keep the season; the [phone example](ctf-phone.example.json) shows the fields. Eject. The badge restarts and starts nothing.
-3. Press B, then A on CTF Controls. **Change settings**, **Mode** to `phone`, B to save. **Start game**, A.
-4. Press HOME. In Citizen: B, **Capture the flag**, the player's name, a round. Scan the code with a phone and solve it there. On the badge press B and enter the six buttons. The badge asks `IS IT THE PHONE'S CODE?`: press B to send it. This is the award with a scan.
+3. Press B, then A on CTF Controls. **Change settings**, **Mode** to `phone`, B to save, C to leave. **Start game**, A.
+4. Press HOME. In Citizen: B, **Capture the flag**, **NEW PLAYER**, B, **WRITE A NAME**, type the same nickname, then a round not yet solved. After **Stop CTF** Citizen lists no name. Scan the code with a phone and solve it there. On the badge press B and enter the six buttons. The badge asks `IS IT THE PHONE'S CODE?`: press B to send it. This is the award with a scan.
 
-See: Controls shows the site address. Citizen shows a QR code with the site and `#lease.SEED`. The phone page shows the six buttons, the badge says `SOLVED`, and the leaderboard has the points. The three live rounds are not available. A code from another round or seed gives nothing. With the placeholder site, **Start game** is refused and Controls says that phone mode needs a real site address.
+See: Controls shows the site address. Citizen shows a QR code with the site and the round's `#name.SEED`. The phone page shows the six buttons, the badge says `SOLVED`, and the leaderboard has the points. The three live rounds are not available. A code from another round or seed gives nothing. With the placeholder site, **Start game** is refused and Controls says that phone mode needs a real site address.
 
 Write: the site, the two phones, whether the code scans from the panel, and whether 15 seconds between presses are enough.
 
@@ -294,7 +294,7 @@ Gate: [CTF29](ctf-interfaces.md#tasks), [phone page](ctf-page.md#what-needs-a-re
 
 ### 16. One hour: battery and heat
 
-Do: stop the phone game (press HOME, open CTF Controls with A, then B and A). Press HOME, B and A on CTF Controls, set **Mode** back to `hotspot` in **Change settings** and save. Charge the badge. Unplug the cable. Start a hotspot game. Keep two phones connected and play now and then, with Citizen in front. Every 10 minutes read **Settings**, **Power** and feel the case, or measure it with a contact thermometer.
+Do: stop the phone game (press HOME, open CTF Controls with A, then B and A). Press HOME, B and A on CTF Controls, set **Mode** back to `hotspot` in **Change settings** and save, then C. Charge the badge. Unplug the cable. Start a hotspot game. The key is new, so both phones forget the old network and join with the new code. Keep two phones connected and play now and then, with Citizen in front. Every 10 minutes read **Settings**, **Power** and feel the case, or measure it with a contact thermometer.
 
 See: the hotspot and both phones stay. The badge answers. The Power page reads millivolts and a rough percentage, which are not a runtime estimate. There is no temperature reading in ZenibaOS.
 
@@ -304,7 +304,7 @@ Gate: battery drain and heat ([exit criteria](ctf.md#implementation-order-and-ex
 
 ### 17. Go back to V1
 
-Do: **Stop CTF**. Check that both **Boot apps** slots are `None`. **V1 still has the boot fault of step 6**, so a CTF worker and Citizen at boot can freeze it. Then follow [Go back to V1](ctf-install.md#go-back-to-v1).
+Do: **Stop CTF**. Check that both **Boot apps** slots are `none`. **V1 still has the boot fault of step 6**, so a CTF worker and Citizen at boot can freeze it. Then follow [Go back to V1](ctf-install.md#go-back-to-v1).
 
 See: V1 starts, your files are there, saved networks work after the renaming. **Format settings volume** is not needed.
 

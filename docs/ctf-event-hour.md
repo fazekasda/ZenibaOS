@@ -7,8 +7,8 @@ A short list for the wearer. The full run is in [the rehearsal guide](ctf-rehear
 1. Battery charged. Cable and a power bank with you.
 2. `apps/ctf/settings.json`: the event `season`, `mode`, `channel` and, for phone mode, your real `site`. It must not be a rehearsal season.
 3. Season: a new one, or **Reset season** if it has old test scores.
-4. **Settings**, **Boot apps**: as tested in [step 6](ctf-rehearsal.md#6-boot-with-citizen-and-the-ctf-worker), or `None`.
-5. Restart. With the slots of step 6, Citizen's name card shows; with `None`, the launcher does. CTF Controls (launcher, B then A) has no row that is not ready.
+4. **Settings**, **Boot apps**: as tested in [step 6](ctf-rehearsal.md#6-boot-with-citizen-and-the-ctf-worker), or `none`.
+5. Restart. With the slots of step 6, Citizen's name card shows; with `none`, the launcher does. CTF Controls has no row that is not ready: in the launcher press A with the slots of step 6, since the worker runs already, or B then A with `none`.
 6. Messages: PIN set, and `on` only if you want them.
 7. Hotspot: **Start game**, A, UP. Join with one phone, open the page, **Stop CTF**. Press HOME, B and A on CTF Controls and start again. Phones must forget the old network, since the key is new.
 8. Phone mode: **Start game**, A. Open one round in Citizen and scan its code with a phone on mobile data.
@@ -19,7 +19,7 @@ A short list for the wearer. The full run is in [the rehearsal guide](ctf-rehear
 
 | What you see | Do |
 | --- | --- |
-| Badge frozen, buttons dead | Press RESET. If it freezes again at boot, hold C while it starts, then set both boot slots to `None`. |
+| Badge frozen, buttons dead | Press RESET. If it freezes again at boot, hold C while it starts, then set both boot slots to `none`. |
 | `The worker does not answer` | Press HOME, then B and A on CTF Controls. Or stop `WK` in **Processes**, then press B and A again. |
 | Row `Settings` or state `invalid` | Read the field and reason. Fix `settings.json` over USB ([reasons](ctf-settings.md#when-the-file-is-refused)). |
 | `cannot read the scores` | Try **Start game** again, or take the next season |
@@ -38,7 +38,7 @@ It needs a real site with the phone page, checked before the event ([step 15](ct
 
 1. **Stop CTF**, then A. See the hotspot ended. If not, switch off and on.
 2. Press HOME, B and A on CTF Controls.
-3. **Change settings**, **Mode** to `phone`, B to save.
+3. **Change settings**, **Mode** to `phone`, B to save, C to leave.
 4. **Start game**. Citizen shows the invitation and each round's code.
 
 The live rounds `relay`, `ranges` and `zones` are not playable in phone mode. Without a real site, use `offline`: players take turns on the badge. Changing `season` is not needed. The points stay.
