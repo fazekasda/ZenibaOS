@@ -71,7 +71,8 @@ class UsbSerial:
         self.link = os.path.abspath(link)
         if os.path.lexists(self.link):
             if not (os.path.islink(self.link) and os.readlink(self.link).startswith("/dev/pts/")):
-                raise FileExistsError("%s exists and is not the link of an earlier run; remove it" % self.link)
+                raise FileExistsError("%s is taken and is not the link of an earlier run; "
+                                      "pick another --state name" % self.link)
             os.unlink(self.link)  # left over from a run that was killed
         self._sock, self._child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self._sock.setblocking(False)

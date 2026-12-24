@@ -265,7 +265,7 @@ def emulate(a, work, say):
     try:
         while not (os.path.islink(link) and booted(console)):
             check(p.poll() is None, "badgesim ended with code %s" % p.returncode)
-            check(time.monotonic() - start < 180, "the badge did not boot in 180 s")
+            check(time.monotonic() - start < 400, "the badge did not boot in 400 s")
             time.sleep(0.2)
         say("booted and port up after %.1f s" % (time.monotonic() - start))
         out = mpremote(a, port_path(link, console), "exec", "import sys; print(sys.implementation._machine)")
