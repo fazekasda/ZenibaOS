@@ -1,0 +1,66 @@
+//! The table of block kinds. It is all that the collector knows about them.
+
+/// What the payload of a block holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    /// Words without references.
+    Raw,
+    /// The exact length in bytes, then the bytes.
+    Bytes,
+    /// `prefix` raw words, then values.
+    Values { prefix: u32 },
+    /// Values of which only the first ones are written yet. The last payload
+    /// word holds their number until the last value takes its place.
+    Filling,
+}
+
+// Later tasks add their kinds here and nowhere else.
+macro_rules! kinds {
+    ($($(#[$doc:meta])* $name:ident = $code:literal => $layout:expr,)*) => {
+        /// The kind of a block, 7 bits of its header.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Kind {
+            $($(#[$doc])* $name = $code,)*
+        }
+
+        impl Kind {
+            pub(super) const fn from_code(code: u32) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$name),)*
+                    _ => None,
+                }
+            }
+
+            pub(super) const fn layout(self) -> Layout {
+                match self {
+                    $(Self::$name => $layout,)*
+                }
+            }
+        }
+
+        const _: () = {
+            $(assert!($code < 1 << 7);)*
+        };
+    };
+}
+
+kinds! {
+    Free = 0 => Layout::Raw,
+    Raw = 1 => Layout::Raw,
+    /// Payload of another object, such as the items of a list.
+    Values = 2 => Layout::Values { prefix: 0 },
+    Cell = 3 => Layout::Values { prefix: 0 },
+    Float = 4 => Layout::Raw,
+    Str = 5 => Layout::Bytes,
+    Bytes = 6 => Layout::Bytes,
+    BigInt = 7 => Layout::Raw,
+    /// Raw word: the length. Value: the block of items.
+    List = 8 => Layout::Values { prefix: 1 },
+    Tuple = 9 => Layout::Values { prefix: 0 },
+    /// Raw word: the length. Values: the blocks of the table.
+    Dict = 10 => Layout::Values { prefix: 1 },
+    /// A system object. The host hears of its death.
+    Handle = 11 => Layout::Raw,
+    /// A `Values` or `Tuple` block that is still being written.
+    Filling = 12 => Layout::Filling,
+}

@@ -1,0 +1,70 @@
+# How `zeniba-py` is built
+
+The rules that every part of the VM relies on. The [port plan](../../../docs/rust-port-plan.md#the-python-vm) says why. Change this page in the same pull request as the code.
+
+## Memory comes from the caller
+
+The crate is `no_std`, has no `unsafe` and uses no `alloc`. The owner of a VM lends it three slices for its whole life: the **arena** (`&mut [u32]`, PSRAM on the badge), the **value stack** (`&mut [Value]`) and the **frame table** (`&mut [Frame]`), both SRAM on the badge. Ending a process means: release its handles, drop the VM, reuse the slices.
+
+## Values
+
+A `Value` is one `u32` on every target, also on a 64-bit computer.
+
+| Low bits | Meaning |
+| --- | --- |
+| `...1` | Small integer, 31 bits, signed |
+| `..00` | Reference: word offset of a block in the arena, shifted left by 2. Offset 0 is never a block, so the word 0 is `NULL`: an unset local, an empty slot |
+| `..10` | Immediate: 3 more bits for the class, then a 27-bit index. The classes are constants (`None`, `False`, `True`, `Ellipsis`, `NotImplemented`, the empty tuple), static names, and static objects such as built-in types, functions and modules |
+
+`NULL` never reaches Python code. Floats are 32-bit and live in a block. Identity (`is`) is equality of the word, except where MicroPython's rules say otherwise.
+
+## Blocks
+
+Every block starts with two header words.
+
+| Word | Contents |
+| --- | --- |
+| 0 | Size in words including the header (21 bits), kind (7 bits), colour (2 bits), two flags for the kind's own use |
+| 1 | Link. The collector's list of blocks to scan while it runs, the free list's next block in a free block, 0 otherwise |
+
+The one exception is a gap of one word, left when a split or a shrink has a single word over. It is a free block with word 0 only, on no list, until a sweep merges it. So a block is always exactly as large as was asked for, and a tuple's length is its payload's.
+
+An arena therefore holds at most 2^21 words, 8 MB, and at least 1024 words.
+
+The arena starts with two tables: the heads of the free lists, and a bitmap with one bit for each word of the arena, set where a block starts. No block is at offset 0 because the tables are there. Every use of a reference checks that it is in range, that a block starts there and that the block is not free. A header alone could not tell, because payload words can look like one. The bitmap costs a 32nd of the arena. A block's payload starts with a fixed number of raw words that depends on its kind. The rest is `Value`s, or raw bytes for a kind without references. One table gives this for each kind, and the collector uses nothing else. `str` and `bytes` blocks keep their exact length in bytes in their first raw word. A growing object (list, dict, bytearray) is a small fixed block that refers to a payload block, so its identity stays when it grows.
+
+A large block is not zeroed or copied in one piece. A raw block can be taken unzeroed and written in pieces; what it held before can come from an earlier process, so it is written in full before Python sees it. A large `Values` or `Tuple` block is taken as kind `FILLING`, whose last payload word counts the values written so far. The collector scans only those, so what the block already holds stays alive while the rest is made. The last value takes the counter's place and the block gets its kind.
+
+## Allocation never collects
+
+This is the most important rule. `alloc` either returns a block or fails with `Fault::NoSpace`. It never starts a collection, so Rust code may hold `Value`s in local variables without registering them.
+
+- **Allocate first, change afterwards.** An operation makes all its allocations before its first visible change. If it returns `NoSpace`, nothing that Python can see has happened, apart from garbage.
+- **The VM collects and repeats.** On `NoSpace` the dispatch loop keeps the instruction pointer and the operands, runs a full collection, and runs the same step again. If it fails again, the VM raises `MemoryError`. That exception is a static object, so raising it needs no memory.
+- **All live values are in known places** between two steps: the value stack, the frames, the VM's own named registers, and what they reach.
+
+Free blocks lie in lists by size class (two levels, as in TLSF), so an allocation takes a bounded time. The sweep merges neighbours and rebuilds the lists. An operation may free a payload block that only it can know, such as the old storage of a list that grew, or give back the end of a block. Neither merges: the lists are singly linked, and the collection that follows a failed allocation merges everything.
+
+## Collection
+
+Mark and sweep, without moving anything. The process does not run between the start and the end of a collection, so no write barrier is needed, but the collector is a state machine and can pause: `gc_step(fuel)` returns "more" or "done". The list of blocks to scan runs through the link words and needs no memory and no recursion. A large block is scanned in pieces. The time is linear in the size of the arena. Allocating or freeing during a collection is `Corrupt`. A collection pauses once between marking and sweeping, so that weak references can be dropped.
+
+Two things are weak. The table of interned names drops names that nothing refers to. A block that stands for a system object (a handle) is reported to the host when it dies, so that a forgotten file or socket is closed.
+
+## Steps and fuel
+
+There is no clock in this crate. The caller gives the VM **fuel**. Each instruction costs 1, and work inside an operation costs 1 for about every 16 words or 64 bytes it touches. `Vm::run(fuel)` returns when the fuel is used up, when the process waits for a result from Rust, or when the program ends. The board chooses the amount so that a run takes at most 5 ms.
+
+- An operation whose size depends on data and may cost more than `STEP_FUEL` does not loop to the end. It gets a frame of its own, keeps its position there, and does one piece per step.
+- No Rust function of the crate calls the dispatch loop. A built-in that has to call Python returns "call this" from its step and gets the result in its next step.
+- No recursion in Rust over data that Python can nest. Printing, comparing, hashing, parsing and freeing nested objects keep an explicit stack in a frame, or have a fixed depth limit that raises an error.
+
+## Errors
+
+A step returns `Result<_, Fault>`. `Fault` is `NoSpace`, or `Raise` with the exception object already stored in the VM, or `Corrupt` for a broken invariant such as bad bytecode. `Corrupt` ends the process and not the badge. Nothing panics. Offsets read from the arena, from bytecode and from files are checked at each use.
+
+## Names
+
+A name is a static name (an immediate) or a block of kind `STR` with the flag "interned". Interning looks in the static table first and then in the arena's table, so equal names are always the same `Value`, and comparing names is one comparison. The first static names have MicroPython's numbers, because `.mpy` files refer to them by number.
+
+Dictionaries keep the order of insertion.
