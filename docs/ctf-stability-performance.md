@@ -15,8 +15,9 @@ The vendor's port of MicroPython gives the parser one block of SRAM, 80 KiB that
 | The same without the CTF | Citizen starts |
 | The same with both apps and without the shared block | Both apps start |
 | The finished image (UF2 `7ba66aff…`, with CTF26, CTF16 and CTF28) on the same files, PSRAM with the middle delay of 20, 24 December | Both apps start. No error in 16 simulated seconds, and Citizen draws its screen. |
+| The smoke check `tufty2350-sim-smoke-ctf` ([tools/sim](../tools/sim/README.md#the-ctf-image), task CTF32): the files of `ctf-drive`, PSRAM delay 20, 24 December | Both apps start, Citizen and CTF Controls show the worker's answers. With the shared block put back (`ctf-test-parse-arena`), Citizen and the worker both fail to start with an exception. |
 
-The emulator does not model the timing of the PSRAM exactly, so the delay is a guess. The last run used the older apps that were on the badge's drive. A boot on the badge has to confirm the fix. V1 loads apps on both cores in the same way and has the same block. Its image is pinned and was not changed.
+The emulator does not model the timing of the PSRAM exactly, so the delay is a guess. The run of the finished image used the older apps that were on the badge's drive. A boot on the badge has to confirm the fix. V1 loads apps on both cores in the same way and has the same block. Its image is pinned and was not changed.
 
 Task CTF30 removed the shared block from the native images. Loading an app now takes its parse trees from the Python heap in PSRAM, which is slower. Nobody has measured by how much.
 

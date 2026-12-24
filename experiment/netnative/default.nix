@@ -1104,6 +1104,19 @@ CMAKE
     };
   });
 
+  # ---- TEST ONLY: the CTF image with the parser's arena back ------------------
+
+  # The CTF image without ctf30-parse-arena.patch. It shows that the emulator's
+  # smoke check catches the boot freeze (tools/sim/README.md). Nothing depends
+  # on it, and CI does not build it.
+  ctfArenaImage = ctfImage.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-ctf-test-parse-arena";
+    postUnpack = old.postUnpack + ''
+
+      patch -R -s -p1 --fuzz=0 -d micropython < ${./patches/ctf30-parse-arena.patch}
+    '';
+  });
+
   # ---- TEST ONLY: a network shutdown that never returns ----------------------
 
   # The bench uses this image to prove that the watchdog cover of the network
@@ -5725,6 +5738,7 @@ in
     image
     fullImage
     ctfImage
+    ctfArenaImage
     stuckShutdownImage
     panicTestImage
     fullCheck

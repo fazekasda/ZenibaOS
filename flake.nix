@@ -180,11 +180,12 @@
           };
           # Task E05. Boots the images in the emulator.
           simSmoke = import ./tools/sim/smoke.nix {
-            inherit pkgs candidate;
+            inherit pkgs candidate ctf;
             inherit (launcher) port;
             images = {
               v1-candidate = candidate.image;
               netnative = netnative.image;
+              ctf = netnative.ctfImage;
             };
           };
         in
@@ -282,6 +283,9 @@
         keyboard-preview = project.${system}.setup.preview;
         # Task E01. The emulator. No firmware derivation depends on it.
         sim = (import ./tools/sim { inherit (project.${system}) pkgs; }).package;
+        # TEST ONLY. The CTF image with the parser's arena back, for the
+        # emulator's smoke check to fail on. No check or CI group builds it.
+        ctf-test-parse-arena = project.${system}.netnative.ctfArenaImage;
         # Task E05. The smoke check's runs outside the build.
         sim-smoke = project.${system}.simSmoke.app;
         # Every check, in the two groups CI builds and stores. See ci/default.nix.

@@ -144,7 +144,7 @@ class Runs(unittest.TestCase):
         board = os.path.join(self.dir, "board.yaml")
         with open(board, "w") as f:
             f.write("boards:\n  - id: tufty\n")
-        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None)
+        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None, psram_latency=0)
         self.screens = {name: PICTURE for name in ("launcher", "clock-unset", "launcher-home", "recovery")}
 
     def failures(self, **plan):
@@ -223,6 +223,23 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.failures(), [])
         with open(target) as f:
             self.assertEqual(f.read(), "mine")
+
+
+class Ctf(unittest.TestCase):
+    def test_any_frame_of_a_moving_screen_matches(self):
+        other = [c ^ 1 for c in PICTURE]
+        screens = {"name": other, "name.1": PICTURE}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "p.png")
+            png(path, PICTURE, filters=(0,))
+            self.assertIsNone(smoke.compare("name", screens, path))
+            self.assertIn("differs", smoke.compare("name", {"name": other}, path))
+
+    def test_only_our_interrupt_is_no_failure(self):
+        interrupt = "Traceback (most recent call last):\n  File \"main.py\", line 1\nKeyboardInterrupt: \n"
+        self.assertNotIn("Traceback", smoke.INTERRUPTED.sub("", interrupt, count=1))
+        error = "Traceback (most recent call last):\n  File \"main.py\", line 1\nNameError: x\n"
+        self.assertIn("Traceback", smoke.INTERRUPTED.sub("", error + interrupt, count=1))
 
 
 class Runner(unittest.TestCase):

@@ -3,11 +3,16 @@
 """Boots one firmware image in the emulator, presses buttons and checks the
 screen (emulator task E05). See README.md, "Smoke check".
 
-Three emulator runs on one flash file:
+Emulator runs on one flash file. For v1-candidate and netnative:
 
   first     fresh flash: launcher, open the clock, HOME, save a setting
   second    the setting is read back and nothing is formatted
   recovery  C held at reset: the recovery screen, the setting is still there
+
+For ctf, with Citizen and the CTF app on the drive and a PSRAM delay:
+
+  save      fresh flash: save citizen and ctf in the boot slots
+  boot      both start; Citizen asks the CTF worker; CTF Controls
 
 The expected screens are PPM files that replay.c drew from our own draw calls
 (smoke_screens.py). Screens are compared pixel by pixel in RGB565, with no
@@ -34,7 +39,10 @@ CLOCK_HZ = 150_000_000
 # ends early. A good first run is done after 5.3 s, the others after 2 s.
 CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
 PIXEL_LIMIT = "4s"
-RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6}
+RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6, "save": 12, "boot": 60}
+RUNS = {"ctf": ("save", "boot")}  # the other images: first, second, recovery
+# The CTF image parses in PSRAM, so it waits longer.
+LIMITS = {"boot": "20s"}
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
@@ -165,12 +173,16 @@ class Script:
         self.at.append(waiting_for)
 
     def console(self, text):
-        self.add("wait_console", {"text": text, "timeout": CONSOLE_LIMIT})
+        self.add("wait_console", {"text": text, "timeout": LIMITS.get(self.run, CONSOLE_LIMIT)})
 
     def screen(self, name):
         picture = self.screens[name]
-        for x, y, c in wait_points(self.last, picture):
-            self.add("wait_pixel", {"x": x, "y": y, "color": hex888(c), "tolerance": 0, "timeout": PIXEL_LIMIT}, name)
+        # Of a moving screen, wait for pixels that every frame has.
+        frames = variants(self.screens, name)
+        stable = [c if all(f[i] == c for f in frames) else self.last[i] for i, c in enumerate(picture)]
+        for x, y, c in wait_points(self.last, stable):
+            self.add("wait_pixel", {"x": x, "y": y, "color": hex888(c), "tolerance": 0,
+                                    "timeout": LIMITS.get(self.run, PIXEL_LIMIT)}, name)
         self.add("wait", SETTLE, name)
         path = os.path.join(self.keep, "%s-%d-%s.png" % (self.run, len(self.shots), name))
         self.add("screenshot", path, name)
@@ -188,6 +200,11 @@ class Script:
         for line in lines + ("print('smoke-' + 'done')",):
             self.add("console", line + "\r")
             self.add("wait", "200ms")
+
+
+def variants(screens, name):
+    """The frames of a screen: name, and name.1, name.2 and so on."""
+    return [screens[name]] + [screens[k] for k in sorted(screens) if k.startswith(name + ".")]
 
 
 def build_script(run, screens, keep):
@@ -209,6 +226,35 @@ def build_script(run, screens, keep):
         # starts no saved app.
         s.repl(storage, "print('private', t.private_state())", "print('marker', open('/smoke.txt').read())",
                "print('saved', s.save(None, 'smoke-worker'))")
+    elif run == "save":
+        s.console("launcher: 2 packages")
+        s.repl(storage, "print('private', t.private_state())", "print('saved', s.save('citizen', 'ctf'))")
+    elif run == "boot":
+        # Both apps are compiled here, one on each core.
+        s.console("worker CTF Controls spawned")
+        s.console("foreground Model Citizens launched")
+        # The worker has compiled its modules and has its store.
+        s.console("ctfstore: zeniba_ctfstore handed")
+        s.screen("name")
+        s.button("b")
+        s.screen("games")
+        s.button("up")
+        s.add("wait", "1s")
+        s.button("up")
+        s.screen("games-ctf")
+        s.button("b")
+        s.screen("ctf-off")  # the worker's answer: no game yet
+        s.button("home")
+        s.add("wait", "2s")
+        s.button("down")
+        s.screen("launcher-controls")  # CTF Controls is selected
+        s.button("a")
+        s.screen("controls")
+        s.button("up")
+        s.add("wait", "1s")
+        s.button("up")
+        s.screen("controls-rounds")  # "Rounds ok 6 of 6", from the worker
+        s.repl("print('still here')")
     else:
         s.add("press", "c")
         s.console("recovery gesture (C held)")
@@ -227,12 +273,18 @@ def build_script(run, screens, keep):
 # unlisted one fails too, so that dropping it later is noticed.
 _PAGES = ("procman", "prefs", "files", "power", "display", "wifi_page", "power_page", "time_page", "profile",
           "system")
-EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES}
+EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES, "ctf": _PAGES + ("ctfstore", "mailbox")}
 
 
 def expected(image, run):
     """What the firmware must have printed in this run."""
     attached = ["extension zeniba_%s attached" % n for n in EXTENSIONS[image]]
+    if run == "save":
+        return attached + ["boot selection foreground=None worker=None (default, no saved selection)",
+                           "private ('formatted', 'partition was erased')", "saved {"]
+    if run == "boot":
+        return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
+                           "worker CTF Controls spawned", "foreground Model Citizens launched", "still here"]
     return {
         "first": attached + ["boot selection foreground=None worker=None (default, no saved selection)",
                              "private ('formatted', 'partition was erased')", "saved {"],
@@ -244,6 +296,10 @@ def expected(image, run):
 
 # What no run may print.
 FORBIDDEN = ["failed to import", "attach() raised"]
+# Nor may a run of the CTF image print these: an app or the worker failed.
+FORBIDDEN_CTF = ["failed to start", "Traceback", "MemoryError"]
+# What our own Ctrl-C prints, if the shell was in a call when it came.
+INTERRUPTED = re.compile(r"^Traceback \(most recent call last\):\n(  .*\n)*KeyboardInterrupt:.*$", re.M)
 
 
 # The first line of a crash report of the emulator, a Go program. It can follow
@@ -277,6 +333,8 @@ def compare(name, screens, png):
     if not regular(png):
         return "screen %s: the emulator wrote no picture" % name
     found = read_png(png)
+    if any(difference(f, found) is None for f in variants(screens, name)):
+        return None
     d = difference(screens[name], found)
     if d is None:
         return None
@@ -310,6 +368,11 @@ def emulate(a, run, flash, screens, keep):
             os.remove(path)
     with open(a.board) as f:
         text = f.read().rstrip("\n")
+    if a.psram_latency and run != "save":
+        plain = "psram: { size_mb: 8, cs: 8 }"
+        if plain not in text:
+            raise ValueError("%s: no line %r to add the PSRAM delay to" % (a.board, plain))
+        text = text.replace(plain, "psram: { size_mb: 8, cs: 8, latency: %d }" % a.psram_latency)
     with open(board, "x") as f:
         # JSON is YAML. The scenario belongs to the last board in the file.
         f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
@@ -353,6 +416,9 @@ def emulate(a, run, flash, screens, keep):
     failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"
                  " tools/sim/smoke.py" % n for n in sorted(attached - listed)]
     failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
+    if a.name == "ctf":
+        rest = INTERRUPTED.sub("", log, count=1)
+        failures += ["the console shows %r" % t for t in FORBIDDEN_CTF if t in rest]
     return [f for f in failures if f], log, wall, virtual
 
 
@@ -385,6 +451,7 @@ def main(argv=None):
     p.add_argument("--uf2", required=True)
     p.add_argument("--apps", required=True)
     p.add_argument("--layout", required=True)
+    p.add_argument("--psram-latency", type=int, default=0, help="delay of the PSRAM, a board setting of the emulator")
     p.add_argument("--screens", required=True, help="folder with the expected .ppm files")
     p.add_argument("--reproduce", required=True, help="command that runs this again, for the failure text")
     p.add_argument("--report", help="folder for report.txt and the console logs")
@@ -397,10 +464,11 @@ def main(argv=None):
     start = time.monotonic()
     screens = {f[:-4]: read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens) if f.endswith(".ppm")}
     if a.fault == "wrong-reference":
-        # A few pixels of the clock screen, away from the points waited for.
-        screens["clock-unset"] = list(screens["clock-unset"])
+        # A few pixels of one screen, away from the points waited for.
+        wrong = "clock-unset" if "clock-unset" in screens else "controls"
+        screens[wrong] = list(screens[wrong])
         for y in range(2, 6):
-            screens["clock-unset"][y * WIDTH + 300:y * WIDTH + 304] = [0xF800] * 4
+            screens[wrong][y * WIDTH + 300:y * WIDTH + 304] = [0xF800] * 4
     keep = keep_folder(a.keep)
     if a.report:
         os.makedirs(a.report, exist_ok=True)
@@ -423,8 +491,9 @@ def main(argv=None):
     report = ["tufty2350-sim-smoke: %s" % a.name]
     failed = False
     fresh()
-    for run in ("first", "second", "recovery"):
-        if run == "second" and a.fault == "fresh-second-boot":
+    runs = RUNS.get(a.name, ("first", "second", "recovery"))
+    for run in runs:
+        if run == runs[1] and a.fault == "fresh-second-boot":
             fresh()
         failures, log, wall, virtual = emulate(a, run, flash, screens, keep)
         line = "%-8s %s  wall %.1f s, virtual %s" % (
