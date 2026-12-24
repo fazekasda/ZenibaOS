@@ -2,7 +2,7 @@
 
 This plan adds an emulated Tufty 2350 to the project. It runs the unmodified firmware image on Linux with its memory, flash, screen, buttons and USB port. The base is [rp2350sim](https://github.com/akhenakh/rp2350sim), as [the research](emulator-research.md) recommended. The plan was written on 23 December 2026 against commit `7efbbe95` and checked again the same day against `3a835962`, see [what moved](#what-moved-since-the-first-version).
 
-Phase 0 started on 23 December 2026. It ends at the gate after E05. Nothing has been reported to the rp2350sim author.
+Phase 0 ran from 23 to 24 December 2026. E01 to E05 are merged, and the [gate](#phase-0-the-real-image-in-ci) was passed. Phase 1 has started with E06, E07 and E09. Nothing has been reported to the rp2350sim author.
 
 ## Goal
 
@@ -90,6 +90,8 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 
 **Gate.** Stop after E05 and decide. Continue if the check is stable and the patches stay below about 1,000 lines. Otherwise compare again with rp2350js and QEMU. Even if the plan ends here, CI boots the real image on every pull request.
 
+**Gate result, 24 December 2026.** The smoke check is stable: three passes in a row on fresh runners, about 44 to 65 s for the two checks. The patches were 1,902 lines against the limit of about 1,000. Of these, 394 were added emulator code and 681 added tests. The rest is patch context and headers. The maintainer decided to stay with rp2350sim and to start phase 1 with E06, E07 and E09. E08 and phase 2 wait until those three are in use.
+
 ### Phase 1: a tool for daily work
 
 | Task | Size | Work | Done when |
@@ -97,7 +99,12 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 | E06 | S | Add `nix run .#sim`. Options: `--image`, `--apps`, `--fresh`, `--state`. The state folder is outside the checkout by default. | A new developer reaches the launcher with one command from the README. |
 | E07 | M | Offer USB serial as a pseudo-terminal together with the board file. Slow the badge down when the reader is slow, and never drop output. Reconnect after a badge reset. | `mpremote exec` and `cp` work. `hwbench` runs an automated step with `--device`. A 1 MB transfer matches in both directions. |
 | E08 | M | Show the window and map keys to the six buttons. First build rp2350sim's own desktop program with our board and test it for an hour. Write a small window only if that does not fit. | A person can open an app, go Home and hold C at reset using only the keyboard. |
-| E09 | M | Close the gaps: `VMAXNM` and `VMINNM`, system clock from the PLL, and one time axis over resets. | No float instruction in our images halts the emulator. A script can wait across a restart. |
+| E09 | M | Close the gaps: `VMAXNM` and `VMINNM`, a system clock of 250 MHz, as on the badge (now 150 MHz), and one time axis over resets. | No float instruction in our images halts the emulator. A script can wait across a restart. |
+| E17 | L | Make the emulator itself faster. Profile the V1 image first (boot, launcher after HOME, busy Python code) and fix the largest costs. Work to a fixed time limit. | After HOME the V1 launcher runs at 0.8 of real time or better on the i7-12700H, with the clock chosen in E09. If that is out of reach, the report shows where the time goes. Cycle counts, screenshots and flash files are the same as before the change. |
+
+**System clock.** Two ways are compared in E09: a fixed 250 MHz, or a clock that follows the chip's PLL registers. Either one makes the emulated chip faster, not the emulator. Busy code then costs up to 1.67 times more computer time per virtual second. The choice follows after both are measured.
+
+At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is planned and not started.
 
 ### Phase 2: USB disk
 
@@ -138,10 +145,11 @@ An emulator pass finds regressions early. It does not replace the recorded badge
 | E02, E03 | E01 |
 | E05 | E02, E03, E04 |
 | E06, E07, E09 | E05 and the gate |
-| E08 | E06 |
+| E08 | E06, E07 and E09 in use |
 | E10, E11, E12 | E07, one after the other |
 | E13 | E05 and the gate for the first steps, E12 for the disk steps |
 | E14, E15, E16 | E09 |
+| E17 | E09 |
 
 E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 change `flake.nix` by a few lines each, so conflicts with the kernel work stay small.
 
@@ -157,10 +165,10 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 
 ## Decisions
 
-1. **When to start.** Decided on 23 December 2026: phase 0 starts now and stops at the gate.
-2. **Patches here first, fork at phase 2.** Decided for phase 0. The fork would be public, so it needs the maintainer's approval at that point.
-3. **Upstream.** Open. The suggestion is to offer the five fixes to the author after E01, when they have tests. They are plain bugs and not specific to our badge.
-4. **USB disk.** Open. Phase 2 is the most expensive part. If serial access and `mkflash.py` turn out to be enough, skip it.
+1. **When to start.** Decided on 23 December 2026: phase 0 starts now and stops at the gate. Decided on 24 December 2026, after the gate: stay with rp2350sim and start phase 1 with E06, E07 and E09.
+2. **Patches here first, fork at phase 2.** The patches stay in this repository through phase 1. The fork would be public, so it needs the maintainer's approval at that point.
+3. **Upstream.** Decided on 24 December 2026: no contact with the rp2350sim author yet, and no upstream patches for now.
+4. **USB disk.** Open, and phase 2 waits until E06, E07 and E09 are in use. Phase 2 is the most expensive part. If serial access and `mkflash.py` turn out to be enough, skip it.
 
 ## Not planned
 

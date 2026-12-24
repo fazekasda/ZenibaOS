@@ -7,11 +7,69 @@ of which fixes or adds something the firmware depends on and has a test. One of
 them calculates PWM counters, so that the backlight PWM no longer stops the
 emulator from skipping idle time. No firmware image depends on the emulator.
 
+## Run a badge
+
+```bash
+nix run .#sim
+```
+
+This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C. You need
+Nix, with the `nix-command` and `flakes` features enabled, and a Linux user
+namespace. Nothing else. The first run builds the image
+and the emulator, which takes long. The badge's console appears in the
+terminal. There is no window yet (task E08): open `screen.png` in the state
+folder, whose path the command prints. It is rewritten up to once a second.
+No input reaches the badge yet, so the launcher cannot be operated by hand.
+
+```bash
+nix run .#sim -- --image ctf           # v1-candidate (default), netnative, ctf
+nix run .#sim -- --image my.uf2        # any UF2 of this flash layout
+nix run .#sim -- --apps ./myapps       # apps folder for a new public volume
+nix run .#sim -- --state ~/badge2      # another badge
+nix run .#sim -- --fresh               # new flash file; the badge's data is lost
+```
+
+- **State.** The default folder is `~/.local/state/zenibaos-sim/IMAGE`, under
+  `XDG_STATE_HOME` if set, and `uf2-NAME` for a file. It holds `flash.bin`,
+  `screen.png`, `console.log` (the last run) and `state.json`. It contains the
+  firmware: do not publish it.
+- **Saving.** The flash file is written at Ctrl-C, SIGTERM, a closed terminal
+  and a badge reset. If the program is killed with SIGKILL or the computer goes
+  down, what the badge saved since then is lost. The file is never half
+  written.
+- **Apps.** By default `apps/clock` and `apps/minutely`, and for `ctf` the files
+  of `.#ctf-drive`. They go into a new flash file only.
+- **Another image** on the same state: the new firmware and recovery
+  partitions are written into the flash file, and both volumes are kept.
+- **Other apps** named with `--apps`: the command stops and names `--fresh`.
+  If only the default apps changed, it says so and keeps the state.
+- **Folders.** `--state` takes a new, empty or state folder, and never your home
+  folder or one above it, because the emulator can write all of it.
+- **Output.** On a terminal, control characters of the console are left out.
+  `console.log` keeps every byte.
+- **A failed save** is reported, and the command ends with an error.
+- **Speed.** The emulated clock never runs ahead of yours. It can fall behind,
+  mostly during a boot.
+
+The emulator is third-party code. It runs in the same sandbox as the
+[smoke check](#smoke-check): no network, and of your files only `/nix/store`,
+read-only, and the state folder. A UF2 of yours is read outside the sandbox.
+
+## The emulator itself
+
+`nix run .#sim` is the command above. `nix build .#sim` builds the emulator
+alone:
+
 ```bash
 nix build .#sim                        # result/bin/rp2350sim
 nix build .#checks.x86_64-linux.sim-tests
 cat result/test-log.txt
 ```
+
+Three flags serve `nix run .#sim` and are off by default: `-realtime`,
+`-stop-on-signal` and `-lcd-png-every`. In such a run, flash and the picture are
+written to a temporary file and renamed, and a failed last save of the flash
+file ends with code 7.
 
 ## Tufty 2350 board
 
