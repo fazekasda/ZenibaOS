@@ -11,6 +11,7 @@ cortex-m.workspace = true
 cortex-m-rt.workspace = true
 embassy-executor.workspace = true
 embassy-rp.workspace = true
+zeniba-board = { path = "../zeniba-board" }
 
 [[bin]]
 name = "zeniba-image"
