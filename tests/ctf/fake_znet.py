@@ -247,8 +247,16 @@ class Endpoint:
         self._open()
         if len(data) > DATAGRAM:
             raise ValueError("at most 512 bytes")
-        address, port = to
-        if not _inside(address) or not 0 < port <= 0xffff:
+        if type(to) not in (tuple, list):
+            raise TypeError("to")
+        address, port = to  # ValueError for another length
+        if type(address) is bytes:
+            address = str(address, "utf-8")
+        if type(address) is not str:
+            raise TypeError("address")
+        if type(port) is not int:
+            raise TypeError("port")
+        if not _inside(address) or address == "192.168.4.1" or not 0 < port <= 0xffff:
             raise OSError(EINVAL)
         if len(self._net.outgoing) >= OUT:
             return False
@@ -425,11 +433,12 @@ class Net:
             raise OSError(EPERM)
         if self.mode != self.MODE_HOTSPOT or self.phase != self.PHASE_UP:
             raise OSError(ENODEV)
-        # The mDNS responder has 5353.
-        if port == 5353 or any(e._port == port for e in self.endpoints):
+        if any(e._port == port for e in self.endpoints):
             raise OSError(EADDRINUSE)
         if len(self.endpoints) >= ENDPOINTS:
             raise OSError(ENOMEM)
+        if port == 5353:  # the mDNS responder's
+            raise OSError(EADDRINUSE)
         e = Endpoint(self, port)
         self.endpoints.append(e)
         return e

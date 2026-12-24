@@ -16,9 +16,13 @@
 //             watch. A signal is made only for a queued datagram, and a queue
 //             has room again only after the owner took one, so a flood makes
 //             no more of them than the owner reads.
-//   recvfrom  copies one datagram out of the ring, on either core.
-//   sendto    copies into the queue. znu_step() sends it.
-//   close     marks the place. znu_step() removes the PCB.
+//   recvfrom  copies one datagram out of the ring, on either core, and takes
+//             it off the ring once the result is made.
+//   sendto    takes an entry of the queue and fills it. znu_step() sends what
+//             was queued before it began.
+//   close     marks the place. znu_step() sends what was queued before, then
+//             removes the PCB. What still waits for ARP or memory is dropped.
+//             No copy from or to the guest's heap happens under the port lock.
 //   listen    on core 1 goes through a one-place mailbox as
 //             znet_http_lwip.c's listen_open() does, with the same bound.
 //
@@ -28,6 +32,7 @@
 // here, not in lwIP's ARP queue, so replies to made up addresses cannot hold
 // lwIP's heap. It is dropped after ZNU_ARP_MS, and the
 // oldest already after ZNU_ARP_CROWDED_MS while the queue is full of such.
+// One that lwIP has no memory for is dropped after ZNU_MEM_MS.
 //
 // Ends. An endpoint ends with close(), its finaliser, the stop or replacement
 // of its instance, the loss of the radio claim, the end of the access point
@@ -56,6 +61,13 @@
 #endif
 #ifndef ZNU_ARP_CROWDED_MS
 #define ZNU_ARP_CROWDED_MS 100u
+#endif
+#ifndef ZNU_MEM_MS
+#define ZNU_MEM_MS 500u
+#endif
+// A test says here that lwIP has no memory.
+#ifndef ZNU_SHORT
+#define ZNU_SHORT() false
 #endif
 
 // Core 0, with the network service.

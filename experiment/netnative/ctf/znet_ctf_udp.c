@@ -33,6 +33,10 @@
 #ifndef ZNU_RELAX
 #define ZNU_RELAX() __asm__ volatile("" ::: "memory")
 #endif
+// Places where a test lets the other core act.
+#ifndef ZNU_HOOK
+#define ZNU_HOOK(point) ((void)0)
+#endif
 
 // OPEN: the guest's. CLOSING: closed by the guest, what it queued still goes
 // out. ENDING: the owner is gone. Core 0 removes the PCB and frees the place.
@@ -61,7 +65,13 @@ typedef struct {
     uint32_t token; // 0 for a free entry
     uint32_t order;
     uint32_t since; // when ARP was asked
-    bool asked;
+    uint32_t stuck_since; // when lwIP first had no memory for it
+    uint32_t generation;
+    uint8_t slot;
+    // The sender copies into it, without the lock. Only the sender frees it
+    // then, or check_owners() once its instance is gone.
+    bool filling;
+    bool asked, stuck;
     datagram_t d;
 } out_t;
 
@@ -147,7 +157,7 @@ static void release(place_t *e) {
     }
     uint32_t irq = zno_port_lock();
     for (uint32_t i = 0; i < ZNU_OUT; i++) {
-        if (U.out[i].token == e->token) {
+        if (U.out[i].token == e->token && !U.out[i].filling) {
             U.out[i].token = 0;
         }
     }
@@ -183,8 +193,22 @@ static __attribute__((noinline)) bool udp_holds(uint8_t slot, uint32_t generatio
     return true;
 }
 
+static void drop(out_t *o) {
+    uint32_t irq = zno_port_lock();
+    o->token = 0;
+    o->filling = false;
+    zno_port_unlock(irq);
+}
+
 // Ends what has no right to live any more.
 static void check_owners(void) {
+    // An instance that was reset in the middle of sendto() left its entry.
+    for (uint32_t i = 0; i < ZNU_OUT; i++) {
+        out_t *o = &U.out[i];
+        if (o->filling && zeniba_sv_occupant(o->slot) != o->generation) {
+            drop(o);
+        }
+    }
     for (uint32_t i = 0; i < ZNU_ENDPOINTS; i++) {
         place_t *e = &U.places[i];
         uint32_t claim = 0;
@@ -197,15 +221,25 @@ static void check_owners(void) {
 
 // ---- send, core 0 -----------------------------------------------------------
 
-static out_t *oldest(uint32_t after) {
+static out_t *oldest(uint32_t after, uint32_t last) {
     out_t *found = NULL;
     for (uint32_t i = 0; i < ZNU_OUT; i++) {
         out_t *o = &U.out[i];
-        if (o->token != 0 && o->order > after && (found == NULL || o->order < found->order)) {
+        if (o->token != 0 && !o->filling && o->order > after && o->order <= last &&
+            (found == NULL || o->order < found->order)) {
             found = o;
         }
     }
     return found;
+}
+
+// True once an entry that lwIP has no memory for has waited long enough.
+static bool no_memory(out_t *o, uint32_t now) {
+    if (!o->stuck) {
+        o->stuck = true;
+        o->stuck_since = now;
+    }
+    return (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;
 }
 
 // True once the entry is done with: sent, or not worth another try. The lwIP
@@ -230,25 +264,29 @@ static bool try_send(out_t *o, struct udp_pcb *pcb, uint32_t now) {
         }
         return (uint32_t)(now - o->since) >= ZNU_ARP_MS;
     }
-    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, o->d.length, PBUF_RAM);
+    struct pbuf *p = ZNU_SHORT() ? NULL : pbuf_alloc(PBUF_TRANSPORT, o->d.length, PBUF_RAM);
     if (p == NULL) {
-        return false; // no room now; the next step tries again
+        return no_memory(o, now); // else the next step tries again
     }
     (void)pbuf_take(p, o->d.data, o->d.length);
     err_t err = udp_sendto(pcb, p, pto, o->d.port);
     pbuf_free(p);
-    return err != ERR_MEM;
+    return err != ERR_MEM || no_memory(o, now);
 }
 
-// Only core 0 frees an entry, and core 1 fills only free ones, so an entry's
-// contents hold still here without the lock.
+// One pass takes only what was queued before it began, so a guest that sends
+// without end cannot keep core 0 here. Only core 0 frees a filled entry, and a
+// sender fills only free ones, so its contents hold still without the lock.
 static void send_queued(uint32_t now) {
     uint32_t after = 0, waiting = 0;
     out_t *first = NULL;
+    uint32_t irq = zno_port_lock();
+    uint32_t last = U.order;
+    zno_port_unlock(irq);
     CYW43_THREAD_ENTER
     for (;;) {
-        uint32_t irq = zno_port_lock();
-        out_t *o = oldest(after);
+        irq = zno_port_lock();
+        out_t *o = oldest(after, last);
         place_t *e = o != NULL ? place_of(o->token) : NULL;
         struct udp_pcb *pcb = e != NULL && (e->state == OPEN || e->state == CLOSING) ? e->pcb : NULL;
         zno_port_unlock(irq);
@@ -257,15 +295,16 @@ static void send_queued(uint32_t now) {
         }
         after = o->order;
         if (pcb == NULL || try_send(o, pcb, now)) {
-            o->token = 0;
+            drop(o);
         } else {
             first = first == NULL ? o : first;
             waiting++;
         }
+        ZNU_HOOK("udp-drain");
     }
     CYW43_THREAD_EXIT
     if (waiting == ZNU_OUT && first->asked && (uint32_t)(now - first->since) >= ZNU_ARP_CROWDED_MS) {
-        first->token = 0; // room for a peer that ARP knows
+        drop(first); // room for a peer that ARP knows
     }
 }
 
@@ -433,10 +472,18 @@ static void signal_ready(void) {
 
 // ---- the service's calls ----------------------------------------------------
 
+// sendto() reads it on either core.
+static void set_address(uint32_t address) {
+    uint32_t irq = zno_port_lock();
+    U.address = address;
+    zno_port_unlock(irq);
+}
+
 void znu_start(void) {
     // Every place is free here: znu_stop() released them. The token counter
     // goes on.
-    U.epoch = U.address = 0;
+    U.epoch = 0;
+    set_address(0);
     U.running = true;
 }
 
@@ -445,10 +492,13 @@ void znu_stop(void) {
         return;
     }
     U.running = false;
-    U.address = 0;
+    set_address(0);
     (void)move(POSTED, IDLE);
     (void)move(DONE, IDLE);
     release_all();
+    for (uint32_t i = 0; i < ZNU_OUT; i++) {
+        drop(&U.out[i]);
+    }
 }
 
 void znu_interface(uint32_t epoch, uint32_t address) {
@@ -459,7 +509,7 @@ void znu_interface(uint32_t epoch, uint32_t address) {
         release_all();
     }
     U.epoch = epoch;
-    U.address = address;
+    set_address(address);
 }
 
 void znu_step(uint32_t now) {
@@ -467,9 +517,18 @@ void znu_step(uint32_t now) {
         return;
     }
     check_owners();
-    send_queued(now);
+    // Noted before the send: what was queued before a close() goes out, and a
+    // place that is closed during the send waits for the next step.
+    uint32_t closing = 0;
+    uint32_t irq = zno_port_lock();
     for (uint32_t i = 0; i < ZNU_ENDPOINTS; i++) {
-        if (U.places[i].state == CLOSING) {
+        closing |= (uint32_t)(U.places[i].state == CLOSING) << i;
+    }
+    zno_port_unlock(irq);
+    send_queued(now);
+    ZNU_HOOK("udp-sent");
+    for (uint32_t i = 0; i < ZNU_ENDPOINTS; i++) {
+        if ((closing >> i & 1u) != 0) {
             release(&U.places[i]);
         }
     }
@@ -549,25 +608,49 @@ static size_t print_address(uint32_t address, char *out) {
     return n;
 }
 
+// The datagram is copied and the result made without the lock: the guest's heap
+// is in PSRAM. It leaves the ring only after that, so running out of memory
+// keeps it. The callback never writes the oldest one, and if the endpoint ends
+// meanwhile, the token tells.
 static mp_obj_t endpoint_recvfrom(mp_obj_t self) {
     endpoint_t *o = MP_OBJ_TO_PTR(self);
-    uint8_t data[ZNU_DATAGRAM];
-    uint32_t address = 0, generation = 0;
+    const datagram_t *d = NULL;
+    uint32_t address = 0;
     uint16_t port = 0, length = 0;
-    uint8_t slot = 0;
-    bool open, have = false, more = false;
     uint32_t irq = zno_port_lock();
     place_t *e = open_place(o->token);
-    open = e != NULL;
+    bool open = e != NULL;
     if (open && e->count != 0) {
-        const datagram_t *d = &e->ring[e->head];
+        d = &e->ring[e->head];
         length = d->length;
         address = d->address;
         port = d->port;
-        memcpy(data, d->data, length);
+    }
+    zno_port_unlock(irq);
+    if (!open) {
+        mp_raise_OSError(MP_EBADF);
+    }
+    if (d == NULL) {
+        return mp_const_none;
+    }
+    ZNU_HOOK("udp-copy");
+    vstr_t data;
+    vstr_init_len(&data, length);
+    memcpy(data.buf, d->data, length);
+    char text[16];
+    size_t n = print_address(address, text);
+    mp_obj_t from[2] = {mp_obj_new_str(text, n), MP_OBJ_NEW_SMALL_INT(port)};
+    mp_obj_t items[2] = {mp_obj_new_bytes_from_vstr(&data), mp_obj_new_tuple(2, from)};
+    mp_obj_t result = mp_obj_new_tuple(2, items);
+    bool more = false;
+    uint8_t slot = 0;
+    uint32_t generation = 0;
+    irq = zno_port_lock();
+    e = open_place(o->token);
+    open = e != NULL;
+    if (open) {
         e->head = (uint8_t)((e->head + 1u) % ZNU_QUEUED);
         e->count--;
-        have = true;
         more = e->count != 0;
         slot = e->slot;
         generation = e->generation;
@@ -576,17 +659,10 @@ static mp_obj_t endpoint_recvfrom(mp_obj_t self) {
     if (!open) {
         mp_raise_OSError(MP_EBADF);
     }
-    if (!have) {
-        return mp_const_none;
-    }
     if (more) {
         signal_owner(slot, generation);
     }
-    char text[16];
-    size_t n = print_address(address, text);
-    mp_obj_t from[2] = {mp_obj_new_str(text, n), MP_OBJ_NEW_SMALL_INT(port)};
-    mp_obj_t items[2] = {mp_obj_new_bytes(data, length), mp_obj_new_tuple(2, from)};
-    return mp_obj_new_tuple(2, items);
+    return result;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(endpoint_recvfrom_obj, endpoint_recvfrom);
 
@@ -626,23 +702,23 @@ static mp_obj_t endpoint_sendto(mp_obj_t self, mp_obj_t data_in, mp_obj_t to_in)
     const char *s = mp_obj_str_get_data(to[0], &n);
     uint32_t address = parse_address(s, n);
     mp_int_t port = mp_obj_get_int(to[1]);
-    bool open, taken = false, allowed = false;
+    // An entry is taken under the lock and filled without it, as the data may
+    // be in PSRAM.
+    out_t *q = NULL;
+    bool allowed = false;
     uint32_t irq = zno_port_lock();
-    open = open_place(o->token) != NULL;
+    place_t *e = open_place(o->token);
+    bool open = e != NULL;
     if (open) {
-        allowed = in_network(address, U.address) && port > 0 && port <= 0xffff;
+        allowed = in_network(address, U.address) && address != U.address && port > 0 && port <= 0xffff;
     }
-    for (uint32_t i = 0; allowed && !taken && i < ZNU_OUT; i++) {
-        out_t *q = &U.out[i];
-        if (q->token == 0) {
-            memcpy(q->d.data, data.buf, data.len);
-            q->d.length = (uint16_t)data.len;
-            q->d.address = address;
-            q->d.port = (uint16_t)port;
-            q->asked = false;
-            q->order = ++U.order;
+    for (uint32_t i = 0; allowed && q == NULL && i < ZNU_OUT; i++) {
+        if (U.out[i].token == 0) {
+            q = &U.out[i];
             q->token = o->token;
-            taken = true;
+            q->filling = true;
+            q->slot = e->slot;
+            q->generation = e->generation;
         }
     }
     zno_port_unlock(irq);
@@ -652,7 +728,31 @@ static mp_obj_t endpoint_sendto(mp_obj_t self, mp_obj_t data_in, mp_obj_t to_in)
     if (!allowed) {
         mp_raise_OSError(MP_EINVAL);
     }
-    return mp_obj_new_bool(taken);
+    if (q == NULL) {
+        return mp_const_false;
+    }
+    ZNU_HOOK("udp-fill");
+    memcpy(q->d.data, data.buf, data.len);
+    q->d.length = (uint16_t)data.len;
+    q->d.address = address;
+    q->d.port = (uint16_t)port;
+    irq = zno_port_lock();
+    bool mine = q->filling && q->token == o->token;
+    open = open_place(o->token) != NULL;
+    if (mine) {
+        q->filling = false;
+        if (open) {
+            q->asked = q->stuck = false;
+            q->order = ++U.order;
+        } else {
+            q->token = 0;
+        }
+    }
+    zno_port_unlock(irq);
+    if (!mine || !open) {
+        mp_raise_OSError(MP_EBADF);
+    }
+    return mp_const_true;
 }
 static MP_DEFINE_CONST_FUN_OBJ_3(endpoint_sendto_obj, endpoint_sendto);
 

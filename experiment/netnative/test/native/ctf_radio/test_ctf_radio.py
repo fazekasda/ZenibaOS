@@ -1231,12 +1231,15 @@ def udp_exchange():
     app = game(2)
     ep = listen(4210)
     check(recv(ep) is None, "nothing waits")
+    pump()
     c.signals(1)
     c.udp(0, 5000, 4210, b"HELLO 1")
-    pump()
+    for _ in range(4):
+        n.advance(5)
+        svc.poll()  # without the events() of pump()
     check(c.signals(1) == 1, "a datagram signals the watch")
     app.enter()
-    check(znet.events(app.handle) == [] or True, "events() may be empty")
+    check(list(znet.events(app.handle)) == [], "and brings no record")
     data, who = recv(ep)
     check(data == b"HELLO 1" and who == (addr(0), 5000), "the datagram and its source")
     check(recv(ep) is None, "taken")
@@ -1258,7 +1261,7 @@ def udp_exchange():
     except ValueError:
         check(True, "513 bytes: ValueError")
     for to in ("192.168.5.16", "10.0.0.1", "192.168.4.255", "192.168.4.0", "255.255.255.255", "224.0.0.1",
-               "192.168.4.016", "192.168.4", "192.168.4.16.", "192.168.4.256", ""):
+               "192.168.4.1", "192.168.4.016", "192.168.4", "192.168.4.16.", "192.168.4.256", ""):
         check(errno(send, ep, b"x", (to, 5000)) == EINVAL, "sendto %r: EINVAL" % to)
     for port in (0, 65536, -1):
         check(errno(send, ep, b"x", (addr(0), port)) == EINVAL, "to port %d" % port)
@@ -1279,10 +1282,15 @@ def udp_rings_and_signals():
     app = game()
     ep, other = listen(4210), listen(4211)
     c.signals(1)
+    total = 0
     for k in range(40):
         c.udp(0, 5000, 4210, b"n%d" % k)
         pump(1)
-    check(c.signals(1) <= 1, "a flood that nobody reads makes no more signals")
+        total += c.signals(1)
+    pump()
+    total += c.signals(1)
+    # One for each of the two that are kept, or one for both.
+    check(1 <= total <= 2, "a flood that nobody reads makes no more signals")
     c.udp(0, 5000, 4210, b"more")
     pump()
     check(c.signals(1) == 0, "none for a dropped datagram")
@@ -1450,9 +1458,108 @@ def udp_flood_during_a_reply():
         pump()
         ms += 1
     check(c.conn(0)[1] and len(c.received(0)) > app.size, "the reply arrives during the flood")
+    check(c.join(2), "a third phone associates during the flood")
+    c.lease(2)
+    ms = 0
+    while c.phone(2)[1] != 3 and ms < 3000:
+        for port in (4210, 4211, 4212):
+            c.udp(1, 5000, port, LONG)
+        pump()
+        ms += 1
+    check(c.phone(2)[1] == 3, "it gets a lease during the flood")
     check(pool("receive")[3] == 0 and pool("heap")[3] == 0 and pool("udp")[3] == 0, "nothing ran out")
-    phone(2)
     check(recv(ep)[0] == LONG, "the endpoint has its own two")
+
+
+@scenario()
+def udp_sends_while_core0_drains():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+    app.enter()
+    ep.sendto(b"0", who)
+    added = [0]
+
+    def more():
+        added[0] += 1
+        if added[0] < 20:  # a step without a bound stops here
+            ep.sendto(b"x", who)
+            c.hook("udp-drain", more)
+
+    c.hook("udp-drain", more)
+    svc.poll()
+    check(added[0] == 1, "one pass takes only what was queued")
+    c.hook("none", more)
+    check(got(0)[2] == b"0" and got(0)[2] == b"x", "the next step takes the rest")
+
+
+@scenario()
+def udp_close_during_a_step():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+
+    def late():
+        ep.sendto(b"late", who)
+        ep.close()
+
+    app.enter()
+    c.hook("udp-sent", late)
+    svc.poll()
+    check(got(0) == (4210, 5000, b"late"), "a datagram sent before close() goes out")
+    pump()
+    check(c.ports() == [], "and the port is free")
+
+
+@scenario()
+def udp_end_during_a_copy():
+    app = game()
+    ep, other = listen(4210), listen(4211)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+
+    def step():
+        pump()
+        check(c.got(0) is None, "half an entry is not sent")
+
+    app.enter()
+    c.hook("udp-fill", step)
+    check(ep.sendto(b"whole", who) is True, "sendto after a step in its copy")
+    check(got(0)[2] == b"whole", "and it arrives")
+    app.enter()
+    c.hook("udp-fill", ep.close)
+    check(errno(ep.sendto, b"gone", who) == EBADF, "closed while sendto copies: EBADF")
+    pump(3)
+    check(c.got(0) is None, "nothing of it is sent")
+    app.enter()
+    check([other.sendto(b"%d" % k, who) for k in range(4)] == [True] * 4, "its entry is free")
+    pump()
+    for _ in range(4):
+        got(0)
+    c.udp(0, 5000, 4211, b"in")
+    pump()
+    app.enter()
+    c.hook("udp-copy", other.close)
+    check(errno(other.recvfrom) == EBADF, "closed while recvfrom copies: EBADF")
+
+
+@scenario()
+def udp_without_memory():
+    app = game()
+    ep = listen(4210)
+    who = (addr(0), 5000)
+    check(send(ep, b"first", who) and got(0)[2] == b"first", "the phone is known")
+    c.short(True)
+    app.enter()
+    check([ep.sendto(b"old", who) for _ in range(4)] == [True] * 4, "four wait")
+    pump(20)
+    check(send(ep, b"more", who) is False, "no room while they wait")
+    pump(120)
+    c.short(False)
+    check(send(ep, b"after", who) is True, "a queue without memory is dropped in the end")
+    check(got(0)[2] == b"after", "and nothing old arrives")
 
 
 @scenario()

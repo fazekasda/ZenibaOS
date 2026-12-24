@@ -234,4 +234,18 @@ mutant udpsignal $u 's/^        signal_owner(slot, generation);$/        (void)(
   'one that is left signals again'
 mutant udparp $u 's/^    if ((netif->flags \& NETIF_FLAG_ETHARP) != 0 \&\& /    if (false \&\& /' \
   "all four arrive in order"
+# The bound of a pass, a close during a step, a lack of memory, the badge's own
+# address, the signal of a queued datagram and the finaliser.
+mutant udpbound $u 's/o->order <= last \&\&/(o->order <= last || last != UINT32_MAX) \&\&/' \
+  'one pass takes only what was queued'
+mutant udpclose $u 's/^        if ((closing >> i \& 1u) != 0) {$/        if ((closing >> i \& 1u) != 0 || U.places[i].state == CLOSING) {/' \
+  'a datagram sent before close() goes out'
+mutant udpmemory $u 's/^    return (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;$/    return false \&\& (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;/' \
+  'a queue without memory is dropped in the end'
+mutant udpown $u 's/address != U.address \&\& port > 0/address != 0 \&\& port > 0/' \
+  "sendto '192.168.4.1': EINVAL"
+mutant udpready $u '/^        e->ready = false;$/d' \
+  'a flood that nobody reads makes no more signals'
+mutant udpfinaliser $u '/MP_QSTR___del__/d' \
+  'the finaliser of a dropped object frees the port'
 echo "ctf radio mutants: ok"

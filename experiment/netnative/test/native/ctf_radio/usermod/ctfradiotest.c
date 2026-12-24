@@ -87,6 +87,18 @@ static mp_obj_t t_core(mp_obj_t n, mp_obj_t f) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_core_obj, t_core);
 
+static bool udp_short;
+int ctr_short(void) {
+    return udp_short;
+}
+
+// short(on): lwIP has no memory for a UDP datagram of the badge.
+static mp_obj_t t_short(mp_obj_t on) {
+    udp_short = mp_obj_is_true(on);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_short_obj, t_short);
+
 // hook(point, f): core 0 runs f once when a radio call of core 1 is at that point.
 static mp_obj_t t_hook(mp_obj_t point, mp_obj_t f) {
     hook_at = mp_obj_str_get_qstr(point);
@@ -528,6 +540,7 @@ static const mp_rom_map_elem_t globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__ctfradio)},
     {MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&t_core_obj)},
     {MP_ROM_QSTR(MP_QSTR_hook), MP_ROM_PTR(&t_hook_obj)},
+    {MP_ROM_QSTR(MP_QSTR_short), MP_ROM_PTR(&t_short_obj)},
     {MP_ROM_QSTR(MP_QSTR_race), MP_ROM_PTR(&t_race_obj)},
     {MP_ROM_QSTR(MP_QSTR_fork), MP_ROM_PTR(&t_fork_obj)},
     {MP_ROM_QSTR(MP_QSTR_quit), MP_ROM_PTR(&t_quit_obj)},
