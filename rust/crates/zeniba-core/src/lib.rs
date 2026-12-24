@@ -1,4 +1,41 @@
 //! Supervisor, processes, leases, timers and communication.
+//!
+//! Pure state machines. `DESIGN.md` states the rules that all of them share.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod events;
+mod id;
+mod ops;
+mod table;
+mod timers;
+
+#[cfg(test)]
+mod model_tests;
+
+pub use events::{EVENTS, Event, Events};
+pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
+pub use ops::{Completion, OPERATIONS, OpId, Operations};
+pub use timers::{TIMERS, TimerId, Timers};
+
+/// Milliseconds since the badge started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Time(pub u64);
+
+/// Why a call was refused, or why an operation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The other side has no room now, or the thing is taken. Try again later.
+    Busy,
+    /// The caller already holds as many as it may.
+    Limit,
+    /// The other side of a conversation is gone.
+    PeerGone,
+    /// The deadline passed.
+    Timeout,
+    /// The id belongs to a process or a use that has ended.
+    Stale,
+    /// An argument can never be accepted.
+    Invalid,
+}
