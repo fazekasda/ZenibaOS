@@ -27,11 +27,13 @@ Every block starts with two header words.
 | 0 | Size in words including the header (21 bits), kind (7 bits), colour (2 bits), two flags for the kind's own use |
 | 1 | Link. The collector's list of blocks to scan while it runs, the free list's next block in a free block, 0 otherwise |
 
-The one exception is a gap of one word, left when a split or a shrink has a single word over. It is a free block with word 0 only, on no list, until a sweep merges it. So a block is always exactly as large as was asked for, and a tuple's length is its payload's.
-
 An arena therefore holds at most 2^21 words, 8 MB, and at least 1024 words.
 
-The arena starts with two tables: the heads of the free lists, and a bitmap with one bit for each word of the arena, set where a block starts. No block is at offset 0 because the tables are there. Every use of a reference checks that it is in range, that a block starts there and that the block is not free. A header alone could not tell, because payload words can look like one. The bitmap costs a 32nd of the arena. A block's payload starts with a fixed number of raw words that depends on its kind. The rest is `Value`s, or raw bytes for a kind without references. One table gives this for each kind, and the collector uses nothing else. `str` and `bytes` blocks keep their exact length in bytes in their first raw word. A growing object (list, dict, bytearray) is a small fixed block that refers to a payload block, so its identity stays when it grows.
+The one exception is a gap of one word, left when a split or a shrink has a single word over. It is a free block with word 0 only, on no list, until a sweep merges it. So a block is always exactly as large as was asked for, and a tuple's length is its payload's.
+
+The arena starts with two tables: the heads of the free lists, and a bitmap with one bit for each word of the arena, set where a block starts. No block is at offset 0 because the tables are there. Every use of a reference checks that it is in range, that a block starts there and that the block is not free. A header alone could not tell, because payload words can look like one. The bitmap costs a 32nd of the arena.
+
+A block's payload starts with a fixed number of raw words that depends on its kind. The rest is `Value`s, or raw bytes for a kind without references. One table gives this for each kind, and the collector uses nothing else. `str` and `bytes` blocks keep their exact length in bytes in their first raw word. A growing object (list, dict, bytearray) is a small fixed block that refers to a payload block, so its identity stays when it grows.
 
 A large block is not zeroed or copied in one piece. A raw block can be taken unzeroed and written in pieces; what it held before can come from an earlier process, so it is written in full before Python sees it. A large `Values` or `Tuple` block is taken as kind `FILLING`, whose last payload word counts the values written so far. The collector scans only those, so what the block already holds stays alive while the rest is made. The last value takes the counter's place and the block gets its kind.
 
