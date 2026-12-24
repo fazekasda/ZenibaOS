@@ -687,17 +687,14 @@ nix build -L .#checks.x86_64-linux.tufty2350-ctf
 python3 experiment/netnative/ctf/stack.py ctf/zenibaos-ctf.dis ctf/zenibaos-ctf.elf chains
 ```
 
-### Tufty demo
+### Rate check and retry
 
-[Demo settings](ctf-demo.json) select Tufty-Demo on channel 9, one player,
-three challenges and no incoming messages. Keep a copy of the existing
-`/apps/ctf/settings.json` before using the demo file in its place. The demo
-uses a separate season. The placeholder site is unused in hotspot mode.
-
-Build the experimental image with `nix build .#tufty2350-ctf -o result-ctf-demo`.
+Start a hotspot game with the [hotspot example settings](ctf-hotspot.example.json)
+as they are. `ctf-drive` installs this file as `settings.json`.
+Build the experimental image with `nix build .#tufty2350-ctf -o result-ctf`.
 It writes the rates after multicast, beacon and power settings to test whether
 a later write reset them. The expected rates and security checks stay the same.
 A mismatch logs the count and up to 16 encoded rates on USB. Bit 7 marks a
 basic rate. Divide the remaining seven bits by two for Mbit/s. The expected
-bytes in decimal are 152, 36, 176, 72, 96 and 108. The settings file alone
+bytes in decimal are 152, 36, 176, 72, 96 and 108. A settings file alone
 cannot change the radio commands. A retail retry and beacon check are pending.

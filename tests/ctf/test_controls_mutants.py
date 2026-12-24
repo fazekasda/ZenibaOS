@@ -19,9 +19,11 @@ MUTANTS = tuple([m + (MAIN,) for m in (
     ("no answer to stop is a success", [("            self.ended = v if status == ipc.OK and not err else None\n",
                                          '            self.ended = v if status == ipc.OK and not err else {"sessions": True, "listeners": True, "radio": True}\n')],
      "a crash verifies nothing"),
+    # Phone mode.
+    ("a placeholder site is not explained", [('            return self.say(NEEDS_SITE)  # the site is a placeholder\n', '            return self.say("Refused.")\n')],
+     "a placeholder says why"),
     # Questions.
-    ("the hotspot starts without a question", [('            if self.info["mode"] == "hotspot":\n                self.show(ASK, "start")\n            elif self.info["mode"] == "offline":',
-                                               '            if self.info["mode"] != "phone":')], "the question names it"),
+    ("the hotspot starts without a question", [('if self.info["mode"] == "hotspot":\n                self.show(ASK, "start")', 'if False:\n                self.show(ASK, "start")')], "the question names it"),
     ("the opening button ends a session", [('yes = A if k == "stop" else UP', 'yes = A if k in ("stop", "end") else UP')], "other buttons end nothing"),
     ("one press resets", [("                if self.presses == 3:\n", "                if self.presses == 1:\n")], "a held button counts once"),
     ("quick presses reset", [("                self.seen = False  # the next one counts once this one is drawn\n", "")],
@@ -36,7 +38,7 @@ MUTANTS = tuple([m + (MAIN,) for m in (
     ("an old answer is used", [("        if rid == self.rid:\n", "        if True:\n"), ("            ipc.cancel(self.rid)\n", "            pass\n")],
      "case_late"),
     # Secrets.
-    ("the key stays behind the question", [("        self.data = self.rev = None\n", "        self.rev = None\n        if kind != \"stop\":\n            self.data = None\n")],
+    ("the key stays behind the question", [("        self.data = self.site = self.rev = None\n", "        self.site = self.rev = None\n        if kind != \"stop\":\n            self.data = None\n")],
      "Stop drops the key"),
     ("the ticket is printed", [("        t = ticket()\n", "        t = ticket()\n        print(t)\n")], "nothing is printed"),
     ("the Wi-Fi code is not escaped", [(r'"\\" + c if c in', "c if c in")], "the codes"),

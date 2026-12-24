@@ -12,7 +12,7 @@ They need a laptop, or a phone with a terminal. They run in hotspot mode only. `
 
 ## Common rules
 
-- **An answer cannot be worked out from this repository.** The worker draws 16 random bytes for each session, the secret. It never leaves the badge. The contents of a round follow from the secret, the ID and the seed.
+- **An answer cannot be worked out from this repository.** The worker draws 16 random bytes for each session, the secret. It never leaves the badge. The contents of a round follow from the secret, the ID and the seed. The generator has 32 bits of state, so someone with this code could search for a skipped step from what they see; this is accepted because it is more work than the round.
 - **Every round ends with a text answer.** The player enters it on the badge's page. The page sends it to `POST /api/answer` with the seed, as for a phone round, and `answer` is a string. So the session, the three tries before a wait, the award and the flag are those of the phone rounds.
 - An answer is compared without spaces and without regard to case.
 - Nobody joins over UDP. A datagram with the seed of no running session gets no reply.
@@ -56,7 +56,7 @@ The stream of a round is that of [the generator](ctf-interfaces.md#the-generator
 | --- | --- |
 | All | `check(text)` returns a `bool` and never raises for a `str` |
 | `ranges.Round(seed, secret)` | `reply(method, headers)` returns `(status, body, content_type, headers)`. `headers` in is a callable that takes a lowercase name and returns a `str` or `None`. |
-| `relay.Round(seed, secret)` | `stream()` returns the list of datagrams of one stream, in the order of sending. `part(n)` returns one datagram, or `None`. |
+| `relay.Round(seed, secret)` | `stream()` returns the list of datagrams of one stream, in the order of sending. `part(n)` returns the reply to `AGAIN` for part n (the part or `SENT n`), or `None` for a number outside of 1 to 12. |
 | `zones.Round(seed, secret)` | `name` is the first question. `page(code)` returns the text for `/zones/CODE`, or `None` if the code is not of this round. |
 
 `relay.parse(data)` returns `("hello", seed)`, `("again", seed, n)` or `None`. `zones.answer(server, data, find)` returns the reply to one DNS message as `bytes`, or `None` for no reply. `server` is 0 for port 5300 and 1 for port 5301. `find(seed)` returns the `Round` of a running session, or `None`.
@@ -65,43 +65,47 @@ The stream of a round is that of [the generator](ctf-interfaces.md#the-generator
 
 The manifest is ASCII text of 16 lines and 3,000 to 3,800 bytes. Each line names a parcel's step and ends with a mark, one letter or digit of `A`-`Z` and `2`-`7`. The answer is the 16 marks in the order of the lines. The first lines say so in words.
 
-There are two editions of the same length. No line has the same mark in both, so a manifest that mixes them has a wrong answer. The badge changes to the second edition after 2 to 4 partial replies, which is always before a first delivery is complete. It stays there.
+There are two editions of the same length. No line has the same mark in both, so a manifest that mixes them has a wrong answer. The badge changes to the second edition after 2 to 4 partial replies (206), which is always before a first delivery is complete. It stays there. So the answer is that of the second edition.
 
 | Request | Reply |
 | --- | --- |
-| `HEAD` | 200 with `ETag`, `Accept-Ranges: bytes` and the length |
+| `HEAD` | 200 with `ETag`, `Accept-Ranges: bytes` and the length of the manifest. `Range` is ignored. |
+| Another method | 405 with `Allow: GET, HEAD` |
 | `GET` with one range | 206 with `Content-Range` and `ETag`, and at most 512 bytes. A longer range gets its first 512, and `Content-Range` says so. |
 | `GET` without a range | 400 and a text that this desk hands out parts of at most 512 bytes |
 | More than one range, or another unit | 400 and a text |
 | A range behind the end | 416 with `Content-Range: bytes */SIZE` |
 | `If-Match` that names no current ETag | 412 with the current `ETag`. `*` matches. |
 | `If-Range` that is not the current ETag | As without a range, which is what RFC 9110 asks for |
+| `If-None-Match` that names the current ETag, weak or strong | 304. RFC 9110 asks for it. |
 
-Every reply has the current `ETag`, a strong one, and `Cache-Control: no-store`. `HEAD` and refused requests do not count as partial replies.
+Every reply has the current `ETag`, a strong one, and `Cache-Control: no-store`. `HEAD` and refused requests do not count as partial replies. A request that gets 400 or 405 has its conditions ignored (RFC 9110 13.2.1); otherwise `If-Match` comes before `If-None-Match` and both before the 416. A `Range` of more than 100 characters is refused with 400.
+
+For `HEAD`, `Round.reply` returns the whole manifest as the body, because its four results have no other place for the length. The caller declares that length and sends no byte of it.
 
 ### Relay Desk
 
-Datagrams are ASCII. A line feed at the end is allowed.
+Datagrams are ASCII. A line feed at the end of the player's datagram is allowed, with or without a carriage return before it. The badge ends each of its datagrams with a line feed, so that `nc` shows them on lines of their own. `parse` returns the seed and n as integers; n has 1 or 2 digits and `part` refuses one outside of 1 to 12.
 
 | The player sends | The badge sends |
 | --- | --- |
 | `HELLO SEED` | The stream |
-| `AGAIN SEED n` | Part n |
+| `AGAIN SEED n` | Part n if the stream leaves it out, else `SENT n` |
 
 The dispatch has 12 parts of 3 letters or digits. A part is `n/12 XYZ`, with n from 1. The answer is the 12 texts in order, 36 characters.
 
-A stream has 14 datagrams, 40 ms apart: 11 parts, two of them twice, and `END 12` last. One part from 2 to 11 is never in it. No part stands more than 3 places from where it would be without the reordering, and at least two are out of order. Every `HELLO` brings the same stream, so a player can repeat it after a real loss. `AGAIN` returns every part, not only the missing one.
+A stream has 14 datagrams, 40 ms apart: 11 parts, two of them twice, and `END 12` last. One part from 2 to 11 is never in it. No part stands more than 3 places from where it would be without the reordering, and at least two are out of order. Every `HELLO` brings the same stream, so a player can repeat it after a real loss. `AGAIN` gives the text only of the part that the stream leaves out. For any other part from 1 to 12 the reply is `SENT n`: it is in the stream, and `HELLO` brings the stream again. So `AGAIN` alone cannot collect the dispatch, and a real loss is repaired with another `HELLO`.
 
 A `HELLO` during a stream or within one second after its end gets no reply. One session gets at most 10 parts a second for `AGAIN`.
 
 ### Split Jurisdiction
 
-The badge plays two DNS servers. Every name is under `.example`. The server on port 5300 has the zone `example`. The one on port 5301 has the zone `SEED.example`. `WORD` and the codes come from the secret.
+The badge plays two DNS servers. Every name is under `.example`. The server on port 5300 has the zone `example`. The one on port 5301 has the zone `SEED.example`. `WORD` and the codes come from the secret. `WORD` is 8 characters of `a`-`z` and `2`-`7`, one of 32^8 (about 10^12), so that nobody gets past port 5301 by trying every word.
 
 1. The page shows the first question: ask `192.168.4.1`, port 5300, for the `SRV` record of `_parcel._tcp.SEED.example`.
 2. Port 5300 refers to the zone's own server: `NS` in the authority section, and as additional records its `A` (`192.168.4.1`) and a `TXT` record `port=5301`, because an `NS` record has no port.
 3. Port 5301 answers with a `CNAME` to `_parcel._tcp.WORD-SEED.example`. That is outside of its zone, so the rest of the chain is not in the reply.
-4. Port 5300 answers that name with two `SRV` records of different priority, both with port 80. The order in the reply is random.
+4. Port 5300 answers that name with two `SRV` records of different priority, both with port 80. Their order in the reply follows from the secret.
 5. The `TXT` record of each target has a path, `path=/zones/CODE`. The target with the lower number gives the receipt of 8 characters, which is the answer. The other one says that it is the desk to try second.
 
 A standard DNS client can take every step. Replies are at most 512 bytes and never truncated. The question is repeated with the spelling it came with. Names compare without regard to case. An EDNS record in the question is ignored.
@@ -109,9 +113,10 @@ A standard DNS client can take every step. Replies are at most 512 bytes and nev
 | Question | Reply |
 | --- | --- |
 | Not under `.example`, or another class than `IN` | `REFUSED` |
-| A name with the seed of no running session | `NXDOMAIN` with `SOA`. No round is needed for it. |
+| On port 5301, a name outside of every `SEED.example` | `REFUSED`: the server is not responsible for it, and `NXDOMAIN` would claim that it does not exist |
+| A name with the seed of no running session | `NXDOMAIN` with the `SOA` of `example`. No round is needed for it. |
 | Another name that does not exist | `NXDOMAIN` with `SOA` |
-| A name that exists, with a type it does not have | No answer, `SOA` in the authority section |
+| A name that exists, with a type it does not have | No answer, `SOA` in the authority section. So is `DS` for `SEED.example` on port 5300, which the parent answers itself. |
 | Another opcode | `NOTIMP` |
 | A message with a header that cannot be read further, or not exactly one question | `FORMERR` |
 | Less than 12 bytes, or a message that is a reply | Nothing |

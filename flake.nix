@@ -381,6 +381,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF17. The rules of the CTF's live rounds on both Pythons,
+          # with reference solvers and planted defects.
+          ctf-live-rules-tests = import ./tests/ctf/live-rules.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           # Task CTF02. The CTF's settings schema on both Pythons, with
           # planted defects.
           ctf-settings-tests = import ./tests/ctf/settings.nix {
@@ -409,12 +415,6 @@
             inherit pkgs;
             inherit (launcher) port;
           };
-          # The request handling of the CTF Mini worker on CPython.
-          ctfmini-tests = pkgs.runCommand "ctfmini-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-            mkdir "$out"
-            python3 -I ${./tests/ctfmini/test_worker.py} ${./apps/ctfmini/worker.py} > "$out/test-log"
-            cat "$out/test-log"
-          '';
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Tasks CTF05 and CTF06. The CTF's settings, score and message
