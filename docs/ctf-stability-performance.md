@@ -35,6 +35,13 @@ Task CTF26 reads the rates in use, tries again within the venue rules, checks ag
 
 The badge cannot measure the rate of its beacons or its real transmit power. Both need separate equipment before the hotspot is used at the venue.
 
+The emulator cannot test the hotspot start. Its model of the radio chip orders the bytes on the bus in another way than the driver, so the start ends with `access point: the start failed at the driver (-3)`. In a trial on 24 December the model was corrected as far as the start needs. Two things showed:
+
+- The start reached the check of the settings. The model has no access point mode, so the check failed, as it should. It read every setting for the log within a few milliseconds.
+- The log then stopped in the middle of its first line, and the badge no longer answered. This is a fault of the model and not of the firmware. The chip asks for attention on the data line while a packet waits, and the model holds that line high whenever the bus is idle. Core 0 took 7.6 million interrupts in the run, almost all of its time, and never got to send the log or to cut the radio's power.
+
+So the lines for a refused setting have not been seen on a console yet. The first failed start on a badge will show them. They fit in the 2 KiB buffer of the USB console, and the log stops asking the radio after 3 seconds.
+
 Not tried, for a later test on the badge if connections drop: minimum power consumption (`mpc`) 0, power save off, and ARP and neighbour offload off.
 
 ## Web server
