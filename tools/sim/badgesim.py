@@ -11,6 +11,9 @@ The state folder holds the badge:
   console.log  what the last run printed
   state.json   the image and the apps the flash file was made with
 
+Beside it, while the badge runs, STATE.usb is the badge's USB serial port, a
+link to a pseudo-terminal (usbserial.py).
+
 The emulator is third-party code and runs in the sandbox of smoke.py: no
 network, /nix/store read-only and the state folder. So it can write anything
 to that folder. Nothing here follows a link in it, and only plain files are
@@ -26,6 +29,7 @@ import json
 import os
 import queue
 import selectors
+import shlex
 import signal
 import stat
 import subprocess
@@ -35,6 +39,7 @@ import time
 
 import mkflash
 import smoke
+import usbserial
 
 PROGRAM = "sim"
 # The image NAME is the package tufty2350-NAME with zenibaos-NAME.uf2.
@@ -423,15 +428,22 @@ def run(a, folder):
         # "x" creates the file and follows no link.
         with open(console, "xb") as log:
             out.say("%s: screen: %s (refreshed while the badge runs)" % (PROGRAM, screen))
-            out.say("%s: stop with Ctrl-C" % PROGRAM)
-            emulator = Emulator(command(a, folder), folder, a.bwrap)
-            try:
-                code = serve(emulator, [out, log], stopping, report=errors.say)
-            finally:
-                if emulator.process.poll() is None:
-                    emulator.kill()
-                    emulator.process.wait()
-                emulator.output.close()
+            # Beside the state folder, not in it: the emulator can write the
+            # folder, and could point the port at a real device.
+            with usbserial.UsbSerial(folder + ".usb") as usb:
+                out.say("%s: USB serial: %s" % (PROGRAM, usb.link))
+                out.say("%s: once the launcher is up: mpremote connect %s exec 'print(6 * 7)'"
+                        % (PROGRAM, shlex.quote(usb.link)))
+                out.say("%s: stop with Ctrl-C" % PROGRAM)
+                emulator = Emulator(command(a, folder), folder, a.bwrap, usb.args, usb.pass_fds)
+                usb.started()
+                try:
+                    code = serve(emulator, [out, log], stopping, report=errors.say)
+                finally:
+                    if emulator.process.poll() is None:
+                        emulator.kill()
+                        emulator.process.wait()
+                    emulator.output.close()
         if code:
             errors.say("%s: the emulator ended with code %d: %s" % (PROGRAM, code, EXITS.get(code, "error")))
         else:

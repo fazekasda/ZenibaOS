@@ -353,6 +353,28 @@ class Runs(Sim):
         self.assertEqual(command[len(sandbox) + 3], self.fake)
         self.assertEqual((kwargs["start_new_session"], kwargs["stdin"]), (True, subprocess.DEVNULL))
 
+    def test_the_ports_folder_is_not_bound_into_the_sandbox(self):
+        bwrap = self.write("bwrap", (FAKE_BWRAP % sys.executable).encode())
+        os.chmod(bwrap, 0o755)
+        started = []
+        popen = subprocess.Popen
+
+        def record(command, *args, **kwargs):
+            started.append(command)
+            return popen(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", record):
+            code, text = self.run_sim("--bwrap", bwrap)
+        self.assertEqual(code, 0, text)
+        link = os.path.realpath(self.state) + ".usb"
+        self.assertIn("USB serial: %s\n" % link, text)
+        command = started[-1]
+        self.assertIn("-usb-serial-fd", command)
+        bound = [command[i + 1] for i, word in enumerate(command) if word in ("--bind", "--ro-bind", "--dev-bind")]
+        self.assertIn(os.path.realpath(self.state), bound)
+        for folder in bound:
+            self.assertNotEqual(os.path.commonpath([folder, link]), folder, "the sandbox binds " + folder)
+
     def test_a_failed_save_is_reported(self):
         with mock.patch.dict(os.environ, {"FAKE_MODE": "fail"}):
             code, text = self.run_sim()

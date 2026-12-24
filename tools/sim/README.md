@@ -19,7 +19,8 @@ namespace. Nothing else. The first run builds the image
 and the emulator, which takes long. The badge's console appears in the
 terminal. There is no window yet (task E08): open `screen.png` in the state
 folder, whose path the command prints. It is rewritten up to once a second.
-No input reaches the badge yet, so the launcher cannot be operated by hand.
+The buttons cannot be pressed yet. The Python prompt and files are reached over
+[USB serial](#usb-serial).
 
 ```bash
 nix run .#sim -- --image ctf           # v1-candidate (default), netnative, ctf
@@ -32,7 +33,8 @@ nix run .#sim -- --fresh               # new flash file; the badge's data is los
 - **State.** The default folder is `~/.local/state/zenibaos-sim/IMAGE`, under
   `XDG_STATE_HOME` if set, and `uf2-NAME` for a file. It holds `flash.bin`,
   `screen.png`, `console.log` (the last run) and `state.json`. It contains the
-  firmware: do not publish it.
+  firmware: do not publish it. While the badge runs, its
+  [serial port](#usb-serial) is beside the folder, at `STATE.usb`.
 - **Saving.** The flash file is written at Ctrl-C, SIGTERM, a closed terminal
   and a badge reset. If the program is killed with SIGKILL or the computer goes
   down, what the badge saved since then is lost. The file is never half
@@ -220,6 +222,83 @@ What it does not cover:
 - Screens other than those above. The buttons pressed are A, B, C, UP, DOWN and
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.
+
+## USB serial
+
+`nix run .#sim` offers the emulated badge's USB serial port as a
+pseudo-terminal, next to the board file with its screen and buttons, and prints
+its path. `usbserial.py` makes the terminal and a symlink to it beside the state
+folder, and the emulator (`-usb-serial-fd`, patch 0010) sends it the console
+over a socket. The emulator stays in its sandbox and never gets the host's
+`/dev`.
+
+The symlink is not in the state folder, because the emulator can write that
+folder and could point the link at a real device. Its own folder is not in the
+sandbox.
+
+Use the port as you use a badge's, always by its path. It is the state folder's
+path with `.usb`, by default
+`~/.local/state/zenibaos-sim/v1-candidate.usb`:
+
+```bash
+mpremote connect <state>.usb exec 'import sys; print(sys.implementation._machine)'
+mpremote connect <state>.usb cp file.py :/file.py
+
+export HWBENCH_SESSION=/tmp/sim-bench/s BENCH=/tmp/sim-bench/b
+install -d -m 700 "$BENCH"
+python3 tools/hwbench/hwbench.py init --note emulator
+python3 tools/hwbench/hwbench.py mux start --device <state>.usb
+python3 tools/hwbench/hwbench.py run H5 --only H5.08
+python3 tools/hwbench/hwbench.py mux stop
+```
+
+`mpremote connect auto` and `id:` do not find a pseudo-terminal, and they could
+find a real badge. Wait for the launcher before the first command: the port
+appears as soon as USB is up, and a Ctrl-C during the boot is lost. `H5.08`
+expects the clock as the saved foreground app and no worker. Keep the hwbench
+session in a short path, because it holds a Unix socket. The other hwbench
+steps that flash or use the USB drive do not work here.
+
+- **Reset.** A badge reset removes the symlink and hangs up the terminal. When
+  the badge is back, the symlink leads to a new terminal. `hwbench`'s mux opens
+  it again by itself.
+- **Slow reader.** While a program has the port open and does not read, virtual
+  time stops, and no output is lost. After 3 s the emulator says `the client
+  does not read, so the badge is stopped`.
+- **No reader.** While nothing has the port open, output goes only to the
+  emulator's own console, and nothing waits. A new port keeps its first output
+  for half a second, so that a watcher gets the boot lines.
+- **Input.** Nothing is dropped. The badge takes it at the speed of its own
+  program.
+- **End.** Ctrl-C saves and ends the badge, also while it waits for a reader.
+  When the relay closes, the emulator saves the flash file and ends.
+
+Limits:
+
+- Only the serial port. No drive, so no disk mode, no `lsblk` and no flashing.
+- The terminal has no modem lines. The badge sees a host with DTR set from the
+  start, whether or not a program has the port open.
+- Speed depends on the emulator, not on USB. Measured on an i7-12700H on 24
+  December 2026, with the V1 candidate:
+
+  | 1 MiB | Time | Rate |
+  | --- | --- | --- |
+  | `sys.stdout` to the host | 3.3 s | 322 kB/s |
+  | `sys.stdin` to the badge | 34 s | 31 kB/s |
+  | `mpremote cp` to `/system` | 152 s | 6.9 kB/s |
+  | `mpremote cp` from `/system` | 109 s | 9.6 kB/s |
+
+  The private volume at `/` is too small for 1 MiB.
+- `usbcheck.py` refuses a port that is not a pseudo-terminal.
+
+`tufty2350-sim-usb-v1-candidate` (`usbcheck.py`) runs the V1 candidate with
+`badgesim.py`, the program of `nix run .#sim`. It uses `mpremote exec` and `cp`,
+moves 256 KiB of random bytes in each direction, stops endless output with
+Ctrl-C, runs `hwbench` step H5.08 and ends the badge while it waits for a
+reader. It takes about 1 minute on a desktop PC. For the 1 MiB
+figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
+`--sandbox "$(command -v bwrap)" --size 1048576 --cp-size 1048576
+--cp-target /system/usbcheck.bin`.
 
 ## Refresh a patch
 

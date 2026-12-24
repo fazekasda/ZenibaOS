@@ -12,6 +12,7 @@ let
       ./badgesim.py
       ./smoke.py
       ./mkflash.py
+      ./usbserial.py
       ../../experiment/storage/layout.py
     ];
   };
