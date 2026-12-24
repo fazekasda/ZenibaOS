@@ -1643,11 +1643,11 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
 CTF_PINS = {
-    "firmware_use": 1672552,
-    "free": 424600,
-    "static_sram": 373908,
-    "gc_heap": 123752,
-    "http_static": 43889,
+    "firmware_use": 1672872,
+    "free": 424280,
+    "static_sram": 373928,
+    "gc_heap": 123732,
+    "http_static": 43909,
     "transport_static": 3668,
 }
 # What this image keeps free (CTF19): the V1 floor of 384 KiB, which is more

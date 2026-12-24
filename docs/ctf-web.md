@@ -47,6 +47,7 @@ Bounds:
 | Time for the body, and then to act on it | 5 seconds each |
 | Time for the store to save an award or a message | 10 seconds, then `busy` |
 | Time to take a reply | 30 seconds |
+| A request that the worker never answers | 45 seconds, then the firmware closes it ([answer deadline](ctf-network.md#the-answer-deadline)) |
 
 A request that is over a limit gets no reply, and the connection is closed. Only a slow store is answered. If the store has said nothing by its time, the reply is `busy`. An answer that it has given by then and that is not sent yet still goes out, with 5 more seconds. A request for which there is no place or no memory is closed, and the places of clients that have gone are freed first. Each connection carries one request.
 
