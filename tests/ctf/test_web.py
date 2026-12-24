@@ -674,6 +674,180 @@ def case_memory():
     done(sh)
 
 
+def several(sh, n, path="/api/board"):
+    """n requests that reach the worker in one batch."""
+    qs = [asks(sh, client(path)) for _ in range(n)]
+    N[0].step()
+    return qs
+
+
+def settled(sh, qs, what):
+    """Each request was answered or its connection closed, soon."""
+    for c in qs:
+        ended(sh, c, 2000)
+    check([c.closed for c in qs] == [True] * len(qs), "%s: every request is answered or closed (%r)" % (what, [(c.status, c.closed) for c in qs]))
+
+
+class NoAppend:
+    """The worker's list of requests, with no memory for the first append.
+    MicroPython lets a subclass of list append nothing."""
+
+    def __init__(self):
+        self.all, self.left = [], 1
+
+    def append(self, item):
+        if self.left:
+            self.left -= 1
+            raise MemoryError()
+        self.all.append(item)
+
+    def __getitem__(self, at):
+        return self.all[at]
+
+    def __len__(self):
+        return len(self.all)
+
+    def remove(self, item):
+        self.all.remove(item)
+
+    def clear(self):
+        self.all.clear()
+
+
+def case_intake_memory():
+    h.case("memory runs out while requests are taken in")
+    sh = up()
+    begin(sh)
+    web, mod, net = worker().W.web, worker().web, N[0]
+    real_item = mod.Item
+    for failing in ((1,), (2,), (1, 2, 3, 4, 5)):
+        made = [0]
+
+        def item(req):
+            made[0] += 1
+            if made[0] in failing:
+                raise MemoryError()
+            return real_item(req)
+
+        mod.Item = item
+        qs = several(sh, 5)
+        settled(sh, qs, "no memory for the Item %r" % (failing,))
+        mod.Item = real_item
+        check(len([c for c in qs if c.whole]) == 5 - len(failing), "and the others are answered (%r)" % (failing,))
+
+    web.items = NoAppend()
+    qs = several(sh, 3)
+    settled(sh, qs, "no memory to append")
+    check(len([c for c in qs if c.whole]) == 2 and web.items.left == 0, "and the others are answered")
+    web.items = []
+
+    # A look at the link that fails for lack of memory loses no request.
+    real_info, left = net.info, [1]
+
+    def info():
+        if left[0]:
+            left[0] -= 1
+            raise MemoryError()
+        return real_info()
+
+    net.info = info
+    net.post(fake_znet.Record(0, 1, None))
+    qs = several(sh, 3)
+    settled(sh, qs, "no memory at the link")
+    check(left == [0] and len([c for c in qs if c.whole]) == 3, "all three are answered")
+    net.info = real_info
+    check(worker().W.web.items == [] and http(sh, "/api/board")[0] == 200, "and the server goes on")
+    done(sh)
+
+
+def case_full():
+    h.case("a request while every place of the worker is taken")
+    sh = up()
+    begin(sh)
+    a, b = join(sh, "Ada", T1), join(sh, "Bob", T2)
+    real = t.store().result
+
+    def never(n):
+        raise OSError(11)
+
+    def answers():
+        return [asks(sh, client("/api/answer", solution(me, which), token)) for me, token, which in
+                ((a, T1, "lease"), (a, T1, "cache"), (a, T1, "route"), (b, T2, "lease"), (b, T2, "cache"))]
+
+    t.store().result = never
+    qs = answers()
+    run(sh, 200)
+    check(len(worker().W.web.items) == 5 and not [c for c in qs if c.closed], "five wait for the store")
+    fake_znet.PLACES = 7
+    c = ended(sh, asks(sh, client("/api/board")), 1000)
+    check(c.closed and c.status is None, "a request over the limit is closed (%r)" % (c.status,))
+    fake_znet.PLACES = 5
+    for q in qs:
+        q.leave()
+    c = ended(sh, asks(sh, client("/api/board")), 1000)
+    check(c.whole and c.status == 200, "clients that have gone hold no place (%r, %r)" % (c.status, c.closed))
+    t.store().result = real
+    run(sh, 2000)
+    check(worker().W.jobs == [], "the store has done its work")
+    done(sh)
+
+
+def case_late_answer():
+    h.case("an answer that comes after its deadline")
+    sh = up()
+    begin(sh)
+    a = join(sh, "Ada", T1)
+    mod = worker().web
+    real = mod.Item.answer
+
+    def late(item, out):
+        real(item, out)
+        item.due = worker().time.ticks_add(mod._ticks(), -1)
+
+    mod.Item.answer = late
+    c = ended(sh, asks(sh, client("/api/answer", solution(a, "lease"), T1)))
+    check(c.whole and json.loads(c.data).get("new") is True, "is still sent (%r, %r)" % (c.status, c.data))
+    # And nothing goes on for ever.
+    reply = fake_znet.Request.reply
+
+    def short(*args, **kw):
+        raise MemoryError()
+
+    fake_znet.Request.reply = short
+    t0 = z._ticks_ms()
+    c = ended(sh, asks(sh, client("/api/answer", solution(a, "cache"), T1)))
+    check(c.closed and c.status is None and z._ticks_ms() - t0 < 12000 and worker().W.web.items == [],
+          "one that cannot be sent is given up (%d)" % (z._ticks_ms() - t0))
+    fake_znet.Request.reply, mod.Item.answer = reply, real
+    done(sh)
+
+
+def case_quiet():
+    h.case("the timer runs only while something is to be written")
+    sh = up()
+    begin(sh)
+    web, turns = worker().W.web, [0]
+    real = web.later
+
+    def later():
+        turns[0] += 1
+        real()
+
+    web.later = later
+    api(sh, "/api/board")
+    run(sh, 100)
+    c = client("/api/join", {"nick": "Ada"}, T1)
+    c.pace = 0
+    asks(sh, c)
+    run(sh, 100)
+    turns[0] = 0
+    run(sh, 1000)
+    check(turns[0] == 0 and not web.timer and web.items != [], "a body that is waited for costs nothing (%d)" % turns[0])
+    web.later = real
+    c.leave()
+    done(sh)
+
+
 def case_message():
     h.case("a message to the wearer")
     sh = up()

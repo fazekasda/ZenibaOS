@@ -3,7 +3,8 @@
 # The badge's own network and the game over HTTP, a part of the CTF's worker
 # (docs/ctf-web.md). rise() brings the network up, one step at a time, and
 # fall() takes it down. Off means that znet.info() says so, never that a call
-# returned. turn() works on the requests and never waits for a client.
+# returned. turn() works on the requests and never waits for a client. Every
+# request that it takes in is answered or closed, also when memory runs out.
 #
 # As in worker.py, everything is imported here, and a step that runs out of
 # memory has changed nothing and is made again.
@@ -41,7 +42,7 @@ ACT_MS = 5000  # to act on it, while memory is short
 ANSWER_MS = 10000  # for the store to save an award
 WRITE_MS = 30000  # for a reply
 PIECE = 1024  # of a reply: the most reply() and write() take
-TURN_MS = 20  # between two pieces
+TURN_MS = 5  # between two pieces
 
 # Easy to type on a phone and to tell apart. There are 32, so 5 bits each.
 LETTERS = "abcdefghijkmnpqrstuvwxyz23456789"
@@ -112,6 +113,7 @@ class Item:
         self.stage = READ
         self.due = time.ticks_add(_ticks(), READ_MS)
         self.status, self.kind = 200, JSON
+        self.late = False  # its answer has had one more deadline
         self.out = None  # the reply as a dict
         self.data = None  # or as bytes
         self.at = 0
@@ -301,30 +303,79 @@ class Web:
         if not self.up or self.w.state != "on":
             return False
         jobs = len(self.w.jobs)
-        # If memory runs out in here, a request can be lost. Its client is
-        # disconnected and asks again.
+        soon = link = False
+        # If events() raises, the firmware has put its records back and calls
+        # again (znet_events() in modznet.c). Once it has returned, a request
+        # is only here, so a lack of memory must not end this loop: admit() and
+        # close() take it.
         for e in znet.events(self.watch):
-            if e.kind == znet.REQUEST and e.source is self.server and len(self.items) < ITEMS:
-                self.items.append(Item(e.value))
-            elif e.kind != znet.REQUEST:
-                self.look()  # the link has changed
-        soon = False
+            if e.kind != znet.REQUEST:
+                link = True
+            elif e.source is not self.server or not self.admit(e.value):
+                self.close(e.value)
         for item in self.items[:]:
-            try:
-                end = self.step(item)
-                soon = soon or item.stage == WRITE and not end
-            except Exception as e:  # noqa: BLE001
-                if no_memory(e):
-                    soon, end = True, False
-                elif isinstance(e, OSError):
-                    end = True  # the client has gone
-                else:
-                    raise
+            end = self.advance(item)
+            soon = soon or end is None or item.stage == WRITE and not end
             if end:
                 self.items.remove(item)
         if soon:
             self.later()
+        # Last, as it can run out of memory. tick() looks again.
+        if link:
+            self.look()
         return len(self.w.jobs) > jobs
+
+    def admit(self, req):
+        """Takes a request in. False if it has to be refused."""
+        try:
+            if len(self.items) >= ITEMS:
+                self.reap()
+            if len(self.items) < ITEMS:
+                self.items.append(Item(req))
+                return True
+        except Exception as e:  # noqa: BLE001
+            if not no_memory(e):
+                raise
+        return False
+
+    def reap(self):
+        """Lets go of the requests that are done or whose client has gone."""
+        for item in self.items[:]:
+            if self.gone(item) or self.advance(item):
+                self.items.remove(item)
+
+    def gone(self, item):
+        """Whether the client of a request without a reply has gone. step()
+        does not look while the store has the request."""
+        if item.stage != WRITE:
+            try:
+                item.req.method
+            except OSError as e:
+                return not no_memory(e)
+        return False
+
+    def close(self, req):
+        """Closes a request that gets no Item."""
+        try:
+            req.close()
+        except Exception as e:  # noqa: BLE001
+            # In the firmware close() allocates nothing and raises only the
+            # OSError of a request that is gone. So no memory here says the
+            # same: there was none for that error.
+            if not isinstance(e, OSError) and not no_memory(e):
+                raise
+
+    def advance(self, item):
+        """step(), and what its errors mean. True once the request can be
+        let go, None if memory ran out."""
+        try:
+            return self.step(item)
+        except Exception as e:  # noqa: BLE001
+            if no_memory(e):
+                return None
+            if isinstance(e, OSError):
+                return True  # the client has gone
+            raise
 
     def later(self):
         """Has the worker go on in a moment, without an event."""
@@ -334,12 +385,16 @@ class Web:
 
     def step(self, item):
         """True once nothing is left to do for the request."""
-        late = time.ticks_diff(_ticks(), item.due) >= 0
-        saving = item.stage == WAIT and item.out is None and item.data is None
         # No stage is made again for ever, whatever fails in it.
-        if late and not saving:
-            item.req.close()
-            return True
+        if time.ticks_diff(_ticks(), item.due) >= 0:
+            if item.stage != WAIT or item.late:
+                item.req.close()
+                return True
+            # The store's time is over. What it has said is still sent, or
+            # "busy" if it has said nothing, with one more deadline for that.
+            item.late, item.due = True, time.ticks_add(_ticks(), ACT_MS)
+            if item.out is None:
+                item.out = self.err["busy"]
         while item.stage == READ:
             if item.body is None:
                 try:
@@ -368,9 +423,7 @@ class Web:
         if item.stage == WAIT:
             if item.data is None:
                 if item.out is None:
-                    if not late:
-                        return False
-                    item.out = self.err["busy"]
+                    return False
                 item.data = json.dumps(item.out).encode()
             if len(item.data) <= PIECE:
                 item.req.reply(item.status, item.data, content_type=item.kind)
