@@ -41,3 +41,11 @@ These rules hold for every structure in this crate. New ways of communication fo
 - The board reads `next_deadline()` again after `once` and `every`, because the new timer may be the earliest.
 - An operation holds a result of a status and two words. The table never reads the words.
 - A due timer is marked, not queued. A late periodic timer is marked once and keeps its phase. A periodic timer ends when its next time cannot be written in a `u64`.
+
+## Requests
+
+- A process has one name at most and `OPEN_REQUESTS` request records of its own. No process can use up the records of another.
+- An ending stays in its record until the client takes it. No queue holds it.
+- Requests and replies are bytes that the table never reads, so a request owns nothing. `close_all` and `cancel` drop it and return nothing. A handle in the bytes gives no right and keeps nothing alive.
+- `take` and `reply` refuse a request whose deadline has come, but only `expire` ends it, because it returns the wake-up. The board calls `expire` at `next_deadline()` and reads that again after `request`.
+- A dead server's requests end with `PeerGone`. A dead client's are dropped, and a late `reply` gets `Stale`.
