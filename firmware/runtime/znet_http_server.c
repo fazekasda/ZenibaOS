@@ -155,6 +155,9 @@ typedef struct {
     bool request_declared;
     bool request_finished;
     uint32_t declared_left;
+#ifdef ZNHT_ANSWER_MS
+    uint32_t answer_ms; // the request's completion, or the app's last reply byte
+#endif
     uint8_t in[ZNHT_READ_STEP];
     uint32_t in_len;
     uint8_t tx[ZNHT_TX_BUF];
@@ -1450,6 +1453,9 @@ static mp_obj_t request_reply(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     p->declared_left = declared_length;
     p->request_finished = false;
     p->head_sent = false;
+#ifdef ZNHT_ANSWER_MS
+    p->answer_ms = last_now;
+#endif
     step_pending = true;
     unlock_state(s);
     return mp_const_none;
@@ -1505,6 +1511,11 @@ static mp_obj_t request_write(mp_obj_t self_in, mp_obj_t data) {
     // the front and keeps the same epoch. Only abort/reset bumps tx_epoch.
     p->tx_len += taken;
     p->declared_left -= taken;
+#ifdef ZNHT_ANSWER_MS
+    if (taken > 0) {
+        p->answer_ms = last_now;
+    }
+#endif
     if (written.event.kind == 4) {
         p->finish_after_tx = true;
     }
@@ -2030,6 +2041,9 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
             break;
         }
         case 2: { // Request complete: after Head, or a bodyless request.
+#ifdef ZNHT_ANSWER_MS
+            p->answer_ms = last_now;
+#endif
             if (ev->sequence == p->event_seq && p->has_request) {
                 p->body_done = true;
 #ifdef ZNET_WITH_PORTAL
@@ -2798,6 +2812,26 @@ static void step_drain_listener_closes(void) {
     }
 }
 
+#ifdef ZNHT_ANSWER_MS
+// The session has no deadline while it waits for the app. Ends a peer whose
+// app owes the reply head, or more bytes of a length reply, for too long.
+// Called with the port lock held.
+static void expire_unanswered_locked(uint32_t now) {
+    for (uint8_t i = 0; i < ZNHT_MAX_PEERS; ++i) {
+        peer_t *p = &peers[i];
+        if (!p->used || !p->has_request || !p->body_done) {
+            continue; // the session's deadlines cover an unfinished request
+        }
+        if (p->request_replied && p->declared_left == 0) {
+            continue; // the app has given the whole reply; the transport's rules
+        }
+        if ((uint32_t)(now - p->answer_ms) >= ZNHT_ANSWER_MS) {
+            peer_request_abort_locked(p);
+        }
+    }
+}
+#endif
+
 void znht_step(uint32_t now) {
 #ifdef ZNET_WITH_PORTAL
     znpt_step();
@@ -2828,6 +2862,9 @@ void znht_step(uint32_t now) {
             }
         }
     }
+#ifdef ZNHT_ANSWER_MS
+    expire_unanswered_locked(now);
+#endif
     unlock_state(s);
 
     // Deferred closes whose transport call is no longer in flight.

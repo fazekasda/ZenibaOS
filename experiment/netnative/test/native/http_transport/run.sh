@@ -274,4 +274,25 @@ mutant noroom $b 's|^    if (!server_room_locked(server_index, srv)) {$|    if (
   'it waits for a session no longer than the queue allows'
 mutant unfair $b 's|accept_cursor = (uint8_t)((i + 1u) % ZNHT_MAX_SERVERS);|accept_cursor = 0;|' \
   'two servers get the freed sessions in turn'
+# The answer deadline (CTF28).
+mutant noanswerlimit $b '/^static void expire_unanswered_locked/,/^}/s|peer_request_abort_locked(p);|(void)p;|' \
+  'at the deadline it is closed and its place is free'
+mutant answershort znet_http_server.h 's|^#define ZNHT_ANSWER_MS .*$|#define ZNHT_ANSWER_MS 40000u|' \
+  'a request without a reply is kept until the deadline'
+mutant answerfromhead $b '/case 2: {/,+3s|^            p->answer_ms = last_now;$|            if (ev->sequence != p->event_seq) { p->answer_ms = last_now; }|;/case 1: {/s|$|\n            p->answer_ms = last_now;|' \
+  'a body that takes 50 s is not ended by the answer deadline'
+mutant answerinbody $b '/^static void expire_unanswered_locked/,/^}/s/ || !p->body_done//' \
+  'a client holds a connection for so long: a body byte a second'
+mutant replyunmarked $b '/^static mp_obj_t request_reply(/,/^}/s|^    p->answer_ms = last_now;$||' \
+  'reply() starts the time again'
+mutant writeunmarked $b '/^static mp_obj_t request_write(/,/^}/s|^        p->answer_ms = last_now;$||' \
+  'a client holds a connection for so long: 30,000 bytes read slowly'
+mutant lengthforever $b 's/p->request_replied \&\& p->declared_left == 0/p->request_replied/' \
+  'a stalled length reply is closed short'
+mutant oneplace $b '/^static void expire_unanswered_locked/,/^}/s|i < ZNHT_MAX_PEERS|i < 1u|' \
+  'all five places are free again'
+mutant answerwrap $b 's|(uint32_t)(now - p->answer_ms) >= ZNHT_ANSWER_MS|now >= (uint32_t)(p->answer_ms + ZNHT_ANSWER_MS)|' \
+  'a client that reads nothing gets one window'
+mutant anyplace $b '/^static peer_t \*request_peer_locked/,/^}/s|peer_t \*p = peer_by_token_locked(self->peer_slot, self->peer_generation);|peer_t *p = peers[self->peer_slot].used ? \&peers[self->peer_slot] : NULL;|' \
+  'a client holds a connection for so long: 30,000 bytes read slowly'
 echo "http transport mutants: ok"
