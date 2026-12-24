@@ -31,7 +31,8 @@ class Session:
     def __init__(self, player):
         self.player = player
         self.seeds = {}
-        self.right = {}  # {id: (code, answer)}, as making a round is slow
+        self.facts = {}  # {id: facts of the round}, as making a round is slow
+        self.right = {}  # {id: (code, answer)}
 
 
 def trimmed(nick):
@@ -106,6 +107,10 @@ class Game:
         if not self._on(id):
             return "off"
         return self._seed(s, id)
+
+    def facts(self, sid, id):
+        """The facts of a round whose seed the session has been given."""
+        return self._facts(self._session(sid), id)
 
     def submit(self, sid, id, kind, value, now_ms):
         s = self._session(sid)
@@ -208,12 +213,18 @@ class Game:
             s.seeds[id] = seed
         return s.seeds[id]
 
+    def _facts(self, s, id):
+        # Made once, and gone with the session.
+        if id not in s.facts:
+            s.facts[id] = rounds.make(id, self._seed(s, id))
+        return s.facts[id]
+
     def _right(self, s, id, kind, value):
         seed = self._seed(s, id)
         if kind == "solved":
             return value == seed
         if id not in s.right:
-            answer = rounds.solve(id, rounds.make(id, seed))
+            answer = rounds.solve(id, self._facts(s, id))
             s.right[id] = (rounds.code(id, seed, answer), answer)
         code, answer = s.right[id]
         return value == code if kind == "code" else list(value) == answer

@@ -229,7 +229,8 @@ class Worker:
             made = self.made[sid] = {}
         key = what + id
         if key not in made:
-            made[key] = rounds.cards(id, seed) if what == "cards" else rounds.picks(id, seed)
+            facts = self.game.facts(sid, id)
+            made[key] = rounds.cards(id, seed, facts) if what == "cards" else rounds.picks(id, seed, facts)
         return made[key]
 
     def submit(self, rid, sid, id, kind, value):

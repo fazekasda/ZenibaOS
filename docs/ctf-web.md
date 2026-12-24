@@ -48,7 +48,7 @@ Bounds:
 | Time for the store to save an award or a message | 10 seconds, then `busy` |
 | Time to take a reply | 30 seconds |
 
-A request that is over a limit gets no reply, and the connection is closed. Only a slow store is answered. Each connection carries one request.
+A request that is over a limit gets no reply, and the connection is closed. Only a slow store is answered. If the store has said nothing by its time, the reply is `busy`. An answer that it has given by then and that is not sent yet still goes out, with 5 more seconds. A request for which there is no place or no memory is closed, and the places of clients that have gone are freed first. Each connection carries one request.
 
 - `Host` has to be `192.168.4.1` or `192.168.4.1:80`, on every route. This refuses a foreign name that points at the badge.
 - A `POST` needs `Origin: http://192.168.4.1`. This refuses the page of another site, and a browser that sends no `Origin`. Firefox sends it since version 70.

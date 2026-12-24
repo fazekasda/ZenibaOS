@@ -5,9 +5,10 @@
 # of the package ctf provides, and only asks: it never starts, stops or
 # administers the game.
 #
-# Offline, two players take turns on the badge. In a hotspot game they play in
-# the browsers of their phones, so the view has only the leaderboard and the
-# invitation.
+# Offline, two players take turns on the badge. In a phone game they do too,
+# and may solve a round on a phone: the view shows its address and takes the
+# six buttons that the phone shows. In a hotspot game they play in the browsers
+# of their phones, so the view has only the leaderboard and the invitation.
 #
 # main.py owns the buttons, the timer and present(). It calls open(), press(),
 # tick() and answer(), then looks at `left` and `fresh`, and it calls draw().
@@ -35,19 +36,25 @@ ANSWER_MS = 15000  # the reply to an answer waits for flash
 SLOW_MS = 300  # until a request shows that it is waiting
 AGAIN_MS = 1000  # after "busy"
 TRIES = 5
-POLL_MS = 5000  # the board and the invitation, while they are shown
+POLL_MS = 5000  # the board, the invitation and a phone round, while they are shown
+ENTRY_MS = 15000  # without a press, the code from a phone is given up
+DEAF_MS = 1500  # no press counts after a phone view was taken away
 
 # Screens.
 (ASKING, MENU, NOTICE, NAMES, KEYS, ROUNDS, ROUND, CARDS, PICKS, CHECK, QR, BOARD, TEXT, MESSAGE,
- COUNT) = range(15)
+ COUNT, SCAN, ENTER, ENTERED) = range(18)
 LISTS = (MENU, NAMES, ROUNDS, ROUND)
+
+PHONE = (SCAN, ENTER, ENTERED)  # of a round that is solved on a phone
+SOLVING = ("pick", "code")  # the requests that send an answer
+KEY = {UP: "U", DOWN: "D", A: "A", B: "B"}  # as a code is written
 
 # What `due` is for.
 SLOW, AGAIN, POLL, LOOK, SECOND = range(5)
 
 # What a button or a row does.
 (LEAVE, OPEN, SEND, GO_ON, NEW, JOIN, WRITE, SCORES, INVITE, LIST, PLAY, BACK, READ, ANSWER, HINT,
- LESSON) = range(16)
+ LESSON, PHOTO, CODE) = range(18)
 
 TITLES = {
     "lease": "LEASE LOST",
@@ -127,6 +134,8 @@ class View:
         self.a = self.b = LEAVE
         self.a_text = self.b_text = ""
         self.until = 0  # another answer is allowed
+        self.give_up = 0  # a code that is not finished
+        self.deaf = None  # until then a press does nothing
         self.up = BACK  # A on a page of text
         self.forget()
 
@@ -145,10 +154,12 @@ class View:
         self.total = self.offset = 0
         self.text = ""  # the nickname being typed
         self.row = self.col = self.sheet = 0
+        self.value = self.data = None  # an answer or a code of the old run
 
     def reset(self):
         """Everything that belongs to one round of one player."""
         self.id = None
+        self.url = self.code = ""  # the round's address and the phone's answer
         self.done = False
         self.page = self.pages = 0
         self.prompt = ""
@@ -208,7 +219,9 @@ class View:
         self.tries += 1
         if self.tries > TRIES:
             self.drop()
-            if self.value[0] == "pick":
+            if self.quiet and self.screen in PHONE:
+                self.watch()  # the next look may work
+            elif self.value[0] in SOLVING:
                 self.say("STILL SAVING", "THE BADGE IS NOT DONE WITH THIS ANSWER. NO POINTS YET. SEND IT AGAIN SOON.",
                          BACK, "ROUND", SEND, "SEND")
             else:
@@ -255,6 +268,10 @@ class View:
             self.ask(["hello"], self.hello, quiet=True)
         elif job == SECOND:
             self.count()
+        elif self.screen == ENTER and self.time.ticks_diff(self.give_up, self.now()) <= 0:
+            self.scan()
+        elif self.screen in PHONE:
+            self.ask(["hello"], self.watched, quiet=True)
         elif self.screen == BOARD:
             self.ask(["hello"], self.compare, quiet=True)
         else:
@@ -292,6 +309,8 @@ class View:
     def gone(self):
         """The worker has stopped, or there is none."""
         ran = self.token is not None
+        if self.screen in PHONE:
+            self.taken()
         self.drop()
         self.forget()
         self.token = None
@@ -302,7 +321,9 @@ class View:
     def silent(self):
         self.drop()
         op = self.value[0]
-        if op == "pick":
+        if self.quiet and self.screen in PHONE:
+            self.watch()  # the next look may work
+        elif op in SOLVING:
             self.say("NO REPLY YET", "THE ANSWER MAY HAVE ARRIVED. SEND IT AGAIN: A ROUND COUNTS ONLY ONCE.",
                      BACK, "ROUND", SEND, "SEND")
         elif op == "join":
@@ -313,7 +334,7 @@ class View:
 
     def refused(self, err, data):
         op = self.value[0]
-        solving = op == "pick"
+        solving = op in SOLVING
         if err == "wait":
             self.until = self.time.ticks_add(self.now(), data["ms"])
             self.show(COUNT)
@@ -444,7 +465,49 @@ class View:
                 (HINT, None, "HINT", "", LIGHT, "COSTS NO POINTS")]
         if self.done:
             rows.append((LESSON, None, "LESSON", "", GREEN, "WHAT THIS ROUND TEACHES"))
+        if r["url"]:  # a phone game
+            rows = [(PHOTO, None, "SCAN WITH A PHONE", "", LIGHT, "THE ADDRESS OF THIS ROUND"),
+                    (CODE, None, "CODE FROM THE PHONE", "", LIGHT, "THE ANSWER VIEW: SIX BUTTONS")] + rows
         self.show_rows(ROUND, rows)
+        if r["url"]:
+            self.url = r["url"]
+            self.scan()
+
+    def scan(self):
+        self.code = ""
+        self.show(SCAN)
+        self.watch()
+
+    def enter(self):
+        self.code = ""
+        self.give_up = self.time.ticks_add(self.now(), ENTRY_MS)
+        self.show(ENTER)
+        self.watch()
+
+    def watch(self):
+        """Looks now and then whether the round can still be played. A request
+        that is out does this when its reply comes."""
+        if self.rid:
+            return
+        ms = POLL_MS
+        if self.screen == ENTER:
+            ms = max(1, min(ms, self.time.ticks_diff(self.give_up, self.now())))
+        self.wake(POLL, ms)
+
+    def watched(self, r):
+        """A phone round is shown. Is it still this game and this session?"""
+        if r["state"] != "on" or r["mode"] != "phone":
+            self.taken()
+            self.hello(r)
+        elif self.sid not in [p[0] for p in r["players"]]:
+            self.taken()
+            self.refused("sid", r)
+        else:
+            self.watch()
+
+    def taken(self):
+        """A phone view goes away while the player may be pressing its code."""
+        self.deaf = self.time.ticks_add(self.now(), DEAF_MS)
 
     def invited(self, r):
         if not r["on"]:
@@ -499,8 +562,10 @@ class View:
     def judged(self, r):
         points = r["points"]
         if not r["ok"]:
-            self.say("NOT RIGHT", "NO POINTS THIS TIME. TRY AGAIN OR READ THE HINT. AFTER THREE WRONG TRIES YOU "
-                     "WAIT 30 SECONDS.", BACK, "ROUND", ANSWER, "AGAIN")
+            code = self.value[0] == "code"
+            self.say("NOT RIGHT", "NO POINTS THIS TIME. %s AFTER THREE WRONG TRIES YOU WAIT 30 SECONDS." %
+                     ("CHECK THE CODE ON THE PHONE." if code else "TRY AGAIN OR READ THE HINT."),
+                     BACK, "ROUND", CODE if code else ANSWER, "AGAIN")
             return
         self.done = True
         self.say("SOLVED" if r["new"] else "SOLVED BEFORE",
@@ -565,6 +630,10 @@ class View:
             self.question(0)
         elif action == HINT:
             self.read("hint")
+        elif action == PHOTO:
+            self.scan()
+        elif action == CODE:
+            self.enter()
         else:
             self.read("lesson")
 
@@ -572,6 +641,10 @@ class View:
 
     def press(self, mask):
         s = self.screen
+        if self.deaf is not None:
+            if self.time.ticks_diff(self.deaf, self.now()) > 0:
+                return
+            self.deaf = None
         if self.waiting:
             if mask == A:  # stop waiting
                 joining = self.value[0] == "join"
@@ -583,6 +656,8 @@ class View:
                     self.open()  # perhaps it has joined
                 elif s == QR or s == BOARD:
                     self.wake(POLL, POLL_MS)  # still shown, so still looked after
+                elif s in PHONE:
+                    self.watch()
             return
         step = 1 if mask == DOWN else -1
         if s in LISTS:
@@ -638,6 +713,28 @@ class View:
                 self.show(ROUND)
             else:
                 self.question(self.pages - 1)
+        elif s == SCAN:
+            if mask == A:
+                self.rounds()
+            elif mask == B:
+                self.enter()
+            else:  # the badge's own cards
+                self.drop()
+                self.at = 2
+                self.show(ROUND)
+        elif s == ENTER:  # A and B belong to the code
+            self.code += KEY[mask]
+            self.give_up = self.time.ticks_add(self.now(), ENTRY_MS)
+            self.fresh = True
+            if len(self.code) == 6:
+                self.show(ENTERED)
+        elif s == ENTERED:
+            if mask == B:
+                self.ask(["code", self.sid, self.id, self.code], self.judged, ANSWER_MS)
+            elif mask == A:
+                self.enter()
+            else:
+                self.scan()
         elif s == QR:
             if mask == A:
                 self.open()
@@ -691,7 +788,7 @@ class View:
         s = self.screen
         b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
         if s == ASKING or self.slow:
-            solving = self.value and self.value[0] == "pick"
+            solving = self.value and self.value[0] in SOLVING
             self.head(b, "CTF")
             b.text(4, 24, "ONE MOMENT", 2, AMBER)
             b.text(4, 50, "CHECKING YOUR ANSWER." if solving else "ASKING THE CTF.", 1, LIGHT)
@@ -740,6 +837,17 @@ class View:
             self.draw_check(b)
         elif s == QR:
             self.draw_link(b)
+        elif s == SCAN:
+            self.draw_scan(b)
+        elif s == ENTER:
+            self.draw_enter(b)
+        elif s == ENTERED:
+            self.head(b, self.id.upper())
+            b.text(4, 22, "THE CODE YOU ENTERED:", 1, LIGHT)
+            b.text(14, 44, " ".join(self.code), 2, AMBER)
+            b.text(4, 74, "IS IT THE PHONE'S CODE?", 1, LIGHT)
+            b.text(4, 94, "UP OR DOWN: LEAVE IT", 1, AMBER)
+            self.foot(b, "A AGAIN", "B SEND")
         elif s == BOARD:
             self.head(b, "SCORES", self.offset // 5, max(1, (self.total + 4) // 5), self.season)
             y = 24
@@ -847,17 +955,19 @@ class View:
         b.text(4, 94, "UP OR DOWN: LEAVE IT", 1, AMBER)
         self.foot(b, "A CHANGE", "B SEND")
 
-    def draw_link(self, b):
-        problem = False
-        if not self.plain:
-            try:
-                import cqr
+    def qr(self, b, text):
+        """Draws the code. False if none could be made."""
+        try:
+            import cqr
 
-                problem = not cqr.draw(b, self.link)
-            except OSError:
-                raise  # the panel was busy: main.py tries again
-            except Exception:  # never half a code
-                problem = True
+            return cqr.draw(b, text)
+        except OSError:
+            raise  # the panel was busy: main.py tries again
+        except Exception:  # never half a code
+            return False
+
+    def draw_link(self, b):
+        problem = not self.plain and not self.qr(b, self.link)
         if self.plain or problem:
             b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
             self.head(b, "INVITE")
@@ -877,3 +987,39 @@ class View:
         b.text(123, 72, "TEXT", 1, LIGHT)
         b.text(121, 97, "A BACK", 1, LIGHT)
         b.text(121, 108, "C HIDE", 1, LIGHT)
+
+    def draw_scan(self, b):
+        """The address of the round. The nickname is never in it."""
+        if not self.qr(b, self.url):
+            b.fill(0, 0, b.WIDTH, b.HEIGHT, DARK)
+            self.head(b, self.id.upper())
+            b.text(4, 17, "NO CODE COULD BE MADE.", 1, AMBER)
+            y = 30
+            for line in wrap(self.url):
+                b.text(4, y, line, 1, LIGHT)
+                y += 10
+            b.text(4, 80, "OPEN IT ON A PHONE.", 1, LIGHT)
+            b.text(4, 94, "UP OR DOWN: CARDS", 1, AMBER)
+            self.foot(b, "A LIST", "B CODE")
+            return
+        b.text(123, 4, self.id.upper(), 1, AMBER)
+        y = 18
+        for text in ("SCAN,", "SOLVE,", "THEN", "B CODE", "", "UP OR", "DOWN:", "CARDS"):
+            b.text(121 if len(text) > 5 else 123, y, text, 1, LIGHT)
+            y += 9
+        b.text(121, 97, "A LIST", 1, LIGHT)
+        b.text(121, 108, "C HIDE", 1, LIGHT)
+
+    def draw_enter(self, b):
+        self.head(b, self.id.upper())
+        b.text(4, 18, "PHONE CODE", 2, AMBER)
+        b.text(4, 40, "PRESS THE SIX BUTTONS", 1, LIGHT)
+        b.text(4, 50, "THAT THE PHONE SHOWS.", 1, LIGHT)
+        for n in range(6):
+            x = 16 + n * 22
+            b.fill(x, 64, 16, 14, LIGHT)
+            if n >= len(self.code):
+                b.fill(x + 1, 65, 14, 12, DARK)
+        b.text(4, 84, "%d OF 6 ARE IN" % len(self.code), 1, LIGHT)
+        b.text(4, 96, "NO PRESS FOR %d S: BACK" % (ENTRY_MS // 1000), 1, AMBER)
+        self.foot(b, "", "")

@@ -419,7 +419,9 @@ def case_game():
           "a live round is refused with off also with the hotspot")
     worker().W.game._hotspot = False
     seeds, made, cards = {}, [], worker().rounds.cards
-    worker().rounds.cards = lambda id, seed: made.append(id) or cards(id, seed)
+    worker().rounds.cards = lambda *args: made.append(args[0]) or cards(*args)
+    facts, make = [], worker().rounds.make
+    worker().rounds.make = lambda id, seed: facts.append((id, seed)) or make(id, seed)
     for sid in (1, 2):
         for id in PHONE:
             r = ask(sh, "round", sid, id)
@@ -479,6 +481,8 @@ def case_game():
     run(sh, 50)
     check(ask(sh, *want) == {"ok": True, "new": False, "points": 45, "flag": "CTF{longest_prefix_wins}"}, "the repeat finds it")
 
+    check(len(facts) == 6 and len(set(facts)) == 6,
+          "the facts of a round are made once, for its cards, picks and answers (%r)" % (sorted(facts),))
     check(ask(sh, "board", 0) == {"n": 2, "rows": [[1, "Ada", 45], [2, "Bob", 25]]}, "the board")
     check(ask(sh, "board", 1) == {"n": 2, "rows": [[2, "Bob", 25]]} and ask(sh, "board", 9) == {"n": 2, "rows": []} and
           ask(sh, "board", -1) == {"err": "args"} and ask(sh, "board", "0") == {"err": "args"}, "its pages")
