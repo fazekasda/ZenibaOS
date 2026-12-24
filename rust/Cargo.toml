@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Only what a crate uses today. Embassy comes from one Git revision, which has
+# the fixes for the PSRAM window in flash routines (PR 6006) and for long radio
+# reads (PR 7689).
+[workspace.dependencies]
+cortex-m = { version = "0.7.7", features = ["inline-asm"] }
+cortex-m-rt = "0.7.5"
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f" }
+embassy-rp = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f", features = ["rp235xb", "time-driver", "critical-section-impl", "binary-info", "executor-thread"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# A bad app, file or packet ends in an error value and never in a panic.
+# Arithmetic lints are left out: they would fire on most ordinary code.
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+panic = "abort"
+debug = "line-tables-only"

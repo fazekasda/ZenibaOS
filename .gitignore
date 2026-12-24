@@ -10,3 +10,4 @@ __pycache__/
 /apps/citizen/settings.json
 # The wearer's own game site and network name (docs/ctf-settings.md).
 /apps/ctf/settings.json
+/rust/target/

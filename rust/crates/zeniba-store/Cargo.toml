@@ -1,0 +1,10 @@
+[package]
+name = "zeniba-store"
+description = "Packages, preferences and volumes over a block device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
