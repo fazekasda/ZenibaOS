@@ -236,7 +236,7 @@
 # httpTransportTests: the CTF image's service, HTTP server binding, Rust
 #            rules and lwIP transport (CTF11) on their own unix port with
 #            TCP clients over a fake netif, a part with lwIP's heap at the
-#            badge's 8,000 bytes, and 61 mutants.
+#            badge's 8,000 bytes, and 60 mutants.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
