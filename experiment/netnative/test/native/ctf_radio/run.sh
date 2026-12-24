@@ -235,6 +235,18 @@ mutant untimed $g 's/>= CHECK_MS;$/>= 100u * CHECK_MS;/' \
   'not on the air'
 mutant untold $g 's/^        tell(ll, self);$/        if (!self) tell(ll, self);/' \
   'bsscfg:wsec: the console has every setting, also bsscfg:wsec want 0x4 got'
+mutant limitlost $g 's/^    if ((rc = security(ll, self)) != 0 \|\| (rc = set_profile(ll)) != 0) {$/    if ((rc = set_profile(ll)) != 0) {/' \
+  'rates_of_a_chip: an access point with another client limit'
+mutant loguntimed $g 's/^            begin(left < TELL_MS ? left : TELL_MS); .*$/            (void)left;/' \
+  'the log has a time of its own'
+mutant onairpowered $g 's/^    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);$/    (void)0;/' \
+  'start_with_a_failed_command: the radio has power after a failed read on the air'
+mutant count17 $g 's/^    if (n < 1 \|\| n > RATES_MAX) {$/    if (n < 1 \|\| n > RATES_MAX + 1) {/' \
+  'a count of 17: nothing on the air'
+mutant shortanswer $g 's/^    for (uint32_t i = 0; i < n; ++i) {$/    for (uint32_t i = 0; i < n \&\& set[4 + i] != 0; ++i) {/' \
+  'a short answer: nothing on the air'
+mutant emptyanswer $g 's/^    if (n < 1 \|\| n > RATES_MAX) {$/    if (n > RATES_MAX) {/;s/^    return basic;$/    return basic \|\| n == 0;/' \
+  'an empty answer: nothing on the air'
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'

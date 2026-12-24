@@ -186,7 +186,7 @@ class Web:
                 self.tries += 1
                 if i["mode"] == znet.MODE_OFF or self.tries >= UP_TRIES:
                     failed = i["mode"] == znet.MODE_OFF and i["cause"] == DRIVER
-                    return "the radio refused a setting" if failed else "the network did not start"
+                    return "the radio failed, the USB log says why" if failed else "the network did not start"
                 return PAUSE_MS
             self.epoch = i["epoch"]
             self.phase = 3

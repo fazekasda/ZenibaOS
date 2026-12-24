@@ -30,8 +30,8 @@ static struct {
     znrc_port_t port;
     bool booted;  // the board start was tried in this power cycle
     bool engaged;
-    uint32_t since;    // of the check of the radio's settings that runs
-    bool mute;         // it sends no more: no answer, or no time left
+    uint32_t since, limit; // of the check or the log that runs, and its time
+    bool mute, late;       // it sends no more: a command got no answer, or no time
     uint32_t epoch, sequence; // published last while engaged
     zn_link_snapshot_t snapshot; // of zrb_publish(), kept off the stack
     znrc_stats_t stats;
@@ -208,8 +208,12 @@ static const uint8_t rates[] = {RATE_12M | BASIC, 36, 48 | BASIC, 72, 96, 108};
 
 #define RATES_MAX 16u
 #define RATESET_LEN (4u + 2u * RATES_MAX) // wl_rateset_args_t: count, rates, MCS
-// No command is sent once a check has taken this long (docs/ctf-radio.md#time).
+// No command is sent once a check has taken this long (docs/ctf-radio.md#time). The
+// log of a failed one has TELL_MS of its own and starts no command START_MS after the
+// check began, so that both end before core 1 gives up on the start.
 #define CHECK_MS 10000u
+#define TELL_MS 3000u
+#define START_MS 26000u
 
 // cyw43_ll_ioctl() with the radio's answer in the result, the error code of the last
 // refusal, and the driver's settings of an access point (ctf12-cyw43-ap.patch).
@@ -230,8 +234,24 @@ static void put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24);
 }
 
+static void begin(uint32_t limit) {
+    G.since = cyw43_hal_ticks_ms();
+    G.limit = limit;
+    G.mute = G.late = false;
+}
+
 static bool out_of_time(void) {
-    return cyw43_hal_ticks_ms() - G.since >= CHECK_MS;
+    G.late = G.late || cyw43_hal_ticks_ms() - G.since >= G.limit;
+    return G.late;
+}
+
+static bool stopped(void) {
+    return G.mute || G.late;
+}
+
+// Why the last command has no result.
+static const char *why(void) {
+    return G.mute ? "no answer" : G.late ? "out of time" : "refused";
 }
 
 // Sends one command. Once one got no answer, or the time is used up, none is sent: each
@@ -239,7 +259,6 @@ static bool out_of_time(void) {
 static int ask(cyw43_ll_t *ll, const char *what, uint32_t cmd, size_t len, uint8_t *buf,
     uint32_t iface) {
     if (G.mute || out_of_time()) {
-        G.mute = true;
         return -CYW43_ETIMEDOUT;
     }
     int rc = zeniba_ap_command(ll, what, cmd, len, buf, iface);
@@ -439,29 +458,35 @@ static void show_rates(const char *what, const char *from, const uint8_t *set) {
     CYW43_WARN("access point: %s %s count %u:%s\n", what, from, (unsigned)n, text);
 }
 
-// The rates in use have to pass. They are read where the radio answers first. With
-// stale, a command 71 that says something else is only logged.
-static int rates_in_use(cyw43_ll_t *ll, bool stale) {
-    uint8_t set[RATESET_LEN];
-    uint32_t from = 0;
-    int rc = -CYW43_EIO;
-    while (from < RATE_READS && (rc = read_rates(ll, from, set)) != 0 && !G.mute) {
-        ++from;
+// Reads the rates in use where the radio answers first. from says which read that
+// was, or which was the last one tried.
+static int read_in_use(cyw43_ll_t *ll, uint8_t set[RATESET_LEN], uint32_t *from) {
+    for (*from = 0;; ++*from) {
+        int rc = read_rates(ll, *from, set);
+        if (rc == 0 || stopped() || *from + 1 == RATE_READS) {
+            return rc;
+        }
     }
-    if (rc != 0) {
+}
+
+// The rates in use have to pass. A command 71 that says something else is only logged.
+static int rates_in_use(cyw43_ll_t *ll) {
+    uint8_t set[RATESET_LEN];
+    uint32_t from;
+    if (read_in_use(ll, set, &from) != 0) {
         return differs("the rates"); // nothing says what they are
     }
     if (!rates_pass(set)) {
         show_rates("got", rate_reads[from], set);
         return differs("the rates");
     }
-    if (stale && from != RATES_71) {
+    if (from != RATES_71) {
         uint8_t old[RATESET_LEN];
         if (read_rates(ll, RATES_71, old) == 0 && memcmp(old, set, 4 + le32(set)) != 0) {
             show_rates("accepted, but", rate_reads[RATES_71], old);
         }
     }
-    return G.mute ? -CYW43_ETIMEDOUT : 0;
+    return stopped() ? -CYW43_ETIMEDOUT : 0;
 }
 
 static int set_rates(cyw43_ll_t *ll) {
@@ -502,7 +527,6 @@ static int rates_with_mac_down(cyw43_ll_t *ll, const cyw43_t *self) {
     }
     cyw43_delay_ms(50); // as cyw43_ll_wifi_on() after WLC_UP
     if (out_of_time()) {
-        G.mute = true;
         return -CYW43_ETIMEDOUT;
     }
     if ((rc = zeniba_ap_configure(ll, self->ap_ssid_len, self->ap_ssid, self->ap_auth,
@@ -513,7 +537,7 @@ static int rates_with_mac_down(cyw43_ll_t *ll, const cyw43_t *self) {
     if ((rc = security(ll, self)) != 0 || (rc = set_profile(ll)) != 0) {
         return rc;
     }
-    return rates_in_use(ll, true);
+    return rates_in_use(ll);
 }
 
 // Up to three attempts, all of them before the access point is on the air. A radio
@@ -521,15 +545,15 @@ static int rates_with_mac_down(cyw43_ll_t *ll, const cyw43_t *self) {
 static int radio_rates(cyw43_ll_t *ll, const cyw43_t *self) {
     int rc = set_rates(ll);
     if (rc == 0) {
-        rc = rates_in_use(ll, true);
+        rc = rates_in_use(ll);
     }
-    if (rc != 0 && !G.mute) {
+    if (rc != 0 && !stopped()) {
         CYW43_WARN("access point: rates, attempt 2: the variable rateset\n");
         if ((rc = set_rates_variable(ll)) == 0) {
-            rc = rates_in_use(ll, true);
+            rc = rates_in_use(ll);
         }
     }
-    if (rc != 0 && !G.mute) {
+    if (rc != 0 && !stopped()) {
         CYW43_WARN("access point: rates, attempt 3: with the MAC down\n");
         rc = rates_with_mac_down(ll, self);
     }
@@ -555,7 +579,7 @@ static int radio_profile(cyw43_ll_t *ll, const cyw43_t *self) {
 // Before giving up, every setting is read once and printed in a line of its own, so
 // that one failed start says all there is. No key and no name is printed.
 static void tell(cyw43_ll_t *ll, const cyw43_t *self) {
-    for (size_t i = 0; i < SETTINGS && !G.mute; ++i) {
+    for (size_t i = 0; i < SETTINGS && !stopped(); ++i) {
         const setting_t *s = &settings[i];
         unsigned want = (unsigned)wanted(s, self->ap_channel);
         uint32_t v;
@@ -563,19 +587,18 @@ static void tell(cyw43_ll_t *ll, const cyw43_t *self) {
             CYW43_WARN("access point: %s want %s0x%x got 0x%x\n", s->name,
                 s->at_most ? "at most " : "", want, (unsigned)v);
         } else {
-            CYW43_WARN("access point: %s want 0x%x got %s\n", s->name, want,
-                G.mute ? "no answer" : "refused");
+            CYW43_WARN("access point: %s want 0x%x got %s\n", s->name, want, why());
         }
     }
     uint8_t want[4 + RATES_MAX] = {sizeof rates};
     memcpy(want + 4, rates, sizeof rates);
     show_rates("want", "rates", want);
-    for (uint32_t from = 0; from < RATE_READS && !G.mute; ++from) {
+    for (uint32_t from = 0; from < RATE_READS && !stopped(); ++from) {
         uint8_t set[RATESET_LEN];
         if (read_rates(ll, from, set) == 0) {
             show_rates("got", rate_reads[from], set);
         } else {
-            CYW43_WARN("access point: %s got %s\n", rate_reads[from], G.mute ? "no answer" : "refused");
+            CYW43_WARN("access point: %s got %s\n", rate_reads[from], why());
         }
     }
 }
@@ -586,12 +609,16 @@ static void tell(cyw43_ll_t *ll, const cyw43_t *self) {
 // all of them but the key.
 int zeniba_ap_before_up(cyw43_ll_t *ll) {
     const cyw43_t *self = zrb_cyw43();
-    G.since = cyw43_hal_ticks_ms();
-    G.mute = false;
+    begin(CHECK_MS);
 
     int rc;
     if ((rc = security(ll, self)) != 0 || (rc = radio_profile(ll, self)) != 0) {
-        tell(ll, self);
+        if (!G.mute) {
+            uint32_t spent = cyw43_hal_ticks_ms() - G.since;
+            uint32_t left = spent < START_MS ? START_MS - spent : 0;
+            begin(left < TELL_MS ? left : TELL_MS); // the log has a time of its own
+            tell(ll, self);
+        }
         return rc;
     }
 
@@ -603,13 +630,25 @@ int zeniba_ap_before_up(cyw43_ll_t *ll) {
 
 // The driver calls this once the access point is on the air. A radio that rebuilt its
 // rates then loses its power here, and the start fails. A few beacons may have been
-// sent by then.
+// sent by then. What was wrong is printed after the power is cut.
 int zeniba_ap_after_up(cyw43_ll_t *ll) {
-    G.since = cyw43_hal_ticks_ms();
-    G.mute = false;
-    int rc = rates_in_use(ll, false);
-    if (rc != 0) {
-        cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
+    uint8_t set[RATESET_LEN];
+    uint32_t from;
+    begin(CHECK_MS);
+    int rc = read_in_use(ll, set, &from);
+    if (rc == 0 && rates_pass(set)) {
+        return 0;
     }
-    return rc;
+    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);
+    // Each read before the last one tried was refused.
+    for (uint32_t i = 0; i < from; ++i) {
+        CYW43_WARN("access point: on the air, %s got refused\n", rate_reads[i]);
+    }
+    if (rc != 0) {
+        CYW43_WARN("access point: on the air, %s got %s\n", rate_reads[from], why());
+    } else {
+        show_rates("got", rate_reads[from], set);
+    }
+    (void)differs("the rates");
+    return -CYW43_EIO;
 }

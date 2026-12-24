@@ -455,7 +455,7 @@ def case_start_fails():
     for fail, why, code in (
             ({"claim": [fake_znet.EPERM]}, refused, "radio"), ({"claim": [fake_znet.EBUSY] * 9}, refused, "radio"),
             ({"hotspot": [fake_znet.ENOTSUP]}, refused, "radio"), ({"hotspot": [fake_znet.EBUSY] * 9}, refused, "radio"),
-            ({"hotspot": ["silent"]}, "the radio refused a setting", "radio"), ({"hotspot": ["never"]}, "the network did not start", "radio"),
+            ({"hotspot": ["silent"]}, "the radio failed, the USB log says why", "radio"), ({"hotspot": ["never"]}, "the network did not start", "radio"),
             ({"listen": [fake_znet.EIO] * 9}, "the server did not start", "radio"),
             ({"page": [t.EIO]}, "cannot read the pages", "store"), ({"page": [None]}, " is missing", "store")):
         sh = up()

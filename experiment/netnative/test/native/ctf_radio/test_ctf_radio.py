@@ -40,7 +40,7 @@ GUARD, GUARD_MS = 79, 20000
 # does what it is told and does not say so.
 REFUSED, LOST, DEAD, REFUSES, FLAGGED, UNHEARD = range(1, 7)
 # The bits of _ctfradio.quirk() (chip.h).
-STALE, IOVAR, NEEDS_DOWN, KEEPS_11M, REBUILT, NO_114, NO_CUR, OTHER, SLOW, NO_BASIC = (1 << i for i in range(10))
+STALE, IOVAR, NEEDS_DOWN, KEEPS_11M, REBUILT, NO_114, NO_CUR, OTHER, SLOW, NO_BASIC, COUNT_17, SHORT, EMPTY = (1 << i for i in range(13))
 # _ctfradio.chip() indices.
 POWER, LOADED, AP_UP, ITF, AP_UPS, POWER_UPS, CALLS, CHANNEL, MAXASSOC, RX_LOST, FAULT, DEFECT = range(12)
 # _ctfradio.radio() indices.
@@ -729,6 +729,15 @@ def never_with_slow_rates(quirks):
     verified_down("chip %d" % quirks)
 
 
+@scenario(cases=[(COUNT_17, "a count of 17"), (SHORT, "a short answer"), (EMPTY, "an empty answer")])
+def a_bad_answer(quirks, what):
+    app = App()
+    c.quirk(quirks)
+    attempt(app)
+    check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "%s: nothing on the air" % what)
+    verified_down(what)
+
+
 @scenario()
 def rates_rebuilt_on_the_air():
     app = App()
@@ -768,7 +777,10 @@ def a_slow_radio(quirks):
     c.quirk(quirks | SLOW)
     sent = attempt(app)
     check(c.chip()[AP_UPS] == 0 and info()["cause"] == DRIVER, "not on the air")
-    check(len(sent) - sent.index("bsscfg:wsec?") <= 13, "%d commands in 10 s" % (len(sent) - sent.index("bsscfg:wsec?")))
+    check(len(sent) - sent.index("bsscfg:wsec?") <= 18, "%d commands in 13 s" % (len(sent) - sent.index("bsscfg:wsec?")))
+    printed = c.printed()
+    check("bsscfg:wsec want 0x4 got 0x4" in printed, "the log has a time of its own")
+    check("out of time" in printed and "no answer" not in printed, "and says why it stops")
     verified_down("slow")
 
 

@@ -707,6 +707,8 @@ static const struct {
 // up. NO_114 and NO_CUR: it cannot say what is in use. OTHER: it keeps the rates in
 // another order with other basic ones. SLOW: each command takes 0.9 s, from the check
 // of the settings on. NO_BASIC: no rate of the set stays basic.
+// COUNT_17, SHORT and EMPTY change the answer to command 114: a count of 17 with good
+// rates behind it, only the count and two rates, or nothing.
 #define QUIRK_STALE 1u
 #define QUIRK_IOVAR 2u
 #define QUIRK_DOWN 4u
@@ -717,6 +719,9 @@ static const struct {
 #define QUIRK_OTHER 128u
 #define QUIRK_SLOW 256u
 #define QUIRK_NO_BASIC 512u
+#define QUIRK_COUNT_17 1024u
+#define QUIRK_SHORT 2048u
+#define QUIRK_EMPTY 4096u
 
 static const uint8_t own_rates[20] = "\x0c\0\0\0\x82\x84\x8b\x96\x0c\x12\x18\x24\x30\x48\x60\x6c";
 
@@ -809,6 +814,9 @@ static int32_t ap_set_up(bool up) {
         }
         if (chip.beacon < 98 || chip.limit > 24 || chip.channel > 13 || chip.channel % 4 != 1) {
             defect("an access point outside of its profile");
+        }
+        if (chip.maxassoc != 4) {
+            defect("an access point with another client limit");
         }
         if (drv.associated || (cyw43_state.itf_state & 1u << CYW43_ITF_STA) != 0) {
             defect("the access point and the station share the radio");
@@ -958,6 +966,10 @@ static int32_t command(uint32_t number, uint8_t itf, uint8_t *p, size_t n) {
                 return UNSUPPORTED;
             }
             memcpy(p, chip.current, 20);
+            if (chip.quirks & QUIRK_COUNT_17) {
+                memset(p + 4, 0x98, n - 4);
+                p[0] = 17;
+            }
             return 0;
         case 75:
             put_le32(p, chip.beacon);
@@ -1084,7 +1096,11 @@ static void take_command(const uint8_t *b, size_t n) {
     // The answer comes before the events of the command, so it is made first and
     // filled in afterwards.
     static uint8_t unheard[16 + sizeof p];
-    uint8_t *a = kind == FAULT_UNHEARD ? unheard : frame(0, 12, 16 + n);
+    size_t m = n; // of the answer
+    if (strcmp(what, "current?") == 0 && (chip.quirks & (QUIRK_SHORT | QUIRK_EMPTY))) {
+        m = chip.quirks & QUIRK_SHORT ? 6 : 0;
+    }
+    uint8_t *a = kind == FAULT_UNHEARD ? unheard : frame(0, 12, 16 + m);
     if (a == NULL) {
         return;
     }
@@ -1092,10 +1108,10 @@ static void take_command(const uint8_t *b, size_t n) {
         status = var ? variable(set, name, p, n) : command(number, itf, p, n);
     }
     put_le32(a, number);
-    put_le32(a + 4, (uint32_t)n);
+    put_le32(a + 4, (uint32_t)m);
     put_le32(a + 8, flags | (status != 0 || kind == FAULT_FLAGGED ? 1u : 0u));
     put_le32(a + 12, (uint32_t)status);
-    memcpy(a + 16, p, n);
+    memcpy(a + 16, p, m);
 }
 
 static void take_packet(uint8_t itf, const uint8_t *f, size_t len);
@@ -1574,4 +1590,17 @@ ctr_conn_t ctr_conn(uint32_t k) {
     conn_t *c = &chip.conns[k];
     ctr_conn_t r = {c->connected, c->fin, c->rst, c->seq - c->una, c->in, c->in_len};
     return r;
+}
+
+// ---- the read on the air ------------------------------------------------------------
+
+// Linked with --wrap (micropython.mk): once the hook has failed, the radio has no power.
+int __real_zeniba_ap_after_up(cyw43_ll_t *ll);
+int __wrap_zeniba_ap_after_up(cyw43_ll_t *ll);
+int __wrap_zeniba_ap_after_up(cyw43_ll_t *ll) {
+    int rc = __real_zeniba_ap_after_up(ll);
+    if (rc != 0 && chip.power && !chip.stuck) {
+        defect("the radio has power after a failed read on the air");
+    }
+    return rc;
 }
