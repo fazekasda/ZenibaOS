@@ -146,7 +146,7 @@ mutant() {
   cp "$file" "$work/original"
   sed -i "$3" "$file"
   # The lines that are gone or new, whichever are more.
-  changed=$(diff "$work/original" "$file" | awk '/^</ { a++ } /^>/ { b++ } END { print (a > b ? a : b) + 0 }')
+  changed=$({ diff "$work/original" "$file" || true; } | awk '/^</ { a++ } /^>/ { b++ } END { print (a > b ? a : b) + 0 }')
   if [ "$changed" -eq 0 ]; then
     why='changed nothing'
   elif [ "$changed" -gt 10 ]; then
