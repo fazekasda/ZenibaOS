@@ -337,7 +337,9 @@ Limits:
   The private volume at `/` is too small for 1 MiB.
 - The relay looks every 20 ms whether a program has the port open. A program
   that opens it less than 20 ms after another one closed it can get the old
-  one's unread output and terminal mode.
+  one's unread output and terminal mode. The mode also stays when the earlier
+  session itself lasted under 20 ms and no output flowed, however late the next
+  program comes. `stty -F <link> echo` is such a session.
 - A program that sets `TIOCEXCL` on the port keeps it to itself. When it closes
   the port, the link leads to a new terminal within a second.
 - `usbcheck.py` refuses a port that is not the terminal the relay made.
