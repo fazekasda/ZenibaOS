@@ -29,8 +29,8 @@ rates was read. CTF26 changed the check: see [the rates](#the-rates) and
 - The access point starts only when the worker of `/system/apps/ctf` asks for it. It
   never starts after a boot, a wake, a soft reset or a crash.
 - It needs a WPA2 key. There is no open network and no WPA.
-- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s, power limit set to
-  6 dBm. Each setting is read back. If one is refused or reads back wrong, nothing
+- Channels 1, 5, 9 and 13 at 20 MHz, no rate below 12 Mbit/s in what the radio
+  reports, power limit set to 6 dBm. Only a capture shows what is on the air. Each setting is read back. If one is refused or reads back wrong, nothing
   goes on the air. The rates get up to [three attempts](#the-rates), and are read once
   more when the network is up.
 - It ends with the worker, however the worker ends, and on Sleep, USB disk mode,
@@ -216,7 +216,9 @@ there is no further attempt. If all attempts fail, the radio loses its power and
 
 **Once on the air.** A radio could rebuild its rates when the network comes up. So the
 rates in use are read once more then. If they fail the rule, or nothing answers, the
-radio loses its power at once and the start ends with `DRIVER`. The guard timer and the
+radio loses its power at once and the start ends with `DRIVER`. After that the console
+says which reads failed or which rates were wrong. Every other setting had passed
+before the network came up. The guard timer and the
 teardown cover this window. **A few beacons may already have been sent by then.** So the
 independent capture of H02 stays a gate before any use at a venue.
 
@@ -234,7 +236,8 @@ For example:
 [CYW43] access point: got rates(114) count 8: 82 84 8b 96 0c 12 18 24
 ```
 
-If a command got no answer, these lines stop there.
+If a command got no answer, these lines stop there. A radio that is only slow has its
+own time for this log: the line then says `out of time`, and the log stops.
 
 ### Time
 
@@ -242,14 +245,16 @@ Each radio command can block about 2 s when the chip is silent: 1 s for room on 
 and 1 s for the answer. The first command without an answer ends the check, and nothing
 else is sent, so a chip that goes silent adds at most 2 s. A chip that answers but
 slowly gets no command from the check once it has run for 10 s. The third attempt can
-then still be inside the driver's seven settings of an access point, at most 14 s more.
-So the check before the air takes at most 24 s plus the 50 ms after `WLC_UP`, and the
-read after it at most 6 s. Core 1 waits up to 30 s for `hotspot()`. That wait also
-covers the radio's firmware load and the driver's own commands, so a chip that answers
-every command slowly can still make `hotspot()` raise `EBUSY`. The call then runs to its
-end. The shutdown cover is not affected, since a stop sends no command to the radio. The
-guard timer is armed after the check, and the read on the air takes at most 6 of its
-20 s.
+then still be inside the driver's seven settings of an access point, at most 14 s more,
+so the check takes at most 24 s plus the 50 ms after `WLC_UP`. The log of a failed check
+then has up to 3 s, and none of its commands starts later than 26 s after the check
+began, so check and log together take at most 28 s. A start that passes the check has no
+log, and its read on the air takes at most 6 s. Core 1 waits up to 30 s for `hotspot()`.
+That wait also covers the radio's firmware load and the driver's own commands, so a chip
+that answers every command slowly can still make `hotspot()` raise `EBUSY`. The call
+then runs to its end. The shutdown cover is not affected, since a stop sends no command
+to the radio. The guard timer is armed after the check, and the read on the air takes at
+most 6 of its 20 s.
 
 **The rate of the beacon.** No command that we found covers it: neither Infineon's
 driver nor the `wl` tool has one that sets or reads it. The radio should take the lowest
@@ -716,7 +721,7 @@ It stays with the general network image.
 
 | Check | What it shows |
 | --- | --- |
-| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 378 scenarios, and 30 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
+| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 381 scenarios, and 36 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
 | `tufty2350-ctf` | `ap.py` on the image, the fault vector and its handler included, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
 | `netnative-radio-runtime-tests`, `-lifecycle-tests`, `-service-tests`, `-admission-tests`, `-board-tests` | The parts of the runtime by themselves, with their planted defects |
 
@@ -733,17 +738,12 @@ nix build -L .#checks.x86_64-linux.tufty2350-ctf
 python3 experiment/netnative/ctf/stack.py ctf/zenibaos-ctf.dis ctf/zenibaos-ctf.elf chains
 ```
 
-### Tufty demo
-
-[Demo settings](ctf-demo.json) select Tufty-Demo on channel 9, one player,
-three challenges and no incoming messages. Keep a copy of the existing
-`/apps/ctf/settings.json` before using the demo file in its place. The demo
-uses a separate season. The placeholder site is unused in hotspot mode.
-
-Build the experimental image with `nix build .#tufty2350-ctf -o result-ctf-demo`.
-The demo settings cannot change the radio commands.
-
 ### Retry on a badge
+
+Start a hotspot game with the [hotspot example settings](ctf-hotspot.example.json)
+as they are. `ctf-drive` installs this file as `settings.json`. Build the experimental
+image with `nix build .#tufty2350-ctf -o result-ctf`. A settings file alone cannot
+change the radio commands.
 
 1. Flash the image and keep the USB console open from before the start.
 2. Start the game in hotspot mode from CTF Controls.
@@ -752,5 +752,5 @@ The demo settings cannot change the radio commands.
 4. If it works, note whether there is a line `rates, attempt 2` or `attempt 3`, or
    `accepted, but rates(71)`. Then check the beacons with a capture as in step 6 of
    [H02](#h02-the-bench-run) before any use.
-5. If it fails, the wearer sees "the radio refused a setting". Do not try other rates.
-   Record the lines.
+5. If it fails, the wearer sees "the radio failed, the USB log says why". Do not try
+   other rates. Record the lines.

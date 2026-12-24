@@ -2,7 +2,11 @@
 
 [`apps/ctf/main.py`](../apps/ctf/main.py) is the wearer's app for the [Model Citizens CTF](ctf.md). It starts and stops the game, changes the settings and shows how a phone joins. It is a client of the [worker](ctf-worker.md) and uses only the requests of the [contract](ctf-interfaces.md#the-service-ctf).
 
-It offers the modes `hotspot` and `offline`. A hotspot start can take 30 seconds. Controls says that the hotspot is starting, waits up to 45 seconds and keeps B for Stop. If the start fails, Controls shows the worker's reason. If the network is lost during a game, the join screen drops the key and says that Stop and a new start bring it back. Everything here was tested on the host, the hotspot with a fake radio. Nothing has run on a badge.
+It offers the modes `hotspot`, `phone` and `offline`.
+
+A phone game uses the puzzles on a web site and leaves the badge's radio off. It needs a real site address in [`settings.json`](ctf-settings.md#site), which is changed over USB. With a placeholder address, the first screen says so and **Start game** starts nothing. A start asks no question. Players get in through the invitation that Citizen shows.
+
+A hotspot start can take 30 seconds. Controls says that the hotspot is starting, waits up to 45 seconds and keeps B for Stop. If the start fails, Controls shows the worker's reason. If the network is lost during a game, the join screen drops the key and says that Stop and a new start bring it back. Everything here was tested on the host, the hotspot with a fake radio. Nothing has run on a badge.
 
 ## For the wearer
 
@@ -11,7 +15,7 @@ In the launcher, B on **CTF Controls** starts the worker and A opens Controls. N
 | Screen | What it does |
 | --- | --- |
 | First screen, no game | What is not ready comes first, with the reason. Then **Change settings**, **Start game** and **Reset season**, then what is ready. |
-| First screen, game on | **Join screen** (hotspot), **Scores**, **New players** (open or paused), **Messages** (hotspot, on or paused) and one row **End** for each player |
+| First screen, game on | **Join screen** (hotspot), **Invitation** and **Site address** (phone), **Scores**, **New players** (open or paused), **Messages** (hotspot, on or paused) and one row **End** for each player |
 | Settings | A changes the selected row, B saves, C goes back. Changes wait in the worker until they are saved or undone. |
 | Scores | Rank, name and points, five a page. The board exists only during a game. |
 | Join screen | A goes through three pages: the Wi-Fi code, the code of the page, and both as text with the key |
@@ -29,14 +33,14 @@ In the launcher, B on **CTF Controls** starts the worker and A opens Controls. N
 
 A press counts only if the question was on the display before it. A held button is one press. Two buttons at once mean nothing. A question goes away after 30 seconds and with HOME. The press that lights a dark display does nothing else.
 
-**Settings.** The points of a challenge go through off, 5, 10, 15, 20, 30, 40, 50, 75 and 100. One challenge always stays on. **Season** takes the next name, so `hamburg-1` becomes `hamburg-2`. Other points and names can be written to [`settings.json`](ctf-settings.md) over USB, as can the hotspot's name and channel, which are only shown here. Points are fixed once someone has scored in a season. If they differ, the start is refused, and the way on is the next season or a reset.
+**Settings.** The points of a challenge go through off, 5, 10, 15, 20, 30, 40, 50, 75 and 100. One challenge always stays on. **Season** takes the next name, so `hamburg-1` becomes `hamburg-2`. Other points and names can be written to [`settings.json`](ctf-settings.md) over USB, as can the hotspot's name and channel and the site address, which are only shown here. Points are fixed once someone has scored in a season. If they differ, the start is refused, and the way on is the next season or a reset.
 
 **The key.** Only the join screen shows the hotspot's key. Controls drops it when that screen is left, for Stop too. HOME covers the screen at once, but a held app does not run, so the key stays in its memory until the app is resumed or replaced.
 
 ## For the next author
 
 - One request is outstanding at a time, and leaving a screen cancels it. An answer therefore always belongs to the screen that is shown. After HOME, a full event queue or a lack of memory, Controls drops everything, looks the service up again and asks `hello`.
-- `hello` is asked once a second. The first screen loads `ready` without a game and `get` in a hotspot game.
+- `hello` is asked once a second. The first screen loads `ready` without a game, `get` in a hotspot game and `site` in a phone game. Settings asks `site` after each `get`.
 - A change that is answered with `busy` is sent again up to ten times, one second apart. `save`, `reset` and `start` get 15 seconds, a hotspot start 45, other changes and `stop` get 5. After that Controls says that it may still be done and shows the state.
 - `stop` counts as clean only if `sessions`, `listeners` and `radio` are all true and the service is gone within 3 seconds. `why` is shown under the rows.
 - A sixth row of `ready` is shown without a change here. `ADVICE` can hold a line about what to do.
