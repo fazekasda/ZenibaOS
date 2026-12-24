@@ -2,15 +2,17 @@
 """Unit tests of usbserial.py, with the emulator's end of the socket played by
 the test."""
 
+import fcntl
 import hashlib
 import os
 import select
 import shutil
 import tempfile
+import termios
 import threading
 import time
-import tty
 import unittest
+from unittest import mock
 
 import usbserial
 
@@ -31,7 +33,8 @@ class UsbSerialTest(unittest.TestCase):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder)
         self.link = os.path.join(folder, "usb")
-        self.usb = usbserial.UsbSerial(self.link)
+        self.lines = []
+        self.usb = usbserial.UsbSerial(self.link, report=self.lines.append)
         self.emu = self.usb._child.dup()
         self.usb.started()
         self.addCleanup(self.usb.close)
@@ -41,7 +44,7 @@ class UsbSerialTest(unittest.TestCase):
     def plug(self, n=1):
         self.emu.send(b"A" + bytes([n]))
         self.assertEqual(self.emu.recv(100), b"A" + bytes([n]))
-        self.assertTrue(os.path.realpath(usbserial.check_port(self.link)).startswith("/dev/pts/"))
+        self.assertTrue(usbserial.check_port(self.link).startswith("/dev/pts/"))
 
     def open_port(self):
         fd = os.open(self.link, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -149,6 +152,118 @@ class UsbSerialTest(unittest.TestCase):
         self.emu.send(b"Dfresh")
         self.assertEqual(self.read_port(fd, 5), b"fresh")
 
+    def read_all_input(self, size):
+        got = bytearray()
+        while len(got) < size:
+            message = self.emu.recv(8192)
+            self.assertEqual(message[:1], b"D")
+            got += message[1:]
+        return bytes(got)
+
+    def fill_input(self, fd):
+        """Writes until the port takes no more. The emulator reads nothing."""
+        sent, quiet = bytearray(), time.monotonic()
+        while time.monotonic() - quiet < 0.3:
+            try:
+                chunk = DATA[len(sent):len(sent) + 4096]
+                sent += chunk[:os.write(fd, chunk)]
+                quiet = time.monotonic()
+            except BlockingIOError:
+                time.sleep(0.01)
+            self.assertLess(len(sent), len(DATA), "the port took 1 MiB although the emulator read nothing")
+        return bytes(sent)
+
+    def test_output_is_dropped_when_the_program_left_while_its_input_waits(self):
+        self.plug()
+        fd = self.open_port()
+        sender = threading.Thread(target=self.send_output, args=(DATA,), daemon=True)
+        sender.start()
+        time.sleep(0.3)
+        sent = self.fill_input(fd)
+        os.close(fd)
+        sender.join(10)
+        self.assertFalse(sender.is_alive(), "the emulator still waits for a program that left")
+        time.sleep(0.5)  # the rest of the output is on its way, and is dropped too
+        fd = self.open_port()
+        time.sleep(0.1)
+        self.emu.send(b"Dfresh")
+        self.assertEqual(self.read_port(fd, 5), b"fresh")
+        self.assertEqual(self.read_all_input(len(sent)), sent)
+
+    def test_the_next_program_gets_a_raw_port(self):
+        self.plug()
+        fd = self.open_port()
+        mode = termios.tcgetattr(fd)
+        mode[1] |= termios.OPOST | termios.ONLCR
+        mode[3] |= termios.ICANON | termios.ECHO
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        time.sleep(0.1)
+        os.close(fd)
+        time.sleep(0.2)
+        fd = self.open_port()
+        self.emu.send(b"D\n\x03")
+        self.assertEqual(self.read_port(fd, 2), b"\n\x03")
+
+    def new_port_works(self, data):
+        def opens():
+            try:
+                os.close(os.open(self.link, os.O_RDWR | os.O_NOCTTY))
+                return True
+            except OSError:
+                return False
+
+        # The new terminal can have the old one's number.
+        wait_for("new port", opens)
+        time.sleep(0.1)
+        self.assertIn("making a new one", "\n".join(self.lines))
+        fd = self.open_port()
+        self.emu.send(b"D" + data)
+        self.assertEqual(self.read_port(fd, len(data)), data)
+        self.assertTrue(self.usb._thread.is_alive())
+
+    def exclusive(self):
+        fd = self.open_port()
+        fcntl.ioctl(fd, termios.TIOCEXCL)
+        return fd
+
+    def test_exclusive_program_closes_the_port(self):
+        self.plug()
+        fd = self.exclusive()
+        time.sleep(0.1)
+        os.close(fd)
+        if os.geteuid():  # root can open it anyway, and keeps the port
+            self.new_port_works(b"again")
+
+    def test_exclusive_program_closes_the_port_at_once(self):
+        self.plug()
+        time.sleep(0.6)
+        fd = self.exclusive()
+        os.close(fd)
+        if os.geteuid():
+            self.new_port_works(b"again")
+
+    def test_reset_while_an_exclusive_program_has_the_port(self):
+        self.plug(1)
+        fd = self.exclusive()
+        self.emu.send(b"Dbye")
+        self.emu.send(b"X")
+        self.assertEqual(self.read_port(fd, 3), b"bye")
+        wait_for("unplug", lambda: not os.path.lexists(self.link))
+        self.plug(2)
+        again = self.open_port()
+        self.emu.send(b"Dhello")
+        self.assertEqual(self.read_port(again, 5), b"hello")
+
+    def test_a_port_that_cannot_be_made_does_not_end_the_badge(self):
+        with mock.patch.object(os, "symlink", side_effect=PermissionError("no")):
+            self.emu.send(b"A\x01")
+            self.assertEqual(self.emu.recv(100), b"A\x01")
+            self.send_output(DATA[:1 << 16])
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertIn("no port until the badge resets", "\n".join(self.lines))
+        self.emu.send(b"X")
+        self.plug(2)
+
     def test_reset_hangs_up_and_comes_back(self):
         self.plug(1)
         fd = self.open_port()
@@ -217,7 +332,7 @@ class PathTest(unittest.TestCase):
             self.assertEqual(os.readlink(link), mine)
             os.unlink(link)
             os.symlink("/dev/pts/999", link)
-            with usbserial.UsbSerial(link):
+            with usbserial.UsbSerial(link, report=print):
                 self.assertFalse(os.path.lexists(link))
 
     def test_check_port_refuses_other_devices(self):

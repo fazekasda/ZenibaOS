@@ -9,6 +9,8 @@ README.md, "USB serial".
              The reader of the first is late, so the badge has to wait
   Ctrl-C     stops a program that prints without end
   hwbench    step H5.08: a reset, a new port and the boot log after it
+  leave      a program that closes the port while the badge waits for it, with
+             input that the badge has not taken, does not leave it stopped
   stop       Ctrl-C ends the badge while it waits for a reader
 
 Every path to the port is checked to be a pseudo-terminal before it is used,
@@ -19,6 +21,7 @@ import argparse
 import hashlib
 import os
 import random
+import re
 import select
 import shutil
 import signal
@@ -26,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import tty
 
 import smoke
@@ -56,6 +60,13 @@ while n:
 micropython.kbd_intr(3)
 print(h.digest().hex())
 """
+LEFT = """print('ready')
+for i in range(6000):
+    print('y' * 60)
+print('usbcheck-' + 'printed')
+while True:
+    print('x' * 60)
+"""
 ENDLESS = """print('ready')
 while True:
     print('x' * 60)
@@ -71,11 +82,30 @@ def check(truth, text):
         raise Failure(text)
 
 
+def made_port(console):
+    """The terminal that the relay made last, as it said."""
+    with open(console, "rb") as f:
+        found = re.findall(rb"usbserial: the port is (/dev/pts/\d+)\r?\n", f.read())
+    return found[-1].decode() if found else None
+
+
+def port_path(link, console):
+    """The terminal behind the link, checked to be the one the relay made: a
+    link left by a killed run could lead to somebody else's terminal."""
+    end = time.monotonic() + 10
+    while True:
+        real = os.path.realpath(link)
+        if real == made_port(console):
+            return usbserial.check_port(real)
+        check(time.monotonic() < end, "%s leads to %s, not to the port the relay made" % (link, real))
+        time.sleep(0.1)
+
+
 class Port:
     """The badge's raw REPL, on the port itself."""
 
     def __init__(self, path):
-        self.fd = os.open(usbserial.check_port(path), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         tty.setraw(self.fd)
         self.got = bytearray()
 
@@ -165,15 +195,15 @@ def interrupt(path):
 
 
 def mpremote(a, path, *command, limit=300):
-    """Runs mpremote on the emulator's port, always by its path."""
-    p = subprocess.run([a.mpremote, "connect", usbserial.check_port(path), *command], stdin=subprocess.DEVNULL,
+    """Runs mpremote on the emulator's port, always by the terminal's path."""
+    p = subprocess.run([a.mpremote, "connect", path, *command], stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=limit)
     check(p.returncode == 0, "mpremote %s failed with %d:\n%s"
           % (command[0], p.returncode, (p.stdout + p.stderr).decode(errors="replace")[-2000:]))
     return p.stdout.decode(errors="replace")
 
 
-def copy(a, path, work, say):
+def copy(a, link, work, say):
     source, back = os.path.join(work, "source.bin"), os.path.join(work, "back.bin")
     data = random.Random(11).randbytes(a.cp_size)
     with open(source, "wb") as f:
@@ -181,13 +211,14 @@ def copy(a, path, work, say):
     for name, command in (("to the badge", ("cp", source, ":" + a.cp_target)),
                           ("from the badge", ("cp", ":" + a.cp_target, back))):
         start = time.monotonic()
-        mpremote(a, path, *command, limit=900)
+        mpremote(a, port_path(link, os.path.join(work, "console.log")), *command, limit=900)
         say("mpremote cp %s: %d bytes in %.1f s" % (name, a.cp_size, time.monotonic() - start))
     with open(back, "rb") as f:
         check(f.read() == data, "the file that came back from the badge differs")
 
 
-def hwbench(a, path, work, say):
+def hwbench(a, link, work, say):
+    console = os.path.join(work, "console.log")
     session, bench = os.path.join(work, "s"), os.path.join(work, "b")
     os.mkdir(bench, 0o700)
     env = dict(os.environ, HWBENCH_SESSION=session, BENCH=bench, PYTHONDONTWRITEBYTECODE="1")
@@ -199,9 +230,12 @@ def hwbench(a, path, work, say):
         return p.stdout
 
     # What H5.08 expects: the clock in the foreground and no worker.
-    mpremote(a, path, "exec", "import zeniba_settings as s\ns.save('clock', None)")
+    mpremote(a, port_path(link, console), "exec", "import zeniba_settings as s\ns.save('clock', None)")
     run("init", "--note", "emulator")
-    run("mux", "start", "--device", usbserial.check_port(path))
+    # The one use of the link: the mux opens it again after the reset, when the
+    # terminal is another.
+    port_path(link, console)
+    run("mux", "start", "--device", link)
     try:
         out = run("run", "H5", "--only", "H5.08")
     finally:
@@ -234,23 +268,23 @@ def emulate(a, work, say):
             check(time.monotonic() - start < 180, "the badge did not boot in 180 s")
             time.sleep(0.2)
         say("booted and port up after %.1f s" % (time.monotonic() - start))
-        out = mpremote(a, link, "exec", "import sys; print(sys.implementation._machine)")
+        out = mpremote(a, port_path(link, console), "exec", "import sys; print(sys.implementation._machine)")
         check("Tufty 2350" in out, "mpremote exec printed %r" % out)
         say("mpremote exec: " + out.strip())
         copy(a, link, work, say)
-        seconds = from_badge(link, a.size)
+        seconds = from_badge(port_path(link, console), a.size)
         say("transfer from the badge: %d bytes in %.1f s, %.0f kB/s, after %d s without a read"
             % (a.size, seconds, a.size / seconds / 1000, STALL))
         data = random.Random(13).randbytes(a.size)
-        seconds = to_badge(link, data)
+        seconds = to_badge(port_path(link, console), data)
         say("transfer to the badge: %d bytes in %.1f s, %.0f kB/s" % (a.size, seconds, a.size / seconds / 1000))
-        interrupt(link)
+        interrupt(port_path(link, console))
         say("Ctrl-C stops endless output")
         hwbench(a, link, work, say)
-        out = mpremote(a, link, "exec", "print('back')")
+        out = mpremote(a, port_path(link, console), "exec", "print('back')")
         check("back" in out, "mpremote after the reset printed %r" % out)
         say("mpremote exec after the reset: ok")
-        stop_while_blocked(p, link, say)
+        leave_then_stop(p, link, console, say)
     finally:
         # badgesim saves and ends. If it is killed, the emulator ends because
         # the port's socket closes.
@@ -264,11 +298,31 @@ def emulate(a, work, say):
     say("the emulator said that the badge was stopped")
 
 
-def stop_while_blocked(p, link, say):
-    """Ctrl-C at badgesim while the badge waits for a reader."""
-    port = Port(link)
+def leave_then_stop(p, link, console, say):
+    """A program leaves while the badge waits for it, with input that the badge
+    has not taken. The badge must go on. Then Ctrl-C at badgesim while the badge
+    waits for the next one."""
+    port = Port(port_path(link, console))
     try:
-        port.start(ENDLESS)
+        port.start(LEFT)
+        time.sleep(2)
+        sent = 0
+        while sent < 1 << 20 and select.select([], [port.fd], [], 1)[1]:
+            sent += os.write(port.fd, b"z" * 4096)
+        check(sent < 1 << 20, "the badge took all input, so none of it waited")
+    finally:
+        port.close()
+    # The console has all output, whether or not a program reads the port.
+    end = time.monotonic() + 60
+    while True:
+        with open(console, "rb") as f:
+            if b"usbcheck-printed" in f.read():
+                break
+        check(time.monotonic() < end, "the badge is still stopped after the program closed the port")
+        time.sleep(0.2)
+    say("a program that left with input waiting did not stop the badge")
+    port = Port(port_path(link, console))
+    try:
         time.sleep(STALL)
         start = time.monotonic()
         p.send_signal(signal.SIGINT)
@@ -309,8 +363,10 @@ def main(argv=None):
     try:
         emulate(a, work, say)
         failed = False
-    except (Failure, OSError, subprocess.TimeoutExpired) as e:
-        say("FAIL: %s" % e)
+    except Exception as e:  # every failure shows the console
+        if not isinstance(e, Failure):
+            traceback.print_exc()
+        say("FAIL: %s: %s" % (type(e).__name__, e))
         console = os.path.join(work, "console.log")
         if os.path.isfile(console) and not os.path.islink(console):
             with open(console, "rb") as f:

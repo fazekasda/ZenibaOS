@@ -241,6 +241,7 @@ path with `.usb`, by default
 `~/.local/state/zenibaos-sim/v1-candidate.usb`:
 
 ```bash
+mpremote connect <state>.usb exec 'import zeniba_settings as s; s.save("clock", None)'
 mpremote connect <state>.usb exec 'import sys; print(sys.implementation._machine)'
 mpremote connect <state>.usb cp file.py :/file.py
 
@@ -255,7 +256,8 @@ python3 tools/hwbench/hwbench.py mux stop
 `mpremote connect auto` and `id:` do not find a pseudo-terminal, and they could
 find a real badge. Wait for the launcher before the first command: the port
 appears as soon as USB is up, and a Ctrl-C during the boot is lost. `H5.08`
-expects the clock as the saved foreground app and no worker. Keep the hwbench
+expects the clock as the saved foreground app and no worker, which the first
+command saves. A fresh badge has nothing saved. Keep the hwbench
 session in a short path, because it holds a Unix socket. The other hwbench
 steps that flash or use the USB drive do not work here.
 
@@ -268,6 +270,11 @@ steps that flash or use the USB drive do not work here.
 - **No reader.** While nothing has the port open, output goes only to the
   emulator's own console, and nothing waits. A new port keeps its first output
   for half a second, so that a watcher gets the boot lines.
+- **Unplug.** At a reset and at the end, a port keeps output that its program
+  has not read for at most 1 s. A program that reads later than that loses the
+  last lines. The emulator's console has them.
+- **Close.** Output that the program did not read is dropped when it closes the
+  port, also while the badge has not taken all its input.
 - **Input.** Nothing is dropped. The badge takes it at the speed of its own
   program.
 - **End.** Ctrl-C saves and ends the badge, also while it waits for a reader.
@@ -289,12 +296,18 @@ Limits:
   | `mpremote cp` from `/system` | 109 s | 9.6 kB/s |
 
   The private volume at `/` is too small for 1 MiB.
-- `usbcheck.py` refuses a port that is not a pseudo-terminal.
+- The relay looks every 20 ms whether a program has the port open. A program
+  that opens it less than 20 ms after another one closed it can get the old
+  one's unread output and terminal mode.
+- A program that sets `TIOCEXCL` on the port keeps it to itself. When it closes
+  the port, the link leads to a new terminal within a second.
+- `usbcheck.py` refuses a port that is not the terminal the relay made.
 
 `tufty2350-sim-usb-v1-candidate` (`usbcheck.py`) runs the V1 candidate with
 `badgesim.py`, the program of `nix run .#sim`. It uses `mpremote exec` and `cp`,
 moves 256 KiB of random bytes in each direction, stops endless output with
-Ctrl-C, runs `hwbench` step H5.08 and ends the badge while it waits for a
+Ctrl-C, runs `hwbench` step H5.08, closes the port while the badge waits and
+input is left, and ends the badge while it waits for a
 reader. It takes about 1 minute on a desktop PC. For the 1 MiB
 figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
 `--sandbox "$(command -v bwrap)" --size 1048576 --cp-size 1048576

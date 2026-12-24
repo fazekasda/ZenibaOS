@@ -434,7 +434,7 @@ def run(a, folder):
             out.say("%s: screen: %s (refreshed while the badge runs)" % (PROGRAM, screen))
             # Beside the state folder, not in it: the emulator can write the
             # folder, and could point the port at a real device.
-            with usbserial.UsbSerial(folder + ".usb") as usb:
+            with usbserial.UsbSerial(folder + ".usb", report=errors.say) as usb:
                 out.say("%s: USB serial: %s" % (PROGRAM, usb.link))
                 out.say("%s: once the launcher is up: mpremote connect %s exec 'print(6 * 7)'"
                         % (PROGRAM, shlex.quote(usb.link)))

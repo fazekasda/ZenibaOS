@@ -47,22 +47,27 @@ _HOST_POLL_MS = 20  # how often to look for a program that opened the port
 _DRAIN_S = 1.0  # how long an unplugged port waits for its program to read
 _HOLD_S = 0.5  # how long a new port keeps its output for a first program
 _END_S = 2.0  # how long close() waits for the last output
+_PROBE_S = 0.5  # how often to look whether a port without a program still opens
 _READ = 4096  # the emulator's largest message is this and the type byte
 
 
 def check_port(path):
     """Refuses a path that is not a pseudo-terminal, so that a test can never
-    reach a real badge. Returns the path."""
+    reach a real badge. Returns the terminal itself: open that, so that nothing
+    can change between this check and the use."""
     real = os.path.realpath(path)
     if not real.startswith("/dev/pts/"):
         raise ValueError("%s is %s, not a pseudo-terminal of the emulator" % (path, real))
-    return path
+    return real
 
 
 class UsbSerial:
-    def __init__(self, link):
+    def __init__(self, link, report=None):
         """link is where the port appears. Only a link to a pseudo-terminal, as a
-        killed run leaves it, is replaced."""
+        killed run leaves it, is replaced. report takes the relay's messages, one
+        line each, from its thread, and must not block."""
+        self._report = report or (lambda line: print(line, file=sys.stderr, flush=True))
+        self._probe = 0.0  # when to try the port next
         self.link = os.path.abspath(link)
         if os.path.lexists(self.link):
             if not (os.path.islink(self.link) and os.readlink(self.link).startswith("/dev/pts/")):
@@ -97,7 +102,7 @@ class UsbSerial:
             self._thread.join()
         self._child.close()
         self._sock.close()
-        self._unplug(drain=False)
+        self._drop()
         for fd in (self._wake_r, self._wake_w):
             if fd >= 0:
                 os.close(fd)
@@ -112,11 +117,14 @@ class UsbSerial:
     # ---- the port ----
 
     def _plug(self):
+        """Puts a new port in the place of the old one, if there is one."""
         self._unplug()
         master, slave = os.openpty()
-        tty.setraw(slave)
-        self._name = os.ttyname(slave)
-        os.close(slave)  # so that the master tells whether a program has it open
+        try:
+            tty.setraw(slave)
+            self._name = os.ttyname(slave)
+        finally:
+            os.close(slave)  # so that the master tells whether a program has it open
         os.set_blocking(master, False)
         self._master = master
         self._open = False
@@ -124,6 +132,7 @@ class UsbSerial:
         temporary = "%s.%d" % (self.link, os.getpid())
         os.symlink(self._name, temporary)
         os.replace(temporary, self.link)
+        self._report("usbserial: the port is %s" % self._name)
 
     def _unlink(self):
         try:
@@ -143,22 +152,59 @@ class UsbSerial:
         """Removes the port. Its program gets a hangup."""
         if self._master is None:
             return
-        self._unlink()
-        if drain and self._port_open():
-            # Closing the master discards what the program has not read yet.
-            def unread(fd):
-                return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
+        try:
+            self._unlink()
+            if drain and self._port_open():
+                self._drain()
+        finally:
+            os.close(self._master)
+            self._master = None
+            self._open = False
+            self._to_port = b""
 
-            deadline = time.monotonic() + _DRAIN_S
-            quiet = 0
-            while quiet < 3 and time.monotonic() < deadline and self._port_open():
-                time.sleep(0.01)
+    def _drain(self):
+        """Waits for the program to read: closing the master discards the rest."""
+        def unread(fd):
+            return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0]
+
+        deadline = time.monotonic() + _DRAIN_S
+        quiet = 0
+        while quiet < 3 and time.monotonic() < deadline and self._port_open():
+            time.sleep(0.01)
+            try:
                 quiet = quiet + 1 if not self._slave(unread) else 0
-        os.close(self._master)
-        self._master = None
-        self._open = False
-        self._to_port = b""
-        self._to_emulator = []
+            except OSError:
+                quiet = 0  # the program keeps the port to itself (TIOCEXCL): wait the whole time
+
+    def _drop(self):
+        """Removes the port at once, whatever fails on the way."""
+        try:
+            self._unplug(drain=False)
+        except OSError as e:
+            self._report("usbserial: %s" % e)
+
+    def _guard(self, work):
+        """An error at the port costs that port, not the badge: a new one takes
+        its place."""
+        try:
+            work()
+            return
+        except OSError as e:
+            self._report("usbserial: the port failed (%s), making a new one" % e)
+        try:
+            # Input that is in the old port already is not lost with it.
+            while self._master is not None:
+                try:
+                    data = os.read(self._master, _READ)
+                except OSError:
+                    break
+                if not data:
+                    break
+                self._to_emulator.append(b"D" + data)
+            self._plug()
+        except OSError as e:
+            self._report("usbserial: no port until the badge resets: %s" % e)
+            self._drop()
 
     def _port_events(self):
         p = select.poll()
@@ -172,15 +218,25 @@ class UsbSerial:
 
     def _closed(self):
         """The program closed the port: what it did not read is not for the
-        next one, and it may have left the port in another mode."""
+        next one, and it may have left the port in another mode. Its input that
+        still waits is not touched."""
         self._open = False
         self._to_port = b""
 
         def reset(fd):
             termios.tcflush(fd, termios.TCIFLUSH)
-            tty.setraw(fd)
+            tty.setraw(fd, termios.TCSANOW)
 
         self._slave(reset)
+
+    def _try_port(self):
+        """A program that set TIOCEXCL and closed the port between two looks
+        would leave it closed for everyone."""
+        try:
+            self._slave(lambda fd: None)
+        except OSError:
+            if not self._port_open():
+                raise
 
     # ---- the relay ----
 
@@ -189,9 +245,9 @@ class UsbSerial:
             self._relay()
         except Exception:
             traceback.print_exc()
-            print("usbserial: the port %s is gone" % self.link, file=sys.stderr)
+            self._report("usbserial: the port %s is gone" % self.link)
         finally:
-            self._unplug(drain=False)
+            self._drop()
             self._sock.close()  # the emulator sees this and stops
 
     def _relay(self):
@@ -201,8 +257,13 @@ class UsbSerial:
                 events = self._port_events()
                 if not events & select.POLLHUP:
                     self._open = True
-                elif self._open and not events & select.POLLIN:
-                    self._closed()
+                elif self._open:
+                    # At once, also while its input waits: the badge may be
+                    # stopped in the write of this output, and takes no input.
+                    self._guard(self._closed)
+                elif time.monotonic() >= self._probe:
+                    self._probe = time.monotonic() + _PROBE_S
+                    self._guard(self._try_port)
             holding = self._master is not None and not self._open and time.monotonic() < self._hold
             waiting = bool(self._to_port) or holding  # output is not read
             poll = select.poll()
@@ -222,13 +283,17 @@ class UsbSerial:
             if self._wake_r in ready:
                 return
             if self._master is not None:
-                self._port_io(ready.get(self._master, 0))
+                events = ready.get(self._master, 0)
+                self._guard(lambda: self._port_io(events))
             sock = ready.get(self._sock.fileno(), 0)
             if sock & select.POLLOUT:
                 self._send()
             if sock & (select.POLLIN | select.POLLHUP | select.POLLERR) and not waiting and not self._to_port:
                 if not self._receive():
-                    self._unplug()
+                    try:
+                        self._unplug()
+                    except OSError as e:
+                        self._report("usbserial: %s" % e)
                     return
             elif sock & (select.POLLHUP | select.POLLERR):
                 time.sleep(_HOST_POLL_MS / 1000)  # the emulator left, output waits
@@ -272,13 +337,18 @@ class UsbSerial:
             return False
         kind, payload = message[:1], message[1:]
         if kind == b"A" and len(payload) == 1:
-            self._plug()
-            self._to_emulator = [message]
+            self._to_emulator = []  # input for the port of an earlier boot
+            self._guard(self._plug)
+            self._to_emulator = [message] + self._to_emulator
             self._send()
         elif kind == b"X":
-            self._unplug()
+            self._to_emulator = []
+            try:
+                self._unplug()
+            except OSError as e:
+                self._report("usbserial: %s" % e)
         elif kind == b"D" and self._port_open():
             self._open = True
             self._to_port = payload
-            self._port_io(select.POLLOUT)
+            self._guard(lambda: self._port_io(select.POLLOUT))
         return True
