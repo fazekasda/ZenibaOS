@@ -2,7 +2,7 @@
 
 This plan adds an emulated Tufty 2350 to the project. It runs the unmodified firmware image on Linux with its memory, flash, screen, buttons and USB port. The base is [rp2350sim](https://github.com/akhenakh/rp2350sim), as [the research](emulator-research.md) recommended. The plan was written on 23 December 2026 against commit `7efbbe95` and checked again the same day against `3a835962`, see [what moved](#what-moved-since-the-first-version).
 
-Phase 0 ran from 23 to 24 December 2026. E01 to E05 are merged, and the [gate](#phase-0-the-real-image-in-ci) was passed. Phase 1 has started with E06, E07 and E09. Nothing has been reported to the rp2350sim author.
+Phase 0 ran from 23 to 24 December 2026. E01 to E05 are merged, and the [gate](#phase-0-the-real-image-in-ci) was passed. E06, E07 and E09 of phase 1 were merged on 24 December 2026. Phase 2 started on the same day, together with E08 from phase 1. E17 is not started. Nothing has been reported to the rp2350sim author.
 
 ## Goal
 
@@ -63,10 +63,10 @@ nix run .#sim ──> tools/sim/badgesim.py
                           ├─ flash.bin          storage
                           ├─ window or PNG      screen, buttons
                           ├─ pseudo-terminal    mpremote, hwbench
-                          └─ USB/IP server      disk mode (phase 2)
+                          └─ USB socket         to the USB/IP server, a separate program (phase 2)
 ```
 
-**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. The patches are small today, and this way the first gate needs no new repository. Move to a fork when phase 2 starts, because the USB/IP server is too large to review as a patch.
+**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. This way the work needs no new repository. The first version of this plan was to move the code to a fork at the start of phase 2, because a USB/IP server is too large to review as a patch. The present design should avoid that. The server is a program in this repository, outside the emulator, and talks to it over an inherited socket, as `usbserial.py` has done since E07. The patch should then only have to carry USB transfers and connection events between the socket and the controller. E10 has to show that this works. A fork would be public and still needs the maintainer's approval.
 
 **Go stays out of the firmware.** The emulator is its own package. No firmware derivation depends on it, so image digests do not change. The locked nixpkgs has Go 1.27.4, and rp2350sim needs 1.27.3.
 
@@ -90,7 +90,7 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 
 **Gate.** Stop after E05 and decide. Continue if the check is stable and the patches stay below about 1,000 lines. Otherwise compare again with rp2350js and QEMU. Even if the plan ends here, CI boots the real image on every pull request.
 
-**Gate result, 24 December 2026.** The smoke check is stable: three passes in a row on fresh runners, about 44 to 65 s for the two checks. The patches were 1,902 lines against the limit of about 1,000. Of these, 394 were added emulator code and 681 added tests. The rest is patch context and headers. The maintainer decided to stay with rp2350sim and to start phase 1 with E06, E07 and E09. E08 and phase 2 wait until those three are in use.
+**Gate result, 24 December 2026.** The smoke check is stable: three passes in a row on fresh runners, about 44 to 65 s for the two checks. The patches were 1,902 lines against the limit of about 1,000. Of these, 394 were added emulator code and 681 added tests. The rest is patch context and headers. The maintainer decided to stay with rp2350sim and to start phase 1 with E06, E07 and E09. E08 and phase 2 were to wait until those three were in use.
 
 ### Phase 1: a tool for daily work
 
@@ -110,11 +110,11 @@ At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is pla
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
-| E10 | M | Separate the USB controller from rp2350sim's built-in host, so that another host can drive it. | The existing USB tests pass through the new interface. |
-| E11 | L | Add a USB/IP server that listens on localhost only. The prototype behind the [research result](emulator-research.md#usb-to-the-linux-host) was 168 lines of Python and is not in this repository. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
+| E10 | M | Separate the USB controller from rp2350sim's built-in host, so that another host can drive it, also from outside the emulator over an inherited socket. The built-in host stays the default. | The existing USB tests pass through the new interface. A test in another process enumerates the emulated device over the inherited socket. |
+| E11 | L | Add a USB/IP server that listens on localhost only. It is a program in this repository and not part of the emulator. The prototype behind the [research result](emulator-research.md#usb-to-the-linux-host) was 168 lines of Python and is not in this repository. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
 | E12 | M | Test disk mode in a NixOS virtual machine: mount, copy an app to the drive, eject, restart, start that app. Also pull the cable during a copy. | The test passes in CI, or runs on demand if the runners cannot do it. |
 
-Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. Until E12 is done, `mkflash.py` puts files into a stopped badge.
+E11 and E12 are tested in virtual machines only. Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. Until E12 is done, `mkflash.py` puts files into a stopped badge.
 
 ### Phase 3: more regression tests
 
@@ -145,8 +145,8 @@ An emulator pass finds regressions early. It does not replace the recorded badge
 | E02, E03 | E01 |
 | E05 | E02, E03, E04 |
 | E06, E07, E09 | E05 and the gate |
-| E08 | E06, E07 and E09 in use |
-| E10, E11, E12 | E07, one after the other |
+| E08 | E06, E07 and E09 |
+| E10, E11, E12 | E07, one after the other. E08 can run beside E10. |
 | E13 | E05 and the gate for the first steps, E12 for the disk steps |
 | E14, E15, E16 | E09 |
 | E17 | E09 |
@@ -165,10 +165,10 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 
 ## Decisions
 
-1. **When to start.** Decided on 23 December 2026: phase 0 starts now and stops at the gate. Decided on 24 December 2026, after the gate: stay with rp2350sim and start phase 1 with E06, E07 and E09.
-2. **Patches here first, fork at phase 2.** The patches stay in this repository through phase 1. The fork would be public, so it needs the maintainer's approval at that point.
+1. **When to start.** Decided on 23 December 2026: phase 0 starts now and stops at the gate. Decided on 24 December 2026, after the gate: stay with rp2350sim and start phase 1 with E06, E07 and E09. Decided later that day, when those three were merged: start phase 2, and E08 with it.
+2. **Patches here, no fork for now.** A fork is not approved, and the present design should not need one, see [where the code lives](#design). E10 is a patch in this repository. If E10 or E11 turns out to need a fork or a new repository, the work stops there and the maintainer decides.
 3. **Upstream.** Decided on 24 December 2026: no contact with the rp2350sim author yet, and no upstream patches for now.
-4. **USB disk.** Open, and phase 2 waits until E06, E07 and E09 are in use. Phase 2 is the most expensive part. If serial access and `mkflash.py` turn out to be enough, skip it.
+4. **USB disk.** Decided on 24 December 2026: phase 2 goes ahead. No step that needs root on a developer's computer is approved. If one turns out to be necessary, it waits for the maintainer.
 
 ## Not planned
 
