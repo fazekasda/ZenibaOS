@@ -109,7 +109,7 @@ To play again, press HOME, then B and A on CTF Controls. The scores stay. **Rese
 ## Go back to V1
 
 1. Stop the game.
-2. In **Settings**, **Boot apps**, set the CTF Controls worker to `none` and save. V1 still has the [boot fault](threaded-vm.md#the-parsers-arena-native-images) of an app and a worker that load together, so set the foreground slot to `none` too, unless you have tried it.
+2. In **Settings**, **Boot apps**, set the CTF Controls worker to `none` and save. A V1 file from UF2 sha256 `3f8092fb…` on has the fix for the [boot fault](threaded-vm.md#the-parsers-arena) of an app and a worker that load together. No badge has run it, and an older V1 file (`e14e78a3…` and before) still has the fault. So set the foreground slot to `none` too, unless you have tried your V1 file with both.
 3. Hold HOME, press RESET and let go.
 4. Copy `v1/zenibaos-v1-candidate.uf2` to the drive `RP2350`. The badge restarts.
 5. Press RESET twice within a second. The drive appears.

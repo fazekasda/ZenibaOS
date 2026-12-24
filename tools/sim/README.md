@@ -47,13 +47,34 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-smoke-v1-candidate
 cat result/report.txt   # wall and virtual time of every run
 ```
 
-Each of these two does three runs on one flash file:
+Each of these two does three runs on one flash file. The V1 candidate then does
+two more ([both slots](#both-slots-on-v1)).
 
 | Run | Steps | What it shows |
 | --- | --- | --- |
 | first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
+
+### Both slots on V1
+
+After its three runs, `tufty2350-sim-smoke-v1-candidate` makes a new flash file
+with the drive of `nix build .#ctf-drive`, saves `citizen` and `ctf` in the boot
+slots and boots with a PSRAM delay of 20 (task HF16). Both apps are compiled at
+the same time, one on each core. The run needs the worker to finish loading
+(`zeniba_net handed to worker 1`), Citizen to draw its name card and the Python
+prompt to answer, with no failed or raising app. The small reference apps do not
+show the fault: they booted at every delay tried. The CTF app is not meant for V1
+and its worker is only loaded here, not used.
+
+The V1 candidate without the parser fix (UF2 SHA-256 `e14e78a3…`) fails this run.
+To see it, give the check that file:
+
+```bash
+nix run .#sim-smoke -- v1-candidate --uf2 /path/to/zenibaos-v1-candidate.uf2
+```
+
+The two runs take about 2 minutes more on a desktop PC.
 
 ### The CTF image
 

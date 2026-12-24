@@ -354,14 +354,12 @@ def parse_arena_tests(m):
     empty = b"\x70\x47"                # bx lr
     stores = b"\x18\x60\x70\x47"       # str r0, [r3]; bx lr
 
-    def passed(image, cand):
-        return [ok for ok, _, _ in m.parse_arena_checks("t", image, cand)]
+    def passed(image):
+        return [ok for ok, _, _ in m.parse_arena_checks("t", image)]
 
-    check(passed(elf(empty), elf(stores)) == [True, True], "an empty setter passes")
-    check(passed(elf(stores), elf(stores))[0] is False, "a setter that stores the buffer fails")
-    check(passed(elf(empty, "other"), elf(stores))[0] is False, "a missing setter fails")
-    check(passed(elf(empty), elf(empty))[1] is False, "a V1 control that cannot fail fails")
-    check(passed(elf(empty), elf(stores, "other"))[1] is False, "a V1 control without the setter fails")
+    check(passed(elf(empty)) == [True], "an empty setter passes")
+    check(passed(elf(stores)) == [False], "a setter that stores the buffer fails")
+    check(passed(elf(empty, "other")) == [False], "a missing setter fails")
 
 
 def ctf_tests(m):

@@ -561,30 +561,9 @@
           "count": 1
         }
       ]
-    },
-    {
-      "attr": "postUnpack",
-      "reason": "CTF30: both cores compile, so the parser takes no shared arena, by the reviewed ctf30-parse-arena.patch",
-      "lines": [
-        {
-          "line": "# CTF30: both cores compile, so the parser takes no shared arena.",
-          "count": 1
-        },
-        {
-          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-ctf30-parse-arena.patch",
-          "count": 1
-        }
-      ]
     }
   ],
   "inputs": [
-    {
-      "kind": "source",
-      "name": "ctf30-parse-arena.patch",
-      "sha256": "aaa548c9b9be58c8072ae4e95a2d338f24127dd957c5a8b849b389803f2672ff",
-      "repo_file": "experiment/netnative/patches/ctf30-parse-arena.patch",
-      "reason": "CTF30: MicroPython parser patch, mp_parse_set_arena() does nothing; byte-identical copy of experiment/netnative/patches/ctf30-parse-arena.patch"
-    },
     {
       "kind": "source",
       "name": "lwip-dns-flush.patch",

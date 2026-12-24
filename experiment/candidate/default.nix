@@ -11,6 +11,9 @@
 #            sources are the ones the per-task images freeze, unchanged.
 #            The reference apps are not frozen: a wearer installs them from
 #            apps/ over USB, so the check records their digests instead.
+#            Its one change to C sources is HF16: the parser takes no shared
+#            arena (patches/hf16-parse-arena.patch). The images built on this
+#            one inherit it.
 # hostTests: run.py from experiment/launcher/test with test/candidate.py and
 #            test/candidate_mutants.py on U01's unix port: every extension
 #            attached together, apps/clock and apps/minutely in <src>/apps,
@@ -75,6 +78,8 @@ let
       # ZenibaOS U05: rename the image and freeze every extension module.
       sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS U01 launcher)"|"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"|' $board/mpconfigboard.h
       grep -q 'ZenibaOS V1 candidate' $board/mpconfigboard.h
+      # HF16: both cores compile, so the parser takes no shared arena.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/hf16-parse-arena.patch}
       # The shell is U01's, byte for byte.
       cmp tufty2350/modules/zeniba/zeniba_shell.py ${../launcher/zeniba_shell.py}
       cmp tufty2350/modules/zeniba/zeniba_ui.py ${../launcher/zeniba_ui.py}

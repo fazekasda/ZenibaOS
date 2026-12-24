@@ -9,6 +9,13 @@ Emulator runs on one flash file. For v1-candidate and netnative:
   second    the setting is read back and nothing is formatted
   recovery  C held at reset: the recovery screen, the setting is still there
 
+v1-candidate then takes two more runs on a new flash file, with Citizen and the
+CTF app on the drive (--pair-apps). Both slots load at boot, one app on each
+core, with a PSRAM delay (HF16):
+
+  pair-save  save citizen and ctf in the boot slots
+  pair-boot  the worker is loaded, Citizen launches and draws its name card
+
 For ctf, with Citizen and the CTF app on the drive and a PSRAM delay:
 
   save      fresh flash: save citizen and ctf in the boot slots
@@ -39,10 +46,10 @@ CLOCK_HZ = 150_000_000
 # ends early. A good first run is done after 5.3 s, the others after 2 s.
 CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
 PIXEL_LIMIT = "4s"
-RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6, "save": 12, "boot": 60}
+RUN_SECONDS = {"first": 16, "second": 6, "recovery": 6, "save": 12, "boot": 60, "pair-save": 12, "pair-boot": 60}
 RUNS = {"ctf": ("save", "boot")}  # the other images: first, second, recovery
 # The CTF image parses in PSRAM, so it waits longer.
-LIMITS = {"boot": "20s"}
+LIMITS = {"boot": "20s", "pair-boot": "20s"}
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
@@ -229,6 +236,17 @@ def build_script(run, screens, keep):
     elif run == "save":
         s.console("launcher: 2 packages")
         s.repl(storage, "print('private', t.private_state())", "print('saved', s.save('citizen', 'ctf'))")
+    elif run == "pair-save":
+        s.console("launcher: 2 packages")
+        s.repl(storage, "print('private', t.private_state())", "print('saved', s.save('citizen', 'ctf'))")
+    elif run == "pair-boot":
+        # Both apps are compiled here, one on each core. The last line comes
+        # after the worker's load.
+        s.console("worker CTF Controls spawned")
+        s.console("foreground Model Citizens launched")
+        s.console("netapi: zeniba_net handed to worker 1")
+        s.screen("name")
+        s.repl("print('still here')")
     elif run == "boot":
         # Both apps are compiled here, one on each core.
         s.console("worker CTF Controls spawned")
@@ -282,6 +300,13 @@ def expected(image, run):
     if run == "save":
         return attached + ["boot selection foreground=None worker=None (default, no saved selection)",
                            "private ('formatted', 'partition was erased')", "saved {"]
+    if run == "pair-save":
+        return attached + ["boot selection foreground=None worker=None (default, no saved selection)",
+                           "private ('formatted', 'partition was erased')", "saved {"]
+    if run == "pair-boot":
+        return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
+                           "worker CTF Controls spawned", "foreground Model Citizens launched",
+                           "netapi: zeniba_net handed to worker 1", "still here"]
     if run == "boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched", "still here"]
@@ -296,7 +321,7 @@ def expected(image, run):
 
 # What no run may print.
 FORBIDDEN = ["failed to import", "attach() raised"]
-# Nor may a run of the CTF image print these: an app or the worker failed.
+# Nor may a run of the CTF image, or of the two apps (pair-*), print these: an app or the worker failed.
 FORBIDDEN_CTF = ["failed to start", "raised: ", "Traceback", "MemoryError"]
 # What our own Ctrl-C prints, if the shell was in a call when it came.
 INTERRUPTED = re.compile(r"^Traceback \(most recent call last\):\n(  .*\n)*KeyboardInterrupt:.*$", re.M)
@@ -368,11 +393,12 @@ def emulate(a, run, flash, screens, keep):
             os.remove(path)
     with open(a.board) as f:
         text = f.read().rstrip("\n")
-    if a.psram_latency and run != "save":
+    latency = a.pair_latency if run == "pair-boot" else 0 if run in ("save", "pair-save") else a.psram_latency
+    if latency:
         plain = "psram: { size_mb: 8, cs: 8 }"
         if plain not in text:
             raise ValueError("%s: no line %r to add the PSRAM delay to" % (a.board, plain))
-        text = text.replace(plain, "psram: { size_mb: 8, cs: 8, latency: %d }" % a.psram_latency)
+        text = text.replace(plain, "psram: { size_mb: 8, cs: 8, latency: %d }" % latency)
     with open(board, "x") as f:
         # JSON is YAML. The scenario belongs to the last board in the file.
         f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
@@ -416,7 +442,7 @@ def emulate(a, run, flash, screens, keep):
     failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"
                  " tools/sim/smoke.py" % n for n in sorted(attached - listed)]
     failures += ["the console shows %r" % t for t in FORBIDDEN if t in log]
-    if a.name == "ctf":
+    if a.name == "ctf" or run.startswith("pair-"):
         rest = INTERRUPTED.sub("", log, count=1)
         failures += ["the console shows %r" % t for t in FORBIDDEN_CTF if t in rest]
     return [f for f in failures if f], log, wall, virtual
@@ -452,6 +478,9 @@ def main(argv=None):
     p.add_argument("--apps", required=True)
     p.add_argument("--layout", required=True)
     p.add_argument("--psram-latency", type=int, default=0, help="delay of the PSRAM, a board setting of the emulator")
+    p.add_argument("--pair-apps", help="apps folder with citizen and ctf, for the pair-* runs")
+    p.add_argument("--pair-screens", help="folder with Citizen's name card, for the pair-boot run")
+    p.add_argument("--pair-latency", type=int, default=0, help="PSRAM delay of the pair-boot run")
     p.add_argument("--screens", required=True, help="folder with the expected .ppm files")
     p.add_argument("--reproduce", required=True, help="command that runs this again, for the failure text")
     p.add_argument("--report", help="folder for report.txt and the console logs")
@@ -463,6 +492,9 @@ def main(argv=None):
 
     start = time.monotonic()
     screens = {f[:-4]: read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens) if f.endswith(".ppm")}
+    if a.pair_apps:
+        screens.update({f[:-4]: read_ppm(os.path.join(a.pair_screens, f)) for f in os.listdir(a.pair_screens)
+                        if re.fullmatch(r"name(\.\d+)?\.ppm", f)})
     if a.fault == "wrong-reference":
         # A few pixels of one screen, away from the points waited for.
         wrong = "clock-unset" if "clock-unset" in screens else "controls"
@@ -480,8 +512,8 @@ def main(argv=None):
                      " may be disabled.\n" + probe.stderr.strip())
     flash = os.path.join(keep, "flash.bin")
 
-    def fresh():
-        mkflash.build(a.uf2, flash, apps=a.apps, layout=a.layout)
+    def fresh(apps=a.apps):
+        mkflash.build(a.uf2, flash, apps=apps, layout=a.layout)
         if a.fault == "no-public":
             _, defs = mkflash.read_layout(a.layout)
             with open(flash, "r+b") as f:
@@ -492,11 +524,15 @@ def main(argv=None):
     failed = False
     fresh()
     runs = RUNS.get(a.name, ("first", "second", "recovery"))
+    if a.pair_apps:
+        runs += ("pair-save", "pair-boot")
     for run in runs:
+        if run == "pair-save":
+            fresh(a.pair_apps)
         if run == runs[1] and a.fault == "fresh-second-boot":
             fresh()
         failures, log, wall, virtual = emulate(a, run, flash, screens, keep)
-        line = "%-8s %s  wall %.1f s, virtual %s" % (
+        line = "%-9s %s  wall %.1f s, virtual %s" % (
             run, "FAIL" if failures else "ok  ", wall, "unknown" if virtual is None else "%.1f s" % virtual)
         report.append(line)
         print(line, flush=True)

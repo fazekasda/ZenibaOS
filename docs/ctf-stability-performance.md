@@ -17,9 +17,9 @@ The vendor's port of MicroPython gives the parser one block of SRAM, 80 KiB that
 | The finished image (UF2 `7ba66aff…`, with CTF26, CTF16 and CTF28) on the same files, PSRAM with the middle delay of 20, 24 December | Both apps start. No error in 16 simulated seconds, and Citizen draws its screen. |
 | The smoke check `tufty2350-sim-smoke-ctf` ([tools/sim](../tools/sim/README.md#the-ctf-image), task CTF32): the files of `ctf-drive`, PSRAM delay 20, 24 December | Both apps start, Citizen and CTF Controls show the worker's answers. With the shared block put back (`ctf-test-parse-arena`), Citizen and the worker both fail to start with an exception. |
 
-The emulator does not model the timing of the PSRAM exactly, so the delay is a guess. The run of the finished image used the older apps that were on the badge's drive. A boot on the badge has to confirm the fix. V1 loads apps on both cores in the same way and has the same block. Its image is pinned and was not changed.
+The emulator does not model the timing of the PSRAM exactly, so the delay is a guess. The run of the finished image used the older apps that were on the badge's drive. A boot on the badge has to confirm the fix. V1 loads apps on both cores in the same way and had the same block. Its image was changed later (24 December, [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time)): V1 files up to `e14e78a3…` still have the fault.
 
-Task CTF30 removed the shared block from the native images. Loading an app now takes its parse trees from the Python heap in PSRAM, which is slower. Nobody has measured by how much.
+Task CTF30 removed the shared block from the native images, and HF16 moved that change into V1, on which they are built. Loading an app now takes its parse trees from the Python heap in PSRAM, which is slower. Nobody has measured by how much.
 
 The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1. This has not caused a fault that we know of, and no test covers it.
 

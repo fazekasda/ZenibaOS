@@ -16,8 +16,10 @@ that each freeze a part of the same extensions:
     already fails unless the frozen zeniba_shell.py is U01's byte for byte);
   * settings pages: of the modules zeniba_prefs names in PAGES exactly the
     ones given here are frozen, and no other module of ours is;
-  * no function changed size and none was added (empty allowlist), and
-    static SRAM is U01's;
+  * HF16: mp_parse_set_arena() is a bare return, so the parser takes no
+    shared arena, and U01's has a body, so the check can fail;
+  * no function changed size but the parser's in ALLOW and none was added,
+    and static SRAM is U01's less PARSE_ARENA_SRAM;
   * HF15: tinyusb's CDC interface carries the 2048-byte TX FIFO, so the
     boot log survives until the host opens the USB console;
   * the candidate's growth over U01 is the U02, U03 and U04 images' growth
@@ -64,8 +66,14 @@ APP_SHA256 = {
     "apps/minutely/app.json": "c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e",
     "apps/minutely/worker.py": "e48ae9f2f5caeff7faf5134f3b1be523861e9c23718a08c1a62b4f6e16aa9165",
 }
-# Functions allowed to differ in size from U01. Must stay empty.
-ALLOW = ()
+# Functions allowed to differ in size from U01: HF16's empty setter, and the
+# parser functions that lose their arena paths once no buffer can be set.
+PARSE_ARENA = "mp_parse_set_arena"
+ALLOW = (PARSE_ARENA, "build_tuple_from_stack", "mp_parse", "mp_parse_gc_scan_arena", "parser_alloc")
+# The static SRAM that HF16 saves against U01: the arena paths and variables.
+PARSE_ARENA_SRAM = 120
+# Thumb "bx lr": the body of an empty function.
+RETURN_ONLY = b"\x70\x47"
 # Firmware size budget (docs/size-budget.md): what this image may add over
 # U01, and what its firmware partition must keep free.
 GROWTH_MAX = 96 * 1024
@@ -84,6 +92,18 @@ def size_budget(grow, free):
     firmware partition, both as layout.py measures them."""
     return [(0 < grow <= GROWTH_MAX, "frozen bytecode added: %+d bytes, at most %d" % (grow, GROWTH_MAX)),
             (free >= FREE_MIN, "firmware partition keeps %d bytes free, at least %d" % (free, FREE_MIN))]
+
+
+def returns_at_once(sections, data, symbol):
+    """True when the function symbol (address, size, ...) is a bare return.
+    sections is p07's (address, file offset, size) list, data the ELF."""
+    if symbol is None or symbol[1] != len(RETURN_ONLY):
+        return False
+    addr = symbol[0] & ~1
+    for start, offset, size in sections:
+        if start <= addr and addr + len(RETURN_ONLY) <= start + size:
+            return data[offset + addr - start:offset + addr - start + len(RETURN_ONLY)] == RETURN_ONLY
+    return False
 
 
 def load_module(name, path):
@@ -228,6 +248,14 @@ def main():
     expect(not gaps, "every character the shell and extensions draw has a glyph (missing %r)" % gaps)
     shell_sha = hashlib.sha256(shell_src.encode()).hexdigest()
 
+    # ---- HF16: no shared parser arena ----
+    with open(u01 + ".elf", "rb") as f:
+        u01_blob = f.read()
+    for elf_path, data, want, what in ((elf, blob, True, "the parser takes no shared arena (%s is a bare return)"),
+                                       (u01 + ".elf", u01_blob, False, "U01's parser still takes one (%s has a body)")):
+        sym = s05a.symbols(elf_path, run).get(PARSE_ARENA)
+        expect(sym is not None and returns_at_once(aud.sections(elf_path), data, sym) is want, what % PARSE_ARENA)
+
     # ---- nothing else changed ----
     mine = {n: v[1] for n, v in s05a.symbols(elf, run).items()}
     theirs = {n: v[1] for n, v in s05a.symbols(u01 + ".elf", run).items()}
@@ -239,7 +267,7 @@ def main():
     common = sorted(set(mine) & set(theirs))
     fdiff = [n for n in common if mine[n] != theirs[n] and n in fset and n not in ALLOW]
     expect(len(common) > 1000 and not fdiff,
-           "%d symbols in both images; no function changed size (%s)" % (len(common), fdiff[:6]))
+           "%d symbols in both images; no function changed size but HF16's %s (%s)" % (len(common), ", ".join(ALLOW), fdiff[:6]))
     added = sorted(n for n in set(mine) - set(theirs) if n in fset)
     expect(not added, "no function added (%s)" % added[:6])
     mine_s, theirs_s = aud.section_sizes(elf), aud.section_sizes(u01 + ".elf")
@@ -267,7 +295,8 @@ def main():
         expect(abs(grow - sum(parts)) <= SLACK,
                "growth %+d is the U02, U03 and U04 growth added up (%+d), within %d bytes"
                % (grow, sum(parts), SLACK))
-    expect(static == static_u01, "static SRAM unchanged from U01 (%+d)" % (static - static_u01))
+    expect(static == static_u01 - PARSE_ARENA_SRAM,
+           "static SRAM is U01's less HF16's %d bytes (%+d)" % (PARSE_ARENA_SRAM, static - static_u01))
     expect(mine.get("_cdcd_itf") == CDC_ITF_BYTES,
            "HF15: _cdcd_itf is %r bytes, %d with a 2048-byte CDC TX FIFO that keeps the boot log "
            "until the host opens the console" % (mine.get("_cdcd_itf"), CDC_ITF_BYTES))

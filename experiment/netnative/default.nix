@@ -723,8 +723,6 @@ CMAKE
       printf '%s\n' '#define MICROPY_ENABLE_VM_ABORT (1)' '#define MICROPY_PYEXEC_ENABLE_VM_ABORT (1)' >> $board/mpconfigboard.h
       # K03: 14 KiB more stack for core 0, below Python's limit.
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/k03-port-stack.patch}
-      # CTF30: both cores compile, so the parser takes no shared arena.
-      patch -s -p1 --fuzz=0 -d micropython < ${./patches/ctf30-parse-arena.patch}
 
       # K06: the receive pool holds what the receive table may keep, and
       # segments out of order have a limit. The CTF image puts its own figures
@@ -1106,7 +1104,7 @@ CMAKE
 
   # ---- TEST ONLY: the CTF image with the parser's arena back ------------------
 
-  # The CTF image without ctf30-parse-arena.patch. It shows that the emulator's
+  # The CTF image without the candidate's hf16-parse-arena.patch. It shows that the emulator's
   # smoke check catches the boot freeze (tools/sim/README.md). Nothing depends
   # on it, and CI does not build it.
   ctfArenaImage = ctfImage.overrideAttrs (old: {
@@ -1114,7 +1112,7 @@ CMAKE
     postUnpack = old.postUnpack + ''
 
       # TEST ONLY: the arena again, and a board name that says so.
-      patch -R -s -p1 --fuzz=0 -d micropython < ${./patches/ctf30-parse-arena.patch}
+      patch -R -s -p1 --fuzz=0 -d micropython < ${../candidate/patches/hf16-parse-arena.patch}
       sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS CTF)"|"Pimoroni Tufty 2350 (ZenibaOS CTF TEST parse arena)"|' $board/mpconfigboard.h
       grep -q 'ZenibaOS CTF TEST parse arena' $board/mpconfigboard.h
     '';
@@ -1626,7 +1624,6 @@ CMAKE
         test -f ${./patches/k16-flash-events.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
-        test -f ${./patches/ctf30-parse-arena.patch}
         test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
