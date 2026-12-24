@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# The checks of the all-Rust experiment. They compile and audit. They run no
+# test and no built program.
+#
+#   rust/check quick CRATE   format and clippy of one crate
+#   rust/check full          everything, the image link and the audits
+#
+# One build runs at a time on the computer: the lock is
+# ~/.cache/zeniba-heavy.lock, or the file named by ZENIBA_HEAVY_LOCK.
+set -euo pipefail
+export LC_ALL=C
+
+usage() {
+  echo "usage: rust/check quick CRATE | rust/check full" >&2
+  exit 2
+}
+case "${1-}:$#" in
+  quick:2 | full:1) ;;
+  *) usage ;;
+esac
+
+rust=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# Enter the shell of rust/flake.nix at low priority. Inside a Git checkout Nix
+# copies only tracked files to the store, so never rust/target.
+if [[ ${ZENIBA_RUST_SHELL-} != 1 ]]; then
+  export ZENIBA_RUST_SHELL=1
+  exec nice -n 15 nix --extra-experimental-features 'nix-command flakes' \
+    develop "$rust" --no-update-lock-file --max-jobs 1 --cores 4 \
+    --command "$rust/check" "$@"
+fi
+
+lock=${ZENIBA_HEAVY_LOCK:-$HOME/.cache/zeniba-heavy.lock}
+mkdir -p "$(dirname "$lock")"
+exec 9>>"$lock"
+if ! flock -n 9; then
+  echo "check: waiting for $lock"
+  flock 9
+fi
+
+cd "$rust"
+# The same build for everyone, whatever the caller's environment sets.
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER CARGO_BUILD_TARGET
+export CARGO_BUILD_JOBS=4
+export CARGO_TARGET_DIR=$rust/target
+
+target=thumbv8m.main-none-eabihf
+pure=(zeniba-core zeniba-net zeniba-py zeniba-pyapi zeniba-draw zeniba-store zeniba-ui)
+badge=("${pure[@]}" zeniba-board zeniba-image)
+host=(zeniba-host zb)
+
+# "-p a -p b" from crate names.
+packages() {
+  printf -- '-p\n%s\n' "$@"
+}
+
+clippy_badge() {
+  local args
+  mapfile -t args < <(packages "$@")
+  cargo clippy --locked --target "$target" "${args[@]}" -- -D warnings
+}
+
+clippy_host() {
+  local args
+  mapfile -t args < <(packages "$@")
+  cargo clippy --locked --all-targets "${args[@]}" -- -D warnings
+}
+
+if [[ $1 == quick ]]; then
+  cargo fmt -p "$2" --check
+  if [[ " ${host[*]} " == *" $2 "* ]]; then
+    clippy_host "$2"
+  else
+    clippy_badge "$2"
+  fi
+  exit
+fi
+
+report_dir=$CARGO_TARGET_DIR/report
+report=$report_dir/report.txt
+image=$CARGO_TARGET_DIR/$target/release/zeniba-image
+map=$report_dir/zeniba-image.map
+mkdir -p "$report_dir"
+rm -f "$report" "$map"
+
+times=()
+step() {
+  local name=$1 start=${EPOCHREALTIME/./}
+  shift
+  echo "== $name"
+  "$@"
+  local ms=$(((${EPOCHREALTIME/./} - start) / 1000))
+  times+=("$(printf '  %-14s %4d.%01d s' "$name" $((ms / 1000)) $((ms % 1000 / 100)))")
+}
+
+link_image() {
+  # Cargo does not know about the map, so link again each time to write it.
+  touch crates/zeniba-image/src/main.rs
+  cargo rustc --locked --release --target "$target" -p zeniba-image --bin zeniba-image -- \
+    -D warnings "-Clink-arg=-Map=$map"
+}
+
+# A symbol that the linker script defines, in bytes.
+symbol() {
+  local value
+  value=$(readelf -sW "$image" | awk -v name="$1" '$8 == name { print $2 }')
+  [[ -n $value ]] || {
+    echo "check: $image has no symbol $1" >&2
+    return 1
+  }
+  echo $((16#$value))
+}
+
+start=$SECONDS
+step fetch cargo fetch --locked
+step format cargo fmt --all --check
+step clippy-badge clippy_badge "${badge[@]}"
+step clippy-host clippy_host "${pure[@]}" "${host[@]}"
+step link link_image
+step audit-objects audit/objects "$map" "$image"
+step audit-licences audit/licences
+step audit-origins audit/origins
+
+flash_used=$(symbol __flash_used)
+flash_limit=$(symbol __flash_limit)
+sram_used=$(symbol __sram_used)
+sram_limit=$(symbol __sram_limit)
+{
+  rustc --version
+  echo
+  echo "image, bytes        used    limit"
+  printf '  flash         %8d %8d\n' "$flash_used" "$flash_limit"
+  printf '  static SRAM   %8d %8d\n' "$sram_used" "$sram_limit"
+  echo
+  echo "time"
+  printf '%s\n' "${times[@]}"
+  printf '  %-14s %4d s\n' total $((SECONDS - start))
+} >"$report"
+echo
+cat "$report"

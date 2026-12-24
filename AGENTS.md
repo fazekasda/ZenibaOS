@@ -17,6 +17,8 @@ These instructions apply throughout the repository. Read [CONTRIBUTING.md](CONTR
 4. Distinguish an inspected artifact from a test on retail hardware. Flash a physical badge only on an explicit request. Identify the board and image, preserve user files, and report which behavior was observed.
 5. Update public documentation when commands, interfaces or accepted decisions change. In the handoff, state what changed, what was tested and what still needs hardware evidence.
 
+Work under `rust/`, the [all-Rust experiment](docs/rust-port-plan.md), uses `rust/check` in place of `nix build` and `nix flake check`. For now it is compile-only: run no test, no built program, no emulator and no badge for it, and say "compiled, not run". Its image is built with Cargo in the shell of `rust/flake.nix`, so the rule about sandboxed builds applies only to a release of it.
+
 ## Delegated implementation
 
 Use the [V1 task plan](docs/v1-implementation-plan.md) to assign work. When the maintainer requests implementation through this workflow, the assignment includes pushing each task branch, opening its PR, independent review and merge by the main agent. A request to plan or review alone does not start implementation. Physical flashing, tagging and publishing still require their own maintainer request.

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# One bad case for each audit. Each audit must fail on its own case. Works on a
+# copy and leaves the checkout alone. Run it inside the shell of rust/flake.nix:
+#   nix develop ./rust -c rust/audit/planted
+set -euo pipefail
+
+audit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+rust=$(dirname "$audit")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+failed=0
+expect_failure() {
+  local name=$1 want=$2
+  shift 2
+  if "$@" >"$work/$name.log" 2>&1; then
+    echo "planted: $name: the audit passed a bad case" >&2
+    failed=1
+  elif ! grep -q "$want" "$work/$name.log"; then
+    echo "planted: $name: failed for another reason:" >&2
+    cat "$work/$name.log" >&2
+    failed=1
+  else
+    echo "planted: $name: caught"
+  fi
+}
+
+# Objects: an assembled object in an archive, named in a link map.
+echo '.text; nop' | as -o "$work/planted.o" -
+ar rcs "$work/libplanted.a" "$work/planted.o"
+printf '10000000 10000000 4 4         %s(planted.o):(.text)\n' "$work/libplanted.a" >"$work/map"
+expect_failure objects 'native library' "$audit/objects" "$work/map" "$work/planted.o"
+
+# A copy of the workspace without build output.
+mkdir "$work/rust"
+(cd "$rust" && git ls-files -z --cached --others --exclude-standard | xargs -0 cp --parents -t "$work/rust")
+git -C "$work/rust" init --quiet
+
+# Licences: a local crate under a licence that is not allowed.
+mkdir -p "$work/rust/crates/planted/src"
+printf '[package]\nname = "planted"\nversion = "0.0.0"\nedition = "2024"\nlicense = "GPL-3.0-only"\n' \
+  >"$work/rust/crates/planted/Cargo.toml"
+touch "$work/rust/crates/planted/src/lib.rs"
+(cd "$work/rust" && cargo update --workspace --offline --quiet)
+expect_failure licences 'planted' "$work/rust/audit/licences"
+rm -r "$work/rust/crates/planted"
+
+# Origins: a file with a marker that the list does not have.
+printf '// Origin: https://example.org/copied.rs\n' >"$work/rust/copied.rs"
+expect_failure origins 'origin marker' "$work/rust/audit/origins" "$work/rust"
+
+exit "$failed"

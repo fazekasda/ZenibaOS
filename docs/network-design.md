@@ -25,6 +25,8 @@ The API spelling, component split, memory allocations and traffic tests below ar
 
 Use the existing pinned CYW43, lwIP raw API and Mbed TLS implementations. Keep one instance of each underlying subsystem. Add no second radio driver, IP implementation, executor or interpreter. Rust owns portable state transitions. C owns code that must understand the vendor ABI, the MicroPython heap or the interrupt context. C++ is unnecessary for these interfaces. Keep the existing radio firmware blob and its distribution rules.
 
+**Exception, 24 December 2026.** The maintainer exempts the [all-Rust experiment](rust-port-plan.md) under `rust/` from the sentence "Add no second radio driver, IP implementation, executor or interpreter". The experiment builds its own image with its own radio driver, IP stack, executor and interpreter. The sentence stays valid for V1 and every image built from this design.
+
 | Proposed location | Responsibility | Forbidden dependency |
 | --- | --- | --- |
 | `firmware/src/net/` behind `net_native` | `no_std` types, limits, admission, link policy, claims, retry and timeout logic, HTTP/1 parsing and serialization, SNTP, service state and error mapping | Python objects, sockets, interrupts, heap allocation in parser paths |

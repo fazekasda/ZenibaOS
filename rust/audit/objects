@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Every object in the image must come from rustc, or be named in objects.allow.
+#   audit/objects MAP ELF
+# Needs ar and readelf.
+set -euo pipefail
+export LC_ALL=C
+
+map=$1 elf=$2
+here=$(dirname "${BASH_SOURCE[0]}")
+allow=()
+while read -r line; do
+  [[ -z $line || $line == '#'* ]] || allow+=("$line")
+done <"$here/objects.allow"
+
+bad=0
+fail() {
+  echo "audit/objects: $*" >&2
+  bad=1
+}
+
+allowed() {
+  local pattern
+  for pattern in "${allow[@]}"; do
+    # shellcheck disable=SC2053 # The list holds glob patterns.
+    [[ $1 == $pattern ]] && return 0
+  done
+  return 1
+}
+
+# The compilers that left their name in an object or image.
+compilers() {
+  readelf -p .comment "$1" 2>/dev/null | sed -nE 's/^ *\[ *[0-9a-f]+\] +//p'
+}
+
+# lld indents the input sections of its map by eight spaces. An entry is
+# "file:(section)" or "archive(member):(section)".
+inputs=$(sed -nE 's/^ *[0-9a-f]+ +[0-9a-f]+ +[0-9a-f]+ +[0-9]+ {9}([^ <].*):\([^()]*\)$/\1/p' "$map" | sort -u)
+[[ -n $inputs ]] || {
+  echo "audit/objects: found no objects in $map" >&2
+  exit 1
+}
+
+member_file=$(mktemp)
+trap 'rm -f "$member_file"' EXIT
+count=0
+while read -r input; do
+  count=$((count + 1))
+  if [[ $input =~ ^(.*)\((.*)\)$ ]]; then
+    archive=${BASH_REMATCH[1]} member=${BASH_REMATCH[2]}
+    name="${archive##*/}($member)"
+    allowed "$name" && continue
+    # A library that a build script links is a .a file. Rust crates are .rlib.
+    if [[ $archive != *.rlib ]]; then
+      fail "native library: $name"
+      continue
+    fi
+    ar p "$archive" "$member" >"$member_file"
+    made=$(compilers "$member_file") || made=
+    if [[ $member != *.rcgu.o || $made != 'rustc version '* || $made == *$'\n'* ]]; then
+      fail "not built by rustc: $name (${made:-no compiler named, likely assembly})"
+    fi
+  else
+    name=${input##*/}
+    allowed "$name" && continue
+    # Link time optimisation writes objects that are gone after the link, so
+    # only their name can be checked.
+    [[ $name == *.rcgu.o ]] || fail "not built by rustc: $name"
+  fi
+done <<<"$inputs"
+
+# A second look: the image collects the compiler names of all its objects. The
+# radio blobs are data and bring none, so this holds with an allow list too.
+if ! names=$(compilers "$elf"); then
+  fail "cannot read the compiler names of $elf"
+elif ! grep -q '^rustc version ' <<<"$names"; then
+  fail "the image does not name rustc"
+elif others=$(grep -vE '^(rustc version |Linker: LLD )' <<<"$names"); then
+  fail "the image names another compiler: $others"
+fi
+
+((bad == 0)) || exit 1
+echo "audit/objects: $count linked objects, all from rustc or allowed"

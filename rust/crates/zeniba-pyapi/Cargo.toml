@@ -1,0 +1,10 @@
+[package]
+name = "zeniba-pyapi"
+description = "The Python modules that apps import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -2,6 +2,10 @@
 
 Research snapshot, 4 December 2026. This is input to a planning session. Hardware capabilities come from published sources. The proposed design still needs measurements on Tufty.
 
+## Exception for an experiment
+
+**24 December 2026.** The maintainer started the [all-Rust experiment](rust-port-plan.md) under `rust/`. It builds a second image in which all our code on the RP2350 is Rust, with its own radio driver, IP stack, executor and Python interpreter. It runs one heap for each process, does not run the apps of the original badge OS, and is compiled but not tested for now. The plan lists all the decisions. They apply to the experiment only. This brief and V1 do not change.
+
 ## What the owner has requested
 
 - Ship on Tufty 2350 first and preserve a route to the other current-generation Badgeware devices.

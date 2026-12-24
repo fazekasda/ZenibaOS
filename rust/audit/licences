@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The licence and the source of every crate in Cargo.lock. Offline: the crates
+# must have been fetched. Needs cargo-deny.
+set -euo pipefail
+rust=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$rust"
+cargo deny --offline --locked --config "$rust/audit/deny.toml" check licenses sources

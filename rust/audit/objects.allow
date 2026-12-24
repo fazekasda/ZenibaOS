@@ -1,0 +1,3 @@
+# Linked objects that rustc did not build, one glob per line, matched against
+# "libname.rlib(member.o)" or the object's file name. Only the CYW43 radio
+# firmware may ever be listed here. It is empty today.

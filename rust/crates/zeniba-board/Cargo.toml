@@ -1,0 +1,10 @@
+[package]
+name = "zeniba-board"
+description = "Tufty pins, drivers, flash service and radio and USB set-up"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

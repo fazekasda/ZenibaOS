@@ -1,0 +1,22 @@
+[package]
+name = "zeniba-image"
+description = "The badge image: main, tasks and memory map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cortex-m.workspace = true
+cortex-m-rt.workspace = true
+embassy-executor.workspace = true
+embassy-rp.workspace = true
+
+[[bin]]
+name = "zeniba-image"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

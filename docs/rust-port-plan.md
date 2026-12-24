@@ -1,6 +1,6 @@
 # Plan for an all-Rust ZenibaOS
 
-Status: plan of 24 December 2026, for commit `f6ed5280`. No task has started. The [research page](rust-port-research.md) has the evidence for the figures and crates named here.
+Status: plan of 24 December 2026, for commit `f6ed5280`. RS01 and RS02 are built, which means compiled and audited but not [proven](#testing). The [research page](rust-port-research.md) has the evidence for the figures and crates named here.
 
 This is an experiment. It builds a second badge image in which every instruction on the RP2350's Arm cores that comes from our flash was compiled from Rust, including the Python interpreter. It is about the operating system only. Small test apps written for it take the place of today's apps. V1 and the CTF image are not touched.
 

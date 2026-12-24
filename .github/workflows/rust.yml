@@ -1,0 +1,67 @@
+# The all-Rust experiment (rust/). It compiles and audits, and runs nothing.
+name: Rust
+on:
+  push:
+    branches: [main]
+    paths: [rust/**, .github/workflows/rust.yml]
+  pull_request:
+    paths: [rust/**, .github/workflows/rust.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # Downloaded crates and compiled dependencies, never the image: the last
+      # steps remove our own crates from target/ before it is saved.
+      - name: Restore crates and dependencies
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock', 'rust/flake.lock') }}
+
+      - name: Check
+        run: rust/check full
+      - name: Show the report
+        run: |
+          {
+            echo '```'
+            cat rust/target/report/report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report-rust
+          path: rust/target/report/report.txt
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Remove our own build output
+        if: steps.restore.outputs.cache-hit != 'true'
+        run: find rust/target -depth \( -name 'zeniba*' -o -name 'libzeniba*' -o -name 'zb' -o -name 'zb-*' -o -name report \) -exec rm -rf {} +
+      - name: Save crates and dependencies
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ steps.restore.outputs.cache-primary-key }}

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Files copied from elsewhere must be listed in origins.tsv. See README.md in
+# this folder for the marker. Needs git.
+#   audit/origins [ROOT]     ROOT is the workspace folder, default rust/
+set -euo pipefail
+export LC_ALL=C
+
+audit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "${1:-$audit/..}" && pwd)
+list=$root/audit/origins.tsv
+
+bad=0
+fail() {
+  echo "audit/origins: $*" >&2
+  bad=1
+}
+
+# The licences that deny.toml allows for crates hold for copied files too.
+declare -A allowed=()
+while read -r name; do
+  allowed[$name]=1
+done < <(sed -n '/^allow = \[/,/^\]/s/^ *"\(.*\)",$/\1/p' "$audit/deny.toml")
+((${#allowed[@]} > 0)) || fail "found no licences in deny.toml"
+
+# One allowed side of an "OR" expression is enough. An "AND" needs every part.
+licence_allowed() {
+  local side part ok
+  while read -r side; do
+    ok=1
+    while read -r part; do
+      [[ -n $part && -n ${allowed[$part]-} ]] || ok=0
+    done <<<"${side// AND /$'\n'}"
+    ((ok)) && return 0
+  done <<<"${1// OR /$'\n'}"
+  return 1
+}
+
+declare -A listed=()
+while IFS=$'\t' read -r path url revision licence extra; do
+  [[ -z $path || $path == '#'* ]] && continue
+  if [[ -z $url || -z $revision || -z $licence || -n $extra ]]; then
+    fail "$path: a line needs path, URL, revision and licence, split by tabs"
+  elif ! licence_allowed "$licence"; then
+    fail "$path: licence $licence is not allowed"
+  fi
+  listed[$path]=1
+  [[ -f $root/$path ]] || fail "$path is listed but missing"
+done <"$list"
+
+marker='^[[:space:]]*(//[/!]?|#|/?\*|--|;|<!--)[[:space:]]*Origin:'
+notice='(copyright[[:space:]]+(\(c\)|©|[0-9]{4})|SPDX-FileCopyright[T]ext)'
+
+# Tracked and new files; ignored ones, such as target/, are left out. Names are
+# split by NUL, because Git quotes unusual ones otherwise.
+count=0
+while IFS= read -r -d '' path; do
+  count=$((count + 1))
+  file=$root/$path
+  # A tracked file that was deleted.
+  [[ -e $file || -L $file ]] || continue
+  if [[ ! -f $file || ! -r $file ]]; then
+    fail "$path cannot be read"
+    continue
+  fi
+  [[ -s $file && -z ${listed[$path]-} ]] || continue
+  if ! grep -Iq '' "$file"; then
+    fail "$path is binary and not listed"
+  elif grep -Eq "$marker" "$file"; then
+    fail "$path has an origin marker and is not listed"
+  elif grep -Eiq "$notice" "$file"; then
+    fail "$path has a copyright notice and is not listed"
+  fi
+done < <(git -C "$root" ls-files -z --cached --others --exclude-standard)
+wait "$!" || fail "git cannot list the files under $root"
+((count > 0)) || fail "no files found under $root"
+
+((bad == 0)) || exit 1
+echo "audit/origins: ${#listed[@]} listed files"

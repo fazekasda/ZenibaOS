@@ -134,6 +134,17 @@ A successful run has two report artifacts for 14 days. `report-images` holds the
 
 The repository is public, and so are its artifacts and caches. Images that contain PicoVector must not get into either of them, and neither may their ELF, map, disassembly or object files. [`ci/results.sh`](ci/results.sh) refuses to store a path that is not a report by name and by evaluation, a report that depends on any other path, a link to any other path, a binary file and a report over 2 MiB. `ci/results.sh self-test` checks those refusals. The script cannot recognise encoded content or a short excerpt, so a check must not write disassembly, object code or vendor source to its output. A report keeps only the file names listed in `ci/default.nix` and names the rest in `omitted.txt`. Give the output of a new check a `.txt` or `.log` name if CI should keep it. Keep it well under the 2 MiB: `run.py` saves caught mutants' logs in brief, and the settings and candidate host tests fail when their output passes 1 MiB ([launcher notes](docs/launcher.md)).
 
+## The all-Rust experiment
+
+`rust/` is a Cargo workspace of its own with its own flake, toolchain and lock files. V1 does not use it, and `nix build` and `nix flake check` do not build it. One script checks it, on x86_64 or AArch64 Linux:
+
+```sh
+rust/check quick zeniba-core   # format and clippy of one crate
+rust/check full                # everything, the image link and the audits
+```
+
+It compiles and audits and runs nothing. It uses 4 jobs at low priority and takes the lock `~/.cache/zeniba-heavy.lock`, or the file named by `ZENIBA_HEAVY_LOCK`. A full check writes flash use, static SRAM use and build times to `rust/target/report/report.txt`. CI runs it in [`rust.yml`](.github/workflows/rust.yml), and skips the two long jobs of `check.yml` for a change to nothing but `rust/` and that workflow. See [rust/README.md](rust/README.md).
+
 ## Sending a change
 
 1. Create a topic branch from the current `main`. Describe the problem in an issue or pull request. For hardware-specific behavior, include the board model and the firmware revision.
