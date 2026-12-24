@@ -12,6 +12,33 @@ gave wrong results. A chip reset restarts the cycle counter, as on the badge.
 Scripts, the summary, `-snapshot-at`, `-touch-at` and the RTC count from the
 start of the run, so a wait or a held button goes on over a restart.
 
+## Clock and speed
+
+The emulated clk_sys is 250 MHz, as on the badge. It is a constant: the
+emulator does not follow the PLL registers. A firmware that runs clk_sys from
+PLL_SYS at another frequency gets one warning in the log, and its timing is
+wrong. Other sources are not checked and give no warning, for example
+`machine.freq(48_000_000)`, which uses the USB PLL, and the step to 48 MHz
+before the badge powers itself off.
+
+Instruction timing is still not cycle exact. Do not take timing measurements
+from the emulator. A snapshot saved by an emulator that ran at 150 MHz is
+refused.
+
+Computer time of the V1 candidate, measured when the clock changed, on an
+i7-12700H that also did other work:
+
+| | 150 MHz | 250 MHz |
+|---|---|---|
+| First boot, fresh flash | 36.9 s | 43.7 s |
+| Boot from saved flash | 2.4 s | 2.5 s |
+| Launcher after HOME, per virtual second | 2.33 s | 2.45 s |
+| Busy code, per virtual second | 4.2 s | 6.3 s |
+| Whole smoke check | 122 s | 124 s |
+
+Busy code does the same work in the same computer time. It passes for less
+virtual time.
+
 ## Run a badge
 
 ```bash
@@ -165,7 +192,7 @@ The boot run uses a PSRAM delay of 20 (`psram: { ..., latency: 20 }` in the
 board file). Without a delay the old image did not fail. The number is a guess
 that made the fault show. It is not a measured timing of the badge's PSRAM, and
 a pass is no proof that the badge boots. The check takes about 2 minutes on a
-desktop PC, most of it the boot run (25 simulated seconds).
+desktop PC, most of it the boot run.
 
 The hotspot is not part of the check. In a trial on 24 December 2026 with the
 emulator's CYW43439 model in the board file, **Start game** asked its question
@@ -226,10 +253,11 @@ What it does not cover:
   prompt.
 - The real boot ROM, flashing, power, battery and the backlight.
 - Float corner cases. Some `.F32` values and FPSCR flags differ from an M33:
-  NaN payloads and signs, and some exception flags. Arithmetic, `VNMUL`
-  included, ignores FPSCR.FZ and the rounding mode. `VCVT.F32.S32` and `.U32`
-  ignore the rounding mode. Our three images have no instruction that writes
-  FPSCR, so they run with the reset values.
+  NaN payloads and signs, and some exception flags. About 30% of `VNMLA` and
+  `VNMLS` results with random operands have other flags, mostly inexact and
+  underflow. Arithmetic, `VNMUL` included, ignores FPSCR.FZ and the rounding
+  mode. `VCVT.F32.S32` and `.U32` ignore the rounding mode. Our three images
+  have no instruction that writes FPSCR, so they run with the reset values.
 - Screens other than those above. The buttons pressed are A, B, C, UP, DOWN and
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.

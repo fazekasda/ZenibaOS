@@ -1,0 +1,1848 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 20:56:16 +0100
+Subject: [PATCH] rp2350: run clk_sys at 250 MHz, as the badge does
+
+The emulator is for one board, and that board runs at 250 MHz from its
+start-up code on. The clock stays a constant and the PLL registers are not
+followed. Everything that turns a time into cycles, or back, uses it.
+
+When the firmware runs clk_sys from PLL_SYS at another frequency, the chip
+logs one warning. The other sources are not checked, because a normal boot
+passes through them.
+
+A cycle is 24 ticks of the time axis. Snapshots get a new version: one of
+an emulator that ran at 150 MHz holds cycle counts that would mean other
+times, so it is refused.
+
+Timing of single instructions is as it was, and not cycle exact.
+---
+ cmd/rp2350sim/live.go                  |   4 +-
+ cmd/rp2350sim/live_test.go             |   2 +-
+ cmd/rp2350sim/logic.go                 |   2 +-
+ cmd/rp2350sim/main.go                  |  12 +--
+ cmd/rp2350sim/time_axis_cli_test.go    |  11 ++-
+ cmd/rp2350sim/validate_test.go         |   3 +-
+ cmd/simui/automationui.go              |   2 +-
+ cmd/simui/can.go                       |   5 +-
+ cmd/simui/debugui.go                   |   3 +-
+ cmd/simui/hid.go                       |   3 +-
+ cmd/simui/main.go                      |  12 +--
+ cmd/simui/midi.go                      |   3 +-
+ cmd/simui/nrf24.go                     |   5 +-
+ cmd/simui/profile.go                   |  15 ++--
+ cmd/simui/scopefft.go                  |   5 +-
+ cmd/simui/trace.go                     |   4 +-
+ cmd/simui/web_js.go                    |   2 +-
+ cmd/simui/web_stub.go                  |   3 +-
+ internal/automation/automation_test.go |  28 +++----
+ internal/automation/runner.go          |   8 +-
+ internal/devices/audio_test.go         |   4 +-
+ internal/devices/ch9120.go             |   4 +-
+ internal/devices/logic_test.go         |   4 +-
+ internal/devices/logtrace.go           |   5 +-
+ internal/devices/logtrace_test.go      |   6 +-
+ internal/devices/measure.go            |  12 +--
+ internal/devices/measure_test.go       |   5 +-
+ internal/devices/nrf24l01.go           |  14 ++--
+ internal/devices/plot.go               |   9 ++-
+ internal/devices/qmi8658.go            |   2 +-
+ internal/devices/sdcard.go             |   9 ++-
+ internal/devices/signal.go             |   4 +-
+ internal/devices/trace.go              |   6 +-
+ internal/devices/vcd.go                |   9 ++-
+ internal/devices/vcd_test.go           |  10 ++-
+ internal/devices/ws2812b.go            |   6 +-
+ internal/devices/ws2812b_test.go       |   4 +-
+ internal/hang/hang.go                  |   2 +-
+ internal/rp2350/adc.go                 |   6 +-
+ internal/rp2350/chip.go                |  12 ++-
+ internal/rp2350/clock_test.go          | 106 +++++++++++++++++++++++++
+ internal/rp2350/clockwarn.go           |  30 +++++++
+ internal/rp2350/fidelity_test.go       |   4 +-
+ internal/rp2350/periph.go              |   7 +-
+ internal/rp2350/periph_test.go         |   4 +-
+ internal/rp2350/powman.go              |   2 +-
+ internal/rp2350/powman_test.go         |  10 +--
+ internal/rp2350/profile.go             |   6 +-
+ internal/rp2350/psram.go               |   2 +-
+ internal/rp2350/pwm_adc_test.go        |   6 +-
+ internal/rp2350/snapshot.go            |   2 +-
+ internal/rp2350/systick.go             |   2 +-
+ internal/rp2350/usb_msc.go             |   2 +-
+ internal/rp2350/xip_cache.go           |   2 +-
+ internal/sim/aliases.go                |   7 +-
+ internal/sim/emu_test.go               |   4 +-
+ internal/sim/inputs_test.go            |   6 +-
+ internal/sim/machine.go                |  16 ++--
+ internal/sim/script_test.go            |   2 +-
+ internal/sim/time_axis_test.go         |   7 ++
+ internal/simmcp/tools_sim.go           |   6 +-
+ 61 files changed, 341 insertions(+), 157 deletions(-)
+ create mode 100644 internal/rp2350/clock_test.go
+ create mode 100644 internal/rp2350/clockwarn.go
+
+diff --git a/cmd/rp2350sim/live.go b/cmd/rp2350sim/live.go
+index 80516ed..330709b 100644
+--- a/cmd/rp2350sim/live.go
++++ b/cmd/rp2350sim/live.go
+@@ -17,6 +17,8 @@ import (
+ 	"time"
+ 
+ 	"github.com/akhenakh/rp2350sim/internal/devices"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ )
+ 
+ // stopSignal is set by SIGINT or SIGTERM with -stop-on-signal. The run loop
+@@ -47,7 +49,7 @@ type pacer struct {
+ // ahead records ran cycles and returns how long to sleep at the time now.
+ func (p *pacer) ahead(ran uint64, now time.Time) time.Duration {
+ 	p.cycles += ran
+-	virtual := time.Duration(float64(p.cycles) / 150e6 * float64(time.Second))
++	virtual := time.Duration(float64(p.cycles) / float64(rp2350.SysClkHz) * float64(time.Second))
+ 	d := virtual - now.Sub(p.start)
+ 	if d < -maxLag {
+ 		// A slow stretch, such as a boot, must not be followed by a fast one.
+diff --git a/cmd/rp2350sim/live_test.go b/cmd/rp2350sim/live_test.go
+index e026cdf..7d9dfcd 100644
+--- a/cmd/rp2350sim/live_test.go
++++ b/cmd/rp2350sim/live_test.go
+@@ -20,7 +20,7 @@ import (
+ func TestPacer(t *testing.T) {
+ 	start := time.Unix(1000, 0)
+ 	p := pacer{start: start}
+-	const second = 150_000_000
++	const second = 250_000_000
+ 	if d := p.ahead(second, start.Add(400*time.Millisecond)); d != 600*time.Millisecond {
+ 		t.Fatalf("ahead by %v, want 600ms", d)
+ 	}
+diff --git a/cmd/rp2350sim/logic.go b/cmd/rp2350sim/logic.go
+index 1bd5fa0..d2e2a99 100644
+--- a/cmd/rp2350sim/logic.go
++++ b/cmd/rp2350sim/logic.go
+@@ -357,7 +357,7 @@ func (l *logicCapture) i2cTapText() string {
+ }
+ 
+ func (l *logicCapture) pinSections(samples []devices.TraceSample) []devices.LogicSection {
+-	rate := 150e6 / float64(l.interval)
++	rate := float64(rp2350.SysClkHz) / float64(l.interval)
+ 	var sections []devices.LogicSection
+ 	for _, s := range l.uartSpecs {
+ 		ch := channelOf(l.pins, s.tx)
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 1e7082d..06999c3 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -308,7 +308,7 @@ func main() {
+ 		profileOut   = flag.String("profile-out", "", "write the profile report as JSON to this path")
+ 		profileTop   = flag.Int("profile-top", 0, "log the N hottest functions at exit")
+ 		allowHalt    = flag.Bool("allow-halt", false, "exit 0 even when a core halts")
+-		hangCycles   = flag.Uint64("hang-cycles", 30_000_000, "tight-loop detection threshold in cycles (0 disables)")
++		hangCycles   = flag.Uint64("hang-cycles", rp2350.SysClkHz/5, "tight-loop detection threshold in cycles (0 disables)")
+ 		noSMFusion   = flag.Bool("no-sm-fusion", false, "disable the fused scanline fast path (spike bisection switch; results identical)")
+ 		keepAfter    = flag.Bool("continue-after-halt", false, "keep peripherals running after a core halts (PIO/PWM keep driving)")
+ 		serialTCP    = flag.String("serial-tcp", "", "bridge UARTs to TCP: uart:addr[,uart:addr] (use 127.0.0.1:0 for an automatic port)")
+@@ -1574,8 +1574,8 @@ func main() {
+ 			log.Error("-touch expects integer x,y")
+ 			exit(2)
+ 		}
+-		at := uint64(touchAt.Seconds() * 150e6)
+-		end := at + uint64(touchHold.Seconds()*150e6)
++		at := uint64(touchAt.Seconds() * float64(rp2350.SysClkHz))
++		end := at + uint64(touchHold.Seconds()*float64(rp2350.SysClkHz))
+ 		if end <= at {
+ 			end = at + 1
+ 		}
+@@ -2027,7 +2027,7 @@ func main() {
+ 	}
+ 	inputCycles := uint64(0)
+ 	if *inputAt > 0 {
+-		inputCycles = uint64(float64(*inputAt) / float64(time.Second) * 150_000_000)
++		inputCycles = uint64(float64(*inputAt) / float64(time.Second) * float64(rp2350.SysClkHz))
+ 	}
+ 
+ 	if logicCap != nil {
+@@ -2139,7 +2139,7 @@ func main() {
+ 	if *sampleN == 0 {
+ 		runCycles := uint64(*steps)
+ 		if *secs > 0 {
+-			runCycles = uint64(*secs * 150_000_000)
++			runCycles = uint64(*secs * float64(rp2350.SysClkHz))
+ 		}
+ 		if *gdbAddr != "" && !explicitBudget {
+ 			// A debugger session is usually longer than the default 50M-cycle
+@@ -2749,7 +2749,7 @@ func writeProfileOutput(c *rp2350.Chip, info *debug.Info, log *slog.Logger, lcov
+ 		coveredPct = 100 * float64(rep.ExecutedInstructions) / float64(rep.TotalInstructions)
+ 	}
+ 	log.Info("profile",
+-		slog.Float64("virtual_ms", float64(rep.ElapsedCycles)/150_000),
++		slog.Float64("virtual_ms", float64(rep.ElapsedCycles)/float64(rp2350.SysClkHz/1000)),
+ 		slog.Uint64("samples", rep.TotalSamples),
+ 		slog.Uint64("instructions_executed", rep.ExecutedInstructions),
+ 		slog.Uint64("instructions_total", rep.TotalInstructions),
+diff --git a/cmd/rp2350sim/time_axis_cli_test.go b/cmd/rp2350sim/time_axis_cli_test.go
+index 4e8f40b..6f806e7 100644
+--- a/cmd/rp2350sim/time_axis_cli_test.go
++++ b/cmd/rp2350sim/time_axis_cli_test.go
+@@ -60,12 +60,17 @@ func TestCLITimeAxisOverResets(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	var got struct {
+-		Cycles uint64 `json:"cycles"`
++		Cycles         uint64  `json:"cycles"`
++		VirtualSeconds float64 `json:"virtual_seconds"`
+ 	}
+ 	if err := json.Unmarshal(data, &got); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if got.Cycles < 4_000_000 {
+-		t.Errorf("summary cycles = %d, want the whole run of 4500000", got.Cycles)
++	// 0.03 s at 250 MHz, over about 25 resets.
++	if got.Cycles < 7_500_000 || got.Cycles > 7_600_000 {
++		t.Errorf("summary cycles = %d, want the whole run of 7500000", got.Cycles)
++	}
++	if got.VirtualSeconds < 0.03 || got.VirtualSeconds > 0.0304 {
++		t.Errorf("summary virtual_seconds = %v, want the whole run of 0.03", got.VirtualSeconds)
+ 	}
+ }
+diff --git a/cmd/rp2350sim/validate_test.go b/cmd/rp2350sim/validate_test.go
+index 8bac56e..6fb8352 100644
+--- a/cmd/rp2350sim/validate_test.go
++++ b/cmd/rp2350sim/validate_test.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"strings"
+ 	"testing"
+ )
+@@ -43,7 +44,7 @@ func TestParsePokes(t *testing.T) {
+ }
+ 
+ func TestLogicCaptureRejectsBadRateAndPinCount(t *testing.T) {
+-	if _, err := newLogicCapture("", "", "", "", 200e6, 1024, "test"); err == nil {
++	if _, err := newLogicCapture("", "", "", "", float64(rp2350.SysClkHz)+1e6, 1024, "test"); err == nil {
+ 		t.Fatal("logic rate above the system clock was accepted")
+ 	}
+ 	if _, err := newLogicCapture("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16", "", "", "", 2e6, 1024, "test"); err == nil {
+diff --git a/cmd/simui/automationui.go b/cmd/simui/automationui.go
+index 85f0d49..27e70f0 100644
+--- a/cmd/simui/automationui.go
++++ b/cmd/simui/automationui.go
+@@ -55,7 +55,7 @@ type lcdHoverInfo struct {
+ var lcdHover lcdHoverInfo
+ 
+ // cyclesToDuration converts emulated cycles to wall-style duration used in
+-// scripts (150 MHz).
++// scripts (the system clock).
+ func cyclesToDuration(cycles uint64) time.Duration {
+ 	return time.Duration(cycles * uint64(time.Millisecond) / automation.CyclesPerMillisecond)
+ }
+diff --git a/cmd/simui/can.go b/cmd/simui/can.go
+index 7cd6cce..35f24e0 100644
+--- a/cmd/simui/can.go
++++ b/cmd/simui/can.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 	"strings"
+ 
+@@ -48,7 +49,7 @@ func canText(info devices.MCP2515Info, frames []devices.CANFrame) string {
+ 			typ += "/RTR"
+ 		}
+ 		fmt.Fprintf(&b, "%10.2f %5X %8s %4d  % X\n",
+-			float64(f.Time)/150_000, f.ID, typ, len(f.Data), f.Data)
++			float64(f.Time)/(1000*rp2350.CyclesPerMicrosecond), f.ID, typ, len(f.Data), f.Data)
+ 	}
+ 	return b.String()
+ }
+@@ -103,7 +104,7 @@ func canPanel() {
+ 					typ += "/RTR"
+ 				}
+ 				Container(Attrs(Row, Gap(8)), func() {
+-					colLabel(90, fmt.Sprintf("%8.2f ms", float64(f.Time)/150_000), Fonts(Monospace...), FontSize(11))
++					colLabel(90, fmt.Sprintf("%8.2f ms", float64(f.Time)/(1000*rp2350.CyclesPerMicrosecond)), Fonts(Monospace...), FontSize(11))
+ 					colLabel(80, fmt.Sprintf("%03X", f.ID), Fonts(Monospace...), FontSize(11))
+ 					colLabel(60, typ, FontSize(11))
+ 					colLabel(45, fmt.Sprintf("%d", len(f.Data)), Fonts(Monospace...), FontSize(11))
+diff --git a/cmd/simui/debugui.go b/cmd/simui/debugui.go
+index 2d4b1d7..84eb16d 100644
+--- a/cmd/simui/debugui.go
++++ b/cmd/simui/debugui.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 	"strconv"
+ 	"strings"
+@@ -198,7 +199,7 @@ func debugControls(s DebugSnapshot) {
+ 	Container(Attrs(Gap(6), Pad(10), Corners(6), Background(220, 12, 10, 1),
+ 		BorderWidth(1), BorderColor(220, 8, 25, 1)), func() {
+ 		Label("Execution", FontSize(16), FontWeight(700))
+-		Label(fmt.Sprintf("cycles %d · %.3fs · %s", s.Cycles, float64(s.Cycles)/150e6,
++		Label(fmt.Sprintf("cycles %d · %.3fs · %s", s.Cycles, float64(s.Cycles)/float64(rp2350.SysClkHz),
+ 			debugStopText(s)), FontSize(12))
+ 		Container(Attrs(Row, Gap(6)), func() {
+ 			if Button(NoIcon, "Run") {
+diff --git a/cmd/simui/hid.go b/cmd/simui/hid.go
+index 77b0e7b..fa5f8e1 100644
+--- a/cmd/simui/hid.go
++++ b/cmd/simui/hid.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"encoding/hex"
+ 	"fmt"
+ 	"slices"
+@@ -53,7 +54,7 @@ func hidPanel(snap MachineState) {
+ 			for i := len(events) - 1; i >= 0 && i >= len(events)-200; i-- {
+ 				ev := events[i]
+ 				Container(Attrs(Row, Gap(12)), func() {
+-					Label(fmt.Sprintf("%8.3fs", float64(ev.Cycle)/150e6), Fonts(Monospace...), FontSize(11),
++					Label(fmt.Sprintf("%8.3fs", float64(ev.Cycle)/float64(rp2350.SysClkHz)), Fonts(Monospace...), FontSize(11),
+ 						TextColor(220, 6, 62, 1))
+ 					Label(ev.Kind, FontSize(11), FontWeight(600), TextColor(140, 45, 72, 1))
+ 					Label(ev.Text, FontSize(12))
+diff --git a/cmd/simui/main.go b/cmd/simui/main.go
+index 3836587..c823f47 100644
+--- a/cmd/simui/main.go
++++ b/cmd/simui/main.go
+@@ -1236,7 +1236,7 @@ func toolbar(snap MachineState) {
+ 			name = filepath.Base(snap.FlashPath) + " (flash)"
+ 		}
+ 		Label(name, FontSize(12), FontWeight(600))
+-		virtual := fmt.Sprintf("virtual %.3fs", float64(snap.Cycles)/150_000_000)
++		virtual := fmt.Sprintf("virtual %.3fs", float64(snap.Cycles)/float64(rp2350.SysClkHz))
+ 		timeAttrs := []TextStyleFn{FontSize(12)}
+ 		if snap.Running && snap.Speed > 0 {
+ 			virtual += fmt.Sprintf(" · %.2f×", snap.Speed)
+@@ -2248,7 +2248,7 @@ func scopePanel() {
+ 		Container(Attrs(Row, CrossMid, Gap(8)), func() {
+ 			Label("Oscilloscope", FontSize(16), FontWeight(700))
+ 			if interval > 0 {
+-				rate := 150e6 / float64(interval)
++				rate := float64(rp2350.SysClkHz) / float64(interval)
+ 				window := float64(len(visible)) / rate * 1000
+ 				Label(fmt.Sprintf("%.1f MS/s · %.2f ms window", rate/1e6, window), FontSize(12))
+ 			}
+@@ -2587,7 +2587,7 @@ func saveLogicTrace(pins []int, samples []devices.TraceSample, interval uint64)
+ 			if ev := uartTXEvents(d.Bus, 0); len(ev) > 0 {
+ 				text = uartEventText(ev)
+ 			} else if ch := channelOf(pins, d.TX); ch >= 0 && interval > 0 {
+-				text = uartFrameText(devices.DecodeUART(samples, ch, float64(d.Baud), 150e6/float64(interval)), samples)
++				text = uartFrameText(devices.DecodeUART(samples, ch, float64(d.Baud), float64(rp2350.SysClkHz)/float64(interval)), samples)
+ 			}
+ 			trace.Sections = append(trace.Sections, devices.LogicSection{
+ 				Name:   "UART",
+@@ -2745,7 +2745,7 @@ func logicPanel() {
+ 		Container(Attrs(Row, CrossMid, Gap(8)), func() {
+ 			Label("Logic analyzer", FontSize(16), FontWeight(700))
+ 			if interval > 0 {
+-				rate := 150e6 / float64(interval)
++				rate := float64(rp2350.SysClkHz) / float64(interval)
+ 				window := float64(len(samples)) / rate * 1000
+ 				Label(fmt.Sprintf("%.1f MS/s · %.1f ms window", rate/1e6, window), FontSize(12))
+ 			}
+@@ -2860,7 +2860,7 @@ func logicUART(pins []int, samples []devices.TraceSample, interval uint64, d *UA
+ 	} else {
+ 		// Fallback for PIO/bit-banged UART: decode the pin trace itself.
+ 		if ch := channelOf(pins, d.TX); ch >= 0 && interval > 0 {
+-			frames := devices.DecodeUART(samples, ch, float64(d.Baud), 150e6/float64(interval))
++			frames := devices.DecodeUART(samples, ch, float64(d.Baud), float64(rp2350.SysClkHz)/float64(interval))
+ 			decoded = uartFrameText(frames, samples)
+ 		}
+ 		wavePins, waveSamples = pins, samples
+@@ -4142,7 +4142,7 @@ func main() {
+ 
+ 	if *runTo > 0 {
+ 		emu.SetRunning(false)
+-		emu.RunFor(uint64(*runTo * 150_000_000))
++		emu.RunFor(uint64(*runTo * float64(rp2350.SysClkHz)))
+ 		// A headless scenario must finish and pass; a live window keeps running
+ 		// and reports on its own tab.
+ 		if *png != "" {
+diff --git a/cmd/simui/midi.go b/cmd/simui/midi.go
+index 8a93be0..b54e929 100644
+--- a/cmd/simui/midi.go
++++ b/cmd/simui/midi.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 
+ 	. "go.hasen.dev/shirei"
+@@ -63,7 +64,7 @@ func midiPanel(snap MachineState) {
+ 			for i := len(events) - 1; i >= 0 && i >= len(events)-200; i-- {
+ 				ev := events[i]
+ 				Container(Attrs(Row, Gap(12)), func() {
+-					Label(fmt.Sprintf("%8.3fs", float64(ev.Cycle)/150e6), Fonts(Monospace...), FontSize(11),
++					Label(fmt.Sprintf("%8.3fs", float64(ev.Cycle)/float64(rp2350.SysClkHz)), Fonts(Monospace...), FontSize(11),
+ 						TextColor(220, 6, 62, 1))
+ 					Label(ev.Bytes, Fonts(Monospace...), FontSize(11), TextColor(140, 45, 72, 1))
+ 					Label(ev.Text, FontSize(12))
+diff --git a/cmd/simui/nrf24.go b/cmd/simui/nrf24.go
+index 3a042c4..ad0a4b9 100644
+--- a/cmd/simui/nrf24.go
++++ b/cmd/simui/nrf24.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 	"slices"
+ 	"strings"
+@@ -48,7 +49,7 @@ func nrf24Text(info devices.NRF24Info) string {
+ 	b.WriteString("Radio log (newest first):\n")
+ 	for _, p := range slices.Backward(info.Log) {
+ 		fmt.Fprintf(&b, "%10.2f ms %-7s pipe %d  % X\n",
+-			float64(p.Time)/150_000, p.Dir, p.Pipe, p.Payload)
++			float64(p.Time)/(1000*rp2350.CyclesPerMicrosecond), p.Dir, p.Pipe, p.Payload)
+ 	}
+ 	return b.String()
+ }
+@@ -120,7 +121,7 @@ func nrf24Panel() {
+ 				start := max(len(info.Log)-100, 0)
+ 				for _, p := range slices.Backward(info.Log[start:]) {
+ 					Container(Attrs(Row, Gap(8)), func() {
+-						colLabel(90, fmt.Sprintf("%8.2f ms", float64(p.Time)/150_000), Fonts(Monospace...), FontSize(11))
++						colLabel(90, fmt.Sprintf("%8.2f ms", float64(p.Time)/(1000*rp2350.CyclesPerMicrosecond)), Fonts(Monospace...), FontSize(11))
+ 						colLabel(72, p.Dir, FontSize(11))
+ 						colLabel(45, fmt.Sprintf("%d", p.Pipe), Fonts(Monospace...), FontSize(11))
+ 						Label(fmt.Sprintf("% X", p.Payload), Fonts(Monospace...), FontSize(11))
+diff --git a/cmd/simui/profile.go b/cmd/simui/profile.go
+index 3f463e2..683ce50 100644
+--- a/cmd/simui/profile.go
++++ b/cmd/simui/profile.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 	"strings"
+ 
+@@ -77,12 +78,12 @@ func profileText(rep *coverage.Report, firmware string) string {
+ 	if firmware != "" {
+ 		fmt.Fprintf(&b, "Firmware: %s\n", firmware)
+ 	}
+-	fmt.Fprintf(&b, "Virtual time: %.3f ms\n", float64(rep.ElapsedCycles)/150_000)
++	fmt.Fprintf(&b, "Virtual time: %.3f ms\n", float64(rep.ElapsedCycles)/(1000*rp2350.CyclesPerMicrosecond))
+ 	fmt.Fprintf(&b, "PC samples: %d (every %d cycles)\n", rep.TotalSamples, rep.SampleCycles)
+ 	fmt.Fprintf(&b, "Instructions: %d / %d (%.1f%%)\n",
+ 		rep.ExecutedInstructions, rep.TotalInstructions, cover)
+ 	fmt.Fprintf(&b, "IRQ entries: %d, slowest %.2f us\n", rep.IRQCount,
+-		float64(rep.IRQSlowest)/150)
++		float64(rep.IRQSlowest)/float64(rp2350.CyclesPerMicrosecond))
+ 	b.WriteString("Stack low-water (sampled):\n")
+ 	for core, w := range rep.Stack {
+ 		msp, psp := "—", "—"
+@@ -122,7 +123,7 @@ func profileText(rep *coverage.Report, firmware string) string {
+ 			instr = 100 * float64(f.Executed) / float64(f.Instructions)
+ 		}
+ 		fmt.Fprintf(&b, "%7.1f ms %6.1f%% %8d %6.1f%% %8d  %s\n",
+-			float64(f.Cycles)/150_000, share, f.Samples, instr, f.Hits, f.Name)
++			float64(f.Cycles)/(1000*rp2350.CyclesPerMicrosecond), share, f.Samples, instr, f.Hits, f.Name)
+ 		shown++
+ 	}
+ 	if truncated {
+@@ -146,12 +147,12 @@ func profileSummary(rep *coverage.Report) {
+ 		cover = 100 * float64(rep.ExecutedInstructions) / float64(rep.TotalInstructions)
+ 	}
+ 	Container(Attrs(Row, Gap(10)), func() {
+-		statCard("Virtual time", fmt.Sprintf("%.1f ms", float64(rep.ElapsedCycles)/150_000))
++		statCard("Virtual time", fmt.Sprintf("%.1f ms", float64(rep.ElapsedCycles)/(1000*rp2350.CyclesPerMicrosecond)))
+ 		statCard("PC samples", fmt.Sprintf("%d", rep.TotalSamples))
+ 		statCard("Instructions", fmt.Sprintf("%d / %d (%.1f%%)",
+ 			rep.ExecutedInstructions, rep.TotalInstructions, cover))
+ 		statCard("IRQ entries", fmt.Sprintf("%d · slowest %.2f µs",
+-			rep.IRQCount, float64(rep.IRQSlowest)/150))
++			rep.IRQCount, float64(rep.IRQSlowest)/float64(rp2350.CyclesPerMicrosecond)))
+ 	})
+ }
+ 
+@@ -211,7 +212,7 @@ func profileFunctionRow(rep *coverage.Report, f coverage.FunctionStat) {
+ 	}
+ 	Container(Attrs(Row, Gap(8)), func() {
+ 		colLabel(240, name, Fonts(Monospace...), FontSize(11))
+-		colLabel(80, fmt.Sprintf("%.1f ms", float64(f.Cycles)/150_000), Fonts(Monospace...), FontSize(11))
++		colLabel(80, fmt.Sprintf("%.1f ms", float64(f.Cycles)/(1000*rp2350.CyclesPerMicrosecond)), Fonts(Monospace...), FontSize(11))
+ 		Container(Attrs(FixWidth(130), CrossMid), func() {
+ 			Container(Attrs(FixWidth(float32(130*share/100)), FixHeight(8),
+ 				Background(150, 55, 70, 1), Corners(2)), func() {})
+@@ -229,7 +230,7 @@ func profileIRQ(rep *coverage.Report) {
+ 		BorderWidth(1), BorderColor(220, 8, 26, 1)), func() {
+ 		Label("IRQ entry latency", FontSize(12), FontWeight(700))
+ 		Label(fmt.Sprintf("%d entries · slowest %.2f µs", rep.IRQCount,
+-			float64(rep.IRQSlowest)/150), FontSize(11), TextColor(220, 6, 68, 1))
++			float64(rep.IRQSlowest)/float64(rp2350.CyclesPerMicrosecond)), FontSize(11), TextColor(220, 6, 68, 1))
+ 		if rep.IRQCount == 0 {
+ 			Label("no peripheral interrupt entered", FontSize(11))
+ 			return
+diff --git a/cmd/simui/scopefft.go b/cmd/simui/scopefft.go
+index c72976e..71515a9 100644
+--- a/cmd/simui/scopefft.go
++++ b/cmd/simui/scopefft.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 	"image"
+ 	"image/color"
+@@ -117,7 +118,7 @@ func scopeSpectrumPanel(pins []int, samples []devices.TraceSample, interval uint
+ 	if len(pins) > 0 && interval > 0 && len(samples) > 0 {
+ 		ch = min(max(scopeFFTChannel, 0), len(pins)-1)
+ 		bins, peakHz, peakDB, binHz, ok = scopeAnalyzer.compute(
+-			samples, ch, 150e6/float64(interval), float64(vmax))
++			samples, ch, float64(rp2350.SysClkHz)/float64(interval), float64(vmax))
+ 	}
+ 	Container(Attrs(Grow(1), Expand, Extrinsic, Gap(4)), func() {
+ 		Container(Attrs(Row, CrossMid, Gap(10)), func() {
+@@ -167,7 +168,7 @@ func scopeSpectrumPanel(pins []int, samples []devices.TraceSample, interval uint
+ 				Label("0 Hz", FontSize(10))
+ 			}
+ 			Filler(1)
+-			Label(formatFreq(150e6/float64(interval)/2), FontSize(10))
++			Label(formatFreq(float64(rp2350.SysClkHz)/float64(interval)/2), FontSize(10))
+ 		})
+ 	})
+ }
+diff --git a/cmd/simui/trace.go b/cmd/simui/trace.go
+index 5d8b3ab..8202e67 100644
+--- a/cmd/simui/trace.go
++++ b/cmd/simui/trace.go
+@@ -53,7 +53,7 @@ func tracePanel() {
+ 			lines := traceLines(events)
+ 			for _, line := range lines {
+ 				Container(Attrs(Row, Gap(10)), func() {
+-					colLabel(90, fmt.Sprintf("%8.2f ms", float64(line.cycle)/150_000),
++					colLabel(90, fmt.Sprintf("%8.2f ms", float64(line.cycle)/(1000*rp2350.CyclesPerMicrosecond)),
+ 						Fonts(Monospace...), FontSize(11))
+ 					colLabel(55, fmt.Sprintf("port %d", line.port), Fonts(Monospace...), FontSize(11))
+ 					Label(line.text, Fonts(Monospace...), FontSize(12))
+@@ -71,7 +71,7 @@ func traceText(events []rp2350.TraceEvent) string {
+ 	b.WriteString("rp2350sim trace\n")
+ 	fmt.Fprintf(&b, "Events: %d\n\n", len(events))
+ 	for _, line := range traceLines(events) {
+-		ms := float64(line.cycle) / 150_000
++		ms := float64(line.cycle) / (1000 * rp2350.CyclesPerMicrosecond)
+ 		if line.kind != "" {
+ 			fmt.Fprintf(&b, "%8.2f ms  %s\n", ms, line.text)
+ 		} else {
+diff --git a/cmd/simui/web_js.go b/cmd/simui/web_js.go
+index de1429e..b7a993a 100644
+--- a/cmd/simui/web_js.go
++++ b/cmd/simui/web_js.go
+@@ -205,7 +205,7 @@ func webPrepareBoard(b *BoardDef) {
+ }
+ 
+ // webTurboDefault starts the browser demo unpaced: it cannot keep up with the
+-// 150 MHz system clock, so the red "slow" indicator would be permanent.
++// 250 MHz system clock, so the red "slow" indicator would be permanent.
+ func webTurboDefault() bool { return true }
+ 
+ // webFileOutput is false in the browser: there is no writable filesystem, so
+diff --git a/cmd/simui/web_stub.go b/cmd/simui/web_stub.go
+index 16bf971..5408cbb 100644
+--- a/cmd/simui/web_stub.go
++++ b/cmd/simui/web_stub.go
+@@ -3,6 +3,7 @@
+ package main
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"fmt"
+ 	"os"
+ 	"runtime"
+@@ -49,7 +50,7 @@ func webFileOutput() bool { return true }
+ func webYield() { runtime.Gosched() }
+ 
+ // webChunk is the emulator step size on a desktop build: 1 ms of virtual time.
+-func webChunk() uint64 { return 150_000 }
++func webChunk() uint64 { return rp2350.SysClkHz / 1000 }
+ 
+ // webFrameInterval keeps the desktop UI at display rate; it runs on its own
+ // thread, so a slow tab does not starve the emulator.
+diff --git a/internal/automation/automation_test.go b/internal/automation/automation_test.go
+index 6566bc2..6f60be9 100644
+--- a/internal/automation/automation_test.go
++++ b/internal/automation/automation_test.go
+@@ -26,34 +26,34 @@ func newFakeHost() *fakeHost {
+ func (h *fakeHost) Now() uint64 { return h.cycles * (TicksPerMillisecond / CyclesPerMillisecond) }
+ 
+ func (h *fakeHost) Touch(x, y int, pressed bool) {
+-	h.events = append(h.events, fmt.Sprintf("%dms touch %d,%d %v", h.cycles/150_000, x, y, pressed))
++	h.events = append(h.events, fmt.Sprintf("%dms touch %d,%d %v", h.cycles/CyclesPerMillisecond, x, y, pressed))
+ }
+ 
+ func (h *fakeHost) Gesture(g byte) {
+-	h.events = append(h.events, fmt.Sprintf("%dms gesture %#x", h.cycles/150_000, g))
++	h.events = append(h.events, fmt.Sprintf("%dms gesture %#x", h.cycles/CyclesPerMillisecond, g))
+ }
+ 
+ func (h *fakeHost) Input(id string, on bool) bool {
+ 	if id == "missing" {
+ 		return false
+ 	}
+-	h.events = append(h.events, fmt.Sprintf("%dms input %s %v", h.cycles/150_000, id, on))
++	h.events = append(h.events, fmt.Sprintf("%dms input %s %v", h.cycles/CyclesPerMillisecond, id, on))
+ 	return true
+ }
+ 
+ func (h *fakeHost) ADC(id string, volts float64) bool {
+-	h.events = append(h.events, fmt.Sprintf("%dms adc %s %.2f", h.cycles/150_000, id, volts))
++	h.events = append(h.events, fmt.Sprintf("%dms adc %s %.2f", h.cycles/CyclesPerMillisecond, id, volts))
+ 	return true
+ }
+ 
+ func (h *fakeHost) Encoder(id string, delta int) bool {
+-	h.events = append(h.events, fmt.Sprintf("%dms enc %s %+d", h.cycles/150_000, id, delta))
++	h.events = append(h.events, fmt.Sprintf("%dms enc %s %+d", h.cycles/CyclesPerMillisecond, id, delta))
+ 	return true
+ }
+ 
+ func (h *fakeHost) SendConsole(text string) {
+ 	h.console = append(h.console, text)
+-	h.events = append(h.events, fmt.Sprintf("%dms console %q", h.cycles/150_000, text))
++	h.events = append(h.events, fmt.Sprintf("%dms console %q", h.cycles/CyclesPerMillisecond, text))
+ }
+ 
+ func (h *fakeHost) PinLevel(pin int) (bool, bool) { return pin == 0, true }
+@@ -70,7 +70,7 @@ func (h *fakeHost) NRF24Inject(pipe int, data []byte) bool {
+ 	if !h.nrf.Present {
+ 		return false
+ 	}
+-	h.events = append(h.events, fmt.Sprintf("%dms nrf24 rx %d % X", h.cycles/150_000, pipe, data))
++	h.events = append(h.events, fmt.Sprintf("%dms nrf24 rx %d % X", h.cycles/CyclesPerMillisecond, pipe, data))
+ 	return true
+ }
+ 
+@@ -79,7 +79,7 @@ func (h *fakeHost) NRF24ACK(enabled bool, payload []byte) bool {
+ 		return false
+ 	}
+ 	h.nrf.ACK, h.nrf.ACKPayload = enabled, append([]byte(nil), payload...)
+-	h.events = append(h.events, fmt.Sprintf("%dms nrf24 ack %v % X", h.cycles/150_000, enabled, payload))
++	h.events = append(h.events, fmt.Sprintf("%dms nrf24 ack %v % X", h.cycles/CyclesPerMillisecond, enabled, payload))
+ 	return true
+ }
+ 
+@@ -277,7 +277,7 @@ func TestRunnerTapAndHold(t *testing.T) {
+ 	h := newFakeHost()
+ 	r := New(h, testGeometry(), steps)
+ 	for i := range 201 {
+-		h.cycles = uint64(i) * 150_000
++		h.cycles = uint64(i) * CyclesPerMillisecond
+ 		r.Tick()
+ 	}
+ 	if len(h.events) != 3 {
+@@ -310,7 +310,7 @@ func TestRunnerWaitConsole(t *testing.T) {
+ 	if r.Done() {
+ 		t.Fatal("runner passed an unsatisfied gate")
+ 	}
+-	h.cycles = 5 * 150_000
++	h.cycles = 5 * CyclesPerMillisecond
+ 	r.FeedConsole([]byte("firmware ready\n"))
+ 	r.Tick()
+ 	if !r.Done() {
+@@ -330,7 +330,7 @@ func TestRunnerDragInterpolates(t *testing.T) {
+ 	h := newFakeHost()
+ 	r := New(h, testGeometry(), steps)
+ 	for i := range 131 {
+-		h.cycles = uint64(i) * 150_000
++		h.cycles = uint64(i) * CyclesPerMillisecond
+ 		r.Tick()
+ 	}
+ 	if !r.Done() {
+@@ -359,7 +359,7 @@ func TestRunnerEncoderSpacing(t *testing.T) {
+ 	h := newFakeHost()
+ 	r := New(h, testGeometry(), steps)
+ 	for i := range 30 {
+-		h.cycles = uint64(i) * 150_000
++		h.cycles = uint64(i) * CyclesPerMillisecond
+ 		r.Tick()
+ 	}
+ 	if len(h.events) != 2 {
+@@ -390,7 +390,7 @@ func TestRunnerFailures(t *testing.T) {
+ 	h = newFakeHost()
+ 	r = New(h, testGeometry(), steps)
+ 	for i := range 20 {
+-		h.cycles = uint64(i) * 150_000
++		h.cycles = uint64(i) * CyclesPerMillisecond
+ 		r.Tick()
+ 	}
+ 	if r.Failed() == "" || !strings.Contains(r.Failed(), "timed out") {
+@@ -546,7 +546,7 @@ func TestRunnerNRF24(t *testing.T) {
+ 	if !strings.Contains(strings.Join(h.events, "\n"), "nrf24 rx 0 DE AD") {
+ 		t.Fatalf("events = %v", h.events)
+ 	}
+-	h.cycles = 150_000
++	h.cycles = CyclesPerMillisecond
+ 	h.nrf.TX = 1
+ 	h.nrf.LastTX = []byte{0xAA}
+ 	r.Tick()
+diff --git a/internal/automation/runner.go b/internal/automation/runner.go
+index bcffec9..e42f487 100644
+--- a/internal/automation/runner.go
++++ b/internal/automation/runner.go
+@@ -4,14 +4,16 @@ import (
+ 	"bytes"
+ 	"fmt"
+ 	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ )
+ 
+-// CyclesPerMillisecond is the emulated system clock rate, 150 MHz. Hosts use it
++// CyclesPerMillisecond is the emulated system clock rate. Hosts use it
+ // to choose how often they tick a runner.
+-const CyclesPerMillisecond = 150_000
++const CyclesPerMillisecond = rp2350.SysClkHz / 1000
+ 
+ // TicksPerMillisecond is the unit of Host.Now, rp2350.TicksPerSecond.
+-const TicksPerMillisecond = 6_000_000
++const TicksPerMillisecond = rp2350.TicksPerSecond / 1000
+ 
+ // NRF24Status is the scripted radio state a Runner reads. Present is false
+ // when the board has no nRF24 model.
+diff --git a/internal/devices/audio_test.go b/internal/devices/audio_test.go
+index 155fb7b..23766ad 100644
+--- a/internal/devices/audio_test.go
++++ b/internal/devices/audio_test.go
+@@ -195,8 +195,8 @@ func TestAudioI2SLeftJustifiedAutoBits(t *testing.T) {
+ 	if d.DetectedBits() != 16 {
+ 		t.Fatalf("detected bits = %d, want 16", d.DetectedBits())
+ 	}
+-	if rate := d.DetectedRate(); rate < 46000 || rate > 47000 {
+-		t.Fatalf("detected rate = %d, want ~46875", rate)
++	if rate := d.DetectedRate(); rate != rp2350.SysClkHz/3200 {
++		t.Fatalf("detected rate = %d, want %d", rate, rp2350.SysClkHz/3200)
+ 	}
+ 	if d.Rate() != d.DetectedRate() {
+ 		t.Fatalf("WAV rate = %d, want detected %d", d.Rate(), d.DetectedRate())
+diff --git a/internal/devices/ch9120.go b/internal/devices/ch9120.go
+index 2f670cd..4c24a3e 100644
+--- a/internal/devices/ch9120.go
++++ b/internal/devices/ch9120.go
+@@ -333,14 +333,14 @@ func (d *CH9120) send(b []byte) {
+ // for milliseconds in practice.
+ func (d *CH9120) Tick() {
+ 	now := d.Chip.Cycles
+-	if now < d.nextTick && d.nextTick-now > 150_000 {
++	if now < d.nextTick && d.nextTick-now > 1000*rp2350.CyclesPerMicrosecond {
+ 		// The virtual clock was rewound by a snapshot restore.
+ 		d.nextTick = now
+ 	}
+ 	if now < d.nextTick {
+ 		return
+ 	}
+-	d.nextTick = now + 150_000 // 1 ms at 150 MHz
++	d.nextTick = now + 1000*rp2350.CyclesPerMicrosecond // 1 ms
+ 
+ 	d.mu.Lock()
+ 	if d.closed {
+diff --git a/internal/devices/logic_test.go b/internal/devices/logic_test.go
+index 132d5d3..538997a 100644
+--- a/internal/devices/logic_test.go
++++ b/internal/devices/logic_test.go
+@@ -6,7 +6,7 @@ import (
+ 	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ )
+ 
+-const testSampleHz = 2e6 // LogicInterval at 150 MHz
++const testSampleHz = 2e6 // LogicInterval
+ 
+ // uartTrace builds an 8N1 waveform (idle high, start low, LSB first).
+ func uartTrace(baud float64, b byte) []TraceSample {
+@@ -262,7 +262,7 @@ func TestTraceRewindClearsRing(t *testing.T) {
+ 
+ func TestSignalSourceRewindReappliesWaveform(t *testing.T) {
+ 	c := rp2350.New()
+-	src := NewSignalSource(c, 26, WaveSquare, 15e6, 1, 1.5)
++	src := NewSignalSource(c, 26, WaveSquare, rp2350.SysClkHz/10, 1, 1.5)
+ 	src.Interval = 10
+ 	c.Cycles = 35
+ 	src.Tick()
+diff --git a/internal/devices/logtrace.go b/internal/devices/logtrace.go
+index 875aaa2..5306281 100644
+--- a/internal/devices/logtrace.go
++++ b/internal/devices/logtrace.go
+@@ -2,6 +2,7 @@ package devices
+ 
+ import (
+ 	"fmt"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"io"
+ 	"strings"
+ 	"time"
+@@ -31,7 +32,7 @@ func (t LogicTrace) SampleHz() float64 {
+ 	if t.Interval == 0 {
+ 		return 0
+ 	}
+-	return 150e6 / float64(t.Interval)
++	return float64(rp2350.SysClkHz) / float64(t.Interval)
+ }
+ 
+ // WriteLogicTrace writes the text format shown by the UI's Save trace button.
+@@ -67,7 +68,7 @@ func WriteLogicTrace(w io.Writer, t LogicTrace) error {
+ 		fmt.Fprintln(&b)
+ 		base := t.Samples[0].T
+ 		for _, s := range t.Samples {
+-			fmt.Fprintf(&b, "%.3f", float64(s.T-base)/150.0)
++			fmt.Fprintf(&b, "%.3f", float64(s.T-base)/float64(rp2350.CyclesPerMicrosecond))
+ 			for i := range t.Pins {
+ 				if s.Bit(i) {
+ 					fmt.Fprint(&b, " 1")
+diff --git a/internal/devices/logtrace_test.go b/internal/devices/logtrace_test.go
+index 0e8bdbc..b77a47d 100644
+--- a/internal/devices/logtrace_test.go
++++ b/internal/devices/logtrace_test.go
+@@ -17,8 +17,8 @@ func TestWriteLogicTrace(t *testing.T) {
+ 		Pins:      []int{0, 1},
+ 		Samples: []TraceSample{
+ 			{T: 100, V: [MaxTraceChannels]float32{3.3, 0}},
+-			{T: 175, V: [MaxTraceChannels]float32{0, 3.3}},
+-			{T: 250, V: [MaxTraceChannels]float32{3.3, 0}},
++			{T: 100 + LogicInterval, V: [MaxTraceChannels]float32{0, 3.3}},
++			{T: 100 + 2*LogicInterval, V: [MaxTraceChannels]float32{3.3, 0}},
+ 		},
+ 		Sections: []LogicSection{{Name: "UART", Detail: "115200 baud", Text: `"hi"`}},
+ 	}
+@@ -30,7 +30,7 @@ func TestWriteLogicTrace(t *testing.T) {
+ 	for _, want := range []string{
+ 		"# rp2350sim logic analyzer trace",
+ 		"board: pico2-analog",
+-		"sample_interval_cycles: 75",
++		"sample_interval_cycles: 125",
+ 		"samples: 3",
+ 		"channels: GP0 GP1",
+ 		"# time_us GP0 GP1",
+diff --git a/internal/devices/measure.go b/internal/devices/measure.go
+index f3562b7..77019e8 100644
+--- a/internal/devices/measure.go
++++ b/internal/devices/measure.go
+@@ -1,5 +1,7 @@
+ package devices
+ 
++import "github.com/akhenakh/rp2350sim/internal/rp2350"
++
+ // DigitalMeasure is the timing of one digital signal in a pin trace. It uses
+ // the same edge-to-edge method as tools/pincheck: frequency and duty are
+ // measured between the first and last rising edge, so a partial first/last
+@@ -29,7 +31,7 @@ type DigitalMeasure struct {
+ }
+ 
+ // MeasureDigital measures a channel of a pin trace. Interval is the trace's
+-// sampling interval in 150 MHz cycles.
++// sampling interval in clk_sys cycles.
+ func MeasureDigital(samples []TraceSample, ch int, interval uint64) DigitalMeasure {
+ 	var m DigitalMeasure
+ 	if len(samples) < 2 || interval == 0 || ch < 0 || ch >= MaxTraceChannels {
+@@ -58,8 +60,8 @@ func MeasureDigital(samples []TraceSample, ch int, interval uint64) DigitalMeasu
+ 	}
+ 	first, last := rising[0], rising[len(rising)-1]
+ 	periods := len(rising) - 1
+-	// Sample timestamps are virtual cycles at 150 MHz.
+-	seconds := float64(samples[last].T-samples[first].T) / 150e6
++	// Sample timestamps are virtual cycles at clk_sys.
++	seconds := float64(samples[last].T-samples[first].T) / float64(rp2350.SysClkHz)
+ 	m.Period = seconds / float64(periods)
+ 	if m.Period > 0 {
+ 		m.Frequency = 1 / m.Period
+@@ -114,7 +116,7 @@ func (m *DigitalMeasure) measureAnalog(ch int, samples []TraceSample) {
+ 				k++
+ 			}
+ 			if samples[j].V[ch] <= low && samples[k].V[ch] >= high && k > j {
+-				rise += float64(samples[k].T-samples[j].T) / 150e6
++				rise += float64(samples[k].T-samples[j].T) / float64(rp2350.SysClkHz)
+ 				rises++
+ 			}
+ 		case prev >= mid && cur < mid:
+@@ -127,7 +129,7 @@ func (m *DigitalMeasure) measureAnalog(ch int, samples []TraceSample) {
+ 				k++
+ 			}
+ 			if samples[j].V[ch] >= high && samples[k].V[ch] <= low && k > j {
+-				fall += float64(samples[k].T-samples[j].T) / 150e6
++				fall += float64(samples[k].T-samples[j].T) / float64(rp2350.SysClkHz)
+ 				falls++
+ 			}
+ 		}
+diff --git a/internal/devices/measure_test.go b/internal/devices/measure_test.go
+index 6e16194..e05f391 100644
+--- a/internal/devices/measure_test.go
++++ b/internal/devices/measure_test.go
+@@ -1,13 +1,14 @@
+ package devices
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"math"
+ 	"testing"
+ )
+ 
+ func TestMeasureDigital(t *testing.T) {
+ 	// 1 MHz sampling, 100-sample period, 50% duty => 10 kHz.
+-	const interval = 150
++	const interval = rp2350.CyclesPerMicrosecond
+ 	var samples []TraceSample
+ 	for i := range 500 {
+ 		var s TraceSample
+@@ -46,7 +47,7 @@ func TestMeasureDigitalNoEdges(t *testing.T) {
+ func TestMeasureAnalogRiseFall(t *testing.T) {
+ 	// 1 kHz sine, 1.65 V amplitude around 1.65 V, sampled at 1 MHz. The
+ 	// 10–90% transition time of a sine is about 295 us.
+-	const interval = 150
++	const interval = rp2350.CyclesPerMicrosecond
+ 	var samples []TraceSample
+ 	for i := range 2000 {
+ 		var s TraceSample
+diff --git a/internal/devices/nrf24l01.go b/internal/devices/nrf24l01.go
+index cb9c0bc..e1a2711 100644
+--- a/internal/devices/nrf24l01.go
++++ b/internal/devices/nrf24l01.go
+@@ -88,12 +88,12 @@ const (
+ 	nrfFifoDepth  = 3
+ 	nrfMaxPayload = 32
+ 
+-	// Timing from the product specification. The chip is clocked at 150 MHz.
+-	nrfPowerUpCycles   = 225_000 // 1.5 ms power-down to standby
+-	nrfStandbyCycles   = 19_500  // 130 us standby to RX/TX
+-	nrfARDStepCycles   = 37_500  // 250 us auto-retransmit delay step
+-	nrfCEOneShotCycles = 1_500   // 10 us minimum CE pulse
+-	nrfTXGapCycles     = 1_500   // gap between queued TX packets
++	// Timing from the product specification. The values are in clk_sys cycles.
++	nrfPowerUpCycles   = 1500 * rp2350.CyclesPerMicrosecond // 1.5 ms power-down to standby
++	nrfStandbyCycles   = 130 * rp2350.CyclesPerMicrosecond  // 130 us standby to RX/TX
++	nrfARDStepCycles   = 250 * rp2350.CyclesPerMicrosecond  // 250 us auto-retransmit delay step
++	nrfCEOneShotCycles = 10 * rp2350.CyclesPerMicrosecond   // 10 us minimum CE pulse
++	nrfTXGapCycles     = 10 * rp2350.CyclesPerMicrosecond   // gap between queued TX packets
+ )
+ 
+ type nrfSPIState int
+@@ -1055,5 +1055,5 @@ func (n *NRF24) logPacket(dir string, pipe int, payload []byte, status byte) {
+ 
+ // NRF24PacketText renders one radio log line for the UI and CLI.
+ func NRF24PacketText(p NRF24Packet) string {
+-	return fmt.Sprintf("%8.2f ms %-7s pipe %d  % X", float64(p.Time)/150_000, p.Dir, p.Pipe, p.Payload)
++	return fmt.Sprintf("%8.2f ms %-7s pipe %d  % X", float64(p.Time)/(1000*rp2350.CyclesPerMicrosecond), p.Dir, p.Pipe, p.Payload)
+ }
+diff --git a/internal/devices/plot.go b/internal/devices/plot.go
+index f8741b6..f361845 100644
+--- a/internal/devices/plot.go
++++ b/internal/devices/plot.go
+@@ -1,6 +1,7 @@
+ package devices
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"image"
+ 	"image/color"
+ 	"math"
+@@ -158,8 +159,8 @@ type SPITransfer struct {
+ // SynthesizeUARTWave builds a TX waveform from captured bytes so the analyzer
+ // can show the wire even though the UART model drives the console directly.
+ func SynthesizeUARTWave(data []byte, baud, txPin int) ([]int, []TraceSample) {
+-	const interval = 75 // 2 MHz, matching the logic trace
+-	bit := max(int(math.Round(150e6/float64(interval)/float64(baud))), 1)
++	const interval = LogicInterval
++	bit := max(int(math.Round(float64(rp2350.SysClkHz)/float64(interval)/float64(baud))), 1)
+ 	var samples []TraceSample
+ 	add := func(volts float32, n int) {
+ 		for range n {
+@@ -193,7 +194,7 @@ func SynthesizeI2CWave(events []I2CPhase, bus int, lines []LogicLine) ([]int, []
+ 	add := func(n int, sda, scl bool) {
+ 		for range n {
+ 			var s TraceSample
+-			s.T = uint64(len(samples)) * 75
++			s.T = uint64(len(samples)) * LogicInterval
+ 			if sda {
+ 				s.V[0] = 3.3
+ 			}
+@@ -237,7 +238,7 @@ func SynthesizeI2CWave(events []I2CPhase, bus int, lines []LogicLine) ([]int, []
+ 
+ // SynthesizeSPIWave synthesises a mode-0 SPI transfer for the captured bytes.
+ func SynthesizeSPIWave(events []SPITransfer, lines []LogicLine) ([]int, []TraceSample) {
+-	const interval = 75
++	const interval = LogicInterval
+ 	var samples []TraceSample
+ 	ch := map[string]int{}
+ 	pins := make([]int, len(lines))
+diff --git a/internal/devices/qmi8658.go b/internal/devices/qmi8658.go
+index 94dc38d..f08a552 100644
+--- a/internal/devices/qmi8658.go
++++ b/internal/devices/qmi8658.go
+@@ -54,7 +54,7 @@ func NewQMI8658(chip *rp2350.Chip, addr uint8, int1, int2 int) *QMI8658 {
+ 		Addr:     addr,
+ 		INT1:     int1,
+ 		INT2:     int2,
+-		Interval: 1_500_000, // 10 ms at the 150 MHz virtual clock
++		Interval: 10_000 * rp2350.CyclesPerMicrosecond, // 10 ms
+ 		accel:    [3]float32{0, 0, 1},
+ 	}
+ 	m.reset()
+diff --git a/internal/devices/sdcard.go b/internal/devices/sdcard.go
+index 28849b4..d613d6c 100644
+--- a/internal/devices/sdcard.go
++++ b/internal/devices/sdcard.go
+@@ -122,22 +122,25 @@ func (s *SDCard) Format() string { return s.format }
+ // markDirty schedules a host-directory sync after the card has been quiet for
+ // a moment, so a multi-block file write is mirrored once rather than per
+ // sector.
++// sdSyncDelay is the quiet period before a write back, 50 ms.
++const sdSyncDelay = 50_000 * rp2350.CyclesPerMicrosecond
++
+ func (s *SDCard) markDirty() {
+ 	if s.Dir == "" {
+ 		return
+ 	}
+ 	s.dirty = true
+-	s.syncAt = s.Chip.Cycles + 7_500_000 // 50 ms at 150 MHz
++	s.syncAt = s.Chip.Cycles + sdSyncDelay
+ }
+ 
+ // Tick writes a dirty card back to its host directory when the quiet period
+ // expires.
+ func (s *SDCard) Tick() {
+ 	now := s.Chip.Cycles
+-	if s.dirty && s.syncAt > now && s.syncAt-now > 7_500_000 {
++	if s.dirty && s.syncAt > now && s.syncAt-now > sdSyncDelay {
+ 		// The virtual clock was rewound by a snapshot restore; restart the
+ 		// quiet period from the restored time.
+-		s.syncAt = now + 7_500_000
++		s.syncAt = now + sdSyncDelay
+ 	}
+ 	if !s.dirty || s.Dir == "" || now < s.syncAt {
+ 		return
+diff --git a/internal/devices/signal.go b/internal/devices/signal.go
+index 6f97467..c6b0188 100644
+--- a/internal/devices/signal.go
++++ b/internal/devices/signal.go
+@@ -45,7 +45,7 @@ func NewSignalSource(chip *rp2350.Chip, pin int, wave SignalWave, hz, amplitude,
+ 		Hz:        hz,
+ 		Amplitude: float32(amplitude),
+ 		Offset:    float32(offset),
+-		Interval:  150,
++		Interval:  rp2350.CyclesPerMicrosecond,
+ 		Enabled:   true,
+ 		next:      chip.Cycles,
+ 		rng:       uint64(pin)*0x9e3779b97f4a7c15 + 1,
+@@ -93,7 +93,7 @@ func (s *SignalSource) Tick() {
+ }
+ 
+ func (s *SignalSource) apply(now uint64) {
+-	t := float64(now) / 150e6
++	t := float64(now) / float64(rp2350.SysClkHz)
+ 	phase := math.Mod(t*s.Hz, 1)
+ 	var wave float32
+ 	switch s.Wave {
+diff --git a/internal/devices/trace.go b/internal/devices/trace.go
+index 93f38a3..4bc7601 100644
+--- a/internal/devices/trace.go
++++ b/internal/devices/trace.go
+@@ -5,14 +5,14 @@ import "github.com/akhenakh/rp2350sim/internal/rp2350"
+ // MaxTraceChannels is the number of signals a Trace can record at once.
+ const MaxTraceChannels = 16
+ 
+-// Sampling rates used by the UI. The master clock is 150 MHz.
++// Sampling rates used by the UI. The master clock is 250 MHz.
+ const (
+ 	// ScopeInterval gives a 1 MHz sample rate and a 16 ms window.
+-	ScopeInterval = 150
++	ScopeInterval = rp2350.CyclesPerMicrosecond
+ 	ScopeDepth    = 16384
+ 	// LogicInterval doubles the resolution for protocol decoding; its window
+ 	// is about 8 ms, enough for several UART/I2C/SPI frames.
+-	LogicInterval = 75
++	LogicInterval = rp2350.CyclesPerMicrosecond / 2
+ 	LogicDepth    = 16384
+ )
+ 
+diff --git a/internal/devices/vcd.go b/internal/devices/vcd.go
+index 6c64741..ff522e1 100644
+--- a/internal/devices/vcd.go
++++ b/internal/devices/vcd.go
+@@ -3,12 +3,13 @@ package devices
+ import (
+ 	"bufio"
+ 	"fmt"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"io"
+ 	"time"
+ )
+ 
+ // WriteVCD exports a pin trace as an IEEE 1364 value change dump. Times are
+-// derived from the virtual 150 MHz clock and expressed in nanoseconds, so the
++// derived from the virtual system clock and expressed in nanoseconds, so the
+ // file opens directly in GTKWave or PulseView. Only digital states are
+ // recorded; analog scope values are thresholded like TraceSample.Bit.
+ func WriteVCD(w io.Writer, pins []int, samples []TraceSample, interval uint64) error {
+@@ -27,7 +28,7 @@ func WriteVCD(w io.Writer, pins []int, samples []TraceSample, interval uint64) e
+ 	emit("$version rp2350sim $end\n")
+ 	emit("$timescale 1ns $end\n")
+ 	if interval > 0 {
+-		emit("$comment sample interval %d ns $end\n", (interval*20+1)/3)
++		emit("$comment sample interval %d ns $end\n", (interval*1000+rp2350.CyclesPerMicrosecond/2)/rp2350.CyclesPerMicrosecond)
+ 	}
+ 	emit("$scope module logic $end\n")
+ 	ids := make([]byte, len(pins))
+@@ -45,8 +46,8 @@ func WriteVCD(w io.Writer, pins []int, samples []TraceSample, interval uint64) e
+ 
+ 	base := samples[0].T
+ 	ns := func(cycles uint64) uint64 {
+-		// 150 MHz = 20/3 ns per cycle, rounded to the nearest nanosecond.
+-		return (cycles*20 + 1) / 3
++		// Rounded to the nearest nanosecond.
++		return (cycles*1000 + rp2350.CyclesPerMicrosecond/2) / rp2350.CyclesPerMicrosecond
+ 	}
+ 	emit("#%d\n$dumpvars\n", ns(samples[0].T-base))
+ 	for i := range pins {
+diff --git a/internal/devices/vcd_test.go b/internal/devices/vcd_test.go
+index d3bc4c4..ed49608 100644
+--- a/internal/devices/vcd_test.go
++++ b/internal/devices/vcd_test.go
+@@ -1,19 +1,21 @@
+ package devices
+ 
+ import (
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
+ 	"strings"
+ 	"testing"
+ )
+ 
+ func TestWriteVCD(t *testing.T) {
++	const us = rp2350.CyclesPerMicrosecond
+ 	samples := []TraceSample{
+ 		{T: 0, V: [MaxTraceChannels]float32{0, 3.3}},
+-		{T: 150, V: [MaxTraceChannels]float32{3.3, 3.3}},
+-		{T: 300, V: [MaxTraceChannels]float32{3.3, 0}},
+-		{T: 450, V: [MaxTraceChannels]float32{0, 0}},
++		{T: us, V: [MaxTraceChannels]float32{3.3, 3.3}},
++		{T: 2 * us, V: [MaxTraceChannels]float32{3.3, 0}},
++		{T: 3 * us, V: [MaxTraceChannels]float32{0, 0}},
+ 	}
+ 	var b strings.Builder
+-	if err := WriteVCD(&b, []int{5, 6}, samples, 150); err != nil {
++	if err := WriteVCD(&b, []int{5, 6}, samples, us); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	out := b.String()
+diff --git a/internal/devices/ws2812b.go b/internal/devices/ws2812b.go
+index a4d1bd5..800e7b2 100644
+--- a/internal/devices/ws2812b.go
++++ b/internal/devices/ws2812b.go
+@@ -18,7 +18,7 @@ import (
+ // nothing on a cycle where the line is steady. The reset gap is a one-shot
+ // Deadline on the chip's calendar and does not forbid the idle fast-forward.
+ //
+-// Timing thresholds follow the WS2812B datasheet at the emulated 150 MHz
++// Timing thresholds follow the WS2812B datasheet at the emulated system clock
+ // clock: T0H is nominally 0.4 us and T1H 0.8 us (split at 0.6 us), and a low
+ // period longer than 50 us is a reset.
+ type WS2812B struct {
+@@ -40,8 +40,8 @@ type WS2812B struct {
+ }
+ 
+ const (
+-	ws2812BitCycles   = 90   // 0.6 us at 150 MHz: longer high pulse is a 1
+-	ws2812ResetCycles = 7500 // 50 us low period latches the frame
++	ws2812BitCycles   = rp2350.CyclesPerMicrosecond * 6 / 10 // 0.6 us: longer high pulse is a 1
++	ws2812ResetCycles = 50 * rp2350.CyclesPerMicrosecond     // 50 us low period latches the frame
+ )
+ 
+ // NewWS2812B creates a monitor for the strip wired to pin.
+diff --git a/internal/devices/ws2812b_test.go b/internal/devices/ws2812b_test.go
+index c489b96..e249436 100644
+--- a/internal/devices/ws2812b_test.go
++++ b/internal/devices/ws2812b_test.go
+@@ -29,7 +29,7 @@ func setupWS2812PIO(c *rp2350.Chip) {
+ 	c.Write32(base+0xDC, 1<<26)              // SET pins base 0, count 1
+ 	c.Write32(base+0xCC, 7<<12)              // wrap top 7, bottom 0
+ 	c.Write32(base+0xD0, 1<<30|1<<17|24<<25) // join TX, shift left, autopull 24
+-	c.Write32(base+0xC8, 20<<16)             // divide by 20
++	c.Write32(base+0xC8, 33<<16|85<<8)       // divide by 33.33, 133 ns per cycle
+ 	c.Pins.Func[0] = 6                       // PIO0 function select
+ 	c.Write32(base+0xD8, 0xE081)             // set pindirs, 1
+ 	c.Write32(base+0xD8, 0x0000)             // jmp 0
+@@ -48,7 +48,7 @@ func TestWS2812BDecode(t *testing.T) {
+ 	pushWS2812(c, 0xFF000000)
+ 	pushWS2812(c, 0x0000FF00)
+ 
+-	for range 25000 {
++	for range 41667 {
+ 		c.Step()
+ 	}
+ 	if got := ws.Frames(); got != 1 {
+diff --git a/internal/hang/hang.go b/internal/hang/hang.go
+index cc34060..106da41 100644
+--- a/internal/hang/hang.go
++++ b/internal/hang/hang.go
+@@ -30,7 +30,7 @@ func Describe(info rp2350.HangInfo, infoDB *debug.Info, peek func(uint32) (uint3
+ 			loc = fmt.Sprintf("%s:%d", file, line)
+ 		}
+ 	}
+-	dur := time.Duration(float64(info.LoopCycles) / 150e6 * float64(time.Second)).Round(time.Millisecond)
++	dur := time.Duration(float64(info.LoopCycles) / float64(rp2350.SysClkHz) * float64(time.Second)).Round(time.Millisecond)
+ 	out := fmt.Sprintf("core%d is spinning at %s for %s", info.Core, loc, dur)
+ 	if info.MMIOAddr != 0 {
+ 		out += " · " + regmap.Describe(info.MMIOAddr, info.MMIOVal, peek)
+diff --git a/internal/rp2350/adc.go b/internal/rp2350/adc.go
+index dfa9439..9656409 100644
+--- a/internal/rp2350/adc.go
++++ b/internal/rp2350/adc.go
+@@ -43,9 +43,9 @@ const (
+ 	adcFCSLevel    = 16
+ 	adcFCSThresh   = 24
+ 	adcFIFODepth   = 8
+-	// 96 ADC clocks at 48 MHz is 2 us; at the 150 MHz system clock that is
+-	// 300 cycles. DIV=0 is the 500 kS/s maximum.
+-	adcConversionCycles = 300
++	// 96 ADC clocks at 48 MHz is 2 us; at the system clock that is
++	// 500 cycles. DIV=0 is the 500 kS/s maximum.
++	adcConversionCycles = 2 * cyclesPerMicrosecond
+ )
+ 
+ func newADC(c *Chip) *adcBlock {
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 0e2ef8c..7643bef 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -40,7 +40,8 @@ const (
+ )
+ 
+ const (
+-	sysClkHz = 150_000_000
++	// clk_sys of the badge. The emulator does not follow the PLL registers.
++	sysClkHz = 250_000_000
+ 	// SysClkHz is the exported system clock used by host-side devices.
+ 	SysClkHz = sysClkHz
+ 	// CPU is modelled at one instruction per cycle.
+@@ -105,7 +106,7 @@ type Chip struct {
+ 	ppb  [2]*NVIC
+ 	NVIC *NVIC
+ 
+-	// Cycles is the master clock counter, in CPU cycles at 150 MHz. A chip
++	// Cycles is the master clock counter, in CPU cycles at 250 MHz. A chip
+ 	// reset restarts it, like every counter the firmware sees.
+ 	Cycles uint64
+ 	// runCycles is what Cycles had counted before the last reset.
+@@ -115,6 +116,8 @@ type Chip struct {
+ 	// as a multiplication-free fast path for tickPeripherals.
+ 	lastMicros uint64
+ 	nextMicros uint64
++	// clockWarned is set by checkSysClock.
++	clockWarned bool
+ 	// core is the CPU currently being stepped (0 or 1).
+ 	core int
+ 	// writeCore identifies the core executing a bus write. -1 denotes a host
+@@ -900,7 +903,7 @@ func (c *Chip) Run(n uint64) uint64 {
+ 		}
+ 		// With both cores asleep and nothing that needs per-cycle attention,
+ 		// only timers can make progress; jump to the next microsecond tick
+-		// instead of executing 150 empty cycles.
++		// instead of executing 250 empty cycles.
+ 		if c.Cycles&7 == 0 && c.jumpPrecheck() && c.canIdleSkip() {
+ 			skip := cyclesPerMicrosecond - c.Cycles%cyclesPerMicrosecond
+ 			skip = min(skip, n-done)
+@@ -3006,6 +3009,9 @@ func (c *Chip) SendUART(idx int, data []byte) {
+ // clock is a whole number of these ticks.
+ const TicksPerSecond = 6_000_000_000
+ 
++// A cycle is a whole number of ticks, or this does not compile.
++const _ = -uint(TicksPerSecond % sysClkHz)
++
+ // TotalCycles counts the cycles since the start of the run. Unlike Cycles it
+ // does not restart on a chip reset.
+ func (c *Chip) TotalCycles() uint64 { return c.runCycles + c.Cycles }
+diff --git a/internal/rp2350/clock_test.go b/internal/rp2350/clock_test.go
+new file mode 100644
+index 0000000..fa81200
+--- /dev/null
++++ b/internal/rp2350/clock_test.go
+@@ -0,0 +1,106 @@
++package rp2350
++
++import (
++	"bytes"
++	"log/slog"
++	"strings"
++	"testing"
++)
++
++// The clock of the badge. The numbers are written out here, so that a change of
++// sysClkHz shows.
++func TestOneMillisecondTimerWaitTakes250000Cycles(t *testing.T) {
++	const timerawl, alarm0, intr = 0x400b0028, 0x400b0010, 0x400b003c
++	c := bootSleeper(t)
++	raw := c.Read32(timerawl)
++	for c.Read32(timerawl) == raw { // up to the start of a microsecond
++		c.Run(1)
++	}
++	start := c.Cycles
++	c.Write32(alarm0, c.Read32(timerawl)+1000)
++	for c.Read32(intr)&1 == 0 && c.Cycles-start < 1_000_000 {
++		c.Run(1)
++	}
++	if got := c.Cycles - start; got != 250_000 {
++		t.Fatalf("a 1 ms alarm took %d cycles, want 250000", got)
++	}
++}
++
++func TestElapsedAt250MHzOverReset(t *testing.T) {
++	c := bootSleeper(t)
++	c.Run(250_000)
++	c.Boot()
++	c.Run(250_000)
++	if c.Elapsed() != c.TotalCycles()*24 || c.ElapsedMicros() != c.TotalCycles()/250 || c.ElapsedMicros() < 2000 {
++		t.Fatalf("total %d cycles: %d ticks, %d us", c.TotalCycles(), c.Elapsed(), c.ElapsedMicros())
++	}
++}
++
++// The register writes of the SDK's clock_configure and pll_init, with a
++// reference divider of 1 and a feedback divider of 125: 1500 MHz.
++func TestClockWarning(t *testing.T) {
++	const pll, clkCtrl, clkDiv = 0x40050000, 0x4001003c, 0x40010040
++	const toRef, toUSB, toPLL = 0, 1<<5 | 1, 1
++	var log bytes.Buffer
++	c := New()
++	c.Logger = slog.New(slog.NewTextHandler(&log, nil))
++	setPLL := func(div1, div2 uint32) {
++		c.Write32(clkCtrl, toRef)
++		c.Write32(pll, 1)
++		c.Write32(pll+8, 125)
++		c.Write32(pll+4, 0)
++		c.Write32(pll+12, div1<<16|div2<<12)
++	}
++	warnings := func() int { return strings.Count(log.String(), "clk_sys") }
++
++	// The normal boot: clk_ref, then PLL_USB while PLL_SYS is set up, then
++	// PLL_SYS at 250 MHz. A second round does the same.
++	for range 2 {
++		c.Write32(clkCtrl, toRef)
++		c.Write32(clkCtrl, toUSB)
++		setPLL(6, 1)
++		c.Write32(clkDiv, 1<<16)
++		c.Write32(clkCtrl, toPLL)
++	}
++	if warnings() != 0 {
++		t.Fatalf("the normal boot warned: %s", log.String())
++	}
++	setPLL(5, 2) // 150 MHz
++	c.Write32(clkCtrl, toPLL)
++	if warnings() != 1 || !strings.Contains(log.String(), "firmware_khz=150000") {
++		t.Fatalf("150 MHz: %s", log.String())
++	}
++	setPLL(5, 1) // 300 MHz
++	c.Write32(clkCtrl, toPLL)
++	if warnings() != 1 {
++		t.Fatalf("warned twice: %s", log.String())
++	}
++}
++
++func TestClockWarningForTheDivider(t *testing.T) {
++	var log bytes.Buffer
++	c := New()
++	c.Logger = slog.New(slog.NewTextHandler(&log, nil))
++	c.Write32(0x40050000, 1)
++	c.Write32(0x40050008, 125)
++	c.Write32(0x40050004, 0)
++	c.Write32(0x4005000c, 6<<16|1<<12)
++	c.Write32(0x4001003c, 1) // before the divider is written: 250 MHz
++	if log.Len() != 0 {
++		t.Fatalf("warned at 250 MHz: %s", log.String())
++	}
++	c.Write32(0x40010040, 2<<16)
++	if !strings.Contains(log.String(), "firmware_khz=125000") {
++		t.Fatalf("divider of 2: %s", log.String())
++	}
++}
++
++// A snapshot of an emulator that ran at 150 MHz holds cycle counts that would
++// be read as other times, so it is refused.
++func TestSnapshotOfAnOlderClockIsRefused(t *testing.T) {
++	s := bootSleeper(t).Snapshot()
++	s.Version = 5
++	if err := New().Validate(s); err == nil || !strings.Contains(err.Error(), "version 5") {
++		t.Fatalf("validate = %v, want a refusal of version 5", err)
++	}
++}
+diff --git a/internal/rp2350/clockwarn.go b/internal/rp2350/clockwarn.go
+new file mode 100644
+index 0000000..922853a
+--- /dev/null
++++ b/internal/rp2350/clockwarn.go
+@@ -0,0 +1,30 @@
++package rp2350
++
++import "log/slog"
++
++// checkSysClock warns, once per run, when the firmware runs clk_sys from
++// PLL_SYS at a frequency other than the one the emulator runs at. The other
++// sources are not checked: a normal boot passes through clk_ref and PLL_USB.
++func (c *Chip) checkSysClock(clocks *regBlock) {
++	ctrl := clocks.peek(0x3C)
++	if c.clockWarned || ctrl&1 == 0 || (ctrl>>5)&7 != 0 || !pllPowered(c, 0x40050000) {
++		return
++	}
++	refdiv := c.Read32(0x40050000) & 0x3F
++	fbdiv := c.Read32(0x40050008) & 0xFFF
++	prim := c.Read32(0x4005000C)
++	div := refdiv * ((prim >> 16) & 7) * ((prim >> 12) & 7)
++	if div == 0 {
++		return
++	}
++	khz := clkXOSCKHz * fbdiv / div
++	// The register reads 0 here until written; the chip resets it to 1.
++	if d := clocks.peek(0x40) >> 16; d > 1 {
++		khz /= d
++	}
++	if khz != sysClkHz/1000 {
++		c.clockWarned = true
++		c.Logger.Warn("the firmware set clk_sys to a frequency that is not emulated, so its timing is wrong",
++			slog.Int("firmware_khz", int(khz)), slog.Int("emulated_khz", sysClkHz/1000))
++	}
++}
+diff --git a/internal/rp2350/fidelity_test.go b/internal/rp2350/fidelity_test.go
+index c980921..e970eaa 100644
+--- a/internal/rp2350/fidelity_test.go
++++ b/internal/rp2350/fidelity_test.go
+@@ -244,10 +244,10 @@ func TestSPI16BitAndOverrun(t *testing.T) {
+ func TestPSRAMLatencyDoesNotSkipMicrosecondTick(t *testing.T) {
+ 	c := New()
+ 	c.ConfigurePSRAM(1024*1024, 40, 8)
+-	c.Cycles = 140
++	c.Cycles = cyclesPerMicrosecond - 10
+ 	c.lastMicros = 0
+ 	c.Write32(0x400B0010, 1) // TIMER0 alarm 0 = 1 us
+-	c.Read32(0x11000000)     // charges 40 cycles, crossing 150
++	c.Read32(0x11000000)     // charges 40 cycles, crossing 1 us
+ 	c.Step()
+ 	if c.tmr[0].intR&1 == 0 {
+ 		t.Fatal("timer alarm at 1 us was skipped by the PSRAM latency jump")
+diff --git a/internal/rp2350/periph.go b/internal/rp2350/periph.go
+index 7f2278b..120d4c5 100644
+--- a/internal/rp2350/periph.go
++++ b/internal/rp2350/periph.go
+@@ -120,6 +120,9 @@ func newClocks(c *Chip) *regBlock {
+ 		return 0, false
+ 	}
+ 	b.writeFn = func(c *Chip, off, v uint32) {
++		if off == 0x3C || off == 0x40 { // CLK_SYS_CTRL, CLK_SYS_DIV
++			c.checkSysClock(b)
++		}
+ 		if off != 0xA0 { // FC0_SRC starts a measurement
+ 			return
+ 		}
+@@ -132,10 +135,10 @@ func newClocks(c *Chip) *regBlock {
+ }
+ 
+ // Clock anchors used by the frequency counter. The emulator runs clk_sys at
+-// 150 MHz and models the Pico SDK's PLL setup; these are the frequencies the
++// 250 MHz and models the Pico SDK's PLL setup; these are the frequencies the
+ // SDK's clock_configure calls target.
+ const (
+-	clkPLLSysKHz = 150000
++	clkPLLSysKHz = sysClkHz / 1000
+ 	clkPLLUSBKHz = 48000
+ 	clkXOSCKHz   = 12000
+ 	clkROSCKHz   = 12000
+diff --git a/internal/rp2350/periph_test.go b/internal/rp2350/periph_test.go
+index 7196aca..928f0a0 100644
+--- a/internal/rp2350/periph_test.go
++++ b/internal/rp2350/periph_test.go
+@@ -172,8 +172,8 @@ func TestClocksFrequencyCounter(t *testing.T) {
+ 	}
+ 	// INT=0 means max+1 (65536).
+ 	c.Write32(0x40010000+0x40, 0)
+-	if got := measure(9); got != 2 {
+-		t.Fatalf("CLK_SYS /65536 = %d kHz, want 2", got)
++	if got := measure(9); got != clkPLLSysKHz/65536 {
++		t.Fatalf("CLK_SYS /65536 = %d kHz, want %d", got, clkPLLSysKHz/65536)
+ 	}
+ 	// CLK_PERI_DIV INT is [17:16] and 0 means 4.
+ 	c.Write32(0x40010000+0x40, 1<<16)
+diff --git a/internal/rp2350/powman.go b/internal/rp2350/powman.go
+index 0a799cd..6092034 100644
+--- a/internal/rp2350/powman.go
++++ b/internal/rp2350/powman.go
+@@ -116,7 +116,7 @@ func (p *powmanBlock) nowMS(c *Chip) uint64 {
+ 	if !p.running {
+ 		return p.timeBase
+ 	}
+-	return p.timeBase + (c.Cycles-p.baseCyc)/150_000
++	return p.timeBase + (c.Cycles-p.baseCyc)/cyclesPerMillisecond
+ }
+ 
+ func (p *powmanBlock) timerValue() uint32 {
+diff --git a/internal/rp2350/powman_test.go b/internal/rp2350/powman_test.go
+index 5ab528b..f058c9c 100644
+--- a/internal/rp2350/powman_test.go
++++ b/internal/rp2350/powman_test.go
+@@ -16,7 +16,7 @@ func TestPOWMANAONTimer(t *testing.T) {
+ 	if got := c.Read32(powmanBase + powmanReadLower); got != 1000 {
+ 		t.Fatalf("time = %d, want 1000", got)
+ 	}
+-	c.Cycles += 5 * 150_000
++	c.Cycles += 5 * cyclesPerMillisecond
+ 	if got := c.Read32(powmanBase + powmanReadLower); got != 1005 {
+ 		t.Fatalf("time after 5 ms = %d, want 1005", got)
+ 	}
+@@ -28,7 +28,7 @@ func TestPOWMANAONTimer(t *testing.T) {
+ 	if c.Read32(powmanBase+powmanINTR)&powmanIntTimer != 0 {
+ 		t.Fatal("alarm fired early")
+ 	}
+-	c.Cycles += 10 * 150_000
++	c.Cycles += 10 * cyclesPerMillisecond
+ 	c.powman.tick(c)
+ 	if c.Read32(powmanBase+powmanINTR)&powmanIntTimer == 0 {
+ 		t.Fatal("alarm did not fire")
+@@ -121,7 +121,7 @@ func TestPOWMANClearAlias(t *testing.T) {
+ 	c.Write32(powmanBase+powmanTimer, powmanTimerRun|powmanTimerAlarmEnab)
+ 	writeAONValue(c, powmanBase+powmanAlarm0, 1001)
+ 	c.Write32(powmanBase+powmanINTE, powmanIntTimer)
+-	c.Cycles += 2 * 150_000
++	c.Cycles += 2 * cyclesPerMillisecond
+ 	c.powman.tick(c)
+ 	if c.Read32(powmanBase+powmanINTR)&powmanIntTimer == 0 {
+ 		t.Fatal("alarm did not fire")
+@@ -144,7 +144,7 @@ func TestPOWMANClearAlias(t *testing.T) {
+ 	// The timer is still running and can arm a later alarm.
+ 	writeAONValue(c, powmanBase+powmanAlarm0, 1003)
+ 	c.Write32(powmanBase+powmanTimer, powmanTimerRun|powmanTimerAlarmEnab)
+-	c.Cycles += 2 * 150_000
++	c.Cycles += 2 * cyclesPerMillisecond
+ 	c.powman.tick(c)
+ 	if c.Read32(powmanBase+powmanINTR)&powmanIntTimer == 0 {
+ 		t.Fatal("re-armed alarm did not fire")
+@@ -159,7 +159,7 @@ func TestPOWMANSetAliasKeepsAlarm(t *testing.T) {
+ 	c.Write32(powmanBase+powmanTimer, powmanTimerRun|powmanTimerAlarmEnab)
+ 	writeAONValue(c, powmanBase+powmanAlarm0, 1001)
+ 	c.Write32(powmanBase+powmanINTE, powmanIntTimer)
+-	c.Cycles += 2 * 150_000
++	c.Cycles += 2 * cyclesPerMillisecond
+ 	c.powman.tick(c)
+ 	if c.Read32(powmanBase+powmanINTR)&powmanIntTimer == 0 {
+ 		t.Fatal("alarm did not fire")
+diff --git a/internal/rp2350/profile.go b/internal/rp2350/profile.go
+index f1b09a0..7210af4 100644
+--- a/internal/rp2350/profile.go
++++ b/internal/rp2350/profile.go
+@@ -15,8 +15,8 @@ import "maps"
+ // yields the same numbers.
+ 
+ // irqHistogramBuckets counts entries by cycles from pend to handler entry.
+-// Boundaries are 32, 64, ... up to 131072 cycles (0.21 us to 0.87 ms at
+-// 150 MHz); the last bucket is everything slower.
++// Boundaries are 32, 64, ... up to 131072 cycles (0.13 us to 0.52 ms at
++// 250 MHz); the last bucket is everything slower.
+ const (
+ 	irqHistogramBuckets = 14
+ 	irqIrqCount         = 64
+@@ -29,7 +29,7 @@ var irqBucketEdges = [irqHistogramBuckets - 1]uint64{
+ // ProfileConfig selects what a profile run records.
+ type ProfileConfig struct {
+ 	// SampleCycles is the PC sampling period in chip cycles. Zero uses 4096
+-	// (about 27 us at 150 MHz).
++	// (about 16 us at 250 MHz).
+ 	SampleCycles uint64
+ 	// Coverage enables the exact PC execution map.
+ 	Coverage bool
+diff --git a/internal/rp2350/psram.go b/internal/rp2350/psram.go
+index eefe2cd..8d4597a 100644
+--- a/internal/rp2350/psram.go
++++ b/internal/rp2350/psram.go
+@@ -428,7 +428,7 @@ func (c *Chip) qmiTranslate(win uint32) (uint32, bool) {
+ }
+ 
+ // psramAccess charges the external latency. The clock is the same virtual
+-// 150 MHz counter the peripherals use, so a slow PSRAM also pushes timers and
++// 250 MHz counter the peripherals use, so a slow PSRAM also pushes timers and
+ // DMA forward exactly as a real external memory stall would. The per-cycle
+ // engines (PWM, DMA, PIO, SHA, HSTX) advance with it; cycle-counted registers
+ // read Cycles directly and catch up on the next tickPeripherals.
+diff --git a/internal/rp2350/pwm_adc_test.go b/internal/rp2350/pwm_adc_test.go
+index ca009af..17ffa2c 100644
+--- a/internal/rp2350/pwm_adc_test.go
++++ b/internal/rp2350/pwm_adc_test.go
+@@ -226,14 +226,14 @@ func TestADCDividerPacing(t *testing.T) {
+ 	c.CPU0.Parked = true
+ 	c.CPU1.Parked = true
+ 	c.SetADC(0, 0x123)
+-	// DIV.INT=1 doubles the 300-cycle conversion period.
++	// DIV.INT=1 doubles the 2 us conversion period.
+ 	c.Write32(adcBase+0x10, 1<<8)
+ 	c.Write32(adcBase, 1|0x4)
+-	for range 599 {
++	for range 2*adcConversionCycles - 1 {
+ 		c.Step()
+ 	}
+ 	if cs := c.Read32(adcBase); cs&adcCSReady != 0 {
+-		t.Fatalf("READY before 600 cycles with DIV=1: %#x", cs)
++		t.Fatalf("READY before two conversion periods with DIV=1: %#x", cs)
+ 	}
+ 	c.Step()
+ 	if got := c.Read32(adcBase + 4); got != 0x123 {
+diff --git a/internal/rp2350/snapshot.go b/internal/rp2350/snapshot.go
+index 9bdafc8..9434615 100644
+--- a/internal/rp2350/snapshot.go
++++ b/internal/rp2350/snapshot.go
+@@ -11,7 +11,7 @@ import (
+ 
+ // snapshotVersion is stored in the file so a binary refuses a layout it does
+ // not understand instead of silently decoding partial state.
+-const snapshotVersion = 5
++const snapshotVersion = 6
+ 
+ // ChipSnapshot is a serializable snapshot of the machine state.
+ type ChipSnapshot struct {
+diff --git a/internal/rp2350/systick.go b/internal/rp2350/systick.go
+index cb141f2..048ad94 100644
+--- a/internal/rp2350/systick.go
++++ b/internal/rp2350/systick.go
+@@ -32,7 +32,7 @@ func (s *sysTickBlock) reset() { *s = sysTickBlock{nextAt: ^uint64(0)} }
+ 
+ func (s *sysTickBlock) enabled() bool { return s.ctrl&sysTickEnable != 0 }
+ 
+-// divisor is the number of 150 MHz cycles per SysTick clock: the CPU clock, or
++// divisor is the number of clk_sys cycles per SysTick clock: the CPU clock, or
+ // the 1 MHz reference clock.
+ func (s *sysTickBlock) divisor() uint64 {
+ 	if s.ctrl&sysTickClkSource != 0 {
+diff --git a/internal/rp2350/usb_msc.go b/internal/rp2350/usb_msc.go
+index 2bfadc8..0ed644e 100644
+--- a/internal/rp2350/usb_msc.go
++++ b/internal/rp2350/usb_msc.go
+@@ -90,7 +90,7 @@ func (u *usbBlock) startMSC(c *Chip) {
+ 		maxLun:  u.mscMaxLun,
+ 		cmds:    mscCommands(0),
+ 		phase:   mscPhaseNeedCBW,
+-		maxWait: 1_500_000,
++		maxWait: sysClkHz / 100,
+ 	}
+ 	c.Logger.Debug("usb msc start", slog.Int("in_ep", u.mscIn), slog.Int("out_ep", u.mscOut))
+ 	u.mscStep(c)
+diff --git a/internal/rp2350/xip_cache.go b/internal/rp2350/xip_cache.go
+index c11b34f..5f7accb 100644
+--- a/internal/rp2350/xip_cache.go
++++ b/internal/rp2350/xip_cache.go
+@@ -27,7 +27,7 @@ const (
+ 	// XIPLineSize is the RP2350 cache line size.
+ 	XIPLineSize = 8
+ 	// DefaultXIPLatency is the default virtual-cycle cost of an XIP cache miss.
+-	// At 150 MHz clk_sys a Quad I/O 8-byte line fill on a 75 MHz QSPI clock is
++	// A Quad I/O 8-byte line fill with the QSPI clock at half of clk_sys is
+ 	// roughly 28-30 QSPI clocks; with command overhead and the QMI pipeline that
+ 	// lands around 16 clk_sys cycles. PSRAM defaults to 4, so flash miss fills
+ 	// are modelled as four times as expensive.
+diff --git a/internal/sim/aliases.go b/internal/sim/aliases.go
+index 66399ea..e6c4eeb 100644
+--- a/internal/sim/aliases.go
++++ b/internal/sim/aliases.go
+@@ -1,6 +1,9 @@
+ package sim
+ 
+-import "github.com/akhenakh/rp2350sim/internal/board"
++import (
++	"github.com/akhenakh/rp2350sim/internal/board"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
+ 
+ // The board schema types are shared with the CLI and the UI. Aliases keep the
+ // machine signatures short and make the package a drop-in for the old
+@@ -49,4 +52,4 @@ type (
+ // is delivered. The touch controller and the panel share a reset line, so a
+ // touch sent while the firmware is still in its driver init would be cleared;
+ // 100 ms clears the 60 ms init sequence in the bundled examples.
+-const touchBootCycles = 100 * 150_000 // 100 ms at 150 MHz
++const touchBootCycles = 100 * rp2350.SysClkHz / 1000 // 100 ms
+diff --git a/internal/sim/emu_test.go b/internal/sim/emu_test.go
+index 8588ea9..6677134 100644
+--- a/internal/sim/emu_test.go
++++ b/internal/sim/emu_test.go
+@@ -237,8 +237,8 @@ func TestBoardWithoutFirmwareStaysIdle(t *testing.T) {
+ }
+ 
+ func TestCycleDuration(t *testing.T) {
+-	if got := cycleDuration(150_000); got != time.Millisecond {
+-		t.Fatalf("cycleDuration(150000) = %v, want 1ms", got)
++	if got := cycleDuration(rp2350.SysClkHz / 1000); got != time.Millisecond {
++		t.Fatalf("cycleDuration(1ms of cycles) = %v, want 1ms", got)
+ 	}
+ 	if got := cycleDuration(rp2350.SysClkHz); got != time.Second {
+ 		t.Fatalf("cycleDuration(1s of cycles) = %v, want 1s", got)
+diff --git a/internal/sim/inputs_test.go b/internal/sim/inputs_test.go
+index f52d7e7..b37a3a6 100644
+--- a/internal/sim/inputs_test.go
++++ b/internal/sim/inputs_test.go
+@@ -185,7 +185,7 @@ func TestQueuedEncoderSteps(t *testing.T) {
+ 	e.chip.CPU1.Parked = true
+ 	e.mu.Unlock()
+ 	e.QueueEncoder("enc", 3)
+-	e.RunFor(70 * 150_000) // 20 ms per step
++	e.RunFor(70 * cyclesPerMillisecond) // 20 ms per step
+ 	s := e.Snapshot()
+ 	if got := s.Inputs["enc"].Phase; got != 3 {
+ 		t.Fatalf("queued encoder phase = %d, want 3", got)
+@@ -200,11 +200,11 @@ func TestQueuedEncoderSteps(t *testing.T) {
+ 	e.chip.CPU1.Parked = true
+ 	e.mu.Unlock()
+ 	e.QueueEncoder("enc", 1)
+-	e.RunFor(10 * 150_000)
++	e.RunFor(10 * cyclesPerMillisecond)
+ 	if got := e.Snapshot().Inputs["enc"].Phase; got != 0 {
+ 		t.Fatalf("encoder stepped before 20 ms: phase %d", got)
+ 	}
+-	e.RunFor(10 * 150_000)
++	e.RunFor(10 * cyclesPerMillisecond)
+ 	if got := e.Snapshot().Inputs["enc"].Phase; got != 1 {
+ 		t.Fatalf("encoder phase after 20 ms = %d, want 1", got)
+ 	}
+diff --git a/internal/sim/machine.go b/internal/sim/machine.go
+index f8f3f89..5e8b28e 100644
+--- a/internal/sim/machine.go
++++ b/internal/sim/machine.go
+@@ -499,7 +499,7 @@ type Options struct {
+ 
+ func (o *Options) defaults() {
+ 	if o.Chunk == nil {
+-		o.Chunk = func() uint64 { return 150_000 }
++		o.Chunk = func() uint64 { return rp2350.SysClkHz / 1000 }
+ 	}
+ 	if o.Yield == nil {
+ 		o.Yield = runtime.Gosched
+@@ -759,7 +759,7 @@ func (e *Machine) QueueEncoder(id string, steps int) {
+ 	e.encQueue[id] += steps
+ }
+ 
+-const cyclesPerMillisecond = 150_000
++const cyclesPerMillisecond = rp2350.SysClkHz / 1000
+ 
+ // advanceScheduledInputsLocked delivers at most one queued encoder step per
+ // interval. Called after each run chunk so UI and headless runs behave alike.
+@@ -1834,7 +1834,7 @@ func (e *Machine) resetChip() {
+ 				TemperatureC: d.Temperature,
+ 				OnRead: func(temperature float64, raw []byte) {
+ 					e.addDeviceLog(fmt.Sprintf("%8.2f ms 1-Wire DS18B20 %.2f C raw=% X",
+-						float64(e.chip.Cycles)/150_000, temperature, raw))
++						float64(e.chip.Cycles)/float64(rp2350.SysClkHz/1000), temperature, raw))
+ 				},
+ 			})
+ 		}
+@@ -1843,7 +1843,7 @@ func (e *Machine) resetChip() {
+ 				Kind: d.Kind, Humidity: d.Humidity, Temperature: d.Temperature,
+ 				OnRead: func(kind string, humidity, temperature float64, raw []byte) {
+ 					e.addDeviceLog(fmt.Sprintf("%8.2f ms %s %.1f %% %.1f C raw=% X",
+-						float64(e.chip.Cycles)/150_000, strings.ToUpper(kind), humidity, temperature, raw))
++						float64(e.chip.Cycles)/float64(rp2350.SysClkHz/1000), strings.ToUpper(kind), humidity, temperature, raw))
+ 				},
+ 			})
+ 		}
+@@ -1851,7 +1851,7 @@ func (e *Machine) resetChip() {
+ 			us := devices.NewHCSR04(devices.NewWire(c, d.Trig), devices.NewWire(c, d.Echo), d.DistanceCM)
+ 			us.OnMeasure = func(distance float64, echoUS uint64) {
+ 				e.addDeviceLog(fmt.Sprintf("%8.2f ms HC-SR04 %.0f cm raw=0x%X (%d us)",
+-					float64(e.chip.Cycles)/150_000, distance, echoUS, echoUS))
++					float64(e.chip.Cycles)/float64(rp2350.SysClkHz/1000), distance, echoUS, echoUS))
+ 			}
+ 		}
+ 		pluginSelects := e.attachPlugins(c, b, attachSPI)
+@@ -1958,7 +1958,7 @@ func (e *Machine) resetChip() {
+ 		appendConsole(b)
+ 		e.addUSBEvent(c.Cycles, true, b)
+ 	})
+-	c.SetHangDetection(30_000_000)
++	c.SetHangDetection(rp2350.SysClkHz / 5) // 200 ms
+ 	c.OnHang = func(info rp2350.HangInfo) {
+ 		e.hang = &info
+ 		e.hangText = hang.Describe(info, e.debugInfo, c.PeekRegister)
+@@ -2660,7 +2660,7 @@ func (e *Machine) SetSignalWave(pin int, name string) {
+ 	}
+ }
+ 
+-// profileSampleCycles is the UI PC sampling period: about 14 us at 150 MHz,
++// profileSampleCycles is the UI PC sampling period: about 8 us at 250 MHz,
+ // dense enough for a readable profile with modest overhead.
+ const profileSampleCycles = 2048
+ 
+@@ -2851,7 +2851,7 @@ func (e *Machine) attachBLELocked() error {
+ 			what = "acl"
+ 		}
+ 		e.bleEvents = append(e.bleEvents, fmt.Sprintf("%8.2f ms %s %s (%d B)",
+-			float64(e.chip.Cycles)/150_000, dir, what, len(pkt)))
++			float64(e.chip.Cycles)/float64(rp2350.SysClkHz/1000), dir, what, len(pkt)))
+ 		if len(e.bleEvents) > 500 {
+ 			e.bleEvents = e.bleEvents[len(e.bleEvents)-500:]
+ 		}
+diff --git a/internal/sim/script_test.go b/internal/sim/script_test.go
+index 67db323..7c64cfc 100644
+--- a/internal/sim/script_test.go
++++ b/internal/sim/script_test.go
+@@ -33,7 +33,7 @@ func TestScriptRunsOnRunForVirtualGrid(t *testing.T) {
+ 	if err := e.ScriptStart("grid", steps); err != nil {
+ 		t.Fatalf("ScriptStart: %v", err)
+ 	}
+-	e.RunFor(2_000_000)
++	e.RunFor(13 * cyclesPerMillisecond)
+ 	if _, st, ok := e.ScriptState(); !ok || !st.Done {
+ 		t.Fatalf("script did not finish during RunFor: ok=%v state=%+v", ok, st)
+ 	}
+diff --git a/internal/sim/time_axis_test.go b/internal/sim/time_axis_test.go
+index 6a6fd77..908bfca 100644
+--- a/internal/sim/time_axis_test.go
++++ b/internal/sim/time_axis_test.go
+@@ -27,6 +27,13 @@ func TestRunToCycleAndScriptTimeOverReset(t *testing.T) {
+ 	if ran := e.chip.TotalCycles() - total; ran < 1000 || ran > 1100 {
+ 		t.Fatalf("ran %d cycles to a target 1000 ahead", ran)
+ 	}
++	// What the desktop UI shows counts from the start of the run, too.
++	total = e.chip.TotalCycles()
++	state, _, _, _, _ := e.RunState()
++	if state != total || e.Cycles() != total || e.Snapshot().Cycles != total || e.DebugSnapshot().Cycles != total || total <= e.chip.Cycles {
++		t.Fatalf("total %d, since boot %d: run state %d, recorder %d, snapshot %d, debug %d", total, e.chip.Cycles,
++			state, e.Cycles(), e.Snapshot().Cycles, e.DebugSnapshot().Cycles)
++	}
+ }
+ 
+ func TestQueuedEncoderStepOverReset(t *testing.T) {
+diff --git a/internal/simmcp/tools_sim.go b/internal/simmcp/tools_sim.go
+index 999fad5..a186c97 100644
+--- a/internal/simmcp/tools_sim.go
++++ b/internal/simmcp/tools_sim.go
+@@ -143,7 +143,7 @@ func (c *Controller) readPartitions(ctx context.Context, req mcp.CallToolRequest
+ func (c *Controller) status() status {
+ 	s := c.Mach.Snapshot()
+ 	st := status{
+-		Cycles: s.Cycles, VirtualSeconds: float64(s.Cycles) / 150e6,
++		Cycles: s.Cycles, VirtualSeconds: float64(s.Cycles) / float64(rp2350.SysClkHz),
+ 		PC: s.PC, SP: s.SP, Running: s.Running, Halted: s.Halted,
+ 		Hang: s.Hang, Package: s.Package,
+ 		Firmware: s.Firmware, FlashPath: s.FlashPath,
+@@ -196,7 +196,7 @@ func (c *Controller) simControl(ctx context.Context, req mcp.CallToolRequest) (*
+ func (c *Controller) simRunFor(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+ 	var cycles uint64
+ 	if secs := req.GetFloat("seconds", 0); secs > 0 {
+-		cycles = uint64(secs * 150e6)
++		cycles = uint64(secs * float64(rp2350.SysClkHz))
+ 	} else if n := req.GetInt("cycles", 0); n > 0 {
+ 		cycles = uint64(n)
+ 	}
+@@ -387,7 +387,7 @@ func (c *Controller) driveInput(ctx context.Context, req mcp.CallToolRequest) (*
+ 			c.Mach.QueueEncoder(id, steps)
+ 			c.Mach.SetRunning(true)
+ 			// The queue drains one step per 20 ms of virtual time. The
+-			// interpreter runs well below the 150 MHz virtual rate (and a
++			// interpreter runs well below the 250 MHz virtual rate (and a
+ 			// loaded CI runner can be much slower still), so bound the wait
+ 			// by the run state and a generous wall-clock safety net rather
+ 			// than assuming real-time pacing.
