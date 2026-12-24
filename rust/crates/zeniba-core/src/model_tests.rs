@@ -299,3 +299,282 @@ fn run(seed: u64) {
         assert_eq!(timers.next_deadline(), next.map(Time));
     }
 }
+
+struct ModelRequest {
+    id: RequestId,
+    server: ProcessId,
+    deadline: u64,
+    /// `None` until the server takes it.
+    taken: bool,
+    /// The reply's value and length, or the failure.
+    ending: Option<Result<(u8, usize), Error>>,
+}
+
+#[derive(Default)]
+struct RequestModel {
+    live: Vec<ProcessId>,
+    /// Registrations and their names.
+    services: Vec<(Token, ProcessId, &'static str)>,
+    /// Oldest first.
+    requests: Vec<ModelRequest>,
+}
+
+impl RequestModel {
+    /// Ends the pending requests that match and returns who to wake.
+    fn end(&mut self, error: Error, which: impl Fn(&ModelRequest) -> bool) -> WakeSet {
+        let mut wake = WakeSet::EMPTY;
+        for request in &mut self.requests {
+            if request.ending.is_none() && which(request) {
+                request.ending = Some(Err(error));
+                wake.insert(request.id.client().slot());
+            }
+        }
+        wake
+    }
+
+    fn find(&self, id: RequestId) -> Option<usize> {
+        self.requests.iter().position(|request| request.id == id)
+    }
+}
+
+#[test]
+fn random_requests_agree_with_the_model() {
+    for seed in 1..=64 {
+        run_requests(seed * 0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+fn run_requests(seed: u64) {
+    let mut random = Random(seed);
+    let mut generations = Generations::new();
+    let mut requests = Requests::new();
+    let mut model = RequestModel::default();
+    let mut processes = Vec::new();
+    let mut tokens = Vec::new();
+    let mut ids: Vec<(RequestId, u8, usize)> = Vec::new();
+    let mut into = [0; MESSAGE];
+    let mut now = 0;
+
+    for step in 0..6000_u32 {
+        let slot = random.pick(&Slot::ALL).unwrap();
+        let current = model.live.iter().copied().find(|p| p.slot() == slot);
+        let process = match current {
+            Some(process) if random.below(8) != 0 => process,
+            _ => match random.pick(&processes) {
+                Some(process) => process,
+                None => {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    process
+                }
+            },
+        };
+        let alive = model.live.contains(&process);
+        let name = random.pick(&["a", "b", "c"]).unwrap();
+        let value = step as u8;
+        let length = 1 + random.below(MESSAGE as u64) as usize;
+        match random.below(16) {
+            0 => {
+                if current.is_none() {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    assert_eq!(requests.start(process), Ok(()));
+                    model.live.push(process);
+                }
+            }
+            1 => {
+                if random.below(4) != 0 {
+                    continue;
+                }
+                let got = requests.close_all(process);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                model.live.retain(|p| *p != process);
+                model.services.retain(|(_, owner, _)| *owner != process);
+                model.requests.retain(|r| r.id.client() != process);
+                let wake = model.end(Error::PeerGone, |r| r.server == process);
+                assert_eq!(got, Ok(wake));
+            }
+            2 => {
+                let got = requests.register(process, name);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                } else if model.services.iter().any(|(_, owner, _)| *owner == process) {
+                    assert_eq!(got, Err(Error::Invalid));
+                } else if model.services.iter().any(|(.., held)| *held == name) {
+                    assert_eq!(got, Err(Error::Busy));
+                } else {
+                    let token = got.unwrap();
+                    assert!(!tokens.contains(&token));
+                    tokens.push(token);
+                    model.services.push((token, process, name));
+                }
+            }
+            3 => {
+                if random.below(3) != 0 {
+                    continue;
+                }
+                let got = requests.unregister(process);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                } else if !model.services.iter().any(|(_, owner, _)| *owner == process) {
+                    assert_eq!(got, Err(Error::Missing));
+                } else {
+                    model.services.retain(|(_, owner, _)| *owner != process);
+                    let wake = model.end(Error::PeerGone, |r| r.server == process);
+                    assert_eq!(got, Ok(wake));
+                }
+            }
+            4..=6 => {
+                let by_token = random.pick(&tokens).filter(|_| random.below(2) == 0);
+                let target = by_token.map_or(Target::Name(name), Target::Token);
+                let server = model
+                    .services
+                    .iter()
+                    .find(|(token, _, held)| match by_token {
+                        Some(wanted) => *token == wanted,
+                        None => *held == name,
+                    })
+                    .map(|(_, owner, _)| *owner);
+                let timeout = 1 + random.below(100);
+                let bytes = [value; MESSAGE];
+                let got = requests.request(process, target, &bytes[..length], Time(now), timeout);
+                let held = model
+                    .requests
+                    .iter()
+                    .filter(|r| r.id.client() == process)
+                    .count();
+                let Some(server) = server.filter(|_| alive) else {
+                    let error = if alive { Error::Missing } else { Error::Stale };
+                    assert_eq!(got, Err(error));
+                    continue;
+                };
+                let waiting = model
+                    .requests
+                    .iter()
+                    .filter(|r| r.server == server && !r.taken && r.ending.is_none())
+                    .count();
+                if held == OPEN_REQUESTS {
+                    assert_eq!(got, Err(Error::Limit));
+                } else if waiting >= QUEUE_DEPTH {
+                    assert_eq!(got, Err(Error::Busy));
+                } else {
+                    let (id, wake) = got.unwrap();
+                    assert_eq!(wake, WakeSet::of(server.slot()));
+                    assert!(!ids.iter().any(|(old, ..)| *old == id));
+                    ids.push((id, value, length));
+                    model.requests.push(ModelRequest {
+                        id,
+                        server,
+                        deadline: now + timeout,
+                        taken: false,
+                        ending: None,
+                    });
+                }
+            }
+            7 | 8 => {
+                let got = requests.take(process, Time(now), &mut into);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let oldest = model.requests.iter_mut().find(|r| {
+                    r.server == process && !r.taken && r.ending.is_none() && r.deadline > now
+                });
+                let Some(request) = oldest else {
+                    assert_eq!(got, Ok(None));
+                    continue;
+                };
+                request.taken = true;
+                let id = request.id;
+                let (_, sent, length) = *ids.iter().find(|(old, ..)| *old == id).unwrap();
+                assert_eq!(got, Ok(Some((id, length))));
+                assert!(into[..length].iter().all(|byte| *byte == sent));
+            }
+            9 | 10 => {
+                let Some((id, ..)) = random.pick(&ids) else {
+                    continue;
+                };
+                // Mostly the one that owes the reply.
+                let server = model
+                    .find(id)
+                    .map(|at| model.requests[at].server)
+                    .filter(|_| random.below(4) != 0)
+                    .unwrap_or(process);
+                let bytes = [value; MESSAGE];
+                let got = requests.reply(server, id, Time(now), &bytes[..length]);
+                let open = model.find(id).filter(|at| {
+                    let request = &model.requests[*at];
+                    request.server == server && request.taken && request.ending.is_none()
+                });
+                match open.filter(|_| model.live.contains(&server)) {
+                    Some(at) if model.requests[at].deadline <= now => {
+                        assert_eq!(got, Err(Error::Timeout));
+                    }
+                    Some(at) => {
+                        assert_eq!(got, Ok(WakeSet::of(id.client().slot())));
+                        model.requests[at].ending = Some(Ok((value, length)));
+                    }
+                    None => assert_eq!(got, Err(Error::Stale)),
+                }
+            }
+            11 | 12 => {
+                let Some((id, ..)) = random.pick(&ids) else {
+                    continue;
+                };
+                // Mostly the client, sometimes someone else.
+                let caller = if random.below(4) != 0 {
+                    id.client()
+                } else {
+                    process
+                };
+                let got = requests.take_reply(caller, id, &mut into);
+                let Some(at) = model.find(id).filter(|_| caller == id.client()) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let ending = model.requests[at].ending;
+                assert_eq!(got, Ok(ending.map(|e| e.map(|(_, length)| length))));
+                if let Some(ending) = ending {
+                    if let Ok((value, length)) = ending {
+                        assert!(into[..length].iter().all(|byte| *byte == value));
+                    }
+                    model.requests.remove(at);
+                }
+            }
+            13 => {
+                let Some((id, ..)) = random.pick(&ids) else {
+                    continue;
+                };
+                let caller = if random.below(4) != 0 {
+                    id.client()
+                } else {
+                    process
+                };
+                let got = requests.cancel(caller, id);
+                match model.find(id).filter(|_| caller == id.client()) {
+                    Some(at) => {
+                        assert_eq!(got, Ok(()));
+                        model.requests.remove(at);
+                    }
+                    None => assert_eq!(got, Err(Error::Stale)),
+                }
+            }
+            // Time passes, and `expire` does not always follow at once.
+            14 => now += random.below(40),
+            _ => {
+                let wake = model.end(Error::Timeout, |r| r.deadline <= now);
+                assert_eq!(requests.expire(Time(now)), wake);
+            }
+        }
+        let next = model
+            .requests
+            .iter()
+            .filter(|r| r.ending.is_none())
+            .map(|r| r.deadline)
+            .min();
+        assert_eq!(requests.next_deadline(), next.map(Time));
+    }
+}

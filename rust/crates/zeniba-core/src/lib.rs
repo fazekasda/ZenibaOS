@@ -5,9 +5,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod codec;
 mod events;
 mod id;
 mod ops;
+mod requests;
 mod table;
 mod timers;
 
@@ -17,6 +19,10 @@ mod model_tests;
 pub use events::{EVENTS, Event, Events};
 pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
 pub use ops::{Completion, OPERATIONS, OpId, Operations};
+pub use requests::{
+    MESSAGE, NAME_MAX, OPEN_REQUESTS, QUEUE_DEPTH, RequestId, Requests, TIMEOUT_DEFAULT_MS,
+    TIMEOUT_MAX_MS, Target, Token, valid_name,
+};
 pub use timers::{TIMERS, TimerId, Timers};
 
 /// Milliseconds since the badge started.
@@ -38,4 +44,6 @@ pub enum Error {
     Stale,
     /// An argument can never be accepted.
     Invalid,
+    /// Nothing has that name.
+    Missing,
 }

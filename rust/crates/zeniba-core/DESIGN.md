@@ -5,7 +5,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 ## Shape
 
 - A structure is a state machine with `&mut self` methods. It has no clock, waker, lock or allocator, and no `unsafe`.
-- Time comes in as `Time`, milliseconds since start. Only `expire` and the calls that set a deadline take it.
+- Time comes in as `Time`, milliseconds since start. Only `expire`, the calls that set a deadline and the calls that must refuse a late one, `take` and `reply`, take it.
 - The board puts the structures behind a lock that both cores use. Every method does a small, fixed amount of work and copies little.
 - All sizes are constants. All storage is inside the structure, and `new` is `const`.
 - Nothing panics or loops without an end, whatever the arguments are.
@@ -17,6 +17,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 - `Generations` is the only source of ids, and an id is never passed to `start` twice. A new table restarts its sequence numbers, so ids of the first life would match again.
 - The supervisor calls `start` on each structure for a new process, and `close_all` when it ends. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
 - Entries that come and go live in `table::Table`. Its key holds the index and a sequence number, so a key of a freed entry is `Stale`. An id is a `ProcessId` and such a key.
+- A method on something that two processes can name takes the caller and checks it. The server of a request learns its `RequestId`, so `take_reply` and `cancel` are refused to all but the client, and `reply` to all but the server.
 
 ## Endings
 
@@ -41,3 +42,11 @@ These rules hold for every structure in this crate. New ways of communication fo
 - The board reads `next_deadline()` again after `once` and `every`, because the new timer may be the earliest.
 - An operation holds a result of a status and two words. The table never reads the words.
 - A due timer is marked, not queued. A late periodic timer is marked once and keeps its phase. A periodic timer ends when its next time cannot be written in a `u64`.
+
+## Requests
+
+- A process has one name at most and `OPEN_REQUESTS` request records of its own. No process can use up the records of another.
+- An ending stays in its record until the client takes it. No queue holds it.
+- Requests and replies are bytes that the table never reads, so a request owns nothing. `close_all` and `cancel` drop it and return nothing. A handle in the bytes gives no right and keeps nothing alive.
+- `take` and `reply` refuse a request whose deadline has come, but only `expire` ends it, because it returns the wake-up. The board calls `expire` at `next_deadline()` and reads that again after `request`.
+- A dead server's requests end with `PeerGone`. A dead client's are dropped, and a late `reply` gets `Stale`.
