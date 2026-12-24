@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 16:56:45 +0100
+Subject: [PATCH] cmd/rp2350sim: flags for running a badge by hand
+
+-realtime holds the emulated clock back to the wall clock, so that idle
+time is not skipped. -stop-on-signal ends the run on SIGINT or SIGTERM
+and writes flash and the picture. -lcd-png-every also writes the picture
+during the run.
+
+Flash and the picture at exit are now written to a temporary file and
+renamed, so neither is ever half written. That needs write access to the
+folder.
+---
+ cmd/rp2350sim/live.go      | 109 +++++++++++++++++++++++++++++++++
+ cmd/rp2350sim/live_test.go | 119 +++++++++++++++++++++++++++++++++++++
+ cmd/rp2350sim/main.go      |  29 ++++++++-
+ 3 files changed, 254 insertions(+), 3 deletions(-)
+ create mode 100644 cmd/rp2350sim/live.go
+ create mode 100644 cmd/rp2350sim/live_test.go
+
+diff --git a/cmd/rp2350sim/live.go b/cmd/rp2350sim/live.go
+new file mode 100644
+index 000000000000..4618b7881cb3
+--- /dev/null
++++ b/cmd/rp2350sim/live.go
+@@ -0,0 +1,109 @@
++package main
++
++// Support for running a badge by hand: -realtime, -stop-on-signal and
++// -lcd-png-every. All are off by default.
++
++import (
++	"bytes"
++	"image/png"
++	"io/fs"
++	"os"
++	"os/signal"
++	"path/filepath"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/devices"
++)
++
++// stopSignal is set by SIGINT or SIGTERM with -stop-on-signal. The run loop
++// then ends as if the cycle budget were spent, so that flash and the other
++// outputs are written.
++var stopSignal atomic.Bool
++
++func watchStopSignals() {
++	ch := make(chan os.Signal, 1)
++	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
++	go func() {
++		for range ch {
++			stopSignal.Store(true)
++		}
++	}()
++}
++
++// maxLag is how far the emulated clock may fall behind and still catch up.
++const maxLag = 100 * time.Millisecond
++
++// pacer holds the emulated clock back to the wall clock. It counts the cycles
++// that ran, because Chip.Cycles starts again at zero on a reset.
++type pacer struct {
++	start  time.Time
++	cycles uint64
++}
++
++// ahead records ran cycles and returns how long to sleep at the time now.
++func (p *pacer) ahead(ran uint64, now time.Time) time.Duration {
++	p.cycles += ran
++	virtual := time.Duration(float64(p.cycles) / 150e6 * float64(time.Second))
++	d := virtual - now.Sub(p.start)
++	if d < -maxLag {
++		// A slow stretch, such as a boot, must not be followed by a fast one.
++		p.start = now.Add(-virtual - maxLag)
++	}
++	return max(d, 0)
++}
++
++// writeFileAtomic writes a temporary file beside path and renames it, so that
++// path never holds part of the data. Something at path that is not a plain
++// file, such as /dev/null, is written in place.
++func writeFileAtomic(path string, data []byte) error {
++	mode := fs.FileMode(0o644)
++	if info, err := os.Stat(path); err == nil {
++		if !info.Mode().IsRegular() {
++			return os.WriteFile(path, data, mode)
++		}
++		mode = info.Mode().Perm()
++	}
++	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
++	if err != nil {
++		return err
++	}
++	defer func() { _ = os.Remove(f.Name()) }() // fails after the rename
++	_, err = f.Write(data)
++	if err == nil {
++		err = f.Chmod(mode)
++	}
++	if err == nil {
++		err = f.Sync()
++	}
++	if cerr := f.Close(); err == nil {
++		err = cerr
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(f.Name(), path)
++}
++
++// pngView keeps a PNG of the display up to date.
++type pngView struct {
++	path string
++	last []byte
++}
++
++// write saves the picture, if it changed since the last write.
++func (v *pngView) write(lcd devices.Display) error {
++	var b bytes.Buffer
++	if err := png.Encode(&b, lcd.Framebuffer()); err != nil {
++		return err
++	}
++	if bytes.Equal(b.Bytes(), v.last) {
++		return nil
++	}
++	if err := writeFileAtomic(v.path, b.Bytes()); err != nil {
++		return err
++	}
++	v.last = b.Bytes()
++	return nil
++}
+diff --git a/cmd/rp2350sim/live_test.go b/cmd/rp2350sim/live_test.go
+new file mode 100644
+index 000000000000..59d7f30ebf93
+--- /dev/null
++++ b/cmd/rp2350sim/live_test.go
+@@ -0,0 +1,119 @@
++package main
++
++import (
++	"bytes"
++	"encoding/binary"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++func TestPacer(t *testing.T) {
++	start := time.Unix(1000, 0)
++	p := pacer{start: start}
++	const second = 150_000_000
++	if d := p.ahead(second, start.Add(400*time.Millisecond)); d != 600*time.Millisecond {
++		t.Fatalf("ahead by %v, want 600ms", d)
++	}
++	// Ten seconds of wall time for the next second of the badge.
++	if d := p.ahead(second, start.Add(11*time.Second)); d != 0 {
++		t.Fatalf("behind, but sleeps %v", d)
++	}
++	// Only maxLag of the lost time is caught up.
++	if d := p.ahead(second, start.Add(11*time.Second)); d != time.Second-maxLag {
++		t.Fatalf("after a slow stretch sleeps %v, want %v", d, time.Second-maxLag)
++	}
++}
++
++func TestWriteFileAtomic(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "flash.bin")
++	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	// A reader of the old file keeps all of it: the file is replaced.
++	old, err := os.Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer old.Close()
++	if err := writeFileAtomic(path, []byte("newer")); err != nil {
++		t.Fatal(err)
++	}
++	var b bytes.Buffer
++	if _, err := b.ReadFrom(old); err != nil || b.String() != "old" {
++		t.Fatalf("old file = %q, %v", b.String(), err)
++	}
++	data, err := os.ReadFile(path)
++	info, serr := os.Stat(path)
++	if err != nil || serr != nil || string(data) != "newer" || info.Mode().Perm() != 0o600 {
++		t.Fatalf("data %q mode %v, %v %v", data, info.Mode(), err, serr)
++	}
++	if left, _ := os.ReadDir(dir); len(left) != 1 {
++		t.Fatalf("temporary files left: %v", left)
++	}
++	if err := writeFileAtomic(os.DevNull, []byte("x")); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// A run by hand: SIGINT and SIGTERM end it, flash is written, and the emulated
++// clock is not ahead of the wall clock.
++func TestCLILiveRun(t *testing.T) {
++	fw := make([]byte, 512)
++	binary.LittleEndian.PutUint32(fw[0:4], rp2350.SRAMBase+0x1000)
++	binary.LittleEndian.PutUint32(fw[4:8], rp2350.FlashBase+0x101)
++	binary.LittleEndian.PutUint16(fw[0x100:0x102], 0xBF30) // wfi: idle, so faster than real time
++	binary.LittleEndian.PutUint16(fw[0x102:0x104], 0xE7FD) // b back to wfi
++	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
++		dir := t.TempDir()
++		fwPath := filepath.Join(dir, "loop.bin")
++		if err := os.WriteFile(fwPath, fw, 0o644); err != nil {
++			t.Fatal(err)
++		}
++		flashPath := filepath.Join(dir, "flash.bin")
++		cmd := exec.Command(os.Args[0], "-fw", fwPath, "-seconds", "1000", "-hang-cycles", "0",
++			"-realtime", "-stop-on-signal", "-flash-out", flashPath, "-log-format", "text")
++		cmd.Env = append(os.Environ(), "RP2350SIM_GDB_TEST_HELPER=1")
++		var stderr bytes.Buffer
++		cmd.Stderr = &stderr
++		start := time.Now()
++		if err := cmd.Start(); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(time.Second)
++		if err := cmd.Process.Signal(sig); err != nil {
++			t.Fatal(err)
++		}
++		done := make(chan error, 1)
++		go func() { done <- cmd.Wait() }()
++		select {
++		case err := <-done:
++			if err != nil {
++				t.Fatalf("%v: %v\n%s", sig, err, stderr.String())
++			}
++		case <-time.After(30 * time.Second):
++			_ = cmd.Process.Kill()
++			t.Fatalf("%v did not end the run", sig)
++		}
++		wall := time.Since(start).Seconds()
++		if info, err := os.Stat(flashPath); err != nil || info.Size() == 0 {
++			t.Fatalf("%v: no flash written: %v\n%s", sig, err, stderr.String())
++		}
++		var virtual string
++		for _, field := range strings.Fields(stderr.String()) {
++			if v, ok := strings.CutPrefix(field, "virtual_seconds="); ok {
++				virtual = v
++			}
++		}
++		if d, err := time.ParseDuration(virtual + "s"); err != nil || d.Seconds() > wall+0.1 || d.Seconds() < 0.5 {
++			t.Fatalf("%v: virtual time %q in %.2f s of wall time\n%s", sig, virtual, wall, stderr.String())
++		}
++	}
++}
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 3022bab19788..d916fe0a6e5e 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -331,6 +331,9 @@ func main() {
+ 		midiUART     = flag.Int("midi-uart", -1, "tap this UART (0/1) as 31250-baud MIDI")
+ 		midiMonitor  = flag.Bool("midi-monitor", false, "log parsed MIDI messages")
+ 		midiUDP      = flag.String("midi-udp", "", "bidirectional UDP-MIDI endpoint (e.g. 127.0.0.1:5004)")
++		realtime     = flag.Bool("realtime", false, "do not let the emulated clock run ahead of the wall clock")
++		stopSignals  = flag.Bool("stop-on-signal", false, "end the run cleanly on SIGINT or SIGTERM, writing flash and -lcd-png")
++		lcdPNGEvery  = flag.Duration("lcd-png-every", 0, "also write -lcd-png during the run, this often in wall time, when the picture changed")
+ 		logFormat    = flag.String("log-format", "auto", "diagnostic log format: auto, text or json")
+ 		logLevel     = flag.String("log-level", "info", "diagnostic log level: debug, info, warn or error")
+ 		showVer      = flag.Bool("version", false, "print the version and exit")
+@@ -438,6 +441,13 @@ func main() {
+ 		printScenarios(*boardsPath, *boardName)
+ 		return
+ 	}
++	if *lcdPNGEvery != 0 && (*lcdPNGEvery < 0 || *lcdPNG == "") {
++		fmt.Fprintln(os.Stderr, "-lcd-png-every needs -lcd-png and a positive duration")
++		exit(2)
++	}
++	if *stopSignals {
++		watchStopSignals()
++	}
+ 	if *mcpStdio && *mcpHTTP != "" {
+ 		fmt.Fprintln(os.Stderr, "-mcp-stdio and -mcp-http are mutually exclusive")
+ 		exit(2)
+@@ -1059,7 +1069,7 @@ func main() {
+ 		}
+ 		data := c.FlashCopy()
+ 		debugMu.Unlock()
+-		if err := os.WriteFile(flashPath, data, 0o644); err != nil {
++		if err := writeFileAtomic(flashPath, data); err != nil {
+ 			log.Error("flash save", slog.String("path", flashPath), slog.Any("err", err))
+ 			return
+ 		}
+@@ -2117,6 +2127,7 @@ func main() {
+ 	}
+ 	start := time.Now()
+ 	timedOut := false
++	view := pngView{path: *lcdPNG}
+ 	if *sampleN == 0 {
+ 		runCycles := uint64(*steps)
+ 		if *secs > 0 {
+@@ -2149,7 +2160,9 @@ func main() {
+ 			}
+ 			queueConsole(inputData)
+ 		}
+-		for runCycles > 0 {
++		pace := pacer{start: time.Now()}
++		viewAt := pace.start
++		for runCycles > 0 && !stopSignal.Load() {
+ 			if *stopExpect && expects.all {
+ 				break
+ 			}
+@@ -2200,6 +2213,15 @@ func main() {
+ 			if *stdinFlag {
+ 				drainStdin()
+ 			}
++			if *lcdPNGEvery > 0 && lcd != nil && time.Since(viewAt) >= *lcdPNGEvery {
++				viewAt = time.Now()
++				if err := view.write(lcd); err != nil {
++					log.Error("lcd png", slog.String("path", *lcdPNG), slog.Any("err", err))
++				}
++			}
++			if *realtime {
++				time.Sleep(pace.ahead(done, time.Now()))
++			}
+ 			if stopped && done == 0 {
+ 				// The GDB client is in control; poll cheaply instead of
+ 				// spinning the interpreter while it is stopped.
+@@ -2485,7 +2507,8 @@ func main() {
+ 		}
+ 	}
+ 	if lcd != nil && *lcdPNG != "" {
+-		if err := lcd.WritePNG(*lcdPNG); err != nil {
++		view.last = nil // write at exit even if unchanged
++		if err := view.write(lcd); err != nil {
+ 			log.Error("lcd png", slog.String("path", *lcdPNG), slog.Any("err", err))
+ 		}
+ 	}
