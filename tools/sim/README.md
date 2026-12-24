@@ -35,6 +35,67 @@ result/bin/rp2350sim -boards result/share/rp2350sim/tufty.yaml -board tufty \
   `VisualGeneration()` until the next RAMWR, so a live view can show the old
   picture. `-lcd-png` and `screenshot:` are not affected.
 
+## Smoke check
+
+`tufty2350-sim-smoke-v1-candidate` and `tufty2350-sim-smoke-netnative` boot the
+image in the emulator with `apps/clock` installed, press buttons and compare the
+screen.
+
+```bash
+nix build -L .#checks.x86_64-linux.tufty2350-sim-smoke-v1-candidate
+cat result/report.txt   # wall and virtual time of every run
+```
+
+Each check does three runs on one flash file:
+
+| Run | Steps | What it shows |
+| --- | --- | --- |
+| first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
+| second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
+| recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
+
+A run also fails if a screenshot is missing, if the badge booted more than
+once, if one of the shell extensions did not attach, or if one failed to import
+or attach. `smoke.py` lists the extensions of each image. An extension that
+attaches and is not listed fails too, so a change to an image's set needs the
+same change there. Each run has a limit in
+virtual time, so a failing run ends early.
+
+`smoke_screens.py` draws the expected screens with our own shell on the unix
+port, and `preview/replay.c` turns the draw calls into pictures, so a change to
+a screen changes both sides. Both images use the screens of the V1 candidate's
+shell sources. The native image's shell patches do not change these screens; if
+one ever does, this check fails and needs its own reference. Pictures are
+compared in RGB565 with no tolerance. The four screens have no changing parts:
+the emulated clock is unset.
+
+A failure prints the screen's name, the box around the differing pixels, a text
+view of that region (expected and found), the last console lines and the command
+that runs it again. To keep the flash file and the screenshots:
+
+```bash
+nix run .#sim-smoke -- v1-candidate --keep /tmp/sim-smoke/v1-candidate   # or netnative
+```
+
+rp2350sim is third-party code, so this command runs it in
+[bubblewrap](https://github.com/containers/bubblewrap): no network, and of your
+files it sees only `/nix/store`, read-only, and the kept folder. `/tmp` is
+private. If your system does not allow unprivileged user namespaces, the
+command stops with a message and does not run the emulator. The kept files
+contain the firmware: do not publish them. `--fault wrong-reference`,
+`--fault no-public` and `--fault fresh-second-boot` break one thing on purpose,
+to see the check fail.
+
+What it does not cover:
+
+- `ACCESSCTRL.DMA` has no model in the emulator. It reads as zero, so an image
+  that forgot to write it passes here and fails on a badge.
+- Timing and speed. No result here is a measurement.
+- Radio and USB behaviour. The check uses USB serial only to reach the Python
+  prompt.
+- The real boot ROM, flashing, power, battery and the backlight.
+- Screens other than the four above, and buttons other than A, C and HOME.
+
 ## Refresh a patch
 
 1. Clone rp2350sim outside this repository and check out the pinned commit.
