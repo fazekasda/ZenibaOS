@@ -15,7 +15,7 @@ nix flake check
 
 The build produces the V1 candidate as `result/zenibaos-v1-candidate.uf2` and `result/zenibaos-v1-candidate.elf`. Enter the pinned development environment with `nix develop`. Building and inspecting the image requires no connected badge.
 
-`nix build .#tufty2350` or `.#tufty2350-led` builds the LED bring-up image as `result/zenibaos.uf2`. To write apps for the candidate, start with the [app author guide](docs/author-guide.md).
+`nix build .#tufty2350` or `.#tufty2350-led` builds the LED bring-up image as `result/zenibaos.uf2`. To write apps for the candidate, start with the [app author guide](docs/author-guide.md). `nix run .#sim` runs the candidate on an [emulated badge](tools/sim/README.md#run-a-badge).
 
 Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build on S03; U01 builds on S05; U02, U03 and U04 each add one extension to U01; the candidate also builds on U01 and carries every extension:
 

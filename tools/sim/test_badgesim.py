@@ -6,12 +6,15 @@ import contextlib
 import io
 import os
 import signal
+import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
 import badgesim
 import mkflash
+import smoke
 from test_mkflash import PAGE, PUBLIC, Case, uf2
 
 # Stands in for rp2350sim: saves the picture and, when told to stop, the flash
@@ -22,21 +25,45 @@ args = sys.argv[1:]
 def value(name):
     return args[args.index(name) + 1]
 assert "-realtime" in args and "-stop-on-signal" in args
+mode = os.environ.get("FAKE_MODE")
 def stop(*_):
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # it is sent again until the end
     with open(value("-flash"), "r+b") as f:
         f.seek(-1, os.SEEK_END)
         f.write(b"\\x42")
     print("flash saved", flush=True)
-    sys.exit(0)
-signal.signal(signal.SIGINT, stop)
+    sys.exit(7 if mode == "fail" else 0)
+signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "stuck" else stop)
 with open(value("-lcd-png"), "wb") as f:
     f.write(b"picture")
 print("console: up", flush=True)
-# Ctrl-C at the wrapper.
-os.kill(os.getppid(), signal.SIGTERM)
+if mode == "flood":
+    # Far more than a pipe holds.
+    for _ in range(4000):
+        print("x" * 99)
+    sys.stdout.flush()
+else:
+    # Ctrl-C at the wrapper.
+    os.kill(os.getppid(), signal.SIGTERM)
 time.sleep(30)
 sys.exit(1)
+"""
+
+# Stands in for bubblewrap: tells the process number and becomes the command.
+FAKE_BWRAP = """#!%s
+import json, os, sys
+args = sys.argv[1:]
+takes = {"--ro-bind": 2, "--bind": 2, "--dev": 1, "--proc": 1, "--tmpfs": 1, "--info-fd": 1}
+info = None
+while args[0].startswith("--"):
+    option = args.pop(0)
+    values = [args.pop(0) for _ in range(takes.get(option, 0))]
+    if option == "--info-fd":
+        info = int(values[0])
+if info is not None:
+    os.write(info, json.dumps({"child-pid": os.getpid()}).encode())
+    os.close(info)
+os.execv(args[0], args)
 """
 
 
@@ -116,10 +143,18 @@ class Folders(Sim):
         with self.assertRaisesRegex(badgesim.SimError, "not a state folder"):
             badgesim.open_state(os.path.join(self.dir, "other"))
 
+    def test_another_state_json_is_refused(self):
+        for text in (b"[]", b"garbage", b'{"name": "project"}', b"{}"):
+            record = self.write("project/state.json", text)
+            mine = self.write("project/flash.bin", b"mine")
+            with self.assertRaisesRegex(badgesim.SimError, "not a state folder.*Give an empty or new folder"):
+                badgesim.open_state(os.path.join(self.dir, "project"))
+            self.assertEqual((self.read(record), self.read(mine)), (text, b"mine"))
+
     def test_new_and_used_folders(self):
         folder = self.open(self.state)
         self.assertEqual(os.listdir(folder), [])
-        self.write("state/state.json", b"{}")
+        self.write("state/state.json", b'{"zenibaos-sim": 1}')
         self.write("state/flash.bin", b"")
         with self.assertRaisesRegex(badgesim.SimError, "in use"):
             badgesim.open_state(self.state)
@@ -197,18 +232,92 @@ class Flash(Sim):
         self.assertEqual(self.flash(), before)
 
 
+class Replacing(Sim):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(self.state)
+        self.prepare()
+        self.newer = self.write("newer.uf2", uf2((0, 0x22)))
+
+    def record(self):
+        return badgesim.read_record(self.state)
+
+    def test_record_follows_the_image(self):
+        self.prepare(image=self.newer)
+        self.assertEqual(self.record()["firmware"], badgesim.sha256(self.read(self.newer)))
+        self.prepare(image=self.newer)
+        self.assertIn("kept the flash file", self.out.getvalue())
+
+    def test_interrupted_image_change(self):
+        write = badgesim.write_record
+
+        def die_before_the_last(folder, record):
+            if "firmware" in record:
+                raise KeyboardInterrupt
+            write(folder, record)
+
+        with mock.patch.object(badgesim, "write_record", die_before_the_last), self.assertRaises(KeyboardInterrupt):
+            self.prepare(image=self.newer)
+        self.assertEqual(self.flash()[:PAGE], b"\x22" * PAGE)
+        self.prepare()  # the old image again: it must be written, not "kept"
+        self.assertEqual(self.flash()[:PAGE], b"\x11" * PAGE)
+
+    def test_a_failing_fresh_keeps_the_badge(self):
+        marked, record = self.mark_volumes(), self.record()
+        with mock.patch.object(mkflash, "public_volume", side_effect=mkflash.FlashError("does not fit")):
+            with self.assertRaises(mkflash.FlashError):
+                self.prepare(image=self.newer, fresh=True)
+        self.assertEqual((self.flash(), self.record()), (marked, record))
+        self.assertEqual(sorted(os.listdir(self.state)), ["flash.bin", "state.json"])
+
+    def test_on_disk_before_the_rename(self):
+        calls = []
+        fsync, replace = os.fsync, os.replace
+        with mock.patch.object(os, "fsync", lambda fd: calls.append("fsync") or fsync(fd)):
+            with mock.patch.object(os, "replace", lambda a, b: calls.append("replace") or replace(a, b)):
+                mkflash.write_atomic(os.path.join(self.state, "flash.bin"), b"data")
+        self.assertEqual(calls, ["fsync", "replace"])
+
+
+class Text(unittest.TestCase):
+    def test_a_terminal_gets_text_only(self):
+        read, write = os.openpty()
+        self.addCleanup(os.close, read)
+        with os.fdopen(write, "wb", buffering=0) as stream:
+            terminal = badgesim.Terminal(stream)
+            # An escape sequence, a bell, a C1 control and a split character.
+            terminal.write(b"a\x1b]0;title\x07b\tc\xc2\x9b\xc3")
+            terminal.write(b"\xa9\r\n")
+            terminal.close(lambda: False)
+            found = b""
+            while not found.endswith(b"\n"):
+                found += os.read(read, 100)
+        self.assertEqual(found.replace(b"\r\r\n", b"\r\n"), "a]0;titleb\tc\u00e9\r\n".encode())
+
+    def test_a_pipe_gets_every_byte(self):
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as out, os.fdopen(write, "wb", buffering=0) as stream:
+            terminal = badgesim.Terminal(stream)
+            terminal.write(b"a\x1b[0m\xff")
+            terminal.close(lambda: False)
+            stream.close()
+            self.assertEqual(out.read(), b"a\x1b[0m\xff")
+
+
 class Runs(Sim):
     def setUp(self):
         super().setUp()
         self.fake = self.write("fake", (FAKE % sys.executable).encode())
         os.chmod(self.fake, 0o755)
 
+    def arguments(self, *extra):
+        return ["--emulator", self.fake, "--board", "board", "--layout", mkflash.DEFAULT_LAYOUT,
+                "--default-apps", self.apps, "--image", self.image, "--state", self.state] + list(extra)
+
     def run_sim(self, *extra):
         out = io.TextIOWrapper(io.BytesIO(), write_through=True)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = badgesim.main(["--emulator", self.fake, "--board", "board", "--layout", mkflash.DEFAULT_LAYOUT,
-                                  "--default-apps", self.apps, "--image", self.image, "--state", self.state]
-                                 + list(extra))
+            code = badgesim.main(self.arguments(*extra))
         return code, out.buffer.getvalue().decode()
 
     def test_runs_until_a_signal_and_keeps_the_state(self):
@@ -223,6 +332,69 @@ class Runs(Sim):
         code, text = self.run_sim()
         self.assertEqual(code, 0, text)
         self.assertIn("kept the flash file", text)
+
+    def test_the_sandbox_and_how_it_is_started(self):
+        bwrap = self.write("bwrap", (FAKE_BWRAP % sys.executable).encode())
+        os.chmod(bwrap, 0o755)
+        started = []
+        popen = subprocess.Popen
+
+        def record(command, *args, **kwargs):
+            started.append((command, kwargs))
+            return popen(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", record):
+            code, text = self.run_sim("--bwrap", bwrap)
+        self.assertEqual(code, 0, text)
+        command, kwargs = started[-1]
+        sandbox = smoke.sandbox(bwrap, os.path.realpath(self.state))
+        self.assertEqual(command[:len(sandbox)], sandbox)
+        self.assertEqual(command[len(sandbox):len(sandbox) + 2], ["--as-pid-1", "--info-fd"])
+        self.assertEqual(command[len(sandbox) + 3], self.fake)
+        self.assertEqual((kwargs["start_new_session"], kwargs["stdin"]), (True, subprocess.DEVNULL))
+
+    def test_a_failed_save_is_reported(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "fail"}):
+            code, text = self.run_sim()
+        self.assertEqual(code, 1, text)
+        self.assertIn("could not be saved", text)
+        self.assertNotIn("state saved", text)
+
+    def test_an_emulator_that_does_not_end_is_killed(self):
+        start = time.monotonic()
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "stuck"}), mock.patch.object(badgesim, "STOP_SECONDS", 1):
+            code, text = self.run_sim()
+        self.assertEqual(code, 1, text)
+        self.assertIn("killing it", text)
+        self.assertLess(time.monotonic() - start, 20)
+
+    def start(self, **env):
+        """The command as a process of its own, with pipes."""
+        process = subprocess.Popen([sys.executable, badgesim.__file__] + self.arguments(), stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=dict(os.environ, **env))
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_ctrl_c_while_nobody_reads(self):
+        process = self.start(FAKE_MODE="flood")
+        self.addCleanup(process.stdout.close)
+        console = os.path.join(self.state, "console.log")
+        end = time.monotonic() + 30
+        while not (os.path.exists(console) and os.path.getsize(console) >= 400_000):
+            self.assertLess(time.monotonic(), end, "the output stopped")
+            time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(20), 0)
+        self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_closed_stdout(self):
+        process = self.start()
+        process.stdout.close()
+        errors = process.stderr.read()
+        self.assertEqual((process.wait(30), errors), (0, b""))
+        self.assertEqual(self.flash()[-1], 0x42)
 
     def test_planted_output_files_are_not_written_through(self):
         self.run_sim()

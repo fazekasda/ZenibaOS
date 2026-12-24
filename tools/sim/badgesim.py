@@ -18,16 +18,19 @@ read back.
 """
 
 import argparse
+import codecs
 import contextlib
 import fcntl
 import hashlib
 import json
 import os
+import queue
 import selectors
 import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import mkflash
@@ -43,10 +46,98 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 STOP_SECONDS = 30
 # The emulator only takes a cycle budget: about 30 years of badge time.
 FOREVER = "1000000000"
+# What state.json of ours holds. Without it a folder with things in it is not
+# written to.
+MARKER = "zenibaos-sim"
+# Console output kept for a terminal that does not read. console.log has all.
+PENDING_BYTES = 4 << 20
+# 7 is the emulator's code for a flash file that it could not save (patch 0009).
+EXITS = dict(smoke.EXITS)
+EXITS[7] = "the flash file could not be saved: what the badge saved since its last reset is lost"
 
 
 class SimError(Exception):
     pass
+
+
+# ---- the terminal ----
+
+def write_out(stream, data):
+    """Writes bytes to a standard stream without Python's buffer, so that a
+    closed pipe leaves nothing to fail on at exit."""
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):  # a test's stream
+        if hasattr(stream, "buffer"):
+            stream.buffer.write(data)
+        else:
+            stream.write(data.decode(errors="replace"))
+        return
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def say(text, stream=None):
+    with contextlib.suppress(OSError):
+        write_out(stream or sys.stdout, (text + "\n").encode(errors="replace"))
+
+
+def printable(text):
+    """Without control characters, which could command the terminal."""
+    return "".join(c for c in text if c.isprintable() or c in "\n\r\t")
+
+
+class Terminal:
+    """A standard stream written by a thread of its own, so that a reader that
+    stops, such as a pager, never stops this program. On a terminal only text
+    goes through."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        try:
+            tty = os.isatty(stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            tty = False
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace") if tty else None
+        self.pending = queue.Queue()
+        self.size = 0  # not exact under threads; only a limit on memory
+        self.thread = threading.Thread(target=self._copy, daemon=True)
+        self.thread.start()
+
+    def write(self, data):
+        if self.decoder:
+            data = printable(self.decoder.decode(data)).encode()
+        if data and self.size < PENDING_BYTES:
+            self.size += len(data)
+            self.pending.put(data)
+
+    def flush(self):
+        pass
+
+    def say(self, text):
+        self.write((text + "\n").encode(errors="replace"))
+
+    def _copy(self):
+        broken = False
+        while (data := self.pending.get()) is not None:
+            self.size -= len(data)
+            if not broken:
+                try:
+                    write_out(self.stream, data)
+                except OSError:
+                    broken = True
+
+    def close(self, stopping):
+        """Waits until all is written, but only a second once stopping() is
+        true: then nobody may be reading."""
+        self.pending.put(None)
+        deadline = None
+        while self.thread.is_alive():
+            self.thread.join(0.1)
+            if stopping():
+                deadline = deadline or time.monotonic() + 1
+                if time.monotonic() > deadline:
+                    return
 
 
 # ---- the state folder ----
@@ -71,9 +162,10 @@ def open_state(wanted):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SimError("%s is in use by another run" % folder) from None
-        if os.listdir(folder) and read_record(folder) is None:
-            raise SimError("%s is not a state folder: it is not empty and has no state.json. Give an empty or new"
-                           " folder." % folder)
+        if os.listdir(folder) and (read_record(folder) or {}).get(MARKER) != 1:
+            raise SimError("%s is not a state folder of this command: it is not empty, and it has no state.json"
+                           " that this command wrote. Nothing in it was changed. Give an empty or new folder, or, if it"
+                           " is a damaged state folder, remove it first; that discards the badge's data." % folder)
     except BaseException:
         os.close(lock)
         raise
@@ -146,7 +238,7 @@ def nix_build(flake, package):
     """Builds one package of this repository's flake and returns its path."""
     command = ["nix", "--extra-experimental-features", "nix-command flakes", "build", "--no-link",
                "--print-out-paths", "--no-write-lock-file", "path:%s#%s" % (flake, package)]
-    print("%s: building %s (a first build takes long)" % (PROGRAM, package), flush=True)
+    say("%s: building %s (a first build takes long)" % (PROGRAM, package))
     try:
         p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
     except FileNotFoundError:
@@ -171,34 +263,50 @@ def prepare(folder, uf2, apps, apps_given, fresh, layout):
     parts, defs = mkflash.read_layout(layout)
     with open(uf2, "rb") as f:
         firmware = sha256(f.read())
-    new = {"firmware": firmware, "apps": apps_digest(apps), "layout": [list(p) for p in parts]}
-    if fresh:
-        remove(flash)
-    record = read_record(folder) or {}
-    old = read_plain(flash, defs["ZF_FLASH_BYTES"])
-    if old is None:
-        # The record first: with it a folder that holds only part of a state is
+    # What is true whatever the flash file holds. It is the record while the
+    # file is replaced: then the next run writes the firmware again.
+    unknown = {MARKER: 1, "layout": [list(p) for p in parts]}
+    new = dict(unknown, firmware=firmware, apps=apps_digest(apps))
+    record = read_record(folder)
+    if record is None and not os.path.lexists(flash):
+        # First of all: with it a folder that holds only part of a state is
         # still a state folder.
+        write_record(folder, unknown)
+    record = record or {}
+    old = None if fresh else read_plain(flash, defs["ZF_FLASH_BYTES"])
+    if old is None:
+        # Built beside the old file, which stays if this fails.
+        built = os.path.join(folder, ".mkflash-new")
+        try:
+            mkflash.build(uf2, built, apps=apps, layout=layout)
+            write_record(folder, unknown)
+            os.replace(built, flash)
+        finally:
+            remove(built)
         write_record(folder, new)
-        mkflash.build(uf2, flash, apps=apps, layout=layout)
-        print("%s: made a new flash file" % PROGRAM)
+        say("%s: made a new flash file" % PROGRAM)
         return
-    if len(old) != defs["ZF_FLASH_BYTES"] or record.get("layout") != new["layout"] or "apps" not in record:
+    if len(old) != defs["ZF_FLASH_BYTES"] or record.get("layout") != new["layout"]:
         raise SimError("%s does not fit this flash layout, or state.json does not say what it was made with. --fresh"
                        " makes a new one and discards the badge's data." % flash)
-    if record["apps"] != new["apps"]:
+    if record.get("apps") != new["apps"]:
         if apps_given:
             raise SimError("the state was made with other apps than those in %s. The public volume is not replaced."
                            " --fresh makes a new flash file with these apps and discards the badge's data." % apps)
-        print("%s: the state holds other apps than the default ones; --fresh takes the default ones and discards"
-              " the badge's data" % PROGRAM)
-    new["apps"] = record["apps"]
+        say("%s: the state holds other apps than the default ones; --fresh takes the default ones and discards"
+            " the badge's data" % PROGRAM)
+    new.pop("apps")
+    if "apps" in record:
+        new["apps"] = record["apps"]
     if record.get("firmware") != firmware:
-        mkflash.write_atomic(flash, mkflash.replace_firmware(uf2, old, layout=layout))
+        data = mkflash.replace_firmware(uf2, old, layout=layout)
+        # No record may name the old image for the new file.
+        write_record(folder, {k: v for k, v in new.items() if k != "firmware"})
+        mkflash.write_atomic(flash, data)
         write_record(folder, new)
-        print("%s: the image changed: wrote the new firmware into the flash file and kept both volumes" % PROGRAM)
+        say("%s: the image changed: wrote the new firmware into the flash file and kept both volumes" % PROGRAM)
     else:
-        print("%s: kept the flash file" % PROGRAM)
+        say("%s: kept the flash file" % PROGRAM)
 
 
 # ---- the emulator ----
@@ -257,7 +365,7 @@ class Emulator:
         self.process.kill()  # --die-with-parent ends what is in the sandbox
 
 
-def serve(emulator, sinks, stopping, selector=None):
+def serve(emulator, sinks, stopping, selector=None, report=say):
     """Copies the emulator's output to `sinks` until it ends, and stops it when
     stopping() is true. Returns its exit code. `selector` may hold more
     descriptors, each with a function to call as its data."""
@@ -270,7 +378,7 @@ def serve(emulator, sinks, stopping, selector=None):
             if deadline is None:
                 deadline = time.monotonic() + STOP_SECONDS
             if time.monotonic() > deadline:
-                print("%s: the emulator did not end; killing it" % PROGRAM, file=sys.stderr)
+                report("%s: the emulator did not end; killing it" % PROGRAM)
                 emulator.kill()
                 deadline = float("inf")
             elif deadline != float("inf"):
@@ -308,29 +416,32 @@ def run(a, folder):
         if name.startswith(LEFTOVERS):
             remove(os.path.join(folder, name))
     stop = []
+    stopping = lambda: bool(stop)
     previous = {s: signal.signal(s, lambda *_: stop.append(True)) for s in STOP_SIGNALS}
+    out, errors = Terminal(sys.stdout), Terminal(sys.stderr)
     try:
         # "x" creates the file and follows no link.
         with open(console, "xb") as log:
-            print("%s: screen: %s (refreshed while the badge runs)" % (PROGRAM, screen))
-            print("%s: stop with Ctrl-C" % PROGRAM, flush=True)
+            out.say("%s: screen: %s (refreshed while the badge runs)" % (PROGRAM, screen))
+            out.say("%s: stop with Ctrl-C" % PROGRAM)
             emulator = Emulator(command(a, folder), folder, a.bwrap)
             try:
-                code = serve(emulator, [sys.stdout.buffer, log], lambda: bool(stop))
+                code = serve(emulator, [out, log], stopping, report=errors.say)
             finally:
                 if emulator.process.poll() is None:
                     emulator.kill()
                     emulator.process.wait()
                 emulator.output.close()
+        if code:
+            errors.say("%s: the emulator ended with code %d: %s" % (PROGRAM, code, EXITS.get(code, "error")))
+        else:
+            out.say("%s: state saved in %s" % (PROGRAM, folder))
     finally:
+        out.close(stopping)
+        errors.close(stopping)
         for s, handler in previous.items():
             signal.signal(s, handler)
-    if code:
-        print("%s: the emulator ended with code %d: %s" % (PROGRAM, code, smoke.EXITS.get(code, "error")),
-              file=sys.stderr)
-        return 1
-    print("%s: state saved in %s" % (PROGRAM, folder))
-    return 0
+    return 1 if code else 0
 
 
 def parser():
@@ -360,7 +471,7 @@ def main(argv=None, env=os.environ):
         prepare(folder, uf2, apps, a.apps is not None, a.fresh, a.layout)
         return run(a, folder)
     except (SimError, mkflash.FlashError, OSError) as e:
-        print("%s: %s" % (PROGRAM, e), file=sys.stderr)
+        say("%s: %s" % (PROGRAM, e), sys.stderr)
         return 1
     except KeyboardInterrupt:  # during a build
         return 130

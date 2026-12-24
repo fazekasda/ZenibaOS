@@ -210,6 +210,9 @@ def write_atomic(path, data):
             os.umask(mask)
             os.fchmod(f.fileno(), 0o666 & ~mask)
             f.write(data)
+            # On disk before the rename: a crash must not leave an empty file.
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):

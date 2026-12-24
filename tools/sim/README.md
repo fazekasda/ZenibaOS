@@ -14,7 +14,8 @@ nix run .#sim
 ```
 
 This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C. You need
-Nix with a Linux user namespace, nothing else. The first run builds the image
+Nix, with the `nix-command` and `flakes` features enabled, and a Linux user
+namespace. Nothing else. The first run builds the image
 and the emulator, which takes long. The badge's console appears in the
 terminal. There is no window yet (task E08): open `screen.png` in the state
 folder, whose path the command prints. It is rewritten up to once a second.
@@ -44,6 +45,9 @@ nix run .#sim -- --fresh               # new flash file; the badge's data is los
   If only the default apps changed, it says so and keeps the state.
 - **Folders.** `--state` takes a new, empty or state folder, and never your home
   folder or one above it, because the emulator can write all of it.
+- **Output.** On a terminal, control characters of the console are left out.
+  `console.log` keeps every byte.
+- **A failed save** is reported, and the command ends with an error.
 - **Speed.** The emulated clock never runs ahead of yours. It can fall behind,
   mostly during a boot.
 
@@ -63,8 +67,9 @@ cat result/test-log.txt
 ```
 
 Three flags serve `nix run .#sim` and are off by default: `-realtime`,
-`-stop-on-signal` and `-lcd-png-every`. With or without them, flash and the
-picture at exit are written to a temporary file and renamed.
+`-stop-on-signal` and `-lcd-png-every`. In such a run, flash and the picture are
+written to a temporary file and renamed, and a failed last save of the flash
+file ends with code 7.
 
 ## Tufty 2350 board
 
