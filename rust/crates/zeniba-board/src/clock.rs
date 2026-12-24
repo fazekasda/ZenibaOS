@@ -22,30 +22,38 @@ pub fn init() -> Peripherals {
     embassy_rp::init(embassy_rp::config::Config::new(clocks))
 }
 
+/// Flash read command without a dummy phase, limited to a slow clock.
+pub(crate) const PLAIN_READ: u8 = 0x03;
+
 /// Sets the flash clock divider that is safe at [`config::SYS_HZ`].
 ///
 /// The boot ROM chose the read command and a divider for a slower system clock.
-/// The command stays. Runs from SRAM, so that no instruction fetch is on the
-/// flash pins while the timing changes.
-#[unsafe(link_section = ".data.ram_func")]
-#[inline(never)]
+/// The command stays.
 fn set_flash_timing() {
     const FAST: u32 = config::SYS_HZ.div_ceil(config::FLASH_MAX_HZ);
     const SLOW: u32 = config::SYS_HZ.div_ceil(config::FLASH_SLOW_READ_MAX_HZ);
-    const PLAIN_READ: u8 = 0x03;
     let divider = if pac::QMI.mem(0).rcmd().read().prefix() == PLAIN_READ {
         SLOW
     } else {
         FAST
     } as u8;
+    // As MicroPython's rp2 port.
+    let mut timing = pac::qmi::regs::Timing(0);
+    timing.set_cooldown(1);
+    timing.set_rxdelay(divider);
+    timing.set_clkdiv(divider);
+    write_flash_timing(timing);
+}
 
-    // As MicroPython's rp2 port: wait until the flash is deselected.
+/// Writes the flash window's timing. Runs from SRAM, so that no instruction
+/// fetch of this core is on the flash pins while it changes. Core 1 must not
+/// run from flash meanwhile.
+#[unsafe(link_section = ".data.ram_func")]
+#[inline(never)]
+pub(crate) fn write_flash_timing(timing: pac::qmi::regs::Timing) {
+    // Wait until the flash is deselected: the QMI has no busy flag.
     while !pac::IO_QSPI.gpio(1).status().read().outtopad() {}
-    pac::QMI.mem(0).timing().write(|w| {
-        w.set_cooldown(1);
-        w.set_rxdelay(divider);
-        w.set_clkdiv(divider);
-    });
+    pac::QMI.mem(0).timing().write_value(timing);
     // SAFETY: the start of the uncached flash window (RP2350 data sheet, address
     // map) is always mapped and readable. One read makes the timing take effect.
     unsafe {
