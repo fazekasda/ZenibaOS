@@ -57,8 +57,8 @@ kinds! {
     /// Raw word: the length. Value: the block of items.
     List = 8 => Layout::Values { prefix: 1 },
     Tuple = 9 => Layout::Values { prefix: 0 },
-    /// Raw word: the length. Values: the blocks of the table.
-    Dict = 10 => Layout::Values { prefix: 1 },
+    /// Raw words: see `dict`. Values: the blocks of the table.
+    Dict = 10 => Layout::Values { prefix: 6 },
     /// A system object. The host hears of its death.
     Handle = 11 => Layout::Raw,
     /// A `Values` or `Tuple` block that is still being written.

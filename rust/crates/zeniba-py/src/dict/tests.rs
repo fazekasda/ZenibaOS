@@ -1,0 +1,246 @@
+extern crate std;
+
+use std::vec::Vec;
+
+use super::*;
+use crate::heap::{Heap, Progress};
+use crate::names;
+use crate::string::{new_bytes, new_str};
+
+fn collect(heap: &mut Heap<'_>, roots: &[Value]) {
+    heap.gc_start().unwrap();
+    for &root in roots {
+        heap.mark_root(root).unwrap();
+    }
+    while heap.gc_step(1, |_| {}).unwrap() != Progress::Done {}
+}
+
+fn int(n: usize) -> Value {
+    Value::int(n as i32).unwrap()
+}
+
+fn contents(heap: &Heap<'_>, dict: Value) -> Vec<(Value, Value)> {
+    let mut all = Vec::new();
+    let mut position = 0;
+    while let Some((next, key, value)) = next_entry(heap, dict, position).unwrap() {
+        position = next;
+        all.push((key, value));
+    }
+    all
+}
+
+/// Xorshift.
+fn next(seed: &mut u32) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed as usize
+}
+
+#[test]
+fn random_operations_match_a_model() {
+    let mut words = std::vec![0; 64 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    // Keys of several kinds, kept alive as roots whether stored or not.
+    let mut keys = std::vec![Value::NONE, names::APPEND, names::EMPTY, int(0)];
+    for n in 0..100 {
+        keys.push(int(n + 1));
+        let text = std::format!("k{n}").into_bytes();
+        keys.push(new_str(&mut heap, &text).unwrap().unwrap());
+        keys.push(new_bytes(&mut heap, &text).unwrap());
+    }
+    let mut model: Vec<(Value, Value)> = Vec::new();
+    let mut seed = 3;
+    for round in 0..20_000 {
+        // Phases of growth and of shrinking.
+        let adding = (round / 2000) % 2 == 0;
+        let key = keys[next(&mut seed) % keys.len()];
+        let at = model.iter().position(|&(known, _)| known == key);
+        if (next(&mut seed) % 4 != 0) == adding {
+            set(&mut heap, dict, key, int(round)).unwrap();
+            match at {
+                Some(at) => model[at].1 = int(round),
+                None => model.push((key, int(round))),
+            }
+        } else {
+            assert_eq!(delete(&mut heap, dict, key), Ok(at.is_some()));
+            if let Some(at) = at {
+                model.remove(at);
+            }
+        }
+        if next(&mut seed) % 4000 == 0 {
+            clear(&mut heap, dict).unwrap();
+            model.clear();
+        }
+        assert_eq!(len(&heap, dict), Ok(model.len()));
+        assert_eq!(
+            get(&heap, dict, key).unwrap(),
+            model.iter().find(|e| e.0 == key).map(|e| e.1)
+        );
+        if round % 501 == 0 {
+            let mut roots = keys.clone();
+            roots.push(dict);
+            collect(&mut heap, &roots);
+            assert_eq!(contents(&heap, dict), model);
+        }
+    }
+}
+
+#[test]
+fn equal_keys_of_different_forms_are_one_key() {
+    let mut words = [0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    let plain = new_str(&mut heap, b"append").unwrap().unwrap();
+    let bytes = new_bytes(&mut heap, b"append").unwrap();
+    set(&mut heap, dict, names::APPEND, int(1)).unwrap();
+    assert_eq!(get(&heap, dict, plain), Ok(Some(int(1))));
+    assert_eq!(get(&heap, dict, bytes), Ok(None));
+    set(&mut heap, dict, int(1), int(2)).unwrap();
+    set(&mut heap, dict, Value::TRUE, int(3)).unwrap();
+    assert_eq!(len(&heap, dict), Ok(2));
+    assert_eq!(contents(&heap, dict)[1], (int(1), int(3)));
+}
+
+#[test]
+fn a_large_dictionary_grows_in_steps_with_collections_between_them() {
+    let mut words = std::vec![0; 256 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    let mut most_steps = 0;
+    for n in 0..10_000 {
+        let mut steps = 1;
+        while !set_step(&mut heap, dict, int(n), int(n)).unwrap() {
+            steps += 1;
+            if steps % 50 == 0 {
+                collect(&mut heap, &[dict]);
+            }
+        }
+        most_steps = most_steps.max(steps);
+    }
+    assert!(most_steps > 100);
+    for n in 0..10_000 {
+        assert_eq!(get(&heap, dict, int(n)), Ok(Some(int(n))));
+    }
+}
+
+#[test]
+fn a_store_during_a_rebuild_finishes_it() {
+    let mut words = std::vec![0; 32 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    let mut n = 0;
+    while set_step(&mut heap, dict, int(n), int(n)).unwrap() {
+        n += 1;
+    }
+    // Another writer comes while the rebuild is under way.
+    set(&mut heap, dict, int(0), int(99)).unwrap();
+    assert_eq!(set_step(&mut heap, dict, int(n), int(n)), Ok(true));
+    assert_eq!(len(&heap, dict), Ok(n + 1));
+    assert_eq!(get(&heap, dict, int(0)), Ok(Some(int(99))));
+}
+
+#[test]
+fn a_full_arena_leaves_the_dictionary_as_it_was() {
+    let mut words = [0; 1100];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    let mut n = 0;
+    let fault = loop {
+        match set_step(&mut heap, dict, int(n), int(n)) {
+            Ok(true) => n += 1,
+            Ok(false) => {}
+            Err(fault) => break fault,
+        }
+    };
+    assert_eq!(fault, Fault::NoSpace);
+    assert_eq!(contents(&heap, dict).len(), n);
+    assert_eq!(get(&heap, dict, int(n - 1)), Ok(Some(int(n - 1))));
+}
+
+#[test]
+fn a_dictionary_that_changes_while_iterated_ends() {
+    let mut words = std::vec![0; 16 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    for n in 0..20 {
+        set(&mut heap, dict, int(n), int(n)).unwrap();
+    }
+    let mut position = 0;
+    let mut visits = 0;
+    while let Some((next, key, value)) = next_entry(&heap, dict, position).unwrap() {
+        position = next;
+        delete(&mut heap, dict, key).unwrap();
+        set(&mut heap, dict, key, value).unwrap();
+        visits += 1;
+        assert!(visits < 1000);
+    }
+    assert_eq!(len(&heap, dict), Ok(20));
+}
+
+/// Runs a search to its end, with `equal` in the place of `__eq__`.
+fn search(
+    heap: &mut Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+    mut equal: impl FnMut(&mut Heap<'_>, usize) -> bool,
+) -> Probe {
+    let mut search = Search::new(hash);
+    let mut probe = search.next(heap, dict, key).unwrap();
+    loop {
+        // A frame keeps the search in its slots between two steps.
+        search = Search::load(&search.save()).unwrap();
+        probe = match probe {
+            Probe::Compare(entry) => {
+                let answer = equal(heap, entry);
+                search.answer(heap, dict, key, answer).unwrap()
+            }
+            Probe::More => search.next(heap, dict, key).unwrap(),
+            end => return end,
+        };
+    }
+}
+
+#[test]
+fn keys_that_python_compares() {
+    let mut words = std::vec![0; 32 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    // Cells stand for instances; they all have one hash.
+    let mut objects = Vec::new();
+    for n in 0..200 {
+        let object = heap.alloc(Kind::Cell, 1).unwrap();
+        assert_eq!(
+            search(&mut heap, dict, object, 5, |_, _| false),
+            Probe::Absent
+        );
+        while !reserve_step(&mut heap, dict).unwrap() {}
+        assert_eq!(insert_new(&mut heap, dict, object, 5, int(n)), Ok(true));
+        objects.push(object);
+    }
+    let probe = heap.alloc(Kind::Cell, 1).unwrap();
+    let wanted = objects[150];
+    let found = search(&mut heap, dict, probe, 5, |heap, entry| {
+        entry_at(heap, dict, entry).unwrap().0 == wanted
+    });
+    let Probe::Found(entry) = found else {
+        panic!("{found:?}");
+    };
+    assert_eq!(entry_at(&heap, dict, entry), Ok((wanted, int(150))));
+    remove(&mut heap, dict, entry).unwrap();
+    assert_eq!(
+        search(&mut heap, dict, wanted, 5, |_, _| false),
+        Probe::Absent
+    );
+    // An `__eq__` that changes the keys every time does not go on for ever.
+    let mut calls = 0;
+    let changed = search(&mut heap, dict, probe, 5, |heap, _| {
+        calls += 1;
+        set(heap, dict, int(calls), Value::NONE).unwrap();
+        false
+    });
+    assert_eq!(changed, Probe::Changed);
+    assert!(calls < 20);
+}

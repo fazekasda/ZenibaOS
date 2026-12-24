@@ -77,4 +77,19 @@ The arena's table is a raw block, so the collector does not trace it. At `Marked
 
 `str` values are static names or `STR` blocks. `string::str_bytes` gives the bytes of either. All strings and `bytes` have one hash: MicroPython's djb2, kept at 30 bits where MicroPython keeps 16, so that large dictionaries do not fill up with collisions. `hash()` of a string therefore gives other numbers than MicroPython's.
 
-Dictionaries keep the order of insertion.
+## Dictionaries
+
+Python dictionaries, module globals, instances and keyword arguments share one storage (`dict`). A fixed block refers to a block of entries (key, value and hash, in the order of insertion) and, above 8 entries, to an index block, a hash table of entry numbers. Removing a key leaves a hole. A full block of entries is rebuilt into new ones, which drops the holes. Replacing a value never rebuilds.
+
+**Growing goes in steps.** The new blocks and the position live in the dictionary block, so a collection may run between two steps. Both blocks are allocated before anything else changes. Anything else that changes the dictionary, or searches it for a Python key, completes the rebuild first in one long step (`clear` drops it instead). That is the price for an entry number that stays valid.
+
+| Caller | Use |
+| --- | --- |
+| A store that a program can repeat without bound, with a key that needs no Python code (globals, attributes, items with such keys) | `set_step` until it returns `true`, one call per step |
+| A store whose key needs `__eq__` | `Search`, then `set_value` in the same step, or `insert_new`. If that returns `false`: `reserve_step` until `true`, no search in between, then search again |
+| Rust filling a dictionary to a known, small size (keyword arguments, module set-up) | `set` |
+| Look-up by name | `get` |
+
+**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Numbers of other types and tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs.
+
+**Iteration** is by position in the entries. A change between two calls can make it skip or repeat keys, as in MicroPython, but it cannot fail. It ends, unless the program keeps adding keys until memory runs out.

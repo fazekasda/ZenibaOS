@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod dict;
 mod fault;
 pub mod heap;
 pub mod names;
