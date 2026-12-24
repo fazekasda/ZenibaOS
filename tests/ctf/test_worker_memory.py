@@ -458,6 +458,29 @@ def reread():
     cs.Store.result = real
 
 
+def nothing_left():
+    """A request fails with the last of the memory gone. "busy" must need none.
+    The sweeps below leave that much or little by chance, so it is made here."""
+    r = Run()
+    real, error = worker.W.answer, MemoryError()
+
+    def answer(rid, a):
+        fill(0)
+        rest()
+        raise error
+
+    worker.W.answer = answer
+    REPLIES[1] = None
+    value = ["hello"]
+    try:
+        worker.on_request((1, 1), 1, value)
+    finally:
+        empty()
+        worker.W.answer = real
+    assert REPLIES[1] == {"err": "busy"}, REPLIES[1]
+    assert r.ask("hello")["state"] == "off"
+
+
 def compare(a, b):
     for i, (x, y) in enumerate(zip(a, b)):
         assert x == y, "reply %d is %r and not %r" % (i, y, x)
@@ -515,6 +538,7 @@ want, busy, waits = play()
 assert busy == 0 and play() == (want, 0, waits)
 lose()
 refuse()
+nothing_left()
 reread()
 # Requests and events without memory, then events alone: after a request that
 # was refused, the award's own events have memory. From nothing free up to

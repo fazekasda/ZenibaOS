@@ -116,6 +116,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("the results are shared by both players", [("made = self.made.get(sid)", "made = self.made.get(1)"), ("made = self.made[sid] = {}", "made = self.made[1] = {}")],
      "cards of 2"),
     ("picks and cards are mixed up", [("        key = what + id\n", "        key = id\n")], "picks of 1"),
+    ("the facts are made for every page", [("            facts = self.game.facts(sid, id)\n", "            facts = None\n")], "the facts of a round are made once"),
     ("the results are made for every page", [("        if key not in made:\n", "        if True:\n")], "made once for each session"),
     ("an address in offline mode", [("if site else None}", "}")], "round ("),
     ("the seed is not in hex", [("text = \"%08x\" % seed", "text = str(seed)")], "round ("),
