@@ -238,6 +238,9 @@ For example:
 [CYW43] access point: got rates(114) count 8: 82 84 8b 96 0c 12 18 24
 ```
 
+If the check reached its time limit, the line `access point: the check reached its time
+limit` comes before the settings.
+
 If a command got no answer, these lines stop there. A radio that is only slow has its
 own time for this log: the line then says `out of time`, and the log stops.
 

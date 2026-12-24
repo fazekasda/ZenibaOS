@@ -795,6 +795,7 @@ def a_slow_radio(quirks):
     printed = c.printed()
     check("bsscfg:wsec want 0x4 got 0x4" in printed, "the log has a time of its own")
     check("out of time" in printed and "no answer" not in printed, "and says why it stops")
+    check("the check reached its time limit" in printed, "and that the check did")
     verified_down("slow")
 
 

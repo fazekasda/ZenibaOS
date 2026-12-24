@@ -614,6 +614,9 @@ int zeniba_ap_before_up(cyw43_ll_t *ll) {
     int rc;
     if ((rc = security(ll, self)) != 0 || (rc = radio_profile(ll, self)) != 0) {
         if (!G.mute) {
+            if (G.late) { // begin() forgets it, and the log may run out of its own
+                CYW43_WARN("access point: the check reached its time limit\n");
+            }
             uint32_t spent = cyw43_hal_ticks_ms() - G.since;
             uint32_t left = spent < START_MS ? START_MS - spent : 0;
             begin(left < TELL_MS ? left : TELL_MS); // the log has a time of its own
