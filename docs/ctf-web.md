@@ -4,7 +4,7 @@ In hotspot mode the badge is everything a player needs. It opens its own Wi-Fi n
 
 Host tests cover all of this against a stand-in for the radio and the server. No badge and no phone has run it. It needs the image `tufty2350-ctf` with the access point of task CTF12. In every other image `start` answers `radio`.
 
-The expert rounds, name resolution and a captive portal are not here.
+The [live rounds](ctf-live-rounds.md#worker-and-page-ctf25) have two routes of their own without a cookie, `/ranges/SEED` and `/zones/CODE`, and are played on a laptop. Name resolution for the badge's own names and a captive portal are not here.
 
 ## Start
 
@@ -13,7 +13,7 @@ Only `start` in Controls opens the network. The worker then goes through these s
 1. Claim the radio. This ends a connection to a saved network.
 2. Draw a new key and start the network with WPA2 on the channel from the [settings](ctf-settings.md).
 3. Look at `znet.info()` until it reports an access point that is up. A call that returned is no proof.
-4. Load the five files through the store. They stay in memory, about 54 KB.
+4. Load the five files through the store. They stay in memory, about 63 KB.
 5. Listen on port 80.
 6. Begin the game, open admissions and answer `start`.
 
@@ -69,6 +69,7 @@ A token is worthless once its session has ended. The nickname alone never takes 
 | `GET /`, `/style.css`, `/rounds.js`, `/badge.js`, `/page.js` | The file. Only the path is looked at. |
 | `GET /api/board` | The leaderboard and whether messages are open, without a session |
 | `GET /api/me` | The session's player and rounds |
+| `GET` and `HEAD /ranges/SEED`, `GET /zones/CODE` | The [live rounds](ctf-live-rounds.md), without a cookie |
 | `POST /api/join` | The same, for a new session |
 | `POST /api/answer` | Whether the answer is right, after the award is on flash |
 | `POST /api/message` | That the [message](#messages) is on flash, without a session |

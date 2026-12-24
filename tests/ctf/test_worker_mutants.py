@@ -97,8 +97,8 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("the page after the last", [("0 <= a[3] < len(pages)", "0 <= a[3] <= len(pages)")], "no pick after the last"),
     ("texts only in a game", [("        if op == \"text\":\n", "        if op == \"text\" and self.state == \"on\":\n")], "in every state"),
     ("lesson and hint are the same", [("if which == \"hint\" else rounds.lesson(id)", "")], "in every state"),
-    ("a live round is said to be there", [("done, id in PLAYABLE]", "done, True]")], "listed as not available"),
-    ("a live round is played", [("        if a[2] not in PLAYABLE:  # HOTSPOT: only there the game allows it\n            return ERR[\"off\"]\n", "")], "is refused with off"),
+    ("a live round is said to be there", [("done, self.playable(id)]", "done, True]")], "listed as not available"),
+    ("a live round is played", [("        if not self.playable(a[2]):\n            return ERR[\"off\"]\n", "")], "is refused with off"),
     ("a second start", [("OFF = (\"off\",)\n", "OFF = (\"off\", \"on\")\n")], "is refused in a game"),
     ("open works in every state", [("\"open\": (1, ON)", "\"open\": (1, ANY)")], "is refused"),
     ("stop only works in a game", [("\"stop\": (0, ANY)", "\"stop\": (0, ON)")], "stop works"),
@@ -219,7 +219,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("revert changes no rev", [("            self.draft = s\n            self.rev += 1\n", "            self.draft = s\n")], "revert changes rev"),
     ("open and accept change no rev", [("            self.limits = True\n        self.rev += 1\n        return out\n", "            self.limits = True\n        return out\n")], "open changes rev"),
     ("accept changes no rev", [("            self.limits = True\n        self.rev += 1\n        return out\n", "            self.limits = True\n            return out\n        self.rev += 1\n        return out\n")], "accept changes rev"),
-    ("end changes no rev", [("        self.made.pop(sid, None)\n        self.rev += 1\n", "        self.made.pop(sid, None)\n")], "end changes rev"),
+    ("end changes no rev", [("        self.web.live.drop(sid)\n        self.rev += 1\n", "        self.web.live.drop(sid)\n")], "end changes rev"),
     ("revert leaves the draft", [("            self.draft = s\n            self.rev += 1\n", "            self.rev += 1\n")], "revert"),
     ("reset without the name", [("            if type(a[3]) is not str or a[3] != s.season:\n                return ERR[\"args\"]\n", "")], "reset needs the season's name"),
     ("reset does not read the season again", [("        elif not error:  # save and reset\n", "        elif not error and kind == \"reset\":\n            self.finish(job, OK)\n        elif not error:\n")],
@@ -227,7 +227,7 @@ MUTANTS = tuple([m + (WORKER,) for m in (
     ("accept is not kept in the game", [("            self.accept = a[3]\n", "            pass\n")], "accept holds for this game"),
     ("accept starts as false", [("        self.accept = self.settings.inbox[\"acceptMessages\"]\n", "")], "the limits of the settings go to it"),
     ("get shows the saved settings", [("        d = self.draft\n        return {\"mode\"", "        d = self.settings\n        return {\"mode\"")], "get shows the draft"),
-    ("ready judges the draft", [("        playable = len([1 for id, points in s.rules() if id in PLAYABLE])\n", "        s = self.draft\n        playable = len([1 for id, points in s.rules() if id in PLAYABLE])\n")],
+    ("ready judges the draft", [("        playable = len([1 for id, points in s.rules() if self.playable(id)])\n", "        s = self.draft\n        playable = len([1 for id, points in s.rules() if self.playable(id)])\n")],
      "ready judges what is saved"),
 
     # Memory, events and the mailbox.

@@ -38,8 +38,9 @@ def _clocked(name):
     return raw.replace(b"\n_ticks = time.ticks_ms\n", b"\n_ticks = z._ticks_ms\n")
 
 
-FILES = dict([("apps/ctf/" + n, _read(n)) for n in ("app.json", "cqr.py", "game.py", "rounds.py", "settings.py")])
-for name in ("main.py", "web.py", "worker.py"):
+FILES = dict([("apps/ctf/" + n, _read(n)) for n in ("app.json", "cqr.py", "game.py", "ranges.py", "relay.py", "rounds.py",
+                                               "settings.py", "zones.py")])
+for name in ("live.py", "main.py", "web.py", "worker.py"):
     FILES["apps/ctf/" + name] = _clocked(name)
 WWW = dict([("apps/ctf/www/" + n, _read("www/" + n)) for n in ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")])
 sys.path.insert(0, APP[:-1])

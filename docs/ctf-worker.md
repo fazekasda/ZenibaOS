@@ -2,7 +2,7 @@
 
 [`apps/ctf/worker.py`](../apps/ctf/worker.py) is the IPC service `ctf` of the [Model Citizens CTF](ctf.md). It joins the [rules](ctf-game.md), the [rounds](ctf-rounds.md), the [settings](ctf-settings.md) and the firmware's [store](ctf-store.md). The [contract](ctf-interfaces.md#the-service-ctf) defines its requests. This page adds what the authors of its clients and of the hotspot need to know.
 
-It plays the offline, phone and hotspot modes. The badge's own network and its web server are in [`web.py`](../apps/ctf/web.py) and have [a page of their own](ctf-web.md). The live rounds are listed as not available. Everything here was tested on the host. Nothing has run on a badge.
+It plays the offline, phone and hotspot modes. The badge's own network and its web server are in [`web.py`](../apps/ctf/web.py) and have [a page of their own](ctf-web.md). The [live rounds](ctf-live-rounds.md#worker-and-page-ctf25) are played in hotspot mode on an image with `znet.udp_listen`; otherwise they are listed as not available. [`live.py`](../apps/ctf/live.py) has their sessions' secrets, the three UDP ports and the relay's streams. Everything here was tested on the host. Nothing has run on a badge.
 
 [CTF Controls](ctf-controls.md) is the wearer's app in the same package. Only it gets a ticket, so only it can start a game.
 
@@ -62,7 +62,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 
 ## Inside
 
-The worker does three things, all in callbacks: it answers a request, handles an event of the store, or runs its timer once a second. It uses two of its eight operation entries, for the service and the timer. In hotspot mode it uses two more: one for the network, and one for a short timer while a reply is being written.
+The worker does three things, all in callbacks: it answers a request, handles an event of the store, or runs its timer once a second. It uses two of its eight operation entries, for the service and the timer. In hotspot mode it uses up to three more: one for the network, one for a short timer while a reply is being written, and one for the timer of a relay stream.
 
 Work for the store is a list of jobs, and one job at a time has a request there. A job stays in the list until its reply is sent. If a step raises for lack of memory, the job repeats that step at the next tick. A late, doubled or lost event changes nothing, because the result is taken once and the timer looks for it, too.
 
@@ -78,7 +78,7 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 ### The hotspot
 
-The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `grep HOTSPOT apps/ctf/worker.py` finds the place where the live rounds become available.
+The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `Worker.playable()` says which challenges can be played. The last step of the start opens the ports of the live rounds, and every end of the hotspot closes them. One callback takes at most 4 datagrams, and then the web server goes on.
 
 `mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store has had it since CTF06 ([mailbox](ctf-mailbox.md)). A visitor's message from the [web server](ctf-web.md#messages) is a job that calls `mail_append`, at most one at a time. No IPC request leaves a message.
 
@@ -86,13 +86,15 @@ The start and the stop of the network are jobs like those of the store. A step t
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 29,964 bytes, limit 65,536 |
-| `web.py` | 20,516 bytes, limit 65,536 |
+| `worker.py` | 30,925 bytes, limit 65,536 |
+| `web.py` | 23,552 bytes, limit 65,536 |
+| `live.py` | 8,417 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
-| Loaded modules of the package | About 55,000 bytes |
-| A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
+| Loaded modules of the package | About 95,000 bytes |
+| A full season of 64 players, two sessions and all their phone rounds | 51,000 bytes |
+| The live rounds and the stream of one session | About 1,800 bytes |
 
-The memory figures are from the 64-bit test port and vary by a few hundred bytes. The build prints them to the console and leaves them out of its output, which is the same in every build. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.2% of it by the figures of the test port.
+The memory figures are from the 64-bit test port and vary by a few hundred bytes. The build prints them to the console and leaves them out of its output, which is the same in every build. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.8% of it by the figures of the test port.
 
 The facts of a round are made once for each session and challenge, for its cards, its picks and its first answer. They and the pages of `cards` and `picks` are kept until the session ends.
 
@@ -105,6 +107,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 - [`test_worker.py`](../tests/ctf/test_worker.py) runs the worker under the real shell with the real store on the fake flash. Two players play at once. It covers every request and verb in every state, each error of the store at each point, a changed or damaged settings file, lost and doubled events, clients that vanish, USB disk mode, malformed requests and the size of every reply. The players share one client, because the badge has one foreground.
 - [`test_web.py`](../tests/ctf/test_web.py) does the same for the hotspot mode, see [there](ctf-web.md#tests).
 - [`test_worker_memory.py`](../tests/ctf/test_worker_memory.py) plays a whole game again and again. The worker's calls find a heap with only a few bytes free, from none up to where nothing fails any more: first requests and events, then the events alone. The replies must be those of a game without shortage, there must be one game, and the state after a `busy` must be the state before it.
+- [`test_live_memory.py`](../tests/ctf/test_live_memory.py) does the same for the live rounds: datagrams, routes, the stream and an answer with 0 to 40 KiB free. With memory again everything has to work.
 - [`test_worker_mutants.py`](../tests/ctf/test_worker_mutants.py) and [`worker_memory_mutants.py`](../tests/ctf/worker_memory_mutants.py) plant one defect at a time and require the tests to fail for its reason.
 
 ## Open badge evidence

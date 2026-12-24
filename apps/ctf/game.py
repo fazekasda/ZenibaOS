@@ -108,6 +108,14 @@ class Game:
             return "off"
         return self._seed(s, id)
 
+    def find(self, id, seed):
+        """The session whose seed for a challenge this is, or None. It draws
+        no seed: one that nobody was told names no session."""
+        for sid, s in self._sessions.items():
+            if s.seeds.get(id) == seed:
+                return sid
+        return None
+
     def facts(self, sid, id):
         """The facts of a round whose seed the session has been given."""
         return self._facts(self._session(sid), id)

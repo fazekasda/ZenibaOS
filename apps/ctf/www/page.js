@@ -405,6 +405,8 @@
   // Both events of a changed fragment lead here, so an unchanged one is left.
   function show() {
     const match = FRAGMENT.exec(location.hash);
+    // A live round is on the badge's own page only.
+    const live = !match && badge ? badge.live(location.hash) : null;
     const practice = Boolean(match && history.state && history.state.practice);
     const key = location.hash + (practice ? " practice" : "");
     if (key === shown) return;
@@ -412,10 +414,11 @@
     shown = key;
     if (badge) badge.leave();
     const nodes = match ? roundView(match[1], parseInt(match[2], 16), practice)
-      : (badge ? badge.start : startView)(location.hash.length > 1);
+      : live ? live.nodes : (badge ? badge.start : startView)(location.hash.length > 1);
     while (view.firstChild) view.removeChild(view.firstChild);
     view.append.apply(view, nodes);
-    document.title = (match ? NAMES[match[1]] + " - " : "") + "Model Citizens CTF";
+    const name = match ? NAMES[match[1]] : live && live.name;
+    document.title = (name ? name + " - " : "") + "Model Citizens CTF";
     if (!first) {
       rest();
       window.scrollTo(0, 0);

@@ -31,6 +31,74 @@ window.Badge = function (page) {
     sid: "This browser refuses the cookie that the game needs. Allow it, then join again."
   };
 
+  // The rounds that are played on a laptop. The hints and lessons are those of
+  // ranges.py, relay.py and zones.py on the badge.
+  const LIVE_FRAGMENT = /^#(ranges|relay|zones)\.([0-9a-f]{8})$/;
+  const LIVE = {
+    ranges: {
+      name: "Partial Delivery",
+      about: "A manifest comes in parts and changes on the way. Collect one edition of it.",
+      task: "The desk hands out your parcel's manifest of 16 lines only in parts, and it changes edition on the " +
+        "way. Give the 16 marks at the ends of the lines, in order.",
+      hint: "Ask for the manifest in parts with a Range header, at most 512 bytes each. Look at the ETag of every " +
+        "reply: all your parts must share one. If-Match makes the desk tell you when it has changed.",
+      lesson: "A range request fetches part of a resource. A strong ETag names one exact version of it. With " +
+        "If-Match a client learns that the version changed and starts again instead of gluing two together.",
+      address: function (seed) { return "http://192.168.4.1/ranges/" + seed; },
+      commands: function (seed) {
+        const url = "http://192.168.4.1/ranges/" + seed;
+        return [
+          ["macOS", "curl -i -H \"Range: bytes=0-511\" " + url],
+          ["Linux", "curl -i -H \"Range: bytes=0-511\" " + url],
+          ["Windows", "curl.exe -i -H \"Range: bytes=0-511\" " + url]
+        ];
+      }
+    },
+    relay: {
+      name: "Relay Desk",
+      about: "A dispatch arrives as numbered datagrams, mixed up and with gaps. Put it together.",
+      task: "Ask the badge for your dispatch. It comes as numbered UDP datagrams of 3 characters each, in 12 parts. " +
+        "Give the 36 characters in the order of the numbers. For a part that is missing, send AGAIN, your seed and " +
+        "its number.",
+      hint: "Say HELLO with your seed and keep every datagram. Put the parts in the order of their numbers, not of " +
+        "arrival, and drop the copies. HELLO again if some are lost. One number never comes: ask for that one.",
+      lesson: "UDP may lose, repeat and reorder datagrams, and it does not send again by itself. Sequence numbers " +
+        "let the receiver sort the parts, drop copies and ask for what is missing.",
+      address: function () { return "192.168.4.1, UDP port 4210"; },
+      commands: function (seed) {
+        const nc = "echo \"HELLO " + seed + "\" | nc -u -w 2 192.168.4.1 4210";
+        return [
+          ["macOS", nc],
+          ["Linux", nc],
+          ["Windows (PowerShell)", "$u=[Net.Sockets.UdpClient]::new(); $u.Client.ReceiveTimeout=2000; " +
+            "$m=[Text.Encoding]::ASCII.GetBytes(\"HELLO " + seed + "\"); " +
+            "$null=$u.Send($m,$m.Length,\"192.168.4.1\",4210); $e=[Net.IPEndPoint]::new(0,0); " +
+            "try { while($true) { [Text.Encoding]::ASCII.GetString($u.Receive([ref]$e)) } } catch {}"]
+        ];
+      }
+    },
+    zones: {
+      name: "Split Jurisdiction",
+      about: "Two name servers share the way to a parcel's desk. Follow their replies.",
+      task: "Ask the server at 192.168.4.1, port 5300, for the SRV record of _parcel._tcp.SEED.example, with your " +
+        "seed for SEED. Follow the replies to a page of the badge and give the receipt of 8 characters.",
+      hint: "Read every section of a reply, not only the answer. A referral says whom to ask next, an alias which " +
+        "name to ask about. An SRV record names a host, and the lowest priority number goes first.",
+      lesson: "DNS answers can point further: a referral hands a subdomain to another server, a CNAME renames the " +
+        "question, and SRV records say which hosts offer a service. Try the lowest priority first.",
+      address: function () { return "192.168.4.1, DNS on UDP ports 5300 and 5301"; },
+      commands: function (seed) {
+        const name = "_parcel._tcp." + seed + ".example";
+        const dig = "dig @192.168.4.1 -p 5300 " + name + " SRV";
+        return [
+          ["macOS", dig],
+          ["Linux", dig],
+          ["Windows", "nslookup -debug -port=5300 -type=SRV " + name + ". 192.168.4.1"]
+        ];
+      }
+    }
+  };
+
   let me = null; // the player and their rounds, or null without a session
   let known = false; // the badge has said which
   let table = null; // the leaderboard
@@ -174,13 +242,14 @@ window.Badge = function (page) {
       home.title = el("h2", { tabindex: "-1" }, "You play as " + me.nick);
       home.player.append(home.title, el("p", {}, "You have " + me.points + " points."));
       me.ch.forEach(function (item) {
-        const name = page.NAMES[item[0]];
+        const name = LIVE[item[0]] ? LIVE[item[0]].name : page.NAMES[item[0]];
+        const about = LIVE[item[0]] ? LIVE[item[0]].about : page.ABOUT[item[0]];
         home.player.append(
-          el("p", {}, el("strong", {}, name + "."), " " + page.ABOUT[item[0]] + (item[2] ? " Solved." : "")),
+          el("p", {}, el("strong", {}, name + "."), " " + about + (item[2] ? " Solved." : "")),
           button(item[2] ? "Play " + name + " again" : "Play " + name + " for " + item[1] + " points",
             item[2] ? "plain" : "", function () { location.hash = "#" + item[0] + "." + item[3]; }));
       });
-      if (!me.ch.length) home.player.append(el("p", {}, "This game has no rounds for a phone."));
+      if (!me.ch.length) home.player.append(el("p", {}, "This game has no rounds to play here."));
     } else {
       home.nick = el("input", { type: "text", id: "nick", maxlength: "16", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
       home.nick.addEventListener("keydown", function (event) { if (event.key === "Enter") join(); });
@@ -377,6 +446,76 @@ window.Badge = function (page) {
     return { node: el("section", {}, heading, says, more, lesson), heading: heading };
   }
 
+  // The view of a live round, or null if the fragment names none. It asks the
+  // badge only when an answer is sent. The lesson shows once the points are
+  // there.
+  function live(hash) {
+    const match = LIVE_FRAGMENT.exec(hash);
+    if (!match) return null;
+    const id = match[1];
+    const seed = match[2];
+    const round = LIVE[id];
+    const says = el("p", { role: "status" });
+    const flag = el("p", {});
+    const solvedBefore = me && me.ch.some(function (item) { return item[0] === id && item[2]; });
+    const lesson = el("div", solvedBefore ? {} : { hidden: "" },
+      el("h2", {}, "What this round shows"), el("p", {}, round.lesson));
+    const field = el("input", { type: "text", id: "answer", autocomplete: "off", autocapitalize: "off",
+      spellcheck: "false", maxlength: "200" });
+    const send = button("Send the answer", "", function () {
+      const answer = field.value.trim();
+      flag.textContent = "";
+      if (!answer) {
+        says.textContent = "Type the answer first.";
+        return;
+      }
+      says.textContent = "Sending your answer to the badge.";
+      call("/api/answer", { id: id, seed: seed, answer: answer }, teller(says), function (reply) {
+        if (reply.ok) {
+          says.textContent = (reply.new ? "The badge has saved your answer." : "The badge had this answer already.") +
+            " You have " + reply.points + " points.";
+          flag.textContent = "Your flag: " + reply.flag;
+          lesson.hidden = false;
+          field.value = "";
+        } else if (reply.ok === false) {
+          says.textContent = "That is not right.";
+        } else if (reply.err === "sid" || reply.err === "args") {
+          says.textContent = "This browser does not play this round. Join the game here first, then open the round " +
+            "from your list.";
+        } else {
+          says.textContent = reply.err === "full" ? "The badge has no room for more points. Tell its wearer."
+            : "The badge did not accept this answer.";
+        }
+      });
+    });
+    field.addEventListener("keydown", function (event) { if (event.key === "Enter") send.click(); });
+    const commands = el("div", {});
+    round.commands(seed).forEach(function (pair) {
+      commands.append(el("p", {}, el("strong", {}, pair[0])), el("code", { class: "command" }, pair[1]));
+    });
+    return {
+      name: round.name,
+      nodes: [
+        el("h1", { tabindex: "-1" }, round.name),
+        el("p", { class: "small" }, "Round " + id + " " + seed),
+        el("p", {}, round.task),
+        el("p", { class: "note" }, el("strong", {}, "Play it on a laptop"), " in the badge's Wi-Fi. A phone with a " +
+          "terminal works too. Type the answer on the page where you joined."),
+        el("p", {}, "Address: ", el("code", { class: "command" }, round.address(seed))),
+        el("h2", {}, "Example commands"),
+        commands,
+        el("details", {}, el("summary", {}, "Hint"), el("p", {}, round.hint)),
+        el("label", { for: "answer" }, "Your answer"),
+        field,
+        send,
+        says,
+        flag,
+        lesson,
+        el("a", { class: "link", href: "#" }, "All rounds")
+      ]
+    };
+  }
+
   // The view changes: nothing goes on for the old one.
   function leave() {
     Object.keys(chains).forEach(drop);
@@ -386,5 +525,5 @@ window.Badge = function (page) {
     }
   }
 
-  return { start: start, solved: solved, leave: leave };
+  return { start: start, solved: solved, leave: leave, live: live };
 };

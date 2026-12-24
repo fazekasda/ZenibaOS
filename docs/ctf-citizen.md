@@ -6,7 +6,7 @@ The [Citizen app](citizen-app.md) is where players see the [Model Citizens CTF](
 | --- | --- |
 | Offline | Two players take turns on the badge: nicknames, rounds, leaderboard |
 | Phone | The same, plus the invitation. A round can also be solved on a [phone](#phone-games). |
-| Hotspot | The leaderboard and the invitation. Players join and play in the browsers of their phones. The key of the badge's Wi-Fi is in CTF Controls and not here. |
+| Hotspot | The leaderboard and the invitation. Players join and play in the browsers of their phones. The key of the badge's Wi-Fi is in CTF Controls and not here. If the game has a [live round](ctf-live-rounds.md), **Expert rounds** says that it is played on a laptop, with the address of the page. |
 
 Nothing here has run on a badge. [What still needs a badge](#what-still-needs-a-badge) lists the open checks.
 
