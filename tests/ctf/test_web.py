@@ -37,6 +37,9 @@ def launch(slot, gen, app):
         worker().live._ticks = z._ticks_ms
         worker().web.print = lambda *args, **kw: t.printed.append(" ".join([str(a) for a in args]))
         worker().live.print = worker().web.print
+        app = worker()  # of this boot
+        if type(N[0]) is fake_znet.Net:
+            N[0].held = lambda: [item.req for item in app.W.web.items]
     return r
 
 

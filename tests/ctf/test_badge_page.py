@@ -509,6 +509,13 @@ def test_live_rounds(env):
         send.tap()
         shows(page, "That is not right.")
         assert module.LESSON not in text(page)
+        # A request over the badge's limit is not sent: it would be closed.
+        count = len(badge.asked)
+        for long in ('"' * 150, "\u00e4" * 120):
+            page.get_by_label("Your answer").fill(long)
+            send.tap()
+            shows(page, "That answer is too long for the badge.")
+        assert len(badge.asked) == count, badge.asked[count:]
         with badge.lock:
             round_ = badge.worker.W.web.live.round(1, id, int(seed, 16))
             answer = {"relay": lambda: round_._text, "ranges": lambda: round_._marks[1],

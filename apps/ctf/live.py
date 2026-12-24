@@ -198,15 +198,20 @@ class Live:
             self.waiting.append((i, data, to, now))
 
     def flush(self, now):
-        for entry in self.waiting[:]:
+        at = 0  # no copy of the list: this needs no memory
+        while at < len(self.waiting):
+            entry = self.waiting[at]
             if self.put(entry[0], entry[1], entry[2]) is not False or \
                     not 0 <= time.ticks_diff(now, entry[3]) < SEND_MS:
-                self.waiting.remove(entry)
+                self.waiting.pop(at)
+            else:
+                at += 1
 
     def pump(self, now):
         """The next datagram of each stream that is due."""
         wait = None
-        for s in self.streams.values():
+        for sid in self.streams:  # values() would need memory
+            s = self.streams[sid]
             if s.datagrams is None:
                 continue
             left = time.ticks_diff(s.due, now)

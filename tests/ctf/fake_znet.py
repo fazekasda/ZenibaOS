@@ -6,7 +6,8 @@ docs/ctf-live-rounds.md. It keeps their rules: a switch returns
 before anybody knows whether it worked, info() is the only truth, a reply
 needs the whole body, write() takes nothing before the head is sent and at
 most 1,024 bytes after that, 512 bytes go out in a step, and a request whose
-client has gone raises EBADF. A reply to HEAD sends no body. With a length,
+client has gone raises EBADF. A request that the app drops
+unfinished is aborted (abort_dropped). A reply to HEAD sends no body. With a length,
 the request has to be kept and write(b"") called until it raises EBADF: only
 then is the reply whole for the client.
 
@@ -93,6 +94,7 @@ class Client:
         self.left = None  # bytes of a reply with a length that write() may still bring
         self.replied = self.head = False
         self.headed = False  # a reply to HEAD with a length, not yet seen out
+        self.taken = False  # the app has its Request
         self.server = None
 
     def leave(self):
@@ -357,6 +359,7 @@ class Net:
         self.waiting = []  # clients without a place
         self.watches = 0
         self.most = 0  # requests at once
+        self.held = None  # returns the Requests that the app still has
         self.endpoints = []
         self.outgoing = []  # datagrams that wait for a step
         self.sent = []
@@ -416,7 +419,11 @@ class Net:
         out, self.records = self.records[:limit], self.records[limit:]
         if self.records:
             self.signal()
-        return [r for r in out if r.kind != self.REQUEST or not r.value._c.closed]
+        out = [r for r in out if r.kind != self.REQUEST or not r.value._c.closed]
+        for r in out:
+            if r.kind == self.REQUEST:
+                r.value._c.taken = True
+        return out
 
     def claim_radio(self, takeover=False):
         self.calls.append("claim")
@@ -486,6 +493,15 @@ class Net:
         self.waiting.append(client)
         return True
 
+    def abort_dropped(self):
+        """The firmware aborts a request that the app drops unfinished, when
+        the object is collected. There is no finaliser here, so `held` says
+        which requests the app still has."""
+        held = [r._c for r in self.held()]
+        for c in self.server.clients:
+            if c.taken and (not c.replied or c.left or c.headed) and c not in held:
+                c.closed = True
+
     def step(self):
         """One step of core 0."""
         self.sent += self.outgoing
@@ -494,6 +510,8 @@ class Net:
         if s is None or s.closed:
             self.waiting = []
             return
+        if self.held:
+            self.abort_dropped()
         s.clients = [c for c in s.clients if not c.closed]
         while self.waiting and len(s.clients) < PLACES:
             c = self.waiting.pop(0)

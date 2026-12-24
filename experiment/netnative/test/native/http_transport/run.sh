@@ -297,4 +297,6 @@ mutant anyplace $b '/^static peer_t \*request_peer_locked/,/^}/s|peer_t \*p = pe
   'a client holds a connection for so long: 30,000 bytes read slowly'
 mutant endedqueued $b '/^static void queue_drop_ended_locked/s|$|\n    return;|' \
   'a full queue of ended requests does not refuse a new one'
+mutant emptiedqueue $b '/^static void queue_drop_ended_locked/,/^}/s|^    q->count = kept;$|    q->count = 0;|' \
+  'a full queue keeps a live request and CLOSED, in order'
 echo "http transport mutants: ok"

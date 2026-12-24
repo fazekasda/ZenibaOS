@@ -14,6 +14,7 @@ window.Badge = function (page) {
   const TRIES = 6; // Half a minute of pauses. Then the player decides.
   const MESSAGE = "/api/message";
   const NOTE_MAX = 280; // bytes in UTF-8, as the badge counts them
+  const ANSWER_MAX = 256; // bytes of the request, BODY_MAX in web.py
   const CONTACT_MAX = 120;
   const MAYBE = " The message may have arrived already. Sending the same text again is safe.";
   const UNDELIVERED = {
@@ -469,8 +470,14 @@ window.Badge = function (page) {
         says.textContent = "Type the answer first.";
         return;
       }
+      const body = { id: id, seed: seed, answer: answer };
+      // The badge closes the connection of a longer request.
+      if (size(JSON.stringify(body)) > ANSWER_MAX) {
+        says.textContent = "That answer is too long for the badge.";
+        return;
+      }
       says.textContent = "Sending your answer to the badge.";
-      call("/api/answer", { id: id, seed: seed, answer: answer }, teller(says), function (reply) {
+      call("/api/answer", body, teller(says), function (reply) {
         if (reply.ok) {
           says.textContent = (reply.new ? "The badge has saved your answer." : "The badge had this answer already.") +
             " You have " + reply.points + " points.";

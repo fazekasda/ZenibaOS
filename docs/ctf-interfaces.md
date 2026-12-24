@@ -136,7 +136,7 @@ Over the badge's own network a session is bound to a random 128-bit token in a c
 
 | Request | Reply |
 | --- | --- |
-| `["hello"]` | `v` (1), `state`, `why` (empty if there is nothing to say), `mode` and `season` (`None` without valid settings), `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]`, and `live: True` only while a selected challenge is a live round that can be played |
+| `["hello"]` | `v` (1), `state`, `why` (empty if there is nothing to say), `mode` and `season` (`None` without valid settings), `open` (admissions), `rev`, `players` as `[[sid, nick, points], ...]`, and `live: True` only while the hotspot is up and a selected challenge is a live round that can be played |
 | `["board", offset]` | `n`, `rows` with at most 5 entries |
 | `["join", nick]` | `sid`, `nick`, `points` |
 | `["list", sid]` | `ch` as `[[id, points, done, available], ...]` |
@@ -298,6 +298,7 @@ Branches are `ctf/CTFnn-name`. Follow the [delegated implementation](../AGENTS.m
 | CTF28 | CTF15, CTF27 | A deadline in the HTTP server for a request that the app never answers | Host tests: the connection closes at the deadline and its place is free again. A slow answer from the store stays inside it. |
 | CTF29 | CTF09, CTF24 | Phone games for points in Citizen: the address of a round as a QR code, and the six buttons that the phone shows as its answer | Host tests with the real worker play the three phone rounds through the address and the code, for two players in turn. A code of another round or seed gives nothing. HOME, C and the end of the worker leave no address on the screen. Badge: scan with two phones. |
 | CTF30 | none | Two cores that compile at the same time: the native images give up the parser's shared memory | The boot of a foreground app and a worker that froze in the emulator runs. An audit of each native image fails if a parse can still use the shared memory once core 1 runs. V1 stays byte-identical. Badge: a boot with the full CTF and Citizen. |
+| CTF31 | CTF25, CTF28 | Hardening after the review of CTF25: what holds when memory runs out in the live rounds, a bound on the page's answer, the menu without the hotspot and a test of the server's full event queue | Each planted defect is caught. A request over the badge's limit is not sent. No firmware change. |
 
 CTF10 is done on the host: [the inbox](ctf-citizen.md#the-inbox). It has not run on a badge. On the same hand count as below, its `unlock()` and `delete()` leave 17,256 bytes of core 0's stack free with the hotspot up and 15,176 with a saved network, of the 26,624 that K03 gave it.
 

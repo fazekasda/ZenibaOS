@@ -71,14 +71,17 @@ def run(source, tmp, micropython, store, number):
         if source.count(old) != 1:
             return "pattern found %d times: %r" % (source.count(old), old)
         source = source.replace(old, new)
-    app = os.path.join(tmp, str(number))
+    # The paths that the port sees are relative: their length is a part of what
+    # is on its heap, and a temporary folder's name has no fixed length.
+    name = str(number)
+    app = os.path.join(tmp, name)
     os.mkdir(app)
-    for name in ("game.py", "live.py", "ranges.py", "relay.py", "rounds.py", "settings.py", "web.py", "zones.py"):
-        shutil.copy(os.path.join(APP, name), app)
+    for module in ("game.py", "live.py", "ranges.py", "relay.py", "rounds.py", "settings.py", "web.py", "zones.py"):
+        shutil.copy(os.path.join(APP, module), app)
     with open(os.path.join(app, "worker.py"), "w") as f:
         f.write(source)
-    p = subprocess.run([micropython, "-X", "heapsize=1M", os.path.join(HERE, "test_worker_memory.py"), app, store],
-                       capture_output=True, text=True, timeout=1800)
+    p = subprocess.run([micropython, "-X", "heapsize=1M", "test_worker_memory.py", name, "store"],
+                       cwd=tmp, capture_output=True, text=True, timeout=1800)
     lines = (p.stdout + p.stderr).splitlines()
     if number < 0:
         # The figures differ a little from run to run: only on the console.
@@ -93,7 +96,11 @@ def main(micropython, store):
     with open(os.path.join(APP, "worker.py")) as f:
         source = f.read()
     workers = int(os.environ.get("NIX_BUILD_CORES") or 0) or os.cpu_count()
+    micropython = os.path.abspath(micropython)
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(workers) as pool:
+        shutil.copy(os.path.join(HERE, "test_worker_memory.py"), tmp)
+        os.mkdir(os.path.join(tmp, "store"))
+        shutil.copy(os.path.join(store, "zeniba_ctfstore.py"), os.path.join(tmp, "store"))
         results = list(pool.map(lambda n: run(source, tmp, micropython, store, n), range(-1, len(MUTANTS))))
     for (label, edits, must), problem in zip((("the worker itself", (), ""),) + MUTANTS, results):
         print("%s  %s" % ("ok  " if problem is None else "FAIL", label))
