@@ -3,8 +3,9 @@
 [rp2350sim](https://github.com/akhenakh/rp2350sim) is an RP2350 emulator written
 in Go. This folder builds it at commit
 `1caf8014d22ab30d4ee0a10a3b568c9fd20d7938` with the patches in `patches/`, each
-of which fixes or adds something the firmware depends on and has a test. No
-firmware image depends on the emulator.
+of which fixes or adds something the firmware depends on and has a test. One of
+them calculates PWM counters, so that the backlight PWM no longer stops the
+emulator from skipping idle time. No firmware image depends on the emulator.
 
 ```bash
 nix build .#sim                        # result/bin/rp2350sim
