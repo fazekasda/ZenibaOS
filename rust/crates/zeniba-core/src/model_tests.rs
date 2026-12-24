@@ -95,7 +95,23 @@ fn run(seed: u64) {
                     continue;
                 }
                 let expected = if alive { Ok(()) } else { Err(Error::Stale) };
-                assert_eq!(operations.close_all(process), expected);
+                let accepted: Vec<Completion> = model
+                    .ops
+                    .iter()
+                    .filter(|(id, _)| id.process() == process)
+                    .filter_map(|(_, result)| *result)
+                    .collect();
+                match operations.close_all(process) {
+                    Ok(returned) => {
+                        assert!(alive);
+                        // Each result carries its own step number.
+                        assert_eq!(returned.iter().flatten().count(), accepted.len());
+                        for result in accepted {
+                            assert!(returned.contains(&Some(result)));
+                        }
+                    }
+                    Err(error) => assert_eq!(Err(error), expected),
+                }
                 assert_eq!(timers.close_all(process), expected);
                 assert_eq!(events.close_all(process), expected);
                 model.live.retain(|p| *p != process);

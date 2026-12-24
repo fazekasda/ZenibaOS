@@ -59,7 +59,7 @@ impl Timers {
     }
 
     pub fn close_all(&mut self, process: ProcessId) -> Result<(), Error> {
-        self.processes.close(process)
+        self.processes.close(process).map(drop)
     }
 
     /// A timer that fires once, `delay_ms` after `now`. A time past the end of
@@ -203,10 +203,11 @@ mod tests {
     #[test]
     fn marks_are_taken_oldest_first() {
         let (_, mut timers, process) = started();
-        let slow = timers.once(process, Time(0), 25).unwrap();
+        let slow = timers.once(process, Time(0), 15).unwrap();
         let fast = timers.every(process, Time(0), 10).unwrap();
         let _ = timers.expire(Time(10));
-        let _ = timers.expire(Time(30));
+        // The periodic timer falls due again. Its mark keeps the time 10.
+        let _ = timers.expire(Time(20));
         assert_eq!(timers.take_fired(process), Ok(Some(fast)));
         assert_eq!(timers.take_fired(process), Ok(Some(slow)));
     }

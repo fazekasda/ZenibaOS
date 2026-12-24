@@ -157,10 +157,11 @@ impl<T> PerProcess<T> {
         }
     }
 
-    pub(crate) fn close(&mut self, process: ProcessId) -> Result<(), Error> {
+    /// Frees the slot and hands back what the process had.
+    pub(crate) fn close(&mut self, process: ProcessId) -> Result<T, Error> {
         self.get(process)?;
-        *process.slot.of_mut(&mut self.cells) = None;
-        Ok(())
+        let cell = process.slot.of_mut(&mut self.cells).take();
+        cell.map(|(_, value)| value).ok_or(Error::Stale)
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
@@ -218,7 +219,7 @@ mod tests {
         assert_eq!(table.start(old, 1), Ok(()));
         assert_eq!(table.start(new, 2), Err(Error::Busy));
         assert_eq!(table.close(new), Err(Error::Stale));
-        assert_eq!(table.close(old), Ok(()));
+        assert_eq!(table.close(old), Ok(1));
         assert_eq!(table.start(new, 2), Ok(()));
         assert_eq!(table.get(old), Err(Error::Stale));
         assert_eq!(table.get_mut(old), Err(Error::Stale));

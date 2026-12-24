@@ -62,6 +62,11 @@ impl<T, const N: usize> Table<T, N> {
         self.entry_mut(key)?.value.take()
     }
 
+    /// What the entries held, by index.
+    pub(crate) fn into_values(self) -> [Option<T>; N] {
+        self.entries.map(|entry| entry.value)
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Key, &T)> {
         (0..=u8::MAX)
             .zip(self.entries.iter())

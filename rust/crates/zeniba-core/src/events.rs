@@ -39,7 +39,7 @@ impl Events {
 
     /// Discards the queue with the events that the process did not take.
     pub fn close_all(&mut self, process: ProcessId) -> Result<(), Error> {
-        self.processes.close(process)
+        self.processes.close(process).map(drop)
     }
 
     /// Appends the event. A full queue refuses it with `Busy`, keeps what it

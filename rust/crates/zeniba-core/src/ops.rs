@@ -48,9 +48,15 @@ impl Operations {
     }
 
     /// Ends every operation of the process. Work that completes later gets
-    /// `Stale`.
-    pub fn close_all(&mut self, process: ProcessId) -> Result<(), Error> {
-        self.processes.close(process)
+    /// `Stale`. The results that were accepted and not taken come back, so that
+    /// the caller can release what they refer to.
+    #[must_use = "release what the results refer to"]
+    pub fn close_all(
+        &mut self,
+        process: ProcessId,
+    ) -> Result<[Option<Completion>; OPERATIONS], Error> {
+        let table = self.processes.close(process)?;
+        Ok(table.into_values().map(Option::flatten))
     }
 
     /// `Limit` when the process has [`OPERATIONS`] already.
@@ -167,13 +173,30 @@ mod tests {
     }
 
     #[test]
+    fn closing_returns_the_results_that_were_not_taken() {
+        let (_, mut operations, process) = started(Slot::Foreground);
+        let taken = operations.open(process).unwrap();
+        let pending = operations.open(process).unwrap();
+        let untaken = operations.open(process).unwrap();
+        let _ = operations.complete(taken, FAILED).unwrap();
+        let _ = operations.complete(untaken, DONE).unwrap();
+        assert_eq!(operations.take(taken), Ok(Some(FAILED)));
+
+        let mut expected = [None; OPERATIONS];
+        expected[2] = Some(DONE);
+        assert_eq!(operations.close_all(process), Ok(expected));
+        assert_eq!(operations.complete(pending, DONE), Err(Error::Stale));
+        assert_eq!(operations.close_all(process), Err(Error::Stale));
+    }
+
+    #[test]
     fn nothing_of_a_dead_process_reaches_its_replacement() {
         let (mut generations, mut operations, old) = started(Slot::Foreground);
         let id = operations.open(old).unwrap();
         let new = generations.issue(Slot::Foreground);
         assert_eq!(operations.start(new), Err(Error::Busy));
         assert_eq!(operations.close_all(new), Err(Error::Stale));
-        assert_eq!(operations.close_all(old), Ok(()));
+        assert_eq!(operations.close_all(old), Ok([None; OPERATIONS]));
         assert_eq!(operations.complete(id, DONE), Err(Error::Stale));
         operations.start(new).unwrap();
         let replacement = operations.open(new).unwrap();
