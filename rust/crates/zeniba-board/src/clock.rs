@@ -31,39 +31,47 @@ pub fn init() -> Peripherals {
     embassy_rp::init(embassy_rp::config::Config::new(clocks))
 }
 
+/// Flash read command without a dummy phase, limited to a slow clock.
+pub(crate) const PLAIN_READ: u8 = 0x03;
+
 /// Sets the flash clock divider that is safe at [`config::SYS_HZ`].
 ///
 /// The boot ROM chose the read command and a divider for a slower system clock.
-/// The command stays. Runs from SRAM, so that no instruction fetch is on the
-/// flash pins while the timing changes. The caller has interrupts off, and
-/// core 1 has not been started.
-#[unsafe(link_section = ".data.ram_func")]
-#[inline(never)]
+/// The command stays. The caller has interrupts off, and core 1 has not been
+/// started.
 fn set_flash_timing() {
     const FAST: u32 = config::SYS_HZ.div_ceil(config::FLASH_MAX_HZ);
     const SLOW: u32 = config::SYS_HZ.div_ceil(config::FLASH_SLOW_READ_MAX_HZ);
-    const PLAIN_READ: u8 = 0x03;
-    /// Far longer than the QMI keeps the flash selected after a transfer.
-    const DESELECT_POLLS: u32 = 10_000;
     let divider = if pac::QMI.mem(0).rcmd().read().prefix() == PLAIN_READ {
         SLOW
     } else {
         FAST
     } as u8;
+    // As MicroPython's rp2 port.
+    let mut timing = pac::qmi::regs::Timing(0);
+    timing.set_cooldown(1);
+    timing.set_rxdelay(divider);
+    timing.set_clkdiv(divider);
+    write_flash_timing(timing);
+}
 
+/// Writes the flash window's timing. Runs from SRAM, so that no instruction
+/// fetch of this core is on the flash pins while it changes. The caller has
+/// interrupts off, and core 1 runs nothing from flash.
+#[unsafe(link_section = ".data.ram_func")]
+#[inline(never)]
+pub(crate) fn write_flash_timing(timing: pac::qmi::regs::Timing) {
+    /// Far longer than the QMI keeps the flash selected after a transfer.
+    const DESELECT_POLLS: u32 = 10_000;
     // As MicroPython's rp2 port: wait until the flash is deselected. `gpio(3)`
     // is GPIO_QSPI_SS_STATUS, offset 0x18: two USB PHY pins and SCLK come first
-    // on the RP2350. At the bound the timing is written all the same, because a
-    // raised clock with the old divider is certainly too fast for the flash.
+    // on the RP2350. At the bound the timing is written all the same: it is the
+    // one that suits the raised clock.
     let mut polls = DESELECT_POLLS;
     while polls > 0 && !pac::IO_QSPI.gpio(3).status().read().outtopad() {
         polls -= 1;
     }
-    pac::QMI.mem(0).timing().write(|w| {
-        w.set_cooldown(1);
-        w.set_rxdelay(divider);
-        w.set_clkdiv(divider);
-    });
+    pac::QMI.mem(0).timing().write_value(timing);
     // SAFETY: the start of the uncached flash window (RP2350 data sheet, address
     // map) is always mapped and readable. One read makes the timing take effect.
     unsafe {

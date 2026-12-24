@@ -4,9 +4,12 @@
 
 #![no_std]
 
+pub mod buttons;
 pub mod clock;
 pub mod config;
 pub mod core1;
+pub mod flash;
 pub mod log;
+pub mod panel;
 pub mod psram;
 pub mod reset;

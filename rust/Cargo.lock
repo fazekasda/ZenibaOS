@@ -1301,6 +1301,7 @@ dependencies = [
  "embassy-executor",
  "embassy-rp",
  "embassy-sync",
+ "embassy-time",
  "embassy-usb",
  "static_cell",
 ]
@@ -1325,6 +1326,8 @@ dependencies = [
  "cortex-m-rt",
  "embassy-executor",
  "embassy-rp",
+ "embassy-time",
+ "static_cell",
  "zeniba-board",
 ]
 
