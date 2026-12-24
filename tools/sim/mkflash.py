@@ -199,6 +199,36 @@ def public_volume(defs, apps, work):
     return data
 
 
+def write_atomic(path, data):
+    """Writes `data` to a temporary file and renames it to `path`. A symlink at
+    `path` is replaced, never written through."""
+    handle, temporary = tempfile.mkstemp(prefix=".mkflash-", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(handle, "wb") as f:
+            # mkstemp makes the file private; give it the usual permissions.
+            mask = os.umask(0)
+            os.umask(mask)
+            os.fchmod(f.fileno(), 0o666 & ~mask)
+            f.write(data)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def replace_firmware(uf2, flash, layout=DEFAULT_LAYOUT):
+    """Returns the bytes `flash` of a flash file with the firmware and recovery
+    partitions erased and written from the UF2. The volumes are unchanged."""
+    parts, defs = read_layout(layout)
+    if len(flash) != defs["ZF_FLASH_BYTES"]:
+        raise FlashError("the flash file has %d bytes, not %d" % (len(flash), defs["ZF_FLASH_BYTES"]))
+    image = bytearray(flash)
+    end = defs["ZF_PUBLIC_OFFSET"]  # apply_uf2 refuses blocks from here on
+    image[:end] = b"\xff" * end
+    apply_uf2(image, uf2, parts, defs)
+    return bytes(image)
+
+
 def build(uf2, out, apps=None, layout=DEFAULT_LAYOUT):
     """Writes the flash file `out`. Raises FlashError or OSError."""
     parts, defs = read_layout(layout)
@@ -207,18 +237,7 @@ def build(uf2, out, apps=None, layout=DEFAULT_LAYOUT):
     with tempfile.TemporaryDirectory(prefix="mkflash-") as work:
         offset = defs["ZF_PUBLIC_OFFSET"]
         image[offset:offset + defs["ZF_PUBLIC_BYTES"]] = public_volume(defs, apps, work)
-    handle, temporary = tempfile.mkstemp(prefix=".mkflash-", dir=os.path.dirname(os.path.abspath(out)))
-    try:
-        with os.fdopen(handle, "wb") as f:
-            # mkstemp makes the file private; give it the usual permissions.
-            mask = os.umask(0)
-            os.umask(mask)
-            os.fchmod(f.fileno(), 0o666 & ~mask)
-            f.write(image)
-        os.replace(temporary, out)
-    finally:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+    write_atomic(out, image)
 
 
 def main(argv=None):

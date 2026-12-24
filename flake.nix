@@ -288,6 +288,11 @@
         ctf-test-parse-arena = project.${system}.netnative.ctfArenaImage;
         # Task E05. The smoke check's runs outside the build.
         sim-smoke = project.${system}.simSmoke.app;
+        # Task E06. An emulated badge to work with; `nix run .#sim` starts it.
+        sim-run = import ./tools/sim/run.nix {
+          inherit (project.${system}) pkgs;
+          flake = self.outPath;
+        };
         # Every check, in the two groups CI builds and stores. See ci/default.nix.
         inherit
           (import ./ci {
@@ -300,6 +305,14 @@
           ci-images
           ci-host-tests
           ;
+      });
+      # `nix run` looks here first: `.#sim` runs a badge, and builds the emulator.
+      apps = perSystem (system: {
+        sim = {
+          type = "app";
+          program = nixpkgs.lib.getExe self.packages.${system}.sim-run;
+          meta.description = "An emulated Tufty 2350 (tools/sim)";
+        };
       });
       devShells = perSystem (system: {
         default = project.${system}.shell;

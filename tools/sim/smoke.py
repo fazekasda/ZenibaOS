@@ -453,19 +453,19 @@ def scrub(text):
     return re.sub(r"/nix/store/[0-9a-z]{32}-", "/nix/store/...-", text)
 
 
-def keep_folder(wanted):
-    """The folder for the flash file and the pictures, created if needed."""
+def keep_folder(wanted, who="sim-smoke", what="the folder to keep"):
+    """A folder that the emulator may write to, created if needed."""
     # The real path: the sandbox has no symlinks of the host.
     keep = os.path.realpath(wanted or tempfile.mkdtemp(prefix="smoke-"))
     home = os.path.realpath(os.path.expanduser("~"))
     if os.path.commonpath([keep, home]) == keep:
-        sys.exit("sim-smoke: cannot use %s as the folder to keep: the emulator could write to your home folder" % wanted)
+        sys.exit("%s: cannot use %s as %s: the emulator could write to your home folder" % (who, wanted, what))
     try:
         os.makedirs(keep, exist_ok=True)
     except OSError as e:
-        sys.exit("sim-smoke: cannot use %s as the folder to keep: %s" % (wanted, e.strerror))
+        sys.exit("%s: cannot use %s as %s: %s" % (who, wanted, what, e.strerror))
     if not os.access(keep, os.W_OK):
-        sys.exit("sim-smoke: cannot use %s as the folder to keep: it is not writable" % wanted)
+        sys.exit("%s: cannot use %s as %s: it is not writable" % (who, wanted, what))
     return keep
 
 
