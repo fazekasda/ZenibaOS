@@ -1,0 +1,287 @@
+# Rehearse the CTF on a badge
+
+Numbered steps for the maintainer, from a built image to a finished game. Each step says what to do, what you must see, what to write down and which gate it proves. A gate is a check that has not been passed yet. **Nothing of the present code has run on a badge.** An earlier image did, on 23 December 2026: [the hotspot start failed there](ctf-radio.md). Flash a badge only when you mean to, and keep a way back to V1 ([step 17](#17-go-back-to-v1)).
+
+For the hour before the event, use [the short checklist](ctf-event-hour.md).
+
+## The order, and the rule for the radio
+
+- Steps 1 to 7 keep the radio off. Do them anywhere.
+- Steps 8 to 16 may put the badge on the air. **Do them only in a permitted place**: a shielded box or a room away from other users, never at the congress.
+- **Nothing goes on the air at the venue before steps 8 and 9 have passed**, and the [venue rules](ctf.md#can-we-run-it-at-congress) and the NOC allow it. Read the rules again shortly before the event.
+- If a step fails, stop there. Write down what you saw and do not go on to a step that depends on it.
+
+## Equipment
+
+| Need | For |
+| --- | --- |
+| The badge, its cable, a computer with this repository | All steps |
+| A second Wi-Fi adapter with monitor mode | Step 9. The badge cannot show its own beacon rate. |
+| A spectrum analyzer or a calibrated receiver | Step 9. The badge cannot show its transmit power. |
+| An iPhone and an Android phone with mobile data | Steps 11, 13 and 16 |
+| A laptop with `curl`, `nc` and `dig` | Step 12 |
+| A web server for the four phone page files | Step 15 |
+
+Without the equipment of step 9 the gate stays open. A strength compared with another device is an estimate, not a measurement.
+
+## Record sheet
+
+Keep one file per rehearsal, outside the repository. Write the date, the badge's board name, the commit, the UF2 digest, phone models and system versions. **Do not write down the hotspot key, the PIN or anything from your own settings.** Screenshots of the join screen show the key.
+
+## Steps
+
+### 1. Build the image
+
+Do: [build](ctf-install.md#build) the image, the drive folder and V1.
+
+```sh
+git rev-parse HEAD
+nix build .#tufty2350-ctf -o ctf
+nix build .#ctf-drive -o ctf-drive
+nix build .#tufty2350-v1-candidate -o v1
+sha256sum ctf/*.uf2 v1/*.uf2
+```
+
+See: three builds without an error. The CTF UF2 of the documented image is `7ba66affac044ee1ce0de04474718bb969891bca3afa307d9c51b1d4deaa9873` ([figures](ctf-network.md#figures)). A commit that changes the firmware gives another digest.
+
+Write: the commit and both digests.
+
+Gate: none. This is the host build. CI runs the image audit.
+
+### 2. Flash and copy the apps
+
+Do: follow [Back up](ctf-install.md#back-up), [Flash](ctf-install.md#flash) and [Copy the apps](ctf-install.md#copy-the-apps). Check that `wifi.json` and `wifi.new` are renamed before you flash.
+
+See: the launcher. It lists **CTF Controls** and **Model Citizens**. **Settings**, **System** shows the image `ZenibaOS CTF` and a build that begins `bw-1.29.0-gc-zenibaos-ctf`.
+
+Write: the build line, and that the backup is complete.
+
+Gate: none.
+
+### 3. Put the settings on the drive
+
+Do: in **USB disk mode**, edit `apps/ctf/settings.json`. The drive holds the [hotspot example](ctf-hotspot.example.json), with all six rounds. Set `season` to `rehearsal-1`, so that the event season stays clean. For phone mode later, the file is the [phone example](ctf-phone.example.json) with your own `site`. Fields are in [the settings file](ctf-settings.md). Set your name in `apps/citizen/settings.json` ([citizen-app.md](citizen-app.md#settings)). Eject.
+
+See: the badge restarts.
+
+Write: season, mode, channel, SSID.
+
+Gate: none.
+
+### 4. Watch the USB log
+
+Do: connect the cable and keep this open on the computer through all later steps that have a cable:
+
+```sh
+nix shell nixpkgs#mpremote -c mpremote connect /dev/ttyACM0 repl --capture ctf-log.txt
+```
+
+The port name may differ. After a restart, start the command again.
+
+See: the badge's text lines. **Do not press Ctrl-C or Ctrl-D.** Ctrl-C stops the shell. With the hotspot up, the badge then ends the hotspot after 20 seconds and restarts.
+
+Write: nothing yet. Keep the file and look through it for personal data before you share it. It holds no key.
+
+Gate: none.
+
+### 5. First start, radio off
+
+Do: in the launcher press B on **CTF Controls**, which starts the worker. Press A. Do not choose **Start game**.
+
+See: Controls opens. Rows that are not ready come first with a reason. With good settings, `Settings`, `Changes`, `Scores`, `Mode` and `Rounds` are fine, and in hotspot mode `Radio` says `off`. `Rounds` says `6 of 6 can be played`. A message such as `The worker does not answer` must not stay.
+
+Write: how long the worker took to start and Controls to answer, and every row that is not fine.
+
+Gate: worker load time and Controls on a badge ([CTF07, CTF08](ctf-interfaces.md#tasks), [worker](ctf-worker.md#open-badge-evidence), [Controls](ctf-controls.md#open-badge-evidence)).
+
+### 6. Boot with Citizen and the CTF worker
+
+This is the boot that froze on 23 December 2026. The [cause and fix](threaded-vm.md#the-parsers-arena-native-images) are in the image. The fix is not confirmed on a badge.
+
+Do: **Settings**, **Boot apps**: `FG: citizen`, `WK: ctf`, save. Press RESET. Repeat at least ten times, and once after the battery and cable were both off.
+
+See: Citizen's name card each time, buttons react, and CTF Controls opens (launcher, A) with the worker answering. No freeze and no panic line in the log.
+
+Write: the number of boots, every freeze or restart with its log lines, and after a freeze the output of `_zeniba.last_panic()` on the next boot's console ([panic record](panic-recovery.md)). Reading it needs Ctrl-C, so do it with the hotspot off.
+
+Gate: [CTF30](ctf-interfaces.md#tasks). If the badge freezes, stop. Set both boot slots to `None` (hold C at start to reach recovery if needed).
+
+### 7. Play the badge rounds, radio off
+
+Do: in **CTF Controls**, **Change settings**, set **Mode** to `offline`, save, **Start game**. Then set the [PIN](ctf-install.md#set-the-pin). In Citizen press B, DOWN to **Capture the flag**, B, take a nickname and solve `lease`, `cache` and `route`. Press B on CTF Controls, then A, to stop.
+
+See: each round says `SOLVED` and the total grows by 10. The three live rounds show as not available. **Stop CTF** shows all four parts ended.
+
+Write: time to load and draw, anything unreadable, the points.
+
+Gate: Citizen on a badge ([CTF09, CTF10](ctf-citizen.md#what-still-needs-a-badge)). Set **Mode** back to `hotspot` and save before step 8.
+
+### 8. Radio bench run (permitted place only)
+
+Do: the whole [H02 run](ctf-radio.md#h02-the-bench-run), in one session with its capture running. Step 9 below is its part with separate equipment. It uses its own small worker in place of `apps/ctf`. Keep your settings file, and afterwards restore the folder from `ctf-drive` and your `settings.json`. Start from [retry on a badge](ctf-radio.md#retry-on-a-badge) if the start fails.
+
+See: `event=state mode=2 phase=2` and `event=up address=192.168.4.1 channel=9 max_clients=4`. No beacon before a start and none after each end.
+
+Write: all `access point:` lines, also of a start that worked, the `ms` of each call, `stack_peak` and `stack_fault`.
+
+Gate: H02, [CTF12](ctf-radio.md#the-list-of-ctf11) and [CTF26](ctf-radio.md#retry-on-a-badge). The station path gate H01 of the [network plan](network-implementation-plan.md) is separate. The game joins no network.
+
+### 9. Check the radio with separate equipment
+
+**Needs equipment the badge does not have.** Do: in the same session, H02 steps 3, 4, 6 and 13: capture every channel, and measure the power.
+
+See: channel 9 and 20 MHz only, beacons at 12 Mbit/s, no frame below 12 Mbit/s, beacon interval 102.4 ms, CCMP and PSK, at most 6 dBm. Also the channels that you may use at the venue.
+
+Write: the capture file (keep it out of Git, it holds other people's addresses), the measured power and the instrument.
+
+Gate: [CTF13](ctf-radio.md#radio-profile). Without the measurement the power is unknown and the venue gate is **not** passed.
+
+### 10. Start the game's hotspot
+
+Do: **CTF Controls**, **Start game**, A, check the name and channel in the question, UP.
+
+See: `Starting the hotspot. This can take 30 seconds.` and then the join screen: the Wi-Fi code. A goes to the page code, then to the name, key and address as text.
+
+Write: the seconds to the join screen, every `access point:` line, and whether the log has `rates, attempt 2`, `attempt 3` or `accepted, but rates(71)`.
+
+Gate: [CTF26](ctf-radio.md#retry-on-a-badge), [CTF19](ctf-interfaces.md#tasks).
+
+If it fails, Controls shows the reason. Find it here:
+
+| Screen or log line | Meaning | Do |
+| --- | --- | --- |
+| `the radio failed, the USB log says why` and `access point: the radio refused …` or `did not keep …` | The radio did not take a setting, or read it back wrong. Nothing went on the air. | Save the lines. Do not change the rates. |
+| `access point: on the air, … got …` | The rates were wrong once the network was up. It was switched off. A few beacons may have gone out. | Save the lines. Stop radio tests until it is explained. |
+| `access point: the check reached its time limit` or `out of time` | The radio answered too slowly | Save the lines, switch off and on, try once more |
+| `access point: the start failed at …` | A later part failed, named in the line | Save the line |
+| `the radio refused` | A radio call raised an error | Wait, start again |
+| `the network did not start` | The radio never reported the network as up | Start again, then restart the badge |
+| `the server did not start` | Port 80 or a UDP port could not be opened | Stop, start again |
+| `cannot read the pages` or `… is missing` | A file in `apps/ctf/www` is bad or gone | Copy the folder from `ctf-drive` again |
+| `the radio did not go down` | The radio was not shown to be off | B to Stop, or switch the badge off |
+| `hotspot not in this image` (row Mode) | This is not the CTF image | Flash `tufty2350-ctf` |
+| `the radio is busy` (row Mode) | Another transfer or Wi-Fi change | Try again in a moment |
+| `The hotspot went down.` | The network ended during the game | Stop, then start again |
+| After a restart: `core 0 stopped or a core faulted with the access point up` | A safety cut the radio's power | Save the whole log. A finding. |
+| `ZenibaOS: the radio was not shown to be off; rebooting` | As it says | A finding, save the log |
+
+Settings reasons and `cannot read the scores` are in [the worker's states](ctf-worker.md#states).
+
+The automated run [`ctfbench.py`](ctf-bench.md) checks the start, the network, the three phone rounds and every end with a laptop. It needs a season `bench-1` of its own. Run it after this step if you have the time.
+
+### 11. Join with two phones
+
+Do: the [phone test](ctf-bench.md#the-maintainers-test-with-phones), steps 1 to 10, on an iPhone and an Android phone at once, mobile data on.
+
+See: both join, keep the network although it has no internet, and load `http://192.168.4.1/`. Each takes a nickname that is not their name.
+
+Write: what each phone asks, whether it left the network, load time, and any failed step.
+
+Gate: [CTF14](ctf-web.md#what-needs-a-badge-and-real-phones), [CTF22](ctf-bench.md).
+
+### 12. Solve all six rounds
+
+Phones do the first three on the badge's page. Do them as a player and check that the answer goes by itself and says it is saved.
+
+| Round | Points | Lesson |
+| --- | --- | --- |
+| `lease` Lease Lost | 10 | tap four cards in order |
+| `cache` Yesterday's Address | 10 | choose the address at three deliveries |
+| `route` Wrong Platform | 10 | pick a desk for each parcel |
+
+For the other three, use the laptop in the badge's network, joined as a second player, or with the nickname of one phone after ending that session (step 14). The page shows the player's `SEED` for each round. Type the answer into the page.
+
+**`ranges`, Partial Delivery.** The page shows, on macOS and Linux (`curl.exe` on Windows):
+
+```sh
+curl -i -H "Range: bytes=0-511" http://192.168.4.1/ranges/SEED
+```
+
+To finish, ask for the next parts with `bytes=512-1023` and so on. Watch the `ETag`. Start again when it changes, or add `-H 'If-Match: "THE-ETAG"'` and get `412` when it has. `curl -I` shows the length. The answer is the 16 marks at the ends of the 16 lines.
+
+**`relay`, Relay Desk.**
+
+```sh
+echo "HELLO SEED" | nc -u -w 2 192.168.4.1 4210
+echo "AGAIN SEED 7" | nc -u -w 2 192.168.4.1 4210
+```
+
+The first brings 14 datagrams, such as `7/12 GKV`, with copies and out of order, and `END 12`. One number from 2 to 11 is missing. The second asks for it: replace `7`. The answer is the 12 texts in order. On Windows the page shows a PowerShell command.
+
+**`zones`, Split Jurisdiction.**
+
+```sh
+dig @192.168.4.1 -p 5300 _parcel._tcp.SEED.example SRV
+dig @192.168.4.1 -p 5301 _parcel._tcp.SEED.example SRV
+dig @192.168.4.1 -p 5300 _parcel._tcp.WORD-SEED.example SRV
+dig @192.168.4.1 -p 5300 desk-XXXX.WORD-SEED.example TXT
+curl http://192.168.4.1/zones/CODE
+```
+
+The page shows only the first command, with `nslookup` for Windows. A player finds the others in the replies: a referral to port 5301, a `CNAME`, two `SRV` records of which the lower number goes first, and a `TXT` record with `path=/zones/CODE`. The page text of the receipt is the answer.
+
+See: each solved round shows the flag and the new total. A wrong answer says so, and after three wrong ones there is a wait of 30 seconds. The leaderboard has both players.
+
+Write: every command that did not work on the laptop's system, the points, and a note on how hard each round was for a first-time player.
+
+Gate: live rounds on a badge ([CTF16, CTF25](ctf-interfaces.md#tasks)), [CTF14](ctf-web.md#what-needs-a-badge-and-real-phones). The commands `curl`, `dig` and `nc` were run against the worker on a computer, not against a badge.
+
+### 13. Leave a message and read it
+
+Do: [turn messages on](ctf-install.md#turn-messages-on), send one from a phone, [read it](ctf-install.md#read-messages) on the badge and delete it.
+
+See: the page says the badge has it. The name card shows an envelope. The inbox needs your PIN. C hides the text at once.
+
+Write: the time to open and to delete, and `stack_peak` after the unlock (needs Ctrl-C, radio off).
+
+Gate: [CTF23](ctf-interfaces.md#tasks), [CTF06, CTF10](ctf-citizen.md#what-still-needs-a-badge).
+
+### 14. The host's controls
+
+With two players in the game, on CTF Controls:
+
+1. **New players**: A pauses. A third player must not get in. A resumes.
+2. **End** one player, confirm with UP. After a reload, their page offers to join again. Their points stay. They join again with the same nickname and see them.
+3. **Messages**: pause and resume.
+4. B, then A: **Stop CTF**. See all four parts ended, and the network gone from both phones. Write any part that is not verified.
+5. Press HOME, B and A on CTF Controls. **Reset season** on the first screen, then UP three times. See `Season rehearsal-1 has no scores now.`
+
+Write: what each showed, and the time from Stop to the network gone.
+
+Gate: [Controls](ctf-controls.md#open-badge-evidence), [CTF08](ctf-interfaces.md#tasks).
+
+### 15. Restart in the middle of a game, then phone mode
+
+**Restart.** Start a game, solve a round, note the points, press RESET. See: no network after the restart, nothing starts by itself, scores stay. Start the game again, with B and A on CTF Controls if no worker runs. The key is new, so each phone forgets the old network and joins with the new code. The player joins with the same nickname and sees the points. Sessions and unsaved answers are gone. Write the recovery time.
+
+**Phone mode** uses no radio. Host `index.html`, `rounds.js`, `page.js` and `style.css` from `apps/ctf/www` at an `https://` address that ends in `/` ([hosting](ctf-page.md#hosting)). Put that address into `site` over USB, or use the [phone example](ctf-phone.example.json). Set **Mode** to `phone`, save, **Start game**. In Citizen: B, **Capture the flag**, the player's name, a round. Scan the code with a phone, solve it there, press B on the badge and enter the six buttons. This is the award with a scan.
+
+See: Controls shows the site address. Citizen shows a QR code with the site and `#lease.SEED`. The phone page shows the six buttons, the badge says `SOLVED`, and the leaderboard has the points. The three live rounds are not available. A code from another round or seed gives nothing. With the placeholder site, **Start game** is refused and Controls says that phone mode needs a real site address.
+
+Write: the site, the two phones, whether the code scans from the panel, and whether 15 seconds between presses are enough.
+
+Gate: [CTF29](ctf-interfaces.md#tasks), [phone page](ctf-page.md#what-needs-a-real-phone).
+
+### 16. One hour: battery and heat
+
+Do: charge the badge. Unplug the cable. Start a hotspot game. Keep two phones connected and play now and then, with Citizen in front. Every 10 minutes read **Settings**, **Power** and feel the case, or measure it with a contact thermometer.
+
+See: the hotspot and both phones stay. The badge answers. The Power page reads millivolts and a rough percentage, which are not a runtime estimate. There is no temperature reading in ZenibaOS.
+
+Write: start and end values, the surface temperature, the minute of any stop, and the screen settings used.
+
+Gate: battery drain and heat ([exit criteria](ctf.md#implementation-order-and-exit-criteria)). The radio's safety cuts do not measure either.
+
+### 17. Go back to V1
+
+Do: set both **Boot apps** slots to `None` first. **V1 still has the boot fault of step 6**, so a CTF worker and Citizen at boot can freeze it. Then follow [Go back to V1](ctf-install.md#go-back-to-v1).
+
+See: V1 starts, your files are there, saved networks work after the renaming. **Format settings volume** is not needed.
+
+Write: the V1 digest, and that files and networks are back.
+
+Gate: the way back ([what changing images keeps](ctf-install.md#what-changing-images-keeps)). Also check that flashing the CTF image again shows the scores and the PIN.
+
+## After the rehearsal
+
+List the gates that passed, failed or were not run, one line each. A gate that was not run stays open. Put the results for others under `docs/evidence/`, without the key, PIN, addresses of other people's devices or your own settings.

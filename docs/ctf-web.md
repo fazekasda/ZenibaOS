@@ -180,9 +180,9 @@ The firmware's HTTP server takes up to 64 KiB and holds 2 KiB of each body until
 
 The page draws the `sub` of a message and keeps it until the badge says that it has the message. Then it empties the form. If the text is changed before that, it is another message with another `sub`. What is typed stays when the view changes, and a reload forgets it.
 
-After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. A round opened from a picture on the badge's screen belongs to the player there. The page then shows the six buttons to press, as the static site does.
+After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. For a round that is not the phone's own, the page shows the six buttons to press, as the static site does.
 
-A practice round exists in this copy only as an address, for example `http://192.168.4.1/#lease.0000000b`.
+A practice round exists in this copy only as an address, for example `http://192.168.4.1/#lease.0000000b`. In a hotspot game Citizen shows no round, so a phone gets its rounds from its own list on the page.
 
 ## Tests
 

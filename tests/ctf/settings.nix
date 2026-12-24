@@ -14,6 +14,8 @@ pkgs.runCommand "ctf-settings-tests"
         ./test_settings.py
         ../../apps/ctf/settings.py
         ../../docs/ctf-settings.example.json
+        ../../docs/ctf-hotspot.example.json
+        ../../docs/ctf-phone.example.json
       ];
     };
     nativeBuildInputs = [ pkgs.python3 ];
