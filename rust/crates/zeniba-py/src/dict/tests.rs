@@ -244,3 +244,99 @@ fn keys_that_python_compares() {
     assert_eq!(changed, Probe::Changed);
     assert!(calls < 20);
 }
+
+/// A dictionary of `int(n)` to `int(n)` that is in the middle of a rebuild,
+/// and its number of keys.
+fn rebuilding(heap: &mut Heap<'_>) -> (Value, usize) {
+    let dict = new_dict(heap).unwrap();
+    let mut n = 0;
+    while n < 1000 {
+        assert!(set_step(heap, dict, int(n), int(n)).unwrap());
+        n += 1;
+    }
+    while set_step(heap, dict, int(n), int(n)).unwrap() {
+        n += 1;
+    }
+    assert_ne!(field(heap, dict, PHASE), Ok(IDLE));
+    (dict, n)
+}
+
+#[test]
+fn reads_delete_and_clear_during_a_rebuild() {
+    let mut words = std::vec![0; 64 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let (dict, n) = rebuilding(&mut heap);
+    assert_eq!(get(&heap, dict, int(7)), Ok(Some(int(7))));
+    assert_eq!(get(&heap, dict, int(n)), Ok(None));
+    assert_eq!(contents(&heap, dict).len(), n);
+    assert_eq!(delete(&mut heap, dict, int(7)), Ok(true));
+    assert_eq!(field(&heap, dict, PHASE), Ok(IDLE));
+    assert_eq!(get(&heap, dict, int(7)), Ok(None));
+    assert_eq!(len(&heap, dict), Ok(n - 1));
+
+    let (dict, _) = rebuilding(&mut heap);
+    clear(&mut heap, dict).unwrap();
+    assert_eq!(field(&heap, dict, PHASE), Ok(IDLE));
+    assert_eq!(len(&heap, dict), Ok(0));
+    assert!(contents(&heap, dict).is_empty());
+    set(&mut heap, dict, int(1), int(2)).unwrap();
+    assert_eq!(get(&heap, dict, int(1)), Ok(Some(int(2))));
+}
+
+#[test]
+fn a_search_that_starts_during_a_rebuild() {
+    let mut words = std::vec![0; 64 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let (dict, n) = rebuilding(&mut heap);
+    let key = int(7);
+    let hash = direct_hash(&heap, key).unwrap().unwrap();
+    let Probe::Found(entry) = search(&mut heap, dict, key, hash, |_, _| false) else {
+        panic!("the key is stored");
+    };
+    assert_eq!(field(&heap, dict, PHASE), Ok(IDLE));
+    assert_eq!(entry_at(&heap, dict, entry), Ok((key, key)));
+    assert_eq!(len(&heap, dict), Ok(n));
+}
+
+#[test]
+fn a_store_succeeds_after_no_space_and_a_collection() {
+    let mut words = [0; 1400];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    // Garbage that only a collection gets back.
+    let held = heap.alloc(Kind::Raw, 600).unwrap();
+    let mut n = 0;
+    loop {
+        match set_step(&mut heap, dict, int(n), int(n)) {
+            Ok(true) => n += 1,
+            Ok(false) => {}
+            Err(fault) => {
+                assert_eq!(fault, Fault::NoSpace);
+                break;
+            }
+        }
+    }
+    collect(&mut heap, &[dict]);
+    assert_eq!(heap.kind(held), Err(Fault::Corrupt));
+    while !set_step(&mut heap, dict, int(n), int(n)).unwrap() {}
+    assert_eq!(len(&heap, dict), Ok(n + 1));
+    for m in 0..=n {
+        assert_eq!(get(&heap, dict, int(m)), Ok(Some(int(m))));
+    }
+}
+
+#[test]
+fn a_dictionary_keeps_its_keys_and_values_alive() {
+    let mut words = [0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    let key = new_str(&mut heap, b"key").unwrap().unwrap();
+    let value = new_str(&mut heap, b"value").unwrap().unwrap();
+    set(&mut heap, dict, key, value).unwrap();
+    let garbage = new_str(&mut heap, b"garbage").unwrap().unwrap();
+    collect(&mut heap, &[dict]);
+    assert_eq!(heap.kind(garbage), Err(Fault::Corrupt));
+    assert_eq!(heap.bytes(key), Ok(&b"key"[..]));
+    assert_eq!(heap.bytes(value), Ok(&b"value"[..]));
+    assert_eq!(get(&heap, dict, key), Ok(Some(value)));
+}

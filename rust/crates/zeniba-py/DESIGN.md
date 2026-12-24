@@ -71,6 +71,8 @@ A step returns `Result<_, Fault>`. `Fault` is `NoSpace`, or `Raise` with the exc
 
 A name is a static name (an immediate) or a block of kind `STR` with the flag "interned". Interning looks in the static table first and then in the arena's table, so equal names are always the same `Value`, and comparing names is one comparison. Text that is not UTF-8 is refused.
 
+Names whose hashes are equal make loading quadratic in their number, which the arena limits.
+
 The static names are declared once, in `names/mod.rs`, and are found by binary search in an order made at compile time. The first ones have MicroPython's numbers, because `.mpy` files refer to them by number, and a compile-time check guards their number and order. Our own names follow them.
 
 The arena's table is a raw block, so the collector does not trace it. At `Marked` the owner calls `Names::sweep_step` until it is done, which drops the names that nothing refers to. Growing the table is one step, in proportion to the number of names.

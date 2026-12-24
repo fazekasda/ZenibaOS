@@ -232,6 +232,18 @@ static_names! {
     }
 }
 
+/// The largest static number that a `.mpy` file may use. Numbers above it are
+/// our own names, which have no fixed order.
+pub const MPY_NAME_MAX: u32 = MPY_COUNT as u32;
+
+/// The static name with a number from a `.mpy` file, 1 to [`MPY_NAME_MAX`].
+pub fn mpy_name(id: u32) -> Option<Value> {
+    if id == 0 || id > MPY_NAME_MAX {
+        return None;
+    }
+    Value::static_name(id)
+}
+
 /// The number of names, and one more than the largest number.
 const NAME_COUNT: usize = TEXTS.len();
 
