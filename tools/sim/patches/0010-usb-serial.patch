@@ -9,19 +9,19 @@ write waits for the host, which stops virtual time, and input is taken at
 USB polling time only as fast as the endpoint takes it. A stop signal of
 -stop-on-signal ends such a wait, so that flash is still written.
 ---
- cmd/rp2350sim/main.go               |  28 ++++
- internal/devices/usbserial.go       | 180 +++++++++++++++++++++++
- internal/devices/usbserial_test.go  | 218 ++++++++++++++++++++++++++++
+ cmd/rp2350sim/main.go               |  33 ++++
+ internal/devices/usbserial.go       | 180 +++++++++++++++++++++
+ internal/devices/usbserial_test.go  | 234 ++++++++++++++++++++++++++++
  internal/rp2350/chip.go             |   9 ++
  internal/rp2350/usb.go              |  26 ++++
- internal/rp2350/usb_console_test.go | 152 +++++++++++++++++++
- 6 files changed, 613 insertions(+)
+ internal/rp2350/usb_console_test.go | 174 +++++++++++++++++++++
+ 6 files changed, 656 insertions(+)
  create mode 100644 internal/devices/usbserial.go
  create mode 100644 internal/devices/usbserial_test.go
  create mode 100644 internal/rp2350/usb_console_test.go
 
 diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
-index ed5913b..f23e1a3 100644
+index ed5913b..0076929 100644
 --- a/cmd/rp2350sim/main.go
 +++ b/cmd/rp2350sim/main.go
 @@ -326,6 +326,7 @@ func main() {
@@ -32,7 +32,7 @@ index ed5913b..f23e1a3 100644
  		usbHID       = flag.Bool("usb-hid", false, "log decoded USB HID reports (keyboard, mouse, gamepad)")
  		hidOut       = flag.String("hid-out", "", "send one host-to-device HID report after enumeration (hex)")
  		midiUART     = flag.Int("midi-uart", -1, "tap this UART (0/1) as 31250-baud MIDI")
-@@ -1666,6 +1667,30 @@ func main() {
+@@ -1666,6 +1667,29 @@ func main() {
  			}
  		}()
  	}
@@ -48,7 +48,6 @@ index ed5913b..f23e1a3 100644
 +			exit(2)
 +		}
 +		usbSerial = us
-+		us.Abort = stopSignal.Load
 +		defer us.Close()
 +		c.SetUSBCDC(func(b []byte) {
 +			expects.console(b)
@@ -63,7 +62,20 @@ index ed5913b..f23e1a3 100644
  	wanted := map[int]bool{}
  	for s := range strings.SplitSeq(*tracePins, ",") {
  		n, err := strconv.Atoi(strings.TrimSpace(s))
-@@ -2178,6 +2203,9 @@ func main() {
+@@ -2134,6 +2158,12 @@ func main() {
+ 		}
+ 	}
+ 	start := time.Now()
++	if usbSerial != nil {
++		// A write that waits for the client must not outlast the run.
++		usbSerial.Abort = func() bool {
++			return stopSignal.Load() || *wallLimit > 0 && time.Since(start) > *wallLimit
++		}
++	}
+ 	timedOut := false
+ 	view := pngView{path: *lcdPNG}
+ 	if *sampleN == 0 {
+@@ -2178,6 +2208,9 @@ func main() {
  				timedOut = true
  				break
  			}
@@ -261,10 +273,10 @@ index 0000000..dd2bda3
 +}
 diff --git a/internal/devices/usbserial_test.go b/internal/devices/usbserial_test.go
 new file mode 100644
-index 0000000..3c14c64
+index 0000000..cd70395
 --- /dev/null
 +++ b/internal/devices/usbserial_test.go
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,234 @@
 +package devices
 +
 +import (
@@ -376,6 +388,22 @@ index 0000000..3c14c64
 +	s.Console(false)
 +	s.Console(true)
 +	hostSend(t, host, []byte("Dstale"))
++	hostSend(t, host, []byte{'A', 2})
++	hostSend(t, host, []byte("Dnew"))
++	if got := take(t, s, 3); string(got) != "new" {
++		t.Fatalf("input after the reset = %q", got)
++	}
++}
++
++// What the badge had not taken yet dies with the boot it was for.
++func TestUSBSerialResetDropsPendingInput(t *testing.T) {
++	s, host := usbSerialPair(t, io.Discard)
++	s.Console(true)
++	hostSend(t, host, []byte{'A', 1})
++	hostSend(t, host, append([]byte{'D'}, bytes.Repeat([]byte{'o'}, 200)...))
++	take(t, s, 64)
++	s.Console(false)
++	s.Console(true)
 +	hostSend(t, host, []byte{'A', 2})
 +	hostSend(t, host, []byte("Dnew"))
 +	if got := take(t, s, 3); string(got) != "new" {
@@ -577,10 +605,10 @@ index 77e1a3b..5689fc1 100644
  	}
 diff --git a/internal/rp2350/usb_console_test.go b/internal/rp2350/usb_console_test.go
 new file mode 100644
-index 0000000..228ebac
+index 0000000..59d4e35
 --- /dev/null
 +++ b/internal/rp2350/usb_console_test.go
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,174 @@
 +package rp2350
 +
 +import (
@@ -598,6 +626,8 @@ index 0000000..228ebac
 +	ep0   ep0Fixture
 +	armed bool
 +	data1 bool
++	// outDelay is how long the firmware takes to arm OUT again, in ticks.
++	outDelay, outAt uint64
 +	in    []byte // still to send to the host
 +	out   []byte // received from the host
 +	ticks atomic.Uint64
@@ -636,8 +666,9 @@ index 0000000..228ebac
 +	if f.armed && half&usbBufFull != 0 {
 +		f.out = append(f.out, u.readBytes(usbBufDataOff(2, false), int(half&usbBufLen))...)
 +		f.armed = false
++		f.outAt = f.ticks.Load() + f.outDelay
 +	}
-+	if !f.armed {
++	if !f.armed && f.ticks.Load() >= f.outAt {
 +		u.setWord(usbBufCtrlOffOut(2), usbBufAvail)
 +		f.armed = true
 +	}
@@ -698,6 +729,25 @@ index 0000000..228ebac
 +	}
 +	if f.c.Cycles > 20_000_000 {
 +		t.Fatalf("64 KiB took %d cycles", f.c.Cycles)
++	}
++}
++
++// Input is taken only when the endpoint can take it, or it would be lost.
++func TestUSBCDCOutWaitsForTheEndpoint(t *testing.T) {
++	f := newCDCFirmware()
++	f.outDelay = 1000 // many host polls
++	want := pattern(4 << 10)
++	rest := want
++	f.c.SetUSBCDCOut(func() []byte {
++		n := min(len(rest), 64)
++		chunk := rest[:n]
++		rest = rest[n:]
++		return chunk
++	})
++	f.runUntil(t, "input", func() bool { return len(rest) == 0 })
++	f.c.Run(1_000_000)
++	if !bytes.Equal(f.out, want) {
++		t.Fatalf("got %d of %d bytes", len(f.out), len(want))
 +	}
 +}
 +
