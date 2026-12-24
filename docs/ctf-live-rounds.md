@@ -33,14 +33,20 @@ Both parts are in `tufty2350-ctf`. V1 and `tufty2350-netnative` stay byte-identi
 
 | Call | Result |
 | --- | --- |
-| `znet.udp_listen(port)` | An `Endpoint` on the access point's address. Only the holder of the radio claim, while the access point is up, or `OSError(EPERM)` or `OSError(ENODEV)`. `OSError(EADDRINUSE)` for a port in use, `OSError(ENOMEM)` with no free place, `ValueError` for a port outside of 1024 to 65535. At most 3 at once. |
+| `znet.udp_listen(port)` | An `Endpoint` on the access point's address. Only the holder of the radio claim, while the access point is up, or `OSError(EPERM)` or `OSError(ENODEV)`. `OSError(EADDRINUSE)` for a port in use, `OSError(ENOMEM)` with no free place, `ValueError` for a port outside of 1024 to 65535. `OSError(EIO)` if the badge could not do it now, see below. At most 3 at once. |
 | `Endpoint.recvfrom()` | `(data, (address, port))` with `bytes`, `str` and `int`, or `None` if nothing waits. A datagram of more than 512 bytes is dropped and never cut. |
-| `Endpoint.sendto(data, to)` | `True` if the network took it, `False` if there is no room now. At most 512 bytes, or `ValueError`. `to` is an address inside the access point's network, or `OSError(EINVAL)`. No broadcast and no multicast. |
+| `Endpoint.sendto(data, to)` | `True` if the badge took it for sending, `False` if there is no room now. At most 512 bytes, or `ValueError`. `to` is `(address, port)` with an address inside the access point's network, not the badge's own, and a port of 1 to 65535, or `OSError(EINVAL)`. No broadcast and no multicast. |
 | `Endpoint.port`, `Endpoint.closed`, `Endpoint.close()` | A second `close()` does nothing. |
 
-A datagram that arrives signals the owner's `znet.watch()`. `znet.events()` can then be empty. Each endpoint keeps two datagrams and drops the next ones.
+A datagram that arrives signals the owner's `znet.watch()`, and so does a `recvfrom()` that leaves one waiting. `znet.events()` can then be empty. Each endpoint keeps two datagrams and drops the next ones.
 
-An endpoint ends with its instance however that ends, with the access point, on sleep, USB disk mode and soft reset. After that every call but `close()` and `closed` raises `OSError(EBADF)`. Calls come from core 1. lwIP runs on core 0 only.
+`sendto()` cannot wait for core 0, so the badge queues up to four datagrams for all endpoints and sends them in its next step. An address that answers no ARP request within 500 ms gets nothing. [ctf-radio.md](ctf-radio.md#udp-endpoints) has the details.
+
+An endpoint ends with its instance however that ends, with the access point, on sleep, USB disk mode and soft reset. After that `recvfrom()`, `sendto()` and `port` raise `OSError(EBADF)`, and `closed` is true. The same holds after `close()`. Calls come from core 1. lwIP runs on core 0 only.
+
+`udp_listen()` raises `OSError(EIO)` when core 0 does not take the call within 200 ms, for example while it writes flash, when the network service stops during the call, or when lwIP refuses the address. Nothing is left behind. On this `EIO` the round stays closed and the worker tries again at its next ticks, at most as often as a start of the hotspot is retried. After that, and for any other error, the start ends as it does when the web server fails.
+
+`True` from `sendto()` is not a delivery. `close()` sends what was queued before it, in the next step of core 0. A datagram that then still waits for an ARP answer or for memory is dropped. So is one that lwIP has no memory for during 500 ms.
 
 The attribute `znet.udp_listen` tells the worker that the image has the live rounds. Both firmware parts are in the image or neither is.
 
@@ -122,7 +128,7 @@ A standard DNS client can take every step. Replies are at most 512 bytes and nev
 ## Worker and page (CTF25)
 
 - The rounds of a session are made at the first request that needs them and dropped with the session. The secret belongs to the session.
-- The worker opens the three ports as the last step of the start, after the web server. A port that cannot be opened ends the start as a failed web server does.
+- The worker opens the three ports as the last step of the start, after the web server. A port that cannot be opened ends the start as a failed web server does, after the retries for `EIO` that [Datagrams](#datagrams-ctf16) describes.
 - One callback of the worker handles at most 4 datagrams and then lets the web server go on.
 - The three rounds are playable when the mode is `hotspot` and the image has `znet.udp_listen`. Otherwise they are listed as not available, as before.
 - `GET /api/me` lists them with their seed like the phone rounds. The page shows the task, the address, one example command for macOS, Linux and Windows, the hint, a field for the answer and, after the award, the lesson. The page's texts and those of the modules are the same, and a test compares them.

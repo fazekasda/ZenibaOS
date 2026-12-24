@@ -894,6 +894,16 @@ CMAKE
     for p in ${./patches/ctf12-service-radio.patch} ${./patches/ctf12-runtime-radio.patch}; do
       patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
     done
+    # CTF16: UDP on that access point, znet.udp_listen().
+    cp ${./ctf/znet_ctf_udp.c} "$out/runtime/znet_ctf_udp.c"
+    cp ${./ctf/znet_ctf_udp.h} "$out/runtime/znet_ctf_udp.h"
+    for p in ${./patches/ctf16-service-udp.patch} ${./patches/ctf16-runtime-udp.patch}; do
+      patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
+    done
+    test "$(grep -c '^ *znu_owner_stopped(cmd->slot, ' "$out/runtime/zeniba_runtime.c")" -eq 2
+    for call in 'znu_start();' 'znu_stop();' 'znu_step(now);' 'znu_interface(epoch, address);'; do
+      sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -xF "$call" > /dev/null
+    done
     # Every caller duty that znet_radio_lifecycle.h lists has its call.
     for call in 'znrc_start(&radio_port);' 'znrc_stop();' 'znrc_step();'; do
       test "$(sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -cxF "$call")" -eq 1
@@ -936,6 +946,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/znet_saved_join.c
     ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_radio.c
     ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_udp.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ap.c
 )
 target_include_directories(usermod_zeniba INTERFACE ''${MICROPY_DIR}/shared/netutils)
@@ -3718,6 +3729,7 @@ PYDUP
         ./stack/zeniba_stack_guard.h
         ./patches/ctf11-service-http.patch
         ./patches/ctf12-service-radio.patch
+        ./patches/ctf16-service-udp.patch
         ./patches/ctf12-cyw43-ap.patch
         ./patches/ctf12-network-cyw43.patch
         ./patches/n50-ap-dhcp-server.patch
@@ -3753,8 +3765,8 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qE '^ctf radio: ok \(383 scenarios, ' test-log
-      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 37
+      grep -qE '^ctf radio: ok \(408 scenarios, ' test-log
+      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 50
       grep -qx 'ctf radio mutants: ok' test-log
       mkdir "$out"
       cp test-log "$out/"

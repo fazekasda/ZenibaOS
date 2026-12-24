@@ -423,6 +423,35 @@ image's copies only:
 `ap.py` checks in the linked image that only the radio runtime starts a DHCP
 server and that nothing else binds port 67.
 
+## UDP endpoints
+
+`znet.udp_listen(port)` (CTF16) gives the holder of the claim a UDP endpoint on
+192.168.4.1. The calls and their errors are those of
+[ctf-live-rounds.md](ctf-live-rounds.md#datagrams-ctf16). The code is
+`experiment/netnative/ctf/znet_ctf_udp.c`, and two `ctf16-*.patch` files connect it to the
+network service, the supervisor and the `znet` module. No other image has it.
+
+- **Cores.** lwIP's callback on core 0 copies a datagram into the endpoint's ring of two
+  and frees the buffer at once, so an endpoint never holds a buffer of the receive pool.
+  `recvfrom()` copies it out. `sendto()` puts the datagram into a queue of four, and the
+  next step of core 0 sends what was queued before it began, so a guest that sends without
+  end does not keep core 0 there. So `True` means that the badge took it, not that it left.
+  The guest's heap is in PSRAM, so no copy from or to it happens under the port lock.
+- **Signals.** Each queued datagram signals the owner's watch, and so does a `recvfrom()`
+  that leaves one behind. A dropped datagram signals nothing, so a flood cannot make more
+  signals than the worker reads datagrams.
+- **ARP.** A datagram for an address that ARP does not know waits in the queue, not in
+  lwIP, and is dropped after 500 ms, the oldest already after 100 ms while the queue is
+  full of such. So replies to made up addresses hold no lwIP heap.
+- **Memory of lwIP.** A datagram that lwIP has no memory for is tried again in each step
+  and dropped after 500 ms.
+- **Ends.** `close()` and the finaliser send what was queued before them, in the next step,
+  and then free the port. A datagram that waits for ARP or memory then is dropped. Every
+  other end drops the queue: the instance's, the claim's, the access point's, a new
+  interface epoch and the stop of the service.
+- **Memory.** About 5.3 KB of static SRAM for the rings and the queue, and three more UDP
+  PCBs (`MEMP_NUM_UDP_PCB` 5 to 8).
+
 ## Memory of the network
 
 `experiment/netnative/ctf/znet_ctf_lwip.h` sets lwIP's memory for this image alone. The
@@ -436,6 +465,10 @@ the badge's, so the badge has a little more left.
 | Segments | 32 | 48 | |
 | lwIP heap | 8,000 B | 12,000 B | |
 | Together | | | 24,484 B |
+
+CTF16 adds three UDP PCBs on top, for 8. The heap stays at 12,000 bytes: an endpoint
+keeps nothing in it between two steps. A datagram that finds no room is sent in a later
+step.
 
 What the test measures:
 
@@ -726,7 +759,7 @@ It stays with the general network image.
 
 | Check | What it shows |
 | --- | --- |
-| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 383 scenarios, and 37 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
+| `netnative-ctf-radio-tests` | The network service, the radio runtime, the Rust rules, the HTTP server, lwIP, the DHCP server and the CYW43 driver, with the patches of the image, on a model of the radio chip with phones: 408 scenarios, and 50 planted defects that they catch. Among them are each radio command refused, lost or never answered, each setting that reads back wrong, every end in every state, and the timer. The model refuses any access without power, on the wrong core or without the driver's lock, and any access point without WPA2 or outside of the radio profile. |
 | `tufty2350-ctf` | `ap.py` on the image, the fault vector and its handler included, and on three others for none of its access point. Two images that it must reject: a frame of 4,000 bytes in the DHCP server, and a call through an unknown pointer. |
 | `netnative-radio-runtime-tests`, `-lifecycle-tests`, `-service-tests`, `-admission-tests`, `-board-tests` | The parts of the runtime by themselves, with their planted defects |
 
