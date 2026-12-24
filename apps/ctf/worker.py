@@ -192,7 +192,7 @@ class Worker:
         out = {"v": 1, "state": self.state, "why": self.why, "mode": s and s.mode, "season": s and s.season,
                "open": self.open, "rev": self.rev, "players": players}
         # Only there, so that every other reply stays as it was.
-        if s is not None and [1 for id, points in s.rules() if id in live.LIVE and self.playable(id)]:
+        if self.web.up and [1 for id, points in s.rules() if id in live.LIVE and self.playable(id)]:
             out["live"] = True
         return out
 

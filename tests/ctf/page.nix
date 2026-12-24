@@ -38,6 +38,7 @@ let
               ./fake_znet.py
               ./page_mutants.py
               ./test_badge_page.py
+              ./badge_mutants.py
               ./test_live_clients.py
               ./test_page.py
               ./vectors.json
@@ -89,6 +90,7 @@ let
         run python3 tests/ctf/test_page.py
         run python3 tests/ctf/page_mutants.py
         run python3 tests/ctf/test_badge_page.py
+        run python3 tests/ctf/badge_mutants.py
         run python3 tests/ctf/test_live_clients.py
         cat "$log"
       '';

@@ -37,6 +37,9 @@ def launch(slot, gen, app):
         worker().live._ticks = z._ticks_ms
         worker().web.print = lambda *args, **kw: t.printed.append(" ".join([str(a) for a in args]))
         worker().live.print = worker().web.print
+        app = worker()  # of this boot
+        if type(N[0]) is fake_znet.Net:
+            N[0].held = lambda: [item.req for item in app.W.web.items]
     return r
 
 
@@ -784,7 +787,7 @@ def case_full():
     check(len(worker().W.web.items) == 5 and not [c for c in qs if c.closed], "five wait for the store")
     fake_znet.PLACES = 7
     c = ended(sh, asks(sh, client("/api/board")), 1000)
-    check(c.closed and c.status is None, "a request over the limit is closed (%r)" % (c.status,))
+    check(c.closed and c.status is None and c not in N[0].dropped, "a request over the limit is closed (%r)" % (c.status,))
     fake_znet.PLACES = 5
     for q in qs:
         q.leave()

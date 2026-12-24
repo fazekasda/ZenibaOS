@@ -86,9 +86,9 @@ The start and the stop of the network are jobs like those of the store. A step t
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 30,925 bytes, limit 65,536 |
+| `worker.py` | 30,923 bytes, limit 65,536 |
 | `web.py` | 23,996 bytes, limit 65,536 |
-| `live.py` | 8,417 bytes, limit 65,536 |
+| `live.py` | 8,607 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 95,000 bytes |
 | A full season of 64 players, two sessions and all their phone rounds | 51,000 bytes |
@@ -107,7 +107,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 - [`test_worker.py`](../tests/ctf/test_worker.py) runs the worker under the real shell with the real store on the fake flash. Two players play at once. It covers every request and verb in every state, each error of the store at each point, a changed or damaged settings file, lost and doubled events, clients that vanish, USB disk mode, malformed requests and the size of every reply. The players share one client, because the badge has one foreground.
 - [`test_web.py`](../tests/ctf/test_web.py) does the same for the hotspot mode, see [there](ctf-web.md#tests).
 - [`test_worker_memory.py`](../tests/ctf/test_worker_memory.py) plays a whole game again and again. The worker's calls find a heap with only a few bytes free, from none up to where nothing fails any more: first requests and events, then the events alone. The replies must be those of a game without shortage, there must be one game, and the state after a `busy` must be the state before it.
-- [`test_live_memory.py`](../tests/ctf/test_live_memory.py) does the same for the live rounds: datagrams, routes, the stream and an answer with 0 to 40 KiB free. With memory again everything has to work.
+- [`test_live_memory.py`](../tests/ctf/test_live_memory.py) does the same for the live rounds. It first makes the calls on the path of a datagram and of a request fail one at a time, and says what has to hold after each, then plays datagrams, routes, the stream and an answer with 0 to 40 KiB free. [`live_memory_mutants.py`](../tests/ctf/live_memory_mutants.py) plants its defects.
 - [`test_worker_mutants.py`](../tests/ctf/test_worker_mutants.py) and [`worker_memory_mutants.py`](../tests/ctf/worker_memory_mutants.py) plant one defect at a time and require the tests to fail for its reason.
 
 ## Open badge evidence

@@ -139,6 +139,7 @@ class Badge:
         import worker
 
         self.worker = worker
+        self.net.held = lambda: [item.req for item in worker.W.web.items]
         worker.start((1, 1))
         worker.on_event((1, 1), worker.EV_STORE, 0)
         badge = self
