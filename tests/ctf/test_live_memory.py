@@ -455,6 +455,8 @@ part = fresh()
 part.ends[1].takes = False
 part.send(1, b"one", TO, NOW[0])
 part.send(1, b"two", TO, NOW[0])
+part.flush(NOW[0])
+assert len(part.waiting) == 2, "a flush that sends nothing keeps both replies"
 part.ends[1].takes = True
 part.flush(NOW[0])
 assert part.ends[1].sent == [b"one", b"two"] and not part.waiting, "both replies are sent, in order"
