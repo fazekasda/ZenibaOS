@@ -134,11 +134,12 @@ class Badge:
         ipc.reply = lambda rid, value: self.replies.__setitem__(rid, value) or True
         self.net = fake_znet.Net(lambda act: (1, lambda: self.soon.append(act)))
         sys.modules.update({"_zeniba": zeniba, "zeniba_ipc": ipc, "zeniba_ctfstore": self.store, "znet": self.net})
-        for name in ("worker", "web"):
+        for name in ("worker", "web", "live"):
             sys.modules.pop(name, None)
         import worker
 
         self.worker = worker
+        self.net.held = lambda: [item.req for item in worker.W.web.items]
         worker.start((1, 1))
         worker.on_event((1, 1), worker.EV_STORE, 0)
         badge = self
@@ -159,6 +160,7 @@ class Badge:
         self.server.daemon_threads = True
         self.proxy = "http://127.0.0.1:%d" % self.server.server_port
         self.running = True
+        self.socks, self.peers = {}, {}  # of udp()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         threading.Thread(target=self.pump, daemon=True).start()
         started = self.admin("start")
@@ -168,6 +170,10 @@ class Badge:
         while self.running:
             with self.lock:
                 self.net.step()
+                for port, data, to in self.net.sent:
+                    if to[1] in self.peers:
+                        self.socks[port].sendto(data, self.peers[to[1]])
+                del self.net.sent[:]
                 while self.soon:
                     self.soon.popleft()((1, 1), 1)
                 while self.store.events:
@@ -181,6 +187,29 @@ class Badge:
                             self.timers.remove(timer)
                         timer[1]((1, 1), 1)
             time.sleep(0.002)
+
+    def udp(self):
+        """Real sockets on this machine that stand for the badge's three ports:
+        {the badge's port: (address, port)}. What comes to one reaches the
+        worker, and its replies go back to the sender."""
+        out = {}
+        for port in (4210, 5300, 5301):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            self.socks[port] = sock
+            out[port] = sock.getsockname()
+            threading.Thread(target=self.receive, args=(port, sock), daemon=True).start()
+        return out
+
+    def receive(self, port, sock):
+        while self.running:
+            try:
+                data, peer = sock.recvfrom(1024)
+            except OSError:
+                return
+            with self.lock:
+                self.peers[peer[1]] = peer
+                self.net.datagram(port, data, source_port=peer[1])
 
     def admin(self, *verb):
         """What Controls asks."""
@@ -213,14 +242,20 @@ class Badge:
             h.connection.shutdown(socket.SHUT_RDWR)
             return
         h.send_response(c.status)
-        h.send_header("Content-Type", c.kind)
-        h.send_header("Content-Length", str(len(c.data)))
+        if c.kind:
+            h.send_header("Content-Type", c.kind)
+        for name, value in c.sent_headers:
+            h.send_header(name, value)
+        if c.status != 304:
+            h.send_header("Content-Length", str(c.length if h.command == "HEAD" else len(c.data)))
         h.send_header("Connection", "close")
         h.end_headers()
         h.wfile.write(c.data)
 
     def close(self):
         self.running = False
+        for sock in self.socks.values():
+            sock.close()
         self.server.shutdown()
         self.server.server_close()
 

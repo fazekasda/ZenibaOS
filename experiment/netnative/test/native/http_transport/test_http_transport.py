@@ -52,6 +52,14 @@ def errno(fn, *args, **kw):
     return 0
 
 
+def raised(fn, *args, **kw):
+    try:
+        fn(*args, **kw)
+    except Exception as e:  # noqa: BLE001
+        return e
+    return None
+
+
 def scrub(depth=40):
     pad = [0] * 8
     return scrub(depth - 1) + len(pad) if depth else 0
@@ -1353,6 +1361,239 @@ check(c.binding()[1] == c.binding()[2], "the reset connection is freed")
 a.requests.clear()
 a.handler = hello
 
+# ---- the answer deadline (CTF28) --------------------------------------------
+
+ANSWER_MS = 45000  # ZNHT_ANSWER_MS
+kept = []
+
+
+def freed():
+    return c.binding()[1] == c.binding()[2]
+
+
+def ask(i, path="/"):
+    """Client i asks, and the app keeps the request. No time passes after the
+    pump that completes it."""
+    n_before = len(kept)
+    c.connect(i, PORT, False)
+    c.send(i, get(path))
+    until(lambda: len(kept) > n_before, "client %d's request arrives" % i)
+    return kept[-1]
+
+
+def later(ms):
+    """Lets ms pass and steps the service once."""
+    n.advance(ms)
+    svc.poll()
+    a.enter()
+
+
+def stale(req, name):
+    a.enter()
+    check(errno(req.reply, 200, b"late") == EBADF, name + ": reply() raises EBADF")
+    check(errno(req.write, b"late") == EBADF, name + ": write() raises EBADF")
+    check(errno(req.close) == EBADF, name + ": close() raises EBADF")
+    check(errno(lambda: req.path) == EBADF, name + ": and so does the path")
+
+
+pump(20)
+idle()
+a.handler = kept.append
+old = ask(0)
+later(ANSWER_MS - 5)
+check(not freed() and not c.state(0)[1], "a request without a reply is kept until the deadline")
+later(5)
+pump(5)
+check(freed() and c.state(0)[1] and c.received(0) == b"", "at the deadline it is closed and its place is free")
+stale(old, "an ended request")
+c.end(0, 0)
+
+new = ask(0)
+stale(old, "a request whose place has a new client")
+old = None
+kept[:] = [new]
+scrub()
+gc.collect()
+pump(3)
+a.enter()
+new.reply(200, LONG[:1000])
+run(200)
+check(body(0) == LONG[:1000], "the new client of the place gets its reply")
+c.end(0, 0)
+
+# An answer just before the deadline, also one after the CTF's longest wait.
+for at in (25000, ANSWER_MS - 5):
+    pump(20)
+    idle()
+    req = ask(0)
+    later(at)
+    req.reply(200, LONG[:1000])
+    run(200)
+    check(body(0) == LONG[:1000], "an answer after %d ms arrives whole" % at)
+    c.end(0, 0)
+
+# A length reply that the app stops writing.
+pump(20)
+idle()
+req = ask(0)
+later(30000)
+req.reply(200, length=3000)
+pump(5)
+later(ANSWER_MS - 100)
+check(not freed(), "reply() starts the time again")
+check(req.write(LONG[:512]) == 512, "the app writes a part")
+pump(5)
+later(ANSWER_MS - 100)
+check(not freed() and body(0) == LONG[:512], "write() starts the time again")
+later(100)
+pump(5)
+check(freed() and c.state(0)[1] and body(0) == LONG[:512], "a stalled length reply is closed short")
+stale(req, "a stalled length reply")
+c.end(0, 0)
+
+# Every place is taken by a request without a reply, one of a client that reset.
+pump(20)
+idle()
+kept.clear()
+for i in range(5):
+    ask(i)
+c.end(0, 1)
+later(ANSWER_MS - 100)
+check(c.binding()[1] - c.binding()[2] == 5, "five requests hold five places")
+later(100)
+pump(5)
+check(freed() and all(c.state(i)[1] for i in range(1, 5)), "all five places are free again")
+for i in range(5):
+    c.end(i, 0)
+for i, req in enumerate(kept):
+    stale(req, "ended request %d" % i)
+pump(20)
+idle()
+kept.clear()
+for i in range(5):
+    ask(i)
+for req in kept:
+    req.reply(200, b"Hello from Tufty")
+run(200)
+check(all(body(i) == b"Hello from Tufty" for i in range(5)), "five new clients are served")
+for i in range(5):
+    c.end(i, 0)
+
+# While the body comes, the session's deadlines hold and not this one.
+pump(20)
+idle()
+kept.clear()
+c.connect(0, PORT, False)
+c.send(0, b"POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n")
+until(lambda: kept, "a request arrives before its body")
+for k in range(5):
+    run(10000)
+    c.send(0, b"x")
+    pump(5)
+check(not freed(), "a body that takes 50 s is not ended by the answer deadline")
+later(ANSWER_MS - 100)
+check(not freed(), "the time starts when the request is complete")
+later(100)
+pump(5)
+check(freed(), "and ends it then")
+c.end(0, 0)
+
+# Over the wrap of the millisecond clock.
+pump(20)
+idle()
+n.set_ticks(0x100000000 - 20000)
+pump(5)
+kept.clear()
+ask(0)
+pump(1)  # a step before the wrap
+later(ANSWER_MS - 10)
+check(not freed(), "the wrap does not end a request early")
+later(5)
+pump(5)
+check(freed() and c.state(0)[1], "nor late")
+c.end(0, 0)
+pump(20)
+idle()
+
+# An app that takes no events for long. Its ended requests stay queued, 16 at
+# most, and give way to a live event.
+take = a.events
+
+
+def unheard(count):
+    """count requests that the app never takes, each ended by the deadline."""
+    a.events = lambda: None
+    for k in range(count):
+        c.connect(k % 5, PORT, False)
+        c.send(k % 5, get("/"))
+        pump(20)
+        if k % 5 == 4 or k == count - 1:
+            later(ANSWER_MS)
+            pump(5)
+            for i in range(k % 5 + 1):
+                c.end(i, 0)
+            pump(20)
+
+
+kept.clear()
+unheard(16)
+check(freed(), "16 requests that the app never took are ended")
+c.connect(0, PORT, False)
+c.send(0, get("/"))
+pump(20)
+check(not c.state(0)[1] and not freed(), "a full queue of ended requests does not refuse a new one")
+a.events = take
+pump(2)
+check(len(kept) == 1, "and only the new one reaches the app")
+kept[0].reply(200, b"Hello from Tufty")
+run(200)
+check(body(0) == b"Hello from Tufty", "with its reply")
+c.end(0, 0)
+pump(20)
+idle()
+unheard(16)
+a.enter()
+closes = a.closed
+srv.close()
+a.events = take
+pump(2)
+check(a.closed == closes + 1, "a full queue of ended requests does not lose CLOSED")
+srv = znet.http_listen(PORT)
+idle()
+kept.clear()
+a.requests.clear()
+
+# The same full queue with a live request and a CLOSED among the ended ones:
+# another event takes only the ended ones out.
+other = znet.http_listen(PORT + 1)
+unheard(14)
+c.connect(0, PORT, False)
+c.send(0, get("/live"))
+pump(20)
+other.close()
+pump(2)
+c.connect(1, PORT, False)
+c.send(1, get("/new"))
+pump(20)
+a.events = take
+seen = []
+a.enter()
+for _ in range(3):
+    for e in znet.events(a.handle):
+        if e.kind == znet.REQUEST:
+            seen.append(e.value.path)
+            e.value.reply(200)
+        elif e.kind == znet.CLOSED:
+            seen.append("closed")
+check(seen == ["/live", "closed", "/new"], "a full queue keeps a live request and CLOSED, in order")
+run(200)
+c.end(0, 0)
+c.end(1, 0)
+pump(20)
+other = None
+idle()
+a.handler = hello
+
 # ---- no TCP PCB left --------------------------------------------------------
 
 idle()
@@ -1682,6 +1923,29 @@ last.close()
 pump()
 idle()
 check(c.pcbs() == (0, 0, 0), "and no TCP PCB is left again")
+# The app's headers on the wire, after a call that was refused.
+def part(req):
+    check(type(raised(req.reply, 206, b"ab", headers=(("Content-Length", "9"),))) is ValueError,
+          "a reserved header raises ValueError")
+    req.reply(206, b"ab", headers=(("Content-Range", "bytes 0-1/3200"), ("ETag", '"e1"'),
+                                   ("Accept-Ranges", "bytes")))
+
+
+d.enter()
+d.handler = part
+last = znet.http_listen(PORT)
+c.connect(0, PORT, False)
+c.send(0, get("/"))
+until(lambda: c.state(0)[1], "a partial reply is sent")
+check(c.received(0) == b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/3200\r\nETag: "e1"\r\n'
+      b"Accept-Ranges: bytes\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab",
+      "the headers arrive as given")
+c.end(0, 0)
+d.enter()
+last.close()
+pump()
+idle()
+check(c.pcbs() == (0, 0, 0), "and no TCP PCB is left after it")
 rt = n.runtime()
 check(rt[3] == 0, "every lwIP call held the port lock")
 check(rt[4] == 0, "no wire frame was dropped")

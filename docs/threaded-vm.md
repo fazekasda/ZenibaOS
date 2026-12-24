@@ -142,6 +142,14 @@ Until step 4 `core1_entry` is set, so flash writes lock core 1 out while it can 
 
 **Retirement timeout.** If core 1 is still not reusable after 2 s, for example blocked in native code that never checks for pending exceptions, the badge reboots through the watchdog instead of resetting core 1 at an unknown point. `core1_reboot()` masks core 0's interrupts, arms the watchdog with a 100 ms delay, resets core 1 and arms the watchdog again, because guest code on core 1 could feed or reprogram it until the reset. Only then does it write one line straight to the USB CDC FIFO, without MicroPython's console, dupterm or scheduler, and it waits for nothing. No guest code runs on either core between the timeout and the reboot. The audit checks this order in the disassembly.
 
+### The parser's arena
+
+The pinned MicroPython fork can build parse trees in one static arena. It takes one parse at a time: each parse starts again at its beginning. The vendor's boot code lends it PicoVector's 80 KiB working buffer in SRAM. Core 0 and core 1 both compile, so when an app and a worker loaded at boot, each overwrote the other's tree and core 1 jumped to a wild address. PicoVector drawing during a parse could damage a tree too.
+
+In the V1 candidate and the native images built on it (`tufty2350-netnative`, `-full` and `tufty2350-ctf`) `mp_parse_set_arena()` does nothing ([hf16-parse-arena.patch](../experiment/candidate/patches/hf16-parse-arena.patch), [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time)). It is the arena's only writer, so neither the boot code nor `micropython.parse_arena(buffer)` can set one. The image audits require the empty function. The earlier experiment images, U01 to U04 included, and the vendor's reference build keep the arena. A V1 file built before HF16 (`e14e78a3…` and older) has the fault.
+
+The cost: parse trees go to the GC heap in PSRAM, so loading an app is somewhat slower. The time has not been measured. [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time) has the heap figures from the host.
+
 ### Instrumentation
 
 `_zeniba.stats()` returns these counters.

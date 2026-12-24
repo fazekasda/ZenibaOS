@@ -346,6 +346,22 @@ def full_tests(m, tmp):
           "budget_checks skips the floor check when given no floor (full image)")
 
 
+def parse_arena_tests(m):
+    """CTF30: the check on mp_parse_set_arena(), with mutants of a lost fix."""
+    def elf(body, name="mp_parse_set_arena"):
+        return m.Elf(elf32([(".text", 1, RODATA, body)], [(name, RODATA | 1, len(body))]))
+
+    empty = b"\x70\x47"                # bx lr
+    stores = b"\x18\x60\x70\x47"       # str r0, [r3]; bx lr
+
+    def passed(image):
+        return [ok for ok, _, _ in m.parse_arena_checks("t", image)]
+
+    check(passed(elf(empty)) == [True], "an empty setter passes")
+    check(passed(elf(stores)) == [False], "a setter that stores the buffer fails")
+    check(passed(elf(empty, "other")) == [False], "a missing setter fails")
+
+
 def ctf_tests(m):
     """All CTF tests with the pins of the audit, then with a reserve that is
     met to the byte and with one that is missed by a stated number. A change
@@ -1093,6 +1109,7 @@ def main():
 
     full_tests(m, tmp)
     ctf_tests(m)
+    parse_arena_tests(m)
 
     if failures:
         print("%d check(s) failed" % len(failures), file=sys.stderr)

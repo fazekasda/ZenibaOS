@@ -1,6 +1,6 @@
 # Model Citizens CTF for Tufty 2350
 
-Design proposal, 22 December 2026. The research baseline is [3023c7a](https://github.com/fazekasda/ZenibaOS/tree/3023c7a). No badge has run any of it and this page claims no retail results. The [interfaces and task table](ctf-interfaces.md) turn this design into separately reviewed changes.
+Design proposal, 22 December 2026. The parts it proposes have since been built: [install and play](ctf-install.md) and the [rehearsal guide](ctf-rehearsal.md) describe them as they are. The section below on what is available is the state at the research baseline. The research baseline is [3023c7a](https://github.com/fazekasda/ZenibaOS/tree/3023c7a). This page claims no retail results. The [interfaces and task table](ctf-interfaces.md) turn this design into separately reviewed changes.
 
 ## Can we run it at Congress?
 
@@ -35,7 +35,7 @@ Recheck the rules before use. Verify the actual behavior on an isolated bench wi
 3. Save through the worker and return to Citizen. An optional invitation in Citizen's Games menu uses the existing QR renderer, with a short readable alternative. Keep all existing games and contacts. Hide conceals the invitation and leaves the worker running. Only Controls or the OS stops it.
 4. USB mode quiesces sessions and releases the radio before mounting. The computer can then edit the same file. On eject, reload the new file without merging stale in-memory edits.
 
-Illustrative defaults, with a placeholder site address to replace before deployment:
+Illustrative defaults, with a placeholder site address to replace before deployment. The complete examples are listed in [the settings file](ctf-settings.md):
 
 ```json
 {
@@ -84,7 +84,7 @@ Start with the HTTP round. The UDP rounds depend on a supported datagram API and
 
 **Hotspot.** Prefer the self-contained protected access point when it is verified and appropriate. Show a temporary join credential, then a short direct local HTTP URL and QR code. Tell players that the network has no internet. Test both phone platforms with cellular still enabled. Keep traffic local, use no upstream bridge, and demonstrate isolation between players before admitting unrelated devices.
 
-**Phone.** When the wearer selects it, this mode uses a static HTTPS copy of the phone puzzles. Citizen shows a short URL with a public round seed in the fragment. The site needs no account, analytics or backend. Bundle all assets for play after loading. The phone displays the answer as a short sequence of badge buttons. The wearer opens the round's answer view, then the player enters the sequence. The worker checks it against the current player and seed, awards points once and reveals a flag. Keep nicknames off the website. This is casual scoring because anyone can inspect client-side puzzle logic. A static site alone cannot deliver the live expert rounds.
+**Phone.** When the wearer selects it, this mode uses a static HTTPS copy of the phone puzzles. Citizen shows the round's URL, with a public round seed in the fragment, as a QR code. The site needs no account, analytics or backend. Bundle all assets for play after loading. The phone displays the answer as a short sequence of badge buttons. The wearer opens the round's answer view, then the player enters the sequence. The worker checks it against the current player and seed, awards points once and reveals a flag. Keep nicknames off the website. This is casual scoring because anyone can inspect client-side puzzle logic. A static site alone cannot deliver the live expert rounds.
 
 **Offline.** If the site is unreachable, use a compact Citizen view with the same puzzle facts on paged cards and button input. Keep this optional view separate from Controls. A single physical screen serializes submissions even when two players are thinking at once.
 

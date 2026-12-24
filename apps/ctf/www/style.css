@@ -171,3 +171,6 @@ details p { margin: 0; padding: 0 .75rem .75rem; }
 .code { justify-content: flex-start; margin: .75rem 0 .5rem; padding: 0; list-style: none; }
 .code li { flex: 0 1 16.66%; padding: .3rem 0; border: 2px solid transparent; border-radius: .4rem; background: var(--mark) padding-box; color: var(--on-mark); font-size: .75rem; font-weight: 700; text-align: center; }
 .code b { display: block; font-size: 2.25rem; line-height: 1.1; }
+
+/* The live rounds. A command wraps and never widens the page. */
+.command { display: block; white-space: pre-wrap; word-break: break-all; margin: .35rem 0 .75rem; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); font: .875rem/1.4 ui-monospace, Menlo, "Roboto Mono", "Droid Sans Mono", monospace; }

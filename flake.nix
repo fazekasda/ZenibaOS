@@ -180,11 +180,12 @@
           };
           # Task E05. Boots the images in the emulator.
           simSmoke = import ./tools/sim/smoke.nix {
-            inherit pkgs candidate;
+            inherit pkgs candidate ctf;
             inherit (launcher) port;
             images = {
               v1-candidate = candidate.image;
               netnative = netnative.image;
+              ctf = netnative.ctfImage;
             };
           };
         in
@@ -282,6 +283,9 @@
         keyboard-preview = project.${system}.setup.preview;
         # Task E01. The emulator. No firmware derivation depends on it.
         sim = (import ./tools/sim { inherit (project.${system}) pkgs; }).package;
+        # TEST ONLY. The CTF image with the parser's arena back, for the
+        # emulator's smoke check to fail on. No check or CI group builds it.
+        ctf-test-parse-arena = project.${system}.netnative.ctfArenaImage;
         # Task E05. The smoke check's runs outside the build.
         sim-smoke = project.${system}.simSmoke.app;
         # Every check, in the two groups CI builds and stores. See ci/default.nix.
@@ -394,6 +398,12 @@
             inherit pkgs;
             inherit (launcher) port;
           };
+          # Task CTF17. The rules of the CTF's live rounds on both Pythons,
+          # with reference solvers and planted defects.
+          ctf-live-rules-tests = import ./tests/ctf/live-rules.nix {
+            inherit pkgs;
+            inherit (launcher) port;
+          };
           # Task CTF02. The CTF's settings schema on both Pythons, with
           # planted defects.
           ctf-settings-tests = import ./tests/ctf/settings.nix {
@@ -422,12 +432,6 @@
             inherit pkgs;
             inherit (launcher) port;
           };
-          # The request handling of the CTF Mini worker on CPython.
-          ctfmini-tests = pkgs.runCommand "ctfmini-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-            mkdir "$out"
-            python3 -I ${./tests/ctfmini/test_worker.py} ${./apps/ctfmini/worker.py} > "$out/test-log"
-            cat "$out/test-log"
-          '';
           candidate-host-tests = candidate.hostTests;
           tufty2350-v1-candidate = candidate.check;
           # Tasks CTF05 and CTF06. The CTF's settings, score and message

@@ -28,10 +28,14 @@ pkgs.stdenv.mkDerivation {
       ../../apps/citizen/settings.py
       ../../apps/ctf/app.json
       ../../apps/ctf/game.py
+      ../../apps/ctf/live.py
+      ../../apps/ctf/ranges.py
+      ../../apps/ctf/relay.py
       ../../apps/ctf/rounds.py
       ../../apps/ctf/settings.py
       ../../apps/ctf/web.py
       ../../apps/ctf/worker.py
+      ../../apps/ctf/zones.py
       ../../apps/ctf/www
       ../../experiment/board-services/src/clockface.c
       ../../experiment/ctf/zeniba_ctfstore.py

@@ -291,8 +291,8 @@ def clock(minute):
     return "%02d:%02d" % divmod(minute, 60)
 
 
-def cards(id, seed):
-    facts = make(id, seed)
+def cards(id, seed, facts=None):
+    facts = facts or make(id, seed)
     if id == "lease":
         phone = facts["phone"]
         pages = [[
@@ -348,8 +348,8 @@ def cards(id, seed):
     return pages
 
 
-def picks(id, seed):
-    facts = make(id, seed)
+def picks(id, seed, facts=None):
+    facts = facts or make(id, seed)
     if id == "lease":
         labels = ["%d %s %s" % (n, card["type"], card["xid"]) for n, card in enumerate(facts["cards"])]
         return [("Card %d of 4" % n, labels) for n in range(1, 5)]

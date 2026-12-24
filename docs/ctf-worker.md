@@ -2,7 +2,7 @@
 
 [`apps/ctf/worker.py`](../apps/ctf/worker.py) is the IPC service `ctf` of the [Model Citizens CTF](ctf.md). It joins the [rules](ctf-game.md), the [rounds](ctf-rounds.md), the [settings](ctf-settings.md) and the firmware's [store](ctf-store.md). The [contract](ctf-interfaces.md#the-service-ctf) defines its requests. This page adds what the authors of its clients and of the hotspot need to know.
 
-It plays the offline, phone and hotspot modes. The badge's own network and its web server are in [`web.py`](../apps/ctf/web.py) and have [a page of their own](ctf-web.md). The live rounds are listed as not available. Everything here was tested on the host. Nothing has run on a badge.
+It plays the offline, phone and hotspot modes. The badge's own network and its web server are in [`web.py`](../apps/ctf/web.py) and have [a page of their own](ctf-web.md). The [live rounds](ctf-live-rounds.md#worker-and-page-ctf25) are played in hotspot mode on an image with `znet.udp_listen`; otherwise they are listed as not available. [`live.py`](../apps/ctf/live.py) has their sessions' secrets, the three UDP ports and the relay's streams. Everything here was tested on the host. Nothing has run on a badge.
 
 [CTF Controls](ctf-controls.md) is the wearer's app in the same package. Only it gets a ticket, so only it can start a game.
 
@@ -16,7 +16,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 | `invalid` | `no settings.json`, `larger than 2048 bytes`, or the field and reason from `settings.py` | Stays until the file is corrected over USB and the badge restarts |
 | `off` | `cannot read the scores` | The season is damaged or cannot be read, after four tries or at a `start`. Controls can start again, reset the season or save another season name. |
 | `off` | `starting the hotspot` | Passes within a minute. `start` has not replied yet. |
-| `off` | `the radio refused`, `the network did not start`, `the server did not start`, `cannot read the pages`, `badge.js is missing` or another file, `the radio did not go down` | A start of the hotspot failed. Controls can start again. |
+| `off` | `the radio refused`, `the radio failed, the USB log says why`, `the network did not start`, `the server did not start`, `cannot read the pages`, `badge.js is missing` or another file, `the radio did not go down` | A start of the hotspot failed. Controls can start again. |
 | `on` | `the hotspot went down` | The network ended during the game. Admissions are closed and phones cannot reach the badge. Nothing starts it again: stop the worker, start it with B and select Start. |
 | `off`, `on` | Empty | |
 | `stopping` | Empty | The hotspot is being taken down, for about three seconds at most. The other modes stop within one callback, so nobody sees this state there. |
@@ -42,7 +42,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 
 ### Controls (CTF08)
 
-[CTF Controls](ctf-controls.md) follows these. It does not use `site` and does not offer phone mode.
+[CTF Controls](ctf-controls.md) follows these.
 
 - Every verb is `denied` without a valid ticket, whatever the state, also a verb that does not exist.
 - `ready` has the rows `Settings`, `Changes`, `Scores`, `Mode` and `Rounds`, and only the first without valid settings. In hotspot mode an image with a working radio adds `Radio`, which is not `ok` after the network went down or did not go down. They describe the saved settings and not the draft. `Rounds` is not `ok` if the settings select only live rounds. `start` does not refuse this.
@@ -62,7 +62,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 
 ## Inside
 
-The worker does three things, all in callbacks: it answers a request, handles an event of the store, or runs its timer once a second. It uses two of its eight operation entries, for the service and the timer. In hotspot mode it uses two more: one for the network, and one for a short timer while a reply is being written.
+The worker does three things, all in callbacks: it answers a request, handles an event of the store, or runs its timer once a second. It uses two of its eight operation entries, for the service and the timer. In hotspot mode it uses up to three more: one for the network, one for a short timer while a reply is being written, and one for the timer of a relay stream.
 
 Work for the store is a list of jobs, and one job at a time has a request there. A job stays in the list until its reply is sent. If a step raises for lack of memory, the job repeats that step at the next tick. A late, doubled or lost event changes nothing, because the result is taken once and the timer looks for it, too.
 
@@ -78,7 +78,7 @@ All imports are at the top of the module, and the only later one is `import zeni
 
 ### The hotspot
 
-The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `grep HOTSPOT apps/ctf/worker.py` finds the place where the live rounds become available.
+The start and the stop of the network are jobs like those of the store. A step that has to wait is made again later, and `stop` drops a start that is under way. `web.py` decides from `znet.info()` whether the network is up or down. [Its page](ctf-web.md) describes the steps. `Worker.playable()` says which challenges can be played. The last step of the start opens the ports of the live rounds, and every end of the hotspot closes them. One callback takes at most 4 datagrams, and then the web server goes on.
 
 `mail_limit(accept, capacity)` is called at the start of a game and after `accept`, if the store has it. The store has had it since CTF06 ([mailbox](ctf-mailbox.md)). A visitor's message from the [web server](ctf-web.md#messages) is a job that calls `mail_append`, at most one at a time. No IPC request leaves a message.
 
@@ -86,15 +86,17 @@ The start and the stop of the network are jobs like those of the store. A step t
 
 | What | Figure |
 | --- | --- |
-| `worker.py` | 29,905 bytes, limit 65,536 |
-| `web.py` | 17,827 bytes, limit 65,536 |
+| `worker.py` | 30,923 bytes, limit 65,536 |
+| `web.py` | 23,996 bytes, limit 65,536 |
+| `live.py` | 8,607 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
-| Loaded modules of the package | About 55,000 bytes |
-| A full season of 64 players, two sessions and all their rounds | 42,848 bytes |
+| Loaded modules of the package | About 95,000 bytes |
+| A full season of 64 players, two sessions and all their phone rounds | 51,000 bytes |
+| The live rounds and the stream of one session | About 1,800 bytes |
 
-The memory figures are from the 64-bit test port and vary by a few hundred bytes. The build prints them to the console and leaves them out of its output, which is the same in every build. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.2% of it by the figures of the test port.
+The memory figures are from the 64-bit test port and vary by a few hundred bytes. The build prints them to the console and leaves them out of its output, which is the same in every build. The badge's words are half as wide, so less is expected there. The worker has no heap of its own: both instances and the shell share one of 8,259,072 bytes in the PSRAM ([limits](author-guide.md#limits)). The CTF worker takes about 1.8% of it by the figures of the test port.
 
-A page of `cards` or `picks` is made once for each session and challenge and kept until the session ends.
+The facts of a round are made once for each session and challenge, for its cards, its picks and its first answer. They and the pages of `cards` and `picks` are kept until the session ends.
 
 ## Tests
 
@@ -105,6 +107,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 - [`test_worker.py`](../tests/ctf/test_worker.py) runs the worker under the real shell with the real store on the fake flash. Two players play at once. It covers every request and verb in every state, each error of the store at each point, a changed or damaged settings file, lost and doubled events, clients that vanish, USB disk mode, malformed requests and the size of every reply. The players share one client, because the badge has one foreground.
 - [`test_web.py`](../tests/ctf/test_web.py) does the same for the hotspot mode, see [there](ctf-web.md#tests).
 - [`test_worker_memory.py`](../tests/ctf/test_worker_memory.py) plays a whole game again and again. The worker's calls find a heap with only a few bytes free, from none up to where nothing fails any more: first requests and events, then the events alone. The replies must be those of a game without shortage, there must be one game, and the state after a `busy` must be the state before it.
+- [`test_live_memory.py`](../tests/ctf/test_live_memory.py) does the same for the live rounds. It first makes the calls on the path of a datagram and of a request fail one at a time, and says what has to hold after each, then plays datagrams, routes, the stream and an answer with 0 to 40 KiB free. [`live_memory_mutants.py`](../tests/ctf/live_memory_mutants.py) plants its defects.
 - [`test_worker_mutants.py`](../tests/ctf/test_worker_mutants.py) and [`worker_memory_mutants.py`](../tests/ctf/worker_memory_mutants.py) plant one defect at a time and require the tests to fail for its reason.
 
 ## Open badge evidence
@@ -112,7 +115,7 @@ nix build -L .#checks.x86_64-linux.ctf-worker-tests
 None of these has been measured.
 
 - **Load time.** The shell waits 1 second (`WORKER_START_MS`) for the worker's `start()`. A slower load can meet the shell's own work on the public volume, as described [in the contract](ctf-interfaces.md#frozen-services). Measure with an empty and with a full public volume, at boot and with B.
-- **The slowest round.** The `cache` round of seed 2340477782 draws the most random numbers. `rounds.cards()` takes about 20 times as long for it as for another seed: 3 to 11 ms against 0.14 to 0.6 ms on the test port, depending on the clock of the desktop computer. On the badge the first `cards`, the first `picks` and the first answer each make the round, and the worker answers nobody else meanwhile.
+- **The slowest round.** The `cache` round of seed 2340477782 draws the most random numbers. `rounds.cards()` takes about 20 times as long for it as for another seed: 3 to 11 ms against 0.14 to 0.6 ms on the test port, depending on the clock of the desktop computer. On the badge the first of `cards`, `picks` and an answer makes the round, and the worker answers nobody else meanwhile.
 - **Two cores.** On the host the shell and the worker take turns. On the badge they run at once without a lock.
 - **Flash pauses.** An erase stops core 1. Measure `hello` during an award and a save.
 - **Memory.** Free heap with Citizen in the foreground, a full season and two sessions, and again after an hour of play.

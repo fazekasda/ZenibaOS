@@ -46,6 +46,7 @@ apply() {
 }
 apply "$stage" ctf11-service-http
 apply "$stage" ctf12-service-radio
+apply "$stage" ctf16-service-udp
 cp -R --no-preserve=mode "$cyw43" "$work/cyw43"
 apply "$work/cyw43" ctf12-cyw43-ap
 # The driver keeps two pointers in its state, which take two words more on this host.
@@ -114,7 +115,7 @@ build() {
     ZSVC_LWIP_LIB="$work/liblwip.a" \
     ZSVC_MBED_LIB="$work/libmbedtls.a" \
     ZSVC_RUST_LIB="$rustlib" \
-    > "$1" 2>&1 || { grep -m20 -A6 'error' "$1" || cat "$1"; exit 1; }
+    > "$1" 2>&1 || { grep -m20 -A6 'error' "$1" || cat "$1"; return 1; }
 }
 
 # run <log>
@@ -138,28 +139,35 @@ echo "ok   test run (status 0)"
 if [ -n "${NO_MUTANTS:-}" ]; then exit 0; fi
 
 # mutant <name> <file> <sed expression> <first failure>
+# A bad mutant does not stop the run. All of them are listed at the end.
+bad=()
 mutant() {
-  local file="$stage/firmware/runtime/$2"
+  local file="$stage/firmware/runtime/$2" why= changed
   case $2 in cyw43*) file="$work/cyw43/src/$2" ;; esac
   cp "$file" "$work/original"
   sed -i "$3" "$file"
-  if cmp -s "$file" "$work/original"; then
-    echo "FAIL mutant $1 changed nothing"
-    exit 1
-  fi
-  build "$work/build-$1.log"
-  if run "$work/test-$1.log"; then
-    echo "FAIL mutant $1 passed"
-    exit 1
-  fi
-  if [ "$(grep -m1 '^FAIL ' "$work/test-$1.log")" != "FAIL $4" ]; then
-    echo "FAIL mutant $1 failed for another reason"
+  # The lines that are gone or new, whichever are more.
+  changed=$({ diff "$work/original" "$file" || true; } | awk '/^</ { a++ } /^>/ { b++ } END { print (a > b ? a : b) + 0 }')
+  if [ "$changed" -eq 0 ]; then
+    why='changed nothing'
+  elif [ "$changed" -gt 10 ]; then
+    why="changed $changed lines"
+  elif ! build "$work/build-$1.log"; then
+    why='did not build'
+  elif run "$work/test-$1.log"; then
+    why='passed'
+  elif [ "$(grep -m1 '^FAIL ' "$work/test-$1.log")" != "FAIL $4" ]; then
+    why='failed for another reason'
     cat "$work/test-$1.log"
-    exit 1
   fi
   cp "$work/original" "$file"
   touch "$file"
-  echo "ok   mutant $1 caught"
+  if [ -n "$why" ]; then
+    echo "FAIL mutant $1 $why"
+    bad+=("$1")
+  else
+    echo "ok   mutant $1 caught"
+  fi
 }
 
 g=znet_ctf_radio.c
@@ -193,12 +201,12 @@ mutant pinunread $r 's/^    bool off = .*$/    bool off = true;/' \
 mutant dhcpleft $r '/^void zrb_dhcp_stop/,/^}/s/^    dhcp_server_deinit(&R.dhcp);$//' \
   'off(): no DHCP server and no interface'
 # Protected, or not at all.
-mutant unread $g 's/^    if ((le32(buf) & 0xffu) != WSEC_AES) {$/    if (false) {/' \
+mutant unread $g 's/^    return ok ? 0 : differs(s->name);$/    return ok || s == \&settings[0] ? 0 : differs(s->name);/' \
   'bsscfg:wsec is 0: nothing on the air'
 mutant unlimited $g 's/^    buf\[n\] = ZNRC_CLIENTS;$/    buf[n] = 10;/' \
   'the access point comes up'
 mutant initerror $d 's/ && cyw43_wifi_ap_init(self) != 0) {/ \&\& cyw43_wifi_ap_init(self) == 1) {/' \
-  'the start failed'
+  'ends: an access point without protection went on the air'
 mutant uperror $d 's/if (cyw43_wifi_ap_set_up(self, true) != 0) {/if (cyw43_wifi_ap_set_up(self, true) == 1) {/' \
   'bss failed: is it up?'
 # The station, the interface and Settings.
@@ -222,7 +230,70 @@ mutant nodhcp $b 's/^            snapshot->dhcp = ZN_LINK_DHCP_SERVER;$//' \
   'as asked'
 mutant settingsin $v 's/^    if (R.published && R.last.mode == ZN_LINK_MODE_HOTSPOT) {$/    if (false) {/' \
   'off() ends it'
+# The rates and the check of them (CTF26).
+mutant slowrate $g 's/^    static const uint8_t allowed\[\] = {24, /    static const uint8_t allowed[] = {22, 24, /' \
+  'chip 8: three attempts'
+mutant nobasic $g 's/^    return basic;$/    return basic || n != 0;/' \
+  'chip 512: three attempts'
+mutant talksintosilence $g 's/^    if (rc != 0 \&\& zeniba_ap_answer() == 0) {$/    if (false) {/' \
+  'rates failed: is it up?'
+mutant unreadonair $g 's/^    if (rc == 0 \&\& rates_pass(set)) {$/    if (1) {/' \
+  'current? failed: is it up?'
+mutant untimed $g 's/>= G.limit;$/>= 100u * G.limit;/' \
+  'not on the air'
+mutant untold $g 's/^            tell(ll, self);$/            if (!self) tell(ll, self);/' \
+  'bsscfg:wsec: the console has every setting, also bsscfg:wsec want 0x4 got'
+mutant limitlost $g 's/^    if ((rc = security(ll, self)) != 0 || (rc = set_profile(ll)) != 0) {$/    if ((rc = set_profile(ll)) != 0) {/' \
+  'rates_of_a_chip: an access point with another client limit'
+mutant loguntimed $g 's/^            begin(left < TELL_MS ? left : TELL_MS); .*$/            (void)left;/' \
+  'the log has a time of its own'
+mutant onairpowered $g '/^int zeniba_ap_after_up/,/^}/s/^    cyw43_hal_pin_low(CYW43_PIN_WL_REG_ON);$/    (void)0;/' \
+  'start_with_a_failed_command: the radio has power after a failed read on the air'
+mutant count17 $g 's/^    if (n < 1 || n > RATES_MAX) {$/    if (n < 1 || n > RATES_MAX + 1) {/' \
+  'a count of 17: nothing on the air'
+mutant shortanswer $g 's/^    for (uint32_t i = 0; i < n; ++i) {$/    for (uint32_t i = 0; i < n \&\& set[4 + i] != 0; ++i) {/' \
+  'a short answer: nothing on the air'
+mutant emptyanswer $g 's/^    if (n < 1 || n > RATES_MAX) {$/    if (n > RATES_MAX) {/;s/^    return basic;$/    return basic || n == 0;/' \
+  'an empty answer: nothing on the air'
+mutant dhcpsilent $b 's/^        AP_FAILED_AT("the DHCP server.*$//' \
+  'the console names the DHCP server'
 # Memory.
 mutant hoard $s 's/TCP_WND, ZNS_RX_PBUFS);/TCP_WND, 64u);/' \
   'it holds part of the pool, not all'
+# UDP (CTF16): the peers, the signals and lwIP's heap.
+u=znet_ctf_udp.c
+mutant udpsource $u 's/^    return own != 0 \&\& ((address ^ own) \& mask) == 0 \&\& .*$/    return own != 0 \&\& host + mask != 0;/' \
+  "sendto '192.168.5.16': EINVAL"
+mutant udpsignal $u 's/^        signal_owner(slot, generation);$/        (void)(slot + generation);/' \
+  'one that is left signals again'
+mutant udparp $u 's/^    if ((netif->flags \& NETIF_FLAG_ETHARP) != 0 \&\& /    if (false \&\& /' \
+  "all four arrive in order"
+# The bound of a pass, a close during a step, a lack of memory, the badge's own
+# address, the signal of a queued datagram and the finaliser.
+mutant udpbound $u 's/(int32_t)(last - o->order) >= 0 \&\&/((int32_t)(last - o->order) >= 0 || last != UINT32_MAX) \&\&/' \
+  'one pass takes only what was queued'
+mutant udpclose $u 's/^        if ((closing >> i \& 1u) != 0) {$/        if ((closing >> i \& 1u) != 0 || U.places[i].state == CLOSING) {/' \
+  'a datagram sent before close() goes out'
+mutant udpmemory $u 's/^    return (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;$/    return false \&\& (uint32_t)(now - o->stuck_since) >= ZNU_MEM_MS;/' \
+  'a queue without memory is dropped in the end'
+mutant udpown $u 's/address != U.address \&\& port > 0/address != 0 \&\& port > 0/' \
+  "sendto '192.168.4.1': EINVAL"
+mutant udpready $u '/^        e->ready = false;$/d' \
+  'a flood that nobody reads makes no more signals'
+mutant udpfinaliser $u '/MP_QSTR___del__/d' \
+  'the finaliser of a dropped object frees the port'
+# The wrap of the order counter, the end with the instance and with the access
+# point's network, and a sendto() that an end overtakes.
+mutant udpwrap $u 's/(int32_t)(o->order - found->order) < 0/o->order < found->order/' \
+  'in order across the wrap'
+mutant udpinstance $u 's/^            e->state = ENDING;$/            (void)0;/' \
+  'closed as the instance ends'
+mutant udpnetwork $u 's/^    if (epoch != U.epoch || address == 0) {$/    if (false \&\& (epoch != U.epoch || address == 0)) {/' \
+  "closed with the access point's network"
+mutant udpcommit $u 's/^        if (open) {$/        if (open || mine) {/' \
+  'nothing of it is sent'
+if [ "${#bad[@]}" -ne 0 ]; then
+  echo "FAIL ctf radio mutants: ${bad[*]}"
+  exit 1
+fi
 echo "ctf radio mutants: ok"

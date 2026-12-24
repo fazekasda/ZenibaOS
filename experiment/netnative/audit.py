@@ -135,7 +135,7 @@ import sys
 
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
-V1_UF2_SHA256 = "e14e78a3ae3b2361e96d2017b497344d19f88cce0c243db0708ee1f50b93ee9b"
+V1_UF2_SHA256 = "3f8092fb3b4e354090046ca5c363216ff9a4a914792e57979fa7036311102207"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -337,6 +337,25 @@ class Elf:
             if typ == 1 and saddr <= addr and addr + size <= saddr + ssize:
                 return self.blob[off + addr - saddr:off + addr - saddr + size]
         raise ValueError(f"no file contents at 0x{addr:08x}")
+
+
+# Thumb "bx lr": the body of an empty function.
+RETURN_ONLY = b"\x70\x47"
+
+
+def returns_at_once(elf, name):
+    """True when the named function of the ELF is a bare return."""
+    addr, size = elf.symbols.get(name, (0, 0))
+    return size == len(RETURN_ONLY) and elf.read(addr & ~1, size) == RETURN_ONLY
+
+
+def parse_arena_checks(tag, elf):
+    """CTF30: core 1 compiles too, so the parser may take no shared arena.
+    mp_parse_set_arena() is the arena's only writer. The empty function comes
+    with the V1 candidate (HF16), which this image is built on."""
+    name = "mp_parse_set_arena"
+    return [(returns_at_once(elf, name), f"{tag}: the parser takes no shared arena",
+             f"{name} is a bare return")]
 
 
 def memp_pools(elf):
@@ -1359,10 +1378,10 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
 FULL_PINS = {
-    "firmware_use": 1865608,
-    "free": 231544,
-    "static_sram": 440824,
-    "gc_heap": 56836,
+    "firmware_use": 1866416,
+    "free": 230736,
+    "static_sram": 440704,
+    "gc_heap": 56956,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1556,7 +1575,8 @@ def full_main(args):
         check(False, "the configuration headers resolve", str(e))
         return finish(args.out)
     for ok, label, detail in (budget_checks("full", full_facts, cfg["lwip"], cfg["tls"], free, None)
-                              + full_feature_checks(full_elf, full_facts["frozen"], nn_facts["frozen"])):
+                              + full_feature_checks(full_elf, full_facts["frozen"], nn_facts["frozen"])
+                              + parse_arena_checks("full", full_elf)):
         check(ok, label, detail)
     measured = {
         "firmware_use": use, "free": free,
@@ -1594,6 +1614,9 @@ CTF_FEATURE_SYMBOLS = (
     ("radio start", "znrc_start"),
     ("radio step", "znrc_step"),
     ("radio stop", "znrc_stop"),
+    # CTF16: znet.udp_listen().
+    ("UDP endpoints", "znu_udp_listen_obj"),
+    ("UDP step", "znu_step"),
 )
 # Symbols of what the image leaves out, by the prefix of each source file's
 # exported names. The stock mDNS responder of lwIP (mdns_resp_*) is part of
@@ -1618,11 +1641,11 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
 CTF_PINS = {
-    "firmware_use": 1666016,
-    "free": 431136,
-    "static_sram": 368364,
-    "gc_heap": 129296,
-    "http_static": 43889,
+    "firmware_use": 1672872,
+    "free": 424280,
+    "static_sram": 373928,
+    "gc_heap": 123732,
+    "http_static": 43909,
     "transport_static": 3668,
 }
 # What this image keeps free (CTF19): the V1 floor of 384 KiB, which is more
@@ -1737,7 +1760,8 @@ def ctf_main(args):
     nn_elf_path = args.image / "zenibaos-netnative.elf"
     nn_map_path = args.image / "zenibaos-netnative.elf.map"
     cand_uf2 = args.candidate / "zenibaos-v1-candidate.uf2"
-    for path in (ctf_uf2, ctf_elf_path, ctf_map_path, nn_uf2, nn_elf_path, nn_map_path, cand_uf2):
+    cand_elf_path = args.candidate / "zenibaos-v1-candidate.elf"
+    for path in (ctf_uf2, ctf_elf_path, ctf_map_path, nn_uf2, nn_elf_path, nn_map_path, cand_uf2, cand_elf_path):
         check(path.is_file(), f"artifact exists: {path}")
     if failures:
         return finish(args.out)
@@ -1794,6 +1818,7 @@ def ctf_main(args):
             budget_checks("ctf", ctf_facts, cfg["lwip"], cfg["tls"], measured["free"], None)
             + ctf_feature_checks(ctf_elf, ctf_facts["frozen"], nn_facts["frozen"])
             + ctf_table_checks(ctf_elf)
+            + parse_arena_checks("ctf", ctf_elf)
             + ctf_pin_checks(measured)):
         check(ok, label, detail)
     budget = ctf_budget_lines(measured, n45)
@@ -2052,7 +2077,8 @@ def main():
                               + target_checks("candidate", args.candidate_source,
                                               cand_elf.symbols)
                               + module_checks("netnative", nn_elf, nn_facts["frozen"],
-                                              cand_facts["frozen"])):
+                                              cand_facts["frozen"])
+                              + parse_arena_checks("netnative", nn_elf)):
         check(ok, label, detail)
     try:
         nn_cfg, cand_cfg = config(args.source), config(args.candidate_source)

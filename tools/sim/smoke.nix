@@ -6,6 +6,7 @@
   pkgs,
   candidate, # experiment/candidate: the shell's host sources and unix port
   port,
+  ctf, # experiment/ctf: the frozen modules of the CTF image
   images, # name -> firmware package
 }:
 let
@@ -52,6 +53,106 @@ let
     '';
   };
 
+  # The CTF image's flash holds the two apps as they go on the badge's drive,
+  # and its screens come from those files and the shell of that image.
+  ctfDrive = import ../../experiment/ctf/drive.nix { inherit pkgs; };
+  ctfScreens = pkgs.stdenv.mkDerivation {
+    name = "sim-smoke-ctf-screens";
+    src = lib.fileset.toSource {
+      root = ../..;
+      fileset = lib.fileset.unions [
+        ../../tests/ctf/fake_znet.py
+        ./smoke_ctf_screens.py
+        ../../experiment/candidate/preview/replay.c
+        ../../experiment/board-services/include
+        ../../experiment/board-services/src/clockface.c
+        ../../experiment/board-services/src/frame.c
+        ../../experiment/board-services/src/time.c
+        ../../experiment/ctf/zeniba_ctfstore.py
+        ../../experiment/ctf/zeniba_mailbox.py
+        ../../experiment/setup/zeniba_wifi_page.py
+        ../../experiment/setup/zeniba_keyboard.py
+        ../../experiment/setup/zeniba_prefs.py
+        ../../experiment/setup/zeniba_files.py
+        ../../experiment/setup/zeniba_display.py
+        ../../experiment/setup/zeniba_device.py
+        ../../experiment/setup/zeniba_power_page.py
+        ../../experiment/setup/zeniba_time_page.py
+        ../../experiment/setup/zeniba_profile.py
+        ../../experiment/setup/zeniba_system.py
+        ../../experiment/procman/zeniba_procman.py
+        ../../experiment/refapps/zeniba_power.py
+        ../../experiment/refapps/test/fake
+        ../../experiment/launcher/main.py
+        ../../experiment/launcher/zeniba_shell.py
+        ../../experiment/launcher/zeniba_ui.py
+        ../../experiment/launcher/zeniba_icons.py
+        ../../experiment/launcher/test/shellkit.py
+        ../../experiment/launcher/test/fake
+        ../../experiment/netnative/patches/n45-shell-native-service.patch
+        ../../experiment/netnative/patches/k09-shell-tick.patch
+        ../../experiment/netnative/patches/k09-power-message.patch
+        ../../experiment/netnative/patches/k16-shell-stuck.patch
+        ../../experiment/netnative/patches/launch-pending-shell.patch
+        ../../experiment/netnative/test/shell/k16_fake.py
+        ../../experiment/packages/zeniba_packages.py
+        ../../experiment/netconfig/zeniba_wifi.py
+        ../../experiment/network-service/zeniba_net.py
+        ../../experiment/network-service/zeniba_wifiscan.py
+        ../../experiment/usbdisk/zeniba_disk.py
+        ../../experiment/usbdisk/test/fake/rp2.py
+        ../../experiment/volumes/_boot_fat.py
+        ../../experiment/volumes/zeniba_volumes.py
+        ../../experiment/volumes/zeniba_settings.py
+        ../../experiment/volumes/zeniba_recovery.py
+        ../../experiment/volumes/test/s03_harness.py
+        ../../experiment/volumes/test/fake
+        ../../experiment/storage/zeniba_storage.py
+        ../../experiment/storage/test/fake/rp2.py
+        ../../experiment/storage/test/gen_layout.py
+        ../../firmware/storage/zeniba_layout.h
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    PYTHONDONTWRITEBYTECODE = 1;
+    dontConfigure = true;
+    # The shell is put together as in tests/ctf/image.nix.
+    buildPhase = ''
+      runHook preBuild
+      src=$(mktemp -d "$TMPDIR/src.XXXXXX")
+      fakes=$(mktemp -d "$TMPDIR/fakes.XXXXXX")
+      cp experiment/volumes/*.py experiment/storage/zeniba_storage.py experiment/usbdisk/zeniba_disk.py \
+        experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py experiment/network-service/*.py \
+        experiment/launcher/*.py experiment/setup/*.py experiment/procman/zeniba_procman.py \
+        experiment/refapps/*.py experiment/ctf/zeniba_*.py "$src/"
+      for p in n45-shell-native-service k09-shell-tick k16-shell-stuck launch-pending-shell; do
+        patch -s --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/$p.patch
+      done
+      patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < experiment/netnative/patches/k09-power-message.patch
+      ${ctf.patchShell "$src/zeniba_shell.py"}
+      python3 -I experiment/storage/test/gen_layout.py firmware/storage/zeniba_layout.h "$fakes/_zeniba_flash.py"
+      cp experiment/storage/test/fake/rp2.py "$fakes/rp2_s02.py"
+      cp experiment/usbdisk/test/fake/rp2.py experiment/volumes/test/fake/zeniba_p08.py \
+        experiment/volumes/test/fake/shadowlog.py experiment/launcher/test/fake/*.py "$fakes/"
+      cp experiment/refapps/test/fake/*.py "$fakes/"
+      cat experiment/netnative/test/shell/k16_fake.py >> "$fakes/_zeniba.py"
+      cp tools/sim/smoke_ctf_screens.py tests/ctf/
+      $CC -std=c11 -Wall -Wextra -Werror -Iexperiment/board-services/include experiment/candidate/preview/replay.c \
+        experiment/board-services/src/{clockface,frame,time}.c -o replay
+      MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${port}/bin/micropython -X heapsize=96M \
+        tests/ctf/smoke_ctf_screens.py "$src" "$fakes" experiment/volumes/test ${ctfDrive}/apps > log 2>&1 \
+        || { grep -v '^SHOT' log; exit 1; }
+      grep -qx 'smoke_ctf_screens: ok' log
+      mkdir ppm
+      grep '^SHOT' log | ./replay ppm
+      runHook postBuild
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp ppm/*.ppm "$out/"
+    '';
+  };
+
   # Only what the runner imports, where mkflash.py expects it.
   runner = lib.fileset.toSource {
     root = ../..;
@@ -72,13 +173,24 @@ let
     "--uf2"
     "${image}/zenibaos-${name}.uf2"
     "--apps"
-    "${apps}"
+    (if name == "ctf" then "${ctfDrive}/apps" else "${apps}")
     "--layout"
     "${../../firmware/storage/zeniba_layout.h}"
     "--screens"
-    "${screens}"
+    "${if name == "ctf" then ctfScreens else screens}"
+    "--psram-latency"
+    (toString (if name == "ctf" then 20 else 0))
     "--reproduce"
     reproduce
+  ]
+  # V1 also loads Citizen and the CTF app at boot, one on each core (HF16).
+  ++ lib.optionals (name == "v1-candidate") [
+    "--pair-apps"
+    "${ctfDrive}/apps"
+    "--pair-screens"
+    "${ctfScreens}"
+    "--pair-latency"
+    "20"
   ];
   tools = with pkgs; [
     python3
@@ -87,7 +199,7 @@ let
   ];
 in
 {
-  inherit screens;
+  inherit screens ctfScreens;
 
   checks = lib.mapAttrs' (
     name: image:

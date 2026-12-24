@@ -144,7 +144,7 @@ class Runs(unittest.TestCase):
         board = os.path.join(self.dir, "board.yaml")
         with open(board, "w") as f:
             f.write("boards:\n  - id: tufty\n")
-        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None)
+        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None, psram_latency=0)
         self.screens = {name: PICTURE for name in ("launcher", "clock-unset", "launcher-home", "recovery")}
 
     def failures(self, **plan):
@@ -189,6 +189,24 @@ class Runs(unittest.TestCase):
         self.assertIn("zeniba_new attached", found[0])
         self.assertIn("EXTENSIONS", found[0])
 
+    def test_an_exception_of_a_running_ctf_app_fails(self):
+        self.args.name = "ctf"
+        log = "\n".join(smoke.expected("ctf", "boot") + ["ZenibaOS: worker CTF Controls raised: an exception at line 1"])
+        with open(self.plan, "w") as f:
+            json.dump({"pictures": False, "boots": 1, "exit": 0, "log": log}, f)
+        screens = dict.fromkeys(("name", "games", "games-ctf", "ctf-off", "launcher-controls", "controls",
+                                 "controls-rounds"), PICTURE)
+        found = smoke.emulate(self.args, "boot", "flash.bin", screens, self.dir)[0]
+        self.assertIn("the console shows 'raised: '", found)
+
+    def test_a_lost_worker_of_the_pair_fails(self):
+        log = "\n".join(t for t in smoke.expected("v1-candidate", "pair-boot") if "handed to worker" not in t)
+        self.args.pair_latency = 0
+        with open(self.plan, "w") as f:
+            json.dump({"pictures": False, "boots": 1, "exit": 0, "log": log}, f)
+        found = smoke.emulate(self.args, "pair-boot", "flash.bin", {"name": PICTURE}, self.dir)[0]
+        self.assertIn("the console lacks 'netapi: zeniba_net handed to worker 1'", found)
+
     def test_an_apps_own_text_is_no_extension(self):
         log = "\n".join(smoke.expected("v1-candidate", "first") + ["app: extension cord attached"])
         self.assertEqual(self.failures(log=log), [])
@@ -223,6 +241,23 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.failures(), [])
         with open(target) as f:
             self.assertEqual(f.read(), "mine")
+
+
+class Ctf(unittest.TestCase):
+    def test_any_frame_of_a_moving_screen_matches(self):
+        other = [c ^ 1 for c in PICTURE]
+        screens = {"name": other, "name.1": PICTURE}
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "p.png")
+            png(path, PICTURE, filters=(0,))
+            self.assertIsNone(smoke.compare("name", screens, path))
+            self.assertIn("differs", smoke.compare("name", {"name": other}, path))
+
+    def test_only_our_interrupt_is_no_failure(self):
+        interrupt = "Traceback (most recent call last):\n  File \"main.py\", line 1\nKeyboardInterrupt: \n"
+        self.assertNotIn("Traceback", smoke.INTERRUPTED.sub("", interrupt, count=1))
+        error = "Traceback (most recent call last):\n  File \"main.py\", line 1\nNameError: x\n"
+        self.assertIn("Traceback", smoke.INTERRUPTED.sub("", error + interrupt, count=1))
 
 
 class Runner(unittest.TestCase):

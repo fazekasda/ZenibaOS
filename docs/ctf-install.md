@@ -1,6 +1,6 @@
 # Install and play the CTF
 
-How to put the image `tufty2350-ctf` on a badge, start the [Model Citizens CTF](ctf.md) and go back to V1. Everything here comes from the sources and host tests. **Nothing has run on a badge.** The image is experimental. Flashing it is the maintainer's decision.
+How to put the image `tufty2350-ctf` on a badge, start the [Model Citizens CTF](ctf.md) and go back to V1. Everything here comes from the sources and host tests. **Nothing of the present code has run on a badge.** An earlier image did, and [its hotspot start failed](ctf-radio.md). To rehearse a whole game, follow [the rehearsal guide](ctf-rehearsal.md). The image is experimental. Flashing it is the maintainer's decision.
 
 **Warning.** Use this image with no saved Wi-Fi network: rename `wifi.json`, and `wifi.new` if there is one, before you flash ([Back up](#back-up)). The game needs none, and no saved network path of this image has run on a badge. Do not join, save or remove a network in Settings on this image. Before K03 those calls could use more than the whole stack of core 0. They fit now, by a static count ([ctf-flash.md](ctf-flash.md#stack)).
 
@@ -40,7 +40,9 @@ The drive is not the whole badge. Boot apps, preferences, scores and the PIN are
 4. To change your name and contacts, edit `apps/citizen/settings.json` ([citizen-app.md](citizen-app.md#settings)). The copies from the Nix store may be read only on your computer. That does not matter on the drive.
 5. Eject the drive. The badge restarts.
 
-The example game has the hotspot name `ParcelDesk-7` on channel 9, three rounds (`lease`, `cache`, `route`) and messages off. To change the name or channel, edit `apps/ctf/settings.json` ([ctf-settings.md](ctf-settings.md)).
+The example game has the hotspot name `ParcelDesk-7` on channel 9, all six rounds and messages off. The three phone rounds give 10 points each and the three laptop rounds 30. [The phone example](ctf-phone.example.json) is the same file in phone mode, where you replace `site`. To change the name or channel, edit `apps/ctf/settings.json` ([ctf-settings.md](ctf-settings.md)).
+
+The `ctf` folder of `ctf-drive` has 20 files, 236,693 bytes in all: 19 files of the tree (236,263 bytes) and the example `settings.json` (430 bytes).
 
 ## Set the PIN
 
@@ -107,7 +109,7 @@ To play again, press HOME, then B and A on CTF Controls. The scores stay. **Rese
 ## Go back to V1
 
 1. Stop the game.
-2. If CTF Controls is set in **Settings**, **Boot apps**, set it to None there and save.
+2. In **Settings**, **Boot apps**, set the CTF Controls worker to `none` and save. A V1 file from UF2 sha256 `3f8092fb…` on has the fix for the [boot fault](threaded-vm.md#the-parsers-arena) of an app and a worker that load together. No badge has run it, and an older V1 file (`e14e78a3…` and before) still has the fault. So set the foreground slot to `none` too, unless you have tried your V1 file with both.
 3. Hold HOME, press RESET and let go.
 4. Copy `v1/zenibaos-v1-candidate.uf2` to the drive `RP2350`. The badge restarts.
 5. Press RESET twice within a second. The drive appears.
@@ -127,16 +129,19 @@ Both images have the same [partitions](storage.md) and volume formats. The UF2 o
 
 On V1 there is no CTF: Controls cannot start a game, Citizen says that no CTF runs, and Settings has no **Citizen inbox**. **Format settings volume**, on either image, erases the scores, the PIN and the messages together with the boot apps and preferences.
 
-## CTF Mini on the badge
+## If the badge still has CTF Mini
 
-CTF Mini is a small stand-in for the CTF app that only collects messages.
-Use the CTF firmware and set a Citizen inbox PIN first: the app accepts
-messages whatever the CTF settings say. Move the full CTF folder outside
-apps and disable the boot worker. Copy the contents
-of `apps/ctfmini` into `apps/ctf` on the badge. Only this package path
-can claim the radio and append to the inbox.
+An earlier build of the badge may have a small stand-in app in the folder
+`apps/ctf`. Overwrite its files `main.py`, `worker.py` and `app.json` with
+those of the full app, and copy all the other files of
+[`apps/ctf`](../apps/ctf) too.
 
-Open CTF Mini and press B. Join ParcelDesk-7 with the displayed key and
-open http://192.168.4.1/ on the phone. The form accepts a note and an
-optional contact. The mailbox holds up to 50 messages. Press A to stop
-before leaving: HOME alone leaves the hotspot running. Open Citizen, then Inbox to read messages with your PIN.
+If the old full app is in a folder `ctf-disabled` outside `apps`, copy
+`ctf-disabled/settings.json` into `apps/ctf` before you start a game. Let it
+replace any example file there, and do not copy the `settings.json` of
+`ctf-drive` over it. The example's season `hamburg-1` can hide your scores,
+if yours has another name, or be refused at the start, if your scores under
+that name were given for other points.
+
+If there is no such folder, use the `settings.json` of `ctf-drive` and
+[change its values](ctf-settings.md) as you need them.

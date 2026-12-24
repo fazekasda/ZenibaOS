@@ -59,6 +59,11 @@ typedef struct {
     znh_zevent_t event;
 } znh_zwritten_t;
 
+// One app header of reply(): its name and then its value in the header text.
+typedef struct {
+    uint32_t name_len, value_len;
+} znh_zheader_t;
+
 uint32_t znx_http_server_reset(void);
 int32_t znx_http_server_open(uint32_t service, uint32_t class, uint32_t now, uint32_t *slot, uint32_t *generation);
 int32_t znx_http_server_closed(uint32_t service, uint32_t slot, uint32_t generation);
@@ -70,7 +75,8 @@ int32_t znx_http_server_eof(uint32_t service, uint32_t slot, uint32_t generation
 int32_t znx_http_server_expire(uint32_t service, uint32_t now, znh_zevent_t *out, uint32_t cap);
 int32_t znx_http_server_reply(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t status, const uint8_t *ctype, uint32_t ctype_len, const uint8_t *body, uint32_t body_len,
-    uint32_t declared, uint32_t declared_length, uint32_t keep_alive);
+    uint32_t declared, uint32_t declared_length, uint32_t keep_alive,
+    const znh_zheader_t *headers, uint32_t header_count, const uint8_t *header_text, uint32_t header_text_len);
 int32_t znx_http_server_reply_location(uint32_t service, uint32_t slot, uint32_t generation, uint32_t sequence,
     uint32_t status, const uint8_t *location, uint32_t location_len, const uint8_t *ctype, uint32_t ctype_len,
     const uint8_t *body, uint32_t body_len, uint32_t keep_alive);
@@ -149,6 +155,9 @@ typedef struct {
     bool request_declared;
     bool request_finished;
     uint32_t declared_left;
+#ifdef ZNHT_ANSWER_MS
+    uint32_t answer_ms; // the request's completion, or the app's last reply byte
+#endif
     uint8_t in[ZNHT_READ_STEP];
     uint32_t in_len;
     uint8_t tx[ZNHT_TX_BUF];
@@ -373,11 +382,43 @@ static void signal_owner(uint8_t slot, uint32_t generation) {
 
 // ---- event queue ---------------------------------------------------------
 
+#ifdef ZNHT_ANSWER_MS
+static peer_t *peer_by_token_locked(uint32_t slot, uint32_t generation);
+static void server_root_refresh_locked(uint8_t index);
+
+// A request that was ended before the app took it stays queued. Drops those from
+// a full queue, so that an app that takes no events for long loses no live one.
+static void queue_drop_ended_locked(event_queue_t *q) {
+    if (q->count + q->reserved < ZNHT_EVENTS_MAX) {
+        return;
+    }
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < q->count; ++i) {
+        http_event_t ev = q->items[(q->head + i) % ZNHT_EVENTS_MAX];
+        if (ev.kind == ZNHT_EVENT_REQUEST) {
+            const peer_t *p = peer_by_token_locked(ev.peer_slot, ev.peer_generation);
+            if (p == NULL || p->close_requested || !p->has_request ||
+                p->request_sequence != ev.request_sequence) {
+                continue;
+            }
+        }
+        q->items[(q->head + kept++) % ZNHT_EVENTS_MAX] = ev;
+    }
+    q->count = kept;
+    for (uint8_t i = 0; i < ZNHT_MAX_SERVERS; ++i) {
+        server_root_refresh_locked(i);
+    }
+}
+#endif
+
 static bool queue_push_locked(const http_event_t *event) {
     if (event->owner_slot >= ZO_SLOTS) {
         return false;
     }
     event_queue_t *q = &queues[event->owner_slot];
+#ifdef ZNHT_ANSWER_MS
+    queue_drop_ended_locked(q);
+#endif
     if (q->count + q->reserved >= ZNHT_EVENTS_MAX) {
         stats.events_dropped++;
         return false;
@@ -1311,14 +1352,66 @@ static mp_obj_t request_readinto(size_t n_args, const mp_obj_t *args) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(request_readinto_obj, 2, 3, request_readinto);
 
+static bool is_pair_sequence(mp_obj_t o) {
+    return mp_obj_is_type(o, &mp_type_tuple) || mp_obj_is_type(o, &mp_type_list);
+}
+
+// Copies the headers of reply() into `fields` and `text` and returns their
+// number. It reads every item once, since a list can change between two reads.
+// The names and values themselves are checked by the Rust reply rules.
+static uint32_t reply_headers(mp_obj_t headers, znh_zheader_t *fields, uint8_t *text,
+    uint32_t *text_len) {
+    if (!is_pair_sequence(headers)) {
+        mp_raise_TypeError(MP_ERROR_TEXT("headers must be a tuple or list"));
+    }
+    size_t count;
+    mp_obj_t *items;
+    mp_obj_get_array(headers, &count, &items);
+    if (count > ZNHT_APP_HEADERS_MAX) {
+        mp_raise_ValueError(MP_ERROR_TEXT("too many headers"));
+    }
+    uint32_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        mp_obj_t pair = items[i];
+        if (!is_pair_sequence(pair)) {
+            mp_raise_TypeError(MP_ERROR_TEXT("header must be a (name, value) pair"));
+        }
+        size_t n;
+        mp_obj_t *kv;
+        mp_obj_get_array(pair, &n, &kv);
+        if (n != 2) {
+            mp_raise_ValueError(MP_ERROR_TEXT("header must be a (name, value) pair"));
+        }
+        mp_obj_t name = kv[0];
+        mp_obj_t value = kv[1];
+        if (!mp_obj_is_str(name) || !mp_obj_is_str(value)) {
+            mp_raise_TypeError(MP_ERROR_TEXT("header name and value must be str"));
+        }
+        GET_STR_DATA_LEN(name, name_data, name_len);
+        GET_STR_DATA_LEN(value, value_data, value_len);
+        size_t room = ZNHT_APP_HEADER_BYTES - used;
+        if (name_len > room || value_len > room - name_len) {
+            mp_raise_ValueError(MP_ERROR_TEXT("headers too long"));
+        }
+        memcpy(&text[used], name_data, name_len);
+        memcpy(&text[used + name_len], value_data, value_len);
+        fields[i].name_len = (uint32_t)name_len;
+        fields[i].value_len = (uint32_t)value_len;
+        used += (uint32_t)(name_len + value_len);
+    }
+    *text_len = used;
+    return (uint32_t)count;
+}
+
 static mp_obj_t request_reply(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_status, ARG_body, ARG_content_type, ARG_length, ARG_keep_alive };
+    enum { ARG_status, ARG_body, ARG_content_type, ARG_length, ARG_keep_alive, ARG_headers };
     static const mp_arg_t allowed[] = {
         { MP_QSTR_status, MP_ARG_REQUIRED | MP_ARG_INT, { .u_int = -1 } },
         { MP_QSTR_body, MP_ARG_OBJ, { .u_obj = MP_OBJ_FROM_PTR(&mp_const_empty_bytes_obj) } },
         { MP_QSTR_content_type, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_length, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_keep_alive, MP_ARG_KW_ONLY | MP_ARG_BOOL, { .u_bool = false } },
+        { MP_QSTR_headers, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_obj = MP_OBJ_FROM_PTR(&mp_const_empty_tuple_obj) } },
     };
     mp_arg_val_t a[MP_ARRAY_SIZE(allowed)];
     mp_arg_parse_all(n_args - 1, pos_args + 1, kw_args, MP_ARRAY_SIZE(allowed), allowed, a);
@@ -1361,6 +1454,10 @@ static mp_obj_t request_reply(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     if (status < 0 || status > 65535) {
         mp_raise_ValueError(MP_ERROR_TEXT("status out of range"));
     }
+    znh_zheader_t fields[ZNHT_APP_HEADERS_MAX];
+    uint8_t header_text[ZNHT_APP_HEADER_BYTES];
+    uint32_t header_text_len = 0;
+    uint32_t header_count = reply_headers(a[ARG_headers].u_obj, fields, header_text, &header_text_len);
     s = lock_state();
     ZNHT_TEST_MUTATION(ZNHT_TEST_MUT_REPLY);
     p = request_peer_locked(self, REQ_NORMAL);
@@ -1374,7 +1471,8 @@ static mp_obj_t request_reply(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     }
     int32_t rc = znx_http_server_reply(service_gen, self->peer_slot, self->peer_generation,
         self->sequence, (uint32_t)status, ctype, (uint32_t)ctype_len, body.buf, (uint32_t)body.len,
-        declared ? 3u : 2u, declared_length, a[ARG_keep_alive].u_bool ? 1u : 0u);
+        declared ? 3u : 2u, declared_length, a[ARG_keep_alive].u_bool ? 1u : 0u,
+        fields, header_count, header_text, header_text_len);
     if (rc != 0) {
         unlock_state(s);
         if (rc == ZNHT_E_REPLY) {
@@ -1387,6 +1485,9 @@ static mp_obj_t request_reply(size_t n_args, const mp_obj_t *pos_args, mp_map_t 
     p->declared_left = declared_length;
     p->request_finished = false;
     p->head_sent = false;
+#ifdef ZNHT_ANSWER_MS
+    p->answer_ms = last_now;
+#endif
     step_pending = true;
     unlock_state(s);
     return mp_const_none;
@@ -1442,6 +1543,11 @@ static mp_obj_t request_write(mp_obj_t self_in, mp_obj_t data) {
     // the front and keeps the same epoch. Only abort/reset bumps tx_epoch.
     p->tx_len += taken;
     p->declared_left -= taken;
+#ifdef ZNHT_ANSWER_MS
+    if (taken > 0) {
+        p->answer_ms = last_now;
+    }
+#endif
     if (written.event.kind == 4) {
         p->finish_after_tx = true;
     }
@@ -1967,6 +2073,9 @@ static void handle_event_locked(peer_t *p, const znh_zevent_t *ev, ops_t *ops, w
             break;
         }
         case 2: { // Request complete: after Head, or a bodyless request.
+#ifdef ZNHT_ANSWER_MS
+            p->answer_ms = last_now;
+#endif
             if (ev->sequence == p->event_seq && p->has_request) {
                 p->body_done = true;
 #ifdef ZNET_WITH_PORTAL
@@ -2735,6 +2844,26 @@ static void step_drain_listener_closes(void) {
     }
 }
 
+#ifdef ZNHT_ANSWER_MS
+// The session has no deadline while it waits for the app. Ends a peer whose
+// app owes the reply head, or more bytes of a length reply, for too long.
+// Called with the port lock held.
+static void expire_unanswered_locked(uint32_t now) {
+    for (uint8_t i = 0; i < ZNHT_MAX_PEERS; ++i) {
+        peer_t *p = &peers[i];
+        if (!p->used || !p->has_request || !p->body_done) {
+            continue; // the session's deadlines cover an unfinished request
+        }
+        if (p->request_replied && p->declared_left == 0) {
+            continue; // the app has given the whole reply; the transport's rules
+        }
+        if ((uint32_t)(now - p->answer_ms) >= ZNHT_ANSWER_MS) {
+            peer_request_abort_locked(p);
+        }
+    }
+}
+#endif
+
 void znht_step(uint32_t now) {
 #ifdef ZNET_WITH_PORTAL
     znpt_step();
@@ -2765,6 +2894,9 @@ void znht_step(uint32_t now) {
             }
         }
     }
+#ifdef ZNHT_ANSWER_MS
+    expire_unanswered_locked(now);
+#endif
     unlock_state(s);
 
     // Deferred closes whose transport call is no longer in flight.

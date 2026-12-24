@@ -167,7 +167,20 @@ def fill(free):
     """Fills the heap up to one hole of about that many bytes. A collection
     makes the next search for free blocks start at the bottom, so there is one
     before the small sizes and none for every size that does not fit."""
-    hole = bytearray(free) if free else None
+    try:
+        hole = bytearray(free) if free else None
+    except MemoryError:
+        gc.collect()
+        low, high = 0, free  # the largest block that can still be made
+        while high - low > 16:
+            try:
+                bytearray((low + high) // 2)
+                low = (low + high) // 2
+            except MemoryError:
+                high = (low + high) // 2
+            gc.collect()
+        print("FAIL no gap of %d bytes: %d free, the largest block about %d" % (free, gc.mem_free(), low))
+        raise
     gc.disable()
     n = 0
     for size in (1 << 16, 1 << 13, 1 << 10, 256, 64, 0):
@@ -458,6 +471,29 @@ def reread():
     cs.Store.result = real
 
 
+def nothing_left():
+    """A request fails with the last of the memory gone. "busy" must need none.
+    The sweeps below leave that much or little by chance, so it is made here."""
+    r = Run()
+    real, error = worker.W.answer, MemoryError()
+
+    def answer(rid, a):
+        fill(0)
+        rest()
+        raise error
+
+    worker.W.answer = answer
+    REPLIES[1] = None
+    value = ["hello"]
+    try:
+        worker.on_request((1, 1), 1, value)
+    finally:
+        empty()
+        worker.W.answer = real
+    assert REPLIES[1] == {"err": "busy"}, REPLIES[1]
+    assert r.ask("hello")["state"] == "off"
+
+
 def compare(a, b):
     for i, (x, y) in enumerate(zip(a, b)):
         assert x == y, "reply %d is %r and not %r" % (i, y, x)
@@ -515,6 +551,7 @@ want, busy, waits = play()
 assert busy == 0 and play() == (want, 0, waits)
 lose()
 refuse()
+nothing_left()
 reread()
 # Requests and events without memory, then events alone: after a request that
 # was refused, the award's own events have memory. From nothing free up to

@@ -4,6 +4,7 @@ browser, against the worker's own route code (badge_site.py). The rounds
 themselves are tested in test_page.py, whose helpers play them here. The check
 ctf-page-tests runs this file."""
 
+import json
 import re
 import sys
 
@@ -11,8 +12,11 @@ import esprima
 from playwright.sync_api import sync_playwright
 
 import badge_site
+import ranges
+import relay
 import test_page as t
-from test_page import ENGINE, LIMIT, NAMES, PRESS, SMALL, fits, heading, looks_right, rounds, seen, text, until, wake
+import zones
+from test_page import ENGINE, LIMIT, NAMES, SMALL, fits, heading, looks_right, rounds, seen, text, until, wake
 
 
 def files():
@@ -235,13 +239,17 @@ def test_tries_come_to_an_end(env):
     # Many taps are still one chain of requests, and it ends.
     badge.away = True
     refresh = page.get_by_role("button", name="Refresh the leaderboard")
+    count = len(badge.asked)
     for _ in range(4):
         refresh.tap()
     shows(page, "Trying again in 2 seconds.")
-    count = len(badge.asked)
     until_it_stops()
-    assert len(badge.asked) - count <= 5, badge.asked[count:]
     quiet()
+    # One request for each tap and the 5 retries of one chain. The text above
+    # can be that of the tap before, so the last tap's request may still be
+    # under way here and a count cannot start after the taps. Four chains would
+    # ask 24 times.
+    assert len(badge.asked) - count <= 4 + 5, badge.asked[count:]
     badge.away = False
     page.get_by_role("button", name="Try again").tap()
     until(page, lambda: page.get_by_role("button", name="Try again").count() == 0)
@@ -309,15 +317,17 @@ def test_names_are_text(env):
 
 
 def test_a_round_from_the_badges_screen(env):
-    """Its address opens the round without a session, and gives the code."""
+    """Its address opens the round without a session. It gets no points, and no
+    code, as the badge takes none in hotspot mode."""
     badge = env.badge()
     page = env.phone(badge, "#lease.0000000b")
     facts = rounds.make("lease", 11)
     answer = rounds.solve("lease", facts)
     t.answer_with(page, "lease", facts, answer)
-    shows(page, "This phone does not play this round")
-    assert t.shown_code(page) == [[key, PRESS[key]] for key in rounds.code("lease", 11, answer)]
-    assert text(page).count(rounds.lesson("lease")) == 1
+    shows(page, "This phone does not play this round, so it gets no points here. Join the game here, "
+          "then open the round from your list.")
+    assert page.locator("ol.code").count() == 0
+    assert rounds.lesson("lease") not in page.locator("main").inner_text()
     # Another player's round costs no try.
     home(page)
     joined(page, "Ada")
@@ -475,6 +485,67 @@ def test_messages_one_after_another(env):
     clean(second)
 
 
+LIVE = (("relay", "Relay Desk", relay), ("ranges", "Partial Delivery", ranges), ("zones", "Split Jurisdiction", zones))
+
+
+def test_live_rounds(env):
+    six = [{"id": id, "points": 10} for id in ("lease", "cache", "route", "relay", "ranges", "zones")]
+    badge = env.badge(challenges=six)
+    page = env.phone(badge)
+    joined(page, "Ada")
+    points = 0
+    for id, name, module in LIVE:
+        page.get_by_role("button", name="Play %s for 10 points" % name).tap()
+        until(page, lambda: heading(page) == name)
+        wake(page)
+        seed = page.evaluate("location.hash").split(".")[1]
+        body = text(page)
+        assert module.HINT in page.evaluate("document.querySelector('details p').textContent"), "the module's hint"
+        assert module.LESSON not in body and "macOS" in body and "Linux" in body and "Windows" in body, body
+        assert seed in body and "192.168.4.1" in body and "Play it on a laptop" in body, body
+        page.locator("summary").tap()
+        fits(page, id)
+        send = page.get_by_role("button", name="Send the answer")
+        send.tap()
+        shows(page, "Type the answer first.")
+        page.get_by_label("Your answer").fill("nonsense")
+        send.tap()
+        shows(page, "That is not right.")
+        assert module.LESSON not in text(page)
+        # A request over the badge's limit is not sent: it would be closed.
+        count = len(badge.asked)
+        for long in ('"' * 150, "\u00e4" * 120):
+            page.get_by_label("Your answer").fill(long)
+            send.tap()
+            shows(page, "That answer is too long for the badge.")
+        # The edge: BODY_MAX bytes of the encoded request are sent, one more
+        # is not. The field takes 200 characters, so some take two bytes.
+        empty = len(json.dumps({"id": id, "seed": seed, "answer": ""}, separators=(",", ":")))
+        page.get_by_label("Your answer").fill("\u00e4" * 20 + "a" * (217 - empty))
+        send.tap()
+        shows(page, "That answer is too long for the badge.")
+        assert len(badge.asked) == count, badge.asked[count:]
+        page.get_by_label("Your answer").fill("\u00e4" * 20 + "a" * (216 - empty))
+        send.tap()
+        shows(page, "That is not right.")
+        assert len(badge.asked) == count + 1, badge.asked[count:]
+        with badge.lock:
+            round_ = badge.worker.W.web.live.round(1, id, int(seed, 16))
+            answer = {"relay": lambda: round_._text, "ranges": lambda: round_._marks[1],
+                      "zones": lambda: round_._receipt}[id]()
+        page.get_by_label("Your answer").fill(answer.lower())
+        send.tap()
+        points += 10
+        shows(page, "The badge has saved your answer. You have %d points." % points)
+        body = text(page)
+        assert "Your flag: CTF{" in body and module.LESSON in body, "the module's lesson"
+        fits(page, id + " solved")
+        home(page)
+        shows(page, "Play %s again" % name)
+    # A phone page without a badge knows no such round.
+    clean(page)
+
+
 def test_layout(env):
     badge = env.badge()
     for nick, scheme in (("W" * 16, "light"), ("Bob", "dark")):
@@ -508,7 +579,7 @@ def test_files(env):
     allowed = ("fetch", "cookie", "crypto")
     assert [word for word in t.FORBIDDEN if word in names and word not in allowed and word != "open"] == []
     sizes = [len(env.source[name]) for name in ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")]
-    assert sum(sizes) < 56 * 1024 and max([max(env.source[name]) for name in ("badge.html", "badge.js")]) < 128
+    assert sum(sizes) < 64 * 1024 and max([max(env.source[name]) for name in ("badge.html", "badge.js")]) < 128
     print("  the badge serves %d bytes" % sum(sizes))
     badge = env.badge()
     page = env.phone(badge)

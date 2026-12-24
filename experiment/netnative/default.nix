@@ -236,7 +236,7 @@
 # httpTransportTests: the CTF image's service, HTTP server binding, Rust
 #            rules and lwIP transport (CTF11) on their own unix port with
 #            TCP clients over a fake netif, a part with lwIP's heap at the
-#            badge's 8,000 bytes, and 50 mutants.
+#            badge's 8,000 bytes, and 62 mutants.
 # legacyTests: firmware/runtime/zeniba_net_legacy.c, the native legacy network
 #            facade (N41), on its own unix port (variant zeniba-netlegacy,
 #            AddressSanitizer and UBSan) with the real zeniba_ops.c and a test
@@ -892,6 +892,16 @@ CMAKE
     for p in ${./patches/ctf12-service-radio.patch} ${./patches/ctf12-runtime-radio.patch}; do
       patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
     done
+    # CTF16: UDP on that access point, znet.udp_listen().
+    cp ${./ctf/znet_ctf_udp.c} "$out/runtime/znet_ctf_udp.c"
+    cp ${./ctf/znet_ctf_udp.h} "$out/runtime/znet_ctf_udp.h"
+    for p in ${./patches/ctf16-service-udp.patch} ${./patches/ctf16-runtime-udp.patch}; do
+      patch -s -p3 --fuzz=0 --no-backup-if-mismatch -d "$out/runtime" < "$p"
+    done
+    test "$(grep -c '^ *znu_owner_stopped(cmd->slot, ' "$out/runtime/zeniba_runtime.c")" -eq 2
+    for call in 'znu_start();' 'znu_stop();' 'znu_step(now);' 'znu_interface(epoch, address);'; do
+      sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -xF "$call" > /dev/null
+    done
     # Every caller duty that znet_radio_lifecycle.h lists has its call.
     for call in 'znrc_start(&radio_port);' 'znrc_stop();' 'znrc_step();'; do
       test "$(sed 's/^ *//' "$out/runtime/zeniba_net_service.c" | grep -cxF "$call")" -eq 1
@@ -915,7 +925,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/znet_http_lwip.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/tcp_listen.c
 )
-target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER)
+target_compile_definitions(usermod_zeniba INTERFACE ZNET_WITH_HTTP_SERVER ZNHT_ANSWER_DEADLINE)
 # For the qstr pass and for the one downgraded warning, see netFullRuntime.
 list(APPEND MICROPY_CPP_DEF_EXTRA ZNET_WITH_HTTP_SERVER)
 set_source_files_properties(''${CMAKE_CURRENT_LIST_DIR}/znet_http_server.c PROPERTIES
@@ -934,6 +944,7 @@ target_sources(usermod_zeniba INTERFACE
     ''${CMAKE_CURRENT_LIST_DIR}/znet_saved_join.c
     ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_radio.c
     ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_guard.c
+    ''${CMAKE_CURRENT_LIST_DIR}/znet_ctf_udp.c
     ''${CMAKE_CURRENT_LIST_DIR}/../net/ap.c
 )
 target_include_directories(usermod_zeniba INTERFACE ''${MICROPY_DIR}/shared/netutils)
@@ -1088,6 +1099,27 @@ CMAKE
         old.installPhase;
     meta = old.meta // {
       description = "The native image with the HTTP server, the access point and the CTF's store and mailbox (CTF11, CTF12, CTF19); an experimental image, never the default";
+    };
+  });
+
+  # ---- TEST ONLY: the CTF image with the parser's arena back ------------------
+
+  # The CTF image without the candidate's hf16-parse-arena.patch. It shows that the emulator's
+  # smoke check catches the boot freeze (tools/sim/README.md). Nothing depends
+  # on it, and CI does not build it.
+  ctfArenaImage = ctfImage.overrideAttrs (old: {
+    pname = "tufty2350-zeniba-ctf-test-parse-arena";
+    postUnpack = old.postUnpack + ''
+
+      # TEST ONLY: the arena again, and a board name that says so.
+      patch -R -s -p1 --fuzz=0 -d micropython < ${../candidate/patches/hf16-parse-arena.patch}
+      sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS CTF)"|"Pimoroni Tufty 2350 (ZenibaOS CTF TEST parse arena)"|' $board/mpconfigboard.h
+      grep -q 'ZenibaOS CTF TEST parse arena' $board/mpconfigboard.h
+    '';
+    installPhase =
+      builtins.replaceStrings [ "zenibaos-ctf" ] [ "zenibaos-ctf-test-parse-arena" ] old.installPhase;
+    meta = old.meta // {
+      description = "TEST ONLY: the CTF image with the parser's arena back, which freezes at boot; for the emulator's smoke check";
     };
   });
 
@@ -3715,6 +3747,7 @@ PYDUP
         ./stack/zeniba_stack_guard.h
         ./patches/ctf11-service-http.patch
         ./patches/ctf12-service-radio.patch
+        ./patches/ctf16-service-udp.patch
         ./patches/ctf12-cyw43-ap.patch
         ./patches/ctf12-network-cyw43.patch
         ./patches/n50-ap-dhcp-server.patch
@@ -3750,8 +3783,8 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qE '^ctf radio: ok \(347 scenarios, ' test-log
-      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 24
+      grep -qE '^ctf radio: ok \(408 scenarios, ' test-log
+      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 50
       grep -qx 'ctf radio mutants: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
@@ -4326,7 +4359,7 @@ PYDUP
       ! grep -q '^FAIL ' test-log
       for c in design_example method_path_headers_and_body replies_head_and_bodyless \
         malformed_request concurrency_and_transient stale_generations_and_peer_close \
-        server_close_frees_peers arguments_and_lifecycle keep_alive_and_pipelining \
+        reply_headers server_close_frees_peers arguments_and_lifecycle keep_alive_and_pipelining \
         streamed_close_and_finalisers body_size_and_413 events_overflow_and_resignal \
         cross_core_interleave teardown_lifecycle peer_slot_reuse transport_reentry \
         body_backpressure_and_chunked lock_coverage listener_close_overflow \
@@ -4336,7 +4369,7 @@ PYDUP
       grep -qx 'ok   unix port built' test-log
       grep -qx 'ok   modznet.c compiles with ZNET_WITH_HTTP and ZNET_WITH_HTTP_SERVER' test-log
       grep -qx 'http server: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 40
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 42
       test "$(tail -n 1 test-log)" = "http server host tests: ok"
     '';
     installPhase = ''
@@ -5710,6 +5743,7 @@ in
     image
     fullImage
     ctfImage
+    ctfArenaImage
     stuckShutdownImage
     panicTestImage
     fullCheck

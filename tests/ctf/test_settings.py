@@ -116,6 +116,17 @@ def test_the_example():
     assert s.placeholder is True
 
 
+def test_the_example_files():
+    # The files that docs/ctf-rehearsal.md and ctf-drive use. A round that is
+    # missing from one of them is an error, though parse() would accept it.
+    for name, mode in (("ctf-settings", "offline"), ("ctf-hotspot", "hotspot"), ("ctf-phone", "phone")):
+        with open(_ROOT + "/docs/" + name + ".example.json", "rb") as f:
+            s = accepts(f.read())
+        assert s.mode == mode, name
+        assert tuple(c["id"] for c in s.challenges) == IDS, name
+        assert s.placeholder, name  # the site is no real address
+
+
 def test_messages_fit_the_screen():
     for line in PATHS + REASONS + (JSON + "2049",):
         assert len(line) <= 26 and all(" " <= c <= "~" for c in line), line

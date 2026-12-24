@@ -18,4 +18,4 @@ SRC_USERMOD += $(ZNHT_TEST_DIR)/nhttest.c
 
 # The seams of the transport: the core a guest call runs on, the wait of core 1,
 # in which the test plays core 0, and the smallest segment it accepts.
-CFLAGS_USERMOD += -DZNET_WITH_HTTP_SERVER -include $(ZNHT_TEST_DIR)/seams.h
+CFLAGS_USERMOD += -DZNET_WITH_HTTP_SERVER -DZNHT_ANSWER_DEADLINE -include $(ZNHT_TEST_DIR)/seams.h

@@ -9,6 +9,7 @@
 let
   fs = pkgs.lib.fileset;
   python = pkgs.python3.withPackages (ps: [
+    ps.dnspython
     ps.esprima
     ps.playwright
   ]);
@@ -37,13 +38,19 @@ let
               ./fake_znet.py
               ./page_mutants.py
               ./test_badge_page.py
+              ./badge_mutants.py
+              ./test_live_clients.py
               ./test_page.py
               ./vectors.json
               ../../apps/ctf/game.py
+              ../../apps/ctf/live.py
+              ../../apps/ctf/ranges.py
+              ../../apps/ctf/relay.py
               ../../apps/ctf/rounds.py
               ../../apps/ctf/settings.py
               ../../apps/ctf/web.py
               ../../apps/ctf/worker.py
+              ../../apps/ctf/zones.py
               ../../apps/ctf/www
             ];
           };
@@ -83,6 +90,8 @@ let
         run python3 tests/ctf/test_page.py
         run python3 tests/ctf/page_mutants.py
         run python3 tests/ctf/test_badge_page.py
+        run python3 tests/ctf/badge_mutants.py
+        run python3 tests/ctf/test_live_clients.py
         cat "$log"
       '';
 in

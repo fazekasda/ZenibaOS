@@ -28,7 +28,8 @@ def _read(path):
 
 
 # Read and imported now, while the host root is still mounted.
-FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "rounds.py", "settings.py", "web.py", "worker.py")])
+FILES = dict([("apps/ctf/" + n, _read(APP + n)) for n in ("app.json", "game.py", "live.py", "ranges.py", "relay.py", "rounds.py",
+                                               "settings.py", "web.py", "worker.py", "zones.py")])
 VOLUME = dict([("apps/ctf/www/" + n, _read(APP + "www/" + n)) for n in os.listdir(APP + "www")])  # for test_web.py
 sys.path.insert(0, APP[:-1])
 import rounds  # noqa: E402
@@ -419,7 +420,9 @@ def case_game():
           "a live round is refused with off also with the hotspot")
     worker().W.game._hotspot = False
     seeds, made, cards = {}, [], worker().rounds.cards
-    worker().rounds.cards = lambda id, seed: made.append(id) or cards(id, seed)
+    worker().rounds.cards = lambda *args: made.append(args[0]) or cards(*args)
+    facts, make = [], worker().rounds.make
+    worker().rounds.make = lambda id, seed: facts.append((id, seed)) or make(id, seed)
     for sid in (1, 2):
         for id in PHONE:
             r = ask(sh, "round", sid, id)
@@ -479,6 +482,8 @@ def case_game():
     run(sh, 50)
     check(ask(sh, *want) == {"ok": True, "new": False, "points": 45, "flag": "CTF{longest_prefix_wins}"}, "the repeat finds it")
 
+    check(len(facts) == 6 and len(set(facts)) == 6,
+          "the facts of a round are made once, for its cards, picks and answers (%r)" % (sorted(facts),))
     check(ask(sh, "board", 0) == {"n": 2, "rows": [[1, "Ada", 45], [2, "Bob", 25]]}, "the board")
     check(ask(sh, "board", 1) == {"n": 2, "rows": [[2, "Bob", 25]]} and ask(sh, "board", 9) == {"n": 2, "rows": []} and
           ask(sh, "board", -1) == {"err": "args"} and ask(sh, "board", "0") == {"err": "args"}, "its pages")

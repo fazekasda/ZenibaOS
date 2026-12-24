@@ -38,8 +38,9 @@ def _clocked(name):
     return raw.replace(b"\n_ticks = time.ticks_ms\n", b"\n_ticks = z._ticks_ms\n")
 
 
-FILES = dict([("apps/ctf/" + n, _read(n)) for n in ("app.json", "cqr.py", "game.py", "rounds.py", "settings.py")])
-for name in ("main.py", "web.py", "worker.py"):
+FILES = dict([("apps/ctf/" + n, _read(n)) for n in ("app.json", "cqr.py", "game.py", "ranges.py", "relay.py", "rounds.py",
+                                               "settings.py", "zones.py")])
+for name in ("live.py", "main.py", "web.py", "worker.py"):
     FILES["apps/ctf/" + name] = _clocked(name)
 WWW = dict([("apps/ctf/www/" + n, _read("www/" + n)) for n in ("badge.html", "badge.js", "page.js", "rounds.js", "style.css")])
 sys.path.insert(0, APP[:-1])
@@ -88,6 +89,8 @@ def answer(op, a):
         return {"mode": S["mode"], "season": S["season"], "players": 2, "ssid": S["ssid"], "channel": S["channel"],
                 "accept": S["accept"], "cap": 50, "dirty": S["dirty"], "ch": [["lease", 10], ["cache", 15], ["route", 20],
                 ["relay", 0], ["ranges", 0], ["zones", 0]]}
+    if op == "site":
+        return {"site": "https://ctf.example.org/play/"}
     if op == "key":
         return {"ssid": S["ssid"], "key": SECRET, "url": "http://192.168.4.1/"} if S["state"] == "on" else {"err": "state"}
     if op == "stop":
@@ -403,6 +406,7 @@ def case_game():
 
     tap(sh, B)
     check(has("STOP CTF?", "STOP NOW"), "B asks about the stop (%s)" % text())
+    check(has("Ends every session") and not has("hotspot,"), "offline, there is no hotspot to end (%s)" % text())
     shot("stop")
     tap(sh, B, B, UP, DOWN)
     check(worker().W.state == "on", "only A stops")
@@ -439,7 +443,9 @@ def case_settings():
     tap(sh, A)
     check(W.draft.mode == "hotspot" and has("Not saved yet", "hotspot"), "mode (%s)" % text())
     tap(sh, A)
-    check(W.draft.mode == "offline" and has("Saved"), "and back: phone is not offered (%s)" % text())
+    check(W.draft.mode == "phone" and has("Not saved yet", "phone"), "then phone (%s)" % text())
+    tap(sh, A)
+    check(W.draft.mode == "offline" and has("Saved"), "and offline again (%s)" % text())
     go(sh, "Season")
     tap(sh, A)
     check(W.draft.season == "hamburg-2" and has("hamburg-2."), "the next season (%s)" % text())
@@ -480,6 +486,12 @@ def case_settings():
     check(W.draft == W.settings and has("Changed over USB only"), "and does not change here (%s)" % text())
     go(sh, "Channel")
     check(has("1"), "the channel too")
+    go(sh, "Site address")
+    check("".join([o[3] for o in board._state["shown"] if o[0] == "text"]).find("https://ctf.example.org/play/") >= 0,
+          "the site is shown (%s)" % text())
+    shot("settings-site")
+    tap(sh, A)
+    check(W.draft == W.settings and has("Changed over USB only"), "and does not change here (%s)" % text())
     go(sh, "Season")
     tap(sh, A, B)
     run(sh, 200)
@@ -574,11 +586,6 @@ def case_refused():
     run(sh, 100)
     check(worker().W.state == "off" and has("This mode cannot be played now."), "radio is explained (%s)" % text())
     done()
-    sh = boot(json=document(mode="phone"))
-    go(sh, "Start game")
-    tap(sh, A)
-    check(worker().W.state == "off" and has("Choose hotspot or offline"), "phone mode is not offered (%s)" % text())
-    done()
 
 
 def failing(*args):
@@ -628,6 +635,61 @@ def case_unready():
         W.rev += 1
         run(sh, 1200)
         check(has(why or state, "STOP"), "%s, %s (%s)" % (state, why, text()))
+    done()
+
+
+PLACEHOLDER = "https://game.example/"
+
+
+def case_phone():
+    h.case("a phone game")
+    net = NET[0] = fake_znet.shell_net(z)
+    sh = boot(json=document(mode="phone"))
+    go(sh, "Start game")
+    before = list(net.calls)
+    tap(sh, A)
+    run(sh, 1500)
+    check(worker().W.state == "on" and not has("START THE HOTSPOT?"), "A starts it without a question (%s)" % text())
+    check(has("phone, GAME ON", "The game is on.", "Citizen"), "it says how players get in (%s)" % text())
+    shot("phone-started")
+    tap(sh, C)
+    check(rows(sh) == ["Invitation", "Site address", "Scores", "New players"], "no join screen, no messages (%s)" % text())
+    go(sh, "Invitation")
+    check(has("In Citizen:", "INVITATION."), "where the invitation is (%s)" % text())
+    check(worker().W.invite()["qr"] == "https://ctf.example.org/play/", "the worker invites to the site")
+    go(sh, "Site address")
+    check("https://ctf.example.org/play/" in "".join([o[3] for o in board._state["shown"] if o[0] == "text"]),
+          "the site of the game (%s)" % text())
+    shot("phone-home")
+    go(sh, "New players")
+    tap(sh, A)
+    go(sh, "Invitation")
+    check(has("paused", "no invitation"), "nobody is invited (%s)" % text())
+    tap(sh, B)
+    check(has("STOP CTF?", "Ends every session") and not has("hotspot,"), "the question names no hotspot (%s)" % text())
+    shot("phone-stop")
+    tap(sh, A)
+    run(sh, 200)
+    check(z.occupant(WK) == 0 and has("To play again:"), "B and A stop it (%s)" % text())
+    check(net.calls == before and net.mode == net.MODE_STATION, "the radio is never used (%r)" % (net.calls,))
+    done()
+
+    sh = boot(json=document(mode="phone", site=PLACEHOLDER))
+    check(has(">Mode", "NO", "needs a real site", "settings.json", "over USB"), "ready says it in plain words (%s)" % text())
+    shot("phone-placeholder")
+    go(sh, "Start game")
+    tap(sh, A)
+    run(sh, 1500)
+    check(worker().W.state == "off" and app().msg == main().NEEDS_SITE and has("needs a real site", "over USB"),
+          "a placeholder says why (%s)" % text())
+    done()
+
+    # The longest site that the settings accept.
+    long = "https://ctf.example.org/" + "a" * 55 + "/"
+    sh = boot(json=document(mode="phone", site=long))
+    tap(sh, A)
+    go(sh, "Site address")
+    check(long in "".join([o[3] for o in board._state["shown"] if o[0] == "text"]), "all of it (%s)" % text())
     done()
 
 
@@ -729,6 +791,7 @@ def case_hotspot():
     check(F.ERR["hello"] == [] and all(kept), "a busy hello leaves the code (%s)" % text())
     tap(sh, B)
     check(has("STOP CTF?") and not secrets(), "Stop drops the key (%s)" % text())
+    check(has("Ends the hotspot,"), "and names the hotspot (%s)" % text())
     tap(sh, A)
     run(sh, 50)
     check(has("Hotspot", "off", "closed", "To play again:"), "and stops (%s)" % text())
@@ -807,7 +870,7 @@ def case_real_hotspot():
 
     h.case("starts that fail")
     for fail, words in (({"hotspot": [fake_znet.EBUSY] * 9}, ("the radio refused.", "Try again.")),
-                        ({"hotspot": ["silent"]}, ("the network did not start.",)),
+                        ({"hotspot": ["silent"]}, ("the radio failed, the USB log says why.",)),
                         ({"listen": [fake_znet.EIO] * 9, "off": ["stuck"] * 99}, ("The radio did not go down", "switch the badge off"))):
         sh, net = real_hotspot(**fail)
         ask_start(sh)

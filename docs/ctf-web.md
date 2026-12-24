@@ -4,7 +4,7 @@ In hotspot mode the badge is everything a player needs. It opens its own Wi-Fi n
 
 Host tests cover all of this against a stand-in for the radio and the server. No badge and no phone has run it. It needs the image `tufty2350-ctf` with the access point of task CTF12. In every other image `start` answers `radio`.
 
-The expert rounds, name resolution and a captive portal are not here.
+The [live rounds](ctf-live-rounds.md#worker-and-page-ctf25) have two routes of their own without a cookie, `/ranges/SEED` and `/zones/CODE`, and are played on a laptop. Name resolution for the badge's own names and a captive portal are not here.
 
 ## Start
 
@@ -13,7 +13,7 @@ Only `start` in Controls opens the network. The worker then goes through these s
 1. Claim the radio. This ends a connection to a saved network.
 2. Draw a new key and start the network with WPA2 on the channel from the [settings](ctf-settings.md).
 3. Look at `znet.info()` until it reports an access point that is up. A call that returned is no proof.
-4. Load the five files through the store. They stay in memory, about 54 KB.
+4. Load the five files through the store. They stay in memory, about 62 KB.
 5. Listen on port 80.
 6. Begin the game, open admissions and answer `start`.
 
@@ -47,8 +47,9 @@ Bounds:
 | Time for the body, and then to act on it | 5 seconds each |
 | Time for the store to save an award or a message | 10 seconds, then `busy` |
 | Time to take a reply | 30 seconds |
+| A request that the worker never answers | 45 seconds, then the firmware closes it ([answer deadline](ctf-network.md#the-answer-deadline)) |
 
-A request that is over a limit gets no reply, and the connection is closed. Only a slow store is answered. Each connection carries one request.
+A request that is over a limit gets no reply, and the connection is closed. Only a slow store is answered. If the store has said nothing by its time, the reply is `busy`. An answer that it has given by then and that is not sent yet still goes out, with 5 more seconds. A request for which there is no place or no memory is closed, and the places of clients that have gone are freed first. Each connection carries one request.
 
 - `Host` has to be `192.168.4.1` or `192.168.4.1:80`, on every route. This refuses a foreign name that points at the badge.
 - A `POST` needs `Origin: http://192.168.4.1`. This refuses the page of another site, and a browser that sends no `Origin`. Firefox sends it since version 70.
@@ -69,6 +70,7 @@ A token is worthless once its session has ended. The nickname alone never takes 
 | `GET /`, `/style.css`, `/rounds.js`, `/badge.js`, `/page.js` | The file. Only the path is looked at. |
 | `GET /api/board` | The leaderboard and whether messages are open, without a session |
 | `GET /api/me` | The session's player and rounds |
+| `GET` and `HEAD /ranges/SEED`, `GET /zones/CODE` | The [live rounds](ctf-live-rounds.md), without a cookie |
 | `POST /api/join` | The same, for a new session |
 | `POST /api/answer` | Whether the answer is right, after the award is on flash |
 | `POST /api/message` | That the [message](#messages) is on flash, without a session |
@@ -118,10 +120,10 @@ curl -b ctf=$T -H "Origin: $B" -d '{"id": "lease", "seed": "d46b2c28", "answer":
 {"season": "hamburg-1", "open": true, "rows": [[1, "Ada", 10]], "messages": true}
 ```
 
-`POST /api/join` and `GET /api/me` have the ID, points, whether it is solved, and seed of each selected phone round:
+`POST /api/join` and `GET /api/me` have the ID, points, whether it is solved, and seed of each selected round that can be played, the [live rounds](ctf-live-rounds.md) included:
 
 ```json
-{"nick": "Ada", "points": 0, "ch": [["lease", 10, false, "d46b2c28"], ["cache", 15, false, "b22a1040"], ["route", 20, false, "652f86e1"]]}
+{"nick": "Ada", "points": 0, "ch": [["lease", 10, false, "d46b2c28"], ["cache", 10, false, "b22a1040"], ["route", 10, false, "652f86e1"], ["relay", 30, false, "5c0e9a44"], ["ranges", 30, false, "9d31f7b0"], ["zones", 30, false, "1a44c2de"]]}
 ```
 
 Without a session `GET /api/me` is `{"err": "sid"}`.
@@ -170,7 +172,7 @@ The firmware's HTTP server takes up to 64 KiB and holds 2 KiB of each body until
 `badge.html` loads the same [rounds](ctf-page.md) as the static site and adds `badge.js`:
 
 - the notice that nickname and points are public, with the advice to take a pseudonym
-- the nickname, the player's three rounds and points, and the leaderboard, which needs no session
+- the nickname, the player's rounds (all six if selected) and points, and the leaderboard, which needs no session
 - the right answer goes to the badge by itself, and the page says that it is saved only after the badge has said so
 - a note that this network has no internet
 - **Leave a message**, after the leaderboard, for players and visitors: a text field, an optional contact, a count of the UTF-8 bytes of each and a send button. It says before sending that the wearer keeps the message on the badge until they delete it, that it is stored as plain text, that the hotspot is shared, that the contact is optional and that no reply comes through the page. While messages are paused one line says so instead. The page learns that from the leaderboard, so **Refresh the leaderboard** updates it.
@@ -178,9 +180,9 @@ The firmware's HTTP server takes up to 64 KiB and holds 2 KiB of each body until
 
 The page draws the `sub` of a message and keeps it until the badge says that it has the message. Then it empties the form. If the text is changed before that, it is another message with another `sub`. What is typed stays when the view changes, and a reload forgets it.
 
-After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. A round opened from a picture on the badge's screen belongs to the player there. The page then shows the six buttons to press, as the static site does.
+After a reload the cookie brings the session back. The page stores nothing else and asks only the badge. For a phone round that is not the phone's own, the page says that it gets no points and asks the player to join and open the round from their list. It shows no code, since the badge takes none in hotspot mode.
 
-A practice round exists in this copy only as an address, for example `http://192.168.4.1/#lease.0000000b`.
+A practice round exists in this copy only as an address, for example `http://192.168.4.1/#lease.0000000b`. In a hotspot game Citizen shows no round, so a phone gets its rounds from its own list on the page.
 
 ## Tests
 

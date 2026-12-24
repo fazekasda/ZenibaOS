@@ -42,7 +42,12 @@ Later tasks:
 | With rate readback diagnostics | 437,232 B | +44,016 B |
 | With the kernel fixes of K04, K05 and K07 and the diagnostics | 436,576 B | +43,360 B |
 | With K06, K08, K09, K11 and the independent launches | 433,544 B | +40,328 B |
-| With the stuck app handling of K16 (the current image) | 431,136 B | +37,920 B |
+| With the stuck app handling of K16 | 431,136 B | +37,920 B |
+| With the reply headers of CTF15 | 430,496 B | +37,280 B |
+| Without the parser's shared arena, CTF30 | 430,608 B | +37,392 B |
+| With the hotspot start of CTF26 | 428,176 B | +34,960 B |
+| With the UDP endpoints of CTF16 | 424,600 B | +31,384 B |
+| With the answer deadline of CTF28 (the current image) | 424,280 B | +31,064 B |
 
 The [access point](ctf-radio.md) takes 21,304 bytes, the store and the mailbox
 of CTF19 together 16,360.

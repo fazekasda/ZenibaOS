@@ -13,11 +13,11 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it fits.** The image leaves 431,136 bytes free, 37,920 more than its
+- **Flash: it fits.** The image leaves 424,280 bytes free, 31,064 more than its
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
-- **SRAM: 129,296 bytes are not taken by static data,** 56,568 fewer than in the
+- **SRAM: 123,732 bytes are not taken by static data,** 62,252 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -33,16 +33,16 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,666,016 B | 1,739,080 B | -73,064 B |
-| Free in the 2 MiB partition | 431,136 B | 358,072 B | +73,064 B |
-| Above its own reserve (393,216 B and 327,680 B) | +37,920 B | +30,392 B | +7,528 B |
-| Static SRAM | 368,364 B | 311,796 B | +56,568 B |
-| SRAM GC heap range (linker symbols) | 129,296 B | 185,864 B | -56,568 B |
-| HTTP server static SRAM | 43,889 B | 0 | +43,889 B |
+| Firmware use | 1,672,872 B | 1,738,968 B | -66,096 B |
+| Free in the 2 MiB partition | 424,280 B | 358,184 B | +66,096 B |
+| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +30,504 B | +560 B |
+| Static SRAM | 373,928 B | 311,676 B | +62,252 B |
+| SRAM GC heap range (linker symbols) | 123,732 B | 185,984 B | -62,252 B |
+| HTTP server static SRAM | 43,909 B | 0 | +43,909 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`6251b2cb3912c1d6674ea028bb987d1c5453421bd7b81dabda4c7f9472c2f545`.
+`7ba66affac044ee1ce0de04474718bb969891bca3afa307d9c51b1d4deaa9873`.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
@@ -136,6 +136,14 @@ What an app and its author must know:
   few seconds, and that succeeds once a connection was freed. A connection that a
   client holds without using it is freed at the
   [deadlines](#deadlines-of-a-connection) below.
+- `reply()` takes `headers`, a tuple or list of `(name, value)` pairs of `str`,
+  such as `ETag` or `Content-Range`: at most 8 pairs, and at most 512 bytes of
+  names and values together. Each name is at most 64 bytes and each value at
+  most 256. The server writes `Content-Length`, `Content-Type` and `Connection`
+  itself, so these and the other names of the framing are refused. A refused
+  call raises `ValueError` or `TypeError` and sends nothing, so the request can
+  still be answered.
+  [`znet_http_server.h`](../firmware/runtime/znet_http_server.h) has the rules.
 - Each client moves at most 512 bytes each way per service step. The shell runs a
   step about every 5 ms when it is not busy, so about 100 KB/s is an upper bound
   and drawing lowers it.
@@ -229,8 +237,63 @@ client's last byte.
 - When the app writes to a client that was cut, its request ends as for a client
   that reset the connection.
 - A place can outlive its connection: when a client resets while the app works on
-  its request, the place stays taken until the app answers or closes the request.
-  New clients then wait, and are reset after 20 s.
+  its request, the place stays taken until the app answers or closes the request,
+  or until the [answer deadline](#the-answer-deadline). New clients wait
+  meanwhile, and are reset after 20 s.
+
+### The answer deadline
+
+The deadlines above and those of the session end a client that is slow. Neither
+ends a request that waits for the app: the session has no deadline while it waits
+for a reply or writes one, and the transport's run only while bytes are on their
+way. A request that the app loses, or never gets to, would keep its place for as
+long as the client keeps the connection.
+
+`ZNHT_ANSWER_MS`, 45 s, in `znet_http_server.h` closes that gap. The step of core 0
+checks it with the other deadlines.
+
+| State of the request | Who ends it |
+| --- | --- |
+| Head or body still coming | The session: 5 s, 15 s idle, 60 s in all. The app may hold the request already, and this deadline does not run. |
+| Complete, no `reply()` yet, whether or not the app has taken it from `znet.events()` | This deadline, from the completion of the request |
+| `reply()` with `length`, bytes left to write | This deadline, from `reply()` or the last `write()` that took a byte |
+| Whole reply given, the client reads slowly or not at all | The transport: `ZNHL_STALL_MS` and `ZNHL_CLOSE_MS` |
+
+- At the deadline the server closes the connection. It sends no 503: the page
+  already asks again after a request without a reply, every other limit of the
+  server ends the same way, and a 503 would be one more reply to deliver, with
+  deadlines of its own. A length reply that stopped is short of its
+  `Content-Length`, so the client can tell.
+- The session and its buffers are free in the same step. The transport keeps its
+  place until the client has closed its side too, `ZNHL_CLOSE_MS` at most. It has
+  one place more than the server has clients.
+- A later `reply()`, `write()` or other use of the `Request` raises
+  `OSError(EBADF)`, also when a new client has the place.
+- A slow client does not run into it. `write()` takes nothing while the buffer is
+  full, and the buffer empties as long as the client makes the progress that the
+  transport demands. At the lowest rate that the transport accepts, 800 bytes in
+  15 s, the server's whole buffer of 1,024 bytes is gone in under 20 s.
+- An app that streams a length reply must give a byte at least every 45 s. A
+  `write()` of no bytes does not count.
+- Why 45 s: the longest legitimate wait in the CTF is what
+  [`web.py`](../apps/ctf/web.py) allows a complete request before its reply: 5 s
+  for the buffer of its body while memory is short (`READ_MS`), 5 s to act on it
+  while memory is short, 10 s for the store to save an award or a message
+  (`ANSWER_MS`) and 5 s more once that has passed. That is 25 s, and the worker
+  looks at least once a second. The store's own waits, such as an erase of flash,
+  are inside those limits. 45 s is well above it. The page gives up after 15 s
+  and asks again, so a player is not kept waiting by it.
+- While the worker is dead or stuck for long, every request is closed after 45 s
+  and its place serves the next one. A request that the app never took stays in
+  its queue of 16 events until `znet.events()` is called. When the queue is full,
+  the ended ones are dropped to make room. So new requests are still queued, and
+  a server's `CLOSED` event is not lost to them. An app gets `CLOSED` only for
+  its own `Server.close()`, and `web.py` does not depend on it: it learns that
+  the network ended from `znet.info()`, which it reads on a link event and once a
+  second.
+- The limit holds only in `tufty2350-ctf` and the host tests that define
+  `ZNHT_ANSWER_DEADLINE`. The full image links the server but has no transport,
+  and stays as it was.
 
 ### Clients that wait
 
@@ -343,7 +406,7 @@ limits do by themselves:
 
 | Evidence | Where | What it shows |
 | --- | --- | --- |
-| Host | `netnative-http-transport-tests` | 514 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 50 planted faults are caught. |
+| Host | `netnative-http-transport-tests` | 589 checks with the real network service, server binding, Rust rules, TCP leaves and pinned lwIP on the unix port, with TCP clients on a simulated link: requests, 5,000-byte bodies, a 30,000-byte reply to a client that stops reading for a while, clients that never read on or take one byte a second, tiny segments and windows, a changed or forged MSS option, clients that are away for a moment, a full heap, unfinished handshakes, each deadline and one over the wrap of the clock, the answer deadline, reused lwIP memory, the time to the last byte, client limits, seven clients that all get their reply from a slow app, waiting clients and their 20 s, two servers that take turns, no free connection, listening from core 1 with and without an answer and with a stop during the wait, instance stop, link loss, shutdown, restart and VM reset. 16 more checks run with lwIP's heap at 8,000 bytes, the size in the other images. 61 planted faults are caught. |
 | Access point | `netnative-ctf-radio-tests` | The same parts over the game's access point, with this image's memory: [ctf-radio.md](ctf-radio.md#tests). |
 | Image audit | `tufty2350-ctf` | Identity, flash layout, linked and absent symbols, frozen modules, the pinned figures and the computed reserve verdict. It rejects a left-out frozen module that is back, the networking candidate and the full image in this image's place, and a map with 1 KiB more HTTP SRAM. `ap.py` then looks at the access point: [ctf-radio.md](ctf-radio.md#tests). |
 | Rust build | `netnative-ctf-rust-tests` | The crate's 707 tests and the C host tests of the supervisor, with this image's patch and size settings. |

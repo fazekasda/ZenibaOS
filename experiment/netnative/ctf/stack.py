@@ -70,6 +70,8 @@ CALLS = {
     "zrb_retire": ["radio_station_off", "radio_published", "radio_interface"],
     "zrb_publish": ["radio_interface", "radio_station_resume"],
     "znr_holder": ["svc_holder" + D, "svc_holder" + S],
+    # znet_ctf_udp.c asks who holds the radio.
+    "udp_holds": ["svc_holder" + D, "svc_holder" + S],
     # The adapter's table, and its ports in znet_radio_board.c.
     "znr_lifecycle_quiesce": ["svc_owner_stopped" + S, "svc_force_stop" + S],
     "znr_lifecycle_resume": ["svc_reset" + S],
@@ -133,7 +135,7 @@ CALLS = {
     "tcp_input_delayed_close": ERR,
     "tcp_process_refused_data": RECV,
     "tcp_slowtmr": ERR + ["on_poll", "half_open_late", "on_queued_poll"],
-    "udp_input": ["dhcp_recv", "dns_recv", "mdns_recv", "dhcp_server_process", "recv_cb"],
+    "udp_input": ["dhcp_recv", "dns_recv", "mdns_recv", "dhcp_server_process", "recv_cb", "znu_recv"],
     "sys_check_timeouts": ["lwip_cyclic_timer", "tcpip_tcp_timer",
                            "mdns_handle_tc_question", "mdns_probe_and_announce"],
     "lwip_cyclic_timer": ["tcp_tmr", "etharp_tmr", "dhcp_coarse_tmr", "dhcp_fine_tmr",
