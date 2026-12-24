@@ -360,6 +360,7 @@ class Net:
         self.watches = 0
         self.most = 0  # requests at once
         self.held = None  # returns the Requests that the app still has
+        self.dropped = []  # clients of the requests that it did not
         self.endpoints = []
         self.outgoing = []  # datagrams that wait for a step
         self.sent = []
@@ -501,6 +502,7 @@ class Net:
         for c in self.server.clients:
             if c.taken and (not c.replied or c.left or c.headed) and c not in held:
                 c.closed = True
+                self.dropped.append(c)
 
     def step(self):
         """One step of core 0."""

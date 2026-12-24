@@ -787,7 +787,7 @@ def case_full():
     check(len(worker().W.web.items) == 5 and not [c for c in qs if c.closed], "five wait for the store")
     fake_znet.PLACES = 7
     c = ended(sh, asks(sh, client("/api/board")), 1000)
-    check(c.closed and c.status is None, "a request over the limit is closed (%r)" % (c.status,))
+    check(c.closed and c.status is None and c not in N[0].dropped, "a request over the limit is closed (%r)" % (c.status,))
     fake_znet.PLACES = 5
     for q in qs:
         q.leave()
