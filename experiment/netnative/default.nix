@@ -723,6 +723,8 @@ CMAKE
       printf '%s\n' '#define MICROPY_ENABLE_VM_ABORT (1)' '#define MICROPY_PYEXEC_ENABLE_VM_ABORT (1)' >> $board/mpconfigboard.h
       # K03: 14 KiB more stack for core 0, below Python's limit.
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/k03-port-stack.patch}
+      # CTF30: both cores compile, so the parser takes no shared arena.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/ctf30-parse-arena.patch}
 
       # K06: the receive pool holds what the receive table may keep, and
       # segments out of order have a limit. The CTF image puts its own figures
@@ -1603,6 +1605,7 @@ CMAKE
         test -f ${./patches/k16-flash-events.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
+        test -f ${./patches/ctf30-parse-arena.patch}
         test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
@@ -3762,8 +3765,8 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qE '^ctf radio: ok \(347 scenarios, ' test-log
-      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 24
+      grep -qE '^ctf radio: ok \(408 scenarios, ' test-log
+      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 50
       grep -qx 'ctf radio mutants: ok' test-log
       mkdir "$out"
       cp test-log "$out/"

@@ -870,7 +870,7 @@ def case_real_hotspot():
 
     h.case("starts that fail")
     for fail, words in (({"hotspot": [fake_znet.EBUSY] * 9}, ("the radio refused.", "Try again.")),
-                        ({"hotspot": ["silent"]}, ("the network did not start.",)),
+                        ({"hotspot": ["silent"]}, ("the radio failed, the USB log says why.",)),
                         ({"listen": [fake_znet.EIO] * 9, "off": ["stuck"] * 99}, ("The radio did not go down", "switch the badge off"))):
         sh, net = real_hotspot(**fail)
         ask_start(sh)

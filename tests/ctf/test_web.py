@@ -458,7 +458,7 @@ def case_start_fails():
     for fail, why, code in (
             ({"claim": [fake_znet.EPERM]}, refused, "radio"), ({"claim": [fake_znet.EBUSY] * 9}, refused, "radio"),
             ({"hotspot": [fake_znet.ENOTSUP]}, refused, "radio"), ({"hotspot": [fake_znet.EBUSY] * 9}, refused, "radio"),
-            ({"hotspot": ["silent"]}, "the network did not start", "radio"), ({"hotspot": ["never"]}, "the network did not start", "radio"),
+            ({"hotspot": ["silent"]}, "the radio failed, the USB log says why", "radio"), ({"hotspot": ["never"]}, "the network did not start", "radio"),
             ({"listen": [fake_znet.EIO] * 9}, "the server did not start", "radio"),
             ({"page": [t.EIO]}, "cannot read the pages", "store"), ({"page": [None]}, " is missing", "store")):
         sh = up()
@@ -495,6 +495,17 @@ def case_start_fails():
     wait(sh, q)
     check(q[3] == (0, {"state": "on"}) and N[0].calls == ["claim", "claim", "hotspot", "hotspot", "listen", "listen"] + ["udp_listen"] * 3,
           "it works in the end")
+    done(sh)
+
+    h.case("a start that raises EBUSY and still runs")
+    sh = up()
+    N[0].fail = {"hotspot": ["late"]}
+    q = send(["admin", ticket(), "start"], 60000)
+    wait(sh, q)
+    check(q[3] == (0, {"state": "on"}), "it works in the end (%r)" % (q[3],))
+    check(N[0].calls.count("hotspot") == 1 and len(N[0].keys) == 1, "it is not started again (%r)" % (N[0].calls,))
+    check(admin(sh, "key")["key"] == N[0].keys[0], "and the key is the one of the network")
+    check(stop(sh) == ALL, "and stops")
     done(sh)
 
     h.case("a radio that does not go down after a failed start")

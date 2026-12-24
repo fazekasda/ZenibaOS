@@ -16,7 +16,7 @@ It plays the offline, phone and hotspot modes. The badge's own network and its w
 | `invalid` | `no settings.json`, `larger than 2048 bytes`, or the field and reason from `settings.py` | Stays until the file is corrected over USB and the badge restarts |
 | `off` | `cannot read the scores` | The season is damaged or cannot be read, after four tries or at a `start`. Controls can start again, reset the season or save another season name. |
 | `off` | `starting the hotspot` | Passes within a minute. `start` has not replied yet. |
-| `off` | `the radio refused`, `the network did not start`, `the server did not start`, `cannot read the pages`, `badge.js is missing` or another file, `the radio did not go down` | A start of the hotspot failed. Controls can start again. |
+| `off` | `the radio refused`, `the radio failed, the USB log says why`, `the network did not start`, `the server did not start`, `cannot read the pages`, `badge.js is missing` or another file, `the radio did not go down` | A start of the hotspot failed. Controls can start again. |
 | `on` | `the hotspot went down` | The network ended during the game. Admissions are closed and phones cannot reach the badge. Nothing starts it again: stop the worker, start it with B and select Start. |
 | `off`, `on` | Empty | |
 | `stopping` | Empty | The hotspot is being taken down, for about three seconds at most. The other modes stop within one callback, so nobody sees this state there. |
@@ -87,7 +87,7 @@ The start and the stop of the network are jobs like those of the store. A step t
 | What | Figure |
 | --- | --- |
 | `worker.py` | 30,925 bytes, limit 65,536 |
-| `web.py` | 23,552 bytes, limit 65,536 |
+| `web.py` | 23,996 bytes, limit 65,536 |
 | `live.py` | 8,417 bytes, limit 65,536 |
 | Largest reply | 288 bytes as sent today (`get`), 321 with every string at its limit (`picks`), limit 512 |
 | Loaded modules of the package | About 95,000 bytes |
