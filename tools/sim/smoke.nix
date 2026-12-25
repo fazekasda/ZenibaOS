@@ -25,10 +25,44 @@ let
   };
   apps = pkgs.linkFarm "sim-smoke-apps" { clock = ../../apps/clock; };
 
+  # The patches that the native image puts on the shell's frozen modules, as the
+  # commands of its own build, on the copies in $src. A patch added to the image
+  # is in the drawn screens too.
+  modulesDir = "tufty2350/modules/zeniba/";
+  patchNativeShell =
+    let
+      isPatch = line: lib.hasPrefix "patch " line && lib.hasInfix " ${modulesDir}" line;
+      found = lib.filter isPatch (lib.splitString "\n" images.netnative.postUnpack);
+      patches = lib.concatMapStringsSep "\n" (builtins.replaceStrings [ modulesDir ] [ "$src/" ]) found;
+    in
+    # The patches that were there when this was written. Without them the
+    # search above no longer finds what the image does.
+    assert lib.all (p: lib.hasInfix p patches) [
+      "n45-shell-native-service.patch"
+      "n45-volumes-attach.patch"
+      "k09-shell-tick.patch"
+      "k09-power-message.patch"
+      "k16-shell-stuck.patch"
+      "launch-pending-shell.patch"
+    ];
+    patches;
+  # After candidate.stage: the modules that the native image freezes. Its
+  # network service, C code on the badge, has a stand-in.
+  stageNative = ''
+    ${patchNativeShell}
+    rm "$src/zeniba_netapi.py"
+    cp ${./native_netsvc.py} "$src/zeniba_netsvc.py"
+    cat ${../../experiment/netnative/test/shell/k16_fake.py} >> "$fakes/_zeniba.py"
+    # The fixtures import the frozen modules by name.
+    sed -i 's/"zeniba_netapi"/"zeniba_netsvc"/' experiment/candidate/test/screens.py
+    grep -q '"zeniba_netsvc"' experiment/candidate/test/screens.py
+  '';
+
   # The expected screens: our shell's draw calls, replayed through the badge's
-  # font and panel conversion.
-  shellScreens =
-    name: script: apps:
+  # font and panel conversion. stage: more to do to the shell of the V1
+  # candidate before it draws.
+  drawScreens =
+    stage: name: script: apps:
     pkgs.stdenv.mkDerivation {
       inherit name;
       src = candidate.hostSource;
@@ -39,7 +73,8 @@ let
         ${candidate.stage}
         $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../../experiment/candidate/preview/replay.c} \
           ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
-        cp ${script} experiment/candidate/test/screens.py
+        cp --no-preserve=mode ${script} experiment/candidate/test/screens.py
+        ${stage}
         (cd experiment/candidate/test
           MICROPYPATH=.frozen:$PWD/../../launcher/test ${port}/bin/micropython \
             -X heapsize=96M screens.py "$src" "$fakes" "$PWD/../../volumes/test" ${apps}) > log 2>&1 \
@@ -54,20 +89,20 @@ let
         cp ppm/*.ppm "$out/"
       '';
     };
+  shellScreens = drawScreens "";
+  nativeShellScreens = drawScreens stageNative;
   screens = shellScreens "sim-smoke-screens" ./smoke_screens.py apps;
+  nativeScreens = nativeShellScreens "sim-smoke-native-screens" ./smoke_screens.py apps;
 
   # Task E13b. The walks of workflow.py, drawn by the same shell.
   workflowApps = pkgs.linkFarm "sim-workflow-apps" {
     clock = ../../apps/clock;
     minutely = ../../apps/minutely;
   };
-  workflowScreens =
-    shellScreens "sim-workflow-screens"
-      (pkgs.concatText "workflow-screens.py" [
-        ./workflow_walks.py
-        ./workflow_screens.py
-      ])
-      workflowApps;
+  workflowScreens = shellScreens "sim-workflow-screens" (pkgs.concatText "workflow-screens.py" [
+    ./workflow_walks.py
+    ./workflow_screens.py
+  ]) workflowApps;
 
   # The CTF image's flash holds the two apps as they go on the badge's drive,
   # and its screens come from those files and the shell of that image.
@@ -198,7 +233,14 @@ let
       "--layout"
       "${../../firmware/storage/zeniba_layout.h}"
       "--screens"
-      "${if name == "ctf" then ctfScreens else screens}"
+      "${
+        {
+          v1-candidate = screens;
+          netnative = nativeScreens;
+          ctf = ctfScreens;
+        }
+        .${name}
+      }"
       "--psram-latency"
       (toString (if name == "ctf" then 20 else 0))
       "--reproduce"
@@ -253,7 +295,14 @@ let
   ];
 in
 {
-  inherit screens ctfScreens shellScreens;
+  # native*: drawn by the shell of the native image, the others by V1's.
+  inherit
+    screens
+    ctfScreens
+    shellScreens
+    nativeScreens
+    nativeShellScreens
+    ;
 
   workflowApp = pkgs.writeShellApplication {
     name = "sim-workflow";
@@ -265,48 +314,49 @@ in
     '';
   };
 
-  checks = lib.mapAttrs' (
-    name: image:
-    lib.nameValuePair "tufty2350-sim-smoke-${name}" (
-      pkgs.runCommand "check-tufty2350-sim-smoke-${name}"
-        {
-          nativeBuildInputs = tools;
-          PYTHONDONTWRITEBYTECODE = 1;
-        }
-        ''
-          mkdir "$out"
-          python3 ${runner}/tools/sim/smoke.py ${
-            lib.escapeShellArgs (
-              arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke/${name}"
-            )
-          } --keep "$TMPDIR/run" --report "$out"
-        ''
-    )
-  ) images
-  // {
-    tufty2350-sim-workflow-v1-candidate =
-      pkgs.runCommand "check-tufty2350-sim-workflow-v1-candidate"
-        {
-          nativeBuildInputs = tools;
-          PYTHONDONTWRITEBYTECODE = 1;
-        }
-        ''
-          mkdir "$out"
-          python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
-            --keep "$TMPDIR/run" --report "$out"
-        '';
-    tufty2350-sim-powercut-v1-candidate =
-      pkgs.runCommand "check-tufty2350-sim-powercut-v1-candidate"
-        {
-          nativeBuildInputs = tools;
-          PYTHONDONTWRITEBYTECODE = 1;
-        }
-        ''
-          mkdir "$out"
-          python3 ${runner}/tools/sim/powercut.py \
-            ${lib.escapeShellArgs powercutArguments} --ci --jobs 2 --keep "$TMPDIR/run" --report "$out"
-        '';
-  };
+  checks =
+    lib.mapAttrs' (
+      name: image:
+      lib.nameValuePair "tufty2350-sim-smoke-${name}" (
+        pkgs.runCommand "check-tufty2350-sim-smoke-${name}"
+          {
+            nativeBuildInputs = tools;
+            PYTHONDONTWRITEBYTECODE = 1;
+          }
+          ''
+            mkdir "$out"
+            python3 ${runner}/tools/sim/smoke.py ${
+              lib.escapeShellArgs (
+                arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke/${name}"
+              )
+            } --keep "$TMPDIR/run" --report "$out"
+          ''
+      )
+    ) images
+    // {
+      tufty2350-sim-workflow-v1-candidate =
+        pkgs.runCommand "check-tufty2350-sim-workflow-v1-candidate"
+          {
+            nativeBuildInputs = tools;
+            PYTHONDONTWRITEBYTECODE = 1;
+          }
+          ''
+            mkdir "$out"
+            python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
+              --keep "$TMPDIR/run" --report "$out"
+          '';
+      tufty2350-sim-powercut-v1-candidate =
+        pkgs.runCommand "check-tufty2350-sim-powercut-v1-candidate"
+          {
+            nativeBuildInputs = tools;
+            PYTHONDONTWRITEBYTECODE = 1;
+          }
+          ''
+            mkdir "$out"
+            python3 ${runner}/tools/sim/powercut.py \
+              ${lib.escapeShellArgs powercutArguments} --ci --jobs 2 --keep "$TMPDIR/run" --report "$out"
+          '';
+    };
 
   powercutApp = pkgs.writeShellApplication {
     name = "sim-powercut";
