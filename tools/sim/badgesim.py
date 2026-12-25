@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """An emulated badge to work with (emulator task E06). See README.md.
 
-  nix run .#sim -- [--image NAME|FILE.uf2] [--apps DIR] [--state DIR] [--fresh] [--no-window]
+  nix run .#sim -- [--image NAME|FILE.uf2] [--apps DIR] [--state DIR] [--fresh] [--no-window] [--usbip [PORT]]
 
 The state folder holds the badge:
 
@@ -12,8 +12,9 @@ The state folder holds the badge:
   state.json   the image and the apps the flash file was made with
 
 Beside it, while the badge runs, STATE.usb is the badge's USB serial port, a
-link to a pseudo-terminal (usbserial.py). With a display, a window shows the
-screen and takes the keys (window.py).
+link to a pseudo-terminal (usbserial.py). With --usbip there is no such link:
+the whole USB device is offered over USB/IP (usbip.py). With a display, a
+window shows the screen and takes the keys (window.py).
 
 The emulator is third-party code and runs in the sandbox of smoke.py: no
 network, /nix/store read-only and the state folder. So it can write anything
@@ -41,6 +42,7 @@ import time
 
 import mkflash
 import smoke
+import usbip
 import usbserial
 import window
 
@@ -62,6 +64,8 @@ PENDING_BYTES = 4 << 20
 # 7 is the emulator's code for a flash file that it could not save (patch 0009).
 EXITS = dict(smoke.EXITS)
 EXITS[7] = "the flash file could not be saved: what the badge saved since its last reset is lost"
+# Patch 0015: usbip.py sent the emulator something it does not take.
+EXITS[8] = "the USB/IP server broke the protocol of the USB socket"
 
 
 class SimError(Exception):
@@ -476,6 +480,31 @@ class Window:
                 self.process.wait()
 
 
+def usb_port(a, folder, out, errors):
+    """The host side of the badge's USB port, which says how it is used: a
+    pseudo-terminal, or with --usbip a USB/IP server."""
+    if a.usbip is None:
+        # Beside the state folder, not in it: the emulator can write the
+        # folder, and could point the port at a real device.
+        usb = usbserial.UsbSerial(folder + ".usb", report=errors.say)
+        out.say("%s: USB serial: %s" % (PROGRAM, usb.link))
+        out.say("%s: once the launcher is up: mpremote connect %s exec 'print(6 * 7)'"
+                % (PROGRAM, shlex.quote(usb.link)))
+        return usb
+    try:
+        usb = usbip.UsbIp(a.usbip, report=errors.say)
+    except (OSError, OverflowError) as e:
+        raise SimError("--usbip: cannot listen on %s:%d: %s" % (usbip.ADDRESS, a.usbip, e)) from None
+    option = "" if usb.port == 3240 else " --tcp-port %d" % usb.port
+    out.say("%s: USB over IP: %s:%d, bus id %s. No pseudo-terminal." % (PROGRAM, usb.address, usb.port, usbip.BUSID))
+    out.say("%s: once \"usbip: the badge is ready\" shows, attach it as root in a Linux virtual machine with"
+            " QEMU's user network: usbip%s attach -r 10.0.2.2 -b %s" % (PROGRAM, option, usbip.BUSID))
+    out.say("%s: attach again after each restart of the badge. Attaching it on your own desktop is untried;"
+            " see \"USB over IP\" in tools/sim/README.md." % PROGRAM)
+    out.say("%s: this console shows only the UART: what the badge prints goes to its USB serial port" % PROGRAM)
+    return usb
+
+
 def run(a, folder):
     """Runs the badge until it ends or a signal arrives."""
     if a.bwrap:
@@ -502,12 +531,7 @@ def run(a, folder):
         # "x" creates the file and follows no link.
         with open(console, "xb") as log:
             out.say("%s: screen: %s (refreshed while the badge runs)" % (PROGRAM, screen))
-            # Beside the state folder, not in it: the emulator can write the
-            # folder, and could point the port at a real device.
-            with usbserial.UsbSerial(folder + ".usb", report=errors.say) as usb:
-                out.say("%s: USB serial: %s" % (PROGRAM, usb.link))
-                out.say("%s: once the launcher is up: mpremote connect %s exec 'print(6 * 7)'"
-                        % (PROGRAM, shlex.quote(usb.link)))
+            with usb_port(a, folder, out, errors) as usb:
                 out.say("%s: stop with Ctrl-C%s" % (PROGRAM, " or close the window" if a.window else ""))
                 shown = Window(a, errors.say)
                 try:
@@ -526,6 +550,9 @@ def run(a, folder):
                         emulator.process.wait()
                     emulator.output.close()
                     shown.close()
+        failed = getattr(usb, "failed", False)  # of usbip.py: the emulator then saw only a closed socket
+        if failed:
+            errors.say("%s: the USB/IP server failed, see above; that ended the badge" % PROGRAM)
         if code:
             errors.say("%s: the emulator ended with code %d: %s" % (PROGRAM, code, EXITS.get(code, "error")))
         else:
@@ -535,7 +562,7 @@ def run(a, folder):
         errors.close(stopping)
         for s, handler in previous.items():
             signal.signal(s, handler)
-    return 1 if code else 0
+    return 1 if code or failed else 0
 
 
 def parser():
@@ -549,6 +576,9 @@ def parser():
                                                   " XDG_STATE_HOME or ~/.local/state)")
     p.add_argument("--fresh", action="store_true", help="make a new flash file; the badge's data is lost")
     p.add_argument("--no-window", action="store_true", help="no window, even with a display")
+    p.add_argument("--usbip", nargs="?", const=3240, type=int, metavar="PORT",
+                   help="offer the USB device over USB/IP on 127.0.0.1:PORT (default 3240; 0 takes a free one),"
+                        " in place of the pseudo-terminal")
     # Set by the Nix wrapper (run.nix) and the tests.
     for name in ("--emulator", "--board", "--layout", "--default-apps", "--flake", "--bwrap", "--window-python"):
         p.add_argument(name, help=argparse.SUPPRESS)

@@ -6,7 +6,9 @@ import argparse
 import contextlib
 import io
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -34,7 +36,7 @@ def stop(*_):
         f.write(b"\\x42")
     # Not print: the signal can arrive inside one, which is not reentrant.
     os.write(1, b"flash saved\\n")
-    sys.exit(7 if mode == "fail" else 0)
+    sys.exit({"fail": 7, "protocol": 8}.get(mode, 0))
 signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "stuck" else stop)
 with open(value("-lcd-png"), "wb") as f:
     f.write(b"picture")
@@ -50,6 +52,19 @@ if mode == "window":
     time.sleep(2)
     print("still running", flush=True)
     os.kill(os.getppid(), signal.SIGTERM)
+elif mode == "garbage":
+    # What usbip.py cannot take: it closes the socket, and the emulator ends.
+    import socket
+    usb = socket.socket(fileno=int(value("-usb-host-fd")))
+    usb.settimeout(20)
+    usb.sendall(b"\\x02\\x00\\x00\\x00Z\\x01")
+    while usb.recv(100):
+        pass
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    with open(value("-flash"), "r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        f.write(b"\\x42")
+    sys.exit(0)
 elif mode == "flood":
     # Far more than a pipe holds.
     for _ in range(4000):
@@ -496,6 +511,88 @@ class Runs(Sim):
         code, text = self.run_sim()
         self.assertEqual(code, 0, text)
         self.assertEqual(self.read(victim), b"precious")
+
+
+class UsbOverIp(Sim):
+    def setUp(self):
+        Sim.setUp(self)
+        self.fake = self.write("fake", (FAKE % sys.executable).encode())
+        os.chmod(self.fake, 0o755)
+
+    arguments = Runs.arguments
+    run_sim = Runs.run_sim
+
+    def test_the_port(self):
+        parse = badgesim.parser().parse_args
+        self.assertIsNone(parse([]).usbip)
+        self.assertEqual(parse(["--usbip"]).usbip, 3240)
+        self.assertEqual(parse(["--usbip", "0", "--fresh"]).usbip, 0)
+
+    def test_a_usb_ip_server_in_place_of_the_pseudo_terminal(self):
+        started = []
+        popen = subprocess.Popen
+
+        def record(command, *args, **kwargs):
+            started.append((command, kwargs))
+            return popen(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", record):
+            code, text = self.run_sim("--usbip", "0")
+        self.assertEqual(code, 0, text)
+        command, kwargs = started[-1]
+        self.assertIn("-usb-host-fd", command)
+        self.assertNotIn("-usb-serial-fd", command)
+        self.assertIn(int(command[command.index("-usb-host-fd") + 1]), kwargs["pass_fds"])
+        port = int(re.search(r"USB over IP: 127\.0\.0\.1:(\d+), bus id 1-1", text).group(1))
+        self.assertIn("usbip --tcp-port %d attach -r 10.0.2.2 -b 1-1" % port, text)
+        self.assertNotIn("-r 127.0.0.1", text)
+        self.assertIn("usbip: listening on 127.0.0.1:%d" % port, text)
+        self.assertNotIn("USB serial:", text)
+        self.assertFalse(os.path.lexists(os.path.realpath(self.state) + ".usb"))
+        self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_server_that_fails_is_reported(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "garbage"}):
+            code, text = self.run_sim("--usbip", "0")
+        self.assertEqual(code, 1, text)
+        self.assertIn("the USB/IP server failed", text)
+        self.assertIn("state saved", text)
+        self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_broken_protocol_is_named(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "protocol"}):
+            code, text = self.run_sim("--usbip", "0")
+        self.assertEqual(code, 1, text)
+        self.assertIn("ended with code 8: the USB/IP server broke the protocol of the USB socket", text)
+
+    def test_beside_the_window(self):
+        window = self.write("window-python", (FAKE_WINDOW % sys.executable).encode())
+        os.chmod(window, 0o755)
+        env = {"DISPLAY": ":77", "FAKE_MODE": "window", "WINDOW_CODE": "10", "WINDOW_LOG": os.path.join(self.dir, "w"),
+               "WINDOW_WAITS_FOR": os.path.join(self.state, "screen.png")}
+        started = []
+        popen = subprocess.Popen
+
+        def record(command, *args, **kwargs):
+            started.append(command)
+            return popen(command, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(subprocess, "Popen", record):
+            code, text = self.run_sim("--usbip", "0", "--window-python", window)
+        self.assertEqual(code, 0, text)
+        emulator, shown = [c for c in started if c[0] in (self.fake, window)]
+        self.assertIn("-usb-host-fd", emulator)
+        self.assertIn("-panel-fd", emulator)
+        self.assertEqual(shown[0], window)
+        self.assertIn("state saved", text)
+
+    def test_a_port_that_is_taken(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            code, text = self.run_sim("--usbip", str(taken.getsockname()[1]))
+        self.assertEqual(code, 1, text)
+        self.assertIn("--usbip: cannot listen on 127.0.0.1:", text)
 
 
 class Windows(Runs):

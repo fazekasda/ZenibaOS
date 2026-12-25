@@ -2,8 +2,8 @@
 # Unit tests of the emulator's flash file builder (tools/sim/mkflash.py), of the
 # smoke check's picture handling (tools/sim/smoke.py), of the command that runs
 # a badge (tools/sim/badgesim.py) and of the USB serial relay
-# (tools/sim/usbserial.py) and of the window (tools/sim/window.py, on SDL's
-# dummy display). The output is the test log only; no image is stored.
+# (tools/sim/usbserial.py), of the USB/IP server (tools/sim/usbip.py) and of the
+# window (tools/sim/window.py, on SDL's dummy display). The output is the test log only; no image is stored.
 { pkgs }:
 pkgs.runCommand "check-sim-mkflash"
   {
@@ -24,6 +24,8 @@ pkgs.runCommand "check-sim-mkflash"
     cp ${./test_badgesim.py} tools/sim/test_badgesim.py
     cp ${./usbserial.py} tools/sim/usbserial.py
     cp ${./test_usbserial.py} tools/sim/test_usbserial.py
+    cp ${./usbip.py} tools/sim/usbip.py
+    cp ${./test_usbip.py} tools/sim/test_usbip.py
     cp ${./window.py} tools/sim/window.py
     cp ${./test_window.py} tools/sim/test_window.py
     cp ${../../experiment/storage/layout.py} experiment/storage/layout.py

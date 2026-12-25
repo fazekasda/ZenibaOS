@@ -69,6 +69,7 @@ nix run .#sim -- --apps ./myapps       # apps folder for a new public volume
 nix run .#sim -- --state ~/badge2      # another badge
 nix run .#sim -- --fresh               # new flash file; the badge's data is lost
 nix run .#sim -- --no-window           # as without a display
+nix run .#sim -- --usbip               # offer the USB device to a Linux VM
 ```
 
 - **State.** The default folder is `~/.local/state/zenibaos-sim/IMAGE`, under
@@ -341,7 +342,8 @@ over a socket. The emulator stays in its sandbox and never gets the host's
 
 The symlink is not in the state folder, because the emulator can write that
 folder and could point the link at a real device. Its own folder is not in the
-sandbox.
+sandbox. With `--usbip` there is no pseudo-terminal: the whole USB device is
+offered [over IP](#usb-over-ip) instead.
 
 Use the port as you use a badge's, always by its path. It is the state folder's
 path with `.usb`, by default
@@ -427,9 +429,9 @@ figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
 `-usb-host-fd N` replaces the emulator's built-in USB host (patches 0014 and
 0015). A program outside the sandbox then drives the badge's USB controller
 over an inherited `SOCK_STREAM` socket. It submits transfers, as a Linux kernel
-does with URBs, and gets the result of each. The USB/IP server of task E11 is
-meant to be that program; `nix run .#sim` does not use the flag yet. The
-message format is in the comment at the top of `internal/devices/usbhost.go`.
+does with URBs, and gets the result of each. The [USB/IP server](#usb-over-ip)
+is that program. The message format is in the comment at the top of
+`internal/devices/usbhost.go`.
 
 The program does everything a host does above the packets: `SET_ADDRESS`,
 `SET_CONFIGURATION`, the descriptors, the serial line state and the drive's
@@ -460,13 +462,103 @@ Limits:
   the built-in host, and the emulator refuses them.
 - Data toggles are not checked, and there is no suspend, resume or remote
   wakeup. A firmware that gets these wrong passes here.
-- The socket is read only while a device is attached. A program treats every
-  open transfer as gone when the device detaches.
+- A program treats every open transfer as gone when the device detaches.
+- With this flag `-expect`, and `wait_console` and `assert_console` of a
+  script, see only the UART.
+- Closing the socket ends the run and saves the flash file, also while the
+  device is detached.
+- A message that breaks the protocol ends the run with exit code 8. The flash
+  file is saved first.
+- The endpoint's enable bit in `EP_CONTROL` and the device address are not
+  checked. A firmware that gets these wrong passes here.
+- A stall does not end the transfers queued behind it at once. Each ends when
+  it is tried.
 - The program must read while it writes. While it does not read, virtual time
   stops, as for [USB serial](#usb-serial).
 - The fused scanline engine has no test with this host. The Tufty board does
   not reach it: it needs an RGB display with a data-enable signal, and the V1
   candidate engaged it 0 times in 25 virtual seconds.
+
+## USB over IP
+
+`nix run .#sim -- --usbip [PORT]` offers the emulated badge's whole USB device,
+the serial port and the drive, over USB/IP, the protocol that Linux has for USB
+devices on another computer. It takes the place of the
+[pseudo-terminal](#usb-serial). `usbip.py` is the server. It listens on
+127.0.0.1 only, on port 3240 unless you name another one (0 takes a free one).
+The bus id is `1-1`.
+
+Use it from a Linux virtual machine. With QEMU's user network the machine
+reaches the host's 127.0.0.1 as 10.0.2.2. In the virtual machine, as root, once
+the command says `the badge is ready`:
+
+```bash
+modprobe vhci-hcd
+usbip attach -r 10.0.2.2 -b 1-1    # another port: usbip --tcp-port N attach ...
+ls /dev/serial/by-id/              # ..._eeeeeeeeeeee2350-if00 is the serial port
+lsblk -S                           # the drive; without a medium outside disk mode
+usbip port                         # then: usbip detach -p NUMBER
+```
+
+Attaching the badge to the Linux system of your own desktop needs root, and it
+has not been tried.
+
+- **Console.** The terminal and `console.log` show the emulator's messages and
+  the UART only. What the badge prints, its boot lines included, goes to its USB
+  serial port, and is lost while nothing has the port open.
+- **Restart.** Every restart of the badge (a reset, disk mode, eject) is an
+  unplug for Linux. Attach again once `the badge is ready` shows. Nothing does
+  that by itself. The unplug reaches Linux a second or so after the restart, see
+  the next point.
+- **A hang in Linux.** `vhci_hcd` of Linux 6.18 has a race. A transfer that it
+  has not sent yet when the connection ends can get lost if something cancels
+  it. Then the program that closes the serial port and the kernel's USB hub
+  worker hang in state D until that Linux restarts. No signal ends them. A
+  restart of the badge while a program closes the port did this in the check.
+  The server now keeps the connection until the client has been quiet for 1 s,
+  at most 5 s, so that nothing is left to lose. It cannot do that when it ends
+  itself (Ctrl-C, or the emulator stops) while a client is attached, and
+  `usbip detach` is Linux's own. Close the port and unmount the drive before
+  those. This is one more reason not to attach the badge to your own desktop.
+- **Detach.** After `usbip detach` the server resets the USB bus and enumerates
+  the badge again. The badge does not restart. An attach is refused until `the
+  badge is ready` shows again.
+- **Disk mode.** Ask for it over the serial port with
+  `zeniba_disk.request()` (see [USB disk mode](../../docs/usb-disk.md)), attach
+  again, and eject the drive to go back. Raise the drive's SCSI timeout on a
+  slow computer: `echo 300 > /sys/block/sdX/device/timeout`.
+- **Serial number.** The emulated chip's ID is `eeeeeeeeeeee2350` (patch 0017).
+  `machine.unique_id()` and the USB serial number both show it. A real badge
+  has 16 random hex digits.
+- **It looks like a badge.** Only the serial number differs. The product name
+  and the IDs `2e8a:1101` are those of a real badge. On a system where it is
+  attached, `mpremote connect auto`, or `tools/hwbench` without a serial number,
+  can take the emulated badge for a real one and record its results as hardware
+  results. Name the port by its serial number: the path under
+  `/dev/serial/by-id/`, or `mpremote connect id:eeeeeeeeeeee2350`.
+- **First attach.** The server enumerates the badge before it offers it,
+  because the first control transfer takes seconds in the emulator and Linux
+  ends one after 5 s.
+
+Limits:
+
+- Any user of your computer can connect to the port while the badge runs, and
+  so can a virtual machine or a container that reaches your 127.0.0.1. There is
+  no authentication. A client can read and write the drive and run code on the
+  emulated badge.
+- One client at a time, one device.
+- A reset of the port that Linux asks for is not passed to the badge, and a
+  SCSI or USB error that would need one does not recover.
+- No isochronous transfers. The badge has none.
+- Speed depends on the emulator. See the figures of the
+  [USB host socket](#usb-host-socket).
+
+`tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the script
+`usbipcheck.py`) is a NixOS virtual machine test of the above: the serial port,
+the drive without a medium, disk mode, eject, and detach and attach again. It
+needs KVM. Its output is a text report. The check ends with a failure after 20
+minutes, so that a hung guest cannot hold it. Then there is no report, and the
+log has the steps so far and the stacks of the stuck processes.
 
 ## Refresh a patch
 
