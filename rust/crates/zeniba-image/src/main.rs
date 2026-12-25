@@ -59,7 +59,7 @@ async fn main(spawner: Spawner) {
     let p = clock::init();
     // Before any DMA and before core 1 runs. Nothing writes flash yet: RS25
     // gets this.
-    let _flash = flash::init(p.FLASH, &p.CORE1);
+    let flash = flash::init(p.FLASH, &p.CORE1);
     // From here the feeder runs. PSRAM, USB, core 1 and the panel together take
     // well under the first limit of a party.
     watchdog::watch();
@@ -70,6 +70,10 @@ async fn main(spawner: Spawner) {
     log::start(spawner, p.USB);
     if start.failed > 0 {
         log!("starts that failed before this one: {}", start.failed);
+    }
+    if !flash.cs1_hidden() {
+        // The only other sign is `Error::Context` at the first change.
+        log!("flash: the ROM cannot be kept off the PSRAM, no change is possible");
     }
     if start.safe {
         // RS31 and RS40 leave out apps and Wi-Fi then. There are none yet.

@@ -10,8 +10,8 @@
 //! code copied to the stack and other functions in SRAM. Nothing in it may
 //! reach flash: no call that is not inlined, no copy that the compiler could
 //! turn into `memcpy`, no check that could panic. A build without optimisation
-//! does not inline the register accessors, so the service refuses every change
-//! in such a build.
+//! does not inline the register accessors. The service takes `debug_assertions`
+//! as the sign of one and refuses every change in such a build.
 //!
 //! The ROM also sends the exit sequence to chip select 1 if `FLASH_DEVINFO`
 //! gives it a size. The PSRAM would leave QPI mode, and the old setting of

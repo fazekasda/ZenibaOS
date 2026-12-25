@@ -9,8 +9,9 @@
 //! A future that is dropped before it ends leaves the sector in progress erased
 //! or partly written, as a power cut would.
 //!
-//! Every change is refused with [`Error::Context`] in a build without
-//! optimisation, and when the ROM could not be kept off the PSRAM. See `rom`.
+//! Every change is refused with [`Error::Context`] in a build with debug
+//! assertions, which stands in for a build without optimisation, and when the
+//! ROM could not be kept off the PSRAM. See `rom`.
 
 mod rom;
 
@@ -70,6 +71,7 @@ struct Chip {
 pub struct Flash {
     service: Mutex<CriticalSectionRawMutex, Service<'static>>,
     chip: Chip,
+    cs1_hidden: bool,
 }
 
 /// Holds the service's sector buffer, so it lies in SRAM.
@@ -79,6 +81,7 @@ static FLASH_SERVICE: ConstStaticCell<Flash> = ConstStaticCell::new(Flash {
         vectors: 0,
         changes: false,
     },
+    cs1_hidden: false,
 });
 
 /// Takes the DMA master's access to the DMA registers away, keeps the ROM off
@@ -98,9 +101,11 @@ pub fn init(_flash: Peri<'static, FLASH>, _core1: &Peri<'static, CORE1>) -> &'st
     ));
     let flash = FLASH_SERVICE.take();
     flash.chip.vectors = fault::flash_vectors();
+    flash.cs1_hidden = rom::hide_cs1_from_rom();
     // Without optimisation the register accessors are calls into flash, which
-    // the masked section and core 1's handler cannot make.
-    flash.chip.changes = rom::hide_cs1_from_rom() && !cfg!(debug_assertions);
+    // the masked section and core 1's handler cannot make. `debug_assertions`
+    // stands in for it.
+    flash.chip.changes = flash.cs1_hidden && !cfg!(debug_assertions);
     flash
 }
 
@@ -108,6 +113,12 @@ pub fn init(_flash: Peri<'static, FLASH>, _core1: &Peri<'static, CORE1>) -> &'st
 /// it, if it has one. The service beats that party after each unit, so that a
 /// long change does not count as its stall.
 impl Flash {
+    /// Whether the boot ROM could be kept off the PSRAM. If not, every change
+    /// is refused.
+    pub fn cs1_hidden(&self) -> bool {
+        self.cs1_hidden
+    }
+
     /// Replaces whole sectors.
     pub async fn write(
         &self,
