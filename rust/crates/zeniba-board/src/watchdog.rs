@@ -8,8 +8,8 @@
 //! The feeder is an exception of its own and not a task, so that a thread
 //! executor that stands still cannot hold it up. It is not Embassy's interrupt
 //! executor either: that makes core 0 take the inter-core FIFO interrupt, which
-//! would swallow the answer that `pause_core1` waits for before each flash
-//! operation. SysTick has the lowest priority, so every interrupt goes first.
+//! would swallow words that core 0 waits for, see [`crate::core1`]. SysTick
+//! has the lowest priority, so every interrupt goes first.
 //!
 //! When the feeder cannot run, because interrupts stay off or an interrupt
 //! handler never returns or core 0 is locked up, the timer runs out. The next
@@ -24,8 +24,8 @@
 //! | Watchdog period | 5,000 ms |
 //! | Silence of a party before it counts as stalled | 3,000 ms |
 //!
-//! A debugger that halts a core pauses the watchdog and the timer (the reset
-//! values of `WATCHDOG.CTRL` and `TIMER0.DBGPAUSE`, which stay as they are).
+//! A debugger that halts a core pauses the watchdog ([`arm`] sets the three bits
+//! of `WATCHDOG.CTRL`) and the timer (the reset value of `TIMER0.DBGPAUSE`).
 
 use core::cell::{RefCell, UnsafeCell};
 use core::mem::MaybeUninit;
@@ -106,7 +106,15 @@ pub fn arm() {
         .watchdog_cycles()
         .write(|w| w.set_watchdog_cycles(12));
     pac::TICKS.watchdog_ctrl().write(|w| w.set_enable(true));
-    watchdog.ctrl().modify(|w| w.set_enable(false));
+    // A debugger that halts a core stops the watchdog. Set here because
+    // [`reset::chip`] writes `CTRL` without these bits, and the register keeps
+    // what it had over that reset.
+    watchdog.ctrl().modify(|w| {
+        w.set_enable(false);
+        w.set_pause_jtag(true);
+        w.set_pause_dbg0(true);
+        w.set_pause_dbg1(true);
+    });
     reset::select_stages();
     feed();
     watchdog.scratch4().write_value(ARMED);
@@ -155,7 +163,8 @@ pub fn beat(party: Party) {
     critical_section::with(|cs| BEATS.borrow_ref_mut(cs).beat(party as usize, now));
 }
 
-/// Stops watching a party before a wait that has no limit.
+/// Stops watching a party before a wait that has no limit. A paused party that
+/// dies is not noticed until something resumes it.
 pub fn pause(party: Party) {
     critical_section::with(|cs| BEATS.borrow_ref_mut(cs).pause(party as usize));
 }
@@ -180,7 +189,7 @@ fn SysTick() {
     feed();
     if now >= PROVEN_AFTER && !PROVEN.load(Ordering::Relaxed) {
         PROVEN.store(true, Ordering::Relaxed);
-        BOOTS.write(boot::survived());
+        critical_section::with(|_| BOOTS.write(boot::survived()));
     }
 }
 
@@ -190,8 +199,9 @@ static PROVEN: AtomicBool = AtomicBool::new(false);
 /// keeps and which reads as no failures after power on.
 struct Boots(UnsafeCell<MaybeUninit<[u32; 2]>>);
 
-// SAFETY: core 0 writes it at the start and in SysTick, after the start.
-// `restart` may write from either core, and resets the chip at once.
+// SAFETY: core 0 writes it at the start, before anything else can. Later
+// writers, SysTick on core 0 and `restart` on either core, hold the critical
+// section.
 unsafe impl Sync for Boots {}
 
 #[unsafe(link_section = ".uninit.zeniba_boots")]
@@ -220,6 +230,10 @@ pub fn count_start() -> Start {
 /// Restarts the badge on purpose. It does not count as a failed start.
 pub fn restart() -> ! {
     cortex_m::interrupt::disable();
-    BOOTS.write(boot::planned(BOOTS.read()));
-    reset::chip()
+    // The lock is never given back, so that core 0's feeder cannot write over
+    // this between here and the reset.
+    critical_section::with(|_| {
+        BOOTS.write(boot::planned(BOOTS.read()));
+        reset::chip()
+    })
 }

@@ -14,10 +14,9 @@
 //!
 //! `HFNMIENA` stays off: HardFault ignores the MPU. DMA is not restricted.
 //!
-//! One thing that the image runs does lie in a stack: Embassy's flash routines
-//! copy the XIP set-up code from boot RAM into a buffer on the stack and call it
-//! there, while XIP is off. So core 0's MPU is off around a flash operation, see
-//! [`Off`].
+//! One thing that the image runs does lie in a stack: the flash service copies
+//! the XIP set-up code from boot RAM to the stack and calls it there, while XIP
+//! is off. So core 0's MPU is off around a flash operation, see [`Off`].
 
 use core::marker::PhantomData;
 
@@ -125,7 +124,7 @@ pub(crate) fn enable() {
     let mpu = MPU::PTR;
     // SAFETY: the MPU is this core's own. The table keeps everything that the
     // image writes writable, and everything that it runs executable except the
-    // flash routines' code on the stack, which `Off` covers.
+    // flash service's set-up code on the stack, which `Off` covers.
     unsafe {
         cortex_m::asm::dmb();
         (*mpu).ctrl.write(0);

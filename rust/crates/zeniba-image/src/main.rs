@@ -14,7 +14,7 @@ use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
 use zeniba_board::panel::{self, Panel};
 use zeniba_board::watchdog::{self, Party};
-use zeniba_board::{clock, core1, fault, log, psram};
+use zeniba_board::{clock, core1, fault, flash, log, psram};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
@@ -57,6 +57,9 @@ async fn main(spawner: Spawner) {
     // Before anything that can fail, so that such a failure counts.
     let start = watchdog::count_start();
     let p = clock::init();
+    // Before any DMA and before core 1 runs. Nothing writes flash yet: RS25
+    // gets this.
+    let _flash = flash::init(p.FLASH, &p.CORE1);
     // From here the feeder runs. PSRAM, USB, core 1 and the panel together take
     // well under the first limit of a party.
     watchdog::watch();

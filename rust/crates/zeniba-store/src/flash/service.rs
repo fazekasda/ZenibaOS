@@ -66,7 +66,7 @@ pub trait Port {
     /// A clock that only goes forward.
     fn now_us(&self) -> u64;
     /// Whether the caller may change the flash: thread mode on core 0 with
-    /// interrupts on.
+    /// interrupts on, on a port that allows changes at all.
     fn context_ok(&self) -> bool;
     /// The DMA rule of [`super::dma`] on the present registers.
     fn dma_check(&mut self) -> Result<(), Refusal>;
@@ -331,6 +331,8 @@ impl<'c> Service<'c> {
 
     /// Runs the next unit of `job`, and its read-back where one ends. A job
     /// that failed stays failed. Everything before [`Job::done`] is complete.
+    /// A job must be stepped by the service that made it: the staging numbers
+    /// of two services mean nothing to each other.
     pub fn step<P: Port>(&mut self, job: &mut Job<'_>, port: &mut P) -> Result<Progress, Error> {
         if let Some(error) = job.failed {
             return Err(error);

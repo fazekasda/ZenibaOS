@@ -306,6 +306,11 @@ fn a_torn_unit_harms_only_its_own_sector() {
             assert!(result.is_err(), "{cut} {seed}");
             assert_eq!(sector(sim.cells(), 0), sector(&old, 0));
             assert_eq!(sector(sim.cells(), 2), sector(&old, 2));
+            // Neither old nor erased: the torn mode did leave its own bits.
+            if cut == 1 {
+                let torn = sector(sim.cells(), 1);
+                assert!(torn.iter().any(|&byte| byte != 0x55 && byte != 0xff));
+            }
         }
     }
 }
