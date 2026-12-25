@@ -42,6 +42,17 @@ MAGIC = b"FLASHOP1"
 STATES = ("not-begun", "half", "torn")
 SEED = 14
 SCENARIOS = ("first", "select", "erase", "wifi")
+# --fault dma-reads-flash: a DMA channel reads one word of flash over and over
+# while a sector is erased. The badge's flash service refuses to write then, so
+# these console lines go around it: they call the boot ROM's flash_range_erase
+# themselves, through two machine instructions (blx r2 and a return), in front
+# of the save of a scenario. The sector is one that nothing uses.
+DMA_FAULT = ("import rp2, array, machine",
+             "exec('@micropython.asm_thumb\\ndef call(r0, r1, r2):\\n data(2, 0x4790)')",
+             "erase=call(ord('R')|ord('E')<<8, 4, machine.mem16[0x16]); dma=rp2.DMA(); word=array.array('I',[0])",
+             "state=machine.disable_irq(); dma.config(read=0x10000000, write=word, count=0x0fffffff,"
+             " ctrl=dma.pack_ctrl(inc_read=False, inc_write=False), trigger=True); call(0xfff000, 4096, erase);"
+             " machine.enable_irq(state)")
 OLD, NEW, THIRD = "old-worker", "new-worker", "third-worker"
 NET_OLD, NET_NEW = "old-net", "old-net,new-net"
 # Files beside wifi.json that a cut of its save must not be able to hide from
@@ -208,10 +219,12 @@ WIFI = ("x=w.load(); print('R wifi',x['state'],x['source'],','.join(n['ssid'] fo
 class Sim:
     def __init__(self, a, keep):
         self.a, self.keep = a, keep
+        # Erase and program calls that took time, in the runs with a save.
+        self.timed = [0, 0]
         self.screens = {f[:-4]: smoke.read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens)
                         if f.startswith("launcher") and f.endswith(".ppm")}
 
-    def run(self, folder, flash, steps, log=False, shots=()):
+    def run(self, folder, flash, steps, log=False, shots=(), busy=False):
         """Boots the file flash in folder. Returns (exit code, console, ops)."""
         board = os.path.join(folder, "board.yaml")
         oplog = os.path.join(folder, "flash.log")
@@ -226,7 +239,7 @@ class Sim:
         command = smoke.sandbox(self.a.sandbox, self.keep) + [
             self.a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "cut",
             "-seconds", "40", "-expect", smoke.DONE, "-stop-on-expect", "-wall-timeout", "600s",
-            "-log-format", "text"] + (["-flash-log", oplog] if log else [])
+            "-log-format", "text"] + (["-flash-log", oplog] if log else []) + (["-flash-busy", smoke.FLASH_BUSY] if busy else [])
         began = time.monotonic()
         p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with p.stdout:
@@ -241,15 +254,27 @@ class Sim:
         ops = read_log(oplog) if log and smoke.regular(oplog) else None
         return p.returncode, console, ops
 
-    def record(self, name, start, lines, keep_log=True):
+    def record(self, name, start, lines, save=False):
         """A run that may write. Returns (units, flash at the end, console),
-        and proves that the whole log replays to that flash."""
+        and proves that the whole log replays to that flash. In the save of a
+        scenario the emulator reports every access to flash or PSRAM during an
+        erase or program."""
         folder = os.path.join(self.keep, name)
         os.makedirs(folder, exist_ok=True)
         flash = os.path.join(folder, "flash.bin")
         with open(flash, "wb") as f:
             f.write(start)
-        code, console, ops = self.run(folder, flash, [wait("launcher: ")] + repl(IMPORTS + lines), log=keep_log)
+        if save and lines and self.a.fault == "dma-reads-flash":
+            lines = DMA_FAULT + lines
+        code, console, ops = self.run(folder, flash, [wait("launcher: ")] + repl(IMPORTS + lines), log=True, busy=save)
+        found = smoke.flash_faults(console)
+        if found:
+            raise Failed("recording run %s: %s" % (name, "\n".join(found)))
+        if save and not code:
+            counts = re.search(r'msg="flash busy" erases=(\d+) programs=(\d+) faults=0', console)
+            if not counts or not any(map(int, counts.groups())):
+                raise Failed("recording run %s: the emulator timed no erase or program" % name)
+            self.timed = [a + int(b) for a, b in zip(self.timed, counts.groups())]
         if code or ops is None:
             raise Failed("recording run %s: exit code %d\n%s" % (name, code, smoke.tail(console)))
         with open(flash, "rb") as f:
@@ -368,7 +393,7 @@ def setup(sim, names, a, layout):
     with open(fresh, "rb") as f:
         fresh = f.read()
     out = {}
-    todo, booted, _ = sim.record("record-first", fresh, ())
+    todo, booted, _ = sim.record("record-first", fresh, (), save=True)
     out["first"] = (fresh, todo, None)
     quiet, _, _ = sim.record("record-boot", booted, STATE)
     if quiet:
@@ -381,7 +406,7 @@ def setup(sim, names, a, layout):
             if a.fault == "in-place":
                 line = "os.remove(s.SELECTION_FILE); f=open(s.SELECTION_FILE,'w'); n=f.write(s._encode(None,'%s'));" \
                        " f.close()" % new
-            todo, end, _ = sim.record("record-save", current, (line,))
+            todo, end, _ = sim.record("record-save", current, (line,), save=True)
             if i == 0:
                 out["select"] = (current, todo, (old, new))
             if any(u[0] for u in todo):
@@ -395,7 +420,7 @@ def setup(sim, names, a, layout):
         lines += tuple("f=open('%s','w'); n=f.write('%s\\n'*%d); f.close()" % (p, p, 300 + 50 * i)
                        for i, p in enumerate(FILES))
         _, start, _ = sim.record("record-wifi-old", booted, lines)
-        todo, end, _ = sim.record("record-wifi", start, ("w.save('new-net','password-new',False)",))
+        todo, end, _ = sim.record("record-wifi", start, ("w.save('new-net','password-new',False)",), save=True)
         # The same run then formats a copy, for the level of a new volume.
         _, _, console = sim.record("record-wifi-check", end, HELPERS + WIFI + (FIX_PUBLIC % (1 << 30, {}),)
                                    + AFTER_RESET[-2:])
@@ -582,7 +607,7 @@ def main(argv=None):
     p.add_argument("--ci", action="store_true", help="cut only the named part that the check runs, not every unit")
     p.add_argument("--at", type=int, help="boot one cut of one --scenario: the unit, from 1")
     p.add_argument("--state", choices=STATES, default="torn", help="with --at")
-    p.add_argument("--fault", choices=("in-place", "ignore-state", "drop-op"),
+    p.add_argument("--fault", choices=("in-place", "ignore-state", "drop-op", "dma-reads-flash"),
                    help="break something on purpose, to see the check fail")
     a = p.parse_args(argv)
     names = a.scenario or list(SCENARIOS)
@@ -599,6 +624,8 @@ def main(argv=None):
     try:
         found = setup(sim, names, a, layout)
         print("recording runs: %.0f s" % (time.monotonic() - started), flush=True)
+        report.append("no access to flash or PSRAM during an erase or program was seen in the runs that save"
+                      " (%d erase and %d program calls)" % tuple(sim.timed))
         waiting = []
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             for name in names if a.at is None else ():

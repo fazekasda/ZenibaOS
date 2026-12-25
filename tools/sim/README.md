@@ -450,7 +450,50 @@ Limits:
 - No wear and no real timing.
 - `half` and `torn` are two models of a stopped operation. A real sector can hold other contents.
 - Only the V1 candidate, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
-- The emulator does not report code that runs from flash during an erase. That is a separate task.
+- The cut boots run without `-flash-busy`. An access during an erase is looked
+  for in the runs that save, not in the boots after a cut.
+
+### Flash access during an erase
+
+While the badge erases or programs its flash, it cannot read it. Without
+`-flash-busy` the emulator does not care: a boot ROM call takes no time and code
+goes on running from flash. Patch 0019 adds `-flash-busy ERASE,PROGRAM`, here
+`45ms,1ms`:
+
+- Each boot ROM erase call takes ERASE of virtual time, each program call
+  PROGRAM. The calling core waits in the call. The other core, unmasked
+  interrupts, timers and DMA go on.
+- The window opens at `flash_exit_xip`. It closes at `flash_enter_cmd_xip` or a
+  write of QMI `M0_RFMT`, and for PSRAM at the write that sets
+  `XIP_CTRL.WRITABLE_M1`. While an erase or program runs, nothing closes it.
+- A fetch, read, write, vector read or DMA transfer that needs flash or PSRAM in
+  the window stops the run with exit code 9:
+
+```
+time=... level=ERROR msg="flash access during erase or program" detail="read of 0x10000000 by DMA channel 1 during an erase or program"
+```
+
+A core access names the core and the PC. It reads "while XIP was off around an
+erase or program" when it came before the erase started or after it ended. The
+run ends with `msg="flash busy" erases=N programs=M faults=K`.
+
+The switch is on in the runs that save: the four saves that `powercut.py`
+records, and the runs `first`, `second` and `pair-save` of the
+[smoke check](#smoke-check). The power-cut check also fails if such a run timed
+no erase or program. `--fault dma-reads-flash` plants a real one: in front of
+each save, the console starts a DMA channel that reads flash and calls the boot
+ROM's erase itself, around the flash service, which would refuse.
+
+A run without a report means that none was seen in that run. It does not show
+that the firmware cannot make such an access. Limits:
+
+- The durations are fixed values, not those of the badge's flash chip.
+- The boot ROM's `flash_op` and `explicit_buy` take no time and open no window.
+- PSRAM counts as reachable again only after `WRITABLE_M1` is set. A boot2 that
+  never sets it would be reported.
+- A snapshot does not keep the window or the running erase.
+- Cache hits are not modelled: a fetch or read that the badge's XIP cache would
+  still answer is reported too.
 
 ## USB serial
 
