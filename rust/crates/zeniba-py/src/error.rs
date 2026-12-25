@@ -7,8 +7,6 @@ use crate::{BinaryOp, UnaryOp, Value, object};
 /// A part of the plan that a program needs and that does not exist yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
-    /// Generators and native frames.
-    Rs11d,
     /// Text, bytes, large integers and floats.
     Rs12,
     /// Containers, classes and built-in functions.
@@ -127,6 +125,14 @@ pub enum Error {
     GeneratorRunning,
     /// `RuntimeError: generator raised StopIteration`.
     GeneratorStopIteration,
+    /// `RuntimeError: generator ignored GeneratorExit`.
+    GeneratorIgnoredExit,
+    /// `TypeError: can't send non-None value to a just-started generator`.
+    SendNonNone,
+    /// `TypeError: 'list' object isn't an iterator`.
+    NotIterator(Value),
+    /// `StopIteration` with the value that a generator returned.
+    StopIteration(Value),
     /// `NotImplementedError`: something that a later task adds. It is none of
     /// the classes that a program catches to find out what a value can do.
     NotImplemented(Later),
@@ -143,7 +149,7 @@ pub(crate) struct Encoded {
     pub(crate) values: [Value; 2],
 }
 
-const LATER: [Later; 4] = [Later::Rs11d, Later::Rs12, Later::Rs13, Later::Rs32];
+const LATER: [Later; 3] = [Later::Rs12, Later::Rs13, Later::Rs32];
 const UNARY: [UnaryOp; 6] = [
     UnaryOp::Positive,
     UnaryOp::Negative,
@@ -186,9 +192,11 @@ impl Error {
     pub(crate) fn class(self) -> Value {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
-            Self::Recursion | Self::NoActiveException | Self::GeneratorStopIteration => {
-                object::RUNTIME_ERROR
-            }
+            Self::Recursion
+            | Self::NoActiveException
+            | Self::GeneratorStopIteration
+            | Self::GeneratorIgnoredExit => object::RUNTIME_ERROR,
+            Self::StopIteration(_) => object::STOP_ITERATION,
             Self::NameNotDefined(_) | Self::LocalUnbound => object::NAME_ERROR,
             Self::Key(_) => object::KEY_ERROR,
             Self::ZeroDivision => object::ZERO_DIVISION_ERROR,
@@ -224,6 +232,8 @@ impl Error {
             | Self::KeywordNotStr(_)
             | Self::ExtraKeywords
             | Self::WrongArgumentType
+            | Self::SendNonNone
+            | Self::NotIterator(_)
             | Self::NotException => object::TYPE_ERROR,
         }
     }
@@ -284,6 +294,10 @@ impl Error {
             Self::NotImplemented(part) => count(40, position(&LATER, &part), 0),
             Self::GeneratorRunning => none(41),
             Self::GeneratorStopIteration => none(42),
+            Self::GeneratorIgnoredExit => none(43),
+            Self::SendNonNone => none(44),
+            Self::NotIterator(class) => one(45, class),
+            Self::StopIteration(value) => one(46, value),
         }
     }
 
@@ -357,6 +371,10 @@ impl Error {
             40 => Self::NotImplemented(*LATER.get(a as usize)?),
             41 => Self::GeneratorRunning,
             42 => Self::GeneratorStopIteration,
+            43 => Self::GeneratorIgnoredExit,
+            44 => Self::SendNonNone,
+            45 => Self::NotIterator(first),
+            46 => Self::StopIteration(first),
             _ => return None,
         })
     }

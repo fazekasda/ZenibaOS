@@ -15,6 +15,7 @@
 // Copyright (c) 2013-2019 Damien P. George
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
+use super::native::Sent;
 use super::step::Flow;
 use super::{Frame, Vm};
 use crate::code;
@@ -37,11 +38,16 @@ const REGION: usize = 2;
 // What the state word says.
 const NEW: u32 = 0;
 const SUSPENDED: u32 = 1;
-const RUNNING: u32 = 2;
-const DONE: u32 = 3;
+/// Suspended inside `yield from`, whose iterator gets what is sent or thrown.
+const DELEGATING: u32 = 2;
+const RUNNING: u32 = 3;
+const DONE: u32 = 4;
 
 /// The phase of `YIELD_FROM` in which the value on top is passed on.
 const PASS_ON: u8 = 1;
+/// The phase of `YIELD_FROM` in which the value on top is an exception for the
+/// iterator.
+const THROWN: u8 = 2;
 
 /// The slots of the iterator of a `for` loop.
 const ITERATOR_SLOTS: usize = 4;
@@ -94,20 +100,21 @@ impl Vm<'_> {
         Ok(())
     }
 
-    /// Puts the frame of a generator on top and gives it `sent` as the value of
-    /// the `yield` that it stopped at. `false` for a generator that has ended,
-    /// which gets no frame. The caller has made sure that its instruction can
-    /// take the outcome.
-    pub(super) fn resume_generator(
-        &mut self,
-        generator: Value,
-        sent: Value,
-    ) -> Result<bool, Fault> {
+    /// Puts the frame of a generator on top and gives it what is sent to the
+    /// `yield` that it stopped at. `false` for a generator that has ended,
+    /// which gets no frame and ignores what is sent. The caller has made sure
+    /// that it can take the outcome.
+    pub(super) fn resume_generator(&mut self, generator: Value, sent: Sent) -> Result<bool, Fault> {
         let state = self.generator_word(generator, STATE)?;
         match state {
             RUNNING => return Err(self.context().raise(Error::GeneratorRunning)),
             DONE => return Ok(false),
-            NEW | SUSPENDED => {}
+            NEW => {
+                if matches!(sent, Sent::Value(value) if value != Value::NONE) {
+                    return Err(self.context().raise(Error::SendNonNone));
+                }
+            }
+            SUSPENDED | DELEGATING => {}
             _ => return Err(Fault::Corrupt),
         }
         let values = self.heap.values(generator)?;
@@ -150,16 +157,39 @@ impl Vm<'_> {
         }
         self.set_generator_word(generator, STATE, RUNNING)?;
         self.push_frame(frame)?;
-        if state == SUSPENDED {
+        match sent {
             // The slot of the yielded value takes what is sent.
-            self.set_operand(0, sent)?;
+            Sent::Value(value) if state != NEW => self.set_operand(0, value)?,
+            Sent::Value(_) => {}
+            Sent::Throw(raised) => self.throw_here(state, raised)?,
         }
         Ok(true)
     }
 
+    /// Raises an exception where the generator frame on top stopped. A
+    /// delegation passes it on to a generator first.
+    fn throw_here(&mut self, state: u32, raised: Value) -> Result<(), Fault> {
+        if state == DELEGATING {
+            let iterator = self.operand(1)?;
+            if self.is_generator(iterator)? {
+                self.set_operand(0, raised)?;
+                self.frame_mut()?.phase = THROWN;
+                return Ok(());
+            }
+            // A built-in iterator cannot take it.
+            let class = exception::class_of(&self.heap, raised)?;
+            if exception::is_subclass(class, object::STOP_ITERATION) {
+                self.error = Some(Error::GeneratorStopIteration);
+                return Ok(());
+            }
+        }
+        self.raised = raised;
+        Ok(())
+    }
+
     /// Takes the generator frame off the stack into its block, to go on at
     /// `ip`.
-    fn suspend(&mut self, ip: u32) -> Result<(), Fault> {
+    fn suspend(&mut self, ip: u32, state: u32) -> Result<(), Fault> {
         let frame = self.frame()?;
         let generator = frame.generator;
         if generator.is_null() {
@@ -183,7 +213,7 @@ impl Vm<'_> {
         self.set_generator_word(generator, IP, ip)?;
         self.set_generator_word(generator, SP, u32::from(frame.sp))?;
         self.set_generator_word(generator, HANDLERS, u32::from(frame.handlers))?;
-        self.set_generator_word(generator, STATE, SUSPENDED)?;
+        self.set_generator_word(generator, STATE, state)?;
         self.pop_frame()
     }
 
@@ -198,7 +228,7 @@ impl Vm<'_> {
     pub(super) fn yield_value(&mut self, instruction: &Instruction) -> Result<Flow, Fault> {
         let value = self.operand(0)?;
         let next = self.frame()?.ip + u32::from(instruction.len);
-        self.suspend(next)?;
+        self.suspend(next, SUSPENDED)?;
         self.receive_yield(value)?;
         Ok(Flow::Switched)
     }
@@ -211,18 +241,23 @@ impl Vm<'_> {
                 let value = self.operand(0)?;
                 // The next resume runs this instruction again.
                 let ip = self.frame()?.ip;
-                self.suspend(ip)?;
+                self.suspend(ip, DELEGATING)?;
                 self.receive_yield(value)?;
                 Ok(Flow::Switched)
             }
-            0 => self.delegate(),
+            0 | THROWN => self.delegate(),
             _ => Err(Fault::Corrupt),
         }
     }
 
     fn delegate(&mut self) -> Result<Flow, Fault> {
         let (iterator, sent) = (self.operand(1)?, self.operand(0)?);
+        let thrown = self.frame()?.phase == THROWN;
         if self.is_generator(iterator)? {
+            let sent = match thrown {
+                true => Sent::Throw(sent),
+                false => Sent::Value(sent),
+            };
             return Ok(match self.resume_generator(iterator, sent)? {
                 true => Flow::Switched,
                 false => {
@@ -231,7 +266,7 @@ impl Vm<'_> {
                 }
             });
         }
-        if !self.is_iterator(iterator)? {
+        if thrown || !self.is_iterator(iterator)? {
             return Err(Fault::Corrupt);
         }
         if sent != Value::NONE {
@@ -258,7 +293,16 @@ impl Vm<'_> {
     }
 
     /// The result of the iterator takes its place and that of the sent value.
+    /// A thrown `GeneratorExit` is raised again, even if the iterator has
+    /// swallowed it.
     fn end_yield_from(&mut self, result: Value) -> Result<(), Fault> {
+        if self.frame()?.phase == THROWN {
+            let thrown = self.operand(0)?;
+            let class = exception::class_of(&self.heap, thrown)?;
+            if exception::is_subclass(class, object::GENERATOR_EXIT) {
+                return Err(self.throw(thrown));
+            }
+        }
         self.drop_operands(1)?;
         self.set_operand(0, result)
     }

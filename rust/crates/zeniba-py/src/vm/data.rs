@@ -2,6 +2,7 @@
 //! containers, unpacking, iteration and the jumps that test a value.
 
 use super::Vm;
+use super::native::Sent;
 use super::step::Flow;
 use crate::code::Code;
 use crate::heap::{Heap, Kind};
@@ -422,7 +423,8 @@ impl Vm<'_> {
         self.check_room(1)?;
         if self.is_generator(container)? {
             // Its frame tells this instruction what came out of it.
-            return Ok(match self.resume_generator(container, Value::NONE)? {
+            let sent = Sent::Value(Value::NONE);
+            return Ok(match self.resume_generator(container, sent)? {
                 true => Flow::Switched,
                 false => {
                     self.drop_operands(ITER_SLOTS)?;

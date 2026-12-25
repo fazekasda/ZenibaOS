@@ -106,7 +106,10 @@ pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown,
         let value = if args.is_null() {
             match error_of(cx.heap, exception)? {
                 Some(Error::Key(key)) => key,
-                Some(Error::MemoryError | Error::Raised(_)) => return Ok(Shown::Nothing),
+                Some(Error::MemoryError | Error::Raised(_) | Error::StopIteration(Value::NONE)) => {
+                    return Ok(Shown::Nothing);
+                }
+                Some(Error::StopIteration(value)) => value,
                 Some(error) => return Ok(Shown::Message(error)),
                 None => return Err(Fault::Corrupt),
             }
@@ -263,7 +266,6 @@ fn binary_name(op: BinaryOp) -> &'static [u8] {
 /// The task that adds what `NotImplementedError` misses.
 fn task(part: Later) -> &'static [u8] {
     match part {
-        Later::Rs11d => b"RS11d",
         Later::Rs12 => b"RS12",
         Later::Rs13 => b"RS13",
         Later::Rs32 => b"RS32",
@@ -297,7 +299,9 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         ]
     };
     let parts = match error {
-        Error::MemoryError | Error::Raised(_) | Error::Key(_) => [None; 7],
+        Error::MemoryError | Error::Raised(_) | Error::Key(_) | Error::StopIteration(_) => {
+            [None; 7]
+        }
         Error::Load(_) => one(b"incompatible .mpy file"),
         Error::Recursion => one(b"maximum recursion depth exceeded"),
         Error::NameNotDefined(name) => around(b"name '", Text(name), b"' isn't defined"),
@@ -410,6 +414,9 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::NotImplemented(part) => around(b"not supported yet (", Lit(task(part)), b")"),
         Error::GeneratorRunning => one(b"generator already executing"),
         Error::GeneratorStopIteration => one(b"generator raised StopIteration"),
+        Error::GeneratorIgnoredExit => one(b"generator ignored GeneratorExit"),
+        Error::SendNonNone => one(b"can't send non-None value to a just-started generator"),
+        Error::NotIterator(class) => around(b"'", Text(class), b"' object isn't an iterator"),
     };
     parts.get(n).copied().flatten()
 }
