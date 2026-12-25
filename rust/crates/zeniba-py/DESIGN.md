@@ -109,20 +109,37 @@ The loader keeps all its state in one block, so a collection may run between two
 The loader checks what one instruction shows by itself. The VM checks the rest as it runs. Where nothing else is said, a failed check is `Corrupt`. This is the whole list; a change to the loader or the VM keeps it whole.
 
 - **Operand depth.** No instruction reads below the first operand slot of its frame or writes behind the `n_state` slots. This holds for every count (`BUILD_*`, `UNPACK_*`, calls, `MAKE_CLOSURE`), for the depth in `STORE_COMP`, for the iterator slots of `GET_ITER_STACK` and `FOR_ITER`, and for the iterator that `UNWIND_JUMP` drops.
-- **Handler depth.** `SETUP_*` stays within `n_exc_stack`. `POP_EXCEPT_JUMP`, `END_FINALLY`, `WITH_CLEANUP` and `UNWIND_JUMP` never leave more handlers than are active.
-- **`NULL` operands.** `NULL` is an operand only where an instruction expects one: the self slot of a method pair, a missing default tuple or dictionary, the key before an unpacked `**` argument and the unused iterator slot. Any other instruction that gets it is `Corrupt`. A local that is `NULL` is unset, and loading it is a `NameError`.
+- **Handler depth.** `SETUP_*` stays within `n_exc_stack`. `POP_EXCEPT_JUMP`, `END_FINALLY`, `WITH_CLEANUP` and `UNWIND_JUMP` never leave more handlers than are active. Entering a handler, or leaving a running `finally` handler by a jump or a return, cuts the operand stack back to the depth of that handler. A stack that is already lower is `Corrupt`.
+- **`NULL` and markers.** Neither is a Python value. A marker stands on the operand stack for a pending jump or return (below). Every operand of every instruction refuses both, except these:
+  - `POP_TOP`, `ROT_TWO`, `ROT_THREE`, `DUP_TOP` and `DUP_TOP_TWO` move, copy or drop any slot.
+  - `STORE_SUBSCR` and `STORE_ATTR` accept `NULL` as the value. It means delete.
+  - `CALL_METHOD*` and `WITH_CLEANUP` accept `NULL` in the self slot of a method pair.
+  - `CALL_FUNCTION_VAR_KW` and `CALL_METHOD_VAR_KW` accept `NULL` as the key of a keyword pair. Its value is then a `**` argument.
+  - `MAKE_FUNCTION_DEFARGS` and `MAKE_CLOSURE_DEFARGS` accept `NULL` for the default tuple and for the dictionary.
+  - `FOR_ITER` accepts `NULL` in its iterator slots (below).
+  - `END_FINALLY` and `WITH_CLEANUP` accept markers (below).
+  - The exception match of `BINARY_OP` accepts a marker on the left and gives `False`.
+- **Unset names.** A local or a cell can be empty (`NULL`). Loading or deleting it then raises `NameError`.
 - **Cells.** `LOAD_DEREF`, `STORE_DEREF` and `DELETE_DEREF` check that the local holds a cell.
+- **Iterator slots.** `FOR_ITER` reads four slots. If the first is `NULL`, the second holds an iterator object, and `FOR_ITER` checks that it is one. `GET_ITER_STACK` can leave this form, and a generator expression builds it with `LOAD_NULL`. Any other first slot means an iterator that `GET_ITER_STACK` laid out in the slots themselves. These slots hold ordinary values only, never a raw offset or address, and every step checks their types and ranges again. Bytecode that fills the slots by hand can get a wrong iteration or `Corrupt`, but it cannot break a memory rule.
 - **Counts in instructions.** The closed-over values of `MAKE_CLOSURE` are among the operands and are no more than the positional parameters of the child. The handlers that the extra byte of `UNWIND_JUMP` counts are active.
 - **Defaults.** When a function is made, the default tuple has exactly `n_def_pos_args` values of the child, and is `NULL` when that is 0. The dictionary of keyword defaults is there exactly when the child has `DEFKWARGS`, else `NULL`. This also holds for `MAKE_FUNCTION` and `MAKE_CLOSURE`, which pass neither.
-- **Operand types that MicroPython assumes.** The target of `STORE_COMP` is a list, dictionary or set as its argument says. The target of `STORE_MAP` is a dictionary. The iterator slots that `FOR_ITER` reads are what `GET_ITER_STACK` left there. The bitmap of a `*_VAR_KW` call is a small integer. `END_FINALLY` and `WITH_CLEANUP` get `None`, an exception or the marker below.
-- **Errors of the program.** A key of a keyword argument that is not a `str`, and a class operand of `LOAD_SUPER_METHOD` that is not a class, raise `TypeError`.
-- **Pending jumps and returns.** A `finally` body, and the `__exit__` call of a `with`, can run on behalf of a jump or a return, which goes on afterwards. MicroPython keeps the destination on the operand stack, where bytecode could push any number and jump into an instruction. Here the destination and the number of handlers still to leave, or the return value, are kept in the slots of the handler that runs, which no instruction can read or write. The operand stack gets only a marker without data. `END_FINALLY` and `WITH_CLEANUP` take the data from the frame's own running handler, and a marker without data is `Corrupt`. Leaving the handler drops the data. The slots are there: `compile.c` counts a level from `SETUP_*` to the `END_FINALLY` that closes it, so `n_exc_stack` includes the handler while its body runs, and a `try` inside that body counts one more. The destination of `UNWIND_JUMP` itself is a jump that the loader has checked.
+- **Operand types that MicroPython assumes.** The target of `STORE_COMP` is a list, dictionary or set as its argument says. The target of `STORE_MAP` is a dictionary. The bitmap of a `*_VAR_KW` call is a small integer. `END_FINALLY` and `WITH_CLEANUP` get `None`, an exception or a marker.
+- **Errors of the program.** A key of a keyword argument that is not a `str`, and a class operand of `LOAD_SUPER_METHOD` that is not a class, raise `TypeError`. So does an operand of `IMPORT_STAR` that is neither a module nor an object with a `__dict__`.
+- **Pending jumps and returns.** A `finally` body, and the `__exit__` or `__aexit__` call of a `with`, can run on behalf of a jump or a return, which goes on afterwards.
+  - Each handler keeps its kind: `except`, or `finally`, which `with` also uses. It is running when the current instruction starts at or after its target.
+  - `UNWIND_JUMP` and `RETURN_VALUE` leave handlers from the innermost one. They drop an `except` handler and a running `finally` handler. A `finally` handler that is not running is run first.
+  - MicroPython keeps the destination on the operand stack, where bytecode could push any number and jump into an instruction. Here the destination and the number of handlers still to leave, or the return value, are kept in the slots of the handler that runs. No instruction can read or write them.
+  - The operand stack gets two markers without data, because MicroPython leaves two operands there and `async with` rotates them.
+  - `END_FINALLY` with a marker on top consumes two markers and takes the data from the innermost handler, which it closes. `WITH_CLEANUP` with a marker on top expects a second one below it and leaves both for `END_FINALLY`. A single marker, or a handler without data, is `Corrupt`.
+  - Leaving a handler drops its data. So a jump or a return out of a running `finally` body replaces the one that was pending.
+  - The slots are there: `compile.c` counts a level from `SETUP_*` to the `END_FINALLY` that closes it, so `n_exc_stack` includes the handler while its body runs, and a `try` inside that body counts one more. The destination of `UNWIND_JUMP` itself is a jump that the loader has checked.
 
 ## Frames
 
 The frame table holds one small record for each active call, and the value stack holds everything a frame refers to. There are two kinds of frame.
 
-- A **Python frame**: the function, the instruction offset, and a region of the value stack. The region has the `n_state` slots of the prelude, with locals and operands where MicroPython has them, followed by five slots for each exception handler: target, operand depth, saved exception, and two for a pending jump or return.
+- A **Python frame**: the function, the instruction offset, and a region of the value stack. The region has the `n_state` slots of the prelude, with locals and operands where MicroPython has them, followed by five slots for each exception handler: target, operand depth with the kind of handler, saved exception, and two for a pending jump or return.
 - A **native frame**: an operation of ours that calls Python, waits, or takes many steps. It has a number for the operation, a small step counter and a region with as many slots as the operation asks for. All its state is in there.
 
 A popped or finished slot is set to `NULL`, so the collector can take the whole stack up to its top as roots.
