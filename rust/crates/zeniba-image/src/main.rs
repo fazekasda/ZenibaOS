@@ -57,9 +57,9 @@ async fn main(spawner: Spawner) {
     // Before anything that can fail, so that such a failure counts.
     let start = watchdog::count_start();
     let p = clock::init();
-    // Takes the DMA master's access to the DMA registers away before any DMA.
-    // Nothing writes flash yet: RS25 gets this.
-    let _flash = flash::init(p.FLASH);
+    // Before any DMA and before core 1 runs. Nothing writes flash yet: RS25
+    // gets this.
+    let _flash = flash::init(p.FLASH, &p.CORE1);
     // From here the feeder runs. PSRAM, USB, core 1 and the panel together take
     // well under the first limit of a party.
     watchdog::watch();

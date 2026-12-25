@@ -8,6 +8,9 @@
 //!
 //! A future that is dropped before it ends leaves the sector in progress erased
 //! or partly written, as a power cut would.
+//!
+//! Every change is refused with [`Error::Context`] in a build without
+//! optimisation, and when the ROM could not be kept off the PSRAM. See `rom`.
 
 mod rom;
 
@@ -17,7 +20,7 @@ use core::task::Poll;
 use cortex_m::peripheral::SCB;
 use cortex_m::peripheral::scb::VectActive;
 use embassy_rp::multicore::{CoreId, current_core};
-use embassy_rp::peripherals::FLASH;
+use embassy_rp::peripherals::{CORE1, FLASH};
 use embassy_rp::{Peri, pac};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::{Mutex, MutexGuard};
@@ -60,6 +63,8 @@ pub struct Failed {
 struct Chip {
     /// The vector table of a masked section.
     vectors: u32,
+    /// Whether this image on this chip may change the flash at all.
+    changes: bool,
 }
 
 pub struct Flash {
@@ -70,13 +75,18 @@ pub struct Flash {
 /// Holds the service's sector buffer, so it lies in SRAM.
 static FLASH_SERVICE: ConstStaticCell<Flash> = ConstStaticCell::new(Flash {
     service: Mutex::new(Service::new()),
-    chip: Chip { vectors: 0 },
+    chip: Chip {
+        vectors: 0,
+        changes: false,
+    },
 });
 
-/// Takes the DMA master's access to the DMA registers away and makes the
-/// service. Early in `main`, on core 0, before anything uses DMA. It can be
-/// called once, because it takes the peripheral.
-pub fn init(_flash: Peri<'static, FLASH>) -> &'static Flash {
+/// Takes the DMA master's access to the DMA registers away, keeps the ROM off
+/// the PSRAM and makes the service. Early in `main`, on core 0, before anything
+/// uses DMA. It can be called once, because it takes the peripheral.
+///
+/// `_core1` shows that core 1 has not been started.
+pub fn init(_flash: Peri<'static, FLASH>, _core1: &Peri<'static, CORE1>) -> &'static Flash {
     // The rule of `zeniba_store::flash::dma` needs that only the CPU writes the
     // DMA registers. Embassy's drivers set up their channels from the CPU and
     // never point one at them. `LOCK.DMA` is set from reset, so no channel can
@@ -88,26 +98,56 @@ pub fn init(_flash: Peri<'static, FLASH>) -> &'static Flash {
     ));
     let flash = FLASH_SERVICE.take();
     flash.chip.vectors = fault::flash_vectors();
+    // Without optimisation the register accessors are calls into flash, which
+    // the masked section and core 1's handler cannot make.
+    flash.chip.changes = rom::hide_cs1_from_rom() && !cfg!(debug_assertions);
     flash
 }
 
+/// `waits` in each change names the watchdog party of the task that waits for
+/// it, if it has one. The service beats that party after each unit, so that a
+/// long change does not count as its stall.
 impl Flash {
     /// Replaces whole sectors.
-    pub async fn write(&self, part: Part, offset: u32, src: &[u8]) -> Result<(), Failed> {
-        self.run(|service, chip| service.write(chip, part, offset, src))
-            .await
+    pub async fn write(
+        &self,
+        part: Part,
+        offset: u32,
+        src: &[u8],
+        waits: Option<Party>,
+    ) -> Result<(), Failed> {
+        self.run(waits, |service, chip| {
+            service.write(chip, part, offset, src)
+        })
+        .await
     }
 
     /// Erases whole sectors.
-    pub async fn erase(&self, part: Part, offset: u32, len: u32) -> Result<(), Failed> {
-        self.run(|service, chip| service.erase(chip, part, offset, len))
-            .await
+    pub async fn erase(
+        &self,
+        part: Part,
+        offset: u32,
+        len: u32,
+        waits: Option<Party>,
+    ) -> Result<(), Failed> {
+        self.run(waits, |service, chip| {
+            service.erase(chip, part, offset, len)
+        })
+        .await
     }
 
     /// Programs whole erased pages.
-    pub async fn program(&self, part: Part, offset: u32, src: &[u8]) -> Result<(), Failed> {
-        self.run(|service, chip| service.program(chip, part, offset, src))
-            .await
+    pub async fn program(
+        &self,
+        part: Part,
+        offset: u32,
+        src: &[u8],
+        waits: Option<Party>,
+    ) -> Result<(), Failed> {
+        self.run(waits, |service, chip| {
+            service.program(chip, part, offset, src)
+        })
+        .await
     }
 
     /// Reads from a partition. Takes no lock: between two units the flash can
@@ -139,6 +179,7 @@ impl Flash {
 
     async fn run<'a>(
         &self,
+        waits: Option<Party>,
         start: impl FnOnce(&mut Service<'static>, &Chip) -> Result<Job<'a>, Error>,
     ) -> Result<(), Failed> {
         let refused = |error| Failed {
@@ -158,10 +199,11 @@ impl Flash {
             let progress = service
                 .step(&mut job, &mut chip)
                 .map_err(|error| failed(error, &job))?;
-            // A unit that ran shows that core 0's thread executor is alive, on
-            // which the shell may be the one that waits for this change. Core 1
-            // beats for itself between units.
-            watchdog::beat(Party::Shell);
+            // A unit ran, so the caller's wait moves on. Core 1 beats for
+            // itself between units.
+            if let Some(party) = waits {
+                watchdog::beat(party);
+            }
             match progress {
                 Progress::Done => return Ok(()),
                 Progress::Unit => yield_now().await,
@@ -196,7 +238,8 @@ impl Port for Chip {
     }
 
     fn context_ok(&self) -> bool {
-        current_core() == CoreId::Core0
+        self.changes
+            && current_core() == CoreId::Core0
             && SCB::vect_active() == VectActive::ThreadMode
             && cortex_m::register::primask::read().is_active()
     }

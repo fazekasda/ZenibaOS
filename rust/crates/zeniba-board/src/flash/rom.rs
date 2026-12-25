@@ -9,13 +9,19 @@
 //! [`Rom::run`] runs from SRAM and calls only the boot ROM, boot RAM's set-up
 //! code copied to the stack and other functions in SRAM. Nothing in it may
 //! reach flash: no call that is not inlined, no copy that the compiler could
-//! turn into `memcpy`, no check that could panic.
+//! turn into `memcpy`, no check that could panic. A build without optimisation
+//! does not inline the register accessors, so the service refuses every change
+//! in such a build.
+//!
+//! The ROM also sends the exit sequence to chip select 1 if `FLASH_DEVINFO`
+//! gives it a size. The PSRAM would leave QPI mode, and the old setting of
+//! window 1 would no longer fit it. [`hide_cs1_from_rom`] rules that out.
 //
 // Origin: https://github.com/embassy-rs/embassy embassy-rp/src/flash.rs at
 // 8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f (`in_ram`, the cache clean), MIT OR
 // Apache-2.0, and https://github.com/raspberrypi/pico-sdk
 // src/rp2_common/hardware_flash/flash.c, BSD-3-Clause, Copyright (c) 2020
-// Raspberry Pi (Trading) Ltd. (the pad state).
+// Raspberry Pi (Trading) Ltd. (the pad state, `flash_devinfo_update_field`).
 
 use embassy_rp::{pac, rom_data};
 use zeniba_store::flash::{PAGE, SECTOR};
@@ -33,6 +39,43 @@ const QSPI_PAD_COUNT: usize = 6;
 const CLEAN_BY_SET_WAY: usize = 0x1bff_c000 + 1;
 const CACHE_LINES: usize = 2048;
 const VTOR: *mut u32 = 0xe000_ed08 as *mut u32;
+
+/// The boot RAM, where the ROM keeps `FLASH_DEVINFO` (`addressmap.h`).
+const BOOTRAM_BYTES: core::ops::Range<usize> = 0x400e_0000..0x400e_0400;
+/// The ROM data table's entry for the address of `FLASH_DEVINFO`
+/// (`bootrom_constants.h`: `ROM_DATA_FLASH_DEVINFO16_PTR`, `RT_FLAG_DATA`).
+const DEVINFO_ENTRY: [u8; 2] = *b"FD";
+const DATA_ENTRY: u32 = 0x40;
+/// `FLASH_DEVINFO.CS1_SIZE`, bits 15 to 12. 0 is "none" (`otp_data.h`).
+const CS1_SIZE: u16 = 0xf000;
+/// The alias of a register that flips the written bits.
+const XOR_ALIAS: usize = 0x1000;
+
+/// Tells the ROM that there is nothing on chip select 1, so that its flash
+/// routines leave the PSRAM alone. The word is the ROM's copy of OTP, made anew
+/// at every start. Nothing else in the image reads it: Embassy's PSRAM driver
+/// sets the chip and its pin up by itself. `false` if the size is not "none"
+/// afterwards. Before core 1 runs.
+pub(super) fn hide_cs1_from_rom() -> bool {
+    // The entry holds a pointer to the address.
+    let entry = rom_data::rom_data_lookup(DEVINFO_ENTRY, DATA_ENTRY) as *const *mut u16;
+    if entry.is_null() {
+        return false;
+    }
+    // SAFETY: the ROM's table gave this address inside the ROM.
+    let word = unsafe { entry.read() };
+    if !BOOTRAM_BYTES.contains(&(word as usize)) || !word.is_aligned() {
+        return false;
+    }
+    // SAFETY: a half word of boot RAM, which the Secure CPU may write. Boot RAM
+    // has no exclusives but has the XOR alias, and nothing else writes the
+    // word while core 1 does not run.
+    unsafe {
+        let size = word.read_volatile() & CS1_SIZE;
+        word.byte_add(XOR_ALIAS).write_volatile(size);
+        word.read_volatile() & CS1_SIZE == 0
+    }
+}
 
 /// A copy of [`BOOTRAM`], made while everything can still be read.
 pub(super) struct Setup([u32; SETUP_WORDS]);
@@ -135,7 +178,8 @@ impl Rom {
             // SAFETY: as for the read above.
             unsafe { QSPI_PADS.wrapping_add(i).write_volatile(*pad) };
         }
-        // The ROM leaves window 1 at its default for a plain serial read.
+        // The ROM leaves window 1 at its default for a plain serial read. The
+        // PSRAM was not spoken to, so the old setting fits it.
         let repaired = m1.timing().read().0 != timing.0
             || m1.rfmt().read().0 != rfmt.0
             || m1.rcmd().read().0 != rcmd.0

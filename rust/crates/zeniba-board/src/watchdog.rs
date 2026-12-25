@@ -8,8 +8,8 @@
 //! The feeder is an exception of its own and not a task, so that a thread
 //! executor that stands still cannot hold it up. It is not Embassy's interrupt
 //! executor either: that makes core 0 take the inter-core FIFO interrupt, which
-//! would swallow the answer that `pause_core1` waits for before each flash
-//! operation. SysTick has the lowest priority, so every interrupt goes first.
+//! would swallow words that core 0 waits for, see [`crate::core1`]. SysTick
+//! has the lowest priority, so every interrupt goes first.
 //!
 //! When the feeder cannot run, because interrupts stay off or an interrupt
 //! handler never returns or core 0 is locked up, the timer runs out. The next
