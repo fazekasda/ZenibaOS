@@ -5,9 +5,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod code;
 pub mod dict;
 mod fault;
 pub mod heap;
+pub mod loader;
 pub mod names;
 pub mod opcode;
 pub mod string;
