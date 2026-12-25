@@ -22,6 +22,7 @@ pub(crate) const EMPTY_SLOTS: Type = Type {
     print: None,
     hash: None,
     construct: None,
+    construct_stepped: Value::NULL,
     base: Value::NULL,
 };
 
@@ -226,6 +227,7 @@ pub static LIST: Type = Type {
     binary: Some(sequence_binary),
     item: Some(list_item),
     iterate: Some(list_next),
+    construct_stepped: object::LIST_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -285,7 +287,7 @@ pub static BOUND_METHOD: Type = Type {
 pub static ITERATOR: Type = Type {
     name: names::ITERATOR,
     object: object::ITERATOR_TYPE,
-    later: Some((Later::Rs13, &[names::__NEXT__])),
+    members: &[(names::__NEXT__, object::NEXT)],
     iterate: Some(iterator_next),
     ..EMPTY_SLOTS
 };
@@ -293,10 +295,12 @@ pub static ITERATOR: Type = Type {
 pub static GENERATOR: Type = Type {
     name: names::GENERATOR,
     object: object::GENERATOR_TYPE,
-    later: Some((
-        Later::Rs11d,
-        &[names::CLOSE, names::SEND, names::THROW, names::__NEXT__],
-    )),
+    members: &[
+        (names::CLOSE, object::GENERATOR_CLOSE),
+        (names::SEND, object::GENERATOR_SEND),
+        (names::THROW, object::GENERATOR_THROW),
+        (names::__NEXT__, object::NEXT),
+    ],
     iterate: Some(generator_next),
     ..EMPTY_SLOTS
 };
@@ -330,7 +334,7 @@ fn function_attribute(
         return Ok(None);
     }
     // Only a function of Python has a name (`py/objfun.c`).
-    if let Some(Object::Function(_)) = static_object(function) {
+    if let Some(Object::Function(_) | Object::Stepped(_)) = static_object(function) {
         return Ok(None);
     }
     let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;

@@ -24,6 +24,9 @@ pub(super) enum Flow {
 impl Vm<'_> {
     pub(super) fn step(&mut self) -> Result<(), Fault> {
         let frame = self.frame()?;
+        if frame.code.is_null() {
+            return self.native_step();
+        }
         let code = code::read(&self.heap, frame.code)?;
         let instruction = opcode::decode(code.bytecode(&self.heap)?, frame.ip as usize)
             .map_err(|_| Fault::Corrupt)?;

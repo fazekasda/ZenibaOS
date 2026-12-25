@@ -19,8 +19,12 @@ mod generator_tests;
 #[cfg(test)]
 mod handler_tests;
 mod names;
+mod native;
 mod report;
 mod step;
+pub(crate) mod stepped;
+#[cfg(test)]
+mod stepped_tests;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
@@ -32,6 +36,7 @@ mod with;
 
 pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
+pub(crate) use native::{Native, Step};
 
 use crate::code::{self, Code};
 use crate::exception::trace;

@@ -831,6 +831,61 @@ What it does not cover:
   tried here.
 - Real cable and flash timing, and the radio. No network is joined.
 
+## Repeat the checks
+
+[`sim-repeat.yml`](../../.github/workflows/sim-repeat.yml) runs every emulator
+check many times on one commit, to find failures that come by chance (task
+E20). It starts only by hand, for a branch or tag:
+
+```sh
+gh workflow run sim-repeat.yml --ref main -f jobs=1 -f sets=2    # a trial
+gh workflow run sim-repeat.yml --ref main -f jobs=20 -f sets=15  # 300 repeats
+```
+
+A set is each check whose name starts with `tufty2350-sim-`, once. The defaults
+are 5 jobs with 15 sets, because a slow runner may not fit 20. The limits are 20
+jobs and 30 sets, and 5 jobs run at a time. A second run waits for the first,
+and a third would cancel the waiting one. Each job builds the images itself,
+because no image may leave a runner.
+
+[`ci/sim-repeat.py`](../../ci/sim-repeat.py) does the work:
+
+- **A repeat is the check with one more environment variable**, `SIM_REPEAT`,
+  so Nix sees another derivation and has to run it. Before the first set the
+  script compares each repeat with its check. Nothing else may differ but the
+  output path. A pass needs an output that did not exist before the set, and
+  Nix's own record that it ran the builder in that set. The repeats are no flake
+  output, so `nix flake check` and the CI groups do not see them.
+- **The checks of a set run at the same time**, in one `nix build` with the
+  flags and Nix settings of the `images` job. The summary names the settings.
+  The load is close to that of the `images` job but not the same: no image
+  build, audit or report runs beside the checks, and all checks are ready at
+  once.
+- **A failure counts and is never repeated.** The other checks and sets go on,
+  the log is kept, and the job ends red. GitHub's "re-run" of a job is refused.
+  Start a new run instead.
+- **Time.** GitHub ends a job after 6 hours. The script starts no set that could
+  end later than 330 minutes after its own start. A set that takes over 45
+  minutes is stopped. The checks that still ran then count as unfinished.
+
+The summary of the run has passes, failures, the median and the slowest time of
+each check, and its limit if the whole check has one. Only the USB/IP check has,
+the others limit each of their steps. The time of a check is that of its
+builder. The summary lists every result that is not a pass with the end of its
+log, and says which jobs are missing, built no images or ran fewer sets. Any of
+these makes the run red. The artifacts `sim-repeat-N` hold `results.json` and
+the logs of the failures for 90 days. `ci/results.sh verify-text` refuses to
+upload anything else. It cannot recognise encoded content in text, so a check
+must not print any.
+
+Try it on your computer with a fast check. `--only` is a regular expression for
+the names:
+
+```sh
+nix shell nixpkgs#python3 -c ci/sim-repeat.py run --out /tmp/sim-repeat --sets 2 --only usb-
+nix shell nixpkgs#python3 -c ci/sim-repeat.py total --jobs 1 --sets 2 /tmp/sim-repeat
+```
+
 ## Refresh a patch
 
 1. Clone rp2350sim outside this repository and check out the pinned commit.

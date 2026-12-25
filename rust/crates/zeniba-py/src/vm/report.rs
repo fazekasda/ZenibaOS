@@ -33,7 +33,8 @@ pub(super) struct Report {
 impl Vm<'_> {
     /// Raises an exception of this class in the program, such as
     /// `KeyboardInterrupt`, at its next branch. A later call replaces one that
-    /// has not been raised yet. The program can catch it.
+    /// has not been raised yet. The program can catch it. A built-in function
+    /// that goes through an iterator takes it at every 1,024th item.
     pub fn raise(&mut self, class: Value) -> Result<(), Fault> {
         if !exception::is_exception_type(class) {
             return Err(Fault::Corrupt);
@@ -50,7 +51,8 @@ impl Vm<'_> {
     /// handler, or between a body and its cleanup.
     pub(super) fn at_branch(&self) -> Result<bool, Fault> {
         let frame = self.frame()?;
-        if frame.phase != 0 {
+        // A native frame takes it at some of the items that it asks for.
+        if frame.phase != 0 || frame.code.is_null() {
             return Ok(false);
         }
         let code = crate::code::read(&self.heap, frame.code)?;
