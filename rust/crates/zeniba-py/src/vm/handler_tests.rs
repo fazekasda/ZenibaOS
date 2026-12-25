@@ -783,8 +783,7 @@ fn a_return_in_a_finally_replaces_the_pending_one() {
             .op(LOAD_CONST_NONE)
             .label(0)
             .with(LOAD_CONST_STRING, b)
-            .op(RETURN_VALUE)
-            .op(END_FINALLY),
+            .op(RETURN_VALUE),
         ..Func::default()
     };
     let code = Asm::default()
