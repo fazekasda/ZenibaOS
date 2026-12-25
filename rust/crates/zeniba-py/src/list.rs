@@ -21,6 +21,29 @@ pub fn new_list(heap: &mut Heap<'_>, items: &[Value]) -> Result<Value, Fault> {
     Ok(list)
 }
 
+/// A list of `count` items of a tuple or list from `start` on, with a block of
+/// that size at once.
+pub(crate) fn copy_of(
+    heap: &mut Heap<'_>,
+    source: Value,
+    start: usize,
+    count: usize,
+) -> Result<Value, Fault> {
+    let list = new_list(heap, &[])?;
+    if count != 0 {
+        let from = match heap.kind(source)? {
+            Kind::List => items(heap, source)?,
+            Kind::Tuple => source,
+            _ => return Err(Fault::Corrupt),
+        };
+        let block = heap.alloc(Kind::Values, count)?;
+        heap.copy_values(from, start, block, 0, count)?;
+        set_items(heap, list, block)?;
+        set_len(heap, list, count)?;
+    }
+    Ok(list)
+}
+
 pub fn len(heap: &Heap<'_>, list: Value) -> Result<usize, Fault> {
     if heap.kind(list)? != Kind::List {
         return Err(Fault::Corrupt);

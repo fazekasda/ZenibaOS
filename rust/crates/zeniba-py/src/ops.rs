@@ -9,8 +9,8 @@ mod int;
 pub(crate) mod types;
 
 use crate::heap::Kind;
-use crate::object::{Object, Type, static_object};
-use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict};
+use crate::object::{Builtin, Object, Type, static_object};
+use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, string};
 
 /// A unary operator. The first four have their numbers in the bytecode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +357,12 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
             return Err(cx.raise(Error::Unhashable(name)));
         }
     }
+    if let Some(string::Text::Str(bytes) | string::Text::Bytes(bytes)) = string::text(cx.heap, key)?
+    {
+        // The check and the search that follows each hash all of it.
+        let len = bytes.len();
+        cx.charge(len / 2);
+    }
     // Tuples and bound methods hash by their parts, which RS13 adds.
     match dict::direct_hash(cx.heap, key)? {
         Some(_) => Ok(()),
@@ -403,6 +409,7 @@ pub fn attribute(
         return match member(class) {
             Some(function) => Ok((function, Value::NULL)),
             None => {
+                check_later(cx, class, name)?;
                 let class = class.name;
                 Err(cx.raise(Error::TypeNoAttribute { class, name }))
             }
@@ -416,8 +423,107 @@ pub fn attribute(
     {
         return Ok((value, Value::NULL));
     }
+    check_later(cx, kind, name)?;
     let class = kind.name;
     Err(cx.raise(Error::NoAttribute { class, name }))
+}
+
+/// Fails for an attribute of a type that a later task adds.
+fn check_later(cx: &mut Context<'_, '_>, kind: &Type, name: Value) -> Result<(), Fault> {
+    match kind.later {
+        Some((part, names)) if names.contains(&name) => not_yet(cx, part),
+        _ => Ok(()),
+    }
+}
+
+/// `object.name = value`, or `del object.name` for a `NULL` value.
+pub fn set_attribute(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    name: Value,
+    value: Value,
+) -> Result<Reply, Fault> {
+    let kind = type_of(cx, object)?;
+    let reply = match kind.set_attribute {
+        Some(slot) => slot(cx, object, name, value)?,
+        None => Reply::Unsupported,
+    };
+    if reply != Reply::Unsupported {
+        return Ok(reply);
+    }
+    let class = kind.name;
+    Err(cx.raise(Error::NoAttribute { class, name }))
+}
+
+/// What a call reaches in the end.
+#[derive(Clone, Copy)]
+pub enum Target {
+    Builtin(&'static Builtin),
+    /// A function block.
+    Function(Value),
+}
+
+/// A value that is called, taken apart.
+#[derive(Clone, Copy)]
+pub struct Callee {
+    pub target: Target,
+    /// The closure that is being called, `NULL` without one.
+    pub closure: Value,
+    /// The object of a bound method, `NULL` without one.
+    pub bound: Value,
+}
+
+/// What calling this value reaches: a built-in function, a function of Python
+/// or the constructor of a type, through a bound method and a closure.
+pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> {
+    let mut value = called;
+    let mut bound = Value::NULL;
+    let mut closure = Value::NULL;
+    if value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+        let parts = cx.heap.values(value)?;
+        let (Some(method), Some(object)) = (parts.get(0), parts.get(1)) else {
+            return Err(Fault::Corrupt);
+        };
+        (value, bound) = (method, object);
+    }
+    if value.is_reference() && cx.heap.kind(value)? == Kind::Closure {
+        closure = value;
+        value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+    }
+    let target = match value.class() {
+        Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
+            Object::Function(builtin) => Target::Builtin(builtin),
+            Object::Type(class) => match class.construct {
+                Some(builtin) => Target::Builtin(builtin),
+                None => return not_yet(cx, Later::Rs13),
+            },
+        },
+        Class::Ref(_) if cx.heap.kind(value)? == Kind::Function => Target::Function(value),
+        _ => {
+            let name = type_name(cx, value)?;
+            return Err(cx.raise(Error::NotCallable(name)));
+        }
+    };
+    Ok(Callee {
+        target,
+        closure,
+        bound,
+    })
+}
+
+/// A method that was taken from its type, not from an object, checks what it
+/// gets first, as `checked_fun_call` of `py/runtime.c`.
+pub fn check_receiver(
+    cx: &mut Context<'_, '_>,
+    builtin: &Builtin,
+    first: Option<Value>,
+) -> Result<(), Fault> {
+    match first {
+        Some(first) if !builtin.owner.is_null() && type_of(cx, first)?.object != builtin.owner => {
+            Err(cx.raise(Error::WrongArgumentType))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

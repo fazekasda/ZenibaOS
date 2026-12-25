@@ -3,7 +3,7 @@
 
 use crate::builtins;
 use crate::ops::types;
-use crate::{BinaryOp, Class, Context, Fault, Item, Reply, UnaryOp, Value};
+use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
 pub type UnaryFn = fn(&mut Context<'_, '_>, UnaryOp, Value) -> Result<Reply, Fault>;
@@ -21,6 +21,8 @@ pub type AttributeFn = fn(&mut Context<'_, '_>, Value, Value) -> Result<Option<V
 pub type PrintFn = fn(&mut Context<'_, '_>, Value) -> Result<(), Fault>;
 /// The hash of a key that Rust cannot hash by itself.
 pub type HashFn = fn(&mut Context<'_, '_>, Value) -> Result<u32, Fault>;
+/// The object, the name of an attribute and what to store, `NULL` to delete it.
+pub type SetAttributeFn = fn(&mut Context<'_, '_>, Value, Value, Value) -> Result<Reply, Fault>;
 
 /// What a type does. An operation that a type has no slot for, or whose slot
 /// answers [`Reply::Unsupported`], raises the error that MicroPython raises.
@@ -36,6 +38,11 @@ pub struct Type {
     pub iterate: Option<IterateFn>,
     /// Attributes that are no member.
     pub attribute: Option<AttributeFn>,
+    pub set_attribute: Option<SetAttributeFn>,
+    /// Attributes that MicroPython has and that the named task adds. They
+    /// answer `NotImplemented`, so that `try` and `hasattr` do not take them
+    /// for missing.
+    pub later: Option<(Later, &'static [Value])>,
     pub print: Option<PrintFn>,
     pub hash: Option<HashFn>,
     /// Calling the type.
@@ -45,6 +52,9 @@ pub struct Type {
 /// A built-in function that is short for any input and needs no Python.
 pub struct Builtin {
     pub name: Value,
+    /// The type object of a method, whose first argument has to be of that
+    /// type, else `NULL`.
+    pub owner: Value,
     /// The fewest and the most arguments, which the caller checks.
     pub min: u16,
     pub max: u16,

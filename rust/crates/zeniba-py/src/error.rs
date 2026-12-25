@@ -116,6 +116,9 @@ pub enum Error {
     /// `TypeError: can't convert 'int' object to str implicitly`, for the key
     /// of a keyword argument.
     KeywordNotStr(Value),
+    /// `TypeError: argument has wrong type`, of a method called with the wrong
+    /// first argument.
+    WrongArgumentType,
     NotImplemented(Later),
 }
 

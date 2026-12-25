@@ -29,6 +29,7 @@ pub(crate) fn lookup(name: Value) -> Option<Value> {
 
 pub(crate) static PRINT_FUNCTION: Builtin = Builtin {
     name: names::PRINT,
+    owner: Value::NULL,
     min: 0,
     max: u16::MAX,
     function: print,
@@ -36,6 +37,7 @@ pub(crate) static PRINT_FUNCTION: Builtin = Builtin {
 
 pub(crate) static LEN_FUNCTION: Builtin = Builtin {
     name: names::LEN,
+    owner: Value::NULL,
     min: 1,
     max: 1,
     function: len,
