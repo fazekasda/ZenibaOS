@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Fri, 25 Dec 2026 02:22:53 +0100
+Subject: [PATCH 17/17] rp2350: answer CHIP_INFO with the chip's OTP ID
+
+The stub returned the SYSINFO revision as the device ID, so every emulated chip had the same unique ID, 0000000030004927. It now returns rows 0 to 3 as the boot ROM does, seeded with EEEEEEEEEEEE2350, which no tool can take for a real badge.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ internal/rp2350/bootrom.go      |  5 ++++-
+ internal/rp2350/bootrom_test.go | 12 ++++++++++--
+ internal/rp2350/otp.go          | 18 ++++++++++++++++--
+ internal/rp2350/otp_test.go     |  2 +-
+ 4 files changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/internal/rp2350/bootrom.go b/internal/rp2350/bootrom.go
+index fb5b8e9..bacbbd8 100644
+--- a/internal/rp2350/bootrom.go
++++ b/internal/rp2350/bootrom.go
+@@ -311,7 +311,10 @@ func (b *bootROM) stubGetSysInfo(c *Chip, cpu *m33.CPU) {
+ 	switch kind {
+ 	case sysInfoChipInfo: // package, device id, wafer id
+ 		if size >= 4 {
+-			write(kind, uint32(c.packageSel), sysInfoChipID, 0)
++			// The device and wafer ID are the OTP chip ID, not the SYSINFO
++			// revision: pico_get_unique_board_id() is made of them.
++			id := c.otp.chipID()
++			write(kind, uint32(c.packageSel), uint32(id), uint32(id>>32))
+ 			return
+ 		}
+ 	case sysInfoCritical:
+diff --git a/internal/rp2350/bootrom_test.go b/internal/rp2350/bootrom_test.go
+index 282a6aa..a94bb76 100644
+--- a/internal/rp2350/bootrom_test.go
++++ b/internal/rp2350/bootrom_test.go
+@@ -243,8 +243,16 @@ func TestBootROMGetSysInfoSelectors(t *testing.T) {
+ 	}
+ 	if c.Read32(out) != sysInfoChipInfo ||
+ 		c.Read32(out+4) != uint32(c.packageSel) ||
+-		c.Read32(out+8) != sysInfoChipID {
+-		t.Fatalf("CHIP_INFO = %#x %#x %#x", c.Read32(out), c.Read32(out+4), c.Read32(out+8))
++		c.Read32(out+8) != 0xEEEE2350 || c.Read32(out+12) != 0xEEEEEEEE {
++		t.Fatalf("CHIP_INFO = %#x %#x %#x %#x", c.Read32(out), c.Read32(out+4), c.Read32(out+8), c.Read32(out+12))
++	}
++	// Rows programmed by a board file give another ID.
++	for i, data := range []uint16{0x1111, 0x2222, 0x3333, 0x4444} {
++		c.SetOTPRow(i, otpEncodeRow(data))
++	}
++	call(sysInfoChipInfo, 4)
++	if c.Read32(out+8) != 0x22221111 || c.Read32(out+12) != 0x44443333 {
++		t.Fatalf("CHIP_INFO of programmed rows = %#x %#x", c.Read32(out+8), c.Read32(out+12))
+ 	}
+ 
+ 	if got := call(sysInfoCPUInfo, 2); got != 2 || c.Read32(out+4) != 0x0100 {
+diff --git a/internal/rp2350/otp.go b/internal/rp2350/otp.go
+index e531257..a58c72f 100644
+--- a/internal/rp2350/otp.go
++++ b/internal/rp2350/otp.go
+@@ -178,6 +178,19 @@ type otpBlock struct {
+ 	block *regBlock
+ }
+ 
++// emulatedChipID reads "EEEEEEEEEEEE2350" in machine.unique_id() and in USB.
++const emulatedChipID = 0xEEEE_EEEE_EEEE_2350
++
++// chipID is the 64-bit ID of rows 0-3, lowest half-row first. A board file or
++// -otp may have programmed them.
++func (o *otpBlock) chipID() (id uint64) {
++	for i := range 4 {
++		data, _ := otpDecodeRow(o.rows[i])
++		id |= uint64(data) << (16 * i)
++	}
++	return id
++}
++
+ func newOTP(c *Chip) *otpBlock {
+ 	o := &otpBlock{chip: c}
+ 	o.block = newRegBlock(OTPBase, 0x1000)
+@@ -194,8 +207,9 @@ func newOTP(c *Chip) *otpBlock {
+ 	o.block.regs[otpUSR/4] = 1 // DCTRL: the data bridge is enabled at reset
+ 	o.resetLockState()
+ 	// Manufacturing data: a 64-bit chip ID in rows 0-3. A real device has a
+-	// random ID here; a fixed one keeps runs comparable.
+-	id := uint64(0x8f3a91c45d27be60)
++	// random ID here. A fixed one keeps runs comparable, and this one cannot be
++	// taken for a real badge's: firmware shows it as its USB serial number.
++	id := uint64(emulatedChipID)
+ 	for i := range 4 {
+ 		o.rows[i] = otpEncodeRow(uint16(id >> (16 * i)))
+ 	}
+diff --git a/internal/rp2350/otp_test.go b/internal/rp2350/otp_test.go
+index 0863e0d..8514c22 100644
+--- a/internal/rp2350/otp_test.go
++++ b/internal/rp2350/otp_test.go
+@@ -187,7 +187,7 @@ func TestOTPChipID(t *testing.T) {
+ 		}
+ 		id |= uint64(data) << (16 * i)
+ 	}
+-	if id != 0x8f3a91c45d27be60 {
++	if id != 0xEEEEEEEEEEEE2350 {
+ 		t.Fatalf("chip ID = %#016x", id)
+ 	}
+ }
