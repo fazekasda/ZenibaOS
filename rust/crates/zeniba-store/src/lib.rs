@@ -6,3 +6,4 @@
 pub mod device;
 pub mod flash;
 pub mod private;
+pub mod public;
