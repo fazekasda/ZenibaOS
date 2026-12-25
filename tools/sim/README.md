@@ -417,21 +417,25 @@ A cut in the FAT can leave the volume mounted with files gone or space marked as
 
 A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
 
-In CI the `wifi` scenario cuts a named part of the save (`CI_ERASES` and `CI_PROGRAMS` in the script). `--all-programs` cuts all units in all states, about twelve minutes on a 14-core laptop.
+A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop. It is too slow for CI, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
 
-The save rewrites the root directory sector 0x303000 four times, the FAT sector 0x301000 twice and the data sector 0x320000 once.
-
-| Sector | Erases that CI cuts | Programs that CI cuts |
+| Scenario | Cuts in CI | What they give |
 | --- | --- | --- |
-| 0x303000, root directory | Rewrite 1, which leaves the old file, and rewrite 4, which leaves the new one. All states. | Rewrite 3, in which the save changes from old to new |
-| 0x301000, FAT | Rewrite 1. All states. | Rewrite 1 |
-| 0x320000, file data | Rewrite 1. Not `half`. | Rewrite 1 |
+| `first` | The first program, `half` and `torn` | Mounted, unmounted |
+| `select` | Before the first unit, the last program `half` | Old, new |
+| `erase` | Before the first unit, the erase of the old block `half`, the last program `half` | Old, old, new |
+| `wifi` | Root directory 0x303000 erased and nothing programmed, in its first and in its fourth rewrite | The volume does not mount, on the old file's side and on the new one's |
+| `wifi` | The first erase of the FAT sector 0x301000, `torn` | Files lost on a mounted volume |
+| `wifi` | The first program of the data sector 0x320000, `torn` | The old file |
+| `wifi` | The second program of 0x303000 in its third rewrite, `half` | The new file |
 
-Of those programs CI cuts the first (`not-begun`, `torn`), the second (`half`, `torn`) and the last (`torn`).
+Each sweep in the part also boots the image after the last unit and keeps every check on every cut.
+
+Run the full sweep by hand after a change of the flash service, the volumes, the boot selection or the Wi-Fi save, and before a release.
 
 ```sh
-nix run .#sim-powercut                                  # what CI runs
-nix run .#sim-powercut -- --all-programs --report /tmp/report
+nix run .#sim-powercut -- --report /tmp/report          # the full sweep
+nix run .#sim-powercut -- --ci                          # what CI runs
 nix run .#sim-powercut -- --scenario wifi --at 2 --state torn --keep /tmp/powercut
 ```
 

@@ -302,7 +302,7 @@ in
         ''
           mkdir "$out"
           python3 ${runner}/tools/sim/powercut.py \
-            ${lib.escapeShellArgs powercutArguments} --jobs 2 --keep "$TMPDIR/run" --report "$out"
+            ${lib.escapeShellArgs powercutArguments} --ci --jobs 2 --keep "$TMPDIR/run" --report "$out"
         '';
   };
 

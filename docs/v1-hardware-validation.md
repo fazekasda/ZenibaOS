@@ -106,7 +106,7 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | --- | --- | --- | --- |
 | H5.01 | auto | Copy `apps/clock`, `apps/minutely`, `wifi.json` and `ca.der` to `/system`, eject | Digests match after the eject; `launcher: 2 packages` |
 | H5.02 | manual | Launcher, Settings, Boot apps: foreground clock, worker minutely | `boot apps saved foreground='clock' worker='minutely'` |
-| H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
+| H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker Minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
 | H5.04 | manual | Read the clock; wait for the first fetch | The time advances; the worker's first fetch ends OK; dnsmasq logs one `example.com` query |
 | H5.05 | manual | HOME | Launcher opens with the clock held; `procman: Home gen=...` |
 | H5.06 | manual | Processes, worker slot, B | `worker Minutely stopped`, slot free, the clock untouched, no request after the stop |

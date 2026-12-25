@@ -18,9 +18,8 @@ new emulator, so the cut badge starts cold.
 
 Scenarios: first (the first format of the private partition), select (a
 selection save), erase (a selection save that erases a sector), wifi (a save
-of wifi.json on the public volume). All units of the first three are cut, and
-a named part of the wifi save (CI_ERASES and CI_PROGRAMS);
---all-programs cuts all its units.
+of wifi.json on the public volume). Every unit of each is cut in every state.
+--ci cuts the named part that the check runs (ci_cuts), a few units of each.
 """
 
 import argparse
@@ -41,20 +40,6 @@ import smoke
 SECTOR, PAGE = 4096, 256
 MAGIC = b"FLASHOP1"
 STATES = ("not-begun", "half", "torn")
-# What CI cuts of the wifi save, as (sector, rewrite, states): the nth rewrite
-# of the sector, counted from 1. One erase of each sector of the save, two of
-# the root directory, which is rewritten four times: the first rewrite leaves
-# the old file and the fourth the new one. 0x320000 holds file data only, and
-# its erase is not cut half done.
-CI_ERASES = ((0x303000, 1, ("not-begun", "half", "torn")), (0x303000, 4, ("not-begun", "half", "torn")),
-             (0x301000, 1, ("not-begun", "half", "torn")), (0x320000, 1, ("not-begun", "torn")))
-# The programs CI cuts: the first two and the last one of the rewrite. In the
-# third rewrite of the root directory the save changes from the old file to the
-# new one.
-CI_PROGRAMS = ((0x303000, 3), (0x301000, 1), (0x320000, 1))
-# The states of those three. "not-begun" of the first program is the sector
-# with its erase complete, which no cut of the erase gives.
-PROGRAM_STATES = (("not-begun", "torn"), ("half", "torn"), ("torn",))
 SEED = 14
 SCENARIOS = ("first", "select", "erase", "wifi")
 OLD, NEW, THIRD = "old-worker", "new-worker", "third-worker"
@@ -139,25 +124,44 @@ def cut_image(start, todo, n, state):
     return bytes(image)
 
 
-def ci_cuts(todo):
-    """What CI cuts of the wifi save, as {unit: states}, units from 1."""
+def ci_cuts(name, todo):
+    """The named part that --ci cuts of a scenario, as {unit: states}, units
+    from 1. Each entry is there for one outcome, which table() asks for."""
     def erase(sector, rewrite):
+        """The erase that starts the nth rewrite of the sector, from 1."""
         found = [n for n, u in enumerate(todo, 1) if u[0] and u[1] == sector]
         if len(found) < rewrite:
-            raise Failed("the wifi save has no rewrite %d of sector 0x%06x" % (rewrite, sector))
+            raise Failed("%s: no rewrite %d of sector 0x%06x" % (name, rewrite, sector))
         return found[rewrite - 1]
 
-    cuts = {erase(sector, rewrite): states for sector, rewrite, states in CI_ERASES}
-    for sector, rewrite in CI_PROGRAMS:
-        n = erase(sector, rewrite) + 1
-        programs = []
-        while n <= len(todo) and not todo[n - 1][0] and sector <= todo[n - 1][1] < sector + SECTOR:
-            programs.append(n)
-            n += 1
-        if len(programs) < 3:
-            raise Failed("rewrite %d of sector 0x%06x has no three programs" % (rewrite, sector))
-        cuts.update(zip(programs[:2] + programs[-1:], PROGRAM_STATES))
-    return dict(sorted(cuts.items()))
+    def program(sector, rewrite, which):
+        """A program of that rewrite, which counted from 0. Before the first
+        one begins, the erase is complete."""
+        n = erase(sector, rewrite) + 1 + which
+        if n > len(todo) or todo[n - 1][0] or not sector <= todo[n - 1][1] < sector + SECTOR:
+            raise Failed("%s: rewrite %d of sector 0x%06x has no program %d" % (name, rewrite, sector, which))
+        return n
+
+    if name == "first":
+        # The first program torn leaves the volume unmounted, half done not.
+        first = next(n for n, u in enumerate(todo, 1) if not u[0])
+        return {first: ("half", "torn")}
+    if name == "select":
+        return {1: ("not-begun",), len(todo): ("half",)}  # old, new
+    if name == "erase":
+        # Old as before the save, the erase of a sector in use half done, new.
+        in_use = [n for n, u in enumerate(todo, 1) if u[0]][-1]
+        return {1: ("not-begun",), in_use: ("half",), len(todo): ("half",)}
+    # The root directory is rewritten four times, the FAT sector 0x301000
+    # twice and the data sector 0x320000 once. In the third rewrite of the
+    # root directory the save changes from the old file to the new one.
+    return dict(sorted({
+        program(0x303000, 1, 0): ("not-begun",),  # erased, the old file's side
+        program(0x303000, 4, 0): ("not-begun",),  # erased, the new file's side
+        erase(0x301000, 1): ("torn",),  # mounted, files lost
+        program(0x320000, 1, 0): ("torn",),  # keeps the old file
+        program(0x303000, 3, 1): ("half",),  # keeps the new file
+    }.items()))
 
 
 # ---- the emulator ----
@@ -491,7 +495,7 @@ def table(scenario, todo, extra, chosen, cuts, results):
     every = [result for _, _, result in made]
     # The launcher of a cut badge looks like the one of a badge that was not
     # cut, before the save or after it.
-    uncut = (last.get("shot"), results[cuts[1, "not-begun"][0]].get("shot"))
+    uncut = [results[cuts[c][0]].get("shot") for c in ((1, "not-begun"), (len(todo) + 1, "not-begun")) if c in cuts]
     for n, state, result in made:
         if result["screen"] == "launcher" and "shot" in result and result["shot"] not in uncut:
             failures.append("%s unit %d %s: the launcher screen differs from both without a cut" % (scenario, n, state))
@@ -509,6 +513,8 @@ def table(scenario, todo, extra, chosen, cuts, results):
         if not kinds.count("old") or not kinds.count("new") or not unmounted:
             failures.append("wifi: the cuts must give the old file, the new one and an unmounted volume at least"
                             " once each")
+        if not any(r.get("lost") and r.get("public") == ["mounted"] for r in every):
+            failures.append("wifi: no cut lost a file on a mounted volume, so recovery's format is not tried there")
         report.append("  free clusters of the public volume, where they differ from %s of %s without a cut:"
                       % (extra["free"][1], extra["free"][0]))
         for n, state, result in made:
@@ -516,6 +522,8 @@ def table(scenario, todo, extra, chosen, cuts, results):
             if free and free != extra["free"]:
                 report.append("    unit %d %s: %s of %s" % (n, state, free[1], free[0]))
     if scenario == "first":
+        if {r.get("private", [""])[0] == "unmounted" for r in every} != {True, False}:
+            failures.append("first: the cuts must leave the private volume unmounted and mounted at least once each")
         bare = [r for r in every if r.get("private", [""])[0] == "unmounted"]
         report.append("  private volume unmounted after %d cuts; recovery.format_private() gave a volume that is"
                       " mounted after a reset for %d of them"
@@ -536,7 +544,7 @@ def main(argv=None):
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
     p.add_argument("--jobs", type=int, default=4, help="boots at the same time")
     p.add_argument("--scenario", action="append", choices=SCENARIOS, help="default: all")
-    p.add_argument("--all-programs", action="store_true", help="cut every unit of the wifi save, not only the part that CI cuts")
+    p.add_argument("--ci", action="store_true", help="cut only the named part that the check runs, not every unit")
     p.add_argument("--at", type=int, help="boot one cut of one --scenario: the unit, from 1")
     p.add_argument("--state", choices=STATES, default="torn", help="with --at")
     p.add_argument("--fault", choices=("in-place", "ignore-state", "drop-op"),
@@ -560,10 +568,7 @@ def main(argv=None):
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             for name in names if a.at is None else ():
                 start, todo, extra = found[name]
-                chosen = {n: STATES for n in range(1, len(todo) + 1)}
-                if name == "wifi" and not a.all_programs:
-                    # The named part that CI runs.
-                    chosen = ci_cuts(todo)
+                chosen = ci_cuts(name, todo) if a.ci else {n: STATES for n in range(1, len(todo) + 1)}
                 waiting.append(sweep(pool, sim, name, start, todo, extra, chosen, a, layout))
             for finish in waiting:
                 text, bad = finish()
@@ -590,7 +595,7 @@ def main(argv=None):
     except Failed as e:
         failures.append(str(e))
     again = "%s%s%s%s" % (a.reproduce, "".join(" --scenario " + n for n in a.scenario or ()),
-                          " --all-programs" if a.all_programs else "",
+                          " --ci" if a.ci else "",
                           "" if a.at is None else " --at %d --state %s --keep DIR" % (a.at, a.state))
     if failures:
         report += [""] + failures[:20] + ["%d failures" % len(failures)]
