@@ -212,13 +212,18 @@ class Runs(unittest.TestCase):
         found = smoke.emulate(self.args, "boot", "flash.bin", screens, self.dir)[0]
         self.assertIn("the console shows 'raised: '", found)
 
-    def test_a_lost_worker_of_the_pair_fails(self):
-        log = "\n".join(t for t in smoke.expected("v1-candidate", "pair-boot") if "handed to worker" not in t)
-        self.args.pair_latency = 0
-        with open(self.plan, "w") as f:
-            json.dump({"pictures": False, "boots": 1, "exit": 0, "log": log}, f)
-        found = smoke.emulate(self.args, "pair-boot", "flash.bin", {"name": PICTURE}, self.dir)[0]
-        self.assertIn("the console lacks 'netapi: zeniba_net handed to worker 1'", found)
+    def test_the_pairs_worker_must_have_loaded(self):
+        self.args.name, self.args.pair_latency = "netnative", 0
+        good = "\n".join(smoke.expected("netnative", "pair-boot")).replace(
+            "worker CTF Controls spawned", "worker CTF Controls spawned as instance 1")
+        lost = "the worker is not running"
+        # The phase at the prompt: running, still loading, failed, another instance, never asked.
+        for state, fails in (("worker phase 2 instance 1", False), ("worker phase 1 instance 1", True),
+                             ("worker phase 0 instance 0", True), ("worker phase 2 instance 3", True), ("", True)):
+            with open(self.plan, "w") as f:
+                json.dump({"pictures": True, "boots": 1, "exit": 0, "log": good + "\n" + state}, f)
+            found = smoke.emulate(self.args, "pair-boot", "flash.bin", {"name": PICTURE}, self.dir)[0]
+            self.assertEqual([lost in f for f in found], [True] if fails else [], (state, found))
 
     def test_an_apps_own_text_is_no_extension(self):
         log = "\n".join(smoke.expected("v1-candidate", "first") + ["app: extension cord attached"])

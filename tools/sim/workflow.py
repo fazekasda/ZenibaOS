@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Recovery and the wearer's workflow on the emulated badge (emulator task
 E13b): the steps H4.02, H4.03/H5.11, H5.02, H5.05 to H5.07, H5.10 and H5.13 of
-docs/v1-hardware-validation.md, with the V1 candidate and apps/clock and
-apps/minutely. See README.md, "Recovery and the wearer's workflow".
+docs/v1-hardware-validation.md, with apps/clock and apps/minutely. See README.md, "Recovery and the wearer's workflow".
 
 Runs. A, B and K are flash files; two chains of runs go at the same time.
 
@@ -47,6 +46,17 @@ CONSOLE_LIMIT = "12s"
 PIXEL_LIMIT = "30s"  # the format of the settings volume is inside one wait
 # Between the two pictures of the running clock.
 CLOCK_GAP = 3
+# --fault: what is broken on purpose, by the run that must then fail.
+FAULTS = {
+    "third-press": "keep",  # the three presses that format, after the walk
+    "public-file": "format",  # a file on the public volume
+    "no-worker": "boot",  # the selection saved again without a worker
+    "no-gesture": "held",  # C is not held
+    "package-kept": "busy",  # the package's folder is there after its delete
+    "clock-changed": "wear",  # one more line in clock's main.py
+    "not-repaired": "broken",  # the clock stays cut in half
+    "wrong-reference": "wear",  # four pixels of one expected screen
+}
 
 IMPORTS = "import _zeniba as z, zeniba_storage as t, zeniba_settings as s, os, hashlib, binascii"
 CLOCK_PATH = "/system/apps/clock/main.py"
@@ -107,21 +117,30 @@ def reset(s):
 
 # ---- the runs ----
 
-def script(run, screens, keep):
+def script(run, screens, keep, fault=None):
     s = smoke.Script(run, screens, keep, console_limit=CONSOLE_LIMIT, pixel_limit=PIXEL_LIMIT)
     if run in ("keep", "format"):
         s.screen("unmounted")
         walk(s, run)
+        if fault == "third-press":
+            for button in "abbb":
+                s.button(button)
+                s.add("wait", "3s")  # the format is in the last one
         stop_shell(s)
+        if fault == "public-file":
+            ask(s, "f = open('/system/fault.txt','w'); f.write('x'); f.close()")
         if run == "format":
             ask(s, IMPORTS, "print('R private', *t.private_state())", read_selection())
     elif run == "boot":
         s.screen("fresh")
         walk(s, "boot")
         stop_shell(s)
+        if fault == "no-worker":
+            ask(s, IMPORTS, "s.save('clock', None)")
         ask(s, IMPORTS, "print('R private', *t.private_state())", read_selection())
     elif run == "held":
-        s.add("press", "c")
+        if fault != "no-gesture":
+            s.add("press", "c")
         s.console("recovery gesture (C held)")
         s.screen("held")
         s.add("release", "c")
@@ -134,11 +153,15 @@ def script(run, screens, keep):
         s.screen("both")
         walk(s, "busy")
         stop_shell(s)
+        if fault == "package-kept":
+            ask(s, "import os; os.mkdir('/system/apps/minutely')")
         ask(s, IMPORTS, SLOTS, COUNTS, read_selection(), APPS)
     elif run == "wear":
         s.screen("both")
         walk(s, "wear")
         stop_shell(s)
+        if fault == "clock-changed":
+            ask(s, "f = open('%s','a'); f.write('#'); f.close()" % CLOCK_PATH)
         ask(s, IMPORTS, SLOTS, COUNTS, read_selection(), APPS, read_sha("clock", CLOCK_PATH))
         # H5.09, as the next run needs it: the first half of the file, and the
         # whole file kept aside.
@@ -149,9 +172,10 @@ def script(run, screens, keep):
         s.screen("broken")
         walk(s, "broken")
         stop_shell(s)
-        ask(s, IMPORTS, SLOTS, "import _zeniba_board as b",
-            "f = open('%s','wb'); f.write(open('%s','rb').read()); f.close()" % (CLOCK_PATH, BACKUP),
-            "os.remove('%s')" % BACKUP, read_sha("repaired", CLOCK_PATH),
+        ask(s, IMPORTS, SLOTS, "import _zeniba_board as b")
+        if fault != "not-repaired":
+            ask(s, "f = open('%s','wb'); f.write(open('%s','rb').read()); f.close()" % (CLOCK_PATH, BACKUP))
+        ask(s, "os.remove('%s')" % BACKUP, read_sha("repaired", CLOCK_PATH),
             "print('R rtc', b.rtc_set('%s'))" % CLOCK_SET)
         reset(s)
         s.console("foreground clock launched")
@@ -220,12 +244,12 @@ BOTH_ORDER = (re.escape(BOTH_SAVED), r"worker Minutely spawned as instance \d+",
               r"foreground clock launched as instance \d+")
 
 
-def check(run, text, files):
+def check(image, run, text, files):
     """Failures from the console of a run that the emulator finished. files:
     the SHA-256 of clock's main.py, whole and cut."""
     log = Log(text)
     if run != "held":
-        for name in smoke.EXTENSIONS["v1-candidate"]:
+        for name in smoke.EXTENSIONS[image]:
             log.has("extension zeniba_%s attached" % name)
     if run in ("busy", "wear"):
         # Named here again, so that a change of BUSY_RUNS cannot drop the
@@ -299,7 +323,7 @@ def check(run, text, files):
     rest = smoke.INTERRUPTED.sub("", text, count=BOOTS.get(run, 1))
     forbidden = [t for t in smoke.FORBIDDEN_CTF if run != "broken" or t != "failed to start"]
     log.failures += ["the console shows %r" % t for t in forbidden if t in rest]
-    listed = {"zeniba_%s" % n for n in smoke.EXTENSIONS["v1-candidate"]}
+    listed = {"zeniba_%s" % n for n in smoke.EXTENSIONS[image]}
     attached = set(re.findall(r"^ZenibaOS: extension (\S+) attached", text, re.M))
     log.failures += ["the console shows an unlisted extension %s" % n for n in sorted(attached - listed)]
     return log.failures
@@ -359,6 +383,7 @@ def check_flash(run, before, after, defs):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--name", required=True, choices=sorted(smoke.EXTENSIONS), help="the image")
     p.add_argument("--emulator", required=True)
     p.add_argument("--board", required=True, help="tufty.yaml")
     p.add_argument("--uf2", required=True)
@@ -369,11 +394,16 @@ def main(argv=None):
     p.add_argument("--report", help="folder for report.txt and the console logs")
     p.add_argument("--keep", help="keep the flash files and every screenshot in this folder")
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
+    p.add_argument("--fault", choices=sorted(FAULTS), help="break something on purpose, to see the check fail")
     a = p.parse_args(argv)
 
     start = time.monotonic()
     screens = {f[:-4]: smoke.read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens)
                if f.endswith(".ppm")}
+    if a.fault == "wrong-reference":
+        # The last screen of the run, away from the points waited for.
+        screens["wear-12"] = list(screens["wear-12"])
+        screens["wear-12"][2 * smoke.WIDTH + 300:2 * smoke.WIDTH + 304] = [0xF800] * 4
     keep = smoke.keep_folder(a.keep, "sim-workflow")
     if a.report:
         os.makedirs(a.report, exist_ok=True)
@@ -406,11 +436,11 @@ def main(argv=None):
     def one(run, name):
         """(report text, failed)"""
         before = read_bytes(flash[name])
-        s = script(run, screens, keep)
+        s = script(run, screens, keep, a.fault if FAULTS.get(a.fault) == run else None)
         failures, log, wall, virtual = smoke.play(a, s, flash[name], 0, RUN_SECONDS[run], BOOTS.get(run, 1),
                                                    busy=run in BUSY_RUNS)
         if not any(x.startswith("the emulator exited") for x in failures):
-            failures += check(run, log, files)
+            failures += check(a.name, run, log, files)
             failures += check_flash(run, before, read_bytes(flash[name]), defs)
             if run == "broken":
                 failures += clock_moved(screens, s.shots[-2][1], s.shots[-1][1])
@@ -433,7 +463,7 @@ def main(argv=None):
                 break
         return out
 
-    report = ["tufty2350-sim-workflow: v1-candidate"]
+    report = ["tufty2350-sim-workflow: %s" % a.name]
     failed = False
     copy("a", "k")
     # Two emulators at a time, each chain on a flash file of its own. The

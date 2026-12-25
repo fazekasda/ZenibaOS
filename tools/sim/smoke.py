@@ -11,7 +11,7 @@ Emulator runs on one flash file. For v1-candidate and netnative:
   second    the setting is read back and nothing is formatted
   recovery  C held at reset: the recovery screen, the setting is still there
 
-v1-candidate then takes two more runs on a new flash file, with Citizen and the
+netnative then takes two more runs on a new flash file, with Citizen and the
 CTF app on the drive (--pair-apps). Both slots load at boot, one app on each
 core, with a PSRAM delay (HF16):
 
@@ -260,13 +260,16 @@ def build_script(run, screens, keep):
         s.console("launcher: 2 packages")
         s.repl(storage, "print('private', t.private_state())", "print('saved', s.save('citizen', 'ctf'))")
     elif run == "pair-boot":
-        # Both apps are compiled here, one on each core. The last line comes
-        # after the worker's load.
+        # Both apps are compiled here, one on each core. No console line of
+        # the native image says that a worker has loaded. The supervisor's
+        # phase does: 1 until its start() has returned, then 2, and 0 after a
+        # failure. A worker that never finishes ends the run at the time limit.
         s.console("worker CTF Controls spawned")
         s.console("foreground Model Citizens launched")
-        s.console("netapi: zeniba_net handed to worker 1")
         s.screen("name")
-        s.repl("print('still here')")
+        s.repl("import _zeniba as z", "exec('while z.phase(1) == 1: z.run(5)')",
+               "print('worker phase', z.phase(1), 'instance', z.occupant(1))",
+               "print('starts and stops', *z.stats()['launches'], *z.stats()['stops'])", "print('still here')")
     elif run == "boot":
         # Both apps are compiled here, one on each core.
         s.console("worker CTF Controls spawned")
@@ -326,7 +329,7 @@ def expected(image, run):
     if run == "pair-boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched",
-                           "netapi: zeniba_net handed to worker 1", "still here"]
+                           "starts and stops 1 1 0 0", "still here"]
     if run == "boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched", "still here"]
@@ -338,6 +341,16 @@ def expected(image, run):
                               "marker kept-7391", "saved {"],
         "recovery": ["private ('mounted', '')", "'source': 'saved'", "'worker': 'smoke-worker'", "apps ['clock']"],
     }[run]
+
+
+def worker_running(log):
+    """The worker that the shell spawned has loaded and is the one that runs."""
+    spawned = re.findall(r"worker CTF Controls spawned as instance (\d+)", log)
+    phase = re.findall(r"^worker phase (\d) instance (\d+)", log, re.M)
+    if len(spawned) == 1 and phase == [("2", spawned[0])]:
+        return []
+    return ["the worker is not running: spawned as instance %r, (phase, instance) at the prompt %r, expected phase 2"
+            % (spawned, phase)]
 
 
 # What no run may print.
@@ -484,6 +497,8 @@ def emulate(a, run, flash, screens, keep):
     exit_ok = not any(f.startswith("the emulator exited") for f in failures)
     if exit_ok:
         failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
+        if run == "pair-boot":
+            failures += worker_running(log)
     listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}
     attached = set(re.findall(r"^ZenibaOS: extension (\S+) attached", log, re.M))
     failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"

@@ -99,10 +99,13 @@ let
     clock = ../../apps/clock;
     minutely = ../../apps/minutely;
   };
-  workflowScreens = shellScreens "sim-workflow-screens" (pkgs.concatText "workflow-screens.py" [
-    ./workflow_walks.py
-    ./workflow_screens.py
-  ]) workflowApps;
+  workflowScreens =
+    nativeShellScreens "sim-workflow-screens"
+      (pkgs.concatText "workflow-screens.py" [
+        ./workflow_walks.py
+        ./workflow_screens.py
+      ])
+      workflowApps;
 
   # The CTF image's flash holds the two apps as they go on the badge's drive,
   # and its screens come from those files and the shell of that image.
@@ -246,8 +249,9 @@ let
       "--reproduce"
       reproduce
     ]
-    # V1 also loads Citizen and the CTF app at boot, one on each core (HF16).
-    ++ lib.optionals (name == "v1-candidate") [
+    # The native image also loads Citizen and the CTF app at boot, one on each
+    # core (HF16).
+    ++ lib.optionals (name == "netnative") [
       "--pair-apps"
       "${ctfDrive}/apps"
       "--pair-screens"
@@ -261,13 +265,16 @@ let
     mtools
   ];
 
+  # Task E19a: this check and the power cuts run on the release image.
   workflowArguments = [
+    "--name"
+    "netnative"
     "--emulator"
     (lib.getExe emulator)
     "--board"
     "${./tufty.yaml}"
     "--uf2"
-    "${images.v1-candidate}/zenibaos-v1-candidate.uf2"
+    "${images.netnative}/zenibaos-netnative.uf2"
     "--apps"
     "${workflowApps}"
     "--layout"
@@ -285,13 +292,13 @@ let
     "--board"
     "${./tufty.yaml}"
     "--uf2"
-    "${images.v1-candidate}/zenibaos-v1-candidate.uf2"
+    "${images.netnative}/zenibaos-netnative.uf2"
     "--apps"
     "${apps}"
     "--layout"
     "${../../firmware/storage/zeniba_layout.h}"
     "--screens"
-    "${screens}"
+    "${nativeScreens}"
   ];
 in
 {
@@ -314,49 +321,48 @@ in
     '';
   };
 
-  checks =
-    lib.mapAttrs' (
-      name: image:
-      lib.nameValuePair "tufty2350-sim-smoke-${name}" (
-        pkgs.runCommand "check-tufty2350-sim-smoke-${name}"
-          {
-            nativeBuildInputs = tools;
-            PYTHONDONTWRITEBYTECODE = 1;
-          }
-          ''
-            mkdir "$out"
-            python3 ${runner}/tools/sim/smoke.py ${
-              lib.escapeShellArgs (
-                arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke/${name}"
-              )
-            } --keep "$TMPDIR/run" --report "$out"
-          ''
-      )
-    ) images
-    // {
-      tufty2350-sim-workflow-v1-candidate =
-        pkgs.runCommand "check-tufty2350-sim-workflow-v1-candidate"
-          {
-            nativeBuildInputs = tools;
-            PYTHONDONTWRITEBYTECODE = 1;
-          }
-          ''
-            mkdir "$out"
-            python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
-              --keep "$TMPDIR/run" --report "$out"
-          '';
-      tufty2350-sim-powercut-v1-candidate =
-        pkgs.runCommand "check-tufty2350-sim-powercut-v1-candidate"
-          {
-            nativeBuildInputs = tools;
-            PYTHONDONTWRITEBYTECODE = 1;
-          }
-          ''
-            mkdir "$out"
-            python3 ${runner}/tools/sim/powercut.py \
-              ${lib.escapeShellArgs powercutArguments} --ci --jobs 2 --keep "$TMPDIR/run" --report "$out"
-          '';
-    };
+  checks = lib.mapAttrs' (
+    name: image:
+    lib.nameValuePair "tufty2350-sim-smoke-${name}" (
+      pkgs.runCommand "check-tufty2350-sim-smoke-${name}"
+        {
+          nativeBuildInputs = tools;
+          PYTHONDONTWRITEBYTECODE = 1;
+        }
+        ''
+          mkdir "$out"
+          python3 ${runner}/tools/sim/smoke.py ${
+            lib.escapeShellArgs (
+              arguments name image "nix run .#sim-smoke -- ${name} --keep /tmp/sim-smoke/${name}"
+            )
+          } --keep "$TMPDIR/run" --report "$out"
+        ''
+    )
+  ) images
+  // {
+    tufty2350-sim-workflow-netnative =
+      pkgs.runCommand "check-tufty2350-sim-workflow-netnative"
+        {
+          nativeBuildInputs = tools;
+          PYTHONDONTWRITEBYTECODE = 1;
+        }
+        ''
+          mkdir "$out"
+          python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
+            --keep "$TMPDIR/run" --report "$out"
+        '';
+    tufty2350-sim-powercut-netnative =
+      pkgs.runCommand "check-tufty2350-sim-powercut-netnative"
+        {
+          nativeBuildInputs = tools;
+          PYTHONDONTWRITEBYTECODE = 1;
+        }
+        ''
+          mkdir "$out"
+          python3 ${runner}/tools/sim/powercut.py \
+            ${lib.escapeShellArgs powercutArguments} --ci --jobs 2 --keep "$TMPDIR/run" --report "$out"
+        '';
+  };
 
   powercutApp = pkgs.writeShellApplication {
     name = "sim-powercut";
