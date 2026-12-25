@@ -1,14 +1,10 @@
 //! LittleFS macros: assertions (debug_assert) and logging (log crate when feature enabled).
 
-/// Assert condition; active in debug builds, stripped in release.
+/// Assertions do nothing, as in V1's build with `LFS2_NO_ASSERT`: content of a
+/// volume must not end in a panic in any profile.
 #[macro_export]
 macro_rules! lfs_assert {
-    ($cond:expr) => {
-        debug_assert!($cond)
-    };
-    ($cond:expr, $($arg:tt)+) => {
-        debug_assert!($cond, $($arg)+)
-    };
+    ($($_:tt)*) => {};
 }
 
 /// Debug-level log. No-op when `log` feature is disabled.

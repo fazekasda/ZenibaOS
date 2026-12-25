@@ -374,10 +374,7 @@ pub fn lfs_fs_deorphan(lfs: *mut super::lfs::Lfs, powerloss: bool) -> i32 {
                 #[cfg(feature = "loop_limits")]
                 {
                     if iter >= MAX_DEORPHAN_ITER {
-                        panic!(
-                            "loop_limits: MAX_DEORPHAN_ITER ({}) exceeded",
-                            MAX_DEORPHAN_ITER
-                        );
+                        return crate::error::LFS_ERR_CORRUPT;
                     }
                     if iter > 0 && iter.is_multiple_of(20) {
                         crate::lfs_trace!(

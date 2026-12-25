@@ -441,9 +441,6 @@ pub fn lfs_file_close_(lfs: *mut crate::fs::Lfs, file: *mut LfsFile) -> i32 {
     use crate::dir::lfs_mlist::lfs_mlist_remove;
 
     let err = lfs_file_sync_(lfs, file);
-    if err != 0 {
-        return crate::lfs_pass_err!(err);
-    }
 
     unsafe {
         lfs_mlist_remove(lfs, file as *mut crate::dir::LfsMlist);

@@ -267,10 +267,7 @@ pub fn lfs_dir_find(
                 #[cfg(feature = "loop_limits")]
                 {
                     if path_iter >= MAX_PATH_DEPTH_ITER {
-                        panic!(
-                            "loop_limits: MAX_PATH_DEPTH_ITER ({}) exceeded in path .. parsing",
-                            MAX_PATH_DEPTH_ITER
-                        );
+                        return crate::error::LFS_ERR_CORRUPT;
                     }
                     path_iter += 1;
                 }
@@ -332,10 +329,7 @@ pub fn lfs_dir_find(
                 {
                     find_iter += 1;
                     if find_iter > MAX_FIND_ITER {
-                        panic!(
-                            "loop_limits: MAX_FIND_ITER ({}) exceeded name_len={} tail={:?}",
-                            MAX_FIND_ITER, namelen, dir_ref.tail
-                        );
+                        return crate::error::LFS_ERR_CORRUPT;
                     }
                 }
                 #[cfg(feature = "loop_limits")]

@@ -12,7 +12,7 @@ use crate::lfs_gstate::LfsGstate;
 use crate::lfs_gstate::{lfs_gstate_fromle32, lfs_gstate_hasmovehere, lfs_gstate_xor};
 use crate::lfs_info::LfsInfo;
 use crate::lfs_type::lfs_type::{
-    LFS_TYPE_CCRC, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DELETE, LFS_TYPE_DIR, LFS_TYPE_FCRC,
+    LFS_TYPE_CCRC, LFS_TYPE_CTZSTRUCT, LFS_TYPE_DELETE, LFS_TYPE_DIR, LFS_TYPE_FCRC, LFS_TYPE_FROM,
     LFS_TYPE_INLINESTRUCT, LFS_TYPE_NAME, LFS_TYPE_SPLICE, LFS_TYPE_STRUCT, LFS_TYPE_TAIL,
 };
 use crate::tag::{
@@ -399,10 +399,7 @@ pub fn lfs_dir_fetchmatch(
                 #[cfg(feature = "loop_limits")]
                 {
                     if tag_iter >= max_fetch_tag_iter {
-                        panic!(
-                            "loop_limits: max_fetch_tag_iter ({}) exceeded",
-                            max_fetch_tag_iter
-                        );
+                        return crate::error::LFS_ERR_CORRUPT;
                     }
                     if tag_iter > 0 && tag_iter.is_multiple_of(32) {
                         crate::lfs_trace!(
@@ -444,6 +441,10 @@ pub fn lfs_dir_fetchmatch(
                     maybeerased = u32::from(lfs_tag_type2(ptag)) == LFS_TYPE_CCRC;
                     break;
                 } else if off + lfs_tag_dsize(tag) > cfg.block_size {
+                    break;
+                } else if u32::from(lfs_tag_type1(tag)) == LFS_TYPE_FROM {
+                    // The `FROM` types only name sources inside a commit in
+                    // memory, and their data would be taken for a pointer.
                     break;
                 }
 

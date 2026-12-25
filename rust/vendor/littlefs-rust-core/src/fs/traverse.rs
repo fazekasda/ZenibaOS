@@ -160,10 +160,7 @@ pub fn lfs_fs_traverse_(
             #[cfg(feature = "loop_limits")]
             {
                 if iter >= MAX_TRAVERSE_TAIL {
-                    panic!(
-                        "loop_limits: MAX_TRAVERSE_TAIL ({}) exceeded",
-                        MAX_TRAVERSE_TAIL
-                    );
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
                 if iter > 0 && iter.is_multiple_of(20) {
                     crate::lfs_trace!("fs_traverse: iter={} tail={:?}", iter, dir.tail);
@@ -249,7 +246,7 @@ pub fn lfs_fs_traverse_(
             #[cfg(feature = "loop_limits")]
             {
                 if mlist_iter >= MAX_MLIST {
-                    panic!("loop_limits: MAX_MLIST ({}) exceeded", MAX_MLIST);
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
                 mlist_iter += 1;
             }

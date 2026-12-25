@@ -116,10 +116,7 @@ pub fn lfs_dir_getslice(
             #[cfg(feature = "loop_limits")]
             {
                 if tag_iter >= max_getslice_tag_iter {
-                    panic!(
-                        "loop_limits: max_getslice_tag_iter ({}) exceeded",
-                        max_getslice_tag_iter
-                    );
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
                 tag_iter += 1;
             }
@@ -764,17 +761,14 @@ pub fn lfs_dir_traverse(
     let mut phase = TraversePhase::GetNextTag;
 
     #[cfg(feature = "loop_limits")]
-    const MAX_TRAVERSE_PHASE_ITER: u32 = 65536;
+    const MAX_TRAVERSE_PHASE_ITER: u32 = 1 << 24;
     #[cfg(feature = "loop_limits")]
     let mut phase_iter: u32 = 0;
     loop {
         #[cfg(feature = "loop_limits")]
         {
             if phase_iter >= MAX_TRAVERSE_PHASE_ITER {
-                panic!(
-                    "loop_limits: MAX_TRAVERSE_PHASE_ITER ({}) exceeded in lfs_dir_traverse",
-                    MAX_TRAVERSE_PHASE_ITER
-                );
+                return crate::error::LFS_ERR_CORRUPT;
             }
             phase_iter += 1;
         }

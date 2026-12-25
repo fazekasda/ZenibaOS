@@ -55,10 +55,7 @@ pub fn lfs_stat_(
             #[cfg(feature = "loop_limits")]
             {
                 if iter >= MAX_STAT_PATH_ITER {
-                    panic!(
-                        "loop_limits: MAX_STAT_PATH_ITER ({}) exceeded",
-                        MAX_STAT_PATH_ITER
-                    );
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
                 iter += 1;
             }

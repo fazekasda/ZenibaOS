@@ -169,10 +169,7 @@ pub fn lfs_ctz_find(
             {
                 iter += 1;
                 if iter > MAX_CTZ_FIND_ITER {
-                    panic!(
-                        "loop_limits: MAX_CTZ_FIND_ITER ({}) exceeded",
-                        MAX_CTZ_FIND_ITER
-                    );
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
             }
             let skip = lfs_min(
@@ -283,10 +280,7 @@ pub fn lfs_ctz_traverse(
             #[cfg(feature = "loop_limits")]
             {
                 if iter >= block_count {
-                    panic!(
-                        "loop_limits: lfs_ctz_traverse iter ({}) >= block_count ({})",
-                        iter, block_count
-                    );
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
                 iter += 1;
             }

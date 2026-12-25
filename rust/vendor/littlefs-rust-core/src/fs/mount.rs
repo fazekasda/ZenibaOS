@@ -258,11 +258,8 @@ pub fn lfs_mount_(lfs: *mut super::lfs::Lfs, cfg: *const crate::lfs_config::LfsC
             crate::lfs_trace!("mount: loop tail={:?}", dir.tail);
             #[cfg(feature = "loop_limits")]
             {
-                if mount_iter >= 64 {
-                    panic!(
-                        "loop_limits: mount iter cap 64 exceeded tail={:?}",
-                        dir.tail
-                    );
+                if mount_iter >= lfs.block_count {
+                    return crate::error::LFS_ERR_CORRUPT;
                 }
                 mount_iter += 1;
             }
