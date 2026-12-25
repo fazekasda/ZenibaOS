@@ -553,12 +553,51 @@ Limits:
 - Speed depends on the emulator. See the figures of the
   [USB host socket](#usb-host-socket).
 
-`tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the script
-`usbipcheck.py`) is a NixOS virtual machine test of the above: the serial port,
-the drive without a medium, disk mode, eject, and detach and attach again. It
-needs KVM. Its output is a text report. The check ends with a failure after 20
-minutes, so that a hung guest cannot hold it. Then there is no report, and the
-log has the steps so far and the stacks of the stuck processes.
+`tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the scripts
+`usbipcheck.py` and `diskcheck.py`) is a NixOS virtual machine test of the
+above: the serial port, the drive without a medium, disk mode, eject, and
+detach and attach again. It needs KVM. Its output is a text report. The check
+ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
+there is no report, and the log has the steps so far and the stacks of the
+stuck processes.
+
+### Disk mode test
+
+The same check then tests [disk mode](../../docs/usb-disk.md) as a user would
+use it (task E12):
+
+- The guest mounts the drive read-write and copies an app that the flash image
+  does not hold (`disktest/`, with four 60 KiB assets) and a 1.5 MiB file. A
+  fresh mount must show the same SHA-256. After the eject, DOWN and A in the
+  launcher start the app, whose screen shows a sum of its assets. The badge's
+  own Python then checks every hash.
+- A cable pull: `usbip detach` once the badge has written 256 KiB of a new
+  copy. The badge must stay in disk mode. The guest attaches again, runs
+  `fsck.vfat`, repairs, removes the partial copy and copies again.
+  No program has the serial port open at a pull, and the test fails if one has.
+  The drive is busy, which is the point of the test. By reading the kernel, the
+  [race above](#usb-over-ip) then needs something to cancel usb-storage's
+  transfer in the moment of the pull: a SCSI command that is already 30 s old,
+  or another part of the same request that failed. Neither happens in this test.
+  103 pulls in one virtual machine with both CPUs busy did not hang (25
+  December 2026).
+- A cable pull and then RESET. The badge must show the launcher or recovery,
+  take a button, and leave its private partition unchanged.
+
+The buttons go over the [panel socket](#the-window): `panelbuttons.py` stands in
+for `window.py`. The expected screens are drawn by our own shell
+(`disk_screens.py`).
+
+What it does not cover:
+
+- `usbip detach` is a bus reset for the emulated badge. VBUS stays, and nothing
+  loses power. It is not a power cut.
+- The emulator does not model the time or the wear of flash.
+- The guest is Linux with `mount`, `cp` and `eject`, not a desktop's file
+  manager, and not macOS or Windows.
+- Where the pull lands, and so what is broken after it, changes from run to run.
+- A pull that leaves the FAT unusable, and so the recovery screen, was not seen.
+- Double-tap RESET, host format and unusual file names are not tried.
 
 ## Refresh a patch
 

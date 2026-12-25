@@ -1,17 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
-# The emulator's USB/IP check (task E11): a Linux virtual machine attaches the
-# emulated badge and uses its serial port and its drive. See README.md, "USB over
-# IP". The emulator runs on the build side. The output holds report.txt only; no
-# firmware image, flash file or virtual machine disk is stored.
+# The emulator's USB/IP check (tasks E11 and E12): a Linux virtual machine
+# attaches the emulated badge and uses its serial port and its drive
+# (usbipcheck.py), then copies an app to the drive and pulls the cable during a
+# copy (diskcheck.py). See README.md, "USB over IP". The emulator runs on the
+# build side. The output holds report.txt only; no firmware image, flash file,
+# screenshot or virtual machine disk is stored.
 {
   pkgs,
   images, # name -> firmware package
   screens, # the expected screens of smoke.nix
+  shellScreens, # smoke.nix: name, fixture and apps -> expected screens
 }:
 let
   inherit (pkgs) lib;
   emulator = (import ./. { inherit pkgs; }).package;
   apps = pkgs.linkFarm "sim-usbip-apps" { clock = ../../apps/clock; };
+  # What the test copies to the badge's drive: an app that the flash image does
+  # not hold, and a large asset, so that a copy takes long enough to be cut.
+  payload = pkgs.runCommand "sim-disktest-payload" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    mkdir -p "$out/apps/disktest/assets" "$out/assets"
+    cp ${./disktest}/app.json ${./disktest}/main.py ${./disktest}/sums.py "$out/apps/disktest/"
+    python3 -I -c 'import random, sys
+    r = random.Random(12)
+    for name, size in [("apps/disktest/assets/data%d.bin" % i, 60 << 10) for i in range(4)] + [
+            ("assets/disktest.bin", 1536 << 10)]:
+        with open(sys.argv[1] + "/" + name, "wb") as f:
+            f.write(r.randbytes(size))' "$out"
+  '';
+  diskScreens = shellScreens "sim-disktest-screens" ./disk_screens.py (
+    pkgs.linkFarm "sim-disktest-apps" {
+      clock = ../../apps/clock;
+      disktest = "${payload}/apps/disktest";
+    }
+  );
   # Only what badgesim.py imports, where mkflash.py expects it.
   source = lib.fileset.toSource {
     root = ../..;
@@ -20,6 +41,7 @@ let
       ./usbip.py
       ./usbserial.py
       ./window.py
+      ./panelbuttons.py
       ./smoke.py
       ./mkflash.py
       ../../experiment/storage/layout.py
@@ -53,7 +75,9 @@ in
               config.boot.kernelPackages.usbip
               pkgs.mpremote
               pkgs.util-linux
+              pkgs.dosfstools
             ];
+            environment.etc.disktest.source = payload;
           };
         testScript = ''
           # badgesim.py and its arguments, the apps of the flash image and the screens.
@@ -73,7 +97,9 @@ in
             ]
           }
           APPS = "${apps}"
-          SCREENS = "${screens}"
+          SCREENS = ["${screens}", "${diskScreens}"]
+          PAYLOAD = "${payload}"
+          BUTTONS = "${source}/tools/sim/panelbuttons.py"
           import os
           os.environ["PATH"] += ":${
             lib.makeBinPath [
@@ -82,6 +108,7 @@ in
             ]
           }"
         ''
+        + builtins.readFile ./diskcheck.py
         + builtins.readFile ./usbipcheck.py;
       }
     )

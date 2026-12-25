@@ -116,9 +116,13 @@ At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is pla
 | E11 | L | Add a USB/IP server that listens on localhost only. It is a program in this repository and not part of the emulator. The prototype behind the [research result](emulator-research.md#usb-to-the-linux-host) was 168 lines of Python and is not in this repository. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
 | E12 | M | Test disk mode in a NixOS virtual machine: mount, copy an app to the drive, eject, restart, start that app. Also pull the cable during a copy. | The test passes in CI, or runs on demand if the runners cannot do it. |
 
-E11 and E12 are tested in virtual machines only. Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. Until E12 is done, `mkflash.py` puts files into a stopped badge.
+E11 and E12 are tested in virtual machines only. Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. `mkflash.py` still puts apps into a new flash file, before the badge starts.
 
 **E11 result, 25 December 2026.** `nix run .#sim -- --usbip` offers the badge over USB/IP on 127.0.0.1 with `tools/sim/usbip.py`, and `tufty2350-sim-usbip-v1-candidate` shows in a NixOS virtual machine that Linux sees the serial port and the drive, also in disk mode. The server enumerates the badge before it offers it. That first control transfer took 3.3 s of the 5 s that Linux allows on an i7-12700H, and no control transfer that Linux waited for took more than a few milliseconds in that run. Every emulated chip had the same unique ID, so patch 0017 gives it `eeeeeeeeeeee2350`. With `--usbip` the terminal shows the UART only, because no built-in host reads the badge's console. The check once hung on GitHub: `vhci_hcd` of Linux 6.18 can lose a transfer when a connection ends, and then a close of the serial port never returns. The server now ends the connection only once the client is quiet. E12 has to keep in mind that a `usbip detach` with the port open or the drive busy can still hang its virtual machine. See [USB over IP](../tools/sim/README.md#usb-over-ip).
+
+**E12 result, 25 December 2026.** `tufty2350-sim-usbip-v1-candidate` now also [tests disk mode](../tools/sim/README.md#disk-mode-test) in the same virtual machine. The guest copies an app that is not in the flash image and a 1.5 MiB file, a fresh mount shows the same hashes, and after the eject DOWN and A in the launcher start the app. `usbip detach` then cuts a second copy, once with 552 of at least 3,553 sectors written. The badge stayed in disk mode. `fsck.vfat -n` found only the dirty bit, the files that had not arrived were absent, and the app that was there before was whole. After a repair and a new copy the badge started the app again. A third copy was cut and followed by RESET: the badge showed the launcher, took a button and had an unchanged private partition. The longest write command took 0.70 s on an i7-12700H, far from Linux's 30 s. The disk tests add about 105 s to the check there. A pull with the drive busy did not hang Linux in 103 tries in one virtual machine with both CPUs busy, and no program has the serial port open at any pull.
+
+What it does not show: `usbip detach` is a bus reset for the emulated badge, not a loss of VBUS, and not a power cut. The emulator does not model flash timing or wear. The guest is not a desktop's file manager. One place of the pull per run is tried, and no run left a FAT that needed recovery.
 
 ### Phase 3: more regression tests
 
@@ -137,7 +141,7 @@ First candidates for E13:
 | H4.06 | Punctuation on the recovery screens |
 | H5.02, H5.05, H5.06, H5.07 | Boot apps, HOME, stopping a worker, deleting a package |
 | H5.10, H5.13 | A broken app returns to the launcher, the repaired app starts |
-| H8.2, H8.3, H8.4, H8.6 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.2 to H8.4 need E12. |
+| H8.2, H8.3, H8.4, H8.6 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.2 to H8.4 need E12, which is done. The emulator covers part of H8.2 only, see [the E12 result](#phase-2-usb-disk). |
 
 An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
 
