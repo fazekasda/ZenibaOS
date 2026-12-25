@@ -1,0 +1,13 @@
+[package]
+name = "zeniba-lfs"
+description = "littlefs over a block device, with every buffer lent by the caller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+littlefs-rust-core = { path = "../../vendor/littlefs-rust-core", default-features = false, features = ["loop_limits"] }
+
+[lints]
+workspace = true

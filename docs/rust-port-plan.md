@@ -68,6 +68,7 @@ One Cargo workspace. Crates marked "pure" have no hardware access, build for the
 | `zeniba-pyapi` | The modules apps import | Pure, over traits |
 | `zeniba-draw` | Shapes, text, images, QR codes | Pure |
 | `zeniba-store` | Packages, preferences, volumes. Works on a block device trait | Pure |
+| `zeniba-lfs` | littlefs behind a safe interface, over the copy in `vendor/` | `unsafe` for the C interface, no hardware |
 | `zeniba-ui` | Compositor, launcher, settings, error pages | Pure |
 | `zeniba-board` | Tufty pins, drivers, flash service, radio and USB set-up | `unsafe` allowed, each block with its reason |
 | `zeniba-image` | `main`, tasks, memory map | Thin |

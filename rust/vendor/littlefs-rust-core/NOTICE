@@ -1,0 +1,12 @@
+This folder is a copy of littlefs-rust-core from
+https://github.com/light-player/littlefs-rust at
+732d038b684803edb713a0f87d00b6878674276a, BSD-3-Clause (see LICENSE), without
+its tests. It is changed for ZenibaOS, see PATCHES.md.
+
+The code is a translation of littlefs (https://github.com/littlefs-project/littlefs),
+BSD-3-Clause:
+
+Copyright (c) 2022, The littlefs authors.
+Copyright (c) 2017, Arm Limited. All rights reserved.
+
+The text of that licence is the one in LICENSE with these copyright lines.

@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# While the flash service erases or programs, neither flash nor PSRAM can be
+# read. The code that runs then lies in SRAM and must not branch to, call or
+# load an address there. See README.md in this folder.
+#   audit/ramcode ELF
+# Needs llvm-nm, llvm-objdump and gawk. RAMCODE_ROOTS, for audit/planted,
+# replaces the roots and skips the check that each allowance is used.
+set -euo pipefail
+export LC_ALL=C
+
+elf=$1
+here=$(dirname "${BASH_SOURCE[0]}")
+# What runs while the flash cannot be read: the masked section, what it calls
+# by name, the vector table's only handler and core 1's handler of the FIFO.
+roots=${RAMCODE_ROOTS-'zeniba_board::flash::rom::Rom>::run
+zeniba_board::clock::write_flash_timing
+zeniba_board::fault::flash_halt
+zeniba_board::core1::fifo_interrupt'}
+strict=1
+[[ -z ${RAMCODE_ROOTS-} ]] || strict=0
+
+symbols=$(mktemp)
+code=$(mktemp)
+trap 'rm -f "$symbols" "$code"' EXIT
+llvm-nm --defined-only --print-size --demangle "$elf" >"$symbols"
+llvm-objdump --disassemble --no-show-raw-insn "$elf" >"$code"
+
+gawk -v roots="$roots" -v strict="$strict" '
+function fail(text) { print "audit/ramcode: " text > "/dev/stderr"; bad = 1 }
+function hex(text) { return strtonum(text) }
+# Whether `op` is one of `base`, with or without a condition as in an IT block.
+function is(op, base) { return op ~ ("^(" base ")(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$") }
+# The registers that a call may change.
+function clobber() { delete known["r0"]; delete known["r1"]; delete known["r2"]; delete known["r3"]; delete known["r12"] }
+# XIP and PSRAM with all their aliases.
+function unreadable(value) { return value >= 268435456 && value < 536870912 }
+function in_sram(value) { return value >= 536870912 && value < 537403392 }
+function allowed(name, kind, value,    i) {
+  for (i = 1; i <= allowances; i++) {
+    if (index(name, allow_name[i]) && allow_kind[i] == kind &&
+        (allow_value[i] == "*" || hex(allow_value[i]) == value)) {
+      used[i] = 1
+      return 1
+    }
+  }
+  return 0
+}
+function reach(at) {
+  if (!(at in seen)) { seen[at] = 1; queue[++queued] = at }
+}
+# A branch or call from the function at `from` to `to`.
+function branch(from, at, to) {
+  if (to >= from && to < from + size[from]) return
+  if (!in_sram(to)) { fail(sprintf("%s at %x branches to %x, which is not in SRAM", name[from], at, to)); return }
+  if (!(to in size)) { fail(sprintf("%s at %x branches into the middle of code at %x", name[from], at, to)); return }
+  reach(to)
+}
+# A constant that the function builds or loads.
+function constant(from, at, value,    to) {
+  to = and(value, compl(1))
+  if (unreadable(value)) {
+    if (!allowed(name[from], "address", value))
+      fail(sprintf("%s at %x uses the address %08x in flash or PSRAM", name[from], at, value))
+  } else if (in_sram(value) && value % 2 == 1 && (to in size)) {
+    reach(to)
+  }
+}
+FILENAME == ARGV[1] {
+  if ($0 == "" || /^#/) next
+  split($0, field, "\t")
+  allowances++
+  allow_name[allowances] = field[1]
+  allow_kind[allowances] = field[2]
+  allow_value[allowances] = field[3]
+  next
+}
+FILENAME == ARGV[2] {
+  if ($3 !~ /^[tTwW]$/) next
+  at = and(hex("0x" $1), compl(1))
+  text = $0
+  sub(/^[0-9a-f]+ [0-9a-f]+ [a-zA-Z] /, "", text)
+  size[at] = hex("0x" $2)
+  name[at] = text
+  next
+}
+/^[0-9a-f]+:/ {
+  split($0, part, ":")
+  at = hex("0x" part[1])
+  text = $0
+  sub(/^[0-9a-f]+:[ \t]*/, "", text)
+  # Data keeps its bytes in front of the directive.
+  sub(/^([0-9a-f][0-9a-f] )+[ \t]*/, "", text)
+  instruction[at] = text
+}
+END {
+  count = split(roots, root, "\n")
+  for (r = 1; r <= count; r++) {
+    found = 0
+    for (at in size) {
+      if (size[at] > 0 && index(name[at], root[r])) { found++; start = at + 0 }
+    }
+    if (found != 1) fail(sprintf("found %d functions for the root %s", found, root[r]))
+    else if (!in_sram(start)) fail(root[r] " is not in SRAM")
+    else reach(start)
+  }
+  for (next_one = 1; next_one <= queued; next_one++) {
+    from = queue[next_one] + 0
+    if (size[from] == 0) { fail(name[from] " has no size"); continue }
+    delete known
+    for (at = from; at < from + size[from]; at += 2) {
+      if (!(at in instruction)) continue
+      text = instruction[at]
+      sub(/[ \t]*@.*$/, "", text)
+      split(text, word, /[ \t]+/)
+      op = word[1]
+      rest = text
+      sub(/^[^ \t]+[ \t]*/, "", rest)
+      split(rest, operand, /, */)
+      first = operand[1]
+      sub(/\.w$|\.n$/, "", op)
+      if (op == ".word" || op == ".long") {
+        constant(from, at, hex(first))
+      } else if (is(op, "b|bl|blx") && first ~ /^0x/) {
+        branch(from, at, hex(first))
+        if (is(op, "bl|blx")) clobber()
+      } else if (op == "cbz" || op == "cbnz") {
+        branch(from, at, hex(operand[2]))
+      } else if (is(op, "bx|bxns") && first == "lr") {
+        # A return. blx lr is a call.
+        continue
+      } else if (is(op, "bx|blx|bxns|blxns")) {
+        register = first == "ip" ? "r12" : first
+        if (register in known) branch(from, at, and(known[register], compl(1)))
+        else if (!allowed(name[from], "indirect", 0))
+          fail(sprintf("%s at %x branches through %s", name[from], at, first))
+        clobber()
+      } else if (first == "pc" && op !~ /^(cmp|cmn|tst|str)/) {
+        if (!allowed(name[from], "indirect", 0)) fail(sprintf("%s at %x writes pc", name[from], at))
+      } else if (op ~ /^(str|cmp|cmn|tst|teq|push|stm|cps|dsb|isb|dmb|wfe|wfi|sev|nop|it)/) {
+        continue
+      } else if (is(op, "pop") || op ~ /^ldm/) {
+        delete known
+      } else {
+        register = first == "ip" ? "r12" : first
+        value = operand[2]
+        sub(/^#/, "", value)
+        if (is(op, "movw") || (is(op, "mov|movs") && operand[2] ~ /^#/)) {
+          known[register] = hex(value)
+          constant(from, at, known[register])
+        } else if (is(op, "movt")) {
+          known[register] = and(register in known ? known[register] : 0, 65535) + hex(value) * 65536
+          constant(from, at, known[register])
+        } else {
+          delete known[register]
+        }
+        # After a conditional move the register holds the old value or the new.
+        if (is(op, "movw|movt|mov|movs") && !(op ~ /^(movw|movt|mov|movs)$/)) delete known[register]
+      }
+    }
+  }
+  if (strict) {
+    for (i = 1; i <= allowances; i++)
+      if (!(i in used)) fail("unused allowance: " allow_name[i] " " allow_kind[i] " " allow_value[i])
+  }
+  if (bad) exit 1
+  printf "audit/ramcode: %d functions reachable, none reaches flash\n", queued
+}
+' "$here/ramcode.allow" "$symbols" "$code"

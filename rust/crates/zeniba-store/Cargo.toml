@@ -12,3 +12,6 @@ test-support = []
 
 [lints]
 workspace = true
+
+[dependencies]
+zeniba-lfs = { path = "../zeniba-lfs" }
