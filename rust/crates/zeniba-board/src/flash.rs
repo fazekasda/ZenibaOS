@@ -1,175 +1,279 @@
-//! Erase and program of the flash while core 1 runs and PSRAM is in use.
+//! The flash service of the badge: the port of [`zeniba_store::flash`] to the
+//! chip, and the lock in front of it. It is the only code that erases or
+//! programs flash. Nothing else may call Embassy's flash routines.
 //!
-//! What Embassy's routines do at the pinned revision: they pause core 1 (which
-//! then waits in SRAM, see [`crate::core1`]), mask interrupts, wait for DMA that
-//! reads outside SRAM, clean the XIP cache, call the boot ROM, set XIP up again
-//! with the boot ROM's own function and put back the five QMI registers of the
-//! PSRAM window. That function leaves the flash read timing at the boot ROM's
-//! values, so this module puts back ours.
+//! Writes come from tasks on core 0. A change runs one unit at a time and gives
+//! way between units, so other tasks of the executor wait for one unit at the
+//! longest. A caller that waits for another change waits for one sector of it.
 //!
-//! Each call into Embassy covers at most one sector, so that interrupts are off
-//! for one sector erase at the longest.
-//!
-//! The set-up function that Embassy calls is a copy of the boot RAM's code in a
-//! buffer on the stack. Stacks are not executable, so core 0's MPU is off for
-//! the whole operation, the timing restore included (see [`crate::mpu`]). Core 1
-//! waits in SRAM code and keeps its MPU.
-//!
-//! RS24 adds the rules of docs/storage.md: a deadline for the pause, the DMA
-//! admission rule, read-back.
+//! A future that is dropped before it ends leaves the sector in progress erased
+//! or partly written, as a power cut would.
 
-use embassy_rp::Peri;
-use embassy_rp::flash::{ERASE_SIZE, Flash as Driver, PAGE_SIZE};
-use embassy_rp::mode::Blocking;
-use embassy_rp::multicore::{CoreId, current_core, pause_core1, resume_core1};
-use embassy_rp::{pac, peripherals::FLASH};
-use zeniba_store::flash::{FLASH_BYTES, Part};
+mod rom;
 
-use crate::{clock, mpu};
+use core::future::poll_fn;
+use core::task::Poll;
 
-const SECTOR: u32 = ERASE_SIZE as u32;
-const PAGE: u32 = PAGE_SIZE as u32;
+use cortex_m::peripheral::SCB;
+use cortex_m::peripheral::scb::VectActive;
+use embassy_rp::multicore::{CoreId, current_core};
+use embassy_rp::peripherals::FLASH;
+use embassy_rp::{Peri, pac};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::{Mutex, MutexGuard};
+use embassy_time::{Duration, Instant, with_timeout};
+use static_cell::ConstStaticCell;
+use zeniba_store::flash::dma::{self, Reason, Refusal, Register};
+use zeniba_store::flash::{
+    Client, Error, FLASH_BYTES, Job, PAGE, Part, Port, Progress, Ran, SECTOR, Service, Stats,
+    Timeout, Unit, layout,
+};
+
+use crate::watchdog::{self, Party};
+use crate::{core1, fault, mpu};
+
+/// Longest wait for another caller's sector.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// The flash, uncached and without address translation, so at the offsets that
+/// the ROM's erase and program use (RP2350 data sheet, address map).
+const UNCACHED: usize = 0x1c00_0000;
 /// The 520 KB of SRAM.
 const SRAM: core::ops::Range<usize> = 0x2000_0000..0x2008_2000;
 
+/// `ACCESSCTRL_DMA`: the bit that lets the DMA master write the DMA registers,
+/// and the password of every write (`accessctrl.h`, `platform_defs.h`).
+const DMA_MASTER: u32 = 1 << 6;
+const PASSWORD: u32 = 0xacce_0000;
+
+/// Why a change failed and how far it got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error {
-    /// Not inside the partition, or not on a sector or page boundary.
-    Range,
-    /// The source is not in SRAM. Flash and PSRAM cannot be read while the
-    /// flash is written.
-    Source,
-    /// Called on core 1.
-    Core,
-    /// The boot ROM uses the plain read command `0x03`. Its XIP set-up would
-    /// leave a flash clock that is too fast for it until ours is back.
-    SlowRead,
-    /// Embassy's driver refused the operation.
-    Driver,
+pub struct Failed {
+    pub error: Error,
+    /// Bytes from the start that are written and read back.
+    pub done: u32,
+    /// Whether the sector after them was erased or partly programmed.
+    pub touched: bool,
 }
 
-/// Whole sectors of the flash that a caller may write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Partition {
-    start: u32,
-    len: u32,
+/// The chip's side of the service.
+#[derive(Clone, Copy)]
+struct Chip {
+    /// The vector table of a masked section.
+    vectors: u32,
 }
 
-impl Partition {
-    /// `start` counts from the start of the flash. `None` unless the range is
-    /// whole sectors inside the two volumes.
-    pub const fn new(start: u32, len: u32) -> Option<Self> {
-        let Some(end) = start.checked_add(len) else {
-            return None;
-        };
-        if len == 0
-            || !start.is_multiple_of(SECTOR)
-            || !len.is_multiple_of(SECTOR)
-            || start < Part::Public.offset()
-            || end > Part::Reserved.offset()
-        {
-            return None;
-        }
-        Some(Self { start, len })
-    }
-
-    /// The flash offset of `len` bytes at `offset` in the partition, if they
-    /// lie inside and both are multiples of `unit`.
-    const fn locate(self, offset: u32, len: u32, unit: u32) -> Option<u32> {
-        let Some(end) = offset.checked_add(len) else {
-            return None;
-        };
-        if len == 0 || !offset.is_multiple_of(unit) || !len.is_multiple_of(unit) || end > self.len {
-            return None;
-        }
-        // Cannot overflow: the partition ends inside the flash.
-        Some(self.start + offset)
-    }
+pub struct Flash {
+    service: Mutex<CriticalSectionRawMutex, Service<'static>>,
+    chip: Chip,
 }
 
-// The limits, checked by the compiler.
-const _: () = {
-    // Firmware, recovery, the reserved tail and wrapping ranges.
-    assert!(Partition::new(0, SECTOR).is_none());
-    assert!(Partition::new(0x1f_f000, 0x20_0000).is_none());
-    assert!(Partition::new(0x20_0000, SECTOR).is_none());
-    assert!(Partition::new(0xff_d000, 2 * SECTOR).is_none());
-    assert!(Partition::new(0xff_f000, 0xffff_f000).is_none());
-    let Some(part) = Partition::new(0x30_0000, 2 * SECTOR) else {
-        panic!("a sector of the public volume");
-    };
-    assert!(matches!(
-        part.locate(SECTOR, SECTOR, SECTOR),
-        Some(0x30_1000)
+/// Holds the service's sector buffer, so it lies in SRAM.
+static FLASH_SERVICE: ConstStaticCell<Flash> = ConstStaticCell::new(Flash {
+    service: Mutex::new(Service::new()),
+    chip: Chip { vectors: 0 },
+});
+
+/// Takes the DMA master's access to the DMA registers away and makes the
+/// service. Early in `main`, on core 0, before anything uses DMA. It can be
+/// called once, because it takes the peripheral.
+pub fn init(_flash: Peri<'static, FLASH>) -> &'static Flash {
+    // The rule of `zeniba_store::flash::dma` needs that only the CPU writes the
+    // DMA registers. Embassy's drivers set up their channels from the CPU and
+    // never point one at them. `LOCK.DMA` is set from reset, so no channel can
+    // undo this.
+    let guard = pac::ACCESSCTRL.dma();
+    let value = guard.read().0 & 0xff;
+    guard.write_value(pac::accessctrl::regs::Access(
+        PASSWORD | (value & !DMA_MASTER),
     ));
-    assert!(part.locate(SECTOR, 2 * SECTOR, SECTOR).is_none());
-    assert!(part.locate(1, SECTOR, SECTOR).is_none());
-    assert!(part.locate(0xffff_f000, 2 * SECTOR, SECTOR).is_none());
-};
-
-const SIZE: usize = FLASH_BYTES as usize;
-
-pub struct Flash(Driver<'static, Blocking, SIZE>);
+    let flash = FLASH_SERVICE.take();
+    flash.chip.vectors = fault::flash_vectors();
+    flash
+}
 
 impl Flash {
-    pub fn new(flash: Peri<'static, FLASH>) -> Self {
-        Self(Driver::new_blocking(flash))
+    /// Replaces whole sectors.
+    pub async fn write(&self, part: Part, offset: u32, src: &[u8]) -> Result<(), Failed> {
+        self.run(|service, chip| service.write(chip, part, offset, src))
+            .await
     }
 
-    /// Erases whole sectors. Core 0 only.
-    pub fn erase(&mut self, part: Partition, offset: u32, len: u32) -> Result<(), Error> {
-        let at = part.locate(offset, len, SECTOR).ok_or(Error::Range)?;
-        // One sector in each section with interrupts off, so that the longest
-        // one stays far below the watchdog period, see [`crate::watchdog`]. A
-        // caller that erases many sectors also has to show its own sign of
-        // life or pause its party.
-        for sector in (at..at + len).step_by(ERASE_SIZE) {
-            self.run(|driver| driver.blocking_erase(sector, sector + SECTOR))?;
-        }
+    /// Erases whole sectors.
+    pub async fn erase(&self, part: Part, offset: u32, len: u32) -> Result<(), Failed> {
+        self.run(|service, chip| service.erase(chip, part, offset, len))
+            .await
+    }
+
+    /// Programs whole erased pages.
+    pub async fn program(&self, part: Part, offset: u32, src: &[u8]) -> Result<(), Failed> {
+        self.run(|service, chip| service.program(chip, part, offset, src))
+            .await
+    }
+
+    /// Reads from a partition. Takes no lock: between two units the flash can
+    /// be read, and during one nothing runs that could ask.
+    pub fn read(&self, part: Part, offset: u32, out: &mut [u8]) -> Result<(), Error> {
+        let len = u32::try_from(out.len()).map_err(|_| Error::Range)?;
+        let at = part.locate(offset, len, 1)?;
+        let mut chip = self.chip;
+        chip.read(at, out);
         Ok(())
     }
 
-    /// Programs whole erased pages from a buffer in SRAM. Core 0 only.
-    pub fn program(&mut self, part: Partition, offset: u32, data: &[u8]) -> Result<(), Error> {
-        let len = u32::try_from(data.len()).map_err(|_| Error::Range)?;
-        let at = part.locate(offset, len, PAGE).ok_or(Error::Range)?;
-        let source = data.as_ptr() as usize;
-        let inside = SRAM.contains(&source)
-            && source
-                .checked_add(data.len())
-                .is_some_and(|end| end <= SRAM.end);
+    /// Adds a driver whose DMA reads or writes flash or PSRAM.
+    pub async fn register(&self, client: &'static dyn Client) -> Result<(), Error> {
+        self.lock().await?.register(client)
+    }
+
+    pub async fn stats(&self) -> Result<Stats, Error> {
+        Ok(self.lock().await?.stats())
+    }
+
+    async fn lock(
+        &self,
+    ) -> Result<MutexGuard<'_, CriticalSectionRawMutex, Service<'static>>, Error> {
+        with_timeout(LOCK_WAIT, self.service.lock())
+            .await
+            .map_err(|_| Error::Busy)
+    }
+
+    async fn run<'a>(
+        &self,
+        start: impl FnOnce(&mut Service<'static>, &Chip) -> Result<Job<'a>, Error>,
+    ) -> Result<(), Failed> {
+        let refused = |error| Failed {
+            error,
+            done: 0,
+            touched: false,
+        };
+        let mut chip = self.chip;
+        let mut service = self.lock().await.map_err(refused)?;
+        let mut job = start(&mut service, &chip).map_err(refused)?;
+        let failed = |error, job: &Job<'_>| Failed {
+            error,
+            done: job.done(),
+            touched: job.touched(),
+        };
+        loop {
+            let progress = service
+                .step(&mut job, &mut chip)
+                .map_err(|error| failed(error, &job))?;
+            // A unit that ran shows that core 0's thread executor is alive, on
+            // which the shell may be the one that waits for this change. Core 1
+            // beats for itself between units.
+            watchdog::beat(Party::Shell);
+            match progress {
+                Progress::Done => return Ok(()),
+                Progress::Unit => yield_now().await,
+                Progress::Sector => {
+                    drop(service);
+                    yield_now().await;
+                    service = self.lock().await.map_err(|error| failed(error, &job))?;
+                }
+            }
+        }
+    }
+}
+
+/// Lets the other tasks of this executor run.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|context| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+impl Port for Chip {
+    fn now_us(&self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    fn context_ok(&self) -> bool {
+        current_core() == CoreId::Core0
+            && SCB::vect_active() == VectActive::ThreadMode
+            && cortex_m::register::primask::read().is_active()
+    }
+
+    fn dma_check(&mut self) -> Result<(), Refusal> {
+        // A background read of the XIP stream reads flash without a DMA busy
+        // bit of its own.
+        if pac::XIP_CTRL.stream_ctr().read().0 != 0 {
+            return Err(Refusal {
+                reason: Reason::Busy,
+                channels: 0,
+            });
+        }
+        let guarded = pac::ACCESSCTRL.dma().read().0 & DMA_MASTER == 0;
+        dma::check(guarded, |number, register| {
+            let channel = pac::DMA.ch(number);
+            match register {
+                Register::Ctrl => channel.al1_ctrl().read().0,
+                Register::TransCount => channel.trans_count().read().0,
+                Register::ReadAddr => channel.read_addr().read(),
+                Register::WriteAddr => channel.write_addr().read(),
+                Register::Reload => channel.dbg_tcr().read(),
+            }
+        })
+    }
+
+    fn pause_other(&mut self, deadline_us: u64) -> Result<bool, Timeout> {
+        core1::park(deadline_us).map_err(|core1::Timeout| Timeout)
+    }
+
+    fn resume_other(&mut self) {
+        core1::unpark();
+    }
+
+    fn unit(&mut self, unit: Unit<'_>) -> Result<Ran, Refusal> {
+        let (at, len, page) = match unit {
+            Unit::Erase { at } => (at, SECTOR, core::ptr::null()),
+            Unit::Program { at, page } => (at, PAGE, page.as_ptr()),
+        };
+        // What the service has checked, once more where it costs nothing and a
+        // mistake costs a wearer's files.
+        let writable = layout::resolve(at, len).is_ok_and(|(part, _)| part.writable());
+        let in_sram = page.is_null() || SRAM.contains(&(page as usize));
+        if !writable || !at.is_multiple_of(len) || !in_sram {
+            return Err(Refusal {
+                reason: Reason::Busy,
+                channels: 0,
+            });
+        }
+        let rom = rom::Rom::find();
+        let setup = rom::Setup::copy();
+        cortex_m::interrupt::free(|_| {
+            self.dma_check()?;
+            // The set-up code runs from the stack. On again when dropped.
+            let _mpu_off = mpu::Off::new();
+            // SAFETY: the range and the source are checked above. Interrupts
+            // are off, the service has parked core 1, the DMA rule holds and
+            // only a channel's own transfers can change that. The MPU is off
+            // and the table is that of `fault::flash_vectors`.
+            let qmi_repaired = unsafe { rom.run(&setup, self.vectors, at, page) };
+            Ok(Ran { qmi_repaired })
+        })
+    }
+
+    fn read(&mut self, at: u32, out: &mut [u8]) {
+        let inside = u32::try_from(out.len())
+            .ok()
+            .and_then(|len| at.checked_add(len))
+            .is_some_and(|end| end <= FLASH_BYTES);
         if !inside {
-            return Err(Error::Source);
+            out.fill(0xff);
+            return;
         }
-        // As for `erase`: at most one sector's pages in each section.
-        for (part, chunk) in (at..).step_by(ERASE_SIZE).zip(data.chunks(ERASE_SIZE)) {
-            self.run(|driver| driver.blocking_write(part, chunk))?;
+        for (i, byte) in out.iter_mut().enumerate() {
+            let address = (UNCACHED + at as usize + i) as *const u8;
+            // SAFETY: inside the flash, checked above, and mapped.
+            *byte = unsafe { address.read_volatile() };
         }
-        Ok(())
-    }
-
-    fn run(
-        &mut self,
-        operation: impl FnOnce(
-            &mut Driver<'static, Blocking, SIZE>,
-        ) -> Result<(), embassy_rp::flash::Error>,
-    ) -> Result<(), Error> {
-        // Embassy refuses core 1 too, but the pause below would hang there.
-        if current_core() != CoreId::Core0 {
-            return Err(Error::Core);
-        }
-        if pac::QMI.mem(0).rcmd().read().prefix() == clock::PLAIN_READ {
-            return Err(Error::SlowRead);
-        }
-        // Embassy runs code from the stack, see above. The MPU is on again when
-        // this function returns, however it returns.
-        let _mpu_off = mpu::Off::new();
-        let timing = pac::QMI.mem(0).timing().read();
-        let result = operation(&mut self.0).map_err(|_| Error::Driver);
-        // Core 1 must not fetch from flash while the timing changes.
-        pause_core1();
-        cortex_m::interrupt::free(|_| clock::write_flash_timing(timing));
-        resume_core1();
-        result
     }
 }

@@ -11,9 +11,12 @@
 //! memory holds anything, which the checksum refuses. That the record survives
 //! is taken from the hardware documents and has not been tried on a badge.
 //!
-//! Not recorded: a fault on core 0 while the flash is being written, because the
-//! vector table and the handler are in flash. The core then locks up until the
-//! watchdog resets the chip.
+//! While core 0 writes the flash, the vector table and the handlers cannot be
+//! read. The flash service then points core 0 at [`flash_vectors`], a table in
+//! SRAM whose every entry marks a watchdog scratch register and stands still.
+//! The watchdog resets the chip some seconds later, when the flash chip has
+//! long finished its erase or program, and [`take`] makes a record of the mark.
+//! It has no registers of the fault.
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
@@ -24,6 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use cortex_m::peripheral::SCB;
 use embassy_rp::peripherals::CORE1;
 use embassy_rp::{Peri, pac};
+use static_cell::ConstStaticCell;
 use zeniba_core::health::record::{self, RECORD_BYTES};
 pub use zeniba_core::health::record::{Reason, Record};
 
@@ -73,6 +77,36 @@ unsafe impl Sync for Kept {}
 #[unsafe(link_section = ".uninit.zeniba_record")]
 static KEPT: Kept = Kept(UnsafeCell::new(MaybeUninit::uninit()));
 
+/// `WATCHDOG.SCRATCH0` after a fault during a flash operation. The watchdog
+/// reset keeps it, power on does not.
+const FLASH_FAULT: u32 = 0x5a45_4646;
+
+/// The 16 system exceptions. No interrupt can be taken during a flash
+/// operation, and a fault then becomes a HardFault.
+#[repr(C, align(128))]
+struct FlashVectors([u32; 16]);
+
+static FLASH_VECTORS: ConstStaticCell<FlashVectors> = ConstStaticCell::new(FlashVectors([0; 16]));
+
+/// Fills the table and returns its address for `VTOR`. Once.
+pub(crate) fn flash_vectors() -> u32 {
+    let table = FLASH_VECTORS.take();
+    let halt: extern "C" fn() -> ! = flash_halt;
+    // Entry 0 is the start value of the stack pointer, read at reset only.
+    table.0.fill(halt as usize as u32);
+    table.0.as_ptr() as u32
+}
+
+#[unsafe(link_section = ".data.ram_func")]
+#[inline(never)]
+extern "C" fn flash_halt() -> ! {
+    pac::WATCHDOG.scratch0().write_value(FLASH_FAULT);
+    loop {
+        // SAFETY: waits for an event and touches no memory.
+        unsafe { core::arch::asm!("wfe") };
+    }
+}
+
 /// The record of the failure before this start, if there was one. It is cleared.
 ///
 /// A watchdog that ran out leaves no record of its own, so one is made here.
@@ -80,6 +114,9 @@ static KEPT: Kept = Kept(UnsafeCell::new(MaybeUninit::uninit()));
 ///
 /// `_core1` shows that core 1 has not been started.
 pub fn take(_core1: &Peri<'static, CORE1>) -> Option<Record> {
+    let scratch = pac::WATCHDOG.scratch0();
+    let flash_fault = scratch.read() == FLASH_FAULT;
+    scratch.write_value(0);
     let store = KEPT.0.get().cast::<Store>();
     // SAFETY: the memory is this static, any bit pattern is a valid byte, and
     // nothing writes it now but a fault on this core, which ends in a reset.
@@ -90,10 +127,15 @@ pub fn take(_core1: &Peri<'static, CORE1>) -> Option<Record> {
         return Some(found);
     }
     watchdog::timed_out().then(|| {
-        let mut record = Record::new(Reason::Watchdog, 0);
+        let (reason, text) = if flash_fault {
+            (Reason::HardFault, "fault during a flash operation")
+        } else {
+            (Reason::Watchdog, "the watchdog ran out")
+        };
+        let mut record = Record::new(reason, 0);
         // SAFETY: as above.
         record.sequence = unsafe { count(store) };
-        record.text.push("the watchdog ran out");
+        record.text.push(text);
         record
     })
 }
