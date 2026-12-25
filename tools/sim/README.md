@@ -340,6 +340,54 @@ What it does not cover:
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.
 
+## Recovery and the wearer's workflow
+
+`tufty2350-sim-workflow-v1-candidate` (task E13b, `workflow.py`) does these
+steps of the [hardware plan](../../docs/v1-hardware-validation.md) with the V1
+candidate, `apps/clock` and `apps/minutely`.
+
+```bash
+nix build -L .#checks.x86_64-linux.tufty2350-sim-workflow-v1-candidate
+cat result/report.txt
+nix run .#sim-workflow -- --keep /tmp/sim-workflow   # keeps flash files and screenshots
+```
+
+There are seven runs on two flash files, A and B. Two chains of runs go at the
+same time.
+
+| Run | Steps | What the check needs |
+| --- | --- | --- |
+| keep | H4.02 on a copy of A. The first 8 KiB of the settings partition are `0x5A`, so it is not erased and does not mount. Recovery, **Format settings volume**, B twice and C, then again with UP. | The flash file is byte for byte as before the run. |
+| format | H4.02: the same row, B three times. | The launcher says "Boot apps and preferences erased. Apps kept." The volume reads `formatted`, no selection is saved, and the public partition is as before. |
+| boot | After a restart: H5.02, Settings, Boot apps. A picks clock, B picks Minutely, Save. | The volume reads `mounted`. The console and `load()` have `clock` and `minutely`. B is a copy of A after this run. |
+| held | H4.03 and H5.11: B with C held at reset. | The recovery screen. No console line of a launch, spawn, extension, selection or join. The runtime was never started: `_zeniba.occupant()` raises `call init() first`. The flash file is unchanged. |
+| busy | B without C, then H5.07 with the worker running: HOME, Files, delete `apps/minutely`. | Both start. The question lists the worker. The worker is stopped and the package deleted, the clock stays held, and core 1 counts one start and one stop. |
+| wear | H5.05 to H5.07 on A: HOME, Processes, stop the worker, Files, delete. | `procman: Home` names the clock's instance. After the stop the same clock instance is held, the worker slot is free and core 1 counts one stop. The delete finds nothing running. The selection keeps clock and has no worker, and `main.py` of clock has the same hash. The run ends with H5.09 at the prompt: the first half of clock's `main.py`. |
+| broken | H5.10, then H5.13. | `clock failed to start: AttributeError`, on the console and in the launcher, both slots free, **USB disk mode** and **Storage and recovery** still listed. Then the file is put back and the RTC set at the prompt, and the badge is reset. The clock starts from the saved selection, and two screenshots 3 s apart show two times about 3 s apart. |
+
+`workflow_screens.py` draws the expected screens with our own shell on the unix
+port. It presses the same buttons (`workflow_walks.py`). The check takes about
+100 s on an i7-12700H.
+
+What it does not show:
+
+- The panel. A screen is compared with our own drawing of it, in RGB565.
+- The network. There is no Wi-Fi file, so no join and no fetch. That no request
+  follows a stop (H5.06) cannot be shown. That the worker no longer runs is the
+  supervisor's slot and core 1's stop count. No counter of a worker's timer
+  calls exists.
+- Times: how long a stop or a delete takes on a badge.
+- A stock LittleFS on the settings partition. The `0x5A` bytes only stand for a
+  volume that does not mount.
+- The copy over USB that breaks and repairs the clock. Here the Python prompt
+  writes the file. The [disk mode test](#host-format-file-names-and-broken-wi-fi-files)
+  covers a copy over USB and a start of the copied app.
+- One line of H5.10's screen: the unix port's stand-in for the runtime gives this
+  failure a line number, and the badge gives none. `workflow_screens.py` removes
+  it from the drawing.
+- One screen is not compared: the Settings menu with **System** selected, on the
+  way to Boot apps. It names the board and the image.
+
 ## USB serial
 
 `nix run .#sim` offers the emulated badge's USB serial port as a

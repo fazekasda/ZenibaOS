@@ -96,6 +96,8 @@ Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 r
 
 The first-frame time after a reset (U01) comes from the log timestamps of H4.01 and H5.03.
 
+The emulator does H4.02 and H4.03 on the candidate ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)); both still need their badge run, for the panel, the real stock volume and the C button.
+
 ### H5 · The wearer workflow
 
 The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in the order of the host fixture. The host does every copy in USB disk mode, entered with `zeniba_disk.request()` from the REPL, and checks each file's digest after the eject. The operator does every button press. Each step quotes the fixture check it mirrors and the console line that shows it on the badge.
@@ -118,6 +120,8 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | H5.14 | manual | Settings, Date & time, Set manually: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
 
 Gates: U05's integrated workflow, and the U01, U02, U03, U04 and S04 to S06 items it exercises: the shell frozen on the rp2 port, a real USB copy and eject, HTTPS with `/system/ca.der` and the set clock, the Processes and Files screens on the panel, real stop and delete times.
+
+An emulator check, `tufty2350-sim-workflow-v1-candidate`, does H5.02, H5.05 to H5.07, H5.10, H5.11 and H5.13 with the same buttons ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)). It finds regressions early. It passes no step of this plan. A badge is still needed for the real panel, the Wi-Fi join and the first fetch, the network silence after a stop, real stop and delete times, the copies over USB and the buttons.
 
 ### H6 · Benches from the candidate's REPL
 
