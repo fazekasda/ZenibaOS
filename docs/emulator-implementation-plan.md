@@ -221,7 +221,7 @@ H4.04 (double-tap RESET), H5.03 (the saved apps start after a reset) and H5.14 (
 
 Done when the unmodified image does each step marked as a new test, and H5.11 with two installed and saved apps, with the badge's buttons as the hardware plan says. Where the hardware plan or `hwbench` names a console line, it must appear, and the result is read back from the badge, not only from its screen. A step that turns out not to fit is left out only with the reason in this table and the reviewer's agreement.
 
-An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
+An emulator pass finds regressions early. It does not replace the recorded badge run for a release. The [phase 4 rules](#rules) say when a later image may skip a step.
 
 **E13b result, 25 December 2026.** `tufty2350-sim-workflow-v1-candidate` does [the steps](../tools/sim/README.md#recovery-and-the-wearers-workflow) with the unmodified V1 candidate, and all of them hold. Fewer than three presses of B wrote nothing to the flash file, and three formatted the settings volume and left the public partition as it was. Boot apps saved clock and Minutely, and the next boots started both. Processes stopped the worker and left the clock held, and Files deleted its package, once with the worker stopped and once with it running. C held at reset started nothing. A clock cut in half failed with `AttributeError` and returned to the launcher, and the repaired one showed a moving time. No firmware fault was found. No step was left out. H4.06 has no emulator test, as planned. The hardware plan named console lines for H5.02, H5.06 and H5.07 that these steps do not print, and those three cells now name the lines that the firmware prints. The main limits: there is no network, so the silence after a stop is not shown; there is no real panel, stock LittleFS volume or copy over USB; and no stop or delete time is measured. On an i7-12700H the check took 98 s, one run, with two emulators at a time. On GitHub's runner it took 179 s at commit `e1c34042`, in an images job of 20 min 19 s, where the V1 candidate's smoke check beside it took 244 s.
 
@@ -231,7 +231,7 @@ Decided on 25 December 2026 and not started. The emulator covers enough to be us
 
 **What stable means.** All four are true:
 
-1. **No false alarms.** 300 repeats of the emulator checks on one commit pass without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
+1. **No false alarms.** 300 repeats of every emulator check that can block a merge pass on one commit, without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
 2. **The release image is covered.** `tufty2350-netnative`, the image of the [station RC](network-implementation-plan.md), has the full set of checks.
 3. **Compared with a badge.** The same steps ran once on a badge and in the emulator, on the same image, and every difference is listed.
 4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for `host-tests`.
@@ -244,13 +244,13 @@ Networking is not part of it and stays a badge test.
 - The native image has only the smoke check. The workflow, power cut, USB serial, USB/IP and window checks run on the V1 candidate.
 - No badge run is recorded for the V1 candidate or the native image as `main` builds them.
 - The USB/IP check took 603 to 840 s in 5 of its last 10 runs, over the 10 minutes that [E13a](#e13a-disk-steps) allows. The check ends as a failure at 1,200 s.
-- The `images` job builds eight older images one after the other before the V1 candidate, because each passes its compiled objects to the next. That took about 8 minutes on a fast runner and 12 on a slow one, before the first emulator check. `host-tests` builds the same chain again after some changes: 31 of 61 minutes in one run. That job took under 5 minutes in 91 of 111 passing runs, over 30 in 19, and 79 at most.
+- The `images` job builds eight older images one after the other before the V1 candidate, because each passes its compiled objects to the next. That took 7.5 to 16 minutes in 51 jobs, with a median of 12, before the first emulator check. `host-tests` builds the same chain again after some changes: 31 of 61 minutes in one run. That job took under 5 minutes in 116 of 157 passing runs, over 30 in 32, and 89 at most.
 - `main` has no branch protection. The Actions cache holds 9.05 GB, and GitHub's usual limit is 10 GB.
 
 #### Rules
 
-- **Images.** The native image gets the full set, with the run that loads an app on each core at one PSRAM delay. The V1 candidate keeps the smoke check without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out while its own plan is compile-only.
-- **When a check runs.** Pull requests run all checks except USB/IP, which runs there only if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass.
+- **Images.** The native image gets the full set. On pull requests, the run that loads an app on each core uses one PSRAM delay. The V1 candidate keeps only the smoke check, without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out while its own plan is compile-only.
+- **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass.
 - **Merging.** GitHub blocks a merge while a check is red or missing. The maintainer can bypass this. An agent never does.
 - **A red run that looks like chance.** Save the log in an issue first. Then one rerun may unblock the merge. After its second false alarm a check stops blocking until it is fixed. Nothing repeats a failed check by itself.
 - **Emulator version.** The pin does not move before the RC.
@@ -258,12 +258,14 @@ Networking is not part of it and stays a badge test.
 
 #### Before the station RC
 
+The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)) is not the one to release. The maintainer decided on 23 December 2026 to [freeze the RC again](kernel-stability-plan.md#decisions) with K03 to K07. That new freeze comes after E18, from `main`, and the network plan then records its commit and both digests. "The RC image" below means that one.
+
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
-| E18 | S | Correct the rescue command that the recovery console prints (`experiment/volumes/zeniba_recovery.py`). `picotool save` refuses a name that ends in `.img`. | The text names `public.bin`, before the RC image is frozen. The digests of the images that contain it change, and the documents and tools that pin them are updated. |
-| E19 | L | Run the workflow, power cut, USB serial, USB/IP and window checks and the run with two apps on the native image. | They pass in CI on that image, and each still fails on its planted faults. Differences from the V1 candidate are listed. The V1 candidate keeps its smoke check. No image digest changes. |
-| E20 | M | Add a job, started by hand, that repeats the emulator checks on one commit without reusing results. Measure. | 300 repeats of the set from E19 pass, USB/IP included. A failure is explained and fixed, and the count starts again. The report has the number of runs and the slowest time of each check. |
-| E21 | M | Prepare the comparison and run it in the same bench session as H01, with the RC image. A script compares console lines and saved data. The maintainer judges the screens. | The evidence document lists each step as agreed, different or not comparable. Each difference is in the emulator's limits or fixed in its model. |
+| E18 | S | Correct the rescue command that the recovery console prints (`experiment/volumes/zeniba_recovery.py`). `picotool save` refuses a name that ends in `.img`. | The text names `public.bin`, before the RC is frozen again. `docs/volumes.md` no longer says that the printed command fails. The digests of the images that contain the text change, and the documents and tools that pin the current ones are updated. |
+| E19 | L | Run the workflow, power cut, USB serial, USB/IP and window checks and the run with two apps on the native image. | They pass in CI on that image. Each fails on a planted fault, or the report says how the author and the reviewer broke it on purpose. Differences from the V1 candidate are listed. The V1 candidate keeps only its smoke check, and the documents that name its other checks are updated. No image digest changes. |
+| E20 | M | Add a job, started by hand, that repeats the emulator checks on one commit without reusing results. Measure. | 300 repeats of every emulator check that can block a merge pass: the native set with its smoke check, USB/IP included, and the smoke checks of the V1 candidate and the CTF image. A failure is explained and fixed, and the count starts again. The report has the number of runs and the slowest time of each check. |
+| E21 | M | Compare every step that the native checks do and that a person can do on a badge, with the RC image. List these steps before the session, and name the checks that have no badge equivalent, such as the cuts at a chosen flash write. Run them in the same bench session as H01. A script compares console lines and saved data. The maintainer judges the screens. | A document under `docs/evidence/` lists each of those steps as agreed, different or not comparable. Each difference is in the emulator's limits or fixed in its model. |
 
 E21 needs the maintainer at the bench and a separate request to flash.
 
@@ -271,7 +273,7 @@ E21 needs the maintainer at the bench and a separate request to flash.
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
-| E22 | M | Run the emulator checks in jobs of their own, and let the V1 candidate build without the older images. No image may pass between jobs, because of PicoVector, so each job builds what it needs. | The limit of 20 minutes holds in 10 runs in a row, slow runners included. All image digests are unchanged. |
+| E22 | M | Run the emulator checks in jobs of their own, and let the V1 candidate build without the older images. No image may pass between jobs, because of PicoVector, so each job builds what it needs. | The limit of 20 minutes holds in 10 runs in a row that reuse no results, slow runners included. All image digests are unchanged. |
 | E23 | M | Add the nightly job, and the path rule for USB/IP. | USB/IP, the sweep and, after 40C3, the CTF check run at night. A planted failure opens an issue with the log, and a second one adds to the same issue. |
 | E24 | M | Remove the firmware chain from `host-tests` and split the job. | It takes about 30 minutes or less after a change to the shell. If that is out of reach, the report shows where the time goes. |
 | E25 | S | Turn on the merge block, after the maintainer approves the setting, and write the rules above into `AGENTS.md`. A job that is skipped, as for a change to `rust/` only, must count as passed. | GitHub refuses a red test pull request and accepts one that changes only `rust/`. |
@@ -282,7 +284,7 @@ E21 needs the maintainer at the bench and a separate request to flash.
 #### Later
 
 - **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and goes into its known limits. After the RC, a short design proposal with its costs goes to the maintainer.
-- **E16.** After the RC, a short try with a fixed limit: join a network and do one fetch. Continue only if that works.
+- **E16.** After E28, a short try with a fixed limit: join a network and do one fetch. Continue only if that works.
 - **E17.** Only if E22 and E27 miss the 20 minutes. It cannot shorten the firmware builds.
 - **E15.** When someone needs to debug that way.
 
@@ -301,11 +303,11 @@ E21 needs the maintainer at the bench and a separate request to flash.
 | E13b | E13a and E14 |
 | E18, E19 | Nothing. Both before the RC image is frozen |
 | E20 | E19 |
-| E21 | E18, E19 and the frozen RC image |
+| E21 | E18, E19 and the new freeze of the RC. The preparation can start with E19 |
 | E22, E24, E26 | The station RC |
 | E23, E25 | E22 |
 | E27 | The station RC and E22 |
-| E28 | E22, E23 and E27 |
+| E28 | E21, E22, E23, E24 and E27, and E17 if it runs |
 | E16 | E28 |
 | E17 | E22 and E27, if they miss the 20 minutes |
 | E15 | When someone needs it |
@@ -317,7 +319,7 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 | Risk | Response |
 | --- | --- |
 | rp2350sim is five weeks old and has one main author | Pin the commit. Update on purpose, with the smoke check as the test. Patches keep working if the project stops. |
-| The emulator accepts something the badge rejects | Keep the badge runs for releases. When a badge finds a bug the emulator missed, note it in the emulator's limits or add a model. |
+| The emulator accepts something the badge rejects | Keep the badge runs for releases, except the steps that the [phase 4 rules](#rules) allow to skip. When a badge finds a bug the emulator missed, note it in the emulator's limits or add a model. |
 | CI is slow or unstable | [Phase 4](#phase-4-a-stable-test-environment) sets the limits, measures false alarms and says what to do with a red run. Tests wait for console text or pixels, never for wall time. |
 | More register gaps appear | Treat an unknown register access as a test failure once the present ones are listed. |
 | The work delays the badge | Phase 0 changes no firmware and runs few local tests. |
@@ -329,7 +331,7 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 3. **Upstream.** Decided on 24 December 2026: no contact with the rp2350sim author yet, and no upstream patches for now.
 4. **USB disk.** Decided on 24 December 2026: phase 2 goes ahead. No step that needs root on a developer's computer is approved. If one turns out to be necessary, it waits for the maintainer.
 5. **Phase 3.** Decided on 25 December 2026: E13 and E14 only, with the disk steps first. E15 and E16 wait until someone needs them. E17 does not start now, and no fork is needed yet.
-7. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
+6. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
 
 ## Not planned
 
