@@ -259,7 +259,8 @@ def check(run, text, files):
     elif run == "wear":
         log.order(*BOTH_ORDER)
         fg = log.launched("foreground clock launched")
-        log.has("procman: Home gen=%s" % (fg[0] if fg else "?"))
+        # The whole number: gen=1 is not gen=10.
+        log.order(r"procman: Home gen=%s(?!\d)" % (fg[0] if fg else r"\d+"))
         log.has("worker Minutely stopped", 1)
         log.order(r"procman: Home gen=", r"worker Minutely stopped", r"deleted package minutely")
         log.lacks("stopping ")  # the delete found nothing running
@@ -285,9 +286,10 @@ def check(run, text, files):
                 log.fail("H5.13: the clock alone should run: %r" % after)
         log.expect("repaired", files["whole"])
         log.expect("rtc", "0")
-    log.lacks(*smoke.FORBIDDEN)
+    # hwbench fails H5.05 on a slow Home hook (HF13).
+    log.lacks(*smoke.FORBIDDEN, "hook of zeniba_procman took")
     # Our own Ctrl-C can interrupt the shell, once at each boot.
-    rest = smoke.INTERRUPTED.sub("", text, count=BOOTS.get(run, 1) + 1)
+    rest = smoke.INTERRUPTED.sub("", text, count=BOOTS.get(run, 1))
     forbidden = [t for t in smoke.FORBIDDEN_CTF if run != "broken" or t != "failed to start"]
     log.failures += ["the console shows %r" % t for t in forbidden if t in rest]
     listed = {"zeniba_%s" % n for n in smoke.EXTENSIONS["v1-candidate"]}

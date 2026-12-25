@@ -367,7 +367,7 @@ at the same time.
 
 `workflow_screens.py` draws the expected screens with our own shell on the unix
 port. It presses the same buttons (`workflow_walks.py`). The check takes about
-100 s on an i7-12700H.
+100 s on an i7-12700H, and took 179 s on GitHub's runner.
 
 What it does not show:
 

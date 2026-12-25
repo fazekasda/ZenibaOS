@@ -91,10 +91,14 @@ def boot(files=FILES, selection=None, held=0, private=None):
     return sh
 
 
-def walk(sh, name):
+def walk(sh, name, expected={}):
+    """Presses the buttons and draws each screen. expected is {step: a text
+    that the screen shows}."""
     for i, button in enumerate(WALKS[name].split(), 1):
         press(sh, BUTTONS[button.lstrip("~")])
         run(sh, 1500)
+        if i in expected:
+            check([t for t in texts() if expected[i] in t], "%s-%d shows %r: %r" % (name, i, expected[i], texts()))
         if not button.startswith("~"):
             shot("%s-%d" % (name, i))
 
@@ -160,7 +164,8 @@ sh.reason = sh.reason.split(" at line ")[0]
 sh.dirty = True
 run(sh, 100)
 shot("broken")
-walk(sh, "broken")
+# The launcher names only the selected row, so each press is checked.
+walk(sh, "broken", {1: "Storage and recovery", 2: "USB disk mode"})
 h.down()
 
 h.case("H5.13: the repaired clock shows the time")
