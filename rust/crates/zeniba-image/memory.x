@@ -121,5 +121,6 @@ ASSERT(__sheap >= ORIGIN(RAM) && __sheap <= ORIGIN(RAM) + LENGTH(RAM), "__sheap 
 ASSERT(__core1_stack_end == ORIGIN(STACKS) + LENGTH(STACKS), "the stack of core 1 does not fill its place");
 ASSERT(_stack_start <= __stack_guard, "the stack of core 0 reaches into the guard");
 ASSERT(__sramfunc % 32 == 0 && __eramfunc % 32 == 0, "the RAM code does not fit MPU regions");
+ASSERT(__eramfunc > __sramfunc, "there is no RAM code, and the MPU table has a region for it");
 ASSERT(__eramfunc <= __edata, "the RAM code is not copied at start");
 ASSERT(LOADADDR(.ramfunc) - LOADADDR(.data) == ADDR(.ramfunc) - ADDR(.data), "the RAM code is loaded out of place");

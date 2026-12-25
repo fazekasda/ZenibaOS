@@ -270,8 +270,10 @@ fn plant(failure: Plant) {
         }
         Plant::RunData => {
             // `bx lr`, which would return at once if data could run.
-            static CODE: [u16; 2] = [0x4770, 0x4770];
-            let address = black_box(&CODE).as_ptr() as usize | 1;
+            // Mutable, so that it lies in SRAM: a constant would be in flash,
+            // where code runs.
+            static mut CODE: [u16; 2] = [0x4770, 0x4770];
+            let address = black_box((&raw const CODE).cast::<u16>()) as usize | 1;
             // SAFETY: as above.
             let code = unsafe { core::mem::transmute::<usize, extern "C" fn()>(address) };
             code();
@@ -292,8 +294,10 @@ fn plant(failure: Plant) {
 #[allow(unconditional_recursion, reason = "the failure that is planted")]
 fn recurse(depth: u32) -> u32 {
     let frame = black_box([depth; 32]);
-    // Use the frame after the call, or the call could reuse it.
-    recurse(depth.wrapping_add(1)).wrapping_add(frame.iter().sum())
+    let below = recurse(depth.wrapping_add(1));
+    // The frame must live across the call, or the compiler makes a loop of it.
+    black_box(&frame);
+    below.wrapping_add(frame.iter().sum())
 }
 
 #[panic_handler]
