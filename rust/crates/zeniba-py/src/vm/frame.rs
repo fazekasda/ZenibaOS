@@ -13,7 +13,8 @@ use crate::{Fault, Value};
 pub(crate) const HANDLER_SLOTS: usize = 5;
 
 /// One active call. A frame without code is native: its function is the object
-/// of a stepped operation, and its `phase` the number of the step. The caller of [`Vm::new`] owns the table of them.
+/// of a stepped operation, and its `phase` the number of the step. The caller
+/// of [`Vm::new`] owns the table of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
     /// The code block.
@@ -46,6 +47,8 @@ pub struct Frame {
     /// Of a native frame: it waits for the result of the operation `wait`.
     pub(super) waiting: bool,
     pub(super) wait: u32,
+    /// Of a native frame: the items that it has asked for, which may wrap.
+    pub(super) asked: u32,
 }
 
 impl Default for Frame {
@@ -71,6 +74,7 @@ impl Frame {
         exhausted: false,
         waiting: false,
         wait: 0,
+        asked: 0,
     };
 
     pub(super) fn end(&self) -> usize {

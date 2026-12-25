@@ -106,7 +106,7 @@ Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` 
 
 A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
 
-The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats, complex numbers or integers too large for a small integer are refused until RS12. Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats or complex numbers are refused until RS12. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
 
 ## What the loader leaves to the VM
 
@@ -125,7 +125,7 @@ The loader checks what one instruction shows by itself. The VM checks the rest a
   - The exception match of `BINARY_OP` accepts a marker on the left and gives `False`.
 - **Unset names.** A local or a cell can be empty (`NULL`). Loading or deleting it then raises `NameError`.
 - **Cells.** `LOAD_DEREF`, `STORE_DEREF` and `DELETE_DEREF` check that the local holds a cell.
-- **Generators.** `YIELD_VALUE` and `YIELD_FROM` in a frame that is no generator's are `Corrupt`, and so is `YIELD_FROM` when the operand below the value is no iterator and no generator.
+- **Generators.** `YIELD_VALUE` in a frame that is no generator's is `Corrupt`. A `YIELD_FROM` there completes if the delegate has ended, and is `Corrupt` if it has an item to pass on. It is also `Corrupt` when the operand below the value is no iterator and no generator.
 - **Iterator slots.** `FOR_ITER` reads four slots. If the first is `NULL`, the second holds an iterator object, and `FOR_ITER` checks that it is one. `GET_ITER_STACK` can leave this form, and a generator expression builds it with `LOAD_NULL`. Any other first slot means an iterator that `GET_ITER_STACK` laid out in the slots themselves. These slots hold ordinary values only, never a raw offset or address, and every step checks their types and ranges again. Bytecode that fills the slots by hand can get a wrong iteration or `Corrupt`, but it cannot break a memory rule.
 - **Counts in instructions.** The closed-over values of `MAKE_CLOSURE` are among the operands and are no more than the positional parameters of the child. The handlers that the extra byte of `UNWIND_JUMP` counts are active.
 - **Defaults.** When a function is made, the default tuple has exactly `n_def_pos_args` values of the child, and is `NULL` when that is 0. The dictionary of keyword defaults is there exactly when the child has `DEFKWARGS`, else `NULL`. This also holds for `MAKE_FUNCTION` and `MAKE_CLOSURE`, which pass neither.
@@ -180,7 +180,7 @@ A step of a native frame that asks for something changes nothing. The counter mo
 
 **Generators.** A generator is a block with the position of its frame and the region of its function (`vm/generator.rs`). A call of a generator function binds the arguments as any call does and copies the region into the block, and no frame is made. Resuming copies the region to the top of the stack and puts a frame there, and `yield` copies it back. While the frame runs, the block holds no values, so it keeps nothing alive that the frame has let go of. A generator that has ended gives back the room of its region. One that dies in a collection runs no `finally`, as in MicroPython.
 
-The frame below a generator's frame is the one that resumed it, and it stays at its instruction. That instruction says what to do with the outcome: `FOR_ITER` pushes an item or leaves the loop, and `YIELD_FROM` passes an item on or takes the return value. So delegation needs no Rust recursion, and each level costs a step of its own. An exception that leaves a generator's frame ends the generator, and a `StopIteration` becomes `RuntimeError` (PEP 479).
+The frame below a generator's frame is the one that resumed it. A Python frame stays at its instruction, which says what to do with the outcome: `FOR_ITER` pushes an item or leaves the loop, and `YIELD_FROM` passes an item on or takes the return value. A native frame has moved its step counter on, and gets the value with the flag that says whether it is an item. So delegation needs no Rust recursion, and each level costs a step of its own. An exception that leaves a generator's frame ends the generator, and a `StopIteration` becomes `RuntimeError` (PEP 479).
 
 **Sending and throwing.** The methods of a generator and `next` are stepped operations. A generator remembers whether it stopped at a `yield` or inside `yield from`. An exception thrown into a delegation goes on to a generator below it, one frame for each step. When that one returns instead, a thrown `GeneratorExit` is raised again in the delegator. A built-in iterator takes nothing, so the exception is raised at the `yield from`. As in MicroPython, `throw` into a generator that has ended raises `StopIteration` and not what was thrown.
 
@@ -208,11 +208,16 @@ Vm::print_exception(fuel)
 
 A small integer is in the value itself. A larger one is a block of kind `BigInt`: the magnitude in 32-bit digits, the lowest first and the highest not 0, and one flag for the sign. A number that fits 31 bits is never a block, so each number has one form. `int` has the operations on both forms. Its module documentation says which are simple and which are stepped.
 
-A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`.
+A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`. The steps of `Job`, `Parse` and `ToStr` take what they did off the budget that they are given, down to 0, so the caller can charge it.
 
-A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the result.
+A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the operands and the result.
 
-**Not connected yet (RS12d).** `ops` does not know the kind `BigInt`, and `dict::key` does not hash or compare it. These tables say what connects each operator and each error.
+**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `dict::key` does not hash or compare a `BigInt`. These tables say what connects each operator and each error.
+
+Two gaps are left:
+
+- A large integer inside an exception is not written out. `print` of the exception raises `NotImplementedError`, and the report of an uncaught one shows `...`. The report allocates nothing, and `to_str` needs blocks.
+- `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
 | Python | Function |
 | --- | --- |
@@ -221,6 +226,8 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 | `&` `\|` `^` `<<` `>>` | `and`, `or`, `xor`, `shl`, `shr` |
 | unary `-` `~`, `abs` | `neg`, `invert`, `abs` |
 | `<` `<=` `>` `>=`, `==`, truth, `hash` | `compare`, `eq`, `truth`, `hash` |
+| `int(text)`, `int(text, base)` of a `str` or `bytes` | `parse` |
+| `str`, `repr`, `hex`, `bin`, `oct`, the integer types of `%` and `format` | `to_str` |
 
 | `IntError` | Exception |
 | --- | --- |
@@ -263,11 +270,13 @@ An exception is a block with its class, the tuple of its arguments and the numbe
 
 A note for RS13: a bound method gives the `__name__` of its function.
 
+Another: `a, b = g()`, `x in g()` and `f(*g())` over a generator `g` raise `NotImplementedError`. Each has to resume the generator, so each needs a native frame.
+
 **Tracebacks.** Before a frame looks for a handler, the exception notes the file, the line and the function, except where `END_FINALLY` or a bare `raise` passes it on. The entries are in a second block, at most 32, the innermost first. Frames further out are left out. Without memory for more, an entry is left out too. The `MemoryError` of the start has room for 8 entries from the start and never gets more. `e.__traceback__ = None` empties the list.
 
 **The report.** After `Failed`, `Vm::print_exception` writes the traceback and the message as MicroPython's `mp_obj_print_exception` does. It writes piece by piece until its fuel is used up and allocates nothing. A value whose `repr` does not exist yet shows as `...`.
 
-**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it only at a branch: at `JUMP`, the conditional jumps and `UNWIND_JUMP`, and never between the steps of one instruction. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. It is not taken at `POP_EXCEPT_JUMP`, where MicroPython takes it too: just before that jump the handler of a finished `try` body still counts, and a rollback could undo work that is done. A body that ends in a loop, a conditional expression or an `if` with `else` still has a jump behind its last statement, as in MicroPython. Every loop of `compile.c` has one of the jumps above, so each can be stopped. `yield from` over a built-in iterator repeats inside one instruction, and a native frame such as `list()` has no instructions. Neither has a jump, so the exception is also taken there, before the next item. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. A wait ends at once: the exception is raised in the waiting frame, its `with` and `finally` blocks run, and `deliver` then answers `false` for it.
+**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it only at a branch: at `JUMP`, the conditional jumps and `UNWIND_JUMP`, and never between the steps of one instruction. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. It is not taken at `POP_EXCEPT_JUMP`, where MicroPython takes it too: just before that jump the handler of a finished `try` body still counts, and a rollback could undo work that is done. A body that ends in a loop, a conditional expression or an `if` with `else` still has a jump behind its last statement, as in MicroPython. Every loop of `compile.c` has one of the jumps above, so each can be stopped. `yield from` over a built-in iterator repeats inside one instruction and takes nothing, because each item goes to a consumer that is stopped by itself: a `for` loop with its jump, a native frame with its count, or one `next` or `send` call, which gives one item. A chain of `yield from` only hands the item on. A native frame such as `list()` has no instructions. It counts the items that it asks for and takes the exception at every 1,024th, from a built-in iterator or a generator. MicroPython's `list`, `sum`, `any` and `all` take none, so a short one behaves as there: an `__enter__` or a `finally` that uses one is not cut off. Over a long iterator it differs, because here the exception can end the built-in. A consumer that RS13 adds has to count or to have a jump. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. A wait ends at once: the exception is raised in the waiting frame, its `with` and `finally` blocks run, and `deliver` then answers `false` for it.
 
 The `KeyboardInterrupt` is made at the start with room for 8 traceback entries, which are emptied before each use, so it needs no memory. Another type needs memory and becomes `MemoryError` without it.
 

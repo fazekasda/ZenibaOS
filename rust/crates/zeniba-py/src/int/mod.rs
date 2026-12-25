@@ -19,6 +19,7 @@
 //! | [`compare`], [`eq`], [`truth`], [`bit_length`], [`hash`] | simple |
 //! | [`to_bytes`], [`from_bytes`], [`to_f32`], [`from_f32`] and the machine words | simple |
 //! | [`mul`], [`floor_div`], [`modulo`], [`divmod`], [`pow`], [`pow_mod`] | stepped, see [`Job`] |
+//! | [`parse`], [`to_str`] | stepped for long texts and numbers, see [`Parse`] and [`ToStr`] |
 //!
 //! The largest number that fits the arena makes a long step of a simple
 //! function, as a list that grows does.
@@ -29,10 +30,13 @@ mod job;
 mod linear;
 #[cfg(test)]
 mod tests;
+mod text;
 
 pub use convert::{from_bytes, from_f32, to_bytes, to_f32};
 pub use job::{Job, Output, SLOTS, Start, divmod, floor_div, modulo, mul, pow, pow_mod};
 pub use linear::{abs, add, and, invert, neg, or, shl, shr, sub, xor};
+pub(crate) use text::parse_constant;
+pub use text::{Begun, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr, parse, to_str};
 
 use core::cmp::Ordering;
 
