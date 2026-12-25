@@ -278,8 +278,8 @@ impl<'m> Vm<'m> {
                 self.heap.mark_root(value)?;
             }
         }
-        let error = self.error.map_or(Value::NULL, Error::value);
-        for value in [self.loader, self.module, self.globals, error] {
+        let [first, second] = self.error.map_or([Value::NULL; 2], Error::values);
+        for value in [self.loader, self.module, self.globals, first, second] {
             self.heap.mark_root(value)?;
         }
         Ok(())

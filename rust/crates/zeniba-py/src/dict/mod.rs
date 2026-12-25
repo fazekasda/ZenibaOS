@@ -244,6 +244,11 @@ pub fn delete_cost(heap: &Heap<'_>, dict: Value, key: Value) -> Result<usize, Fa
     }
 }
 
+/// The number of entries that a walk goes over, deleted ones included.
+pub(crate) fn used(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
+    Ok(field(heap, dict, USED)? as usize)
+}
+
 /// The first entry at or after `position`: the position to go on from, the key
 /// and the value. Start at 0. Changes to the dictionary between two calls can
 /// make it skip or repeat keys, as in MicroPython, but never fail. It ends,
