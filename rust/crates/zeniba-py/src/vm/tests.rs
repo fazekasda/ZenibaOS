@@ -234,9 +234,18 @@ fn a_collection_in_the_middle_of_a_program_loses_nothing() {
             fuel,
             ..Room::default()
         };
-        // Garbage fills the arena, so the first allocation that does not fit
-        // what is left collects.
-        let fill = |vm: &mut Vm<'_>| while vm.heap.alloc(Kind::Raw, 64).is_ok() {};
+        // The program gets its frame and globals first. Then garbage fills the
+        // arena, so the first allocation that does not fit what is left
+        // collects while they are live.
+        let fill = |vm: &mut Vm<'_>| {
+            while vm.state != State::Running {
+                assert_eq!(vm.run(1), Status::Spent);
+            }
+            assert_eq!(vm.depth, 1);
+            assert!(!vm.globals.is_null());
+            assert_eq!(vm.heap.stats().collections, 0);
+            while vm.heap.alloc(Kind::Raw, 64).is_ok() {}
+        };
         run_with(room, &image, fill, |vm, status| {
             assert!(vm.heap.stats().collections >= 1);
             check_many_globals(vm, status, 60);
