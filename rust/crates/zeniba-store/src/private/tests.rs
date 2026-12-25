@@ -197,6 +197,10 @@ fn folders_and_names() {
     assert_eq!(listed, Ok(()));
     assert_eq!(names, [(b"y".to_vec(), false, 1)]);
     assert_eq!(private.remove("data"), Err(Error::NotEmpty));
+    for to in ["data/b", "data/y/b"] {
+        assert_eq!(private.rename("data", to), Err(Error::Invalid), "{to}");
+    }
+    assert_eq!(content(&mut private, "data/y").unwrap(), b"1");
     for path in ["..", "a/../b", "/a", "a/", "a//b", "a\0b", "."] {
         assert_eq!(private.write(path, b""), Err(Error::Invalid), "{path:?}");
     }

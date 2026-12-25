@@ -11,6 +11,8 @@ is used after failed writes, so it must hold no pointer to a dead stack frame.
 | `lfs_assert!` does nothing in every profile | `macros.rs` | As V1, which builds littlefs with `LFS2_NO_ASSERT` |
 | `lfs_file_close_` removes the file from the open list even if the sync failed | `file/ops.rs` | As `lfs.c`. The list otherwise keeps a pointer into a dead stack frame |
 | `lfs_dir_fetchmatch` ends the log at a `FROM` tag | `dir/fetch.rs` | No littlefs writes one to disk, and its data would be used as a pointer |
+| `Cargo.toml` has `default = []`, and none of the development dependencies | `Cargo.toml` | The image has no allocator |
+| `README.md` and `CHANGELOG.md` are not copied | | Not part of the build |
 | The test module and its files are gone | `lib.rs`, `test/` | The upstream tests need a host and development dependencies |
 
 The crate is built without the `alloc` feature. Each buffer is then lent by
