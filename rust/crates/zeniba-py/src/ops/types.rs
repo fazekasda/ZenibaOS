@@ -3,9 +3,9 @@
 
 use super::{BinaryOp, Item, Reply, UnaryOp, check_key, int, not_yet, type_of};
 use crate::heap::Kind;
-use crate::object::{self, Builtin, Type};
+use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Later, Value, dict, list, names};
+use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names};
 
 const EMPTY_SLOTS: Type = Type {
     name: names::EMPTY,
@@ -24,6 +24,7 @@ const EMPTY_SLOTS: Type = Type {
 pub static NONE: Type = Type {
     name: names::NONE_TYPE,
     object: object::NONE_TYPE,
+    print: Some(builtins::print_constant),
     ..EMPTY_SLOTS
 };
 
@@ -42,6 +43,7 @@ pub static TYPE: Type = Type {
 pub static BOOL: Type = Type {
     name: names::BOOL,
     object: object::BOOL_TYPE,
+    print: Some(builtins::print_constant),
     ..EMPTY_SLOTS
 };
 
@@ -50,6 +52,7 @@ pub static INT: Type = Type {
     object: object::INT_TYPE,
     unary: Some(int_unary),
     binary: Some(int_binary),
+    print: Some(builtins::print_int),
     ..EMPTY_SLOTS
 };
 
@@ -60,6 +63,7 @@ pub static STR: Type = Type {
     binary: Some(text_binary),
     item: Some(text_item),
     iterate: Some(str_next),
+    print: Some(builtins::print_str),
     ..EMPTY_SLOTS
 };
 
@@ -122,6 +126,13 @@ pub static SLICE: Type = Type {
 pub static FUNCTION: Type = Type {
     name: names::FUNCTION,
     object: object::FUNCTION_TYPE,
+    attribute: Some(function_attribute),
+    ..EMPTY_SLOTS
+};
+
+pub static CLOSURE: Type = Type {
+    name: names::CLOSURE,
+    object: object::CLOSURE_TYPE,
     ..EMPTY_SLOTS
 };
 
@@ -137,6 +148,21 @@ pub static ITERATOR: Type = Type {
     iterate: Some(iterator_next),
     ..EMPTY_SLOTS
 };
+
+fn function_attribute(
+    cx: &mut Context<'_, '_>,
+    function: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    if name != names::__NAME__ {
+        return Ok(None);
+    }
+    if let Some(Object::Function(builtin)) = static_object(function) {
+        return Ok(Some(builtin.name));
+    }
+    let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;
+    code::read(cx.heap, code)?.name(cx.heap).map(Some)
+}
 
 pub static LIST_APPEND: Builtin = Builtin {
     name: names::APPEND,
@@ -213,7 +239,7 @@ fn int_binary(
 }
 
 /// The bytes of a `str` or `bytes` value.
-pub(super) fn text_of<'a>(cx: &'a Context<'_, '_>, value: Value) -> Result<&'a [u8], Fault> {
+pub(crate) fn text_of<'a>(cx: &'a Context<'_, '_>, value: Value) -> Result<&'a [u8], Fault> {
     match string::text(cx.heap, value)? {
         Some(Text::Str(bytes) | Text::Bytes(bytes)) => Ok(bytes),
         None => Err(Fault::Corrupt),

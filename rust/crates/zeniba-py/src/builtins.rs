@@ -1,0 +1,106 @@
+//! The built-in names, the functions among them and how values print. RS13 adds
+//! the rest.
+
+use crate::object::{self, Builtin};
+use crate::ops::{self, types};
+use crate::string::str_bytes;
+use crate::{Context, Error, Fault, Later, Value, names};
+
+/// What a name that no namespace of the module has stands for.
+const BUILTINS: &[(Value, Value)] = &[
+    (names::PRINT, object::PRINT),
+    (names::LEN, object::LEN),
+    (names::BOOL, object::BOOL_TYPE),
+    (names::BYTES, object::BYTES_TYPE),
+    (names::DICT, object::DICT_TYPE),
+    (names::INT, object::INT_TYPE),
+    (names::LIST, object::LIST_TYPE),
+    (names::SET, object::SET_TYPE),
+    (names::SLICE, object::SLICE_TYPE),
+    (names::STR, object::STR_TYPE),
+    (names::TUPLE, object::TUPLE_TYPE),
+    (names::TYPE, object::TYPE_TYPE),
+];
+
+/// The built-in of this name.
+pub(crate) fn lookup(name: Value) -> Option<Value> {
+    BUILTINS.iter().find(|entry| entry.0 == name).map(|e| e.1)
+}
+
+pub(crate) static PRINT_FUNCTION: Builtin = Builtin {
+    name: names::PRINT,
+    min: 0,
+    max: u16::MAX,
+    function: print,
+};
+
+pub(crate) static LEN_FUNCTION: Builtin = Builtin {
+    name: names::LEN,
+    min: 1,
+    max: 1,
+    function: len,
+};
+
+/// The values with a space between them, and a new line. It allocates nothing,
+/// so it never runs a second time.
+fn print(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    for (at, &value) in args.iter().enumerate() {
+        if at != 0 {
+            cx.host.write(b" ");
+        }
+        match ops::type_of(cx, value)?.print {
+            Some(slot) => slot(cx, value)?,
+            None => return Err(cx.raise(Error::NotImplemented(Later::Rs13))),
+        }
+    }
+    cx.host.write(b"\n");
+    Ok(Value::NONE)
+}
+
+fn len(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    let &[value] = args else {
+        return Err(Fault::Corrupt);
+    };
+    ops::length(cx, value)
+}
+
+pub(crate) fn print_constant(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let text: &[u8] = match value {
+        Value::NONE => b"None",
+        Value::FALSE => b"False",
+        Value::TRUE => b"True",
+        _ => return Err(Fault::Corrupt),
+    };
+    cx.host.write(text);
+    Ok(())
+}
+
+pub(crate) fn print_int(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let n = value.as_int().ok_or(Fault::Corrupt)?;
+    // A small integer has at most 10 digits.
+    let mut text = [0; 11];
+    let mut rest = n.unsigned_abs();
+    let mut start = text.len();
+    for (at, byte) in text.iter_mut().enumerate().rev() {
+        *byte = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        start = at;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        start = start.checked_sub(1).ok_or(Fault::Corrupt)?;
+        *text.get_mut(start).ok_or(Fault::Corrupt)? = b'-';
+    }
+    cx.host.write(text.get(start..).ok_or(Fault::Corrupt)?);
+    Ok(())
+}
+
+pub(crate) fn print_str(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let len = types::text_of(cx, value)?.len();
+    cx.charge(len / 4);
+    let text = str_bytes(cx.heap, value)?;
+    cx.host.write(text);
+    Ok(())
+}

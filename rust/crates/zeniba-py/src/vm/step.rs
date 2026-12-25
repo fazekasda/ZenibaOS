@@ -163,13 +163,16 @@ impl Vm<'_> {
                 opcode::MAKE_FUNCTION
                 | opcode::MAKE_FUNCTION_DEFARGS
                 | opcode::MAKE_CLOSURE
-                | opcode::MAKE_CLOSURE_DEFARGS
-                | opcode::CALL_FUNCTION
+                | opcode::MAKE_CLOSURE_DEFARGS,
+                Arg::Child(n),
+            ) => self.make_function(code, instruction, n),
+            (
+                opcode::CALL_FUNCTION
                 | opcode::CALL_FUNCTION_VAR_KW
                 | opcode::CALL_METHOD
                 | opcode::CALL_METHOD_VAR_KW,
-                _,
-            ) => self.later(Later::Rs13),
+                Arg::Uint(n),
+            ) => self.call(instruction, n),
             _ => self.execute_data(code, instruction),
         }
     }

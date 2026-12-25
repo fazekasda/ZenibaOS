@@ -3,8 +3,7 @@
 use super::Vm;
 use super::step::Flow;
 use crate::code::{self, Code};
-use crate::dict;
-use crate::{Error, Fault, Value};
+use crate::{Error, Fault, Value, builtins, dict};
 
 /// Fuel for a store that has only moved a part of a dictionary that grows.
 pub(super) const GROW_FUEL: u32 = 32;
@@ -31,7 +30,8 @@ impl Vm<'_> {
     }
 
     pub(super) fn load_global(&mut self, code: &Code, name: Value) -> Result<Flow, Fault> {
-        let value = dict::get(&self.heap, self.globals(code)?, name)?;
+        let value =
+            dict::get(&self.heap, self.globals(code)?, name)?.or_else(|| builtins::lookup(name));
         let Some(value) = value else {
             return Err(self.context().raise(Error::NameNotDefined(name)));
         };

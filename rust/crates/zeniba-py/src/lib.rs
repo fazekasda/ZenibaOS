@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod builtins;
 pub mod code;
 pub mod dict;
 mod error;

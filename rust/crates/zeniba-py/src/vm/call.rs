@@ -1,0 +1,600 @@
+//! Making functions and calling.
+//!
+//! The arguments of a call are first laid out above the region of the new
+//! frame: the positional ones, then the keyword pairs. From there they go into
+//! the locals. The operands of the caller stay until the call can no longer
+//! fail, so the instruction can run again after a collection.
+
+// The argument rules are those of `mp_setup_code_state`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.c, MIT.
+// Copyright (c) 2014 Damien P. George
+// Copyright (c) 2014 Paul Sokolovsky
+
+use super::step::Flow;
+use super::{Frame, HANDLER_SLOTS, Vm};
+use crate::builtins::PRINT_FUNCTION;
+use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
+use crate::heap::Kind;
+use crate::object::{Builtin, Object, static_object};
+use crate::opcode::{self, Instruction};
+use crate::{Class, Context, Error, Fault, Later, Value, dict, list, names, ops};
+
+/// The star bits of a `*_VAR_KW` call are those of a small integer.
+const STAR_BITS: usize = 30;
+
+/// The values of a function block.
+const CODE: usize = 0;
+const DEFAULTS: usize = 1;
+const KW_DEFAULTS: usize = 2;
+const FUNCTION_VALUES: usize = 3;
+
+/// What a call reaches in the end.
+enum Target {
+    Builtin(&'static Builtin),
+    /// A function block.
+    Python(Value),
+}
+
+struct Callee {
+    target: Target,
+    /// The closure that is being called, `NULL` without one.
+    closure: Value,
+    /// The object of a bound method, `NULL` without one.
+    bound: Value,
+}
+
+/// The operands of a call instruction.
+#[derive(Clone, Copy)]
+struct Site {
+    /// There is a slot for `self` after the function.
+    method: bool,
+    /// There is a bitmap of the starred arguments on top.
+    var: bool,
+    n_pos: usize,
+    n_kw: usize,
+}
+
+impl Site {
+    fn operands(self) -> usize {
+        1 + usize::from(self.method) + self.n_pos + 2 * self.n_kw + usize::from(self.var)
+    }
+
+    /// The first argument, counted from the function.
+    fn first(self) -> usize {
+        1 + usize::from(self.method)
+    }
+}
+
+/// The arguments of one call where they are laid out.
+#[derive(Clone, Copy)]
+struct Args {
+    /// The slot of the first.
+    start: usize,
+    positional: usize,
+    /// Keyword pairs, which follow the positional ones.
+    keywords: usize,
+}
+
+impl Args {
+    fn end(self) -> usize {
+        self.start + self.positional + 2 * self.keywords
+    }
+}
+
+/// The slot of local `n` in a region that starts at `base`.
+fn local_at(code: &Code, base: usize, n: usize) -> Result<usize, Fault> {
+    let back = usize::from(code.prelude.n_state)
+        .checked_sub(n + 1)
+        .ok_or(Fault::Corrupt)?;
+    Ok(base + back)
+}
+
+impl Vm<'_> {
+    /// The `MAKE_FUNCTION` and `MAKE_CLOSURE` instructions.
+    pub(super) fn make_function(
+        &mut self,
+        code: &Code,
+        instruction: &Instruction,
+        child: u32,
+    ) -> Result<Flow, Fault> {
+        let op = instruction.op;
+        let closure = matches!(op, opcode::MAKE_CLOSURE | opcode::MAKE_CLOSURE_DEFARGS);
+        let defargs = matches!(
+            op,
+            opcode::MAKE_FUNCTION_DEFARGS | opcode::MAKE_CLOSURE_DEFARGS
+        );
+        let child = code.child(&self.heap, child as usize)?;
+        let prelude = code::read(&self.heap, child)?.prelude;
+        let closed = match closure {
+            true => usize::from(instruction.extra),
+            false => 0,
+        };
+        let total = closed + if defargs { 2 } else { 0 };
+        let (defaults, kw_defaults) = match defargs {
+            true => (self.peek(total - 1)?, self.peek(total - 2)?),
+            false => (Value::NULL, Value::NULL),
+        };
+
+        let n_def = usize::from(prelude.n_def_pos_args);
+        let defaults_fit = match defaults {
+            Value::NULL => n_def == 0,
+            _ => {
+                n_def != 0
+                    && self.heap.kind(defaults)? == Kind::Tuple
+                    && self.heap.values(defaults)?.len() == n_def
+            }
+        };
+        let kw_defaults_fit = match kw_defaults {
+            Value::NULL => prelude.scope_flags & DEFKWARGS == 0,
+            _ => prelude.scope_flags & DEFKWARGS != 0 && self.heap.kind(kw_defaults)? == Kind::Dict,
+        };
+        if !defaults_fit || !kw_defaults_fit || closed > usize::from(prelude.n_pos_args) {
+            return Err(Fault::Corrupt);
+        }
+        let cells = self.operands(closed)?;
+
+        let function = self.heap.alloc(Kind::Function, FUNCTION_VALUES)?;
+        let mut values = self.heap.values_mut(function)?;
+        if !(values.set(CODE, child)
+            && values.set(DEFAULTS, defaults)
+            && values.set(KW_DEFAULTS, kw_defaults))
+        {
+            return Err(Fault::Corrupt);
+        }
+        let made = match closure {
+            true => {
+                let made = self.heap.alloc(Kind::Closure, 1 + closed)?;
+                let cells = self.stack.get(cells).ok_or(Fault::Corrupt)?;
+                let mut values = self.heap.values_mut(made)?;
+                for (at, &value) in [function].iter().chain(cells).enumerate() {
+                    if !values.set(at, value) {
+                        return Err(Fault::Corrupt);
+                    }
+                }
+                made
+            }
+            false => function,
+        };
+        self.drop_operands(total)?;
+        self.load(made)
+    }
+
+    /// The `CALL_FUNCTION` and `CALL_METHOD` instructions. `argument` has the
+    /// number of positional arguments in its low byte and the number of keyword
+    /// pairs above it.
+    pub(super) fn call(&mut self, instruction: &Instruction, argument: u32) -> Result<Flow, Fault> {
+        let op = instruction.op;
+        let site = Site {
+            method: matches!(op, opcode::CALL_METHOD | opcode::CALL_METHOD_VAR_KW),
+            var: matches!(
+                op,
+                opcode::CALL_FUNCTION_VAR_KW | opcode::CALL_METHOD_VAR_KW
+            ),
+            n_pos: (argument & 0xff) as usize,
+            n_kw: ((argument >> 8) & 0xff) as usize,
+        };
+        let callee = self.resolve(self.operand(site.operands() - 1)?)?;
+        match callee.target {
+            Target::Builtin(builtin) => self.call_builtin(builtin, &callee, site),
+            Target::Python(function) => self.call_python(function, &callee, site, instruction.len),
+        }
+    }
+
+    /// Takes a bound method and a closure apart.
+    fn resolve(&mut self, called: Value) -> Result<Callee, Fault> {
+        let mut value = called;
+        let mut bound = Value::NULL;
+        let mut closure = Value::NULL;
+        if value.is_reference() && self.heap.kind(value)? == Kind::BoundMethod {
+            let parts = self.heap.values(value)?;
+            let (Some(method), Some(object)) = (parts.get(0), parts.get(1)) else {
+                return Err(Fault::Corrupt);
+            };
+            (value, bound) = (method, object);
+        }
+        if value.is_reference() && self.heap.kind(value)? == Kind::Closure {
+            closure = value;
+            value = self.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+        }
+        let target = match value.class() {
+            Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
+                Object::Function(builtin) => Target::Builtin(builtin),
+                Object::Type(_) => {
+                    return Err(self.context().raise(Error::NotImplemented(Later::Rs13)));
+                }
+            },
+            Class::Ref(_) if self.heap.kind(value)? == Kind::Function => Target::Python(value),
+            _ => {
+                let name = ops::type_of(&self.context(), value)?.name;
+                return Err(self.context().raise(Error::NotCallable(name)));
+            }
+        };
+        Ok(Callee {
+            target,
+            closure,
+            bound,
+        })
+    }
+
+    fn call_builtin(
+        &mut self,
+        builtin: &'static Builtin,
+        callee: &Callee,
+        site: Site,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        if args.keywords != 0 {
+            let error = match core::ptr::eq(builtin, &PRINT_FUNCTION) {
+                // `print` takes `sep` and `end`.
+                true => Error::NotImplemented(Later::Rs13),
+                false => Error::NoKeywords,
+            };
+            return Err(self.context().raise(error));
+        }
+        let (min, max) = (usize::from(builtin.min), usize::from(builtin.max));
+        let given = args.positional;
+        if given < min || given > max {
+            let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
+            let error = if min == max {
+                Error::ArgumentCount {
+                    expected: number(min)?,
+                    given: number(given)?,
+                }
+            } else if given < min {
+                Error::ArgumentsMissing(number(min - given)?)
+            } else {
+                Error::ArgumentsExcess {
+                    max: number(max)?,
+                    given: number(given)?,
+                }
+            };
+            return Err(self.context().raise(error));
+        }
+        let slice = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
+        let mut context = Context {
+            heap: &mut self.heap,
+            names: &mut self.names,
+            host: &mut *self.host,
+            fuel: &mut self.fuel,
+            error: &mut self.error,
+        };
+        let result = (builtin.function)(&mut context, slice)?;
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        self.load(result)
+    }
+
+    fn call_python(
+        &mut self,
+        function: Value,
+        callee: &Callee,
+        site: Site,
+        length: u8,
+    ) -> Result<Flow, Fault> {
+        let parts = self.heap.values(function)?;
+        let (Some(block), Some(defaults), Some(kw_defaults)) =
+            (parts.get(CODE), parts.get(DEFAULTS), parts.get(KW_DEFAULTS))
+        else {
+            return Err(Fault::Corrupt);
+        };
+        let code = code::read(&self.heap, block)?;
+        if code.prelude.scope_flags & GENERATOR != 0 {
+            return Err(self.context().raise(Error::NotImplemented(Later::Rs11d)));
+        }
+        let size = usize::from(code.prelude.n_state)
+            + usize::from(code.prelude.n_exc_stack) * HANDLER_SLOTS;
+        let base = self.frame()?.end();
+        let full = self.depth >= self.frames.len();
+        let region = self.stack.get_mut(base..base + size).filter(|_| !full);
+        let Some(region) = region else {
+            return Err(self.context().raise(Error::Recursion));
+        };
+        region.fill(Value::NULL);
+        let args = self.gather(callee, site, base + size)?;
+        self.bind_arguments(&code, defaults, kw_defaults, base, args)?;
+        self.make_cells(&code, base)?;
+
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        self.frame_mut()?.ip += u32::from(length);
+        self.push_frame(Frame {
+            code: block,
+            function,
+            base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
+            size: u32::try_from(size).map_err(|_| Fault::Corrupt)?,
+            n_state: code.prelude.n_state,
+            ..Frame::EMPTY
+        })?;
+        Ok(Flow::Switched)
+    }
+
+    /// Writes the next argument. A call with more than the value stack holds
+    /// is too deep.
+    fn put(&mut self, at: &mut usize, value: Value) -> Result<(), Fault> {
+        let Some(slot) = self.stack.get_mut(*at) else {
+            return Err(self.context().raise(Error::Recursion));
+        };
+        *slot = value;
+        *at += 1;
+        Ok(())
+    }
+
+    fn clear(&mut self, args: Args) -> Result<(), Fault> {
+        self.stack
+            .get_mut(args.start..args.end())
+            .ok_or(Fault::Corrupt)?
+            .fill(Value::NULL);
+        Ok(())
+    }
+
+    /// Lays out the arguments from slot `start` on: what a closure closes over,
+    /// the object of a bound method, `self`, the positional arguments with the
+    /// starred ones taken apart, then the keyword pairs with `**` taken apart.
+    fn gather(&mut self, callee: &Callee, site: Site, start: usize) -> Result<Args, Fault> {
+        let total = site.operands();
+        // Operand `i` counted from the function, as an index from the top.
+        let from_top = |i: usize| total - 1 - i;
+        let stars = match site.var {
+            true => self.operand(0)?.as_int().ok_or(Fault::Corrupt)?,
+            false => 0,
+        };
+        let mut at = start;
+
+        if !callee.closure.is_null() {
+            let count = self.heap.values(callee.closure)?.len();
+            for n in 1..count {
+                let value = self.heap.values(callee.closure)?.get(n);
+                self.put(&mut at, value.ok_or(Fault::Corrupt)?)?;
+            }
+        }
+        if !callee.bound.is_null() {
+            self.put(&mut at, callee.bound)?;
+        }
+        if site.method {
+            let object = self.peek(from_top(1))?;
+            if !object.is_null() {
+                self.put(&mut at, object)?;
+            }
+        }
+        for n in 0..site.n_pos {
+            let value = self.operand(from_top(site.first() + n))?;
+            if n < STAR_BITS && (stars >> n) & 1 != 0 {
+                self.put_items(&mut at, value)?;
+            } else {
+                self.put(&mut at, value)?;
+            }
+        }
+        let positional = at - start;
+
+        for n in 0..site.n_kw {
+            let pair = site.first() + site.n_pos + 2 * n;
+            let key = self.peek(from_top(pair))?;
+            let value = self.operand(from_top(pair + 1))?;
+            if !key.is_null() {
+                let key = self.keyword(key)?;
+                self.put(&mut at, key)?;
+                self.put(&mut at, value)?;
+            } else if site.var {
+                self.put_entries(&mut at, value)?;
+            } else {
+                return Err(Fault::Corrupt);
+            }
+        }
+        let args = Args {
+            start,
+            positional,
+            keywords: (at - start - positional) / 2,
+        };
+        self.context().charge(at - start);
+        Ok(args)
+    }
+
+    /// The items of a `*` argument.
+    fn put_items(&mut self, at: &mut usize, sequence: Value) -> Result<(), Fault> {
+        if sequence == Value::EMPTY_TUPLE {
+            return Ok(());
+        }
+        let kind = match sequence.is_reference() {
+            true => Some(self.heap.kind(sequence)?),
+            false => None,
+        };
+        match kind {
+            Some(Kind::Tuple) => {
+                for n in 0..self.heap.values(sequence)?.len() {
+                    let item = self.heap.values(sequence)?.get(n);
+                    self.put(at, item.ok_or(Fault::Corrupt)?)?;
+                }
+            }
+            Some(Kind::List) => {
+                for n in 0..list::len(&self.heap, sequence)? {
+                    let item = list::get(&self.heap, sequence, n)?;
+                    self.put(at, item.ok_or(Fault::Corrupt)?)?;
+                }
+            }
+            _ => {
+                ops::check_iterable(&mut self.context(), sequence)?;
+                return Err(self.context().raise(Error::NotImplemented(Later::Rs13)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The pairs of a `**` argument.
+    fn put_entries(&mut self, at: &mut usize, mapping: Value) -> Result<(), Fault> {
+        if !mapping.is_reference() || self.heap.kind(mapping)? != Kind::Dict {
+            let class = ops::type_of(&self.context(), mapping)?.name;
+            let name = names::KEYS;
+            return Err(self.context().raise(Error::NoAttribute { class, name }));
+        }
+        let mut position = 0;
+        while let Some((next, key, value)) = dict::next_entry(&self.heap, mapping, position)? {
+            let key = self.keyword(key)?;
+            self.put(at, key)?;
+            self.put(at, value)?;
+            position = next;
+        }
+        Ok(())
+    }
+
+    /// The name that the key of a keyword argument stands for.
+    fn keyword(&mut self, key: Value) -> Result<Value, Fault> {
+        match key.class() {
+            Class::Name(_) => Ok(key),
+            Class::Ref(_) if self.heap.kind(key)? == Kind::Str => self
+                .names
+                .intern_value(&mut self.heap, key)?
+                .map_err(|_| Fault::Corrupt),
+            _ => {
+                let name = ops::type_of(&self.context(), key)?.name;
+                Err(self.context().raise(Error::KeywordNotStr(name)))
+            }
+        }
+    }
+
+    /// Puts the arguments into the locals of the new region, as
+    /// `mp_setup_code_state` does, with its checks in its order.
+    fn bind_arguments(
+        &mut self,
+        code: &Code,
+        defaults: Value,
+        kw_defaults: Value,
+        base: usize,
+        args: Args,
+    ) -> Result<(), Fault> {
+        let flags = code.prelude.scope_flags;
+        let n_pos = usize::from(code.prelude.n_pos_args);
+        let n_kwonly = usize::from(code.prelude.n_kwonly_args);
+        let n_def = usize::from(code.prelude.n_def_pos_args);
+        let required = n_pos.checked_sub(n_def).ok_or(Fault::Corrupt)?;
+        let named = n_pos + n_kwonly;
+        let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
+        // The local of `*args` and after it the one of `**kwargs`.
+        let mut special = named;
+        let mut taken = args.positional;
+        let by_name = args.keywords != 0 || flags & DEFKWARGS != 0;
+
+        if args.positional > n_pos {
+            if flags & VARARGS == 0 {
+                return Err(self.context().raise(Error::ArgumentCount {
+                    expected: number(n_pos)?,
+                    given: number(args.positional)?,
+                }));
+            }
+            let count = args.positional - n_pos;
+            let rest = self.heap.alloc_filling(Kind::Tuple, count)?;
+            let first = args.start + n_pos;
+            let items = self.stack.get(first..first + count);
+            self.heap.fill(rest, items.ok_or(Fault::Corrupt)?)?;
+            self.set_at(local_at(code, base, special)?, rest)?;
+            special += 1;
+            taken = n_pos;
+        } else {
+            if flags & VARARGS != 0 {
+                self.set_at(local_at(code, base, special)?, Value::EMPTY_TUPLE)?;
+                special += 1;
+            }
+            if !by_name {
+                if args.positional < required {
+                    return Err(self.context().raise(Error::ArgumentCount {
+                        expected: number(required)?,
+                        given: number(args.positional)?,
+                    }));
+                }
+                for n in args.positional..n_pos {
+                    let value = self.item(defaults, n - required)?;
+                    self.set_at(local_at(code, base, n)?, value)?;
+                }
+            }
+        }
+        for n in 0..taken {
+            let value = self.at(args.start + n)?;
+            self.set_at(local_at(code, base, n)?, value)?;
+        }
+
+        if !by_name {
+            if n_kwonly != 0 {
+                return Err(self.context().raise(Error::MissingKeywordOnly));
+            }
+            if flags & VARKEYWORDS != 0 {
+                let kwargs = dict::new_dict(&mut self.heap)?;
+                self.set_at(local_at(code, base, special)?, kwargs)?;
+            }
+            return Ok(());
+        }
+
+        let mut kwargs = Value::NULL;
+        if flags & VARKEYWORDS != 0 {
+            kwargs = dict::new_dict(&mut self.heap)?;
+            self.set_at(local_at(code, base, special)?, kwargs)?;
+        }
+        for n in 0..args.keywords {
+            let pair = args.start + args.positional + 2 * n;
+            let (key, value) = (self.at(pair)?, self.at(pair + 1)?);
+            self.context().charge(named);
+            if let Some(found) = code.find_parameter(&self.heap, key, named)? {
+                let slot = local_at(code, base, found)?;
+                if !self.at(slot)?.is_null() {
+                    return Err(self.context().raise(Error::MultipleValues(key)));
+                }
+                self.set_at(slot, value)?;
+            } else if kwargs.is_null() {
+                return Err(self.context().raise(Error::UnexpectedKeyword(key)));
+            } else if dict::get(&self.heap, kwargs, key)?.is_some() {
+                return Err(self.context().raise(Error::MultipleValues(key)));
+            } else {
+                let cost = dict::rebuild_cost(&self.heap, kwargs)?;
+                self.context().charge(cost);
+                dict::set(&mut self.heap, kwargs, key, value)?;
+            }
+        }
+
+        for n in required..n_pos {
+            let slot = local_at(code, base, n)?;
+            if self.at(slot)?.is_null() {
+                let value = self.item(defaults, n - required)?;
+                self.set_at(slot, value)?;
+            }
+        }
+        for n in (0..required).rev() {
+            if self.at(local_at(code, base, n)?)?.is_null() {
+                let error = Error::MissingPositional(number(n)?);
+                return Err(self.context().raise(error));
+            }
+        }
+        for n in n_pos..named {
+            let slot = local_at(code, base, n)?;
+            if !self.at(slot)?.is_null() {
+                continue;
+            }
+            self.context().charge(n);
+            let name = code.parameter(&self.heap, n)?;
+            if name.is_null() {
+                return Err(Fault::Corrupt);
+            }
+            let value = match kw_defaults {
+                Value::NULL => None,
+                _ => dict::get(&self.heap, kw_defaults, name)?,
+            };
+            let Some(value) = value else {
+                return Err(self.context().raise(Error::MissingKeyword(name)));
+            };
+            self.set_at(slot, value)?;
+        }
+        Ok(())
+    }
+
+    fn at(&self, slot: usize) -> Result<Value, Fault> {
+        self.stack.get(slot).copied().ok_or(Fault::Corrupt)
+    }
+
+    fn set_at(&mut self, slot: usize, value: Value) -> Result<(), Fault> {
+        *self.stack.get_mut(slot).ok_or(Fault::Corrupt)? = value;
+        Ok(())
+    }
+
+    /// Item `n` of a tuple of defaults.
+    fn item(&self, tuple: Value, n: usize) -> Result<Value, Fault> {
+        self.heap.values(tuple)?.get(n).ok_or(Fault::Corrupt)
+    }
+}

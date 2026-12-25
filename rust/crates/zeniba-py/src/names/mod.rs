@@ -237,6 +237,7 @@ static_names! {
         FUNCTION = "function",
         ITERATOR = "iterator",
         SLICE = "slice",
+        CLOSURE = "closure",
     }
 }
 

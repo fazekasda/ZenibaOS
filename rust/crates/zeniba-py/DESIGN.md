@@ -146,6 +146,14 @@ A popped or finished slot is set to `NULL`, so the collector can take the whole 
 
 The depth of calls ends at the size of the frame table or of the value stack, whichever is reached first. Both raise `RuntimeError("maximum recursion depth exceeded")`.
 
+## Calls
+
+A function is a block with its code block, the tuple of positional defaults and the dictionary of keyword defaults. A closure is a block with a function and the values it closes over, which the call puts in front of the other arguments.
+
+A call of a function first lays out its arguments on the value stack, above the region of the new frame: positional ones with the `*` arguments taken apart, then pairs of name and value with the `**` arguments taken apart. From there they go into the locals by the rules of `mp_setup_code_state`. The operands of the caller stay until nothing can fail, so the instruction can run again. A call with more arguments than the stack has room for is too deep. MicroPython puts them in the heap.
+
+A built-in function gets its arguments from the same place and pushes its result at once. The built-in names are a table that `LOAD_NAME` and `LOAD_GLOBAL` read after the globals.
+
 ## One step
 
 An instruction and a step of a native frame have the same form. They get an optional **resume** value: nothing the first time, then the outcome of the call or wait they asked for. They end in one of these ways:

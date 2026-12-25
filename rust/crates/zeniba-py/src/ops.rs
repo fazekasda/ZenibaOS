@@ -121,6 +121,8 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Slice => &types::SLICE,
             Kind::Iterator => &types::ITERATOR,
             Kind::BoundMethod => &types::BOUND_METHOD,
+            Kind::Function => &types::FUNCTION,
+            Kind::Closure => &types::CLOSURE,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),

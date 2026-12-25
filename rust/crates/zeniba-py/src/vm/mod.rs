@@ -4,6 +4,9 @@
 //! instruction after the other and collects garbage, each in small pieces that
 //! cost fuel. Between two calls all state is in the `Vm` and its memory.
 
+mod call;
+#[cfg(test)]
+mod call_tests;
 mod data;
 #[cfg(test)]
 mod data_tests;
