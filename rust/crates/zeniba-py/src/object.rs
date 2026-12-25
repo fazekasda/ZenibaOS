@@ -94,16 +94,16 @@ pub enum Object {
 }
 
 macro_rules! objects {
-    ($($name:ident = $object:expr,)*) => {
+    ($($(#[$only:meta])* $name:ident = $object:expr,)*) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms, reason = "named like the constants")]
         enum Id {
-            $($name,)*
+            $($(#[$only])* $name,)*
         }
 
         /// Every static object at its number.
-        pub static OBJECTS: &[Object] = &[$($object,)*];
+        pub static OBJECTS: &[Object] = &[$($(#[$only])* $object,)*];
 
-        $(pub const $name: Value = object_value(Id::$name as u32);)*
+        $($(#[$only])* pub const $name: Value = object_value(Id::$name as u32);)*
     };
 }
 
@@ -143,6 +143,7 @@ objects! {
     GENERATOR_SEND = Object::Stepped(&stepped::SEND),
     GENERATOR_THROW = Object::Stepped(&stepped::THROW),
     GENERATOR_CLOSE = Object::Stepped(&stepped::CLOSE),
+    INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
     SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
     KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),
@@ -170,6 +171,9 @@ objects! {
     TYPE_ERROR = Object::Type(&exceptions::TYPE_ERROR),
     VALUE_ERROR = Object::Type(&exceptions::VALUE_ERROR),
     UNICODE_ERROR = Object::Type(&exceptions::UNICODE_ERROR),
+    // Last, so that it moves no other number.
+    #[cfg(test)]
+    WAIT = Object::Stepped(&stepped::WAIT),
 }
 
 /// The static object that a value is.

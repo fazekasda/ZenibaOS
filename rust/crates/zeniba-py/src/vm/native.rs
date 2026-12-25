@@ -12,6 +12,7 @@ use super::step::Flow;
 use super::{Frame, Vm};
 use crate::object::{Object, Stepped, static_object};
 use crate::ops::{self, Callee};
+use crate::vm::stepped::INTERRUPT;
 use crate::{Context, Error, Fault, Value, exception};
 
 /// What is sent to a generator.
@@ -45,6 +46,17 @@ pub(crate) enum Step {
     /// Resume the generator in slot 0. What it yields or returns is pushed,
     /// and [`Native::exhausted`] says which.
     Resume { sent: Sent, then: u8 },
+    /// Call what is in slot 0 with the `arguments` behind it. What it gives is
+    /// pushed.
+    Call { arguments: usize, then: u8 },
+    /// Wait for the result of an operation, which is pushed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no operation of the product waits yet")
+    )]
+    Wait { operation: u32, then: u8 },
+    /// Drop the frame and give the frame below nothing.
+    Leave,
 }
 
 /// What a step of an operation reaches: the slots of its frame and what the
@@ -178,6 +190,36 @@ impl<'m> Vm<'m> {
                 let generator = Native { vm: self }.slot(0)?;
                 self.resume_from_native(generator, sent, then)?;
             }
+            Step::Call { arguments, then } => self.call_from_native(arguments, then)?,
+            Step::Wait { operation, then } => {
+                let frame = self.frame_mut()?;
+                // The result needs a slot.
+                if frame.sp >= frame.n_state {
+                    return Err(Fault::Corrupt);
+                }
+                frame.waiting = true;
+                frame.wait = operation;
+                frame.phase = then;
+            }
+            // Only the frame of an interrupting call ends so.
+            Step::Leave => {
+                self.calling = false;
+                self.pop_frame()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn call_from_native(&mut self, arguments: usize, then: u8) -> Result<(), Fault> {
+        for n in 0..=arguments {
+            let value = Native { vm: self }.slot(n)?;
+            self.push(value)?;
+        }
+        let site = Site::positional(arguments);
+        if let Err(fault) = self.call_from(site, After::Resume(then)) {
+            // The step runs again as it was.
+            self.drop_operands(arguments + 1)?;
+            return Err(fault);
         }
         Ok(())
     }
@@ -238,7 +280,15 @@ impl<'m> Vm<'m> {
     /// Passes the raised exception through the native frame on top, which may
     /// end with a value instead.
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
-        if let Some(catch) = self.operation()?.catch {
+        let operation = self.operation()?;
+        if core::ptr::eq(operation, &INTERRUPT) {
+            // Its exception goes into what was interrupted.
+            if self.interrupted.is_null() {
+                self.interrupted = self.raised;
+            }
+            self.raised = Value::NULL;
+            self.calling = false;
+        } else if let Some(catch) = operation.catch {
             let class = exception::class_of(&self.heap, self.raised)?;
             if let Some(value) = catch(&mut Native { vm: self }, class)? {
                 self.raised = Value::NULL;
