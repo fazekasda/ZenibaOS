@@ -3,11 +3,20 @@
 //!
 //! The text is that of `mp_obj_print_exception` (`py/obj.c`, MIT).
 
+// The text of the report follows `mp_obj_print_exception`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/obj.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Where an outside exception is taken and which instructions add a traceback
+// entry follow `vm.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/vm.c, MIT.
+// Copyright (c) 2013-2019 Damien P. George
+// Copyright (c) 2014-2015 Paul Sokolovsky
+
 use super::{State, Vm};
 use crate::exception::text::{self, Cursor, Part, Shown};
 use crate::exception::{self, trace};
-use crate::object::{Object, static_object};
-use crate::{Error, Fault, Value};
+use crate::object::{self, Object, static_object};
+use crate::{Error, Fault, Value, opcode};
 
 /// The pieces of the line of one traceback entry.
 const PIECES: usize = 7;
@@ -23,8 +32,8 @@ pub(super) struct Report {
 
 impl Vm<'_> {
     /// Raises an exception of this class in the program, such as
-    /// `KeyboardInterrupt` to stop it, before its next instruction. A later
-    /// call replaces one that has not been raised yet.
+    /// `KeyboardInterrupt`, at its next branch. A later call replaces one that
+    /// has not been raised yet. The program can catch it.
     pub fn raise(&mut self, class: Value) -> Result<(), Fault> {
         if !exception::is_exception_type(class) {
             return Err(Fault::Corrupt);
@@ -33,12 +42,44 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// Whether the next step is one before which MicroPython looks for a
+    /// pending exception: a jump that is not inside another instruction.
+    /// Anywhere else the exception could come between an `__enter__` and its
+    /// handler, or between a body and its cleanup.
+    pub(super) fn at_branch(&self) -> Result<bool, Fault> {
+        let frame = self.frame()?;
+        if frame.phase != 0 {
+            return Ok(false);
+        }
+        let code = crate::code::read(&self.heap, frame.code)?;
+        let op = code.bytecode(&self.heap)?.get(frame.ip as usize);
+        Ok(matches!(
+            op,
+            Some(
+                &(opcode::JUMP
+                    | opcode::POP_JUMP_IF_TRUE
+                    | opcode::POP_JUMP_IF_FALSE
+                    | opcode::JUMP_IF_TRUE_OR_POP
+                    | opcode::JUMP_IF_FALSE_OR_POP
+                    | opcode::UNWIND_JUMP
+                    | opcode::POP_EXCEPT_JUMP)
+            )
+        ))
+    }
+
     /// Raises what [`Vm::raise`] has asked for, between two steps.
-    pub(super) fn take_interrupt(&mut self) {
-        // The step that would have run next has changed nothing.
+    pub(super) fn take_interrupt(&mut self) -> Result<(), Fault> {
+        // A branch allocates nothing, so no repeat after a collection is lost.
         self.collected = false;
-        self.error = Some(Error::Raised(self.interrupted));
-        self.interrupted = Value::NULL;
+        let class = core::mem::replace(&mut self.interrupted, Value::NULL);
+        if class == object::KEYBOARD_INTERRUPT {
+            // It needs no memory, and keeps no frames from the last time.
+            trace::clear(&mut self.heap, self.keyboard_interrupt)?;
+            self.raised = self.keyboard_interrupt;
+        } else {
+            self.error = Some(Error::Raised(class));
+        }
+        Ok(())
     }
 
     /// Writes the next pieces of the traceback and message of the exception
@@ -140,8 +181,9 @@ impl Vm<'_> {
             return Ok(());
         }
         let raised = self.raised;
-        // The `MemoryError` of the start keeps the room that it has.
+        // An exception of the start keeps the room that it has.
         if raised != self.memory_error
+            && raised != self.keyboard_interrupt
             && let Some(entries) = trace::grows(&self.heap, raised)?
         {
             match trace::reserve(&mut self.heap, raised, entries) {
@@ -154,7 +196,7 @@ impl Vm<'_> {
             return Ok(());
         }
         // The line table is read through.
-        self.context().charge(8);
+        self.context().charge(8 + code.line_bytes() / 4);
         let entry = trace::Entry {
             file: code.file(&self.heap)?,
             line: code.source_line(&self.heap, offset)?,

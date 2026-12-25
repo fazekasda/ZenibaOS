@@ -35,14 +35,15 @@ use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
-use crate::{Context, Error, Fault, Host, Value, dict, exception};
+use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
 use frame::HANDLER_SLOTS;
 use report::Report;
 
 /// Fuel that one piece of a collection takes.
 const PIECE_FUEL: u32 = 16;
-/// The traceback of the `MemoryError` cannot grow, so it gets this at the start.
-const MEMORY_ERROR_ENTRIES: usize = 8;
+/// The exceptions that are made at the start get this much traceback then, and
+/// no more.
+const RESERVED_ENTRIES: usize = 8;
 
 /// What a [`Vm::run`] ended with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +106,9 @@ pub struct Vm<'m> {
     /// The `MemoryError` that is made at the start, so that raising it needs no
     /// memory.
     memory_error: Value,
+    /// The `KeyboardInterrupt` that [`Vm::raise`] raises, made at the start as
+    /// MicroPython's `mp_kbd_exception` is.
+    keyboard_interrupt: Value,
     /// The class that [`Vm::raise`] has asked for, else `NULL`.
     interrupted: Value,
     report: Option<Report>,
@@ -137,6 +141,7 @@ impl<'m> Vm<'m> {
             error: None,
             raised: Value::NULL,
             memory_error: Value::NULL,
+            keyboard_interrupt: Value::NULL,
             interrupted: Value::NULL,
             report: None,
         })
@@ -149,7 +154,10 @@ impl<'m> Vm<'m> {
             return Err(Fault::Corrupt);
         }
         self.memory_error = exception::new_error(&mut self.heap, Error::MemoryError)?;
-        trace::reserve(&mut self.heap, self.memory_error, MEMORY_ERROR_ENTRIES)?;
+        trace::reserve(&mut self.heap, self.memory_error, RESERVED_ENTRIES)?;
+        let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
+        self.keyboard_interrupt = exception::new_error(&mut self.heap, interrupt)?;
+        trace::reserve(&mut self.heap, self.keyboard_interrupt, RESERVED_ENTRIES)?;
         let image = new_bytes(&mut self.heap, image)?;
         self.loader = new_loader(&mut self.heap, image)?;
         self.state = State::Loading;
@@ -197,8 +205,8 @@ impl<'m> Vm<'m> {
         if self.error.is_some() || !self.raised.is_null() {
             return self.propagate();
         }
-        if self.state == State::Running && !self.interrupted.is_null() {
-            self.take_interrupt();
+        if self.state == State::Running && !self.interrupted.is_null() && self.at_branch()? {
+            self.take_interrupt()?;
             return self.propagate();
         }
         match self.state {
@@ -341,7 +349,12 @@ impl<'m> Vm<'m> {
         }
         let [first, second] = self.error.map_or([Value::NULL; 2], Error::values);
         let exceptions = [first, second, self.raised, self.memory_error];
-        for value in [self.loader, self.module, self.globals] {
+        for value in [
+            self.loader,
+            self.module,
+            self.globals,
+            self.keyboard_interrupt,
+        ] {
             self.heap.mark_root(value)?;
         }
         for value in exceptions {

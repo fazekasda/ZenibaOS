@@ -221,7 +221,9 @@ A note for RS13: a bound method gives the `__name__` of its function.
 
 **The report.** After `Failed`, `Vm::print_exception` writes the traceback and the message as MicroPython's `mp_obj_print_exception` does. It writes piece by piece until its fuel is used up and allocates nothing. A value whose `repr` does not exist yet shows as `...`.
 
-**From outside.** `Vm::raise` takes an exception type. The exception is raised before the next instruction, so a handler around that instruction gets it. If there is no memory for it, the program gets `MemoryError` instead. A wait that it has to end comes with RS11d.
+**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it only at a branch: at `JUMP`, the conditional jumps, `UNWIND_JUMP` and `POP_EXCEPT_JUMP`, and never between the steps of one instruction. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. An outside exception waits for the end of an instruction, so a later host function that waits (sleep, input) has to end its wait itself.
+
+The `KeyboardInterrupt` is made at the start with room for 8 traceback entries, which are emptied before each use, so it needs no memory. Another type needs memory and becomes `MemoryError` without it.
 
 ## Built-in types and functions
 

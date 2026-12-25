@@ -527,7 +527,7 @@ fn a_full_arena_is_a_memory_error_that_a_program_catches() {
 /// The layout of a `with` from its `__enter__` on: `__exit__`, an empty `self`
 /// slot, a handler, the body and `WITH_CLEANUP`. `__exit__` prints its second
 /// argument and returns what `result` pushes.
-fn with_block(
+pub(super) fn with_block(
     image: &mut Image,
     result: impl FnOnce(Asm) -> Asm,
     body: impl FnOnce(Asm) -> Asm,
