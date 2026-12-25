@@ -2,7 +2,7 @@
 
 This plan adds an emulated Tufty 2350 to the project. It runs the unmodified firmware image on Linux with its memory, flash, screen, buttons and USB port. The base is [rp2350sim](https://github.com/akhenakh/rp2350sim), as [the research](emulator-research.md) recommended. The plan was written on 23 December 2026 against commit `7efbbe95` and checked again the same day against `3a835962`, see [what moved](#what-moved-since-the-first-version).
 
-Phase 0 ran from 23 to 24 December 2026. E01 to E05 are merged, and the [gate](#phase-0-the-real-image-in-ci) was passed. E06, E07 and E09 of phase 1 were merged on 24 December 2026. Phase 2 started on the same day, together with E08 from phase 1, and was complete on 25 December 2026. [Phase 3](#phase-3-more-regression-tests) started that day with E13 and E14 only. E15, E16 and E17 are not started. Nothing has been reported to the rp2350sim author.
+Phase 0 ran from 23 to 24 December 2026. E01 to E05 are merged, and the [gate](#phase-0-the-real-image-in-ci) was passed. E06, E07 and E09 of phase 1 were merged on 24 December 2026. Phase 2 started on the same day, together with E08 from phase 1, and was complete on 25 December 2026. [Phase 3](#phase-3-more-regression-tests) ran on that day with E13 and E14 only, and both are merged. The patches now have 2,686 lines of added source and 4,823 lines of tests. E15, E16 and E17 are not started. [Phase 4](#phase-4-a-stable-test-environment), planned on 25 December 2026, says what is left to make the checks reliable. Nothing has been reported to the rp2350sim author.
 
 ## Goal
 
@@ -179,11 +179,32 @@ After a cut the badge starts cold: memory and all registers are lost. Not modell
 
 Done when:
 
-1. Every operation of a sweep is cut in all three states, unless this text says otherwise. The report has the number of operations and the result of each cut. One command makes the flash file for a chosen N and state and boots the unmodified image from it.
-2. **Private volume.** Cuts at every operation of a selection save, of one save that erases a sector, and of the first format of the volume. After each cut the badge reaches the launcher. It has the old or the new selection after a cut save, and it can save again. Each sweep of a save ends with the old selection at least once and with the new one at least once. If a cut of the first format leaves a volume that the badge does not mount, the result says so and says how the wearer gets out of it.
-3. **Public volume.** Cuts while the badge saves `wifi.json`, at every erase and at a sample of the programs, which the test names. After each cut the badge shows the launcher or recovery and takes buttons, the private partition is as without the cut, and recovery can make the public volume usable again. The report counts the cuts that left the old file, the new file or neither, and the cuts that lost another file. At least one cut must not leave the new file.
+1. Every operation of a sweep is cut in all three states, unless this text says otherwise. This is about the full sweep: the CI part of point 5 cuts only the operations and states named there. The report has the number of operations and the result of each cut. One command makes the flash file for a chosen N and state and boots the unmodified image from it.
+2. **Private volume.** The full sweep cuts every operation of a selection save, of one save that erases a sector, and of the first format of the volume. After each cut the badge reaches the launcher. It has the old or the new selection after a cut save, and it can save again. Each sweep of a save ends with the old selection at least once and with the new one at least once. If a cut of the first format leaves a volume that the badge does not mount, the result says so and says how the wearer gets out of it.
+3. **Public volume.** The full sweep cuts every operation while the badge saves `wifi.json`. After each cut the badge shows the launcher or recovery and takes buttons, the private partition is as without the cut, and recovery can make the public volume usable again. The report counts the cuts that left the old file, the new file or neither, and the cuts that lost another file. At least one cut must not leave the new file.
 4. **Code in flash during an erase.** With a switch on, an erase or program takes time in the emulator, so that the other core, interrupts and DMA go on. The emulator then reports each instruction fetch, read, write or DMA transfer that touches flash or PSRAM during that time, with the core and the address, and ends the run with an error. Tests of the emulator show that it finds a planted fetch, read, write and DMA transfer. The saves of the test run with the switch on.
-5. The new check takes less than 5 minutes on GitHub's runner. If a full sweep takes longer, CI runs a named part and the full sweep runs by hand.
+5. The new check takes less than 5 minutes on GitHub's runner. A full sweep takes longer, so CI runs a named part and the full sweep runs by hand, after a change of the flash service, the volumes, the boot selection or the Wi-Fi save, and before a release. The part is, besides the image after the last operation of each sweep: of the first format, the first program torn (does not mount); of a selection save, the state before the second program (old) and the last program half done (new); of the save that erases, the erase of the old block half done (old) and the last program half done (new); of the `wifi.json` save, the root directory sector 0x303000 erased with nothing programmed in its first rewrite, and the first erase of the FAT sector 0x301000 torn. For the first format, the recording run that boots the formatted badge stands for the boot after the last operation.
+
+**E14 result, 25 December 2026.** Points 1, 2 and 3 are done by the full sweep, `nix run .#sim-powercut` ([README](../tools/sim/README.md#power-cuts)), which passed on this day with the numbers below. CI runs the named part of point 5 as `tufty2350-sim-powercut-v1-candidate`. Point 4, the report of flash access during an erase, is below.
+
+| Sweep | Units | Cut boots gave |
+| --- | --- | --- |
+| First format | 2 erases, 2 programs | A mounted volume in 11 of 12 cuts. A torn first program leaves the private volume unmounted. |
+| Selection save | 3 programs | 8 old, 1 new. New only with the third program half done. |
+| Save that erases | 2 erases, 3 programs | 14 old, 1 new. New only with the fifth unit half done. |
+| `wifi.json` save, all units | 7 erases, 112 programs | 191 old, 138 new, 28 neither. 36 of 357 cuts lost other files. |
+
+**E14 point 4, 25 December 2026.** Patch 0019 adds `-flash-busy` ([README](../tools/sim/README.md#flash-access-during-an-erase)): 329 added source lines and 661 test lines. Its Go tests plant a fetch, a read, a write, a DMA read and a DMA write in flash and PSRAM, during an erase and a program, on the other core and from an interrupt. They also cover both ends of the window. The switch is on in the recording runs of the power-cut check, in the save runs of the smoke check and in the runs `busy` and `wear` of the workflow check. No access was reported. That claim is small. The review counted what ran during each erase and program: in the recorded saves and the smoke runs, core 1 was never started or was asleep, no DMA channel was active and no interrupt was taken, so nothing could have made an access. In `busy` and `wear`, core 1 has a worker and is parked in SRAM during 173 and 272 calls. The display's DMA was never active in any window. A planted fault in a real run, a DMA channel that reads flash during an erase, is reported. The V1 candidate's smoke check took about 2 s longer on the laptop. The workflow check took 102 s of wall time there, against 90 s without the switch. The full sweep passed with patch 0019 and gave the numbers below.
+
+- **First format.** The badge reaches the launcher with the private volume unmounted. The wearer gets out with `zeniba_recovery.format_private()`, which the test runs, or with "Format settings volume" under "Storage and recovery", which it does not press.
+- **Public volume.** 28 cuts leave it corrupt, all in the four rewrites of the sector at flash 0x303000: after the erase, or during its first two programs. All six other files then lose their places in the volume, and formatting in recovery erases them. 8 more cuts, in the two rewrites of the sector at 0x301000, leave the volume mounted with all six files lost. Other cuts there lose no file and still leave space marked as used, down to 393 of 3065 clusters free, against 3040 without a cut.
+- **The badge does not notice.** After a cut that leaves the volume mounted, the launcher comes up and the badge offers no recovery by itself. `zeniba_recovery.format_public()`, run from the console, gives a usable volume again. The full sweep does that for all 128 cuts that leave the volume unmounted, lose a file or take more than one cluster, and checks that the volume then has the free space of a new one.
+- **The files are not erased.** The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. The review of this task ran `fsck.vfat -a` on a copy of a cut volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
+- **Difference from the host tests.** [`wifi_storage.py`](../experiment/netconfig/test/wifi_storage.py) finds the old or the new file after every cut of a whole operation. Its fake flash writes a FAT sector in one step. The badge writes it as one erase and 16 programs, and a cut between them leaves the sector empty or half written. The guarantee for whole operations in [network-config.md](network-config.md#saving), and "leaves the old record or the new one" in [wifi-settings.md](wifi-settings.md#power-loss), do not hold on the badge's flash. Both documents are corrected. [volumes.md](volumes.md#limitations) already says that an interrupted save can corrupt the public volume.
+- **Selection save.** As [`selection_commit.py`](../experiment/volumes/test/selection_commit.py) predicts, every cut gave the old or the new selection.
+- **Time.** The full sweep takes 670 s with 4 jobs on a 14-core laptop. The check ran all of the first three scenarios and more of the `wifi` save before. On GitHub's runner that took 620 s, and in a later version 752 s with 802 s of CPU (317 s on the laptop), which slowed the checks beside it. The named part took 105 s of CPU on the laptop, recording runs included, at commit `35b24d18`. On GitHub's runners, which differ by a factor of two, it took 300 s and 273 s of CPU on a slow one (`main` at `b9c7f5c6`), and 135 s and 130 s of CPU on a fast one (`35b24d18`). With point 4 and the same cuts it took 340 s and 290 s of CPU, over the limit of point 5. So the part was cut down: it takes 79 s of CPU and 61 s with its 2 jobs on the laptop, the switch included. On a slow runner it then took 203 s and 181 s of CPU, at commit `69c6f524`. That is within the limit of 5 minutes.
+- **Patch.** [0018](../tools/sim/patches/0018-flash-log.patch) adds 104 lines of source and 94 lines of tests.
+- **Not shown.** The limits are in the README. The check cuts four saves and nothing else.
 
 #### E13b: recovery and the wearer's workflow
 
@@ -200,7 +221,72 @@ H4.04 (double-tap RESET), H5.03 (the saved apps start after a reset) and H5.14 (
 
 Done when the unmodified image does each step marked as a new test, and H5.11 with two installed and saved apps, with the badge's buttons as the hardware plan says. Where the hardware plan or `hwbench` names a console line, it must appear, and the result is read back from the badge, not only from its screen. A step that turns out not to fit is left out only with the reason in this table and the reviewer's agreement.
 
-An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
+An emulator pass finds regressions early. It does not replace the recorded badge run for a release. The [phase 4 rules](#rules) say when a later image may skip a step.
+
+**E13b result, 25 December 2026.** `tufty2350-sim-workflow-v1-candidate` does [the steps](../tools/sim/README.md#recovery-and-the-wearers-workflow) with the unmodified V1 candidate, and all of them hold. Fewer than three presses of B wrote nothing to the flash file, and three formatted the settings volume and left the public partition as it was. Boot apps saved clock and Minutely, and the next boots started both. Processes stopped the worker and left the clock held, and Files deleted its package, once with the worker stopped and once with it running. C held at reset started nothing. A clock cut in half failed with `AttributeError` and returned to the launcher, and the repaired one showed a moving time. No firmware fault was found. No step was left out. H4.06 has no emulator test, as planned. The hardware plan named console lines for H5.02, H5.06 and H5.07 that these steps do not print, and those three cells now name the lines that the firmware prints. The main limits: there is no network, so the silence after a stop is not shown; there is no real panel, stock LittleFS volume or copy over USB; and no stop or delete time is measured. On an i7-12700H the check took 98 s, one run, with two emulators at a time. On GitHub's runner it took 179 s at commit `e1c34042`, in an images job of 20 min 19 s, where the V1 candidate's smoke check beside it took 244 s.
+
+### Phase 4: a stable test environment
+
+Decided on 25 December 2026 and not started. The emulator covers enough to be useful. This phase makes its verdict one that a merge and a release can rely on.
+
+**What stable means.** All four are true:
+
+1. **No false alarms.** 300 repeats of every emulator check that can block a merge pass on one commit, without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
+2. **The release image is covered.** `tufty2350-netnative`, the image of the [station RC](network-implementation-plan.md), has the full set of checks.
+3. **Compared with a badge.** The same steps ran once on a badge and in the emulator, on the same image, and every difference is listed.
+4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for `host-tests`.
+
+Networking is not part of it and stays a badge test.
+
+**Where it stands.** From the logs of the CI jobs of 23 to 25 December 2026:
+
+- The eight emulator checks ran 165 times. 164 passed and one, the USB/IP check, hung before its fix in E11. It has passed 13 times since. This is no failure rate: the code changed between the runs, the newest form of each check ran once or twice, and CI reuses a passed result and so rarely repeats one.
+- The native image has only the smoke check. The workflow, power cut, USB serial, USB/IP and window checks run on the V1 candidate.
+- No badge run is recorded for the V1 candidate or the native image as `main` builds them.
+- The USB/IP check took 603 to 840 s in 5 of its last 10 runs, over the 10 minutes that [E13a](#e13a-disk-steps) allows. The check ends as a failure at 1,200 s.
+- The `images` job builds eight older images one after the other before the V1 candidate, because each passes its compiled objects to the next. That took 7.5 to 16 minutes in 51 jobs, with a median of 12, before the first emulator check. `host-tests` builds the same chain again after some changes: 31 of 61 minutes in one run. That job took under 5 minutes in 116 of 157 passing runs, over 30 in 32, and 89 at most.
+- `main` has no branch protection. The Actions cache holds 9.05 GB, and GitHub's usual limit is 10 GB.
+
+#### Rules
+
+- **Images.** The native image gets the full set. On pull requests, the run that loads an app on each core uses one PSRAM delay. The V1 candidate keeps only the smoke check, without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out while its own plan is compile-only.
+- **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass.
+- **Merging.** GitHub blocks a merge while a check is red or missing. The maintainer can bypass this. An agent never does.
+- **A red run that looks like chance.** Save the log in an issue first. Then one rerun may unblock the merge. After its second false alarm a check stops blocking until it is fixed. Nothing repeats a failed check by itself.
+- **Emulator version.** The pin does not move before the RC.
+- **Badge steps.** The first run of a step is always on a badge. For a later image, a step whose results agreed in E21 may be skipped if its emulator check passes and no driver changed. The record names the step as skipped and not as passed. Radio, panel, power, timing and BOOTSEL always need a badge. Until E21 is done, every step needs one.
+
+#### Before the station RC
+
+The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)) is not the one to release. The maintainer decided on 23 December 2026 to [freeze the RC again](kernel-stability-plan.md#decisions) with K03 to K07. That new freeze comes after E18, from `main`, and the network plan then records its commit and both digests. "The RC image" below means that one.
+
+| Task | Size | Work | Done when |
+| --- | --- | --- | --- |
+| E18 | S | Correct the rescue command that the recovery console prints (`experiment/volumes/zeniba_recovery.py`). `picotool save` refuses a name that ends in `.img`. | The text names `public.bin`, before the RC is frozen again. `docs/volumes.md` no longer says that the printed command fails. The digests of the images that contain the text change, and the documents and tools that pin the current ones are updated. |
+| E19 | L | Run the workflow, power cut, USB serial, USB/IP and window checks and the run with two apps on the native image. | They pass in CI on that image. Each fails on a planted fault, or the report says how the author and the reviewer broke it on purpose. Differences from the V1 candidate are listed. The V1 candidate keeps only its smoke check, and the documents that name its other checks are updated. No image digest changes. |
+| E20 | M | Add a job, started by hand, that repeats the emulator checks on one commit without reusing results. Measure. | 300 repeats of every emulator check that can block a merge pass: the native set with its smoke check, USB/IP included, and the smoke checks of the V1 candidate and the CTF image. A failure is explained and fixed, and the count starts again. The report has the number of runs and the slowest time of each check. |
+| E21 | M | Compare every step that the native checks do and that a person can do on a badge, with the RC image. List these steps before the session, and name the checks that have no badge equivalent, such as the cuts at a chosen flash write. Run them in the same bench session as H01. A script compares console lines and saved data. The maintainer judges the screens. | A document under `docs/evidence/` lists each of those steps as agreed, different or not comparable. Each difference is in the emulator's limits or fixed in its model. |
+
+E21 needs the maintainer at the bench and a separate request to flash.
+
+#### After the station RC
+
+| Task | Size | Work | Done when |
+| --- | --- | --- | --- |
+| E22 | M | Run the emulator checks in jobs of their own, and let the V1 candidate build without the older images. No image may pass between jobs, because of PicoVector, so each job builds what it needs. | The limit of 20 minutes holds in 10 runs in a row that reuse no results, slow runners included. All image digests are unchanged. |
+| E23 | M | Add the nightly job, and the path rule for USB/IP. | USB/IP, the sweep and, after 40C3, the CTF check run at night. A planted failure opens an issue with the log, and a second one adds to the same issue. |
+| E24 | M | Remove the firmware chain from `host-tests` and split the job. | It takes about 30 minutes or less after a change to the shell. If that is out of reach, the report shows where the time goes. |
+| E25 | S | Turn on the merge block, after the maintainer approves the setting, and write the rules above into `AGENTS.md`. A job that is skipped, as for a change to `rust/` only, must count as passed. | GitHub refuses a red test pull request and accepts one that changes only `rust/`. |
+| E26 | S | Find out what fills the Actions cache and remove what no run needs. | It stays below 8 GB for a week. |
+| E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
+| E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
+
+#### Later
+
+- **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and goes into its known limits. After the RC, a short design proposal with its costs goes to the maintainer.
+- **E16.** After E28, a short try with a fixed limit: join a network and do one fetch. Continue only if that works.
+- **E17.** Only if E22 and E27 miss the 20 minutes. It cannot shorten the firmware builds.
+- **E15.** When someone needs to debug that way.
 
 ## Order
 
@@ -215,8 +301,16 @@ An emulator pass finds regressions early. It does not replace the recorded badge
 | E13a | E12 |
 | E14 | E09. It may run beside E13a. |
 | E13b | E13a and E14 |
-| E15, E16 | E09, and a decision |
-| E17 | E09 |
+| E18, E19 | Nothing. Both before the RC image is frozen |
+| E20 | E19 |
+| E21 | E18, E19 and the new freeze of the RC. The preparation can start with E19 |
+| E22, E24, E26 | The station RC |
+| E23, E25 | E22 |
+| E27 | The station RC and E22 |
+| E28 | E21, E22, E23, E24 and E27, and E17 if it runs |
+| E16 | E28 |
+| E17 | E22 and E27, if they miss the 20 minutes |
+| E15 | When someone needs it |
 
 E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 change `flake.nix` by a few lines each, so conflicts with the kernel work stay small.
 
@@ -225,8 +319,8 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 | Risk | Response |
 | --- | --- |
 | rp2350sim is five weeks old and has one main author | Pin the commit. Update on purpose, with the smoke check as the test. Patches keep working if the project stops. |
-| The emulator accepts something the badge rejects | Keep the badge runs for releases. When a badge finds a bug the emulator missed, note it in the emulator's limits or add a model. |
-| CI is slow or unstable | The runner speed is not measured yet. E05 measures it. Tests wait for console text or pixels, never for wall time. |
+| The emulator accepts something the badge rejects | Keep the badge runs for releases, except the steps that the [phase 4 rules](#rules) allow to skip. When a badge finds a bug the emulator missed, note it in the emulator's limits or add a model. |
+| CI is slow or unstable | [Phase 4](#phase-4-a-stable-test-environment) sets the limits, measures false alarms and says what to do with a red run. Tests wait for console text or pixels, never for wall time. |
 | More register gaps appear | Treat an unknown register access as a test failure once the present ones are listed. |
 | The work delays the badge | Phase 0 changes no firmware and runs few local tests. |
 
@@ -237,6 +331,7 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 3. **Upstream.** Decided on 24 December 2026: no contact with the rp2350sim author yet, and no upstream patches for now.
 4. **USB disk.** Decided on 24 December 2026: phase 2 goes ahead. No step that needs root on a developer's computer is approved. If one turns out to be necessary, it waits for the maintainer.
 5. **Phase 3.** Decided on 25 December 2026: E13 and E14 only, with the disk steps first. E15 and E16 wait until someone needs them. E17 does not start now, and no fork is needed yet.
+6. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
 
 ## Not planned
 

@@ -288,6 +288,9 @@
         ctf-test-parse-arena = project.${system}.netnative.ctfArenaImage;
         # Task E05. The smoke check's runs outside the build.
         sim-smoke = project.${system}.simSmoke.app;
+        # Task E13b. Recovery and the wearer's workflow outside the build.
+        sim-workflow = project.${system}.simSmoke.workflowApp;
+        sim-powercut = project.${system}.simSmoke.powercutApp;
         # Task E06. An emulated badge to work with; `nix run .#sim` starts it.
         sim-run = import ./tools/sim/run.nix {
           inherit (project.${system}) pkgs;

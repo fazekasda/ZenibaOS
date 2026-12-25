@@ -340,6 +340,182 @@ What it does not cover:
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.
 
+## Recovery and the wearer's workflow
+
+`tufty2350-sim-workflow-v1-candidate` (task E13b, `workflow.py`) does these
+steps of the [hardware plan](../../docs/v1-hardware-validation.md) with the V1
+candidate, `apps/clock` and `apps/minutely`.
+
+```bash
+nix build -L .#checks.x86_64-linux.tufty2350-sim-workflow-v1-candidate
+cat result/report.txt
+nix run .#sim-workflow -- --keep /tmp/sim-workflow   # keeps flash files and screenshots
+```
+
+There are seven runs on the flash files A, B and a copy of A. Two chains of runs go
+at the same time.
+
+| Run | Steps | What the check needs |
+| --- | --- | --- |
+| keep | H4.02 on a copy of A. The first 8 KiB of the settings partition are `0x5A`, so it is not erased and does not mount. Recovery, **Format settings volume**, B twice and C, then again with UP. | The flash file is byte for byte as before the run. |
+| format | H4.02: the same row, B three times. | The launcher says "Boot apps and preferences erased. Apps kept." The volume reads `formatted`, no selection is saved, and the public partition is as before. |
+| boot | After a restart: H5.02, Settings, Boot apps. A picks clock, B picks Minutely, Save. | The volume reads `mounted`. The console and `load()` have `clock` and `minutely`. B is a copy of A after this run. |
+| held | H4.03 and H5.11: B with C held at reset. | The recovery screen. No console line of a launch, spawn, extension, selection or join. The runtime was never started: `_zeniba.occupant()` raises `call init() first`. The flash file is unchanged. |
+| busy | B without C, then H5.07 with the worker running: HOME, Files, delete `apps/minutely`. | Both start. The question lists the worker. The worker is stopped and the package deleted, the clock stays held, and core 1 counts one start and one stop. |
+| wear | H5.05 to H5.07 on A: HOME, Processes, stop the worker, Files, delete. | `procman: Home` names the clock's instance. After the stop the same clock instance is held, the worker slot is free and core 1 counts one stop. The delete finds nothing running. The selection keeps clock and has no worker, and `main.py` of clock has the same hash. The run ends with H5.09 at the prompt: the first half of clock's `main.py`. |
+| broken | H5.10, then H5.13. | `clock failed to start: AttributeError`, on the console and in the launcher, both slots free, **USB disk mode** and **Storage and recovery** still listed. Then the file is put back and the RTC set at the prompt, and the badge is reset. The clock starts from the saved selection, and two screenshots 3 s apart show two times about 3 s apart. |
+
+`workflow_screens.py` draws the expected screens with our own shell on the unix
+port. It presses the same buttons (`workflow_walks.py`). The check takes about
+100 s on an i7-12700H, and took 179 s on GitHub's runner.
+
+What it does not show:
+
+- The panel. A screen is compared with our own drawing of it, in RGB565.
+- The network. There is no Wi-Fi file, so no join and no fetch. That no request
+  follows a stop (H5.06) cannot be shown. That the worker no longer runs is the
+  supervisor's slot and core 1's stop count. No counter of a worker's timer
+  calls exists.
+- Times: how long a stop or a delete takes on a badge.
+- A stock LittleFS on the settings partition. The `0x5A` bytes only stand for a
+  volume that does not mount.
+- The copy over USB that breaks and repairs the clock. Here the Python prompt
+  writes the file. The [disk mode test](#host-format-file-names-and-broken-wi-fi-files)
+  covers a copy over USB and a start of the copied app.
+- One line of H5.10's screen: the unix port's stand-in for the runtime gives this
+  failure a line number, and the badge gives none. `workflow_screens.py` removes
+  it from the drawing.
+- One screen is not compared: the Settings menu with **System** selected, on the
+  way to Boot apps. It names the board and the image.
+
+## Power cuts
+
+`tufty2350-sim-powercut-v1-candidate` cuts the power while the badge writes its flash, then boots the unmodified V1 candidate from what is left (emulator task E14).
+
+The emulator writes every flash erase and program to a file with `-flash-log FILE` (patch 0018), also those that change nothing. [`powercut.py`](powercut.py) splits them into units, a 4 KiB sector erase or a 256-byte page program. A cut is a number N and a state of unit N. All units before N are complete, and none after it happened.
+
+| State of unit N | Content of the flash |
+| --- | --- |
+| `not-begun` | As after unit N-1 |
+| `half` | The first half of the sector is erased, or the first half of the page is programmed |
+| `torn` | Each bit that the unit changes has its old or its new value, chosen by a generator with a fixed seed |
+
+The script writes that flash file and starts a new emulator on it, so the cut badge starts cold. Before it cuts anything, it replays each whole log onto the flash file from before the run and compares the result with the flash file that the emulator saved, byte for byte. That proves the end state only. A log that leaves out an operation which changes nothing, or lists the programs of a sector in another order, passes it. The patch's own Go test covers that the log keeps the order and the operations that change nothing. The script also checks that a boot writes nothing, so that every unit of a save run belongs to the save.
+
+Every cut badge's screen must show more than one colour. The first format's last boot must show the smoke check's launcher screen. Each sweep checks that a cut before unit 1 leaves the flash as it was before the save, and boots one more image after the last unit, which must give the new state. Where a cut badge shows the launcher, its screen must equal the screen of a boot without a cut, before the save or after it.
+
+| Scenario | What is cut | What must hold after each cut |
+| --- | --- | --- |
+| `first` | The first format of the private partition | Launcher. A new selection save survives a boot. If the private volume is not mounted, `zeniba_recovery.format_private()` gives one. |
+| `select` | A selection save | Launcher, the old or the new selection with source `saved`, and a new save survives a boot. Each sweep must give the old and the new one at least once. |
+| `erase` | A selection save that erases a sector | As `select` |
+| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen and the private partition is unchanged. After a cut that loses one of six other files, leaves the volume unmounted or takes more than one cluster, `zeniba_recovery.format_public()` gives a volume with the free space of a new one, on which a new file survives a reset. The cuts must give the old file, the new one and an unmounted volume at least once each. |
+
+The report counts the `wifi` cuts that left the old file, the new one or neither, and those that lost another file. It lists the free clusters of the public volume where they differ from a save without a cut.
+
+A cut in the FAT can leave the volume mounted with files gone or space marked as used. The badge then shows the launcher and offers no recovery. `format_public()` also works on a mounted volume, from the console.
+
+A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
+
+A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop. It is too slow for CI, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
+
+| Scenario | Cuts in CI | What they give |
+| --- | --- | --- |
+| `first` | The first program, `torn` | Unmounted |
+| `select` | Before the second program, the last program `half` | Old, new |
+| `erase` | The erase of the old block `half`, the last program `half` | Old, new |
+| `wifi` | Root directory 0x303000 erased and nothing programmed, in its first rewrite | The volume does not mount |
+| `wifi` | The first erase of the FAT sector 0x301000, `torn` | The old file, others lost on a mounted volume |
+
+Each sweep in the part also has the image after the last unit and keeps every check on every cut. For the first format, the recording run that boots the formatted badge stands for that boot: it must show the smoke check's launcher, the mounted volumes and the default selection. The part does not boot the flash from before a save. The recording run of the save takes that screen.
+
+Run the full sweep by hand after a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
+
+```sh
+nix run .#sim-powercut -- --report /tmp/report          # the full sweep
+nix run .#sim-powercut -- --ci                          # what CI runs
+nix run .#sim-powercut -- --scenario wifi --at 2 --state torn --keep /tmp/powercut
+```
+
+The last form boots one cut, prints what the badge reports, leaves the cut flash file in `--keep` and prints the command to run it again. `--keep` must not be under your home folder, as for the smoke check. A flash file holds firmware, so it stays on your computer. The check stores only a text report.
+
+`--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
+
+Limits:
+
+- No bit reads differently from one read to the next.
+- Nothing outside the cut unit is damaged.
+- No brown-out. The supply does not fall slowly, and no operation is stopped by a falling voltage.
+- No wear and no real timing.
+- `half` and `torn` are two models of a stopped operation. A real sector can hold other contents.
+- Only the V1 candidate, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
+- The cut boots run without `-flash-busy`. An access during an erase is looked
+  for in the runs that save, not in the boots after a cut.
+
+### Flash access during an erase
+
+While the badge erases or programs its flash, it cannot read it. Without
+`-flash-busy` the emulator does not care: a boot ROM call takes no time and code
+goes on running from flash. Patch 0019 adds `-flash-busy ERASE,PROGRAM`:
+
+- Each boot ROM erase call takes ERASE of virtual time, each program call
+  PROGRAM. The calling core waits in the call. The other core, unmasked
+  interrupts, timers and DMA go on.
+- The window opens at `flash_exit_xip`. It closes at `flash_enter_cmd_xip` or a
+  write of QMI `M0_RFMT`, and for PSRAM at the write that sets
+  `XIP_CTRL.WRITABLE_M1`. While an erase or program runs, nothing closes it.
+- A fetch, read, write, vector read, DMA transfer or XIP stream read that needs
+  flash or PSRAM in the window stops the run with exit code 9:
+
+```
+time=... level=ERROR msg="flash access during erase or program" detail="read of 0x10000000 by DMA channel 1 during an erase or program"
+```
+
+A core access names the core and the PC. It reads "while XIP was off around an
+erase or program" when it came before the erase started or after it ended. The
+run ends with `msg="flash busy" erases=N programs=M faults=K`.
+
+The switch is on in these runs:
+
+| Runs | Durations |
+| --- | --- |
+| The four saves that `powercut.py` records | `1ms,100us`. Short, because CI time is the limit and nothing else runs. |
+| `first`, `second`, `pair-save` and, in the CTF image, `save` of the [smoke check](#smoke-check) | `45ms,1ms` |
+| `busy` and `wear` of the [workflow check](#recovery-and-the-wearers-workflow) | `45ms,1ms` |
+
+Each of them fails if it timed no erase or program.
+
+**What these runs show is little.** The review of this change counted what ran
+during each erase and program. In the recorded saves and the smoke runs, core 1
+was never started or was asleep, no DMA channel was active and no interrupt was
+taken. So nothing there could have made an access. In `busy` and `wear`, core 1
+has a worker and is parked in SRAM during 173 and 272 calls. No run made a
+report. The display's DMA was never active in any window.
+
+So a run without a report means that none was seen in that run. It does not show
+that the firmware cannot make such an access.
+
+`--fault dma-reads-flash` plants a real one: in front of each save, the console
+starts a DMA channel that reads flash and calls the boot ROM's erase itself,
+around the flash service, which would refuse.
+
+Limits:
+
+- The durations are fixed values, not those of the badge's flash chip.
+- The boot ROM's `flash_op` and `explicit_buy` take no time and open no window.
+- PSRAM counts as reachable again only after `WRITABLE_M1` is set. A boot2 that
+  never sets it would be reported.
+- A snapshot does not keep the window or the running erase.
+- Cache hits are not modelled: a fetch or read that the badge's XIP cache would
+  still answer is reported too.
+- A watchdog or chip reset in the window drops the erase or program without a
+  report.
+- A second erase, or `flash_enter_cmd_xip`, by the other core during an erase is
+  not reported.
+- After the erase, a write of `M0_RFMT` or `XIP_CTRL` by anyone closes the
+  window.
+- QMI direct mode is not checked.
+
 ## USB serial
 
 `nix run .#sim` offers the emulated badge's USB serial port as a

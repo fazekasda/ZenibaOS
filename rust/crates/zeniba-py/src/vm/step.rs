@@ -197,7 +197,8 @@ impl Vm<'_> {
                 self.raise_object(object)
             }
 
-            (opcode::YIELD_VALUE | opcode::YIELD_FROM, _) => self.later(Later::Rs11d),
+            (opcode::YIELD_VALUE, _) => self.yield_value(instruction),
+            (opcode::YIELD_FROM, _) => self.yield_from(),
             (opcode::IMPORT_NAME | opcode::IMPORT_FROM | opcode::IMPORT_STAR, _) => {
                 self.later(Later::Rs32)
             }

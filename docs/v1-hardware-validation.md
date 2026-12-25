@@ -96,6 +96,8 @@ Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 r
 
 The first-frame time after a reset (U01) comes from the log timestamps of H4.01 and H5.03.
 
+The emulator does H4.02 and H4.03 on the candidate ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)); both still need their badge run, for the panel, the real stock volume and the C button.
+
 ### H5 · The wearer workflow
 
 The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in the order of the host fixture. The host does every copy in USB disk mode, entered with `zeniba_disk.request()` from the REPL, and checks each file's digest after the eject. The operator does every button press. Each step quotes the fixture check it mirrors and the console line that shows it on the badge.
@@ -103,12 +105,12 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | Step | Kind | Action | Console evidence |
 | --- | --- | --- | --- |
 | H5.01 | auto | Copy `apps/clock`, `apps/minutely`, `wifi.json` and `ca.der` to `/system`, eject | Digests match after the eject; `launcher: 2 packages` |
-| H5.02 | manual | Launcher, Settings, Boot apps: foreground clock, worker minutely | `defaults foreground='clock' worker='minutely'` |
-| H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
+| H5.02 | manual | Launcher, Settings, Boot apps: foreground clock, worker minutely | `boot apps saved foreground='clock' worker='minutely'` |
+| H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker Minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
 | H5.04 | manual | Read the clock; wait for the first fetch | The time advances; the worker's first fetch ends OK; dnsmasq logs one `example.com` query |
 | H5.05 | manual | HOME | Launcher opens with the clock held; `procman: Home gen=...` |
-| H5.06 | manual | Processes, worker slot, B | `stopping ... minutely`, slot free, the clock untouched, no request after the stop |
-| H5.07 | manual | Files, `apps/minutely`, B, confirm | `Deleted minutely`; the selection keeps the clock and clears the worker |
+| H5.06 | manual | Processes, worker slot, B | `worker Minutely stopped`, slot free, the clock untouched, no request after the stop |
+| H5.07 | manual | Files, `apps/minutely`, B, confirm | `deleted package minutely`; the selection keeps the clock and clears the worker |
 | H5.08 | auto | Reset | `boot selection foreground='clock' worker=None`, no worker, no DNS query |
 | H5.09 | auto | Disk mode, overwrite `apps/clock/main.py` with its first half, eject | Digest of the truncated file on the badge |
 | H5.10 | auto | Reset | `clock failed to start` with the reason; foreground slot free; disk mode and recovery listed |
@@ -118,6 +120,8 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | H5.14 | manual | Settings, Date & time, Set manually: one hour later, then set | `clock set to ...`; the PCF85063A and the always-on timer both hold the new time (HF2). The host then sets the right time through `rtc_set()` |
 
 Gates: U05's integrated workflow, and the U01, U02, U03, U04 and S04 to S06 items it exercises: the shell frozen on the rp2 port, a real USB copy and eject, HTTPS with `/system/ca.der` and the set clock, the Processes and Files screens on the panel, real stop and delete times.
+
+An emulator check, `tufty2350-sim-workflow-v1-candidate`, does H5.02, H5.05 to H5.07, H5.10, H5.11 and H5.13 with the same buttons ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)). It finds regressions early. It passes no step of this plan. A badge is still needed for the real panel, the Wi-Fi join and the first fetch, the network silence after a stop, real stop and delete times, the copies over USB and the buttons.
 
 ### H6 · Benches from the candidate's REPL
 
@@ -164,6 +168,8 @@ With clock and minutely running:
 | H8.6 | Malformed `wifi.json` over USB; offline tools still work | S06 |
 
 The emulator's [disk mode test](../tools/sim/README.md#disk-mode-test) covers part of H8.2: a copy is cut with `usbip detach`, the badge stays in disk mode, the volume is repaired and the copy is made again. H8.2 still needs a badge for a real cable and the loss of VBUS on LiPo power, for flash timing and for a desktop's way of writing. It also covers part of [H8.3, H8.4 and H8.6](../tools/sim/README.md#host-format-file-names-and-broken-wi-fi-files), with Linux as the computer: `mkfs.fat -S 4096` keeps the saved selection, the badge handles `Café` and `CLOCK`, and two malformed `wifi.json` files are reported and left unchanged. Those steps still need a badge for the format tool and file manager of a desktop or another system, and for real cable and flash timing. No step here counts as passed because of an emulator test.
+
+The emulator's [power cut check](../tools/sim/README.md#power-cuts) covers the flash states behind H8.1: it cuts one selection save, and one that erases a sector, at every erase and program, whole, half done and torn, and finds the old or the new selection each time. H8.1 still needs a badge for a real loss of power, for what a real sector holds after a stopped operation and for timing. It is not passed because of the emulator.
 
 H9 is retired. Its identifier remains reserved for historical power measurements.
 

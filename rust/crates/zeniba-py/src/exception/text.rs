@@ -408,6 +408,8 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::NotException => one(b"exceptions must derive from BaseException"),
         Error::NoActiveException => one(b"no active exception to reraise"),
         Error::NotImplemented(part) => around(b"not supported yet (", Lit(task(part)), b")"),
+        Error::GeneratorRunning => one(b"generator already executing"),
+        Error::GeneratorStopIteration => one(b"generator raised StopIteration"),
     };
     parts.get(n).copied().flatten()
 }

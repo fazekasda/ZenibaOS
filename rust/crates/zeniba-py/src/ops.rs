@@ -125,6 +125,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::BoundMethod => &types::BOUND_METHOD,
             Kind::Function => &types::FUNCTION,
             Kind::Closure => &types::CLOSURE,
+            Kind::Generator => &types::GENERATOR,
             Kind::Exception => return exception_type(cx, value),
             Kind::BigInt => &types::BIGINT,
             _ => return Err(Fault::Corrupt),

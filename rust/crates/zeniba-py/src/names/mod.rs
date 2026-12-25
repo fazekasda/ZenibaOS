@@ -261,6 +261,7 @@ static_names! {
         SPLITLINES = "splitlines",
         SYMMETRIC_DIFFERENCE = "symmetric_difference",
         SYMMETRIC_DIFFERENCE_UPDATE = "symmetric_difference_update",
+        GENERATOR = "generator",
         UNION = "union",
         STOP_ASYNC_ITERATION = "StopAsyncIteration",
         UNICODE_ERROR = "UnicodeError",
