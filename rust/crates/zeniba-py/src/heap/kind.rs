@@ -67,4 +67,12 @@ kinds! {
     Code = 13 => Layout::Values { prefix: 9 },
     /// What all functions of a module share: see `code`.
     ModuleContext = 14 => Layout::Values { prefix: 0 },
+    /// Value: the dictionary of its keys.
+    Set = 15 => Layout::Values { prefix: 0 },
+    /// Values: start, stop and step.
+    Slice = 16 => Layout::Values { prefix: 0 },
+    /// Values: what it goes through, and its position there.
+    Iterator = 17 => Layout::Values { prefix: 0 },
+    /// Values: a function and the object it was taken from.
+    BoundMethod = 18 => Layout::Values { prefix: 0 },
 }

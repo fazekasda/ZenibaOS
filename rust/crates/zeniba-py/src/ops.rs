@@ -1,0 +1,440 @@
+//! The one place that decides what an operation on a type does. Each function
+//! finds the type of its operand and asks that type's table in [`types`]. A new
+//! type is a table there and a line in [`type_of`].
+//!
+//! Every function allocates before it changes anything that Python can see, so
+//! the dispatch loop can run an instruction again after [`Fault::NoSpace`].
+
+mod int;
+pub(crate) mod types;
+
+use crate::heap::Kind;
+use crate::object::{Object, Type, static_object};
+use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict};
+
+/// A unary operator. The first four have their numbers in the bytecode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Positive,
+    Negative,
+    Invert,
+    Not,
+    Bool,
+    Len,
+}
+
+impl UnaryOp {
+    pub fn from_code(code: u32) -> Option<Self> {
+        [Self::Positive, Self::Negative, Self::Invert, Self::Not]
+            .get(code as usize)
+            .copied()
+    }
+}
+
+macro_rules! binary_ops {
+    ($($name:ident,)*) => {
+        /// A binary operator with its number in the bytecode (`py/runtime0.h`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum BinaryOp {
+            $($name,)*
+        }
+
+        const BINARY: &[BinaryOp] = &[$(BinaryOp::$name,)*];
+    };
+}
+
+binary_ops! {
+    Less, More, Equal, LessEqual, MoreEqual, NotEqual, In, Is, ExceptionMatch,
+    InplaceOr, InplaceXor, InplaceAnd, InplaceLshift, InplaceRshift, InplaceAdd,
+    InplaceSubtract, InplaceMultiply, InplaceMatMultiply, InplaceFloorDivide,
+    InplaceTrueDivide, InplaceModulo, InplacePower,
+    Or, Xor, And, Lshift, Rshift, Add, Subtract, Multiply, MatMultiply,
+    FloorDivide, TrueDivide, Modulo, Power,
+}
+
+/// The distance from an in-place operator to the plain one.
+const PLAIN: usize = BinaryOp::Or as usize - BinaryOp::InplaceOr as usize;
+
+impl BinaryOp {
+    pub fn from_code(code: u32) -> Option<Self> {
+        BINARY.get(code as usize).copied()
+    }
+
+    pub fn is_inplace(self) -> bool {
+        (Self::InplaceOr as usize..Self::Or as usize).contains(&(self as usize))
+    }
+
+    /// `+` for `+=`, any other operator for itself.
+    pub fn plain(self) -> Self {
+        match self.is_inplace() {
+            true => BINARY.get(self as usize + PLAIN).copied().unwrap_or(self),
+            false => self,
+        }
+    }
+
+    pub fn is_ordering(self) -> bool {
+        matches!(
+            self,
+            Self::Less | Self::More | Self::LessEqual | Self::MoreEqual
+        )
+    }
+}
+
+/// What to do at an index of an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Load,
+    Store(Value),
+    Delete,
+}
+
+/// What a slot of a type answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Value(Value),
+    /// The operation has done a part of its work and runs again.
+    More,
+    /// The type does not do this.
+    Unsupported,
+}
+
+/// The type of a value.
+pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Fault> {
+    Ok(match value.class() {
+        Class::Int(_) => &types::INT,
+        Class::Constant(Constant::None) => &types::NONE,
+        Class::Constant(Constant::False | Constant::True) => &types::BOOL,
+        Class::Constant(Constant::Ellipsis | Constant::NotImplemented) => &types::ELLIPSIS,
+        Class::Constant(Constant::EmptyTuple) => &types::TUPLE,
+        Class::Name(_) => &types::STR,
+        Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
+            Object::Type(_) => &types::TYPE,
+            Object::Function(_) => &types::FUNCTION,
+        },
+        Class::Ref(_) => match cx.heap.kind(value)? {
+            Kind::Str => &types::STR,
+            Kind::Bytes => &types::BYTES,
+            Kind::Tuple => &types::TUPLE,
+            Kind::List => &types::LIST,
+            Kind::Dict => &types::DICT,
+            Kind::Set => &types::SET,
+            Kind::Slice => &types::SLICE,
+            Kind::Iterator => &types::ITERATOR,
+            Kind::BoundMethod => &types::BOUND_METHOD,
+            _ => return Err(Fault::Corrupt),
+        },
+        Class::Null | Class::Invalid => return Err(Fault::Corrupt),
+    })
+}
+
+/// The name of the type of a value, for an error.
+fn type_name(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    Ok(type_of(cx, value)?.name)
+}
+
+pub(crate) fn not_yet<T>(cx: &mut Context<'_, '_>, part: Later) -> Result<T, Fault> {
+    Err(cx.raise(Error::NotImplemented(part)))
+}
+
+fn unary_slot(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
+    match type_of(cx, value)?.unary {
+        Some(slot) => slot(cx, op, value),
+        None => Ok(Reply::Unsupported),
+    }
+}
+
+/// Whether a value counts as true.
+pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    match value {
+        Value::FALSE | Value::NONE => return Ok(false),
+        Value::TRUE => return Ok(true),
+        _ => {}
+    }
+    if let Reply::Value(truth) = unary_slot(cx, UnaryOp::Bool, value)? {
+        return Ok(truth == Value::TRUE);
+    }
+    Ok(match unary_slot(cx, UnaryOp::Len, value)? {
+        Reply::Value(len) => len.as_int() != Some(0),
+        _ => true,
+    })
+}
+
+/// `len(value)`.
+pub fn length(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    match unary_slot(cx, UnaryOp::Len, value)? {
+        Reply::Value(len) => Ok(len),
+        _ => {
+            let name = type_name(cx, value)?;
+            Err(cx.raise(Error::NoLen(name)))
+        }
+    }
+}
+
+pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Value, Fault> {
+    if op == UnaryOp::Not {
+        return Ok(Value::bool(!truth(cx, value)?));
+    }
+    let value = number(value);
+    match unary_slot(cx, op, value)? {
+        Reply::Value(result) => Ok(result),
+        _ => {
+            let operand = type_name(cx, value)?;
+            Err(cx.raise(Error::UnsupportedUnary { op, operand }))
+        }
+    }
+}
+
+/// `False` and `True` as the integers that they are in arithmetic.
+fn number(value: Value) -> Value {
+    let int = |n| Value::int(n).unwrap_or(value);
+    match value {
+        Value::FALSE => int(0),
+        Value::TRUE => int(1),
+        _ => value,
+    }
+}
+
+fn binary_slot(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Reply, Fault> {
+    match type_of(cx, left)?.binary {
+        Some(slot) => slot(cx, op, left, right),
+        None => Ok(Reply::Unsupported),
+    }
+}
+
+/// As `mp_binary_op` of `py/runtime.c`.
+pub fn binary(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Value, Fault> {
+    match op {
+        BinaryOp::Is => return Ok(Value::bool(left == right)),
+        BinaryOp::Equal => return Ok(Value::bool(equal(cx, left, right)?)),
+        BinaryOp::NotEqual => return Ok(Value::bool(!equal(cx, left, right)?)),
+        BinaryOp::ExceptionMatch => return not_yet(cx, Later::Rs11c),
+        BinaryOp::In => return contains(cx, right, left),
+        _ => {}
+    }
+    let left = number(left);
+    let right = match left.as_int() {
+        Some(_) => number(right),
+        None => right,
+    };
+    let mut reply = binary_slot(cx, op, left, right)?;
+    let op = op.plain();
+    if reply == Reply::Unsupported {
+        reply = binary_slot(cx, op, left, right)?;
+    }
+    match reply {
+        Reply::Value(result) => Ok(result),
+        _ => {
+            let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
+            Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
+        }
+    }
+}
+
+/// `item in container`.
+fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<Value, Fault> {
+    if let Reply::Value(found) = binary_slot(cx, BinaryOp::In, container, item)? {
+        return Ok(found);
+    }
+    let container = type_of(cx, container)?;
+    match container.iterate {
+        // MicroPython walks the iterator.
+        Some(_) => not_yet(cx, Later::Rs13),
+        None => Err(cx.raise(Error::NotIterable(container.name))),
+    }
+}
+
+/// What a value is for the purpose of `==`.
+enum Operand {
+    Number(i32),
+    Str,
+    Bytes,
+    /// A container and its length.
+    Container(Kind, usize),
+    BoundMethod,
+    /// Equal to itself only.
+    Identity,
+}
+
+fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
+    if let Some(n) = number(value).as_int() {
+        return Ok(Operand::Number(n));
+    }
+    Ok(match value.class() {
+        Class::Name(_) => Operand::Str,
+        Class::Constant(Constant::EmptyTuple) => Operand::Container(Kind::Tuple, 0),
+        Class::Ref(_) => match cx.heap.kind(value)? {
+            Kind::Str => Operand::Str,
+            Kind::Bytes => Operand::Bytes,
+            Kind::Tuple => Operand::Container(Kind::Tuple, cx.heap.values(value)?.len()),
+            Kind::List => Operand::Container(Kind::List, crate::list::len(cx.heap, value)?),
+            Kind::Dict => Operand::Container(Kind::Dict, dict::len(cx.heap, value)?),
+            Kind::Set => Operand::Container(Kind::Set, types::set_len(cx, value)?),
+            Kind::BoundMethod => Operand::BoundMethod,
+            _ => Operand::Identity,
+        },
+        _ => Operand::Identity,
+    })
+}
+
+/// Whether two values are equal, without calling Python. Containers of equal,
+/// non-zero length are compared by RS13.
+pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool, Fault> {
+    if left == right {
+        return Ok(true);
+    }
+    Ok(match (operand(cx, left)?, operand(cx, right)?) {
+        (Operand::Number(a), Operand::Number(b)) => a == b,
+        (Operand::Str, Operand::Str) | (Operand::Bytes, Operand::Bytes) => {
+            let (a, b) = texts(cx, left, right)?;
+            a == b
+        }
+        (Operand::Container(a, n), Operand::Container(b, m)) if a == b => match (n, m) {
+            (0, 0) => true,
+            _ if n != m => false,
+            _ => return not_yet(cx, Later::Rs13),
+        },
+        (Operand::BoundMethod, Operand::BoundMethod) => {
+            let (a, b) = (cx.heap.values(left)?, cx.heap.values(right)?);
+            a.get(0) == b.get(0) && a.get(1) == b.get(1)
+        }
+        _ => false,
+    })
+}
+
+/// The bytes of two `str` or `bytes` values, paid for.
+fn texts<'a>(
+    cx: &'a mut Context<'_, '_>,
+    left: Value,
+    right: Value,
+) -> Result<(&'a [u8], &'a [u8]), Fault> {
+    let cost = types::text_of(cx, left)?
+        .len()
+        .min(types::text_of(cx, right)?.len());
+    cx.charge(cost / 4);
+    Ok((types::text_of(cx, left)?, types::text_of(cx, right)?))
+}
+
+/// Loads, stores or deletes `object[index]`.
+pub fn item(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    index: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    let reply = match type_of(cx, object)?.item {
+        Some(slot) => slot(cx, object, index, action)?,
+        None => Reply::Unsupported,
+    };
+    if reply != Reply::Unsupported {
+        return Ok(reply);
+    }
+    let name = type_name(cx, object)?;
+    Err(cx.raise(match action {
+        Item::Load => Error::NotSubscriptable(name),
+        Item::Store(_) => Error::NoItemAssignment(name),
+        Item::Delete => Error::NoItemDeletion(name),
+    }))
+}
+
+/// Fails for a value that no dictionary or set can hold now.
+pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Fault> {
+    if key.is_reference() {
+        let kind = cx.heap.kind(key)?;
+        if matches!(kind, Kind::List | Kind::Dict | Kind::Set | Kind::Slice) {
+            let name = type_name(cx, key)?;
+            return Err(cx.raise(Error::Unhashable(name)));
+        }
+    }
+    // Tuples and bound methods hash by their parts, which RS13 adds.
+    match dict::direct_hash(cx.heap, key)? {
+        Some(_) => Ok(()),
+        None => not_yet(cx, Later::Rs13),
+    }
+}
+
+/// Fails for a value that cannot be iterated.
+pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let kind = type_of(cx, value)?;
+    match kind.iterate {
+        Some(_) => Ok(()),
+        None => Err(cx.raise(Error::NotIterable(kind.name))),
+    }
+}
+
+/// The item of `container` at a position, and the next position.
+pub fn next(
+    cx: &mut Context<'_, '_>,
+    container: Value,
+    position: u32,
+) -> Result<Option<(Value, u32)>, Fault> {
+    let slot = type_of(cx, container)?.iterate.ok_or(Fault::Corrupt)?;
+    slot(cx, container, position)
+}
+
+/// The attribute of a value: what it is, and the object that a method is to be
+/// called with, else `NULL`.
+pub fn attribute(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    name: Value,
+) -> Result<(Value, Value), Fault> {
+    let kind = type_of(cx, object)?;
+    if name == crate::names::__CLASS__ {
+        return Ok((kind.object, Value::NULL));
+    }
+    let member = |kind: &Type| kind.members.iter().find(|m| m.0 == name).map(|m| m.1);
+    // An attribute of a type itself: its methods, not bound.
+    if let Some(Object::Type(class)) = static_object(object) {
+        if name == crate::names::__NAME__ {
+            return Ok((class.name, Value::NULL));
+        }
+        return match member(class) {
+            Some(function) => Ok((function, Value::NULL)),
+            None => {
+                let class = class.name;
+                Err(cx.raise(Error::TypeNoAttribute { class, name }))
+            }
+        };
+    }
+    if let Some(function) = member(kind) {
+        return Ok((function, object));
+    }
+    if let Some(slot) = kind.attribute
+        && let Some(value) = slot(cx, object, name)?
+    {
+        return Ok((value, Value::NULL));
+    }
+    let class = kind.name;
+    Err(cx.raise(Error::NoAttribute { class, name }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operators_have_the_numbers_of_the_bytecode() {
+        // `py/runtime0.h`: 9 comparisons, 13 in-place and 13 plain operators.
+        assert_eq!(BINARY.len(), 35);
+        assert_eq!(BinaryOp::from_code(0), Some(BinaryOp::Less));
+        assert_eq!(BinaryOp::from_code(14), Some(BinaryOp::InplaceAdd));
+        assert_eq!(BinaryOp::from_code(27), Some(BinaryOp::Add));
+        assert_eq!(BinaryOp::from_code(34), Some(BinaryOp::Power));
+        assert_eq!(BinaryOp::from_code(35), None);
+        assert_eq!(BinaryOp::InplaceOr.plain(), BinaryOp::Or);
+        assert_eq!(BinaryOp::InplacePower.plain(), BinaryOp::Power);
+        assert_eq!(BinaryOp::In.plain(), BinaryOp::In);
+        assert_eq!(UnaryOp::from_code(3), Some(UnaryOp::Not));
+        assert_eq!(UnaryOp::from_code(4), None);
+    }
+}

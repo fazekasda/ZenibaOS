@@ -3,8 +3,8 @@
 //! Part c of RS11 makes Python exceptions of them, with MicroPython's types and
 //! texts. Until then a failed program keeps its error here.
 
-use crate::Value;
 use crate::loader::LoadError;
+use crate::{BinaryOp, UnaryOp, Value};
 
 /// A part of the plan that a program needs and that does not exist yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,8 @@ pub enum Later {
     Rs32,
 }
 
-/// Why a program failed. Values in it are names, type names or keys.
+/// Why a program failed. Values in it are names, type names or keys. The text
+/// is MicroPython's in its normal level of detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     MemoryError,
@@ -35,15 +36,69 @@ pub enum Error {
     LocalUnbound,
     /// `KeyError: key`.
     Key(Value),
+    /// `ZeroDivisionError: divide by zero`.
+    ZeroDivision,
+    /// `ValueError: negative shift count`.
+    NegativeShift,
+    /// `TypeError: unsupported type for __neg__: 'str'`.
+    UnsupportedUnary {
+        op: UnaryOp,
+        operand: Value,
+    },
+    /// `TypeError: unsupported types for __add__: 'int', 'str'`.
+    UnsupportedBinary {
+        op: BinaryOp,
+        left: Value,
+        right: Value,
+    },
+    /// `TypeError: 'int' object isn't iterable`.
+    NotIterable(Value),
+    /// `TypeError: 'int' object isn't subscriptable`.
+    NotSubscriptable(Value),
+    /// `TypeError: 'tuple' object doesn't support item assignment`.
+    NoItemAssignment(Value),
+    /// `TypeError: 'tuple' object doesn't support item deletion`.
+    NoItemDeletion(Value),
+    /// `TypeError: object of type 'int' has no len()`.
+    NoLen(Value),
+    /// `TypeError: list indices must be integers, not str`.
+    IndexType {
+        class: Value,
+        given: Value,
+    },
+    /// `IndexError: list index out of range`.
+    IndexRange(Value),
+    /// `TypeError: unsupported type for __hash__: 'list'`.
+    Unhashable(Value),
+    /// `AttributeError: 'int' object has no attribute 'x'`.
+    NoAttribute {
+        class: Value,
+        name: Value,
+    },
+    /// `AttributeError: type object 'int' has no attribute 'x'`.
+    TypeNoAttribute {
+        class: Value,
+        name: Value,
+    },
+    /// `ValueError: need more than n values to unpack`.
+    TooFewValues(u32),
+    /// `ValueError: too many values to unpack (expected n)`.
+    TooManyValues(u32),
+    /// `TypeError`: the class of `super()` is not a class.
+    SuperNotClass,
     NotImplemented(Later),
 }
 
 impl Error {
-    /// The value that the error holds, which a collection keeps.
-    pub(crate) fn value(self) -> Value {
+    /// The values that the error holds, which a collection keeps.
+    pub(crate) fn values(self) -> [Value; 2] {
         match self {
-            Self::NameNotDefined(value) | Self::Key(value) => value,
-            _ => Value::NULL,
+            Self::NameNotDefined(value) | Self::Key(value) => [value, Value::NULL],
+            Self::NoAttribute { name, .. } | Self::TypeNoAttribute { name, .. } => {
+                [name, Value::NULL]
+            }
+            // Type names are static.
+            _ => [Value::NULL; 2],
         }
     }
 }

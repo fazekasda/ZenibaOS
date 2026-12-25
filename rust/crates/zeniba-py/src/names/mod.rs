@@ -233,6 +233,10 @@ static_names! {
         __SUB__ = "__sub__",
         ENUMERATE = "enumerate",
         FLOAT = "float",
+        BOUND_METHOD = "bound_method",
+        FUNCTION = "function",
+        ITERATOR = "iterator",
+        SLICE = "slice",
     }
 }
 
