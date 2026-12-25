@@ -15,6 +15,7 @@ let
       ./smoke.py
       ./mkflash.py
       ./usbserial.py
+      ./usbip.py
       ./window.py
       ../../experiment/storage/layout.py
     ];

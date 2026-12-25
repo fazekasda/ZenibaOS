@@ -18,6 +18,7 @@ let
       ./windowcheck.py
       ./window.py
       ./badgesim.py
+      ./usbip.py
       ./usbserial.py
       ./usbcheck.py
       ./smoke.py
