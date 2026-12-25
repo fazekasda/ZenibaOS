@@ -57,3 +57,5 @@ These rules hold for every structure in this crate. New ways of communication fo
 
 - `record` is the crash record: 128 bytes with a checksum. The board writes it in a fault or panic handler and reads it once at the next start.
 - Decoding refuses everything but a whole record, because the memory may hold anything after power on.
+- `heartbeat` says which parties have been silent too long. The watchdog is fed only while there is none.
+- `boot` counts starts that did not run for a minute. Three in a row make a safe start.
