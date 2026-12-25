@@ -6,6 +6,11 @@
 //! starts, a step allocates nothing, and the caller keeps its new state, with
 //! `save`, before it does anything that can fail.
 
+// The reading of a text follows these two files.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/parsenum.c, MIT.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/parsenumbase.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
 use super::convert::text;
 use super::{
     CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits, trimmed, write,

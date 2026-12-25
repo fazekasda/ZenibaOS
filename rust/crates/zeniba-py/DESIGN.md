@@ -210,6 +210,8 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 | `&` `\|` `^` `<<` `>>` | `and`, `or`, `xor`, `shl`, `shr` |
 | unary `-` `~`, `abs` | `neg`, `invert`, `abs` |
 | `<` `<=` `>` `>=`, `==`, truth, `hash` | `compare`, `eq`, `truth`, `hash` |
+| `int(text)`, `int(text, base)` of a `str` or `bytes` | `parse` |
+| `str`, `repr`, `hex`, `bin`, `oct`, the integer types of `%` and `format` | `to_str` |
 
 | `IntError` | Exception |
 | --- | --- |
