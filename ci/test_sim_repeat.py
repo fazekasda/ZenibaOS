@@ -141,6 +141,28 @@ class Total(unittest.TestCase):
         self.add(result(2, checks={USB: {"limit": None}}))
         self.assertIn("different lists of checks", self.total()[0])
 
+    def test_a_job_needs_its_list_of_checks(self):
+        self.add(result(1))
+        for r in (result(2, checks={}), result(2, checks={}, status="images")):
+            self.add(r)
+            text, good = self.total()
+            self.assertFalse(good)
+            self.assertIn("Job 2 has no list of checks", text)
+            self.assertIn("different lists of checks", text)
+            self.assertIn("`%s` has 2 of 4 results" % USB, text)
+        self.add(result(1, checks={}))
+        text, good = self.total()
+        self.assertFalse(good)
+        self.assertIn("No check ran", text)
+
+    def test_every_check_needs_every_result(self):
+        # Both jobs agree on a list that lacks a check they ran.
+        for job in (1, 2):
+            self.add(result(job, checks={USB: {"limit": None}}))
+        text, good = self.total()
+        self.assertFalse(good)
+        self.assertIn("Job 1 has results of checks that it does not list", text)
+
     def test_two_results_of_one_job(self):
         self.add(result(1))
         self.add(result(1), name="other")
@@ -185,12 +207,18 @@ class Run(unittest.TestCase):
 
     def test_judge(self):
         build = {"start": 0, "stop": 1, "lines": []}
-        self.assertEqual(sr.judge(build, True, False)[0], "pass")
-        self.assertEqual(sr.judge(build, False, False)[0], "fail")
-        self.assertEqual(sr.judge(build, False, True)[0], "unfinished")
+        self.assertEqual(sr.judge(build, True, None)[0], "pass")
+        self.assertEqual(sr.judge(build, False, None)[0], "fail")
+        # It had failed before the set was stopped because of another check.
+        self.assertEqual(sr.judge(build, False, 2)[0], "fail")
+        self.assertEqual(sr.judge(build, True, 2)[0], "pass")
+        # It still ran then. Nix ends it, or never says so.
+        self.assertEqual(sr.judge(dict(build, stop=3), False, 2)[0], "unfinished")
+        self.assertEqual(sr.judge(dict(build, stop=None), False, 2)[0], "unfinished")
         # An output that nobody built in this set is no pass.
-        self.assertEqual(sr.judge(None, True, False)[0], "not run")
-        self.assertEqual(sr.judge(None, False, False)[0], "not run")
+        self.assertEqual(sr.judge(None, True, None)[0], "not run")
+        self.assertEqual(sr.judge(None, False, None)[0], "not run")
+        self.assertEqual(sr.judge(None, False, 2)[0], "not run")
 
     def test_clean(self):
         self.assertEqual(sr.clean("\x1b[1;31mred\x1b[0m\ta\r\nb\0c\x07\n"), "red\ta\nb?c?\n")

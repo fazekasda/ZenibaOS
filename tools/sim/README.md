@@ -839,13 +839,14 @@ E20). It starts only by hand, for a branch or tag:
 
 ```sh
 gh workflow run sim-repeat.yml --ref main -f jobs=1 -f sets=2    # a trial
-gh workflow run sim-repeat.yml --ref main -f jobs=15 -f sets=20  # 300 repeats
+gh workflow run sim-repeat.yml --ref main -f jobs=20 -f sets=15  # 300 repeats
 ```
 
 A set is each check whose name starts with `tufty2350-sim-`, once. The defaults
-are 5 jobs with 20 sets. The limits are 20 jobs and 30 sets, and 5 jobs run at a
-time. A second run waits for the first, and a third would cancel the waiting
-one. Each job builds the images itself, because no image may leave a runner.
+are 5 jobs with 15 sets, because a slow runner may not fit 20. The limits are 20
+jobs and 30 sets, and 5 jobs run at a time. A second run waits for the first,
+and a third would cancel the waiting one. Each job builds the images itself,
+because no image may leave a runner.
 
 [`ci/sim-repeat.py`](../../ci/sim-repeat.py) does the work:
 
@@ -857,14 +858,15 @@ one. Each job builds the images itself, because no image may leave a runner.
   output, so `nix flake check` and the CI groups do not see them.
 - **The checks of a set run at the same time**, in one `nix build` with the
   flags and Nix settings of the `images` job. The summary names the settings.
-  One thing differs: the images are ready before the first set, while the
-  `images` job may still build other images beside a check.
+  The load is close to that of the `images` job but not the same: no image
+  build, audit or report runs beside the checks, and all checks are ready at
+  once.
 - **A failure counts and is never repeated.** The other checks and sets go on,
   the log is kept, and the job ends red. GitHub's "re-run" of a job is refused.
   Start a new run instead.
 - **Time.** GitHub ends a job after 6 hours. The script starts no set that could
-  end later than 340 minutes after its own start. A set that takes over 45
-  minutes is stopped, and its open checks count as unfinished.
+  end later than 330 minutes after its own start. A set that takes over 45
+  minutes is stopped. The checks that still ran then count as unfinished.
 
 The summary of the run has passes, failures, the median and the slowest time of
 each check, and its limit if the whole check has one. Only the USB/IP check has,
@@ -873,7 +875,8 @@ builder. The summary lists every result that is not a pass with the end of its
 log, and says which jobs are missing, built no images or ran fewer sets. Any of
 these makes the run red. The artifacts `sim-repeat-N` hold `results.json` and
 the logs of the failures for 90 days. `ci/results.sh verify-text` refuses to
-upload anything else.
+upload anything else. It cannot recognise encoded content in text, so a check
+must not print any.
 
 Try it on your computer with a fast check. `--only` is a regular expression for
 the names:

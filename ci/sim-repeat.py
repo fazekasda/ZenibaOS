@@ -37,7 +37,7 @@ MAX_SETS = 30
 # A set takes 8 to 15 minutes on a GitHub runner. The limit only ends a hang.
 SET_MINUTES = 45
 # GitHub ends a job after 360 minutes. The rest is for Nix and the upload.
-RUN_MINUTES = 340
+RUN_MINUTES = 330
 
 # ci/results.sh refuses a directory over 2 MiB.
 LOG_BUDGET = 1536 * 1024
@@ -98,14 +98,15 @@ class Watch:
             self.errors.append(clean(event.get("msg", "")))
 
 
-def judge(build, valid, cut_off):
+def judge(build, valid, cut_at):
     """The outcome of one repeat. A pass needs both: Nix ran the builder during
-    this set, and the output exists."""
+    this set, and the output exists. cut_at is when the set was stopped, or None.
+    A builder that ended before that has failed, whatever ran beside it."""
     if build is None:
         return NOT_RUN, "the output existed already" if valid else "Nix never started it"
     if valid:
         return PASS, None
-    if cut_off:
+    if cut_at is not None and (build["stop"] is None or build["stop"] >= cut_at):
         return UNFINISHED, "still running after %d minutes, stopped by ci/sim-repeat.py" % SET_MINUTES
     return FAIL, None
 
@@ -162,11 +163,12 @@ def run_set(repeats):
     # Without substitutes, nothing but a run can make an output.
     command = ["nix", "build", "--no-link", "--keep-going", "--fallback", "--option", "substitute", "false",
                "--log-format", "internal-json"] + [d["drv"] + "^out" for d in repeats.values()]
-    watch, start, cut_off = Watch(), time.monotonic(), threading.Event()
+    watch, start, cut_at = Watch(), time.monotonic(), None
     process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace")
 
     def stop():
-        cut_off.set()
+        nonlocal cut_at
+        cut_at = time.monotonic()
         process.send_signal(signal.SIGINT)
         try:
             process.wait(60)
@@ -184,7 +186,7 @@ def run_set(repeats):
     checks, logs = {}, {}
     for name, d in repeats.items():
         build = None if name in already else watch.builds.get(d["drv"])
-        outcome, reason = judge(build, is_valid(d["out"]), cut_off.is_set())
+        outcome, reason = judge(build, is_valid(d["out"]), cut_at)
         checks[name] = result = {"outcome": outcome}
         if build:
             result["start"] = round(build["start"] - start, 1)
@@ -338,10 +340,15 @@ def add_up(directory, jobs, sets):
             problems.append("Job %d did not end properly: %s." % (job, status))
         if r.get("changed_files"):
             problems.append("Job %d ran with changed files." % job)
-    for key, what in (("commit", "commits"), ("run", "runs"), ("checks", "lists of checks")):
-        # A job that failed before it knew the checks is reported above.
-        values = {json.dumps(r[key], sort_keys=True) for r in found.values() if r[key]}
-        if len(values) > 1:
+    # A job may end before it knows its checks. It is reported above.
+    ran = {job: r for job, r in found.items() if r["sets"] or r["status"] not in ("images", "images failed", "no checks")}
+    for job, r in ran.items():
+        if not r["checks"]:
+            problems.append("Job %d has no list of checks." % job)
+        if any(set(s["checks"]) - set(r["checks"]) for s in r["sets"]):
+            problems.append("Job %d has results of checks that it does not list." % job)
+    for key, what, among in (("commit", "commits", found), ("run", "runs", found), ("checks", "lists of checks", ran)):
+        if len({json.dumps(r[key], sort_keys=True) for r in among.values()}) > 1:
             problems.append("The jobs had different %s." % what)
 
     names = sorted({name for r in found.values() for name in r["checks"]})
@@ -359,6 +366,10 @@ def add_up(directory, jobs, sets):
                     times[name].append(result["seconds"])
                 if result["outcome"] != PASS:
                     bad.append((name, job, s["set"], result))
+
+    for name in names:
+        if sum(counts[name].values()) != jobs * sets:
+            problems.append("`%s` has %d of %d results." % (name, sum(counts[name].values()), jobs * sets))
 
     total = sum(len(r["sets"]) for r in found.values())
     good = not problems and not bad
