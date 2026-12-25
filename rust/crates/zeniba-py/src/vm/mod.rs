@@ -10,6 +10,8 @@ mod call_tests;
 mod data;
 #[cfg(test)]
 mod data_tests;
+#[cfg(test)]
+mod exception_tests;
 mod frame;
 mod names;
 mod step;

@@ -9,3 +9,5 @@ crates/zeniba-board/src/flash/rom.rs	https://github.com/embassy-rs/embassy/blob/
 crates/zeniba-board/src/flash/rom.rs	https://github.com/raspberrypi/pico-sdk/blob/98a542c1a62fb549ffb5d66a3e5892b06276b670/src/rp2_common/hardware_flash/flash.c	98a542c1a62fb549ffb5d66a3e5892b06276b670	BSD-3-Clause
 crates/zeniba-py/src/vm/testing.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.h	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/call.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/exception.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objexcept.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/exception/text.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstrunicode.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
