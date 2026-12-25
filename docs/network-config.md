@@ -100,9 +100,9 @@ They raise:
 
 Every erase and program behind those steps is verified by the S02 flash service before it returns. When `save()` returns, the bytes are on flash: the fixtures read them through a second, independent FAT mount of the raw partition.
 
-FAT has no atomic replace. Two guarantees apply, and they differ.
+FAT has no atomic replace. What a stopped save leaves depends on where it stops.
 
-**Whole operations.** When every sector erase or program either completes or does not happen at all, the volume holds a complete record at every step. That covers a write the flash service refuses (`EBUSY`, `EIO`), a power cut between operations, and any number of failed or repeated `save()`, `select()` and `forget()` calls on the same mount before a reboot:
+**Between two sector writes.** When every sector write either completes or does not start, the volume holds a complete record at every step. That covers a sector write the flash service refuses before its erase, a power cut between two sector writes, and any number of such failed or repeated `save()`, `select()` and `forget()` calls on the same mount before a reboot:
 
 | Interrupted | Next boot reads |
 | --- | --- |
@@ -110,9 +110,27 @@ FAT has no atomic replace. Two guarantees apply, and they differ.
 | Between removing `wifi.json` and the rename | the complete `wifi.new`; the summary's `source` is `wifi.new` and its reason says so |
 | After the rename | the new `wifi.json` |
 
-The reader takes `wifi.new` only when `wifi.json` is absent, and the next save promotes it (step 2) before writing anything else. A save that raises has therefore left the old record or the new one.
+The reader takes `wifi.new` only when `wifi.json` is absent, and the next save promotes it (step 2) before writing anything else.
 
-**Torn sectors.** A sector erase or program cut half way is outside that guarantee. In a directory or FAT sector it damages the volume, as it would for any FAT write (S03). The boot then reports the public volume `corrupt` and offers recovery, and the private boot selection still loads. The fixtures show both cases separately.
+**Inside a sector write.** The badge replaces a 4 KiB sector with one erase and 16 page programs. After the erase the sector is empty until the programs have filled it. **Power lost in that time can cost every file on the public volume, not only the Wi-Fi record.** The erase does not have to be cut half way for this. It also happens when the erase completed and no program started. The private volume and the boot selection are not affected.
+
+The emulator's power cut test (task E14 of the [emulator plan](emulator-implementation-plan.md)) cut one save of the V1 candidate at each of its 119 erases and programs, in three ways each, and booted the result. It found (25 December 2026):
+
+| Sector that was being written | After the boot | Cuts out of 357 |
+| --- | --- | --- |
+| First sector of the root directory | The public volume is `corrupt` and the badge offers recovery. No file on it can be reached. | 28 |
+| First sector of the FAT, of which there is only one copy | The volume mounts and the launcher starts, so nothing offers recovery. The old or the new record loads. The six other files of the test could not be read, and in the cuts looked at, 1,300 to 2,700 of the 3,065 clusters were wrongly marked as used. | 8 |
+| Any sector, all other cuts | The old or the new record, and all other files | 321 |
+
+These are counts of cut positions, not a probability. An erase takes much longer than a program, and the emulator does not model that. No badge has been tested.
+
+The same gap opens without a power cut if the flash service gives up between the erase and the last program of a sector, with `EBUSY` or a failed verify ([flash service](storage.md#guarantees)). The save then raises. No test covers this case.
+
+If it happens:
+
+- Do not format at once when the files matter. With a damaged root directory, `fsck.vfat -a` on Linux brought back the contents of the files, without their names, from a copy of the emulated volume. That includes the saved networks with their keys. Reading the volume through USB disk mode for this was not tried.
+- Otherwise format the public volume in recovery, copy the files again and save the network again.
+- To avoid it, do not remove the power and do not press RESET while a save runs.
 
 ### A failed writer never writes again
 
@@ -311,7 +329,7 @@ The two networks are synthetic identities, `zeniba-synthetic-a` and `zeniba-synt
 - **Unreadable.** Two failed reads are retried. With the file's data blocks failing on every read, the state is `unreadable` and a save raises without writing. When the errors clear the record loads.
 - **Unavailable.** A corrupt public volume: `unavailable`, nothing written, `save()` raises `ENODEV`, the private selection loads.
 - **Refused writes.** The flash service refuses every operation from the k-th on, for each k. The save raises `EIO` or `EBUSY` until no operation is refused. After a reboot the old or the new network loads, and a retry succeeds.
-- **Power cut at every erase and program of a save.** Every cut save raises, and the reboot writes nothing. After a whole-operation cut the old or the new network loads. After a half-done (torn) sector write, recovery may be offered as well, with the private selection still loading. Where a record loads, the next save succeeds and survives another reboot.
+- **Power cut at every sector write of a save.** The fake flash replaces a sector in one step, so this fixture has no cut between the erase and the programs of a sector. The [emulator's test](#what-a-successful-save-means) has. Every cut save raises, and the reboot writes nothing. After a cut between sector writes the old or the new network loads. After a half-done (torn) sector write, recovery may be offered as well, with the private selection still loading. Where a record loads, the next save succeeds and survives another reboot.
 - **Only `wifi.new`.** The reader takes it with nothing written; the next save commits `wifi.json` and removes it.
 - **Failed and repeated operations starting from `wifi.new` alone.** `wifi.json` is absent and `wifi.new` holds the only record. For `save()`, `select()` and `forget()`, the service refuses every operation from the k-th on, for each k. The badge reboots, or first retries on the same mount with refusals from the j-th operation on, for each j, then reboots. After every reboot a complete record loads, the old or the new one. A call that returned is always the one that loads. A retry after the reboot completes. A power-cut sweep of a save from the same start separates whole cuts (old or new only) from half-done ones (old, new or recovery).
 
@@ -421,7 +439,7 @@ mutants: 15 of 15 fail their fixture
 
 SET03 ran the same check on 12 December 2026 on its branch from `main` at `6f9f523`. `wifi_storage` passed 483 checks, `wifi_boot` 24, `wifi_network` 55 with 9 server-log requests, `wifi_deferred_close` 10 and its control, `wifi_trial` 82, and 23 of 23 mutants failed their fixture. The P07 unit tests, 88 with the nine `SingleAttemptTests`, passed as well.
 
-A save is seven sector writes on the fake, each an erase and a program, or eight when it first promotes `wifi.new`. In every refusal sweep and every whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 of a plain save fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Half-done cuts that land on a directory or FAT sector leave a volume S03 reports `corrupt`: four of seven for a plain save, five of eight from `wifi.new` alone.
+A save is seven sector writes on the fake, each done in one step, or eight when it first promotes `wifi.new`. In every refusal sweep and every whole-operation cut sweep the outcome changes from the old record to the new one exactly once and is never anything else. Cuts 5 and 6 of a plain save fall after the old `wifi.json` was removed and before the rename completed; the reboot finds only `wifi.new` and reads it. Half-done cuts that land on a directory or FAT sector leave a volume S03 reports `corrupt`: four of seven for a plain save, five of eight from `wifi.new` alone.
 
 The network fixture's timeline in the same run, in milliseconds from fixture startup:
 
@@ -519,7 +537,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | The boot reader on the RP2350 port: frozen `zeniba_wifi`, the FAT read, its time | Host fixtures and audited image; not run |
 | CYW43 `disconnect()` followed at once by `connect()` to another network, and its status codes | Simulated; not run |
 | A save's flash stall during a live TLS transfer on core 0 and radio servicing during it | The save is seven sector writes on the fake; the stall on real NOR is not measured |
-| Power loss during a save on real NOR | Modelled as whole and half-done operations; not observed |
+| Power loss during a save on real NOR | Modelled as whole and half-done sector writes, and in the emulator at every erase and program; not observed |
 | A host OS writing `wifi.json` through S05's disk mode | Modelled by a second FAT mount of the raw partition |
 | The patched close on the RP2350 port, and a real finaliser or soft-reset sweep after a failed save | The patched FAT code on the pinned unix port and the audited linked instructions; not run |
 | SET03: `ipconfig(dhcp4=False)` then `dhcp4=True` after `disconnect()` clears the address and the next association gets a fresh lease | Read from the pinned `network_lwip.c` and lwIP's `dhcp_release_and_stop()`; simulated; not run |
@@ -528,7 +546,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 
 ## Limitations
 
-- FAT has no journal. A save cut in the middle of a sector write can corrupt the public volume, as any FAT write can (S03). The boot then offers recovery and the private settings survive. The whole-record guarantee holds only for whole sector operations.
+- FAT has no journal. A save cut inside a sector write can make every file on the public volume unreachable, as any FAT write can (S03). The private settings survive. The boot offers recovery only when it finds the volume `corrupt`, which is not always the case. The whole-record guarantee holds only [between two sector writes](#what-a-successful-save-means).
 - A failed FAT close is reported once and not retried, for every file in this image. Data that close could not write is lost, rather than written later through a stale mount.
 - The trust anchor is not part of the file. The service keeps the one `attach()` passes.
 - Keys are stored as plain text on a volume any host can read over USB. That matches stock Badgeware's `secrets.py`. S06 keeps them out of logs, summaries and error messages only.
