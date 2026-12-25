@@ -44,8 +44,9 @@ LOG_BUDGET = 1536 * 1024
 LOG_BYTES = 128 * 1024
 # GitHub refuses a step summary over 1 MiB.
 SUMMARY_BYTES = 1000 * 1000
-TAIL_BUDGET = 400 * 1000
 TAIL_BYTES = 3000
+# A shorter excerpt says nothing. Then the summary has none.
+TAIL_LEAST = 200
 TAIL_LINES = 15
 # Some checks print the badge's console after the reason.
 REASON = re.compile(r"\bFAIL|Error\b|\berror:")
@@ -307,6 +308,14 @@ def excerpt(text, limit):
     return head + tail_bytes("\n".join(lines[-TAIL_LINES:]), limit - len(head.encode()))
 
 
+def escaped(text, limit):
+    """An excerpt as HTML, within the limit after escaping."""
+    size = limit
+    while len(html.escape(excerpt(text, size)).encode()) > limit:
+        size = size * 3 // 4
+    return html.escape(excerpt(text, size))
+
+
 def table(rows):
     return ["| " + " | ".join(str(c) for c in row) + " |" for row in rows[:1] + [["---"] * len(rows[0])] + rows[1:]]
 
@@ -345,6 +354,8 @@ def add_up(directory, jobs, sets):
     for job, r in ran.items():
         if not r["checks"]:
             problems.append("Job %d has no list of checks." % job)
+        if sorted(s["set"] for s in r["sets"]) != list(range(1, len(r["sets"]) + 1)):
+            problems.append("Job %d does not have each set once." % job)
         if any(set(s["checks"]) - set(r["checks"]) for s in r["sets"]):
             problems.append("Job %d has results of checks that it does not list." % job)
     for key, what, among in (("commit", "commits", found), ("run", "runs", found), ("checks", "lists of checks", ran)):
@@ -399,18 +410,26 @@ def add_up(directory, jobs, sets):
                     if r else [job, "-", 0, "-", "missing"])
     lines += table(rows) + [""]
     if bad:
-        limit = min(TAIL_BYTES, TAIL_BUDGET // len(bad))
+        entries = ["`%s`, set %d, job %d: %s%s" % (
+            name, number, job, result["outcome"], " after %.0f s" % result["seconds"] if "seconds" in result else "")
+            for name, job, number, result in bad]
         lines += ["### Every result that is not a pass", ""]
-        for name, job, number, result in bad:
-            lines += ["`%s`, set %d, job %d: %s%s" % (
-                name, number, job, result["outcome"],
-                " after %.0f s" % result["seconds"] if "seconds" in result else ""), ""]
+        # Every entry is listed. The excerpts share what is left, or give way.
+        left = SUMMARY_BYTES - len("\n".join(lines + entries).encode()) - 200
+        limit = min(TAIL_BYTES, left // len(bad) - len("<pre></pre>\n\n\n"))
+        if limit < TAIL_LEAST:
+            lines += ["There are too many to show their logs here. The artifacts hold them.", ""]
+        for entry, (name, job, number, result) in zip(entries, bad):
+            if limit < TAIL_LEAST:
+                lines.append("- " + entry)
+                continue
+            lines += [entry, ""]
             try:
                 with open(os.path.join(where[job], result["log"])) as f:
-                    text = excerpt(f.read(), limit)
+                    text = escaped(f.read(), limit)
             except (KeyError, FileNotFoundError):
                 text = "no log"
-            lines += ["<pre>" + html.escape(text) + "</pre>", ""]
+            lines += ["<pre>" + text + "</pre>", ""]
     text = "\n".join(lines) + "\n"
     if len(text.encode()) > SUMMARY_BYTES:
         text = text.encode()[:SUMMARY_BYTES].decode("utf-8", "ignore") + "\n\n**Cut here. The artifacts hold the rest.**\n"

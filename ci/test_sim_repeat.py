@@ -163,6 +163,40 @@ class Total(unittest.TestCase):
         self.assertFalse(good)
         self.assertIn("Job 1 has results of checks that it does not list", text)
 
+    def test_each_set_counts_once(self):
+        self.add(result(1))
+        r = result(2)
+        r["sets"][1]["set"] = 1
+        self.add(r)
+        text, good = self.total()
+        self.assertFalse(good)
+        self.assertIn("Job 2 does not have each set once", text)
+
+    def test_every_failure_is_listed(self):
+        names = ["tufty2350-sim-workflow-netnative-%d" % i for i in range(8)]
+        log = "&" * 200 + "\n"
+        for job in range(1, 21):
+            sets = [{"set": n, "seconds": 2700.0, "checks": {
+                name: {"outcome": "unfinished", "seconds": 2700.0, "log": "logs/set%02d-%s.log" % (n, name)}
+                for name in names}} for n in range(1, 31)]
+            self.add(result(job, checks={name: {"limit": None} for name in names}, sets=0) | {"sets": sets},
+                     {"set%02d-%s.log" % (n, name): log * 20 for n in range(1, 31) for name in names})
+        text, good = self.total(jobs=20, sets=30)
+        self.assertFalse(good)
+        self.assertLess(len(text.encode()), 1 << 20)
+        self.assertNotIn("Cut here", text)
+        lines = set(text.splitlines())
+        for job in range(1, 21):
+            for n in range(1, 31):
+                for name in names:
+                    self.assertIn("- `%s`, set %d, job %d: unfinished after 2700 s" % (name, n, job), lines)
+
+    def test_excerpts_fit_after_escaping(self):
+        for limit in (200, 1000, 3000):
+            text = sr.escaped("FAIL: & < >\n" + "&\u00e9" * 5000 + "\n", limit)
+            self.assertLessEqual(len(text.encode()), limit)
+            self.assertIn("&amp;", text)
+
     def test_two_results_of_one_job(self):
         self.add(result(1))
         self.add(result(1), name="other")
@@ -222,6 +256,12 @@ class Run(unittest.TestCase):
 
     def test_clean(self):
         self.assertEqual(sr.clean("\x1b[1;31mred\x1b[0m\ta\r\nb\0c\x07\n"), "red\ta\nb?c?\n")
+
+    def test_time_is_left_for_the_guard_and_the_upload(self):
+        with open(os.path.join(HERE, "..", ".github", "workflows", "sim-repeat.yml")) as f:
+            self.assertIn("    timeout-minutes: %d\n" % 360, f.read())
+        last_start = sr.RUN_MINUTES - sr.SET_MINUTES
+        self.assertLessEqual(last_start + sr.SET_MINUTES + 30, 360)
 
     def test_plan(self):
         def plan(jobs, sets):
