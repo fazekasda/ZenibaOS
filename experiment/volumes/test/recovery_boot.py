@@ -12,6 +12,7 @@ from s03_harness import (
     MAIN, PRIVATE, PUBLIC, SECTOR, TAIL, VENDOR_FILES, boot, case, check, digest, digests, down,
     finish, make_legacy_private, make_vendor_fat, public_files, raw_files,
 )
+import _zeniba_flash as zf
 import rp2
 import zeniba_p08
 
@@ -81,6 +82,14 @@ check(digests() == d0, "corrupt: main.py and recovery wrote nothing")
 lines = b.rc.lines()
 check(any("corrupt" in l for l in lines) and any("picotool save" in l for l in lines),
       "corrupt: the report names the state and how to save the partition first (%r)" % (lines,))
+# picotool takes the file type from the name and refuses `.img`. A raw copy is
+# `.bin`. The range is the public partition, in the badge's address space.
+START = 0x10000000 + zf.STORAGE_OFFSET + PUBLIC[0]
+command = [l.split("`")[1].split() for l in lines if "`picotool save" in l]
+check(len(command) == 1 and command[0][:3] == ["picotool", "save", "-r"]
+      and [int(a, 16) for a in command[0][3:5]] == [START, START + PUBLIC[1]]
+      and len(command[0]) == 6 and command[0][5].endswith(".bin"),
+      "corrupt: the save command names the public partition and a .bin file (%r)" % (command,))
 
 # Anything but the phrase cancels and writes nothing.
 log = []

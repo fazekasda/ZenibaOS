@@ -142,7 +142,7 @@ let
       for t in public_mount selection_commit recovery_boot import_shadow; do
         grep -qx "ok   fixture $t" test-log
       done
-      test "$(grep -c '^ok   mutant ' test-log)" -eq 21
+      test "$(grep -c '^ok   mutant ' test-log)" -eq 22
       grep -qx 's03 host tests: ok' test-log
       runHook postBuild
     '';
