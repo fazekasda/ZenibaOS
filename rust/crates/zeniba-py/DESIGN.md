@@ -106,7 +106,7 @@ Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` 
 
 A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
 
-The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats, complex numbers or integers too large for a small integer are refused until RS12. Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats or complex numbers are refused until RS12. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
 
 ## What the loader leaves to the VM
 
@@ -200,11 +200,16 @@ Vm::print_exception(fuel)
 
 A small integer is in the value itself. A larger one is a block of kind `BigInt`: the magnitude in 32-bit digits, the lowest first and the highest not 0, and one flag for the sign. A number that fits 31 bits is never a block, so each number has one form. `int` has the operations on both forms. Its module documentation says which are simple and which are stepped.
 
-A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`.
+A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`. The steps of `Job`, `Parse` and `ToStr` take what they did off the budget that they are given, down to 0, so the caller can charge it.
 
-A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the result.
+A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the operands and the result.
 
-**Not connected yet (RS12d).** `ops` does not know the kind `BigInt`, and `dict::key` does not hash or compare it. These tables say what connects each operator and each error.
+**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `dict::key` does not hash or compare a `BigInt`. These tables say what connects each operator and each error.
+
+Two gaps are left:
+
+- A large integer inside an exception is not written out. `print` of the exception raises `NotImplementedError`, and the report of an uncaught one shows `...`. The report allocates nothing, and `to_str` needs blocks.
+- `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
 | Python | Function |
 | --- | --- |
@@ -213,6 +218,8 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 | `&` `\|` `^` `<<` `>>` | `and`, `or`, `xor`, `shl`, `shr` |
 | unary `-` `~`, `abs` | `neg`, `invert`, `abs` |
 | `<` `<=` `>` `>=`, `==`, truth, `hash` | `compare`, `eq`, `truth`, `hash` |
+| `int(text)`, `int(text, base)` of a `str` or `bytes` | `parse` |
+| `str`, `repr`, `hex`, `bin`, `oct`, the integer types of `%` and `format` | `to_str` |
 
 | `IntError` | Exception |
 | --- | --- |
