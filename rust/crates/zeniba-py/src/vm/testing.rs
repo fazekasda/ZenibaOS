@@ -152,6 +152,8 @@ pub(super) struct Func {
     pub(super) kwonly: u32,
     pub(super) defaults: u32,
     pub(super) cells: Vec<u8>,
+    /// The line table, as in the format. Empty puts every line at 1.
+    pub(super) lines: Vec<u8>,
     pub(super) code: Asm,
     pub(super) children: Vec<Func>,
 }
@@ -165,8 +167,9 @@ impl Func {
         for &param in &self.params {
             number(&mut info, param);
         }
-        sizes(&mut body, info.len(), self.cells.len());
+        sizes(&mut body, info.len() + self.lines.len(), self.cells.len());
         body.extend(&info);
+        body.extend(&self.lines);
         body.extend(&self.cells);
         body.extend(self.code.assemble());
         let children = u32::from(!self.children.is_empty());

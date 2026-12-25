@@ -319,6 +319,8 @@ impl Vm<'_> {
             self.state = super::State::Failed;
             return Ok(());
         }
+        // The only allocation of the step comes before anything changes.
+        self.add_traceback()?;
         let ip = self.frame()?.ip;
         // Handlers that run cannot catch what happens in their own body.
         while self.frame()?.handlers != 0 {

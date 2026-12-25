@@ -214,6 +214,11 @@ impl Code {
         self.listed_name(heap, n + 1)
     }
 
+    /// The length of the line information.
+    pub(crate) fn line_bytes(&self) -> usize {
+        self.cells.saturating_sub(self.lines) as usize
+    }
+
     /// The name of the source file.
     pub fn file(&self, heap: &Heap<'_>) -> Result<Value, Fault> {
         let names = context(heap, self.context)?.names;
