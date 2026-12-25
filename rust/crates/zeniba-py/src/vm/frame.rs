@@ -30,6 +30,14 @@ pub struct Frame {
     pub(super) n_state: u16,
     /// Operands on the stack.
     pub(super) sp: u16,
+    /// Active handlers.
+    pub(super) handlers: u16,
+    /// How far an instruction that calls with resume has got. 0 at every new
+    /// instruction.
+    pub(super) phase: u8,
+    /// What the caller's offset moves on when this frame returns. 0 for an
+    /// instruction that runs again.
+    pub(super) advance: u8,
 }
 
 impl Default for Frame {
@@ -48,6 +56,9 @@ impl Frame {
         ip: 0,
         n_state: 0,
         sp: 0,
+        handlers: 0,
+        phase: 0,
+        advance: 0,
     };
 
     pub(super) fn end(&self) -> usize {
@@ -90,9 +101,17 @@ impl Vm<'_> {
         self.slot(self.operand_slot(n)?)
     }
 
+    /// The operand `n` below the top one, which may be `NULL` but no marker.
+    pub(super) fn peek_value(&self, n: usize) -> Result<Value, Fault> {
+        match self.peek(n)? {
+            Value::MARKER => Err(Fault::Corrupt),
+            value => Ok(value),
+        }
+    }
+
     /// The operand `n` below the top one, where only a Python value will do.
     pub(super) fn operand(&self, n: usize) -> Result<Value, Fault> {
-        let value = self.peek(n)?;
+        let value = self.peek_value(n)?;
         if value.is_null() {
             Err(Fault::Corrupt)
         } else {
@@ -150,7 +169,8 @@ impl Vm<'_> {
         let start = usize::from(frame.sp).checked_sub(n).ok_or(Fault::Corrupt)?;
         let range = frame.base as usize + start..end;
         let values = self.stack.get(range.clone()).ok_or(Fault::Corrupt)?;
-        if values.iter().any(|value| value.is_null()) {
+        let refused = |value: &Value| value.is_null() || *value == Value::MARKER;
+        if values.iter().any(refused) {
             return Err(Fault::Corrupt);
         }
         Ok(range)

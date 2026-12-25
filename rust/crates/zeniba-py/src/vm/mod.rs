@@ -13,12 +13,16 @@ mod data_tests;
 #[cfg(test)]
 mod exception_tests;
 mod frame;
+#[cfg(test)]
+mod handler_tests;
 mod names;
 mod step;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
 mod tests;
+mod unwind;
+mod with;
 
 pub use frame::Frame;
 
@@ -191,16 +195,14 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// Gives a raised error its exception and passes it on. Until handlers
-    /// exist, that ends the program.
+    /// Gives a raised error its exception and passes that on by one frame.
     fn propagate(&mut self) -> Result<(), Fault> {
         self.fuel = self.fuel.saturating_sub(1);
         if let Some(error) = self.error {
             self.raised = exception::new_error(&mut self.heap, error)?;
             self.error = None;
         }
-        self.state = State::Failed;
-        Ok(())
+        self.unwind()
     }
 
     /// Acts on a step that did not finish. The step has changed nothing that

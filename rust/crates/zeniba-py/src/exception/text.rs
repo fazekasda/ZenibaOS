@@ -243,7 +243,6 @@ fn binary_name(op: BinaryOp) -> &'static [u8] {
 /// The task that adds what `NotImplementedError` misses.
 fn task(part: Later) -> &'static [u8] {
     match part {
-        Later::Rs11c => b"RS11c",
         Later::Rs11d => b"RS11d",
         Later::Rs12 => b"RS12",
         Later::Rs13 => b"RS13",

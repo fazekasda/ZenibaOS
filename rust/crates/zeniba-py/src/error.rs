@@ -7,8 +7,6 @@ use crate::{BinaryOp, UnaryOp, Value, object};
 /// A part of the plan that a program needs and that does not exist yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
-    /// Exceptions, handlers and `with`.
-    Rs11c,
     /// Generators and native frames.
     Rs11d,
     /// Text, bytes, large integers and floats.
@@ -141,13 +139,7 @@ pub(crate) struct Encoded {
     pub(crate) values: [Value; 2],
 }
 
-const LATER: [Later; 5] = [
-    Later::Rs11c,
-    Later::Rs11d,
-    Later::Rs12,
-    Later::Rs13,
-    Later::Rs32,
-];
+const LATER: [Later; 4] = [Later::Rs11d, Later::Rs12, Later::Rs13, Later::Rs32];
 const UNARY: [UnaryOp; 6] = [
     UnaryOp::Positive,
     UnaryOp::Negative,

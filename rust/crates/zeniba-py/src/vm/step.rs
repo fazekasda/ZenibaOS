@@ -8,7 +8,7 @@ use super::Vm;
 use crate::code::{self, Code};
 use crate::heap::Kind;
 use crate::opcode::{self, Arg, Instruction};
-use crate::{Error, Fault, Later, Value};
+use crate::{Error, Fault, Later, Value, exception};
 
 /// Where the frame goes after an instruction.
 pub(super) enum Flow {
@@ -29,11 +29,37 @@ impl Vm<'_> {
             .map_err(|_| Fault::Corrupt)?;
         let next = frame.ip + u32::from(instruction.len);
         match self.execute(&code, &instruction)? {
-            Flow::Next => self.frame_mut()?.ip = next,
-            Flow::Jump(target) => self.frame_mut()?.ip = target,
+            Flow::Next => self.move_to(next)?,
+            Flow::Jump(target) => self.move_to(target)?,
             Flow::Stay | Flow::Switched => {}
         }
         Ok(())
+    }
+
+    /// Goes to another instruction, which starts in its first phase.
+    fn move_to(&mut self, ip: u32) -> Result<(), Fault> {
+        let frame = self.frame_mut()?;
+        frame.ip = ip;
+        frame.phase = 0;
+        Ok(())
+    }
+
+    /// Raises an exception that exists already.
+    pub(super) fn throw(&mut self, exception: Value) -> Fault {
+        self.raised = exception;
+        Fault::Raise
+    }
+
+    /// `raise object`, as `mp_make_raise_obj` of `py/runtime.c`.
+    fn raise_object(&mut self, object: Value) -> Result<Flow, Fault> {
+        if exception::is_instance(&self.heap, object)? {
+            return Err(self.throw(object));
+        }
+        if exception::is_exception_type(object) {
+            let made = exception::new(&mut self.heap, object, Value::EMPTY_TUPLE)?;
+            return Err(self.throw(made));
+        }
+        Err(self.context().raise(Error::NotException))
     }
 
     fn execute(&mut self, code: &Code, instruction: &Instruction) -> Result<Flow, Fault> {
@@ -142,20 +168,36 @@ impl Vm<'_> {
             (opcode::JUMP, Arg::Jump(target)) => Ok(Flow::Jump(target)),
             (opcode::RETURN_VALUE, _) => self.return_value(),
 
+            (opcode::SETUP_EXCEPT | opcode::SETUP_FINALLY, Arg::Jump(target)) => {
+                let depth = usize::from(self.frame()?.sp);
+                let finally = op == opcode::SETUP_FINALLY;
+                self.push_handler(code.prelude.n_exc_stack, target, depth, finally)?;
+                Ok(Flow::Next)
+            }
+            (opcode::SETUP_WITH, Arg::Jump(target)) => {
+                self.setup_with(code.prelude.n_exc_stack, target)
+            }
+            (opcode::WITH_CLEANUP, _) => self.with_cleanup(),
+            (opcode::POP_EXCEPT_JUMP, Arg::Jump(target)) => self.pop_except_jump(target),
+            (opcode::END_FINALLY, _) => self.end_finally(),
+            (opcode::UNWIND_JUMP, Arg::Jump(target)) => self.unwind_jump(target, instruction.extra),
+
+            (opcode::RAISE_LAST, _) => match self.active_exception()? {
+                Some(exception) => Err(self.throw(exception)),
+                None => Err(self.context().raise(Error::NoActiveException)),
+            },
+            (opcode::RAISE_OBJ, _) => {
+                let object = self.operand(0)?;
+                self.raise_object(object)
+            }
+            (opcode::RAISE_FROM, _) => {
+                // The cause is ignored, as MicroPython does.
+                self.operand(0)?;
+                let object = self.operand(1)?;
+                self.raise_object(object)
+            }
+
             (opcode::YIELD_VALUE | opcode::YIELD_FROM, _) => self.later(Later::Rs11d),
-            (
-                opcode::SETUP_WITH
-                | opcode::SETUP_EXCEPT
-                | opcode::SETUP_FINALLY
-                | opcode::POP_EXCEPT_JUMP
-                | opcode::END_FINALLY
-                | opcode::WITH_CLEANUP
-                | opcode::UNWIND_JUMP
-                | opcode::RAISE_LAST
-                | opcode::RAISE_OBJ
-                | opcode::RAISE_FROM,
-                _,
-            ) => self.later(Later::Rs11c),
             (opcode::IMPORT_NAME | opcode::IMPORT_FROM | opcode::IMPORT_STAR, _) => {
                 self.later(Later::Rs32)
             }
@@ -215,16 +257,5 @@ impl Vm<'_> {
         } else {
             Err(Fault::Corrupt)
         }
-    }
-
-    fn return_value(&mut self) -> Result<Flow, Fault> {
-        let value = self.operand(0)?;
-        self.pop_frame()?;
-        if self.depth == 0 {
-            self.state = super::State::Finished;
-        } else {
-            self.push(value)?;
-        }
-        Ok(Flow::Switched)
     }
 }

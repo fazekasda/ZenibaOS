@@ -107,6 +107,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
         Class::Constant(Constant::False | Constant::True) => &types::BOOL,
         Class::Constant(Constant::Ellipsis | Constant::NotImplemented) => &types::ELLIPSIS,
         Class::Constant(Constant::EmptyTuple) => &types::TUPLE,
+        Class::Constant(Constant::Marker) => return Err(Fault::Corrupt),
         Class::Name(_) => &types::STR,
         Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
             Object::Type(_) => &types::TYPE,
