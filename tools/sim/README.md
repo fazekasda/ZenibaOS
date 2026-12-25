@@ -400,16 +400,24 @@ The emulator writes every flash erase and program to a file with `-flash-log FIL
 | `half` | The first half of the sector is erased, or the first half of the page is programmed |
 | `torn` | Each bit that the unit changes has its old or its new value, chosen by a generator with a fixed seed |
 
-The script writes that flash file and starts a new emulator on it, so the cut badge starts cold. Before it cuts anything, it replays each whole log onto the flash file from before the run and compares the result with the flash file that the emulator saved, byte for byte. A log that misses an operation fails there. It also checks that a boot writes nothing, so that every unit of a save run belongs to the save.
+The script writes that flash file and starts a new emulator on it, so the cut badge starts cold. Before it cuts anything, it replays each whole log onto the flash file from before the run and compares the result with the flash file that the emulator saved, byte for byte. That proves the end state only. A log that leaves out an operation which changes nothing, or lists the programs of a sector in another order, passes it. The patch's own Go test covers that the log keeps the order and the operations that change nothing. The script also checks that a boot writes nothing, so that every unit of a save run belongs to the save.
+
+Each sweep checks that a cut before unit 1 leaves the flash as it was before the save, and boots one more image after the last unit, which must give the new state. Where a cut badge shows the launcher, its screen must equal the screen of a boot without a cut, before the save or after it.
 
 | Scenario | What is cut | What must hold after each cut |
 | --- | --- | --- |
 | `first` | The first format of the private partition | Launcher. A new selection save survives a boot. If the private volume is not mounted, `zeniba_recovery.format_private()` gives one. |
 | `select` | A selection save | Launcher, the old or the new selection with source `saved`, and a new save survives a boot. Each sweep must give the old and the new one at least once. |
 | `erase` | A selection save that erases a sector | As `select` |
-| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen, the private partition is unchanged, and recovery can make the public volume usable again. The report counts old, new, neither and cuts that lost one of six other files. At least one cut must not give the new file. |
+| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen and the private partition is unchanged. After a cut that loses one of six other files, or leaves the volume unmounted, `zeniba_recovery.format_public()` gives a volume on which a new file survives a reset. The cuts must give the old file, the new one and an unmounted volume at least once each. |
 
-In CI the `wifi` scenario cuts only the sector erases. All its units take `--all-programs`, about twelve minutes on a 14-core laptop.
+The report counts the `wifi` cuts that left the old file, the new one or neither, and those that lost another file. It lists the free clusters of the public volume where they differ from a save without a cut.
+
+A cut in the FAT can leave the volume mounted with files gone or space marked as used. The badge then shows the launcher and offers no recovery. `format_public()` also works on a mounted volume, from the console.
+
+A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
+
+In CI the `wifi` scenario cuts every sector erase, and the first two and the last program of one rewrite of each sector (`SAMPLE` in the script), not in all three states. All units in all states take `--all-programs`, about twelve minutes on a 14-core laptop.
 
 ```sh
 nix run .#sim-powercut                                  # what CI runs
