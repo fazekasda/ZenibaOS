@@ -19,7 +19,7 @@ new emulator, so the cut badge starts cold.
 Scenarios: first (the first format of the private partition), select (a
 selection save), erase (a selection save that erases a sector), wifi (a save
 of wifi.json on the public volume). All units of the first three are cut, and
-the erases of the wifi save and a sample of its programs (SAMPLE);
+a named part of the wifi save (CI_ERASES and CI_PROGRAMS);
 --all-programs cuts all its units.
 """
 
@@ -41,14 +41,20 @@ import smoke
 SECTOR, PAGE = 4096, 256
 MAGIC = b"FLASHOP1"
 STATES = ("not-begun", "half", "torn")
-# The sample of the wifi save's programs that CI cuts, as (sector, rewrite):
-# the first two and the last program of the sector's nth rewrite, counted from
-# 1. The third rewrite of the root directory is the one in which the save
-# changes from the old file to the new one.
-SAMPLE = ((0x303000, 3), (0x301000, 1), (0x320000, 1))
+# What CI cuts of the wifi save, as (sector, rewrite, states): the nth rewrite
+# of the sector, counted from 1. One erase of each sector of the save, two of
+# the root directory, which is rewritten four times: the first rewrite leaves
+# the old file and the fourth the new one. 0x320000 holds file data only, and
+# its erase is not cut half done.
+CI_ERASES = ((0x303000, 1, ("not-begun", "half", "torn")), (0x303000, 4, ("not-begun", "half", "torn")),
+             (0x301000, 1, ("not-begun", "half", "torn")), (0x320000, 1, ("not-begun", "torn")))
+# The programs CI cuts: the first two and the last one of the rewrite. In the
+# third rewrite of the root directory the save changes from the old file to the
+# new one.
+CI_PROGRAMS = ((0x303000, 3), (0x301000, 1), (0x320000, 1))
 # The states of those three. "not-begun" of the first program is the sector
 # with its erase complete, which no cut of the erase gives.
-SAMPLE_STATES = (("not-begun", "torn"), ("half", "torn"), ("torn",))
+PROGRAM_STATES = (("not-begun", "torn"), ("half", "torn"), ("torn",))
 SEED = 14
 SCENARIOS = ("first", "select", "erase", "wifi")
 OLD, NEW, THIRD = "old-worker", "new-worker", "third-worker"
@@ -133,21 +139,25 @@ def cut_image(start, todo, n, state):
     return bytes(image)
 
 
-def sample(todo):
-    """The units of SAMPLE, counted from 1, as {unit: states}."""
-    found = {}
-    for sector, rewrite in SAMPLE:
-        erases = [n for n, u in enumerate(todo, 1) if u[0] and u[1] == sector]
+def ci_cuts(todo):
+    """What CI cuts of the wifi save, as {unit: states}, units from 1."""
+    def erase(sector, rewrite):
+        found = [n for n, u in enumerate(todo, 1) if u[0] and u[1] == sector]
+        if len(found) < rewrite:
+            raise Failed("the wifi save has no rewrite %d of sector 0x%06x" % (rewrite, sector))
+        return found[rewrite - 1]
+
+    cuts = {erase(sector, rewrite): states for sector, rewrite, states in CI_ERASES}
+    for sector, rewrite in CI_PROGRAMS:
+        n = erase(sector, rewrite) + 1
         programs = []
-        if len(erases) >= rewrite:
-            n = erases[rewrite - 1] + 1
-            while n <= len(todo) and not todo[n - 1][0] and sector <= todo[n - 1][1] < sector + SECTOR:
-                programs.append(n)
-                n += 1
+        while n <= len(todo) and not todo[n - 1][0] and sector <= todo[n - 1][1] < sector + SECTOR:
+            programs.append(n)
+            n += 1
         if len(programs) < 3:
-            raise Failed("the wifi save has no rewrite %d of sector 0x%06x with three programs" % (rewrite, sector))
-        found.update(zip(programs[:2] + programs[-1:], SAMPLE_STATES))
-    return found
+            raise Failed("rewrite %d of sector 0x%06x has no three programs" % (rewrite, sector))
+        cuts.update(zip(programs[:2] + programs[-1:], PROGRAM_STATES))
+    return dict(sorted(cuts.items()))
 
 
 # ---- the emulator ----
@@ -526,7 +536,7 @@ def main(argv=None):
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
     p.add_argument("--jobs", type=int, default=4, help="boots at the same time")
     p.add_argument("--scenario", action="append", choices=SCENARIOS, help="default: all")
-    p.add_argument("--all-programs", action="store_true", help="cut every program of the wifi save too, not only its erases and a sample")
+    p.add_argument("--all-programs", action="store_true", help="cut every unit of the wifi save, not only the part that CI cuts")
     p.add_argument("--at", type=int, help="boot one cut of one --scenario: the unit, from 1")
     p.add_argument("--state", choices=STATES, default="torn", help="with --at")
     p.add_argument("--fault", choices=("in-place", "ignore-state", "drop-op"),
@@ -552,11 +562,8 @@ def main(argv=None):
                 start, todo, extra = found[name]
                 chosen = {n: STATES for n in range(1, len(todo) + 1)}
                 if name == "wifi" and not a.all_programs:
-                    # The named part that CI runs: every erase of the save and
-                    # the programs of SAMPLE.
-                    chosen = {n: s for n, s in chosen.items() if todo[n - 1][0]}
-                    chosen.update(sample(todo))
-                    chosen = dict(sorted(chosen.items()))
+                    # The named part that CI runs.
+                    chosen = ci_cuts(todo)
                 waiting.append(sweep(pool, sim, name, start, todo, extra, chosen, a, layout))
             for finish in waiting:
                 text, bad = finish()

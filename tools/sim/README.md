@@ -417,7 +417,17 @@ A cut in the FAT can leave the volume mounted with files gone or space marked as
 
 A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
 
-In CI the `wifi` scenario cuts every sector erase, and the first two and the last program of one rewrite of each sector (`SAMPLE` in the script), not in all three states. All units in all states take `--all-programs`, about twelve minutes on a 14-core laptop.
+In CI the `wifi` scenario cuts a named part of the save (`CI_ERASES` and `CI_PROGRAMS` in the script). `--all-programs` cuts all units in all states, about twelve minutes on a 14-core laptop.
+
+The save rewrites the root directory sector 0x303000 four times, the FAT sector 0x301000 twice and the data sector 0x320000 once.
+
+| Sector | Erases that CI cuts | Programs that CI cuts |
+| --- | --- | --- |
+| 0x303000, root directory | Rewrite 1, which leaves the old file, and rewrite 4, which leaves the new one. All states. | Rewrite 3, in which the save changes from old to new |
+| 0x301000, FAT | Rewrite 1. All states. | Rewrite 1 |
+| 0x320000, file data | Rewrite 1. Not `half`. | Rewrite 1 |
+
+Of those programs CI cuts the first (`not-begun`, `torn`), the second (`half`, `torn`) and the last (`torn`).
 
 ```sh
 nix run .#sim-powercut                                  # what CI runs
