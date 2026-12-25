@@ -269,11 +269,16 @@ def disk_tests():
         wait_console(READY, ready + 1)
         titles = {name: title_of(screens[name]) for name in ("launcher", "recovery")}
         end = time.monotonic() + 300
+        path = os.path.join(work, "state", "screen.png")
+        picture, since = None, 0.0
         while True:
-            path = os.path.join(work, "state", "screen.png")
-            picture = smoke.read_png(path)
+            # The same picture for 3 s, so that none is taken while the badge
+            # still draws it: UP must bring this one back.
+            last, picture = picture, smoke.read_png(path)
+            if picture != last:
+                since = time.monotonic()
             found = [name for name, title in titles.items() if title_of(picture) == title]
-            if found:
+            if found and time.monotonic() - since >= 3:
                 break
             assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
             assert time.monotonic() < end, "no launcher and no recovery screen after RESET"
