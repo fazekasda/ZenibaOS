@@ -23,8 +23,9 @@ impl Vm<'_> {
     /// nothing waits for the operation, or when [`Vm::raise`] has ended the
     /// wait.
     ///
-    /// The host does not use a number again before its operation has finished
-    /// or been cancelled.
+    /// A number is free again only after its result has been given to
+    /// `deliver`, or after the operation has been cancelled and no result of it
+    /// can come any more.
     pub fn deliver(&mut self, operation: u32, value: Value) -> bool {
         if !is_immediate(value) {
             return false;
