@@ -56,6 +56,19 @@ let
     };
   screens = shellScreens "sim-smoke-screens" ./smoke_screens.py apps;
 
+  # Task E13b. The walks of workflow.py, drawn by the same shell.
+  workflowApps = pkgs.linkFarm "sim-workflow-apps" {
+    clock = ../../apps/clock;
+    minutely = ../../apps/minutely;
+  };
+  workflowScreens =
+    shellScreens "sim-workflow-screens"
+      (pkgs.concatText "workflow-screens.py" [
+        ./workflow_walks.py
+        ./workflow_screens.py
+      ])
+      workflowApps;
+
   # The CTF image's flash holds the two apps as they go on the badge's drive,
   # and its screens come from those files and the shell of that image.
   ctfDrive = import ../../experiment/ctf/drive.nix { inherit pkgs; };
@@ -161,6 +174,8 @@ let
     root = ../..;
     fileset = lib.fileset.unions [
       ./smoke.py
+      ./workflow.py
+      ./workflow_walks.py
       ./mkflash.py
       ../../experiment/storage/layout.py
     ];
@@ -202,9 +217,36 @@ let
     dosfstools
     mtools
   ];
+
+  workflowArguments = [
+    "--emulator"
+    (lib.getExe emulator)
+    "--board"
+    "${./tufty.yaml}"
+    "--uf2"
+    "${images.v1-candidate}/zenibaos-v1-candidate.uf2"
+    "--apps"
+    "${workflowApps}"
+    "--layout"
+    "${../../firmware/storage/zeniba_layout.h}"
+    "--screens"
+    "${workflowScreens}"
+    "--reproduce"
+    "nix run .#sim-workflow -- --keep /tmp/sim-workflow"
+  ];
 in
 {
   inherit screens ctfScreens shellScreens;
+
+  workflowApp = pkgs.writeShellApplication {
+    name = "sim-workflow";
+    runtimeInputs = tools;
+    text = ''
+      export PYTHONDONTWRITEBYTECODE=1
+      exec python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
+        --sandbox ${lib.getExe pkgs.bubblewrap} "$@"
+    '';
+  };
 
   checks = lib.mapAttrs' (
     name: image:
@@ -223,7 +265,20 @@ in
           } --keep "$TMPDIR/run" --report "$out"
         ''
     )
-  ) images;
+  ) images
+  // {
+    tufty2350-sim-workflow-v1-candidate =
+      pkgs.runCommand "check-tufty2350-sim-workflow-v1-candidate"
+        {
+          nativeBuildInputs = tools;
+          PYTHONDONTWRITEBYTECODE = 1;
+        }
+        ''
+          mkdir "$out"
+          python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
+            --keep "$TMPDIR/run" --report "$out"
+        '';
+  };
 
   # The same runs outside the build, so that the flash file and the pictures
   # can be kept and looked at.

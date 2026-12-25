@@ -202,6 +202,8 @@ Done when the unmodified image does each step marked as a new test, and H5.11 wi
 
 An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
 
+**E13b result, 25 December 2026.** `tufty2350-sim-workflow-v1-candidate` does [the steps](../tools/sim/README.md#recovery-and-the-wearers-workflow) with the unmodified V1 candidate, and all of them hold. Fewer than three presses of B wrote nothing to the flash file, and three formatted the settings volume and left the public partition as it was. Boot apps saved clock and Minutely, and the next boots started both. Processes stopped the worker and left the clock held, and Files deleted its package, once with the worker stopped and once with it running. C held at reset started nothing. A clock cut in half failed with `AttributeError` and returned to the launcher, and the repaired one showed a moving time. No firmware fault was found. No step was left out. H4.06 has no emulator test, as planned. The hardware plan named console lines for H5.02, H5.06 and H5.07 that these steps do not print, and those three cells now name the lines that the firmware prints. The main limits: there is no network, so the silence after a stop is not shown; there is no real panel, stock LittleFS volume or copy over USB; and no stop or delete time is measured. On an i7-12700H the check took 98 s, one run, with two emulators at a time. On GitHub's runner it took 179 s at commit `e1c34042`, in an images job of 20 min 19 s, where the V1 candidate's smoke check beside it took 244 s.
+
 ## Order
 
 | Task | Starts after |

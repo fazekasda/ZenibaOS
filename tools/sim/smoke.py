@@ -175,8 +175,10 @@ def hex888(c):
 
 
 class Script:
-    def __init__(self, run, screens, keep):
+    def __init__(self, run, screens, keep, console_limit=None, pixel_limit=None):
         self.run, self.screens, self.keep = run, screens, keep
+        self.console_limit = console_limit or LIMITS.get(run, CONSOLE_LIMIT)
+        self.pixel_limit = pixel_limit or LIMITS.get(run, PIXEL_LIMIT)
         self.steps, self.shots, self.at = [], [], []
         self.last = [0] * (WIDTH * HEIGHT)
 
@@ -185,7 +187,7 @@ class Script:
         self.at.append(waiting_for)
 
     def console(self, text):
-        self.add("wait_console", {"text": text, "timeout": LIMITS.get(self.run, CONSOLE_LIMIT)})
+        self.add("wait_console", {"text": text, "timeout": self.console_limit})
 
     def screen(self, name):
         picture = self.screens[name]
@@ -194,7 +196,7 @@ class Script:
         stable = [c if all(f[i] == c for f in frames) else self.last[i] for i, c in enumerate(picture)]
         for x, y, c in wait_points(self.last, stable):
             self.add("wait_pixel", {"x": x, "y": y, "color": hex888(c), "tolerance": 0,
-                                    "timeout": LIMITS.get(self.run, PIXEL_LIMIT)}, name)
+                                    "timeout": self.pixel_limit}, name)
         self.add("wait", SETTLE, name)
         path = os.path.join(self.keep, "%s-%d-%s.png" % (self.run, len(self.shots), name))
         self.add("screenshot", path, name)
@@ -393,9 +395,11 @@ def sandbox(bwrap, keep):
             "/nix/store", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", keep, keep]
 
 
-def emulate(a, run, flash, screens, keep):
-    """One run. Returns (failure texts, log, wall seconds, virtual seconds)."""
-    s = build_script(run, screens, keep)
+def play(a, s, flash, latency, seconds, boots=1):
+    """Runs the Script s on the flash file. Returns (failure texts, log, wall
+    seconds, virtual seconds): the exit code, the number of boots and the
+    screens are checked here, what the console must say by the caller."""
+    run, screens, keep = s.run, s.screens, s.keep
     board = os.path.join(keep, run + ".yaml")
     last = os.path.join(keep, run + "-final.png")
     summary = os.path.join(keep, run + ".json")
@@ -407,7 +411,6 @@ def emulate(a, run, flash, screens, keep):
             os.remove(path)
     with open(a.board) as f:
         text = f.read().rstrip("\n")
-    latency = a.pair_latency if run == "pair-boot" else 0 if run in ("save", "pair-save") else a.psram_latency
     if latency:
         plain = "psram: { size_mb: 8, cs: 8 }"
         if plain not in text:
@@ -417,7 +420,7 @@ def emulate(a, run, flash, screens, keep):
         # JSON is YAML. The scenario belongs to the last board in the file.
         f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "smoke", "steps": s.steps}])))
     command = sandbox(a.sandbox, keep) + [a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "smoke",
-               "-seconds", str(RUN_SECONDS[run]), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
+               "-seconds", str(seconds), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
                "-summary-file", summary, "-wall-timeout", "600s", "-log-format", "text"]
     start = time.monotonic()
     # No stdin: through an inherited one the emulator could use the terminal.
@@ -430,7 +433,6 @@ def emulate(a, run, flash, screens, keep):
             figures = json.load(f)
     virtual = figures["cycles"] / CLOCK_HZ if "cycles" in figures else None
     failures = []
-    boots = BOOTS.get(run, 1)
     if figures.get("boots") != boots:
         failures.append("the badge booted %s times in this run, expected %s"
                         % (figures.get("boots", "an unknown number of"), "once" if boots == 1 else boots))
@@ -451,7 +453,16 @@ def emulate(a, run, flash, screens, keep):
     if stopped_at is not None:
         # The wait for this screen gave up: show what was there instead.
         failures.append(compare(stopped_at, screens, last))
-    if not p.returncode:
+    return [f for f in failures if f], log, wall, virtual
+
+
+def emulate(a, run, flash, screens, keep):
+    """One run of the smoke check. Returns what play() does."""
+    s = build_script(run, screens, keep)
+    latency = a.pair_latency if run == "pair-boot" else 0 if run in ("save", "pair-save") else a.psram_latency
+    failures, log, wall, virtual = play(a, s, flash, latency, RUN_SECONDS[run], BOOTS.get(run, 1))
+    exit_ok = not any(f.startswith("the emulator exited") for f in failures)
+    if exit_ok:
         failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
     listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}
     attached = set(re.findall(r"^ZenibaOS: extension (\S+) attached", log, re.M))
