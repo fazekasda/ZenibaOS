@@ -1,23 +1,29 @@
-//! The badge image. It sets the clock, finds the PSRAM, starts the serial log
+//! The badge image. It protects memory, sets the clock, finds the PSRAM, starts the serial log
 //! and core 1, draws a test picture and logs the buttons.
 
 #![no_std]
 #![no_main]
 
+use core::hint::black_box;
 use core::panic::PanicInfo;
 
-use cortex_m_rt::{ExceptionFrame, exception};
 use embassy_executor::Spawner;
 use embassy_rp::binary_info::{self, EntryAddr};
 use embassy_time::Timer;
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
 use zeniba_board::panel::{self, Panel};
-use zeniba_board::{clock, core1, log, psram, reset};
+use zeniba_board::{clock, core1, fault, log, psram};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
 const PSRAM_EXERCISE: bool = false;
+
+/// A failure to plant for a badge run, or `None`. Each must restart the badge and
+/// show its record in the log of the next start.
+const PLANT: Option<Plant> = None;
+/// Plants it on core 1 instead of core 0.
+const PLANT_ON_CORE1: bool = false;
 
 /// Rows drawn at a time.
 const STRIP_ROWS: usize = 40;
@@ -40,11 +46,17 @@ static PICOTOOL_ENTRIES: [EntryAddr; 3] = [
     entry = "cortex_m_rt::entry"
 )]
 async fn main(spawner: Spawner) {
+    // Core 1 does the same before its first task, see `core1::start`.
+    fault::init();
     let p = clock::init();
     // Before core 1 starts, see `psram::init`.
     let memory = psram::init(p.QMI_CS1, p.PIN_8, &p.CORE1);
+    let crash = fault::take(&p.CORE1);
 
     log::start(spawner, p.USB);
+    if let Some(crash) = crash {
+        report(&crash);
+    }
     let memory = match memory {
         Ok(memory) => {
             log!("psram: {} bytes", memory.len());
@@ -88,6 +100,10 @@ async fn main(spawner: Spawner) {
         log!("panel: a strip does not fit");
     }
 
+    if !PLANT_ON_CORE1 && let Some(failure) = PLANT {
+        plant(failure).await;
+    }
+
     let buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
     let mut last = buttons.read();
     loop {
@@ -129,6 +145,9 @@ async fn draw(panel: &mut Panel, strip: &mut [u16]) -> Result<(), panel::BadArea
 #[embassy_executor::task]
 async fn core1_task(memory: Option<&'static mut [u8]>) {
     log!("core 1: started");
+    if PLANT_ON_CORE1 && let Some(failure) = PLANT {
+        plant(failure).await;
+    }
     if PSRAM_EXERCISE && let Some(memory) = memory {
         log!("psram: {} wrong words", pattern(memory));
     }
@@ -154,22 +173,84 @@ fn pattern(memory: &mut [u8]) -> usize {
         .count()
 }
 
-// RS20 replaces these three with a panic record and a fault page. cortex-m-rt's
-// own fault handlers loop, which would leave one core stuck for good.
+/// Two lines, because one line of the log is short.
+fn report(crash: &fault::Record) {
+    log!(
+        "crash {}: {:?} core {} after {} ms, pc {:08x} lr {:08x}",
+        crash.sequence,
+        crash.reason,
+        crash.core,
+        crash.uptime_ms,
+        crash.pc,
+        crash.lr,
+    );
+    log!(
+        "  exc {} cfsr {:08x} hfsr {:08x} at {:08x} line {} {}",
+        crash.exception,
+        crash.cfsr,
+        crash.hfsr,
+        crash.address,
+        crash.line,
+        crash.text.as_str(),
+    );
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code, reason = "PLANT names one of them for a badge run")]
+enum Plant {
+    /// Recursion without an end.
+    Overflow,
+    Panic,
+    /// A write to code in flash.
+    WriteFlash,
+    /// A write to code in SRAM.
+    WriteRam,
+    /// A call into data in SRAM.
+    RunData,
+}
+
+/// Fails on purpose, five seconds in, so that the log can be read before.
+async fn plant(failure: Plant) {
+    Timer::after_secs(5).await;
+    log!("planting a failure");
+    match failure {
+        Plant::Overflow => {
+            black_box(recurse(0));
+        }
+        #[allow(clippy::panic, reason = "the failure that is planted")]
+        Plant::Panic => panic!("planted"),
+        Plant::WriteFlash => {
+            let code = report as *const () as usize & !1;
+            // SAFETY: not sound, on purpose. The MPU stops the write.
+            unsafe { (code as *mut u16).write_volatile(0) };
+        }
+        Plant::WriteRam => {
+            unsafe extern "C" {
+                static mut __sramfunc: u16;
+            }
+            // SAFETY: as above.
+            unsafe { (&raw mut __sramfunc).write_volatile(0) };
+        }
+        Plant::RunData => {
+            // `bx lr`, which would return at once if data could run.
+            static CODE: [u16; 2] = [0x4770, 0x4770];
+            let address = black_box(&CODE).as_ptr() as usize | 1;
+            // SAFETY: as above.
+            let code = unsafe { core::mem::transmute::<usize, extern "C" fn()>(address) };
+            code();
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(unconditional_recursion, reason = "the failure that is planted")]
+fn recurse(depth: u32) -> u32 {
+    let frame = black_box([depth; 32]);
+    // Use the frame after the call, or the call could reuse it.
+    recurse(depth.wrapping_add(1)).wrapping_add(frame.iter().sum())
+}
+
 #[panic_handler]
-fn panic(_info: &PanicInfo<'_>) -> ! {
-    reset::chip()
-}
-
-// SAFETY: it does not return and uses nothing of the interrupted code.
-#[exception]
-unsafe fn HardFault(_frame: &ExceptionFrame) -> ! {
-    reset::chip()
-}
-
-/// Every other exception or interrupt that nothing handles.
-// SAFETY: as for `HardFault`.
-#[exception]
-unsafe fn DefaultHandler(_number: i16) -> ! {
-    reset::chip()
+fn panic(info: &PanicInfo<'_>) -> ! {
+    fault::panic(info)
 }
