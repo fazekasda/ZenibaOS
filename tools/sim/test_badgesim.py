@@ -2,10 +2,13 @@
 """Tests of badgesim.py, with a small script in place of the emulator and no
 sandbox. Needs mkfs.fat and mtools on PATH."""
 
+import argparse
 import contextlib
 import io
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -31,13 +34,38 @@ def stop(*_):
     with open(value("-flash"), "r+b") as f:
         f.seek(-1, os.SEEK_END)
         f.write(b"\\x42")
-    print("flash saved", flush=True)
-    sys.exit(7 if mode == "fail" else 0)
+    # Not print: the signal can arrive inside one, which is not reentrant.
+    os.write(1, b"flash saved\\n")
+    sys.exit({"fail": 7, "protocol": 8}.get(mode, 0))
 signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "stuck" else stop)
 with open(value("-lcd-png"), "wb") as f:
     f.write(b"picture")
 print("console: up", flush=True)
-if mode == "flood":
+if mode == "window":
+    # Waits for the window to go, then goes on for a while.
+    import socket
+    panel = socket.socket(fileno=int(value("-panel-fd")))
+    panel.settimeout(20)  # a host end kept open fails the test, not hangs it
+    while panel.recv(100):
+        pass
+    print("panel closed", flush=True)
+    time.sleep(2)
+    print("still running", flush=True)
+    os.kill(os.getppid(), signal.SIGTERM)
+elif mode == "garbage":
+    # What usbip.py cannot take: it closes the socket, and the emulator ends.
+    import socket
+    usb = socket.socket(fileno=int(value("-usb-host-fd")))
+    usb.settimeout(20)
+    usb.sendall(b"\\x02\\x00\\x00\\x00Z\\x01")
+    while usb.recv(100):
+        pass
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    with open(value("-flash"), "r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        f.write(b"\\x42")
+    sys.exit(0)
+elif mode == "flood":
     # Far more than a pipe holds.
     for _ in range(4000):
         print("x" * 99)
@@ -64,6 +92,19 @@ if info is not None:
     os.write(info, json.dumps({"child-pid": os.getpid()}).encode())
     os.close(info)
 os.execv(args[0], args)
+"""
+
+
+# Stands in for the Python that runs window.py.
+FAKE_WINDOW = """#!%s
+import os, sys, time
+# The emulator listens for its stop signal once it has drawn a picture.
+while not os.path.exists(os.environ["WINDOW_WAITS_FOR"]):
+    time.sleep(0.01)
+with open(os.environ["WINDOW_LOG"], "w") as f:
+    f.write(repr((sys.argv[1:], os.getpid() == os.getsid(0))))
+os.fstat(int(sys.argv[sys.argv.index("--fd") + 1]))
+sys.exit(int(os.environ["WINDOW_CODE"]))
 """
 
 
@@ -470,6 +511,152 @@ class Runs(Sim):
         code, text = self.run_sim()
         self.assertEqual(code, 0, text)
         self.assertEqual(self.read(victim), b"precious")
+
+
+class UsbOverIp(Sim):
+    def setUp(self):
+        Sim.setUp(self)
+        self.fake = self.write("fake", (FAKE % sys.executable).encode())
+        os.chmod(self.fake, 0o755)
+
+    arguments = Runs.arguments
+    run_sim = Runs.run_sim
+
+    def test_the_port(self):
+        parse = badgesim.parser().parse_args
+        self.assertIsNone(parse([]).usbip)
+        self.assertEqual(parse(["--usbip"]).usbip, 3240)
+        self.assertEqual(parse(["--usbip", "0", "--fresh"]).usbip, 0)
+
+    def test_a_usb_ip_server_in_place_of_the_pseudo_terminal(self):
+        started = []
+        popen = subprocess.Popen
+
+        def record(command, *args, **kwargs):
+            started.append((command, kwargs))
+            return popen(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", record):
+            code, text = self.run_sim("--usbip", "0")
+        self.assertEqual(code, 0, text)
+        command, kwargs = started[-1]
+        self.assertIn("-usb-host-fd", command)
+        self.assertNotIn("-usb-serial-fd", command)
+        self.assertIn(int(command[command.index("-usb-host-fd") + 1]), kwargs["pass_fds"])
+        port = int(re.search(r"USB over IP: 127\.0\.0\.1:(\d+), bus id 1-1", text).group(1))
+        self.assertIn("usbip --tcp-port %d attach -r 10.0.2.2 -b 1-1" % port, text)
+        self.assertNotIn("-r 127.0.0.1", text)
+        self.assertIn("usbip: listening on 127.0.0.1:%d" % port, text)
+        self.assertNotIn("USB serial:", text)
+        self.assertFalse(os.path.lexists(os.path.realpath(self.state) + ".usb"))
+        self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_server_that_fails_is_reported(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "garbage"}):
+            code, text = self.run_sim("--usbip", "0")
+        self.assertEqual(code, 1, text)
+        self.assertIn("the USB/IP server failed", text)
+        self.assertIn("state saved", text)
+        self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_broken_protocol_is_named(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "protocol"}):
+            code, text = self.run_sim("--usbip", "0")
+        self.assertEqual(code, 1, text)
+        self.assertIn("ended with code 8: the USB/IP server broke the protocol of the USB socket", text)
+
+    def test_beside_the_window(self):
+        window = self.write("window-python", (FAKE_WINDOW % sys.executable).encode())
+        os.chmod(window, 0o755)
+        env = {"DISPLAY": ":77", "FAKE_MODE": "window", "WINDOW_CODE": "10", "WINDOW_LOG": os.path.join(self.dir, "w"),
+               "WINDOW_WAITS_FOR": os.path.join(self.state, "screen.png")}
+        started = []
+        popen = subprocess.Popen
+
+        def record(command, *args, **kwargs):
+            started.append(command)
+            return popen(command, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(subprocess, "Popen", record):
+            code, text = self.run_sim("--usbip", "0", "--window-python", window)
+        self.assertEqual(code, 0, text)
+        emulator, shown = [c for c in started if c[0] in (self.fake, window)]
+        self.assertIn("-usb-host-fd", emulator)
+        self.assertIn("-panel-fd", emulator)
+        self.assertEqual(shown[0], window)
+        self.assertIn("state saved", text)
+
+    def test_a_port_that_is_taken(self):
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            code, text = self.run_sim("--usbip", str(taken.getsockname()[1]))
+        self.assertEqual(code, 1, text)
+        self.assertIn("--usbip: cannot listen on 127.0.0.1:", text)
+
+
+class Windows(Runs):
+    def setUp(self):
+        super().setUp()
+        self.window = self.write("window-python", (FAKE_WINDOW % sys.executable).encode())
+        os.chmod(self.window, 0o755)
+        self.log = os.path.join(self.dir, "window.log")
+
+    def run_window(self, code, *extra, display="DISPLAY", window=None, mode="window"):
+        env = {"FAKE_MODE": mode, "WINDOW_CODE": str(code), "WINDOW_LOG": self.log,
+               "WINDOW_WAITS_FOR": os.path.join(self.state, "screen.png")}
+        env.update({"DISPLAY": "", "WAYLAND_DISPLAY": ""})
+        if display:
+            env[display] = ":77"
+        with mock.patch.dict(os.environ, env):
+            return self.run_sim("--window-python", window or self.window, *extra)
+
+    def test_closing_the_window_saves_and_ends_the_badge(self):
+        code, text = self.run_window(10)
+        self.assertEqual(code, 0, text)
+        self.assertIn("state saved", text)
+        self.assertNotIn("still running", text)
+        self.assertEqual(self.flash()[-1], 0x42)
+        with open(self.log) as f:
+            args, own_session = eval(f.read())
+        self.assertEqual(os.path.basename(args[0]), "window.py")
+        self.assertEqual(args[-2:], ["--title", "ZenibaOS sim - " + os.path.basename(self.image)])
+        self.assertTrue(own_session)
+
+    def test_a_failed_window_leaves_the_badge_running(self):
+        for code_of_window in (1, 3):
+            code, text = self.run_window(code_of_window)
+            self.assertEqual(code, 0, text)
+            self.assertIn("the window failed (code %d)" % code_of_window, text)
+            self.assertEqual(text.count("the window failed"), 1)
+            self.assertIn("still running", text)
+            self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_window_that_does_not_exit_is_killed(self):
+        shown = badgesim.Window(argparse.Namespace(window=None), self.fail)
+        shown.process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(shown.process.kill)
+        with mock.patch.object(badgesim.Window, "WAIT", 0.1):
+            shown.close()
+        self.assertEqual(shown.process.returncode, -signal.SIGKILL)
+
+    def test_a_window_that_cannot_start(self):
+        code, text = self.run_window(0, window=os.path.join(self.dir, "none"))
+        self.assertEqual(code, 0, text)
+        self.assertIn("no window", text)
+        self.assertIn("still running", text)
+
+    def test_wayland_alone_is_a_display(self):
+        code, text = self.run_window(10, display="WAYLAND_DISPLAY")
+        self.assertEqual(code, 0, text)
+        self.assertTrue(os.path.exists(self.log))
+
+    def test_no_window_without_a_display_or_with_the_option(self):
+        for extra, display in ((("--no-window",), "DISPLAY"), ((), None)):
+            code, text = self.run_window(10, *extra, display=display, mode="")
+            self.assertEqual(code, 0, text)
+            self.assertNotIn("close the window", text)
+            self.assertFalse(os.path.exists(self.log))
 
 
 if __name__ == "__main__":

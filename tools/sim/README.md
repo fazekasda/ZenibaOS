@@ -51,13 +51,15 @@ virtual time.
 nix run .#sim
 ```
 
-This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C. You need
+This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C, or until you
+close its window. You need
 Nix, with the `nix-command` and `flakes` features enabled, and a Linux user
 namespace. Nothing else. The first run builds the image
 and the emulator, which takes long. The badge's console appears in the
-terminal. There is no window yet (task E08): open `screen.png` in the state
-folder, whose path the command prints. It is rewritten up to once a second.
-The buttons cannot be pressed yet. The Python prompt and files are reached over
+terminal. With a display (`WAYLAND_DISPLAY` or `DISPLAY`) a [window](#the-window)
+shows the screen and takes the keys. Without one, open `screen.png` in the
+state folder, whose path the command prints. It is rewritten up to once a
+second, also beside the window. The Python prompt and files are reached over
 [USB serial](#usb-serial).
 
 ```bash
@@ -66,6 +68,8 @@ nix run .#sim -- --image my.uf2        # any UF2 of this flash layout
 nix run .#sim -- --apps ./myapps       # apps folder for a new public volume
 nix run .#sim -- --state ~/badge2      # another badge
 nix run .#sim -- --fresh               # new flash file; the badge's data is lost
+nix run .#sim -- --no-window           # as without a display
+nix run .#sim -- --usbip               # offer the USB device to a Linux VM
 ```
 
 - **State.** The default folder is `~/.local/state/zenibaos-sim/IMAGE`, under
@@ -73,8 +77,8 @@ nix run .#sim -- --fresh               # new flash file; the badge's data is los
   `screen.png`, `console.log` (the last run) and `state.json`. It contains the
   firmware: do not publish it. While the badge runs, its
   [serial port](#usb-serial) is beside the folder, at `STATE.usb`.
-- **Saving.** The flash file is written at Ctrl-C, SIGTERM, a closed terminal
-  and a badge reset. If the program is killed with SIGKILL or the computer goes
+- **Saving.** The flash file is written at Ctrl-C, SIGTERM, a closed terminal,
+  a closed window and a badge reset. If the program is killed with SIGKILL or the computer goes
   down, what the badge saved since then is lost. The file is never half
   written.
 - **Apps.** By default `apps/clock` and `apps/minutely`, and for `ctf` the files
@@ -95,6 +99,65 @@ The emulator is third-party code. It runs in the same sandbox as the
 [smoke check](#smoke-check): no network, and of your files only `/nix/store`,
 read-only, and the state folder. A UF2 of yours is read outside the sandbox.
 
+## The window
+
+| Key | Button |
+| --- | --- |
+| Up, Down | UP, DOWN |
+| A, B, C | A, B, C |
+| H, Escape, Home | HOME |
+| R | RESET |
+
+The key list is also in the window's margin. Keys are read by the character the
+layout gives, and A, B, C, H and R are in the same place on US and Hungarian
+keyboards. A held key holds the button, and key repeat presses nothing again.
+When the window loses the focus, all buttons are released, and keys count
+only while it has it. A key pressed with Ctrl, Alt or the Super key does nothing.
+The mouse does nothing.
+
+- **Hold at reset.** Hold C, press R and keep C until the recovery screen.
+- **Disk mode.** Press R twice within a second, as on the badge. The badge
+  shows its disk mode screen, but no computer sees a drive ([limits](#usb-serial)).
+- **Close.** Closing the window ends the badge as Ctrl-C does: the flash file is
+  saved and a failed save is reported.
+- **A window that fails**, for example because the display goes away, leaves
+  the badge running without it, with a message. Ctrl-C then ends it.
+- **Picture.** The window shows the badge's picture at a whole multiple of
+  320 x 240 with sharp pixels, two or three times at the start. It can be
+  resized. With the backlight off it is black. Any other backlight level shows
+  the picture at full brightness.
+
+Limits:
+
+- The badge often runs slower than your clock, mostly during a boot. A press or
+  release lasts at least 30 ms of the badge's time, so that a short tap counts.
+  Times that the badge measures, such as the second for a double press of
+  RESET, are in its own time, which gives you longer.
+- There is no real boot ROM. HOME held at reset shows no `RP2350` drive, and the
+  badge starts as usual.
+- Holding RESET for about two seconds of the badge's time turns the badge off,
+  as on the badge. The window goes black. Only R wakes the emulated badge. The
+  other buttons and the clock's alarm are not wired to wake it.
+- While the badge waits for a slow reader of the [serial port](#usb-serial), R,
+  the other keys and the picture wait too.
+- A soft reset, as `mpremote exec` does first, stops the backlight's PWM. The
+  pin keeps the level it had at that moment, so the window can turn black while
+  `screen.png` has the old picture, or stay lit. A badge does the same.
+- pygame and SDL add about 760 MiB to what `nix run .#sim` downloads and keeps.
+
+`window.py` runs as a process of its own, outside the sandbox, and is the only
+part that connects to the display. The emulator (`-panel-fd`, patch 0016) sends
+it frames and takes button events over an inherited socket. A slow or stopped
+window never stops the badge: one unsent frame is kept and a newer one replaces
+it.
+
+`tufty2350-sim-window-v1-candidate` (`windowcheck.py`) runs the V1 candidate
+with `badgesim.py` under Xvfb and presses keys with `xdotool`: it opens the
+clock, goes home, holds C over a reset and compares what the window shows with
+the screens of the smoke check. It then closes the window and finds in the
+flash file what the badge saved last. It takes about half a minute on a desktop
+PC, most of it the first boot.
+
 ## The emulator itself
 
 `nix run .#sim` is the command above. `nix build .#sim` builds the emulator
@@ -106,8 +169,8 @@ nix build .#checks.x86_64-linux.sim-tests
 cat result/test-log.txt
 ```
 
-Three flags serve `nix run .#sim` and are off by default: `-realtime`,
-`-stop-on-signal` and `-lcd-png-every`. In such a run, flash and the picture are
+The flags that serve `nix run .#sim` are off by default: `-realtime`,
+`-stop-on-signal`, `-lcd-png-every`, `-usb-serial-fd` and `-panel-fd`. In such a run, flash and the picture are
 written to a temporary file and renamed, and a failed last save of the flash
 file ends with code 7.
 
@@ -130,8 +193,8 @@ result/bin/rp2350sim -boards result/share/rp2350sim/tufty.yaml -board tufty \
 - The tearing signal is 60 Hz with a 1.2 ms pulse. The real pulse width is not
   known.
 - Known gap: while CS stays low, a new frame does not change the model's
-  `VisualGeneration()` until the next RAMWR, so a live view can show the old
-  picture. `-lcd-png` and `screenshot:` are not affected.
+  `VisualGeneration()` until the next RAMWR. The window, `-lcd-png` and
+  `screenshot:` read the framebuffer and are not affected.
 
 ## Smoke check
 
@@ -279,7 +342,8 @@ over a socket. The emulator stays in its sandbox and never gets the host's
 
 The symlink is not in the state folder, because the emulator can write that
 folder and could point the link at a real device. Its own folder is not in the
-sandbox.
+sandbox. With `--usbip` there is no pseudo-terminal: the whole USB device is
+offered [over IP](#usb-over-ip) instead.
 
 Use the port as you use a badge's, always by its path. It is the state folder's
 path with `.usb`, by default
@@ -331,14 +395,14 @@ Limits:
 - The terminal has no modem lines. The badge sees a host with DTR set from the
   start, whether or not a program has the port open.
 - Speed depends on the emulator, not on USB. Measured on an i7-12700H on 24
-  December 2026, with the V1 candidate:
+  December 2026, with the V1 candidate, the clock at 250 MHz and patch 0014:
 
   | 1 MiB | Time | Rate |
   | --- | --- | --- |
-  | `sys.stdout` to the host | 3.3 s | 322 kB/s |
+  | `sys.stdout` to the host | 3.3 s | 321 kB/s |
   | `sys.stdin` to the badge | 34 s | 31 kB/s |
-  | `mpremote cp` to `/system` | 152 s | 6.9 kB/s |
-  | `mpremote cp` from `/system` | 109 s | 9.6 kB/s |
+  | `mpremote cp` to `/system` | 149 s | 7.0 kB/s |
+  | `mpremote cp` from `/system` | 99 s | 11 kB/s |
 
   The private volume at `/` is too small for 1 MiB.
 - The relay looks every 20 ms whether a program has the port open. A program
@@ -359,6 +423,187 @@ reader. It takes about 1 minute on a desktop PC. For the 1 MiB
 figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
 `--sandbox "$(command -v bwrap)" --size 1048576 --cp-size 1048576
 --cp-target /system/usbcheck.bin`.
+
+## USB host socket
+
+`-usb-host-fd N` replaces the emulator's built-in USB host (patches 0014 and
+0015). A program outside the sandbox then drives the badge's USB controller
+over an inherited `SOCK_STREAM` socket. It submits transfers, as a Linux kernel
+does with URBs, and gets the result of each. The [USB/IP server](#usb-over-ip)
+is that program. The message format is in the comment at the top of
+`internal/devices/usbhost.go`.
+
+The program does everything a host does above the packets: `SET_ADDRESS`,
+`SET_CONFIGURATION`, the descriptors, the serial line state and the drive's
+SCSI commands. The emulator only resets the bus when a device attaches.
+
+Measured on an i7-12700H on 24 December 2026 with the V1 candidate and
+`-realtime`, in three hand runs, as wall time at the program:
+
+| | Time |
+| --- | --- |
+| The first control transfer after an attach: boot, disk-mode boot, boot after eject | 3.2 to 3.8 s |
+| Later control transfers at the launcher (median, longest) | 0.6 ms, 1.3 ms |
+| Control transfers while the drive is written (median, longest) | 50 ms, 65 ms |
+| Write of 4 KiB to the drive | 25 ms |
+| Write of 120 KiB to the drive | 0.70 to 0.80 s |
+| Read of 120 KiB from the drive | 0.09 s |
+
+Linux ends a control transfer after 5 s. The firmware enables the pull-up long
+before it first services USB, so send the first request with no such limit,
+and only then give the device to a kernel. A slower or busier computer makes
+all of these longer. The write times say nothing about a badge: the emulator's
+flash does not take the time of the real one.
+
+Limits:
+
+- No `-usb-serial-fd`, `-input`, `-input-file`, `-stdin`, MCP, USB HID, USB
+  MIDI, USB serial over TCP, snapshots or `send` steps in a script. They need
+  the built-in host, and the emulator refuses them.
+- Data toggles are not checked, and there is no suspend, resume or remote
+  wakeup. A firmware that gets these wrong passes here.
+- A program treats every open transfer as gone when the device detaches.
+- With this flag `-expect`, and `wait_console` and `assert_console` of a
+  script, see only the UART.
+- Closing the socket ends the run and saves the flash file, also while the
+  device is detached.
+- A message that breaks the protocol ends the run with exit code 8. The flash
+  file is saved first.
+- The endpoint's enable bit in `EP_CONTROL` and the device address are not
+  checked. A firmware that gets these wrong passes here.
+- A stall does not end the transfers queued behind it at once. Each ends when
+  it is tried.
+- The program must read while it writes. While it does not read, virtual time
+  stops, as for [USB serial](#usb-serial).
+- The fused scanline engine has no test with this host. The Tufty board does
+  not reach it: it needs an RGB display with a data-enable signal, and the V1
+  candidate engaged it 0 times in 25 virtual seconds.
+
+## USB over IP
+
+`nix run .#sim -- --usbip [PORT]` offers the emulated badge's whole USB device,
+the serial port and the drive, over USB/IP, the protocol that Linux has for USB
+devices on another computer. It takes the place of the
+[pseudo-terminal](#usb-serial). `usbip.py` is the server. It listens on
+127.0.0.1 only, on port 3240 unless you name another one (0 takes a free one).
+The bus id is `1-1`.
+
+Use it from a Linux virtual machine. With QEMU's user network the machine
+reaches the host's 127.0.0.1 as 10.0.2.2. In the virtual machine, as root, once
+the command says `the badge is ready`:
+
+```bash
+modprobe vhci-hcd
+usbip attach -r 10.0.2.2 -b 1-1    # another port: usbip --tcp-port N attach ...
+ls /dev/serial/by-id/              # ..._eeeeeeeeeeee2350-if00 is the serial port
+lsblk -S                           # the drive; without a medium outside disk mode
+usbip port                         # then: usbip detach -p NUMBER
+```
+
+Attaching the badge to the Linux system of your own desktop needs root, and it
+has not been tried.
+
+- **Console.** The terminal and `console.log` show the emulator's messages and
+  the UART only. What the badge prints, its boot lines included, goes to its USB
+  serial port, and is lost while nothing has the port open.
+- **Restart.** Every restart of the badge (a reset, disk mode, eject) is an
+  unplug for Linux. Attach again once `the badge is ready` shows. Nothing does
+  that by itself. The unplug reaches Linux a second or so after the restart, see
+  the next point.
+- **A hang in Linux.** `vhci_hcd` of Linux 6.18 has a race. A transfer that it
+  has not sent yet when the connection ends can get lost if something cancels
+  it. Then the program that closes the serial port and the kernel's USB hub
+  worker hang in state D until that Linux restarts. No signal ends them. A
+  restart of the badge while a program closes the port did this in the check.
+  The server now keeps the connection until the client has been quiet for 1 s,
+  at most 5 s, so that nothing is left to lose. It does not do this when the
+  command ends (Ctrl-C, or the emulator stops) while a client is attached, and
+  `usbip detach` is Linux's own. Close the port and unmount the drive before
+  those. This is one more reason not to attach the badge to your own desktop.
+- **Detach.** After `usbip detach` the server resets the USB bus and enumerates
+  the badge again. The badge does not restart. An attach is refused until `the
+  badge is ready` shows again.
+- **Disk mode.** Ask for it over the serial port with
+  `zeniba_disk.request()` (see [USB disk mode](../../docs/usb-disk.md)), attach
+  again, and eject the drive to go back. Raise the drive's SCSI timeout on a
+  slow computer: `echo 300 > /sys/block/sdX/device/timeout`.
+- **Serial number.** The emulated chip's ID is `eeeeeeeeeeee2350` (patch 0017).
+  `machine.unique_id()` and the USB serial number both show it. A real badge
+  has 16 random hex digits.
+- **It looks like a badge.** Only the serial number differs. The product name
+  and the IDs `2e8a:1101` are those of a real badge. On a system where it is
+  attached, `mpremote connect auto`, or `tools/hwbench` without a serial number,
+  can take the emulated badge for a real one and record its results as hardware
+  results. Name the port by its serial number: the path under
+  `/dev/serial/by-id/`, or `mpremote connect id:eeeeeeeeeeee2350`.
+- **First attach.** The server enumerates the badge before it offers it,
+  because the first control transfer takes seconds in the emulator and Linux
+  ends one after 5 s.
+
+Limits:
+
+- Any user of your computer can connect to the port while the badge runs, and
+  so can a virtual machine or a container that reaches your 127.0.0.1. There is
+  no authentication. A client can read and write the drive and run code on the
+  emulated badge.
+- One client at a time, one device.
+- A reset of the port that Linux asks for is not passed to the badge, and a
+  SCSI or USB error that would need one does not recover.
+- No isochronous transfers. The badge has none.
+- Speed depends on the emulator. See the figures of the
+  [USB host socket](#usb-host-socket).
+
+`tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the scripts
+`usbipcheck.py` and `diskcheck.py`) is a NixOS virtual machine test of the
+above: the serial port, the drive without a medium, disk mode, eject, and
+detach and attach again. It needs KVM. Its output is a text report. The check
+ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
+there is no report, and the log has the steps so far and the stacks of the
+stuck processes.
+
+### Disk mode test
+
+The same check then tests [disk mode](../../docs/usb-disk.md) as a user would
+use it (task E12):
+
+- The guest mounts the drive read-write and copies an app that the flash image
+  does not hold (`disktest/`, with four 60 KiB assets) and a 1.5 MiB file. A
+  fresh mount must show the same SHA-256. After the eject, DOWN and A in the
+  launcher start the app, whose screen shows a sum of its assets. The badge's
+  own Python then checks every hash.
+- A cable pull: `usbip detach` once the badge has written 256 KiB of a new
+  copy. The badge must stay in disk mode: the emulator shows no reset from
+  before the pull until the drive has been read again. The guest attaches again, runs
+  `fsck.vfat`, repairs, removes the partial copy and copies again.
+  No program has the serial port open at a pull, and the test fails if one has.
+  The drive is busy, which is the point of the test. By reading the kernel, the
+  [race above](#usb-over-ip) then needs something to cancel usb-storage's
+  transfer in the moment of the pull: a SCSI command that is already 30 s old,
+  or another part of the same request that failed. Neither happens in this test.
+  103 pulls in one virtual machine with both CPUs busy did not hang (25
+  December 2026).
+- A cable pull and then RESET. The badge must show the launcher or recovery
+  and follow DOWN and UP. The report lists what the badge has of the cut copy.
+  After one more reset, so that the flash file also holds what that boot wrote,
+  the private partition must be as before the first copy.
+
+The buttons go over the [panel socket](#the-window): `panelbuttons.py` stands in
+for `window.py`. The expected screens are drawn by our own shell
+(`disk_screens.py`).
+
+What it does not cover:
+
+- `usbip detach` is a bus reset for the emulated badge. VBUS stays, and nothing
+  loses power. It is not a power cut.
+- The emulator does not model the time or the wear of flash.
+- The guest is Linux with `mount`, `cp` and `eject`, not a desktop's file
+  manager, and not macOS or Windows.
+- Where the pull lands, and so what is broken after it, changes from run to run.
+- A pull that leaves the FAT unusable, and so the recovery screen, was not seen.
+- Disk mode is asked for over the serial port, not with the launcher's row.
+- After RESET only the title of the screen is compared. What the launcher
+  shows for the half-copied app is not checked.
+- Double-tap RESET, host format and unusual file names are not tried.
 
 ## Refresh a patch
 

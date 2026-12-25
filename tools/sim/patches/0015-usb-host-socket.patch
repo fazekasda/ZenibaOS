@@ -1,0 +1,1806 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 22:51:18 +0100
+Subject: [PATCH 15/15] usb: let a host program drive the device over a socket
+
+-usb-host-fd replaces the built-in host with one that takes USB transfers from an inherited stream socket, for a USB/IP server outside the emulator.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ cmd/rp2350sim/main.go               |  58 ++-
+ cmd/rp2350sim/usb_host_cli_test.go  | 116 +++++
+ internal/devices/usbhost.go         | 429 +++++++++++++++++
+ internal/devices/usbhost_fw_test.go | 236 +++++++++
+ internal/devices/usbhost_test.go    | 723 ++++++++++++++++++++++++++++
+ internal/devices/usbserial.go       |  59 ++-
+ 6 files changed, 1594 insertions(+), 27 deletions(-)
+ create mode 100644 cmd/rp2350sim/usb_host_cli_test.go
+ create mode 100644 internal/devices/usbhost.go
+ create mode 100644 internal/devices/usbhost_fw_test.go
+ create mode 100644 internal/devices/usbhost_test.go
+
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 971d1a0..ec1a5f9 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -14,6 +14,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"runtime/pprof"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -327,6 +328,7 @@ func main() {
+ 		audioRate    = flag.Int("audio-rate", 48000, "audio sample rate in Hz (0 = auto for I2S)")
+ 		usbMIDI      = flag.Bool("usb-midi", false, "enable the USB-MIDI class endpoint")
+ 		usbSerialFD  = flag.Int("usb-serial-fd", -1, "serve the USB console on this inherited SOCK_SEQPACKET socket (internal/devices/usbserial.go)")
++		usbHostFD    = flag.Int("usb-host-fd", -1, "let a host program drive the USB device over this inherited SOCK_STREAM socket, in place of the built-in host (internal/devices/usbhost.go)")
+ 		usbHID       = flag.Bool("usb-hid", false, "log decoded USB HID reports (keyboard, mouse, gamepad)")
+ 		hidOut       = flag.String("hid-out", "", "send one host-to-device HID report after enumeration (hex)")
+ 		midiUART     = flag.Int("midi-uart", -1, "tap this UART (0/1) as 31250-baud MIDI")
+@@ -457,6 +459,23 @@ func main() {
+ 		fmt.Fprintln(os.Stderr, "-mcp-stdio and -stdin cannot share os.Stdin")
+ 		exit(2)
+ 	}
++	if *usbHostFD >= 0 {
++		// Each of these needs the built-in host.
++		for _, f := range []struct {
++			name string
++			set  bool
++		}{
++			{"-usb-serial-fd", *usbSerialFD >= 0}, {"-input", *inputStr != ""}, {"-input-file", *inputFile != ""},
++			{"-stdin", *stdinFlag}, {"-usb-midi", *usbMIDI}, {"-usb-hid", *usbHID}, {"-hid-out", *hidOut != ""},
++			{"-serial-tcp with usb", strings.Contains(*serialTCP, "usb:")}, {"-mcp-stdio", *mcpStdio},
++			{"-mcp-http", *mcpHTTP != ""}, {"-snapshot-load", *snapshotLoad != ""}, {"-snapshot-save", *snapshotSave != ""},
++		} {
++			if f.set {
++				fmt.Fprintf(os.Stderr, "-usb-host-fd cannot be used with %s, which needs the built-in USB host\n", f.name)
++				exit(2)
++			}
++		}
++	}
+ 	if *mcpStdio || *mcpHTTP != "" {
+ 		runMCP(mcpConfig{
+ 			stdio: *mcpStdio, http: *mcpHTTP,
+@@ -1690,6 +1709,17 @@ func main() {
+ 		c.SetUSBCDCOut(us.Next)
+ 		c.SetUSBConsole(us.Console)
+ 	}
++	var usbHost *devices.USBHost
++	if *usbHostFD >= 0 {
++		h, err := devices.NewUSBHostFD(*usbHostFD, c.USBController(), log)
++		if err != nil {
++			log.Error("usb host", slog.Any("err", err))
++			exit(2)
++		}
++		usbHost = h
++		defer h.Close()
++		c.SetUSBHost(h)
++	}
+ 	wanted := map[int]bool{}
+ 	for s := range strings.SplitSeq(*tracePins, ",") {
+ 		n, err := strconv.Atoi(strings.TrimSpace(s))
+@@ -1981,6 +2011,10 @@ func main() {
+ 			exit(2)
+ 		}
+ 		if len(steps) > 0 {
++			if usbHost != nil && slices.ContainsFunc(steps, func(s automation.Step) bool { return s.Kind == automation.KindConsole }) {
++				log.Error("-usb-host-fd: a script cannot send to the USB console, which needs the built-in USB host")
++				exit(2)
++			}
+ 			host := &cliScriptHost{
+ 				chip: c, lcd: lcd, touch: touch, nrf: nrf24, controls: controls,
+ 				console: func(data []byte) {
+@@ -2084,6 +2118,10 @@ func main() {
+ 			exit(2)
+ 		}
+ 	}
++	if *usbHostFD >= 0 && *usbMIDI { // the board file can set it
++		fmt.Fprintln(os.Stderr, "-usb-host-fd cannot be used with a USB MIDI board, which needs the built-in USB host")
++		exit(2)
++	}
+ 	var midiBr *midiBridge
+ 	if *usbMIDI || *midiUART >= 0 || *midiUDP != "" || *midiMonitor {
+ 		midiBr = newMIDIBridge(c, *usbMIDI, *midiUART, *midiMonitor, log)
+@@ -2158,11 +2196,15 @@ func main() {
+ 		}
+ 	}
+ 	start := time.Now()
++	// A write that waits for the client must not outlast the run.
++	abort := func() bool {
++		return stopSignal.Load() || *wallLimit > 0 && time.Since(start) > *wallLimit
++	}
+ 	if usbSerial != nil {
+-		// A write that waits for the client must not outlast the run.
+-		usbSerial.Abort = func() bool {
+-			return stopSignal.Load() || *wallLimit > 0 && time.Since(start) > *wallLimit
+-		}
++		usbSerial.Abort = abort
++	}
++	if usbHost != nil {
++		usbHost.Abort = abort
+ 	}
+ 	timedOut := false
+ 	view := pngView{path: *lcdPNG}
+@@ -2208,7 +2250,7 @@ func main() {
+ 				timedOut = true
+ 				break
+ 			}
+-			if usbSerial != nil && usbSerial.Gone() {
++			if usbSerial != nil && usbSerial.Gone() || usbHost != nil && usbHost.Gone() {
+ 				break
+ 			}
+ 			n := min(runCycles, chunk)
+@@ -2222,6 +2264,9 @@ func main() {
+ 				debugMu.Unlock()
+ 				break
+ 			}
++			if usbHost != nil {
++				usbHost.Service(c.Cycles)
++			}
+ 			if midiBr != nil {
+ 				midiBr.tick()
+ 			}
+@@ -2391,6 +2436,9 @@ func main() {
+ 	case halted && !*allowHalt:
+ 		exitCode = 3
+ 	}
++	if usbHost != nil && usbHost.Failed() {
++		exitCode = 8 // a fault of the host program must not look like a good run
++	}
+ 	if saveFailed && *stopSignals {
+ 		exitCode = 7 // whoever runs the badge by hand must learn of this
+ 	}
+diff --git a/cmd/rp2350sim/usb_host_cli_test.go b/cmd/rp2350sim/usb_host_cli_test.go
+new file mode 100644
+index 0000000..0ad41cb
+--- /dev/null
++++ b/cmd/rp2350sim/usb_host_cli_test.go
+@@ -0,0 +1,116 @@
++package main
++
++import (
++	"bytes"
++	"errors"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// -usb-host-fd replaces the built-in host, so what needs that host is refused.
++func TestCLIUSBHostRefusesBuiltinFeatures(t *testing.T) {
++	dir := t.TempDir()
++	fw := idleFirmware(t, dir)
++	script := filepath.Join(dir, "script.yaml")
++	if err := os.WriteFile(script, []byte("- send: hi\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	for _, args := range [][]string{
++		{"-usb-serial-fd", "4"}, {"-input", "x"}, {"-input-file", fw}, {"-stdin"},
++		{"-usb-midi"}, {"-usb-hid"}, {"-hid-out", "00"}, {"-serial-tcp", "usb:127.0.0.1:0"},
++		{"-mcp-stdio"}, {"-mcp-http", "127.0.0.1:0"},
++		{"-snapshot-load", "x"}, {"-snapshot-save", "x"},
++	} {
++		cmd := emulator(append([]string{"-fw", fw, "-seconds", "0.001", "-usb-host-fd", "3"}, args...)...)
++		out, err := cmd.CombinedOutput()
++		var exit *exec.ExitError
++		if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(out), "-usb-host-fd cannot be used with "+args[0]) {
++			t.Errorf("%v: %v\n%s", args, err, out)
++		}
++	}
++}
++
++// usbHostProcess runs the emulator on idle firmware, which never enables the
++// pull-up, with one end of a stream socket as -usb-host-fd 3.
++func usbHostProcess(t *testing.T, flash string) (*os.File, *exec.Cmd, *bytes.Buffer) {
++	t.Helper()
++	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	mine, theirs := os.NewFile(uintptr(fds[0]), "host"), os.NewFile(uintptr(fds[1]), "emulator")
++	t.Cleanup(func() { mine.Close() })
++	syscall.CloseOnExec(fds[0])
++	cmd := emulator("-fw", idleFirmware(t, t.TempDir()), "-seconds", "100000", "-hang-cycles", "0",
++		"-usb-host-fd", "3", "-flash-out", flash)
++	cmd.ExtraFiles = []*os.File{theirs}
++	var out bytes.Buffer
++	cmd.Stdout, cmd.Stderr = &out, &out
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	theirs.Close()
++	return mine, cmd, &out
++}
++
++func ended(t *testing.T, cmd *exec.Cmd) int {
++	t.Helper()
++	done := make(chan error, 1)
++	go func() { done <- cmd.Wait() }()
++	select {
++	case <-done:
++		return cmd.ProcessState.ExitCode()
++	case <-time.After(60 * time.Second):
++		cmd.Process.Kill()
++		t.Fatal("the run did not end")
++		return 0
++	}
++}
++
++// A message the protocol does not have ends the run with a code of its own, and
++// the flash file is still saved.
++func TestCLIUSBHostProtocolError(t *testing.T) {
++	flash := filepath.Join(t.TempDir(), "flash.bin")
++	host, cmd, out := usbHostProcess(t, flash)
++	host.Write([]byte{2, 0, 0, 0, 'Z', 1})
++	if code := ended(t, cmd); code != 8 {
++		t.Fatalf("exit %d\n%s", code, out)
++	}
++	if _, err := os.Stat(flash); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Many messages and a close while no device is attached: the end is still seen.
++func TestCLIUSBHostClosedWhileDetached(t *testing.T) {
++	host, cmd, out := usbHostProcess(t, filepath.Join(t.TempDir(), "flash.bin"))
++	// In one write: the socket takes few separate ones while nothing reads.
++	host.Write(bytes.Repeat([]byte{2, 0, 0, 0, 'R', 1}, 1000))
++	host.Close()
++	if code := ended(t, cmd); code != 0 {
++		t.Fatalf("exit %d\n%s", code, out)
++	}
++}
++
++// A board file can ask for USB MIDI, which needs the built-in host.
++func TestCLIUSBHostRefusesMIDIBoard(t *testing.T) {
++	boards := writeBoardFile(t, "boards:\n  - id: m\n    name: M\n    midi: { kind: usb }\n")
++	cmd := emulator("-fw", idleFirmware(t, t.TempDir()), "-seconds", "0.001", "-boards", boards, "-board", "m",
++		"-usb-host-fd", "3")
++	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer syscall.Close(fds[0])
++	cmd.ExtraFiles = []*os.File{os.NewFile(uintptr(fds[1]), "emulator")}
++	out, err := cmd.CombinedOutput()
++	var exit *exec.ExitError
++	if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(out), "USB MIDI board") {
++		t.Fatalf("%v\n%s", err, out)
++	}
++}
+diff --git a/internal/devices/usbhost.go b/internal/devices/usbhost.go
+new file mode 100644
+index 0000000..bacc0d1
+--- /dev/null
++++ b/internal/devices/usbhost.go
+@@ -0,0 +1,429 @@
++package devices
++
++import (
++	"encoding/binary"
++	"io"
++	"log/slog"
++	"net"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// USBHost is an rp2350.USBHost whose transfers come from a host program over an
++// inherited SOCK_STREAM socket. A stream has no limit on the message size, which
++// SOCK_SEQPACKET has by the socket buffer. A message is a length and that many
++// bytes: a type, a connection number and fields, little endian. A transfer is
++// what a Linux URB is.
++//
++//	to the host
++//	'A' conn                   a device is there, reset and ready
++//	'X' conn                   it went away (reset of the chip, or pull-up off)
++//	'C' conn id:4 status actual:4 data      the end of a transfer, data for IN
++//	from the host
++//	'S' conn id:4 ep flags mps:2 length:4 setup:8 data
++//	                           submit: ep has 0x80 for IN, flags 1 ends an OUT
++//	                           of whole packets with a zero-length one, mps is
++//	                           the endpoint's packet size, data is for OUT
++//	'K' conn id:4              cancel
++//	'R' conn                   bus reset, ends every open transfer "gone"
++//
++// Every submit gets exactly one 'C': status 0 ok, 1 stall, 2 unlinked (the
++// cancel), 3 gone, 4 error (bad or too long, overrun, too many). A cancel that
++// comes after that 'C' is ignored, and so is one of another connection, so ids
++// must not be used twice. Before an 'X', every open transfer ends "gone".
++// Endpoints run on their own, transfers of one endpoint in order.
++//
++// A submit that crosses an 'X' gets its "gone" at once or before the next 'A'.
++// So a host treats every open transfer as gone when it gets 'X', and ignores a
++// later 'C' for it. The socket is read while the device is attached, and by
++// Service while it is not.
++//
++// Nothing is dropped. When the host does not read, virtual time stops, so it
++// must read while it writes. A message the protocol does not have ends the
++// connection, and Failed reports it. Closing the socket ends the run, and the
++// emulator saves the flash file.
++//
++// What a host controller checks and this host does not: data toggles, the
++// endpoint enable bit in EP_CONTROL and the device address. A stall ends the
++// transfers queued behind it one by one, as each is tried. All methods except
++// Gone and Failed are for the emulation goroutine.
++type USBHost struct {
++	usbLink
++	ctl  rp2350.USBController
++	in   chan usbMsg
++	done chan struct{}
++
++	phase int
++	at    uint64 // end of the current wait, in cycles
++	now   uint64
++	ticks uint64
++	num   byte // number of the last announced connection
++	// announced: 'A' was sent for the device that is there now.
++	announced bool
++	failed    bool // the host broke the protocol
++	queues    [32][]*usbXfer
++	open      map[uint32]*usbXfer
++	bytes     int // lengths of the open transfers
++}
++
++type usbMsg struct {
++	b     []byte // at most usbHostHeader bytes of a message that is too long
++	short bool
++}
++
++type usbXfer struct {
++	id          uint32
++	ep          byte
++	zlp         bool
++	mps, length int
++	setup       [8]byte
++	data        []byte // IN: received so far. OUT: all of it.
++	sent        int
++	stage       int // of a control transfer
++}
++
++const (
++	usbHostDown   = iota // no pull-up
++	usbHostSettle        // before the bus reset
++	usbHostReset         // after it; transfers wait
++	usbHostReady
++)
++
++const (
++	usbOK = iota
++	usbStall
++	usbUnlinked
++	usbGone
++	usbError
++)
++
++const (
++	usbHostHeader    = 22      // of 'S', the longest fixed part
++	usbHostMaxLength = 1 << 20 // of one transfer; Linux asks for about 120 KiB
++	usbHostMaxOpen   = 256
++	usbHostMaxBytes  = 16 << 20
++)
++
++// NewUSBHostFD takes over the socket fd and serves ctl over it.
++func NewUSBHostFD(fd int, ctl rp2350.USBController, log *slog.Logger) (*USBHost, error) {
++	conn, err := usbSocket(fd, "usb host", "unix", "SOCK_STREAM")
++	if err != nil {
++		return nil, err
++	}
++	return NewUSBHost(conn, ctl, log), nil
++}
++
++// NewUSBHost serves ctl over conn.
++func NewUSBHost(conn net.Conn, ctl rp2350.USBController, log *slog.Logger) *USBHost {
++	h := &USBHost{usbLink: usbLink{name: "usb host", conn: conn, log: log, stall: 3 * time.Second},
++		ctl: ctl, in: make(chan usbMsg, 16), done: make(chan struct{}), open: map[uint32]*usbXfer{}}
++	go h.read()
++	return h
++}
++
++// Close closes the socket.
++func (h *USBHost) Close() {
++	h.gone.Store(true)
++	h.conn.Close()
++	close(h.done)
++}
++
++// Failed reports whether a message of the host ended the connection.
++func (h *USBHost) Failed() bool { return h.failed }
++
++// Service takes the host's messages while no device is attached, when nothing
++// calls Poll. Without it a host that sent many and closed would never be seen
++// to be gone.
++func (h *USBHost) Service(cycles uint64) {
++	if h.phase == usbHostDown {
++		h.Poll(cycles)
++	}
++}
++
++func (h *USBHost) read() {
++	for {
++		var size [4]byte
++		_, err := io.ReadFull(h.conn, size[:])
++		n := int(binary.LittleEndian.Uint32(size[:]))
++		m := usbMsg{short: n > usbHostHeader+usbHostMaxLength}
++		keep := n
++		if m.short {
++			keep = usbHostHeader
++		}
++		if err == nil {
++			m.b = make([]byte, keep)
++			_, err = io.ReadFull(h.conn, m.b)
++		}
++		if err == nil && m.short {
++			_, err = io.CopyN(io.Discard, h.conn, int64(n-keep))
++		}
++		if err != nil {
++			h.lost(err)
++			return
++		}
++		select {
++		case h.in <- m: // blocks while the emulation is behind
++		case <-h.done:
++			return
++		}
++	}
++}
++
++// Attach, Detach, Tick, Poll and Idle are rp2350.USBHost.
++
++func (h *USBHost) Attach() { h.phase, h.at = usbHostSettle, 0 }
++
++func (h *USBHost) Detach() {
++	if h.phase == usbHostDown {
++		return
++	}
++	h.phase = usbHostDown
++	h.endAll(usbGone)
++	if h.announced {
++		h.announced = false
++		h.send(usbHostMessage('X', h.num, 0))
++	}
++}
++
++// A control transfer in progress needs every tick.
++func (h *USBHost) Idle() bool { return len(h.queues[0]) == 0 }
++
++func (h *USBHost) Tick(cycles uint64) {
++	if h.ticks++; h.ticks%64 == 0 || !h.Idle() {
++		h.Poll(cycles)
++	}
++}
++
++func (h *USBHost) Poll(cycles uint64) {
++	h.now = cycles
++	for more := true; more && !h.Gone(); {
++		select {
++		case m := <-h.in:
++			h.handle(m)
++		default:
++			more = false
++		}
++	}
++	const ms = rp2350.SysClkHz / 1000
++	switch {
++	case h.phase == usbHostDown || h.Gone() || cycles < h.at:
++		return
++	case h.phase == usbHostSettle:
++		if h.at == 0 {
++			h.at = cycles + ms // a settled bus before the reset
++			return
++		}
++		h.ctl.BusReset()
++		h.phase, h.at = usbHostReset, cycles+10*ms
++		return
++	case h.phase == usbHostReset:
++		h.phase = usbHostReady
++		if !h.announced { // it is after a reset the host asked for
++			h.announced = true
++			h.num++
++			h.send(usbHostMessage('A', h.num, 0))
++		}
++	}
++	for i := range h.queues {
++		if q := h.queues[i]; len(q) > 0 {
++			if status, over := h.step(q[0]); over {
++				h.queues[i] = q[1:]
++				h.complete(q[0], status)
++			}
++		}
++	}
++}
++
++// usbHostMessage starts a message of the given type with room for n more bytes.
++func usbHostMessage(kind, conn byte, n int) []byte {
++	b := binary.LittleEndian.AppendUint32(make([]byte, 0, 6+n), uint32(2+n))
++	return append(b, kind, conn)
++}
++
++func (h *USBHost) reply(conn byte, id uint32, status byte, actual int, data []byte) {
++	b := usbHostMessage('C', conn, 9+len(data))
++	b = binary.LittleEndian.AppendUint32(b, id)
++	b = binary.LittleEndian.AppendUint32(append(b, status), uint32(actual))
++	h.send(append(b, data...))
++}
++
++func (h *USBHost) complete(x *usbXfer, status byte) {
++	delete(h.open, x.id)
++	h.bytes -= x.length
++	if x.ep&0x80 != 0 {
++		h.reply(h.num, x.id, status, len(x.data), x.data)
++	} else {
++		h.reply(h.num, x.id, status, x.sent, nil)
++	}
++}
++
++func (h *USBHost) endAll(status byte) {
++	for i, q := range h.queues {
++		h.queues[i] = nil
++		for _, x := range q {
++			h.complete(x, status)
++		}
++	}
++}
++
++func (h *USBHost) bad(what string) {
++	h.log.Error("usb host: " + what + ", closing the connection")
++	h.failed = true
++	h.gone.Store(true)
++	h.conn.Close()
++}
++
++func (h *USBHost) handle(m usbMsg) {
++	b := m.b
++	if len(b) < 2 {
++		h.bad("short message")
++		return
++	}
++	kind, conn := b[0], b[1]
++	current := h.announced && conn == h.num
++	switch {
++	case kind == 'R' && len(b) == 2:
++		if current {
++			h.endAll(usbGone)
++			h.ctl.BusReset()
++			h.phase, h.at = usbHostReset, h.now+10*(rp2350.SysClkHz/1000)
++		}
++	case kind == 'K' && len(b) == 6:
++		x := h.open[binary.LittleEndian.Uint32(b[2:])]
++		if x == nil || !current {
++			return
++		}
++		for i, q := range h.queues {
++			for j := range q {
++				if q[j] == x {
++					h.queues[i] = append(q[:j:j], q[j+1:]...)
++					h.complete(x, usbUnlinked)
++					return
++				}
++			}
++		}
++	case kind == 'S' && len(b) >= usbHostHeader:
++		h.submit(b, m.short, current)
++	default:
++		h.bad("unknown message")
++	}
++}
++
++func (h *USBHost) submit(b []byte, tooLong, current bool) {
++	le := binary.LittleEndian
++	x := &usbXfer{id: le.Uint32(b[2:]), ep: b[6], zlp: b[7]&1 != 0, mps: int(le.Uint16(b[8:]))}
++	length := le.Uint32(b[10:])
++	copy(x.setup[:], b[14:])
++	data := b[usbHostHeader:]
++	n := int(x.ep & 0x0F)
++	in := x.ep&0x80 != 0
++	if n == 0 {
++		in = x.setup[0]&0x80 != 0
++		x.ep = x.setup[0] & 0x80
++	}
++	if h.open[x.id] != nil {
++		h.bad("transfer id used twice")
++		return
++	}
++	switch {
++	case !current:
++		h.reply(b[1], x.id, usbGone, 0, nil)
++		return
++	case tooLong || length > usbHostMaxLength || b[6]&0x70 != 0 || x.mps < 1 || x.mps > 64 ||
++		n == 0 && uint32(le.Uint16(x.setup[6:])) != length ||
++		!in && len(data) != int(length) || in && len(data) != 0 ||
++		len(h.open) >= usbHostMaxOpen || h.bytes+int(length) > usbHostMaxBytes:
++		h.reply(b[1], x.id, usbError, 0, nil)
++		return
++	}
++	x.length = int(length)
++	if !in {
++		x.data = data
++	}
++	i := n
++	if n != 0 && in {
++		i += 16
++	}
++	h.queues[i] = append(h.queues[i], x)
++	h.open[x.id] = x
++	h.bytes += x.length
++}
++
++// step moves at most one packet of x and reports whether x is over.
++func (h *USBHost) step(x *usbXfer) (byte, bool) {
++	if x.ep&0x0F != 0 {
++		if x.ep&0x80 != 0 {
++			return h.takeIn(x)
++		}
++		return h.giveOut(x)
++	}
++	in := x.setup[0]&0x80 != 0
++	switch x.stage {
++	case 0: // SETUP, once the firmware is done with the last one
++		if h.ctl.EP0Busy() {
++			return 0, false
++		}
++		h.ctl.Setup(x.setup)
++		x.stage = 1
++		if x.length == 0 {
++			x.stage = 2
++		}
++	case 1: // data
++		data := h.giveOut
++		if in {
++			data = h.takeIn
++		}
++		status, over := data(x)
++		if over && status != usbOK {
++			return status, true
++		}
++		if over {
++			x.stage = 2
++		}
++	case 2: // status, in the other direction
++		var hs rp2350.USBHandshake
++		if in && x.length > 0 {
++			hs = h.ctl.Out(0, nil)
++		} else {
++			_, hs = h.ctl.In(0)
++		}
++		if hs == rp2350.USBSTALL {
++			return usbStall, true
++		}
++		if hs == rp2350.USBACK {
++			x.stage = 3
++		}
++	case 3:
++		return usbOK, !h.ctl.EP0Busy()
++	}
++	return 0, false
++}
++
++// takeIn ends at the wanted length or at a short packet.
++func (h *USBHost) takeIn(x *usbXfer) (byte, bool) {
++	p, hs := h.ctl.In(int(x.ep & 0x0F))
++	switch {
++	case hs == rp2350.USBSTALL:
++		return usbStall, true
++	case hs != rp2350.USBACK:
++		return 0, false
++	case len(x.data)+len(p) > x.length:
++		x.data = append(x.data, p[:x.length-len(x.data)]...)
++		return usbError, true
++	}
++	x.data = append(x.data, p...)
++	return usbOK, len(p) < x.mps || len(x.data) == x.length
++}
++
++func (h *USBHost) giveOut(x *usbXfer) (byte, bool) {
++	p := x.data[x.sent:min(x.sent+x.mps, x.length)]
++	switch h.ctl.Out(int(x.ep&0x0F), p) {
++	case rp2350.USBSTALL:
++		return usbStall, true
++	case rp2350.USBNAK:
++		return 0, false
++	}
++	x.sent += len(p)
++	return usbOK, len(p) < x.mps || x.sent == x.length && !x.zlp
++}
+diff --git a/internal/devices/usbhost_fw_test.go b/internal/devices/usbhost_fw_test.go
+new file mode 100644
+index 0000000..c1a81d2
+--- /dev/null
++++ b/internal/devices/usbhost_fw_test.go
+@@ -0,0 +1,236 @@
++package devices
++
++import (
++	"encoding/binary"
++	"sync/atomic"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// Addresses of the USB block, as firmware sees them.
++const (
++	fwDPRAM     = 0x50100000
++	fwRegs      = 0x50110000
++	fwMainCtrl  = fwRegs + 0x40
++	fwSIECtrl   = fwRegs + 0x4C
++	fwSIEStatus = fwRegs + 0x50
++	fwBuffStat  = fwRegs + 0x58
++	fwStallArm  = fwRegs + 0x68
++	fwWatchdog  = 0x400D8000
++
++	fwFull  = 0x8000
++	fwAvail = 0x0400
++	fwStall = 0x0800
++)
++
++// usbFirmware is a device with bulk EP2 that echoes every packet it gets, and
++// bulk IN EP3 that sends what a vendor request asks for. Its endpoints use the
++// TinyGo buffer layout: EP n OUT at 0x100+128n, IN 64 bytes later.
++type usbFirmware struct {
++	c     *rp2350.Chip
++	ticks atomic.Uint64
++
++	setup   [8]byte
++	resp    []byte // EP0 data still to send
++	ep0Zero bool   // a short packet is still owed
++	ep0Out  []byte // EP0 data received
++	ackRec  byte
++	lastOut []byte // of the last request that received data
++
++	echo     [][]byte
++	push     []byte
++	outArmed bool
++}
++
++const fwBulk = 64
++
++func fwPattern(n int) []byte {
++	b := make([]byte, n)
++	for i := range b {
++		b[i] = byte(i ^ i>>8 ^ i>>16)
++	}
++	return b
++}
++
++// newUSBFirmware boots a chip whose cores run op in a loop: "b ." or "wfi".
++func newUSBFirmware(sleep bool) *usbFirmware {
++	c := rp2350.New()
++	code := []byte{0, 0, 8, 0x20, 9, 0, 0, 0x10, 0xFE, 0xE7}
++	if sleep {
++		code = append(code[:8], 0x30, 0xBF, 0xFD, 0xE7) // wfi; b
++	}
++	copy(c.Flash, code)
++	c.Boot()
++	f := &usbFirmware{c: c}
++	c.AddPeriodicHook(64, f.serve)
++	return f
++}
++
++func (f *usbFirmware) write(off uint32, b []byte) {
++	for i, v := range b {
++		f.c.Write8(fwDPRAM+off+uint32(i), v)
++	}
++}
++
++func (f *usbFirmware) read(off uint32, n int) []byte {
++	b := make([]byte, n)
++	for i := range b {
++		b[i] = f.c.Read8(fwDPRAM + off + uint32(i))
++	}
++	return b
++}
++
++func bufCtrl(ep int, in bool) uint32 {
++	off := uint32(0x80 + ep*8)
++	if !in {
++		off += 4
++	}
++	return fwDPRAM + off
++}
++
++// arm gives the controller an IN packet on ep.
++func (f *usbFirmware) arm(ep int, b []byte) {
++	off := uint32(0x100)
++	if ep != 0 {
++		off += uint32(ep)*128 + 64
++	}
++	f.write(off, b)
++	f.c.Write32(bufCtrl(ep, true), uint32(len(b))|fwFull|fwAvail)
++}
++
++func (f *usbFirmware) stallEP0() {
++	f.c.Write32(fwStallArm, 3)
++	f.c.Write32(bufCtrl(0, true), fwStall)
++	f.c.Write32(bufCtrl(0, false), fwStall)
++}
++
++func (f *usbFirmware) resetEndpoints() {
++	for ep := range 4 {
++		f.c.Write32(bufCtrl(ep, true), 0)
++		f.c.Write32(bufCtrl(ep, false), 0)
++	}
++	f.echo, f.push, f.outArmed, f.resp = nil, nil, false, nil
++}
++
++func (f *usbFirmware) handleSetup() {
++	var b [8]byte
++	copy(b[:], f.read(0, 8))
++	f.setup = b
++	typ, req := b[0], b[1]
++	value := binary.LittleEndian.Uint16(b[2:])
++	length := int(binary.LittleEndian.Uint16(b[6:]))
++	f.resp, f.ep0Out, f.ep0Zero = nil, nil, false
++	switch {
++	case typ == 0x80 && req == 6 && value == 0x0100:
++		f.resp = []byte{18, 1, 0, 2, 0, 0, 0, 64, 9, 0x12, 1, 0, 1, 0, 0, 0, 0, 1}
++	case typ == 0x80 && req == 6 && value == 0x0200:
++		f.resp = fwPattern(100) // two packets
++	case typ == 0x80 && req == 6 && value == 0x0300:
++		f.resp = fwPattern(128) // two whole packets and no more
++	case typ == 0x00 && (req == 5 || req == 9):
++	case typ == 0x02 && req == 1: // CLEAR_FEATURE(ENDPOINT_HALT)
++		ep := int(b[4] & 0x0F)
++		f.c.Write32(bufCtrl(ep, b[4]&0x80 != 0), 0)
++		if ep == 2 && b[4]&0x80 == 0 {
++			f.outArmed = false
++		}
++	case typ == 0x40 && req == 1: // stall a bulk endpoint
++		f.c.Write32(bufCtrl(int(value&0x0F), value&0x80 != 0), fwStall)
++	case typ == 0x40 && req == 2: // reset the chip
++		f.c.Write32(fwWatchdog, 1<<31)
++		return
++	case typ == 0x40 && req == 3: // receive data
++		f.c.Write32(bufCtrl(0, false), fwAvail)
++		return
++	case typ == 0x40 && req == 4: // send value bytes on EP3
++		f.push = fwPattern(int(value))
++	case typ == 0xC0 && req == 5: // what the firmware saw
++		f.resp = append([]byte{f.ackRec}, f.ep0Out...)
++	case typ == 0xC0 && req == 3:
++		f.resp = f.lastOut
++	default:
++		f.stallEP0()
++		return
++	}
++	if len(f.resp) > length {
++		f.resp = f.resp[:length]
++	}
++	f.ep0Zero = len(f.resp) < length && len(f.resp)%64 == 0
++	f.sendEP0()
++}
++
++func (f *usbFirmware) sendEP0() {
++	n := min(len(f.resp), 64)
++	f.arm(0, f.resp[:n])
++	f.resp = f.resp[n:]
++}
++
++func (f *usbFirmware) serve() {
++	f.ticks.Add(1)
++	c := f.c
++	if c.Read32(fwSIECtrl)&(1<<16) == 0 {
++		*f = usbFirmware{c: c}
++		c.Write32(fwMainCtrl, 1)
++		c.Write32(fwSIECtrl, 1<<16|1<<29) // pull-up, EP0 interrupts
++		return
++	}
++	status := c.Read32(fwSIEStatus)
++	if status&(1<<19) != 0 {
++		c.Write32(fwSIEStatus, 1<<19)
++		f.resetEndpoints()
++	}
++	if status&(1<<30) != 0 {
++		f.ackRec = 1
++		c.Write32(fwSIEStatus, 1<<30)
++	}
++	if status&(1<<17) != 0 {
++		c.Write32(fwSIEStatus, 1<<17)
++		c.Write32(fwBuffStat, 3)
++		f.handleSetup()
++		return
++	}
++	switch done := c.Read32(fwBuffStat); {
++	case done&1 != 0:
++		c.Write32(fwBuffStat, 1)
++		switch {
++		case len(f.resp) > 0:
++			f.sendEP0()
++		case f.ep0Zero:
++			f.ep0Zero = false
++			f.arm(0, nil)
++		case f.setup[0]&0x80 != 0:
++			c.Write32(bufCtrl(0, false), fwAvail)
++		}
++	case done&2 != 0:
++		c.Write32(fwBuffStat, 2)
++		if f.setup[0]&0x80 == 0 {
++			n := int(c.Read32(bufCtrl(0, false)) & 0x3FF)
++			f.ep0Out = append(f.ep0Out, f.read(0x100, n)...)
++			if len(f.ep0Out) < int(binary.LittleEndian.Uint16(f.setup[6:])) {
++				c.Write32(bufCtrl(0, false), fwAvail)
++			} else {
++				f.lastOut = f.ep0Out
++				f.arm(0, nil)
++			}
++		}
++	}
++	// Bulk OUT: take the packet and arm again.
++	out := c.Read32(bufCtrl(2, false))
++	if f.outArmed && out&fwFull != 0 {
++		f.echo = append(f.echo, f.read(0x200, int(out&0x3FF)))
++		f.outArmed = false
++	}
++	if !f.outArmed && out&fwStall == 0 {
++		c.Write32(bufCtrl(2, false), fwAvail)
++		f.outArmed = true
++	}
++	if len(f.echo) > 0 && c.Read32(bufCtrl(2, true))&(fwAvail|fwStall) == 0 {
++		f.arm(2, f.echo[0])
++		f.echo = f.echo[1:]
++	}
++	if len(f.push) > 0 && c.Read32(bufCtrl(3, true))&(fwAvail|fwStall) == 0 {
++		n := min(len(f.push), fwBulk)
++		f.arm(3, f.push[:n])
++		f.push = f.push[n:]
++	}
++}
+diff --git a/internal/devices/usbhost_test.go b/internal/devices/usbhost_test.go
+new file mode 100644
+index 0000000..05caf57
+--- /dev/null
++++ b/internal/devices/usbhost_test.go
+@@ -0,0 +1,723 @@
++package devices
++
++import (
++	"bytes"
++	"encoding/binary"
++	"io"
++	"log/slog"
++	"net"
++	"os"
++	"os/exec"
++	"runtime"
++	"slices"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// usbClient is the program on the other end of the socket.
++type usbClient struct {
++	t     *testing.T
++	conn  net.Conn
++	num   byte
++	next  uint32
++	got   map[uint32]usbResult
++	event []string // "A1", "X1"
++	order []uint32 // of the 'C' messages
++}
++
++type usbResult struct {
++	status byte
++	actual int
++	data   []byte
++}
++
++func socketPair(t *testing.T) (net.Conn, *os.File) {
++	t.Helper()
++	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	syscall.SetsockoptInt(fds[0], syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
++	f := os.NewFile(uintptr(fds[1]), "host end")
++	conn, err := net.FileConn(f)
++	f.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { conn.Close() })
++	return conn, os.NewFile(uintptr(fds[0]), "emulator end")
++}
++
++func newUSBClient(t *testing.T, conn net.Conn) *usbClient {
++	conn.SetDeadline(time.Now().Add(60 * time.Second))
++	return &usbClient{t: t, conn: conn, got: map[uint32]usbResult{}}
++}
++
++func (u *usbClient) raw(b []byte) {
++	u.t.Helper()
++	if _, err := u.conn.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(b)))); err != nil {
++		u.t.Fatal(err)
++	}
++	if _, err := u.conn.Write(b); err != nil {
++		u.t.Fatal(err)
++	}
++}
++
++func submitMessage(num byte, id uint32, ep, flags byte, mps uint16, length int, setup [8]byte, data []byte) []byte {
++	b := binary.LittleEndian.AppendUint32([]byte{'S', num}, id)
++	b = binary.LittleEndian.AppendUint16(append(b, ep, flags), mps)
++	b = binary.LittleEndian.AppendUint32(b, uint32(length))
++	return append(append(b, setup[:]...), data...)
++}
++
++func (u *usbClient) submit(ep, flags byte, length int, data []byte) uint32 {
++	u.t.Helper()
++	u.next++
++	u.raw(submitMessage(u.num, u.next, ep, flags, 64, length, [8]byte{}, data))
++	return u.next
++}
++
++func setupPacket(typ, req byte, value, index uint16, length int) (s [8]byte) {
++	s[0], s[1] = typ, req
++	binary.LittleEndian.PutUint16(s[2:], value)
++	binary.LittleEndian.PutUint16(s[4:], index)
++	binary.LittleEndian.PutUint16(s[6:], uint16(length))
++	return
++}
++
++func (u *usbClient) submitControl(typ, req byte, value, index uint16, length int, data []byte) uint32 {
++	u.t.Helper()
++	u.next++
++	u.raw(submitMessage(u.num, u.next, typ&0x80, 0, 64, length, setupPacket(typ, req, value, index, length), data))
++	return u.next
++}
++
++func (u *usbClient) control(typ, req byte, value, index uint16, length int, data []byte) usbResult {
++	u.t.Helper()
++	return u.wait(u.submitControl(typ, req, value, index, length, data))
++}
++
++func (u *usbClient) cancel(id uint32) {
++	u.t.Helper()
++	u.raw(binary.LittleEndian.AppendUint32([]byte{'K', u.num}, id))
++}
++
++func (u *usbClient) read() {
++	u.t.Helper()
++	var size [4]byte
++	if _, err := io.ReadFull(u.conn, size[:]); err != nil {
++		u.t.Fatalf("read: %v (events %v)", err, u.event)
++	}
++	b := make([]byte, binary.LittleEndian.Uint32(size[:]))
++	if _, err := io.ReadFull(u.conn, b); err != nil {
++		u.t.Fatal(err)
++	}
++	switch b[0] {
++	case 'A', 'X':
++		u.event = append(u.event, string(b[0])+string('0'+rune(b[1])))
++		if b[0] == 'A' {
++			u.num = b[1]
++		}
++	case 'C':
++		id := binary.LittleEndian.Uint32(b[2:])
++		if _, twice := u.got[id]; twice {
++			u.t.Fatalf("transfer %d answered twice", id)
++		}
++		u.got[id] = usbResult{b[6], int(binary.LittleEndian.Uint32(b[7:])), b[11:]}
++		u.order = append(u.order, id)
++	default:
++		u.t.Fatalf("message % x", b)
++	}
++}
++
++func (u *usbClient) wait(id uint32) usbResult {
++	u.t.Helper()
++	for {
++		if r, ok := u.got[id]; ok {
++			return r
++		}
++		u.read()
++	}
++}
++
++func (u *usbClient) waitEvent(e string) {
++	u.t.Helper()
++	for !slices.Contains(u.event, e) {
++		u.read()
++	}
++}
++
++func (u *usbClient) expect(id uint32, status byte, data []byte) {
++	u.t.Helper()
++	r := u.wait(id)
++	if r.status != status || data != nil && !bytes.Equal(r.data, data) {
++		u.t.Fatalf("transfer %d: status %d, %d bytes (actual %d), want status %d, %d bytes",
++			id, r.status, len(r.data), r.actual, status, len(data))
++	}
++}
++
++// configure is what a kernel does with a new device.
++func (u *usbClient) configure() {
++	u.t.Helper()
++	u.waitEvent("A1")
++	d := u.control(0x80, 6, 0x0100, 0, 64, nil)
++	if d.status != usbOK || d.actual != 18 || d.data[0] != 18 {
++		u.t.Fatalf("device descriptor: %+v", d)
++	}
++	if r := u.control(0x00, 5, 7, 0, 0, nil); r.status != usbOK {
++		u.t.Fatalf("set address: %+v", r)
++	}
++	if r := u.control(0x00, 9, 1, 0, 0, nil); r.status != usbOK {
++		u.t.Fatalf("set configuration: %+v", r)
++	}
++	if r := u.control(0xC0, 5, 0, 0, 64, nil); r.status != usbOK || r.data[0] != 1 {
++		u.t.Fatalf("the firmware saw no ACK_REC for SET_ADDRESS: %+v", r)
++	}
++}
++
++func (u *usbClient) echo(data []byte, flags byte) {
++	u.t.Helper()
++	in := u.submit(0x82, 0, len(data)+64, nil)
++	out := u.submit(2, flags, len(data), data)
++	r := u.wait(out)
++	if r.status != usbOK || r.actual != len(data) {
++		u.t.Fatalf("OUT of %d bytes: status %d, actual %d", len(data), r.status, r.actual)
++	}
++	u.expect(in, usbOK, data)
++}
++
++const usbHostHelper = "RP2350SIM_USBHOST_HELPER"
++
++// TestUSBHostHelper is the emulator in the other process.
++func TestUSBHostHelper(t *testing.T) {
++	if os.Getenv(usbHostHelper) == "" {
++		t.Skip("helper process")
++	}
++	f := newUSBFirmware(false)
++	h, err := NewUSBHostFD(3, f.c.USBController(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.c.SetUSBHost(h)
++	for start := time.Now(); !h.Gone() && time.Since(start) < time.Minute; {
++		f.c.Run(100_000)
++	}
++	h.Close()
++}
++
++// A program in another process enumerates the device over the inherited socket
++// and moves bulk data in both directions.
++func TestUSBHostInAnotherProcess(t *testing.T) {
++	conn, end := socketPair(t)
++	cmd := exec.Command(os.Args[0], "-test.run=^TestUSBHostHelper$", "-test.v")
++	cmd.Env = append(os.Environ(), usbHostHelper+"=1")
++	cmd.ExtraFiles = []*os.File{end}
++	var out lockedBuffer
++	cmd.Stdout, cmd.Stderr = &out, &out
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	end.Close()
++	u := newUSBClient(t, conn)
++	u.configure()
++	// A long transfer over many packets, a short packet at the end, and whole
++	// packets ended by a zero-length one.
++	u.echo(fwPattern(120<<10+5), 0)
++	u.echo(fwPattern(100), 0)
++	u.echo(fwPattern(128<<10), 1)
++	u.echo(nil, 0)
++	conn.Close()
++	if err := cmd.Wait(); err != nil {
++		t.Fatalf("%v\n%s", err, out.String())
++	}
++}
++
++// usbRun runs the emulator on a goroutine until the socket closes.
++type usbRun struct {
++	f    *usbFirmware
++	h    *USBHost
++	log  *lockedBuffer
++	done chan struct{}
++}
++
++func startUSB(t *testing.T, sleep bool, setup ...func(*USBHost)) (*usbClient, *usbRun) {
++	t.Helper()
++	conn, end := socketPair(t)
++	r := &usbRun{f: newUSBFirmware(sleep), log: &lockedBuffer{}, done: make(chan struct{})}
++	h, err := NewUSBHostFD(int(end.Fd()), r.f.c.USBController(), slog.New(slog.NewTextHandler(r.log, nil)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	end.Close()
++	r.h = h
++	h.stall = 100 * time.Millisecond
++	for _, fn := range setup {
++		fn(h)
++	}
++	r.f.c.SetUSBHost(h)
++	go func() {
++		defer close(r.done)
++		for !h.Gone() {
++			r.f.c.Run(100_000)
++		}
++	}()
++	t.Cleanup(func() {
++		conn.Close()
++		r.ended(t)
++		h.Close()
++	})
++	return newUSBClient(t, conn), r
++}
++
++func (r *usbRun) ended(t *testing.T) {
++	t.Helper()
++	select {
++	case <-r.done:
++	case <-time.After(20 * time.Second):
++		t.Fatal("the run did not end")
++	}
++}
++
++func TestUSBHostControl(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	// IN data over two packets, cut at the wanted length, or ended by a
++	// zero-length packet after whole packets.
++	u.expect(u.submitControl(0x80, 6, 0x0200, 0, 255, nil), usbOK, fwPattern(100))
++	u.expect(u.submitControl(0x80, 6, 0x0200, 0, 9, nil), usbOK, fwPattern(9))
++	u.expect(u.submitControl(0x80, 6, 0x0300, 0, 255, nil), usbOK, fwPattern(128))
++	// OUT data over three packets.
++	out := fwPattern(150)
++	if r := u.control(0x40, 3, 0, 0, len(out), out); r.status != usbOK || r.actual != len(out) {
++		t.Fatalf("control OUT: %+v", r)
++	}
++	u.expect(u.submitControl(0xC0, 3, 0, 0, 255, nil), usbOK, out)
++	// EP0 stall, with and without a data stage, and the next request works.
++	u.expect(u.submitControl(0x80, 0x77, 0, 0, 8, nil), usbStall, nil)
++	u.expect(u.submitControl(0x00, 0x77, 0, 0, 0, nil), usbStall, nil)
++	u.expect(u.submitControl(0x80, 6, 0x0200, 0, 9, nil), usbOK, fwPattern(9))
++}
++
++func TestUSBHostBulkStall(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	for _, ep := range []uint16{0x82, 0x02} {
++		if r := u.control(0x40, 1, ep, 0, 0, nil); r.status != usbOK {
++			t.Fatalf("stall %#x: %+v", ep, r)
++		}
++		var first, second uint32
++		if ep&0x80 != 0 {
++			first, second = u.submit(byte(ep), 0, 64, nil), u.submit(byte(ep), 0, 64, nil)
++		} else {
++			first, second = u.submit(byte(ep), 0, 64, fwPattern(64)), u.submit(byte(ep), 0, 1, []byte{1})
++		}
++		u.expect(first, usbStall, nil)
++		u.expect(second, usbStall, nil)
++		if r := u.control(0x02, 1, 0, ep, 0, nil); r.status != usbOK {
++			t.Fatalf("clear halt %#x: %+v", ep, r)
++		}
++		u.echo(fwPattern(200), 0)
++	}
++}
++
++// An endpoint with nothing to say does not hold up another one.
++func TestUSBHostEndpointsRunOnTheirOwn(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	waiting := u.submit(0x83, 0, 1024, nil)
++	u.echo(fwPattern(10_000), 0)
++	if _, over := u.got[waiting]; over {
++		t.Fatal("the idle endpoint ended")
++	}
++	u.control(0x40, 4, 300, 0, 0, nil)
++	u.expect(waiting, usbOK, fwPattern(300))
++	// Transfers of one endpoint end in order.
++	a, b := u.submit(0x83, 0, 64, nil), u.submit(0x83, 0, 64, nil)
++	u.control(0x40, 4, 128, 0, 0, nil)
++	u.expect(a, usbOK, fwPattern(128)[:64])
++	u.expect(b, usbOK, fwPattern(128)[64:])
++	if slices.Index(u.order, a) > slices.Index(u.order, b) {
++		t.Fatal("out of order")
++	}
++	// A packet past the wanted length is an error.
++	c := u.submit(0x83, 0, 10, nil)
++	u.control(0x40, 4, 20, 0, 0, nil)
++	u.expect(c, usbError, fwPattern(10))
++}
++
++func TestUSBHostCancel(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	first := u.submit(0x83, 0, 200, nil)
++	queued := u.submit(0x83, 0, 200, nil)
++	u.cancel(queued) // before it started
++	u.expect(queued, usbUnlinked, []byte{})
++	u.control(0x40, 4, 64, 0, 0, nil)
++	u.control(0xC0, 5, 0, 0, 1, nil) // time for the packet
++	u.cancel(first)                  // during
++	u.expect(first, usbUnlinked, fwPattern(64))
++	// Late, unknown and repeated cancels say nothing.
++	u.cancel(first)
++	u.cancel(999)
++	u.echo(fwPattern(10), 0)
++}
++
++func TestUSBHostChipReset(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	a := u.submit(0x83, 0, 64, nil)
++	b := u.submit(0x82, 0, 64, nil)
++	reset := u.submitControl(0x40, 2, 0, 0, 0, nil)
++	u.waitEvent("X1")
++	for _, id := range []uint32{a, b, reset} {
++		if r, ok := u.got[id]; !ok || r.status != usbGone {
++			t.Fatalf("transfer %d before 'X': %+v %v", id, r, ok)
++		}
++	}
++	// A late submit of the old connection is gone too.
++	old := u.submit(0x82, 0, 64, nil)
++	u.expect(old, usbGone, nil)
++	u.waitEvent("A2")
++	if u.num != 2 {
++		t.Fatalf("connection %d", u.num)
++	}
++	u.control(0x00, 9, 1, 0, 0, nil)
++	u.echo(fwPattern(500), 0)
++	if want := []string{"A1", "X1", "A2"}; !slices.Equal(u.event, want) {
++		t.Fatalf("events %v", u.event)
++	}
++}
++
++func TestUSBHostBusReset(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	a := u.submit(0x83, 0, 64, nil)
++	u.raw([]byte{'R', u.num})
++	u.expect(a, usbGone, nil)
++	// Sent during the reset, done after it. The device stays.
++	if r := u.control(0x00, 9, 1, 0, 0, nil); r.status != usbOK {
++		t.Fatalf("after the reset: %+v", r)
++	}
++	u.echo(fwPattern(70), 0)
++	if want := []string{"A1"}; !slices.Equal(u.event, want) {
++		t.Fatalf("events %v", u.event)
++	}
++}
++
++// Time skips over sleeping cores do not lose the host.
++func TestUSBHostSleepingCores(t *testing.T) {
++	u, r := startUSB(t, true)
++	u.configure()
++	u.echo(fwPattern(3000), 0)
++	if r.f.c.CPU0.R[15] > 0x1000000E {
++		t.Fatal("not the sleeping firmware")
++	}
++}
++
++func TestUSBHostSlowReader(t *testing.T) {
++	u, r := startUSB(t, false)
++	u.configure()
++	in := u.submit(0x83, 0, 64<<10, nil)
++	u.submitControl(0x40, 4, 0xFFFF, 0, 0, nil)
++	for !strings.Contains(r.log.String(), "does not read") {
++		time.Sleep(10 * time.Millisecond)
++	}
++	stopped := r.f.ticks.Load()
++	time.Sleep(200 * time.Millisecond)
++	if now := r.f.ticks.Load(); now != stopped {
++		t.Fatalf("the chip went on: %d, then %d", stopped, now)
++	}
++	u.expect(in, usbOK, fwPattern(0xFFFF))
++}
++
++// A stop signal or the wall time limit ends a write nobody reads.
++func TestUSBHostAbort(t *testing.T) {
++	var abort atomicBool
++	u, r := startUSB(t, false, func(h *USBHost) { h.Abort = abort.Load })
++	u.configure()
++	u.submit(0x83, 0, 64<<10, nil)
++	u.submitControl(0x40, 4, 0xFFFF, 0, 0, nil)
++	for !strings.Contains(r.log.String(), "does not read") {
++		time.Sleep(10 * time.Millisecond)
++	}
++	abort.Store(true)
++	r.ended(t)
++}
++
++func TestUSBHostClosedSocket(t *testing.T) {
++	u, r := startUSB(t, false)
++	u.configure()
++	u.submit(0x83, 0, 64<<10, nil)
++	u.submitControl(0x40, 4, 0xFFFF, 0, 0, nil)
++	u.conn.Close()
++	r.ended(t)
++}
++
++func TestUSBHostBadTransfers(t *testing.T) {
++	u, r := startUSB(t, false)
++	u.configure()
++	send := func(ep byte, mps uint16, length int, s [8]byte, data []byte) {
++		u.next++
++		u.raw(submitMessage(u.num, u.next, ep, 0, mps, length, s, data))
++		u.expect(u.next, usbError, nil)
++	}
++	send(2, 64, usbHostMaxLength+1, [8]byte{}, fwPattern(usbHostMaxLength+1)) // too long
++	send(0x82, 64, 1<<30, [8]byte{}, nil)
++	send(0x82, 0, 64, [8]byte{}, nil)                           // packet size
++	send(0x82, 1000, 64, [8]byte{}, nil)                        // packet size
++	send(0xF2, 64, 64, [8]byte{}, nil)                          // endpoint
++	send(2, 64, 10, [8]byte{}, nil)                             // data missing
++	send(0x80, 64, 8, setupPacket(0x80, 6, 0x0100, 0, 18), nil) // not wLength
++	for range usbHostMaxBytes/usbHostMaxLength + 1 {            // too much at once
++		u.submit(0x83, 0, usbHostMaxLength, nil)
++	}
++	u.expect(u.next, usbError, nil)
++	for id := u.next - usbHostMaxBytes/usbHostMaxLength; id < u.next; id++ {
++		u.cancel(id)
++		u.expect(id, usbUnlinked, nil)
++	}
++	u.echo(fwPattern(10), 0)
++	select {
++	case <-r.done:
++		t.Fatal("the run ended")
++	default:
++	}
++}
++
++func TestUSBHostMalformed(t *testing.T) {
++	length := func(n uint32) []byte { return binary.LittleEndian.AppendUint32(nil, n) }
++	msg := func(b ...byte) []byte { return append(length(uint32(len(b))), b...) }
++	twice := msg(submitMessage(1, 7, 0x83, 0, 64, 64, [8]byte{}, nil)...)
++	for name, send := range map[string][]byte{
++		"empty":          msg(),
++		"one byte":       msg('S'),
++		"unknown type":   msg('Z', 1),
++		"short submit":   msg('S', 1, 0, 0),
++		"short cancel":   msg('K', 1, 0),
++		"long reset":     msg('R', 1, 0),
++		"id used twice":  append(slices.Clone(twice), twice...),
++		"endless length": append(length(0xFFFFFFF0), make([]byte, 100)...),
++	} {
++		t.Run(name, func(t *testing.T) {
++			u, r := startUSB(t, false)
++			u.configure()
++			u.conn.Write(send)
++			if name == "endless length" {
++				u.conn.Close()
++			}
++			r.ended(t)
++		})
++	}
++}
++
++// A control transfer is not skipped over: every tick drives it.
++func TestUSBHostIdle(t *testing.T) {
++	f := newUSBFirmware(false)
++	conn, _ := net.Pipe()
++	h := NewUSBHost(conn, f.c.USBController(), slog.Default())
++	defer h.Close()
++	if !h.Idle() {
++		t.Fatal("not idle without transfers")
++	}
++	h.queues[1] = []*usbXfer{{ep: 1}}
++	if !h.Idle() {
++		t.Fatal("a waiting bulk transfer stops time skips")
++	}
++	h.queues[0] = []*usbXfer{{}}
++	if h.Idle() {
++		t.Fatal("idle during a control transfer")
++	}
++}
++
++type atomicBool struct{ atomic.Bool }
++
++// scriptedController stands for the controller where the firmware of
++// usbhost_fw_test.go is too quick to show what the host waits for.
++type scriptedController struct {
++	busy           bool // EP0 has a completion the firmware has not acknowledged
++	setups, resets int
++	in             [][]byte
++	out            []int // packet sizes
++}
++
++func (c *scriptedController) BusReset()     { c.resets++ }
++func (c *scriptedController) Setup([8]byte) { c.setups++ }
++func (c *scriptedController) EP0Busy() bool { return c.busy }
++
++func (c *scriptedController) In(int) ([]byte, rp2350.USBHandshake) {
++	if len(c.in) == 0 {
++		return nil, rp2350.USBNAK
++	}
++	p := c.in[0]
++	c.in = c.in[1:]
++	return p, rp2350.USBACK
++}
++
++func (c *scriptedController) Out(_ int, p []byte) rp2350.USBHandshake {
++	c.out = append(c.out, len(p))
++	return rp2350.USBACK
++}
++
++func TestUSBHostSetupWaitsForEP0(t *testing.T) {
++	c := &scriptedController{busy: true}
++	h := &USBHost{ctl: c}
++	x := &usbXfer{setup: setupPacket(0x80, 6, 0x0100, 0, 4), length: 4, mps: 64}
++	for range 3 {
++		h.step(x)
++	}
++	if c.setups != 0 {
++		t.Fatal("SETUP while EP0 was busy")
++	}
++	c.busy = false
++	h.step(x)
++	if c.setups != 1 {
++		t.Fatal("no SETUP")
++	}
++}
++
++func TestUSBHostControlEndsWhenEP0IsAcknowledged(t *testing.T) {
++	c := &scriptedController{in: [][]byte{{1, 2, 3, 4}}}
++	h := &USBHost{ctl: c}
++	x := &usbXfer{setup: setupPacket(0x80, 6, 0x0100, 0, 4), length: 4, mps: 64}
++	h.step(x) // SETUP
++	h.step(x) // data
++	c.busy = true
++	for range 5 {
++		if _, over := h.step(x); over {
++			t.Fatal("over before the firmware acknowledged BUFF_STATUS")
++		}
++	}
++	c.busy = false
++	if status, over := h.step(x); !over || status != usbOK {
++		t.Fatalf("status %d, over %v", status, over)
++	}
++}
++
++func TestUSBHostPacketsOfEight(t *testing.T) {
++	for _, tc := range []struct {
++		n    int
++		zlp  bool
++		want []int
++	}{{20, false, []int{8, 8, 4}}, {16, false, []int{8, 8}}, {16, true, []int{8, 8, 0}}} {
++		c := &scriptedController{}
++		h := &USBHost{ctl: c}
++		x := &usbXfer{ep: 2, mps: 8, length: tc.n, data: make([]byte, tc.n), zlp: tc.zlp}
++		for {
++			if _, over := h.step(x); over {
++				break
++			}
++		}
++		if !slices.Equal(c.out, tc.want) || x.sent != tc.n {
++			t.Errorf("%d bytes, zlp %v: packets %v, sent %d", tc.n, tc.zlp, c.out, x.sent)
++		}
++	}
++	c := &scriptedController{in: [][]byte{make([]byte, 8), make([]byte, 3), make([]byte, 8)}}
++	h := &USBHost{ctl: c}
++	x := &usbXfer{ep: 0x82, mps: 8, length: 64}
++	h.step(x)
++	if status, over := h.step(x); !over || status != usbOK || len(x.data) != 11 {
++		t.Fatalf("a short packet of 3 did not end the transfer: %d %v %d", status, over, len(x.data))
++	}
++}
++
++// A device that attaches gets one bus reset, after the bus settled, and is
++// announced when the reset is over.
++func TestUSBHostBusResetAtAttach(t *testing.T) {
++	conn, end := net.Pipe()
++	got := make(chan []byte, 4)
++	go func() {
++		for {
++			b := make([]byte, 16)
++			n, err := end.Read(b)
++			if err != nil {
++				return
++			}
++			got <- b[:n]
++		}
++	}()
++	c := &scriptedController{}
++	h := NewUSBHost(conn, c, slog.Default())
++	defer h.Close()
++	const ms = rp2350.SysClkHz / 1000
++	h.Attach()
++	h.Poll(100 * ms)
++	if c.resets != 0 {
++		t.Fatal("reset at once")
++	}
++	h.Poll(102 * ms)
++	h.Poll(103 * ms)
++	if c.resets != 1 {
++		t.Fatalf("%d bus resets", c.resets)
++	}
++	select {
++	case b := <-got:
++		t.Fatalf("announced during the reset: % x", b)
++	case <-time.After(100 * time.Millisecond):
++	}
++	h.Poll(120 * ms)
++	select {
++	case b := <-got:
++		if !bytes.Equal(b, []byte{2, 0, 0, 0, 'A', 1}) {
++			t.Fatalf("% x", b)
++		}
++	case <-time.After(20 * time.Second):
++		t.Fatal("not announced")
++	}
++}
++
++func TestUSBHostOpenTransferLimit(t *testing.T) {
++	u, _ := startUSB(t, false)
++	u.configure()
++	var first uint32
++	for i := range usbHostMaxOpen {
++		id := u.submit(0x83, 0, 1, nil)
++		if i == 0 {
++			first = id
++		}
++	}
++	u.expect(u.submit(0x83, 0, 1, nil), usbError, nil)
++	if _, over := u.got[first]; over {
++		t.Fatal("an open transfer ended")
++	}
++	u.cancel(first)
++	u.expect(first, usbUnlinked, nil)
++}
++
++// Close ends a reader that waits to hand over a message that nobody takes.
++func TestUSBHostCloseEndsAWaitingReader(t *testing.T) {
++	readers := func() int {
++		buf := make([]byte, 1<<20)
++		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "(*USBHost).read(")
++	}
++	before := readers()
++	f := newUSBFirmware(false)
++	conn, host := net.Pipe()
++	defer host.Close()
++	h := NewUSBHost(conn, f.c.USBController(), slog.Default())
++	reset := usbHostMessage('R', 1, 0)
++	go func() {
++		for i := 0; i < 1000; i++ {
++			if _, err := host.Write(append([]byte{byte(len(reset)), 0, 0, 0}, reset...)); err != nil {
++				return
++			}
++		}
++	}()
++	for deadline := time.Now().Add(10 * time.Second); len(h.in) < cap(h.in); {
++		if time.Now().After(deadline) {
++			t.Fatal("the reader did not fill its channel")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	h.Close()
++	for deadline := time.Now().Add(10 * time.Second); readers() > before; {
++		if time.Now().After(deadline) {
++			t.Fatal("the reader goroutine is still there after Close")
++		}
++		time.Sleep(time.Millisecond)
++	}
++}
+diff --git a/internal/devices/usbserial.go b/internal/devices/usbserial.go
+index dd2bda3..1d2a81e 100644
+--- a/internal/devices/usbserial.go
++++ b/internal/devices/usbserial.go
+@@ -23,20 +23,25 @@ import (
+ // virtual time stops. Input is taken from the socket only as fast as the badge
+ // takes it. All methods except Gone are for the emulation goroutine.
+ type USBSerial struct {
++	usbLink
++	in      chan usbSerialInput
++	pending []byte
++	conns   byte // number of the last connection
++	up      bool
++}
++
++// usbLink is the writing side of a socket to a host program.
++type usbLink struct {
+ 	// Abort, if set, ends a write that waits for the host: the run has been
+ 	// asked to stop. Set it before the first write.
+ 	Abort func() bool
+ 
++	name string // of the log messages
+ 	conn net.Conn
+ 	log  *slog.Logger
+ 	// stall is how long a write waits before it says that the badge is stopped.
+ 	stall time.Duration
+-
+-	in      chan usbSerialInput
+-	pending []byte
+-	conns   byte // number of the last connection
+-	up      bool
+-	gone    atomic.Bool
++	gone  atomic.Bool
+ }
+ 
+ type usbSerialInput struct {
+@@ -48,25 +53,34 @@ const usbSerialMaxMessage = 4096 + 1
+ 
+ // NewUSBSerialFD takes over the socket fd.
+ func NewUSBSerialFD(fd int, log *slog.Logger) (*USBSerial, error) {
+-	f := os.NewFile(uintptr(fd), "usb-serial")
++	conn, err := usbSocket(fd, "usb serial", "unixpacket", "SOCK_SEQPACKET")
++	if err != nil {
++		return nil, err
++	}
++	return NewUSBSerial(conn, log), nil
++}
++
++func usbSocket(fd int, name, network, kind string) (net.Conn, error) {
++	f := os.NewFile(uintptr(fd), name)
+ 	if f == nil {
+-		return nil, fmt.Errorf("usb serial: bad file descriptor %d", fd)
++		return nil, fmt.Errorf("%s: bad file descriptor %d", name, fd)
+ 	}
+ 	defer f.Close() // FileConn keeps its own copy
+ 	conn, err := net.FileConn(f)
+ 	if err != nil {
+-		return nil, fmt.Errorf("usb serial: fd %d: %w", fd, err)
++		return nil, fmt.Errorf("%s: fd %d: %w", name, fd, err)
+ 	}
+-	if conn.LocalAddr().Network() != "unixpacket" {
++	if conn.LocalAddr().Network() != network {
+ 		conn.Close()
+-		return nil, fmt.Errorf("usb serial: fd %d is not a SOCK_SEQPACKET socket", fd)
++		return nil, fmt.Errorf("%s: fd %d is not a %s socket", name, fd, kind)
+ 	}
+-	return NewUSBSerial(conn, log), nil
++	return conn, nil
+ }
+ 
+ // NewUSBSerial serves conn, which must keep message boundaries.
+ func NewUSBSerial(conn net.Conn, log *slog.Logger) *USBSerial {
+-	s := &USBSerial{conn: conn, log: log, stall: 3 * time.Second, in: make(chan usbSerialInput, 1)}
++	s := &USBSerial{usbLink: usbLink{name: "usb serial", conn: conn, log: log, stall: 3 * time.Second},
++		in: make(chan usbSerialInput, 1)}
+ 	go s.read()
+ 	return s
+ }
+@@ -90,35 +104,36 @@ func (s *USBSerial) read() {
+ 	}
+ }
+ 
+-func (s *USBSerial) lost(err error) {
++func (s *usbLink) lost(err error) {
+ 	if !s.gone.Swap(true) {
+-		s.log.Info("usb serial: the host side closed", slog.Any("err", err))
++		s.log.Info(s.name+": the host side closed", slog.Any("err", err))
+ 	}
+ }
+ 
+ // Gone reports whether the host closed the socket.
+-func (s *USBSerial) Gone() bool { return s.gone.Load() }
++func (s *usbLink) Gone() bool { return s.gone.Load() }
+ 
+-func (s *USBSerial) send(msg []byte) {
++func (s *usbLink) send(msg []byte) {
+ 	start, stalled := time.Now(), false
+ 	for !s.gone.Load() {
+-		// Short waits, to notice Abort. A message is sent whole or not at all.
++		// Short waits, to notice Abort.
+ 		s.conn.SetWriteDeadline(time.Now().Add(min(s.stall, 100*time.Millisecond)))
+-		_, err := s.conn.Write(msg)
++		n, err := s.conn.Write(msg)
++		msg = msg[n:] // a stream socket may take a part
+ 		switch {
+ 		case err == nil:
+ 			if stalled {
+-				s.log.Warn("usb serial: the client reads again, the badge goes on")
++				s.log.Warn(s.name + ": the client reads again, the badge goes on")
+ 			}
+ 			return
+ 		case !errors.Is(err, os.ErrDeadlineExceeded):
+ 			s.lost(err)
+ 		case s.Abort != nil && s.Abort():
+ 			// The run ends now; the flash file must still be written.
+-			s.log.Warn("usb serial: stopping, output the client did not read is lost")
++			s.log.Warn(s.name + ": stopping, output the client did not read is lost")
+ 			s.gone.Store(true)
+ 		case !stalled && time.Since(start) >= s.stall:
+-			s.log.Warn("usb serial: the client does not read, so the badge is stopped")
++			s.log.Warn(s.name + ": the client does not read, so the badge is stopped")
+ 			stalled = true
+ 		}
+ 	}

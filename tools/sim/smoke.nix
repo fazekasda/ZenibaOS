@@ -27,31 +27,34 @@ let
 
   # The expected screens: our shell's draw calls, replayed through the badge's
   # font and panel conversion.
-  screens = pkgs.stdenv.mkDerivation {
-    name = "sim-smoke-screens";
-    src = candidate.hostSource;
-    nativeBuildInputs = [ pkgs.python3 ];
-    dontConfigure = true;
-    buildPhase = ''
-      runHook preBuild
-      ${candidate.stage}
-      $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../../experiment/candidate/preview/replay.c} \
-        ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
-      cp ${./smoke_screens.py} experiment/candidate/test/smoke_screens.py
-      (cd experiment/candidate/test
-        MICROPYPATH=.frozen:$PWD/../../launcher/test ${port}/bin/micropython \
-          -X heapsize=96M smoke_screens.py "$src" "$fakes" "$PWD/../../volumes/test" ${apps}) > log 2>&1 \
-        || { tail -n 40 log; exit 1; }
-      grep -qx 'smoke_screens: ok' log
-      mkdir ppm
-      grep '^SHOT' log | ./replay ppm
-      runHook postBuild
-    '';
-    installPhase = ''
-      mkdir "$out"
-      cp ppm/*.ppm "$out/"
-    '';
-  };
+  shellScreens =
+    name: script: apps:
+    pkgs.stdenv.mkDerivation {
+      inherit name;
+      src = candidate.hostSource;
+      nativeBuildInputs = [ pkgs.python3 ];
+      dontConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        ${candidate.stage}
+        $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../../experiment/candidate/preview/replay.c} \
+          ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
+        cp ${script} experiment/candidate/test/screens.py
+        (cd experiment/candidate/test
+          MICROPYPATH=.frozen:$PWD/../../launcher/test ${port}/bin/micropython \
+            -X heapsize=96M screens.py "$src" "$fakes" "$PWD/../../volumes/test" ${apps}) > log 2>&1 \
+          || { tail -n 40 log; exit 1; }
+        grep -q '^[a-z_]*_screens: ok$' log
+        mkdir ppm
+        grep '^SHOT' log | ./replay ppm
+        runHook postBuild
+      '';
+      installPhase = ''
+        mkdir "$out"
+        cp ppm/*.ppm "$out/"
+      '';
+    };
+  screens = shellScreens "sim-smoke-screens" ./smoke_screens.py apps;
 
   # The CTF image's flash holds the two apps as they go on the badge's drive,
   # and its screens come from those files and the shell of that image.
@@ -163,35 +166,37 @@ let
     ];
   };
 
-  arguments = name: image: reproduce: [
-    "--name"
-    name
-    "--emulator"
-    (lib.getExe emulator)
-    "--board"
-    "${./tufty.yaml}"
-    "--uf2"
-    "${image}/zenibaos-${name}.uf2"
-    "--apps"
-    (if name == "ctf" then "${ctfDrive}/apps" else "${apps}")
-    "--layout"
-    "${../../firmware/storage/zeniba_layout.h}"
-    "--screens"
-    "${if name == "ctf" then ctfScreens else screens}"
-    "--psram-latency"
-    (toString (if name == "ctf" then 20 else 0))
-    "--reproduce"
-    reproduce
-  ]
-  # V1 also loads Citizen and the CTF app at boot, one on each core (HF16).
-  ++ lib.optionals (name == "v1-candidate") [
-    "--pair-apps"
-    "${ctfDrive}/apps"
-    "--pair-screens"
-    "${ctfScreens}"
-    "--pair-latency"
-    "20"
-  ];
+  arguments =
+    name: image: reproduce:
+    [
+      "--name"
+      name
+      "--emulator"
+      (lib.getExe emulator)
+      "--board"
+      "${./tufty.yaml}"
+      "--uf2"
+      "${image}/zenibaos-${name}.uf2"
+      "--apps"
+      (if name == "ctf" then "${ctfDrive}/apps" else "${apps}")
+      "--layout"
+      "${../../firmware/storage/zeniba_layout.h}"
+      "--screens"
+      "${if name == "ctf" then ctfScreens else screens}"
+      "--psram-latency"
+      (toString (if name == "ctf" then 20 else 0))
+      "--reproduce"
+      reproduce
+    ]
+    # V1 also loads Citizen and the CTF app at boot, one on each core (HF16).
+    ++ lib.optionals (name == "v1-candidate") [
+      "--pair-apps"
+      "${ctfDrive}/apps"
+      "--pair-screens"
+      "${ctfScreens}"
+      "--pair-latency"
+      "20"
+    ];
   tools = with pkgs; [
     python3
     dosfstools
@@ -199,7 +204,7 @@ let
   ];
 in
 {
-  inherit screens ctfScreens;
+  inherit screens ctfScreens shellScreens;
 
   checks = lib.mapAttrs' (
     name: image:
