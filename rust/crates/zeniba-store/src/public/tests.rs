@@ -227,10 +227,10 @@ fn folders_and_names() {
 }
 
 #[test]
-fn a_cut_between_sector_writes_leaves_the_old_or_the_new_file() {
+fn a_cut_between_sector_writes_leaves_the_old_no_or_the_new_content() {
     let old = vec![b'o'; 6000];
     let new = vec![b'n'; 9000];
-    let start = formatted(&[("a", &old)]);
+    let start = formatted(&[("k", &old), ("a", &old)]);
     for cut in 0..CUTS {
         let mut cells = start.clone();
         let mut flash = SimFlash::new(&mut cells, Part::Public);
@@ -246,15 +246,84 @@ fn a_cut_between_sector_writes_leaves_the_old_or_the_new_file() {
         let mut public = Public::new(&mut memory, &mut flash);
         assert_eq!(public.mount(), State::Mounted { attempts: 1 }, "cut {cut}");
         let found = content(&mut public, "a").unwrap();
-        assert!(found == old || found == new, "cut {cut}");
+        // The size is written last, so no part of the content shows.
+        assert!(
+            found == old || found.is_empty() || found == new,
+            "cut {cut}"
+        );
         if wrote.is_ok() {
             assert_eq!(found, new);
-            // The temporary file is gone.
-            assert_eq!(names(&mut public, "").len(), 1);
+        }
+        assert_eq!(names(&mut public, "").len(), 2, "cut {cut}");
+        // The next write of the file harms no other.
+        assert_eq!(put(&mut public, "a", &new), Ok(()), "cut {cut}");
+        assert_eq!(content(&mut public, "a").unwrap(), new);
+        assert_eq!(content(&mut public, "k").unwrap(), old);
+        if wrote.is_ok() {
             return;
         }
     }
     panic!("the write never ran without a cut");
+}
+
+#[test]
+fn a_cut_during_a_replacing_rename_never_leaves_one_name_twice() {
+    let start = formatted(&[("a", b"old"), ("b", b"new")]);
+    for cut in 0..CUTS {
+        let mut cells = start.clone();
+        let mut flash = SimFlash::new(&mut cells, Part::Public);
+        let mut faulty = Faulty::new(&mut flash);
+        faulty.writes_left = cut;
+        let mut memory = memory();
+        let mut public = Public::new(&mut memory, faulty);
+        assert_eq!(public.mount(), State::Mounted { attempts: 1 });
+        let renamed = public.session(|volume| volume.rename("b", "a"));
+
+        let mut flash = SimFlash::new(&mut cells, Part::Public);
+        let mut memory = self::memory();
+        let mut public = Public::new(&mut memory, &mut flash);
+        assert_eq!(public.mount(), State::Mounted { attempts: 1 }, "cut {cut}");
+        let has_b = names(&mut public, "").contains(&vec![u16::from(b'b')]);
+        let holds_new = if has_b { "b" } else { "a" };
+        assert_eq!(content(&mut public, holds_new).unwrap(), b"new");
+        if renamed.is_ok() {
+            assert!(!has_b);
+            return;
+        }
+    }
+    panic!("the rename never ran without a cut");
+}
+
+#[test]
+fn a_rename_replaces_and_a_change_of_case_keeps_the_file() {
+    let mut cells = formatted(&[("a", b"1"), ("b", b"22")]);
+    let mut flash = SimFlash::new(&mut cells, Part::Public);
+    let mut memory = memory();
+    let mut public = Public::new(&mut memory, &mut flash);
+    assert_eq!(public.mount(), State::Mounted { attempts: 1 });
+    let done = public.session(|volume| {
+        volume.rename("b", "A")?;
+        assert_eq!(volume.stat("b"), Err(Error::NotFound));
+        volume.rename("a", "a")?;
+        volume.rename("A", "a")?;
+        assert_eq!(volume.rename("none", "a"), Err(Error::NotFound));
+        assert_eq!(volume.stat("a")?.size, 2);
+        volume.make_directory("d")?;
+        volume.make_directory("d/e")?;
+        assert_eq!(volume.rename("d", "D/e"), Err(Error::Invalid));
+        volume.rename("d", "D")?;
+        assert!(volume.stat("d/e")?.directory);
+        assert_eq!(volume.rename("a", "d"), Err(Error::IsADirectory));
+        volume.make_directory("g")?;
+        assert_eq!(volume.rename("d", "g"), Err(Error::Exists));
+        // As V1: a folder takes the name of a file, which is removed.
+        volume.create("f")?;
+        volume.rename("g", "f")?;
+        assert!(volume.stat("f")?.directory);
+        Ok(())
+    });
+    assert_eq!(done, Ok(()));
+    assert_eq!(content(&mut public, "a").unwrap(), b"22");
 }
 
 #[test]
@@ -332,7 +401,9 @@ fn a_full_volume_fails_the_write_and_keeps_the_files() {
     // Twelve files of 1 MB do not fit into 12 MB with the tables.
     assert_eq!(failed, Some(("11", Error::NoSpace)));
     assert_eq!(content(&mut public, "a").unwrap(), b"kept");
-    assert_eq!(names(&mut public, "").len(), 12);
+    // As in V1, the file that did not fit stays, empty.
+    assert_eq!(content(&mut public, "11").unwrap(), b"");
+    assert_eq!(names(&mut public, "").len(), 13);
     assert_eq!(public.session(|volume| volume.remove("0")), Ok(()));
     assert_eq!(put(&mut public, "11", &big), Ok(()));
 }

@@ -3,13 +3,10 @@
 use core::ops::ControlFlow;
 
 use hadris_fat::embedded::{Dir, File};
-use hadris_fs::{DirCursor, FileType, OpenOptions, SeekFrom};
+use hadris_fs::{DirCursor, ErrorKind, FileType, OpenOptions, SeekFrom};
 
 use super::cache::Driver;
 use super::{Error, LAYOUT};
-
-/// The name a file is written under before it takes its own.
-const TEMPORARY: &str = ".zeniba.tmp";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Info {
@@ -156,47 +153,71 @@ impl<'s> Session<'s> {
         Ok(())
     }
 
-    /// Renames or moves. A file that has the new name is replaced, and so is
-    /// an empty folder by a folder.
+    /// Renames or moves, as V1's `os.rename`: a file that has the new name is
+    /// removed first, and a folder is never replaced. So no power cut leaves two
+    /// entries of one name, but one can leave the new name missing while the old
+    /// one is still there. A change of case is not a replacement. It needs one of
+    /// the two file slots.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        let (from_dir, from) = self.parent(from)?;
-        let (to_dir, to) = self.parent(to)?;
-        self.fat.rename(from_dir, from, to_dir, to)?;
-        Ok(())
-    }
-
-    /// Writes the whole of a file, new or not, so that a power cut leaves the
-    /// old content or the new one: the content goes to a temporary name in the
-    /// same folder, which then replaces `path`. `DESIGN.md` has the order of
-    /// the writes and where it can leave both names.
-    pub fn replace(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
-        let (dir, name) = self.parent(path)?;
-        match self.fat.metadata(dir, name).map_err(Error::from) {
-            Ok(found) if found.file_type() == FileType::Dir => return Err(Error::IsADirectory),
-            Ok(_) | Err(Error::NotFound) => {}
+        let inside = to.len() > from.len()
+            && to.as_bytes().get(from.len()) == Some(&b'/')
+            && to
+                .as_bytes()
+                .get(..from.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(from.as_bytes()));
+        if inside {
+            return Err(Error::Invalid);
+        }
+        let (from_dir, from_name) = self.parent(from)?;
+        let (to_dir, to_name) = self.parent(to)?;
+        let source = self.fat.metadata(from_dir, from_name)?.file_type();
+        match self.fat.metadata(to_dir, to_name).map_err(Error::from) {
+            Ok(target) if target.file_type() == FileType::Dir => {
+                // The same first cluster is the same folder.
+                let same = source == FileType::Dir
+                    && self.fat.open_dir(from_dir, from_name)?
+                        == self.fat.open_dir(to_dir, to_name)?;
+                if !same {
+                    return Err(match source {
+                        FileType::Dir => Error::Exists,
+                        _ => Error::IsADirectory,
+                    });
+                }
+            }
+            Ok(_) if source == FileType::Dir => self.fat.remove_file(to_dir, to_name)?,
+            Ok(_) => self.remove_other((from_dir, from_name), (to_dir, to_name))?,
+            Err(Error::NotFound) => {}
             Err(error) => return Err(error),
         }
-        self.discard(dir)?;
-        let file = self
-            .fat
-            .open(dir, TEMPORARY, OpenOptions::new().write().create_new())?;
-        let written = self.write(&file, data);
-        let closed = self.close(file);
-        if let Err(error) = written.and(closed) {
-            // The first error counts, and the next replace removes what stays.
-            let _ = self.discard(dir);
-            return Err(error);
-        }
-        self.fat.rename(dir, TEMPORARY, dir, name)?;
+        self.fat.rename(from_dir, from_name, to_dir, to_name)?;
         Ok(())
     }
 
-    /// Removes the temporary file of `dir`, if there is one.
-    fn discard(&mut self, dir: Dir) -> Result<(), Error> {
-        match self.fat.remove_file(dir, TEMPORARY).map_err(Error::from) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
-            Err(error) => Err(error),
-        }
+    /// Removes the file `to`, unless it is the entry `from`.
+    fn remove_other(
+        &mut self,
+        (from_dir, from): (Dir, &str),
+        (to_dir, to): (Dir, &str),
+    ) -> Result<(), Error> {
+        // The driver refuses to remove an open file, so the source stays
+        // whatever name `to` reaches it by.
+        let open = self.fat.open(from_dir, from, OpenOptions::new().read())?;
+        let removed = match self.fat.remove_file(to_dir, to) {
+            Err(error) if error.kind() == ErrorKind::Busy => Ok(()),
+            other => other.map_err(Error::from),
+        };
+        removed.and(self.close(open))
+    }
+
+    /// Writes the whole of a file, new or not, by emptying and rewriting it in
+    /// place, as V1's programs do. It is **not** atomic: after a power cut or a
+    /// failure the file can hold its old content, nothing, or the new content.
+    /// `DESIGN.md` has the cut points.
+    pub fn replace(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
+        let file = self.open(path, OpenOptions::new().write().create().truncate())?;
+        let written = self.write(&file, data);
+        let closed = self.close(file);
+        written.and(closed)
     }
 
     pub fn free_bytes(&mut self) -> Result<u64, Error> {

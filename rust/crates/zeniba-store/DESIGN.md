@@ -120,15 +120,30 @@ Names are compared with the case of ASCII letters folded and every other unit ex
 
 The device holds one sector and writes it when a write goes to another one, or at the end of a session. The flash therefore goes through states that the driver passed through, in its order, and changes to the same sector cost one erase. The driver's flushes add nothing to that and do nothing.
 
-`replace` writes a whole file so that a power cut leaves the old content or the new:
+`replace` empties a file and rewrites it in place, as V1's programs do with `open(path, "w")`. It is not atomic. The table is what a cut leaves, in this image and in V1, which reads the same volume:
 
-1. A new entry `.zeniba.tmp` in the folder of the file, its clusters in the FAT, the data, its size.
-2. A rename over the old name. It writes the new name, removes the temporary entry and the old one. When the slots are in one sector of the folder, this is one sector write.
-3. The clusters of the old content are freed.
+| Cut after the sector write that holds | What both see |
+| --- | --- |
+| nothing yet | The old content |
+| the entry with size 0 and no cluster | An empty file. The old clusters are marked used and referred to by nothing |
+| the freed and the newly taken FAT entries | An empty file, and at worst clusters that nothing refers to |
+| the first cluster in the entry, then data | An empty file that owns a chain. The next `replace` writes into that chain |
+| the size | The new content |
 
-A cut before step 2 leaves the old file, and maybe a `.zeniba.tmp` that the next `replace` there removes. A cut after it leaves the new file, and at worst clusters that nothing refers to. When the slots of step 2 are in two sectors, a cut between those writes can leave two entries of one name. In the root that makes the next mount answer `corrupt`. It needs room for both contents, and a free entry in the root.
+The size is written last, so no part of the new content shows. The next `replace` after any of these cuts frees only what the entry of this file holds. A write that fails, for example with `NoSpace`, also leaves the file empty, and a new file that could not be written stays, empty.
 
-A rewritten sector is erased first, and a FAT volume has no journal. A cut inside one sector write can lose that sector of the folder or of the FAT, with other files' entries in it. V1 writes its FAT the same way, and a V1 program that saves with `open(path, "w")` empties the file first. By that reasoning no cut point leaves more lost than in V1; nothing has measured it.
+`rename` onto a file removes that file first, as V1 does, so there are never two entries of one name:
+
+| Cut after the sector write that holds | What both see |
+| --- | --- |
+| nothing yet | Both files |
+| the removal | The source under its old name, the target gone |
+| the new entry | The source under both names, on one chain |
+| the removal of the old entry | The source under its new name |
+
+The third state is that of V1's rename too, when the two entries lie in different sectors. Removing either name then frees the chain of both. In one sector the last two rows are one write. A change of case alone passes through two names that differ only in case, as in V1, and in the root that mounts as `corrupt` in both.
+
+A rewritten sector is erased first, and a FAT volume has no journal. A cut inside one sector write can lose that sector of the folder or of the FAT, with other files' entries in it. V1 writes its FAT the same way. That the calls here lose no more than V1 at a like cut is reasoned from the order of writes, the two tables above show where a cut leaves something behind, and nothing has measured it.
 
 A format zeroes the boot sector first and writes the new one last, so an interrupted format does not mount.
 
