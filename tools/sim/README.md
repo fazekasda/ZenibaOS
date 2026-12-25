@@ -352,8 +352,8 @@ cat result/report.txt
 nix run .#sim-workflow -- --keep /tmp/sim-workflow   # keeps flash files and screenshots
 ```
 
-There are seven runs on two flash files, A and B. Two chains of runs go at the
-same time.
+There are seven runs on the flash files A, B and a copy of A. Two chains of runs go
+at the same time.
 
 | Run | Steps | What the check needs |
 | --- | --- | --- |
