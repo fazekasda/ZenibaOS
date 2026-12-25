@@ -50,3 +50,10 @@ These rules hold for every structure in this crate. New ways of communication fo
 - Requests and replies are bytes that the table never reads, so a request owns nothing. `close_all` and `cancel` drop it and return nothing. A handle in the bytes gives no right and keeps nothing alive.
 - `take` and `reply` refuse a request whose deadline has come, but only `expire` ends it, because it returns the wake-up. The board calls `expire` at `next_deadline()` and reads that again after `request`.
 - A dead server's requests end with `PeerGone`. A dead client's are dropped, and a late `reply` gets `Stale`.
+
+## Health
+
+`health` holds the rules for a system that fails. The shape above applies, without processes or wake-ups.
+
+- `record` is the crash record: 128 bytes with a checksum. The board writes it in a fault or panic handler and reads it once at the next start.
+- Decoding refuses everything but a whole record, because the memory may hold anything after power on.

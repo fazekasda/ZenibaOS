@@ -7,6 +7,7 @@
 
 pub mod codec;
 mod events;
+pub mod health;
 mod id;
 mod ops;
 mod requests;

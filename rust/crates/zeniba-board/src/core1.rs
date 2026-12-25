@@ -5,6 +5,7 @@
 //! flash cannot be read. Core 1 therefore gets a vector table in SRAM with our
 //! copy of the handler, which runs from SRAM.
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cortex_m::interrupt::InterruptNumber;
@@ -17,8 +18,11 @@ use embassy_rp::{Peri, pac};
 use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::config::CORE1_STACK_BYTES;
+use crate::fault;
 
-static STACK: ConstStaticCell<Stack<CORE1_STACK_BYTES>> = ConstStaticCell::new(Stack::new());
+/// `memory.x` puts it above its guard.
+#[unsafe(link_section = ".core1_stack")]
+static mut STACK: MaybeUninit<Stack<CORE1_STACK_BYTES>> = MaybeUninit::uninit();
 static EXECUTOR: StaticCell<Executor> = StaticCell::new();
 
 /// 16 exceptions and the 52 interrupts of the RP2350.
@@ -34,8 +38,13 @@ static VECTORS_IN_USE: AtomicBool = AtomicBool::new(false);
 /// Starts core 1. `init` runs there and spawns its first tasks. From the return
 /// on, core 1 can be paused for a flash operation.
 pub fn start(core1: Peri<'static, CORE1>, init: impl FnOnce(Spawner) + Send + 'static) {
-    // No cell is taken twice: `core1` is consumed here.
-    spawn_core1(core1, STACK.take(), move || {
+    let place = &raw mut STACK;
+    // SAFETY: `core1` is consumed here, so this runs once and nothing else
+    // refers to the stack. The section is not set up at start, so it is written
+    // before it becomes a reference.
+    let stack = unsafe { (*place).write(Stack::new()) };
+    spawn_core1(core1, stack, move || {
+        fault::init();
         move_vectors(VECTORS.take());
         VECTORS_IN_USE.store(true, Ordering::Release);
         EXECUTOR.init(Executor::new()).run(init)

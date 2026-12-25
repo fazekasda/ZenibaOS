@@ -1304,6 +1304,7 @@ dependencies = [
  "embassy-time",
  "embassy-usb",
  "static_cell",
+ "zeniba-core",
 ]
 
 [[package]]

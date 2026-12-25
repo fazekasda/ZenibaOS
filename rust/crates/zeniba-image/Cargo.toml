@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 cortex-m.workspace = true
-cortex-m-rt.workspace = true
+cortex-m-rt = { workspace = true, features = ["set-msplim"] }
 embassy-executor.workspace = true
 embassy-rp.workspace = true
 embassy-time.workspace = true

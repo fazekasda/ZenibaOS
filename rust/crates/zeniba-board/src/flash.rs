@@ -7,6 +7,11 @@
 //! PSRAM window. That function leaves the flash read timing at the boot ROM's
 //! values, so this module puts back ours.
 //!
+//! The set-up function that Embassy calls is a copy of the boot RAM's code in a
+//! buffer on the stack. Stacks are not executable, so core 0's MPU is off for
+//! the whole operation, the timing restore included (see [`crate::mpu`]). Core 1
+//! waits in SRAM code and keeps its MPU.
+//!
 //! RS24 adds the rules of docs/storage.md: a deadline for the pause, the DMA
 //! admission rule, one sector or page for each masked section, read-back.
 
@@ -16,7 +21,7 @@ use embassy_rp::mode::Blocking;
 use embassy_rp::multicore::{CoreId, current_core, pause_core1, resume_core1};
 use embassy_rp::{pac, peripherals::FLASH};
 
-use crate::{clock, config};
+use crate::{clock, config, mpu};
 
 const SECTOR: u32 = ERASE_SIZE as u32;
 const PAGE: u32 = PAGE_SIZE as u32;
@@ -141,6 +146,9 @@ impl Flash {
         if pac::QMI.mem(0).rcmd().read().prefix() == clock::PLAIN_READ {
             return Err(Error::SlowRead);
         }
+        // Embassy runs code from the stack, see above. The MPU is on again when
+        // this function returns, however it returns.
+        let _mpu_off = mpu::Off::new();
         let timing = pac::QMI.mem(0).timing().read();
         let result = operation(&mut self.0).map_err(|_| Error::Driver);
         // Core 1 must not fetch from flash while the timing changes.

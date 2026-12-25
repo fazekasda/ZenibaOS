@@ -75,8 +75,9 @@ pub const FLASH_SLOW_READ_MAX_HZ: u32 = 50_000_000;
 /// PSRAM clock limit, APS6404L data sheet and docs/hardware.md.
 pub const PSRAM_MAX_HZ: u32 = 133_000_000;
 
-/// Stack of core 1. RS20 sets the final stack limits.
-pub const CORE1_STACK_BYTES: usize = 8 * 1024;
+/// Stack of core 1, which TLS and library jobs will use. `memory.x` places it
+/// and checks the size.
+pub const CORE1_STACK_BYTES: usize = 16 * 1024;
 
 /// Raspberry Pi's vendor ID and its ID for a Pico SDK serial port. The stock
 /// firmware's ID would claim that this is MicroPython.
