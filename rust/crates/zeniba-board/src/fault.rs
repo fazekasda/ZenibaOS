@@ -118,7 +118,9 @@ pub(crate) fn stalled(names: impl Iterator<Item = &'static str>) -> ! {
     cortex_m::interrupt::disable();
     let mut record = Record::new(Reason::Stall, core_number());
     record.uptime_ms = uptime_ms();
-    record.text.push("silent:");
+    // The core of this record is the one that writes it. A silent party may be
+    // on the other one.
+    record.text.push("by the recording core, silent:");
     for name in names {
         record.text.push(" ");
         record.text.push(name);
@@ -275,7 +277,7 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
         .get(usize::from(core))
         .is_some_and(|panicking| panicking.swap(true, Ordering::Relaxed))
     {
-        end(located(info));
+        panicked_again(info);
     }
     let top: u32;
     // SAFETY: loads the address of a symbol of `memory.x` for this core.
@@ -308,6 +310,13 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
             options(noreturn),
         )
     }
+}
+
+/// The second panic of a core. Its record lies in this frame and not in the
+/// one of [`panic`], which runs on the stack that may be nearly full.
+#[inline(never)]
+fn panicked_again(info: &PanicInfo<'_>) -> ! {
+    end(located(info))
 }
 
 /// Set by the first panic of each core.
