@@ -24,10 +24,11 @@ double tap flag, and it also resets a chip that sleeps.
  cmd/rp2350sim/main.go             |  23 +-
  cmd/rp2350sim/panel.go            | 201 +++++++++++++++
  cmd/rp2350sim/panel_test.go       | 394 ++++++++++++++++++++++++++++++
- internal/rp2350/chip.go           |  14 +-
+ internal/rp2350/chip.go           |  19 +-
  internal/rp2350/powman.go         |   3 +-
- internal/rp2350/run_reset_test.go |  17 ++
- 6 files changed, 648 insertions(+), 4 deletions(-)
+ internal/rp2350/pwm.go            |   9 +-
+ internal/rp2350/run_reset_test.go |  62 +++++
+ 7 files changed, 706 insertions(+), 5 deletions(-)
  create mode 100644 cmd/rp2350sim/panel.go
  create mode 100644 cmd/rp2350sim/panel_test.go
  create mode 100644 internal/rp2350/run_reset_test.go
@@ -696,10 +697,10 @@ index 0000000..067fbee
 +	}
 +}
 diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
-index 0b0097b..d39d6ba 100644
+index 0b0097b..4ed98e0 100644
 --- a/internal/rp2350/chip.go
 +++ b/internal/rp2350/chip.go
-@@ -1939,16 +1939,26 @@ func (c *Chip) requestReset(reason string, delayCycles uint64) {
+@@ -1939,16 +1939,31 @@ func (c *Chip) requestReset(reason string, delayCycles uint64) {
  	c.pendingResetReason = reason
  }
  
@@ -720,6 +721,11 @@ index 0b0097b..d39d6ba 100644
 +	// A watchdog reset (the boot ROM reboot() is one too) and the RUN pin do
 +	// not clear the POWMAN double tap flag: only brown-out and power-on reset do.
  	doubleTap := c.powman.block.regs[powmanChipReset/4] & powmanDoubleTap
++	if reason == "run" && c.wd != nil {
++		// The RUN pin resets the watchdog with the rest of the chip. Its
++		// scratch registers live through a watchdog reset only.
++		c.wd.scratch = [8]uint32{}
++	}
  	c.Boot()
  	c.powman.block.regs[powmanChipReset/4] |= doubleTap
 +	if reason == "run" {
@@ -742,12 +748,32 @@ index 6092034..e98d880 100644
  	powmanState        = 0x38
  	powmanScratch0     = 0xB0
  	powmanBoot0        = 0xD0
+diff --git a/internal/rp2350/pwm.go b/internal/rp2350/pwm.go
+index 9479ea9..5cad307 100644
+--- a/internal/rp2350/pwm.go
++++ b/internal/rp2350/pwm.go
+@@ -639,7 +639,14 @@ func (c *Chip) PinBrightness(pin int) float32 {
+ 	}
+ 	slice := pinSlice(pin)
+ 	csr := c.pwm.block.regs[slice*pwmStride/4]
+-	if csr&pwmCSREN == 0 || (csr>>4)&3 != 0 && pin&1 != 0 {
++	if (csr>>4)&3 != 0 && pin&1 != 0 {
++		return 0
++	}
++	if csr&pwmCSREN == 0 {
++		// Stopped, as after MicroPython's soft reset: the pin keeps its level.
++		if c.pwm.sliceLevel(slice, pin) {
++			return 1
++		}
+ 		return 0
+ 	}
+ 	s := &c.pwm.slices[slice]
 diff --git a/internal/rp2350/run_reset_test.go b/internal/rp2350/run_reset_test.go
 new file mode 100644
-index 0000000..e74b2fb
+index 0000000..9900d1b
 --- /dev/null
 +++ b/internal/rp2350/run_reset_test.go
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,62 @@
 +package rp2350
 +
 +import "testing"
@@ -762,6 +788,51 @@ index 0000000..e74b2fb
 +		c.Run(1000)
 +		if c.BootCount() != boots+1 || c.pstateSleep || c.Dormant {
 +			t.Errorf("%s: boots %d, pstateSleep %v, dormant %v", sleep, c.BootCount()-boots, c.pstateSleep, c.Dormant)
++		}
++	}
++}
++
++// The RUN pin clears the watchdog's scratch registers, a watchdog reset keeps
++// them.
++func TestPinResetClearsWatchdogScratch(t *testing.T) {
++	for _, run := range []bool{true, false} {
++		c := New()
++		c.wd.write(c, wdRegScratch+16, 0x1234)
++		if run {
++			c.PinReset()
++		} else {
++			c.requestReset("watchdog", 0)
++		}
++		c.Run(1000)
++		want := uint32(0x1234)
++		if run {
++			want = 0
++		}
++		if got := c.wd.block.regs[(wdRegScratch+16)/4]; got != want || c.wd.scratch[4] != want {
++			t.Errorf("run %v: scratch %#x and %#x, want %#x", run, got, c.wd.scratch[4], want)
++		}
++	}
++}
++
++// MicroPython's soft reset only stops the PWM. A badge's pin keeps the level
++// it had at that moment, so the backlight reads as that level.
++func TestStoppedPWMKeepsItsPin(t *testing.T) {
++	const pin = 26
++	for _, level := range []float32{0, 1} {
++		c := New()
++		slice := pinSlice(pin)
++		base := uint32(slice * pwmStride)
++		cc := uint32(0)
++		if level == 1 {
++			cc = 0xFFFF | 0xFFFF<<16
++		}
++		c.Pins.Func[pin] = pwmFuncSel
++		c.pwm.write(c, base+0x0c, cc)
++		c.pwm.write(c, base+0x10, 0xFFFF)
++		c.pwm.write(c, base, pwmCSREN)
++		c.pwm.write(c, base, 0)
++		if got := c.PinBrightness(pin); got != level {
++			t.Errorf("stopped: brightness %v, want %v", got, level)
 +		}
 +	}
 +}

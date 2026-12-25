@@ -175,6 +175,6 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 ## Not planned
 
 - **A QEMU machine.** It stays the fallback at the gate.
-- **A desktop build of the shell without the firmware.** The host tests already contain most of it. It would suit app and layout work, but the emulator covers that too once E08 is done.
+- **A desktop build of the shell without the firmware.** The host tests already contain most of it. It would suit app and layout work, but the emulator with its window (E08) covers that too.
 - **Exact timing, or a model of the flash cache.** No result from the emulator should be read as a speed measurement.
 - **The real boot ROM.** Flashing through BOOTSEL stays a badge test.

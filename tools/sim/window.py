@@ -113,6 +113,8 @@ class Window:
     def __init__(self, pygame, title):
         self.pg = pygame
         pygame.display.init()
+        # SDL would otherwise stop the screensaver and the screen lock.
+        pygame.display.set_allow_screensaver(True)
         pygame.font.init()
         desktop = pygame.display.get_desktop_sizes()[0]
         scale = start_scale(*desktop)
@@ -158,7 +160,9 @@ class Window:
             if event.type == pg.QUIT:
                 return out, again, True
             if event.type == pg.KEYDOWN:
-                out += self.keys.down(event.key)
+                # Ctrl+C and Ctrl+R are not C and RESET. Releases all count.
+                if not getattr(event, "mod", 0) & (pg.KMOD_CTRL | pg.KMOD_ALT | pg.KMOD_GUI):
+                    out += self.keys.down(event.key)
             elif event.type == pg.KEYUP:
                 out += self.keys.up(event.key)
             elif event.type == pg.WINDOWFOCUSLOST:
@@ -216,6 +220,9 @@ def main(argv=None):
     sock = socket.socket(fileno=a.fd)
     try:
         return serve(Window(pygame, a.title), sock)
+    except pygame.error as e:  # no display to reach, or it went away
+        print("sim window: %s" % e, file=sys.stderr)
+        return 1
     finally:
         sock.close()
         pygame.quit()

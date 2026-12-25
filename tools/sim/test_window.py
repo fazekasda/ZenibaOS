@@ -2,6 +2,8 @@
 """Tests of window.py. The ones with pygame run on SDL's dummy display, and
 are skipped without pygame."""
 
+import contextlib
+import io
 import os
 import socket
 import struct
@@ -88,6 +90,10 @@ class Scaling(unittest.TestCase):
         self.assertEqual(window.layout(320, 240, 1000, 3000)[0], 3)
         self.assertEqual(window.layout(320, 240, 100, 100), (1, 0, 0))
 
+    def test_the_key_list_keeps_its_margin(self):
+        # Twice the picture fits this window only without the margin.
+        self.assertEqual(window.layout(320, 240, 640, 480), (1, 160, (480 - window.FOOTER - 240) // 2))
+
     def test_start_size(self):
         self.assertEqual(window.start_scale(1920, 1080), 3)
         self.assertEqual(window.start_scale(1366, 768), 2)
@@ -133,6 +139,45 @@ class Drawing(unittest.TestCase):
         self.assertFalse(closed)
         post(pygame.QUIT)
         self.assertTrue(self.window.events()[2])
+
+    def test_screensaver_stays_allowed(self):
+        self.assertTrue(pygame.display.get_allow_screensaver())
+
+    def test_keys_with_ctrl_alt_or_gui_press_nothing(self):
+        def post(kind, key, mod):
+            pygame.event.post(pygame.event.Event(kind, key=key, mod=mod))
+
+        pygame.event.clear()
+        for mod in (pygame.KMOD_LCTRL, pygame.KMOD_RCTRL, pygame.KMOD_LALT, pygame.KMOD_LGUI):
+            post(pygame.KEYDOWN, pygame.K_c, mod)
+            post(pygame.KEYDOWN, pygame.K_r, mod)
+        post(pygame.KEYDOWN, pygame.K_a, pygame.KMOD_SHIFT | pygame.KMOD_NUM | pygame.KMOD_CAPS)
+        post(pygame.KEYUP, pygame.K_a, pygame.KMOD_LCTRL)
+        self.assertEqual(self.window.events()[0], ["press a", "release a"])
+
+    def test_resize_and_expose_draw_again(self):
+        for kind in (pygame.WINDOWSIZECHANGED, pygame.WINDOWEXPOSED, pygame.VIDEORESIZE):
+            pygame.event.clear()
+            pygame.event.post(pygame.event.Event(kind, size=(640, 502), w=640, h=502, x=640, y=502))
+            self.assertTrue(self.window.events()[1], pygame.event.event_name(kind))
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        pygame.event.clear()
+        with mock.patch.object(self.window, "events", side_effect=[([], True, False), ([], False, True)]), \
+                mock.patch.object(self.window, "draw") as draw:
+            self.assertEqual(window.serve(self.window, ours), window.CLOSED)
+        self.assertEqual(draw.call_count, 2)  # at the start, and again
+
+    def test_a_display_that_cannot_be_reached_is_one_line(self):
+        pygame.quit()
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        with mock.patch.dict(os.environ, {"SDL_VIDEODRIVER": "no-such-driver"}), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(window.main(["--fd", str(ours.detach())]), 1)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
+        self.assertIn("sim window: ", errors.getvalue())
 
     def test_serve_until_the_emulator_ends_or_the_window_closes(self):
         ours, theirs = socket.socketpair()

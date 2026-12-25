@@ -418,6 +418,8 @@ class Window:
     other end the emulator gets. Nothing that happens to it ends the badge,
     except that a person closes it."""
 
+    WAIT = 5  # seconds it has to end by itself
+
     def __init__(self, a, report):
         self.report = report
         self.process = None
@@ -468,7 +470,7 @@ class Window:
         self.close_sockets()
         if self.process is not None:
             try:
-                self.process.wait(5)
+                self.process.wait(self.WAIT)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
@@ -537,7 +539,8 @@ def run(a, folder):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="nix run .#sim --", description="Runs an emulated Tufty 2350 until Ctrl-C.")
+    p = argparse.ArgumentParser(prog="nix run .#sim --", description="Runs an emulated Tufty 2350 until Ctrl-C or"
+                                                             " until its window is closed.")
     p.add_argument("--image", default="v1-candidate", metavar="NAME|FILE",
                    help="%s, or a UF2 file (default: %%(default)s)" % ", ".join(IMAGES))
     p.add_argument("--apps", metavar="DIR", help="apps folder for a new public volume (default: clock and minutely;"

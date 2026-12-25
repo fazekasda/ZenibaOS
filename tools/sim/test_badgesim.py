@@ -2,6 +2,7 @@
 """Tests of badgesim.py, with a small script in place of the emulator and no
 sandbox. Needs mkfs.fat and mtools on PATH."""
 
+import argparse
 import contextlib
 import io
 import os
@@ -41,6 +42,7 @@ if mode == "window":
     # Waits for the window to go, then goes on for a while.
     import socket
     panel = socket.socket(fileno=int(value("-panel-fd")))
+    panel.settimeout(20)  # a host end kept open fails the test, not hangs it
     while panel.recv(100):
         pass
     print("panel closed", flush=True)
@@ -531,6 +533,14 @@ class Windows(Runs):
             self.assertEqual(text.count("the window failed"), 1)
             self.assertIn("still running", text)
             self.assertEqual(self.flash()[-1], 0x42)
+
+    def test_a_window_that_does_not_exit_is_killed(self):
+        shown = badgesim.Window(argparse.Namespace(window=None), self.fail)
+        shown.process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(shown.process.kill)
+        with mock.patch.object(badgesim.Window, "WAIT", 0.1):
+            shown.close()
+        self.assertEqual(shown.process.returncode, -signal.SIGKILL)
 
     def test_a_window_that_cannot_start(self):
         code, text = self.run_window(0, window=os.path.join(self.dir, "none"))

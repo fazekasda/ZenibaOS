@@ -51,7 +51,8 @@ virtual time.
 nix run .#sim
 ```
 
-This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C. You need
+This runs the V1 candidate on an emulated Tufty 2350 until Ctrl-C, or until you
+close its window. You need
 Nix, with the `nix-command` and `flakes` features enabled, and a Linux user
 namespace. Nothing else. The first run builds the image
 and the emulator, which takes long. The badge's console appears in the
@@ -110,7 +111,8 @@ The key list is also in the window's margin. Keys are read by the character the
 layout gives, and A, B, C, H and R are in the same place on US and Hungarian
 keyboards. A held key holds the button, and key repeat presses nothing again.
 When the window loses the focus, all buttons are released, and keys count
-only while it has it. The mouse does nothing.
+only while it has it. A key pressed with Ctrl, Alt or the Super key does nothing.
+The mouse does nothing.
 
 - **Hold at reset.** Hold C, press R and keep C until the recovery screen.
 - **Disk mode.** Press R twice within a second, as on the badge. The badge
@@ -135,6 +137,11 @@ Limits:
 - Holding RESET for about two seconds of the badge's time turns the badge off,
   as on the badge. The window goes black. Only R wakes the emulated badge. The
   other buttons and the clock's alarm are not wired to wake it.
+- While the badge waits for a slow reader of the [serial port](#usb-serial), R,
+  the other keys and the picture wait too.
+- A soft reset, as `mpremote exec` does first, stops the backlight's PWM. The
+  pin keeps the level it had at that moment, so the window can turn black while
+  `screen.png` has the old picture, or stay lit. A badge does the same.
 - pygame and SDL add about 760 MiB to what `nix run .#sim` downloads and keeps.
 
 `window.py` runs as a process of its own, outside the sandbox, and is the only
