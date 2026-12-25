@@ -116,7 +116,13 @@ The image mounts the volume and does nothing else. `rust-apps/` and `shared/` ar
 
 ### Names
 
-Names are compared with the case of ASCII letters folded and every other unit exact, so `café` and `CAFÉ` are two names here. V1's FatFs folds more than ASCII. `list` gives the UTF-16 units as the volume stores them, decoded from code page 437 for a short name. The other calls take `&str`, so a name with a lone surrogate can be listed but not opened.
+In a session names are compared without case, with `fold_unicode` of the driver, so `café` and `CAFÉ` are one name as with V1's `ff_wtoupper`. The two tables are of different ages and can differ for rare letters. The table of the driver is Rust's own, from `core`. The check of the root at a mount folds ASCII only, so that it refuses nothing that V1 accepts. `list` gives the UTF-16 units as the volume stores them, decoded from code page 437 for a short name. The other calls take `&str`, so a name with a lone surrogate can be listed but not opened.
+
+### What mounts
+
+As FatFs finds it: the FAT boot sector in sector 0, or else in the first of the four partitions of a table there that holds one. Sectors must be 4 KB. A volume whose FAT type by cluster count is not the one its layout says is refused. A format writes a volume without a table.
+
+A write that fails stops every later write of the session, and the session answers its error. The driver goes on after an error and would recover by freeing clusters, resting on writes that did not happen.
 
 ### Order of writes
 
@@ -142,6 +148,8 @@ The size is written last, so no part of the new content shows. The next `replace
 | the removal | The source under its old name, the target gone |
 | the new entry | The source under both names, on one chain |
 | the removal of the old entry | The source under its new name |
+
+A `rename` to a free name has no first two rows and, as in V1, passes through a state with two names on one chain.
 
 The third state is that of V1's rename too, when the two entries lie in different sectors. Removing either name then frees the chain of both. In one sector the last two rows are one write. A change of case alone passes through two names that differ only in case, as in V1, and in the root that mounts as `corrupt` in both.
 

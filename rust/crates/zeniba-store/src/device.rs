@@ -62,8 +62,9 @@ impl<F: Flash> PartDevice<F> {
         inside.then(|| block * SECTOR + offset).ok_or(Error::Range)
     }
 
-    /// A long walk that only reads must not count as a stall. 64 KB read in a
-    /// few milliseconds, far inside what the watchdog allows.
+    /// A long walk that only reads must not count as a stall. The time that
+    /// 64 KB take, read without the cache, was not measured and is expected to
+    /// be far below the 3 s of the watchdog.
     fn count(&mut self, len: usize) {
         self.unbeaten = self.unbeaten.saturating_add(len);
         if self.unbeaten >= 16 * SECTOR as usize {

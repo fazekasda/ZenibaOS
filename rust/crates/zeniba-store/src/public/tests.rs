@@ -26,6 +26,8 @@ struct Faulty<'a, 'b> {
     flash: &'a mut SimFlash<'b>,
     writes_left: u32,
     unreadable: bool,
+    /// Only one write fails, and later ones work again.
+    once: bool,
 }
 
 impl<'a, 'b> Faulty<'a, 'b> {
@@ -34,6 +36,7 @@ impl<'a, 'b> Faulty<'a, 'b> {
             flash,
             writes_left: u32::MAX,
             unreadable: false,
+            once: false,
         }
     }
 }
@@ -55,7 +58,13 @@ impl Flash for Faulty<'_, '_> {
     }
 
     fn write(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), flash::Error> {
-        self.writes_left = self.writes_left.checked_sub(1).ok_or(flash::Error::Range)?;
+        let Some(left) = self.writes_left.checked_sub(1) else {
+            if self.once {
+                self.writes_left = u32::MAX;
+            }
+            return Err(flash::Error::Range);
+        };
+        self.writes_left = left;
         Flash::write(&mut self.flash, part, offset, data)
     }
 }
@@ -206,9 +215,9 @@ fn folders_and_names() {
     assert_eq!(names(&mut public, "").len(), LAYOUT.len());
     let done = public.session(|volume| {
         volume.create("shared/café")?;
-        // ASCII case is folded and nothing else.
+        // Case is folded as in V1, also outside ASCII.
         assert!(volume.stat("SHARED/CAFé").is_ok());
-        assert_eq!(volume.stat("shared/CAFÉ"), Err(Error::NotFound));
+        assert!(volume.stat("shared/CAFÉ").is_ok());
         assert_eq!(volume.create("shared/CAFé"), Err(Error::Exists));
         assert_eq!(volume.remove("shared"), Err(Error::NotEmpty));
         volume.rename("shared/café", "rust-apps/a longer name.txt")?;
@@ -438,4 +447,105 @@ fn damaged_root_entries_are_corrupt() {
     let mut cells = good.clone();
     cells[cd + 28..cd + 32].fill(0xff);
     assert_eq!(mounted(&mut cells), State::Corrupt(Corrupt::TooLarge));
+}
+
+#[test]
+fn a_failed_write_stops_all_later_ones_of_the_session() {
+    let mut cells = formatted(&[("a", b"old")]);
+    let before = cells.clone();
+    let mut flash = SimFlash::new(&mut cells, Part::Public);
+    let mut faulty = Faulty::new(&mut flash);
+    faulty.writes_left = 0;
+    faulty.once = true;
+    let mut memory = memory();
+    let mut public = Public::new(&mut memory, faulty);
+    assert_eq!(public.mount(), State::Mounted { attempts: 1 });
+    let done = public.session(|volume| {
+        let _ = volume.replace("a", b"new");
+        let _ = volume.create("b");
+        Ok(())
+    });
+    assert_eq!(done, Err(Error::Flash(flash::Error::Range)));
+    assert_eq!(cells, before);
+}
+
+#[test]
+fn a_released_volume_stays_released() {
+    let mut cells = formatted(&[]);
+    let mut flash = SimFlash::new(&mut cells, Part::Public);
+    let mut memory = memory();
+    let mut public = Public::new(&mut memory, &mut flash);
+    public.release();
+    public.unmount();
+    assert_eq!(public.state(), State::Released);
+    assert_eq!(public.format(2), Err(Error::NotMounted));
+}
+
+#[test]
+fn a_volume_behind_a_partition_table_mounts() {
+    let volume = formatted(&[("a", b"1")]);
+    let mut cells = erased(Part::Public);
+    cells[..SECTOR_BYTES].fill(0);
+    cells[SECTOR_BYTES..].copy_from_slice(&volume[..volume.len() - SECTOR_BYTES]);
+    // One sector less than the partition, which the first one takes.
+    cells[SECTOR_BYTES + 19..SECTOR_BYTES + 21].copy_from_slice(&3071u16.to_le_bytes());
+    // A partition of type 0x0C from sector 1.
+    cells[446 + 4] = 0x0c;
+    cells[446 + 8] = 1;
+    cells[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let mut flash = SimFlash::new(&mut cells, Part::Public);
+    let mut memory = memory();
+    let mut public = Public::new(&mut memory, &mut flash);
+    assert_eq!(public.mount(), State::Mounted { attempts: 1 });
+    assert_eq!(content(&mut public, "a").unwrap(), b"1");
+}
+
+/// A root whose first sector is full: "a" is in it and "b" in the next.
+fn two_root_sectors() -> Vec<u8> {
+    let names: Vec<_> = (0..127).map(|i| std::format!("f{i:03}")).collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("a", b"old")];
+    files.extend(names.iter().map(|name| (name.as_str(), &b""[..])));
+    files.push(("b", b"new"));
+    formatted(&files)
+}
+
+#[test]
+fn cuts_with_entries_in_two_sectors_leave_one_of_each_name() {
+    let start = two_root_sectors();
+    for rename in [true, false] {
+        for cut in 0..CUTS {
+            let mut cells = start.clone();
+            let mut flash = SimFlash::new(&mut cells, Part::Public);
+            let mut faulty = Faulty::new(&mut flash);
+            faulty.writes_left = cut;
+            let mut memory = memory();
+            let mut public = Public::new(&mut memory, faulty);
+            assert_eq!(public.mount(), State::Mounted { attempts: 1 });
+            let done = if rename {
+                public.session(|volume| volume.rename("b", "a"))
+            } else {
+                put(&mut public, "b", b"newer")
+            };
+
+            let mut flash = SimFlash::new(&mut cells, Part::Public);
+            let mut memory = self::memory();
+            let mut public = Public::new(&mut memory, &mut flash);
+            assert_eq!(public.mount(), State::Mounted { attempts: 1 }, "cut {cut}");
+            if rename {
+                let has_b = names(&mut public, "").contains(&vec![u16::from(b'b')]);
+                let holds_new = if has_b { "b" } else { "a" };
+                assert_eq!(content(&mut public, holds_new).unwrap(), b"new");
+            } else {
+                let found = content(&mut public, "b").unwrap();
+                assert!(
+                    found == b"new" || found.is_empty() || found == b"newer",
+                    "cut {cut}"
+                );
+                assert_eq!(content(&mut public, "a").unwrap(), b"old");
+            }
+            if done.is_ok() {
+                break;
+            }
+        }
+    }
 }

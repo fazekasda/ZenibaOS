@@ -3,6 +3,7 @@
 use core::ops::ControlFlow;
 
 use hadris_fat::embedded::{Dir, File};
+use hadris_fat_raw::fold_unicode;
 use hadris_fs::{DirCursor, ErrorKind, FileType, OpenOptions, SeekFrom};
 
 use super::cache::Driver;
@@ -17,19 +18,37 @@ pub struct Info {
 /// The volume for the calls of one [`super::Public::session`].
 ///
 /// A path is names joined by `/`, from the root, with no leading or trailing
-/// slash. The root is `""`. Names are compared as V1 compares them, with the
-/// case of ASCII letters folded and everything else exact.
+/// slash. The root is `""`. Names are compared as V1 compares them, without
+/// case.
 pub struct Session<'s> {
     fat: Driver<'s>,
 }
 
+/// Whether every name of `path` can be one.
+fn check(path: &str) -> Result<(), Error> {
+    match path
+        .split('/')
+        .any(|name| matches!(name, "" | "." | "..") || name.contains('\0'))
+    {
+        true => Err(Error::Invalid),
+        false => Ok(()),
+    }
+}
+
+/// Whether `to` names something below `from`.
+fn inside(from: &str, to: &str) -> bool {
+    to.split('/').count() > from.split('/').count()
+        && from.split('/').zip(to.split('/')).all(|(a, b)| {
+            a.encode_utf16()
+                .map(fold_unicode)
+                .eq(b.encode_utf16().map(fold_unicode))
+        })
+}
+
 /// The folder and the last name of a path below the root.
 fn split(path: &str) -> Result<(&str, &str), Error> {
-    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
-    if matches!(name, "" | "." | "..") || path.starts_with('/') {
-        return Err(Error::Invalid);
-    }
-    Ok((folders, name))
+    check(path)?;
+    Ok(path.rsplit_once('/').unwrap_or(("", path)))
 }
 
 impl<'s> Session<'s> {
@@ -46,10 +65,8 @@ impl<'s> Session<'s> {
         if path.is_empty() {
             return Ok(dir);
         }
+        check(path)?;
         for name in path.split('/') {
-            if matches!(name, "" | "." | "..") {
-                return Err(Error::Invalid);
-            }
             dir = self.fat.open_dir(dir, name)?;
         }
         Ok(dir)
@@ -159,13 +176,7 @@ impl<'s> Session<'s> {
     /// one is still there. A change of case is not a replacement. It needs one of
     /// the two file slots.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
-        let inside = to.len() > from.len()
-            && to.as_bytes().get(from.len()) == Some(&b'/')
-            && to
-                .as_bytes()
-                .get(..from.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(from.as_bytes()));
-        if inside {
+        if inside(from, to) {
             return Err(Error::Invalid);
         }
         let (from_dir, from_name) = self.parent(from)?;

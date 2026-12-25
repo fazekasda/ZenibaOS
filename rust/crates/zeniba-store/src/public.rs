@@ -7,8 +7,9 @@
 
 use core::fmt;
 
-use hadris_fat::embedded::MountToken;
+use hadris_fat::embedded::{MountToken, Options};
 use hadris_fat::{FatKind, FatOptions};
+use hadris_fat_raw::fold_unicode;
 use hadris_fs::ErrorKind;
 
 use self::cache::{Cache, Device, DeviceError, Driver};
@@ -132,6 +133,10 @@ pub enum Error {
     NameTooLong,
     /// A name or a request that FAT cannot hold.
     Invalid,
+    /// Both files of a session are open.
+    TooManyOpen,
+    /// The file is open.
+    Busy,
     Corrupt,
     Flash(flash::Error),
     Other,
@@ -151,6 +156,8 @@ impl From<hadris_fs::Error<DeviceError>> for Error {
             ErrorKind::NoSpace => Error::NoSpace,
             ErrorKind::NameTooLong => Error::NameTooLong,
             ErrorKind::InvalidInput => Error::Invalid,
+            ErrorKind::LimitExceeded => Error::TooManyOpen,
+            ErrorKind::Busy => Error::Busy,
             ErrorKind::Corrupt => Error::Corrupt,
             _ => Error::Other,
         }
@@ -202,10 +209,12 @@ impl<'m, F: Flash> Public<'m, F> {
         state
     }
 
-    /// Stops using the volume.
+    /// Stops using the volume. A released one stays the host's.
     pub fn unmount(&mut self) {
         self.cache.reset();
-        self.state = State::Unmounted;
+        if self.state != State::Released {
+            self.state = State::Unmounted;
+        }
     }
 
     /// Gives the partition up, for a USB host. Until [`Public::mount`] every
@@ -227,16 +236,19 @@ impl<'m, F: Flash> Public<'m, F> {
         self.cache.reset();
         let mut token = MountToken::new();
         let device: &mut Device<'_> = &mut self.cache;
-        let fat =
-            Driver::mount(device, &mut token).map_err(|failed| Error::from(failed.into_error()))?;
+        // Names compare as in V1, which folds more than ASCII.
+        let options = Options::new().with_fold(fold_unicode);
+        let fat = Driver::mount_with(device, &mut token, options)
+            .map_err(|failed| Error::from(failed.into_error()))?;
         let mut session = Session::new(fat);
         let value = calls(&mut session);
         // Also after a failed call: it finishes what that call left behind.
         let synced = session.finish();
         let written = self.cache.commit().map_err(Error::Flash);
+        // A write that failed counts, whatever the calls made of it.
+        written?;
         let value = value?;
         synced?;
-        written?;
         Ok(value)
     }
 
@@ -263,6 +275,7 @@ impl<'m, F: Flash> Public<'m, F> {
     }
 
     fn make_filesystem(&mut self, serial: u32) -> Result<(), Error> {
+        self.cache.set_start(0);
         self.cache.zero_boot_sector().map_err(Error::Flash)?;
         self.cache.hold_boot();
         let options = FatOptions::new()

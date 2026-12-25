@@ -45,6 +45,12 @@ pub(super) struct Cache<'m, F> {
     sector: &'m mut [u8; SECTOR_BYTES],
     held: Option<u32>,
     dirty: bool,
+    /// The sector the volume starts at, after a partition table.
+    start: u32,
+    /// The first write that failed. Every later one fails with it: the driver
+    /// goes on after an error, and what it would write then, to recover, rests
+    /// on writes that did not happen.
+    failed: Option<flash::Error>,
     /// While set, writes of block 0 are kept in `boot` and not made.
     holding: bool,
     boot: [u8; BLOCK],
@@ -57,27 +63,37 @@ impl<'m, F: Flash> Cache<'m, F> {
             sector,
             held: None,
             dirty: false,
+            start: 0,
+            failed: None,
             holding: false,
             boot: [0; BLOCK],
         }
     }
 
-    /// Forgets the held sector, written or not.
+    pub(super) fn set_start(&mut self, sector: u32) {
+        self.start = sector;
+    }
+
+    /// Forgets the held sector, written or not, and a failed write.
     pub(super) fn reset(&mut self) {
         self.held = None;
         self.dirty = false;
         self.holding = false;
+        self.failed = None;
     }
 
     /// Writes the held sector if it has changes. After a failure the sector is
-    /// forgotten, so that reads show what the flash holds.
+    /// forgotten, so that reads show what the flash holds, and the failure stays
+    /// until [`Cache::reset`].
     pub(super) fn commit(&mut self) -> Result<(), flash::Error> {
+        self.failed.map_or(Ok(()), Err)?;
         let (true, Some(sector)) = (self.dirty, self.held) else {
             return Ok(());
         };
         self.dirty = false;
         let written = self.part.write_sector(sector, self.sector);
-        if written.is_err() {
+        if let Err(error) = written {
+            self.failed = Some(error);
             self.held = None;
         }
         written
@@ -123,9 +139,11 @@ impl<'m, F: Flash> Cache<'m, F> {
         Ok(())
     }
 
-    /// Where `block` is: its sector and the byte in it.
+    /// Where `block` of the volume is: its sector of the partition and the
+    /// byte in it.
     fn place(&self, block: u64) -> Option<(u32, usize)> {
         let sector = u32::try_from(block / PER_SECTOR).ok()?;
+        let sector = sector.checked_add(self.start)?;
         let offset = (block % PER_SECTOR) as usize * BLOCK;
         (sector < self.part.blocks()).then_some((sector, offset))
     }
@@ -145,6 +163,7 @@ impl<'m, F: Flash> Cache<'m, F> {
     }
 
     fn write_one(&mut self, block: u64, data: &[u8], whole: bool) -> Result<(), flash::Error> {
+        self.failed.map_or(Ok(()), Err)?;
         let (sector, offset) = self.place(block).ok_or(flash::Error::Range)?;
         if self.holding && block == 0 {
             let boot = self.boot.get_mut(..data.len());
@@ -179,7 +198,7 @@ impl<F: Flash> BlockDevice for Cache<'_, F> {
     }
 
     fn block_count(&self) -> u64 {
-        u64::from(self.part.blocks()) * PER_SECTOR
+        u64::from(self.part.blocks().saturating_sub(self.start)) * PER_SECTOR
     }
 
     fn writable(&self) -> bool {
