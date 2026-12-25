@@ -14,6 +14,12 @@ use crate::object::{Object, Stepped, static_object};
 use crate::ops::{self, Callee};
 use crate::{Context, Error, Fault, Value, exception};
 
+/// A native frame takes an outside exception at every item of this number.
+/// MicroPython's built-ins take none. So a short one behaves as there, and one
+/// over a long iterator can still be stopped. It divides `2^32`, so a count
+/// that wraps keeps the distance.
+const ITEMS_PER_LOOK: u32 = 1024;
+
 /// How a step of an operation ends.
 #[derive(Clone, Copy)]
 pub(crate) enum Step {
@@ -150,12 +156,20 @@ impl<'m> Vm<'m> {
     }
 
     fn next_item(&mut self, then: u8) -> Result<(), Fault> {
-        // A loop over a built-in iterator has no jump, so an outside exception
-        // is taken here, before an item is taken.
-        if !self.interrupted.is_null() {
+        let at = self.depth.checked_sub(1).ok_or(Fault::Corrupt)?;
+        let number = self.frame()?.asked.wrapping_add(1);
+        // There is no jump here, so this is where a long one is stopped.
+        if number.is_multiple_of(ITEMS_PER_LOOK) && !self.interrupted.is_null() {
             self.take_interrupt()?;
             return Err(Fault::Raise);
         }
+        self.request_item(then)?;
+        // Counted only when the request has been made, as the step is.
+        self.frames.get_mut(at).ok_or(Fault::Corrupt)?.asked = number;
+        Ok(())
+    }
+
+    fn request_item(&mut self, then: u8) -> Result<(), Fault> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
         if self.is_generator(container)? {
