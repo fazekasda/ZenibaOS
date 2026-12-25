@@ -255,9 +255,9 @@ pub fn binary(
 /// `except right:`. A marker of a pending jump is no exception.
 fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Value, Fault> {
     match exception::matches(cx, left, right)? {
-        Some(found) => Ok(Value::bool(found)),
-        None => {
-            let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
+        Ok(found) => Ok(Value::bool(found)),
+        Err(refused) => {
+            let (left, right) = (type_name(cx, left)?, type_name(cx, refused)?);
             let op = BinaryOp::ExceptionMatch;
             Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
         }

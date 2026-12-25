@@ -5,7 +5,7 @@ use crate::heap::{Heap, Kind};
 use crate::{Fault, Value};
 
 /// Raw word: the length. Value: the block of items, `NULL` without room.
-const RAW_WORDS: usize = 1;
+pub(crate) const RAW_WORDS: usize = 1;
 const ITEMS: usize = 0;
 const MIN_CAPACITY: usize = 4;
 
