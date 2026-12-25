@@ -1,7 +1,8 @@
 //! The constants of an image that are numbers.
 
 use super::{LoadError, Stop};
-use crate::Value;
+use crate::heap::Heap;
+use crate::{Fault, Value, float};
 
 /// The longest text of an integer that is read in one piece here. A longer one
 /// is read by `int`, in steps.
@@ -33,12 +34,20 @@ pub(super) fn small_integer(text: &[u8]) -> Result<Option<Value>, Stop> {
     Ok(small.and_then(Value::int))
 }
 
-/// A float constant, written as text. RS12 makes these.
-pub(super) fn float() -> Result<Value, Stop> {
-    Err(LoadError::Float.into())
+/// A float constant, written as text. It is read in one piece, in one pass over
+/// the text.
+pub(super) fn float(
+    heap: &mut Heap<'_>,
+    image: Value,
+    start: usize,
+    end: usize,
+) -> Result<Value, Stop> {
+    let text = heap.bytes(image)?.get(start..end).ok_or(Fault::Corrupt)?;
+    let number = float::parse(text).map_err(|_| LoadError::BadConstant)?;
+    Ok(float::new(heap, number)?)
 }
 
-/// A complex constant, written as text. RS12 makes these, if at all.
+/// A complex constant, written as text. There is no `complex` yet.
 pub(super) fn complex() -> Result<Value, Stop> {
     Err(LoadError::Complex.into())
 }

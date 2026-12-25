@@ -2,6 +2,7 @@
 //! methods and the operations that are not here yet.
 
 use super::{BinaryOp, Item, Reply, UnaryOp, check_key, int, not_yet, type_of};
+use crate::float;
 use crate::heap::Kind;
 use crate::int::is_int;
 use crate::object::{self, Builtin, Object, Type, static_object};
@@ -169,6 +170,17 @@ pub static INT: Type = Type {
     unary: Some(int_unary),
     binary: Some(int_binary),
     print: Some(builtins::print_int),
+    ..EMPTY_SLOTS
+};
+
+/// A float. It takes the slots of an integer block, but for its truth.
+pub static FLOAT: Type = Type {
+    name: names::FLOAT,
+    object: object::FLOAT_TYPE,
+    unary: Some(float_unary),
+    binary: Some(bigint_binary),
+    attribute: Some(bigint_attribute),
+    print: Some(bigint_print),
     ..EMPTY_SLOTS
 };
 
@@ -393,6 +405,16 @@ fn bigint_unary(cx: &mut Context<'_, '_>, op: UnaryOp, _: Value) -> Result<Reply
     }
 }
 
+/// Until RS12d connects the operators to [`crate::float`], all but its truth is
+/// not made yet.
+fn float_unary(cx: &mut Context<'_, '_>, op: UnaryOp, operand: Value) -> Result<Reply, Fault> {
+    match op {
+        UnaryOp::Bool => value(Value::bool(float::truth(float::get(cx.heap, operand)?))),
+        UnaryOp::Len => Ok(Reply::Unsupported),
+        _ => not_yet(cx, Later::Rs12),
+    }
+}
+
 fn bigint_binary(
     cx: &mut Context<'_, '_>,
     op: BinaryOp,
@@ -424,7 +446,7 @@ fn int_binary(
     if let Some(y) = right.as_int() {
         return int::binary(cx, op, x, y);
     }
-    if op != BinaryOp::In && is_int(cx.heap, right)? {
+    if op != BinaryOp::In && (is_int(cx.heap, right)? || float::is_float(cx.heap, right)?) {
         return not_yet(cx, Later::Rs12);
     }
     // A count times a sequence is the sequence times the count.

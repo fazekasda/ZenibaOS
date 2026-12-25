@@ -96,7 +96,7 @@ Python dictionaries, module globals, instances and keyword arguments share one s
 | Rust filling a dictionary to a known, small size (keyword arguments, module set-up) | `set` |
 | Look-up by name | `get` |
 
-**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Numbers of other types and tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs.
+**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Floats and large integers are covered too. Tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs.
 
 **Iteration** is by position in the entries. A change between two calls can make it skip or repeat keys, as in MicroPython, but it cannot fail. It ends, unless the program keeps adding keys until memory runs out.
 
@@ -106,7 +106,7 @@ Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` 
 
 A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
 
-The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats or complex numbers are refused until RS12. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Float constants are made. Complex constants are refused. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
 
 ## What the loader leaves to the VM
 
@@ -218,7 +218,7 @@ A stepped operation allocates everything when it starts. Its `Job::step` cannot 
 
 A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the operands and the result.
 
-**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `dict::key` does not hash or compare a `BigInt`. These tables say what connects each operator and each error.
+**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `ops` refuses a `BigInt` as a key, although `dict::key` can hash and compare it. These tables say what connects each operator and each error.
 
 Two gaps are left:
 
@@ -251,6 +251,33 @@ Two gaps are left:
 
 A `Fault` in place of an `IntError` goes on as it is. A result that no arena can hold is `NoSpace` before any work, which ends in `MemoryError`.
 
+## Floats
+
+A float is a block of kind `Float` with the bits of one `f32`. `float` has the operations, on `f32`. `operand` turns a `float`, an `int` of either form or a `bool` into one. As in MicroPython, an `int` next to a `float` becomes a float, also in a comparison, and two integers that are divided with `/` are both converted first. An integer beyond the largest float becomes infinity without an error. So `1 / 3` is the `f32` quotient, and `10**100 / 10**99` is NaN.
+
+`core` has no `powf`, `floorf`, `ceilf` or `rintf` for `f32`, so these come from the crate `libm` without its assembly. `%` of `f32` is `fmod` and is in `core`. RS16 takes the other functions of `math` from the same crate.
+
+`float::parse` reads text for `float()`, for constants, and later for the lexer and `json`. It takes what MicroPython takes, its quirks too: `.` is 0.0 and `1e ` is 1.0. It keeps 128 significant digits and a mark for the rest, and `core` rounds those to the nearest float. It is one pass over the text and is not sliced.
+
+**Connected so far.** A float constant of an image becomes a float. Floats and large integers are dictionary keys in `dict::key`. `==`, `!=` and truth work. The other operators, attributes and `print` of a float raise `NotImplementedError` with `RS12`. RS12d connects them.
+
+| Python | Function |
+| --- | --- |
+| `+` `-` `*` `/` `//` `%` `**` | `add`, `sub`, `mul`, `true_div`, `floor_div`, `modulo`, `pow` |
+| `divmod(a, b)`, `int ** negative` | `divmod`, `pow` |
+| unary `-`, `abs`, truth, `hash` | `neg`, `abs`, `truth`, `hash` |
+| `<` `<=` `>` `>=`, `==` | `compare`, `eq` |
+| `int(x)` | `int::from_f32` |
+| `round(x)`, `round(x, n)`, `math.floor`, `math.ceil` | `round`, `round_to`, `floor`, `ceil` |
+
+| `FloatError` | Exception |
+| --- | --- |
+| `ZeroDivision` | `ZeroDivisionError: divide by zero` |
+| `Complex` | `ValueError: complex values not supported` |
+| `Syntax` | `ValueError: invalid syntax for number` |
+
+`round` of an `int` with a negative number of digits is integer arithmetic and is not here.
+
 ## Differences from MicroPython
 
 These are on purpose and stay.
@@ -264,6 +291,10 @@ These are on purpose and stay.
 - Every `MemoryError` that the VM raises for lack of memory is the same object, the one that is made at the start. `raise MemoryError()` makes a new one as usual.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 - `int` to `float` rounds to the nearest value. MicroPython adds the digits of a large integer one by one in `float`, which can differ in the last bit: it gives 2^40 for 2^40 + 2^16 + 1, and this gives 2^40 + 2^17.
+- Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: a large integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both.
+- Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
+- `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
+- There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 
 ## Exceptions
 
