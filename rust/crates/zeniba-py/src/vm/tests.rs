@@ -194,11 +194,11 @@ fn bytecode_that_breaks_the_stack_is_corrupt() {
 #[test]
 fn a_part_that_does_not_exist_yet_says_which() {
     let image = Image::new();
-    let code = Asm::default().small(1).op(YIELD_VALUE).end();
+    let code = Asm::default().op(LOAD_BUILD_CLASS).op(POP_TOP).end();
     let image = image.build(Image::module(1, code));
     run(Room::default(), &image, |vm, status| {
         assert_eq!(status, Status::Failed);
-        assert_eq!(vm.error(), Some(Error::NotImplemented(Later::Rs11d)));
+        assert_eq!(vm.error(), Some(Error::NotImplemented(Later::Rs13)));
     });
 }
 

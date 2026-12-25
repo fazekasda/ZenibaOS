@@ -189,7 +189,11 @@ impl Vm<'_> {
         let flow = match callee.target {
             Target::Builtin(builtin) => self.call_builtin(builtin, &callee, site)?,
             Target::Function(function) => {
-                return self.call_python(function, &callee, site, after);
+                match self.call_python(function, &callee, site, after)? {
+                    Flow::Switched => return Ok(Flow::Switched),
+                    // The call of a generator function, which is over.
+                    flow => flow,
+                }
             }
             Target::Exception(class) => self.call_exception(class, &callee, site)?,
         };
@@ -305,13 +309,12 @@ impl Vm<'_> {
             return Err(Fault::Corrupt);
         };
         let code = code::read(&self.heap, block)?;
-        if code.prelude.scope_flags & GENERATOR != 0 {
-            return Err(self.context().raise(Error::NotImplemented(Later::Rs11d)));
-        }
+        // A generator gets its region here and its frame when it is resumed.
+        let generator = code.prelude.scope_flags & GENERATOR != 0;
         let size = usize::from(code.prelude.n_state)
             + usize::from(code.prelude.n_exc_stack) * HANDLER_SLOTS;
         let base = self.frame()?.end();
-        let full = self.depth >= self.frames.len();
+        let full = !generator && self.depth >= self.frames.len();
         if full || base + size > self.stack.len() {
             return Err(self.context().raise(Error::Recursion));
         }
@@ -324,6 +327,17 @@ impl Vm<'_> {
         let args = self.gather(callee, site, base + size)?;
         self.bind_arguments(&code, defaults, kw_defaults, base, args)?;
         self.make_cells(&code, base)?;
+        if generator {
+            let n_state = code.prelude.n_state;
+            let made = self.new_generator(block, function, n_state, base, size)?;
+            self.stack
+                .get_mut(base..base + size)
+                .ok_or(Fault::Corrupt)?
+                .fill(Value::NULL);
+            self.clear(args)?;
+            self.drop_operands(site.operands())?;
+            return self.load(made);
+        }
 
         self.clear(args)?;
         self.drop_operands(site.operands())?;

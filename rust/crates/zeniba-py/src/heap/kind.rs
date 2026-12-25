@@ -86,4 +86,8 @@ kinds! {
     Exception = 21 => Layout::Values {
         prefix: crate::exception::RAW_WORDS as u32,
     },
+    /// A paused generator: see `vm::generator`.
+    Generator = 22 => Layout::Values {
+        prefix: crate::vm::GENERATOR_RAW_WORDS as u32,
+    },
 }

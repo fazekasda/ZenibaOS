@@ -123,6 +123,10 @@ pub enum Error {
     NoActiveException,
     /// An exception without arguments of this class, which the host raises.
     Raised(Value),
+    /// `ValueError: generator already executing`.
+    GeneratorRunning,
+    /// `RuntimeError: generator raised StopIteration`.
+    GeneratorStopIteration,
     /// `NotImplementedError`: something that a later task adds. It is none of
     /// the classes that a program catches to find out what a value can do.
     NotImplemented(Later),
@@ -182,12 +186,15 @@ impl Error {
     pub(crate) fn class(self) -> Value {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
-            Self::Recursion | Self::NoActiveException => object::RUNTIME_ERROR,
+            Self::Recursion | Self::NoActiveException | Self::GeneratorStopIteration => {
+                object::RUNTIME_ERROR
+            }
             Self::NameNotDefined(_) | Self::LocalUnbound => object::NAME_ERROR,
             Self::Key(_) => object::KEY_ERROR,
             Self::ZeroDivision => object::ZERO_DIVISION_ERROR,
             Self::Load(_)
             | Self::NegativeShift
+            | Self::GeneratorRunning
             | Self::TooFewValues(_)
             | Self::TooManyValues(_) => object::VALUE_ERROR,
             Self::IndexRange(_) => object::INDEX_ERROR,
@@ -275,6 +282,8 @@ impl Error {
             Self::NoActiveException => none(38),
             Self::Raised(class) => one(39, class),
             Self::NotImplemented(part) => count(40, position(&LATER, &part), 0),
+            Self::GeneratorRunning => none(41),
+            Self::GeneratorStopIteration => none(42),
         }
     }
 
@@ -346,6 +355,8 @@ impl Error {
             38 => Self::NoActiveException,
             39 => Self::Raised(first),
             40 => Self::NotImplemented(*LATER.get(a as usize)?),
+            41 => Self::GeneratorRunning,
+            42 => Self::GeneratorStopIteration,
             _ => return None,
         })
     }

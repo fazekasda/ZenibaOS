@@ -110,6 +110,7 @@ objects! {
     CLOSURE_TYPE = Object::Type(&types::CLOSURE),
     BOUND_METHOD_TYPE = Object::Type(&types::BOUND_METHOD),
     ITERATOR_TYPE = Object::Type(&types::ITERATOR),
+    GENERATOR_TYPE = Object::Type(&types::GENERATOR),
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
     LEN = Object::Function(&builtins::LEN_FUNCTION),
