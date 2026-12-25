@@ -7,7 +7,7 @@ use crate::dict;
 use crate::{Error, Fault, Value};
 
 /// Fuel for a store that has only moved a part of a dictionary that grows.
-const GROW_FUEL: u32 = 32;
+pub(super) const GROW_FUEL: u32 = 32;
 
 impl Vm<'_> {
     /// Name `n` of the module of this code.

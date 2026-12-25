@@ -188,4 +188,6 @@ They are `static` tables: a type (`object::Type`) has its name, a table of metho
 
 `ops.rs` is the one place that decides what an operation on a type does. It finds the type of the operand and calls the type's function, which answers with a value, "call me again" or "not mine". An operation that a later task adds to a type answers `Error::NotImplemented` and not a `TypeError`, so that nobody takes it for Python's behaviour. A function that will have to call Python (classes, RS13) gets a fault of its own, which the loop handles like `NoSpace`: it makes the call and runs the instruction again with the outcome. So the signatures stay.
 
+An iterator is a container and a position. A `for` loop keeps them in its four slots as 0, the container, the position and `NULL`. `GET_ITER` makes an iterator object of the two, which keeps its own position.
+
 A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.
