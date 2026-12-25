@@ -128,6 +128,8 @@ nix build .#ci-host-tests
 
 The workflow runs for pull requests, for pushes to `main` and on manual dispatch. A push to a branch without a pull request starts nothing. A new push to a pull request cancels the run it replaces.
 
+A separate workflow, [`sim-repeat.yml`](.github/workflows/sim-repeat.yml), is started only by hand and [repeats the emulator checks](tools/sim/README.md#repeat-the-checks) on one commit.
+
 CI keeps the text output of each check between runs. Nix does not rebuild a check whose output it already has, so a change to the documentation builds no image, and a change to one host test repeats that test. After a failure, the checks that passed are kept too. A run on `main` takes over the results of the pull request it merged if the branch is in this repository. For a pull request from a fork it builds again, and the runs of such a pull request reuse nothing.
 
 A successful run has two report artifacts for 14 days. `report-images` holds the audit reports and `SHA256SUMS`, the digests of every UF2 file. `report-host-tests` holds the test logs. To compare your build with CI, build `.#ci-images` and compare `result/SHA256SUMS` with the file from the artifact. The line for `tufty2350-reference-with-filesystem.uf2` may differ between machines, see the [reference build notes](docs/reference-build.md#how-the-build-works). A job that fails uploads no report, so read its log. The `ci-results-*` artifacts of a pull request are the stored results that `main` takes over.

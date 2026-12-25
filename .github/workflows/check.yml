@@ -25,6 +25,8 @@ jobs:
         run: nix flake check --no-build --all-systems
       - name: Test the guard that keeps images out of caches and artifacts
         run: ci/results.sh self-test
+      - name: Test the script that repeats the emulator checks
+        run: ci/test_sim_repeat.py
 
   # Is there anything for the two long jobs to build? A change to nothing but
   # the all-Rust experiment has its own workflow, rust.yml.
