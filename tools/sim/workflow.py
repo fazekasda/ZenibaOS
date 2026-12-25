@@ -227,6 +227,10 @@ def check(run, text, files):
     if run != "held":
         for name in smoke.EXTENSIONS["v1-candidate"]:
             log.has("extension zeniba_%s attached" % name)
+    if run in ("busy", "wear"):
+        # Named here again, so that a change of BUSY_RUNS cannot drop the
+        # report without a failure.
+        log.has('msg="flash busy" ')
     if run == "keep":
         log.has("private volume not mounted")
         log.lacks("launched", "spawned")
