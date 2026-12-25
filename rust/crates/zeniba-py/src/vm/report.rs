@@ -78,6 +78,9 @@ impl Vm<'_> {
             // It needs no memory, and keeps no frames from the last time.
             trace::clear(&mut self.heap, self.keyboard_interrupt)?;
             self.raised = self.keyboard_interrupt;
+        } else if exception::is_instance(&self.heap, class)? {
+            // What left an interrupting call.
+            self.raised = class;
         } else {
             self.error = Some(Error::Raised(class));
         }

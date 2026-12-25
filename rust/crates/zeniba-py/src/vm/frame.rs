@@ -43,6 +43,9 @@ pub struct Frame {
     pub(super) advance: u8,
     /// Of a native frame: what it got last ended an iterator.
     pub(super) exhausted: bool,
+    /// Of a native frame: it waits for the result of the operation `wait`.
+    pub(super) waiting: bool,
+    pub(super) wait: u32,
 }
 
 impl Default for Frame {
@@ -66,6 +69,8 @@ impl Frame {
         phase: 0,
         advance: 0,
         exhausted: false,
+        waiting: false,
+        wait: 0,
     };
 
     pub(super) fn end(&self) -> usize {

@@ -11,14 +11,14 @@ use crate::BinaryOp;
 use crate::opcode::*;
 
 /// `print(value)`.
-fn show(code: Asm, print: u32, value: impl FnOnce(Asm) -> Asm) -> Asm {
+pub(super) fn show(code: Asm, print: u32, value: impl FnOnce(Asm) -> Asm) -> Asm {
     value(code.with(LOAD_NAME, print))
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP)
 }
 
 /// `function(argument)`, where both are names.
-fn call(code: Asm, function: u32, argument: u32) -> Asm {
+pub(super) fn call(code: Asm, function: u32, argument: u32) -> Asm {
     code.with(LOAD_NAME, function)
         .with(LOAD_NAME, argument)
         .with(CALL_FUNCTION, 1)
@@ -39,7 +39,7 @@ fn method(code: Asm, object: u32, name: u32, count: u32, args: impl FnOnce(Asm) 
 /// `try: body` and `except class: handler`, as `compile.c` lays it out in a
 /// function. `load` is the instruction that reads the class. The labels from
 /// `at` to `at + 2` are taken.
-fn catching(
+pub(super) fn catching(
     at: u32,
     code: Asm,
     load: u8,
@@ -63,7 +63,7 @@ fn catching(
 }
 
 /// `try: body` and `finally: last`. The body ends where it stands.
-fn finally(
+pub(super) fn finally(
     at: u32,
     code: Asm,
     body: impl FnOnce(Asm) -> Asm,
@@ -76,7 +76,7 @@ fn finally(
 }
 
 /// `print(text)` inside a function.
-fn say(code: Asm, print: u32, text: u32) -> Asm {
+pub(super) fn say(code: Asm, print: u32, text: u32) -> Asm {
     code.with(LOAD_GLOBAL, print)
         .with(LOAD_CONST_STRING, text)
         .with(CALL_FUNCTION, 1)

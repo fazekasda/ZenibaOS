@@ -288,3 +288,53 @@ fn close(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn closed(_: &mut Native<'_, '_>, class: Value) -> Result<Option<Value>, Fault> {
     Ok(exception::is_subclass(class, object::GENERATOR_EXIT).then_some(Value::NONE))
 }
+
+/// The frame of [`Vm::interrupt`](super::Vm::interrupt). Slots: the function
+/// and its arguments, their copies for the call, and its value.
+pub(crate) static INTERRUPT: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: 10,
+    step: interrupt,
+    catch: None,
+};
+
+fn interrupt(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => Step::Call {
+            arguments: frame.len()?.checked_sub(1).ok_or(Fault::Corrupt)?,
+            then: 1,
+        },
+        _ => Step::Leave,
+    })
+}
+
+/// An operation that waits, for the tests: `wait(n)` gives what is delivered
+/// for the operation `n`. Slots: the operation and the result.
+#[cfg(test)]
+pub(crate) static WAIT: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    slots: 2,
+    step: wait,
+    catch: None,
+};
+
+#[cfg(test)]
+fn wait(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let operation = frame.slot(0)?.as_int();
+            let operation = operation.and_then(|n| u32::try_from(n).ok());
+            Step::Wait {
+                operation: operation.ok_or(Fault::Corrupt)?,
+                then: 1,
+            }
+        }
+        _ => Step::Done(frame.top()?),
+    })
+}

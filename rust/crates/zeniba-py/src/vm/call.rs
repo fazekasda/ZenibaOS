@@ -51,6 +51,16 @@ pub(super) struct Site {
 }
 
 impl Site {
+    /// A call with `n` positional arguments and nothing else.
+    pub(super) fn positional(n: usize) -> Self {
+        Self {
+            method: false,
+            var: false,
+            n_pos: n,
+            n_kw: 0,
+        }
+    }
+
     /// A method pair and `n_pos` arguments, as `CALL_METHOD` has them.
     pub(super) fn method(n_pos: usize) -> Self {
         Self {
