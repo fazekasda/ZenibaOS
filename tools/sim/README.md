@@ -430,7 +430,7 @@ A full sweep cuts every unit of all four scenarios in all three states, about tw
 
 Each sweep in the part also boots the image after the last unit and keeps every check on every cut.
 
-Run the full sweep by hand after a change of the flash service, the volumes, the boot selection or the Wi-Fi save, and before a release.
+Run the full sweep by hand after a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
 
 ```sh
 nix run .#sim-powercut -- --report /tmp/report          # the full sweep

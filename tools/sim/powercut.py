@@ -464,6 +464,9 @@ def judge(scenario, result, extra, start, layout):
         lost = sorted(p for p, h in extra["files"].items() if result["files"].get(p) != h)
         result.update(kind=kind, lost=lost, space=space)
         cell.append(kind)
+        # A save that removes the old file first would leave neither file.
+        if kind == "neither" and public == "mounted":
+            bad.append("neither wifi.json on a mounted volume")
         if lost:
             cell.append("-%d files" % len(lost))
         if public != "mounted":
@@ -488,6 +491,8 @@ def judge(scenario, result, extra, start, layout):
             cell.append(kind)
         if result.get("again") != [THIRD, "saved"]:
             bad.append("a new save did not survive a boot: %r" % (result.get("again"),))
+    if public != "mounted" and result["screen"] != "recovery":
+        bad.append("the public volume does not mount and the badge does not show recovery")
     if public != "mounted" or result.get("lost") or result.get("space"):
         if (result.get("format"), result.get("public2"), result.get("usable")) != (["mounted"], ["mounted"], ["usable"]):
             bad.append("recovery's format did not make the public volume usable: %r" % (result.get("format"),))
