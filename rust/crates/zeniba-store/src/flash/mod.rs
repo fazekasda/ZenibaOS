@@ -24,9 +24,11 @@ pub enum Error {
     Range,
     /// The partition is never written.
     ReadOnly,
-    /// DMA or the other core did not become free in time.
+    /// DMA or the other core did not become free in time, another job replaced
+    /// the staged sector of this one, or the table of clients is full.
     Busy,
-    /// Called from an interrupt handler, with interrupts masked or on core 1.
+    /// Called from an interrupt handler, with interrupts masked or on core 1,
+    /// or on a port that allows no change.
     Context,
     /// The flash does not read back what was written.
     Verify,
