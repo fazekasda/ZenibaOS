@@ -116,7 +116,7 @@ The question says how many networks go and what ends now, for example `Forgets 2
 A calls `zeniba_wifi.forget_all(confirm=True)`. It writes one record with no networks and no selection. If the badge is on, joining or retrying a network that was saved, every live transfer ends with `ERR_LINK`, the association is left and the link goes off. Nothing joins again by itself. A Join once link to a network that was not saved stays up. The result is `All networks forgotten.` plus `Wi-Fi is off.` and the number of transfers ended when it disconnected. Apps, their instances, other files and other settings stay.
 
 - A trial join from the Wi-Fi page is refused, before the question and again on A. If its Join & save finished after a Forget all, it would save a network again.
-- After a write that fails the band says `Not forgotten: storage error N. Nothing changed.` The link stays as it was. The message is wrong if the flash service gave up [inside a sector write](network-config.md#what-a-successful-save-means): the public volume can then be damaged.
+- After a write that fails the band says `Not forgotten: storage error N. Nothing changed.` The link stays as it was. The message can be wrong if the flash service gave up [inside a sector write](network-config.md#what-a-successful-save-means): the public volume can then be damaged.
 - If the write succeeded but leaving the network raised, the band says `Forgotten, but leaving the network failed: …`, because the file already holds no network.
 
 The log line counts networks and transfers: `system: forgot all networks (2 saved, disconnected True, 2 transfers ended)`.

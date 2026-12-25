@@ -129,7 +129,7 @@ The same gap opens without a power cut if the flash service gives up between the
 If it happens:
 
 - When apps or files are missing and no recovery screen shows, do not copy or save anything to the badge. Open recovery yourself: hold C while the badge starts, or choose `Storage and recovery` in the launcher.
-- Do not format at once when the files matter. First save a raw copy of the volume in BOOTSEL mode, with `picotool save -r 0x10300000 0x10F00000 public.img`. Keep that file, and try a repair only on a second copy of it. In one try on an emulated volume with a damaged root directory, `fsck.vfat -a` on Linux brought back the contents of the files, without their names. The image and the recovered files contain the saved networks with their keys.
+- Do not format at once when the files matter. First save a raw copy of the volume. Hold HOME (BOOT) and press RESET to enter BOOTSEL mode, then run `picotool save -r 0x10300000 0x10F00000 public.bin` on the computer. The file name must end in `.bin`. Keep that file, and try a repair only on a second copy of it. In a try on an emulated volume with a damaged root directory, `fsck.vfat -a` on Linux brought back the contents of the files, without their names. The image and the recovered files contain the saved networks with their keys.
 - Do not run a repair on the badge's drive in USB disk mode. It writes to the only copy, and it was not tried.
 - Then format the public volume in recovery, copy the files again and save the network again.
 
