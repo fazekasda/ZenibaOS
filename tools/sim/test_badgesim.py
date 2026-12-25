@@ -32,7 +32,8 @@ def stop(*_):
     with open(value("-flash"), "r+b") as f:
         f.seek(-1, os.SEEK_END)
         f.write(b"\\x42")
-    print("flash saved", flush=True)
+    # Not print: the signal can arrive inside one, which is not reentrant.
+    os.write(1, b"flash saved\\n")
     sys.exit(7 if mode == "fail" else 0)
 signal.signal(signal.SIGINT, signal.SIG_IGN if mode == "stuck" else stop)
 with open(value("-lcd-png"), "wb") as f:

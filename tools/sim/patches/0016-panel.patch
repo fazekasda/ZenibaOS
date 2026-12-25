@@ -21,14 +21,15 @@ A closed socket releases all buttons.
 Held buttons stay held over it, POWMAN reports HAD_RUN_LOW and keeps the
 double tap flag, and it also resets a chip that sleeps.
 ---
- cmd/rp2350sim/main.go             |  23 +-
- cmd/rp2350sim/panel.go            | 201 +++++++++++++++
- cmd/rp2350sim/panel_test.go       | 394 ++++++++++++++++++++++++++++++
- internal/rp2350/chip.go           |  19 +-
- internal/rp2350/powman.go         |   3 +-
- internal/rp2350/pwm.go            |   9 +-
- internal/rp2350/run_reset_test.go |  62 +++++
- 7 files changed, 706 insertions(+), 5 deletions(-)
+ cmd/rp2350sim/main.go              |  23 +-
+ cmd/rp2350sim/panel.go             | 201 +++++++++++++++
+ cmd/rp2350sim/panel_test.go        | 394 +++++++++++++++++++++++++++++
+ internal/rp2350/chip.go            |  19 +-
+ internal/rp2350/powman.go          |   3 +-
+ internal/rp2350/pwm.go             |  13 +-
+ internal/rp2350/run_reset_test.go  |  71 ++++++
+ internal/rp2350/snapshot_periph.go |   3 +
+ 8 files changed, 722 insertions(+), 5 deletions(-)
  create mode 100644 cmd/rp2350sim/panel.go
  create mode 100644 cmd/rp2350sim/panel_test.go
  create mode 100644 internal/rp2350/run_reset_test.go
@@ -749,10 +750,28 @@ index 6092034..e98d880 100644
  	powmanScratch0     = 0xB0
  	powmanBoot0        = 0xD0
 diff --git a/internal/rp2350/pwm.go b/internal/rp2350/pwm.go
-index 9479ea9..5cad307 100644
+index 9479ea9..945c670 100644
 --- a/internal/rp2350/pwm.go
 +++ b/internal/rp2350/pwm.go
-@@ -639,7 +639,14 @@ func (c *Chip) PinBrightness(pin int) float32 {
+@@ -30,6 +30,7 @@ type pwmSliceState struct {
+ 	phaseHold   bool
+ 	phaseRetard bool
+ 	previousB   bool
++	held        [2]bool // the levels of A and B when the slice stopped
+ 	// nextPulse is the absolute chip cycle of the next counter pulse
+ 	// (mode 0 slices only; modes 1-3 keep the per-cycle divCounter path
+ 	// because their B-gated divider cannot be scheduled ahead).
+@@ -278,6 +279,9 @@ func (p *pwmBlock) applyEnable(slice int, enable bool) {
+ 			p.block.regs[slice*pwmStride/4] &^= pwmCSRPhRet
+ 		}
+ 	} else {
++		if wasEnabled {
++			p.slices[slice].held = [2]bool{p.sliceLevel(slice, 0), p.sliceLevel(slice, 1)}
++		}
+ 		p.enabled &^= bit
+ 		p.slices[slice].phaseRetard = false
+ 		p.block.regs[slice*pwmStride/4] &^= pwmCSRPhRet
+@@ -639,7 +643,14 @@ func (c *Chip) PinBrightness(pin int) float32 {
  	}
  	slice := pinSlice(pin)
  	csr := c.pwm.block.regs[slice*pwmStride/4]
@@ -762,7 +781,7 @@ index 9479ea9..5cad307 100644
 +	}
 +	if csr&pwmCSREN == 0 {
 +		// Stopped, as after MicroPython's soft reset: the pin keeps its level.
-+		if c.pwm.sliceLevel(slice, pin) {
++		if c.pwm.slices[slice].held[pin&1] {
 +			return 1
 +		}
  		return 0
@@ -770,10 +789,10 @@ index 9479ea9..5cad307 100644
  	s := &c.pwm.slices[slice]
 diff --git a/internal/rp2350/run_reset_test.go b/internal/rp2350/run_reset_test.go
 new file mode 100644
-index 0000000..9900d1b
+index 0000000..80fa494
 --- /dev/null
 +++ b/internal/rp2350/run_reset_test.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,71 @@
 +package rp2350
 +
 +import "testing"
@@ -834,5 +853,42 @@ index 0000000..9900d1b
 +		if got := c.PinBrightness(pin); got != level {
 +			t.Errorf("stopped: brightness %v, want %v", got, level)
 +		}
++		// The pin does not follow a later compare value, and a snapshot
++		// keeps its level.
++		c.pwm.write(c, base+0x0c, ^cc)
++		saved := c.pwm.snapshot()
++		c.pwm.slices[slice].held = [2]bool{}
++		c.pwm.restore(saved)
++		if got := c.PinBrightness(pin); got != level {
++			t.Errorf("stopped, CC written, restored: brightness %v, want %v", got, level)
++		}
 +	}
 +}
+diff --git a/internal/rp2350/snapshot_periph.go b/internal/rp2350/snapshot_periph.go
+index fdf0d7a..6e126e1 100644
+--- a/internal/rp2350/snapshot_periph.go
++++ b/internal/rp2350/snapshot_periph.go
+@@ -301,6 +301,7 @@ type PWMSliceState struct {
+ 	PhaseHold   bool
+ 	PhaseRetard bool
+ 	PreviousB   bool
++	Held        [2]bool // false in a snapshot that has none
+ }
+ 
+ // PWMState is the twelve slices' counters and the wrap flags.
+@@ -335,6 +336,7 @@ func (p *pwmBlock) snapshot() PWMState {
+ 			PhaseHold:   sl.phaseHold,
+ 			PhaseRetard: sl.phaseRetard,
+ 			PreviousB:   sl.previousB,
++			Held:        sl.held,
+ 		}
+ 	}
+ 	return s
+@@ -355,6 +357,7 @@ func (p *pwmBlock) restore(s PWMState) {
+ 			phaseHold:   sl.PhaseHold,
+ 			phaseRetard: sl.PhaseRetard,
+ 			previousB:   sl.PreviousB,
++			held:        sl.Held,
+ 			// Re-derive the absolute pulse schedule from the countdown
+ 			// (chip.Cycles is already restored when this runs).
+ 			nextPulse: p.chip.Cycles + uint64(sl.DivCounter) + 1,
