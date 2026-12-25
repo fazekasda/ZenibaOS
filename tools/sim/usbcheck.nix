@@ -17,6 +17,7 @@ let
       ./usbcheck.py
       ./usbserial.py
       ./badgesim.py
+      ./window.py
       ./smoke.py
       ./mkflash.py
       ../../experiment/storage/layout.py

@@ -1,0 +1,894 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 23:02:18 +0100
+Subject: [PATCH] cmd/rp2350sim: show the picture and take buttons over a
+ socket
+
+-panel-fd takes an inherited SOCK_STREAM socket. A host program gets a
+frame of the picture and the backlight level when they change, at most 30
+per second of computer time, and sends "press ID" and "release ID". The
+emulator never needs the display.
+
+A slow or stopped host never stops the badge: one unsent frame is kept and
+a newer one replaces it. The picture is read from the framebuffer, not
+counted by VisualGeneration.
+
+A press or release lasts at least 30 ms of virtual time, so that the
+firmware sees a tap when the emulator is slow. The order of events is kept.
+A closed socket releases all buttons.
+
+"press reset" is the badge's RESET button: a chip reset from the RUN pin.
+Held buttons stay held over it, POWMAN reports HAD_RUN_LOW and keeps the
+double tap flag, and it also resets a chip that sleeps.
+---
+ cmd/rp2350sim/main.go              |  23 +-
+ cmd/rp2350sim/panel.go             | 201 +++++++++++++++
+ cmd/rp2350sim/panel_test.go        | 394 +++++++++++++++++++++++++++++
+ internal/rp2350/chip.go            |  19 +-
+ internal/rp2350/powman.go          |   3 +-
+ internal/rp2350/pwm.go             |  13 +-
+ internal/rp2350/run_reset_test.go  |  71 ++++++
+ internal/rp2350/snapshot_periph.go |   3 +
+ 8 files changed, 722 insertions(+), 5 deletions(-)
+ create mode 100644 cmd/rp2350sim/panel.go
+ create mode 100644 cmd/rp2350sim/panel_test.go
+ create mode 100644 internal/rp2350/run_reset_test.go
+
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 971d1a0..ce62c0e 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -335,6 +335,7 @@ func main() {
+ 		realtime     = flag.Bool("realtime", false, "do not let the emulated clock run ahead of the wall clock")
+ 		stopSignals  = flag.Bool("stop-on-signal", false, "end the run cleanly on SIGINT or SIGTERM, writing flash and -lcd-png")
+ 		lcdPNGEvery  = flag.Duration("lcd-png-every", 0, "also write -lcd-png during the run, this often in wall time, when the picture changed")
++		panelFD      = flag.Int("panel-fd", -1, "send the picture to, and take buttons from, a host program on this inherited SOCK_STREAM socket (panel.go)")
+ 		logFormat    = flag.String("log-format", "auto", "diagnostic log format: auto, text or json")
+ 		logLevel     = flag.String("log-level", "info", "diagnostic log level: debug, info, warn or error")
+ 		showVer      = flag.Bool("version", false, "print the version and exit")
+@@ -1955,8 +1956,8 @@ func main() {
+ 	// actions. The runner ticks on a 1 ms virtual grid; the hook is only
+ 	// registered when requested, so a normal run keeps its idle fast-forward.
+ 	scriptName := ""
++	var controls *boardControls
+ 	if len(doFlag) > 0 || *scenarioName != "" {
+-		var controls *boardControls
+ 		var geom automation.Geometry
+ 		var inputs map[string]string
+ 		switch {
+@@ -2001,6 +2002,23 @@ func main() {
+ 		}
+ 	}
+ 
++	var hostPanel *panel
++	if *panelFD >= 0 {
++		if !boardMode || lcd == nil {
++			log.Error("-panel-fd needs a board with a display")
++			exit(2)
++		}
++		if controls == nil {
++			controls = newBoardControls(c, boardDef, *bootsel)
++		}
++		hostPanel, err = newPanelFD(*panelFD, log, c, controls, lcd, boardDef)
++		if err != nil {
++			log.Error("panel", slog.Any("err", err))
++			exit(2)
++		}
++		defer hostPanel.close()
++	}
++
+ 	var stdinMu sync.Mutex
+ 	var stdinBuf []byte
+ 	if *stdinFlag {
+@@ -2218,6 +2236,9 @@ func main() {
+ 				break
+ 			}
+ 			done := c.Run(n)
++			if hostPanel != nil {
++				hostPanel.poll(time.Now())
++			}
+ 			if c.Hang != nil {
+ 				debugMu.Unlock()
+ 				break
+diff --git a/cmd/rp2350sim/panel.go b/cmd/rp2350sim/panel.go
+new file mode 100644
+index 0000000..252908c
+--- /dev/null
++++ b/cmd/rp2350sim/panel.go
+@@ -0,0 +1,201 @@
++package main
++
++// The panel: a host program that shows the picture and sends key presses over
++// an inherited SOCK_STREAM socket (-panel-fd), so that this process never
++// needs the display.
++//
++//	to the host    'F' width:u16 height:u16 backlight:u8 pixels:RGB565, little endian
++//	from the host  "press ID\n" or "release ID\n", ID a button or "reset"
++
++import (
++	"bufio"
++	"encoding/binary"
++	"fmt"
++	"log/slog"
++	"net"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/board"
++	"github.com/akhenakh/rp2350sim/internal/devices"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++const (
++	panelEveryFrame = time.Second / 30 // of computer time
++	// panelMinHold is the virtual time a button stays pressed, and released,
++	// at least. A tap of a person can be shorter in virtual time than the
++	// firmware's debounce (2 ms) and its 5 ms loop, when the emulator is slow.
++	panelMinHold = 30 * rp2350.CyclesPerMicrosecond * 1000
++	// panelReset is the board input that the badge's RESET button drives.
++	panelReset = "reset"
++)
++
++type panelEvent struct {
++	id string
++	on bool
++}
++
++type panel struct {
++	conn     net.Conn
++	log      *slog.Logger
++	chip     *rp2350.Chip
++	controls *boardControls
++	lcd      devices.Display
++	bl       int // backlight pin, or -1
++
++	events  chan panelEvent // closed when the host is gone
++	queue   []panelEvent    // not yet applied, in the order received
++	pressed map[string]bool
++	changed map[string]uint64 // Elapsed of the last change of a button
++	now     func() uint64
++
++	frames  chan []byte // one place: a newer frame replaces an unsent one
++	last    []byte
++	sampled time.Time
++}
++
++// newPanelFD takes over the socket fd and drives the board's buttons.
++func newPanelFD(fd int, log *slog.Logger, c *rp2350.Chip, controls *boardControls, lcd devices.Display, d *board.BoardDef) (*panel, error) {
++	f := os.NewFile(uintptr(fd), "panel")
++	if f == nil {
++		return nil, fmt.Errorf("panel: bad file descriptor %d", fd)
++	}
++	defer f.Close() // FileConn keeps its own copy
++	conn, err := net.FileConn(f)
++	if err != nil {
++		return nil, fmt.Errorf("panel: fd %d: %w", fd, err)
++	}
++	if conn.LocalAddr().Network() != "unix" {
++		conn.Close()
++		return nil, fmt.Errorf("panel: fd %d is not a SOCK_STREAM socket", fd)
++	}
++	p := &panel{conn: conn, log: log, chip: c, controls: controls, lcd: lcd, bl: d.LCD.BacklightPin(),
++		events: make(chan panelEvent, 64), pressed: map[string]bool{}, changed: map[string]uint64{},
++		now: c.Elapsed, frames: make(chan []byte, 1)}
++	ids := map[string]bool{}
++	for _, in := range d.Inputs {
++		if in.Kind == "button" || in.ID == panelReset {
++			ids[in.ID] = true
++		}
++	}
++	go p.read(ids)
++	go p.write()
++	return p, nil
++}
++
++// read takes the host's lines. Anything else is ignored.
++func (p *panel) read(ids map[string]bool) {
++	defer close(p.events)
++	r := bufio.NewReaderSize(p.conn, 64)
++	long := false // inside a line that does not fit
++	for {
++		line, err := r.ReadSlice('\n')
++		if err == bufio.ErrBufferFull {
++			long = true
++			continue
++		}
++		if err != nil {
++			return
++		}
++		verb, id, _ := strings.Cut(strings.TrimSuffix(string(line), "\n"), " ")
++		if !long && ids[id] && (verb == "press" || verb == "release") {
++			p.events <- panelEvent{id, verb == "press"}
++		}
++		long = false
++	}
++}
++
++func (p *panel) write() {
++	for frame := range p.frames {
++		if _, err := p.conn.Write(frame); err != nil {
++			p.log.Info("panel: the host side closed", slog.Any("err", err))
++			return
++		}
++	}
++}
++
++// poll applies the host's buttons and offers the picture. It never blocks. The
++// emulation goroutine calls it between runs of the chip.
++func (p *panel) poll(now time.Time) {
++	p.input()
++	if now.Sub(p.sampled) >= panelEveryFrame {
++		p.sampled = now
++		p.sample()
++	}
++}
++
++func (p *panel) input() {
++	for p.events != nil {
++		select {
++		case e, ok := <-p.events:
++			if ok {
++				p.queue = append(p.queue, e)
++				continue
++			}
++			// The host is gone: nothing may stay held.
++			p.events, p.queue = nil, nil
++			for id, on := range p.pressed {
++				if on {
++					p.set(panelEvent{id, false})
++				}
++			}
++		default:
++		}
++		break
++	}
++	// Only the head is looked at, so that the order is kept.
++	for len(p.queue) > 0 {
++		e := p.queue[0]
++		if p.pressed[e.id] != e.on {
++			if at, ok := p.changed[e.id]; ok && p.now()-at < panelMinHold {
++				return
++			}
++			p.set(e)
++		}
++		p.queue = p.queue[1:]
++	}
++}
++
++func (p *panel) set(e panelEvent) {
++	p.pressed[e.id], p.changed[e.id] = e.on, p.now()
++	p.controls.SetInput(e.id, e.on) // stays over a chip reset
++	if e.id == panelReset && e.on {
++		p.chip.PinReset()
++	}
++}
++
++// sample sends the picture if it or the backlight changed. It reads the
++// framebuffer itself: VisualGeneration misses frames.
++func (p *panel) sample() {
++	img := p.lcd.Framebuffer()
++	w, h := img.Rect.Dx(), img.Rect.Dy()
++	frame := make([]byte, 6, 6+w*h*2)
++	frame[0] = 'F'
++	binary.LittleEndian.PutUint16(frame[1:], uint16(w))
++	binary.LittleEndian.PutUint16(frame[3:], uint16(h))
++	if p.bl >= 0 {
++		frame[5] = uint8(p.chip.PinBrightness(p.bl)*255 + 0.5)
++	} else {
++		frame[5] = 255
++	}
++	for i := 0; i < len(img.Pix); i += 4 {
++		frame = binary.LittleEndian.AppendUint16(frame,
++			uint16(img.Pix[i]>>3)<<11|uint16(img.Pix[i+1]>>2)<<5|uint16(img.Pix[i+2]>>3))
++	}
++	if string(frame) == string(p.last) {
++		return
++	}
++	p.last = frame
++	select {
++	case <-p.frames: // drop the unsent one
++	default:
++	}
++	p.frames <- frame
++}
++
++func (p *panel) close() {
++	close(p.frames)
++	p.conn.Close()
++}
+diff --git a/cmd/rp2350sim/panel_test.go b/cmd/rp2350sim/panel_test.go
+new file mode 100644
+index 0000000..067fbee
+--- /dev/null
++++ b/cmd/rp2350sim/panel_test.go
+@@ -0,0 +1,394 @@
++//go:build unix
++
++package main
++
++import (
++	"bufio"
++	"encoding/binary"
++	"image"
++	"image/color"
++	"io"
++	"log/slog"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/akhenakh/rp2350sim/internal/board"
++	"github.com/akhenakh/rp2350sim/internal/devices"
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// Pins of the test board, as on the badge.
++const (
++	panelTestBL    = 26
++	panelTestA     = 7
++	panelTestB     = 9
++	panelTestC     = 10
++	panelTestReset = 14
++	panelTestVBUS  = 12
++	chipResetReg   = 0x40100000 + 0x2c
++)
++
++type fakePanelLCD struct {
++	devices.Display
++	img *image.RGBA
++}
++
++func (f *fakePanelLCD) Framebuffer() *image.RGBA {
++	out := image.NewRGBA(f.img.Rect)
++	copy(out.Pix, f.img.Pix)
++	return out
++}
++
++func (f *fakePanelLCD) fill(c color.RGBA) {
++	for y := range f.img.Rect.Dy() {
++		for x := range f.img.Rect.Dx() {
++			f.img.SetRGBA(x, y, c)
++		}
++	}
++}
++
++type panelRig struct {
++	t    *testing.T
++	p    *panel
++	c    *rp2350.Chip
++	lcd  *fakePanelLCD
++	host net.Conn
++	at   uint64 // the panel's virtual time
++	wall time.Time
++}
++
++func unixPair(t *testing.T, kind int) (int, *os.File) {
++	t.Helper()
++	fds, err := syscall.Socketpair(syscall.AF_UNIX, kind, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return fds[0], os.NewFile(uintptr(fds[1]), "host")
++}
++
++func newPanelRig(t *testing.T) *panelRig {
++	t.Helper()
++	bl := panelTestBL
++	def := &board.BoardDef{
++		LCD: &board.LCDDevice{Backlight: &bl},
++		Inputs: []board.InputDef{
++			{Kind: "button", ID: "a", Pin: panelTestA}, {Kind: "button", ID: "b", Pin: panelTestB},
++			{Kind: "button", ID: "c", Pin: panelTestC}, {Kind: "switch", ID: "reset", Pin: panelTestReset},
++			{Kind: "switch", ID: "vbus", Pin: panelTestVBUS},
++		},
++	}
++	c := rp2350.New()
++	lcd := &fakePanelLCD{img: image.NewRGBA(image.Rect(0, 0, 320, 240))}
++	fd, hostFile := unixPair(t, syscall.SOCK_STREAM)
++	p, err := newPanelFD(fd, slog.New(slog.NewTextHandler(io.Discard, nil)), c, newBoardControls(c, def, false), lcd, def)
++	if err != nil {
++		t.Fatal(err)
++	}
++	host, err := net.FileConn(hostFile)
++	hostFile.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := &panelRig{t: t, p: p, c: c, lcd: lcd, host: host, wall: time.Unix(1000, 0)}
++	p.now = func() uint64 { return r.at }
++	t.Cleanup(func() { host.Close(); p.close() })
++	return r
++}
++
++// poll is one call of the run loop, a frame period after the last.
++func (r *panelRig) poll() {
++	r.wall = r.wall.Add(panelEveryFrame)
++	r.p.poll(r.wall)
++}
++
++func (r *panelRig) send(s string) {
++	r.t.Helper()
++	if _, err := r.host.Write([]byte(s)); err != nil {
++		r.t.Fatal(err)
++	}
++}
++
++// down reports whether the badge sees the button at pin as pressed.
++func (r *panelRig) down(pin int) bool { return !r.c.Pins.Level(pin) }
++
++// until polls until cond holds. The lines arrive through a goroutine.
++func (r *panelRig) until(what string, cond func() bool) {
++	r.t.Helper()
++	for end := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
++		r.poll()
++		if time.Now().After(end) {
++			r.t.Fatalf("no %s", what)
++		}
++	}
++}
++
++func (r *panelRig) ms(n uint64) { r.at += n * rp2350.CyclesPerMicrosecond * 1000 }
++
++func readFrame(t *testing.T, host net.Conn) (w, h int, level byte, pix []byte) {
++	t.Helper()
++	host.SetReadDeadline(time.Now().Add(10 * time.Second))
++	head := make([]byte, 6)
++	if _, err := io.ReadFull(host, head); err != nil {
++		t.Fatal(err)
++	}
++	if head[0] != 'F' {
++		t.Fatalf("frame starts with %q", head)
++	}
++	w, h = int(binary.LittleEndian.Uint16(head[1:])), int(binary.LittleEndian.Uint16(head[3:]))
++	pix = make([]byte, w*h*2)
++	if _, err := io.ReadFull(host, pix); err != nil {
++		t.Fatal(err)
++	}
++	return w, h, head[5], pix
++}
++
++func noMore(t *testing.T, host net.Conn) {
++	t.Helper()
++	host.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
++	if n, _ := host.Read(make([]byte, 16)); n != 0 {
++		t.Fatalf("a frame without a change")
++	}
++}
++
++func TestPanelFraming(t *testing.T) {
++	r := newPanelRig(t)
++	r.lcd.fill(color.RGBA{0xf8, 0x04, 0x08, 255})
++	r.c.Pins.SetExternal(panelTestBL, true)
++	r.poll()
++	w, h, level, pix := readFrame(t, r.host)
++	if w != 320 || h != 240 || level != 255 || binary.LittleEndian.Uint16(pix) != 0xf821 {
++		t.Fatalf("frame %dx%d level %d first pixel %#x", w, h, level, binary.LittleEndian.Uint16(pix))
++	}
++	r.poll()
++	noMore(t, r.host)
++	// The backlight alone is a change: the window must go dark.
++	r.c.Pins.SetExternal(panelTestBL, false)
++	r.poll()
++	if _, _, level, _ = readFrame(t, r.host); level != 0 {
++		t.Fatalf("level %d with the backlight off", level)
++	}
++	// Not more often than every panelEveryFrame.
++	r.lcd.fill(color.RGBA{0, 0, 0xf8, 255})
++	r.p.poll(r.wall.Add(panelEveryFrame / 2))
++	noMore(t, r.host)
++}
++
++func TestPanelNewestFrameWins(t *testing.T) {
++	r := newPanelRig(t)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		// Nobody reads. None of these may block.
++		for i := range 200 {
++			r.lcd.fill(color.RGBA{uint8(i), 0, 0, 255})
++			r.poll()
++		}
++		r.lcd.fill(color.RGBA{0, 0xfc, 0, 255})
++		r.poll()
++	}()
++	select {
++	case <-done:
++	case <-time.After(30 * time.Second):
++		t.Fatal("a reader that does not read stopped the run loop")
++	}
++	frames := 0
++	for {
++		_, _, _, pix := readFrame(t, r.host)
++		frames++
++		if binary.LittleEndian.Uint16(pix) == 0x07e0 {
++			break
++		}
++		if frames > 20 {
++			t.Fatal("old frames were kept")
++		}
++	}
++	noMore(t, r.host)
++}
++
++func TestPanelPressRelease(t *testing.T) {
++	r := newPanelRig(t)
++	r.send("press a\n")
++	r.until("press", func() bool { return r.down(panelTestA) })
++	r.ms(100)
++	r.send("release a\n")
++	r.until("release", func() bool { return !r.down(panelTestA) })
++}
++
++// A tap that takes no virtual time still lasts panelMinHold, and so does the
++// gap before the next one.
++func TestPanelMinimumPress(t *testing.T) {
++	r := newPanelRig(t)
++	r.send("press a\nrelease a\npress a\n")
++	r.until("press", func() bool { return r.down(panelTestA) && len(r.p.queue) == 2 })
++	r.ms(29)
++	r.poll()
++	if !r.down(panelTestA) {
++		t.Fatal("released after 29 ms")
++	}
++	r.ms(1)
++	r.poll()
++	if r.down(panelTestA) {
++		t.Fatal("still pressed after 30 ms")
++	}
++	r.ms(29)
++	r.poll()
++	if r.down(panelTestA) {
++		t.Fatal("pressed again after a gap of 29 ms")
++	}
++	r.ms(1)
++	r.poll()
++	if !r.down(panelTestA) {
++		t.Fatal("not pressed again")
++	}
++}
++
++// A waiting release holds back what came after it.
++func TestPanelOrder(t *testing.T) {
++	r := newPanelRig(t)
++	r.send("press a\nrelease a\npress b\n")
++	r.until("press", func() bool { return r.down(panelTestA) && len(r.p.queue) == 2 })
++	if r.down(panelTestB) {
++		t.Fatal("B before A was released")
++	}
++	r.ms(30)
++	r.poll()
++	if r.down(panelTestA) || !r.down(panelTestB) {
++		t.Fatalf("A %v, B %v", r.down(panelTestA), r.down(panelTestB))
++	}
++}
++
++// "press reset" is the RESET button: a chip reset from the RUN pin, over which
++// held buttons stay held, and POWMAN keeps the double tap flag.
++func TestPanelReset(t *testing.T) {
++	r := newPanelRig(t)
++	r.send("press c\n")
++	r.until("press", func() bool { return r.down(panelTestC) })
++	r.c.Write32(chipResetReg+0x2000, 0x5afe0001) // the firmware arms the double tap
++	boots := r.c.BootCount()
++	r.send("press reset\n")
++	r.until("reset", func() bool { return r.down(panelTestReset) })
++	r.c.Run(1000)
++	if r.c.BootCount() != boots+1 || r.c.LastResetReason() != "run" {
++		t.Fatalf("boots %d, reason %q", r.c.BootCount()-boots, r.c.LastResetReason())
++	}
++	if !r.down(panelTestC) || !r.down(panelTestReset) {
++		t.Fatal("a held button was let go by the reset")
++	}
++	if got := r.c.Read32(chipResetReg); got&0x00040001 != 0x00040001 {
++		t.Fatalf("CHIP_RESET = %#x, want HAD_RUN_LOW and DOUBLE_TAP", got)
++	}
++	r.ms(30)
++	r.send("release reset\n")
++	r.until("release", func() bool { return !r.down(panelTestReset) })
++	r.c.Run(1000)
++	if r.c.BootCount() != boots+1 {
++		t.Fatal("releasing RESET reset again")
++	}
++}
++
++func TestPanelHostGone(t *testing.T) {
++	r := newPanelRig(t)
++	r.send("press a\npress b\n")
++	r.until("presses", func() bool { return r.down(panelTestA) && r.down(panelTestB) })
++	r.send("release a\n") // still waiting for its time when the host goes
++	r.host.Close()
++	r.until("release of both", func() bool { return !r.down(panelTestA) && !r.down(panelTestB) })
++	r.lcd.fill(color.RGBA{1, 2, 3, 255})
++	r.poll()
++	r.poll()
++}
++
++func TestPanelMalformed(t *testing.T) {
++	r := newPanelRig(t)
++	r.c.Pins.SetExternal(panelTestVBUS, true)
++	r.send("\x00\xff junk\npress\npress zz\npress vbus\nreleased a\n" +
++		strings.Repeat("x", 4*64) + "press b\n" + "press a b\n" + "press c\n")
++	r.until("the good line", func() bool { return r.down(panelTestC) })
++	if r.down(panelTestA) || r.down(panelTestB) || r.down(panelTestVBUS) {
++		t.Fatal("a bad line was taken")
++	}
++}
++
++func TestPanelRefusedDescriptor(t *testing.T) {
++	pr, pw, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer pr.Close()
++	defer pw.Close()
++	seq, other := unixPair(t, syscall.SOCK_SEQPACKET)
++	defer other.Close()
++	bl := panelTestBL
++	def := &board.BoardDef{LCD: &board.LCDDevice{Backlight: &bl}}
++	for _, fd := range []int{int(pr.Fd()), seq, -1, 4000} {
++		if fd >= 0 && fd != seq {
++			fd, _ = syscall.Dup(fd) // newPanelFD closes what it gets
++		}
++		if _, err := newPanelFD(fd, slog.New(slog.NewTextHandler(io.Discard, nil)), rp2350.New(), nil, nil, def); err == nil {
++			t.Errorf("fd %d was taken", fd)
++		}
++	}
++}
++
++// The flag, in a whole run: a frame arrives, "press reset" resets the badge,
++// and a closed socket does not end the run.
++func TestCLIPanel(t *testing.T) {
++	dir := t.TempDir()
++	boards := filepath.Join(dir, "boards.yaml")
++	yaml := "boards:\n  - id: t\n    name: T\n    package: qfn80\n" +
++		"    lcd: { kind: st7789p8, data0: 32, wr: 30, rd: 31, cs: 27, dc: 28, te: 21, backlight: 26," +
++		" width: 320, height: 240, rotation: 90 }\n" +
++		"    inputs:\n      - { kind: switch, id: reset, pin: 14 }\n"
++	if err := os.WriteFile(boards, []byte(yaml), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	fd, hostFile := unixPair(t, syscall.SOCK_STREAM)
++	child := os.NewFile(uintptr(fd), "child")
++	host, err := net.FileConn(hostFile)
++	hostFile.Close()
++	if err != nil {
++		t.Fatal(err)
++	}
++	cmd := emulator("-boards", boards, "-board", "t", "-fw", idleFirmware(t, dir), "-seconds", "1.5",
++		"-hang-cycles", "0", "-realtime", "-panel-fd", "3")
++	cmd.ExtraFiles = []*os.File{child}
++	logs, err := cmd.StderrPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	child.Close()
++	if w, h, _, _ := readFrame(t, host); w != 320 || h != 240 {
++		t.Fatalf("frame %dx%d", w, h)
++	}
++	if _, err := host.Write([]byte("press reset\nrelease reset\n")); err != nil {
++		t.Fatal(err)
++	}
++	reset := false
++	for s := bufio.NewScanner(logs); s.Scan(); {
++		if strings.Contains(s.Text(), "msg=reset") && strings.Contains(s.Text(), "reason=run") {
++			reset = true
++			host.Close() // the run goes on without the host
++		}
++	}
++	if err := cmd.Wait(); err != nil || !reset {
++		t.Fatalf("reset seen %v, exit %v", reset, err)
++	}
++}
++
++// A descriptor that is not the socket ends the run with a usage error.
++func TestCLIPanelBadDescriptor(t *testing.T) {
++	dir := t.TempDir()
++	out, err := emulator("-fw", idleFirmware(t, dir), "-seconds", "0.01", "-panel-fd", "0").CombinedOutput()
++	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 {
++		t.Fatalf("%v\n%s", err, out)
++	}
++}
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 0b0097b..4ed98e0 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -1939,16 +1939,31 @@ func (c *Chip) requestReset(reason string, delayCycles uint64) {
+ 	c.pendingResetReason = reason
+ }
+ 
++// PinReset resets the chip as a low pulse on the RUN pin does, also out of a
++// sleep state. POWMAN then reports HAD_RUN_LOW and keeps the double tap flag.
++func (c *Chip) PinReset() {
++	c.pstateSleep, c.Dormant = false, false
++	c.requestReset("run", 0)
++}
++
+ // applyReset performs a pending reset and boots from the vector table in flash.
+ func (c *Chip) applyReset() {
+ 	reason := c.pendingResetReason
+ 	force := c.wd != nil && c.wd.reason&wdReasonForce != 0
+ 	c.pendingReset = false
+-	// A watchdog reset (the boot ROM reboot() is one too) does not clear the
+-	// POWMAN double tap flag: only brown-out and power-on reset do.
++	// A watchdog reset (the boot ROM reboot() is one too) and the RUN pin do
++	// not clear the POWMAN double tap flag: only brown-out and power-on reset do.
+ 	doubleTap := c.powman.block.regs[powmanChipReset/4] & powmanDoubleTap
++	if reason == "run" && c.wd != nil {
++		// The RUN pin resets the watchdog with the rest of the chip. Its
++		// scratch registers live through a watchdog reset only.
++		c.wd.scratch = [8]uint32{}
++	}
+ 	c.Boot()
+ 	c.powman.block.regs[powmanChipReset/4] |= doubleTap
++	if reason == "run" {
++		c.powman.block.regs[powmanChipReset/4] |= powmanHadRunLow
++	}
+ 	c.resetReason = reason
+ 	c.bootType = c.pendingBootType
+ 	c.rebootParams = c.pendingRebootParams
+diff --git a/internal/rp2350/powman.go b/internal/rp2350/powman.go
+index 6092034..e98d880 100644
+--- a/internal/rp2350/powman.go
++++ b/internal/rp2350/powman.go
+@@ -23,7 +23,8 @@ const (
+ 	powmanINTS         = 0xEC
+ 	powmanIRQ          = 45
+ 	powmanChipReset    = 0x2C
+-	powmanDoubleTap    = 1 << 0 // CHIP_RESET.DOUBLE_TAP
++	powmanDoubleTap    = 1 << 0  // CHIP_RESET.DOUBLE_TAP
++	powmanHadRunLow    = 1 << 18 // CHIP_RESET.HAD_RUN_LOW
+ 	powmanState        = 0x38
+ 	powmanScratch0     = 0xB0
+ 	powmanBoot0        = 0xD0
+diff --git a/internal/rp2350/pwm.go b/internal/rp2350/pwm.go
+index 9479ea9..945c670 100644
+--- a/internal/rp2350/pwm.go
++++ b/internal/rp2350/pwm.go
+@@ -30,6 +30,7 @@ type pwmSliceState struct {
+ 	phaseHold   bool
+ 	phaseRetard bool
+ 	previousB   bool
++	held        [2]bool // the levels of A and B when the slice stopped
+ 	// nextPulse is the absolute chip cycle of the next counter pulse
+ 	// (mode 0 slices only; modes 1-3 keep the per-cycle divCounter path
+ 	// because their B-gated divider cannot be scheduled ahead).
+@@ -278,6 +279,9 @@ func (p *pwmBlock) applyEnable(slice int, enable bool) {
+ 			p.block.regs[slice*pwmStride/4] &^= pwmCSRPhRet
+ 		}
+ 	} else {
++		if wasEnabled {
++			p.slices[slice].held = [2]bool{p.sliceLevel(slice, 0), p.sliceLevel(slice, 1)}
++		}
+ 		p.enabled &^= bit
+ 		p.slices[slice].phaseRetard = false
+ 		p.block.regs[slice*pwmStride/4] &^= pwmCSRPhRet
+@@ -639,7 +643,14 @@ func (c *Chip) PinBrightness(pin int) float32 {
+ 	}
+ 	slice := pinSlice(pin)
+ 	csr := c.pwm.block.regs[slice*pwmStride/4]
+-	if csr&pwmCSREN == 0 || (csr>>4)&3 != 0 && pin&1 != 0 {
++	if (csr>>4)&3 != 0 && pin&1 != 0 {
++		return 0
++	}
++	if csr&pwmCSREN == 0 {
++		// Stopped, as after MicroPython's soft reset: the pin keeps its level.
++		if c.pwm.slices[slice].held[pin&1] {
++			return 1
++		}
+ 		return 0
+ 	}
+ 	s := &c.pwm.slices[slice]
+diff --git a/internal/rp2350/run_reset_test.go b/internal/rp2350/run_reset_test.go
+new file mode 100644
+index 0000000..80fa494
+--- /dev/null
++++ b/internal/rp2350/run_reset_test.go
+@@ -0,0 +1,71 @@
++package rp2350
++
++import "testing"
++
++// The RESET button resets a chip that sleeps with its power off, too.
++func TestPinResetWakesSleep(t *testing.T) {
++	for _, sleep := range []string{"pstate", "dormant"} {
++		c := New()
++		c.pstateSleep, c.Dormant = sleep == "pstate", sleep == "dormant"
++		boots := c.BootCount()
++		c.PinReset()
++		c.Run(1000)
++		if c.BootCount() != boots+1 || c.pstateSleep || c.Dormant {
++			t.Errorf("%s: boots %d, pstateSleep %v, dormant %v", sleep, c.BootCount()-boots, c.pstateSleep, c.Dormant)
++		}
++	}
++}
++
++// The RUN pin clears the watchdog's scratch registers, a watchdog reset keeps
++// them.
++func TestPinResetClearsWatchdogScratch(t *testing.T) {
++	for _, run := range []bool{true, false} {
++		c := New()
++		c.wd.write(c, wdRegScratch+16, 0x1234)
++		if run {
++			c.PinReset()
++		} else {
++			c.requestReset("watchdog", 0)
++		}
++		c.Run(1000)
++		want := uint32(0x1234)
++		if run {
++			want = 0
++		}
++		if got := c.wd.block.regs[(wdRegScratch+16)/4]; got != want || c.wd.scratch[4] != want {
++			t.Errorf("run %v: scratch %#x and %#x, want %#x", run, got, c.wd.scratch[4], want)
++		}
++	}
++}
++
++// MicroPython's soft reset only stops the PWM. A badge's pin keeps the level
++// it had at that moment, so the backlight reads as that level.
++func TestStoppedPWMKeepsItsPin(t *testing.T) {
++	const pin = 26
++	for _, level := range []float32{0, 1} {
++		c := New()
++		slice := pinSlice(pin)
++		base := uint32(slice * pwmStride)
++		cc := uint32(0)
++		if level == 1 {
++			cc = 0xFFFF | 0xFFFF<<16
++		}
++		c.Pins.Func[pin] = pwmFuncSel
++		c.pwm.write(c, base+0x0c, cc)
++		c.pwm.write(c, base+0x10, 0xFFFF)
++		c.pwm.write(c, base, pwmCSREN)
++		c.pwm.write(c, base, 0)
++		if got := c.PinBrightness(pin); got != level {
++			t.Errorf("stopped: brightness %v, want %v", got, level)
++		}
++		// The pin does not follow a later compare value, and a snapshot
++		// keeps its level.
++		c.pwm.write(c, base+0x0c, ^cc)
++		saved := c.pwm.snapshot()
++		c.pwm.slices[slice].held = [2]bool{}
++		c.pwm.restore(saved)
++		if got := c.PinBrightness(pin); got != level {
++			t.Errorf("stopped, CC written, restored: brightness %v, want %v", got, level)
++		}
++	}
++}
+diff --git a/internal/rp2350/snapshot_periph.go b/internal/rp2350/snapshot_periph.go
+index fdf0d7a..6e126e1 100644
+--- a/internal/rp2350/snapshot_periph.go
++++ b/internal/rp2350/snapshot_periph.go
+@@ -301,6 +301,7 @@ type PWMSliceState struct {
+ 	PhaseHold   bool
+ 	PhaseRetard bool
+ 	PreviousB   bool
++	Held        [2]bool // false in a snapshot that has none
+ }
+ 
+ // PWMState is the twelve slices' counters and the wrap flags.
+@@ -335,6 +336,7 @@ func (p *pwmBlock) snapshot() PWMState {
+ 			PhaseHold:   sl.phaseHold,
+ 			PhaseRetard: sl.phaseRetard,
+ 			PreviousB:   sl.previousB,
++			Held:        sl.held,
+ 		}
+ 	}
+ 	return s
+@@ -355,6 +357,7 @@ func (p *pwmBlock) restore(s PWMState) {
+ 			phaseHold:   sl.PhaseHold,
+ 			phaseRetard: sl.PhaseRetard,
+ 			previousB:   sl.PreviousB,
++			held:        sl.Held,
+ 			// Re-derive the absolute pulse schedule from the countdown
+ 			// (chip.Cycles is already restored when this runs).
+ 			nextPulse: p.chip.Cycles + uint64(sl.DivCounter) + 1,
