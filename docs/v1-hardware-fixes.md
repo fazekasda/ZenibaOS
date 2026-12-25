@@ -270,7 +270,7 @@ The emulator repeats a run exactly, so more runs at one delay add nothing. The d
 
 **Host tests.** The candidate audit requires the empty function and checks that the U01 image still has a body, so the check can fail. The emulator's check `tufty2350-sim-smoke-v1-candidate` boots [both slots with a PSRAM delay of 20](../tools/sim/README.md#both-slots-on-v1); the candidate `e14e78a3…` fails it.
 
-**Hardware re-check.** On a badge with `3f8092fb…`: with Citizen and the CTF app on the drive and both in the boot slots, five cold boots each show the name card with no freeze and no failed app. Then the runs that the new digest has not had: [V1 bench procedure](v1-bench.md#what-to-repeat-for-hf16).
+**Hardware re-check.** On a badge with the [current build](v1-qualification.md#current-build): with Citizen and the CTF app on the drive and both in the boot slots, five cold boots each show the name card with no freeze and no failed app. Then the runs that the new digest has not had: [V1 bench procedure](v1-bench.md#what-to-repeat-for-hf16).
 
 ## Procedure and bench fixes already made
 

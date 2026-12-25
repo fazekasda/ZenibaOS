@@ -42,7 +42,7 @@ pins each value in `CTF_PINS`. A different value fails the check.
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`7ba66affac044ee1ce0de04474718bb969891bca3afa307d9c51b1d4deaa9873`.
+`42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc`.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,

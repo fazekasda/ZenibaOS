@@ -10,7 +10,7 @@ These are the current H0.01 pins. No session has run this candidate, which has [
 
 | Item | Value |
 | --- | --- |
-| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `3f8092fb3b4e354090046ca5c363216ff9a4a914792e57979fa7036311102207` |
+| Candidate | `tufty2350-v1-candidate`, UF2 sha256 `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` |
 | P08 image | `tufty2350-p08-lifecycle`, UF2 sha256 `783b05ba89e52ac522cd64e57f051bdb85dcbca99eeaada7dcfb5d322ffecfb4` |
 | Board test image | `tufty2350-boardtest`, UF2 sha256 `caf8a363af134cf0b43e30bf13d8e27f918b111bf93aa0705562adc57fde864f` |
 | Stock firmware for restore | `tufty2350-reference` (`tufty2350-reference.uf2`, sha256 `f122e00d79a3d070e8f0579f63c79684aa02bcd6a87b77583e92bba6af99e6bc`) and its `with-filesystem` variant |

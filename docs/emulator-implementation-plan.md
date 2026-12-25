@@ -227,7 +227,7 @@ An emulator pass finds regressions early. It does not replace the recorded badge
 
 ### Phase 4: a stable test environment
 
-Decided on 25 December 2026 and not started. The emulator covers enough to be useful. This phase makes its verdict one that a merge and a release can rely on.
+Decided on 25 December 2026. The emulator covers enough to be useful. This phase makes its verdict one that a merge and a release can rely on.
 
 **What stable means.** All four are true:
 
@@ -268,6 +268,8 @@ The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1
 | E21 | M | Compare every step that the native checks do and that a person can do on a badge, with the RC image. List these steps before the session, and name the checks that have no badge equivalent, such as the cuts at a chosen flash write. Run them in the same bench session as H01. A script compares console lines and saved data. The maintainer judges the screens. | A document under `docs/evidence/` lists each of those steps as agreed, different or not comparable. Each difference is in the emulator's limits or fixed in its model. |
 
 E21 needs the maintainer at the bench and a separate request to flash.
+
+**E18 result, 25 December 2026.** Recovery now prints `picotool save -r 0x10300000 0x10F00000 public.bin`. `picotool` takes the file type from the name, and `picotool info public.img` stops with "does not have a recognized file type". `volumes-boot-tests` now checks the name and the range of the printed command, and fails on the old text. The digest of every image with this text changed: S03 to S06, U01 to U04, the V1 candidate, the native images and the CTF image. In each UF2 four bytes differ, three of them in the file name, and the size is the same. The documents and tools that pin the current images are updated: V1 `1c0fd4b2…`, native `6dfdeed9…`, full `9bb6ce48…` and CTF `42460fca…`. No badge has run these images, and `picotool save` was not run against a badge.
 
 #### After the station RC
 

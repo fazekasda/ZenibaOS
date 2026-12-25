@@ -79,6 +79,8 @@ MUTANTS = (
      [("    for attempt in range(READ_ATTEMPTS):", "    for attempt in range(1):")]),
     ("recovery formats without the phrase", "recovery_boot", "zeniba_recovery.py",
      [("    if answer is None or answer.strip() != phrase:", "    if answer is None:")]),
+    ("the save command names a file picotool refuses", "recovery_boot", "zeniba_recovery.py",
+     [("public.bin`", "public.img`")]),
     ("main.py runs apps with a broken public volume", "recovery_boot", "main.py",
      [("if zeniba_volumes.needs_recovery():", "if False:")]),
     ("boot keeps the default module search order", "import_shadow", "_boot_fat.py",

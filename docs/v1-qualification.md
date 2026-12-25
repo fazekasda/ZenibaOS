@@ -13,6 +13,7 @@ Manual checks, other desktop hosts, battery measurements and repeat runs of earl
 The UF2 SHA-256 identifies the build, and a change to the frozen sources changes it. Session 3 used two builds. The 11 December image remains here for comparison.
 
 - **the current build** below, with launcher resume, the launcher icons and [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time)
+- **the HF16 build** `3f8092fb…`, the build before the rescue command was corrected. No badge ran it.
 - **the launcher icon build** `e14e78a3…`, the build before HF16. No badge ran it, and it has the parser fault of HF16.
 - **the HF15 candidate** `26ea7b5e…`, used for the targeted boot and Wi-Fi recheck
 - **the pre-HF15 candidate** `316c8dbd…`, used for the [session 3 P08 runs](evidence/v1-hw-session-3.md)
@@ -31,16 +32,16 @@ The digest `sha256sum` prints and the one the audit records must match each othe
 
 ### Current build
 
-The current candidate adds [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time) to the build before it. **No badge has run it**, so no hardware evidence on this page belongs to it. It has direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on an earlier build with it. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place. It also freezes the launcher icons of [GH01](launcher-icons.md). The automated run used the build before GH01, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
+The current candidate has [HF16](v1-hardware-fixes.md#hf16--an-app-and-a-worker-can-load-at-the-same-time). It differs from the build before it, `3f8092fb…`, only in the [rescue command](volumes.md#recovery) that recovery prints, which now names `public.bin`. **No badge has run it**, so no hardware evidence on this page belongs to it. It has direct resume from the launcher. [An automated run on a retail badge](evidence/v1-automated-resume.md) recorded the Home and resume cycles on an earlier build with it. Install the updated Minutely app separately over USB for the optional `url.txt` override. The UF2 leaves installed apps in place. It also freezes the launcher icons of [GH01](launcher-icons.md). The automated run used the build before GH01, UF2 sha256 `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
 
 | Item | Value |
 | --- | --- |
 | Package | `tufty2350-v1-candidate` |
-| UF2 sha256 | `3f8092fb3b4e354090046ca5c363216ff9a4a914792e57979fa7036311102207` |
+| UF2 sha256 | `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` |
 | UF2 size | 3,377,664 bytes |
 | Board name string | `Pimoroni Tufty 2350 (ZenibaOS V1 candidate)` |
 | `zeniba_shell.py` sha256 | `cab7121557d77a07d967a0b12ca5239fb95f007d991636ceed67987f3a9e9682` |
-| U01 base image sha256 | `58a031214b61c18156c8f8883f898822bc2403a3ced384a7242bd54270cf868f` |
+| U01 base image sha256 | `8421b1dccfdc71c8c80bf3a04a310b8875daf12c3f42431475f190d11e040cc0` |
 | Frozen settings modules | `zeniba_prefs`, `zeniba_wifi_page`, `zeniba_display`, `zeniba_power_page`, `zeniba_time_page`, `zeniba_profile`, `zeniba_system`, with `zeniba_device` and `zeniba_keyboard` |
 | Reference app `apps/clock/main.py` sha256 | `864b73ff46dcbc98c56ce2b0b8a05a9154012730b5ed51545343383cf6bcef20` |
 | Reference app `apps/minutely/app.json` sha256 | `c26b38842266c38d122db691b3d6f24d01d6be2f0484772fc473c22d0e75c88e` |

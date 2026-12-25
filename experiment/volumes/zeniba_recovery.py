@@ -45,7 +45,7 @@ def lines(rep=None):
             out.append("To keep or repair its files, restart into USB disk mode (d) and copy them "
                        "from a computer; formatting there leaves private settings alone.")
         out.append("To keep its files before formatting, save the partition from a computer: in "
-                   "BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.img`.")
+                   "BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.bin`.")
     return out
 
 
