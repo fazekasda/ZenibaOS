@@ -13,7 +13,14 @@ Linux client imports the device with `usbip attach`:
     emulator, more than the 5 s that Linux allows on a slow computer. Only then
     is the device offered. The kernel (vhci_hcd) never sends SET_ADDRESS.
   - When the badge restarts or detaches, the client's connection is closed,
-    which is an unplug for Linux. The client has to attach again.
+    which is an unplug for Linux. The client has to attach again. Before the
+    close, the server takes what the client still sends, until the client has
+    been quiet for a moment. vhci_hcd of Linux 6.18 can lose a transfer that
+    it has not sent yet when the connection ends, and then a close of the
+    serial port and the USB hub worker wait for it forever. Meanwhile a
+    control transfer fails, and a bulk or interrupt transfer gets no answer:
+    an error would make usb-storage reset the device. Linux ends those when
+    the connection closes.
   - When the client leaves, the badge gets a bus reset and is enumerated again.
 
 The server listens on 127.0.0.1 only. It serves one device to one client at a
@@ -71,6 +78,7 @@ _CHUNK = 1 << 16
 _PENDING_CLIENTS = 8  # connections that have not imported yet
 _REQUEST_S = 10  # to send a request
 _CLOSING_S = 5  # to take the last bytes
+_QUIET_S = 1.0  # without a transfer, before the client of a gone badge is closed
 _RETRIES = 2  # of a failed enumeration, each after a bus reset
 
 
@@ -130,6 +138,8 @@ class _Client(_Stream):
         self.deadline = time.monotonic() + _REQUEST_S
         self.imported = False
         self.closing = False
+        self.gone_until = None  # the badge is gone: close at this time at the latest
+        self.late = set()  # seqnums of a gone badge's transfers that get no answer
         self.urbs = {}  # emulator transfer id -> _Urb
         self.seqs = {}  # seqnum -> emulator transfer id
         self.bytes = 0
@@ -299,7 +309,10 @@ class UsbIp:
             now = time.monotonic()
             for c in list(self._clients):
                 if c.deadline is not None and now >= c.deadline:
-                    self._remove(c)
+                    if c.gone_until is not None and not c.closing:
+                        self._close_soon(c)  # it is quiet, or it had its time
+                    else:
+                        self._remove(c)
 
     def _accept(self):
         try:
@@ -326,6 +339,8 @@ class UsbIp:
             if c.closing:
                 c.inbuf.clear()
                 return
+            if c.gone_until is not None:
+                self._linger(c)
             try:
                 self._from_client(c)
             except ProtocolError as e:
@@ -416,7 +431,14 @@ class UsbIp:
             c.urbs.clear()
             c.seqs.clear()
             self._report("usbip: the badge is gone (restart or detach); longest control transfer %.3f s" % c.longest)
-            self._close_soon(c)
+            c.gone_until = time.monotonic() + _CLOSING_S
+            self._linger(c)
+            if not c.flush():
+                self._remove(c)
+
+    def _linger(self, c):
+        """The badge of c is gone. c stays for another quiet moment."""
+        c.deadline = min(time.monotonic() + _QUIET_S, c.gone_until)
 
     def _complete(self, transfer, status, actual, data):
         if transfer == self._enum_id:
@@ -433,6 +455,9 @@ class UsbIp:
         c.bytes -= urb.length
         if urb.control:
             c.longest = max(c.longest, time.monotonic() - urb.start)
+        if status == _GONE and urb.unlink is None and not urb.control:
+            c.late.add(urb.seq)  # see _cmd_submit
+            return
         if urb.unlink is not None and status in (_UNLINKED, _GONE):
             # No RET_SUBMIT for an URB whose unlink succeeded.
             c.out += _RET_UN.pack(_RET_UNLINK, urb.unlink, 0, 0, 0, -errno.ECONNRESET)
@@ -595,13 +620,18 @@ class UsbIp:
         return True
 
     def _cmd_submit(self, c, seq, ep, direction_in, flags, length, setup, data, iso):
-        if seq in c.seqs:
+        if seq in c.seqs or seq in c.late:
             raise ProtocolError("seqnum %d twice" % seq)
         if len(c.urbs) >= MAX_OPEN or c.bytes + (length if length <= MAX_LENGTH else 0) > MAX_BYTES:
             raise ProtocolError("too many open transfers")
         code = 0
         address = ep | (0x80 if direction_in else 0)
-        if iso:
+        if c.gone_until is not None:
+            if ep:
+                c.late.add(seq)
+                return
+            code = -errno.ESHUTDOWN
+        elif iso:
             code = -errno.EINVAL  # isochronous transfers are not served
         elif length > MAX_LENGTH:
             code = -errno.EINVAL
@@ -626,6 +656,12 @@ class UsbIp:
         c.bytes += length
 
     def _unlink(self, c, seq, victim):
+        if victim in c.late:
+            c.late.remove(victim)
+            c.out += _RET_UN.pack(_RET_UNLINK, seq, 0, 0, 0, -errno.ECONNRESET)
+            if not c.flush():
+                self._remove(c)
+            return
         transfer = c.seqs.get(victim)
         urb = c.urbs.get(transfer)
         if urb is None or urb.unlink is not None:

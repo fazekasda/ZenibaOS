@@ -3,6 +3,7 @@
 client played by the test. No emulator and no kernel."""
 
 import errno
+import select
 import socket
 import struct
 import threading
@@ -305,7 +306,6 @@ class UsbIpTest(unittest.TestCase):
         c = self.imported()
         cases = [  # ep, in, length, flags, emulator status, data, expected status, actual
             (3, True, 64, 0, 1, b"", -errno.EPIPE, 0),
-            (3, True, 64, 0, 3, b"", -errno.ESHUTDOWN, 0),
             (3, True, 4, 0, 4, b"abcd", -errno.EOVERFLOW, 4),
             (3, True, 64, 0, 4, b"ab", -errno.EPROTO, 2),
             (2, False, 4, 0, 4, b"", -errno.EPROTO, 0),
@@ -456,7 +456,7 @@ class UsbIpTest(unittest.TestCase):
         self.emu.complete(first["id"], 3)
         self.emu.complete(second["id"], 3)
         self.emu.detach()
-        self.assertEqual(c.ret(True)[:3], (3, seq, -errno.ESHUTDOWN))
+        # The bulk transfer that was open gets no answer.
         self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
         self.assertTrue(c.closed())
         self.assertEqual(self.devices(), [])
@@ -470,6 +470,55 @@ class UsbIpTest(unittest.TestCase):
         self.emu.complete(s["id"], 0, b"new")
         self.assertEqual(again.ret(True), (3, seq, 0, 3, b"new"))
         self.assertEqual(self.emu.ids, sorted(set(self.emu.ids)))
+
+    def test_a_gone_badge_fails_open_control_transfers_only(self):
+        c = self.imported()
+        control = c.control(0x21, 0x22, 0, 0, 0)
+        bulk = c.submit(3, True, 64)
+        first, second = self.emu.submit(), self.emu.submit()
+        self.emu.complete(first["id"], 3)
+        self.emu.complete(second["id"], 3)
+        self.emu.detach()
+        self.assertEqual(c.ret()[:3], (3, control, -errno.ESHUTDOWN))
+        unlink = c.unlink(bulk)
+        self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+        self.assertTrue(c.closed())
+
+    def test_late_transfers_of_a_gone_badge_are_taken_until_the_client_is_quiet(self):
+        with mock.patch.object(usbip, "_QUIET_S", 0.5):
+            c = self.imported()
+            self.emu.detach()
+            self.wait("end of the badge", lambda: any("the badge is gone" in line for line in self.lines))
+            # Longer than the quiet time in all: each transfer starts it again.
+            # A RET_SUBMIT would be read in the place of the RET_UNLINK.
+            for _ in range(4):
+                time.sleep(0.2)
+                seq = c.submit(3, True, 64)
+                control = c.control(0x21, 0x22, 0, 0, 0)
+                self.assertEqual(c.ret()[:3], (3, control, -errno.ESHUTDOWN))
+                unlink = c.unlink(seq)
+                self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+                unlink = c.unlink(seq)
+                self.assertEqual(c.ret()[:3], (4, unlink, 0))
+            quiet = time.monotonic()
+            self.assertTrue(c.closed())
+            self.assertGreater(time.monotonic() - quiet, 0.3)
+            self.emu.sock.settimeout(0.2)
+            with self.assertRaises(TimeoutError):
+                self.emu.receive()  # none of them reached the emulator
+
+    def test_a_client_of_a_gone_badge_that_goes_on_is_closed(self):
+        with mock.patch.object(usbip, "_QUIET_S", 0.5), mock.patch.object(usbip, "_CLOSING_S", 1):
+            c = self.imported()
+            self.emu.detach()
+            end = time.monotonic() + 10
+            try:
+                while not select.select([c.sock], [], [], 0.05)[0]:
+                    self.assertLess(time.monotonic(), end, "the connection stays")
+                    c.submit(3, True, 64)
+                self.assertTrue(c.closed())
+            except ConnectionError:
+                pass
 
     def test_badge_gone_during_the_enumeration(self):
         self.emu.conn = 1

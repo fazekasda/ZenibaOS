@@ -32,11 +32,17 @@ in
     lib.nameValuePair "tufty2350-sim-usbip-${name}" (
       pkgs.testers.runNixOSTest {
         name = "tufty2350-sim-usbip-${name}";
+        # A process stuck in the guest's kernel (state D) ignores `timeout`, and
+        # the driver's own limits wait for the guest's shell. This limit ends
+        # the whole check with a failure. It takes a few minutes when it passes.
+        globalTimeout = 20 * 60;
         nodes.guest =
           { config, pkgs, ... }:
           {
             virtualisation.memorySize = 1024;
             virtualisation.cores = 2;
+            # Puts the stack of a stuck process into the log before the limit.
+            boot.kernel.sysctl."kernel.hung_task_timeout_secs" = pkgs.lib.mkForce 180;
             boot.kernelModules = [
               "vhci-hcd"
               "cdc-acm"

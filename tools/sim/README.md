@@ -508,7 +508,18 @@ has not been tried.
   serial port, and is lost while nothing has the port open.
 - **Restart.** Every restart of the badge (a reset, disk mode, eject) is an
   unplug for Linux. Attach again once `the badge is ready` shows. Nothing does
-  that by itself.
+  that by itself. The unplug reaches Linux a second or so after the restart, see
+  the next point.
+- **A hang in Linux.** `vhci_hcd` of Linux 6.18 has a race. A transfer that it
+  has not sent yet when the connection ends can get lost if something cancels
+  it. Then the program that closes the serial port and the kernel's USB hub
+  worker hang in state D until that Linux restarts. No signal ends them. A
+  restart of the badge while a program closes the port did this in the check.
+  The server now keeps the connection until the client has been quiet for 1 s,
+  at most 5 s, so that nothing is left to lose. It cannot do that when it ends
+  itself (Ctrl-C, or the emulator stops) while a client is attached, and
+  `usbip detach` is Linux's own. Close the port and unmount the drive before
+  those. This is one more reason not to attach the badge to your own desktop.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
   the badge again. The badge does not restart. An attach is refused until `the
   badge is ready` shows again.
@@ -545,7 +556,9 @@ Limits:
 `tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the script
 `usbipcheck.py`) is a NixOS virtual machine test of the above: the serial port,
 the drive without a medium, disk mode, eject, and detach and attach again. It
-needs KVM. Its output is a text report.
+needs KVM. Its output is a text report. The check ends with a failure after 20
+minutes, so that a hung guest cannot hold it. Then there is no report, and the
+log has the steps so far and the stacks of the stuck processes.
 
 ## Refresh a patch
 
