@@ -237,7 +237,7 @@ impl Vm<'_> {
     }
 
     /// Takes the finished frame off and gives its value to the caller.
-    fn leave_frame(&mut self, value: Value) -> Result<Flow, Fault> {
+    pub(super) fn leave_frame(&mut self, value: Value) -> Result<Flow, Fault> {
         if !self.frame()?.generator.is_null() {
             return self.generator_returned(value);
         }
@@ -248,6 +248,7 @@ impl Vm<'_> {
             return Ok(Flow::Switched);
         }
         self.push(value)?;
+        self.frame_mut()?.exhausted = false;
         // An instruction that calls with resume stays where it is.
         if advance != 0 {
             let frame = self.frame_mut()?;
@@ -321,6 +322,9 @@ impl Vm<'_> {
         if self.depth == 0 {
             self.state = super::State::Failed;
             return Ok(());
+        }
+        if self.frame()?.code.is_null() {
+            return self.unwind_native();
         }
         // The only allocation of the step comes before anything changes.
         self.add_traceback()?;

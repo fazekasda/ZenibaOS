@@ -61,7 +61,7 @@ impl Site {
         }
     }
 
-    fn operands(self) -> usize {
+    pub(super) fn operands(self) -> usize {
         1 + usize::from(self.method) + self.n_pos + 2 * self.n_kw + usize::from(self.var)
     }
 
@@ -73,7 +73,7 @@ impl Site {
 
 /// The arguments of one call where they are laid out.
 #[derive(Clone, Copy)]
-struct Args {
+pub(super) struct Args {
     /// The slot of the first.
     start: usize,
     positional: usize,
@@ -84,6 +84,14 @@ struct Args {
 impl Args {
     fn end(self) -> usize {
         self.start + self.positional + 2 * self.keywords
+    }
+
+    pub(super) fn start(self) -> usize {
+        self.start
+    }
+
+    pub(super) fn positional(self) -> usize {
+        self.positional
     }
 }
 
@@ -196,6 +204,9 @@ impl Vm<'_> {
                 }
             }
             Target::Exception(class) => self.call_exception(class, &callee, site)?,
+            Target::Stepped(object, operation) => {
+                return self.call_stepped(object, operation, &callee, site, after);
+            }
         };
         // The value is on the operand stack already.
         match after {
@@ -215,19 +226,41 @@ impl Vm<'_> {
     ) -> Result<Flow, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
-        let first = match args.positional {
-            0 => None,
-            _ => Some(self.at(start)?),
-        };
-        ops::check_receiver(&mut self.context(), builtin, first)?;
-        if args.keywords != 0 {
-            let error = match core::ptr::eq(builtin, &PRINT_FUNCTION) {
-                true => self.print_keywords(args)?,
-                false => Error::NoKeywords,
-            };
+        if args.keywords != 0 && core::ptr::eq(builtin, &PRINT_FUNCTION) {
+            let error = self.print_keywords(args)?;
             return Err(self.context().raise(error));
         }
-        let (min, max) = (usize::from(builtin.min), usize::from(builtin.max));
+        self.check_builtin_args(args, (builtin.owner, builtin.min, builtin.max))?;
+        let slice = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
+        let mut context = Context {
+            heap: &mut self.heap,
+            names: &mut self.names,
+            host: &mut *self.host,
+            fuel: &mut self.fuel,
+            error: &mut self.error,
+        };
+        let result = (builtin.function)(&mut context, slice)?;
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        self.load(result)
+    }
+
+    /// The checks of the arguments of a built-in: the type that a method was
+    /// taken from, no keywords, and how many there may be.
+    pub(super) fn check_builtin_args(
+        &mut self,
+        args: Args,
+        (owner, min, max): (Value, u16, u16),
+    ) -> Result<(), Fault> {
+        let first = match args.positional {
+            0 => None,
+            _ => Some(self.at(args.start)?),
+        };
+        ops::check_receiver(&mut self.context(), owner, first)?;
+        if args.keywords != 0 {
+            return Err(self.context().raise(Error::NoKeywords));
+        }
+        let (min, max) = (usize::from(min), usize::from(max));
         let given = args.positional;
         if given < min || given > max {
             let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
@@ -246,18 +279,7 @@ impl Vm<'_> {
             };
             return Err(self.context().raise(error));
         }
-        let slice = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
-        let mut context = Context {
-            heap: &mut self.heap,
-            names: &mut self.names,
-            host: &mut *self.host,
-            fuel: &mut self.fuel,
-            error: &mut self.error,
-        };
-        let result = (builtin.function)(&mut context, slice)?;
-        self.clear(args)?;
-        self.drop_operands(site.operands())?;
-        self.load(result)
+        Ok(())
     }
 
     /// Makes an exception with the positional arguments as its `args`.
@@ -372,7 +394,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn clear(&mut self, args: Args) -> Result<(), Fault> {
+    pub(super) fn clear(&mut self, args: Args) -> Result<(), Fault> {
         self.stack
             .get_mut(args.start..args.end())
             .ok_or(Fault::Corrupt)?
@@ -383,7 +405,12 @@ impl Vm<'_> {
     /// Lays out the arguments from slot `start` on: what a closure closes over,
     /// the object of a bound method, `self`, the positional arguments with the
     /// starred ones taken apart, then the keyword pairs with `**` taken apart.
-    fn gather(&mut self, callee: &Callee, site: Site, start: usize) -> Result<Args, Fault> {
+    pub(super) fn gather(
+        &mut self,
+        callee: &Callee,
+        site: Site,
+        start: usize,
+    ) -> Result<Args, Fault> {
         let total = site.operands();
         // Operand `i` counted from the function, as an index from the top.
         let from_top = |i: usize| total - 1 - i;

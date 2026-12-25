@@ -22,6 +22,7 @@ pub(crate) const EMPTY_SLOTS: Type = Type {
     print: None,
     hash: None,
     construct: None,
+    construct_stepped: Value::NULL,
     base: Value::NULL,
 };
 
@@ -226,6 +227,7 @@ pub static LIST: Type = Type {
     binary: Some(sequence_binary),
     item: Some(list_item),
     iterate: Some(list_next),
+    construct_stepped: object::LIST_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -330,7 +332,7 @@ fn function_attribute(
         return Ok(None);
     }
     // Only a function of Python has a name (`py/objfun.c`).
-    if let Some(Object::Function(_)) = static_object(function) {
+    if let Some(Object::Function(_) | Object::Stepped(_)) = static_object(function) {
         return Ok(None);
     }
     let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;

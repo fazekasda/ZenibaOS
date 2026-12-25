@@ -1,0 +1,224 @@
+//! Native frames: built-in operations that take steps, because they run a
+//! generator or because their work has no bound.
+//!
+//! An operation is a static [`Stepped`]. Its frame has a region of the slots
+//! that it asks for, the arguments first, and a step counter. All its state is
+//! there. A step says what the VM does next. The counter of the next step is
+//! set only when that has been done, so a step that ends in
+//! [`Fault::NoSpace`], or whose request does, runs again as it was.
+
+use super::call::{After, Site};
+use super::step::Flow;
+use super::{Frame, Vm};
+use crate::object::{Object, Stepped, static_object};
+use crate::ops::{self, Callee};
+use crate::{Context, Error, Fault, Value, exception};
+
+/// A native frame takes an outside exception at every item of this number.
+/// MicroPython's built-ins take none. So a short one behaves as there, and one
+/// over a long iterator can still be stopped. It divides `2^32`, so a count
+/// that wraps keeps the distance.
+const ITEMS_PER_LOOK: u32 = 1024;
+
+/// How a step of an operation ends.
+#[derive(Clone, Copy)]
+pub(crate) enum Step {
+    /// The operation is over and this is its value.
+    Done(Value),
+    /// Go on with this step.
+    More(u8),
+    /// The next item of the iterable in slot 0, at the position in slot 1. It
+    /// is pushed, and [`Native::exhausted`] says if there was none.
+    Item { then: u8 },
+}
+
+/// What a step of an operation reaches: the slots of its frame and what the
+/// built-in functions reach.
+pub(crate) struct Native<'v, 'm> {
+    vm: &'v mut Vm<'m>,
+}
+
+impl<'m> Native<'_, 'm> {
+    /// The number of the step.
+    pub(crate) fn step(&self) -> Result<u8, Fault> {
+        Ok(self.vm.frame()?.phase)
+    }
+
+    /// The slots in use, which is the number of arguments in the first step.
+    pub(crate) fn len(&self) -> Result<usize, Fault> {
+        Ok(usize::from(self.vm.frame()?.sp))
+    }
+
+    /// Slot `n`, which is in use. It may be `NULL`.
+    pub(crate) fn slot(&self, n: usize) -> Result<Value, Fault> {
+        let below_top = self.len()?.checked_sub(n + 1).ok_or(Fault::Corrupt)?;
+        self.vm.peek(below_top)
+    }
+
+    pub(crate) fn set_slot(&mut self, n: usize, value: Value) -> Result<(), Fault> {
+        let below_top = self.len()?.checked_sub(n + 1).ok_or(Fault::Corrupt)?;
+        self.vm.set_operand(below_top, value)
+    }
+
+    /// The slot that was taken last.
+    pub(crate) fn top(&self) -> Result<Value, Fault> {
+        self.vm.peek(0)
+    }
+
+    pub(crate) fn push(&mut self, value: Value) -> Result<(), Fault> {
+        self.vm.push(value)
+    }
+
+    pub(crate) fn pop(&mut self) -> Result<(), Fault> {
+        self.vm.drop_operands(1)
+    }
+
+    /// Whether what was pushed last ended the iterator, and is its return
+    /// value and no item.
+    pub(crate) fn exhausted(&self) -> Result<bool, Fault> {
+        Ok(self.vm.frame()?.exhausted)
+    }
+
+    pub(crate) fn context(&mut self) -> Context<'_, 'm> {
+        self.vm.context()
+    }
+}
+
+impl<'m> Vm<'m> {
+    /// Gives a call of a stepped operation its frame, with the arguments in
+    /// its first slots.
+    pub(super) fn call_stepped(
+        &mut self,
+        object: Value,
+        operation: &'static Stepped,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let size = usize::from(operation.slots);
+        let base = self.frame()?.end();
+        if self.depth >= self.frames.len() || base + size > self.stack.len() {
+            return Err(self.context().raise(Error::Recursion));
+        }
+        self.context().charge(size.saturating_mul(2));
+        self.stack
+            .get_mut(base..base + size)
+            .ok_or(Fault::Corrupt)?
+            .fill(Value::NULL);
+        let args = self.gather(callee, site, base + size)?;
+        let range = (operation.owner, operation.min, operation.max);
+        self.check_builtin_args(args, range)?;
+        let (from, given) = (args.start(), args.positional());
+        if given > size {
+            return Err(Fault::Corrupt);
+        }
+        // The arguments lie above the region, so the two do not overlap.
+        self.stack.copy_within(from..from + given, base);
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        let advance = match after {
+            After::Next(length) => length,
+            After::Resume(phase) => {
+                self.frame_mut()?.phase = phase;
+                0
+            }
+        };
+        self.push_frame(Frame {
+            function: object,
+            base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
+            size: u32::from(operation.slots),
+            n_state: operation.slots,
+            sp: u16::try_from(given).map_err(|_| Fault::Corrupt)?,
+            advance,
+            ..Frame::EMPTY
+        })?;
+        Ok(Flow::Switched)
+    }
+
+    fn operation(&self) -> Result<&'static Stepped, Fault> {
+        match static_object(self.frame()?.function) {
+            Some(Object::Stepped(operation)) => Ok(operation),
+            _ => Err(Fault::Corrupt),
+        }
+    }
+
+    /// One step of the native frame on top.
+    pub(super) fn native_step(&mut self) -> Result<(), Fault> {
+        let operation = self.operation()?;
+        match (operation.step)(&mut Native { vm: self })? {
+            Step::Done(value) => {
+                self.leave_frame(value)?;
+            }
+            Step::More(then) => self.frame_mut()?.phase = then,
+            Step::Item { then } => self.next_item(then)?,
+        }
+        Ok(())
+    }
+
+    fn next_item(&mut self, then: u8) -> Result<(), Fault> {
+        let at = self.depth.checked_sub(1).ok_or(Fault::Corrupt)?;
+        let number = self.frame()?.asked.wrapping_add(1);
+        // There is no jump here, so this is where a long one is stopped.
+        if number.is_multiple_of(ITEMS_PER_LOOK) && !self.interrupted.is_null() {
+            self.take_interrupt()?;
+            return Err(Fault::Raise);
+        }
+        self.request_item(then)?;
+        // Counted only when the request has been made, as the step is.
+        self.frames.get_mut(at).ok_or(Fault::Corrupt)?.asked = number;
+        Ok(())
+    }
+
+    fn request_item(&mut self, then: u8) -> Result<(), Fault> {
+        let native = Native { vm: self };
+        let (container, position) = (native.slot(0)?, native.slot(1)?);
+        if self.is_generator(container)? {
+            return self.resume_from_native(container, then);
+        }
+        let position = position.as_int().and_then(|n| u32::try_from(n).ok());
+        let position = position.ok_or(Fault::Corrupt)?;
+        match ops::next(&mut self.context(), container, position)? {
+            Some((item, after)) => {
+                let after = i32::try_from(after).ok().and_then(Value::int);
+                Native { vm: self }.set_slot(1, after.ok_or(Fault::Corrupt)?)?;
+                self.receive(item, false, then)
+            }
+            None => self.receive(Value::NONE, true, then),
+        }
+    }
+
+    fn resume_from_native(&mut self, generator: Value, then: u8) -> Result<(), Fault> {
+        if !self.is_generator(generator)? {
+            return Err(Fault::Corrupt);
+        }
+        if !self.resume_generator(generator, Value::NONE)? {
+            return self.receive(Value::NONE, true, then);
+        }
+        // The frame of the generator is on top now.
+        let below = self.depth.checked_sub(2).ok_or(Fault::Corrupt)?;
+        self.frames.get_mut(below).ok_or(Fault::Corrupt)?.phase = then;
+        Ok(())
+    }
+
+    fn receive(&mut self, value: Value, exhausted: bool, then: u8) -> Result<(), Fault> {
+        self.push(value)?;
+        let frame = self.frame_mut()?;
+        frame.exhausted = exhausted;
+        frame.phase = then;
+        Ok(())
+    }
+
+    /// Passes the raised exception through the native frame on top, which may
+    /// end with a value instead.
+    pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
+        if let Some(catch) = self.operation()?.catch {
+            let class = exception::class_of(&self.heap, self.raised)?;
+            if let Some(value) = catch(&mut Native { vm: self }, class)? {
+                self.raised = Value::NULL;
+                self.leave_frame(value)?;
+                return Ok(());
+            }
+        }
+        self.pop_frame()
+    }
+}
