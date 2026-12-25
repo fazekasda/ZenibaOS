@@ -154,6 +154,10 @@ Done when `tufty2350-sim-usbip-v1-candidate` shows each of these with a badge in
 
 The check must stay below 10 minutes on GitHub's runner. It took 223 to 305 s before.
 
+**E13a result, 25 December 2026.** `tufty2350-sim-usbip-v1-candidate` now does [the three steps](../tools/sim/README.md#host-format-file-names-and-broken-wi-fi-files) after the disk mode test, and all three hold. `mkfs.fat -S 4096` kept the saved selection `clock` and the private partition, and the boot after the eject made `apps` and `assets`. `CLOCK` started from that selection, the launcher and Files showed `Café` as `Caf?` and would not open it, and another copied app started. Two malformed `wifi.json` files were reported on the Wi-Fi page and on the console and stayed byte for byte, also after one more restart. No firmware fault was found. On an i7-12700H, the test script took 173 s before this task and 277 s with the steps as they are after its review, one run each. That is 104 s more. On GitHub's runner it took 399 s at commit `ac06b340`, the first version of these steps, with about 236 s of that in the older part. The shorter steps that followed `ac06b340` were not measured there when this was written.
+
+What it does not show: a desktop's or another system's format tool and file manager, flash and cable timing, or a cut during a format. The console line with the reason comes from a soft restart at the badge's prompt, because the lines of a boot after a reset are lost while nothing has the serial port open.
+
 #### E14: power cuts
 
 **What a cut is.** The firmware changes flash in units: an erase of a 4 KiB sector or a program of a 256-byte page. A cut is a number N, counted over these operations, and a state of operation N. All operations before N are complete, and none after N happened.

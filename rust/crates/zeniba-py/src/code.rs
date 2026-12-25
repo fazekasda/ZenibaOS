@@ -252,6 +252,29 @@ impl Code {
             .ok_or(Fault::Corrupt)
     }
 
+    /// Where the parameter with this name is among the first `count`, which are
+    /// the positional and the keyword-only ones. It takes time in proportion to
+    /// `count`.
+    pub(crate) fn find_parameter(
+        &self,
+        heap: &Heap<'_>,
+        name: Value,
+        count: usize,
+    ) -> Result<Option<usize>, Fault> {
+        let list = self.part(heap, self.info..self.lines)?;
+        let names = heap.values(context(heap, self.context)?.names)?;
+        let mut at = 0;
+        // The function's own name comes first.
+        opcode::uint(list, &mut at).map_err(|_| Fault::Corrupt)?;
+        for n in 0..count {
+            let index = opcode::uint(list, &mut at).map_err(|_| Fault::Corrupt)?;
+            if names.get(index as usize) == Some(name) {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    }
+
     fn listed_name(&self, heap: &Heap<'_>, n: usize) -> Result<Value, Fault> {
         let list = self.part(heap, self.info..self.lines)?;
         let mut at = 0;

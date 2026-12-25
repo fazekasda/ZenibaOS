@@ -1,6 +1,6 @@
 //! Hashing and comparing the keys that need no Python code.
 
-use crate::heap::Heap;
+use crate::heap::{Heap, Kind};
 use crate::string::{self, HASH_MASK, Text, hash_bytes};
 use crate::{Class, Constant, Fault, Value};
 
@@ -21,11 +21,20 @@ pub fn direct_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
         Class::Constant(Constant::False) => Some(0),
         Class::Constant(Constant::True) => Some(1),
         Class::Constant(_) | Class::Object(_) => Some(fold_hash(key.bits().cast_signed())),
+        Class::Ref(_) if is_identity(heap, key)? => Some(fold_hash(key.bits().cast_signed())),
         Class::Name(_) | Class::Ref(_) => string::text(heap, key)?.map(|text| match text {
             Text::Str(bytes) | Text::Bytes(bytes) => hash_bytes(bytes),
         }),
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
     })
+}
+
+/// Whether a block is one that only equals itself.
+fn is_identity(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(matches!(
+        heap.kind(value)?,
+        Kind::Function | Kind::Closure | Kind::Iterator
+    ))
 }
 
 /// What a key is for the purpose of equality without Python.
@@ -46,6 +55,7 @@ fn operand<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Operand<'a>, Fault> {
         Class::Constant(Constant::False) => Operand::Number(0),
         Class::Constant(Constant::True) => Operand::Number(1),
         Class::Constant(_) | Class::Object(_) => Operand::Identity,
+        Class::Ref(_) if is_identity(heap, value)? => Operand::Identity,
         Class::Name(_) | Class::Ref(_) => match string::text(heap, value)? {
             Some(text) => Operand::Text(text),
             None => Operand::Other,

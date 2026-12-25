@@ -1,0 +1,425 @@
+//! The instructions that work on values: operators, attributes, items,
+//! containers, unpacking, iteration and the jumps that test a value.
+
+use super::Vm;
+use super::step::Flow;
+use crate::code::Code;
+use crate::heap::{Heap, Kind};
+use crate::opcode::{self, Arg, Instruction};
+use crate::ops::{self, BinaryOp, Item, Reply, UnaryOp, types};
+use crate::{Error, Fault, Later, Value, dict, list};
+
+/// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
+const ITER_SLOTS: usize = 4;
+/// The first of them, when the iterator is in the slots themselves.
+const IN_SLOTS: i32 = 0;
+
+fn new_iterator(heap: &mut Heap<'_>, container: Value) -> Result<Value, Fault> {
+    let iterator = heap.alloc(Kind::Iterator, 2)?;
+    let start = Value::int(0).ok_or(Fault::Corrupt)?;
+    let mut values = heap.values_mut(iterator)?;
+    if values.set(0, container) && values.set(1, start) {
+        Ok(iterator)
+    } else {
+        Err(Fault::Corrupt)
+    }
+}
+
+/// A number of operands, which the instruction gives.
+fn count(n: u32) -> Result<usize, Fault> {
+    usize::try_from(n).map_err(|_| Fault::Corrupt)
+}
+
+impl Vm<'_> {
+    pub(super) fn execute_data(
+        &mut self,
+        code: &Code,
+        instruction: &Instruction,
+    ) -> Result<Flow, Fault> {
+        match (instruction.op, instruction.arg) {
+            (opcode::UNARY_OP_MULTI, Arg::Uint(n)) => {
+                let op = UnaryOp::from_code(n).ok_or(Fault::Corrupt)?;
+                let operand = self.operand(0)?;
+                let result = ops::unary(&mut self.context(), op, operand)?;
+                self.set_operand(0, result)?;
+                Ok(Flow::Next)
+            }
+            (opcode::BINARY_OP_MULTI, Arg::Uint(n)) => {
+                let op = BinaryOp::from_code(n).ok_or(Fault::Corrupt)?;
+                let (left, right) = (self.operand(1)?, self.operand(0)?);
+                let result = ops::binary(&mut self.context(), op, left, right)?;
+                self.drop_operands(1)?;
+                self.set_operand(0, result)?;
+                Ok(Flow::Next)
+            }
+            (opcode::POP_JUMP_IF_TRUE, Arg::Jump(target)) => self.pop_jump(target, true),
+            (opcode::POP_JUMP_IF_FALSE, Arg::Jump(target)) => self.pop_jump(target, false),
+            (opcode::JUMP_IF_TRUE_OR_POP, Arg::Jump(target)) => self.jump_or_pop(target, true),
+            (opcode::JUMP_IF_FALSE_OR_POP, Arg::Jump(target)) => self.jump_or_pop(target, false),
+
+            (opcode::LOAD_ATTR, Arg::Name(n)) => {
+                let (name, object) = (self.name(code, n)?, self.operand(0)?);
+                let (mut value, receiver) = ops::attribute(&mut self.context(), object, name)?;
+                if !receiver.is_null() {
+                    value = self.bind(value, receiver)?;
+                }
+                self.set_operand(0, value)?;
+                Ok(Flow::Next)
+            }
+            (opcode::LOAD_METHOD, Arg::Name(n)) => {
+                let (name, object) = (self.name(code, n)?, self.operand(0)?);
+                let (value, receiver) = ops::attribute(&mut self.context(), object, name)?;
+                // The second slot first: it is the one that can be missing.
+                self.push(receiver)?;
+                self.set_operand(1, value)?;
+                Ok(Flow::Next)
+            }
+            (opcode::LOAD_SUPER_METHOD, Arg::Name(_)) => {
+                let class = self.operand(1)?;
+                if ops::type_of(&self.context(), class)?.object != crate::object::TYPE_TYPE {
+                    return Err(self.context().raise(Error::SuperNotClass));
+                }
+                Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
+            }
+            (opcode::LOAD_BUILD_CLASS, _) => {
+                Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
+            }
+            (opcode::STORE_ATTR, Arg::Name(n)) => {
+                // A `NULL` value deletes the attribute.
+                let (name, object) = (self.name(code, n)?, self.operand(0)?);
+                let value = self.peek(1)?;
+                let reply = ops::set_attribute(&mut self.context(), object, name, value)?;
+                self.after_store(reply, 2)
+            }
+            (opcode::LOAD_SUBSCR, _) => {
+                let (object, index) = (self.operand(1)?, self.operand(0)?);
+                match ops::item(&mut self.context(), object, index, Item::Load)? {
+                    Reply::Value(value) => {
+                        self.drop_operands(1)?;
+                        self.set_operand(0, value)?;
+                        Ok(Flow::Next)
+                    }
+                    _ => Ok(Flow::Stay),
+                }
+            }
+            (opcode::STORE_SUBSCR, _) => {
+                let (object, index) = (self.operand(1)?, self.operand(0)?);
+                let action = match self.peek(2)? {
+                    Value::NULL => Item::Delete,
+                    value => Item::Store(value),
+                };
+                let reply = ops::item(&mut self.context(), object, index, action)?;
+                self.after_store(reply, 3)
+            }
+
+            (opcode::BUILD_TUPLE, Arg::Uint(n)) => {
+                let n = count(n)?;
+                let range = self.operands(n)?;
+                let tuple = if n == 0 {
+                    Value::EMPTY_TUPLE
+                } else {
+                    let tuple = self.heap.alloc_filling(Kind::Tuple, n)?;
+                    let items = self.stack.get(range).ok_or(Fault::Corrupt)?;
+                    self.heap.fill(tuple, items)?;
+                    tuple
+                };
+                self.replace(n, tuple)
+            }
+            (opcode::BUILD_LIST, Arg::Uint(n)) => {
+                let n = count(n)?;
+                let range = self.operands(n)?;
+                let items = self.stack.get(range).ok_or(Fault::Corrupt)?;
+                let new = list::new_list(&mut self.heap, items)?;
+                self.replace(n, new)
+            }
+            (opcode::BUILD_MAP, Arg::Uint(_)) => {
+                // The count is a hint; the dictionary grows as it fills.
+                let new = dict::new_dict(&mut self.heap)?;
+                self.load(new)
+            }
+            (opcode::BUILD_SET, Arg::Uint(n)) => {
+                let n = count(n)?;
+                let range = self.operands(n)?;
+                let keys = dict::new_dict(&mut self.heap)?;
+                for at in range {
+                    let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
+                    ops::check_key(&mut self.context(), item)?;
+                    dict::set(&mut self.heap, keys, item, Value::NONE)?;
+                }
+                let set = self.heap.alloc(Kind::Set, 1)?;
+                if !self.heap.values_mut(set)?.set(0, keys) {
+                    return Err(Fault::Corrupt);
+                }
+                self.replace(n, set)
+            }
+            (opcode::BUILD_SLICE, Arg::Uint(n)) => {
+                let n = count(n)?;
+                let range = self.operands(n)?;
+                let slice = self.heap.alloc(Kind::Slice, 3)?;
+                let parts = self.stack.get(range).ok_or(Fault::Corrupt)?;
+                let step = parts.get(2).copied().unwrap_or(Value::NONE);
+                let mut values = self.heap.values_mut(slice)?;
+                let &[start, stop, ..] = parts else {
+                    return Err(Fault::Corrupt);
+                };
+                if !(values.set(0, start) && values.set(1, stop) && values.set(2, step)) {
+                    return Err(Fault::Corrupt);
+                }
+                self.replace(n, slice)
+            }
+            (opcode::STORE_MAP, _) => {
+                let (target, value, key) = (self.operand(2)?, self.operand(1)?, self.operand(0)?);
+                if self.heap.kind(target)? != Kind::Dict {
+                    return Err(Fault::Corrupt);
+                }
+                let reply = ops::item(&mut self.context(), target, key, Item::Store(value))?;
+                self.after_store(reply, 2)
+            }
+            (opcode::STORE_COMP, Arg::Uint(n)) => self.store_comprehension(n),
+
+            (opcode::UNPACK_SEQUENCE, Arg::Uint(n)) => self.unpack(count(n)?),
+            (opcode::UNPACK_EX, Arg::Uint(n)) => {
+                self.unpack_star(count(n & 0xff)?, count((n >> 8) & 0xff)?)
+            }
+
+            (opcode::GET_ITER, _) => {
+                let value = self.operand(0)?;
+                if !self.is_iterator(value)? {
+                    ops::check_iterable(&mut self.context(), value)?;
+                    let iterator = new_iterator(&mut self.heap, value)?;
+                    self.set_operand(0, iterator)?;
+                }
+                Ok(Flow::Next)
+            }
+            (opcode::GET_ITER_STACK, _) => self.get_iter_stack(),
+            (opcode::FOR_ITER, Arg::Jump(target)) => self.for_iter(target),
+            // Every opcode that the loader lets through is listed here or in
+            // `execute`.
+            _ => Err(Fault::Corrupt),
+        }
+    }
+
+    fn pop_jump(&mut self, target: u32, when: bool) -> Result<Flow, Fault> {
+        let value = self.operand(0)?;
+        let truth = ops::truth(&mut self.context(), value)?;
+        self.drop_operands(1)?;
+        Ok(match truth == when {
+            true => Flow::Jump(target),
+            false => Flow::Next,
+        })
+    }
+
+    fn jump_or_pop(&mut self, target: u32, when: bool) -> Result<Flow, Fault> {
+        let value = self.operand(0)?;
+        if ops::truth(&mut self.context(), value)? == when {
+            return Ok(Flow::Jump(target));
+        }
+        self.drop_operands(1)?;
+        Ok(Flow::Next)
+    }
+
+    /// A method bound to the object that it was taken from.
+    fn bind(&mut self, method: Value, object: Value) -> Result<Value, Fault> {
+        let bound = self.heap.alloc(Kind::BoundMethod, 2)?;
+        let mut values = self.heap.values_mut(bound)?;
+        if values.set(0, method) && values.set(1, object) {
+            Ok(bound)
+        } else {
+            Err(Fault::Corrupt)
+        }
+    }
+
+    /// The end of an instruction that stores: it drops its operands, unless the
+    /// container only grew a part of the way.
+    fn after_store(&mut self, reply: Reply, pop: usize) -> Result<Flow, Fault> {
+        match reply {
+            Reply::Value(_) => {
+                self.drop_operands(pop)?;
+                Ok(Flow::Next)
+            }
+            _ => Ok(Flow::Stay),
+        }
+    }
+
+    /// Replaces the top `n` operands with one value and pays for them.
+    fn replace(&mut self, n: usize, value: Value) -> Result<Flow, Fault> {
+        self.context().charge(n);
+        self.drop_operands(n)?;
+        self.load(value)
+    }
+
+    fn store_comprehension(&mut self, arg: u32) -> Result<Flow, Fault> {
+        let target = self.operand(count(arg >> 2)?)?;
+        let value = self.operand(0)?;
+        match (arg & 3, self.heap.kind(target)?) {
+            (0, Kind::List) => {
+                let cost = list::growth_cost(&self.heap, target)?;
+                self.context().charge(cost);
+                list::append(&mut self.heap, target, value)?;
+                self.after_store(Reply::Value(Value::NONE), 1)
+            }
+            (1, Kind::Dict) => {
+                // The key is on top.
+                let item = Item::Store(self.operand(1)?);
+                let reply = ops::item(&mut self.context(), target, value, item)?;
+                self.after_store(reply, 2)
+            }
+            (2, Kind::Set) => {
+                ops::check_key(&mut self.context(), value)?;
+                let keys = types::set_keys(&self.context(), target)?;
+                let reply = types::store(&mut self.context(), keys, value, Value::NONE)?;
+                self.after_store(reply, 1)
+            }
+            _ => Err(Fault::Corrupt),
+        }
+    }
+
+    /// The length of a tuple or list that is being unpacked. Other iterables
+    /// are RS13's.
+    fn unpack_len(&mut self, source: Value) -> Result<usize, Fault> {
+        if source == Value::EMPTY_TUPLE {
+            return Ok(0);
+        }
+        if source.is_reference() {
+            match self.heap.kind(source)? {
+                Kind::Tuple => return Ok(self.heap.values(source)?.len()),
+                Kind::List => return list::len(&self.heap, source),
+                _ => {}
+            }
+        }
+        ops::check_iterable(&mut self.context(), source)?;
+        Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
+    }
+
+    /// Item `at` of a tuple or list, which has it.
+    fn unpack_item(&self, source: Value, at: usize) -> Result<Value, Fault> {
+        match self.heap.kind(source)? {
+            Kind::List => list::get(&self.heap, source, at)?.ok_or(Fault::Corrupt),
+            _ => self.heap.values(source)?.get(at).ok_or(Fault::Corrupt),
+        }
+    }
+
+    /// Whether `pushed` more operands than now fit the frame.
+    fn check_room(&self, pushed: usize) -> Result<(), Fault> {
+        let frame = self.frame()?;
+        if usize::from(frame.sp) + pushed <= usize::from(frame.n_state) {
+            Ok(())
+        } else {
+            Err(Fault::Corrupt)
+        }
+    }
+
+    /// Replaces a sequence by its `n` items, the first one on top.
+    fn unpack(&mut self, n: usize) -> Result<Flow, Fault> {
+        let source = self.operand(0)?;
+        let len = self.unpack_len(source)?;
+        let short = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        if len < n {
+            return Err(self.context().raise(Error::TooFewValues(short(len))));
+        }
+        if len > n {
+            return Err(self.context().raise(Error::TooManyValues(short(n))));
+        }
+        let Some(added) = n.checked_sub(1) else {
+            self.drop_operands(1)?;
+            return Ok(Flow::Next);
+        };
+        // Nothing can fail from here on but corrupt bytecode.
+        self.check_room(added)?;
+        self.context().charge(n);
+        for _ in 0..added {
+            self.push(Value::NONE)?;
+        }
+        for at in 0..n {
+            let item = self.unpack_item(source, at)?;
+            self.set_operand(at, item)?;
+        }
+        Ok(Flow::Next)
+    }
+
+    /// As [`Self::unpack`] with a list of what is left between the first
+    /// `left` and the last `right` items.
+    fn unpack_star(&mut self, left: usize, right: usize) -> Result<Flow, Fault> {
+        let source = self.operand(0)?;
+        let len = self.unpack_len(source)?;
+        let Some(middle) = len.checked_sub(left + right) else {
+            let len = u32::try_from(len).unwrap_or(u32::MAX);
+            return Err(self.context().raise(Error::TooFewValues(len)));
+        };
+        let added = left + right;
+        self.check_room(added)?;
+        self.context().charge(len.saturating_mul(2));
+        let rest = list::copy_of(&mut self.heap, source, left, middle)?;
+        for _ in 0..added {
+            self.push(Value::NONE)?;
+        }
+        // Operand `at` counts down from the top, which gets the first item.
+        for at in 0..left {
+            let item = self.unpack_item(source, at)?;
+            self.set_operand(at, item)?;
+        }
+        self.set_operand(left, rest)?;
+        for n in 0..right {
+            let item = self.unpack_item(source, len - right + n)?;
+            self.set_operand(left + 1 + n, item)?;
+        }
+        Ok(Flow::Next)
+    }
+
+    fn is_iterator(&self, value: Value) -> Result<bool, Fault> {
+        Ok(value.is_reference() && self.heap.kind(value)? == Kind::Iterator)
+    }
+
+    fn get_iter_stack(&mut self) -> Result<Flow, Fault> {
+        let value = self.operand(0)?;
+        let zero = Value::int(IN_SLOTS).ok_or(Fault::Corrupt)?;
+        let slots = if self.is_iterator(value)? {
+            [Value::NULL, value, Value::NULL, Value::NULL]
+        } else {
+            ops::check_iterable(&mut self.context(), value)?;
+            [zero, value, zero, Value::NULL]
+        };
+        self.check_room(ITER_SLOTS - 1)?;
+        let [first, rest @ ..] = slots;
+        self.set_operand(0, first)?;
+        for slot in rest {
+            self.push(slot)?;
+        }
+        Ok(Flow::Next)
+    }
+
+    /// The next item of the iterator in the top four slots, or a jump behind
+    /// the loop without them.
+    fn for_iter(&mut self, target: u32) -> Result<Flow, Fault> {
+        let (first, second, third) = (self.peek(3)?, self.peek(2)?, self.peek(1)?);
+        self.peek(0)?;
+        // An iterator object, or the slots as `GET_ITER_STACK` fills them.
+        let (container, position) = if first.is_null() {
+            if !self.is_iterator(second)? {
+                return Err(Fault::Corrupt);
+            }
+            (second, 0)
+        } else if first.as_int() == Some(IN_SLOTS) {
+            let position = third.as_int().and_then(|n| u32::try_from(n).ok());
+            (second, position.ok_or(Fault::Corrupt)?)
+        } else {
+            return Err(Fault::Corrupt);
+        };
+        if ops::type_of(&self.context(), container)?.iterate.is_none() {
+            return Err(Fault::Corrupt);
+        }
+        self.check_room(1)?;
+        let Some((item, after)) = ops::next(&mut self.context(), container, position)? else {
+            self.drop_operands(ITER_SLOTS)?;
+            return Ok(Flow::Jump(target));
+        };
+        if !first.is_null() {
+            let after = i32::try_from(after)
+                .ok()
+                .and_then(Value::int)
+                .ok_or(Fault::Corrupt)?;
+            self.set_operand(1, after)?;
+        }
+        self.load(item)
+    }
+}
