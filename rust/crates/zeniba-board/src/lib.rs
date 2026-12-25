@@ -15,3 +15,4 @@ mod mpu;
 pub mod panel;
 pub mod psram;
 pub mod reset;
+pub mod watchdog;

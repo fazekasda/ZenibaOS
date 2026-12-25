@@ -9,15 +9,20 @@ use embassy_rp::pac;
 /// Every stage of the power-on state machine, as laid out in `PSM.WDSEL`.
 const PSM_ALL_STAGES: u32 = 0x01ff_ffff;
 
+/// What a reset by the watchdog, forced or timed out, takes with it: all but
+/// the processor cold reset domain, which holds the debug state.
+pub(crate) fn select_stages() {
+    let mut stages = pac::psm::regs::Wdsel(PSM_ALL_STAGES);
+    stages.set_proc_cold(false);
+    pac::PSM.wdsel().write_value(stages);
+}
+
 /// Resets the chip through the watchdog, as Embassy's
 /// `Watchdog::trigger_reset` does. Works on either core, in any handler and
 /// inside a critical section.
 pub fn chip() -> ! {
     cortex_m::interrupt::disable();
-    // All but the processor cold reset domain, which holds the debug state.
-    let mut stages = pac::psm::regs::Wdsel(PSM_ALL_STAGES);
-    stages.set_proc_cold(false);
-    pac::PSM.wdsel().write_value(stages);
+    select_stages();
     // One write: it also leaves the pause-on-debug bits off.
     pac::WATCHDOG.ctrl().write(|w| w.set_trigger(true));
     loop {

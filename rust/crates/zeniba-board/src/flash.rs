@@ -7,8 +7,11 @@
 //! PSRAM window. That function leaves the flash read timing at the boot ROM's
 //! values, so this module puts back ours.
 //!
+//! Each call into Embassy covers at most one sector, so that interrupts are off
+//! for one sector erase at the longest.
+//!
 //! RS24 adds the rules of docs/storage.md: a deadline for the pause, the DMA
-//! admission rule, one sector or page for each masked section, read-back.
+//! admission rule, read-back.
 
 use embassy_rp::Peri;
 use embassy_rp::flash::{ERASE_SIZE, Flash as Driver, PAGE_SIZE};
@@ -110,7 +113,14 @@ impl Flash {
     /// Erases whole sectors. Core 0 only.
     pub fn erase(&mut self, part: Partition, offset: u32, len: u32) -> Result<(), Error> {
         let at = part.locate(offset, len, SECTOR).ok_or(Error::Range)?;
-        self.run(|driver| driver.blocking_erase(at, at + len))
+        // One sector in each section with interrupts off, so that the longest
+        // one stays far below the watchdog period, see [`crate::watchdog`]. A
+        // caller that erases many sectors also has to show its own sign of
+        // life or pause its party.
+        for sector in (at..at + len).step_by(ERASE_SIZE) {
+            self.run(|driver| driver.blocking_erase(sector, sector + SECTOR))?;
+        }
+        Ok(())
     }
 
     /// Programs whole erased pages from a buffer in SRAM. Core 0 only.
@@ -125,7 +135,11 @@ impl Flash {
         if !inside {
             return Err(Error::Source);
         }
-        self.run(|driver| driver.blocking_write(at, data))
+        // As for `erase`: at most one sector's pages in each section.
+        for (part, chunk) in (at..).step_by(ERASE_SIZE).zip(data.chunks(ERASE_SIZE)) {
+            self.run(|driver| driver.blocking_write(part, chunk))?;
+        }
+        Ok(())
     }
 
     fn run(

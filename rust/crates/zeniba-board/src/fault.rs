@@ -27,7 +27,7 @@ use embassy_rp::{Peri, pac};
 use zeniba_core::health::record::{self, RECORD_BYTES};
 pub use zeniba_core::health::record::{Reason, Record};
 
-use crate::{mpu, reset};
+use crate::{mpu, reset, watchdog};
 
 /// Each core has one of the 4 KB scratch banks as its fault stack.
 const FAULT_STACK_BYTES: u32 = 4 * 1024;
@@ -73,18 +73,55 @@ static KEPT: Kept = Kept(UnsafeCell::new(MaybeUninit::uninit()));
 
 /// The record of the failure before this start, if there was one. It is cleared.
 ///
+/// A watchdog that ran out leaves no record of its own, so one is made here.
+/// [`watchdog::arm`] must have run.
+///
 /// `_core1` shows that core 1 has not been started.
 pub fn take(_core1: &Peri<'static, CORE1>) -> Option<Record> {
     let store = KEPT.0.get().cast::<Store>();
     // SAFETY: the memory is this static, any bit pattern is a valid byte, and
     // nothing writes it now but a fault on this core, which ends in a reset.
     let bytes = unsafe { (&raw const (*store).record).read_volatile() };
-    let found = Record::decode(&bytes);
-    if found.is_some() {
+    if let Some(found) = Record::decode(&bytes) {
         // SAFETY: as above.
         unsafe { (&raw mut (*store).record).write_volatile([0; RECORD_BYTES]) };
+        return Some(found);
     }
-    found
+    watchdog::timed_out().then(|| {
+        let mut record = Record::new(Reason::Watchdog, 0);
+        // SAFETY: as above.
+        record.sequence = unsafe { count(store) };
+        record.text.push("the watchdog ran out");
+        record
+    })
+}
+
+/// The sequence number of a new record.
+///
+/// # Safety
+///
+/// `store` is `KEPT`, and nothing else writes it.
+unsafe fn count(store: *mut Store) -> u32 {
+    // SAFETY: the caller's, and any bit pattern is a valid number.
+    unsafe {
+        let stored = (&raw const (*store).sequence).read_volatile();
+        let (sequence, stored) = record::next_sequence(stored);
+        (&raw mut (*store).sequence).write_volatile(stored);
+        sequence
+    }
+}
+
+/// Records that the named parties did not beat in time, and resets the chip.
+pub(crate) fn stalled(names: impl Iterator<Item = &'static str>) -> ! {
+    cortex_m::interrupt::disable();
+    let mut record = Record::new(Reason::Stall, core_number());
+    record.uptime_ms = uptime_ms();
+    record.text.push("silent:");
+    for name in names {
+        record.text.push(" ");
+        record.text.push(name);
+    }
+    end(record)
 }
 
 /// Which core writes the record: 0 for none, else the core number plus one.
@@ -106,12 +143,8 @@ fn end(mut record: Record) -> ! {
     }
     let store = KEPT.0.get().cast::<Store>();
     // SAFETY: this core holds `OWNER`, and the other one does not write then.
-    // Any bit pattern is a valid number.
     unsafe {
-        let stored = (&raw const (*store).sequence).read_volatile();
-        let (sequence, stored) = record::next_sequence(stored);
-        record.sequence = sequence;
-        (&raw mut (*store).sequence).write_volatile(stored);
+        record.sequence = count(store);
         (&raw mut (*store).record).write_volatile(record.encode());
     }
     cortex_m::asm::dsb();
