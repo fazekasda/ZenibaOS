@@ -263,11 +263,12 @@ def build_script(run, screens, keep):
         # Both apps are compiled here, one on each core. No console line of
         # the native image says that a worker has loaded. The supervisor's
         # phase does: 1 until its start() has returned, then 2, and 0 after a
-        # failure. A worker that never finishes ends the run at the time limit.
+        # failure. A worker that has not finished after 10 s still shows 1.
         s.console("worker CTF Controls spawned")
         s.console("foreground Model Citizens launched")
         s.screen("name")
-        s.repl("import _zeniba as z", "exec('while z.phase(1) == 1: z.run(5)')",
+        s.repl("import _zeniba as z, time; t = time.ticks_ms()",
+               "exec('while z.phase(1) == 1 and time.ticks_diff(time.ticks_ms(), t) < 10000: z.run(5)')",
                "print('worker phase', z.phase(1), 'instance', z.occupant(1))",
                "print('starts and stops', *z.stats()['launches'], *z.stats()['stops'])", "print('still here')")
     elif run == "boot":
