@@ -222,6 +222,33 @@ pub fn rebuild_cost(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
     Ok(entries.saturating_mul(ENTRY_WORDS + 2))
 }
 
+/// Words that [`set_step`] with this key writes at most: one piece of a
+/// rebuild, or all that is left of it when the key is there already.
+pub fn store_cost(heap: &Heap<'_>, dict: Value, key: Value) -> Result<usize, Fault> {
+    let idle = field(heap, dict, PHASE)? == IDLE;
+    if idle && (field(heap, dict, USED)? as usize) < capacity(heap, block(heap, dict, ENTRIES)?)? {
+        return Ok(0);
+    }
+    if locate(heap, dict, key)?.is_some() {
+        return rebuild_cost(heap, dict);
+    }
+    let entries = capacity_for(len(heap, dict)?.saturating_add(1))?;
+    Ok(entries.saturating_mul(ENTRY_WORDS + 2).min(STEP_WORDS))
+}
+
+/// Words that [`delete`] of this key writes at most to complete a rebuild.
+pub fn delete_cost(heap: &Heap<'_>, dict: Value, key: Value) -> Result<usize, Fault> {
+    match locate(heap, dict, key)? {
+        Some(_) => rebuild_cost(heap, dict),
+        None => Ok(0),
+    }
+}
+
+/// The number of entries that a walk goes over, deleted ones included.
+pub(crate) fn used(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
+    Ok(field(heap, dict, USED)? as usize)
+}
+
 /// The first entry at or after `position`: the position to go on from, the key
 /// and the value. Start at 0. Changes to the dictionary between two calls can
 /// make it skip or repeat keys, as in MicroPython, but never fail. It ends,

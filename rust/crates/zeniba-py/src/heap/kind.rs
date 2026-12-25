@@ -75,4 +75,9 @@ kinds! {
     Iterator = 17 => Layout::Values { prefix: 0 },
     /// Values: a function and the object it was taken from.
     BoundMethod = 18 => Layout::Values { prefix: 0 },
+    /// Values: the code block, the tuple of positional defaults and the
+    /// dictionary of keyword defaults, both of which can be `NULL`.
+    Function = 19 => Layout::Values { prefix: 0 },
+    /// Values: a function and the values that it closes over.
+    Closure = 20 => Layout::Values { prefix: 0 },
 }

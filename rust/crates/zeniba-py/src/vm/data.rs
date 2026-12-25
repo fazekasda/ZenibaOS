@@ -85,11 +85,11 @@ impl Vm<'_> {
                 Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
             }
             (opcode::STORE_ATTR, Arg::Name(n)) => {
-                // No built-in type has attributes that can be changed.
+                // A `NULL` value deletes the attribute.
                 let (name, object) = (self.name(code, n)?, self.operand(0)?);
-                self.peek(1)?;
-                let class = ops::type_of(&self.context(), object)?.name;
-                Err(self.context().raise(Error::NoAttribute { class, name }))
+                let value = self.peek(1)?;
+                let reply = ops::set_attribute(&mut self.context(), object, name, value)?;
+                self.after_store(reply, 2)
             }
             (opcode::LOAD_SUBSCR, _) => {
                 let (object, index) = (self.operand(1)?, self.operand(0)?);
@@ -237,10 +237,7 @@ impl Vm<'_> {
                 self.drop_operands(pop)?;
                 Ok(Flow::Next)
             }
-            _ => {
-                self.fuel = self.fuel.saturating_sub(super::names::GROW_FUEL);
-                Ok(Flow::Stay)
-            }
+            _ => Ok(Flow::Stay),
         }
     }
 
@@ -352,7 +349,7 @@ impl Vm<'_> {
         let added = left + right;
         self.check_room(added)?;
         self.context().charge(len.saturating_mul(2));
-        let rest = self.list_of(source, left, middle)?;
+        let rest = list::copy_of(&mut self.heap, source, left, middle)?;
         for _ in 0..added {
             self.push(Value::NONE)?;
         }
@@ -367,16 +364,6 @@ impl Vm<'_> {
             self.set_operand(left + 1 + n, item)?;
         }
         Ok(Flow::Next)
-    }
-
-    /// A new list of `count` items of a tuple or list, from `start` on.
-    fn list_of(&mut self, source: Value, start: usize, count: usize) -> Result<Value, Fault> {
-        let new = list::new_list(&mut self.heap, &[])?;
-        for at in start..start + count {
-            let item = self.unpack_item(source, at)?;
-            list::append(&mut self.heap, new, item)?;
-        }
-        Ok(new)
     }
 
     fn is_iterator(&self, value: Value) -> Result<bool, Fault> {

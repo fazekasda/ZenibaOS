@@ -86,6 +86,11 @@ pub enum Error {
     TooManyValues(u32),
     /// `TypeError`: the class of `super()` is not a class.
     SuperNotClass,
+    /// `TypeError: 'int' object isn't callable`.
+    NotCallable(Value),
+    /// `TypeError: argument has wrong type`, of a method called with the wrong
+    /// first argument.
+    WrongArgumentType,
     NotImplemented(Later),
 }
 

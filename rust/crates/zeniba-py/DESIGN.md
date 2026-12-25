@@ -39,6 +39,10 @@ A large block is not zeroed or copied in one piece. A raw block (`alloc_uninit`)
 
 Safe code cannot borrow two payloads at once, so the heap itself copies values or bytes between blocks, or within one.
 
+**One exception: a list that grows.** `list.append` zeroes a block twice as large and copies the items in one step, three words of work for each item, which are charged as fuel. In the largest arena, 8 MB, a list grows to at most 2^20 items. Its last growth writes 1.5 million words. Slicing this can come later.
+
+**Known gap: unpacking.** `a, *b = sequence` copies the rest into a new list in one step, and `UNPACK_SEQUENCE` pushes its items in one step. The work is charged as fuel. A very large list makes that step long.
+
 ## Allocation never collects
 
 This is the most important rule. `alloc` either returns a block or fails with `Fault::NoSpace`. It never starts a collection, so Rust code may hold `Value`s in local variables without registering them.
@@ -83,7 +87,7 @@ The arena's table is a raw block, so the collector does not trace it. At `Marked
 
 Python dictionaries, module globals, instances and keyword arguments share one storage (`dict`). A fixed block refers to a block of entries (key, value and hash, in the order of insertion) and, above 8 entries, to an index block, a hash table of entry numbers. Removing a key leaves a hole. A full block of entries is rebuilt into new ones, which drops the holes. Replacing a value never rebuilds.
 
-**Growing goes in steps.** The new blocks and the position live in the dictionary block, so a collection may run between two steps. Both blocks are allocated before anything else changes. Anything else that changes the dictionary, or searches it for a Python key, completes the rebuild first in one long step (`clear` drops it instead). That is the price for an entry number that stays valid. Completing it writes up to a few million words for the largest dictionary. It stays one step: `rebuild_cost` says how much, and the VM takes that from the fuel before it asks for it, so the run that follows is short of fuel instead of the step being sliced.
+**Growing goes in steps.** The new blocks and the position live in the dictionary block, so a collection may run between two steps. Both blocks are allocated before anything else changes. Anything else that changes the dictionary, or searches it for a Python key, completes the rebuild first in one long step (`clear` drops it instead). That is the price for an entry number that stays valid. Completing it writes up to a few million words for the largest dictionary. It stays one step: `rebuild_cost` says how much, and the VM takes that from the fuel before it asks for it, so the run that follows is short of fuel instead of the step being sliced. `store_cost` and `delete_cost` say which of the two a call is, one piece or the rest of a rebuild.
 
 | Caller | Use |
 | --- | --- |
@@ -187,6 +191,8 @@ Until part c of RS11, `Raise` keeps a Rust enum with data (`Error`) and the prog
 They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and base types come with the exceptions.
 
 `ops.rs` is the one place that decides what an operation on a type does. It finds the type of the operand and calls the type's function, which answers with a value, "call me again" or "not mine". An operation that a later task adds to a type answers `Error::NotImplemented` and not a `TypeError`, so that nobody takes it for Python's behaviour. A function that will have to call Python (classes, RS13) gets a fault of its own, which the loop handles like `NoSpace`: it makes the call and runs the instruction again with the outcome. So the signatures stay.
+
+The slots are all there now: operators, items, iteration, attributes to read, to store and to delete, printing, hashing and construction. `ops::callee` says what a call of a value reaches, so a new kind of callable does not change the VM. A method that MicroPython has and that is not written yet is listed in its type, and answers `NotImplemented`. A method taken from its type checks its first argument as MicroPython does.
 
 An iterator is a container and a position. A `for` loop keeps them in its four slots as 0, the container, the position and `NULL`. `GET_ITER` makes an iterator object of the two, which keeps its own position.
 

@@ -6,9 +6,6 @@ use crate::code::{self, Code};
 use crate::dict;
 use crate::{Error, Fault, Value};
 
-/// Fuel for a store that has only moved a part of a dictionary that grows.
-pub(super) const GROW_FUEL: u32 = 32;
-
 impl Vm<'_> {
     /// Name `n` of the module of this code.
     pub(super) fn name(&self, code: &Code, n: u32) -> Result<Value, Fault> {
@@ -74,10 +71,9 @@ impl Vm<'_> {
         value: Value,
         pop: usize,
     ) -> Result<Flow, Fault> {
-        let cost = dict::rebuild_cost(&self.heap, dict)?;
+        let cost = dict::store_cost(&self.heap, dict, key)?;
         self.context().charge(cost);
         if !dict::set_step(&mut self.heap, dict, key, value)? {
-            self.fuel = self.fuel.saturating_sub(GROW_FUEL);
             return Ok(Flow::Stay);
         }
         self.drop_operands(pop)?;
@@ -94,7 +90,7 @@ impl Vm<'_> {
             true => self.globals(code)?,
             false => self.locals(code)?,
         };
-        let cost = dict::rebuild_cost(&self.heap, dict)?;
+        let cost = dict::delete_cost(&self.heap, dict, name)?;
         self.context().charge(cost);
         // MicroPython raises `KeyError` here too, not `NameError`.
         if !dict::delete(&mut self.heap, dict, name)? {
