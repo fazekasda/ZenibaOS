@@ -122,15 +122,18 @@ The emulator's power cut test (task E14 of the [emulator plan](emulator-implemen
 | First sector of the FAT, of which there is only one copy | The volume mounts and the launcher starts, so nothing offers recovery. The old or the new record loads. The six other files of the test could not be read, and in the cuts looked at, 1,300 to 2,700 of the 3,065 clusters were wrongly marked as used. | 8 |
 | Any sector, all other cuts | The old or the new record, and all other files | 321 |
 
-These are counts of cut positions, not a probability. An erase takes much longer than a program, and the emulator does not model that. No badge has been tested.
+The counts hold for the test's volume, with `wifi.json` and six other files. With more files, other cuts can lose files too. They are counts of cut positions, not a probability. An erase takes much longer than a program, and the emulator does not model that. No badge has been tested.
 
 The same gap opens without a power cut if the flash service gives up between the erase and the last program of a sector, with `EBUSY` or a failed verify ([flash service](storage.md#guarantees)). The save then raises. No test covers this case.
 
 If it happens:
 
-- Do not format at once when the files matter. With a damaged root directory, `fsck.vfat -a` on Linux brought back the contents of the files, without their names, from a copy of the emulated volume. That includes the saved networks with their keys. Reading the volume through USB disk mode for this was not tried.
-- Otherwise format the public volume in recovery, copy the files again and save the network again.
-- To avoid it, do not remove the power and do not press RESET while a save runs.
+- When apps or files are missing and no recovery screen shows, do not copy or save anything to the badge. Open recovery yourself: hold C while the badge starts, or choose `Storage and recovery` in the launcher.
+- Do not format at once when the files matter. First save a raw copy of the volume in BOOTSEL mode, with `picotool save -r 0x10300000 0x10F00000 public.img`. Keep that file, and try a repair only on a second copy of it. In one try on an emulated volume with a damaged root directory, `fsck.vfat -a` on Linux brought back the contents of the files, without their names. The image and the recovered files contain the saved networks with their keys.
+- Do not run a repair on the badge's drive in USB disk mode. It writes to the only copy, and it was not tried.
+- Then format the public volume in recovery, copy the files again and save the network again.
+
+To avoid it, do not remove the power and do not press RESET while a save runs.
 
 ### A failed writer never writes again
 
@@ -537,7 +540,7 @@ Run only with the maintainer's explicit approval, on a retail Tufty 2350 whose L
 | The boot reader on the RP2350 port: frozen `zeniba_wifi`, the FAT read, its time | Host fixtures and audited image; not run |
 | CYW43 `disconnect()` followed at once by `connect()` to another network, and its status codes | Simulated; not run |
 | A save's flash stall during a live TLS transfer on core 0 and radio servicing during it | The save is seven sector writes on the fake; the stall on real NOR is not measured |
-| Power loss during a save on real NOR | Modelled as whole and half-done sector writes, and in the emulator at every erase and program; not observed |
+| Power loss during a save on real NOR | Modelled as whole and half-done sector writes, and in the emulator at every erase and program of one `save()`; not observed |
 | A host OS writing `wifi.json` through S05's disk mode | Modelled by a second FAT mount of the raw partition |
 | The patched close on the RP2350 port, and a real finaliser or soft-reset sweep after a failed save | The patched FAT code on the pinned unix port and the audited linked instructions; not run |
 | SET03: `ipconfig(dhcp4=False)` then `dhcp4=True` after `disconnect()` clears the address and the next association gets a fresh lease | Read from the pinned `network_lwip.c` and lwIP's `dhcp_release_and_stop()`; simulated; not run |

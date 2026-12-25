@@ -116,7 +116,7 @@ The question says how many networks go and what ends now, for example `Forgets 2
 A calls `zeniba_wifi.forget_all(confirm=True)`. It writes one record with no networks and no selection. If the badge is on, joining or retrying a network that was saved, every live transfer ends with `ERR_LINK`, the association is left and the link goes off. Nothing joins again by itself. A Join once link to a network that was not saved stays up. The result is `All networks forgotten.` plus `Wi-Fi is off.` and the number of transfers ended when it disconnected. Apps, their instances, other files and other settings stay.
 
 - A trial join from the Wi-Fi page is refused, before the question and again on A. If its Join & save finished after a Forget all, it would save a network again.
-- A write that fails changes nothing: `Not forgotten: storage error N. Nothing changed.` The link stays as it was.
+- After a write that fails the band says `Not forgotten: storage error N. Nothing changed.` The link stays as it was. The message is wrong if the flash service gave up [inside a sector write](network-config.md#what-a-successful-save-means): the public volume can then be damaged.
 - If the write succeeded but leaving the network raised, the band says `Forgotten, but leaving the network failed: …`, because the file already holds no network.
 
 The log line counts networks and transfers: `system: forgot all networks (2 saved, disconnected True, 2 transfers ended)`.
@@ -195,4 +195,4 @@ Not run on a retail badge, and nothing was flashed. With the [V1 bench procedure
 3. Compare Storage with what a computer reports for the app volume in USB disk mode, and the settings volume's free space before and after a save.
 4. With a real link up: compare Signal and IP with the access point's client list. Start an HTTPS transfer, open Forget all networks and check the count and that A ends it. Check that the radio leaves and stays off.
 5. Turn on automatic brightness, rear lights, power saving, auto sync and profile sharing with both reference apps running, then run Reset preferences. Check that the backlight, rear lights and radio change at once, the apps keep running and the clock keeps its time. Restart and check that no app starts and Wi-Fi joins the saved network.
-6. Pull power during Reset preferences and during Forget all networks. Check that `device.json`, `selection.json` and `wifi.json` each hold either the old or the new record.
+6. Pull power during Reset preferences and during Forget all networks. Check that `device.json` and `selection.json` each hold either the old or the new record. For `wifi.json`, record what happened: a cut inside a sector write can [damage the public volume](network-config.md#what-a-successful-save-means), so back up its files first.
