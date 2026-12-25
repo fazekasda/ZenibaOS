@@ -67,7 +67,7 @@ The page never logs an SSID or a key. Its log lines name only what happened: `wi
 
 ## Power loss
 
-The page writes nothing itself. Saves are SET03's: `join_network(save=True)`, `edit()`, `forget_network()` and `disable()` each make one write through the [S06 save](network-config.md#saving). Power lost during a save leaves the old record or the new one. Join & save writes only after the new link has an address, so a failed join never changes the file. Join once never writes.
+The page writes nothing itself. Saves are SET03's: `join_network(save=True)`, `edit()`, `forget_network()` and `disable()` each make one write through the [S06 save](network-config.md#saving). Do not remove the power or press RESET during a save. Power lost at the wrong moment can cost the record and every other file on the public volume, and the badge does not always offer recovery afterwards. [What a successful save means](network-config.md#what-a-successful-save-means) has the cases. At every other moment the old record or the new one is left. Join & save writes only after the new link has an address, so a failed join never changes the file. Join once never writes.
 
 ## Host tests
 
@@ -137,5 +137,5 @@ The U03 audit freezes `zeniba_wifi_page` and `zeniba_keyboard`. The candidate au
 | `Leaves X.` and the recheck with a real HTTPS transfer running | Not run |
 | The drain wait after a cancelled scan with the real CYW43 | Not run |
 | Sleep, USB disk mode and a restart each ending a join once, and the saved network back afterwards | Not run |
-| Power pulled during Join & save, Change password and Wi-Fi off | Not run; power cuts are SET03's simulated ones |
+| Power pulled during Join & save, Change password and Wi-Fi off | Not run; power cuts are simulated in the S06 host test and in the emulator |
 | Long and escaped names readable on the 160 x 120 panel at arm's length, and the keyboard's hidden password usable on the retail buttons | Not run |
