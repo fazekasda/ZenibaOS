@@ -358,7 +358,7 @@
         // (import ./tools/sim/usbipcheck.nix {
           inherit pkgs;
           images.v1-candidate = project.${system}.candidate.image;
-          inherit (project.${system}.simSmoke) screens;
+          inherit (project.${system}.simSmoke) screens shellScreens;
         }).checks
         # Task E08. The emulator's window, with real key events under Xvfb.
         // (import ./tools/sim/windowcheck.nix {

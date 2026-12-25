@@ -520,6 +520,29 @@ class UsbIpTest(unittest.TestCase):
             except ConnectionError:
                 pass
 
+    def test_the_client_of_a_gone_badge_can_still_send_after_the_end(self):
+        with mock.patch.object(usbip, "_QUIET_S", 0.2):
+            c = self.imported()
+            self.emu.detach()
+            self.assertEqual(c.sock.recv(1), b"")
+            # A socket that the server had closed would answer the first of
+            # these with a reset, and the second would then fail.
+            for _ in range(2):
+                c.submit(3, True, 64)
+                time.sleep(0.2)
+            self.assertEqual(c.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0)
+
+    def test_an_unanswered_seqnum_used_again_closes_the_client(self):
+        with mock.patch.object(usbip, "_QUIET_S", 3):
+            c = self.imported()
+            seq = c.submit(3, True, 64)
+            self.emu.complete(self.emu.submit()["id"], 3)
+            self.emu.detach()
+            self.wait("end of the badge", lambda: any("the badge is gone" in line for line in self.lines))
+            c.submit(3, True, 64, seq=seq)
+            self.assertTrue(c.closed())
+            self.wait("refusal", lambda: any("seqnum %d twice" % seq in line for line in self.lines))
+
     def test_badge_gone_during_the_enumeration(self):
         self.emu.conn = 1
         self.emu.send(b"A\x01")
