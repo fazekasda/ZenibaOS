@@ -277,6 +277,27 @@ pub static ITERATOR: Type = Type {
     ..EMPTY_SLOTS
 };
 
+pub static GENERATOR: Type = Type {
+    name: names::GENERATOR,
+    object: object::GENERATOR_TYPE,
+    later: Some((
+        Later::Rs11d,
+        &[names::CLOSE, names::SEND, names::THROW, names::__NEXT__],
+    )),
+    iterate: Some(generator_next),
+    ..EMPTY_SLOTS
+};
+
+/// Its items come from running it, which the VM does where it can. This slot
+/// only says that a generator can be iterated.
+fn generator_next(
+    cx: &mut Context<'_, '_>,
+    _: Value,
+    _: u32,
+) -> Result<Option<(Value, u32)>, Fault> {
+    not_yet(cx, Later::Rs13)
+}
+
 /// A closure has the attributes of its function.
 fn closure_attribute(
     cx: &mut Context<'_, '_>,

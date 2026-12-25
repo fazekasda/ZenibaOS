@@ -13,6 +13,9 @@ mod data_tests;
 #[cfg(test)]
 mod exception_tests;
 mod frame;
+mod generator;
+#[cfg(test)]
+mod generator_tests;
 #[cfg(test)]
 mod handler_tests;
 mod names;
@@ -28,6 +31,7 @@ mod unwind;
 mod with;
 
 pub use frame::Frame;
+pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 
 use crate::code::{self, Code};
 use crate::exception::trace;
@@ -343,7 +347,8 @@ impl<'m> Vm<'m> {
             self.heap.mark_root(value)?;
         }
         for frame in self.frames.get(..self.depth).ok_or(Fault::Corrupt)? {
-            for value in [frame.code, frame.function, frame.locals] {
+            let block = [frame.code, frame.function, frame.locals, frame.generator];
+            for value in block {
                 self.heap.mark_root(value)?;
             }
         }

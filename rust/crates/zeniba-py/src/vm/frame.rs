@@ -21,6 +21,8 @@ pub struct Frame {
     pub(super) function: Value,
     /// Where names are stored: `NULL` for the globals.
     pub(super) locals: Value,
+    /// The generator whose frame this is, else `NULL`.
+    pub(super) generator: Value,
     /// The first slot of the region.
     pub(super) base: u32,
     /// The size of the region.
@@ -51,6 +53,7 @@ impl Frame {
         code: Value::NULL,
         function: Value::NULL,
         locals: Value::NULL,
+        generator: Value::NULL,
         base: 0,
         size: 0,
         ip: 0,

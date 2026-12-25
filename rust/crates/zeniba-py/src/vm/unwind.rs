@@ -238,6 +238,9 @@ impl Vm<'_> {
 
     /// Takes the finished frame off and gives its value to the caller.
     fn leave_frame(&mut self, value: Value) -> Result<Flow, Fault> {
+        if !self.frame()?.generator.is_null() {
+            return self.generator_returned(value);
+        }
         let advance = self.frame()?.advance;
         self.pop_frame()?;
         if self.depth == 0 {
@@ -332,7 +335,7 @@ impl Vm<'_> {
             self.pop_handler()?;
         }
         if self.frame()?.handlers == 0 {
-            return self.pop_frame();
+            return self.drop_frame();
         }
         let (at, handler) = self.innermost()?;
         self.cut(handler.depth)?;

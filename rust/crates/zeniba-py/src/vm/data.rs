@@ -374,8 +374,11 @@ impl Vm<'_> {
         Ok(Flow::Next)
     }
 
-    fn is_iterator(&self, value: Value) -> Result<bool, Fault> {
-        Ok(value.is_reference() && self.heap.kind(value)? == Kind::Iterator)
+    /// Whether `GET_ITER` has nothing to do: an iterator object or a
+    /// generator.
+    pub(super) fn is_iterator(&self, value: Value) -> Result<bool, Fault> {
+        Ok(value.is_reference()
+            && matches!(self.heap.kind(value)?, Kind::Iterator | Kind::Generator))
     }
 
     fn get_iter_stack(&mut self) -> Result<Flow, Fault> {
@@ -417,6 +420,16 @@ impl Vm<'_> {
             return Err(Fault::Corrupt);
         }
         self.check_room(1)?;
+        if self.is_generator(container)? {
+            // Its frame tells this instruction what came out of it.
+            return Ok(match self.resume_generator(container, Value::NONE)? {
+                true => Flow::Switched,
+                false => {
+                    self.drop_operands(ITER_SLOTS)?;
+                    Flow::Jump(target)
+                }
+            });
+        }
         let Some((item, after)) = ops::next(&mut self.context(), container, position)? else {
             self.drop_operands(ITER_SLOTS)?;
             return Ok(Flow::Jump(target));
