@@ -147,19 +147,20 @@ def ci_cuts(name, todo):
         first = next(n for n, u in enumerate(todo, 1) if not u[0])
         return {first: ("half", "torn")}
     if name == "select":
-        return {1: ("not-begun",), len(todo): ("half",)}  # old, new
+        # Old before the save and after its first program, and new. A save that
+        # writes the file in place has lost the selection after that program.
+        return {1: ("not-begun",), 2: ("not-begun",), len(todo): ("half",)}
     if name == "erase":
         # Old as before the save, the erase of a sector in use half done, new.
         in_use = [n for n, u in enumerate(todo, 1) if u[0]][-1]
         return {1: ("not-begun",), in_use: ("half",), len(todo): ("half",)}
-    # The root directory is rewritten four times, the FAT sector 0x301000
-    # twice and the data sector 0x320000 once. In the third rewrite of the
-    # root directory the save changes from the old file to the new one.
+    # The root directory is rewritten four times and the FAT sector 0x301000
+    # twice. In the third rewrite of the root directory the save changes from
+    # the old file to the new one.
     return dict(sorted({
         program(0x303000, 1, 0): ("not-begun",),  # erased, the old file's side
         program(0x303000, 4, 0): ("not-begun",),  # erased, the new file's side
-        erase(0x301000, 1): ("torn",),  # mounted, files lost
-        program(0x320000, 1, 0): ("torn",),  # keeps the old file
+        erase(0x301000, 1): ("torn",),  # mounted, the old file, others lost
         program(0x303000, 3, 1): ("half",),  # keeps the new file
     }.items()))
 
@@ -201,12 +202,14 @@ STATE = ("print('R private',t.private_state()[0])", "print('R public',v.public_s
 WIFI = ("x=w.load(); print('R wifi',x['state'],x['source'],','.join(n['ssid'] for n in x['networks']))",
         "tree('/system')",
         # Clusters of the public volume: all, free.
-        "exec(\"try: print('R free',*os.statvfs('/system')[2:4])\\nexcept OSError: pass\")")
+        "exec(\"try: print('R free',*os.statvfs('/system')[2:4])\\nexcept OSError: print('R free none')\")")
 
 
 class Sim:
     def __init__(self, a, keep):
         self.a, self.keep = a, keep
+        self.screens = {f[:-4]: smoke.read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens)
+                        if f.startswith("launcher") and f.endswith(".ppm")}
 
     def run(self, folder, flash, steps, log=False, shots=()):
         """Boots the file flash in folder. Returns (exit code, console, ops)."""
@@ -231,8 +234,9 @@ class Sim:
         _, status, used = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)
         virtual = re.search(r"virtual_seconds=([0-9.]+)", console)
-        print("boot %s: wall %.1f s, cpu %.1f s, virtual %.1f s"
-              % (os.path.basename(folder), time.monotonic() - began, used.ru_utime + used.ru_stime,
+        cpu = "" if self.a.sandbox else ", cpu %.1f s" % (used.ru_utime + used.ru_stime)
+        print("boot %s: wall %.1f s%s, virtual %.1f s"
+              % (os.path.basename(folder), time.monotonic() - began, cpu,
                  float(virtual.group(1)) if virtual else 0), flush=True)
         ops = read_log(oplog) if log and smoke.regular(oplog) else None
         return p.returncode, console, ops
@@ -290,9 +294,10 @@ def rows(console):
 
 # What a cut badge needs before it is usable again. The badge decides, so that
 # one emulator run can do all of it.
-# The public volume also gets recovery's format when it mounts but a file of
-# REF is gone or changed. The badge offers no recovery then.
-FIX_PUBLIC = ("exec(\"if v.public_state()[0]!='mounted' or any(str(h(p))[2:-1]!=x for p,x in %r.items()):\\n"
+# The public volume also gets recovery's format when it mounts but has fewer
+# free clusters than the number, or a file of the mapping is gone or changed.
+# The badge offers no recovery then.
+FIX_PUBLIC = ("exec(\"if v.public_state()[0]!='mounted' or os.statvfs('/system')[3]<%d or any(str(h(p))[2:-1]!=x for p,x in %r.items()):\\n"
               " print('R retry',rc.retry()[0])\\n"
               " print('R format',rc.format_public(read=lambda p:'ERASE PUBLIC')[0])\\n"
               " f=open('/system/after.txt','w'); f.write('usable'); f.close()\")")
@@ -301,10 +306,17 @@ FIX_PRIVATE = ("exec(\"if t.private_state()[0] not in ('mounted','formatted'):\\
 SAVE_AGAIN = ("s.save(None,'%s')" % THIRD,)
 AFTER_RESET = ("print('R private2',t.private_state()[0])", "print('R public2',v.public_state()[0])",
                "r=s.load(); print('R again',r['worker'],r['source'])",
+               "exec(\"try: print('R free2',*os.statvfs('/system')[2:4])\\nexcept OSError: pass\")",
                "exec(\"try: print('R usable',open('/system/after.txt').read())\\nexcept OSError: pass\")")
 # Virtual time: the screen is drawn after BOOTED, then the button is held and
 # the screen drawn again. The launcher loop is slow to emulate, so no longer.
 DRAW, HOLD, REDRAW = "150ms", "60ms", "60ms"
+
+
+def enough(extra):
+    """The fewest free clusters that need no format: a cut may leave one in
+    use that a save without a cut gives back."""
+    return int(extra["free"][1]) - 1
 
 
 def boot_cut(sim, name, flash_bytes, extra):
@@ -317,7 +329,8 @@ def boot_cut(sim, name, flash_bytes, extra):
     shots = [os.path.join(folder, "before.png"), os.path.join(folder, "after.png")]
     scenario = name.split("-")[0]
     probe = IMPORTS + HELPERS + STATE + (WIFI if scenario == "wifi" else ())
-    fix = (FIX_PUBLIC % ({p: x[2:-1] for p, x in extra["files"].items()} if scenario == "wifi" else {}),)
+    fix = (FIX_PUBLIC % ((enough(extra), {p: x[2:-1] for p, x in extra["files"].items()}) if scenario == "wifi"
+                         else (0, {})),)
     fix += () if scenario == "wifi" else FIX_PRIVATE + SAVE_AGAIN
     with open(flash, "wb") as f:
         f.write(flash_bytes)
@@ -333,6 +346,11 @@ def boot_cut(sim, name, flash_bytes, extra):
         result["problems"].append("exit code %d\n%s" % (code, smoke.tail(console)))
         return result
     drawn = smoke.read_png(shots[0])
+    if len(set(drawn)) == 1:
+        result["problems"].append("the %s screen is one colour" % screen)
+    if scenario == "first":
+        # The default selection: the screen that the smoke check knows.
+        result["reference"] = smoke.compare("launcher", sim.screens, shots[0])
     result["button"] = drawn != smoke.read_png(shots[1])
     result["shot"] = hashlib.sha256(repr(drawn).encode()).hexdigest()[:16]
     result.update(rows(console))
@@ -378,12 +396,16 @@ def setup(sim, names, a, layout):
                        for i, p in enumerate(FILES))
         _, start, _ = sim.record("record-wifi-old", booted, lines)
         todo, end, _ = sim.record("record-wifi", start, ("w.save('new-net','password-new',False)",))
-        _, _, console = sim.record("record-wifi-check", end, HELPERS + WIFI)
+        # The same run then formats a copy, for the level of a new volume.
+        _, _, console = sim.record("record-wifi-check", end, HELPERS + WIFI + (FIX_PUBLIC % (1 << 30, {}),)
+                                   + AFTER_RESET[-2:])
         found = rows(console)
         files = {p: h for p, h in found["files"].items() if p in FILES}
-        if len(files) != len(FILES) or "ERR" in files.values() or "free" not in found:
+        if len(files) != len(FILES) or "ERR" in files.values() or "free" not in found or "free2" not in found:
             raise Failed("the files beside wifi.json are not all there without a cut: %r" % files)
-        out["wifi"] = (start, todo, {"files": files, "free": found["free"]})
+        if int(found["free2"][1]) <= int(found["free"][1]):
+            raise Failed("a formatted volume has %s free clusters, not more than one with the files" % found["free2"][1])
+        out["wifi"] = (start, todo, {"files": files, "free": found["free"], "new": found["free2"]})
     for name, (_, todo, _) in out.items():
         stray = outside(todo, layout, "PUBLIC" if name == "wifi" else "PRIVATE")
         if stray:
@@ -407,10 +429,15 @@ def judge(scenario, result, extra, start, layout):
         first, end = layout["ZF_PRIVATE_OFFSET"], layout["ZF_PRIVATE_OFFSET"] + layout["ZF_PRIVATE_BYTES"]
         if result["flash"][first:end] != start[first:end]:
             bad.append("the private partition changed")
+        free = result.get("free")
+        if free is None or public == "mounted" and free == ["none"]:
+            bad.append("the badge did not report its free clusters")
+            free = None
+        space = bool(free) and free != ["none"] and int(free[1]) < enough(extra)
         state, nets = result["wifi"][0], (result["wifi"][2:] or [""])[0]
         kind = {NET_OLD: "old", NET_NEW: "new"}.get(nets, "neither") if state == "ok" else "neither"
         lost = sorted(p for p, h in extra["files"].items() if result["files"].get(p) != h)
-        result.update(kind=kind, lost=lost)
+        result.update(kind=kind, lost=lost, space=space)
         cell.append(kind)
         if lost:
             cell.append("-%d files" % len(lost))
@@ -436,9 +463,12 @@ def judge(scenario, result, extra, start, layout):
             cell.append(kind)
         if result.get("again") != [THIRD, "saved"]:
             bad.append("a new save did not survive a boot: %r" % (result.get("again"),))
-    if public != "mounted" or result.get("lost"):
+    if public != "mounted" or result.get("lost") or result.get("space"):
         if (result.get("format"), result.get("public2"), result.get("usable")) != (["mounted"], ["mounted"], ["usable"]):
             bad.append("recovery's format did not make the public volume usable: %r" % (result.get("format"),))
+        elif scenario == "wifi" and result.get("free2") != extra["new"]:
+            bad.append("after recovery's format the volume has %r free clusters, a new one %r"
+                       % (result.get("free2"), extra["new"]))
     result["cell"] = " ".join(cell) + (" FAIL" if bad else "")
 
 
@@ -486,6 +516,8 @@ def table(scenario, todo, extra, chosen, cuts, results):
             failures += ["%s unit %d %s: %s" % (scenario, n, state, p) for p in result["problems"]]
         report.append(line.rstrip())
     last = results[cuts[len(todo) + 1, "not-begun"][0]]
+    if scenario == "first" and last.get("reference"):
+        failures.append("first after the last unit: %s" % last["reference"])
     report.append("  after the last unit, no cut: %s" % last["cell"])
     failures += ["%s after the last unit: %s" % (scenario, p) for p in last["problems"]]
     if scenario in ("select", "erase") and last.get("kind") != "new":
@@ -515,11 +547,13 @@ def table(scenario, todo, extra, chosen, cuts, results):
                             " once each")
         if not any(r.get("lost") and r.get("public") == ["mounted"] for r in every):
             failures.append("wifi: no cut lost a file on a mounted volume, so recovery's format is not tried there")
+        report.append("  recovery's format run and checked after %d cuts"
+                      % sum(r.get("format") == ["mounted"] for r in every))
         report.append("  free clusters of the public volume, where they differ from %s of %s without a cut:"
                       % (extra["free"][1], extra["free"][0]))
         for n, state, result in made:
             free = result.get("free")
-            if free and free != extra["free"]:
+            if free and free != ["none"] and free != extra["free"]:
                 report.append("    unit %d %s: %s of %s" % (n, state, free[1], free[0]))
     if scenario == "first":
         if {r.get("private", [""])[0] == "unmounted" for r in every} != {True, False}:
@@ -538,6 +572,7 @@ def main(argv=None):
     p.add_argument("--uf2", required=True)
     p.add_argument("--apps", required=True)
     p.add_argument("--layout", required=True)
+    p.add_argument("--screens", required=True, help="folder with the smoke check's expected screens")
     p.add_argument("--reproduce", default="nix run .#sim-powercut --", help="command that runs this again")
     p.add_argument("--report", help="folder for report.txt")
     p.add_argument("--keep", help="folder for the flash files; with --at the cut file stays there")
@@ -600,8 +635,8 @@ def main(argv=None):
     if failures:
         report += [""] + failures[:20] + ["%d failures" % len(failures)]
     spent = os.times()
-    report += ["", "run again: " + again, "total %.0f s wall, %.0f s of CPU, %d jobs"
-               % (time.monotonic() - started, sum(spent[:4]), a.jobs),
+    cpu = "" if a.sandbox else " %.0f s of CPU," % sum(spent[:4])
+    report += ["", "run again: " + again, "total %.0f s wall,%s %d jobs" % (time.monotonic() - started, cpu, a.jobs),
                "result: %s" % ("FAIL" if failures else "ok")]
     text = smoke.scrub("\n".join(report) + "\n")
     print(text if a.at is not None else "\n".join(report[-30 if failures else -4:]))

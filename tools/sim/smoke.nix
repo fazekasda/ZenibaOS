@@ -248,6 +248,8 @@ let
     "${apps}"
     "--layout"
     "${../../firmware/storage/zeniba_layout.h}"
+    "--screens"
+    "${screens}"
   ];
 in
 {

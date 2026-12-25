@@ -402,14 +402,14 @@ The emulator writes every flash erase and program to a file with `-flash-log FIL
 
 The script writes that flash file and starts a new emulator on it, so the cut badge starts cold. Before it cuts anything, it replays each whole log onto the flash file from before the run and compares the result with the flash file that the emulator saved, byte for byte. That proves the end state only. A log that leaves out an operation which changes nothing, or lists the programs of a sector in another order, passes it. The patch's own Go test covers that the log keeps the order and the operations that change nothing. The script also checks that a boot writes nothing, so that every unit of a save run belongs to the save.
 
-Each sweep checks that a cut before unit 1 leaves the flash as it was before the save, and boots one more image after the last unit, which must give the new state. Where a cut badge shows the launcher, its screen must equal the screen of a boot without a cut, before the save or after it.
+Every cut badge's screen must show more than one colour. The first format's last boot must show the smoke check's launcher screen. Each sweep checks that a cut before unit 1 leaves the flash as it was before the save, and boots one more image after the last unit, which must give the new state. Where a cut badge shows the launcher, its screen must equal the screen of a boot without a cut, before the save or after it.
 
 | Scenario | What is cut | What must hold after each cut |
 | --- | --- | --- |
 | `first` | The first format of the private partition | Launcher. A new selection save survives a boot. If the private volume is not mounted, `zeniba_recovery.format_private()` gives one. |
 | `select` | A selection save | Launcher, the old or the new selection with source `saved`, and a new save survives a boot. Each sweep must give the old and the new one at least once. |
 | `erase` | A selection save that erases a sector | As `select` |
-| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen and the private partition is unchanged. After a cut that loses one of six other files, or leaves the volume unmounted, `zeniba_recovery.format_public()` gives a volume on which a new file survives a reset. The cuts must give the old file, the new one and an unmounted volume at least once each. |
+| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen and the private partition is unchanged. After a cut that loses one of six other files, leaves the volume unmounted or takes more than one cluster, `zeniba_recovery.format_public()` gives a volume with the free space of a new one, on which a new file survives a reset. The cuts must give the old file, the new one and an unmounted volume at least once each. |
 
 The report counts the `wifi` cuts that left the old file, the new one or neither, and those that lost another file. It lists the free clusters of the public volume where they differ from a save without a cut.
 
@@ -422,11 +422,10 @@ A full sweep cuts every unit of all four scenarios in all three states, about tw
 | Scenario | Cuts in CI | What they give |
 | --- | --- | --- |
 | `first` | The first program, `half` and `torn` | Mounted, unmounted |
-| `select` | Before the first unit, the last program `half` | Old, new |
+| `select` | Before the first and before the second program, the last program `half` | Old, old, new |
 | `erase` | Before the first unit, the erase of the old block `half`, the last program `half` | Old, old, new |
 | `wifi` | Root directory 0x303000 erased and nothing programmed, in its first and in its fourth rewrite | The volume does not mount, on the old file's side and on the new one's |
-| `wifi` | The first erase of the FAT sector 0x301000, `torn` | Files lost on a mounted volume |
-| `wifi` | The first program of the data sector 0x320000, `torn` | The old file |
+| `wifi` | The first erase of the FAT sector 0x301000, `torn` | The old file, others lost on a mounted volume |
 | `wifi` | The second program of 0x303000 in its third rewrite, `half` | The new file |
 
 Each sweep in the part also boots the image after the last unit and keeps every check on every cut.
