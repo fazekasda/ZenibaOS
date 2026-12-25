@@ -9,6 +9,7 @@ pub mod dict;
 mod fault;
 pub mod heap;
 pub mod names;
+pub mod opcode;
 pub mod string;
 mod value;
 

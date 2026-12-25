@@ -65,12 +65,15 @@ impl Names {
     /// not UTF-8.
     ///
     /// `NoSpace` changes nothing. Growing the table is one step that takes time
-    /// in proportion to the number of names.
+    /// in proportion to the number of names. A call during a collection is
+    /// [`Fault::Corrupt`]: the sweep may be about to free a name that a
+    /// look-up would return.
     pub fn intern(
         &mut self,
         heap: &mut Heap<'_>,
         text: &[u8],
     ) -> Result<Result<Value, NotUtf8>, Fault> {
+        heap.check_idle()?;
         if let Some(name) = find_static(text) {
             return Ok(Ok(name));
         }
@@ -84,13 +87,43 @@ impl Names {
 
         // Everything is allocated before the table changes.
         let name = string::alloc_text(heap, Kind::Str, text)?;
-        heap.set_flags(name, INTERNED)?;
+        self.add(heap, name, hash)?;
+        Ok(Ok(name))
+    }
+
+    /// As [`Self::intern`] for a `str` that already lies in the arena, such as
+    /// a name that a program computed. If there is no name with this text yet,
+    /// the block itself becomes the name. Any other value is
+    /// [`Fault::Corrupt`].
+    pub fn intern_value(
+        &mut self,
+        heap: &mut Heap<'_>,
+        value: Value,
+    ) -> Result<Result<Value, NotUtf8>, Fault> {
+        heap.check_idle()?;
+        let text = string::str_bytes(heap, value)?;
+        if let Some(name) = find_static(text) {
+            return Ok(Ok(name));
+        }
+        if core::str::from_utf8(text).is_err() {
+            return Ok(Err(NotUtf8));
+        }
+        let hash = hash_bytes(text);
+        if let Some(name) = self.find(heap, text, hash)? {
+            return Ok(Ok(name));
+        }
+        self.add(heap, value, hash)?;
+        Ok(Ok(value))
+    }
+
+    /// Puts a `str` block whose text is in no name into the table.
+    fn add(&mut self, heap: &mut Heap<'_>, name: Value, hash: u32) -> Result<(), Fault> {
         let slots = slot_count(heap, self.table)?;
         if (self.filled as usize + 1) * 4 > slots * 3 {
             self.rebuild(heap)?;
         }
-        self.insert(heap, name, hash)?;
-        Ok(Ok(name))
+        heap.set_flags(name, INTERNED)?;
+        self.insert(heap, name, hash)
     }
 
     /// Gives the table itself to a collection, after `gc_start`.

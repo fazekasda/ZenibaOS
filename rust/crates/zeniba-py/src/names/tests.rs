@@ -107,3 +107,43 @@ fn a_full_arena_leaves_the_table_as_it_was() {
         assert_eq!(names.intern(&mut heap, text), Ok(Ok(*value)));
     }
 }
+
+#[test]
+fn only_micropythons_numbers_are_names_of_a_mpy_file() {
+    assert_eq!(mpy_name(0), None);
+    assert_eq!(mpy_name(1), Some(EMPTY));
+    assert_eq!(mpy_name(MPY_NAME_MAX), Some(ZIP));
+    assert_eq!(mpy_name(MPY_NAME_MAX + 1), None);
+}
+
+#[test]
+fn a_str_in_the_arena_becomes_the_name() {
+    let mut words = std::vec![0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let mut names = Names::new();
+    let append = string::new_str(&mut heap, b"append").unwrap().unwrap();
+    assert_eq!(names.intern_value(&mut heap, append), Ok(Ok(APPEND)));
+    assert_eq!(names.intern_value(&mut heap, APPEND), Ok(Ok(APPEND)));
+    let first = string::new_str(&mut heap, b"spam").unwrap().unwrap();
+    assert_eq!(names.intern_value(&mut heap, first), Ok(Ok(first)));
+    assert_eq!(heap.flags(first), Ok(string::INTERNED));
+    assert_eq!(names.intern_value(&mut heap, first), Ok(Ok(first)));
+    assert_eq!(names.intern(&mut heap, b"spam"), Ok(Ok(first)));
+    let second = string::new_str(&mut heap, b"spam").unwrap().unwrap();
+    assert_eq!(names.intern_value(&mut heap, second), Ok(Ok(first)));
+    let bytes = string::new_bytes(&mut heap, b"spam").unwrap();
+    assert_eq!(names.intern_value(&mut heap, bytes), Err(Fault::Corrupt));
+    assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn no_look_up_while_a_collection_runs() {
+    let mut words = std::vec![0; 2048];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let mut names = Names::new();
+    let spam = names.intern(&mut heap, b"spam").unwrap().unwrap();
+    heap.gc_start().unwrap();
+    assert_eq!(names.intern(&mut heap, b"spam"), Err(Fault::Corrupt));
+    assert_eq!(names.intern(&mut heap, b"append"), Err(Fault::Corrupt));
+    assert_eq!(names.intern_value(&mut heap, spam), Err(Fault::Corrupt));
+}

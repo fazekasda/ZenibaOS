@@ -106,7 +106,8 @@ impl Heap<'_> {
         }
     }
 
-    pub(super) fn check_idle(&self) -> Result<(), Fault> {
+    /// [`Fault::Corrupt`] while a collection runs.
+    pub(crate) fn check_idle(&self) -> Result<(), Fault> {
         match self.gc.phase {
             Phase::Idle => Ok(()),
             _ => Err(Fault::Corrupt),

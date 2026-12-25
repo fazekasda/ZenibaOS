@@ -71,6 +71,8 @@ A step returns `Result<_, Fault>`. `Fault` is `NoSpace`, or `Raise` with the exc
 
 A name is a static name (an immediate) or a block of kind `STR` with the flag "interned". Interning looks in the static table first and then in the arena's table, so equal names are always the same `Value`, and comparing names is one comparison. Text that is not UTF-8 is refused.
 
+Names whose hashes are equal make loading quadratic in their number, which the arena limits.
+
 The static names are declared once, in `names/mod.rs`, and are found by binary search in an order made at compile time. The first ones have MicroPython's numbers, because `.mpy` files refer to them by number, and a compile-time check guards their number and order. Our own names follow them.
 
 The arena's table is a raw block, so the collector does not trace it. At `Marked` the owner calls `Names::sweep_step` until it is done, which drops the names that nothing refers to. Growing the table is one step, in proportion to the number of names.
@@ -93,3 +95,58 @@ Python dictionaries, module globals, instances and keyword arguments share one s
 **Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Numbers of other types and tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs.
 
 **Iteration** is by position in the entries. A change between two calls can make it skip or repeat keys, as in MicroPython, but it cannot fail. It ends, unless the program keeps adding keys until memory runs out.
+
+## Programs
+
+Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` block of the arena. The compiler writes the same format into such a block, so there is one loader, and stock MicroPython can check what our compiler makes. A file with native code is refused. The loader checks an image completely and once: every length and offset, every opcode, every table index and local number, that each jump and handler leads to the start of an instruction of the same function, and that no function can run off its end. It does not prove the depth of the operand stack or of the handler stack, so the VM checks both as it runs. It works in steps and does not recurse. After it, the dispatch loop still uses checked reads, but a failed one is `Corrupt`.
+
+A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
+
+## Frames
+
+The frame table holds one small record for each active call, and the value stack holds everything a frame refers to. There are two kinds of frame.
+
+- A **Python frame**: the function, the instruction offset, and a region of the value stack. The region has the `n_state` slots of the prelude, with locals and operands where MicroPython has them, followed by three slots for each exception handler (target, operand depth, saved exception).
+- A **native frame**: an operation of ours that calls Python, waits, or takes many steps. It has a number for the operation, a small step counter and a region with as many slots as the operation asks for. All its state is in there.
+
+A popped or finished slot is set to `NULL`, so the collector can take the whole stack up to its top as roots.
+
+The depth of calls ends at the size of the frame table or of the value stack, whichever is reached first. Both raise `RuntimeError("maximum recursion depth exceeded")`.
+
+## One step
+
+An instruction and a step of a native frame have the same form. They get an optional **resume** value: nothing the first time, then the outcome of the call or wait they asked for. They end in one of these ways:
+
+| Outcome | Meaning |
+| --- | --- |
+| `Next(value)` | Finished. A Python frame pushes the value, a native frame returns it to the frame below |
+| `Exhausted(value)` | An iterator has ended. For Python code this is `StopIteration(value)`, but no exception object is made unless somebody catches it |
+| `Call(function, arguments)` | Call this and give me the outcome as resume |
+| `Wait(operation)` | Pause the process until the host delivers a result for this operation |
+| `More` | Not finished, step me again. Used by long work |
+| `Fault` | `NoSpace` repeats the same step after a collection with the same resume value. `Raise` unwinds. `Corrupt` ends the process |
+
+So a step that asks for a call must be able to run again. An instruction that needs the outcome of a call, such as `FOR_ITER` over a generator, keeps its instruction offset and is executed again with the resume value. An ordinary call has a shorter way: the offset already points behind it, and the outcome is pushed.
+
+**Unwinding.** `Raise` looks for a handler from the top frame down. A Python frame has its handlers in its region. A native frame is dropped, unless its operation says that it wants to see exceptions. `with`, `hasattr`, `next` with a default value and `for` are such cases. Then it gets the exception as resume.
+
+**Generators.** A generator block has room for the frame record and the region of its function. Resuming copies them to the top of the stack, and `yield` copies them back.
+
+**Calls from Rust.** `Vm::interrupt(function, arguments)` puts a frame with a mark on top of a paused process. When it returns, the frame below is as before, still waiting or in the middle of its code. A result that arrives in between is kept in the waiting frame.
+
+## Running
+
+```text
+Vm::run(fuel) -> Spent | Waiting(operation) | Finished | Failed | Corrupt
+Vm::deliver(operation, result)
+Vm::interrupt(function, arguments)
+Vm::raise(exception)
+```
+
+`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
+
+## Built-in types and functions
+
+They are `static` tables: a type has its name, its base type, a table of methods and attributes, and optional functions for operators, item access, iteration, printing, hashing. A static object is an immediate value with an index into these tables, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made.
+
+A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.
