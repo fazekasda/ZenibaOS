@@ -510,15 +510,21 @@ has not been tried.
   unplug for Linux. Attach again once `the badge is ready` shows. Nothing does
   that by itself.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
-  the badge again. The badge does not restart. The next attach can follow.
+  the badge again. The badge does not restart. An attach is refused until `the
+  badge is ready` shows again.
 - **Disk mode.** Ask for it over the serial port with
   `zeniba_disk.request()` (see [USB disk mode](../../docs/usb-disk.md)), attach
   again, and eject the drive to go back. Raise the drive's SCSI timeout on a
   slow computer: `echo 300 > /sys/block/sdX/device/timeout`.
 - **Serial number.** The emulated chip's ID is `eeeeeeeeeeee2350` (patch 0017).
   `machine.unique_id()` and the USB serial number both show it. A real badge
-  has 16 random hex digits, so a script that asks for this number cannot reach
-  a real badge.
+  has 16 random hex digits.
+- **It looks like a badge.** Only the serial number differs. The product name
+  and the IDs `2e8a:1101` are those of a real badge. On a system where it is
+  attached, `mpremote connect auto`, or `tools/hwbench` without a serial number,
+  can take the emulated badge for a real one and record its results as hardware
+  results. Name the port by its serial number: the path under
+  `/dev/serial/by-id/`, or `mpremote connect id:eeeeeeeeeeee2350`.
 - **First attach.** The server enumerates the badge before it offers it,
   because the first control transfer takes seconds in the emulator and Linux
   ends one after 5 s.

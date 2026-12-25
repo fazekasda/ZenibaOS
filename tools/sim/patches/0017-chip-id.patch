@@ -3,7 +3,7 @@ From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Fri, 25 Dec 2026 02:22:53 +0100
 Subject: [PATCH 17/17] rp2350: answer CHIP_INFO with the chip's OTP ID
 
-The stub returned the SYSINFO revision as the device ID, so every emulated chip had the same unique ID, 0000000030004927. It now returns rows 0 to 3 as the boot ROM does, seeded with EEEEEEEEEEEE2350, which no tool can take for a real badge.
+The stub returned the SYSINFO revision as the device ID, so every emulated chip had the same unique ID, 0000000030004927. It now returns rows 0 to 3 as the boot ROM does, seeded so that it reads eeeeeeeeeeee2350, which no tool can take for a real badge.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
@@ -53,14 +53,14 @@ index 282a6aa..a94bb76 100644
  
  	if got := call(sysInfoCPUInfo, 2); got != 2 || c.Read32(out+4) != 0x0100 {
 diff --git a/internal/rp2350/otp.go b/internal/rp2350/otp.go
-index e531257..a58c72f 100644
+index e531257..7897fef 100644
 --- a/internal/rp2350/otp.go
 +++ b/internal/rp2350/otp.go
 @@ -178,6 +178,19 @@ type otpBlock struct {
  	block *regBlock
  }
  
-+// emulatedChipID reads "EEEEEEEEEEEE2350" in machine.unique_id() and in USB.
++// emulatedChipID reads "eeeeeeeeeeee2350" in machine.unique_id() and in USB.
 +const emulatedChipID = 0xEEEE_EEEE_EEEE_2350
 +
 +// chipID is the 64-bit ID of rows 0-3, lowest half-row first. A board file or

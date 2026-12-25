@@ -19,7 +19,8 @@ Linux client imports the device with `usbip attach`:
 The server listens on 127.0.0.1 only. It serves one device to one client at a
 time. It follows Documentation/usb/usbip_protocol.rst of Linux 6.18 and
 drivers/usb/usbip. Nothing is dropped: it stops reading the badge while the
-client does not read, which stops the emulator.
+client does not read, which stops the emulator. It also stops reading a client
+that does not take its replies.
 
 To use it:
 
@@ -70,10 +71,15 @@ _CHUNK = 1 << 16
 _PENDING_CLIENTS = 8  # connections that have not imported yet
 _REQUEST_S = 10  # to send a request
 _CLOSING_S = 5  # to take the last bytes
+_RETRIES = 2  # of a failed enumeration, each after a bus reset
 
 
 class ProtocolError(Exception):
     pass
+
+
+class _Gone(Exception):
+    """The badge left during the enumeration."""
 
 
 class _Stream:
@@ -197,7 +203,9 @@ class UsbIp:
         self._enumeration = None
         self._enum_id = None
         self._enum_start = 0.0
+        self._retries = 0
         self.longest_enumeration = 0.0
+        self.failed = False  # the server's thread ended on an error
         self._thread = threading.Thread(target=self._run, name="usbip", daemon=True)
 
     def started(self):
@@ -239,6 +247,7 @@ class UsbIp:
         try:
             self._loop()
         except Exception:
+            self.failed = True
             traceback.print_exc()
             self._report("usbip: the server is gone")
         finally:
@@ -266,7 +275,10 @@ class UsbIp:
             self._watch(emulator, (0 if full else read) | (write if emulator.out else 0))
             behind = len(emulator.out) >= _HIGH
             for c in self._clients:
-                wanted = 0 if behind and c.imported and not c.closing else read
+                # Every PDU can make a reply, so a client that does not take
+                # them is not read either.
+                held = c.imported and not c.closing and (behind or len(c.out) >= _HIGH)
+                wanted = 0 if held else read
                 self._watch(c, wanted | (write if c.out else 0))
             deadlines = [c.deadline for c in self._clients if c.deadline is not None]
             timeout = max(0, min(deadlines) - time.monotonic()) if deadlines else None
@@ -351,10 +363,15 @@ class UsbIp:
         c, self._active = self._active, None
         self._report("usbip: the client left; longest control transfer %.3f s" % c.longest)
         if self._conn is not None:
+            self._retries = 0
             # Ends every open transfer of it, and gives the next client a
             # device like a new one.
-            self._to_emulator(struct.pack("<cB", b"R", self._conn))
-            self._enumerate()
+            self._reset()
+
+    def _reset(self):
+        """A bus reset and, after it, the enumeration again."""
+        self._to_emulator(struct.pack("<cB", b"R", self._conn))
+        self._enumerate()
 
     # ---- the emulator ----
 
@@ -381,6 +398,7 @@ class UsbIp:
             if kind == b"A":
                 self._conn = conn
                 self._device = None
+                self._retries = 0
                 self._enumerate()
             elif kind == b"X":
                 self._gone()
@@ -465,9 +483,17 @@ class UsbIp:
             self._report("usbip: the badge is ready: %s %s, serial %s, bus id %s; longest control transfer %.3f s"
                          % (d.manufacturer, d.name, d.serial, BUSID, self.longest_enumeration))
             return
+        except _Gone:
+            self._enumeration = None  # its 'X' follows
+            return
         except ProtocolError as e:
             self._enumeration = None
-            self._report("usbip: cannot enumerate the badge (%s); it is not offered until it restarts" % e)
+            again = self._retries < _RETRIES
+            self._report("usbip: cannot enumerate the badge (%s); %s" % (
+                e, "trying again after a bus reset" if again else "it is not offered until it restarts"))
+            if again:
+                self._retries += 1
+                self._reset()
             return
         self._enum_start = time.monotonic()
         self._enum_id = self._submit(setup[0] & 0x80, 0, 64, length, setup)
@@ -475,6 +501,8 @@ class UsbIp:
     def _steps(self):
         def control(request_type, request, value, index, length):
             status, data = yield struct.pack("<BBHHH", request_type, request, value, index, length), length
+            if status == _GONE:
+                raise _Gone
             if status != _OK:
                 raise ProtocolError("request %#x of value %#x failed with %d" % (request, value, status))
             return data

@@ -497,11 +497,11 @@ def usb_port(a, folder, out, errors):
         raise SimError("--usbip: cannot listen on %s:%d: %s" % (usbip.ADDRESS, a.usbip, e)) from None
     option = "" if usb.port == 3240 else " --tcp-port %d" % usb.port
     out.say("%s: USB over IP: %s:%d, bus id %s. No pseudo-terminal." % (PROGRAM, usb.address, usb.port, usbip.BUSID))
-    out.say("%s: once \"the badge is ready\" shows, attach it as root in Linux: usbip%s attach -r %s -b %s"
-            % (PROGRAM, option, usb.address, usbip.BUSID))
+    out.say("%s: once \"usbip: the badge is ready\" shows, attach it as root in a Linux virtual machine with"
+            " QEMU's user network: usbip%s attach -r 10.0.2.2 -b %s" % (PROGRAM, option, usbip.BUSID))
+    out.say("%s: attach again after each restart of the badge. Attaching it on your own desktop is untried;"
+            " see \"USB over IP\" in tools/sim/README.md." % PROGRAM)
     out.say("%s: this console shows only the UART: what the badge prints goes to its USB serial port" % PROGRAM)
-    out.say("%s: a QEMU virtual machine with user networking reaches it as 10.0.2.2. Attach again after each"
-            " restart of the badge." % PROGRAM)
     return usb
 
 
@@ -550,6 +550,9 @@ def run(a, folder):
                         emulator.process.wait()
                     emulator.output.close()
                     shown.close()
+        failed = getattr(usb, "failed", False)  # of usbip.py: the emulator then saw only a closed socket
+        if failed:
+            errors.say("%s: the USB/IP server failed, see above; that ended the badge" % PROGRAM)
         if code:
             errors.say("%s: the emulator ended with code %d: %s" % (PROGRAM, code, EXITS.get(code, "error")))
         else:
@@ -559,7 +562,7 @@ def run(a, folder):
         errors.close(stopping)
         for s, handler in previous.items():
             signal.signal(s, handler)
-    return 1 if code else 0
+    return 1 if code or failed else 0
 
 
 def parser():

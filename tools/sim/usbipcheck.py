@@ -11,6 +11,7 @@
 # prints on USB, so the launcher is known by its screen (screen.png).
 # The output is report.txt, text only.
 
+import datetime
 import hashlib
 import importlib
 import os
@@ -37,6 +38,27 @@ report = ["tufty2350-sim-usbip"]
 work = tempfile.mkdtemp(prefix="usbip-")
 console_path = os.path.join(work, "console.log")
 started = time.monotonic()
+
+
+def seconds(n):
+    """A limit for the test driver, which deprecates bare numbers."""
+    return datetime.timedelta(seconds=n)
+
+
+def drive_commands():
+    """(count, longest seconds, its name) of the SCSI commands in the guest's trace."""
+    trace = guest.succeed("cat /sys/kernel/tracing/trace", timeout=seconds(300))
+    line = r"(\d+\.\d+): scsi_dispatch_cmd_(start|done): host_no=(\d+) .*?cmnd=\((\w+)"
+    begun, count, longest, name = {}, 0, 0.0, "none"
+    for when, kind, host, command in re.findall(line, trace):
+        if kind == "start":
+            begun[host] = float(when)
+        elif host in begun:  # usb-storage takes one command at a time
+            took = float(when) - begun.pop(host)
+            count += 1
+            if took > longest:
+                longest, name = took, command
+    return count, longest, name
 
 
 def say(line):
@@ -82,12 +104,12 @@ def wait_screen(name, shown=True, limit=900):
 
 
 def attach():
-    guest.succeed("usbip --tcp-port %s attach -r %s -b %s" % (port, HOST, BUSID), timeout=300)
+    guest.succeed("usbip --tcp-port %s attach -r %s -b %s" % (port, HOST, BUSID), timeout=seconds(300))
 
 
 def serial_port():
     """Waits for the serial port and returns its stable name."""
-    guest.wait_until_succeeds("test -c " + BY_ID, timeout=600)
+    guest.wait_until_succeeds("test -c " + BY_ID, timeout=seconds(600))
     name = guest.succeed("ls " + BY_ID).strip()
     assert guest.succeed("readlink -f " + name).strip().startswith("/dev/ttyACM"), name
     return name
@@ -97,13 +119,13 @@ def python(name, code, options="", resume=False):
     """Runs code on the badge with mpremote; resume keeps the Python state."""
     mode = "resume " if resume else ""
     command = "timeout 600 mpremote connect %s %sexec %s'%s'" % (name, mode, options, code)
-    return guest.succeed(command, timeout=660)
+    return guest.succeed(command, timeout=seconds(660))
 
 
 def drive():
     """Waits for the badge's disk and returns it. It is the only USB disk."""
     found = "lsblk -dnpo NAME,TRAN | awk '$2 == \"usb\" { print $1 }'"
-    guest.wait_until_succeeds("test -n \"$(%s)\"" % found, timeout=600)
+    guest.wait_until_succeeds("test -n \"$(%s)\"" % found, timeout=seconds(600))
     return guest.succeed(found).strip()
 
 
@@ -113,8 +135,8 @@ def sectors(disk):
 
 def unplugged():
     """Waits until Linux has removed the device."""
-    guest.wait_until_succeeds("! ls " + BY_ID, timeout=600)
-    guest.wait_until_succeeds("! lsblk -dno TRAN | grep -q usb", timeout=600)
+    guest.wait_until_succeeds("! ls " + BY_ID, timeout=seconds(600))
+    guest.wait_until_succeeds("! lsblk -dno TRAN | grep -q usb", timeout=seconds(600))
 
 
 def files(root):
@@ -130,7 +152,7 @@ def files(root):
 
 def guest_files(root):
     """The same of a folder in the guest."""
-    out = guest.succeed("cd %s && find . -type f -exec sha256sum {} +" % root, timeout=600)
+    out = guest.succeed("cd %s && find . -type f -exec sha256sum {} +" % root, timeout=seconds(600))
     return {line.split("  ", 1)[1].removeprefix("./"): line.split()[0] for line in out.splitlines()}
 
 
@@ -154,6 +176,9 @@ try:
         say("the screen shows the launcher")
         guest.wait_for_unit("multi-user.target")
         say("the virtual machine is up, Linux " + guest.succeed("uname -r").strip())
+        # Every SCSI command with its times, to know how close the drive comes
+        # to Linux's limit of 30 s.
+        guest.succeed("cd /sys/kernel/tracing && echo 8192 > buffer_size_kb && echo 1 > events/scsi/enable")
 
     with subtest("attach: the serial port and Python at the prompt"):
         attach()
@@ -162,7 +187,7 @@ try:
         out = python(tty, "print(6 * 7)")
         assert out.strip() == "42", out
         unique = python(tty, "import machine; print(machine.unique_id().hex())").strip()
-        assert unique == SERIAL.lower(), unique
+        assert unique == SERIAL, unique
         assert guest.succeed("cat /sys/bus/usb/devices/*-*/serial").split().count(SERIAL) == 1
         say("Python answers over it; machine.unique_id() is " + unique)
 
@@ -180,7 +205,7 @@ try:
         # exit code says nothing. The unplug below shows that the request worked.
         guest.execute(
             "timeout 600 mpremote connect %s exec --no-follow 'import zeniba_disk; zeniba_disk.request()'" % tty,
-            timeout=660,
+            timeout=seconds(660),
         )
         wait_console(GONE)
         unplugged()
@@ -189,22 +214,21 @@ try:
         attach()
         disk = drive()
         guest.wait_until_succeeds(
-            "test $(cat /sys/block/%s/size) = %d" % (os.path.basename(disk), BLOCKS * BLOCK // 512), timeout=600
+            "test $(cat /sys/block/%s/size) = %d" % (os.path.basename(disk), BLOCKS * BLOCK // 512), timeout=seconds(600)
         )
-        guest.succeed("echo 300 > /sys/block/%s/device/timeout" % os.path.basename(disk))
         assert int(guest.succeed("blockdev --getss " + disk)) == BLOCK
         assert int(guest.succeed("blockdev --getsize64 " + disk)) == BLOCKS * BLOCK
-        kind = guest.succeed("blkid -p -o value -s TYPE " + disk, timeout=600).strip()
+        kind = guest.succeed("blkid -p -o value -s TYPE " + disk, timeout=seconds(600)).strip()
         assert kind == "vfat", kind
         say("the drive %s has %d blocks of %d bytes and a %s file system" % (disk, BLOCKS, BLOCK, kind))
-        guest.succeed("mkdir -p /mnt/badge && mount -o ro %s /mnt/badge" % disk, timeout=600)
+        guest.succeed("mkdir -p /mnt/badge && mount -o ro %s /mnt/badge" % disk, timeout=seconds(600))
         want, got = files(APPS), guest_files("/mnt/badge/apps")
         assert want and want == got, (want, got)
-        guest.succeed("umount /mnt/badge", timeout=600)
+        guest.succeed("umount /mnt/badge", timeout=seconds(600))
         say("a read-only mount shows the %d files of the flash image's apps" % len(want))
 
     with subtest("eject goes back to the launcher"):
-        guest.succeed("eject " + disk, timeout=600)
+        guest.succeed("eject " + disk, timeout=seconds(600))
         wait_console(GONE, 2)
         unplugged()
         wait_screen("launcher")
@@ -219,7 +243,7 @@ try:
     with subtest("detach and attach again without a restart"):
         # A global of the badge's Python, which a restart would lose.
         python(tty, "kept = 1234", resume=True)
-        guest.succeed("usbip detach -p 0", timeout=300)
+        guest.succeed("usbip detach -p 0", timeout=seconds(300))
         unplugged()
         wait_console(READY, 4)
         attach()
@@ -227,9 +251,18 @@ try:
         out = python(tty, "print(kept)", resume=True)
         assert out.strip() == "1234", "the badge restarted: " + out
         say("detached and attached again; the badge did not restart")
-        guest.succeed("usbip detach -p 0", timeout=300)
+        guest.succeed("usbip detach -p 0", timeout=seconds(300))
         unplugged()
         wait_console(READY, 5)
+
+    with subtest("the guest's kernel saw no trouble"):
+        count, longest, name = drive_commands()
+        assert count, "no SCSI command in the trace"
+        say("longest of %d drive commands: %.3f s (%s)" % (count, longest, name))
+        for pattern in ("reset full-speed USB device", "device descriptor read", "error -110", "timing out command"):
+            n = int(guest.succeed("dmesg | grep -c '%s' || true" % pattern))
+            report.append("lines of the guest's kernel log with '%s': %d" % (pattern, n))
+            assert n == 0, guest.succeed("dmesg | grep -B5 '%s'" % pattern)
 
     with subtest("stop"):
         badge.send_signal(signal.SIGINT)
@@ -254,10 +287,6 @@ finally:
         values = [float(v) for v in re.findall(pattern, text)]
         if values:
             report.append("longest control transfer %s: %.3f s" % (kind, max(values)))
-    if passed:
-        for pattern in ("reset full-speed USB device", "device descriptor read", "error -110", "timing out command"):
-            n = int(guest.succeed("dmesg | grep -c '%s' || true" % pattern))
-            report.append("lines of the guest's kernel log with '%s': %d" % (pattern, n))
     report.append("result: %s" % ("ok" if passed else "FAIL"))
     with open(os.path.join(driver.out_dir, "report.txt"), "w") as f:
         f.write("\n".join(report) + "\n")

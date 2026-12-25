@@ -480,6 +480,76 @@ class UsbIpTest(unittest.TestCase):
         self.emu.enumerate()
         self.ready()
         self.assertEqual(len(self.devices()), 1)
+        self.assertEqual([line for line in self.lines if "enumerate" in line], [])
+
+    def fail_enumeration(self):
+        """The first request of an enumeration stalls."""
+        self.emu.complete(self.emu.submit()["id"], 1)
+
+    def test_a_failed_enumeration_is_tried_again(self):
+        self.emu.conn = 1
+        self.emu.send(b"A\x01")
+        for _ in range(usbip._RETRIES):
+            self.fail_enumeration()
+            self.assertEqual(self.emu.receive()[:2], ("R", 1))
+        self.emu.enumerate(attach=False)
+        self.ready()
+        self.assertEqual(len(self.devices()), 1)
+
+    def test_a_failed_enumeration_is_given_up(self):
+        self.emu.conn = 1
+        self.emu.send(b"A\x01")
+        for _ in range(usbip._RETRIES):
+            self.fail_enumeration()
+            self.assertEqual(self.emu.receive()[0], "R")
+        self.fail_enumeration()
+        self.wait("end of the tries", lambda: any("not offered" in line for line in self.lines))
+        self.emu.sock.settimeout(0.5)
+        with self.assertRaises(TimeoutError):
+            self.emu.receive()
+        self.emu.sock.settimeout(20)
+        self.assertEqual(self.devices(), [])
+        # A badge that restarts gets all its tries again.
+        self.emu.detach()
+        self.emu.conn += 1
+        self.emu.send(b"A" + bytes((self.emu.conn,)))
+        self.fail_enumeration()
+        self.assertEqual(self.emu.receive()[0], "R")
+        self.emu.enumerate(attach=False)
+        self.ready()
+
+    def test_replies_that_are_not_taken_are_bounded(self):
+        high = mock.patch.object(usbip, "_HIGH", 1 << 16)
+        high.start()
+        self.addCleanup(high.stop)
+        c = self.imported(rcvbuf=4096)
+        self.usb._active.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
+        n = 100_000
+        data = b"".join(c.pdu(2, seq, 0, 0, struct.pack(">I24x", n + seq)) for seq in range(1, n + 1))
+        sender = threading.Thread(target=c.sock.sendall, args=(data,))
+        sender.start()
+        time.sleep(1.5)
+        self.assertTrue(sender.is_alive(), "the server took all of it")
+        self.assertLess(len(self.usb._active.out), usbip._HIGH + 2 * usbip._CHUNK)
+        for seq in range(1, n + 1):
+            self.assertEqual(c.ret()[:2], (4, seq))
+        sender.join()
+
+    def test_a_client_that_writes_and_reads_in_turn(self):
+        high = mock.patch.object(usbip, "_HIGH", 1 << 10)
+        high.start()
+        self.addCleanup(high.stop)
+        c = self.imported()
+        for _ in range(100):
+            seqs = [c.unlink(10**6) for _ in range(200)]
+            self.assertEqual([c.ret()[1] for _ in seqs], seqs)
+
+    def test_finished_transfers_do_not_count(self):
+        c = self.imported()
+        for _ in range(usbip.MAX_BYTES // usbip.MAX_LENGTH + 2):
+            seq = c.submit(3, True, usbip.MAX_LENGTH)
+            self.emu.complete(self.emu.submit()["id"], 0, b"x")
+            self.assertEqual(c.ret(True), (3, seq, 0, 1, b"x"))
 
     def test_client_gone_with_open_transfers(self):
         c = self.imported()
@@ -608,6 +678,12 @@ class UsbIpTest(unittest.TestCase):
         self.assertTrue(c.closed())
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", self.usb.port), 5).close()
+        self.assertFalse(self.usb.failed)
+
+    def test_an_unknown_message_is_a_failure(self):
+        self.emu.send(b"Z\x01")
+        self.usb._thread.join(10)
+        self.assertTrue(self.usb.failed)
 
     def test_close_ends_the_server(self):
         self.imported()

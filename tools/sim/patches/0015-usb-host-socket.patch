@@ -10,10 +10,10 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
  cmd/rp2350sim/main.go               |  58 ++-
  cmd/rp2350sim/usb_host_cli_test.go  | 116 +++++
  internal/devices/usbhost.go         | 429 +++++++++++++++++
- internal/devices/usbhost_fw_test.go | 236 ++++++++++
- internal/devices/usbhost_test.go    | 688 ++++++++++++++++++++++++++++
+ internal/devices/usbhost_fw_test.go | 236 +++++++++
+ internal/devices/usbhost_test.go    | 723 ++++++++++++++++++++++++++++
  internal/devices/usbserial.go       |  59 ++-
- 6 files changed, 1559 insertions(+), 27 deletions(-)
+ 6 files changed, 1594 insertions(+), 27 deletions(-)
  create mode 100644 cmd/rp2350sim/usb_host_cli_test.go
  create mode 100644 internal/devices/usbhost.go
  create mode 100644 internal/devices/usbhost_fw_test.go
@@ -953,10 +953,10 @@ index 0000000..c1a81d2
 +}
 diff --git a/internal/devices/usbhost_test.go b/internal/devices/usbhost_test.go
 new file mode 100644
-index 0000000..c0a4e7d
+index 0000000..05caf57
 --- /dev/null
 +++ b/internal/devices/usbhost_test.go
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,723 @@
 +package devices
 +
 +import (
@@ -967,6 +967,7 @@ index 0000000..c0a4e7d
 +	"net"
 +	"os"
 +	"os/exec"
++	"runtime"
 +	"slices"
 +	"strings"
 +	"sync/atomic"
@@ -1644,6 +1645,40 @@ index 0000000..c0a4e7d
 +	}
 +	u.cancel(first)
 +	u.expect(first, usbUnlinked, nil)
++}
++
++// Close ends a reader that waits to hand over a message that nobody takes.
++func TestUSBHostCloseEndsAWaitingReader(t *testing.T) {
++	readers := func() int {
++		buf := make([]byte, 1<<20)
++		return strings.Count(string(buf[:runtime.Stack(buf, true)]), "(*USBHost).read(")
++	}
++	before := readers()
++	f := newUSBFirmware(false)
++	conn, host := net.Pipe()
++	defer host.Close()
++	h := NewUSBHost(conn, f.c.USBController(), slog.Default())
++	reset := usbHostMessage('R', 1, 0)
++	go func() {
++		for i := 0; i < 1000; i++ {
++			if _, err := host.Write(append([]byte{byte(len(reset)), 0, 0, 0}, reset...)); err != nil {
++				return
++			}
++		}
++	}()
++	for deadline := time.Now().Add(10 * time.Second); len(h.in) < cap(h.in); {
++		if time.Now().After(deadline) {
++			t.Fatal("the reader did not fill its channel")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	h.Close()
++	for deadline := time.Now().Add(10 * time.Second); readers() > before; {
++		if time.Now().After(deadline) {
++			t.Fatal("the reader goroutine is still there after Close")
++		}
++		time.Sleep(time.Millisecond)
++	}
 +}
 diff --git a/internal/devices/usbserial.go b/internal/devices/usbserial.go
 index dd2bda3..1d2a81e 100644
