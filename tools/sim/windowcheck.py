@@ -181,7 +181,7 @@ def emulate(a, work, desktop, screens, say):
             if found is not None and any(smoke.difference(f, found) is None for f in smoke.variants(screens, name)):
                 break
             if time.monotonic() - start > LIMIT:
-                check(found is not None, "no window with the badge's picture")
+                check(found is not None, "no window, or no sharp picture in it (a dark screen shows a text)")
                 count, box = smoke.difference(screens[name], found)
                 raise Failure("the window does not show %s, %d pixels differ\n%s"
                               % (name, count, smoke.text_view(screens[name], found, box)))

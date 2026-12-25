@@ -125,7 +125,7 @@ def open_window(pygame, size):
         screen = pygame.display.set_mode(size, pygame.RESIZABLE)
         got = screen.get_size()
         if got[0] < size[0] or got[1] < size[1]:
-            screen = pygame.display.set_mode([-(-want * want // have) for want, have in zip(size, got)],
+            screen = pygame.display.set_mode([max(want, -(-want * want // have)) for want, have in zip(size, got)],
                                              pygame.RESIZABLE)
     return screen
 

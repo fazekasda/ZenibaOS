@@ -126,8 +126,15 @@ class Drawing(unittest.TestCase):
         self.assertEqual(opened((960, 743)), [(960, 742)])
         # SDL took the scale 1.5 of another monitor.
         self.assertEqual(opened((640, 495), (960, 742)), [(960, 742), (1440, 1113)])
-        # A desktop that decides the size itself is asked only once more.
-        self.assertEqual(len(opened((500, 400), (500, 400))), 2)
+        # A desktop that decides the size itself is asked only once more, and
+        # never for less than at first.
+        self.assertEqual(opened((1000, 700), (1000, 700)), [(960, 742), (960, 787)])
+        self.assertEqual(opened((500, 1400), (500, 1400)), [(960, 742), (1844, 742)])
+
+    def test_the_window_is_opened_that_way(self):
+        with mock.patch.object(window, "open_window") as open_window:
+            window.Window(pygame, "a title")
+        open_window.assert_called_once()
 
     def test_a_dark_screen_says_why(self):
         dark, lit = (320, 240, 0, bytes(153600)), (320, 240, 255, bytes(153600))
