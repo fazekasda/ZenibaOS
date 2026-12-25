@@ -123,7 +123,8 @@ def script(run, screens, keep, fault=None):
         s.screen("unmounted")
         walk(s, run)
         if fault == "third-press":
-            for button in "abbb":
+            # The cancel leaves the menu at its first row.
+            for button in ("down", "down", "a", "b", "b", "b"):
                 s.button(button)
                 s.add("wait", "3s")  # the format is in the last one
         stop_shell(s)

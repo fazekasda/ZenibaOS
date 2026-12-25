@@ -217,8 +217,9 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-smoke-v1-candidate
 cat result/report.txt   # wall and virtual time of every run
 ```
 
-Each of these two does four runs on one flash file. The V1 candidate then does
-two more ([both slots](#both-slots-on-v1)).
+Each of these two does four runs on one flash file. The native image then does
+two more ([both slots](#both-slots-on-the-native-image)). It is the release
+image and has the full set of checks; the V1 candidate has only these four runs.
 
 | Run | Steps | What it shows |
 | --- | --- | --- |
@@ -227,25 +228,35 @@ two more ([both slots](#both-slots-on-v1)).
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
 
-### Both slots on V1
+### Both slots on the native image
 
-After its four runs, `tufty2350-sim-smoke-v1-candidate` makes a new flash file
+After its four runs, `tufty2350-sim-smoke-netnative` makes a new flash file
 with the drive of `nix build .#ctf-drive`, saves `citizen` and `ctf` in the boot
 slots and boots with a PSRAM delay of 20 (task HF16). Both apps are compiled at
-the same time, one on each core. The run needs the worker to finish loading
-(`zeniba_net handed to worker 1`), Citizen to draw its name card and the Python
-prompt to answer, with no failed or raising app. The small reference apps do not
-show the fault: they booted at every delay tried. The CTF app is not meant for V1
-and its worker is only loaded here, not used.
+the same time, one on each core. The run needs Citizen to draw its name card,
+the Python prompt to answer and the worker to finish loading, with no failed or
+raising app. No console line of the native image says that a worker has loaded,
+so the run asks the supervisor at the prompt: `_zeniba.phase(1)` must become 2,
+which it does when the worker's `start()` has returned, for the instance that
+the shell spawned. The small reference apps do not show the fault: they booted
+at every delay tried. The CTF app is made for the CTF image and its worker is
+only loaded here, not used.
 
-The V1 candidate without the parser fix (UF2 SHA-256 `e14e78a3…`) fails this run.
-To see it, give the check that file:
+The native image without the parser fix fails this run. No package builds that
+image. To make it from a checkout, in the repository's root:
 
 ```bash
-nix run .#sim-smoke -- v1-candidate --uf2 /path/to/zenibaos-v1-candidate.uf2
+nix build --impure -o arena --expr '
+  let f = builtins.getFlake (toString ./.); in
+  f.packages.x86_64-linux.tufty2350-netnative.overrideAttrs (old: {
+    postUnpack = old.postUnpack + "\npatch -R -s -p1 --fuzz=0 -d micropython < ${f}/experiment/candidate/patches/hf16-parse-arena.patch\n";
+  })'
+nix run .#sim-smoke -- netnative --uf2 "$(realpath arena)/zenibaos-netnative.uf2"
 ```
 
-The two runs take about 2 minutes more on a desktop PC.
+It has the name of the real image, so do not flash it. Until task E19a the V1
+candidate did these two runs, and its image without the fix (UF2 SHA-256
+`e14e78a3…`) failed them. The two runs take about 70 s on an i7-12700H.
 
 ### The CTF image
 
@@ -299,9 +310,10 @@ virtual time, so a failing run ends early.
 
 `smoke_screens.py` draws the expected screens with our own shell on the unix
 port, and `preview/replay.c` turns the draw calls into pictures, so a change to
-a screen changes both sides. Both images use the screens of the V1 candidate's
-shell sources. The native image's shell patches do not change these screens; if
-one ever does, this check fails and needs its own reference. Pictures are
+a screen changes both sides. The V1 candidate's screens come from its own shell
+sources. For the native image the same sources get the patches of its build
+(`patchNativeShell` in `smoke.nix` reads them from there) and a stand-in for its
+network service (`native_netsvc.py`). Pictures are
 compared in RGB565 with no tolerance. The four screens have no changing parts:
 the emulated clock is unset.
 
@@ -310,7 +322,7 @@ view of that region (expected and found), the last console lines and the command
 that runs it again. To keep the flash file and the screenshots:
 
 ```bash
-nix run .#sim-smoke -- v1-candidate --keep /tmp/sim-smoke/v1-candidate   # or netnative
+nix run .#sim-smoke -- netnative --keep /tmp/sim-smoke/netnative   # or v1-candidate, ctf
 ```
 
 rp2350sim is third-party code, so this command runs it in
@@ -340,14 +352,45 @@ What it does not cover:
   HOME.
 - A running game: the hotspot, DHCP, DNS, the web server and the rounds.
 
+## Native image and V1 candidate
+
+What differs between the two images in the emulator (task E19a, 25 December
+2026). Both ran the smoke check's first four runs, the workflow check and the
+CI part of the power cuts, from one commit, and their console logs were compared
+line by line.
+
+| | V1 candidate | Native image |
+| --- | --- | --- |
+| Extensions | Also `zeniba_netapi` | Has none. Its built-in `zeniba_net` takes its place. |
+| A worker gets the network | `netapi: zeniba_net handed to worker 1 (post 0)` | No line. `_zeniba.phase(1)` tells whether the worker runs. |
+| Python heap in use at HOME, smoke check | 165,024 bytes | 142,240 bytes |
+| Python heap in use at HOME, workflow check | 124,672 bytes | 113,024 bytes |
+| Shell | As in the sources | Patched, so tracebacks have other line numbers and one more function, `_tick` |
+| Python banner | `ZenibaOS V1 candidate` | `ZenibaOS netnative` |
+
+These are the same:
+
+- Every other console line that the firmware prints in these runs.
+- The expected pictures, drawn by each image's own shell: 4 of the smoke check
+  and 106 of the workflow check. The patches add screens for a stuck app or
+  worker and change texts after a failed shutdown. No check shows those.
+- The flash writes: the number of erase and program calls in each run that has
+  `-flash-busy`, and the units and outcomes of the power cuts.
+- Virtual times, to 0.1 s. No run reported an access to flash or PSRAM during an
+  erase or program.
+
+The network is off in all of these runs, so nothing here compares the two
+network services.
+
 ## Recovery and the wearer's workflow
 
-`tufty2350-sim-workflow-v1-candidate` (task E13b, `workflow.py`) does these
-steps of the [hardware plan](../../docs/v1-hardware-validation.md) with the V1
-candidate, `apps/clock` and `apps/minutely`.
+`tufty2350-sim-workflow-netnative` (task E13b, `workflow.py`) does these
+steps of the [hardware plan](../../docs/v1-hardware-validation.md) with the
+native image, `apps/clock` and `apps/minutely`. Until task E19a it ran on the V1
+candidate.
 
 ```bash
-nix build -L .#checks.x86_64-linux.tufty2350-sim-workflow-v1-candidate
+nix build -L .#checks.x86_64-linux.tufty2350-sim-workflow-netnative
 cat result/report.txt
 nix run .#sim-workflow -- --keep /tmp/sim-workflow   # keeps flash files and screenshots
 ```
@@ -367,7 +410,20 @@ at the same time.
 
 `workflow_screens.py` draws the expected screens with our own shell on the unix
 port. It presses the same buttons (`workflow_walks.py`). The check takes about
-100 s on an i7-12700H, and took 179 s on GitHub's runner.
+100 s on an i7-12700H, as it did on the V1 candidate, which took 179 s on GitHub's runner.
+
+`--fault KIND` breaks one thing on purpose, to see the check fail:
+
+| Kind | Run that must fail | What is broken |
+| --- | --- | --- |
+| `third-press` | keep | The three presses that format, after the walk |
+| `public-file` | format | A file written to the public volume |
+| `no-worker` | boot | The selection saved again without a worker |
+| `no-gesture` | held | C is not held |
+| `package-kept` | busy | The package's folder is there after its delete |
+| `clock-changed` | wear | One more byte in clock's `main.py` |
+| `not-repaired` | broken | The clock stays cut in half |
+| `wrong-reference` | wear | Four pixels of one expected screen |
 
 What it does not show:
 
@@ -390,7 +446,7 @@ What it does not show:
 
 ## Power cuts
 
-`tufty2350-sim-powercut-v1-candidate` cuts the power while the badge writes its flash, then boots the unmodified V1 candidate from what is left (emulator task E14).
+`tufty2350-sim-powercut-netnative` cuts the power while the badge writes its flash, then boots the unmodified native image from what is left (emulator task E14). Until task E19a it ran on the V1 candidate.
 
 The emulator writes every flash erase and program to a file with `-flash-log FILE` (patch 0018), also those that change nothing. [`powercut.py`](powercut.py) splits them into units, a 4 KiB sector erase or a 256-byte page program. A cut is a number N and a state of unit N. All units before N are complete, and none after it happened.
 
@@ -441,6 +497,20 @@ The last form boots one cut, prints what the badge reports, leaves the cut flash
 
 `--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
 
+The full sweep passed on both images. Its counts are the same:
+
+| Sweep | V1 candidate, 25 December 2026 | Native image, 25 December 2026 |
+| --- | --- | --- |
+| `first`, 2 erases and 2 programs | Unmounted after 1 of 12 cuts | The same |
+| `select`, 3 programs | 8 old, 1 new | The same |
+| `erase`, 2 erases and 3 programs | 14 old, 1 new | The same |
+| `wifi`, 7 erases and 112 programs | 191 old, 138 new, 28 neither. 36 cuts lost other files. | The same |
+| `wifi`, recovery's format | After 128 cuts | The same |
+| `wifi`, fewest free clusters after a cut that leaves the volume mounted | 393 of 3065 | 336 of 3065 |
+| Time with 4 jobs on a 14-core laptop | 670 s | 657 s |
+
+The free clusters differ from the older record, but not because of the image: the CI part, run on both images on one commit, gave the same report, with 337 free clusters after its FAT cut on both. What changed since the record was not looked for.
+
 Limits:
 
 - No bit reads differently from one read to the next.
@@ -448,7 +518,7 @@ Limits:
 - No brown-out. The supply does not fall slowly, and no operation is stopped by a falling voltage.
 - No wear and no real timing.
 - `half` and `torn` are two models of a stopped operation. A real sector can hold other contents.
-- Only the V1 candidate, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
+- Only the native image, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
 - The cut boots run without `-flash-busy`. An access during an erase is looked
   for in the runs that save, not in the boots after a cut.
 
