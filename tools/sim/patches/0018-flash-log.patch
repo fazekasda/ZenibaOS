@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Fri, 25 Dec 2026 10:12:41 +0100
+Subject: [PATCH 17/18] rp2350: log every flash erase and program
+
+With -flash-log FILE the emulator writes each erase and program that reaches
+the array, in order, also those that change nothing. A test can then build
+the flash as it would be after a power cut at any of them.
+---
+ cmd/rp2350sim/flashlog.go        | 61 ++++++++++++++++++++++++++++++++
+ cmd/rp2350sim/flashlog_test.go   | 44 +++++++++++++++++++++++
+ cmd/rp2350sim/main.go            | 22 ++++++++++++
+ internal/rp2350/chip.go          |  3 ++
+ internal/rp2350/flash.go         | 18 ++++++++++
+ internal/rp2350/flashlog_test.go | 50 ++++++++++++++++++++++++++
+ 6 files changed, 198 insertions(+)
+ create mode 100644 cmd/rp2350sim/flashlog.go
+ create mode 100644 cmd/rp2350sim/flashlog_test.go
+ create mode 100644 internal/rp2350/flashlog_test.go
+
+diff --git a/cmd/rp2350sim/flashlog.go b/cmd/rp2350sim/flashlog.go
+new file mode 100644
+index 0000000..730396d
+--- /dev/null
++++ b/cmd/rp2350sim/flashlog.go
+@@ -0,0 +1,61 @@
++package main
++
++import (
++	"bufio"
++	"encoding/binary"
++	"os"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++// flashLogMagic starts a -flash-log file. Each record after it is one byte,
++// 'E' (erase) or 'P' (program), the offset and the byte count as little-endian
++// uint32, and for a program the count bytes that it was given. The emulator
++// splits nothing: a record is one call of the boot ROM service. The file holds
++// what the firmware wrote, so treat it like the flash image.
++const flashLogMagic = "FLASHOP1"
++
++type flashOpLog struct {
++	file *os.File
++	w    *bufio.Writer
++	ops  int
++	err  error
++}
++
++func newFlashOpLog(path string) (*flashOpLog, error) {
++	f, err := os.Create(path)
++	if err != nil {
++		return nil, err
++	}
++	l := &flashOpLog{file: f, w: bufio.NewWriter(f)}
++	_, l.err = l.w.WriteString(flashLogMagic)
++	return l, nil
++}
++
++func (l *flashOpLog) add(op rp2350.FlashOp) {
++	var head [9]byte
++	head[0] = 'P'
++	if op.Erase {
++		head[0] = 'E'
++	}
++	binary.LittleEndian.PutUint32(head[1:], op.Offset)
++	binary.LittleEndian.PutUint32(head[5:], op.Count)
++	// bufio keeps the first error and returns it from every later call.
++	l.w.Write(head[:])
++	_, err := l.w.Write(op.Data)
++	if l.err == nil {
++		l.err = err
++	}
++	l.ops++
++}
++
++func (l *flashOpLog) close() (int, error) {
++	err := l.w.Flush()
++	if cerr := l.file.Close(); err == nil {
++		err = cerr
++	}
++	if l.err != nil {
++		err = l.err
++	}
++	return l.ops, err
++}
+diff --git a/cmd/rp2350sim/flashlog_test.go b/cmd/rp2350sim/flashlog_test.go
+new file mode 100644
+index 0000000..de5a3fa
+--- /dev/null
++++ b/cmd/rp2350sim/flashlog_test.go
+@@ -0,0 +1,44 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/akhenakh/rp2350sim/internal/rp2350"
++)
++
++func TestFlashLogFile(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "ops.log")
++	if err := os.WriteFile(path, []byte("left over from an earlier run, longer than the new log"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	l, err := newFlashOpLog(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	l.add(rp2350.FlashOp{Erase: true, Offset: 0xf00000, Count: 4096})
++	l.add(rp2350.FlashOp{Offset: 0x1234500, Count: 3, Data: []byte{1, 2, 3}})
++	if n, err := l.close(); n != 2 || err != nil {
++		t.Fatal(n, err)
++	}
++	got, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := "FLASHOP1" + "E\x00\x00\xf0\x00\x00\x10\x00\x00" + "P\x00\x45\x23\x01\x03\x00\x00\x00\x01\x02\x03"
++	if string(got) != want {
++		t.Fatalf("log = %q, want %q", got, want)
++	}
++}
++
++func TestFlashLogReportsAWriteError(t *testing.T) {
++	l, err := newFlashOpLog("/dev/full")
++	if err != nil {
++		t.Skip("no /dev/full: ", err)
++	}
++	l.add(rp2350.FlashOp{Offset: 0, Count: 8192, Data: make([]byte, 8192)})
++	if _, err := l.close(); err == nil {
++		t.Fatal("a log that could not be written was not reported")
++	}
++}
+diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
+index 18cc16c..92f185b 100644
+--- a/cmd/rp2350sim/main.go
++++ b/cmd/rp2350sim/main.go
+@@ -264,6 +264,7 @@ func main() {
+ 		otpOut       = flag.String("otp-dump", "", "write programmed OTP rows to this JSON file at exit")
+ 		flashIn      = flag.String("flash", "", "load a raw flash image and write it back (enables self-update)")
+ 		flashOut     = flag.String("flash-out", "", "write the final raw flash image to this path")
++		flashLog     = flag.String("flash-log", "", "write every flash erase and program, in order, to this file (flashlog.go)")
+ 		snapshotLoad = flag.String("snapshot-load", "", "restore a machine snapshot at startup instead of booting the firmware")
+ 		snapshotSave = flag.String("snapshot-save", "", "write a machine snapshot to this path at exit, at -snapshot-at, or on SIGUSR1")
+ 		snapshotAt   = flag.Duration("snapshot-at", 0, "take the -snapshot-save snapshot at this virtual time")
+@@ -1116,6 +1117,15 @@ func main() {
+ 				slog.Uint64("writes", writes))
+ 		}
+ 	}
++	var opLog *flashOpLog
++	if *flashLog != "" {
++		var err error
++		if opLog, err = newFlashOpLog(*flashLog); err != nil {
++			log.Error("flash log", slog.String("path", *flashLog), slog.Any("err", err))
++			exit(2)
++		}
++		c.OnFlashOp = opLog.add
++	}
+ 	lastBoot := c.BootCount()
+ 	snapshotSaved := false
+ 	snapshotTarget := uint64(0)
+@@ -2405,6 +2415,15 @@ func main() {
+ 	}
+ 	netLog.report(w5500, w6300, ch9120, cyw)
+ 	saveFlash()
++	logFailed := false
++	if opLog != nil {
++		ops, err := opLog.close()
++		if logFailed = err != nil; logFailed {
++			log.Error("flash log", slog.String("path", *flashLog), slog.Any("err", err))
++		} else if !*quiet {
++			log.Info("flash log written", slog.String("path", *flashLog), slog.Int("ops", ops))
++		}
++	}
+ 	logicPath := ""
+ 	logicSamples := 0
+ 	if logicCap != nil {
+@@ -2460,6 +2479,9 @@ func main() {
+ 	if usbHost != nil && usbHost.Failed() {
+ 		exitCode = 8 // a fault of the host program must not look like a good run
+ 	}
++	if logFailed {
++		exitCode = 1 // a log with a hole must not look like a good run
++	}
+ 	if saveFailed && *stopSignals {
+ 		exitCode = 7 // whoever runs the badge by hand must learn of this
+ 	}
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 4ed98e0..ac62ee2 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -146,6 +146,9 @@ type Chip struct {
+ 	Paused bool
+ 	// Halted reports that a core stopped on an unexpected condition.
+ 	Halted bool
++	// OnFlashOp, if set, sees every erase and program before it changes
++	// the array, in order.
++	OnFlashOp func(FlashOp)
+ 	// ContinueAfterHalt keeps the clock and peripherals running after a core
+ 	// halts, so PIO, PWM and DMA engines keep producing state. The halted
+ 	// cores themselves stop executing.
+diff --git a/internal/rp2350/flash.go b/internal/rp2350/flash.go
+index d1f5d1a..57aff27 100644
+--- a/internal/rp2350/flash.go
++++ b/internal/rp2350/flash.go
+@@ -8,6 +8,16 @@ import "fmt"
+ // bytes when it lays down a firmware image.
+ const flashErased = 0xFF
+ 
++// FlashOp is one erase or program that reaches the array, as the boot ROM
++// service was asked for it. Data holds what a program was given, and is nil
++// for an erase.
++type FlashOp struct {
++	Erase  bool
++	Offset uint32
++	Count  uint32
++	Data   []byte
++}
++
+ // ConfigureFlash sets the external flash size. The size must be a power of two
+ // between 8 KiB (the smallest non-zero FLASH_DEVINFO encoding) and 32 MiB. Up
+ // to 16 MiB maps on chip select 0 at 0x10000000; a 32 MiB part adds the upper
+@@ -79,6 +89,11 @@ func (c *Chip) eraseFlashRange(offset, count uint32) bool {
+ 	if offset >= uint32(len(c.Flash)) || count > uint32(len(c.Flash))-offset {
+ 		return false
+ 	}
++	// Also an erase that changes nothing: on the part it takes its time and
++	// can be cut.
++	if c.OnFlashOp != nil {
++		c.OnFlashOp(FlashOp{Erase: true, Offset: offset, Count: count})
++	}
+ 	changed := false
+ 	for i := range count {
+ 		if c.Flash[offset+i] != flashErased {
+@@ -99,6 +114,9 @@ func (c *Chip) programFlashRange(offset uint32, data []byte) bool {
+ 	if offset >= uint32(len(c.Flash)) || uint32(len(data)) > uint32(len(c.Flash))-offset {
+ 		return false
+ 	}
++	if c.OnFlashOp != nil {
++		c.OnFlashOp(FlashOp{Offset: offset, Count: uint32(len(data)), Data: data})
++	}
+ 	changed := false
+ 	for i, b := range data {
+ 		o := offset + uint32(i)
+diff --git a/internal/rp2350/flashlog_test.go b/internal/rp2350/flashlog_test.go
+new file mode 100644
+index 0000000..8169a6c
+--- /dev/null
++++ b/internal/rp2350/flashlog_test.go
+@@ -0,0 +1,50 @@
++package rp2350
++
++import (
++	"bytes"
++	"testing"
++)
++
++// Every erase and program that reaches the array is reported, in order, also
++// one that changes nothing, by all boot ROM services that write.
++func TestFlashOpsReported(t *testing.T) {
++	c := New()
++	var got []FlashOp
++	c.OnFlashOp = func(op FlashOp) {
++		op.Data = bytes.Clone(op.Data)
++		got = append(got, op)
++	}
++	call := func(code string, r ...uint32) {
++		t.Helper()
++		copy(c.CPU0.R[:4], []uint32{0, 0, 0, 0})
++		copy(c.CPU0.R[:4], r)
++		c.rom.hooks[c.rom.funcs[romCode(code)]](c, c.CPU0)
++		if c.CPU0.R[0] != bootromOK {
++			t.Fatalf("%s = %#x", code, c.CPU0.R[0])
++		}
++	}
++	page := bytes.Repeat([]byte{0x5a}, 256)
++	copy(c.SRAM[0x100:], page)
++	call("RE", 0x20000, 0x1000)              // erased already
++	call("RP", 0x20000, SRAMBase+0x100, 256) // changes the page
++	call("RP", 0x20000, SRAMBase+0x100, 256) // changes nothing
++	call("FO", 0<<16, 0x21000, 0x2000, 0)    // erase, two sectors in one call
++	call("FO", 1<<16, 0x21000, 256, SRAMBase+0x100)
++	call("FO", 2<<16, 0x21000, 256, SRAMBase+0x300) // a read is no operation
++	want := []FlashOp{
++		{Erase: true, Offset: 0x20000, Count: 0x1000},
++		{Offset: 0x20000, Count: 256, Data: page},
++		{Offset: 0x20000, Count: 256, Data: page},
++		{Erase: true, Offset: 0x21000, Count: 0x2000},
++		{Offset: 0x21000, Count: 256, Data: page},
++	}
++	if len(got) != len(want) {
++		t.Fatalf("got %d operations, want %d: %+v", len(got), len(want), got)
++	}
++	for i, w := range want {
++		g := got[i]
++		if g.Erase != w.Erase || g.Offset != w.Offset || g.Count != w.Count || !bytes.Equal(g.Data, w.Data) {
++			t.Errorf("operation %d = %+v, want %+v", i, g, w)
++		}
++	}
++}
