@@ -573,7 +573,13 @@ fn bytes_in_both_directions() {
 }
 
 /// Runs a parse as a frame would, with a collection after every step.
-fn run_parse(heap: &mut Heap<'_>, text: Value, base: u32, budget: usize) -> Result<Value, Failure> {
+fn run_parse(
+    heap: &mut Heap<'_>,
+    text: Value,
+    base: u32,
+    budget: usize,
+    keep: &[Value],
+) -> Result<Value, Failure> {
     let mut job = match parse(heap, text, base)? {
         Begun::Done(value) => return Ok(value),
         Begun::Job(job) => job,
@@ -586,6 +592,7 @@ fn run_parse(heap: &mut Heap<'_>, text: Value, base: u32, budget: usize) -> Resu
         }
         let mut roots = slots.to_vec();
         roots.push(text);
+        roots.extend_from_slice(keep);
         collect(heap, &roots);
         job = Parse::load(&slots)?;
     }
@@ -612,7 +619,7 @@ fn run_to_str(heap: &mut Heap<'_>, value: Value, style: Style, budget: usize) ->
 
 fn read(heap: &mut Heap<'_>, text: &str, base: u32) -> Result<i128, IntError> {
     let text = new_str(heap, text.as_bytes()).unwrap().unwrap();
-    match run_parse(heap, text, base, 1) {
+    match run_parse(heap, text, base, 1, &[]) {
         Ok(value) => Ok(model(heap, value)),
         Err(Failure::Error(error)) => Err(error),
         Err(Failure::Fault(fault)) => panic!("{fault:?}"),
@@ -647,7 +654,6 @@ fn short_numbers_in_both_directions() {
     let mut heap = Heap::new(&mut words).unwrap();
     for n in samples() {
         collect(&mut heap, &[]);
-        let value = int(&mut heap, n);
         let sign = if n < 0 { "-" } else { "" };
         let m = n.unsigned_abs();
         for (base, prefix, digits) in [
@@ -656,6 +662,8 @@ fn short_numbers_in_both_directions() {
             (10, "", format!("{m}")),
             (16, "0x", format!("{m:x}")),
         ] {
+            // Made again, because reading a long text collects.
+            let value = int(&mut heap, n);
             let text = run_to_str(&mut heap, value, style(base, false, true, None), 1);
             assert_eq!(text, format!("{sign}{prefix}{digits}"), "{n}");
             assert_eq!(read(&mut heap, &text, 0), Ok(n), "{text}");
@@ -667,12 +675,12 @@ fn short_numbers_in_both_directions() {
     let upper = run_to_str(&mut heap, value, style(16, true, true, Some(b'_')), 1);
     assert_eq!(upper, "-0XABC_DEF0_1234");
     let commas = run_to_str(&mut heap, value, style(10, false, false, Some(b',')), 1);
-    assert_eq!(commas, format!("-{}", grouped("11806310601268", 3, ',')));
+    assert_eq!(commas, format!("-{}", grouped("11806310404660", 3, ',')));
     let bare = Style {
         sign: false,
         ..Style::DECIMAL
     };
-    assert_eq!(run_to_str(&mut heap, value, bare, 1), "11806310601268");
+    assert_eq!(run_to_str(&mut heap, value, bare, 1), "11806310404660");
     let zero = int(&mut heap, 0);
     let text = run_to_str(&mut heap, zero, style(16, false, true, Some(b'_')), 1);
     assert_eq!(text, "0x0");
@@ -739,7 +747,7 @@ fn long_numbers_in_both_directions() {
         .unwrap()
         .unwrap();
     for budget in [1, usize::MAX] {
-        let value = run_parse(&mut heap, text, 10, budget).unwrap();
+        let value = run_parse(&mut heap, text, 10, budget, &[power]).unwrap();
         let back = neg(&mut heap, value).unwrap();
         assert_eq!(eq(&heap, back, power), Ok(true));
     }
@@ -761,7 +769,7 @@ fn long_numbers_in_both_directions() {
         let text = new_str(&mut heap, format!("-{digits}").as_bytes())
             .unwrap()
             .unwrap();
-        let value = run_parse(&mut heap, text, u32::from(base), 1).unwrap();
+        let value = run_parse(&mut heap, text, u32::from(base), 1, &[ones]).unwrap();
         assert_eq!(eq(&heap, value, ones), Ok(true), "{base}");
     }
 }
@@ -776,7 +784,7 @@ fn every_base_comes_back() {
         for base in [2, 8, 10, 16] {
             let text = run_to_str(&mut heap, value, style(base, false, true, None), 1);
             let text = new_str(&mut heap, text.as_bytes()).unwrap().unwrap();
-            let back = run_parse(&mut heap, text, 0, 1).unwrap();
+            let back = run_parse(&mut heap, text, 0, 1, &[value]).unwrap();
             assert_eq!(eq(&heap, back, value), Ok(true), "{len} {base}");
         }
     }

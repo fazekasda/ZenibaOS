@@ -21,9 +21,9 @@ const SHORT_DIGITS: usize = SHORT_TEXT * 6 / 32 + 2;
 /// Bytes of text that are read through the stack at a time.
 const PIECE: usize = 64;
 /// The slots that hold the state of a [`Parse`].
-pub const PARSE_SLOTS: usize = 11;
+pub const PARSE_SLOTS: usize = 8;
 /// The slots that hold the state of a [`ToStr`].
-pub const TO_STR_SLOTS: usize = 13;
+pub const TO_STR_SLOTS: usize = 12;
 /// The largest power of 10 in a digit of a number.
 const GROUP_OF_NINE: u64 = 1_000_000_000;
 
@@ -324,15 +324,12 @@ impl Parse {
             number(self.flags)?,
             number(self.len)?,
             self.block,
-            Value::NULL,
-            Value::NULL,
-            Value::NULL,
         ])
     }
 
     /// The parse of the slots that [`Self::save`] gave.
     pub fn load(slots: &[Value; PARSE_SLOTS]) -> Result<Self, Fault> {
-        let [source, at, end, part, base, flags, len, block, ..] = *slots;
+        let [source, at, end, part, base, flags, len, block] = *slots;
         Ok(Self {
             source,
             at: read_number(at)?,
@@ -627,7 +624,6 @@ impl ToStr {
             number((self.rest & 0xffff) as usize)?,
             number((self.rest >> 16) as usize)?,
             number(self.count)?,
-            Value::NULL,
         ])
     }
 
@@ -646,7 +642,6 @@ impl ToStr {
             low,
             high,
             count,
-            _,
         ] = *slots;
         let flags = read_number(flags)?;
         Ok(Self {
