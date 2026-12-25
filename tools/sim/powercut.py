@@ -53,6 +53,9 @@ DMA_FAULT = ("import rp2, array, machine",
              "state=machine.disable_irq(); dma.config(read=0x10000000, write=word, count=0x0fffffff,"
              " ctrl=dma.pack_ctrl(inc_read=False, inc_write=False), trigger=True); call(0xfff000, 4096, erase);"
              " machine.enable_irq(state)")
+# -flash-busy of the recording runs. Nothing but the save runs in them, so the
+# durations are short: they cost CI time and find nothing more.
+RECORD_BUSY = "1ms,100us"
 OLD, NEW, THIRD = "old-worker", "new-worker", "third-worker"
 NET_OLD, NET_NEW = "old-net", "old-net,new-net"
 # Files beside wifi.json that a cut of its save must not be able to hide from
@@ -154,25 +157,22 @@ def ci_cuts(name, todo):
         return n
 
     if name == "first":
-        # The first program torn leaves the volume unmounted, half done not.
-        first = next(n for n, u in enumerate(todo, 1) if not u[0])
-        return {first: ("half", "torn")}
+        # The first program torn leaves the volume unmounted. The boot after
+        # the last unit, which every sweep has, finds it mounted.
+        return {next(n for n, u in enumerate(todo, 1) if not u[0]): ("torn",)}
     if name == "select":
-        # Old before the save and after its first program, and new. A save that
-        # writes the file in place has lost the selection after that program.
-        return {1: ("not-begun",), 2: ("not-begun",), len(todo): ("half",)}
+        # Old after the save's first program, and new. A save that writes the
+        # file in place has lost the selection there.
+        return {2: ("not-begun",), len(todo): ("half",)}
     if name == "erase":
-        # Old as before the save, the erase of a sector in use half done, new.
+        # Old with the erase of a sector in use half done, and new.
         in_use = [n for n, u in enumerate(todo, 1) if u[0]][-1]
-        return {1: ("not-begun",), in_use: ("half",), len(todo): ("half",)}
+        return {in_use: ("half",), len(todo): ("half",)}
     # The root directory is rewritten four times and the FAT sector 0x301000
-    # twice. In the third rewrite of the root directory the save changes from
-    # the old file to the new one.
+    # twice. The boot after the last unit has the new file.
     return dict(sorted({
-        program(0x303000, 1, 0): ("not-begun",),  # erased, the old file's side
-        program(0x303000, 4, 0): ("not-begun",),  # erased, the new file's side
+        program(0x303000, 1, 0): ("not-begun",),  # erased, does not mount
         erase(0x301000, 1): ("torn",),  # mounted, the old file, others lost
-        program(0x303000, 3, 1): ("half",),  # keeps the new file
     }.items()))
 
 
@@ -221,6 +221,11 @@ class Sim:
         self.a, self.keep = a, keep
         # Erase and program calls that took time, in the runs with a save.
         self.timed = [0, 0]
+        # {worker: the screen with it selected, before a save}, as boot_cut
+        # hashes it. So CI needs no cut boot of the flash before a save.
+        self.before = {}
+        # What the boot of the formatted badge showed, for --ci.
+        self.booted = None
         self.screens = {f[:-4]: smoke.read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens)
                         if f.startswith("launcher") and f.endswith(".ppm")}
 
@@ -239,7 +244,7 @@ class Sim:
         command = smoke.sandbox(self.a.sandbox, self.keep) + [
             self.a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "cut",
             "-seconds", "40", "-expect", smoke.DONE, "-stop-on-expect", "-wall-timeout", "600s",
-            "-log-format", "text"] + (["-flash-log", oplog] if log else []) + (["-flash-busy", smoke.FLASH_BUSY] if busy else [])
+            "-log-format", "text"] + (["-flash-log", oplog] if log else []) + (["-flash-busy", RECORD_BUSY] if busy else [])
         began = time.monotonic()
         p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with p.stdout:
@@ -254,11 +259,12 @@ class Sim:
         ops = read_log(oplog) if log and smoke.regular(oplog) else None
         return p.returncode, console, ops
 
-    def record(self, name, start, lines, save=False):
+    def record(self, name, start, lines, save=False, shot=False):
         """A run that may write. Returns (units, flash at the end, console),
         and proves that the whole log replays to that flash. In the save of a
         scenario the emulator reports every access to flash or PSRAM during an
-        erase or program."""
+        erase or program. With shot, self.shot is the screen before the lines
+        and self.reference how it differs from the smoke check's launcher."""
         folder = os.path.join(self.keep, name)
         os.makedirs(folder, exist_ok=True)
         flash = os.path.join(folder, "flash.bin")
@@ -266,7 +272,10 @@ class Sim:
             f.write(start)
         if save and lines and self.a.fault == "dma-reads-flash":
             lines = DMA_FAULT + lines
-        code, console, ops = self.run(folder, flash, [wait("launcher: ")] + repl(IMPORTS + lines), log=True, busy=save)
+        png = os.path.join(folder, "before.png")
+        first = [wait(BOOTED, "15s"), pause(DRAW), {"screenshot": png}] if shot else [wait("launcher: ")]
+        code, console, ops = self.run(folder, flash, first + repl(IMPORTS + lines), log=True,
+                                      shots=[png] if shot else (), busy=save)
         found = smoke.flash_faults(console)
         if found:
             raise Failed("recording run %s: %s" % (name, "\n".join(found)))
@@ -281,6 +290,9 @@ class Sim:
             end = f.read()
         if self.a.fault == "drop-op" and ops:
             del ops[len(ops) // 2]
+        if shot:
+            self.shot = shot_hash(smoke.read_png(png))
+            self.reference = smoke.compare("launcher", self.screens, png)
         todo = units(ops)
         image = bytearray(start)
         for unit in todo:
@@ -344,6 +356,10 @@ def enough(extra):
     return int(extra["free"][1]) - 1
 
 
+def shot_hash(drawn):
+    return hashlib.sha256(repr(drawn).encode()).hexdigest()[:16]
+
+
 def boot_cut(sim, name, flash_bytes, extra):
     """Boots a cut image: the screen it reaches, whether a button changes it,
     and what the badge reports. In the same run the way out through recovery,
@@ -377,7 +393,7 @@ def boot_cut(sim, name, flash_bytes, extra):
         # The default selection: the screen that the smoke check knows.
         result["reference"] = smoke.compare("launcher", sim.screens, shots[0])
     result["button"] = drawn != smoke.read_png(shots[1])
-    result["shot"] = hashlib.sha256(repr(drawn).encode()).hexdigest()[:16]
+    result["shot"] = shot_hash(drawn)
     result.update(rows(console))
     with open(flash, "rb") as f:
         result["flash"] = f.read()
@@ -395,7 +411,14 @@ def setup(sim, names, a, layout):
     out = {}
     todo, booted, _ = sim.record("record-first", fresh, (), save=True)
     out["first"] = (fresh, todo, None)
-    quiet, _, _ = sim.record("record-boot", booted, STATE)
+    quiet, _, console = sim.record("record-boot", booted, STATE, shot=True)
+    # This boot is the one after the first format's last unit. --ci takes it
+    # for that and does not boot the same flash again.
+    found = rows(console)
+    sim.booted = {"cell": found["private"][0], "problems": [], "private": found["private"], "shot": sim.shot,
+                  "reference": sim.reference}
+    if (found["private"], found["public"], found["sel"]) != (["mounted"], ["mounted"], ["None", "default"]):
+        sim.booted["problems"] = ["the formatted badge reports %r" % found]
     if quiet:
         raise Failed("a boot and load() write %d units; the save sweeps would count them as the save" % len(quiet))
     if "select" in names or "erase" in names:
@@ -406,7 +429,10 @@ def setup(sim, names, a, layout):
             if a.fault == "in-place":
                 line = "os.remove(s.SELECTION_FILE); f=open(s.SELECTION_FILE,'w'); n=f.write(s._encode(None,'%s'));" \
                        " f.close()" % new
-            todo, end, _ = sim.record("record-save", current, (line,), save=True)
+            shot = old not in sim.before
+            todo, end, _ = sim.record("record-save", current, (line,), save=True, shot=shot)
+            if shot:
+                sim.before[old] = sim.shot
             if i == 0:
                 out["select"] = (current, todo, (old, new))
             if any(u[0] for u in todo):
@@ -515,8 +541,13 @@ def sweep(pool, sim, scenario, start, todo, extra, chosen, a, layout):
         cuts[n, state] = hashlib.sha256(image).hexdigest(), used
     # Equal flash, equal boot: one of them is enough.
     once = {}
+    ready = {}
+    if a.ci and scenario == "first":
+        cuts[len(todo) + 1, "not-begun"] = "booted", "not-begun"
+        ready["booted"] = sim.booted
     for (n, state), (digest, used) in cuts.items():
-        once.setdefault(digest, (n, used))
+        if digest not in ready:
+            once.setdefault(digest, (n, used))
 
     def boot(n, used):
         name = "%s-%d-%s" % (scenario, n, used)
@@ -527,10 +558,12 @@ def sweep(pool, sim, scenario, start, todo, extra, chosen, a, layout):
         return result
 
     booting = {digest: pool.submit(boot, *cut) for digest, cut in once.items()}
-    return lambda: table(scenario, todo, extra, chosen, cuts, {d: f.result() for d, f in booting.items()})
+    before = sim.before.get(extra[0]) if scenario in ("select", "erase") else None
+    return lambda: table(scenario, todo, extra, chosen, cuts,
+                         dict(ready, **{d: f.result() for d, f in booting.items()}), before)
 
 
-def table(scenario, todo, extra, chosen, cuts, results):
+def table(scenario, todo, extra, chosen, cuts, results, before):
     report = ["", "%s: %d units (%d erases, %d programs), %d of them cut, %d cuts, %d boots"
               % (scenario, len(todo), sum(u[0] for u in todo), sum(not u[0] for u in todo), len(chosen),
                  sum(len(s) for s in chosen.values()), len(results)),
@@ -557,14 +590,16 @@ def table(scenario, todo, extra, chosen, cuts, results):
     every = [result for _, _, result in made]
     # The launcher of a cut badge looks like the one of a badge that was not
     # cut, before the save or after it.
-    uncut = [results[cuts[c][0]].get("shot") for c in ((1, "not-begun"), (len(todo) + 1, "not-begun")) if c in cuts]
+    uncut = [before, results[cuts[len(todo) + 1, "not-begun"][0]].get("shot")]
+    if (1, "not-begun") in cuts:
+        uncut.append(results[cuts[1, "not-begun"][0]].get("shot"))
     for n, state, result in made:
         if result["screen"] == "launcher" and "shot" in result and result["shot"] not in uncut:
             failures.append("%s unit %d %s: the launcher screen differs from both without a cut" % (scenario, n, state))
     kinds = [r.get("kind") for r in every]
     if scenario in ("select", "erase"):
         report.append("  old %d, new %d, neither %d" % tuple(kinds.count(k) for k in ("old", "new", "neither")))
-        if not kinds.count("old") or not kinds.count("new"):
+        if not kinds.count("old") or "new" not in kinds + [last.get("kind")]:
             failures.append("%s: the cuts must give the old selection and the new one at least once" % scenario)
     if scenario == "wifi":
         report.append("  wifi.json: old %d, new %d, neither %d; cuts that lost another file: %d; public volume not"
@@ -572,7 +607,7 @@ def table(scenario, todo, extra, chosen, cuts, results):
                                         sum(bool(r.get("lost")) for r in every),
                                         sum(r.get("public", [""])[0] not in ("", "mounted") for r in every)))
         unmounted = sum(r.get("public", [""])[0] not in ("", "mounted") for r in every)
-        if not kinds.count("old") or not kinds.count("new") or not unmounted:
+        if not kinds.count("old") or "new" not in kinds + [last.get("kind")] or not unmounted:
             failures.append("wifi: the cuts must give the old file, the new one and an unmounted volume at least"
                             " once each")
         if not any(r.get("lost") and r.get("public") == ["mounted"] for r in every):
@@ -586,7 +621,7 @@ def table(scenario, todo, extra, chosen, cuts, results):
             if free and free != ["none"] and free != extra["free"]:
                 report.append("    unit %d %s: %s of %s" % (n, state, free[1], free[0]))
     if scenario == "first":
-        if {r.get("private", [""])[0] == "unmounted" for r in every} != {True, False}:
+        if {r.get("private", [""])[0] == "unmounted" for r in every + [last]} != {True, False}:
             failures.append("first: the cuts must leave the private volume unmounted and mounted at least once each")
         bare = [r for r in every if r.get("private", [""])[0] == "unmounted"]
         report.append("  private volume unmounted after %d cuts; recovery.format_private() gave a volume that is"
