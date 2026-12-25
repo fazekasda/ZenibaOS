@@ -159,7 +159,18 @@ impl Vm<'_> {
             (opcode::IMPORT_NAME | opcode::IMPORT_FROM | opcode::IMPORT_STAR, _) => {
                 self.later(Later::Rs32)
             }
-            _ => self.later(Later::Rs13),
+            (
+                opcode::MAKE_FUNCTION
+                | opcode::MAKE_FUNCTION_DEFARGS
+                | opcode::MAKE_CLOSURE
+                | opcode::MAKE_CLOSURE_DEFARGS
+                | opcode::CALL_FUNCTION
+                | opcode::CALL_FUNCTION_VAR_KW
+                | opcode::CALL_METHOD
+                | opcode::CALL_METHOD_VAR_KW,
+                _,
+            ) => self.later(Later::Rs13),
+            _ => self.execute_data(code, instruction),
         }
     }
 

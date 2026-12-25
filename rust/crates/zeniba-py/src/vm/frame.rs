@@ -4,6 +4,8 @@
 //! slots, where local 0 is the last one and operands grow from the first, then
 //! five slots for each exception handler.
 
+use core::ops::Range;
+
 use super::Vm;
 use crate::{Fault, Value};
 
@@ -139,6 +141,19 @@ impl Vm<'_> {
     pub(super) fn set_local(&mut self, n: u32, value: Value) -> Result<(), Fault> {
         let at = self.local_slot(n)?;
         self.set_slot(at, value)
+    }
+
+    /// Where the top `n` operands lie, all of which must be Python values.
+    pub(super) fn operands(&self, n: usize) -> Result<Range<usize>, Fault> {
+        let frame = self.frame()?;
+        let end = frame.base as usize + usize::from(frame.sp);
+        let start = usize::from(frame.sp).checked_sub(n).ok_or(Fault::Corrupt)?;
+        let range = frame.base as usize + start..end;
+        let values = self.stack.get(range.clone()).ok_or(Fault::Corrupt)?;
+        if values.iter().any(|value| value.is_null()) {
+            return Err(Fault::Corrupt);
+        }
+        Ok(range)
     }
 
     /// Puts a frame with a cleared region on top.
