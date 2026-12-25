@@ -2,6 +2,7 @@
 //! index [`OBJECTS`], so they need no memory and no collection.
 
 use crate::builtins;
+use crate::exception::types as exceptions;
 use crate::ops::types;
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
@@ -47,6 +48,9 @@ pub struct Type {
     pub hash: Option<HashFn>,
     /// Calling the type.
     pub construct: Option<&'static Builtin>,
+    /// The class that this one inherits from, `NULL` without one. Only the
+    /// exception types have one now.
+    pub base: Value,
 }
 
 /// A built-in function that is short for any input and needs no Python.
@@ -109,6 +113,33 @@ objects! {
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
     LEN = Object::Function(&builtins::LEN_FUNCTION),
+    BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
+    SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
+    KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),
+    GENERATOR_EXIT = Object::Type(&exceptions::GENERATOR_EXIT),
+    EXCEPTION = Object::Type(&exceptions::EXCEPTION),
+    STOP_ASYNC_ITERATION = Object::Type(&exceptions::STOP_ASYNC_ITERATION),
+    STOP_ITERATION = Object::Type(&exceptions::STOP_ITERATION),
+    ARITHMETIC_ERROR = Object::Type(&exceptions::ARITHMETIC_ERROR),
+    OVERFLOW_ERROR = Object::Type(&exceptions::OVERFLOW_ERROR),
+    ZERO_DIVISION_ERROR = Object::Type(&exceptions::ZERO_DIVISION_ERROR),
+    ASSERTION_ERROR = Object::Type(&exceptions::ASSERTION_ERROR),
+    ATTRIBUTE_ERROR = Object::Type(&exceptions::ATTRIBUTE_ERROR),
+    EOF_ERROR = Object::Type(&exceptions::EOF_ERROR),
+    IMPORT_ERROR = Object::Type(&exceptions::IMPORT_ERROR),
+    LOOKUP_ERROR = Object::Type(&exceptions::LOOKUP_ERROR),
+    INDEX_ERROR = Object::Type(&exceptions::INDEX_ERROR),
+    KEY_ERROR = Object::Type(&exceptions::KEY_ERROR),
+    MEMORY_ERROR = Object::Type(&exceptions::MEMORY_ERROR),
+    NAME_ERROR = Object::Type(&exceptions::NAME_ERROR),
+    OS_ERROR = Object::Type(&exceptions::OS_ERROR),
+    RUNTIME_ERROR = Object::Type(&exceptions::RUNTIME_ERROR),
+    NOT_IMPLEMENTED_ERROR = Object::Type(&exceptions::NOT_IMPLEMENTED_ERROR),
+    SYNTAX_ERROR = Object::Type(&exceptions::SYNTAX_ERROR),
+    INDENTATION_ERROR = Object::Type(&exceptions::INDENTATION_ERROR),
+    TYPE_ERROR = Object::Type(&exceptions::TYPE_ERROR),
+    VALUE_ERROR = Object::Type(&exceptions::VALUE_ERROR),
+    UNICODE_ERROR = Object::Type(&exceptions::UNICODE_ERROR),
 }
 
 /// The static object that a value is.

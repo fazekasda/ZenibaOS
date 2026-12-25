@@ -1,0 +1,608 @@
+//! What `str(exception)` is, made in pieces. Nothing here allocates except
+//! [`message_str`], so an exception can be shown when there is no memory.
+
+// The messages and the form of the arguments follow MicroPython, and the
+// quoting follows its `uni_print_quoted`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstrunicode.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2016 Paul Sokolovsky
+
+// The names of the error numbers are those of `errno`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/moderrno.c, MIT.
+// Copyright (c) 2016 Damien P. George
+
+// Texts of the errors of the VM.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/runtime.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2018 Paul Sokolovsky
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/argcheck.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.c, MIT.
+// Copyright (c) 2014 Damien P. George
+// Copyright (c) 2014 Paul Sokolovsky
+
+// How `repr` quotes `bytes`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2018 Paul Sokolovsky
+
+use super::{error_of, is_instance};
+use crate::heap::{Heap, Kind};
+use crate::names::static_text;
+use crate::object;
+use crate::ops::{self, BinaryOp, UnaryOp};
+use crate::string::{self, Text};
+use crate::{Class, Constant, Context, Error, Fault, Later, Value};
+
+/// The most bytes that one step of [`write_part`] writes.
+const CHUNK: usize = 64;
+
+/// The names of `errno` that MicroPython knows, with their numbers.
+const ERRNO: &[(i32, &[u8])] = &[
+    (1, b"EPERM"),
+    (2, b"ENOENT"),
+    (5, b"EIO"),
+    (9, b"EBADF"),
+    (11, b"EAGAIN"),
+    (12, b"ENOMEM"),
+    (13, b"EACCES"),
+    (16, b"EBUSY"),
+    (17, b"EEXIST"),
+    (19, b"ENODEV"),
+    (21, b"EISDIR"),
+    (22, b"EINVAL"),
+    (95, b"EOPNOTSUPP"),
+    (98, b"EADDRINUSE"),
+    (103, b"ECONNABORTED"),
+    (104, b"ECONNRESET"),
+    (105, b"ENOBUFS"),
+    (107, b"ENOTCONN"),
+    (110, b"ETIMEDOUT"),
+    (113, b"EHOSTUNREACH"),
+    (114, b"EALREADY"),
+    (115, b"EINPROGRESS"),
+];
+
+/// One piece of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Lit(&'static [u8]),
+    /// The bytes of a `str`.
+    Text(Value),
+    Num(u32),
+    Int(i32),
+    /// A `str` or `bytes` as `repr` writes it.
+    Quoted(Value),
+    /// A value whose `repr` comes with RS13.
+    Unprintable,
+}
+
+/// How far a [`Part`] has been written.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Cursor {
+    offset: u32,
+    quote: u8,
+}
+
+/// Where the text of an exception comes from.
+#[derive(Clone, Copy)]
+pub(crate) enum Shown {
+    Nothing,
+    Message(Error),
+    /// The only argument.
+    One(Value),
+    /// Several arguments, in a tuple.
+    Tuple(Value),
+    /// `OSError` with a number that has a name, and the arguments.
+    Errno(Value, &'static [u8]),
+}
+
+/// What `str(exception)` shows. An only argument that is itself an exception
+/// shows its own text, so this follows the chain.
+pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
+    let mut exception = exception;
+    loop {
+        let args = super::get(cx.heap, exception, super::ARGS)?;
+        let value = if args.is_null() {
+            match error_of(cx.heap, exception)? {
+                Some(Error::Key(key)) => key,
+                Some(Error::MemoryError | Error::Raised(_)) => return Ok(Shown::Nothing),
+                Some(error) => return Ok(Shown::Message(error)),
+                None => return Err(Fault::Corrupt),
+            }
+        } else {
+            let count = match args {
+                Value::EMPTY_TUPLE => 0,
+                _ => cx.heap.values(args)?.len(),
+            };
+            if let Some(name) = errno(cx, exception, args, count)? {
+                return Ok(Shown::Errno(args, name));
+            }
+            match count {
+                0 => return Ok(Shown::Nothing),
+                1 => cx.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?,
+                _ => return Ok(Shown::Tuple(args)),
+            }
+        };
+        if !is_instance(cx.heap, value)? {
+            return Ok(Shown::One(value));
+        }
+        // A chain ends: an exception holds only values that are older.
+        cx.charge(4);
+        exception = value;
+    }
+}
+
+/// The name of the error number, for an `OSError` itself with one or two
+/// arguments.
+fn errno(
+    cx: &Context<'_, '_>,
+    exception: Value,
+    args: Value,
+    count: usize,
+) -> Result<Option<&'static [u8]>, Fault> {
+    if super::class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
+        return Ok(None);
+    }
+    let first = cx.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;
+    Ok(first
+        .as_int()
+        .and_then(|n| ERRNO.iter().find(|e| e.0 == n))
+        .map(|e| e.1))
+}
+
+/// Part `n` of the text.
+pub(crate) fn part(cx: &Context<'_, '_>, shown: Shown, n: usize) -> Result<Option<Part>, Fault> {
+    Ok(match shown {
+        Shown::Nothing => None,
+        Shown::Message(error) => error_part(error, n),
+        Shown::One(value) => match n {
+            0 => Some(display(cx, value)?),
+            _ => None,
+        },
+        Shown::Tuple(args) => {
+            let items = cx.heap.values(args)?;
+            match n.checked_sub(1) {
+                None => Some(Part::Lit(b"(")),
+                Some(at) if at / 2 < items.len() => Some(match at % 2 {
+                    0 if at == 0 => Part::Lit(b""),
+                    0 => Part::Lit(b", "),
+                    _ => repr(cx, items.get(at / 2).ok_or(Fault::Corrupt)?)?,
+                }),
+                Some(at) if at == 2 * items.len() => Some(Part::Lit(b")")),
+                Some(_) => None,
+            }
+        }
+        Shown::Errno(args, name) => {
+            let values = cx.heap.values(args)?;
+            let second = values.get(1);
+            match n {
+                0 => Some(Part::Lit(b"[Errno ")),
+                1 => {
+                    let number = values.get(0).and_then(Value::as_int);
+                    Some(Part::Int(number.ok_or(Fault::Corrupt)?))
+                }
+                2 => Some(Part::Lit(b"] ")),
+                3 => Some(Part::Lit(name)),
+                4 if second.is_some() => Some(Part::Lit(b": ")),
+                5 => match second {
+                    Some(value) => Some(display(cx, value)?),
+                    None => None,
+                },
+                _ => None,
+            }
+        }
+    })
+}
+
+/// A value as `str` shows it.
+fn display(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
+    Ok(match string::text(cx.heap, value)? {
+        Some(Text::Str(_)) => Part::Text(value),
+        _ => repr(cx, value)?,
+    })
+}
+
+/// A value as `repr` shows it.
+fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
+    if string::text(cx.heap, value)?.is_some() {
+        return Ok(Part::Quoted(value));
+    }
+    Ok(match value.class() {
+        Class::Int(n) => Part::Int(n),
+        Class::Constant(Constant::None) => Part::Lit(b"None"),
+        Class::Constant(Constant::False) => Part::Lit(b"False"),
+        Class::Constant(Constant::True) => Part::Lit(b"True"),
+        Class::Constant(Constant::Ellipsis) => Part::Lit(b"Ellipsis"),
+        Class::Constant(Constant::EmptyTuple) => Part::Lit(b"()"),
+        _ => Part::Unprintable,
+    })
+}
+
+/// The names of the unary operators that can fail (`mp_unary_op_method_name`).
+fn unary_name(op: UnaryOp) -> &'static [u8] {
+    match op {
+        UnaryOp::Positive => b"__pos__",
+        UnaryOp::Negative => b"__neg__",
+        UnaryOp::Invert => b"__invert__",
+        UnaryOp::Not | UnaryOp::Bool => b"__bool__",
+        UnaryOp::Len => b"__len__",
+    }
+}
+
+/// The names of the binary operators (`mp_binary_op_method_name`), empty where
+/// MicroPython has none.
+fn binary_name(op: BinaryOp) -> &'static [u8] {
+    match op {
+        BinaryOp::Less => b"__lt__",
+        BinaryOp::More => b"__gt__",
+        BinaryOp::Equal => b"__eq__",
+        BinaryOp::LessEqual => b"__le__",
+        BinaryOp::MoreEqual => b"__ge__",
+        BinaryOp::NotEqual => b"__ne__",
+        BinaryOp::In => b"__contains__",
+        BinaryOp::InplaceAdd => b"__iadd__",
+        BinaryOp::InplaceSubtract => b"__isub__",
+        BinaryOp::Or => b"__or__",
+        BinaryOp::Xor => b"__xor__",
+        BinaryOp::And => b"__and__",
+        BinaryOp::Lshift => b"__lshift__",
+        BinaryOp::Rshift => b"__rshift__",
+        BinaryOp::Add => b"__add__",
+        BinaryOp::Subtract => b"__sub__",
+        BinaryOp::Multiply => b"__mul__",
+        BinaryOp::MatMultiply => b"__matmul__",
+        BinaryOp::FloorDivide => b"__floordiv__",
+        BinaryOp::TrueDivide => b"__truediv__",
+        BinaryOp::Modulo => b"__mod__",
+        BinaryOp::Power => b"__pow__",
+        _ => b"",
+    }
+}
+
+/// The task that adds what `NotImplementedError` misses.
+fn task(part: Later) -> &'static [u8] {
+    match part {
+        Later::Rs11c => b"RS11c",
+        Later::Rs11d => b"RS11d",
+        Later::Rs12 => b"RS12",
+        Later::Rs13 => b"RS13",
+        Later::Rs32 => b"RS32",
+    }
+}
+
+/// Part `n` of the message of an error, with MicroPython's text.
+fn error_part(error: Error, n: usize) -> Option<Part> {
+    use Part::{Lit, Num, Text};
+    let one = |text: &'static [u8]| [Some(Lit(text)), None, None, None, None, None, None];
+    let around = |before: &'static [u8], value, after: &'static [u8]| {
+        [
+            Some(Lit(before)),
+            Some(value),
+            Some(Lit(after)),
+            None,
+            None,
+            None,
+            None,
+        ]
+    };
+    let two = |a: &'static [u8], x, b: &'static [u8], y, c: &'static [u8]| {
+        [
+            Some(Lit(a)),
+            Some(x),
+            Some(Lit(b)),
+            Some(y),
+            Some(Lit(c)),
+            None,
+            None,
+        ]
+    };
+    let parts = match error {
+        Error::MemoryError | Error::Raised(_) | Error::Key(_) => [None; 7],
+        Error::Load(_) => one(b"incompatible .mpy file"),
+        Error::Recursion => one(b"maximum recursion depth exceeded"),
+        Error::NameNotDefined(name) => around(b"name '", Text(name), b"' isn't defined"),
+        Error::LocalUnbound => one(b"local variable referenced before assignment"),
+        Error::ZeroDivision => one(b"divide by zero"),
+        Error::NegativeShift => one(b"negative shift count"),
+        Error::UnsupportedUnary { op, operand } => two(
+            b"unsupported type for ",
+            Lit(unary_name(op)),
+            b": '",
+            Text(operand),
+            b"'",
+        ),
+        Error::UnsupportedBinary { op, left, right } => [
+            Some(Lit(b"unsupported types for ")),
+            Some(Lit(binary_name(op))),
+            Some(Lit(b": '")),
+            Some(Text(left)),
+            Some(Lit(b"', '")),
+            Some(Text(right)),
+            Some(Lit(b"'")),
+        ],
+        Error::NotIterable(class) => around(b"'", Text(class), b"' object isn't iterable"),
+        Error::NotSubscriptable(class) => {
+            around(b"'", Text(class), b"' object isn't subscriptable")
+        }
+        Error::NoItemAssignment(class) => around(
+            b"'",
+            Text(class),
+            b"' object doesn't support item assignment",
+        ),
+        Error::NoItemDeletion(class) => {
+            around(b"'", Text(class), b"' object doesn't support item deletion")
+        }
+        Error::NoLen(class) => around(b"object of type '", Text(class), b"' has no len()"),
+        Error::IndexType { class, given } => two(
+            b"",
+            Text(class),
+            b" indices must be integers, not ",
+            Text(given),
+            b"",
+        ),
+        Error::IndexRange(class) => around(b"", Text(class), b" index out of range"),
+        Error::Unhashable(class) => around(b"unsupported type for __hash__: '", Text(class), b"'"),
+        Error::NoAttribute { class, name } => two(
+            b"'",
+            Text(class),
+            b"' object has no attribute '",
+            Text(name),
+            b"'",
+        ),
+        Error::TypeNoAttribute { class, name } => two(
+            b"type object '",
+            Text(class),
+            b"' has no attribute '",
+            Text(name),
+            b"'",
+        ),
+        Error::TooFewValues(n) => around(b"need more than ", Num(n), b" values to unpack"),
+        Error::TooManyValues(n) => around(b"too many values to unpack (expected ", Num(n), b")"),
+        Error::SuperNotClass | Error::WrongArgumentType => one(b"argument has wrong type"),
+        Error::NotCallable(class) => around(b"'", Text(class), b"' object isn't callable"),
+        Error::ArgumentCount { expected, given } => two(
+            b"function takes ",
+            Num(expected),
+            b" positional arguments but ",
+            Num(given),
+            b" were given",
+        ),
+        Error::ArgumentsMissing(n) => around(
+            b"function missing ",
+            Num(n),
+            b" required positional arguments",
+        ),
+        Error::ArgumentsExcess { max, given } => two(
+            b"function expected at most ",
+            Num(max),
+            b" arguments, got ",
+            Num(given),
+            b"",
+        ),
+        Error::NoKeywords => one(b"function doesn't take keyword arguments"),
+        Error::MultipleValues(name) => around(
+            b"function got multiple values for argument '",
+            Text(name),
+            b"'",
+        ),
+        Error::UnexpectedKeyword(name) => {
+            around(b"unexpected keyword argument '", Text(name), b"'")
+        }
+        Error::MissingPositional(n) => around(
+            b"function missing required positional argument #",
+            Num(n),
+            b"",
+        ),
+        Error::MissingKeyword(name) => around(
+            b"function missing required keyword argument '",
+            Text(name),
+            b"'",
+        ),
+        Error::MissingKeywordOnly => one(b"function missing keyword-only argument"),
+        Error::KeywordNotStr(class) => around(
+            b"can't convert '",
+            Text(class),
+            b"' object to str implicitly",
+        ),
+        Error::ExtraKeywords => one(b"extra keyword arguments given"),
+        Error::NotException => one(b"exceptions must derive from BaseException"),
+        Error::NoActiveException => one(b"no active exception to reraise"),
+        Error::NotImplemented(part) => around(b"not supported yet (", Lit(task(part)), b")"),
+    };
+    parts.get(n).copied().flatten()
+}
+
+/// The digits of a number, at the end of the buffer.
+fn digits(n: u32, buffer: &mut [u8; 10]) -> &[u8] {
+    let mut rest = n;
+    let mut start = buffer.len();
+    for (at, byte) in buffer.iter_mut().enumerate().rev() {
+        *byte = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        start = at;
+        if rest == 0 {
+            break;
+        }
+    }
+    buffer.get(start..).unwrap_or_default()
+}
+
+/// The bytes of a part that is copied as it is.
+fn plain<'a>(heap: &'a Heap<'_>, part: Part, buffer: &'a mut [u8; 11]) -> Result<&'a [u8], Fault> {
+    Ok(match part {
+        Part::Lit(text) => text,
+        Part::Text(value) => string::str_bytes(heap, value)?,
+        Part::Num(n) => {
+            let mut number = [0; 10];
+            let text = digits(n, &mut number);
+            let target = buffer.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(text);
+            target
+        }
+        Part::Int(n) => {
+            let mut number = [0; 10];
+            let text = digits(n.unsigned_abs(), &mut number);
+            let start = usize::from(n < 0);
+            if n < 0 {
+                *buffer.first_mut().ok_or(Fault::Corrupt)? = b'-';
+            }
+            let end = start + text.len();
+            let target = buffer.get_mut(start..end).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(text);
+            buffer.get(..end).ok_or(Fault::Corrupt)?
+        }
+        Part::Unprintable => b"...",
+        Part::Quoted(_) => return Err(Fault::Corrupt),
+    })
+}
+
+/// The escape that `repr` writes for a byte: the bytes and their number.
+fn escape(byte: u8, quote: u8, is_bytes: bool) -> ([u8; 4], usize) {
+    let short = |c| ([b'\\', c, 0, 0], 2);
+    match byte {
+        _ if byte == quote || byte == b'\\' => short(byte),
+        b'\n' => short(b'n'),
+        b'\r' => short(b'r'),
+        b'\t' => short(b't'),
+        // The bytes of other characters of a `str` pass as they are.
+        _ if byte >= 0x20 && byte != 0x7f && (byte < 0x80 || !is_bytes) => ([byte, 0, 0, 0], 1),
+        _ => {
+            let hex = |n: u8| n + if n < 10 { b'0' } else { b'a' - 10 };
+            ([b'\\', b'x', hex(byte >> 4), hex(byte & 0xf)], 4)
+        }
+    }
+}
+
+/// Writes the next piece of a part to the host. `true` when the part is done.
+pub(crate) fn write_part(
+    cx: &mut Context<'_, '_>,
+    part: Part,
+    cursor: &mut Cursor,
+) -> Result<bool, Fault> {
+    cx.charge(CHUNK / 4);
+    let mut scanned = 0;
+    let done = cursor.offset as usize;
+    let Part::Quoted(value) = part else {
+        let mut buffer = [0; 11];
+        let text = plain(cx.heap, part, &mut buffer)?;
+        let rest = text.get(done..).ok_or(Fault::Corrupt)?;
+        let piece = rest.get(..CHUNK).unwrap_or(rest);
+        cx.host.write(piece);
+        cursor.offset += piece.len() as u32;
+        return Ok(cursor.offset as usize == text.len());
+    };
+    let (text, is_bytes) = match string::text(cx.heap, value)? {
+        Some(Text::Str(text)) => (text, false),
+        Some(Text::Bytes(text)) => (text, true),
+        None => return Err(Fault::Corrupt),
+    };
+    let mut buffer = [0; CHUNK];
+    let mut len = 0;
+    let mut put = |bytes: &[u8], len: &mut usize| -> Result<(), Fault> {
+        let target = buffer.get_mut(*len..*len + bytes.len());
+        target.ok_or(Fault::Corrupt)?.copy_from_slice(bytes);
+        *len += bytes.len();
+        Ok(())
+    };
+    // Offset 0 is the opening quote, offset `n + 1` is byte `n`.
+    if done == 0 {
+        // The choice reads the whole string once.
+        let has = |quote| text.contains(&quote);
+        cursor.quote = if has(b'\'') && !has(b'"') {
+            b'"'
+        } else {
+            b'\''
+        };
+        scanned = text.len();
+        if is_bytes {
+            put(b"b", &mut len)?;
+        }
+        put(&[cursor.quote], &mut len)?;
+        cursor.offset = 1;
+    }
+    let mut at = cursor.offset as usize - 1;
+    let mut closed = false;
+    while len + 4 <= CHUNK {
+        let Some(&byte) = text.get(at) else {
+            put(&[cursor.quote], &mut len)?;
+            closed = true;
+            break;
+        };
+        let (bytes, count) = escape(byte, cursor.quote, is_bytes);
+        put(bytes.get(..count).ok_or(Fault::Corrupt)?, &mut len)?;
+        at += 1;
+    }
+    cursor.offset = at as u32 + 1;
+    cx.host.write(buffer.get(..len).ok_or(Fault::Corrupt)?);
+    cx.charge(scanned / 4);
+    Ok(closed)
+}
+
+/// `print` of an exception, all at once, as for a `str`. It allocates
+/// nothing.
+pub(crate) fn print(cx: &mut Context<'_, '_>, exception: Value) -> Result<(), Fault> {
+    let shown = shown(cx, exception)?;
+    let mut n = 0;
+    while let Some(part) = part(cx, shown, n)? {
+        if part == Part::Unprintable {
+            return ops::not_yet(cx, Later::Rs13);
+        }
+        let mut cursor = Cursor::default();
+        while !write_part(cx, part, &mut cursor)? {}
+        n += 1;
+    }
+    Ok(())
+}
+
+/// The message of an error as a `str`, `None` for an error without one.
+pub(super) fn message_str(cx: &mut Context<'_, '_>, error: Error) -> Result<Option<Value>, Fault> {
+    let mut len = 0;
+    let mut count = 0;
+    while let Some(part) = error_part(error, count) {
+        let mut buffer = [0; 11];
+        len += plain(cx.heap, part, &mut buffer)?.len();
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    cx.charge(len / 4);
+    let text = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
+    let mut at = 0;
+    for n in 0..count {
+        match error_part(error, n).ok_or(Fault::Corrupt)? {
+            // A name in the arena is copied from block to block.
+            Part::Text(name) if name.is_reference() => {
+                let count = string::str_bytes(cx.heap, name)?.len();
+                cx.heap.copy_bytes(name, 0, text, at, count)?;
+                at += count;
+            }
+            Part::Text(name) => {
+                let Class::Name(id) = name.class() else {
+                    return Err(Fault::Corrupt);
+                };
+                let name = static_text(id).ok_or(Fault::Corrupt)?;
+                put_at(cx.heap, text, &mut at, name)?;
+            }
+            part => {
+                let mut buffer = [0; 11];
+                let bytes = match part {
+                    Part::Lit(bytes) => bytes,
+                    Part::Num(n) => digits(n, buffer.first_chunk_mut().ok_or(Fault::Corrupt)?),
+                    _ => return Err(Fault::Corrupt),
+                };
+                put_at(cx.heap, text, &mut at, bytes)?;
+            }
+        }
+    }
+    Ok(Some(text))
+}
+
+/// Writes bytes into a `str` block and moves on.
+fn put_at(heap: &mut Heap<'_>, text: Value, at: &mut usize, bytes: &[u8]) -> Result<(), Fault> {
+    let target = heap.bytes_mut(text)?.get_mut(*at..*at + bytes.len());
+    target.ok_or(Fault::Corrupt)?.copy_from_slice(bytes);
+    *at += bytes.len();
+    Ok(())
+}

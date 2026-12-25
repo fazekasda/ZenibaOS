@@ -33,7 +33,7 @@ pub fn direct_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
 fn is_identity(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(matches!(
         heap.kind(value)?,
-        Kind::Function | Kind::Closure | Kind::Iterator
+        Kind::Function | Kind::Closure | Kind::Iterator | Kind::Exception
     ))
 }
 

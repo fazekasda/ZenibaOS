@@ -1,6 +1,7 @@
 //! The built-in names, the functions among them and how values print. RS13 adds
 //! the rest.
 
+use crate::exception;
 use crate::object::{self, Builtin};
 use crate::ops::{self, types};
 use crate::string::str_bytes;
@@ -24,7 +25,8 @@ const BUILTINS: &[(Value, Value)] = &[
 
 /// The built-in of this name.
 pub(crate) fn lookup(name: Value) -> Option<Value> {
-    BUILTINS.iter().find(|entry| entry.0 == name).map(|e| e.1)
+    let mut all = BUILTINS.iter().chain(exception::ALL);
+    all.find(|entry| entry.0 == name).map(|e| e.1)
 }
 
 pub(crate) static PRINT_FUNCTION: Builtin = Builtin {

@@ -1,11 +1,9 @@
-//! The errors that end a program, as data.
-//!
-//! Part c of RS11 makes Python exceptions of them, with MicroPython's types and
-//! texts. Until then a failed program keeps its error here.
+//! The errors that the VM and its built-ins raise, as data. Each becomes a
+//! Python exception with MicroPython's class and text. An exception keeps these
+//! numbers, and `exception` makes the text when somebody asks for it.
 
 use crate::loader::LoadError;
-use crate::{BinaryOp, UnaryOp, Value};
-
+use crate::{BinaryOp, UnaryOp, Value, object};
 /// A part of the plan that a program needs and that does not exist yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
@@ -26,7 +24,7 @@ pub enum Later {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     MemoryError,
-    /// The image is broken. Python sees it as a `ValueError`.
+    /// The image is broken. `ValueError: incompatible .mpy file`.
     Load(LoadError),
     /// `RuntimeError: maximum recursion depth exceeded`.
     Recursion,
@@ -121,23 +119,273 @@ pub enum Error {
     /// `TypeError: argument has wrong type`, of a method called with the wrong
     /// first argument.
     WrongArgumentType,
+    /// `TypeError: exceptions must derive from BaseException`.
+    NotException,
+    /// `RuntimeError: no active exception to reraise`.
+    NoActiveException,
+    /// An exception without arguments of this class, which the host raises.
+    Raised(Value),
+    /// `NotImplementedError`: something that a later task adds. It is none of
+    /// the classes that a program catches to find out what a value can do.
     NotImplemented(Later),
 }
 
+/// The words that an exception block keeps of an error.
+#[derive(Clone, Copy)]
+pub(crate) struct Encoded {
+    /// Never 0, which stands for an exception that was given its arguments.
+    pub(crate) code: u32,
+    pub(crate) a: u32,
+    pub(crate) b: u32,
+    /// Names, type names and keys, which the collector keeps.
+    pub(crate) values: [Value; 2],
+}
+
+const LATER: [Later; 5] = [
+    Later::Rs11c,
+    Later::Rs11d,
+    Later::Rs12,
+    Later::Rs13,
+    Later::Rs32,
+];
+const UNARY: [UnaryOp; 6] = [
+    UnaryOp::Positive,
+    UnaryOp::Negative,
+    UnaryOp::Invert,
+    UnaryOp::Not,
+    UnaryOp::Bool,
+    UnaryOp::Len,
+];
+const LOAD: [LoadError; 22] = [
+    LoadError::NotMpy,
+    LoadError::Version,
+    LoadError::NativeCode,
+    LoadError::SmallIntegerSize,
+    LoadError::Truncated,
+    LoadError::BadNumber,
+    LoadError::BadName,
+    LoadError::NameTooLong,
+    LoadError::NotUtf8,
+    LoadError::BadConstant,
+    LoadError::LongInteger,
+    LoadError::Float,
+    LoadError::Complex,
+    LoadError::TooDeep,
+    LoadError::BadPrelude,
+    LoadError::BadLineNumbers,
+    LoadError::BadOpcode,
+    LoadError::BadIndex,
+    LoadError::BadLocal,
+    LoadError::BadArgument,
+    LoadError::BadJump,
+    LoadError::RunsOffEnd,
+];
+
+fn position<T: PartialEq>(list: &[T], item: &T) -> u32 {
+    list.iter().position(|other| other == item).unwrap_or(0) as u32
+}
+
 impl Error {
+    /// The class of the exception.
+    pub(crate) fn class(self) -> Value {
+        match self {
+            Self::MemoryError => object::MEMORY_ERROR,
+            Self::Recursion | Self::NoActiveException => object::RUNTIME_ERROR,
+            Self::NameNotDefined(_) | Self::LocalUnbound => object::NAME_ERROR,
+            Self::Key(_) => object::KEY_ERROR,
+            Self::ZeroDivision => object::ZERO_DIVISION_ERROR,
+            Self::Load(_)
+            | Self::NegativeShift
+            | Self::TooFewValues(_)
+            | Self::TooManyValues(_) => object::VALUE_ERROR,
+            Self::IndexRange(_) => object::INDEX_ERROR,
+            Self::NoAttribute { .. } | Self::TypeNoAttribute { .. } => object::ATTRIBUTE_ERROR,
+            Self::NotImplemented(_) => object::NOT_IMPLEMENTED_ERROR,
+            Self::Raised(class) => class,
+            Self::UnsupportedUnary { .. }
+            | Self::UnsupportedBinary { .. }
+            | Self::NotIterable(_)
+            | Self::NotSubscriptable(_)
+            | Self::NoItemAssignment(_)
+            | Self::NoItemDeletion(_)
+            | Self::NoLen(_)
+            | Self::IndexType { .. }
+            | Self::Unhashable(_)
+            | Self::SuperNotClass
+            | Self::NotCallable(_)
+            | Self::ArgumentCount { .. }
+            | Self::ArgumentsMissing(_)
+            | Self::ArgumentsExcess { .. }
+            | Self::NoKeywords
+            | Self::MultipleValues(_)
+            | Self::UnexpectedKeyword(_)
+            | Self::MissingPositional(_)
+            | Self::MissingKeyword(_)
+            | Self::MissingKeywordOnly
+            | Self::KeywordNotStr(_)
+            | Self::ExtraKeywords
+            | Self::WrongArgumentType
+            | Self::NotException => object::TYPE_ERROR,
+        }
+    }
+
+    pub(crate) fn encode(self) -> Encoded {
+        let new = |code, a, b, first, second| Encoded {
+            code,
+            a,
+            b,
+            values: [first, second],
+        };
+        let none = |code| new(code, 0, 0, Value::NULL, Value::NULL);
+        let one = |code, value| new(code, 0, 0, value, Value::NULL);
+        let two = |code, first, second| new(code, 0, 0, first, second);
+        let count = |code, a, b| new(code, a, b, Value::NULL, Value::NULL);
+        match self {
+            Self::MemoryError => none(1),
+            Self::Load(why) => count(2, position(&LOAD, &why), 0),
+            Self::Recursion => none(3),
+            Self::NameNotDefined(name) => one(4, name),
+            Self::LocalUnbound => none(5),
+            Self::Key(key) => one(6, key),
+            Self::ZeroDivision => none(7),
+            Self::NegativeShift => none(8),
+            Self::UnsupportedUnary { op, operand } => {
+                new(9, position(&UNARY, &op), 0, operand, Value::NULL)
+            }
+            Self::UnsupportedBinary { op, left, right } => new(10, op as u32, 0, left, right),
+            Self::NotIterable(class) => one(11, class),
+            Self::NotSubscriptable(class) => one(12, class),
+            Self::NoItemAssignment(class) => one(13, class),
+            Self::NoItemDeletion(class) => one(14, class),
+            Self::NoLen(class) => one(15, class),
+            Self::IndexType { class, given } => two(16, class, given),
+            Self::IndexRange(class) => one(17, class),
+            Self::Unhashable(class) => one(18, class),
+            Self::NoAttribute { class, name } => two(19, class, name),
+            Self::TypeNoAttribute { class, name } => two(20, class, name),
+            Self::TooFewValues(n) => count(21, n, 0),
+            Self::TooManyValues(n) => count(22, n, 0),
+            Self::SuperNotClass => none(23),
+            Self::NotCallable(class) => one(24, class),
+            Self::ArgumentCount { expected, given } => count(25, expected, given),
+            Self::ArgumentsMissing(n) => count(26, n, 0),
+            Self::ArgumentsExcess { max, given } => count(27, max, given),
+            Self::NoKeywords => none(28),
+            Self::MultipleValues(name) => one(29, name),
+            Self::UnexpectedKeyword(name) => one(30, name),
+            Self::MissingPositional(n) => count(31, n, 0),
+            Self::MissingKeyword(name) => one(32, name),
+            Self::MissingKeywordOnly => none(33),
+            Self::KeywordNotStr(class) => one(34, class),
+            Self::ExtraKeywords => none(35),
+            Self::WrongArgumentType => none(36),
+            Self::NotException => none(37),
+            Self::NoActiveException => none(38),
+            Self::Raised(class) => one(39, class),
+            Self::NotImplemented(part) => count(40, position(&LATER, &part), 0),
+        }
+    }
+
+    /// The error of the words that [`Self::encode`] gave.
+    pub(crate) fn decode(encoded: Encoded) -> Option<Self> {
+        let Encoded {
+            code,
+            a,
+            b,
+            values: [first, second],
+        } = encoded;
+        Some(match code {
+            1 => Self::MemoryError,
+            2 => Self::Load(*LOAD.get(a as usize)?),
+            3 => Self::Recursion,
+            4 => Self::NameNotDefined(first),
+            5 => Self::LocalUnbound,
+            6 => Self::Key(first),
+            7 => Self::ZeroDivision,
+            8 => Self::NegativeShift,
+            9 => Self::UnsupportedUnary {
+                op: *UNARY.get(a as usize)?,
+                operand: first,
+            },
+            10 => Self::UnsupportedBinary {
+                op: BinaryOp::from_code(a)?,
+                left: first,
+                right: second,
+            },
+            11 => Self::NotIterable(first),
+            12 => Self::NotSubscriptable(first),
+            13 => Self::NoItemAssignment(first),
+            14 => Self::NoItemDeletion(first),
+            15 => Self::NoLen(first),
+            16 => Self::IndexType {
+                class: first,
+                given: second,
+            },
+            17 => Self::IndexRange(first),
+            18 => Self::Unhashable(first),
+            19 => Self::NoAttribute {
+                class: first,
+                name: second,
+            },
+            20 => Self::TypeNoAttribute {
+                class: first,
+                name: second,
+            },
+            21 => Self::TooFewValues(a),
+            22 => Self::TooManyValues(a),
+            23 => Self::SuperNotClass,
+            24 => Self::NotCallable(first),
+            25 => Self::ArgumentCount {
+                expected: a,
+                given: b,
+            },
+            26 => Self::ArgumentsMissing(a),
+            27 => Self::ArgumentsExcess { max: a, given: b },
+            28 => Self::NoKeywords,
+            29 => Self::MultipleValues(first),
+            30 => Self::UnexpectedKeyword(first),
+            31 => Self::MissingPositional(a),
+            32 => Self::MissingKeyword(first),
+            33 => Self::MissingKeywordOnly,
+            34 => Self::KeywordNotStr(first),
+            35 => Self::ExtraKeywords,
+            36 => Self::WrongArgumentType,
+            37 => Self::NotException,
+            38 => Self::NoActiveException,
+            39 => Self::Raised(first),
+            40 => Self::NotImplemented(*LATER.get(a as usize)?),
+            _ => return None,
+        })
+    }
+
     /// The values that the error holds, which a collection keeps.
     pub(crate) fn values(self) -> [Value; 2] {
-        match self {
-            Self::NameNotDefined(value)
-            | Self::Key(value)
-            | Self::MultipleValues(value)
-            | Self::UnexpectedKeyword(value)
-            | Self::MissingKeyword(value) => [value, Value::NULL],
-            Self::NoAttribute { name, .. } | Self::TypeNoAttribute { name, .. } => {
-                [name, Value::NULL]
-            }
-            // Type names are static.
-            _ => [Value::NULL; 2],
+        self.encode().values
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_comes_back_from_its_words() {
+        for error in [
+            Error::MemoryError,
+            Error::Load(LoadError::RunsOffEnd),
+            Error::UnsupportedUnary {
+                op: UnaryOp::Invert,
+                operand: Value::NONE,
+            },
+            Error::UnsupportedBinary {
+                op: BinaryOp::Power,
+                left: Value::NONE,
+                right: Value::TRUE,
+            },
+            Error::ArgumentsExcess { max: 2, given: 3 },
+            Error::NotImplemented(Later::Rs32),
+        ] {
+            assert_eq!(Error::decode(error.encode()), Some(error));
         }
     }
 }
