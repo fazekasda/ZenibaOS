@@ -5,6 +5,26 @@
 // quoting follows its `uni_print_quoted`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstrunicode.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2016 Paul Sokolovsky
+
+// The names of the error numbers are those of `errno`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/moderrno.c, MIT.
+// Copyright (c) 2016 Damien P. George
+
+// Texts of the errors of the VM.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/runtime.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2018 Paul Sokolovsky
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/argcheck.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.c, MIT.
+// Copyright (c) 2014 Damien P. George
+// Copyright (c) 2014 Paul Sokolovsky
+
+// How `repr` quotes `bytes`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2018 Paul Sokolovsky
 
 use super::{error_of, is_instance};
 use crate::heap::{Heap, Kind};

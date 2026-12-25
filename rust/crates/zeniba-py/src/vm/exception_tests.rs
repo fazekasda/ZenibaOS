@@ -237,3 +237,80 @@ fn an_exception_takes_no_keyword_arguments() {
         assert_eq!(vm.error(), Some(Error::NoKeywords));
     });
 }
+
+/// The name in the message comes from the program, so it lies in the arena.
+#[test]
+fn a_name_error_has_its_message_as_argument_and_text() {
+    let mut image = Image::new();
+    let missing = image.name("missing");
+    let code = Asm::default().with(LOAD_NAME, missing).op(POP_TOP).end();
+    let image = image.build(Image::module(1, code));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        let exception = vm.exception().unwrap();
+        let args = crate::exception::args(&mut vm.context(), exception).unwrap();
+        let args = vm.heap.values(args).unwrap();
+        assert_eq!(args.len(), 1);
+        let message = args.get(0).unwrap();
+        assert_eq!(vm.text(message), b"name 'missing' isn't defined");
+        crate::exception::text::print(&mut vm.context(), exception).unwrap();
+        assert_eq!(output(vm), b"name 'missing' isn't defined");
+    });
+}
+
+/// `l = []` and then `l.append(1)` for ever.
+#[test]
+fn a_memory_error_has_no_arguments() {
+    let mut image = Image::new();
+    let [l, append] = ["l", "append"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(BUILD_LIST, 0)
+        .with(STORE_NAME, l)
+        .label(0)
+        .with(LOAD_NAME, l)
+        .with(LOAD_METHOD, append)
+        .small(1)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP)
+        .jump(JUMP, 0)
+        .end();
+    let image = image.build(Image::module(4, code));
+    let room = Room {
+        arena: 4096,
+        ..Room::default()
+    };
+    run(room, &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        let exception = vm.exception().unwrap();
+        let args = crate::exception::args(&mut vm.context(), exception).unwrap();
+        assert_eq!(args, Value::EMPTY_TUPLE);
+    });
+}
+
+/// `except (ValueError, 1):` names the type of the item that is no class.
+#[test]
+fn a_match_with_a_tuple_names_the_item_that_is_no_class() {
+    let mut image = Image::new();
+    let [key_error, value_error] = ["KeyError", "ValueError"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, key_error)
+        .with(CALL_FUNCTION, 0)
+        .with(LOAD_NAME, value_error)
+        .small(1)
+        .with(BUILD_TUPLE, 2)
+        .binary(BinaryOp::ExceptionMatch)
+        .op(POP_TOP)
+        .end();
+    let image = image.build(Image::module(4, code));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(
+            vm.error(),
+            Some(Error::UnsupportedBinary {
+                op: BinaryOp::ExceptionMatch,
+                left: crate::names::KEY_ERROR,
+                right: crate::names::INT,
+            })
+        );
+    });
+}
