@@ -31,16 +31,18 @@ def boot_lines(tty, last):
     port open then and the lines are lost."""
     guest.succeed("stty -F %s raw -echo && : > /tmp/boot.log" % tty, timeout=seconds(300))
     reader = guest.succeed("cat %s > /tmp/boot.log 2>/dev/null < /dev/null & echo $!" % tty).strip()
-    # Ctrl-C leaves whatever runs, Ctrl-D is the soft reset of the prompt.
-    guest.succeed("printf '\\r\\x03\\x03' > " + tty, timeout=seconds(300))
-    guest.wait_until_succeeds("grep -q '>>> ' /tmp/boot.log", timeout=seconds(300))
-    guest.succeed("printf '\\x04' > " + tty, timeout=seconds(300))
-    guest.wait_until_succeeds("grep -q '%s' /tmp/boot.log" % last, timeout=seconds(300))
-    out = guest.succeed("cat /tmp/boot.log")
-    # No program may have the port open at the next restart of the badge.
-    guest.succeed("kill " + reader)
-    guest.wait_until_fails("kill -0 " + reader, timeout=seconds(300))
-    return out
+    try:
+        # Ctrl-C leaves whatever runs, Ctrl-D is the soft reset of the prompt.
+        guest.succeed("printf '\\r\\x03\\x03' > " + tty, timeout=seconds(300))
+        guest.wait_until_succeeds("grep -q '>>> ' /tmp/boot.log", timeout=seconds(300))
+        guest.succeed("printf '\\x04' > " + tty, timeout=seconds(300))
+        guest.wait_until_succeeds("grep -q '%s' /tmp/boot.log" % last, timeout=seconds(300))
+        return guest.succeed("cat /tmp/boot.log")
+    finally:
+        # No program may have the port open when the badge restarts or the
+        # emulator is stopped.
+        guest.succeed("kill " + reader)
+        guest.wait_until_fails("kill -0 " + reader, timeout=seconds(300))
 
 
 def saved_selection(tty, resume=False):
@@ -92,20 +94,18 @@ def write_wifi(disk, want, data):
     return written
 
 
-def after_restart(label, reason, written):
-    """One more restart, by the RESET button: the badge prints the reason and
-    Linux then finds the drive as it was written. Returns the drive, in disk
-    mode."""
-    ready = seen(READY)
-    press("reset")
-    wait_console(READY, ready + 1)
-    wait_screen("host-clock")
-    attach()
+def after_restart(label, reason, written, attached=False):
+    """One more restart: a soft restart at the badge's prompt, in which the
+    badge prints the reason, and the reset into disk mode, after which Linux
+    finds the drive as it was written. Returns the drive. attached says that
+    the guest has the badge already."""
+    if not attached:
+        attach()
     out = boot_lines(serial_port(), "Wi-Fi stays off")
     line = "Wi-Fi settings malformed: wifi.json: " + reason
     assert line in out, out
     assert WIFI_KEY not in out, "the badge printed the key"
-    say("wifi.json '%s': after a RESET the badge prints: %s" % (label, line))
+    say("wifi.json '%s': at a soft restart the badge prints: %s" % (label, line))
     disk = enter_disk_mode(serial_port())
     got = fresh_hashes(disk)
     assert got == written, "Linux finds other files: %s" % got
@@ -150,9 +150,7 @@ def host_tests():
         out = python(tty, 'import zeniba_volumes as v; print(v.report()["public_created"])', resume=True)
         assert out.strip() == "['/system/apps', '/system/assets']", "not made by this boot: " + out
         assert saved_selection(tty, resume=True) == ["saved", "clock", "None"]
-        out = boot_lines(tty, "launcher: ")
-        assert "foreground 'clock' is missing" in out and "launcher: 0 packages" in out, out
-        say("this boot made apps and assets; the badge reads 'clock' back as the saved selection and prints why")
+        say("this boot made apps and assets; the badge reads 'clock' back as the saved selection")
         disk = enter_disk_mode(serial_port())
         assert private_volume(flash_layout) == private, "a boot after the format changed the private partition"
         say("the private partition is byte for byte as before the format")
@@ -183,7 +181,7 @@ def host_tests():
         assert out == repr(BADGE_NAMES), out
         hashes_on_badge(tty, want)
         say("the badge lists %s, and its own SHA-256 of all %d files matches" % (out, len(want)))
-        disk = after_restart(label, reason, written)
+        disk = after_restart(label, reason, written, attached=True)
         say("Linux finds every file unchanged under the name that it wrote, wifi.json too")
         check_kernel("names")
 

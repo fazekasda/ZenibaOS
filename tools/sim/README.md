@@ -626,8 +626,9 @@ the [hardware plan](../../docs/v1-hardware-validation.md) (task E13a,
 - **Malformed `wifi.json`.** Two files: one that is not JSON, and one with a
   `password` field where `key` belongs. For each, the clock, the launcher,
   Settings, the Wi-Fi page and Files open, and the page says "Saved file
-  malformed" with the reason. After a RESET the badge prints the reason and not
-  the key, and Linux finds every file unchanged.
+  malformed" with the reason. At a soft restart at
+  its prompt the badge prints the reason and not the key, and Linux finds
+  every file unchanged.
 
 The screens are drawn by our own shell (`host_screens.py`). `host_walks.py`
 holds the button presses for both sides.
@@ -638,8 +639,9 @@ What it does not cover:
   may write a partition table, another sector or cluster size or a label, and
   a file manager adds files of its own. macOS and Windows are not tried.
 - The line that names the broken file comes from a soft restart of the badge's
-  Python at its prompt, after the RESET. The lines of a boot after a reset are
-  lost, because nothing has the serial port open then.
+  Python at its prompt. The lines of a boot after a reset are lost, because
+  nothing has the serial port open then. The reset into disk mode follows,
+  before Linux compares the files.
 - A format or a copy that is cut off, and a drive that is not ejected, are not
   tried here.
 - Real cable and flash timing, and the radio. No network is joined.

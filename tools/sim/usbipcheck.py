@@ -245,6 +245,8 @@ panel = os.path.join(work, "panel")
 with open(panel, "w") as f:
     f.write('#!/bin/sh\nshift\nexec %s %s "$@"\n' % (sys.executable, BUTTONS))
 os.chmod(panel, 0o700)
+# The virtual machine boots while the badge does.
+guest.start()
 badge = subprocess.Popen(
     [sys.executable, *BADGE, "--state", os.path.join(work, "state"), "--usbip", "0", "--window-python", panel],
     stdin=subprocess.DEVNULL,
