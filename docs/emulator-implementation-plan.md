@@ -136,21 +136,21 @@ Phase 3 started on 25 December 2026 with E13 and E14. E13 is split: the disk ste
 | E15 | M | Write down how to debug with GDB, after testing the port with our two cores. | Not decided. |
 | E16 | L | Try the virtual Wi-Fi chip with the native network service. Give it a fixed time limit, because nothing here has been tested. | Not decided. |
 
-For all three tasks:
+For E13a, E14 and E13b:
 
 - A test runs in CI and waits for console text or pixels, never for wall time.
 - The author and the reviewer break each claim on purpose, and the test fails.
 - The digests of the firmware images do not change.
 - The result names the added CI time, and what the test does not show.
-- A firmware fault is recorded with the steps that show it. The test is not changed to hide it, and the firmware is not fixed in this phase.
+- A firmware fault is recorded with the steps that show it. The firmware is not fixed in this phase. The test marks the claim as an expected failure that names the fault, and it fails once the fault is gone.
 
 #### E13a: disk steps
 
 Done when `tufty2350-sim-usbip-v1-candidate` shows each of these with a badge in disk mode and Linux as the computer:
 
-1. **Host format (H8.3).** A boot selection is saved first. Linux runs `mkfs.fat -S 4096` on the drive and ejects it. The badge shows the launcher without packages, makes `apps` and `assets`, and still has the saved selection. The private partition is byte for byte as before the format. An app that Linux copies afterwards has the same hashes on the badge and starts.
-2. **File names (H8.4).** Linux writes the packages `CLOCK` and `Café`. The saved selection `clock` starts `CLOCK`. The launcher lists `Café` as a package that it cannot start, and says why. The other packages still work. Linux then finds every file unchanged under the name that it wrote.
-3. **Malformed `wifi.json` (H8.6).** Linux writes at least two kinds of broken file, one of them not JSON. For each, the badge prints the reason and leaves the file unchanged. "Offline tools still work" was not defined. Here it means that the launcher, the clock, Files and the Wi-Fi page of Settings open, and that the page says the file is malformed.
+1. **Host format (H8.3).** The boot selection `clock` is saved first. Linux runs `mkfs.fat -S 4096` on the drive and ejects it. The badge shows the launcher without packages, makes `apps` and `assets`, and still reads `clock` back as the saved selection. The private partition is byte for byte as before the format. An app that Linux copies afterwards has the same hashes on the badge and starts.
+2. **File names (H8.4).** Linux writes the packages `CLOCK` and `Café` to a drive that has no `clock` folder, because FAT would otherwise keep the old name. The badge's own listing shows the name `CLOCK`, and the saved selection `clock` starts it. The launcher lists `Café`, drawn as `Caf?`, as a package that it cannot start, and says why. Files lists both. Another copied app still starts. Linux then finds every file unchanged under the name that it wrote.
+3. **Malformed `wifi.json` (H8.6).** Linux writes at least two kinds of broken file, one of them not JSON. For each, the badge prints the reason. Linux finds the file unchanged after the screens named here were open and after one more restart. "Offline tools still work" was not defined. Here it means that the launcher, the clock, Files and the Wi-Fi page of Settings open, and that the page says the file is malformed.
 
 The check must stay below 10 minutes on GitHub's runner. It took 223 to 305 s before.
 
@@ -168,24 +168,26 @@ After a cut the badge starts cold: memory and all registers are lost. Not modell
 
 Done when:
 
-1. One command makes the flash file for a chosen N and state and boots the unmodified image from it.
-2. **Private volume.** Cuts at every operation of a selection save, of one save that erases a sector, and of the first format of the volume. After each cut the badge reaches the launcher. It has the old or the new selection after a cut save, and it can save again. If a cut of the first format leaves a volume that the badge does not mount, the result says so and says how the wearer gets out of it.
-3. **Public volume.** Cuts in a file save by the badge, at every erase and at a sample of the programs, which the test names. After each cut the badge shows the launcher or recovery and takes buttons, the private partition is as without the cut, and recovery can make the public volume usable again. The report counts the cuts that lost another file.
-4. **Code in flash during an erase.** With a switch on, an erase or program takes time in the emulator, so that the other core, interrupts and DMA go on. The emulator then reports each instruction fetch, read or DMA transfer from flash or PSRAM during that time, with the core and the address, and ends the run with an error. A test shows that it finds a planted access by each of them. The saves of the test run with the switch on.
+1. Every operation of a sweep is cut in all three states, unless this text says otherwise. The report has the number of operations and the result of each cut. One command makes the flash file for a chosen N and state and boots the unmodified image from it.
+2. **Private volume.** Cuts at every operation of a selection save, of one save that erases a sector, and of the first format of the volume. After each cut the badge reaches the launcher. It has the old or the new selection after a cut save, and it can save again. Each sweep of a save ends with the old selection at least once and with the new one at least once. If a cut of the first format leaves a volume that the badge does not mount, the result says so and says how the wearer gets out of it.
+3. **Public volume.** Cuts while the badge saves `wifi.json`, at every erase and at a sample of the programs, which the test names. After each cut the badge shows the launcher or recovery and takes buttons, the private partition is as without the cut, and recovery can make the public volume usable again. The report counts the cuts that left the old file, the new file or neither, and the cuts that lost another file. At least one cut must not leave the new file.
+4. **Code in flash during an erase.** With a switch on, an erase or program takes time in the emulator, so that the other core, interrupts and DMA go on. The emulator then reports each instruction fetch, read, write or DMA transfer that touches flash or PSRAM during that time, with the core and the address, and ends the run with an error. Tests of the emulator show that it finds a planted fetch, read, write and DMA transfer. The saves of the test run with the switch on.
 5. The new check takes less than 5 minutes on GitHub's runner. If a full sweep takes longer, CI runs a named part and the full sweep runs by hand.
 
 #### E13b: recovery and the wearer's workflow
 
 | Steps | Subject | Plan |
 | --- | --- | --- |
-| H4.02 | Format the settings volume from recovery, with three presses of B | New test |
-| H4.03, H5.11 | C held at reset, nothing started | The smoke check compares the recovery screen. Its saved apps are not installed, so "nothing started" needs a test with two that are. |
-| H4.06 | Punctuation on the recovery screens | No emulator test. The expected screens are drawn with the badge's own font, so a missing character would be wrong on both sides. The image audit already checks that each character has a glyph. How it looks on the panel needs a badge. |
+| H4.02 | Format the settings volume from recovery, with three presses of B | New test. The flash file starts with a private partition that does not mount, because recovery offers the row only then. |
+| H4.03, H5.11 | C held at reset, nothing started | The smoke check compares the recovery screen. Its saved apps are not installed, so "nothing started" needs a test with two that are. The same flash file without C starts both. With C, no line says that something was launched, spawned or attached. |
+| H4.06 | Punctuation on the recovery screens | No emulator test. The expected screens are drawn with the badge's own font, so a missing character would be wrong on both sides. The image audit already checks that each character of the shell's fixed text has a glyph. How it looks on the panel needs a badge. |
 | H5.02 | Choose the boot apps in Settings | New test |
 | H5.05, H5.06, H5.07 | HOME, stop the worker, delete a package | New test, without a network |
 | H5.10, H5.13 | A broken app returns to the launcher, the repaired app starts | New test |
 
-Done when the unmodified image does each step marked as a new test, and H5.11 with two installed and saved apps, with the badge's buttons as the hardware plan says. The console line that the hardware plan or `hwbench` names must appear, and the result is read back from the badge, not only from its screen. A step that turns out not to fit is left out with the reason in this table.
+H4.04 (double-tap RESET), H5.03 (the Wi-Fi join) and H5.14 (set the clock by hand) were not among the first candidates and stay out of this phase.
+
+Done when the unmodified image does each step marked as a new test, and H5.11 with two installed and saved apps, with the badge's buttons as the hardware plan says. Where the hardware plan or `hwbench` names a console line, it must appear, and the result is read back from the badge, not only from its screen. A step that turns out not to fit is left out only with the reason in this table and the reviewer's agreement.
 
 An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
 
