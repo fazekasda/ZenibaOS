@@ -31,6 +31,8 @@ SERIAL = "eeeeeeeeeeee2350"  # patch 0017: the emulated chip's ID
 BY_ID = "/dev/serial/by-id/usb-*_" + SERIAL + "-if00"
 READY = r"usbip: the badge is ready: "
 GONE = r"usbip: the badge is gone"
+# The emulator's line for every reset of the badge, with or without a client.
+RESETS = r"msg=reset "
 BLOCKS, BLOCK = 3072, 4096  # docs/usb-disk.md
 
 sys.path.insert(0, os.path.dirname(BADGE[0]))
@@ -82,7 +84,7 @@ def console():
         return f.read().decode(errors="replace")
 
 
-def wait_console(pattern, count=1, limit=900):
+def wait_console(pattern, count=1, limit=300):
     """Waits until the badge's and the server's output has the pattern count
     times."""
     end = time.monotonic() + limit
@@ -101,7 +103,7 @@ def shows(name):
     return any(smoke.difference(f, found) is None for f in smoke.variants(screens, name))
 
 
-def wait_screen(name, shown=True, limit=900):
+def wait_screen(name, shown=True, limit=300):
     end = time.monotonic() + limit
     while shows(name) != shown:
         assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
@@ -119,7 +121,7 @@ def attach():
 
 def serial_port():
     """Waits for the serial port and returns its stable name."""
-    guest.wait_until_succeeds("test -c " + BY_ID, timeout=seconds(600))
+    guest.wait_until_succeeds("test -c " + BY_ID, timeout=seconds(300))
     name = guest.succeed("ls " + BY_ID).strip()
     assert guest.succeed("readlink -f " + name).strip().startswith("/dev/ttyACM"), name
     return name
@@ -128,14 +130,14 @@ def serial_port():
 def python(name, code, options="", resume=False):
     """Runs code on the badge with mpremote; resume keeps the Python state."""
     mode = "resume " if resume else ""
-    command = "timeout 600 mpremote connect %s %sexec %s'%s'" % (name, mode, options, code)
-    return guest.succeed(command, timeout=seconds(660))
+    command = "timeout 240 mpremote connect %s %sexec %s'%s'" % (name, mode, options, code)
+    return guest.succeed(command, timeout=seconds(300))
 
 
 def drive():
     """Waits for the badge's disk and returns it. It is the only USB disk."""
     found = "lsblk -dnpo NAME,TRAN | awk '$2 == \"usb\" { print $1 }'"
-    guest.wait_until_succeeds("test -n \"$(%s)\"" % found, timeout=seconds(600))
+    guest.wait_until_succeeds("test -n \"$(%s)\"" % found, timeout=seconds(300))
     return guest.succeed(found).strip()
 
 
@@ -145,8 +147,8 @@ def sectors(disk):
 
 def unplugged():
     """Waits until Linux has removed the device."""
-    guest.wait_until_succeeds("! ls " + BY_ID, timeout=seconds(600))
-    guest.wait_until_succeeds("! lsblk -dno TRAN | grep -q usb", timeout=seconds(600))
+    guest.wait_until_succeeds("! ls " + BY_ID, timeout=seconds(300))
+    guest.wait_until_succeeds("! lsblk -dno TRAN | grep -q usb", timeout=seconds(300))
 
 
 def seen(pattern):
@@ -157,16 +159,18 @@ def seen(pattern):
 def enter_disk_mode(tty):
     """Asks for disk mode over the serial port and attaches again. Returns the
     drive."""
-    gone, ready = seen(GONE), seen(READY)
+    gone, ready, resets = seen(GONE), seen(READY), seen(RESETS)
     # The badge resets while mpremote still waits for the answer, so its exit
     # code says nothing. The unplug below shows that the request worked.
     guest.execute(
-        "timeout 600 mpremote connect %s exec --no-follow 'import zeniba_disk; zeniba_disk.request()'" % tty,
-        timeout=seconds(660),
+        "timeout 240 mpremote connect %s exec --no-follow 'import zeniba_disk; zeniba_disk.request()'" % tty,
+        timeout=seconds(300),
     )
     wait_console(GONE, gone + 1)
     unplugged()
     wait_console(READY, ready + 1)
+    # So the pattern does match a reset, which the disk tests count on.
+    assert seen(RESETS) > resets, "no line of the reset into disk mode"
     attach()
     return disk_drive()
 
@@ -175,7 +179,7 @@ def disk_drive():
     """Waits for the drive of a badge in disk mode and returns it."""
     disk = drive()
     guest.wait_until_succeeds(
-        "test $(cat /sys/block/%s/size) = %d" % (os.path.basename(disk), BLOCKS * BLOCK // 512), timeout=seconds(600)
+        "test $(cat /sys/block/%s/size) = %d" % (os.path.basename(disk), BLOCKS * BLOCK // 512), timeout=seconds(300)
     )
     return disk
 
@@ -183,7 +187,7 @@ def disk_drive():
 def eject(disk):
     """Ejects the drive and waits for the badge's launcher."""
     gone, ready = seen(GONE), seen(READY)
-    guest.succeed("eject " + disk, timeout=seconds(600))
+    guest.succeed("eject " + disk, timeout=seconds(300))
     wait_console(GONE, gone + 1)
     unplugged()
     wait_console(READY, ready + 1)
@@ -227,7 +231,7 @@ def files(root):
 
 def guest_files(root):
     """The same of a folder in the guest."""
-    out = guest.succeed("cd %s && find . -type f -exec sha256sum {} +" % root, timeout=seconds(600))
+    out = guest.succeed("cd %s && find . -type f -exec sha256sum {} +" % root, timeout=seconds(300))
     return {line.split("  ", 1)[1].removeprefix("./"): line.split()[0] for line in out.splitlines()}
 
 
@@ -288,13 +292,13 @@ try:
         say("the badge restarted into disk mode, which is an unplug for Linux")
         assert int(guest.succeed("blockdev --getss " + disk)) == BLOCK
         assert int(guest.succeed("blockdev --getsize64 " + disk)) == BLOCKS * BLOCK
-        kind = guest.succeed("blkid -p -o value -s TYPE " + disk, timeout=seconds(600)).strip()
+        kind = guest.succeed("blkid -p -o value -s TYPE " + disk, timeout=seconds(300)).strip()
         assert kind == "vfat", kind
         say("the drive %s has %d blocks of %d bytes and a %s file system" % (disk, BLOCKS, BLOCK, kind))
-        guest.succeed("mkdir -p /mnt/badge && mount -o ro %s /mnt/badge" % disk, timeout=seconds(600))
+        guest.succeed("mkdir -p /mnt/badge && mount -o ro %s /mnt/badge" % disk, timeout=seconds(300))
         want, got = files(APPS), guest_files("/mnt/badge/apps")
         assert want and want == got, (want, got)
-        guest.succeed("umount /mnt/badge", timeout=seconds(600))
+        guest.succeed("umount /mnt/badge", timeout=seconds(300))
         say("a read-only mount shows the %d files of the flash image's apps" % len(want))
 
     with subtest("eject goes back to the launcher"):

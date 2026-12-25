@@ -572,7 +572,8 @@ use it (task E12):
   launcher start the app, whose screen shows a sum of its assets. The badge's
   own Python then checks every hash.
 - A cable pull: `usbip detach` once the badge has written 256 KiB of a new
-  copy. The badge must stay in disk mode. The guest attaches again, runs
+  copy. The badge must stay in disk mode: the emulator shows no reset from
+  before the pull until the drive has been read again. The guest attaches again, runs
   `fsck.vfat`, repairs, removes the partial copy and copies again.
   No program has the serial port open at a pull, and the test fails if one has.
   The drive is busy, which is the point of the test. By reading the kernel, the
@@ -581,8 +582,10 @@ use it (task E12):
   or another part of the same request that failed. Neither happens in this test.
   103 pulls in one virtual machine with both CPUs busy did not hang (25
   December 2026).
-- A cable pull and then RESET. The badge must show the launcher or recovery,
-  take a button, and leave its private partition unchanged.
+- A cable pull and then RESET. The badge must show the launcher or recovery
+  and follow DOWN and UP. The report lists what the badge has of the cut copy.
+  After one more reset, so that the flash file also holds what that boot wrote,
+  the private partition must be as before the first copy.
 
 The buttons go over the [panel socket](#the-window): `panelbuttons.py` stands in
 for `window.py`. The expected screens are drawn by our own shell
@@ -597,6 +600,9 @@ What it does not cover:
   manager, and not macOS or Windows.
 - Where the pull lands, and so what is broken after it, changes from run to run.
 - A pull that leaves the FAT unusable, and so the recovery screen, was not seen.
+- Disk mode is asked for over the serial port, not with the launcher's row.
+- After RESET only the title of the screen is compared. What the launcher
+  shows for the half-copied app is not checked.
 - Double-tap RESET, host format and unusual file names are not tried.
 
 ## Refresh a patch
