@@ -173,7 +173,7 @@ fn pattern(memory: &mut [u8]) -> usize {
         .count()
 }
 
-/// Two lines, because one line of the log is short.
+/// Three lines, because a line of the log holds 126 bytes.
 fn report(crash: &fault::Record) {
     log!(
         "crash {}: {:?} core {} after {} ms, pc {:08x} lr {:08x}",
@@ -185,14 +185,15 @@ fn report(crash: &fault::Record) {
         crash.lr,
     );
     log!(
-        "  exc {} cfsr {:08x} hfsr {:08x} at {:08x} line {} {}",
+        "  exc {} cfsr {:08x} hfsr {:08x} at {:08x}",
         crash.exception,
         crash.cfsr,
         crash.hfsr,
         crash.address,
-        crash.line,
-        crash.text.as_str(),
     );
+    if !crash.text.as_str().is_empty() {
+        log!("  line {} {}", crash.line, crash.text.as_str());
+    }
 }
 
 #[derive(Clone, Copy)]
