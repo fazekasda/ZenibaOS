@@ -7,7 +7,7 @@ use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
 use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names};
 
-const EMPTY_SLOTS: Type = Type {
+pub(crate) const EMPTY_SLOTS: Type = Type {
     name: names::EMPTY,
     object: Value::NULL,
     members: &[],
@@ -21,6 +21,7 @@ const EMPTY_SLOTS: Type = Type {
     print: None,
     hash: None,
     construct: None,
+    base: Value::NULL,
 };
 
 // The methods of MicroPython that do not exist here yet.

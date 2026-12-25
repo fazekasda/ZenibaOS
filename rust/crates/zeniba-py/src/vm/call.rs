@@ -19,7 +19,7 @@ use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
 use crate::string::str_bytes;
-use crate::{Class, Context, Error, Fault, Later, Value, dict, list, names};
+use crate::{Class, Context, Error, Fault, Later, Value, dict, exception, list, names};
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
 const STAR_BITS: usize = 30;
@@ -167,6 +167,7 @@ impl Vm<'_> {
             Target::Function(function) => {
                 self.call_python(function, &callee, site, instruction.len)
             }
+            Target::Exception(class) => self.call_exception(class, &callee, site),
         }
     }
 
@@ -221,6 +222,28 @@ impl Vm<'_> {
         self.clear(args)?;
         self.drop_operands(site.operands())?;
         self.load(result)
+    }
+
+    /// Makes an exception with the positional arguments as its `args`.
+    fn call_exception(&mut self, class: Value, callee: &Callee, site: Site) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        if args.keywords != 0 {
+            return Err(self.context().raise(Error::NoKeywords));
+        }
+        let tuple = match args.positional {
+            0 => Value::EMPTY_TUPLE,
+            count => {
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                let items = self.stack.get(start..args.end());
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
+        let made = exception::new(&mut self.heap, class, tuple)?;
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        self.load(made)
     }
 
     /// What `print` says to keyword arguments: MicroPython takes `sep`, `end`

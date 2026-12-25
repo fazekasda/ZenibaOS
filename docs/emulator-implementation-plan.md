@@ -104,6 +104,13 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 
 **E08 result, 25 December 2026.** rp2350sim's own desktop program (`cmd/simui`) was tried with our board and does not fit: it has no keys for the buttons, no way to hold C over a reset, a black recovery screen, no save of the flash file on quit and no USB serial port. So the window is a small program of our own, `tools/sim/window.py`, in pygame-ce. It runs outside the sandbox and talks to the emulator over an inherited socket (patch 0016), as the USB serial relay does, so the emulator never gets the display. tkinter was tried too and rejected, because a held key arrives there as many releases and presses. See [the window](../tools/sim/README.md#the-window).
 
+**E08 tried by hand, 25 December 2026.** The maintainer ran the V1 candidate on a KDE Wayland desktop with two monitors, at scales 1 and 1.5. The badge started, the clock opened and the buttons worked. The try found two faults that the check under Xvfb could not see. PR 304 fixed both:
+
+- **Too small.** The window opened at 640 x 495 in place of 960 x 742, because SDL used the scale of the other monitor. It now asks once more, for as much more as was missing.
+- **A boot looked like a crash.** The window was black for about half a minute. It now says that the badge is starting, and later that its screen is off.
+
+The maintainer tried the fixed window on the same desktop. It opened and started, looked much better and sharp, and the buttons worked. They did not report on holding C over a reset, which `tufty2350-sim-window-v1-candidate` tests. No automatic check has monitors with different scales, see the limits of [the window](../tools/sim/README.md#the-window).
+
 **System clock.** clk_sys is a fixed 250 MHz, patch 0013. The maintainer decided this on 2026-12-24, because the emulator is for this hardware only. A clock that follows the PLL registers was prototyped too. It would have been a larger change, an estimated 300 to 400 source lines, for cases our images hardly have. Measured on the V1 candidate, from 150 to 250 MHz: the first boot went from 36.9 to 43.7 s, a boot from saved flash from 2.4 to 2.5 s, the launcher after HOME from 2.33 to 2.45 s of computer time per virtual second, and the whole smoke check from 122 to 124 s. Busy code costs up to 1.5 times more per virtual second.
 
 At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is planned and not started.

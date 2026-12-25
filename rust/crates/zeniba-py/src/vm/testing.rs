@@ -89,6 +89,13 @@ impl Asm {
         self.op(opcode::UNARY_OP_MULTI + operator as u8)
     }
 
+    /// Joins code without jumps or labels.
+    pub(super) fn append(mut self, other: Self) -> Self {
+        assert!(other.labels.is_empty() && other.jumps.is_empty());
+        self.code.extend(other.code);
+        self
+    }
+
     pub(super) fn label(mut self, label: u32) -> Self {
         self.labels.push((label, self.code.len()));
         self

@@ -8,6 +8,7 @@
 mod int;
 pub(crate) mod types;
 
+use crate::exception;
 use crate::heap::Kind;
 use crate::object::{Builtin, Object, Type, static_object};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, string};
@@ -123,10 +124,19 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::BoundMethod => &types::BOUND_METHOD,
             Kind::Function => &types::FUNCTION,
             Kind::Closure => &types::CLOSURE,
+            Kind::Exception => return exception_type(cx, value),
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
     })
+}
+
+/// The type of an exception is that of its class.
+fn exception_type(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Fault> {
+    match static_object(exception::class_of(cx.heap, value)?) {
+        Some(Object::Type(class)) => Ok(class),
+        _ => Err(Fault::Corrupt),
+    }
 }
 
 /// The name of the type of a value, for an error.
@@ -219,7 +229,7 @@ pub fn binary(
         BinaryOp::Is => return Ok(Value::bool(left == right)),
         BinaryOp::Equal => return Ok(Value::bool(equal(cx, left, right)?)),
         BinaryOp::NotEqual => return Ok(Value::bool(!equal(cx, left, right)?)),
-        BinaryOp::ExceptionMatch => return not_yet(cx, Later::Rs11c),
+        BinaryOp::ExceptionMatch => return exception_match(cx, left, right),
         BinaryOp::In => return contains(cx, right, left),
         _ => {}
     }
@@ -237,6 +247,18 @@ pub fn binary(
         Reply::Value(result) => Ok(result),
         _ => {
             let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
+            Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
+        }
+    }
+}
+
+/// `except right:`. A marker of a pending jump is no exception.
+fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Value, Fault> {
+    match exception::matches(cx, left, right)? {
+        Ok(found) => Ok(Value::bool(found)),
+        Err(refused) => {
+            let (left, right) = (type_name(cx, left)?, type_name(cx, refused)?);
+            let op = BinaryOp::ExceptionMatch;
             Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
         }
     }
@@ -464,6 +486,8 @@ pub enum Target {
     Builtin(&'static Builtin),
     /// A function block.
     Function(Value),
+    /// A class of exceptions, which the call makes an exception of.
+    Exception(Value),
 }
 
 /// A value that is called, taken apart.
@@ -498,6 +522,7 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
             Object::Function(builtin) => Target::Builtin(builtin),
             Object::Type(class) => match class.construct {
                 Some(builtin) => Target::Builtin(builtin),
+                None if exception::is_exception_type(value) => Target::Exception(value),
                 None => return not_yet(cx, Later::Rs13),
             },
         },

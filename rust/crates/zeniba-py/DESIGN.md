@@ -48,7 +48,7 @@ Safe code cannot borrow two payloads at once, so the heap itself copies values o
 This is the most important rule. `alloc` either returns a block or fails with `Fault::NoSpace`. It never starts a collection, so Rust code may hold `Value`s in local variables without registering them.
 
 - **Allocate first, change afterwards.** An operation makes all its allocations before its first visible change. If it returns `NoSpace`, nothing that Python can see has happened, apart from garbage.
-- **The VM collects and repeats.** On `NoSpace` the dispatch loop keeps the instruction pointer and the operands, runs a full collection, and runs the same step again. If it fails again, the VM raises `MemoryError`. That exception is a static object, so raising it needs no memory.
+- **The VM collects and repeats.** On `NoSpace` the dispatch loop keeps the instruction pointer and the operands, runs a full collection, and runs the same step again. If it fails again, the VM raises `MemoryError`. That exception is made when the program starts, so raising it needs no memory.
 - **All live values are in known places** between two steps: the value stack, the frames, the VM's own named registers, and what they reach.
 
 Free blocks lie in lists by size class (two levels, as in TLSF), so an allocation takes a bounded time. The price is that it can miss a block that would fit: in the class of the request itself it looks at the first block only. So only a block less than about 6 % larger than the request can be missed. The sweep merges neighbours and rebuilds the lists. An operation may free a payload block that only it can know, such as the old storage of a list that grew, or give back the end of a block. Neither merges: the lists are singly linked, and the collection that follows a failed allocation merges everything.
@@ -196,14 +196,26 @@ These are on purpose and stay.
 
 - A call whose arguments do not fit the value stack, such as one with a very large `*args`, raises the recursion error. MicroPython puts the arguments in the heap.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
+- `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
+- Inside the arguments of an exception, a container, another exception, a class or a function is not written out yet: `print` raises `NotImplementedError` there, also for an only argument, as in `print(ValueError(ValueError))`. A part of the line can have been written by then. RS13 adds it with `repr`.
+- All `MemoryError`s are one object, the one that is made at the start.
+- The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 
-## Errors that are not exceptions yet
+## Exceptions
 
-Until part c of RS11, `Raise` keeps a Rust enum with data (`Error`) and the program ends with `Status::Failed`. An operation that a later task adds ends with `Error::NotImplemented`, which names the task. Part c turns both into exception objects.
+The built-in exception types are static types with MicroPython's hierarchy. A type has a `base`, and `exception::is_subclass` walks the bases for `except`. RS13 adds classes of Python there.
+
+An exception is a block with its class, the tuple of its arguments and the numbers of an `Error`. Rust raises an `Error`, which is data: `Context::raise` keeps it in the VM and returns `Fault::Raise`. The next step makes the exception block, which can end in `NoSpace` and run again like any other. The block has no arguments yet. They are made from the numbers when a program reads `args`, so a message costs nothing while nobody looks at it. Text is MicroPython's at its normal level of detail.
+
+`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion.
+
+**`NotImplementedError`** is what a part of the plan that does not exist yet raises, with the text `not supported yet (RS13)` and the task that adds it. It is not an `AttributeError` or a `TypeError`, so `except` for those and `hasattr` do not take a missing method for a value that cannot do something. It is a `RuntimeError` and an `Exception`, so a program that catches everything does catch it.
+
+A note for RS13: a bound method gives the `__name__` of its function.
 
 ## Built-in types and functions
 
-They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and base types come with the exceptions.
+They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and only the exception types have a base type so far.
 
 `ops.rs` is the one place that decides what an operation on a type does. It finds the type of the operand and calls the type's function, which answers with a value, "call me again" or "not mine". An operation that a later task adds to a type answers `Error::NotImplemented` and not a `TypeError`, so that nobody takes it for Python's behaviour. A function that will have to call Python (classes, RS13) gets a fault of its own, which the loop handles like `NoSpace`: it makes the call and runs the instruction again with the outcome. So the signatures stay.
 

@@ -9,6 +9,7 @@ mod builtins;
 pub mod code;
 pub mod dict;
 mod error;
+pub mod exception;
 mod fault;
 pub mod heap;
 mod host;

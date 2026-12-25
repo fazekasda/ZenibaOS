@@ -10,6 +10,8 @@ mod call_tests;
 mod data;
 #[cfg(test)]
 mod data_tests;
+#[cfg(test)]
+mod exception_tests;
 mod frame;
 mod names;
 mod step;
@@ -25,7 +27,7 @@ use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
-use crate::{Context, Error, Fault, Host, Value, dict};
+use crate::{Context, Error, Fault, Host, Value, dict, exception};
 use frame::HANDLER_SLOTS;
 
 /// Fuel that one piece of a collection takes.
@@ -38,7 +40,7 @@ pub enum Status {
     Spent,
     /// The program has ended.
     Finished,
-    /// The program has raised an error, which [`Vm::error`] gives.
+    /// The program has raised an exception that nothing caught.
     Failed,
     /// The bytecode or the VM broke a rule. The process ends.
     Corrupt,
@@ -85,7 +87,13 @@ pub struct Vm<'m> {
     module: Value,
     /// The globals of the main module, which live as long as the process.
     globals: Value,
+    /// An error that a step has raised and that has no exception yet.
     error: Option<Error>,
+    /// The exception that is on its way, or that ended the program.
+    raised: Value,
+    /// The `MemoryError` that is made at the start, so that raising it needs no
+    /// memory.
+    memory_error: Value,
 }
 
 impl<'m> Vm<'m> {
@@ -113,6 +121,8 @@ impl<'m> Vm<'m> {
             module: Value::NULL,
             globals: Value::NULL,
             error: None,
+            raised: Value::NULL,
+            memory_error: Value::NULL,
         })
     }
 
@@ -122,15 +132,24 @@ impl<'m> Vm<'m> {
         if self.state != State::Idle {
             return Err(Fault::Corrupt);
         }
+        self.memory_error = exception::new_error(&mut self.heap, Error::MemoryError)?;
         let image = new_bytes(&mut self.heap, image)?;
         self.loader = new_loader(&mut self.heap, image)?;
         self.state = State::Loading;
         Ok(())
     }
 
-    /// Why the program failed.
+    /// The error of the exception that ended the program. `None` while it runs,
+    /// and for an exception that the program made itself.
     pub fn error(&self) -> Option<Error> {
-        self.error
+        exception::error_of(&self.heap, self.exception()?)
+            .ok()
+            .flatten()
+    }
+
+    /// The exception that ended the program.
+    pub fn exception(&self) -> Option<Value> {
+        Some(self.raised).filter(|raised| self.state == State::Failed && !raised.is_null())
     }
 
     /// Goes on until the fuel is used up or the program ends.
@@ -158,6 +177,9 @@ impl<'m> Vm<'m> {
 
     /// One step of the program.
     fn advance(&mut self) -> Result<(), Fault> {
+        if self.error.is_some() || !self.raised.is_null() {
+            return self.propagate();
+        }
         match self.state {
             State::Loading => self.load_piece(),
             State::Entering => self.enter(),
@@ -167,6 +189,18 @@ impl<'m> Vm<'m> {
             }
             _ => Err(Fault::Corrupt),
         }
+    }
+
+    /// Gives a raised error its exception and passes it on. Until handlers
+    /// exist, that ends the program.
+    fn propagate(&mut self) -> Result<(), Fault> {
+        self.fuel = self.fuel.saturating_sub(1);
+        if let Some(error) = self.error {
+            self.raised = exception::new_error(&mut self.heap, error)?;
+            self.error = None;
+        }
+        self.state = State::Failed;
+        Ok(())
     }
 
     /// Acts on a step that did not finish. The step has changed nothing that
@@ -180,11 +214,13 @@ impl<'m> Vm<'m> {
                 }
             }
             Fault::NoSpace => {
-                // It needs no memory: the error is not in the arena.
-                self.error = Some(Error::MemoryError);
-                self.state = State::Failed;
+                // It needs no memory: the exception was made at the start.
+                self.error = None;
+                self.raised = self.memory_error;
             }
-            Fault::Raise => self.state = State::Failed,
+            // The next step passes the exception on. It is another step than
+            // one that was repeated, so it may collect again.
+            Fault::Raise => self.collected = false,
             Fault::Corrupt => self.state = State::Corrupt,
         }
     }
@@ -200,10 +236,7 @@ impl<'m> Vm<'m> {
                 self.loader = Value::NULL;
                 self.state = State::Entering;
             }
-            Load::Failed(error) => {
-                self.error = Some(Error::Load(error));
-                self.state = State::Failed;
-            }
+            Load::Failed(error) => return Err(self.context().raise(Error::Load(error))),
         }
         Ok(())
     }
@@ -285,7 +318,11 @@ impl<'m> Vm<'m> {
             }
         }
         let [first, second] = self.error.map_or([Value::NULL; 2], Error::values);
-        for value in [self.loader, self.module, self.globals, first, second] {
+        let exceptions = [first, second, self.raised, self.memory_error];
+        for value in [self.loader, self.module, self.globals] {
+            self.heap.mark_root(value)?;
+        }
+        for value in exceptions {
             self.heap.mark_root(value)?;
         }
         Ok(())
