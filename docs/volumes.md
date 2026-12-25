@@ -131,7 +131,7 @@ A transient read failure is retried, up to three reads. `load()` never repairs o
 
 [`zeniba_recovery`](../experiment/volumes/zeniba_recovery.py) is frozen into the firmware partition. It never depends on a volume. The audit checks that it is flashed below `0x10200000`, and that the image writes nothing into the public or private partitions, so formatting either volume cannot remove it.
 
-- `lines()` / `show()`: the state of both volumes with reasons and any layout issues. When public is unusable, it also says how to keep its bytes before formatting: in BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.img`. **That command fails as printed**, because `picotool` rejects the file ending `.img`. Use `public.bin` instead. The text in the firmware still has to be corrected.
+- `lines()` / `show()`: the state of both volumes with reasons and any layout issues. When public is unusable, it also says how to keep its bytes before formatting: in BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.bin`. `picotool` rejects a name that ends in `.img`, which images built before 25 December 2026 print.
 - `menu(read=input, log=print)`: a console loop. `r` retries the public mount. `p` formats the public volume after the wearer types `ERASE PUBLIC`. `s`, offered only while the private volume is unmounted, formats it after `ERASE PRIVATE`. `q` leaves. Any other answer to a confirmation, including EOF and Ctrl-C at the prompt, cancels and writes nothing. An interrupt during a retry or format leaves the menu with `/system` covered (above).
 - `retry()`, `format_public(read, log)`, `format_private(read, log)`: the same steps for U01's screen.
 
@@ -200,7 +200,7 @@ Each fixture boots by re-importing the modules, as a soft reset does, unmounting
 - the owner files are byte-identical and still listed, and the owner module with its own name imports;
 - a control on the same port shows the hazard is real: with the default path and the private volume mounted, `import zeniba_settings` and `import json` run the owner's files.
 
-`run.py` then builds 21 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each freeze their modules into the port again. `--jobs` runs that many fixtures and mutants at once, but the frozen builds share a directory and take turns.
+`run.py` then builds 22 mutants, each with one safeguard removed from a copy of the sources, and requires the named fixture to fail. The two `import_shadow` mutants each freeze their modules into the port again. `--jobs` runs that many fixtures and mutants at once, but the frozen builds share a directory and take turns.
 
 - format without the confirmation check;
 - no placeholder at `/system`;
@@ -220,6 +220,7 @@ Each fixture boots by re-importing the modules, as a soft reset does, unmounting
 - a malformed selection rewritten on load;
 - a selection read not retried;
 - recovery accepting any answer;
+- a save command that names a file `picotool` refuses;
 - `main.py` running apps with a broken public volume;
 - the boot keeping the default module search order;
 - extensible built-ins imported but not kept in `sys.modules`.

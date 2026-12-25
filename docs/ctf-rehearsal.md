@@ -47,7 +47,7 @@ nix build .#tufty2350-v1-candidate -o v1
 sha256sum ctf/*.uf2 v1/*.uf2
 ```
 
-See: three builds without an error. The CTF UF2 of the documented image is `7ba66affac044ee1ce0de04474718bb969891bca3afa307d9c51b1d4deaa9873` ([figures](ctf-network.md#figures)). A commit that changes the firmware gives another digest.
+See: three builds without an error. The CTF UF2 of the documented image is `42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc` ([figures](ctf-network.md#figures)). A commit that changes the firmware gives another digest.
 
 Write: the commit and both digests.
 
