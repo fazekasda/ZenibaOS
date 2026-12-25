@@ -126,6 +126,10 @@ The mouse does nothing.
   320 x 240 with sharp pixels, two or three times at the start. It can be
   resized. With the backlight off it is black. Any other backlight level shows
   the picture at full brightness.
+- **A dark screen** has a text in the window. Until the badge first turns its
+  backlight on, it says that the badge is starting. A first boot takes about 35
+  seconds on a desktop PC. Later, once the backlight was off for a second, it
+  says that the screen is off. `screen.png` never has these texts.
 
 Limits:
 
@@ -143,6 +147,11 @@ Limits:
 - A soft reset, as `mpremote exec` does first, stops the backlight's PWM. The
   pin keeps the level it had at that moment, so the window can turn black while
   `screen.png` has the old picture, or stay lit. A badge does the same.
+- On Wayland, monitors with different scales can make the window open too small.
+  It then asks for its size once more. No automatic check has such monitors:
+  `test_window.py` uses sizes measured with KWin. A window moved to a monitor
+  with a smaller scale gets fewer pixels, so the picture can become smaller.
+  Resize the window then.
 - pygame and SDL add about 760 MiB to what `nix run .#sim` downloads and keeps.
 
 `window.py` runs as a process of its own, outside the sandbox, and is the only

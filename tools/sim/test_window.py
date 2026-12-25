@@ -114,6 +114,64 @@ class Drawing(unittest.TestCase):
         scale, x, y = window.layout(320, 240, *screen.get_size())
         return tuple(screen.get_at((x + 319 * scale + scale - 1, y + 239 * scale + scale - 1)))[:3]
 
+    def test_a_window_that_comes_out_too_small_is_asked_for_again(self):
+        def opened(*sizes):
+            """What open_window asks for if the desktop gives these sizes."""
+            surfaces = [mock.Mock(**{"get_size.return_value": size}) for size in sizes]
+            with mock.patch.object(pygame.display, "set_mode", side_effect=surfaces) as set_mode:
+                self.assertIs(window.open_window(pygame, (960, 742)), surfaces[-1])
+            return [tuple(call.args[0]) for call in set_mode.call_args_list]
+
+        self.assertEqual(opened((960, 742)), [(960, 742)])
+        self.assertEqual(opened((960, 743)), [(960, 742)])
+        # SDL took the scale 1.5 of another monitor.
+        self.assertEqual(opened((640, 495), (960, 742)), [(960, 742), (1440, 1113)])
+        # A desktop that decides the size itself is asked only once more.
+        self.assertEqual(len(opened((500, 400), (500, 400))), 2)
+
+    def test_a_dark_screen_says_why(self):
+        dark, lit = (320, 240, 0, bytes(153600)), (320, 240, 255, bytes(153600))
+        with mock.patch.object(window.time, "monotonic", return_value=100) as now:
+            self.assertEqual(self.window.note(), window.STARTING)
+            self.window.show(dark)
+            now.return_value = 200
+            self.assertEqual(self.window.note(), window.STARTING)  # still the first boot
+            self.window.show(lit)
+            self.assertEqual(self.window.note(), ())
+            self.window.show(dark)
+            self.assertEqual(self.window.note(), ())
+            now.return_value = 200 + window.DARK_AFTER / 2
+            self.window.show(dark)  # the picture changed in the dark
+            now.return_value = 200 + window.DARK_AFTER
+            self.assertEqual(self.window.note(), window.DARK)
+            self.window.show(lit)
+            self.assertEqual(self.window.note(), ())
+
+    def test_the_text_is_drawn_and_goes_away(self):
+        def bright():
+            self.window.draw()
+            screen = pygame.display.get_surface()
+            width, height = screen.get_size()
+            return sum(screen.get_at((x, y))[0] > 100 for x in range(width) for y in range(height - window.FOOTER))
+
+        self.window.show((320, 240, 0, bytes(153600)))
+        self.assertGreater(bright(), 100)
+        self.window.show((320, 240, 255, bytes(153600)))
+        self.assertEqual(bright(), 0)
+
+    def test_the_text_comes_without_a_new_frame(self):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        self.window.show((320, 240, 255, bytes(153600)))
+        self.window.show((320, 240, 0, bytes(153600)))
+        timer = threading.Timer(0.5, lambda: pygame.event.post(pygame.event.Event(pygame.QUIT)))
+        timer.start()
+        self.addCleanup(timer.join)
+        with mock.patch.object(window, "DARK_AFTER", 0.1):
+            self.assertEqual(window.serve(self.window, ours), window.CLOSED)
+        self.assertEqual(self.window.shown_note, window.DARK)
+
     def test_title_colours_and_backlight_off(self):
         self.assertEqual(pygame.display.get_caption()[0], "a title")
         self.window.show((320, 240, 255, struct.pack("<H", 0xF81F) * 76800))
