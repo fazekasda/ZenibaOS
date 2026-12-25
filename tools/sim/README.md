@@ -421,16 +421,15 @@ A full sweep cuts every unit of all four scenarios in all three states, about tw
 
 | Scenario | Cuts in CI | What they give |
 | --- | --- | --- |
-| `first` | The first program, `half` and `torn` | Mounted, unmounted |
-| `select` | Before the first and before the second program, the last program `half` | Old, old, new |
-| `erase` | Before the first unit, the erase of the old block `half`, the last program `half` | Old, old, new |
-| `wifi` | Root directory 0x303000 erased and nothing programmed, in its first and in its fourth rewrite | The volume does not mount, on the old file's side and on the new one's |
+| `first` | The first program, `torn` | Unmounted |
+| `select` | Before the second program, the last program `half` | Old, new |
+| `erase` | The erase of the old block `half`, the last program `half` | Old, new |
+| `wifi` | Root directory 0x303000 erased and nothing programmed, in its first rewrite | The volume does not mount |
 | `wifi` | The first erase of the FAT sector 0x301000, `torn` | The old file, others lost on a mounted volume |
-| `wifi` | The second program of 0x303000 in its third rewrite, `half` | The new file |
 
-Each sweep in the part also boots the image after the last unit and keeps every check on every cut.
+Each sweep in the part also has the image after the last unit and keeps every check on every cut. For the first format, the recording run that boots the formatted badge stands for that boot: it must show the smoke check's launcher, the mounted volumes and the default selection. The part does not boot the flash from before a save. The recording run of the save takes that screen.
 
-Run the full sweep by hand after a change of the flash service, the volumes, the boot selection or the Wi-Fi save, and before a release.
+Run the full sweep by hand after a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
 
 ```sh
 nix run .#sim-powercut -- --report /tmp/report          # the full sweep
@@ -450,7 +449,72 @@ Limits:
 - No wear and no real timing.
 - `half` and `torn` are two models of a stopped operation. A real sector can hold other contents.
 - Only the V1 candidate, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
-- The emulator does not report code that runs from flash during an erase. That is a separate task.
+- The cut boots run without `-flash-busy`. An access during an erase is looked
+  for in the runs that save, not in the boots after a cut.
+
+### Flash access during an erase
+
+While the badge erases or programs its flash, it cannot read it. Without
+`-flash-busy` the emulator does not care: a boot ROM call takes no time and code
+goes on running from flash. Patch 0019 adds `-flash-busy ERASE,PROGRAM`:
+
+- Each boot ROM erase call takes ERASE of virtual time, each program call
+  PROGRAM. The calling core waits in the call. The other core, unmasked
+  interrupts, timers and DMA go on.
+- The window opens at `flash_exit_xip`. It closes at `flash_enter_cmd_xip` or a
+  write of QMI `M0_RFMT`, and for PSRAM at the write that sets
+  `XIP_CTRL.WRITABLE_M1`. While an erase or program runs, nothing closes it.
+- A fetch, read, write, vector read, DMA transfer or XIP stream read that needs
+  flash or PSRAM in the window stops the run with exit code 9:
+
+```
+time=... level=ERROR msg="flash access during erase or program" detail="read of 0x10000000 by DMA channel 1 during an erase or program"
+```
+
+A core access names the core and the PC. It reads "while XIP was off around an
+erase or program" when it came before the erase started or after it ended. The
+run ends with `msg="flash busy" erases=N programs=M faults=K`.
+
+The switch is on in these runs:
+
+| Runs | Durations |
+| --- | --- |
+| The four saves that `powercut.py` records | `1ms,100us`. Short, because CI time is the limit and nothing else runs. |
+| `first`, `second`, `pair-save` and, in the CTF image, `save` of the [smoke check](#smoke-check) | `45ms,1ms` |
+| `busy` and `wear` of the [workflow check](#recovery-and-the-wearers-workflow) | `45ms,1ms` |
+
+Each of them fails if it timed no erase or program.
+
+**What these runs show is little.** The review of this change counted what ran
+during each erase and program. In the recorded saves and the smoke runs, core 1
+was never started or was asleep, no DMA channel was active and no interrupt was
+taken. So nothing there could have made an access. In `busy` and `wear`, core 1
+has a worker and is parked in SRAM during 173 and 272 calls. No run made a
+report. The display's DMA was never active in any window.
+
+So a run without a report means that none was seen in that run. It does not show
+that the firmware cannot make such an access.
+
+`--fault dma-reads-flash` plants a real one: in front of each save, the console
+starts a DMA channel that reads flash and calls the boot ROM's erase itself,
+around the flash service, which would refuse.
+
+Limits:
+
+- The durations are fixed values, not those of the badge's flash chip.
+- The boot ROM's `flash_op` and `explicit_buy` take no time and open no window.
+- PSRAM counts as reachable again only after `WRITABLE_M1` is set. A boot2 that
+  never sets it would be reported.
+- A snapshot does not keep the window or the running erase.
+- Cache hits are not modelled: a fetch or read that the badge's XIP cache would
+  still answer is reported too.
+- A watchdog or chip reset in the window drops the erase or program without a
+  report.
+- A second erase, or `flash_enter_cmd_xip`, by the other core during an erase is
+  not reported.
+- After the erase, a write of `M0_RFMT` or `XIP_CTRL` by anyone closes the
+  window.
+- QMI direct mode is not checked.
 
 ## USB serial
 

@@ -48,6 +48,11 @@ CLOCK_HZ = 250_000_000  # clk_sys of the badge and of the emulator, patch 0013
 # ends early. A good first run is done after 4.4 s, the others after 2.2 s.
 CONSOLE_LIMIT = "4s"  # shorter than the shortest run, or it could not fire
 PIXEL_LIMIT = "4s"
+# The runs that save something. In them an erase and a program take this long,
+# fixed values of the order of the real part's typical ones, and the emulator
+# reports every access to flash or PSRAM in that time.
+SAVES = ("first", "second", "save", "pair-save")
+FLASH_BUSY = "45ms,1ms"
 RUN_SECONDS = {"first": 16, "reset": 12, "second": 6, "recovery": 6, "save": 12, "boot": 60, "pair-save": 12, "pair-boot": 60}
 RUNS = {"ctf": ("save", "boot")}  # the other images: ALL_RUNS
 ALL_RUNS = ("first", "reset", "second", "recovery")
@@ -59,7 +64,7 @@ SETTLE = "300ms"  # after the first pixels of a new screen arrive
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
 EXITS = {3: "a core halted", 4: "the last line never came, so a step did not finish", 5: "wall-clock limit",
-         6: "the script failed"}
+         6: "the script failed", 9: "flash or PSRAM was accessed during an erase or program"}
 
 
 # ---- pictures ----
@@ -395,7 +400,14 @@ def sandbox(bwrap, keep):
             "/nix/store", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", keep, keep]
 
 
-def play(a, s, flash, latency, seconds, boots=1):
+def flash_faults(log):
+    """The lines of the emulator's -flash-busy report."""
+    # What the badge printed can share a line with the report, in front of it.
+    return [line[max(line.find("time="), 0):] for line in log.splitlines()
+            if 'msg="flash access during erase or program"' in line]
+
+
+def play(a, s, flash, latency, seconds, boots=1, busy=False):
     """Runs the Script s on the flash file. Returns (failure texts, log, wall
     seconds, virtual seconds): the exit code, the number of boots and the
     screens are checked here, what the console must say by the caller."""
@@ -422,6 +434,8 @@ def play(a, s, flash, latency, seconds, boots=1):
     command = sandbox(a.sandbox, keep) + [a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "smoke",
                "-seconds", str(seconds), "-expect", DONE, "-stop-on-expect", "-lcd-png", last,
                "-summary-file", summary, "-wall-timeout", "600s", "-log-format", "text"]
+    if busy:
+        command += ["-flash-busy", FLASH_BUSY]
     start = time.monotonic()
     # No stdin: through an inherited one the emulator could use the terminal.
     p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -432,7 +446,7 @@ def play(a, s, flash, latency, seconds, boots=1):
         with open(summary) as f:
             figures = json.load(f)
     virtual = figures["cycles"] / CLOCK_HZ if "cycles" in figures else None
-    failures = []
+    failures = flash_faults(log)
     if figures.get("boots") != boots:
         failures.append("the badge booted %s times in this run, expected %s"
                         % (figures.get("boots", "an unknown number of"), "once" if boots == 1 else boots))
@@ -446,6 +460,11 @@ def play(a, s, flash, latency, seconds, boots=1):
         if step is not None and step < len(s.steps):
             failures.append("waiting at step %d: %s" % (step + 1, json.dumps(s.steps[step])))
             stopped_at = s.at[step]
+    elif busy:
+        # Without a timed call the switch has looked at nothing.
+        timed = re.search(r'msg="flash busy" erases=(\d+) programs=(\d+)', log)
+        if not timed or timed.groups() == ("0", "0"):
+            failures.append("the emulator timed no erase or program")
     for name, png in s.shots:
         # A run that stopped early has not taken its later screenshots.
         if not p.returncode or os.path.exists(png):
@@ -460,7 +479,8 @@ def emulate(a, run, flash, screens, keep):
     """One run of the smoke check. Returns what play() does."""
     s = build_script(run, screens, keep)
     latency = a.pair_latency if run == "pair-boot" else 0 if run in ("save", "pair-save") else a.psram_latency
-    failures, log, wall, virtual = play(a, s, flash, latency, RUN_SECONDS[run], BOOTS.get(run, 1))
+    failures, log, wall, virtual = play(a, s, flash, latency, RUN_SECONDS[run], BOOTS.get(run, 1),
+                                       busy=run in SAVES)
     exit_ok = not any(f.startswith("the emulator exited") for f in failures)
     if exit_ok:
         failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
