@@ -186,9 +186,15 @@ The frame below a generator's frame is the one that resumed it. A Python frame s
 
 **Waiting.** A step of a native frame can say that it waits for an operation, which the host started for it and named by a number. `Vm::run` then returns `Waiting` with that number, and no fuel is used until `Vm::deliver` gives the result, which is pushed on the slots of the frame. Only small integers, `None` and `bool` can be given, so nothing from outside has to be kept alive. An operation reads anything larger from the host in its next step.
 
-**Calls from Rust.** `Vm::interrupt(function, arguments)` asks for a call on top of the process. The VM makes its frame, a stepped operation, before the next step or while the process waits, as soon as the frame table and the value stack have room. When it returns, the frame below is as before, still waiting or in the middle of its code, and does not see the value. A result that arrives in between goes to the frame that waits for it, below the call. One call can be pending at a time, and another can be asked for while it runs. An exception that leaves the call is kept and raised in what was interrupted, as one from `Vm::raise` is.
+A number names one wait. The host does not use it again before the operation has finished or been cancelled, because a late result would end the new wait. An exception can end a wait without a result. `Vm::waits_for(operation)` says whether the program still waits. The host asks after each `run` for every operation that is open, and cancels one that the program does not wait for. The operations of RS30 learn of their end this way. While a call runs above a wait, `Vm::raise` goes to the call first, and `deliver` still answers `true` for the wait below until an exception reaches its frame.
 
-**Forced stop.** Dropping the VM runs no `finally`, `__exit__` or generator. The owner of the VM then closes the handles of the process and cancels the operations that it started for it.
+**Calls from Rust.** `Vm::interrupt(function, arguments)` asks for a call on top of the process. The VM makes its frame, a stepped operation, before the next step or while the process waits. The frame table needs room for that frame and for the frame of the call, and the value stack for the first. A call whose region does not fit the stack raises the recursion error, which counts as an exception that left the call. When it returns, the frame below is as before, still waiting or in the middle of its code, and does not see the value. A result that arrives in between goes to the frame that waits for it, below the call.
+
+One call can be pending at a time, and `interrupt` answers `false` for another. Only one runs at a time, as MicroPython locks its scheduler during a callback, so a pending call starts when the running one has ended. An exception that leaves the call is kept and raised in what was interrupted, at the points where one from `Vm::raise` is taken. No call starts while an exception waits, so a later call cannot get it or catch it. A program that ends before an exception of a call was taken ends as `Failed` with it. A class from `Vm::raise` that was not taken is dropped then, and so is a pending call. `Vm::raise` replaces an exception of a call that still waits.
+
+A function that the host keeps to call later has to be a root. The task that adds callbacks (RS31, RS33) gives the VM a slot or a table for it. `interrupt` with a value that has been collected is a fault of the host.
+
+**Forced stop.** Dropping the VM runs no `finally`, `__exit__` or generator. The owner of the VM then closes the handles of the process, cancels the operations that it started for it and forgets the function values that it has kept.
 
 **`with`.** `SETUP_WITH` and `WITH_CLEANUP` each call Python, so they run several times. A byte in the frame says how far they are, and it is cleared when the offset moves. `SETUP_WITH` replaces the manager with `__exit__` and its `self`, calls `__enter__`, then sets up a `finally` handler below its value. `WITH_CLEANUP` puts the three arguments behind `__exit__`, calls it and leaves what `END_FINALLY` expects. While `__exit__` runs for an exception, the handler keeps the exception, because the call consumes its arguments.
 
@@ -249,6 +255,7 @@ A `Fault` in place of an `IntError` goes on as it is. A result that no arena can
 
 These are on purpose and stay.
 
+- MicroPython prints the exception that leaves a scheduled callback, and the program goes on. Here it is raised in the program that was interrupted, as CPython does for signal handlers.
 - A call whose arguments do not fit the value stack, such as one with a very large `*args`, raises the recursion error. MicroPython puts the arguments in the heap.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.

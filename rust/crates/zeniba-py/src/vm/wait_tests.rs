@@ -7,6 +7,7 @@ use super::generator_tests::{define, for_loop, generator, module};
 use super::stepped_tests::{call, catching, finally, say, show};
 use super::testing::{Asm, Func, Image, Room, run_with};
 use super::*;
+use crate::heap::Kind;
 use crate::opcode::*;
 
 /// Makes `wait` a global of a module that has started and done nothing yet.
@@ -175,7 +176,9 @@ fn a_raise_ends_a_wait_and_the_cleanup_runs() {
     );
     let image = image.build(module(2, Vec::new(), code.end()));
     with_waits(&image, |vm, fuel| {
+        assert!(vm.waits_for(1));
         vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        assert!(!vm.waits_for(1));
         assert!(!vm.deliver(1, int(1)));
         assert_eq!(go(vm, fuel), Status::Finished, "{:?}", vm.error());
         assert!(!vm.deliver(1, int(1)));
@@ -273,5 +276,229 @@ fn a_call_interrupts_code_between_two_instructions() {
     run_with(room, &image, prepare, |vm, status| {
         assert_eq!(status, Status::Finished, "{:?}", vm.error());
         assert_eq!(output(vm), b"h!\n1\n2\n");
+    });
+}
+
+/// Loads the program one step at a time until the module has this global.
+fn until_global(vm: &mut Vm<'_>, name: &str) -> Value {
+    loop {
+        assert_eq!(vm.run(1), Status::Spent);
+        if vm.depth != 0
+            && let Some(value) = vm.global(vm.globals, name)
+        {
+            return value;
+        }
+    }
+}
+
+/// A function with no parameters.
+fn plain(name: u32, n_exc_stack: u32, code: Asm) -> Func {
+    Func {
+        name,
+        n_state: 8,
+        n_exc_stack,
+        code,
+        ..Func::default()
+    }
+}
+
+fn raises(class: u32) -> Asm {
+    Asm::default().with(LOAD_GLOBAL, class).op(RAISE_OBJ).end()
+}
+
+/// ```python
+/// def bad():
+///     raise ValueError
+/// def tick():
+///     try:
+///         for x in (1, 2):
+///             pass
+///         print("tick")
+///     except Exception:
+///         print("caught")
+///
+/// try:
+///     for y in (1, 2):
+///         pass
+/// except ValueError:
+///     print("main")
+/// ```
+/// `tick` is asked for while the exception of `bad` waits for a branch.
+#[test]
+fn a_call_asked_for_later_does_not_get_the_exception_of_an_earlier_one() {
+    let mut image = Image::new();
+    let [bad, tick, y, print] = ["bad", "tick", "y", "print"].map(|name| image.name(name));
+    let [value, any] = ["ValueError", "Exception"].map(|name| image.name(name));
+    let [ticked, caught, main] = ["tick!", "caught", "main"].map(|name| image.name(name));
+    let tick_body = catching(
+        0,
+        Asm::default(),
+        LOAD_GLOBAL,
+        any,
+        |code| {
+            let code = code
+                .small(1)
+                .small(2)
+                .with(BUILD_TUPLE, 2)
+                .op(GET_ITER_STACK)
+                .label(10)
+                .forward(FOR_ITER, 11)
+                .store(0)
+                .jump(JUMP, 10)
+                .label(11);
+            say(code, print, ticked)
+        },
+        |code| say(code, print, caught),
+    )
+    .end();
+    let code = catching(
+        0,
+        define(&[bad, tick]),
+        LOAD_NAME,
+        value,
+        |code| {
+            for_loop(
+                10,
+                code,
+                |code| code.small(1).small(2).with(BUILD_TUPLE, 2),
+                y,
+                |code| code,
+            )
+        },
+        |code| show(code, print, |code| code.with(LOAD_CONST_STRING, main)),
+    );
+    let children = std::vec![plain(bad, 0, raises(value)), plain(tick, 1, tick_body)];
+    let image = image.build(module(1, children, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        let prepare = |vm: &mut Vm<'_>| {
+            let second = until_global(vm, "tick");
+            let first = vm.global(vm.globals, "bad").unwrap();
+            assert!(vm.interrupt(first, &[]));
+            while vm.interrupted.is_null() {
+                assert_eq!(vm.run(1), Status::Spent);
+            }
+            assert!(vm.interrupt(second, &[]));
+        };
+        run_with(room, &image, prepare, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            assert_eq!(output(vm), b"tick!\nmain\n");
+        });
+    }
+}
+
+/// ```python
+/// def first():
+///     print(wait(2))
+/// def second():
+///     print("s")
+///
+/// print(wait(1))
+/// ```
+/// `second` is asked for while `first` waits.
+#[test]
+fn a_call_asked_for_while_one_runs_starts_behind_it() {
+    let mut image = Image::new();
+    let [first, second, s] = ["first", "second", "s"].map(|name| image.name(name));
+    let [wait, print] = ["wait", "print"].map(|name| image.name(name));
+    let first_body = waiting(Asm::default().with(LOAD_GLOBAL, print), wait, 2)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .end();
+    let second_body = say(Asm::default(), print, s).end();
+    let code = show(define(&[first, second]), print, |code| {
+        call_wait(code, wait)
+    });
+    let children = std::vec![plain(first, 0, first_body), plain(second, 0, second_body)];
+    let image = image.build(module(0, children, code.end()));
+    with_waits(&image, |vm, fuel| {
+        let one = vm.global(vm.globals, "first").unwrap();
+        let two = vm.global(vm.globals, "second").unwrap();
+        assert!(vm.interrupt(one, &[]));
+        assert_eq!(go(vm, fuel), Status::Waiting(2));
+        assert!(vm.waits_for(1) && vm.waits_for(2));
+        assert!(vm.interrupt(two, &[]));
+        assert!(!vm.interrupt(two, &[]));
+        assert_eq!(go(vm, fuel), Status::Waiting(2));
+        assert!(vm.deliver(2, int(5)));
+        assert_eq!(go(vm, fuel), Status::Waiting(1));
+        assert!(vm.deliver(1, int(7)));
+        assert_eq!(go(vm, fuel), Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), b"5\ns\n7\n");
+    });
+}
+
+/// ```python
+/// def bad():
+///     raise ValueError
+///
+/// print("a")
+/// ```
+/// No branch follows the call, so only the end of the program is left.
+#[test]
+fn the_exception_of_a_call_that_nothing_takes_ends_the_program() {
+    let mut image = Image::new();
+    let [bad, a, print] = ["bad", "a", "print"].map(|name| image.name(name));
+    let value = image.name("ValueError");
+    let code = show(define(&[bad]), print, |code| {
+        code.with(LOAD_CONST_STRING, a)
+    });
+    let children = std::vec![plain(bad, 0, raises(value))];
+    let image = image.build(module(0, children, code.end()));
+    let prepare = |vm: &mut Vm<'_>| {
+        let function = until_global(vm, "bad");
+        assert!(vm.interrupt(function, &[]));
+    };
+    run_with(Room::default(), &image, prepare, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        let raised = vm.exception().unwrap();
+        let class = exception::class_of(&vm.heap, raised);
+        assert_eq!(class, Ok(object::VALUE_ERROR));
+        assert_eq!(output(vm), b"a\n");
+    });
+}
+
+/// ```python
+/// try:
+///     wait(1)
+/// except ValueError:
+///     print("v")
+/// ```
+/// The arena is full when the exception is raised, so making it needs a
+/// collection, and the wait is over before that.
+#[test]
+fn a_wait_has_ended_while_its_exception_is_being_made() {
+    let mut image = Image::new();
+    let [wait, print, v] = ["wait", "print", "v"].map(|name| image.name(name));
+    let value = image.name("ValueError");
+    let code = catching(
+        0,
+        Asm::default(),
+        LOAD_NAME,
+        value,
+        |code| call_wait(code, wait).op(POP_TOP),
+        |code| show(code, print, |code| code.with(LOAD_CONST_STRING, v)),
+    );
+    let image = image.build(module(1, Vec::new(), code.end()));
+    with_waits(&image, |vm, fuel| {
+        vm.raise(object::VALUE_ERROR).unwrap();
+        let mut words = 1024;
+        loop {
+            if vm.heap.alloc(Kind::Values, words).is_err() {
+                if words == 0 {
+                    break;
+                }
+                words /= 2;
+            }
+        }
+        assert_eq!(vm.run(1), Status::Spent);
+        assert!(vm.collection != Collection::Off);
+        assert!(!vm.waits_for(1));
+        assert!(!vm.deliver(1, int(1)));
+        assert_eq!(go(vm, fuel), Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), b"v\n");
     });
 }

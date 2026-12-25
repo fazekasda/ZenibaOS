@@ -22,27 +22,19 @@ impl Vm<'_> {
     /// operation reads anything larger from the host itself. `false` when
     /// nothing waits for the operation, or when [`Vm::raise`] has ended the
     /// wait.
+    ///
+    /// The host does not use a number again before its operation has finished
+    /// or been cancelled.
     pub fn deliver(&mut self, operation: u32, value: Value) -> bool {
         if !is_immediate(value) {
             return false;
         }
-        let Some(frames) = self.frames.get_mut(..self.depth) else {
+        let Some(n) = self.waiting_frame(operation) else {
             return false;
         };
-        let top = frames.len().wrapping_sub(1);
-        // The newest first, so an interrupting call comes before what it
-        // interrupted.
-        let Some((n, frame)) = frames
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, frame)| frame.waiting && frame.wait == operation)
-        else {
+        let Some(frame) = self.frames.get_mut(n) else {
             return false;
         };
-        if n == top && !self.interrupted.is_null() {
-            return false;
-        }
         let at = frame.base as usize + usize::from(frame.sp);
         let Some(slot) = self.stack.get_mut(at) else {
             return false;
@@ -54,11 +46,32 @@ impl Vm<'_> {
         true
     }
 
+    /// Whether the program still waits for `operation`. When it does not and
+    /// the host has delivered no result, an exception has ended the wait, and
+    /// the host cancels the operation.
+    pub fn waits_for(&self, operation: u32) -> bool {
+        self.waiting_frame(operation).is_some()
+    }
+
+    /// The frame that a result for `operation` goes to.
+    fn waiting_frame(&self, operation: u32) -> Option<usize> {
+        let frames = self.frames.get(..self.depth)?;
+        // The newest first, so an interrupting call comes before what it
+        // interrupted.
+        let n = frames
+            .iter()
+            .rposition(|frame| frame.waiting && frame.wait == operation)?;
+        // A raise has ended the wait of the frame on top already.
+        let ended = n + 1 == frames.len() && !self.interrupted.is_null();
+        (!ended).then_some(n)
+    }
+
     /// Calls `function` on top of what the process does, before its next step
     /// or while it waits. What runs below goes on as before and does not see
     /// the value of the call; an exception that leaves the call is raised
-    /// there, as one from [`Vm::raise`]. The program must still hold
-    /// `function`, and the arguments are small integers, `None` or `bool`s.
+    /// there, as one from [`Vm::raise`]. While such an exception waits, and
+    /// while another such call runs, the call stays pending. The program must
+    /// still hold `function`, and the arguments are small integers, `None` or `bool`s.
     ///
     /// `false` without a running program, while a call is pending, and for
     /// arguments that do not fit these rules.
@@ -92,16 +105,21 @@ impl Vm<'_> {
             return None;
         }
         let frame = self.frames.get(self.depth.checked_sub(1)?)?;
-        let call_next = !self.call[0].is_null() && self.room_for_call();
-        (frame.waiting && !call_next).then_some(frame.wait)
+        (frame.waiting && !self.call_can_start()).then_some(frame.wait)
     }
 
-    /// Whether the frame of a pending call fits on top.
-    pub(super) fn room_for_call(&self) -> bool {
+    /// Whether a pending call gets its frame now. None starts while an
+    /// exception waits, so that it meets the code that was interrupted and no
+    /// later call. None starts inside another, as MicroPython locks its
+    /// scheduler. The frame table has to hold the frame of the call as well.
+    pub(super) fn call_can_start(&self) -> bool {
         let Some(top) = self.depth.checked_sub(1).and_then(|n| self.frames.get(n)) else {
             return false;
         };
-        self.depth < self.frames.len()
+        !self.call[0].is_null()
+            && self.interrupted.is_null()
+            && !self.calling
+            && self.depth + 1 < self.frames.len()
             && top.end() + usize::from(INTERRUPT.slots) <= self.stack.len()
     }
 
@@ -130,6 +148,7 @@ impl Vm<'_> {
         })?;
         self.call = [Value::NULL; CALL_VALUES];
         self.call_arguments = 0;
+        self.calling = true;
         Ok(())
     }
 }

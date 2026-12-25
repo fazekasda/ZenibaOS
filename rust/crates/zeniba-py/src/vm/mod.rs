@@ -134,6 +134,8 @@ pub struct Vm<'m> {
     /// for and that has no frame yet. The function is `NULL` without one.
     call: [Value; CALL_VALUES],
     call_arguments: usize,
+    /// An interrupting call has a frame.
+    calling: bool,
     report: Option<Report>,
 }
 
@@ -168,6 +170,7 @@ impl<'m> Vm<'m> {
             interrupted: Value::NULL,
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
+            calling: false,
             report: None,
         })
     }
@@ -242,7 +245,7 @@ impl<'m> Vm<'m> {
                 return self.propagate();
             }
             // Not between a step and its repeat after a collection.
-            if !self.call[0].is_null() && !self.collected && self.room_for_call() {
+            if !self.collected && self.call_can_start() {
                 return self.push_call();
             }
         }

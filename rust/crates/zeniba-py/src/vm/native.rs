@@ -201,7 +201,11 @@ impl<'m> Vm<'m> {
                 frame.wait = operation;
                 frame.phase = then;
             }
-            Step::Leave => self.pop_frame()?,
+            // Only the frame of an interrupting call ends so.
+            Step::Leave => {
+                self.calling = false;
+                self.pop_frame()?;
+            }
         }
         Ok(())
     }
@@ -283,6 +287,7 @@ impl<'m> Vm<'m> {
                 self.interrupted = self.raised;
             }
             self.raised = Value::NULL;
+            self.calling = false;
         } else if let Some(catch) = operation.catch {
             let class = exception::class_of(&self.heap, self.raised)?;
             if let Some(value) = catch(&mut Native { vm: self }, class)? {
