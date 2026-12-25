@@ -6,5 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The simulated flash, for the tests of the crates above.
+test-support = []
+
 [lints]
 workspace = true
