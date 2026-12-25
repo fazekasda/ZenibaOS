@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -179,9 +180,18 @@ class Sim:
             self.a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "cut",
             "-seconds", "40", "-expect", smoke.DONE, "-stop-on-expect", "-wall-timeout", "600s",
             "-log-format", "text"] + (["-flash-log", oplog] if log else [])
-        p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        began = time.monotonic()
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with p.stdout:
+            console = p.stdout.read().decode(errors="replace").replace("\r", "")
+        _, status, used = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        virtual = re.search(r"virtual_seconds=([0-9.]+)", console)
+        print("boot %s: wall %.1f s, cpu %.1f s, virtual %.1f s"
+              % (os.path.basename(folder), time.monotonic() - began, used.ru_utime + used.ru_stime,
+                 float(virtual.group(1)) if virtual else 0), flush=True)
         ops = read_log(oplog) if log and smoke.regular(oplog) else None
-        return p.returncode, p.stdout.decode(errors="replace").replace("\r", ""), ops
+        return p.returncode, console, ops
 
     def record(self, name, start, lines, keep_log=True):
         """A run that may write. Returns (units, flash at the end, console),
@@ -234,55 +244,48 @@ def rows(console):
 
 # ---- one cut ----
 
+# What a cut badge needs before it is usable again. The badge decides, so that
+# one emulator run can do all of it.
+FIX_PUBLIC = ("exec(\"if v.public_state()[0]!='mounted':\\n print('R retry',rc.retry()[0])\\n"
+              " print('R format',rc.format_public(read=lambda p:'ERASE PUBLIC')[0])\\n"
+              " f=open('/system/after.txt','w'); f.write('usable'); f.close()\")",)
+FIX_PRIVATE = ("exec(\"if t.private_state()[0] not in ('mounted','formatted'):\\n"
+               " print('R repair',rc.format_private(read=lambda p:'ERASE PRIVATE')[0])\")",)
 SAVE_AGAIN = ("s.save(None,'%s')" % THIRD,)
-AFTER_RESET = ("r=s.load(); print('R again',r['worker'],r['source'])",)
+AFTER_RESET = ("print('R private2',t.private_state()[0])", "print('R public2',v.public_state()[0])",
+               "r=s.load(); print('R again',r['worker'],r['source'])",
+               "exec(\"try: print('R usable',open('/system/after.txt').read())\\nexcept OSError: pass\")")
+# Virtual time: the screen is drawn after BOOTED, then the button is held and
+# the screen drawn again. The launcher loop is slow to emulate, so no longer.
+DRAW, HOLD, REDRAW = "150ms", "60ms", "60ms"
 
 
 def boot_cut(sim, name, flash_bytes):
     """Boots a cut image: the screen it reaches, whether a button changes it,
-    and what the badge reports. Then what the scenario needs: another save, or
-    the way out through recovery."""
+    and what the badge reports. In the same run the way out through recovery,
+    if it needs one, and another save, then a reset and a last look."""
     folder = os.path.join(sim.keep, name)
     os.makedirs(folder, exist_ok=True)
     flash = os.path.join(folder, "flash.bin")
     shots = [os.path.join(folder, "before.png"), os.path.join(folder, "after.png")]
     scenario = name.split("-")[0]
     probe = IMPORTS + HELPERS + STATE + (WIFI if scenario == "wifi" else ())
+    fix = FIX_PUBLIC + (() if scenario == "wifi" else FIX_PRIVATE + SAVE_AGAIN)
     with open(flash, "wb") as f:
         f.write(flash_bytes)
-    steps = [wait(BOOTED, "15s"), pause("600ms"), {"screenshot": shots[0]},
-             {"button": {"id": "down", "hold": "100ms"}}, pause("200ms"), {"screenshot": shots[1]}]
-    code, console, _ = sim.run(folder, flash, steps + repl(probe), shots=shots)
-    screen = "launcher" if "launcher: " in console else \
-        "recovery" if "public volume unusable" in console else "neither launcher nor recovery"
+    steps = [wait(BOOTED, "15s"), pause(DRAW), {"screenshot": shots[0]},
+             {"button": {"id": "down", "hold": HOLD}}, pause(REDRAW), {"screenshot": shots[1]}]
+    steps += repl(probe + fix) + [{"console": "machine.reset()\r"}, wait("launcher: ")]
+    code, console, _ = sim.run(folder, flash, steps + repl(IMPORTS + AFTER_RESET), shots=shots)
+    first = console.split("machine.reset()")[0]
+    screen = "launcher" if "launcher: " in first else \
+        "recovery" if "public volume unusable" in first else "neither launcher nor recovery"
     result = {"screen": screen, "button": False, "problems": []}
     if code:
         result["problems"].append("exit code %d\n%s" % (code, smoke.tail(console)))
         return result
     result["button"] = smoke.read_png(shots[0]) != smoke.read_png(shots[1])
     result.update(rows(console))
-
-    lines = []
-    public = result.get("public", ["?"])[0]
-    private = result.get("private", ["?"])[0]
-    if public != "mounted":
-        lines += ["print('R retry',rc.retry()[0])",
-                  "print('R format',rc.format_public(read=lambda p:'ERASE PUBLIC')[0])",
-                  "f=open('/system/after.txt','w'); n=f.write('usable'); f.close()"]
-    if scenario != "wifi":
-        if private not in ("mounted", "formatted"):
-            lines += ["print('R repair',rc.format_private(read=lambda p:'ERASE PRIVATE')[0])"]
-        lines += list(SAVE_AGAIN)
-    if lines:
-        steps = [wait(BOOTED, "15s"), pause("600ms")] + repl(IMPORTS + HELPERS + tuple(lines))
-        steps += [{"console": "machine.reset()\r"}, wait("launcher: ")]
-        check = ("print('R private2',t.private_state()[0])", "print('R public2',v.public_state()[0])") + AFTER_RESET
-        if public != "mounted":
-            check += ("print('R usable',open('/system/after.txt').read())",)
-        code, console, _ = sim.run(folder, flash, steps + repl(IMPORTS + check))
-        if code:
-            result["problems"].append("second boot: exit code %d\n%s" % (code, smoke.tail(console)))
-        result.update({k: v for k, v in rows(console).items() if k != "files"})
     with open(flash, "rb") as f:
         result["flash"] = f.read()
     return result
@@ -516,7 +519,9 @@ def main(argv=None):
                           "" if a.at is None else " --at %d --state %s --keep DIR" % (a.at, a.state))
     if failures:
         report += [""] + failures[:20] + ["%d failures" % len(failures)]
-    report += ["", "run again: " + again, "total %.0f s wall, %d jobs" % (time.monotonic() - started, a.jobs),
+    spent = os.times()
+    report += ["", "run again: " + again, "total %.0f s wall, %.0f s of CPU, %d jobs"
+               % (time.monotonic() - started, sum(spent[:4]), a.jobs),
                "result: %s" % ("FAIL" if failures else "ok")]
     text = smoke.scrub("\n".join(report) + "\n")
     print(text if a.at is not None else "\n".join(report[-30 if failures else -4:]))
