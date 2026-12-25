@@ -214,7 +214,7 @@ A note for RS13: a bound method gives the `__name__` of its function.
 
 ## Built-in types and functions
 
-They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and base types come with the exceptions.
+They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and only the exception types have a base type so far.
 
 `ops.rs` is the one place that decides what an operation on a type does. It finds the type of the operand and calls the type's function, which answers with a value, "call me again" or "not mine". An operation that a later task adds to a type answers `Error::NotImplemented` and not a `TypeError`, so that nobody takes it for Python's behaviour. A function that will have to call Python (classes, RS13) gets a fault of its own, which the loop handles like `NoSpace`: it makes the call and runs the instruction again with the outcome. So the signatures stay.
 
