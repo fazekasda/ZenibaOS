@@ -212,6 +212,16 @@ pub fn clear(heap: &mut Heap<'_>, dict: Value) -> Result<(), Fault> {
     touch(heap, dict)
 }
 
+/// Words that completing a rebuild under way writes at most, 0 without one. An
+/// operation that completes it charges this much fuel.
+pub fn rebuild_cost(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
+    if field(heap, dict, PHASE)? == IDLE {
+        return Ok(0);
+    }
+    let entries = capacity_for(len(heap, dict)?.saturating_add(1))?;
+    Ok(entries.saturating_mul(ENTRY_WORDS + 2))
+}
+
 /// The first entry at or after `position`: the position to go on from, the key
 /// and the value. Start at 0. Changes to the dictionary between two calls can
 /// make it skip or repeat keys, as in MicroPython, but never fail. It ends,
