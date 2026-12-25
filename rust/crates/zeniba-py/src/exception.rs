@@ -3,6 +3,7 @@
 //! An exception is a block with its class, its arguments and, for one that the
 //! VM raises itself, the error as numbers. Its arguments are made from those
 //! numbers only when a program asks for them, so raising allocates one block.
+//! Its traceback is in a second block, which it can do without.
 
 // The list of types and their bases, and the arguments that `OSError` shows
 // with an error number, are those of MicroPython.
@@ -11,6 +12,7 @@
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
 pub(crate) mod text;
+pub(crate) mod trace;
 
 use crate::error::Encoded;
 use crate::heap::{Heap, Kind};
@@ -24,13 +26,16 @@ const CLASS: usize = 0;
 const ARGS: usize = 1;
 const P1: usize = 2;
 const P2: usize = 3;
-const VALUES: usize = 4;
+/// The entries of the traceback: see `trace`.
+const TRACE: usize = 4;
+const VALUES: usize = 5;
 // Raw words.
 /// The number of the error, 0 for an exception that got its arguments.
 const CODE: usize = 0;
 const A: usize = 1;
 const B: usize = 2;
-const RAW_WORDS: usize = 3;
+const TRACE_LEN: usize = 3;
+const RAW_WORDS: usize = 4;
 
 /// The most bases between a class and `BaseException`.
 const MAX_BASES: usize = 16;
@@ -245,13 +250,8 @@ fn set_attribute(
     if name != names::__TRACEBACK__ || value != Value::NONE {
         return Ok(Reply::Unsupported);
     }
-    clear_traceback(cx.heap, exception)?;
+    trace::clear(cx.heap, exception)?;
     Ok(Reply::Value(Value::NONE))
-}
-
-/// Tracebacks come with the next part of this task.
-fn clear_traceback(heap: &mut Heap<'_>, exception: Value) -> Result<(), Fault> {
-    class_of(heap, exception).map(|_| ())
 }
 
 /// `except classes:` for this value, as `mp_binary_op` of `py/runtime.c`.

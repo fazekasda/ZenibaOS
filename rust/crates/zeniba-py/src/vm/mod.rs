@@ -16,26 +16,33 @@ mod frame;
 #[cfg(test)]
 mod handler_tests;
 mod names;
+mod report;
 mod step;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod traceback_tests;
 mod unwind;
 mod with;
 
 pub use frame::Frame;
 
 use crate::code::{self, Code};
+use crate::exception::trace;
 use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
 use crate::{Context, Error, Fault, Host, Value, dict, exception};
 use frame::HANDLER_SLOTS;
+use report::Report;
 
 /// Fuel that one piece of a collection takes.
 const PIECE_FUEL: u32 = 16;
+/// The traceback of the `MemoryError` cannot grow, so it gets this at the start.
+const MEMORY_ERROR_ENTRIES: usize = 8;
 
 /// What a [`Vm::run`] ended with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +105,9 @@ pub struct Vm<'m> {
     /// The `MemoryError` that is made at the start, so that raising it needs no
     /// memory.
     memory_error: Value,
+    /// The class that [`Vm::raise`] has asked for, else `NULL`.
+    interrupted: Value,
+    report: Option<Report>,
 }
 
 impl<'m> Vm<'m> {
@@ -127,6 +137,8 @@ impl<'m> Vm<'m> {
             error: None,
             raised: Value::NULL,
             memory_error: Value::NULL,
+            interrupted: Value::NULL,
+            report: None,
         })
     }
 
@@ -137,6 +149,7 @@ impl<'m> Vm<'m> {
             return Err(Fault::Corrupt);
         }
         self.memory_error = exception::new_error(&mut self.heap, Error::MemoryError)?;
+        trace::reserve(&mut self.heap, self.memory_error, MEMORY_ERROR_ENTRIES)?;
         let image = new_bytes(&mut self.heap, image)?;
         self.loader = new_loader(&mut self.heap, image)?;
         self.state = State::Loading;
@@ -184,6 +197,10 @@ impl<'m> Vm<'m> {
         if self.error.is_some() || !self.raised.is_null() {
             return self.propagate();
         }
+        if self.state == State::Running && !self.interrupted.is_null() {
+            self.take_interrupt();
+            return self.propagate();
+        }
         match self.state {
             State::Loading => self.load_piece(),
             State::Entering => self.enter(),
@@ -219,6 +236,9 @@ impl<'m> Vm<'m> {
                 // It needs no memory: the exception was made at the start.
                 self.error = None;
                 self.raised = self.memory_error;
+                if trace::clear(&mut self.heap, self.memory_error).is_err() {
+                    self.state = State::Corrupt;
+                }
             }
             // The next step passes the exception on.
             Fault::Raise => {}

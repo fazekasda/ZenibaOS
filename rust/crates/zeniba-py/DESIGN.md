@@ -187,7 +187,8 @@ So a step that asks for a call must be able to run again. An instruction that ne
 Vm::run(fuel) -> Spent | Waiting(operation) | Finished | Failed | Corrupt
 Vm::deliver(operation, result)
 Vm::interrupt(function, arguments)
-Vm::raise(exception)
+Vm::raise(exception_type)
+Vm::print_exception(fuel)
 ```
 
 `run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
@@ -199,6 +200,7 @@ These are on purpose and stay.
 - A call whose arguments do not fit the value stack, such as one with a very large `*args`, raises the recursion error. MicroPython puts the arguments in the heap.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
+- A traceback keeps 32 entries. MicroPython keeps as many as it has memory for.
 - Inside the arguments of an exception, a container or another exception is not written out yet: `print` raises `NotImplementedError` there. RS13 adds it with `repr`.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 
@@ -213,6 +215,12 @@ An exception is a block with its class, the tuple of its arguments and the numbe
 **`NotImplementedError`** is what a part of the plan that does not exist yet raises, with the text `not supported yet (RS13)` and the task that adds it. It is not an `AttributeError` or a `TypeError`, so `except` for those and `hasattr` do not take a missing method for a value that cannot do something. It is a `RuntimeError` and an `Exception`, so a program that catches everything does catch it.
 
 A note for RS13: a bound method gives the `__name__` of its function.
+
+**Tracebacks.** Before a frame looks for a handler, the exception notes the file, the line and the function, except where `END_FINALLY` or a bare `raise` passes it on. The entries are in a second block, at most 32, the innermost first. Frames further out are left out. Without memory for more, an entry is left out too. The `MemoryError` of the start has room for 8 entries from the start and never gets more. `e.__traceback__ = None` empties the list.
+
+**The report.** After `Failed`, `Vm::print_exception` writes the traceback and the message as MicroPython's `mp_obj_print_exception` does. It writes piece by piece until its fuel is used up and allocates nothing. A value whose `repr` does not exist yet shows as `...`.
+
+**From outside.** `Vm::raise` takes an exception type. The exception is raised before the next instruction, so a handler around that instruction gets it. If there is no memory for it, the program gets `MemoryError` instead. A wait that it has to end comes with RS11d.
 
 ## Built-in types and functions
 
