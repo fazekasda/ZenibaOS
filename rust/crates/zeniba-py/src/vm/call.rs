@@ -30,9 +30,18 @@ const DEFAULTS: usize = 1;
 const KW_DEFAULTS: usize = 2;
 const FUNCTION_VALUES: usize = 3;
 
+/// What the caller does when the call is over.
+#[derive(Clone, Copy)]
+pub(super) enum After {
+    /// Its instruction of this length is done.
+    Next(u8),
+    /// Its instruction runs again, in this phase.
+    Resume(u8),
+}
+
 /// The operands of a call instruction.
 #[derive(Clone, Copy)]
-struct Site {
+pub(super) struct Site {
     /// There is a slot for `self` after the function.
     method: bool,
     /// There is a bitmap of the starred arguments on top.
@@ -42,6 +51,16 @@ struct Site {
 }
 
 impl Site {
+    /// A method pair and `n_pos` arguments, as `CALL_METHOD` has them.
+    pub(super) fn method(n_pos: usize) -> Self {
+        Self {
+            method: true,
+            var: false,
+            n_pos,
+            n_kw: 0,
+        }
+    }
+
     fn operands(self) -> usize {
         1 + usize::from(self.method) + self.n_pos + 2 * self.n_kw + usize::from(self.var)
     }
@@ -160,14 +179,27 @@ impl Vm<'_> {
             n_pos: (argument & 0xff) as usize,
             n_kw: ((argument >> 8) & 0xff) as usize,
         };
+        self.call_from(site, After::Next(instruction.len))
+    }
+
+    /// Calls what `site` describes at the top of the operand stack.
+    pub(super) fn call_from(&mut self, site: Site, after: After) -> Result<Flow, Fault> {
         let called = self.operand(site.operands() - 1)?;
         let callee = ops::callee(&mut self.context(), called)?;
-        match callee.target {
-            Target::Builtin(builtin) => self.call_builtin(builtin, &callee, site),
+        let flow = match callee.target {
+            Target::Builtin(builtin) => self.call_builtin(builtin, &callee, site)?,
             Target::Function(function) => {
-                self.call_python(function, &callee, site, instruction.len)
+                return self.call_python(function, &callee, site, after);
             }
-            Target::Exception(class) => self.call_exception(class, &callee, site),
+            Target::Exception(class) => self.call_exception(class, &callee, site)?,
+        };
+        // The value is on the operand stack already.
+        match after {
+            After::Next(_) => Ok(flow),
+            After::Resume(phase) => {
+                self.frame_mut()?.phase = phase;
+                Ok(Flow::Stay)
+            }
         }
     }
 
@@ -264,7 +296,7 @@ impl Vm<'_> {
         function: Value,
         callee: &Callee,
         site: Site,
-        length: u8,
+        after: After,
     ) -> Result<Flow, Fault> {
         let parts = self.heap.values(function)?;
         let (Some(block), Some(defaults), Some(kw_defaults)) =
@@ -295,13 +327,21 @@ impl Vm<'_> {
 
         self.clear(args)?;
         self.drop_operands(site.operands())?;
-        self.frame_mut()?.ip += u32::from(length);
+        // The caller's offset stays on its instruction until the return.
+        let advance = match after {
+            After::Next(length) => length,
+            After::Resume(phase) => {
+                self.frame_mut()?.phase = phase;
+                0
+            }
+        };
         self.push_frame(Frame {
             code: block,
             function,
             base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
             size: u32::try_from(size).map_err(|_| Fault::Corrupt)?,
             n_state: code.prelude.n_state,
+            advance,
             ..Frame::EMPTY
         })?;
         Ok(Flow::Switched)
@@ -350,7 +390,7 @@ impl Vm<'_> {
             self.put(&mut at, callee.bound)?;
         }
         if site.method {
-            let object = self.peek(from_top(1))?;
+            let object = self.peek_value(from_top(1))?;
             if !object.is_null() {
                 self.put(&mut at, object)?;
             }
@@ -367,7 +407,7 @@ impl Vm<'_> {
 
         for n in 0..site.n_kw {
             let pair = site.first() + site.n_pos + 2 * n;
-            let key = self.peek(from_top(pair))?;
+            let key = self.peek_value(from_top(pair))?;
             let value = self.operand(from_top(pair + 1))?;
             if !key.is_null() {
                 let key = self.keyword(key)?;

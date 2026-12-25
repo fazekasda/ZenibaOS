@@ -109,6 +109,12 @@ impl Asm {
         self
     }
 
+    /// A byte on its own, such as the count of `UNWIND_JUMP`.
+    pub(super) fn byte(mut self, byte: u8) -> Self {
+        self.code.push(byte);
+        self
+    }
+
     /// `JUMP_IF_*_OR_POP`, `FOR_ITER` and the handlers only go forward.
     pub(super) fn forward(mut self, op: u8, label: u32) -> Self {
         self.code.push(op);

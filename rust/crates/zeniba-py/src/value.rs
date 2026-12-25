@@ -33,6 +33,9 @@ pub enum Constant {
     Ellipsis = 3,
     NotImplemented = 4,
     EmptyTuple = 5,
+    /// Stands on the operand stack for a pending jump or return. It is not a
+    /// Python value.
+    Marker = 6,
 }
 
 /// What a [`Value`] holds.
@@ -60,6 +63,7 @@ impl Value {
     pub const ELLIPSIS: Self = Self::constant(Constant::Ellipsis);
     pub const NOT_IMPLEMENTED: Self = Self::constant(Constant::NotImplemented);
     pub const EMPTY_TUPLE: Self = Self::constant(Constant::EmptyTuple);
+    pub(crate) const MARKER: Self = Self::constant(Constant::Marker);
 
     pub const INT_MIN: i32 = -(1 << 30);
     pub const INT_MAX: i32 = (1 << 30) - 1;
@@ -155,6 +159,7 @@ impl Value {
                 3 => Class::Constant(Constant::Ellipsis),
                 4 => Class::Constant(Constant::NotImplemented),
                 5 => Class::Constant(Constant::EmptyTuple),
+                6 => Class::Constant(Constant::Marker),
                 _ => Class::Invalid,
             },
             CLASS_NAME => Class::Name(index),

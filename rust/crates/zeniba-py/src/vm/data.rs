@@ -46,7 +46,15 @@ impl Vm<'_> {
             }
             (opcode::BINARY_OP_MULTI, Arg::Uint(n)) => {
                 let op = BinaryOp::from_code(n).ok_or(Fault::Corrupt)?;
-                let (left, right) = (self.operand(1)?, self.operand(0)?);
+                // The match of an exception takes a marker too and says no.
+                let left = match op {
+                    BinaryOp::ExceptionMatch => self.peek(1)?,
+                    _ => self.operand(1)?,
+                };
+                if left.is_null() {
+                    return Err(Fault::Corrupt);
+                }
+                let right = self.operand(0)?;
                 let result = ops::binary(&mut self.context(), op, left, right)?;
                 self.drop_operands(1)?;
                 self.set_operand(0, result)?;
@@ -87,7 +95,7 @@ impl Vm<'_> {
             (opcode::STORE_ATTR, Arg::Name(n)) => {
                 // A `NULL` value deletes the attribute.
                 let (name, object) = (self.name(code, n)?, self.operand(0)?);
-                let value = self.peek(1)?;
+                let value = self.peek_value(1)?;
                 let reply = ops::set_attribute(&mut self.context(), object, name, value)?;
                 self.after_store(reply, 2)
             }
@@ -104,7 +112,7 @@ impl Vm<'_> {
             }
             (opcode::STORE_SUBSCR, _) => {
                 let (object, index) = (self.operand(1)?, self.operand(0)?);
-                let action = match self.peek(2)? {
+                let action = match self.peek_value(2)? {
                     Value::NULL => Item::Delete,
                     value => Item::Store(value),
                 };
@@ -300,7 +308,7 @@ impl Vm<'_> {
     }
 
     /// Whether `pushed` more operands than now fit the frame.
-    fn check_room(&self, pushed: usize) -> Result<(), Fault> {
+    pub(super) fn check_room(&self, pushed: usize) -> Result<(), Fault> {
         let frame = self.frame()?;
         if usize::from(frame.sp) + pushed <= usize::from(frame.n_state) {
             Ok(())
