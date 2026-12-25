@@ -126,6 +126,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Function => &types::FUNCTION,
             Kind::Closure => &types::CLOSURE,
             Kind::Exception => return exception_type(cx, value),
+            Kind::BigInt => &types::BIGINT,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -281,6 +282,8 @@ fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<V
 /// What a value is for the purpose of `==`.
 enum Operand {
     Number(i32),
+    /// A large integer and its digits. No small one is equal to it.
+    BigInt(usize),
     Str,
     Bytes,
     /// A container and its length.
@@ -298,6 +301,7 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
         Class::Name(_) => Operand::Str,
         Class::Constant(Constant::EmptyTuple) => Operand::Container(Kind::Tuple, 0),
         Class::Ref(_) => match cx.heap.kind(value)? {
+            Kind::BigInt => Operand::BigInt(cx.heap.payload(value)?.len()),
             Kind::Str => Operand::Str,
             Kind::Bytes => Operand::Bytes,
             Kind::Tuple => Operand::Container(Kind::Tuple, cx.heap.values(value)?.len()),
@@ -319,6 +323,10 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
     }
     Ok(match (operand(cx, left)?, operand(cx, right)?) {
         (Operand::Number(a), Operand::Number(b)) => a == b,
+        (Operand::BigInt(n), Operand::BigInt(m)) => {
+            cx.charge(n.min(m));
+            crate::int::eq(cx.heap, left, right)?
+        }
         (Operand::Str, Operand::Str) | (Operand::Bytes, Operand::Bytes) => {
             let (a, b) = texts(cx, left, right)?;
             a == b
@@ -375,6 +383,10 @@ pub fn item(
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Fault> {
     if key.is_reference() {
         let kind = cx.heap.kind(key)?;
+        // Equal numbers in two blocks have to be one key.
+        if kind == Kind::BigInt {
+            return not_yet(cx, Later::Rs12);
+        }
         if matches!(kind, Kind::List | Kind::Dict | Kind::Set | Kind::Slice) {
             let name = type_name(cx, key)?;
             return Err(cx.raise(Error::Unhashable(name)));
@@ -554,6 +566,9 @@ pub fn check_receiver(
         _ => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod big_tests;
 
 #[cfg(test)]
 mod tests {

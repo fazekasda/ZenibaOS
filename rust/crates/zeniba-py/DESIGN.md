@@ -197,11 +197,16 @@ Vm::print_exception(fuel)
 
 A small integer is in the value itself. A larger one is a block of kind `BigInt`: the magnitude in 32-bit digits, the lowest first and the highest not 0, and one flag for the sign. A number that fits 31 bits is never a block, so each number has one form. `int` has the operations on both forms. Its module documentation says which are simple and which are stepped.
 
-A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`.
+A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`. The steps of `Job`, `Parse` and `ToStr` take what they did off the budget that they are given, down to 0, so the caller can charge it.
 
-A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the result.
+A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the operands and the result.
 
-**Not connected yet (RS12d).** `ops` does not know the kind `BigInt`, and `dict::key` does not hash or compare it. These tables say what connects each operator and each error.
+**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `dict::key` does not hash or compare a `BigInt`. These tables say what connects each operator and each error.
+
+Two gaps are left:
+
+- A large integer inside an exception is not written out. `print` of the exception raises `NotImplementedError`, and the report of an uncaught one shows `...`. The report allocates nothing, and `to_str` needs blocks.
+- `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
 | Python | Function |
 | --- | --- |

@@ -55,20 +55,12 @@ fn read_number(value: Value) -> Result<usize, Fault> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
-    Spaces,
     Prefix,
     Digits,
-    Rest,
     Done,
 }
 
-const PARTS: [Part; 5] = [
-    Part::Spaces,
-    Part::Prefix,
-    Part::Digits,
-    Part::Rest,
-    Part::Done,
-];
+const PARTS: [Part; 3] = [Part::Prefix, Part::Digits, Part::Done];
 
 // Bits of the flags of a parse.
 const NEG: usize = 1;
@@ -122,7 +114,7 @@ impl Parse {
             source,
             at,
             end,
-            part: Part::Spaces,
+            part: Part::Prefix,
             base: base as usize,
             flags: if strict { STRICT } else { 0 },
             len: 0,
@@ -144,21 +136,7 @@ impl Parse {
     fn feed(&mut self, piece: &[u8], digits: &mut [u32]) -> Result<usize, Failure> {
         let mut work = piece.len().max(1);
         let strict = self.has(STRICT);
-        let spaces = |piece: &[u8]| {
-            if strict {
-                0
-            } else {
-                piece.iter().take_while(|&&b| is_space(b)).count()
-            }
-        };
         match self.part {
-            Part::Spaces => {
-                let count = spaces(piece);
-                self.at += count;
-                if count < piece.len() || self.at >= self.end {
-                    self.part = Part::Prefix;
-                }
-            }
             Part::Prefix => {
                 let sign = match piece.first() {
                     Some(b'-') => {
@@ -221,17 +199,12 @@ impl Parse {
                 multiply_add(digits, &mut self.len, factor, more)?;
                 work += self.len;
                 self.at += count;
-                if count < piece.len() || self.at >= self.end {
-                    self.part = Part::Rest;
-                }
-            }
-            Part::Rest => {
-                let count = spaces(piece);
-                self.at += count;
+                // [`Self::begin`] has taken the white space off the end, so
+                // nothing may follow the digits.
                 if self.at >= self.end {
                     self.check(digits)?;
                     self.part = Part::Done;
-                } else if count < piece.len() || strict {
+                } else if count < piece.len() {
                     return Err(self.syntax());
                 }
             }
@@ -266,10 +239,13 @@ impl Parse {
         Ok((piece, count))
     }
 
-    /// Reads about `budget` bytes and digits, at least a piece, and returns
-    /// the number once it is there.
-    pub fn step(&mut self, heap: &mut Heap<'_>, budget: usize) -> Result<Option<Value>, Failure> {
-        let mut budget = budget;
+    /// Reads about `budget` bytes and digits, at least a piece, takes what it
+    /// did off `budget`, and returns the number once it is there.
+    pub fn step(
+        &mut self,
+        heap: &mut Heap<'_>,
+        budget: &mut usize,
+    ) -> Result<Option<Value>, Failure> {
         while self.part != Part::Done {
             let (piece, count) = self.piece(heap)?;
             let piece = piece.get(..count).ok_or(Fault::Corrupt)?;
@@ -277,8 +253,8 @@ impl Parse {
             if self.part == Part::Done {
                 self.block = finish(heap, self.block, self.len, self.has(NEG))?;
             }
-            budget = budget.saturating_sub(work);
-            if budget == 0 && self.part != Part::Done {
+            *budget = budget.saturating_sub(work);
+            if *budget == 0 && self.part != Part::Done {
                 return Ok(None);
             }
         }
@@ -307,7 +283,23 @@ impl Parse {
         })
     }
 
+    /// Leaves out the white space in front and behind, which needs no memory
+    /// for the number.
+    fn trim(&mut self, heap: &Heap<'_>) -> Result<(), Fault> {
+        let bytes = text(heap, self.source)?.get(self.at..self.end);
+        let bytes = bytes.ok_or(Fault::Corrupt)?;
+        let front = bytes.iter().take_while(|&&b| is_space(b)).count();
+        let rest = bytes.get(front..).ok_or(Fault::Corrupt)?;
+        let back = rest.iter().rev().take_while(|&&b| is_space(b)).count();
+        self.at += front;
+        self.end -= back;
+        Ok(())
+    }
+
     fn begin(mut self, heap: &mut Heap<'_>) -> Result<Begun<Self>, Failure> {
+        if !self.has(STRICT) {
+            self.trim(heap)?;
+        }
         let len = self.end.saturating_sub(self.at);
         if len <= SHORT_TEXT {
             return Ok(Begun::Done(self.at_once(heap)?));
@@ -517,18 +509,21 @@ pub struct ToStr {
 }
 
 impl ToStr {
-    /// Writes about `budget` digits, at least a few, and returns the `str` once
-    /// it is complete.
-    pub fn step(&mut self, heap: &mut Heap<'_>, budget: usize) -> Result<Option<Value>, Fault> {
-        let mut budget = budget;
+    /// Writes about `budget` digits, at least a few, takes what it did off
+    /// `budget`, and returns the `str` once it is complete.
+    pub fn step(
+        &mut self,
+        heap: &mut Heap<'_>,
+        budget: &mut usize,
+    ) -> Result<Option<Value>, Fault> {
         loop {
             let work = match self.way {
                 Way::Bits => self.bits(heap)?,
                 Way::Divide => self.divide(heap)?,
                 Way::Done => return Ok(Some(self.out)),
             };
-            budget = budget.saturating_sub(work);
-            if budget == 0 && self.way != Way::Done {
+            *budget = budget.saturating_sub(work);
+            if *budget == 0 && self.way != Way::Done {
                 return Ok(None);
             }
         }
@@ -549,7 +544,7 @@ impl ToStr {
             let digit = (window >> (bit % 32)) as u32 & (u32::from(self.style.base) - 1);
             self.style.put(heap.bytes_mut(self.out)?, at, digit)?;
         }
-        let work = end - self.count;
+        let work = end.checked_sub(self.count).ok_or(Fault::Corrupt)?;
         self.count = end;
         if end == total {
             self.complete(heap, n.neg)?;

@@ -63,8 +63,6 @@ pub enum LoadError {
     NameTooLong,
     NotUtf8,
     BadConstant,
-    /// No longer given: integers of any size are made.
-    LongInteger,
     /// Not made yet.
     Float,
     /// Not made yet.
@@ -513,7 +511,8 @@ fn integer_piece(heap: &mut Heap<'_>, loader: Value, state: Value) -> Result<(),
         *slot = value;
     }
     let mut parse = Parse::load(&slots)?;
-    let done = parse.step(heap, INTEGER_PIECE).map_err(integer_failure)?;
+    let mut budget = INTEGER_PIECE;
+    let done = parse.step(heap, &mut budget).map_err(integer_failure)?;
     // The step changed blocks, so its state is kept at once.
     save_parse(heap, state, &parse)?;
     if let Some(value) = done {

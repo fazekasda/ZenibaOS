@@ -196,10 +196,12 @@ impl Division {
     fn estimate(&mut self, heap: &mut Heap<'_>, u: Value, v: Value, n: usize) -> Result<(), Fault> {
         let top = self.j + n;
         let high = u64::from(digit(heap, u, top)?);
-        let middle = u64::from(digit(heap, u, top - 1)?);
-        let low = u64::from(digit(heap, u, top - 2)?);
-        let first = u64::from(digit(heap, v, n - 1)?);
-        let second = u64::from(digit(heap, v, n - 2)?);
+        // Saved state that a faulty caller changed must not panic here.
+        let under = |at: usize, by: usize| at.checked_sub(by).ok_or(Fault::Corrupt);
+        let middle = u64::from(digit(heap, u, under(top, 1)?)?);
+        let low = u64::from(digit(heap, u, under(top, 2)?)?);
+        let first = u64::from(digit(heap, v, under(n, 1)?)?);
+        let second = u64::from(digit(heap, v, under(n, 2)?)?);
         let current = (high << 32) | middle;
         let mut guess = current.checked_div(first).ok_or(Fault::Corrupt)?;
         let mut rest = current - guess * first;
@@ -228,7 +230,7 @@ impl Division {
         budget: &mut usize,
     ) -> Result<(), Fault> {
         let factor = u64::from(self.qhat);
-        let count = CHUNK.min(n - self.k);
+        let count = CHUNK.min(n.checked_sub(self.k).ok_or(Fault::Corrupt)?);
         let at = self.j + self.k;
         let (mut left, mut right) = ([0; CHUNK], [0; CHUNK]);
         let left = left.get_mut(..count).ok_or(Fault::Corrupt)?;
@@ -276,7 +278,7 @@ impl Division {
         n: usize,
         budget: &mut usize,
     ) -> Result<(), Fault> {
-        let count = CHUNK.min(n - self.k);
+        let count = CHUNK.min(n.checked_sub(self.k).ok_or(Fault::Corrupt)?);
         let at = self.j + self.k;
         let (mut left, mut right) = ([0; CHUNK], [0; CHUNK]);
         let left = left.get_mut(..count).ok_or(Fault::Corrupt)?;
