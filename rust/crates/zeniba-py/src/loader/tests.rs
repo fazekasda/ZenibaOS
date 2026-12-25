@@ -335,18 +335,19 @@ fn names_and_constants() {
     loads(&constant(&[1]));
     loads(&constant(&[6, 0, 0]));
     loads(&constant(&[10, 0]));
+    // The largest small integer, and one more.
     loads(&constant(&[
         7, 10, b'1', b'0', b'7', b'3', b'7', b'4', b'1', b'8', b'2', b'3',
     ]));
-    fails(
-        &constant(&[
-            7, 10, b'1', b'0', b'7', b'3', b'7', b'4', b'1', b'8', b'2', b'4',
-        ]),
-        LoadError::LongInteger,
-    );
-    // A long text is not read at all.
-    let long = [&[7, 33][..], &[b'1'; 33]].concat();
-    fails(&constant(&long), LoadError::LongInteger);
+    loads(&constant(&[
+        7, 10, b'1', b'0', b'7', b'3', b'7', b'4', b'1', b'8', b'2', b'4',
+    ]));
+    // A long text is read in pieces, which also check it.
+    loads(&constant(&[&[7, 100][..], &[b'1'; 100]].concat()));
+    for wrong in *b"x_ +" {
+        let long = [&[7, 100][..], &[b'1'; 99], &[wrong]].concat();
+        fails(&constant(&long), LoadError::BadConstant);
+    }
     fails(&constant(&[7, 2, b'1', b'x']), LoadError::BadConstant);
     fails(&constant(&[7, 0]), LoadError::BadConstant);
     fails(&constant(&[11, 0]), LoadError::BadConstant);

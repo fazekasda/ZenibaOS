@@ -106,7 +106,7 @@ Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` 
 
 A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
 
-The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats, complex numbers or integers too large for a small integer are refused until RS12. Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats or complex numbers are refused until RS12. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
 
 ## What the loader leaves to the VM
 
