@@ -14,6 +14,7 @@ embassy-rp.workspace = true
 embassy-time.workspace = true
 static_cell.workspace = true
 zeniba-board = { path = "../zeniba-board" }
+zeniba-store = { path = "../zeniba-store" }
 
 [[bin]]
 name = "zeniba-image"

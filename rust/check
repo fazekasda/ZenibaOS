@@ -45,7 +45,9 @@ export CARGO_BUILD_JOBS=4
 export CARGO_TARGET_DIR=$rust/target
 
 target=thumbv8m.main-none-eabihf
-pure=(zeniba-core zeniba-net zeniba-py zeniba-pyapi zeniba-draw zeniba-store zeniba-ui)
+# No hardware access, so they build for the host too. zeniba-lfs has the only
+# `unsafe` among them.
+pure=(zeniba-core zeniba-net zeniba-py zeniba-pyapi zeniba-draw zeniba-store zeniba-ui zeniba-lfs)
 badge=("${pure[@]}" zeniba-board zeniba-image)
 host=(zeniba-host zb)
 
@@ -118,6 +120,7 @@ step clippy-badge clippy_badge "${badge[@]}"
 step clippy-host clippy_host "${pure[@]}" "${host[@]}"
 step link link_image
 step audit-objects audit/objects "$map" "$image"
+step audit-ramcode audit/ramcode "$image"
 step audit-licences audit/licences
 step audit-origins audit/origins
 

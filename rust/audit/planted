@@ -31,6 +31,20 @@ ar rcs "$work/libplanted.a" "$work/planted.o"
 printf '10000000 10000000 4 4         %s(planted.o):(.text)\n' "$work/libplanted.a" >"$work/map"
 expect_failure objects 'native library' "$audit/objects" "$work/map" "$work/planted.o"
 
+# SRAM code: a call into flash through the linker's thunk, and a flash address
+# in a literal.
+planted_ramcode() {
+  printf '.syntax unified\n.thumb\n.section .ramfunc,"ax",%%progbits\n.global root\n.type root,%%function\nroot:\n  %s\n  bx lr\n.ltorg\n.size root, .-root\n.text\n.type planted_far,%%function\nplanted_far:\n  bx lr\n.size planted_far, .-planted_far\n' "$1" |
+    llvm-mc -triple=thumbv8m.main-none-eabihf -mcpu=cortex-m33 -filetype=obj -o "$work/$2.o"
+  "$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld" -flavor gnu \
+    --section-start=.ramfunc=0x20000000 --section-start=.text=0x10000000 -e root -o "$work/$2.elf" "$work/$2.o"
+  expect_failure "$2" "$3" env RAMCODE_ROOTS=root "$audit/ramcode" "$work/$2.elf"
+}
+planted_ramcode 'bl planted_far' ramcode-call 'not in SRAM\|in flash or PSRAM'
+planted_ramcode 'ldr r0, =planted_far' ramcode-literal 'in flash or PSRAM'
+planted_ramcode $'it eq\n  bleq planted_far' ramcode-conditional 'not in SRAM\|in flash or PSRAM'
+planted_ramcode 'blx lr' ramcode-link-register 'branches through lr'
+
 # A copy of the workspace without build output.
 mkdir "$work/rust"
 (cd "$rust" && git ls-files -z --cached --others --exclude-standard | xargs -0 cp --parents -t "$work/rust")

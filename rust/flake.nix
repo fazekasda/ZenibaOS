@@ -43,6 +43,9 @@
               pkgs.binutils
               pkgs.cargo-deny
               pkgs.jq
+              # llvm-objdump reads the ARM code for audit/ramcode, llvm-mc makes
+              # its planted case.
+              pkgs.llvm
               pkgs.util-linux
             ];
           };
