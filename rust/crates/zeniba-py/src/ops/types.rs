@@ -287,7 +287,7 @@ pub static BOUND_METHOD: Type = Type {
 pub static ITERATOR: Type = Type {
     name: names::ITERATOR,
     object: object::ITERATOR_TYPE,
-    later: Some((Later::Rs13, &[names::__NEXT__])),
+    members: &[(names::__NEXT__, object::NEXT)],
     iterate: Some(iterator_next),
     ..EMPTY_SLOTS
 };
@@ -295,10 +295,12 @@ pub static ITERATOR: Type = Type {
 pub static GENERATOR: Type = Type {
     name: names::GENERATOR,
     object: object::GENERATOR_TYPE,
-    later: Some((
-        Later::Rs11d,
-        &[names::CLOSE, names::SEND, names::THROW, names::__NEXT__],
-    )),
+    members: &[
+        (names::CLOSE, object::GENERATOR_CLOSE),
+        (names::SEND, object::GENERATOR_SEND),
+        (names::THROW, object::GENERATOR_THROW),
+        (names::__NEXT__, object::NEXT),
+    ],
     iterate: Some(generator_next),
     ..EMPTY_SLOTS
 };

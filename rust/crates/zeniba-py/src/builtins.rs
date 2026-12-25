@@ -13,6 +13,7 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::LEN, object::LEN),
     (names::ALL, object::ALL),
     (names::ANY, object::ANY),
+    (names::NEXT, object::NEXT),
     (names::SUM, object::SUM),
     (names::BOOL, object::BOOL_TYPE),
     (names::BYTES, object::BYTES_TYPE),

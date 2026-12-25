@@ -14,6 +14,15 @@ use crate::object::{Object, Stepped, static_object};
 use crate::ops::{self, Callee};
 use crate::{Context, Error, Fault, Value, exception};
 
+/// What is sent to a generator.
+#[derive(Clone, Copy)]
+pub(crate) enum Sent {
+    /// The value of the `yield` that it stopped at.
+    Value(Value),
+    /// An exception that is raised there.
+    Throw(Value),
+}
+
 /// A native frame takes an outside exception at every item of this number.
 /// MicroPython's built-ins take none. So a short one behaves as there, and one
 /// over a long iterator can still be stopped. It divides `2^32`, so a count
@@ -25,11 +34,17 @@ const ITEMS_PER_LOOK: u32 = 1024;
 pub(crate) enum Step {
     /// The operation is over and this is its value.
     Done(Value),
+    /// An iterator has ended, which a Python caller gets as
+    /// `StopIteration(value)`.
+    Exhausted(Value),
     /// Go on with this step.
     More(u8),
     /// The next item of the iterable in slot 0, at the position in slot 1. It
     /// is pushed, and [`Native::exhausted`] says if there was none.
     Item { then: u8 },
+    /// Resume the generator in slot 0. What it yields or returns is pushed,
+    /// and [`Native::exhausted`] says which.
+    Resume { sent: Sent, then: u8 },
 }
 
 /// What a step of an operation reaches: the slots of its frame and what the
@@ -77,6 +92,10 @@ impl<'m> Native<'_, 'm> {
     /// value and no item.
     pub(crate) fn exhausted(&self) -> Result<bool, Fault> {
         Ok(self.vm.frame()?.exhausted)
+    }
+
+    pub(crate) fn is_iterator(&self, value: Value) -> Result<bool, Fault> {
+        self.vm.is_iterator(value)
     }
 
     pub(crate) fn context(&mut self) -> Context<'_, 'm> {
@@ -149,8 +168,16 @@ impl<'m> Vm<'m> {
             Step::Done(value) => {
                 self.leave_frame(value)?;
             }
+            Step::Exhausted(value) => {
+                self.pop_frame()?;
+                return Err(self.context().raise(Error::StopIteration(value)));
+            }
             Step::More(then) => self.frame_mut()?.phase = then,
             Step::Item { then } => self.next_item(then)?,
+            Step::Resume { sent, then } => {
+                let generator = Native { vm: self }.slot(0)?;
+                self.resume_from_native(generator, sent, then)?;
+            }
         }
         Ok(())
     }
@@ -173,7 +200,7 @@ impl<'m> Vm<'m> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
         if self.is_generator(container)? {
-            return self.resume_from_native(container, then);
+            return self.resume_from_native(container, Sent::Value(Value::NONE), then);
         }
         let position = position.as_int().and_then(|n| u32::try_from(n).ok());
         let position = position.ok_or(Fault::Corrupt)?;
@@ -187,11 +214,11 @@ impl<'m> Vm<'m> {
         }
     }
 
-    fn resume_from_native(&mut self, generator: Value, then: u8) -> Result<(), Fault> {
+    fn resume_from_native(&mut self, generator: Value, sent: Sent, then: u8) -> Result<(), Fault> {
         if !self.is_generator(generator)? {
             return Err(Fault::Corrupt);
         }
-        if !self.resume_generator(generator, Value::NONE)? {
+        if !self.resume_generator(generator, sent)? {
             return self.receive(Value::NONE, true, then);
         }
         // The frame of the generator is on top now.

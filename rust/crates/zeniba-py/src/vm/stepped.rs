@@ -1,17 +1,21 @@
-//! The built-in operations that run in native frames: what consumes iterators
-//! (`py/modbuiltins.c` and `py/objlist.c`, MIT, give the behaviour). RS13
-//! adds more.
+//! The built-in operations that run in native frames: what consumes iterators,
+//! and the methods of generators (`py/modbuiltins.c`, `py/objlist.c` and
+//! `py/objgenerator.c`, MIT, give the behaviour). RS13 adds more.
 
-// What each function does follows `modbuiltins.c`, `list` follows `objlist.c`.
+// What each function does follows `modbuiltins.c`, `list` follows `objlist.c`,
+// and `send`, `throw` and `close` follow `objgenerator.c`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modbuiltins.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objlist.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objgenerator.c, MIT.
+// Copyright (c) 2013-2019 Damien P. George
+// Copyright (c) 2014-2017 Paul Sokolovsky
 
-use super::native::{Native, Step};
-use crate::object::Stepped;
+use super::native::{Native, Sent, Step};
+use crate::object::{self, Stepped};
 use crate::ops::{self, BinaryOp};
-use crate::{Fault, Value, list, names};
+use crate::{Error, Fault, Value, exception, list, names};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -138,4 +142,149 @@ fn search(frame: &mut Native<'_, '_>, wanted: bool) -> Result<Step, Fault> {
             Step::More(1)
         }
     })
+}
+
+/// `next(iterator, default)`. Slots: the iterator, the position, the default,
+/// which is `NULL` without one, and an item.
+pub(crate) static NEXT: Stepped = Stepped {
+    name: names::NEXT,
+    owner: Value::NULL,
+    min: 1,
+    max: 2,
+    slots: 4,
+    step: next,
+    catch: None,
+};
+
+fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let iterator = frame.slot(0)?;
+            if !frame.is_iterator(iterator)? {
+                let mut context = frame.context();
+                let class = ops::type_of(&context, iterator)?.name;
+                return Err(context.raise(Error::NotIterator(class)));
+            }
+            if frame.len()? == 2 {
+                let default = frame.slot(1)?;
+                frame.set_slot(1, zero()?)?;
+                frame.push(default)?;
+            } else {
+                frame.push(zero()?)?;
+                frame.push(Value::NULL)?;
+            }
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        _ if frame.exhausted()? => match frame.slot(2)? {
+            Value::NULL => Step::Exhausted(frame.top()?),
+            default => Step::Done(default),
+        },
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+/// What `send` and `throw` do with the outcome of the generator.
+fn outcome(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let value = frame.top()?;
+    Ok(match frame.exhausted()? {
+        true => Step::Exhausted(value),
+        false => Step::Done(value),
+    })
+}
+
+/// `generator.send(value)`. Slots: the generator, the value and the outcome.
+pub(crate) static SEND: Stepped = Stepped {
+    name: names::SEND,
+    owner: object::GENERATOR_TYPE,
+    min: 2,
+    max: 2,
+    slots: 3,
+    step: send,
+    catch: None,
+};
+
+fn send(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    match frame.step()? {
+        0 => Ok(Step::Resume {
+            sent: Sent::Value(frame.slot(1)?),
+            then: 1,
+        }),
+        _ => outcome(frame),
+    }
+}
+
+/// `generator.throw(type, value, traceback)`. Slots: the generator, up to three
+/// arguments, of which the first becomes the exception, and the outcome.
+pub(crate) static THROW: Stepped = Stepped {
+    name: names::THROW,
+    owner: object::GENERATOR_TYPE,
+    min: 2,
+    max: 4,
+    slots: 5,
+    step: throw,
+    catch: None,
+};
+
+fn throw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    match frame.step()? {
+        0 => {
+            // As MicroPython: the second argument, if it is given and not
+            // `None`, else the first.
+            let mut object = frame.slot(1)?;
+            if frame.len()? > 2 && frame.slot(2)? != Value::NONE {
+                object = frame.slot(2)?;
+            }
+            let context = frame.context();
+            let raised = if exception::is_instance(context.heap, object)? {
+                object
+            } else if exception::is_exception_type(object) {
+                exception::new(context.heap, object, Value::EMPTY_TUPLE)?
+            } else {
+                // It is raised inside the generator, which can catch it.
+                exception::new_error(context.heap, Error::NotException)?
+            };
+            frame.set_slot(1, raised)?;
+            Ok(Step::More(1))
+        }
+        1 => Ok(Step::Resume {
+            sent: Sent::Throw(frame.slot(1)?),
+            then: 2,
+        }),
+        _ => outcome(frame),
+    }
+}
+
+/// `generator.close()`. Slots: the generator, the `GeneratorExit` that is
+/// thrown into it and the outcome.
+pub(crate) static CLOSE: Stepped = Stepped {
+    name: names::CLOSE,
+    owner: object::GENERATOR_TYPE,
+    min: 1,
+    max: 1,
+    slots: 3,
+    step: close,
+    catch: Some(closed),
+};
+
+fn close(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let heap = frame.context().heap;
+            let exit = exception::new(heap, object::GENERATOR_EXIT, Value::EMPTY_TUPLE)?;
+            frame.push(exit)?;
+            Step::More(1)
+        }
+        1 => Step::Resume {
+            sent: Sent::Throw(frame.slot(1)?),
+            then: 2,
+        },
+        _ if frame.exhausted()? => Step::Done(Value::NONE),
+        _ => return Err(frame.context().raise(Error::GeneratorIgnoredExit)),
+    })
+}
+
+/// A `GeneratorExit` that comes out of the generator closes it too.
+fn closed(_: &mut Native<'_, '_>, class: Value) -> Result<Option<Value>, Fault> {
+    Ok(exception::is_subclass(class, object::GENERATOR_EXIT).then_some(Value::NONE))
 }
