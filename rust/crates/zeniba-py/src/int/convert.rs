@@ -57,7 +57,7 @@ pub fn to_bytes(
     // result only when the digits fill it exactly. So `(2**39).to_bytes(5,
     // 'big', signed=True)` is accepted there, and here.
     let exact =
-        value.as_int().is_some() || len == (magnitude_bits(heap, &n)? as usize).div_ceil(16) * 2;
+        n.value.as_int().is_some() || len == (magnitude_bits(heap, &n)? as usize).div_ceil(16) * 2;
     if signed && exact {
         let fits = match len.checked_sub(1) {
             Some(last) => byte(heap, last)? >> 7 == fill >> 7,
