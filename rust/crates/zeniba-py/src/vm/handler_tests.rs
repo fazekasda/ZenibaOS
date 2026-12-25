@@ -17,19 +17,31 @@ fn try_except(
     e: u32,
     handler: impl FnOnce(Asm) -> Asm,
 ) -> Asm {
-    let code = body(code.forward(SETUP_EXCEPT, 100))
-        .forward(POP_EXCEPT_JUMP, 102)
-        .label(100)
+    try_except_at(100, code, body, class, e, handler)
+}
+
+/// As [`try_except`], with the labels from `at` on, so that two can nest.
+fn try_except_at(
+    at: u32,
+    code: Asm,
+    body: impl FnOnce(Asm) -> Asm,
+    class: u32,
+    e: u32,
+    handler: impl FnOnce(Asm) -> Asm,
+) -> Asm {
+    let code = body(code.forward(SETUP_EXCEPT, at))
+        .forward(POP_EXCEPT_JUMP, at + 2)
+        .label(at)
         .op(DUP_TOP)
         .with(LOAD_NAME, class)
         .binary(BinaryOp::ExceptionMatch)
-        .jump(POP_JUMP_IF_FALSE, 101)
+        .jump(POP_JUMP_IF_FALSE, at + 1)
         .with(STORE_NAME, e);
     handler(code)
-        .forward(POP_EXCEPT_JUMP, 102)
-        .label(101)
+        .forward(POP_EXCEPT_JUMP, at + 2)
+        .label(at + 1)
         .op(END_FINALLY)
-        .label(102)
+        .label(at + 2)
 }
 
 fn say(code: Asm, print: u32, text: u32) -> Asm {
@@ -686,6 +698,231 @@ fn hostile_handlers_and_markers_are_corrupt() {
         let image = image.build(module(8, n_exc_stack, Vec::new(), code.end()));
         run(Room::default(), &image, |vm, status| {
             assert_eq!(status, Status::Corrupt, "case {at}: {:?}", vm.error());
+        });
+    }
+}
+
+/// ```python
+/// for x in [1, 2, 3]:
+///     try:
+///         try:
+///             if x == 1:
+///                 continue
+///             if x == 2:
+///                 break
+///         finally:
+///             print(x)
+///     finally:
+///         print(x)
+/// print("after")
+/// ```
+#[test]
+fn continue_and_break_run_two_finally_on_their_way() {
+    let mut image = Image::new();
+    let [x, print, after] = ["x", "print", "after"].map(|name| image.name(name));
+    let code = Asm::default()
+        .small(1)
+        .small(2)
+        .small(3)
+        .with(BUILD_LIST, 3)
+        .op(GET_ITER_STACK)
+        .label(0)
+        .forward(FOR_ITER, 9)
+        .with(STORE_NAME, x)
+        .forward(SETUP_FINALLY, 1)
+        .forward(SETUP_FINALLY, 2)
+        .with(LOAD_NAME, x)
+        .small(1)
+        .binary(BinaryOp::Equal)
+        .jump(POP_JUMP_IF_FALSE, 3)
+        .jump(UNWIND_JUMP, 0)
+        .byte(2)
+        .label(3)
+        .with(LOAD_NAME, x)
+        .small(2)
+        .binary(BinaryOp::Equal)
+        .jump(POP_JUMP_IF_FALSE, 4)
+        .jump(UNWIND_JUMP, 9)
+        .byte(0x82)
+        .label(4)
+        .op(LOAD_CONST_NONE)
+        .label(2);
+    let code = say_name(code, print, x)
+        .op(END_FINALLY)
+        .op(LOAD_CONST_NONE)
+        .label(1);
+    let code = say_name(code, print, x)
+        .op(END_FINALLY)
+        .jump(JUMP, 0)
+        .label(9);
+    let code = say(code, print, after);
+    let image = image.build(module(16, 2, Vec::new(), code.end()));
+    prints(16 * 1024, &image, "1\n1\n2\n2\nafter\n");
+}
+
+/// ```python
+/// def f():
+///     try:
+///         return "a"
+///     finally:
+///         return "b"
+/// print(f())
+/// ```
+#[test]
+fn a_return_in_a_finally_replaces_the_pending_one() {
+    let mut image = Image::new();
+    let [f, print, a, b] = ["f", "print", "a", "b"].map(|name| image.name(name));
+    let child = Func {
+        name: f,
+        n_state: 8,
+        n_exc_stack: 1,
+        code: Asm::default()
+            .forward(SETUP_FINALLY, 0)
+            .with(LOAD_CONST_STRING, a)
+            .op(RETURN_VALUE)
+            .op(LOAD_CONST_NONE)
+            .label(0)
+            .with(LOAD_CONST_STRING, b)
+            .op(RETURN_VALUE)
+            .op(END_FINALLY),
+        ..Func::default()
+    };
+    let code = Asm::default()
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, f)
+        .with(CALL_FUNCTION, 0)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(module(8, 0, std::vec![child], code.end()));
+    prints(16 * 1024, &image, "b\n");
+}
+
+/// `raise class(text)`.
+fn raise_new(code: Asm, class: u32, text: u32) -> Asm {
+    code.with(LOAD_NAME, class)
+        .with(LOAD_CONST_STRING, text)
+        .with(CALL_FUNCTION, 1)
+        .op(RAISE_OBJ)
+}
+
+/// ```python
+/// try:
+///     try:
+///         raise KeyError("a")
+///     except KeyError as e:
+///         try:
+///             raise ValueError("b")
+///         except ValueError as f:
+///             print(f)
+///         raise
+/// except KeyError as g:
+///     print(g)
+/// ```
+#[test]
+fn a_bare_raise_after_a_nested_handler_raises_the_outer_exception() {
+    let mut image = Image::new();
+    let [e, f, g, print, key_error, value_error, a, b] =
+        ["e", "f", "g", "print", "KeyError", "ValueError", "a", "b"].map(|name| image.name(name));
+    let code = try_except_at(
+        100,
+        Asm::default(),
+        |code| {
+            try_except_at(
+                110,
+                code,
+                |code| raise_new(code, key_error, a),
+                key_error,
+                e,
+                |code| {
+                    try_except_at(
+                        120,
+                        code,
+                        |code| raise_new(code, value_error, b),
+                        value_error,
+                        f,
+                        |code| say_name(code, print, f),
+                    )
+                    .op(RAISE_LAST)
+                },
+            )
+        },
+        key_error,
+        g,
+        |code| say_name(code, print, g),
+    );
+    let image = image.build(module(8, 3, Vec::new(), code.end()));
+    prints(16 * 1024, &image, "b\na\n");
+}
+
+/// ```python
+/// try:
+///     try:
+///         try:
+///             raise KeyError("a")
+///         except KeyError as e:
+///             raise ValueError("b")
+///     finally:
+///         print("f")
+/// except ValueError as g:
+///     print(g)
+/// ```
+#[test]
+fn a_raise_in_a_handler_runs_the_outer_finally() {
+    let mut image = Image::new();
+    let [e, g, print, key_error, value_error, a, b, f] =
+        ["e", "g", "print", "KeyError", "ValueError", "a", "b", "f"].map(|name| image.name(name));
+    let code = try_except_at(
+        100,
+        Asm::default(),
+        |code| {
+            let code = try_except_at(
+                110,
+                code.forward(SETUP_FINALLY, 0),
+                |code| raise_new(code, key_error, a),
+                key_error,
+                e,
+                |code| raise_new(code, value_error, b),
+            )
+            .op(LOAD_CONST_NONE)
+            .label(0);
+            say(code, print, f).op(END_FINALLY)
+        },
+        value_error,
+        g,
+        |code| say_name(code, print, g),
+    );
+    let image = image.build(module(8, 3, Vec::new(), code.end()));
+    prints(16 * 1024, &image, "f\nb\n");
+}
+
+/// What `__exit__` raises goes on, in place of an exception of the body.
+#[test]
+fn an_exit_that_raises_replaces_the_outcome() {
+    let mut image = Image::new();
+    let [value_error, key_error, print, body, k] =
+        ["ValueError", "KeyError", "print", "body", "k"].map(|name| image.name(name));
+    let raising = |code: Asm| {
+        code.with(LOAD_GLOBAL, value_error)
+            .with(CALL_FUNCTION, 0)
+            .op(RAISE_OBJ)
+    };
+    for (raise, expected) in [(false, "body\nNone\n"), (true, "k\n")] {
+        let module = with_block(&mut image, raising, |code| {
+            if raise {
+                raise_new(code, key_error, k)
+            } else {
+                say(code, print, body)
+            }
+        });
+        let image = image.build(module);
+        run(Room::default(), &image, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            assert_eq!(output(vm), expected.as_bytes());
+            let exception = vm.exception().unwrap();
+            let class = crate::exception::class_of(&vm.heap, exception).unwrap();
+            assert_eq!(class, crate::object::VALUE_ERROR);
         });
     }
 }
