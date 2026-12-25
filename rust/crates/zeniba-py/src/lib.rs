@@ -7,13 +7,19 @@
 
 pub mod code;
 pub mod dict;
+mod error;
 mod fault;
 pub mod heap;
+mod host;
 pub mod loader;
 pub mod names;
 pub mod opcode;
 pub mod string;
 mod value;
+pub mod vm;
 
+pub use error::{Error, Later};
 pub use fault::Fault;
+pub use host::{Context, Host};
 pub use value::{Class, Constant, Value};
+pub use vm::{Frame, Status, Vm};

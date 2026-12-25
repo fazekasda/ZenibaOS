@@ -83,7 +83,7 @@ The arena's table is a raw block, so the collector does not trace it. At `Marked
 
 Python dictionaries, module globals, instances and keyword arguments share one storage (`dict`). A fixed block refers to a block of entries (key, value and hash, in the order of insertion) and, above 8 entries, to an index block, a hash table of entry numbers. Removing a key leaves a hole. A full block of entries is rebuilt into new ones, which drops the holes. Replacing a value never rebuilds.
 
-**Growing goes in steps.** The new blocks and the position live in the dictionary block, so a collection may run between two steps. Both blocks are allocated before anything else changes. Anything else that changes the dictionary, or searches it for a Python key, completes the rebuild first in one long step (`clear` drops it instead). That is the price for an entry number that stays valid.
+**Growing goes in steps.** The new blocks and the position live in the dictionary block, so a collection may run between two steps. Both blocks are allocated before anything else changes. Anything else that changes the dictionary, or searches it for a Python key, completes the rebuild first in one long step (`clear` drops it instead). That is the price for an entry number that stays valid. Completing it writes up to a few million words for the largest dictionary. It stays one step: `rebuild_cost` says how much, and the VM takes that from the fuel before it asks for it, so the run that follows is short of fuel instead of the step being sliced. `store_cost` and `delete_cost` say which of the two a call is, one piece or the rest of a rebuild.
 
 | Caller | Use |
 | --- | --- |
@@ -125,7 +125,7 @@ The loader checks what one instruction shows by itself. The VM checks the rest a
 - **Counts in instructions.** The closed-over values of `MAKE_CLOSURE` are among the operands and are no more than the positional parameters of the child. The handlers that the extra byte of `UNWIND_JUMP` counts are active.
 - **Defaults.** When a function is made, the default tuple has exactly `n_def_pos_args` values of the child, and is `NULL` when that is 0. The dictionary of keyword defaults is there exactly when the child has `DEFKWARGS`, else `NULL`. This also holds for `MAKE_FUNCTION` and `MAKE_CLOSURE`, which pass neither.
 - **Operand types that MicroPython assumes.** The target of `STORE_COMP` is a list, dictionary or set as its argument says. The target of `STORE_MAP` is a dictionary. The bitmap of a `*_VAR_KW` call is a small integer. `END_FINALLY` and `WITH_CLEANUP` get `None`, an exception or a marker.
-- **Errors of the program.** A key of a keyword argument that is not a `str`, and a class operand of `LOAD_SUPER_METHOD` that is not a class, raise `TypeError`. So does an operand of `IMPORT_STAR` that is neither a module nor an object with a `__dict__`.
+- **Errors of the program.** A key of a keyword argument that is not a `str`, and a class operand of `LOAD_SUPER_METHOD` that is not a class, raise `TypeError`. So does an operand of `IMPORT_STAR` that is neither a module nor an object with a `__dict__`, or whose `__dict__` is not a dictionary.
 - **Pending jumps and returns.** A `finally` body, and the `__exit__` or `__aexit__` call of a `with`, can run on behalf of a jump or a return, which goes on afterwards.
   - Each handler keeps its kind: `except`, or `finally`, which `with` also uses. It is running when the current instruction starts at or after its target.
   - `UNWIND_JUMP` and `RETURN_VALUE` leave handlers from the innermost one. They drop an `except` handler and a running `finally` handler. A `finally` handler that is not running is run first.
@@ -161,7 +161,7 @@ An instruction and a step of a native frame have the same form. They get an opti
 
 So a step that asks for a call must be able to run again. An instruction that needs the outcome of a call, such as `FOR_ITER` over a generator, keeps its instruction offset and is executed again with the resume value. An ordinary call has a shorter way: the offset already points behind it, and the outcome is pushed.
 
-**Unwinding.** `Raise` looks for a handler from the top frame down. A Python frame has its handlers in its region. A native frame is dropped, unless its operation says that it wants to see exceptions. `with`, `hasattr`, `next` with a default value and `for` are such cases. Then it gets the exception as resume.
+**Unwinding.** `Raise` looks for a handler from the top frame down. A Python frame has its handlers in its region. In a Python frame it drops the handlers that are running, then enters the innermost one left: it cuts the operand stack to that handler's depth, keeps the exception in the handler and pushes it. The current instruction is the one that raised or made the call, even where the frame's offset already points behind it. A native frame is dropped, unless its operation says that it wants to see exceptions. `with`, `hasattr`, `next` with a default value and `for` are such cases. Then it gets the exception as resume.
 
 **Generators.** A generator block has room for the frame record and the region of its function. Resuming copies them to the top of the stack, and `yield` copies them back.
 
@@ -176,7 +176,11 @@ Vm::interrupt(function, arguments)
 Vm::raise(exception)
 ```
 
-`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
+`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
+
+## Errors that are not exceptions yet
+
+Until part c of RS11, `Raise` keeps a Rust enum with data (`Error`) and the program ends with `Status::Failed`. An operation that a later task adds ends with `Error::NotImplemented`, which names the task. Part c turns both into exception objects.
 
 ## Built-in types and functions
 

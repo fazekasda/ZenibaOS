@@ -1,0 +1,308 @@
+//! One process: its memory, its frames and the loop that runs it.
+//!
+//! [`Vm::run`] is the only way to make progress. It loads the program, runs one
+//! instruction after the other and collects garbage, each in small pieces that
+//! cost fuel. Between two calls all state is in the `Vm` and its memory.
+
+mod frame;
+mod names;
+mod step;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
+
+pub use frame::Frame;
+
+use crate::code::{self, Code};
+use crate::heap::{ArenaError, Heap, Kind, Progress};
+use crate::loader::{Load, load_step, new_loader};
+use crate::names::{__MAIN__, __NAME__, Names};
+use crate::string::new_bytes;
+use crate::{Context, Error, Fault, Host, Value, dict};
+use frame::HANDLER_SLOTS;
+
+/// Fuel that one piece of a collection takes.
+const PIECE_FUEL: u32 = 16;
+
+/// What a [`Vm::run`] ended with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The fuel is used up. Run again.
+    Spent,
+    /// The program has ended.
+    Finished,
+    /// The program has raised an error, which [`Vm::error`] gives.
+    Failed,
+    /// The bytecode or the VM broke a rule. The process ends.
+    Corrupt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// No program yet.
+    Idle,
+    Loading,
+    /// The program is loaded and has no frame yet.
+    Entering,
+    Running,
+    Finished,
+    Failed,
+    Corrupt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    Off,
+    /// The heap is marking or sweeping.
+    Heap,
+    /// Between the two, the table of names drops dead names.
+    Names,
+}
+
+/// One Python process in memory that the caller lends.
+pub struct Vm<'m> {
+    heap: Heap<'m>,
+    names: Names,
+    stack: &'m mut [Value],
+    frames: &'m mut [Frame],
+    /// Frames in use.
+    depth: usize,
+    host: &'m mut dyn Host,
+    fuel: u32,
+    state: State,
+    collection: Collection,
+    /// The step that runs next has already caused a collection.
+    collected: bool,
+    /// The loader and the loaded module, until the module has its frame.
+    loader: Value,
+    module: Value,
+    /// The globals of the main module, which live as long as the process.
+    globals: Value,
+    error: Option<Error>,
+}
+
+impl<'m> Vm<'m> {
+    /// An empty process. What the slices held before does not matter.
+    pub fn new(
+        arena: &'m mut [u32],
+        stack: &'m mut [Value],
+        frames: &'m mut [Frame],
+        host: &'m mut dyn Host,
+    ) -> Result<Self, ArenaError> {
+        stack.fill(Value::NULL);
+        frames.fill(Frame::EMPTY);
+        Ok(Self {
+            heap: Heap::new(arena)?,
+            names: Names::new(),
+            stack,
+            frames,
+            depth: 0,
+            host,
+            fuel: 0,
+            state: State::Idle,
+            collection: Collection::Off,
+            collected: false,
+            loader: Value::NULL,
+            module: Value::NULL,
+            globals: Value::NULL,
+            error: None,
+        })
+    }
+
+    /// Takes a program in the `.mpy` format, which [`Vm::run`] then loads and
+    /// runs. It is copied into the arena. A `Vm` runs one program.
+    pub fn start(&mut self, image: &[u8]) -> Result<(), Fault> {
+        if self.state != State::Idle {
+            return Err(Fault::Corrupt);
+        }
+        let image = new_bytes(&mut self.heap, image)?;
+        self.loader = new_loader(&mut self.heap, image)?;
+        self.state = State::Loading;
+        Ok(())
+    }
+
+    /// Why the program failed.
+    pub fn error(&self) -> Option<Error> {
+        self.error
+    }
+
+    /// Goes on until the fuel is used up or the program ends.
+    pub fn run(&mut self, fuel: u32) -> Status {
+        self.fuel = fuel;
+        loop {
+            match self.state {
+                State::Idle | State::Finished => return Status::Finished,
+                State::Failed => return Status::Failed,
+                State::Corrupt => return Status::Corrupt,
+                State::Loading | State::Entering | State::Running => {}
+            }
+            if self.fuel == 0 {
+                return Status::Spent;
+            }
+            let result = match self.collection {
+                Collection::Off => self.advance().map(|()| self.collected = false),
+                _ => self.collect(),
+            };
+            if let Err(fault) = result {
+                self.fail(fault);
+            }
+        }
+    }
+
+    /// One step of the program.
+    fn advance(&mut self) -> Result<(), Fault> {
+        match self.state {
+            State::Loading => self.load_piece(),
+            State::Entering => self.enter(),
+            State::Running => {
+                self.fuel = self.fuel.saturating_sub(1);
+                self.step()
+            }
+            _ => Err(Fault::Corrupt),
+        }
+    }
+
+    /// Acts on a step that did not finish. The step has changed nothing that
+    /// Python can see, so after [`Fault::NoSpace`] it runs again.
+    fn fail(&mut self, fault: Fault) {
+        match fault {
+            Fault::NoSpace if !self.collected => {
+                self.collected = true;
+                if self.start_collection().is_err() {
+                    self.state = State::Corrupt;
+                }
+            }
+            Fault::NoSpace => {
+                // It needs no memory: the error is not in the arena.
+                self.error = Some(Error::MemoryError);
+                self.state = State::Failed;
+            }
+            Fault::Raise => self.state = State::Failed,
+            Fault::Corrupt => self.state = State::Corrupt,
+        }
+    }
+
+    /// One piece of the loader, so that each repeat after a collection starts
+    /// where the last one failed.
+    fn load_piece(&mut self) -> Result<(), Fault> {
+        self.fuel = self.fuel.saturating_sub(1);
+        match load_step(&mut self.heap, &mut self.names, self.loader, 1)? {
+            Load::More => {}
+            Load::Done(module) => {
+                self.module = module;
+                self.loader = Value::NULL;
+                self.state = State::Entering;
+            }
+            Load::Failed(error) => {
+                self.error = Some(Error::Load(error));
+                self.state = State::Failed;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the loaded module its name and its frame.
+    fn enter(&mut self) -> Result<(), Fault> {
+        self.fuel = self.fuel.saturating_sub(1);
+        let code = code::read(&self.heap, self.module)?;
+        let globals = code::context(&self.heap, code.context)?.globals;
+        if !dict::set_step(&mut self.heap, globals, __NAME__, __MAIN__)? {
+            return Ok(());
+        }
+        let size = usize::from(code.prelude.n_state)
+            + usize::from(code.prelude.n_exc_stack) * HANDLER_SLOTS;
+        let Some(region) = self.stack.get_mut(..size) else {
+            return Err(self.context().raise(Error::Recursion));
+        };
+        region.fill(Value::NULL);
+        if self.frames.is_empty() {
+            return Err(self.context().raise(Error::Recursion));
+        }
+        self.make_cells(&code, 0)?;
+        self.push_frame(Frame {
+            code: self.module,
+            size: size as u32,
+            n_state: code.prelude.n_state,
+            ..Frame::EMPTY
+        })?;
+        self.module = Value::NULL;
+        self.globals = globals;
+        self.state = State::Running;
+        Ok(())
+    }
+
+    /// Puts the locals that the function closes over into cells, in the region
+    /// that starts at `base`.
+    fn make_cells(&mut self, code: &Code, base: usize) -> Result<(), Fault> {
+        let count = code.cells(&self.heap)?.len();
+        for n in 0..count {
+            let &local = code.cells(&self.heap)?.get(n).ok_or(Fault::Corrupt)?;
+            let at = usize::from(code.prelude.n_state)
+                .checked_sub(usize::from(local) + 1)
+                .ok_or(Fault::Corrupt)?;
+            let cell = self.heap.alloc(Kind::Cell, 1)?;
+            let slot = self.stack.get_mut(base + at).ok_or(Fault::Corrupt)?;
+            if !self.heap.values_mut(cell)?.set(0, *slot) {
+                return Err(Fault::Corrupt);
+            }
+            *slot = cell;
+        }
+        Ok(())
+    }
+
+    fn context(&mut self) -> Context<'_, 'm> {
+        Context {
+            heap: &mut self.heap,
+            names: &mut self.names,
+            host: &mut *self.host,
+            fuel: &mut self.fuel,
+            error: &mut self.error,
+        }
+    }
+
+    /// Gives every value that the process still uses to a new collection.
+    fn start_collection(&mut self) -> Result<(), Fault> {
+        self.heap.gc_start()?;
+        self.collection = Collection::Heap;
+        self.names.mark_roots(&mut self.heap)?;
+        let top = match self.depth {
+            0 => 0,
+            _ => self.frame()?.end(),
+        };
+        for &value in self.stack.get(..top).ok_or(Fault::Corrupt)? {
+            self.heap.mark_root(value)?;
+        }
+        for frame in self.frames.get(..self.depth).ok_or(Fault::Corrupt)? {
+            for value in [frame.code, frame.function, frame.locals] {
+                self.heap.mark_root(value)?;
+            }
+        }
+        let error = self.error.map_or(Value::NULL, Error::value);
+        for value in [self.loader, self.module, self.globals, error] {
+            self.heap.mark_root(value)?;
+        }
+        Ok(())
+    }
+
+    /// One piece of the collection.
+    fn collect(&mut self) -> Result<(), Fault> {
+        let fuel = self.fuel.min(PIECE_FUEL);
+        self.fuel -= fuel;
+        match self.collection {
+            // Handles do not exist yet, so nobody waits to hear of their death.
+            Collection::Heap => match self.heap.gc_step(fuel, |_| {})? {
+                Progress::More => {}
+                Progress::Marked => self.collection = Collection::Names,
+                Progress::Done => self.collection = Collection::Off,
+            },
+            Collection::Names => {
+                if self.names.sweep_step(&mut self.heap, fuel)? {
+                    self.collection = Collection::Heap;
+                }
+            }
+            Collection::Off => return Err(Fault::Corrupt),
+        }
+        Ok(())
+    }
+}
