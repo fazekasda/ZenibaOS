@@ -228,6 +228,7 @@ pub static FUNCTION: Type = Type {
 pub static CLOSURE: Type = Type {
     name: names::CLOSURE,
     object: object::CLOSURE_TYPE,
+    attribute: Some(closure_attribute),
     ..EMPTY_SLOTS
 };
 
@@ -243,6 +244,16 @@ pub static ITERATOR: Type = Type {
     iterate: Some(iterator_next),
     ..EMPTY_SLOTS
 };
+
+/// A closure has the attributes of its function.
+fn closure_attribute(
+    cx: &mut Context<'_, '_>,
+    closure: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let function = cx.heap.values(closure)?.get(0).ok_or(Fault::Corrupt)?;
+    function_attribute(cx, function, name)
+}
 
 fn function_attribute(
     cx: &mut Context<'_, '_>,

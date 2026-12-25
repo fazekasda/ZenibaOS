@@ -430,3 +430,268 @@ fn a_wrong_call_fails_with_its_error() {
         });
     }
 }
+
+/// ```python
+/// def outer(x):
+///     def inner(y=2):
+///         return x + y
+///     return inner
+///
+/// f = outer(10)
+/// print(f(), f(*[5]), f.__name__)
+/// ```
+#[test]
+fn a_closure_has_defaults_and_the_name_of_its_function() {
+    let mut image = Image::new();
+    let [outer, inner, x, y, f, print, dunder] =
+        ["outer", "inner", "x", "y", "f", "print", "__name__"].map(|name| image.name(name));
+    let inner = Func {
+        name: inner,
+        n_state: 4,
+        params: std::vec![x, y],
+        defaults: 1,
+        code: Asm::default()
+            .with(LOAD_DEREF, 0)
+            .load(1)
+            .binary(BinaryOp::Add)
+            .op(RETURN_VALUE),
+        ..Func::default()
+    };
+    let function = Func {
+        name: outer,
+        n_state: 8,
+        params: std::vec![x],
+        cells: std::vec![0],
+        code: Asm::default()
+            .small(2)
+            .with(BUILD_TUPLE, 1)
+            .op(LOAD_NULL)
+            .load(0)
+            .with(MAKE_CLOSURE_DEFARGS, 0)
+            .op(1)
+            .store(1)
+            .load(1)
+            .op(RETURN_VALUE),
+        children: std::vec![inner],
+        ..Func::default()
+    };
+    let code = Asm::default()
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, outer)
+        .with(LOAD_NAME, outer)
+        .small(10)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, f)
+        .with(CALL_FUNCTION, 0)
+        // The list is starred, so bit 0 of the bitmap is set.
+        .with(LOAD_NAME, f)
+        .small(5)
+        .with(BUILD_LIST, 1)
+        .small(1)
+        .with(CALL_FUNCTION_VAR_KW, 1)
+        .with(LOAD_NAME, f)
+        .with(LOAD_ATTR, dunder)
+        .with(CALL_FUNCTION, 3)
+        .op(POP_TOP)
+        .end();
+    let image = image.build(module(std::vec![function], code));
+    prints(16 * 1024, &image, "12 15 inner\n");
+}
+
+/// ```python
+/// def m(*, x, y=1):
+///     pass
+///
+/// def f(a):
+///     pass
+///
+/// m()
+/// f(**{1: 2})
+/// list.append(1, 2)
+/// print(x=1)
+/// print(sep="x")
+/// ```
+#[test]
+fn keywords_and_receivers_that_do_not_fit_fail() {
+    let mut image = Image::new();
+    let [m, f, a, x, y, list, append, print, sep] =
+        ["m", "f", "a", "x", "y", "list", "append", "print", "sep"].map(|name| image.name(name));
+    type Arguments = fn(Asm, [u32; 9]) -> Asm;
+    type Expected = fn(&Vm<'_>, Error) -> bool;
+    let cases: [(Arguments, Expected); 5] = [
+        (
+            |c, [m, ..]| c.with(LOAD_NAME, m).with(CALL_FUNCTION, 0),
+            |vm, e| matches!(e, Error::MissingKeyword(n) if vm.text(n) == b"x"),
+        ),
+        (
+            |c, [_, f, ..]| {
+                c.with(LOAD_NAME, f)
+                    .op(LOAD_NULL)
+                    .with(BUILD_MAP, 1)
+                    .small(2)
+                    .small(1)
+                    .op(STORE_MAP)
+                    .small(0)
+                    .with(CALL_FUNCTION_VAR_KW, 1 << 8)
+            },
+            |vm, e| matches!(e, Error::KeywordNotStr(n) if vm.text(n) == b"int"),
+        ),
+        (
+            |c, [_, _, _, _, _, list, append, _, _]| {
+                c.with(LOAD_NAME, list)
+                    .with(LOAD_ATTR, append)
+                    .small(1)
+                    .small(2)
+                    .with(CALL_FUNCTION, 2)
+            },
+            |_, e| matches!(e, Error::WrongArgumentType),
+        ),
+        (
+            |c, [_, _, _, x, _, _, _, print, _]| {
+                c.with(LOAD_NAME, print)
+                    .with(LOAD_CONST_STRING, x)
+                    .small(1)
+                    .with(CALL_FUNCTION, 1 << 8)
+            },
+            |_, e| matches!(e, Error::ExtraKeywords),
+        ),
+        (
+            |c, [_, _, _, x, _, _, _, print, sep]| {
+                c.with(LOAD_NAME, print)
+                    .with(LOAD_CONST_STRING, sep)
+                    .with(LOAD_CONST_STRING, x)
+                    .with(CALL_FUNCTION, 1 << 8)
+            },
+            |_, e| matches!(e, Error::NotImplemented(crate::Later::Rs13)),
+        ),
+    ];
+    for (at, (arguments, expected)) in cases.into_iter().enumerate() {
+        let keyword_only = Func {
+            name: m,
+            n_state: 3,
+            flags: u32::from(DEFKWARGS),
+            params: std::vec![x, y],
+            kwonly: 2,
+            code: Asm::default().end(),
+            ..Func::default()
+        };
+        let one = Func {
+            name: f,
+            n_state: 3,
+            params: std::vec![a],
+            code: Asm::default().end(),
+            ..Func::default()
+        };
+        let code = Asm::default()
+            .op(LOAD_NULL)
+            .with(BUILD_MAP, 1)
+            .small(1)
+            .with(LOAD_CONST_STRING, y)
+            .op(STORE_MAP)
+            .with(MAKE_FUNCTION_DEFARGS, 0)
+            .with(STORE_NAME, m)
+            .with(MAKE_FUNCTION, 1)
+            .with(STORE_NAME, f);
+        let code = arguments(code, [m, f, a, x, y, list, append, print, sep])
+            .op(POP_TOP)
+            .end();
+        let image = image.build(module(std::vec![keyword_only, one], code));
+        run(Room::default(), &image, |vm, status| {
+            assert_eq!(status, Status::Failed, "case {at}");
+            let error = vm.error().unwrap();
+            assert!(expected(vm, error), "case {at}: {error:?}");
+        });
+    }
+}
+
+/// Operands that no compiler leaves for these instructions.
+#[test]
+fn hostile_operands_of_functions_and_calls_are_corrupt() {
+    let mut image = Image::new();
+    let [g, a, print] = ["g", "a", "print"].map(|name| image.name(name));
+    let child = |params: Vec<u32>, kwonly, defaults, flags: u8| Func {
+        name: g,
+        n_state: 3,
+        flags: u32::from(flags),
+        params,
+        kwonly,
+        defaults,
+        code: Asm::default().end(),
+        ..Func::default()
+    };
+    let cases = [
+        // A tuple of defaults for a function without any.
+        (
+            child(Vec::new(), 0, 0, 0),
+            Asm::default()
+                .small(1)
+                .with(BUILD_TUPLE, 1)
+                .op(LOAD_NULL)
+                .with(MAKE_FUNCTION_DEFARGS, 0),
+        ),
+        // Defaults that are no tuple.
+        (
+            child(std::vec![a], 0, 1, 0),
+            Asm::default()
+                .small(1)
+                .op(LOAD_NULL)
+                .with(MAKE_FUNCTION_DEFARGS, 0),
+        ),
+        // Missing defaults.
+        (
+            child(std::vec![a], 0, 1, 0),
+            Asm::default().with(MAKE_FUNCTION, 0),
+        ),
+        // Keyword defaults that are no dictionary.
+        (
+            child(std::vec![a], 1, 0, DEFKWARGS),
+            Asm::default()
+                .op(LOAD_NULL)
+                .small(1)
+                .with(MAKE_FUNCTION_DEFARGS, 0),
+        ),
+        // More closed-over values than parameters.
+        (
+            child(Vec::new(), 0, 0, 0),
+            Asm::default().small(1).with(MAKE_CLOSURE, 0).op(1),
+        ),
+        // More arguments than there are operands.
+        (
+            child(Vec::new(), 0, 0, 0),
+            Asm::default().with(LOAD_NAME, print).with(CALL_FUNCTION, 3),
+        ),
+        // A `NULL` argument.
+        (
+            child(Vec::new(), 0, 0, 0),
+            Asm::default()
+                .with(LOAD_NAME, print)
+                .op(LOAD_NULL)
+                .with(CALL_FUNCTION, 1),
+        ),
+        // A `NULL` key outside a `*_VAR_KW` call.
+        (
+            child(Vec::new(), 0, 0, 0),
+            Asm::default()
+                .with(LOAD_NAME, print)
+                .op(LOAD_NULL)
+                .small(1)
+                .with(CALL_FUNCTION, 1 << 8),
+        ),
+        // A bitmap that is no small integer.
+        (
+            child(Vec::new(), 0, 0, 0),
+            Asm::default()
+                .with(LOAD_NAME, print)
+                .op(LOAD_CONST_NONE)
+                .with(CALL_FUNCTION_VAR_KW, 0),
+        ),
+    ];
+    for (at, (child, code)) in cases.into_iter().enumerate() {
+        let image = image.build(module(std::vec![child], code.op(POP_TOP).end()));
+        run(Room::default(), &image, |vm, status| {
+            assert_eq!(status, Status::Corrupt, "case {at}: {:?}", vm.error());
+        });
+    }
+}

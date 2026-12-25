@@ -154,7 +154,7 @@ The depth of calls ends at the size of the frame table or of the value stack, wh
 
 A function is a block with its code block, the tuple of positional defaults and the dictionary of keyword defaults. A closure is a block with a function and the values it closes over, which the call puts in front of the other arguments.
 
-A call of a function first lays out its arguments on the value stack, above the region of the new frame: positional ones with the `*` arguments taken apart, then pairs of name and value with the `**` arguments taken apart. From there they go into the locals by the rules of `mp_setup_code_state`. The operands of the caller stay until nothing can fail, so the instruction can run again. A call with more arguments than the stack has room for is too deep. MicroPython puts them in the heap.
+A call of a function first lays out its arguments on the value stack, above the region of the new frame: positional ones with the `*` arguments taken apart, then pairs of name and value with the `**` arguments taken apart. From there they go into the locals by the rules of `mp_setup_code_state`. The operands of the caller stay until nothing can fail, so the instruction can run again.
 
 A built-in function gets its arguments from the same place and pushes its result at once. The built-in names are a table that `LOAD_NAME` and `LOAD_GLOBAL` read after the globals.
 
@@ -189,6 +189,13 @@ Vm::raise(exception)
 ```
 
 `run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
+
+## Differences from MicroPython
+
+These are on purpose and stay.
+
+- A call whose arguments do not fit the value stack, such as one with a very large `*args`, raises the recursion error. MicroPython puts the arguments in the heap.
+- A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 
 ## Errors that are not exceptions yet
 

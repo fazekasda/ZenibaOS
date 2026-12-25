@@ -15,9 +15,11 @@ use super::{Frame, HANDLER_SLOTS, Vm};
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
 use crate::heap::Kind;
-use crate::object::{Builtin, Object, static_object};
+use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
-use crate::{Class, Context, Error, Fault, Later, Value, dict, list, names, ops};
+use crate::ops::{self, Callee, Target};
+use crate::string::str_bytes;
+use crate::{Class, Context, Error, Fault, Later, Value, dict, list, names};
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
 const STAR_BITS: usize = 30;
@@ -27,21 +29,6 @@ const CODE: usize = 0;
 const DEFAULTS: usize = 1;
 const KW_DEFAULTS: usize = 2;
 const FUNCTION_VALUES: usize = 3;
-
-/// What a call reaches in the end.
-enum Target {
-    Builtin(&'static Builtin),
-    /// A function block.
-    Python(Value),
-}
-
-struct Callee {
-    target: Target,
-    /// The closure that is being called, `NULL` without one.
-    closure: Value,
-    /// The object of a bound method, `NULL` without one.
-    bound: Value,
-}
 
 /// The operands of a call instruction.
 #[derive(Clone, Copy)]
@@ -173,47 +160,14 @@ impl Vm<'_> {
             n_pos: (argument & 0xff) as usize,
             n_kw: ((argument >> 8) & 0xff) as usize,
         };
-        let callee = self.resolve(self.operand(site.operands() - 1)?)?;
+        let called = self.operand(site.operands() - 1)?;
+        let callee = ops::callee(&mut self.context(), called)?;
         match callee.target {
             Target::Builtin(builtin) => self.call_builtin(builtin, &callee, site),
-            Target::Python(function) => self.call_python(function, &callee, site, instruction.len),
-        }
-    }
-
-    /// Takes a bound method and a closure apart.
-    fn resolve(&mut self, called: Value) -> Result<Callee, Fault> {
-        let mut value = called;
-        let mut bound = Value::NULL;
-        let mut closure = Value::NULL;
-        if value.is_reference() && self.heap.kind(value)? == Kind::BoundMethod {
-            let parts = self.heap.values(value)?;
-            let (Some(method), Some(object)) = (parts.get(0), parts.get(1)) else {
-                return Err(Fault::Corrupt);
-            };
-            (value, bound) = (method, object);
-        }
-        if value.is_reference() && self.heap.kind(value)? == Kind::Closure {
-            closure = value;
-            value = self.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
-        }
-        let target = match value.class() {
-            Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
-                Object::Function(builtin) => Target::Builtin(builtin),
-                Object::Type(_) => {
-                    return Err(self.context().raise(Error::NotImplemented(Later::Rs13)));
-                }
-            },
-            Class::Ref(_) if self.heap.kind(value)? == Kind::Function => Target::Python(value),
-            _ => {
-                let name = ops::type_of(&self.context(), value)?.name;
-                return Err(self.context().raise(Error::NotCallable(name)));
+            Target::Function(function) => {
+                self.call_python(function, &callee, site, instruction.len)
             }
-        };
-        Ok(Callee {
-            target,
-            closure,
-            bound,
-        })
+        }
     }
 
     fn call_builtin(
@@ -224,10 +178,14 @@ impl Vm<'_> {
     ) -> Result<Flow, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
+        let first = match args.positional {
+            0 => None,
+            _ => Some(self.at(start)?),
+        };
+        ops::check_receiver(&mut self.context(), builtin, first)?;
         if args.keywords != 0 {
             let error = match core::ptr::eq(builtin, &PRINT_FUNCTION) {
-                // `print` takes `sep` and `end`.
-                true => Error::NotImplemented(Later::Rs13),
+                true => self.print_keywords(args)?,
                 false => Error::NoKeywords,
             };
             return Err(self.context().raise(error));
@@ -265,6 +223,19 @@ impl Vm<'_> {
         self.load(result)
     }
 
+    /// What `print` says to keyword arguments: MicroPython takes `sep`, `end`
+    /// and `file`, which RS13 adds, and no others.
+    fn print_keywords(&self, args: Args) -> Result<Error, Fault> {
+        let known = [names::SEP, names::END, names::FILE];
+        for n in 0..args.keywords {
+            let key = self.at(args.start + args.positional + 2 * n)?;
+            if !known.contains(&key) {
+                return Ok(Error::ExtraKeywords);
+            }
+        }
+        Ok(Error::NotImplemented(Later::Rs13))
+    }
+
     fn call_python(
         &mut self,
         function: Value,
@@ -286,11 +257,15 @@ impl Vm<'_> {
             + usize::from(code.prelude.n_exc_stack) * HANDLER_SLOTS;
         let base = self.frame()?.end();
         let full = self.depth >= self.frames.len();
-        let region = self.stack.get_mut(base..base + size).filter(|_| !full);
-        let Some(region) = region else {
+        if full || base + size > self.stack.len() {
             return Err(self.context().raise(Error::Recursion));
-        };
-        region.fill(Value::NULL);
+        }
+        // Cleared here and again when the frame is popped.
+        self.context().charge(size.saturating_mul(2));
+        self.stack
+            .get_mut(base..base + size)
+            .ok_or(Fault::Corrupt)?
+            .fill(Value::NULL);
         let args = self.gather(callee, site, base + size)?;
         self.bind_arguments(&code, defaults, kw_defaults, base, args)?;
         self.make_cells(&code, base)?;
@@ -427,6 +402,9 @@ impl Vm<'_> {
             let name = names::KEYS;
             return Err(self.context().raise(Error::NoAttribute { class, name }));
         }
+        // The walk goes over deleted entries too.
+        let walked = dict::used(&self.heap, mapping)?;
+        self.context().charge(walked.saturating_mul(3));
         let mut position = 0;
         while let Some((next, key, value)) = dict::next_entry(&self.heap, mapping, position)? {
             let key = self.keyword(key)?;
@@ -441,10 +419,14 @@ impl Vm<'_> {
     fn keyword(&mut self, key: Value) -> Result<Value, Fault> {
         match key.class() {
             Class::Name(_) => Ok(key),
-            Class::Ref(_) if self.heap.kind(key)? == Kind::Str => self
-                .names
-                .intern_value(&mut self.heap, key)?
-                .map_err(|_| Fault::Corrupt),
+            Class::Ref(_) if self.heap.kind(key)? == Kind::Str => {
+                // Looking the name up hashes all of it.
+                let len = str_bytes(&self.heap, key)?.len();
+                self.context().charge(len / 4);
+                self.names
+                    .intern_value(&mut self.heap, key)?
+                    .map_err(|_| Fault::Corrupt)
+            }
             _ => {
                 let name = ops::type_of(&self.context(), key)?.name;
                 Err(self.context().raise(Error::KeywordNotStr(name)))

@@ -240,6 +240,7 @@ static_names! {
         CLOSURE = "closure",
         ADD = "add",
         CENTER = "center",
+        FILE = "file",
         DECODE = "decode",
         DIFFERENCE = "difference",
         DIFFERENCE_UPDATE = "difference_update",
