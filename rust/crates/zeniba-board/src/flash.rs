@@ -6,6 +6,13 @@
 //! way between units, so other tasks of the executor wait for one unit at the
 //! longest. A caller that waits for another change waits for one sector of it.
 //!
+//! # Blocking callers
+//!
+//! The filesystems are not async, so they use [`Flash::write_blocking`] and its
+//! two siblings. The rule for them, and for every caller of the filesystems:
+//! only thread code on core 0 changes the flash, never an interrupt executor,
+//! an interrupt handler or core 1. Reads take no lock.
+//!
 //! A future that is dropped before it ends leaves the sector in progress erased
 //! or partly written, as a power cut would.
 //!
@@ -57,6 +64,38 @@ pub struct Failed {
     pub done: u32,
     /// Whether the sector after them was erased or partly programmed.
     pub touched: bool,
+}
+
+/// The service as the filesystems use it: each call returns when its change is
+/// done, or at once with [`Error::Busy`]. Thread code on core 0 only.
+pub struct Blocking {
+    flash: &'static Flash,
+    /// The watchdog party of the calling task.
+    waits: Option<Party>,
+}
+
+impl zeniba_store::device::Flash for Blocking {
+    fn read(&mut self, part: Part, offset: u32, out: &mut [u8]) -> Result<(), Error> {
+        self.flash.read(part, offset, out)
+    }
+
+    fn program(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), Error> {
+        self.flash
+            .program_blocking(part, offset, data, self.waits)
+            .map_err(|failed| failed.error)
+    }
+
+    fn erase(&mut self, part: Part, offset: u32, len: u32) -> Result<(), Error> {
+        self.flash
+            .erase_blocking(part, offset, len, self.waits)
+            .map_err(|failed| failed.error)
+    }
+
+    fn beat(&mut self) {
+        if let Some(party) = self.waits {
+            watchdog::beat(party);
+        }
+    }
 }
 
 /// The chip's side of the service.
@@ -159,6 +198,89 @@ impl Flash {
             service.program(chip, part, offset, src)
         })
         .await
+    }
+
+    /// [`Flash::write`] for a caller that cannot yield, see
+    /// [`Flash::run_blocking`].
+    pub fn write_blocking(
+        &self,
+        part: Part,
+        offset: u32,
+        src: &[u8],
+        waits: Option<Party>,
+    ) -> Result<(), Failed> {
+        self.run_blocking(waits, |service, chip| {
+            service.write(chip, part, offset, src)
+        })
+    }
+
+    /// [`Flash::erase`] for a caller that cannot yield, see
+    /// [`Flash::run_blocking`].
+    pub fn erase_blocking(
+        &self,
+        part: Part,
+        offset: u32,
+        len: u32,
+        waits: Option<Party>,
+    ) -> Result<(), Failed> {
+        self.run_blocking(waits, |service, chip| {
+            service.erase(chip, part, offset, len)
+        })
+    }
+
+    /// [`Flash::program`] for a caller that cannot yield, see
+    /// [`Flash::run_blocking`].
+    pub fn program_blocking(
+        &self,
+        part: Part,
+        offset: u32,
+        src: &[u8],
+        waits: Option<Party>,
+    ) -> Result<(), Failed> {
+        self.run_blocking(waits, |service, chip| {
+            service.program(chip, part, offset, src)
+        })
+    }
+
+    /// A whole change without a point where the executor runs another task.
+    /// Interrupts are on between the units, so interrupt executors and drivers
+    /// go on. It never waits for the lock: whoever holds it across a yield is a
+    /// task of this executor and cannot go on while this call runs. A held
+    /// lock is therefore [`Error::Busy`] at once.
+    fn run_blocking<'a>(
+        &self,
+        waits: Option<Party>,
+        start: impl FnOnce(&mut Service<'static>, &Chip) -> Result<Job<'a>, Error>,
+    ) -> Result<(), Failed> {
+        let mut chip = self.chip;
+        let mut service = self.service.try_lock().map_err(|_| Failed {
+            error: Error::Busy,
+            done: 0,
+            touched: false,
+        })?;
+        let mut job = start(&mut service, &chip).map_err(|error| Failed {
+            error,
+            done: 0,
+            touched: false,
+        })?;
+        loop {
+            let progress = service.step(&mut job, &mut chip).map_err(|error| Failed {
+                error,
+                done: job.done(),
+                touched: job.touched(),
+            })?;
+            if let Some(party) = waits {
+                watchdog::beat(party);
+            }
+            if progress == Progress::Done {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The service for the filesystems, see [`Blocking`].
+    pub fn blocking(&'static self, waits: Option<Party>) -> Blocking {
+        Blocking { flash: self, waits }
     }
 
     /// Reads from a partition. Takes no lock: between two units the flash can

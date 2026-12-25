@@ -15,6 +15,7 @@ use zeniba_board::buttons::Buttons;
 use zeniba_board::panel::{self, Panel};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{clock, core1, fault, flash, log, psram};
+use zeniba_store::private::{Memory, Private};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
@@ -34,6 +35,8 @@ const BEAT_MS: u64 = 250;
 const STRIP_ROWS: usize = 40;
 static STRIP: ConstStaticCell<[u16; panel::WIDTH * STRIP_ROWS]> =
     ConstStaticCell::new([0; panel::WIDTH * STRIP_ROWS]);
+/// What littlefs keeps between two calls on the private volume.
+static PRIVATE_MEMORY: ConstStaticCell<Memory> = ConstStaticCell::new(Memory::new());
 
 /// What `picotool info` shows.
 // SAFETY: the section holds only binary info entries, which is what the linker
@@ -57,8 +60,7 @@ async fn main(spawner: Spawner) {
     // Before anything that can fail, so that such a failure counts.
     let start = watchdog::count_start();
     let p = clock::init();
-    // Before any DMA and before core 1 runs. Nothing writes flash yet: RS25
-    // gets this.
+    // Before any DMA and before core 1 runs.
     let flash = flash::init(p.FLASH, &p.CORE1);
     // From here the feeder runs. PSRAM, USB, core 1 and the panel together take
     // well under the first limit of a party.
@@ -125,6 +127,11 @@ async fn main(spawner: Spawner) {
     if draw(&mut panel, STRIP.take()).await.is_err() {
         log!("panel: a strip does not fit");
     }
+
+    // Mounts it, and formats it if the partition is blank. Later tasks use the
+    // volume: preferences (RS81) and apps (RS82).
+    let private = Private::open(PRIVATE_MEMORY.take(), flash.blocking(Some(Party::Shell)));
+    log!("private volume: {}", private.state());
 
     let buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
     let mut last = buttons.read();

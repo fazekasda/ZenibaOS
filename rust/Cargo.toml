@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Copies of foreign crates keep their own settings and are not checked as ours.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.0.0"
@@ -37,6 +39,11 @@ todo = "deny"
 undocumented_unsafe_blocks = "deny"
 unreachable = "deny"
 unwrap_used = "deny"
+
+# The copy of littlefs does its arithmetic as `lfs.c`, without checks, in every
+# profile.
+[profile.dev.package.littlefs-rust-core]
+overflow-checks = false
 
 [profile.release]
 opt-level = "s"

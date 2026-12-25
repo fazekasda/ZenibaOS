@@ -43,3 +43,50 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 ### Simulated flash
 
 `flash::sim` (tests, or the `test-support` feature) is a `Port` over cells that the caller owns: erase sets bits, program clears them, a stuck cell, a power cut at any byte, a second core and DMA channels. RS25 uses it for the filesystems. A cut leaves the bytes before it changed and the rest as they were. With `tear(seed)` the cut unit leaves arbitrary bits: any value in the rest of an erased sector, any mix of old and new bits in a programmed page. It counts units that are not aligned.
+
+# Volumes
+
+`device` is a blocking block device over one partition of the flash service. `private` is V1's littlefs on the private partition.
+
+## Who may call a filesystem, from where
+
+- Only thread code on core 0 changes a volume, never an interrupt executor, an interrupt handler or core 1. The flash service refuses a change from elsewhere with `Error::Context`.
+- One task owns a volume and all calls go through it (`&mut self`). RS80 gives the volumes to one task on core 0's thread executor and other code asks it.
+- A call blocks the thread executor until it is done. Interrupts are on between two units of a change, so interrupt executors and drivers go on. A unit lasts up to 400 ms.
+- A blocking change takes the service's lock with a try and answers `Error::Busy` if it is held. Only a task of the same executor can hold it across a yield, and that task could not go on while the caller waited.
+- A read takes no lock. During a unit nothing runs that could ask.
+
+## Memory
+
+littlefs takes memory only from its caller. `zeniba-lfs` builds the copied `littlefs-rust-core` without its `alloc` feature, so nothing calls an allocator. A `Memory` in a static holds the caches, the lookahead buffer and the littlefs state, and one file or folder is open at a time, inside one call. A call cannot run out of memory, and littlefs needs no pool and no global allocator. The safe `littlefs-rust` crate needs `alloc` and is not used.
+
+`zeniba-lfs` is a crate of its own because the interface of the core is C's, with raw pointers and `extern "C"` callbacks, and `zeniba-store` forbids `unsafe`.
+
+## The private volume
+
+The geometry is V1's: 254 blocks of 4 KB, read size 32, program size 256, cache 1,024 bytes, lookahead 32 bytes, `block_cycles` 100, names of 255 bytes, disk version 2.1. The 8 KB after it are not part of the partition and no call can name them.
+
+The mount policy is that of docs/storage.md. A volume that mounts and lists its root is used. Otherwise the partition is formatted only if all of it reads as `0xFF`. In every other case nothing is written and the state says why. As in V1, a power cut during that first format can leave a partition that neither mounts nor is blank. It stays so until someone formats it on purpose, which this image cannot yet (RS60).
+
+The interface reaches only below `/rust`, which is made at the first change. littlefs can repair its own lists after a power cut at the first change, also outside `/rust`, as V1 does.
+
+Replacing a file is atomic: the old content stays until the close commits the new one. A file that did not exist can be left empty. A caller that needs "absent or whole" writes another name and renames (RS81).
+
+## Damage and panics
+
+The image is built with `panic = "abort"`, and a panic restarts the badge. littlefs is a translation of `lfs.c`, so the CRC of each commit refuses random damage as it does in V1. What content of a volume could reach in the copy, and what stops it:
+
+| In the copy | Stopped by |
+| --- | --- |
+| 27 `panic!` of loop bounds | Changed to return `LFS_ERR_CORRUPT` (`PATCHES.md`) |
+| `lfs_assert!`, a `debug_assert!` upstream | Changed to do nothing, as V1's build. The range check of `lfs_bd_read` is not an assertion and stays, and the device checks every block, offset and length |
+| Arithmetic on sizes and offsets from the volume | Wraps in every profile, as in C. A wrapped offset fails the checks of `lfs_bd_read` or of the device |
+| Indexing of `dir.pair`, `revs`, `tail` | Indexes are 0 or 1 by construction |
+| Indexing of the traverse stack (depth 2) | Only `FROM` tags in memory push. A `FROM` tag read from the volume ends the log of its block (`PATCHES.md`) |
+| `expect("cfg")` and `unwrap()` on the configuration | Set by mount before any read of the volume |
+| `try_into().unwrap()` of 4 bytes of an 8 byte array | Cannot fail |
+| `% block_count`, `% alignment` | Constants of the configuration, never 0 |
+
+Loops over chains of the volume end: littlefs detects cycles in the list of folder blocks, the bounds cover the other chains, `lfs_dir_read` is limited to 4,096 entries of one folder, and a CTZ file longer than the volume is refused by the bound of `lfs_ctz_traverse`.
+
+What is not covered: a volume made on purpose, with valid checksums, can reach the same code as in `lfs.c`, whose assertions V1 also turns off. The plan asks for fuzzing of `littlefs-rust` behind our interface, and that waits for the test stage.
