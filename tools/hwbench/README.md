@@ -41,6 +41,10 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `ctflaptop.py` | The laptop's Wi-Fi: scans, the monitor adapter, joining, and restoring the state from before the run |
 | `ctfplay.py` | The game over HTTP and the refusals, with the routes and limits in one place |
 | `ctfbadge.py` | The badge's console kept in memory, the buttons, and the verified backup of both volumes |
+| `simrecord.py` | Records the badge and emulator comparison (E21), its own command line ([docs/emulator-badge-comparison.md](../../docs/emulator-badge-comparison.md)) |
+| `simsteps.py` | The steps of that comparison, their buttons and the code that runs at the prompt |
+| `simsides.py` | Its two sides: a badge with a person at the buttons, and the program of `nix run .#sim` |
+| `simcompare.py` | Compares two of its records and writes the report |
 | `hwbench.py` | The command line |
 
 ## Interfaces
