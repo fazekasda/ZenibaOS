@@ -11,6 +11,9 @@ use crate::{Context, Error, Fault, Later, Value, names};
 const BUILTINS: &[(Value, Value)] = &[
     (names::PRINT, object::PRINT),
     (names::LEN, object::LEN),
+    (names::ALL, object::ALL),
+    (names::ANY, object::ANY),
+    (names::SUM, object::SUM),
     (names::BOOL, object::BOOL_TYPE),
     (names::BYTES, object::BYTES_TYPE),
     (names::DICT, object::DICT_TYPE),

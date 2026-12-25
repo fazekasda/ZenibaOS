@@ -50,7 +50,8 @@ impl Vm<'_> {
     /// handler, or between a body and its cleanup.
     pub(super) fn at_branch(&self) -> Result<bool, Fault> {
         let frame = self.frame()?;
-        if frame.phase != 0 {
+        // A native frame takes it where it asks for an item.
+        if frame.phase != 0 || frame.code.is_null() {
             return Ok(false);
         }
         let code = crate::code::read(&self.heap, frame.code)?;

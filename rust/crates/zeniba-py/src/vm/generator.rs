@@ -272,6 +272,11 @@ impl Vm<'_> {
 
     /// Gives a yielded value to the frame on top, which resumed the generator.
     fn receive_yield(&mut self, value: Value) -> Result<(), Fault> {
+        if self.frame()?.code.is_null() {
+            self.push(value)?;
+            self.frame_mut()?.exhausted = false;
+            return Ok(());
+        }
         let instruction = self.resumer()?;
         match instruction.op {
             opcode::FOR_ITER => {
@@ -295,6 +300,11 @@ impl Vm<'_> {
         let generator = self.frame()?.generator;
         self.pop_frame()?;
         self.finish_generator(generator)?;
+        if self.frame()?.code.is_null() {
+            self.push(value)?;
+            self.frame_mut()?.exhausted = true;
+            return Ok(Flow::Switched);
+        }
         let instruction = self.resumer()?;
         match (instruction.op, instruction.arg) {
             (opcode::FOR_ITER, Arg::Jump(target)) => {

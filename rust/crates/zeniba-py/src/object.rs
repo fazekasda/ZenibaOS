@@ -4,6 +4,7 @@
 use crate::builtins;
 use crate::exception::types as exceptions;
 use crate::ops::types;
+use crate::vm::{Native, Step, stepped};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -48,6 +49,8 @@ pub struct Type {
     pub hash: Option<HashFn>,
     /// Calling the type.
     pub construct: Option<&'static Builtin>,
+    /// The object of a [`Stepped`] that calling the type runs, else `NULL`.
+    pub construct_stepped: Value,
     /// The class that this one inherits from, `NULL` without one. Only the
     /// exception types have one now.
     pub base: Value,
@@ -66,10 +69,28 @@ pub struct Builtin {
     pub function: fn(&mut Context<'_, '_>, &[Value]) -> Result<Value, Fault>,
 }
 
+/// A built-in operation that runs in a frame of its own, step by step.
+pub struct Stepped {
+    pub name: Value,
+    /// As [`Builtin::owner`].
+    pub(crate) owner: Value,
+    pub(crate) min: u16,
+    pub(crate) max: u16,
+    /// The slots of its frame: the arguments first, then what it keeps.
+    pub(crate) slots: u16,
+    pub(crate) step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>,
+    /// For an exception of the given class that passes through: the value that
+    /// the operation ends with instead, `None` to let it pass.
+    pub(crate) catch: Option<CatchFn>,
+}
+
+pub(crate) type CatchFn = fn(&mut Native<'_, '_>, Value) -> Result<Option<Value>, Fault>;
+
 /// A static object.
 pub enum Object {
     Type(&'static Type),
     Function(&'static Builtin),
+    Stepped(&'static Stepped),
 }
 
 macro_rules! objects {
@@ -114,6 +135,10 @@ objects! {
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
     LEN = Object::Function(&builtins::LEN_FUNCTION),
+    LIST_NEW = Object::Stepped(&stepped::LIST_NEW),
+    SUM = Object::Stepped(&stepped::SUM),
+    ANY = Object::Stepped(&stepped::ANY),
+    ALL = Object::Stepped(&stepped::ALL),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
     SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
     KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),

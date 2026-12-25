@@ -10,7 +10,7 @@ pub(crate) mod types;
 
 use crate::exception;
 use crate::heap::Kind;
-use crate::object::{Builtin, Object, Type, static_object};
+use crate::object::{Builtin, Object, Stepped, Type, static_object};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, string};
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -111,7 +111,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
         Class::Name(_) => &types::STR,
         Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
             Object::Type(_) => &types::TYPE,
-            Object::Function(_) => &types::FUNCTION,
+            Object::Function(_) | Object::Stepped(_) => &types::FUNCTION,
         },
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
@@ -448,7 +448,11 @@ pub fn attribute(
         return Ok((value, Value::NULL));
     }
     // A built-in function has none of the attributes of a Python function.
-    if !matches!(static_object(object), Some(Object::Function(_))) {
+    let built_in = matches!(
+        static_object(object),
+        Some(Object::Function(_) | Object::Stepped(_))
+    );
+    if !built_in {
         check_later(cx, kind, name)?;
     }
     let class = kind.name;
@@ -488,6 +492,8 @@ pub enum Target {
     Builtin(&'static Builtin),
     /// A function block.
     Function(Value),
+    /// An operation that takes steps, with the object that stands for it.
+    Stepped(Value, &'static Stepped),
     /// A class of exceptions, which the call makes an exception of.
     Exception(Value),
 }
@@ -522,8 +528,16 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
     let target = match value.class() {
         Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
             Object::Function(builtin) => Target::Builtin(builtin),
+            Object::Stepped(operation) => Target::Stepped(value, operation),
             Object::Type(class) => match class.construct {
                 Some(builtin) => Target::Builtin(builtin),
+                None if !class.construct_stepped.is_null() => {
+                    let object = class.construct_stepped;
+                    let Some(Object::Stepped(operation)) = static_object(object) else {
+                        return Err(Fault::Corrupt);
+                    };
+                    Target::Stepped(object, operation)
+                }
                 None if exception::is_exception_type(value) => Target::Exception(value),
                 None => return not_yet(cx, Later::Rs13),
             },
@@ -543,13 +557,13 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
 
 /// A method that was taken from its type, not from an object, checks what it
 /// gets first, as `checked_fun_call` of `py/runtime.c`.
-pub fn check_receiver(
+pub(crate) fn check_receiver(
     cx: &mut Context<'_, '_>,
-    builtin: &Builtin,
+    owner: Value,
     first: Option<Value>,
 ) -> Result<(), Fault> {
     match first {
-        Some(first) if !builtin.owner.is_null() && type_of(cx, first)?.object != builtin.owner => {
+        Some(first) if !owner.is_null() && type_of(cx, first)?.object != owner => {
             Err(cx.raise(Error::WrongArgumentType))
         }
         _ => Ok(()),
