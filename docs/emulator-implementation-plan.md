@@ -185,7 +185,7 @@ Done when:
 | H5.05, H5.06, H5.07 | HOME, stop the worker, delete a package | New test, without a network |
 | H5.10, H5.13 | A broken app returns to the launcher, the repaired app starts | New test |
 
-H4.04 (double-tap RESET), H5.03 (the Wi-Fi join) and H5.14 (set the clock by hand) were not among the first candidates and stay out of this phase.
+H4.04 (double-tap RESET), H5.03 (the saved apps start after a reset) and H5.14 (set the clock by hand) were not among the first candidates and stay out of this phase.
 
 Done when the unmodified image does each step marked as a new test, and H5.11 with two installed and saved apps, with the badge's buttons as the hardware plan says. Where the hardware plan or `hwbench` names a console line, it must appear, and the result is read back from the badge, not only from its screen. A step that turns out not to fit is left out only with the reason in this table and the reviewer's agreement.
 
