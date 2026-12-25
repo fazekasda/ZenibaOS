@@ -71,13 +71,22 @@ pub trait Port {
     /// The DMA rule of [`super::dma`] on the present registers.
     fn dma_check(&mut self) -> Result<(), Refusal>;
     /// Stops the other core in code that runs from SRAM, with its interrupts
-    /// masked. `Ok(false)` if there is none to stop.
+    /// masked. `Ok(false)` if there is none to stop. After [`Timeout`] the
+    /// other core runs, or goes on by itself: nothing calls
+    /// [`Port::resume_other`].
     fn pause_other(&mut self, deadline_us: u64) -> Result<bool, Timeout>;
     /// Only after [`Port::pause_other`] gave `Ok(true)`.
     fn resume_other(&mut self);
     /// With interrupts masked: checks the DMA rule again and, if it holds,
     /// runs `unit` and restores the flash timing and the PSRAM window before
     /// interrupts are on again. A refusal means that nothing was touched.
+    ///
+    /// A port also has to
+    /// - write dirty cache lines of the PSRAM back before it leaves XIP mode,
+    /// - leave no stale XIP cache line over the changed range,
+    /// - read the page of a [`Unit::Program`] while neither flash nor PSRAM can
+    ///   be read. It is part of the service's buffer, so the [`Service`] has to
+    ///   lie in SRAM.
     fn unit(&mut self, unit: Unit<'_>) -> Result<Ran, Refusal>;
     /// Reads the flash at an offset from its start, past any cache. The caller
     /// keeps the range inside the flash.
@@ -134,7 +143,8 @@ enum Phase {
 /// One erase, program or write, with what is left of it.
 ///
 /// While a job is between sectors ([`Job::at_boundary`]) another job may run.
-/// In between, the job's bytes lie in the service, so only it may step.
+/// Inside a sector its bytes lie in the service. If another job stages bytes
+/// there, the next step of this one fails with [`Error::Busy`].
 #[derive(Debug)]
 pub struct Job<'a> {
     kind: Kind,
@@ -143,6 +153,8 @@ pub struct Job<'a> {
     src: &'a [u8],
     done: u32,
     phase: Phase,
+    /// The number of this job's last staging.
+    staged: u32,
     touched: bool,
     failed: Option<Error>,
 }
@@ -185,6 +197,8 @@ pub enum Progress {
 /// sector, so place it in a static.
 pub struct Service<'c> {
     staging: [u8; SECTOR_BYTES],
+    /// The number of the last staging. It tells whose bytes `staging` holds.
+    staged: u32,
     clients: [Option<&'c dyn Client>; CLIENTS],
     stats: Stats,
 }
@@ -193,6 +207,7 @@ impl<'c> Service<'c> {
     pub const fn new() -> Self {
         Self {
             staging: [0; SECTOR_BYTES],
+            staged: 0,
             clients: [None; CLIENTS],
             stats: Stats {
                 jobs: 0,
@@ -297,6 +312,7 @@ impl<'c> Service<'c> {
                     src,
                     done: 0,
                     phase: Phase::Next,
+                    staged: 0,
                     touched: false,
                     failed: None,
                 })
@@ -321,6 +337,8 @@ impl<'c> Service<'c> {
         }
         self.advance(job, port).map_err(|error| {
             job.failed = Some(error);
+            // The service holds nothing of it any more. `touched` stays.
+            job.phase = Phase::Next;
             self.fail(error)
         })
     }
@@ -331,6 +349,10 @@ impl<'c> Service<'c> {
         }
         if !port.context_ok() {
             return Err(Error::Context);
+        }
+        // Before any hardware access: the buffer holds another job's sector.
+        if job.kind != Kind::Erase && job.phase != Phase::Next && job.staged != self.staged {
+            return Err(Error::Busy);
         }
         let n = job.chunk();
         // `done < len` and the range was checked, so these cannot overflow.
@@ -344,6 +366,8 @@ impl<'c> Service<'c> {
                     return Err(Error::Range);
                 };
                 to.copy_from_slice(from);
+                self.staged = self.staged.wrapping_add(1);
+                job.staged = self.staged;
                 self.stats.staged_bytes = self.stats.staged_bytes.wrapping_add(n as u32);
             }
             job.phase = if job.kind == Kind::Program {
