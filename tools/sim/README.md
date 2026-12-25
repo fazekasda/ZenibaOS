@@ -516,8 +516,8 @@ has not been tried.
   worker hang in state D until that Linux restarts. No signal ends them. A
   restart of the badge while a program closes the port did this in the check.
   The server now keeps the connection until the client has been quiet for 1 s,
-  at most 5 s, so that nothing is left to lose. It cannot do that when it ends
-  itself (Ctrl-C, or the emulator stops) while a client is attached, and
+  at most 5 s, so that nothing is left to lose. It does not do this when the
+  command ends (Ctrl-C, or the emulator stops) while a client is attached, and
   `usbip detach` is Linux's own. Close the port and unmount the drive before
   those. This is one more reason not to attach the badge to your own desktop.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
