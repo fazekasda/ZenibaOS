@@ -12,16 +12,17 @@ or PSRAM is reported and the run ends with exit code 9. While an erase or
 program runs, nothing ends that window.
 ---
  cmd/rp2350sim/flashlog.go         |  26 ++
+ cmd/rp2350sim/flashlog_test.go    |  61 +++
  cmd/rp2350sim/main.go             |  22 ++
  internal/m33/cpu.go               |  16 +
- internal/rp2350/bootrom.go        |  36 ++-
- internal/rp2350/chip.go           |  32 ++
+ internal/rp2350/bootrom.go        |  36 +-
+ internal/rp2350/chip.go           |  37 ++
  internal/rp2350/dma.go            |   3 +
- internal/rp2350/flashbusy.go      | 179 ++++++++++++
- internal/rp2350/flashbusy_test.go | 466 ++++++++++++++++++++++++++++++
+ internal/rp2350/flashbusy.go      | 179 +++++++++
+ internal/rp2350/flashbusy_test.go | 600 ++++++++++++++++++++++++++++++
  internal/rp2350/mpu.go            |   2 +
- internal/rp2350/psram.go          |  14 +
- 10 files changed, 791 insertions(+), 5 deletions(-)
+ internal/rp2350/psram.go          |  13 +
+ 11 files changed, 990 insertions(+), 5 deletions(-)
  create mode 100644 internal/rp2350/flashbusy.go
  create mode 100644 internal/rp2350/flashbusy_test.go
 
@@ -67,6 +68,87 @@ index 730396d..9bf6b38 100644
 +	}
 +	return erase, program, nil
 +}
+diff --git a/cmd/rp2350sim/flashlog_test.go b/cmd/rp2350sim/flashlog_test.go
+index de5a3fa..17923d2 100644
+--- a/cmd/rp2350sim/flashlog_test.go
++++ b/cmd/rp2350sim/flashlog_test.go
+@@ -1,8 +1,10 @@
+ package main
+ 
+ import (
++	"encoding/binary"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/akhenakh/rp2350sim/internal/rp2350"
+@@ -32,6 +34,65 @@ func TestFlashLogFile(t *testing.T) {
+ 	}
+ }
+ 
++func TestParseFlashBusy(t *testing.T) {
++	erase, program, err := parseFlashBusy("3ms,2us")
++	if err != nil || erase != 3000*rp2350.CyclesPerMicrosecond || program != 2*rp2350.CyclesPerMicrosecond {
++		t.Fatal(erase, program, err)
++	}
++	for _, bad := range []string{"", "1ms", "1ms,2s", "0s,1ms", "1ms,x"} {
++		if _, _, err := parseFlashBusy(bad); err == nil {
++			t.Errorf("%q accepted", bad)
++		}
++	}
++}
++
++// eraseFirmware erases a sector from code that runs from flash and returns its
++// path.
++func eraseFirmware(t *testing.T) string {
++	fw := make([]byte, 512)
++	binary.LittleEndian.PutUint32(fw[0:4], rp2350.SRAMBase+0x1000)
++	binary.LittleEndian.PutUint32(fw[4:8], rp2350.FlashBase+0x101)
++	for i, op := range []uint16{
++		0x2216, 0x8812, // r2 = the boot ROM's table lookup
++		0x4804, 0x2104, 0x4790, 0x4603, // r3 = lookup("RE", Arm secure)
++		0x4803, 0x2101, 0x0309, 0x4798, // r3(0x80000, 4096)
++		0xe7fe,
++	} {
++		binary.LittleEndian.PutUint16(fw[0x100+2*i:], op)
++	}
++	binary.LittleEndian.PutUint32(fw[0x118:], 'R'|'E'<<8)
++	binary.LittleEndian.PutUint32(fw[0x11c:], 0x80000)
++	path := filepath.Join(t.TempDir(), "erase.bin")
++	if err := os.WriteFile(path, fw, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func TestCLIFlashBusy(t *testing.T) {
++	fw := eraseFirmware(t)
++	for _, tc := range []struct {
++		durations string
++		code      int
++		line      string
++	}{
++		{"", 0, ""},
++		{"1ms,1us", 9, "erases=1 programs=0 faults=1"},
++		// The erase does not end in this run, so nothing fetches from flash.
++		{"500ms,1us", 0, "erases=1 programs=0 faults=0"},
++	} {
++		args := []string{"-fw", fw, "-seconds", "0.01"}
++		if tc.durations != "" {
++			args = append(args, "-flash-busy", tc.durations)
++		}
++		cmd := emulator(args...)
++		out, _ := cmd.CombinedOutput()
++		if got := cmd.ProcessState.ExitCode(); got != tc.code || !strings.Contains(string(out), tc.line) {
++			t.Errorf("%q: exit code %d, want %d and %q\n%s", tc.durations, got, tc.code, tc.line, out)
++		}
++	}
++}
++
+ func TestFlashLogReportsAWriteError(t *testing.T) {
+ 	l, err := newFlashOpLog("/dev/full")
+ 	if err != nil {
 diff --git a/cmd/rp2350sim/main.go b/cmd/rp2350sim/main.go
 index 92f185b..b789376 100644
 --- a/cmd/rp2350sim/main.go
@@ -238,24 +320,33 @@ index bacbbd8..5fb3be7 100644
  	for i := range data {
  		data[i] = c.Read8(src + uint32(i))
 diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
-index ac62ee2..7132e84 100644
+index ac62ee2..5b517fb 100644
 --- a/internal/rp2350/chip.go
 +++ b/internal/rp2350/chip.go
-@@ -149,6 +149,13 @@ type Chip struct {
+@@ -149,6 +149,14 @@ type Chip struct {
  	// OnFlashOp, if set, sees every erase and program before it changes
  	// the array, in order.
  	OnFlashOp func(FlashOp)
 +	// busy is set by SetFlashBusy. xipOff is true while flash or PSRAM is
 +	// not reachable, dmaActive is the channel of the transfer in progress
-+	// plus one, and vectorRead is set during an exception vector fetch.
-+	busy       *flashBusy
-+	xipOff     bool
-+	dmaActive  int
-+	vectorRead bool
++	// plus one, and readKind names a read that is not a plain load: the fetch
++	// of an exception vector or a word of the XIP stream.
++	busy      *flashBusy
++	xipOff    bool
++	dmaActive int
++	readKind  string
  	// ContinueAfterHalt keeps the clock and peripherals running after a core
  	// halts, so PIO, PWM and DMA engines keep producing state. The halted
  	// cores themselves stop executing.
-@@ -1305,6 +1312,12 @@ func (c *Chip) stepCore(cpu *m33.CPU) {
+@@ -1285,6 +1293,7 @@ func (c *Chip) stepCore(cpu *m33.CPU) {
+ 	if !c.mpuCheck(pc, 2, false, true) {
+ 		c.mpuFault(pc, false, true)
+ 		if c.pendingMPU {
++			c.writeCore = c.core // the exception's stack and vector are its
+ 			c.raisePendingMPU(cpu)
+ 		}
+ 		c.inCPU = false
+@@ -1305,6 +1314,12 @@ func (c *Chip) stepCore(cpu *m33.CPU) {
  	}
  	c.writeCore = c.core
  	if c.booted && pc < ROMSize {
@@ -268,7 +359,7 @@ index ac62ee2..7132e84 100644
  		if c.rom.exec(c, cpu, pc) {
  			if c.pendingMPU {
  				c.raisePendingMPU(cpu)
-@@ -1857,6 +1870,7 @@ func (c *Chip) Reset() {
+@@ -1857,6 +1872,7 @@ func (c *Chip) Reset() {
  	c.pstateWakeAt = 0
  	c.core = 0
  	c.writeCore = -1
@@ -276,7 +367,17 @@ index ac62ee2..7132e84 100644
  	c.pendingReset = false
  	c.Hang = nil
  	c.hang = [2]hangTrack{}
-@@ -2268,6 +2282,9 @@ func (c *Chip) LoadSegment(addr uint32, data []byte) error {
+@@ -1920,6 +1936,9 @@ func (c *Chip) resetCore(core int) {
+ 	}
+ 	cpu.Reset()
+ 	n.reset()
++	if c.busy != nil {
++		c.busy.running[core] = false // the core waits for it no more
++	}
+ 	if core == 0 {
+ 		cpu.Parked = false
+ 		cpu.SetVectorTable(FlashBase)
+@@ -2268,6 +2287,9 @@ func (c *Chip) LoadSegment(addr uint32, data []byte) error {
  // Bus interface implementation.
  
  func (c *Chip) Read8(addr uint32) uint8 {
@@ -286,7 +387,7 @@ index ac62ee2..7132e84 100644
  	if !c.mpuCheck(addr, 1, false, false) {
  		c.mpuFault(addr, false, false)
  		return 0
-@@ -2314,6 +2331,9 @@ func (c *Chip) Read8(addr uint32) uint8 {
+@@ -2314,6 +2336,9 @@ func (c *Chip) Read8(addr uint32) uint8 {
  }
  
  func (c *Chip) Read16(addr uint32) uint16 {
@@ -296,7 +397,7 @@ index ac62ee2..7132e84 100644
  	if !c.mpuCheck(addr, 2, false, false) {
  		c.mpuFault(addr, false, false)
  		return 0
-@@ -2369,6 +2389,9 @@ func (c *Chip) Read16(addr uint32) uint16 {
+@@ -2369,6 +2394,9 @@ func (c *Chip) Read16(addr uint32) uint16 {
  }
  
  func (c *Chip) Read32(addr uint32) uint32 {
@@ -306,7 +407,7 @@ index ac62ee2..7132e84 100644
  	if !c.mpuCheck(addr, 4, false, false) {
  		c.mpuFault(addr, false, false)
  		return 0
-@@ -2420,6 +2443,9 @@ func (c *Chip) Read32(addr uint32) uint32 {
+@@ -2420,6 +2448,9 @@ func (c *Chip) Read32(addr uint32) uint32 {
  }
  
  func (c *Chip) Write8(addr uint32, v uint8) {
@@ -316,7 +417,7 @@ index ac62ee2..7132e84 100644
  	if !c.mpuCheck(addr, 1, true, false) {
  		c.mpuFault(addr, true, false)
  		return
-@@ -2478,6 +2504,9 @@ func (c *Chip) Write8(addr uint32, v uint8) {
+@@ -2478,6 +2509,9 @@ func (c *Chip) Write8(addr uint32, v uint8) {
  }
  
  func (c *Chip) Write16(addr uint32, v uint16) {
@@ -326,7 +427,7 @@ index ac62ee2..7132e84 100644
  	if !c.mpuCheck(addr, 2, true, false) {
  		c.mpuFault(addr, true, false)
  		return
-@@ -2539,6 +2568,9 @@ func (c *Chip) Write16(addr uint32, v uint16) {
+@@ -2539,6 +2573,9 @@ func (c *Chip) Write16(addr uint32, v uint16) {
  }
  
  func (c *Chip) Write32(addr uint32, v uint32) {
@@ -359,7 +460,7 @@ index c146a2e..a5d6da7 100644
  		d.dreqCount[n]--
 diff --git a/internal/rp2350/flashbusy.go b/internal/rp2350/flashbusy.go
 new file mode 100644
-index 0000000..41d377b
+index 0000000..89c09dd
 --- /dev/null
 +++ b/internal/rp2350/flashbusy.go
 @@ -0,0 +1,179 @@
@@ -388,7 +489,7 @@ index 0000000..41d377b
 +	DMA     int    // the channel, or -1
 +	PC      uint32 // of the instruction, 0 for DMA
 +	Addr    uint32
-+	Kind    string // "fetch", "read", "write" or "vector read"
++	Kind    string // "fetch", "read", "write", "vector read" or "XIP stream read"
 +	Erasing bool   // an erase or program was running, not only its set-up
 +}
 +
@@ -486,9 +587,9 @@ index 0000000..41d377b
 +			b.programs++
 +		}
 +		b.until[core] = c.Cycles + cycles
-+		if !b.flashOff {
-+			c.xipExit() // a caller that did not leave XIP mode itself
-+		}
++		// Again, also after flash_exit_xip: a write since then may have
++		// given PSRAM back.
++		c.xipExit()
 +	}
 +	if c.Cycles < b.until[core] {
 +		return true
@@ -522,8 +623,8 @@ index 0000000..41d377b
 +		}
 +	case write:
 +		f.Kind = "write"
-+	case c.vectorRead:
-+		f.Kind = "vector read"
++	case c.readKind != "":
++		f.Kind = c.readKind
 +	case size == 2 && (addr == c.execPC || addr == c.execPC+2):
 +		f.Kind = "fetch"
 +	}
@@ -544,14 +645,15 @@ index 0000000..41d377b
 +}
 diff --git a/internal/rp2350/flashbusy_test.go b/internal/rp2350/flashbusy_test.go
 new file mode 100644
-index 0000000..b3509f2
+index 0000000..19d96cc
 --- /dev/null
 +++ b/internal/rp2350/flashbusy_test.go
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,600 @@
 +package rp2350
 +
 +import (
 +	"encoding/binary"
++	"fmt"
 +	"strings"
 +	"testing"
 +)
@@ -675,6 +777,21 @@ index 0000000..b3509f2
 +	}
 +	if !c.Halted && c.CPU0.R[15] != end {
 +		r.t.Fatalf("core 0 at %#x did not finish", c.CPU0.R[15])
++	}
++}
++
++// run2 runs core0 on core 0 and core1 on core 1 until the chip halts.
++func (r *busyRun) run2(core0, core1 *thumb) {
++	r.t.Helper()
++	c := r.Chip
++	core0.spin()
++	core1.spin()
++	c.LoadSegment(busyCode0, core0.bytes(busyCode0))
++	c.LoadSegment(busyCode1, core1.bytes(busyCode1))
++	c.CPU0.R[15], c.CPU0.R[13], c.CPU0.MSP = busyCode0, SRAMBase+0x8000, SRAMBase+0x8000
++	c.CPU1.Parked, c.CPU1.R[15], c.CPU1.R[13], c.CPU1.MSP = false, busyCode1, SRAMBase+0x9000, SRAMBase+0x9000
++	for i := 0; i < 2*busyErase && !c.Halted; i++ {
++		c.Run(1)
 +	}
 +}
 +
@@ -976,6 +1093,117 @@ index 0000000..b3509f2
 +	}
 +}
 +
++// Each access of each size is checked, and so is the XIP stream. A write to the
++// cache maintenance window is not an access.
++func TestFlashBusyEachSize(t *testing.T) {
++	const addr = busyFlash
++	for _, tc := range []struct {
++		name, kind string
++		do         func(c *Chip)
++	}{
++		{"Read8", "read", func(c *Chip) { c.Read8(addr) }},
++		{"Read16", "read", func(c *Chip) { c.Read16(addr) }},
++		{"Read32", "read", func(c *Chip) { c.Read32(addr) }},
++		{"Write8", "write", func(c *Chip) { c.Write8(addr, 1) }},
++		{"Write16", "write", func(c *Chip) { c.Write16(addr, 1) }},
++		{"Write32", "write", func(c *Chip) { c.Write32(addr, 1) }},
++		{"XIP stream", "XIP stream read", func(c *Chip) {
++			c.Write32(0x400c8000+xipStreamAddrOff, addr)
++			c.Write32(0x400c8000+xipStreamCtrOff, 1)
++			c.Read32(0x400c8000 + xipStreamFifoOff)
++		}},
++		{"maintenance", "", func(c *Chip) { c.Write8(XIPMaintenanceBase, 0) }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			r := newBusyRun(t, true)
++			r.xipExit()
++			r.writeCore = 0
++			tc.do(r.Chip)
++			if tc.kind == "" {
++				r.wantClean()
++			} else {
++				r.wantFault(0, -1, tc.kind, addr)
++			}
++		})
++	}
++}
++
++// WRITABLE_M1 set between flash_exit_xip and the erase does not leave PSRAM
++// reachable during the erase.
++func TestFlashBusyWritableBeforeErase(t *testing.T) {
++	r := newBusyRun(t, true)
++	r.eraser.call(r.rom("EX"))
++	r.eraser.store(1<<11, busySetWM1)
++	r.eraser.set(0, 0x80000)
++	r.eraser.set(1, 4096)
++	r.eraser.call(r.rom("RE"))
++	r.other.delay(2000)
++	r.other.load(PSRAMBase)
++	r.run(true)
++	if f := r.wantFault(1, -1, "read", PSRAMBase); !f.Erasing {
++		t.Fatalf("fault %s", f)
++	}
++}
++
++// An erase and a program each take their own time.
++func TestFlashBusyDurations(t *testing.T) {
++	for _, erase := range []bool{true, false} {
++		r := newBusyRun(t, true)
++		r.SetFlashBusy(busyErase, busyErase/4)
++		want := uint64(busyErase)
++		if erase {
++			r.erase()
++		} else {
++			r.program()
++			want /= 4
++		}
++		start := r.Cycles
++		r.run(false)
++		if got := r.Cycles - start; got < want || got > want+1000 {
++			t.Fatalf("erase %v took %d cycles, want %d", erase, got, want)
++		}
++	}
++}
++
++// A reset of one core, as PSM FRCE_OFF does it, ends that core's wait.
++func TestFlashBusyResetCore(t *testing.T) {
++	r := newBusyRun(t, true)
++	r.erase()
++	r.other, r.eraser = r.eraser, thumb{}
++	r.other.spin()
++	r.LoadSegment(busyCode1, r.other.bytes(busyCode1))
++	r.CPU1.Parked, r.CPU1.R[15], r.CPU1.R[13] = false, busyCode1, SRAMBase+0x9000
++	r.CPU0.Parked = true
++	r.Run(1000)
++	if !r.busy.running[1] {
++		t.Fatal("no erase running on core 1")
++	}
++	r.resetCore(1)
++	if r.busy.running[1] {
++		t.Fatal("core 1 still waits")
++	}
++}
++
++// The exception that an MPU fault raises before the instruction runs stacks
++// onto PSRAM, and that is checked.
++func TestFlashBusyMPUFaultStack(t *testing.T) {
++	r := newBusyRun(t, true)
++	r.eraser.store(1<<11, busySetWM1)
++	r.erase()
++	r.other.delay(2000)
++	// Core 1 turns its MPU on without a region: its next fetch faults.
++	r.other.store(1<<16, 0xE000ED24) // MemManage on
++	r.other.store(1, 0xE000ED94)
++	r.CPU1.R[13] = PSRAMBase + 0x10000
++	r.CPU1.VTOR = busyVec + 0x400
++	r.LoadSegment(busyVec+0x400+4*4, binary.LittleEndian.AppendUint32(nil, busyRAMISR|1))
++	r.run(true)
++	f := r.XIPFaults()
++	if len(f) == 0 || f[0].Core != 1 || f[0].Kind != "write" || f[0].Addr < PSRAMBase || f[0].Addr >= PSRAMBase+0x10000 {
++		t.Fatalf("faults %v", f)
++	}
++}
++
 +// A write of M0_RFMT, a CX or WRITABLE_M1 while an erase runs ends nothing.
 +func TestFlashBusyNoEndDuringErase(t *testing.T) {
 +	for _, tc := range []struct {
@@ -987,17 +1215,24 @@ index 0000000..b3509f2
 +		{"CX", busyFlash, func(r *busyRun) { r.other.call(r.rom("CX")) }},
 +		{"WRITABLE_M1", PSRAMBase, func(r *busyRun) { r.other.store(1<<11, busySetWM1) }},
 +	} {
-+		t.Run(tc.name, func(t *testing.T) {
-+			r := newBusyRun(t, true)
-+			r.erase()
-+			r.other.delay(2000) // into the erase
-+			tc.end(r)
-+			r.other.load(tc.addr)
-+			r.run(true)
-+			if f := r.wantFault(1, -1, "read", tc.addr); !f.Erasing {
-+				t.Fatalf("fault %s", f)
-+			}
-+		})
++		for eraser := range 2 {
++			t.Run(fmt.Sprintf("%s, erase on core %d", tc.name, eraser), func(t *testing.T) {
++				r := newBusyRun(t, true)
++				r.erase()
++				r.other.delay(2000) // into the erase
++				tc.end(r)
++				r.other.load(tc.addr)
++				if eraser == 1 {
++					// Core 1 runs the erase and core 0 the rest.
++					r.run2(&r.other, &r.eraser)
++				} else {
++					r.run(true)
++				}
++				if f := r.wantFault(1-eraser, -1, "read", tc.addr); !f.Erasing {
++					t.Fatalf("fault %s", f)
++				}
++			})
++		}
 +	}
 +}
 +
@@ -1015,21 +1250,21 @@ index 0000000..b3509f2
 +	r.wantFault(0, -1, "read", busyFlash)
 +}
 diff --git a/internal/rp2350/mpu.go b/internal/rp2350/mpu.go
-index 7aaf19b..8d72dfa 100644
+index 7aaf19b..e87e391 100644
 --- a/internal/rp2350/mpu.go
 +++ b/internal/rp2350/mpu.go
 @@ -228,7 +228,9 @@ func (c *Chip) raisePendingMPU(cpu *m33.CPU) {
  func (c *Chip) ReadVector(addr uint32) uint32 {
  	saved := c.inCPU
  	c.inCPU = false
-+	c.vectorRead = true
++	c.readKind = "vector read"
  	v := c.Read32(addr)
-+	c.vectorRead = false
++	c.readKind = ""
  	c.inCPU = saved
  	return v
  }
 diff --git a/internal/rp2350/psram.go b/internal/rp2350/psram.go
-index 8d4597a..da78517 100644
+index 8d4597a..f0f373a 100644
 --- a/internal/rp2350/psram.go
 +++ b/internal/rp2350/psram.go
 @@ -93,6 +93,10 @@ func newQMI() *qmiBlock {
@@ -1053,16 +1288,15 @@ index 8d4597a..da78517 100644
  			c.setXIPEnabled(v&1 != 0)
  		case xipCtrHitOff:
  			b.regs[off/4] = 0
-@@ -291,6 +298,13 @@ func newXIPCtrl(c *Chip) *regBlock {
+@@ -291,6 +298,12 @@ func newXIPCtrl(c *Chip) *regBlock {
  // cache lines, so streaming a large block does not evict resident code. The
  // transfer runs in flash idle cycles, so it is not charged as a CPU stall.
  func (c *Chip) readStreamWord(addr uint32) uint32 {
 +	if c.xipOff {
-+		// The stream reads over the QMI too. It has no DMA channel or core.
-+		saved := c.dmaActive
-+		c.dmaActive = max(saved, 1)
++		// The stream reads over the QMI too, for whoever takes the word.
++		c.readKind = "XIP stream read"
 +		c.checkXIP(addr, 4, false)
-+		c.dmaActive = saved
++		c.readKind = ""
 +	}
  	if off, ok := c.flashIndex(addr, 4); ok {
  		return binary.LittleEndian.Uint32(c.Flash[off:])
