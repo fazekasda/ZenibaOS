@@ -1,0 +1,29 @@
+[package]
+name = "littlefs-rust-core"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.87"
+description = "Port of LittleFS to unsafe rust, copied for ZenibaOS"
+license = "BSD-3-Clause"
+repository = "https://github.com/light-player/littlefs-rust"
+publish = false
+
+[lib]
+name = "littlefs_rust_core"
+path = "src/lib.rs"
+
+[dependencies]
+log = { version = "0.4", optional = true }
+
+[features]
+default = []
+alloc = []
+loop_limits = []
+std = []
+log = ["dep:log"]
+readonly = []
+no_malloc = []
+multiversion = []
+shrink = []
+migrate = []
+slow_tests = []
