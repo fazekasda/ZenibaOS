@@ -202,7 +202,7 @@ These are on purpose and stay.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
 - A traceback keeps 32 entries. MicroPython keeps as many as it has memory for.
 - Inside the arguments of an exception, a container, another exception, a class or a function is not written out yet: `print` raises `NotImplementedError` there, also for an only argument, as in `print(ValueError(ValueError))`. A part of the line can have been written by then. RS13 adds it with `repr`.
-- All `MemoryError`s are one object, the one that is made at the start.
+- Every `MemoryError` that the VM raises for lack of memory is the same object, the one that is made at the start. `raise MemoryError()` makes a new one as usual.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 
 ## Exceptions
@@ -221,7 +221,7 @@ A note for RS13: a bound method gives the `__name__` of its function.
 
 **The report.** After `Failed`, `Vm::print_exception` writes the traceback and the message as MicroPython's `mp_obj_print_exception` does. It writes piece by piece until its fuel is used up and allocates nothing. A value whose `repr` does not exist yet shows as `...`.
 
-**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it only at a branch: at `JUMP`, the conditional jumps, `UNWIND_JUMP` and `POP_EXCEPT_JUMP`, and never between the steps of one instruction. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. An outside exception waits for the end of an instruction, so a later host function that waits (sleep, input) has to end its wait itself.
+**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it only at a branch: at `JUMP`, the conditional jumps and `UNWIND_JUMP`, and never between the steps of one instruction. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. It is not taken at `POP_EXCEPT_JUMP`, where MicroPython takes it too: just before that jump the handler of a finished `try` body still counts, and a rollback could undo work that is done. A body that ends in a loop or an `if` with `else` still has a jump behind its last statement, as in MicroPython. Every loop of `compile.c` has one of the jumps above, so each can be stopped. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. An outside exception waits for the end of an instruction, so a later host function that waits (sleep, input) has to end its wait itself.
 
 The `KeyboardInterrupt` is made at the start with room for 8 traceback entries, which are emptied before each use, so it needs no memory. Another type needs memory and becomes `MemoryError` without it.
 

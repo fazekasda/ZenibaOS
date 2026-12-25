@@ -495,3 +495,49 @@ fn a_line_table_gives_the_line_of_the_instruction() {
          ValueError: \n",
     );
 }
+
+/// ```python
+/// try:
+///     busy()
+///     print("done")
+/// except KeyboardInterrupt:
+///     print("rollback")
+/// ```
+/// The body ends in a call and no jump, so once it has printed `done` its
+/// handler does not run.
+#[test]
+fn an_interrupt_after_a_completed_try_body_does_not_reach_its_handler() {
+    let mut image = Image::new();
+    let [print, done, rollback, interrupt] =
+        ["print", "done", "rollback", "KeyboardInterrupt"].map(|name| image.name(name));
+    let names = ["print", "in", "i"].map(|name| image.name(name));
+    let say = |code: Asm, text| {
+        code.with(LOAD_NAME, print)
+            .with(LOAD_CONST_STRING, text)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+    };
+    let code = busy(names, Asm::default().forward(SETUP_EXCEPT, 1));
+    let code = say(code, done)
+        .forward(POP_EXCEPT_JUMP, 3)
+        .label(1)
+        .with(LOAD_NAME, interrupt)
+        .binary(BinaryOp::ExceptionMatch)
+        .forward(JUMP_IF_FALSE_OR_POP, 2);
+    let code = say(code, rollback)
+        .forward(POP_EXCEPT_JUMP, 3)
+        .label(2)
+        .op(END_FINALLY)
+        .label(3)
+        .end();
+    let mut module = Image::module(8, code);
+    module.n_exc_stack = 1;
+    let image = image.build(module);
+    let runs = interrupted_at_every_step(&image);
+    for (status, written) in &runs {
+        assert_eq!(*status, Status::Finished);
+        assert!(written == "in\ndone\n" || written == "in\nrollback\n");
+    }
+    assert!(runs.iter().any(|run| run.1 == "in\nrollback\n"));
+    assert!(runs.iter().any(|run| run.1 == "in\ndone\n"));
+}

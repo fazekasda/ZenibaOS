@@ -42,8 +42,10 @@ impl Vm<'_> {
         Ok(())
     }
 
-    /// Whether the next step is one before which MicroPython looks for a
-    /// pending exception: a jump that is not inside another instruction.
+    /// Whether the next step is a jump that may take an outside exception, one
+    /// after which MicroPython looks for a pending exception. `POP_EXCEPT_JUMP`
+    /// is left out: before it, the handler of a completed `try` body still
+    /// counts, and MicroPython looks after it has popped that handler.
     /// Anywhere else the exception could come between an `__enter__` and its
     /// handler, or between a body and its cleanup.
     pub(super) fn at_branch(&self) -> Result<bool, Fault> {
@@ -61,8 +63,7 @@ impl Vm<'_> {
                     | opcode::POP_JUMP_IF_FALSE
                     | opcode::JUMP_IF_TRUE_OR_POP
                     | opcode::JUMP_IF_FALSE_OR_POP
-                    | opcode::UNWIND_JUMP
-                    | opcode::POP_EXCEPT_JUMP)
+                    | opcode::UNWIND_JUMP)
             )
         ))
     }
