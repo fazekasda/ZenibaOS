@@ -91,6 +91,12 @@ impl zeniba_store::device::Flash for Blocking {
             .map_err(|failed| failed.error)
     }
 
+    fn write(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), Error> {
+        self.flash
+            .write_blocking(part, offset, data, self.waits)
+            .map_err(|failed| failed.error)
+    }
+
     fn beat(&mut self) {
         if let Some(party) = self.waits {
             watchdog::beat(party);

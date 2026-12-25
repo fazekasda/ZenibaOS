@@ -57,4 +57,9 @@ impl Flash for &mut SimFlash<'_> {
         let job = self.service.erase(&self.sim, part, offset, len)?;
         self.run(job)
     }
+
+    fn write(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), Error> {
+        let job = self.service.write(&self.sim, part, offset, data)?;
+        self.run(job)
+    }
 }

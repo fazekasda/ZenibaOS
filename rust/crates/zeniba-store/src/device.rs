@@ -14,6 +14,8 @@ pub trait Flash {
     /// Writes into erased pages.
     fn program(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), Error>;
     fn erase(&mut self, part: Part, offset: u32, len: u32) -> Result<(), Error>;
+    /// Replaces whole sectors, erasing and programming.
+    fn write(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), Error>;
     /// The caller is in a long stretch of reads and is not stuck.
     fn beat(&mut self) {}
 }
@@ -90,6 +92,18 @@ impl<F: Flash> PartDevice<F> {
         let at = self.locate(block, 0, SECTOR as usize);
         let result = at.and_then(|at| self.flash.erase(self.part, at, SECTOR));
         self.note(result)
+    }
+
+    /// Replaces the whole block.
+    pub fn write_sector(&mut self, block: u32, data: &[u8; SECTOR as usize]) -> Result<(), Error> {
+        let at = self.locate(block, 0, data.len());
+        let result = at.and_then(|at| self.flash.write(self.part, at, data));
+        self.note(result)
+    }
+
+    /// Why a call since the last `take_error` failed.
+    pub fn take_error(&mut self) -> Option<Error> {
+        self.last_error.take()
     }
 
     /// Nothing waits to be written: each call above returns after its own.
