@@ -80,4 +80,6 @@ kinds! {
     Function = 19 => Layout::Values { prefix: 0 },
     /// Values: a function and the values that it closes over.
     Closure = 20 => Layout::Values { prefix: 0 },
+    /// Raw words and values: see `exception`.
+    Exception = 21 => Layout::Values { prefix: 4 },
 }

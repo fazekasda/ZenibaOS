@@ -262,6 +262,10 @@ static_names! {
         SYMMETRIC_DIFFERENCE = "symmetric_difference",
         SYMMETRIC_DIFFERENCE_UPDATE = "symmetric_difference_update",
         UNION = "union",
+        STOP_ASYNC_ITERATION = "StopAsyncIteration",
+        UNICODE_ERROR = "UnicodeError",
+        ERRNO = "errno",
+        __TRACEBACK__ = "__traceback__",
     }
 }
 
