@@ -38,7 +38,7 @@ Calculated, not measured:
 
 The pixels of a column are 640 bytes apart in a row-major frame, so each is in another line of the XIP cache (8 bytes, 1,024 sets of two lines). The 240 lines of one column fall into 64 sets, which hold 128 of them. Read column by column, every pixel would miss: 76,800 line fills a frame, about 19 ms at an estimated 0.25 us each.
 
-`Picture::columns` reads row by row across the columns of a buffer, so each line is read once: 19,200 fills, about 5 ms a frame. That is about 120 us of the 184 us that a buffer takes on the bus, which leaves too little to convert its 1,920 pixels. So a 320x240 frame in PSRAM will probably be slower than 7.5 ms. Frames belong in SRAM, as the plan says. A 160x120 frame has a quarter of the bytes and reads about 1 ms from PSRAM.
+`Picture::columns` reads row by row across the columns of a buffer, so each line is read once: 19,200 fills, about 5 ms a frame. That is about 120 us of the 184 us that a buffer takes on the bus, which leaves too little to convert its 1,920 pixels. So a 320x240 frame in PSRAM will probably be slower than 7.5 ms. If filling a buffer takes longer than sending one, `send` never has to wait for DMA, and the other tasks of its executor stand still for the whole picture. Such a frame needs a yield between buffers in `send` first. Frames belong in SRAM, as the plan says. A 160x120 frame has a quarter of the bytes and reads about 1 ms from PSRAM.
 
 ## Flash writes
 
