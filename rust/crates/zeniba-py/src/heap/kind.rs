@@ -55,6 +55,7 @@ kinds! {
     Float = 4 => Layout::Raw,
     Str = 5 => Layout::Bytes,
     Bytes = 6 => Layout::Bytes,
+    /// An integer beyond the small ones: see `int`.
     BigInt = 7 => Layout::Raw,
     /// Raw word: the length. Value: the block of items.
     List = 8 => Layout::Values { prefix: crate::list::RAW_WORDS as u32 },

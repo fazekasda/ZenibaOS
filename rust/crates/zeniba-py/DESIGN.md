@@ -193,6 +193,40 @@ Vm::print_exception(fuel)
 
 `run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
 
+## Integers
+
+A small integer is in the value itself. A larger one is a block of kind `BigInt`: the magnitude in 32-bit digits, the lowest first and the highest not 0, and one flag for the sign. A number that fits 31 bits is never a block, so each number has one form. `int` has the operations on both forms. Its module documentation says which are simple and which are stepped.
+
+A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`.
+
+A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the result.
+
+**Not connected yet (RS12d).** `ops` does not know the kind `BigInt`, and `dict::key` does not hash or compare it. These tables say what connects each operator and each error.
+
+| Python | Function |
+| --- | --- |
+| `+` `-` `*` `//` `%` `**` | `add`, `sub`, `mul`, `floor_div`, `modulo`, `pow` |
+| `divmod(a, b)`, `pow(a, b, m)` | `divmod`, `pow_mod`. `pow` with three arguments refuses a `bool` with `TypeError: pow() with 3 arguments requires integers` |
+| `&` `\|` `^` `<<` `>>` | `and`, `or`, `xor`, `shl`, `shr` |
+| unary `-` `~`, `abs` | `neg`, `invert`, `abs` |
+| `<` `<=` `>` `>=`, `==`, truth, `hash` | `compare`, `eq`, `truth`, `hash` |
+
+| `IntError` | Exception |
+| --- | --- |
+| `ZeroDivision` | `ZeroDivisionError: divide by zero`, which is `Error::ZeroDivision` |
+| `ZeroModulus` | `ValueError: divide by zero` |
+| `NegativeShift` | `ValueError: negative shift count`, which is `Error::NegativeShift` |
+| `NegativePower` | none: the result is the float power (RS12b) |
+| `Overflow` | `OverflowError: overflow converting long int to machine word` |
+| `NegativeUnsigned` | `OverflowError: can't convert negative int to unsigned` |
+| `BytesOverflow(n)` | `OverflowError: value would overflow a n byte buffer` |
+| `InfinityToInt` | `OverflowError: can't convert inf to int` |
+| `NanToInt` | `ValueError: can't convert NaN to int` |
+| `Syntax(base)` | `ValueError: invalid syntax for integer with base <base>` |
+| `Base` | `ValueError: int() arg 2 must be >= 2 and <= 36` |
+
+A `Fault` in place of an `IntError` goes on as it is. A result that no arena can hold is `NoSpace` before any work, which ends in `MemoryError`.
+
 ## Differences from MicroPython
 
 These are on purpose and stay.
@@ -204,6 +238,7 @@ These are on purpose and stay.
 - Inside the arguments of an exception, a container, another exception, a class or a function is not written out yet: `print` raises `NotImplementedError` there, also for an only argument, as in `print(ValueError(ValueError))`. A part of the line can have been written by then. RS13 adds it with `repr`.
 - Every `MemoryError` that the VM raises for lack of memory is the same object, the one that is made at the start. `raise MemoryError()` makes a new one as usual.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
+- `int` to `float` rounds to the nearest value. MicroPython adds the digits of a large integer one by one in `float`, which can differ in the last bit: it gives 2^40 for 2^40 + 2^16 + 1, and this gives 2^40 + 2^17.
 
 ## Exceptions
 

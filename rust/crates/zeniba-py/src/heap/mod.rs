@@ -205,7 +205,20 @@ impl<'m> Heap<'m> {
     /// A raw block with unspecified contents, which may be left over from an
     /// earlier process. The caller writes all of it before Python can see it.
     pub fn alloc_uninit(&mut self, payload_words: usize) -> Result<Value, Fault> {
-        let block = self.reserve(Kind::Raw, payload_words)?;
+        self.alloc_raw_uninit(Kind::Raw, payload_words)
+    }
+
+    /// [`Self::alloc_uninit`] for another kind whose blocks are words without
+    /// references, such as `BigInt`.
+    pub(crate) fn alloc_raw_uninit(
+        &mut self,
+        kind: Kind,
+        payload_words: usize,
+    ) -> Result<Value, Fault> {
+        if kind == Kind::Free || kind.layout() != Layout::Raw {
+            return Err(Fault::Corrupt);
+        }
+        let block = self.reserve(kind, payload_words)?;
         reference(block.offset)
     }
 

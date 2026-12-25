@@ -13,6 +13,7 @@ pub mod exception;
 mod fault;
 pub mod heap;
 mod host;
+pub mod int;
 pub mod list;
 pub mod loader;
 pub mod names;
