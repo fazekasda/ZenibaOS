@@ -244,6 +244,7 @@ static_names! {
         DIFFERENCE = "difference",
         DIFFERENCE_UPDATE = "difference_update",
         DISCARD = "discard",
+        __GLOBALS__ = "__globals__",
         ENCODE = "encode",
         FROMHEX = "fromhex",
         FROMKEYS = "fromkeys",
