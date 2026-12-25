@@ -46,7 +46,7 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 
 # Volumes
 
-`device` is a blocking block device over one partition of the flash service. `private` is V1's littlefs on the private partition.
+`device` is a blocking block device over one partition of the flash service. `private` is V1's littlefs on the private partition. `public` is the FAT on the public partition.
 
 ## Who may call a filesystem, from where
 
@@ -90,3 +90,62 @@ The image is built with `panic = "abort"`, and a panic restarts the badge. littl
 Loops over chains of the volume end: littlefs detects cycles in the list of folder blocks, the bounds cover the other chains, `lfs_dir_read` is limited to 4,096 entries of one folder, and a CTZ file longer than the volume is refused by the bound of `lfs_ctz_traverse`.
 
 What is not covered: a volume made on purpose, with valid checksums, can reach the same code as in `lfs.c`, whose assertions V1 also turns off. The plan asks for fuzzing of `littlefs-rust` behind our interface, and that waits for the test stage.
+
+## The FAT crate
+
+`public` uses the embedded driver of `hadris-fat` 3.0.0 (git revision `89f7d88`, MIT). The other candidate was `rust-fatfs` (`38b3a79`, MIT).
+
+| | `hadris-fat` embedded | `rust-fatfs` |
+| --- | --- | --- |
+| Memory | No allocator, one 512 byte block and the caller's device | Works without an allocator |
+| Order of writes | Stated: clusters marked before they are referenced and freed after, long names before their entry, a rename writes the new entry before it removes anything | None stated |
+| Damaged volume | Chains checked for loops and range, directories bounded at 65,536 entries, fuzz targets upstream | `panic!` and `unwrap` that volume content can reach |
+| Age | New, little use | Old and widely used |
+
+It is the larger dependency: with its `hadris-*` crates about 19,000 lines, and `uuid`, `ref-cast` and `bytemuck` come with it. Its age is the main risk. No patch was needed, so it is a git dependency and not a copy.
+
+## The public volume
+
+The states and the mount policy are those of docs/volumes.md. `mounted`, `unreadable` (three attempts), `corrupt` with a reason, `released` and `unmounted`. A mount only reads. The root is listed and checked, then a missing name is looked up. Two names of the root are compared by a hash first, for up to 512 earlier names, which is the whole root of a volume that V1 or this code formatted. A FAT32 root with more names is compared only with its first 512.
+
+No driver handle outlives a call. `session` mounts the driver, runs the caller's operations and writes everything back, so there is nothing to keep consistent between calls and nothing for `release` to close. Two files can be open inside a session. The memory is one sector of 4 KB and 2 KB of name hashes. The driver is on the stack for the time of a session.
+
+The image mounts the volume and does nothing else. `rust-apps/` and `shared/` are made by `make_layout`, and a format is made by `format`, only when a caller asks.
+
+### Names
+
+Names are compared with the case of ASCII letters folded and every other unit exact, so `café` and `CAFÉ` are two names here. V1's FatFs folds more than ASCII. `list` gives the UTF-16 units as the volume stores them, decoded from code page 437 for a short name. The other calls take `&str`, so a name with a lone surrogate can be listed but not opened.
+
+### Order of writes
+
+The device holds one sector and writes it when a write goes to another one, or at the end of a session. The flash therefore goes through states that the driver passed through, in its order, and changes to the same sector cost one erase. The driver's flushes add nothing to that and do nothing.
+
+`replace` writes a whole file so that a power cut leaves the old content or the new:
+
+1. A new entry `.zeniba.tmp` in the folder of the file, its clusters in the FAT, the data, its size.
+2. A rename over the old name. It writes the new name, removes the temporary entry and the old one. When the slots are in one sector of the folder, this is one sector write.
+3. The clusters of the old content are freed.
+
+A cut before step 2 leaves the old file, and maybe a `.zeniba.tmp` that the next `replace` there removes. A cut after it leaves the new file, and at worst clusters that nothing refers to. When the slots of step 2 are in two sectors, a cut between those writes can leave two entries of one name. In the root that makes the next mount answer `corrupt`. It needs room for both contents, and a free entry in the root.
+
+A rewritten sector is erased first, and a FAT volume has no journal. A cut inside one sector write can lose that sector of the folder or of the FAT, with other files' entries in it. V1 writes its FAT the same way, and a V1 program that saves with `open(path, "w")` empties the file first. By that reasoning no cut point leaves more lost than in V1; nothing has measured it.
+
+A format zeroes the boot sector first and writes the new one last, so an interrupted format does not mount.
+
+### Damage and panics
+
+Our code has no `unwrap`, `expect`, `panic!` or unchecked index on volume content. The one `panic!` is evaluated by the compiler. In the `hadris` crates, reading the sources of the paths used:
+
+| In the crates | Stopped by |
+| --- | --- |
+| `panic!` in two constants, `assert!` on the number of file slots and on the size of the driver | Evaluated by the compiler |
+| `unwrap` in the tree writer | Needs `alloc`, which is off |
+| Sector size, cluster size, number of FATs, root size of the boot sector: divisors and shifts | `parse_boot` refuses other values before anything uses them |
+| Cluster numbers from the FAT and from entries | `check_cluster` and `cluster_at` answer `Corrupt` outside the volume |
+| Loops in a cluster chain | `ChainGuard` in every walk |
+| Loops and length of a directory | The same, and at most 65,536 entries |
+| `..` entries that lead in a circle | A depth of 1,024 |
+| A volume larger than the partition | Refused at the mount, and the device checks every block |
+| Slices of names and entries | Lengths are bounded by the assembler of long names and by the fixed sizes of an entry |
+
+This is from reading, not from fuzzing, and not every arithmetic operation was followed. The release profile does not check overflow, so what remains can give wrong offsets, which the device refuses, or a slice out of bounds, which would restart the badge. The crates' fuzzing upstream and ours in the test stage are what covers this.

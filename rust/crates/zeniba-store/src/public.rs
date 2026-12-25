@@ -243,8 +243,11 @@ impl<'m, F: Flash> Public<'m, F> {
     /// Erases the public volume and makes an empty FAT12 as V1 does, then
     /// mounts it. The order is that of docs/volumes.md: the boot sector is
     /// zeroed first and written last, so that a format that stops early does
-    /// not mount.
+    /// not mount. A released volume is the host's and is refused.
     pub fn format(&mut self, serial: u32) -> Result<(), Error> {
+        if self.state == State::Released {
+            return Err(Error::NotMounted);
+        }
         self.state = State::Unmounted;
         let made = self.make_filesystem(serial);
         if let Err(error) = made {
