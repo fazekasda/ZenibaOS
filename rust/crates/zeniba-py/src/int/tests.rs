@@ -3,11 +3,14 @@
 
 extern crate std;
 
+use std::format;
+use std::string::String;
+
 use std::vec::Vec;
 
 use super::*;
 use crate::heap::Progress;
-use crate::string::{bytes_of, new_bytes};
+use crate::string::{bytes_of, new_bytes, new_str, str_bytes};
 
 const WORDS: usize = 1 << 16;
 
@@ -98,10 +101,10 @@ fn run(heap: &mut Heap<'_>, start: Start, budget: usize, keep: &[Value]) -> Outp
         Start::Job(job) => job,
     };
     loop {
-        let done = job.step(heap, budget).unwrap();
+        let done = job.step(heap, &mut { budget }).unwrap();
         let slots = job.save().unwrap();
         if let Some(output) = done {
-            assert_eq!(job.step(heap, budget), Ok(Some(output)));
+            assert_eq!(job.step(heap, &mut { budget }), Ok(Some(output)));
             return output;
         }
         let mut roots = slots.to_vec();
@@ -567,4 +570,365 @@ fn bytes_in_both_directions() {
     assert_eq!(bytes_of(&heap, out), Ok(&[0x80, 0, 0, 0, 0][..]));
     let zeros = new_bytes(&mut heap, &[0; 40]).unwrap();
     assert_eq!(from_bytes(&mut heap, zeros, false), Ok(int(&mut heap, 0)));
+}
+
+/// Runs a parse as a frame would, with a collection after every step.
+fn run_parse(
+    heap: &mut Heap<'_>,
+    text: Value,
+    base: u32,
+    budget: usize,
+    keep: &[Value],
+) -> Result<Value, Failure> {
+    let mut job = match parse(heap, text, base)? {
+        Begun::Done(value) => return Ok(value),
+        Begun::Job(job) => job,
+    };
+    loop {
+        let done = job.step(heap, &mut { budget })?;
+        let slots = job.save()?;
+        if let Some(value) = done {
+            return Ok(value);
+        }
+        let mut roots = slots.to_vec();
+        roots.push(text);
+        roots.extend_from_slice(keep);
+        collect(heap, &roots);
+        job = Parse::load(&slots)?;
+    }
+}
+
+fn run_to_str(heap: &mut Heap<'_>, value: Value, style: Style, budget: usize) -> String {
+    let out = match to_str(heap, value, style).unwrap() {
+        Begun::Done(out) => out,
+        Begun::Job(mut job) => loop {
+            let done = job.step(heap, &mut { budget }).unwrap();
+            let slots = job.save().unwrap();
+            if let Some(out) = done {
+                assert_eq!(job.step(heap, &mut { budget }), Ok(Some(out)));
+                break out;
+            }
+            let mut roots = slots.to_vec();
+            roots.push(value);
+            collect(heap, &roots);
+            job = ToStr::load(&slots).unwrap();
+        },
+    };
+    String::from_utf8(str_bytes(heap, out).unwrap().to_vec()).unwrap()
+}
+
+fn read(heap: &mut Heap<'_>, text: &str, base: u32) -> Result<i128, IntError> {
+    let text = new_str(heap, text.as_bytes()).unwrap().unwrap();
+    match run_parse(heap, text, base, 1, &[]) {
+        Ok(value) => Ok(model(heap, value)),
+        Err(Failure::Error(error)) => Err(error),
+        Err(Failure::Fault(fault)) => panic!("{fault:?}"),
+    }
+}
+
+/// `digits` with `separator` between groups of `len`, counted from the right.
+fn grouped(digits: &str, len: usize, separator: char) -> String {
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at != 0 && (digits.len() - at).is_multiple_of(len) {
+            out.push(separator);
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn style(base: u8, upper: bool, prefix: bool, group: Option<u8>) -> Style {
+    Style {
+        base,
+        upper,
+        prefix,
+        group,
+        sign: true,
+    }
+}
+
+#[test]
+fn short_numbers_in_both_directions() {
+    let mut words = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut words).unwrap();
+    for n in samples() {
+        collect(&mut heap, &[]);
+        let sign = if n < 0 { "-" } else { "" };
+        let m = n.unsigned_abs();
+        for (base, prefix, digits) in [
+            (2, "0b", format!("{m:b}")),
+            (8, "0o", format!("{m:o}")),
+            (10, "", format!("{m}")),
+            (16, "0x", format!("{m:x}")),
+        ] {
+            // Made again, because reading a long text collects.
+            let value = int(&mut heap, n);
+            let text = run_to_str(&mut heap, value, style(base, false, true, None), 1);
+            assert_eq!(text, format!("{sign}{prefix}{digits}"), "{n}");
+            assert_eq!(read(&mut heap, &text, 0), Ok(n), "{text}");
+            let bare = format!("{sign}{digits}");
+            assert_eq!(read(&mut heap, &bare, u32::from(base)), Ok(n), "{bare}");
+        }
+    }
+    let value = int(&mut heap, -0xabc_def0_1234);
+    let upper = run_to_str(&mut heap, value, style(16, true, true, Some(b'_')), 1);
+    assert_eq!(upper, "-0XABC_DEF0_1234");
+    let commas = run_to_str(&mut heap, value, style(10, false, false, Some(b',')), 1);
+    assert_eq!(commas, format!("-{}", grouped("11806310404660", 3, ',')));
+    let bare = Style {
+        sign: false,
+        ..Style::DECIMAL
+    };
+    assert_eq!(run_to_str(&mut heap, value, bare, 1), "11806310404660");
+    let zero = int(&mut heap, 0);
+    let text = run_to_str(&mut heap, zero, style(16, false, true, Some(b'_')), 1);
+    assert_eq!(text, "0x0");
+}
+
+#[test]
+fn the_forms_that_micropython_reads() {
+    let mut words = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let h = &mut heap;
+    assert_eq!(read(h, "  +0x_1f \t\n", 0), Ok(31));
+    assert_eq!(read(h, "-0O17", 8), Ok(-15));
+    assert_eq!(read(h, "0b1", 16), Ok(0xb1));
+    assert_eq!(read(h, "zZ", 36), Ok(35 * 36 + 35));
+    assert_eq!(read(h, "1_000", 10), Ok(1000));
+    assert_eq!(read(h, "_", 10), Ok(0));
+    assert_eq!(read(h, "00", 0), Ok(0));
+    assert_eq!(read(h, "010", 10), Ok(10));
+    assert_eq!(read(h, "-0", 0), Ok(0));
+    for (text, base, shown) in [
+        ("", 10, 10),
+        ("  ", 0, 10),
+        ("-", 10, 10),
+        ("01", 0, 0),
+        ("0x", 0, 16),
+        ("0x1g", 0, 16),
+        ("12 3", 10, 10),
+        ("+-1", 10, 10),
+        // `_` only in a small number.
+        ("1_000_000_000_000", 10, 10),
+    ] {
+        assert_eq!(
+            read(h, text, base),
+            Err(IntError::Syntax(shown)),
+            "{text:?}"
+        );
+    }
+    assert_eq!(read(h, "1", 1), Err(IntError::Base));
+    assert_eq!(read(h, "1", 37), Err(IntError::Base));
+}
+
+/// Texts that are read and written in steps.
+#[test]
+fn long_numbers_in_both_directions() {
+    let mut words = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let ten = int(&mut heap, 10);
+    let count = int(&mut heap, 400);
+    let start = pow(&mut heap, ten, count).unwrap();
+    let power = one(run(&mut heap, start, usize::MAX, &[]));
+    let digits = format!("1{}", "0".repeat(400));
+    for budget in [1, usize::MAX] {
+        let text = run_to_str(&mut heap, power, Style::DECIMAL, budget);
+        assert_eq!(text, digits);
+        let text = run_to_str(
+            &mut heap,
+            power,
+            style(10, false, false, Some(b',')),
+            budget,
+        );
+        assert_eq!(text, grouped(&digits, 3, ','));
+    }
+    let text = new_str(&mut heap, format!("  -{digits}  ").as_bytes())
+        .unwrap()
+        .unwrap();
+    for budget in [1, usize::MAX] {
+        let value = run_parse(&mut heap, text, 10, budget, &[power]).unwrap();
+        let back = neg(&mut heap, value).unwrap();
+        assert_eq!(eq(&heap, back, power), Ok(true));
+    }
+    // All bits set: 1200 of them are 300 hex, 400 octal and 1200 binary
+    // digits.
+    let ones = big(&mut heap, true, &[u32::MAX; 37]);
+    let count = int(&mut heap, 16);
+    let low = big(&mut heap, false, &[0xffff]);
+    let ones = {
+        let high = shl(&mut heap, ones, count).unwrap();
+        sub(&mut heap, high, low).unwrap()
+    };
+    for (base, symbol, len, group) in [(16, "f", 300, 4), (8, "7", 400, 4), (2, "1", 1200, 4)] {
+        let digits = symbol.repeat(len);
+        let text = run_to_str(&mut heap, ones, style(base, false, false, None), 1);
+        assert_eq!(text, format!("-{digits}"), "{base}");
+        let text = run_to_str(&mut heap, ones, style(base, false, false, Some(b'_')), 1);
+        assert_eq!(text, format!("-{}", grouped(&digits, group, '_')), "{base}");
+        let text = new_str(&mut heap, format!("-{digits}").as_bytes())
+            .unwrap()
+            .unwrap();
+        let value = run_parse(&mut heap, text, u32::from(base), 1, &[ones]).unwrap();
+        assert_eq!(eq(&heap, value, ones), Ok(true), "{base}");
+    }
+}
+
+#[test]
+fn every_base_comes_back() {
+    let mut words = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut words).unwrap();
+    for len in [3, 4, 9, 40] {
+        collect(&mut heap, &[]);
+        let value = random(&mut heap, 7, len, len % 2 == 0);
+        for base in [2, 8, 10, 16] {
+            let text = run_to_str(&mut heap, value, style(base, false, true, None), 1);
+            let text = new_str(&mut heap, text.as_bytes()).unwrap().unwrap();
+            let back = run_parse(&mut heap, text, 0, 1, &[value]).unwrap();
+            assert_eq!(eq(&heap, back, value), Ok(true), "{len} {base}");
+        }
+    }
+}
+
+#[test]
+fn white_space_in_front_and_behind() {
+    let mut words = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let front = format!("{}\t\n", " ".repeat(70));
+    let behind = format!("\r\n{}", " ".repeat(70));
+    let digits = "123456789".repeat(10);
+    let bare = new_str(&mut heap, digits.as_bytes()).unwrap().unwrap();
+    let expected = run_parse(&mut heap, bare, 10, 1, &[]).unwrap();
+    let text = format!("{front}-{digits}{behind}");
+    let text = new_str(&mut heap, text.as_bytes()).unwrap().unwrap();
+    let value = run_parse(&mut heap, text, 10, 1, &[expected]).unwrap();
+    let back = neg(&mut heap, value).unwrap();
+    assert_eq!(eq(&heap, back, expected), Ok(true));
+    let short = format!("{front}42{behind}");
+    assert_eq!(read(&mut heap, &short, 0), Ok(42));
+    let junk = format!("12{behind}x");
+    assert_eq!(read(&mut heap, &junk, 10), Err(IntError::Syntax(10)));
+    let junk = format!("{front}12{behind}x{behind}");
+    assert_eq!(read(&mut heap, &junk, 16), Err(IntError::Syntax(16)));
+    assert_eq!(read(&mut heap, &front, 0), Err(IntError::Syntax(10)));
+}
+
+/// Leaves `left` words free, in one unrooted block that a collection frees. The
+/// free words have to be in one piece, so each scenario has a heap of its own.
+fn fill(heap: &mut Heap<'_>, left: usize) {
+    let free = heap.stats().free as usize;
+    heap.alloc_uninit(free - left).unwrap();
+}
+
+/// 360 digits, which are read in several pieces and are a job to write.
+fn many_digits() -> String {
+    "123456789".repeat(40)
+}
+
+#[test]
+fn a_text_without_room_for_it_is_written_again() {
+    let mut words = std::vec![0; 4096];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let value = random(&mut heap, 8, 40, false);
+    // Room for the copy of the number, but not for the text.
+    fill(&mut heap, 60);
+    assert!(matches!(
+        to_str(&mut heap, value, Style::DECIMAL),
+        Err(Fault::NoSpace)
+    ));
+    collect(&mut heap, &[value]);
+    let text = run_to_str(&mut heap, value, Style::DECIMAL, 1);
+    let source = new_str(&mut heap, text.as_bytes()).unwrap().unwrap();
+    let back = run_parse(&mut heap, source, 10, 1, &[value]).unwrap();
+    assert_eq!(eq(&heap, back, value), Ok(true));
+}
+
+#[test]
+fn a_text_without_room_for_its_number_is_read_again() {
+    let mut words = std::vec![0; 4096];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let digits = many_digits();
+    let source = new_str(&mut heap, digits.as_bytes()).unwrap().unwrap();
+    // Not even the block of the digits.
+    fill(&mut heap, 40);
+    assert!(matches!(
+        parse(&mut heap, source, 10),
+        Err(Failure::Fault(Fault::NoSpace))
+    ));
+    collect(&mut heap, &[source]);
+    let value = run_parse(&mut heap, source, 10, 1, &[]).unwrap();
+    assert_eq!(run_to_str(&mut heap, value, Style::DECIMAL, 1), digits);
+}
+
+#[test]
+fn white_space_takes_no_memory_for_a_number() {
+    let mut words = std::vec![0; 4096];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let blank = new_str(&mut heap, &[b' '; 200]).unwrap().unwrap();
+    let mut seven = [b' '; 200];
+    seven[100] = b'7';
+    let seven = new_str(&mut heap, &seven).unwrap().unwrap();
+    fill(&mut heap, 8);
+    assert!(matches!(
+        parse(&mut heap, blank, 10),
+        Err(Failure::Error(IntError::Syntax(10)))
+    ));
+    assert!(matches!(
+        parse(&mut heap, seven, 10),
+        Ok(Begun::Done(n)) if Some(n) == Value::int(7)
+    ));
+}
+
+#[test]
+fn writing_goes_on_after_an_allocation_that_fails() {
+    let mut words = std::vec![0; 4096];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let value = random(&mut heap, 9, 40, true);
+    let Ok(Begun::Job(mut job)) = to_str(&mut heap, value, Style::DECIMAL) else {
+        panic!("no job");
+    };
+    let mut budget = 1;
+    assert_eq!(job.step(&mut heap, &mut budget), Ok(None));
+    assert_eq!(budget, 0);
+    let slots = job.save().unwrap();
+    // The frame needs memory between two steps and has none.
+    fill(&mut heap, 8);
+    assert_eq!(heap.alloc_uninit(16), Err(Fault::NoSpace));
+    let mut roots = slots.to_vec();
+    roots.push(value);
+    collect(&mut heap, &roots);
+    heap.alloc_uninit(16).unwrap();
+    let mut job = ToStr::load(&slots).unwrap();
+    let out = job.step(&mut heap, &mut { usize::MAX }).unwrap().unwrap();
+    let text = String::from_utf8(str_bytes(&heap, out).unwrap().to_vec()).unwrap();
+    assert_eq!(
+        text,
+        run_to_str(&mut heap, value, Style::DECIMAL, usize::MAX)
+    );
+}
+
+#[test]
+fn reading_goes_on_after_an_allocation_that_fails() {
+    let mut words = std::vec![0; 4096];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let digits = many_digits();
+    let source = new_str(&mut heap, digits.as_bytes()).unwrap().unwrap();
+    let Ok(Begun::Job(mut job)) = parse(&mut heap, source, 10) else {
+        panic!("no job");
+    };
+    let mut budget = 1;
+    assert!(matches!(job.step(&mut heap, &mut budget), Ok(None)));
+    assert_eq!(budget, 0);
+    let slots = job.save().unwrap();
+    fill(&mut heap, 8);
+    assert_eq!(heap.alloc_uninit(16), Err(Fault::NoSpace));
+    let mut roots = slots.to_vec();
+    roots.push(source);
+    collect(&mut heap, &roots);
+    heap.alloc_uninit(16).unwrap();
+    let mut job = Parse::load(&slots).unwrap();
+    let mut budget = usize::MAX;
+    let value = job.step(&mut heap, &mut budget).unwrap().unwrap();
+    assert!(budget < usize::MAX);
+    assert_eq!(run_to_str(&mut heap, value, Style::DECIMAL, 1), digits);
 }

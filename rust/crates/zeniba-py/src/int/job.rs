@@ -145,18 +145,22 @@ impl Job {
         Ok(())
     }
 
-    /// Does about `budget` digit operations, at least a few, and returns the
-    /// result once it is there. It allocates nothing. After it has returned
-    /// the result it returns the same again.
-    pub fn step(&mut self, heap: &mut Heap<'_>, budget: usize) -> Result<Option<Output>, Fault> {
-        let mut budget = budget;
+    /// Does about `budget` digit operations, at least a few, takes what it did
+    /// off `budget`, down to 0, and returns the result once it is there. It
+    /// allocates nothing. After it has returned the result it returns the same
+    /// again.
+    pub fn step(
+        &mut self,
+        heap: &mut Heap<'_>,
+        budget: &mut usize,
+    ) -> Result<Option<Output>, Fault> {
         loop {
             match self.stage {
                 Stage::Done => return self.output().map(Some),
                 Stage::Multiply => {
                     let (a, b) = (Num::of(heap, self.a)?, Num::of(heap, self.b)?);
                     let out = self.block(OUT)?;
-                    if !self.product.step(heap, &a, &b, out, &mut budget)? {
+                    if !self.product.step(heap, &a, &b, out, budget)? {
                         return Ok(None);
                     }
                     let value = finish(heap, out, a.len + b.len, a.neg != b.neg)?;
@@ -167,10 +171,10 @@ impl Job {
                     let u = self.block(DIVIDEND)?;
                     let v = self.block(DIVISOR)?;
                     let q = self.block(QUOTIENT)?;
-                    if !self.division.step(heap, u, v, q, n, &mut budget)? {
+                    if !self.division.step(heap, u, v, q, n, budget)? {
                         return Ok(None);
                     }
-                    budget = budget.saturating_sub(self.division.len);
+                    *budget = budget.saturating_sub(self.division.len);
                     self.signs(heap)?;
                 }
                 Stage::Square | Stage::Times => {
@@ -181,32 +185,32 @@ impl Job {
                         _ => Num::of(heap, self.a)?,
                     };
                     let tmp = self.block(TMP)?;
-                    if !self.product.step(heap, &acc, &factor, tmp, &mut budget)? {
+                    if !self.product.step(heap, &acc, &factor, tmp, budget)? {
                         return Ok(None);
                     }
                     self.multiplied(heap, &acc, &factor)?;
                 }
-                Stage::Load => self.load_dividend(heap, &mut budget)?,
+                Stage::Load => self.load_dividend(heap, budget)?,
                 Stage::Reduce => {
                     let n = Num::of(heap, self.m)?.len;
                     let u = self.block(MOD_DIVIDEND)?;
                     let v = self.block(MOD_DIVISOR)?;
                     let q = self.block(MOD_QUOTIENT)?;
-                    if !self.division.step(heap, u, v, q, n, &mut budget)? {
+                    if !self.division.step(heap, u, v, q, n, budget)? {
                         return Ok(None);
                     }
                     let shift = normalising_shift(heap, &Num::of(heap, self.m)?)?;
                     let (dest, _) = self.reduced_into()?;
                     remainder(heap, u, n, shift, dest)?;
                     let len = trimmed(heap, dest, n)?;
-                    budget = budget.saturating_sub(n);
+                    *budget = budget.saturating_sub(n);
                     self.reduced(heap, len)?;
                 }
             }
             // A change of stage counts too: with a value of 0 it is all that
             // happens, once for every bit of an exponent.
-            budget = budget.saturating_sub(1);
-            if budget == 0 {
+            *budget = budget.saturating_sub(1);
+            if *budget == 0 {
                 return Ok(None);
             }
         }
@@ -243,7 +247,7 @@ impl Job {
         let n = b.len;
         remainder(heap, u, n, normalising_shift(heap, &b)?, r)?;
         let negative = a.neg != b.neg;
-        let q_len = a.len - n + 2;
+        let q_len = a.len.checked_sub(n).ok_or(Fault::Corrupt)? + 2;
         let mut r_len = trimmed(heap, r, n)?;
         if negative && r_len != 0 {
             let digits = heap.raw_mut(q)?;
