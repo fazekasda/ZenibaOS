@@ -44,7 +44,7 @@ fn memory_after_power_on_is_no_record() {
 
 #[test]
 fn a_checked_record_with_unknown_reason_or_long_text_is_refused() {
-    for (at, value) in [(AT_REASON, 0), (AT_REASON, 9), (AT_TEXT_LEN, 81)] {
+    for (at, value) in [(AT_REASON, 0), (AT_REASON, 11), (AT_TEXT_LEN, 81)] {
         let mut bytes = sample().encode();
         bytes[at] = value;
         let sum = checksum(&bytes[..AT_CHECKSUM]);

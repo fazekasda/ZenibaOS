@@ -57,6 +57,10 @@ pub enum Reason {
     StackOverflow = 7,
     /// An exception or interrupt that nothing handles.
     Unexpected = 8,
+    /// A party did not beat in time. The text names the silent ones.
+    Stall = 9,
+    /// The watchdog timer ran out, so nothing could write a record.
+    Watchdog = 10,
 }
 
 impl Reason {
@@ -70,6 +74,8 @@ impl Reason {
             6 => Self::SecureFault,
             7 => Self::StackOverflow,
             8 => Self::Unexpected,
+            9 => Self::Stall,
+            10 => Self::Watchdog,
             _ => return None,
         })
     }

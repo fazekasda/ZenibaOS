@@ -9,10 +9,11 @@ use core::panic::PanicInfo;
 
 use embassy_executor::Spawner;
 use embassy_rp::binary_info::{self, EntryAddr};
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
 use zeniba_board::panel::{self, Panel};
+use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{clock, core1, fault, log, psram};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
@@ -20,10 +21,14 @@ use zeniba_board::{clock, core1, fault, log, psram};
 const PSRAM_EXERCISE: bool = false;
 
 /// A failure to plant for a badge run, or `None`. Each must restart the badge and
-/// show its record in the log of the next start.
+/// show its record in the log of the next start. It comes [`PLANT_AFTER_MS`]
+/// after the start, so that three of them in a row also show a safe start.
 const PLANT: Option<Plant> = None;
 /// Plants it on core 1 instead of core 0.
 const PLANT_ON_CORE1: bool = false;
+const PLANT_AFTER_MS: u64 = 5_000;
+/// How often each party beats: far inside its limit, see [`watchdog`].
+const BEAT_MS: u64 = 250;
 
 /// Rows drawn at a time.
 const STRIP_ROWS: usize = 40;
@@ -48,12 +53,25 @@ static PICOTOOL_ENTRIES: [EntryAddr; 3] = [
 async fn main(spawner: Spawner) {
     // Core 1 does the same before its first task, see `core1::start`.
     fault::init();
+    watchdog::arm();
+    // Before anything that can fail, so that such a failure counts.
+    let start = watchdog::count_start();
     let p = clock::init();
+    // From here the feeder runs. PSRAM, USB, core 1 and the panel together take
+    // well under the first limit of a party.
+    watchdog::watch();
     // Before core 1 starts, see `psram::init`.
     let memory = psram::init(p.QMI_CS1, p.PIN_8, &p.CORE1);
     let crash = fault::take(&p.CORE1);
 
     log::start(spawner, p.USB);
+    if start.failed > 0 {
+        log!("starts that failed before this one: {}", start.failed);
+    }
+    if start.safe {
+        // RS31 and RS40 leave out apps and Wi-Fi then. There are none yet.
+        log!("safe start");
+    }
     if let Some(crash) = crash {
         report(&crash);
     }
@@ -70,7 +88,8 @@ async fn main(spawner: Spawner) {
     };
 
     core1::start(p.CORE1, |spawner| {
-        if let Ok(task) = core1_task(memory) {
+        if let (Ok(alive), Ok(task)) = (core1_alive(), core1_task(memory)) {
+            spawner.spawn(alive);
             spawner.spawn(task);
         }
     });
@@ -100,14 +119,17 @@ async fn main(spawner: Spawner) {
         log!("panel: a strip does not fit");
     }
 
-    if !PLANT_ON_CORE1 && let Some(failure) = PLANT {
-        plant(failure).await;
-    }
-
     let buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
     let mut last = buttons.read();
     loop {
         Timer::after_millis(20).await;
+        watchdog::beat(Party::Shell);
+        if !PLANT_ON_CORE1
+            && let Some(failure) = PLANT
+            && Instant::now().as_millis() >= PLANT_AFTER_MS
+        {
+            plant(failure);
+        }
         let now = buttons.read();
         if now != last {
             log!("buttons: {:06b}", now.bits());
@@ -142,11 +164,21 @@ async fn draw(panel: &mut Panel, strip: &mut [u16]) -> Result<(), panel::BadArea
     Ok(())
 }
 
+/// Core 1's sign of life: it runs as long as the thread executor there does.
+#[embassy_executor::task]
+async fn core1_alive() {
+    loop {
+        watchdog::beat(Party::Core1);
+        Timer::after_millis(BEAT_MS).await;
+    }
+}
+
 #[embassy_executor::task]
 async fn core1_task(memory: Option<&'static mut [u8]>) {
     log!("core 1: started");
     if PLANT_ON_CORE1 && let Some(failure) = PLANT {
-        plant(failure).await;
+        Timer::after_millis(PLANT_AFTER_MS).await;
+        plant(failure);
     }
     if PSRAM_EXERCISE && let Some(memory) = memory {
         log!("psram: {} wrong words", pattern(memory));
@@ -208,11 +240,15 @@ enum Plant {
     WriteRam,
     /// A call into data in SRAM.
     RunData,
+    /// A loop that never gives way: the record names the silent party.
+    Stall,
+    /// The same with interrupts off. On core 0 only the watchdog timer is left,
+    /// and the record says so.
+    StallMasked,
 }
 
-/// Fails on purpose, five seconds in, so that the log can be read before.
-async fn plant(failure: Plant) {
-    Timer::after_secs(5).await;
+/// Fails on purpose.
+fn plant(failure: Plant) {
     log!("planting a failure");
     match failure {
         Plant::Overflow => {
@@ -241,6 +277,15 @@ async fn plant(failure: Plant) {
             // SAFETY: as above.
             let code = unsafe { core::mem::transmute::<usize, extern "C" fn()>(address) };
             code();
+        }
+        Plant::Stall => loop {
+            core::hint::spin_loop();
+        },
+        Plant::StallMasked => {
+            cortex_m::interrupt::disable();
+            loop {
+                core::hint::spin_loop();
+            }
         }
     }
 }
