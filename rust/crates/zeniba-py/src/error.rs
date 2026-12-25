@@ -158,7 +158,7 @@ const UNARY: [UnaryOp; 6] = [
     UnaryOp::Bool,
     UnaryOp::Len,
 ];
-const LOAD: [LoadError; 22] = [
+const LOAD: [LoadError; 21] = [
     LoadError::NotMpy,
     LoadError::Version,
     LoadError::NativeCode,
@@ -169,7 +169,6 @@ const LOAD: [LoadError; 22] = [
     LoadError::NameTooLong,
     LoadError::NotUtf8,
     LoadError::BadConstant,
-    LoadError::LongInteger,
     LoadError::Float,
     LoadError::Complex,
     LoadError::TooDeep,

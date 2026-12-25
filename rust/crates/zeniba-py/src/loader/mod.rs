@@ -19,6 +19,7 @@ mod tests;
 
 use crate::code::{self, ModuleContext};
 use crate::heap::{Heap, Kind};
+use crate::int::{self, Begun, Failure, PARSE_SLOTS, Parse};
 use crate::names::{Names, find_static, mpy_name};
 use crate::opcode::{self, DecodeError};
 use crate::{Fault, Value, dict};
@@ -29,6 +30,8 @@ pub const MAX_DEPTH: usize = 32;
 const MAX_NAME_LEN: usize = 255;
 /// Bytes of a `str` or `bytes` constant that one piece copies.
 const COPY_PIECE: usize = 256;
+/// The work of one piece on a long integer constant, in bytes and digits.
+const INTEGER_PIECE: usize = 1024;
 
 // Kinds of constants, `MP_PERSISTENT_OBJ_*`.
 const OBJ_FUN_TABLE: u8 = 0;
@@ -60,8 +63,6 @@ pub enum LoadError {
     NameTooLong,
     NotUtf8,
     BadConstant,
-    /// Not made yet.
-    LongInteger,
     /// Not made yet.
     Float,
     /// Not made yet.
@@ -135,7 +136,8 @@ enum Field {
     ConstantCount,
     /// Names still to read.
     NamesLeft,
-    /// The `str` or `bytes` constant being copied, else `NULL`.
+    /// The `str` or `bytes` constant being copied, or the state of the integer
+    /// constant being read, else `NULL`.
     Pending,
     Copied,
     /// Bytes of `Pending` that are known to be UTF-8.
@@ -372,8 +374,12 @@ fn name(heap: &mut Heap<'_>, names: &mut Names, loader: Value) -> Result<(), Sto
 
 /// Reads one constant, or a piece of one, or closes a tuple.
 fn constant(heap: &mut Heap<'_>, loader: Value) -> Result<(), Stop> {
-    if !get(heap, loader, Field::Pending)?.is_null() {
-        return copy_piece(heap, loader);
+    let pending = get(heap, loader, Field::Pending)?;
+    if !pending.is_null() {
+        return match heap.kind(pending)? {
+            Kind::Values => integer_piece(heap, loader, pending),
+            _ => copy_piece(heap, loader),
+        };
     }
     if number(heap, loader, Field::Depth)? == 0 {
         set_phase(heap, loader, Phase::Function)?;
@@ -421,7 +427,14 @@ fn constant(heap: &mut Heap<'_>, loader: Value) -> Result<(), Stop> {
         }
         OBJ_INT => {
             let len = reader.uint()? as usize;
-            constants::integer(reader.take(len)?)?
+            let start = reader.at;
+            match constants::small_integer(reader.take(len)?)? {
+                Some(value) => value,
+                None => {
+                    let end = reader.at;
+                    return long_integer(heap, loader, image, start, end);
+                }
+            }
         }
         OBJ_FLOAT => constants::float()?,
         OBJ_COMPLEX => constants::complex()?,
@@ -447,6 +460,65 @@ fn constant(heap: &mut Heap<'_>, loader: Value) -> Result<(), Stop> {
     let position = reader.at;
     deliver(heap, loader, value)?;
     set_number(heap, loader, Field::Position, position as u32)?;
+    Ok(())
+}
+
+/// The errors of `int` as those of a load.
+fn integer_failure(failure: Failure) -> Stop {
+    match failure {
+        Failure::Fault(fault) => Stop::Fault(fault),
+        Failure::Error(_) => Stop::Bad(LoadError::BadConstant),
+    }
+}
+
+/// Makes an integer constant that lies at `start..end` of the image, or
+/// begins to.
+fn long_integer(
+    heap: &mut Heap<'_>,
+    loader: Value,
+    image: Value,
+    start: usize,
+    end: usize,
+) -> Result<(), Stop> {
+    match int::parse_constant(heap, image, start, end).map_err(integer_failure)? {
+        Begun::Done(value) => deliver(heap, loader, value)?,
+        Begun::Job(parse) => {
+            // Both blocks before the loader changes.
+            let state = heap.alloc(Kind::Values, PARSE_SLOTS)?;
+            save_parse(heap, state, &parse)?;
+            set(heap, loader, Field::Pending, state)?;
+        }
+    }
+    set_number(heap, loader, Field::Position, end as u32)?;
+    Ok(())
+}
+
+fn save_parse(heap: &mut Heap<'_>, state: Value, parse: &Parse) -> Result<(), Fault> {
+    let slots = parse.save()?;
+    let mut values = heap.values_mut(state)?;
+    for (at, value) in slots.into_iter().enumerate() {
+        if !values.set(at, value) {
+            return Err(Fault::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+/// Reads a piece of a long integer constant.
+fn integer_piece(heap: &mut Heap<'_>, loader: Value, state: Value) -> Result<(), Stop> {
+    let mut slots = [Value::NULL; PARSE_SLOTS];
+    for (slot, value) in slots.iter_mut().zip(heap.values(state)?.iter()) {
+        *slot = value;
+    }
+    let mut parse = Parse::load(&slots)?;
+    let mut budget = INTEGER_PIECE;
+    let done = parse.step(heap, &mut budget).map_err(integer_failure)?;
+    // The step changed blocks, so its state is kept at once.
+    save_parse(heap, state, &parse)?;
+    if let Some(value) = done {
+        deliver(heap, loader, value)?;
+        set(heap, loader, Field::Pending, Value::NULL)?;
+    }
     Ok(())
 }
 

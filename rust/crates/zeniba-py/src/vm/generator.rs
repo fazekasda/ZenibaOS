@@ -273,12 +273,6 @@ impl Vm<'_> {
             let (class, name) = (names::ITERATOR, names::SEND);
             return Err(self.context().raise(Error::NoAttribute { class, name }));
         }
-        // No jump lies between two items of a built-in iterator, so an outside
-        // exception is taken here too.
-        if !self.interrupted.is_null() {
-            self.take_interrupt()?;
-            return Err(Fault::Raise);
-        }
         match ops::next(&mut self.context(), iterator, 0)? {
             Some((item, _)) => {
                 self.set_operand(0, item)?;

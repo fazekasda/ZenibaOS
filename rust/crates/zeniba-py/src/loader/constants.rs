@@ -3,14 +3,15 @@
 use super::{LoadError, Stop};
 use crate::Value;
 
-/// The longest text of an integer that is read in one piece. A longer one is a
-/// large integer, which RS12 reads in steps.
+/// The longest text of an integer that is read in one piece here. A longer one
+/// is read by `int`, in steps.
 const MAX_INTEGER_TEXT: usize = 32;
 
-/// An integer constant, written in decimal.
-pub(super) fn integer(text: &[u8]) -> Result<Value, Stop> {
+/// An integer constant, written in decimal. `None` for one that `int` reads:
+/// a long text, which it also checks, or a number beyond the small ones.
+pub(super) fn small_integer(text: &[u8]) -> Result<Option<Value>, Stop> {
     if text.len() > MAX_INTEGER_TEXT {
-        return long_integer();
+        return Ok(None);
     }
     let (negative, digits) = match text.split_first() {
         Some((b'-', digits)) => (true, digits),
@@ -29,16 +30,7 @@ pub(super) fn integer(text: &[u8]) -> Result<Value, Stop> {
             number.checked_add(digit)
         }
     });
-    match small.and_then(Value::int) {
-        Some(value) => Ok(value),
-        None => long_integer(),
-    }
-}
-
-/// An integer that does not fit a small one, or whose text is long. RS12 makes
-/// these and checks the digits of the long ones.
-fn long_integer() -> Result<Value, Stop> {
-    Err(LoadError::LongInteger.into())
+    Ok(small.and_then(Value::int))
 }
 
 /// A float constant, written as text. RS12 makes these.
