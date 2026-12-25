@@ -240,8 +240,9 @@ impl<'m> Vm<'m> {
                     self.state = State::Corrupt;
                 }
             }
-            // The next step passes the exception on.
-            Fault::Raise => {}
+            // The next step passes the exception on. It is another step than
+            // one that was repeated, so it may collect again.
+            Fault::Raise => self.collected = false,
             Fault::Corrupt => self.state = State::Corrupt,
         }
     }

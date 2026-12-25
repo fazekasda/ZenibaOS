@@ -6,6 +6,12 @@
 //! the pending jump or return. No instruction reaches them, so what they hold
 //! can be trusted, unlike the operands.
 
+// The handlers, the pending jumps and returns and `END_FINALLY` follow
+// `vm.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/vm.c, MIT.
+// Copyright (c) 2013-2019 Damien P. George
+// Copyright (c) 2014-2015 Paul Sokolovsky
+
 use super::Vm;
 use super::frame::HANDLER_SLOTS;
 use super::step::Flow;
@@ -257,7 +263,7 @@ impl Vm<'_> {
             }
             let at = self.running_finally()?;
             let (data, count) = (self.field(at, DATA)?, self.field(at, COUNT)?);
-            if count.is_null() {
+            if data.is_null() || count.is_null() {
                 return Err(Fault::Corrupt);
             }
             let count = number(count)?;
@@ -331,6 +337,9 @@ impl Vm<'_> {
         let (at, handler) = self.innermost()?;
         self.cut(handler.depth)?;
         self.set_field(at, SAVED, self.raised)?;
+        // A handler that is entered again has nothing pending from before.
+        self.set_field(at, DATA, Value::NULL)?;
+        self.set_field(at, COUNT, Value::NULL)?;
         self.push(self.raised)?;
         let frame = self.frame_mut()?;
         frame.ip = handler.target;

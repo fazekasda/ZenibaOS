@@ -28,7 +28,7 @@ const N_EXC_STACK: usize = 6;
 const ARGS: usize = 7;
 /// `n_def_pos_args` and, from bit 16 on, the scope flags.
 const DEFAULTS: usize = 8;
-const RAW_WORDS: usize = 9;
+pub(crate) const RAW_WORDS: usize = 9;
 // Values of a code block.
 const CONTEXT: usize = 0;
 const CHILDREN: usize = 1;

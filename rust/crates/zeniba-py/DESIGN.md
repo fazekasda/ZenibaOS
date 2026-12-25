@@ -201,7 +201,8 @@ These are on purpose and stay.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
 - A traceback keeps 32 entries. MicroPython keeps as many as it has memory for.
-- Inside the arguments of an exception, a container or another exception is not written out yet: `print` raises `NotImplementedError` there. RS13 adds it with `repr`.
+- Inside the arguments of an exception, a container, another exception, a class or a function is not written out yet: `print` raises `NotImplementedError` there, also for an only argument, as in `print(ValueError(ValueError))`. A part of the line can have been written by then. RS13 adds it with `repr`.
+- All `MemoryError`s are one object, the one that is made at the start.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 
 ## Exceptions

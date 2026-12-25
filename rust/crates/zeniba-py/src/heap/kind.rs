@@ -15,6 +15,8 @@ pub(super) enum Layout {
 }
 
 // Later tasks add their kinds here and nowhere else.
+// A `prefix` is the constant of the module that owns the layout, so that the
+// two cannot differ.
 macro_rules! kinds {
     ($($(#[$doc:meta])* $name:ident = $code:literal => $layout:expr,)*) => {
         /// The kind of a block, 7 bits of its header.
@@ -55,16 +57,16 @@ kinds! {
     Bytes = 6 => Layout::Bytes,
     BigInt = 7 => Layout::Raw,
     /// Raw word: the length. Value: the block of items.
-    List = 8 => Layout::Values { prefix: 1 },
+    List = 8 => Layout::Values { prefix: crate::list::RAW_WORDS as u32 },
     Tuple = 9 => Layout::Values { prefix: 0 },
     /// Raw words: see `dict`. Values: the blocks of the table.
-    Dict = 10 => Layout::Values { prefix: 6 },
+    Dict = 10 => Layout::Values { prefix: crate::dict::RAW_WORDS as u32 },
     /// A system object. The host hears of its death.
     Handle = 11 => Layout::Raw,
     /// A `Values` or `Tuple` block that is still being written.
     Filling = 12 => Layout::Filling,
     /// A function of a module: see `code`.
-    Code = 13 => Layout::Values { prefix: 9 },
+    Code = 13 => Layout::Values { prefix: crate::code::RAW_WORDS as u32 },
     /// What all functions of a module share: see `code`.
     ModuleContext = 14 => Layout::Values { prefix: 0 },
     /// Value: the dictionary of its keys.
@@ -81,5 +83,7 @@ kinds! {
     /// Values: a function and the values that it closes over.
     Closure = 20 => Layout::Values { prefix: 0 },
     /// Raw words and values: see `exception`.
-    Exception = 21 => Layout::Values { prefix: 4 },
+    Exception = 21 => Layout::Values {
+        prefix: crate::exception::RAW_WORDS as u32,
+    },
 }

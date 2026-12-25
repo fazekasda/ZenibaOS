@@ -11,6 +11,11 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
+// The match of `except` follows `mp_binary_op`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/runtime.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2018 Paul Sokolovsky
+
 pub(crate) mod text;
 pub(crate) mod trace;
 
@@ -35,7 +40,7 @@ const CODE: usize = 0;
 const A: usize = 1;
 const B: usize = 2;
 const TRACE_LEN: usize = 3;
-const RAW_WORDS: usize = 4;
+pub(crate) const RAW_WORDS: usize = 4;
 
 /// The most bases between a class and `BaseException`.
 const MAX_BASES: usize = 16;
@@ -254,36 +259,37 @@ fn set_attribute(
     Ok(Reply::Value(Value::NONE))
 }
 
-/// `except classes:` for this value, as `mp_binary_op` of `py/runtime.c`.
-/// `None` if `classes` is not a class of exceptions or a tuple of them.
+/// `except classes:` for this value, as `mp_binary_op` of `py/runtime.c`. The
+/// inner error is what is no class of exceptions: `classes` itself, or the item
+/// of the tuple.
 pub(crate) fn matches(
     cx: &mut Context<'_, '_>,
     value: Value,
     classes: Value,
-) -> Result<Option<bool>, Fault> {
+) -> Result<Result<bool, Value>, Fault> {
     let class = match is_instance(cx.heap, value)? {
         true => class_of(cx.heap, value)?,
         false => value,
     };
     if is_exception_type(classes) {
-        return Ok(Some(is_subclass(class, classes)));
+        return Ok(Ok(is_subclass(class, classes)));
     }
     let count = match classes {
         Value::EMPTY_TUPLE => 0,
         _ if classes.is_reference() && cx.heap.kind(classes)? == Kind::Tuple => {
             cx.heap.values(classes)?.len()
         }
-        _ => return Ok(None),
+        _ => return Ok(Err(classes)),
     };
     for at in 0..count {
         let of = cx.heap.values(classes)?.get(at).ok_or(Fault::Corrupt)?;
         if !is_exception_type(of) {
-            return Ok(None);
+            return Ok(Err(of));
         }
         cx.charge(1);
         if is_subclass(class, of) {
-            return Ok(Some(true));
+            return Ok(Ok(true));
         }
     }
-    Ok(Some(false))
+    Ok(Ok(false))
 }

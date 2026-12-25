@@ -4,6 +4,11 @@
 //! far it is, and a call from them puts its value on the operand stack and
 //! leaves the instruction offset where it is.
 
+// The operand layouts and the cases of the two instructions follow `vm.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/vm.c, MIT.
+// Copyright (c) 2013-2019 Damien P. George
+// Copyright (c) 2014-2015 Paul Sokolovsky
+
 use super::Vm;
 use super::call::{After, Site};
 use super::step::Flow;

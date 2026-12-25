@@ -30,7 +30,7 @@ const PHASE: usize = 3;
 /// How far the phase has got, and the entries that a rebuild has moved.
 const CURSOR: usize = 4;
 const COPIED: usize = 5;
-const RAW_WORDS: usize = 6;
+pub(crate) const RAW_WORDS: usize = 6;
 
 // Values of the dictionary block. The last two exist during a rebuild.
 const ENTRIES: usize = 0;
