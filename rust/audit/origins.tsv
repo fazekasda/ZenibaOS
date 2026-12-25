@@ -61,3 +61,4 @@ vendor/littlefs-rust-core/src/macros.rs	https://github.com/light-player/littlefs
 vendor/littlefs-rust-core/src/tag.rs	https://github.com/light-player/littlefs-rust/blob/732d038b684803edb713a0f87d00b6878674276a/littlefs-rust-core/src/tag.rs	732d038b684803edb713a0f87d00b6878674276a	BSD-3-Clause
 vendor/littlefs-rust-core/src/types.rs	https://github.com/light-player/littlefs-rust/blob/732d038b684803edb713a0f87d00b6878674276a/littlefs-rust-core/src/types.rs	732d038b684803edb713a0f87d00b6878674276a	BSD-3-Clause
 vendor/littlefs-rust-core/src/util.rs	https://github.com/light-player/littlefs-rust/blob/732d038b684803edb713a0f87d00b6878674276a/littlefs-rust-core/src/util.rs	732d038b684803edb713a0f87d00b6878674276a	BSD-3-Clause
+crates/zeniba-py/src/vm/call.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

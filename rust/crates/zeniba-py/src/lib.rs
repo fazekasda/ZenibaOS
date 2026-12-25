@@ -5,15 +5,19 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod builtins;
 pub mod code;
 pub mod dict;
 mod error;
 mod fault;
 pub mod heap;
 mod host;
+pub mod list;
 pub mod loader;
 pub mod names;
+pub mod object;
 pub mod opcode;
+pub mod ops;
 pub mod string;
 mod value;
 pub mod vm;
@@ -21,5 +25,6 @@ pub mod vm;
 pub use error::{Error, Later};
 pub use fault::Fault;
 pub use host::{Context, Host};
+pub use ops::{BinaryOp, Item, Reply, UnaryOp};
 pub use value::{Class, Constant, Value};
 pub use vm::{Frame, Status, Vm};

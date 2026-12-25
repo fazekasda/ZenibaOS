@@ -4,6 +4,12 @@
 //! instruction after the other and collects garbage, each in small pieces that
 //! cost fuel. Between two calls all state is in the `Vm` and its memory.
 
+mod call;
+#[cfg(test)]
+mod call_tests;
+mod data;
+#[cfg(test)]
+mod data_tests;
 mod frame;
 mod names;
 mod step;
@@ -278,8 +284,8 @@ impl<'m> Vm<'m> {
                 self.heap.mark_root(value)?;
             }
         }
-        let error = self.error.map_or(Value::NULL, Error::value);
-        for value in [self.loader, self.module, self.globals, error] {
+        let [first, second] = self.error.map_or([Value::NULL; 2], Error::values);
+        for value in [self.loader, self.module, self.globals, first, second] {
             self.heap.mark_root(value)?;
         }
         Ok(())

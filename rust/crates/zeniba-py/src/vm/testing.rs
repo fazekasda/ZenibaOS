@@ -13,6 +13,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::opcode;
+use crate::ops::{BinaryOp, UnaryOp};
 use crate::string::str_bytes;
 
 /// Bytecode with jumps to labels. Each jump offset takes one byte.
@@ -78,6 +79,14 @@ impl Asm {
 
     pub(super) fn store(self, n: u8) -> Self {
         self.op(opcode::STORE_FAST_MULTI + n)
+    }
+
+    pub(super) fn binary(self, operator: BinaryOp) -> Self {
+        self.op(opcode::BINARY_OP_MULTI + operator as u8)
+    }
+
+    pub(super) fn unary(self, operator: UnaryOp) -> Self {
+        self.op(opcode::UNARY_OP_MULTI + operator as u8)
     }
 
     pub(super) fn label(mut self, label: u32) -> Self {

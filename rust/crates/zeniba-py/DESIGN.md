@@ -39,6 +39,10 @@ A large block is not zeroed or copied in one piece. A raw block (`alloc_uninit`)
 
 Safe code cannot borrow two payloads at once, so the heap itself copies values or bytes between blocks, or within one.
 
+**One exception: a list that grows.** `list.append` zeroes a block twice as large and copies the items in one step, three words of work for each item, which are charged as fuel. In the largest arena, 8 MB, a list grows to at most 2^20 items. Its last growth writes 1.5 million words. Slicing this can come later.
+
+**Known gap: unpacking.** `a, *b = sequence` copies the rest into a new list in one step, and `UNPACK_SEQUENCE` pushes its items in one step. The work is charged as fuel. A very large list makes that step long.
+
 ## Allocation never collects
 
 This is the most important rule. `alloc` either returns a block or fails with `Fault::NoSpace`. It never starts a collection, so Rust code may hold `Value`s in local variables without registering them.
@@ -146,6 +150,14 @@ A popped or finished slot is set to `NULL`, so the collector can take the whole 
 
 The depth of calls ends at the size of the frame table or of the value stack, whichever is reached first. Both raise `RuntimeError("maximum recursion depth exceeded")`.
 
+## Calls
+
+A function is a block with its code block, the tuple of positional defaults and the dictionary of keyword defaults. A closure is a block with a function and the values it closes over, which the call puts in front of the other arguments.
+
+A call of a function first lays out its arguments on the value stack, above the region of the new frame: positional ones with the `*` arguments taken apart, then pairs of name and value with the `**` arguments taken apart. From there they go into the locals by the rules of `mp_setup_code_state`. The operands of the caller stay until nothing can fail, so the instruction can run again.
+
+A built-in function gets its arguments from the same place and pushes its result at once. The built-in names are a table that `LOAD_NAME` and `LOAD_GLOBAL` read after the globals.
+
 ## One step
 
 An instruction and a step of a native frame have the same form. They get an optional **resume** value: nothing the first time, then the outcome of the call or wait they asked for. They end in one of these ways:
@@ -178,12 +190,25 @@ Vm::raise(exception)
 
 `run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
 
+## Differences from MicroPython
+
+These are on purpose and stay.
+
+- A call whose arguments do not fit the value stack, such as one with a very large `*args`, raises the recursion error. MicroPython puts the arguments in the heap.
+- A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
+
 ## Errors that are not exceptions yet
 
 Until part c of RS11, `Raise` keeps a Rust enum with data (`Error`) and the program ends with `Status::Failed`. An operation that a later task adds ends with `Error::NotImplemented`, which names the task. Part c turns both into exception objects.
 
 ## Built-in types and functions
 
-They are `static` tables: a type has its name, its base type, a table of methods and attributes, and optional functions for operators, item access, iteration, printing, hashing. A static object is an immediate value with an index into these tables, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made.
+They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and base types come with the exceptions.
+
+`ops.rs` is the one place that decides what an operation on a type does. It finds the type of the operand and calls the type's function, which answers with a value, "call me again" or "not mine". An operation that a later task adds to a type answers `Error::NotImplemented` and not a `TypeError`, so that nobody takes it for Python's behaviour. A function that will have to call Python (classes, RS13) gets a fault of its own, which the loop handles like `NoSpace`: it makes the call and runs the instruction again with the outcome. So the signatures stay.
+
+The slots are all there now: operators, items, iteration, attributes to read, to store and to delete, printing, hashing and construction. `ops::callee` says what a call of a value reaches, so a new kind of callable does not change the VM. A method that MicroPython has and that is not written yet is listed in its type, and answers `NotImplemented`. A method taken from its type checks its first argument as MicroPython does.
+
+An iterator is a container and a position. A `for` loop keeps them in its four slots as 0, the container, the position and `NULL`. `GET_ITER` makes an iterator object of the two, which keeps its own position.
 
 A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.
