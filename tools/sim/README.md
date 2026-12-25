@@ -356,7 +356,7 @@ What it does not cover:
 
 What differs between the two images in the emulator (task E19a, 25 December
 2026). Both ran the smoke check's first four runs, the workflow check and the
-CI part of the power cuts, from one commit, and their console logs were compared
+CI part of the power cuts, from one commit before task E18, and their console logs were compared
 line by line.
 
 | | V1 candidate | Native image |
