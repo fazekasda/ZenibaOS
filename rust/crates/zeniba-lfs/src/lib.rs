@@ -37,8 +37,10 @@ pub const NAME_BYTES: u32 = 255;
 /// V1's limits, which littlefs stores in the superblock.
 const FILE_MAX: u32 = i32::MAX as u32;
 const ATTRIBUTE_MAX: u32 = 1022;
-/// A directory never holds more entries. A listing that goes on is a loop.
-const ENTRIES_MAX: u32 = 4096;
+/// More entries than one folder of an intact volume holds: an entry takes at
+/// least 9 bytes, so the 127 pairs of 254 blocks hold fewer than 58,000. A
+/// listing that goes on is a loop.
+const ENTRIES_MAX: u32 = 1 << 16;
 
 /// The device failed. littlefs stops the operation and reports [`Error::Io`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +114,7 @@ pub struct Entry {
 #[repr(C, align(4))]
 struct Aligned<const N: usize>([u8; N]);
 
-/// The caches and state of one mounted volume, about 5 KB. It lies in a static
+/// The caches and state of one mounted volume, about 3.3 KB. It lies in a static
 /// and is lent to a [`Volume`].
 pub struct Memory {
     // Cells, because littlefs keeps pointers to them between two calls.

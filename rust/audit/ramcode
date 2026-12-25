@@ -28,6 +28,10 @@ llvm-objdump --disassemble --no-show-raw-insn "$elf" >"$code"
 gawk -v roots="$roots" -v strict="$strict" '
 function fail(text) { print "audit/ramcode: " text > "/dev/stderr"; bad = 1 }
 function hex(text) { return strtonum(text) }
+# Whether `op` is one of `base`, with or without a condition as in an IT block.
+function is(op, base) { return op ~ ("^(" base ")(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$") }
+# The registers that a call may change.
+function clobber() { delete known["r0"]; delete known["r1"]; delete known["r2"]; delete known["r3"]; delete known["r12"] }
 # XIP and PSRAM with all their aliases.
 function unreadable(value) { return value >= 268435456 && value < 536870912 }
 function in_sram(value) { return value >= 536870912 && value < 537403392 }
@@ -116,36 +120,41 @@ END {
       sub(/\.w$|\.n$/, "", op)
       if (op == ".word" || op == ".long") {
         constant(from, at, hex(first))
-      } else if (op ~ /^(b|bl|blx|b(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al))$/ && first ~ /^0x/) {
+      } else if (is(op, "b|bl|blx") && first ~ /^0x/) {
         branch(from, at, hex(first))
-        if (op ~ /^bl/) { delete known["r0"]; delete known["r1"]; delete known["r2"]; delete known["r3"]; delete known["r12"] }
+        if (is(op, "bl|blx")) clobber()
       } else if (op == "cbz" || op == "cbnz") {
         branch(from, at, hex(operand[2]))
-      } else if (op ~ /^(bx|blx|bxns|blxns)$/ && first != "lr") {
+      } else if (is(op, "bx|bxns") && first == "lr") {
+        # A return. blx lr is a call.
+        continue
+      } else if (is(op, "bx|blx|bxns|blxns")) {
         register = first == "ip" ? "r12" : first
         if (register in known) branch(from, at, and(known[register], compl(1)))
         else if (!allowed(name[from], "indirect", 0))
           fail(sprintf("%s at %x branches through %s", name[from], at, first))
-        delete known["r0"]; delete known["r1"]; delete known["r2"]; delete known["r3"]; delete known["r12"]
+        clobber()
       } else if (first == "pc" && op !~ /^(cmp|cmn|tst|str)/) {
         if (!allowed(name[from], "indirect", 0)) fail(sprintf("%s at %x writes pc", name[from], at))
       } else if (op ~ /^(str|cmp|cmn|tst|teq|push|stm|cps|dsb|isb|dmb|wfe|wfi|sev|nop|it)/) {
         continue
-      } else if (op == "pop" || op ~ /^ldm/) {
+      } else if (is(op, "pop") || op ~ /^ldm/) {
         delete known
       } else {
         register = first == "ip" ? "r12" : first
         value = operand[2]
         sub(/^#/, "", value)
-        if (op == "movw" || ((op == "mov" || op == "movs") && operand[2] ~ /^#/)) {
+        if (is(op, "movw") || (is(op, "mov|movs") && operand[2] ~ /^#/)) {
           known[register] = hex(value)
           constant(from, at, known[register])
-        } else if (op == "movt") {
+        } else if (is(op, "movt")) {
           known[register] = and(register in known ? known[register] : 0, 65535) + hex(value) * 65536
           constant(from, at, known[register])
         } else {
           delete known[register]
         }
+        # After a conditional move the register holds the old value or the new.
+        if (is(op, "movw|movt|mov|movs") && !(op ~ /^(movw|movt|mov|movs)$/)) delete known[register]
       }
     }
   }

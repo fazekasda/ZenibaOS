@@ -23,6 +23,8 @@ pub struct PartDevice<F> {
     flash: F,
     part: Part,
     last_error: Option<Error>,
+    /// Bytes read since the last beat.
+    unbeaten: usize,
 }
 
 impl<F: Flash> PartDevice<F> {
@@ -31,6 +33,7 @@ impl<F: Flash> PartDevice<F> {
             flash,
             part,
             last_error: None,
+            unbeaten: 0,
         }
     }
 
@@ -57,6 +60,16 @@ impl<F: Flash> PartDevice<F> {
         inside.then(|| block * SECTOR + offset).ok_or(Error::Range)
     }
 
+    /// A long walk that only reads must not count as a stall. 64 KB read in a
+    /// few milliseconds, far inside what the watchdog allows.
+    fn count(&mut self, len: usize) {
+        self.unbeaten = self.unbeaten.saturating_add(len);
+        if self.unbeaten >= 16 * SECTOR as usize {
+            self.unbeaten = 0;
+            self.flash.beat();
+        }
+    }
+
     fn note(&mut self, result: Result<(), Error>) -> Result<(), Error> {
         if let Err(error) = result {
             self.last_error = Some(error);
@@ -70,6 +83,7 @@ impl<F: Flash> PartDevice<F> {
             if out.is_empty() {
                 Ok(())
             } else {
+                self.count(out.len());
                 self.flash.read(self.part, at, out)
             }
         });

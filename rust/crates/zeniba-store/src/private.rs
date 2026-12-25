@@ -27,8 +27,9 @@ pub enum Failure {
     Volume(Error),
     /// It does not mount, and reading it failed.
     Read(flash::Error),
-    /// The erased partition could not be formatted. It may now be partly
-    /// written, so no later start formats it again.
+    /// The erased partition could not be formatted. If it is now partly
+    /// written, no later start formats it again. If the flash service refused
+    /// the change, nothing was written and the next start tries again.
     Format(Error),
     /// The new filesystem does not mount.
     New(Error),
@@ -182,8 +183,9 @@ impl<'m, F: Flash> Private<'m, F> {
         self.volume.read(path.get()?, offset, out)
     }
 
-    /// Replaces or makes a file. A power cut leaves the old content or the new
-    /// one; a new file can be left empty.
+    /// Replaces or makes a file. A power cut or a failure, such as
+    /// [`Error::NoSpace`], leaves the old content or the new one. A new file can
+    /// be left empty by either.
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let path = Path::below(path)?;
         self.make_root()?;
@@ -202,8 +204,15 @@ impl<'m, F: Flash> Private<'m, F> {
         self.volume.remove(path.get()?)
     }
 
-    /// Renames in one step, over a file or an empty folder of the new name.
+    /// Renames in one step, over a file or an empty folder of the new name. A
+    /// folder cannot move into itself: littlefs would lose it with all in it.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        if to
+            .strip_prefix(from)
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(Error::Invalid);
+        }
         let from = Path::below(from)?;
         let to = Path::below(to)?;
         self.volume.rename(from.get()?, to.get()?)
