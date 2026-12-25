@@ -554,7 +554,7 @@ Limits:
   [USB host socket](#usb-host-socket).
 
 `tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the scripts
-`usbipcheck.py` and `diskcheck.py`) is a NixOS virtual machine test of the
+`usbipcheck.py`, `diskcheck.py` and `hostcheck.py`) is a NixOS virtual machine test of the
 above: the serial port, the drive without a medium, disk mode, eject, and
 detach and attach again. It needs KVM. Its output is a text report. The check
 ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
@@ -603,7 +603,46 @@ What it does not cover:
 - Disk mode is asked for over the serial port, not with the launcher's row.
 - After RESET only the title of the screen is compared. What the launcher
   shows for the half-copied app is not checked.
-- Double-tap RESET, host format and unusual file names are not tried.
+- Double-tap RESET is not tried.
+
+### Host format, file names and broken Wi-Fi files
+
+After the disk mode test the check does the disk steps H8.3, H8.4 and H8.6 of
+the [hardware plan](../../docs/v1-hardware-validation.md) (task E13a,
+`hostcheck.py`):
+
+- **Host format.** The boot selection `clock` is saved. The guest runs
+  `mkfs.fat -S 4096` on the drive and ejects it. The launcher shows no package
+  and says that `clock` is missing. That boot made `apps` and `assets`, the
+  badge reads `clock` back, and the private partition of the flash file is byte
+  for byte as before the format.
+- **File names.** The guest writes `Café` (a copy of the clock), `CLOCK` and
+  the test app to the empty drive, with the mount options of a desktop. The
+  saved selection starts `CLOCK`. The launcher lists `Caf?` with `!`, and A
+  says to rename the folder. The test app starts. Files lists `CLOCK` and
+  `Caf?` and refuses to open the latter. The badge's own listing holds the
+  names in code page 437, and its SHA-256 of each file matches. Linux then
+  finds every file unchanged under the name that it wrote.
+- **Malformed `wifi.json`.** Two files: one that is not JSON, and one with a
+  `password` field where `key` belongs. For each, the clock, the launcher,
+  Settings, the Wi-Fi page and Files open, and the page says "Saved file
+  malformed" with the reason. After a RESET the badge prints the reason and not
+  the key, and Linux finds every file unchanged.
+
+The screens are drawn by our own shell (`host_screens.py`). `host_walks.py`
+holds the button presses for both sides.
+
+What it does not cover:
+
+- The guest is Linux with `mkfs.fat`, `cp` and `mount`. A desktop's format tool
+  may write a partition table, another sector or cluster size or a label, and
+  a file manager adds files of its own. macOS and Windows are not tried.
+- The line that names the broken file comes from a soft restart of the badge's
+  Python at its prompt, after the RESET. The lines of a boot after a reset are
+  lost, because nothing has the serial port open then.
+- A format or a copy that is cut off, and a drive that is not ejected, are not
+  tried here.
+- Real cable and flash timing, and the radio. No network is joined.
 
 ## Refresh a patch
 
