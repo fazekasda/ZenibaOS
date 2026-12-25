@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Cuts the power during flash writes of the emulated badge (emulator task
+E14). See README.md, "Power cuts".
+
+A recording run writes every flash erase and program to a log (rp2350sim
+-flash-log). The log is split into units, a 4 KiB sector erase or a 256-byte
+page program. A cut is a number N and a state of unit N; the units before N
+are complete and the ones after it never happen:
+
+  not-begun  the flash as after unit N-1
+  half       the first half of the sector erased, or of the page programmed
+  torn       every bit that unit N changes has its old or its new value,
+             chosen by a generator with a fixed seed
+
+The script writes that flash file and boots the unmodified image from it in a
+new emulator, so the cut badge starts cold.
+
+Scenarios: first (the first format of the private partition), select (a
+selection save), erase (a selection save that erases a sector), wifi (a save
+of wifi.json on the public volume). All units of the first three are cut, and
+the erases of the wifi save; --all-programs cuts all its units.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+
+import mkflash
+import smoke
+
+SECTOR, PAGE = 4096, 256
+MAGIC = b"FLASHOP1"
+STATES = ("not-begun", "half", "torn")
+SEED = 14
+SCENARIOS = ("first", "select", "erase", "wifi")
+OLD, NEW, THIRD = "old-worker", "new-worker", "third-worker"
+NET_OLD, NET_NEW = "old-net", "old-net,new-net"
+# Files beside wifi.json that a cut of its save must not be able to hide from
+# the report: in the root directory and in an app folder.
+FILES = ("/system/notes.txt", "/system/todo.txt", "/system/apps/keep/a.txt", "/system/apps/keep/b.txt",
+         "/system/apps/keep/c.txt", "/system/apps/keep/d.txt")
+
+
+class Failed(Exception):
+    pass
+
+
+# ---- the log and the cut ----
+
+def read_log(path):
+    """The operations of a flash op log: (erase, offset, length, data)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != MAGIC:
+        raise Failed("%s: not a flash op log" % path)
+    ops, at = [], 8
+    while at < len(data):
+        kind = data[at:at + 1]
+        offset = int.from_bytes(data[at + 1:at + 5], "little")
+        count = int.from_bytes(data[at + 5:at + 9], "little")
+        at += 9
+        body = None
+        if kind == b"P":
+            body = data[at:at + count]
+            at += count
+        if kind not in (b"E", b"P") or at > len(data):
+            raise Failed("%s: truncated or damaged at byte %d" % (path, at))
+        ops.append((kind == b"E", offset, count, body))
+    return ops
+
+
+def units(ops):
+    """The operations as sector erases and page programs, in address order."""
+    out = []
+    for erase, offset, count, data in ops:
+        size = SECTOR if erase else PAGE
+        if offset % size or count % size or not count:
+            raise Failed("operation at 0x%x of %d bytes is not made of whole units" % (offset, count))
+        for i in range(0, count, size):
+            out.append((erase, offset + i, size, None if erase else data[i:i + size]))
+    return out
+
+
+def after(old, unit):
+    """What the unit makes of the bytes old: a program only clears bits."""
+    erase, _, size, data = unit
+    if erase:
+        return b"\xff" * size
+    return (int.from_bytes(old, "little") & int.from_bytes(data, "little")).to_bytes(size, "little")
+
+
+def apply(image, unit, state="done", n=0):
+    _, offset, size, _ = unit
+    old = bytes(image[offset:offset + size])
+    new = after(old, unit)
+    if state == "not-begun":
+        return
+    if state == "half":
+        new = new[:size // 2] + old[size // 2:]
+    elif state == "torn":
+        a, b = int.from_bytes(old, "little"), int.from_bytes(new, "little")
+        keep = random.Random("%d:%d" % (SEED, n)).getrandbits(8 * size)
+        new = (a ^ ((a ^ b) & keep)).to_bytes(size, "little")
+    image[offset:offset + size] = new
+
+
+def cut_image(start, todo, n, state):
+    """The flash after a cut at unit n, counted from 1."""
+    image = bytearray(start)
+    for unit in todo[:n - 1]:
+        apply(image, unit)
+    apply(image, todo[n - 1], state, n)
+    return bytes(image)
+
+
+# ---- the emulator ----
+
+# The launcher and recovery both come after this line; then the screen is drawn.
+BOOTED = "ZenibaOS: clock "
+
+
+def wait(text, timeout="20s"):
+    return {"wait_console": {"text": text, "timeout": timeout}}
+
+
+def pause(duration):
+    return {"wait": duration}
+
+
+def repl(lines):
+    """Stops the shell with Ctrl-C and runs the lines, each after the last one
+    ended. The markers are spelled so that the echo does not match."""
+    steps = [{"console": "\x03"}, wait(">>> ")]
+    for i, line in enumerate(lines):
+        mark = "%d-%d" % (len(steps), i)
+        steps += [{"console": "%s; print('ok'+'%s.')\r" % (line, mark)}, wait("ok%s." % mark, "60s")]
+    return steps
+
+
+IMPORTS = ("import zeniba_storage as t, zeniba_settings as s, zeniba_volumes as v, zeniba_wifi as w",
+           "import zeniba_recovery as rc, os, hashlib, binascii, machine")
+HELPERS = (
+    "exec(\"def h(p):\\n try: return binascii.hexlify(hashlib.sha256(open(p,'rb').read()).digest()[:8])\\n"
+    " except Exception: return 'ERR'\")",
+    "exec(\"def tree(p):\\n try:\\n  for e in os.ilistdir(p):\\n   q=p+'/'+e[0]\\n"
+    "   if e[1]&0x4000: tree(q)\\n   else: print('R file',q,h(q))\\n except Exception: print('R lost',p)\")",
+)
+STATE = ("print('R private',t.private_state()[0])", "print('R public',v.public_state()[0])",
+         "r=s.load(); print('R sel',r['worker'],r['source'])")
+WIFI = ("x=w.load(); print('R wifi',x['state'],x['source'],','.join(n['ssid'] for n in x['networks']))",
+        "tree('/system')")
+
+
+class Sim:
+    def __init__(self, a, keep):
+        self.a, self.keep = a, keep
+
+    def run(self, folder, flash, steps, log=False, shots=()):
+        """Boots the file flash in folder. Returns (exit code, console, ops)."""
+        board = os.path.join(folder, "board.yaml")
+        oplog = os.path.join(folder, "flash.log")
+        for path in [board, oplog] + list(shots):
+            if os.path.lexists(path):
+                os.remove(path)
+        steps = steps + [{"console": "print('smoke-'+'done')\r"}]
+        with open(self.a.board) as f:
+            text = f.read().rstrip("\n")
+        with open(board, "x") as f:
+            f.write("%s\n    scenarios: %s\n" % (text, json.dumps([{"name": "cut", "steps": steps}])))
+        command = smoke.sandbox(self.a.sandbox, self.keep) + [
+            self.a.emulator, "-boards", board, "-board", "tufty", "-flash", flash, "-scenario", "cut",
+            "-seconds", "40", "-expect", smoke.DONE, "-stop-on-expect", "-wall-timeout", "600s",
+            "-log-format", "text"] + (["-flash-log", oplog] if log else [])
+        p = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        ops = read_log(oplog) if log and smoke.regular(oplog) else None
+        return p.returncode, p.stdout.decode(errors="replace").replace("\r", ""), ops
+
+    def record(self, name, start, lines, keep_log=True):
+        """A run that may write. Returns (units, flash at the end, console),
+        and proves that the whole log replays to that flash."""
+        folder = os.path.join(self.keep, name)
+        os.makedirs(folder, exist_ok=True)
+        flash = os.path.join(folder, "flash.bin")
+        with open(flash, "wb") as f:
+            f.write(start)
+        code, console, ops = self.run(folder, flash, [wait("launcher: ")] + repl(IMPORTS + lines), log=keep_log)
+        if code or ops is None:
+            raise Failed("recording run %s: exit code %d\n%s" % (name, code, smoke.tail(console)))
+        with open(flash, "rb") as f:
+            end = f.read()
+        if self.a.fault == "drop-op" and ops:
+            del ops[len(ops) // 2]
+        todo = units(ops)
+        image = bytearray(start)
+        for unit in todo:
+            apply(image, unit)
+        if bytes(image) != end:
+            raise Failed("%s: the log of %d units does not replay to the flash file of the run" % (name, len(todo)))
+        shutil.rmtree(folder)
+        return todo, end, console
+
+
+def outside(todo, layout, name):
+    """The first unit that does not lie in the partition, or None."""
+    first = layout["ZF_%s_OFFSET" % name]
+    end = first + layout["ZF_%s_BYTES" % name]
+    return next((u for u in todo if not first <= u[1] <= end - u[2]), None)
+
+
+def rows(console):
+    """The probe's lines: {key: [words]}, the files as {path: hash}."""
+    found, files = {}, {}
+    for line in console.splitlines():
+        words = line.split()
+        if len(words) < 2 or words[0] != "R":
+            continue
+        if words[1] == "file" and len(words) == 4:
+            files[words[2]] = words[3]
+        elif words[1] == "lost":
+            found.setdefault("lost", []).extend(words[2:])
+        else:
+            found[words[1]] = words[2:]
+    found["files"] = files
+    return found
+
+
+# ---- one cut ----
+
+SAVE_AGAIN = ("s.save(None,'%s')" % THIRD,)
+AFTER_RESET = ("r=s.load(); print('R again',r['worker'],r['source'])",)
+
+
+def boot_cut(sim, name, flash_bytes):
+    """Boots a cut image: the screen it reaches, whether a button changes it,
+    and what the badge reports. Then what the scenario needs: another save, or
+    the way out through recovery."""
+    folder = os.path.join(sim.keep, name)
+    os.makedirs(folder, exist_ok=True)
+    flash = os.path.join(folder, "flash.bin")
+    shots = [os.path.join(folder, "before.png"), os.path.join(folder, "after.png")]
+    scenario = name.split("-")[0]
+    probe = IMPORTS + HELPERS + STATE + (WIFI if scenario == "wifi" else ())
+    with open(flash, "wb") as f:
+        f.write(flash_bytes)
+    steps = [wait(BOOTED, "15s"), pause("600ms"), {"screenshot": shots[0]},
+             {"button": {"id": "down", "hold": "100ms"}}, pause("200ms"), {"screenshot": shots[1]}]
+    code, console, _ = sim.run(folder, flash, steps + repl(probe), shots=shots)
+    screen = "launcher" if "launcher: " in console else \
+        "recovery" if "public volume unusable" in console else "neither launcher nor recovery"
+    result = {"screen": screen, "button": False, "problems": []}
+    if code:
+        result["problems"].append("exit code %d\n%s" % (code, smoke.tail(console)))
+        return result
+    result["button"] = smoke.read_png(shots[0]) != smoke.read_png(shots[1])
+    result.update(rows(console))
+
+    lines = []
+    public = result.get("public", ["?"])[0]
+    private = result.get("private", ["?"])[0]
+    if public != "mounted":
+        lines += ["print('R retry',rc.retry()[0])",
+                  "print('R format',rc.format_public(read=lambda p:'ERASE PUBLIC')[0])",
+                  "f=open('/system/after.txt','w'); n=f.write('usable'); f.close()"]
+    if scenario != "wifi":
+        if private not in ("mounted", "formatted"):
+            lines += ["print('R repair',rc.format_private(read=lambda p:'ERASE PRIVATE')[0])"]
+        lines += list(SAVE_AGAIN)
+    if lines:
+        steps = [wait(BOOTED, "15s"), pause("600ms")] + repl(IMPORTS + HELPERS + tuple(lines))
+        steps += [{"console": "machine.reset()\r"}, wait("launcher: ")]
+        check = ("print('R private2',t.private_state()[0])", "print('R public2',v.public_state()[0])") + AFTER_RESET
+        if public != "mounted":
+            check += ("print('R usable',open('/system/after.txt').read())",)
+        code, console, _ = sim.run(folder, flash, steps + repl(IMPORTS + check))
+        if code:
+            result["problems"].append("second boot: exit code %d\n%s" % (code, smoke.tail(console)))
+        result.update({k: v for k, v in rows(console).items() if k != "files"})
+    with open(flash, "rb") as f:
+        result["flash"] = f.read()
+    return result
+
+
+# ---- the scenarios ----
+
+def setup(sim, names, a, layout):
+    """Returns {scenario: (start flash, units, extra)} for the names."""
+    fresh = os.path.join(sim.keep, "fresh.bin")
+    mkflash.build(a.uf2, fresh, apps=a.apps, layout=a.layout)
+    with open(fresh, "rb") as f:
+        fresh = f.read()
+    out = {}
+    todo, booted, _ = sim.record("record-first", fresh, ())
+    out["first"] = (fresh, todo, None)
+    quiet, _, _ = sim.record("record-boot", booted, STATE)
+    if quiet:
+        raise Failed("a boot and load() write %d units; the save sweeps would count them as the save" % len(quiet))
+    if "select" in names or "erase" in names:
+        _, current, _ = sim.record("record-old", booted, ("s.save(None,'%s')" % OLD,))
+        old, new = OLD, NEW
+        for i in range(40):
+            line = "s.save(None,'%s')" % new
+            if a.fault == "in-place":
+                line = "os.remove(s.SELECTION_FILE); f=open(s.SELECTION_FILE,'w'); n=f.write(s._encode(None,'%s'));" \
+                       " f.close()" % new
+            todo, end, _ = sim.record("record-save", current, (line,))
+            if i == 0:
+                out["select"] = (current, todo, (old, new))
+            if any(u[0] for u in todo):
+                out["erase"] = (current, todo, (old, new))
+                break
+            current, old, new = end, new, old
+        else:
+            raise Failed("no selection save of 40 erased a sector")
+    if "wifi" in names:
+        lines = HELPERS + ("w.save('old-net','password-old',False)", "os.mkdir('/system/apps/keep')")
+        lines += tuple("f=open('%s','w'); n=f.write('%s\\n'*%d); f.close()" % (p, p, 300 + 50 * i)
+                       for i, p in enumerate(FILES))
+        _, start, _ = sim.record("record-wifi-old", booted, lines)
+        todo, end, _ = sim.record("record-wifi", start, ("w.save('new-net','password-new',False)",))
+        _, _, console = sim.record("record-wifi-check", end, HELPERS + WIFI)
+        reference = {p: h for p, h in rows(console)["files"].items() if p in FILES}
+        if len(reference) != len(FILES) or "ERR" in reference.values():
+            raise Failed("the files beside wifi.json are not all there without a cut: %r" % reference)
+        out["wifi"] = (start, todo, reference)
+    for name, (_, todo, _) in out.items():
+        stray = outside(todo, layout, "PUBLIC" if name == "wifi" else "PRIVATE")
+        if stray:
+            raise Failed("%s: the save writes 0x%06x, outside its partition" % (name, stray[1]))
+    return out
+
+
+def judge(scenario, result, extra, start, layout):
+    """Adds to result its cell for the table and what it breaks."""
+    bad = result["problems"]
+    if "private" not in result:
+        result["cell"] = "BROKEN"
+        return
+    if not result["button"]:
+        bad.append("the %s screen does not react to a button" % result["screen"])
+    if result["screen"] not in ("launcher", "recovery"):
+        bad.append("the badge reached neither the launcher nor recovery")
+    private, public = result["private"][0], result["public"][0]
+    cell = []
+    if scenario == "wifi":
+        first, end = layout["ZF_PRIVATE_OFFSET"], layout["ZF_PRIVATE_OFFSET"] + layout["ZF_PRIVATE_BYTES"]
+        if result["flash"][first:end] != start[first:end]:
+            bad.append("the private partition changed")
+        state, nets = result["wifi"][0], (result["wifi"][2:] or [""])[0]
+        kind = {NET_OLD: "old", NET_NEW: "new"}.get(nets, "neither") if state == "ok" else "neither"
+        lost = sorted(p for p, h in extra.items() if result["files"].get(p) != h)
+        result.update(kind=kind, lost=lost)
+        cell.append(kind)
+        if lost:
+            cell.append("-%d files" % len(lost))
+        if public != "mounted":
+            cell.append("public %s" % public)
+    else:
+        if result["screen"] != "launcher":
+            bad.append("the badge did not reach the launcher")
+        if public != "mounted":
+            bad.append("public volume %s" % public)
+        worker, source = result["sel"]
+        if scenario == "first":
+            cell.append(private)
+            if (worker, source) != ("None", "default"):
+                bad.append("selection %s %s after a cut first format" % (worker, source))
+        else:
+            old, new = extra
+            kind = {old: "old", new: "new"}.get(worker)
+            if source != "saved" or kind is None or private != "mounted":
+                bad.append("selection is %s (%s), private %s" % (worker, source, private))
+                kind = "neither"
+            result["kind"] = kind
+            cell.append(kind)
+        if result.get("again") != [THIRD, "saved"]:
+            bad.append("a new save did not survive a boot: %r" % (result.get("again"),))
+    if public != "mounted" and (result.get("usable") != ["usable"] or result.get("public2") != ["mounted"]):
+        bad.append("recovery did not make the public volume usable: %r" % (result.get("format"),))
+    result["cell"] = " ".join(cell) + (" FAIL" if bad else "")
+
+
+def sweep(pool, sim, scenario, start, todo, extra, numbers, a, layout):
+    """Submits a boot for every cut of numbers in all states to the pool.
+    Returns a function that waits for them and returns (report, failures)."""
+    cuts = {}
+    for n in numbers:
+        for state in STATES:
+            used = "not-begun" if a.fault == "ignore-state" else state
+            image = cut_image(start, todo, n, used)
+            cuts[n, state] = hashlib.sha256(image).hexdigest(), used
+    # Equal flash, equal boot: one of them is enough.
+    once = {}
+    for (n, state), (digest, used) in cuts.items():
+        once.setdefault(digest, (n, used))
+
+    def boot(n, used):
+        name = "%s-%d-%s" % (scenario, n, used)
+        result = boot_cut(sim, name, cut_image(start, todo, n, used))
+        judge(scenario, result, extra, start, layout)
+        result.pop("flash", None)
+        shutil.rmtree(os.path.join(sim.keep, name), ignore_errors=True)
+        return result
+
+    booting = {digest: pool.submit(boot, *cut) for digest, cut in once.items()}
+    return lambda: table(scenario, todo, numbers, cuts, {d: f.result() for d, f in booting.items()})
+
+
+def table(scenario, todo, numbers, cuts, results):
+    report = ["", "%s: %d units (%d erases, %d programs), %d cut in %d states, %d boots"
+              % (scenario, len(todo), sum(u[0] for u in todo), sum(not u[0] for u in todo), len(numbers),
+                 len(STATES), len(results)),
+              "  unit kind    offset    %s" % "".join("%-33s" % s for s in STATES)]
+    failures = []
+    for n in numbers:
+        line = "  %4d %-7s 0x%06x  " % (n, "erase" if todo[n - 1][0] else "program", todo[n - 1][1])
+        for state in STATES:
+            result = results[cuts[n, state][0]]
+            line += "%-33s" % result["cell"]
+            failures += ["%s unit %d %s: %s" % (scenario, n, state, p) for p in result["problems"]]
+        report.append(line.rstrip())
+    every = [results[cuts[n, s][0]] for n in numbers for s in STATES]
+    kinds = [r.get("kind") for r in every]
+    if scenario in ("select", "erase"):
+        report.append("  old %d, new %d, neither %d" % tuple(kinds.count(k) for k in ("old", "new", "neither")))
+        if not kinds.count("old") or not kinds.count("new"):
+            failures.append("%s: the cuts must give the old selection and the new one at least once" % scenario)
+    if scenario == "wifi":
+        report.append("  wifi.json: old %d, new %d, neither %d; cuts that lost another file: %d; public volume not"
+                      " mounted: %d" % (kinds.count("old"), kinds.count("new"), kinds.count("neither"),
+                                        sum(bool(r.get("lost")) for r in every),
+                                        sum(r.get("public", [""])[0] not in ("", "mounted") for r in every)))
+        if kinds.count("new") == len(kinds):
+            failures.append("wifi: every cut left the new file, so the cuts have no effect")
+    if scenario == "first":
+        report.append("  private volume unmounted after %d cuts; recovery.format_private() then gives a volume"
+                      % sum(r.get("private", [""])[0] == "unmounted" for r in every))
+    return report, failures
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--emulator", required=True)
+    p.add_argument("--board", required=True, help="tufty.yaml")
+    p.add_argument("--uf2", required=True)
+    p.add_argument("--apps", required=True)
+    p.add_argument("--layout", required=True)
+    p.add_argument("--reproduce", default="nix run .#sim-powercut --", help="command that runs this again")
+    p.add_argument("--report", help="folder for report.txt")
+    p.add_argument("--keep", help="folder for the flash files; with --at the cut file stays there")
+    p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
+    p.add_argument("--jobs", type=int, default=4, help="boots at the same time")
+    p.add_argument("--scenario", action="append", choices=SCENARIOS, help="default: all")
+    p.add_argument("--all-programs", action="store_true", help="cut every program of the wifi save too, not only its erases")
+    p.add_argument("--at", type=int, help="boot one cut of one --scenario: the unit, from 1")
+    p.add_argument("--state", choices=STATES, default="torn", help="with --at")
+    p.add_argument("--fault", choices=("in-place", "ignore-state", "drop-op"),
+                   help="break something on purpose, to see the check fail")
+    a = p.parse_args(argv)
+    names = a.scenario or list(SCENARIOS)
+    if a.at is not None and len(names) != 1:
+        p.error("--at needs exactly one --scenario")
+    if a.at is not None and not a.keep:
+        p.error("--at needs --keep DIR, where the cut flash file stays")
+
+    started = time.monotonic()
+    keep = smoke.keep_folder(a.keep, "sim-powercut")
+    _, layout = mkflash.read_layout(a.layout)
+    sim = Sim(a, keep)
+    report, failures = ["tufty2350-sim-powercut"], []
+    try:
+        found = setup(sim, names, a, layout)
+        print("recording runs: %.0f s" % (time.monotonic() - started), flush=True)
+        waiting = []
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            for name in names if a.at is None else ():
+                start, todo, extra = found[name]
+                numbers = list(range(1, len(todo) + 1))
+                if name == "wifi" and not a.all_programs:
+                    # The named part that CI runs: every erase of the save.
+                    numbers = [n for n in numbers if todo[n - 1][0]]
+                waiting.append(sweep(pool, sim, name, start, todo, extra, numbers, a, layout))
+            for finish in waiting:
+                text, bad = finish()
+                report += text
+                failures += bad
+                print("\n".join(text), flush=True)
+        if a.at is not None:
+            name, (start, todo, extra) = names[0], found[names[0]]
+            if not 0 < a.at <= len(todo):
+                raise Failed("%s has units 1 to %d" % (name, len(todo)))
+            image = cut_image(start, todo, a.at, a.state)
+            path = os.path.join(keep, "cut-%s-%d-%s.bin" % (name, a.at, a.state))
+            with open(path, "wb") as f:
+                f.write(image)
+            result = boot_cut(sim, "%s-one" % name, image)
+            judge(name, result, extra, start, layout)
+            result.pop("flash", None)
+            report += ["unit %d of %d: %s at 0x%06x, %s" % (a.at, len(todo), "erase" if todo[a.at - 1][0]
+                                                           else "program", todo[a.at - 1][1], a.state),
+                       "result: %s" % result["cell"]]
+            report += ["  %s: %s" % (k, result[k]) for k in sorted(result) if k not in ("cell", "problems")]
+            report += ["cut flash file: %s" % path]
+            failures += result["problems"]
+    except Failed as e:
+        failures.append(str(e))
+    again = "%s%s%s%s" % (a.reproduce, "".join(" --scenario " + n for n in a.scenario or ()),
+                          " --all-programs" if a.all_programs else "",
+                          "" if a.at is None else " --at %d --state %s --keep DIR" % (a.at, a.state))
+    if failures:
+        report += [""] + failures[:20] + ["%d failures" % len(failures)]
+    report += ["", "run again: " + again, "total %.0f s wall, %d jobs" % (time.monotonic() - started, a.jobs),
+               "result: %s" % ("FAIL" if failures else "ok")]
+    text = smoke.scrub("\n".join(report) + "\n")
+    print(text if a.at is not None else "\n".join(report[-30 if failures else -4:]))
+    if a.report:
+        os.makedirs(a.report, exist_ok=True)
+        with open(os.path.join(a.report, "report.txt"), "w") as f:
+            f.write(text)
+    if not a.keep:
+        shutil.rmtree(keep, ignore_errors=True)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

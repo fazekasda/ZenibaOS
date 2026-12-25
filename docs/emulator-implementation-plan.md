@@ -185,6 +185,23 @@ Done when:
 4. **Code in flash during an erase.** With a switch on, an erase or program takes time in the emulator, so that the other core, interrupts and DMA go on. The emulator then reports each instruction fetch, read, write or DMA transfer that touches flash or PSRAM during that time, with the core and the address, and ends the run with an error. Tests of the emulator show that it finds a planted fetch, read, write and DMA transfer. The saves of the test run with the switch on.
 5. The new check takes less than 5 minutes on GitHub's runner. If a full sweep takes longer, CI runs a named part and the full sweep runs by hand.
 
+**E14 result, 25 December 2026.** Points 1, 2, 3 and 5 are done by `tufty2350-sim-powercut-v1-candidate` ([README](../tools/sim/README.md#power-cuts)). Point 4, the report of flash access during an erase, is a separate change and still open.
+
+| Sweep | Units | Cut boots gave |
+| --- | --- | --- |
+| First format | 2 erases, 2 programs | A mounted volume in 11 of 12 cuts. A torn first program leaves the private volume unmounted. |
+| Selection save | 3 programs | 8 old, 1 new. New only with the third program half done. |
+| Save that erases | 2 erases, 3 programs | 14 old, 1 new. New only with the fifth unit half done. |
+| `wifi.json` save, all units | 7 erases, 112 programs | 191 old, 138 new, 28 neither. 36 of 357 cuts lost other files. |
+
+- **First format.** The badge reaches the launcher with the private volume unmounted. The wearer gets out with `zeniba_recovery.format_private()`, which the test runs, or with "Format settings volume" under "Storage and recovery", which it does not press.
+- **Public volume.** 28 cuts leave it corrupt, all in the four rewrites of the sector at flash 0x303000: after the erase, or during its first two programs. All six other files are then unreachable, and formatting in recovery erases them. 8 more cuts, in the two rewrites of the sector at 0x301000, leave the volume mounted with all six files lost.
+- **Difference from the host tests.** [`wifi_storage.py`](../experiment/netconfig/test/wifi_storage.py) finds the old or the new file after every cut of a whole operation. Its fake flash writes a FAT sector in one step. The badge writes it as one erase and 16 programs, and a cut between them leaves the sector empty or half written. The guarantee for whole operations in [network-config.md](network-config.md#saving), and "leaves the old record or the new one" in [wifi-settings.md](wifi-settings.md#power-loss), do not hold on the badge's flash. [volumes.md](volumes.md#limitations) already says that an interrupted save can corrupt the public volume.
+- **Selection save.** As [`selection_commit.py`](../experiment/volumes/test/selection_commit.py) predicts, every cut gave the old or the new selection.
+- **Time.** The check takes about 140 seconds on a 14-core laptop. The full sweep takes 686 seconds. The time on GitHub's runner is not measured yet.
+- **Patch.** [0018](../tools/sim/patches/0018-flash-log.patch) adds 104 lines of source and 94 lines of tests.
+- **Not shown.** The limits are in the README. The check cuts four saves and nothing else.
+
 #### E13b: recovery and the wearer's workflow
 
 | Steps | Subject | Plan |

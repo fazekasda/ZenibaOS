@@ -388,6 +388,49 @@ What it does not show:
 - One screen is not compared: the Settings menu with **System** selected, on the
   way to Boot apps. It names the board and the image.
 
+## Power cuts
+
+`tufty2350-sim-powercut-v1-candidate` cuts the power while the badge writes its flash, then boots the unmodified V1 candidate from what is left (emulator task E14).
+
+The emulator writes every flash erase and program to a file with `-flash-log FILE` (patch 0018), also those that change nothing. [`powercut.py`](powercut.py) splits them into units, a 4 KiB sector erase or a 256-byte page program. A cut is a number N and a state of unit N. All units before N are complete, and none after it happened.
+
+| State of unit N | Content of the flash |
+| --- | --- |
+| `not-begun` | As after unit N-1 |
+| `half` | The first half of the sector is erased, or the first half of the page is programmed |
+| `torn` | Each bit that the unit changes has its old or its new value, chosen by a generator with a fixed seed |
+
+The script writes that flash file and starts a new emulator on it, so the cut badge starts cold. Before it cuts anything, it replays each whole log onto the flash file from before the run and compares the result with the flash file that the emulator saved, byte for byte. A log that misses an operation fails there. It also checks that a boot writes nothing, so that every unit of a save run belongs to the save.
+
+| Scenario | What is cut | What must hold after each cut |
+| --- | --- | --- |
+| `first` | The first format of the private partition | Launcher. A new selection save survives a boot. If the private volume is not mounted, `zeniba_recovery.format_private()` gives one. |
+| `select` | A selection save | Launcher, the old or the new selection with source `saved`, and a new save survives a boot. Each sweep must give the old and the new one at least once. |
+| `erase` | A selection save that erases a sector | As `select` |
+| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen, the private partition is unchanged, and recovery can make the public volume usable again. The report counts old, new, neither and cuts that lost one of six other files. At least one cut must not give the new file. |
+
+In CI the `wifi` scenario cuts only the sector erases. All its units take `--all-programs`, about twelve minutes on a 14-core laptop.
+
+```sh
+nix run .#sim-powercut                                  # what CI runs
+nix run .#sim-powercut -- --all-programs --report /tmp/report
+nix run .#sim-powercut -- --scenario wifi --at 2 --state torn --keep /tmp/powercut
+```
+
+The last form boots one cut, prints what the badge reports, leaves the cut flash file in `--keep` and prints the command to run it again. `--keep` must not be under your home folder, as for the smoke check. A flash file holds firmware, so it stays on your computer. The check stores only a text report.
+
+`--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
+
+Limits:
+
+- No bit reads differently from one read to the next.
+- Nothing outside the cut unit is damaged.
+- No brown-out. The supply does not fall slowly, and no operation is stopped by a falling voltage.
+- No wear and no real timing.
+- `half` and `torn` are two models of a stopped operation. A real sector can hold other contents.
+- Only the V1 candidate, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
+- The emulator does not report code that runs from flash during an erase. That is a separate task.
+
 ## USB serial
 
 `nix run .#sim` offers the emulated badge's USB serial port as a

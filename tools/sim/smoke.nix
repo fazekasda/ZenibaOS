@@ -176,6 +176,7 @@ let
       ./smoke.py
       ./workflow.py
       ./workflow_walks.py
+      ./powercut.py
       ./mkflash.py
       ../../experiment/storage/layout.py
     ];
@@ -234,6 +235,20 @@ let
     "--reproduce"
     "nix run .#sim-workflow -- --keep /tmp/sim-workflow"
   ];
+
+  # Task E14. See README.md, "Power cuts".
+  powercutArguments = [
+    "--emulator"
+    (lib.getExe emulator)
+    "--board"
+    "${./tufty.yaml}"
+    "--uf2"
+    "${images.v1-candidate}/zenibaos-v1-candidate.uf2"
+    "--apps"
+    "${apps}"
+    "--layout"
+    "${../../firmware/storage/zeniba_layout.h}"
+  ];
 in
 {
   inherit screens ctfScreens shellScreens;
@@ -278,6 +293,27 @@ in
           python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
             --keep "$TMPDIR/run" --report "$out"
         '';
+    tufty2350-sim-powercut-v1-candidate =
+      pkgs.runCommand "check-tufty2350-sim-powercut-v1-candidate"
+        {
+          nativeBuildInputs = tools;
+          PYTHONDONTWRITEBYTECODE = 1;
+        }
+        ''
+          mkdir "$out"
+          python3 ${runner}/tools/sim/powercut.py \
+            ${lib.escapeShellArgs powercutArguments} --jobs "$NIX_BUILD_CORES" --keep "$TMPDIR/run" --report "$out"
+        '';
+  };
+
+  powercutApp = pkgs.writeShellApplication {
+    name = "sim-powercut";
+    runtimeInputs = tools;
+    text = ''
+      export PYTHONDONTWRITEBYTECODE=1
+      exec python3 ${runner}/tools/sim/powercut.py ${lib.escapeShellArgs powercutArguments} \
+        --sandbox ${lib.getExe pkgs.bubblewrap} "$@"
+    '';
   };
 
   # The same runs outside the build, so that the flash file and the pictures
