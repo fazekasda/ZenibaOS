@@ -23,8 +23,9 @@ use embassy_rp::flash::{ERASE_SIZE, Flash as Driver, PAGE_SIZE};
 use embassy_rp::mode::Blocking;
 use embassy_rp::multicore::{CoreId, current_core, pause_core1, resume_core1};
 use embassy_rp::{pac, peripherals::FLASH};
+use zeniba_store::flash::{FLASH_BYTES, Part};
 
-use crate::{clock, config, mpu};
+use crate::{clock, mpu};
 
 const SECTOR: u32 = ERASE_SIZE as u32;
 const PAGE: u32 = PAGE_SIZE as u32;
@@ -64,8 +65,8 @@ impl Partition {
         if len == 0
             || !start.is_multiple_of(SECTOR)
             || !len.is_multiple_of(SECTOR)
-            || start < config::FLASH_WRITABLE_START
-            || end > config::FLASH_WRITABLE_END
+            || start < Part::Public.offset()
+            || end > Part::Reserved.offset()
         {
             return None;
         }
@@ -106,7 +107,7 @@ const _: () = {
     assert!(part.locate(0xffff_f000, 2 * SECTOR, SECTOR).is_none());
 };
 
-const SIZE: usize = config::FLASH_BYTES as usize;
+const SIZE: usize = FLASH_BYTES as usize;
 
 pub struct Flash(Driver<'static, Blocking, SIZE>);
 

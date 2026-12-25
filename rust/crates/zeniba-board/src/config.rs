@@ -95,10 +95,3 @@ pub const LCD_PIO_MAX_HZ: u32 = 44_000_000;
 /// The lowest backlight level of the vendor driver. Below about 11% duty some
 /// boards stay dark, docs/hardware.md "Display".
 pub const BACKLIGHT_MIN_DUTY: u16 = 8192;
-
-/// Flash size and the parts of it that software may write: the two volumes of
-/// docs/storage.md. Firmware and recovery are written by UF2 only, the last
-/// 8 KiB never.
-pub const FLASH_BYTES: u32 = 16 * 1024 * 1024;
-pub const FLASH_WRITABLE_START: u32 = 0x30_0000;
-pub const FLASH_WRITABLE_END: u32 = 0xff_e000;

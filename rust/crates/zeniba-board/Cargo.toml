@@ -17,6 +17,7 @@ embassy-time.workspace = true
 embassy-usb.workspace = true
 static_cell.workspace = true
 zeniba-core = { path = "../zeniba-core" }
+zeniba-store = { path = "../zeniba-store" }
 
 [lints]
 workspace = true
