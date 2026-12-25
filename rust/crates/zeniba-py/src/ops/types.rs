@@ -294,8 +294,9 @@ fn function_attribute(
     if name != names::__NAME__ {
         return Ok(None);
     }
-    if let Some(Object::Function(builtin)) = static_object(function) {
-        return Ok(Some(builtin.name));
+    // Only a function of Python has a name (`py/objfun.c`).
+    if let Some(Object::Function(_)) = static_object(function) {
+        return Ok(None);
     }
     let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;
     code::read(cx.heap, code)?.name(cx.heap).map(Some)
