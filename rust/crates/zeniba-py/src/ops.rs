@@ -423,7 +423,13 @@ pub fn attribute(
     {
         return Ok((value, Value::NULL));
     }
-    check_later(cx, kind, name)?;
+    // A built-in function has none of the attributes of a Python function.
+    if !matches!(static_object(object), Some(Object::Function(_))) {
+        // A built-in function has none of the attributes of a Python function.
+        if !matches!(static_object(object), Some(Object::Function(_))) {
+            check_later(cx, kind, name)?;
+        }
+    }
     let class = kind.name;
     Err(cx.raise(Error::NoAttribute { class, name }))
 }

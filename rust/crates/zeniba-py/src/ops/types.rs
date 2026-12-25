@@ -24,11 +24,39 @@ const EMPTY_SLOTS: Type = Type {
 };
 
 // The methods of MicroPython that do not exist here yet.
-const TEXT_LATER: &[Value] = &[
+const STR_LATER: &[Value] = &[
+    names::CENTER,
+    names::COUNT,
+    names::ENCODE,
+    names::ENDSWITH,
+    names::FIND,
+    names::FORMAT,
+    names::INDEX,
+    names::ISALPHA,
+    names::ISDIGIT,
+    names::ISLOWER,
+    names::ISSPACE,
+    names::ISUPPER,
+    names::JOIN,
+    names::LOWER,
+    names::LSTRIP,
+    names::PARTITION,
+    names::REPLACE,
+    names::RFIND,
+    names::RINDEX,
+    names::RPARTITION,
+    names::RSPLIT,
+    names::RSTRIP,
+    names::SPLIT,
+    names::SPLITLINES,
+    names::STARTSWITH,
+    names::STRIP,
+    names::UPPER,
+];
+const BYTES_LATER: &[Value] = &[
     names::CENTER,
     names::COUNT,
     names::DECODE,
-    names::ENCODE,
     names::ENDSWITH,
     names::FIND,
     names::FORMAT,
@@ -144,7 +172,7 @@ pub static INT: Type = Type {
 pub static STR: Type = Type {
     name: names::STR,
     object: object::STR_TYPE,
-    later: Some((Later::Rs12, TEXT_LATER)),
+    later: Some((Later::Rs12, STR_LATER)),
     unary: Some(str_unary),
     binary: Some(text_binary),
     item: Some(text_item),
@@ -156,7 +184,7 @@ pub static STR: Type = Type {
 pub static BYTES: Type = Type {
     name: names::BYTES,
     object: object::BYTES_TYPE,
-    later: Some((Later::Rs12, TEXT_LATER)),
+    later: Some((Later::Rs12, BYTES_LATER)),
     unary: Some(bytes_unary),
     binary: Some(text_binary),
     item: Some(text_item),
@@ -221,6 +249,7 @@ pub static SLICE: Type = Type {
 pub static FUNCTION: Type = Type {
     name: names::FUNCTION,
     object: object::FUNCTION_TYPE,
+    later: Some((Later::Rs13, &[names::__GLOBALS__])),
     attribute: Some(function_attribute),
     ..EMPTY_SLOTS
 };
@@ -228,6 +257,7 @@ pub static FUNCTION: Type = Type {
 pub static CLOSURE: Type = Type {
     name: names::CLOSURE,
     object: object::CLOSURE_TYPE,
+    later: Some((Later::Rs13, &[names::__GLOBALS__])),
     attribute: Some(closure_attribute),
     ..EMPTY_SLOTS
 };
@@ -241,6 +271,7 @@ pub static BOUND_METHOD: Type = Type {
 pub static ITERATOR: Type = Type {
     name: names::ITERATOR,
     object: object::ITERATOR_TYPE,
+    later: Some((Later::Rs13, &[names::__NEXT__])),
     iterate: Some(iterator_next),
     ..EMPTY_SLOTS
 };
