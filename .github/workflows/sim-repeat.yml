@@ -1,0 +1,101 @@
+# Repeats the emulator checks on one commit, to find chance failures (task E20).
+# Started by hand only. See "Repeat the checks" in tools/sim/README.md. The
+# logic is in ci/sim-repeat.py, which also runs on a developer's computer.
+name: Repeat the emulator checks
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: Number of jobs, 1 to 20. At most 5 run at a time.
+        type: number
+        default: 5
+      sets:
+        description: Repeats of all checks in each job, 1 to 30.
+        type: number
+        default: 15
+
+permissions:
+  contents: read
+
+# One measurement at a time, so that two of them never take more than 5 runners.
+concurrency:
+  group: sim-repeat
+  cancel-in-progress: false
+
+env:
+  JOBS: ${{ inputs.jobs }}
+  SETS: ${{ inputs.sets }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the numbers and list the jobs
+        id: plan
+        run: |
+          jobs=$(ci/sim-repeat.py plan --jobs "$JOBS" --sets "$SETS")
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  # Nothing is restored from an earlier run or another job. No image may leave a
+  # runner, see ci/default.nix, so each job builds the images itself.
+  repeat:
+    name: repeat ${{ matrix.job }}
+    needs: plan
+    runs-on: ubuntu-latest
+    # GitHub's own limit. The script stops starting sets well before it.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      JOB: ${{ matrix.job }}
+      RESULTS: ${{ github.workspace }}/result-repeat
+    steps:
+      # A second attempt would replace a failure with a pass.
+      - name: Refuse to repeat a job
+        if: github.run_attempt != 1
+        run: |
+          echo "::error::Start a new run instead. This one keeps its first result."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The same Nix, with the same settings, as in check.yml.
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build the images and repeat the checks
+        id: run
+        run: ci/sim-repeat.py run --out "$RESULTS" --job "$JOB" --sets "$SETS" --run "$GITHUB_RUN_ID"
+
+      # Also after a failure, which leaves its log. Only what the guard has
+      # accepted is uploaded.
+      - name: Verify that the results are nothing but text
+        id: guard
+        if: always() && steps.run.outcome != 'skipped'
+        run: ci/results.sh verify-text "$RESULTS"
+      - name: Upload the results
+        if: always() && steps.guard.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-repeat-${{ matrix.job }}
+          path: ${{ env.RESULTS }}
+          if-no-files-found: error
+          retention-days: 90
+
+  total:
+    needs: [plan, repeat]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Finds nothing if every job is missing. The next step then says so.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sim-repeat-*
+          path: result-total
+      - name: Add up the jobs
+        run: ci/sim-repeat.py total --jobs "$JOBS" --sets "$SETS" result-total
