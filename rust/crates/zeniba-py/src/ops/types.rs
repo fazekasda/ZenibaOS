@@ -16,10 +16,94 @@ const EMPTY_SLOTS: Type = Type {
     item: None,
     iterate: None,
     attribute: None,
+    set_attribute: None,
+    later: None,
     print: None,
     hash: None,
     construct: None,
 };
+
+// The methods of MicroPython that do not exist here yet.
+const TEXT_LATER: &[Value] = &[
+    names::CENTER,
+    names::COUNT,
+    names::DECODE,
+    names::ENCODE,
+    names::ENDSWITH,
+    names::FIND,
+    names::FORMAT,
+    names::FROMHEX,
+    names::HEX,
+    names::INDEX,
+    names::ISALPHA,
+    names::ISDIGIT,
+    names::ISLOWER,
+    names::ISSPACE,
+    names::ISUPPER,
+    names::JOIN,
+    names::LOWER,
+    names::LSTRIP,
+    names::PARTITION,
+    names::REPLACE,
+    names::RFIND,
+    names::RINDEX,
+    names::RPARTITION,
+    names::RSPLIT,
+    names::RSTRIP,
+    names::SPLIT,
+    names::SPLITLINES,
+    names::STARTSWITH,
+    names::STRIP,
+    names::UPPER,
+];
+const LIST_LATER: &[Value] = &[
+    names::CLEAR,
+    names::COPY,
+    names::COUNT,
+    names::EXTEND,
+    names::INDEX,
+    names::INSERT,
+    names::POP,
+    names::REMOVE,
+    names::REVERSE,
+    names::SORT,
+];
+const DICT_LATER: &[Value] = &[
+    names::CLEAR,
+    names::COPY,
+    names::FROMKEYS,
+    names::GET,
+    names::ITEMS,
+    names::KEYS,
+    names::POP,
+    names::POPITEM,
+    names::SETDEFAULT,
+    names::UPDATE,
+    names::VALUES,
+    names::__DELITEM__,
+    names::__GETITEM__,
+    names::__SETITEM__,
+];
+const SET_LATER: &[Value] = &[
+    names::ADD,
+    names::CLEAR,
+    names::COPY,
+    names::DIFFERENCE,
+    names::DIFFERENCE_UPDATE,
+    names::DISCARD,
+    names::INTERSECTION,
+    names::INTERSECTION_UPDATE,
+    names::ISDISJOINT,
+    names::ISSUBSET,
+    names::ISSUPERSET,
+    names::POP,
+    names::REMOVE,
+    names::SYMMETRIC_DIFFERENCE,
+    names::SYMMETRIC_DIFFERENCE_UPDATE,
+    names::UNION,
+    names::UPDATE,
+    names::__CONTAINS__,
+];
 
 pub static NONE: Type = Type {
     name: names::NONE_TYPE,
@@ -48,6 +132,7 @@ pub static BOOL: Type = Type {
 pub static INT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
+    later: Some((Later::Rs12, &[names::FROM_BYTES, names::TO_BYTES])),
     unary: Some(int_unary),
     binary: Some(int_binary),
     ..EMPTY_SLOTS
@@ -56,6 +141,7 @@ pub static INT: Type = Type {
 pub static STR: Type = Type {
     name: names::STR,
     object: object::STR_TYPE,
+    later: Some((Later::Rs12, TEXT_LATER)),
     unary: Some(str_unary),
     binary: Some(text_binary),
     item: Some(text_item),
@@ -66,6 +152,7 @@ pub static STR: Type = Type {
 pub static BYTES: Type = Type {
     name: names::BYTES,
     object: object::BYTES_TYPE,
+    later: Some((Later::Rs12, TEXT_LATER)),
     unary: Some(bytes_unary),
     binary: Some(text_binary),
     item: Some(text_item),
@@ -76,6 +163,7 @@ pub static BYTES: Type = Type {
 pub static TUPLE: Type = Type {
     name: names::TUPLE,
     object: object::TUPLE_TYPE,
+    later: Some((Later::Rs13, &[names::COUNT, names::INDEX])),
     unary: Some(tuple_unary),
     binary: Some(sequence_binary),
     item: Some(tuple_item),
@@ -86,6 +174,7 @@ pub static TUPLE: Type = Type {
 pub static LIST: Type = Type {
     name: names::LIST,
     object: object::LIST_TYPE,
+    later: Some((Later::Rs13, LIST_LATER)),
     members: &[(names::APPEND, object::LIST_APPEND)],
     unary: Some(list_unary),
     binary: Some(sequence_binary),
@@ -97,6 +186,7 @@ pub static LIST: Type = Type {
 pub static DICT: Type = Type {
     name: names::DICT,
     object: object::DICT_TYPE,
+    later: Some((Later::Rs13, DICT_LATER)),
     unary: Some(dict_unary),
     binary: Some(dict_binary),
     item: Some(dict_item),
@@ -107,6 +197,7 @@ pub static DICT: Type = Type {
 pub static SET: Type = Type {
     name: names::SET,
     object: object::SET_TYPE,
+    later: Some((Later::Rs13, SET_LATER)),
     unary: Some(set_unary),
     binary: Some(set_binary),
     iterate: Some(set_next),
@@ -116,12 +207,22 @@ pub static SET: Type = Type {
 pub static SLICE: Type = Type {
     name: names::SLICE,
     object: object::SLICE_TYPE,
+    later: Some((
+        Later::Rs13,
+        &[names::START, names::STOP, names::STEP, names::INDICES],
+    )),
     ..EMPTY_SLOTS
 };
 
 pub static FUNCTION: Type = Type {
     name: names::FUNCTION,
     object: object::FUNCTION_TYPE,
+    ..EMPTY_SLOTS
+};
+
+pub static CLOSURE: Type = Type {
+    name: names::CLOSURE,
+    object: object::CLOSURE_TYPE,
     ..EMPTY_SLOTS
 };
 
@@ -140,6 +241,7 @@ pub static ITERATOR: Type = Type {
 
 pub static LIST_APPEND: Builtin = Builtin {
     name: names::APPEND,
+    owner: object::LIST_TYPE,
     min: 2,
     max: 2,
     function: list_append,
@@ -149,12 +251,6 @@ fn list_append(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault>
     let &[target, value] = args else {
         return Err(Fault::Corrupt);
     };
-    // `list.append` can be called with anything first.
-    if type_of(cx, target)?.object != object::LIST_TYPE {
-        let class = type_of(cx, target)?.name;
-        let name = names::APPEND;
-        return Err(cx.raise(Error::NoAttribute { class, name }));
-    }
     let cost = list::growth_cost(cx.heap, target)?;
     cx.charge(cost);
     list::append(cx.heap, target, value)?;
@@ -248,6 +344,9 @@ fn text_binary(
 ) -> Result<Reply, Fault> {
     let same = type_of(cx, left)?.object == type_of(cx, right)?.object;
     let count = super::number(right).as_int().is_some();
+    // `bytes` takes the bytes of a `str` on its right, `str` takes no `bytes`.
+    let mixed = type_of(cx, left)?.object == object::BYTES_TYPE
+        && type_of(cx, right)?.object == object::STR_TYPE;
     match op.plain() {
         _ if op.is_ordering() && same => {
             let (a, b) = super::texts(cx, left, right)?;
@@ -259,6 +358,7 @@ fn text_binary(
             };
             value(Value::bool(result))
         }
+        _ if mixed && (op.is_ordering() || op.plain() == BinaryOp::Add) => not_yet(cx, Later::Rs12),
         BinaryOp::Add if same => not_yet(cx, Later::Rs12),
         BinaryOp::Multiply if count => not_yet(cx, Later::Rs12),
         BinaryOp::Modulo | BinaryOp::In => not_yet(cx, Later::Rs12),
@@ -417,7 +517,7 @@ pub(crate) fn store(
     key: Value,
     new: Value,
 ) -> Result<Reply, Fault> {
-    let cost = dict::rebuild_cost(cx.heap, target)?;
+    let cost = dict::store_cost(cx.heap, target, key)?;
     cx.charge(cost);
     Ok(match dict::set_step(cx.heap, target, key, new)? {
         true => Reply::Value(Value::NONE),
@@ -439,7 +539,7 @@ fn dict_item(
         },
         Item::Store(new) => store(cx, target, key, new),
         Item::Delete => {
-            let cost = dict::rebuild_cost(cx.heap, target)?;
+            let cost = dict::delete_cost(cx.heap, target, key)?;
             cx.charge(cost);
             match dict::delete(cx.heap, target, key)? {
                 true => value(Value::NONE),
@@ -511,6 +611,12 @@ fn dict_next(
     at: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
     let entry = dict::next_entry(cx.heap, target, at as usize)?;
+    // The search walks over every deleted entry in front of the next one.
+    let end = match entry {
+        Some((next, _, _)) => next,
+        None => dict::used(cx.heap, target)?,
+    };
+    cx.charge(end.saturating_sub(at as usize).saturating_mul(3));
     Ok(entry.map(|(next, key, _)| (key, next as u32)))
 }
 
