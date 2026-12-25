@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-# `nix run .#sim` (task E06): the emulated badge of badgesim.py. It refers to no
+# `nix run .#sim` (tasks E06, E08): the emulated badge of badgesim.py. It refers to no
 # firmware image: badgesim.py builds the one that is asked for from `flake`.
 { pkgs, flake }:
 let
   inherit (pkgs) lib;
   emulator = (import ./. { inherit pkgs; }).package;
+  # The window (task E08) runs under this one, so only it needs pygame.
+  windowPython = pkgs.python3.withPackages (ps: [ ps.pygame-ce ]);
   # Only what badgesim.py imports, where mkflash.py expects it.
   source = lib.fileset.toSource {
     root = ../..;
@@ -13,6 +15,8 @@ let
       ./smoke.py
       ./mkflash.py
       ./usbserial.py
+      ./usbip.py
+      ./window.py
       ../../experiment/storage/layout.py
     ];
   };
@@ -44,6 +48,8 @@ pkgs.writeShellApplication {
         flake
         "--bwrap"
         (lib.getExe pkgs.bubblewrap)
+        "--window-python"
+        (lib.getExe windowPython)
       ]
     } "$@"
   '';

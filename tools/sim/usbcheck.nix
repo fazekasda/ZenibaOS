@@ -16,7 +16,9 @@ let
     fileset = lib.fileset.unions [
       ./usbcheck.py
       ./usbserial.py
+      ./usbip.py
       ./badgesim.py
+      ./window.py
       ./smoke.py
       ./mkflash.py
       ../../experiment/storage/layout.py

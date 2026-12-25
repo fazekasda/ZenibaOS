@@ -66,7 +66,7 @@ nix run .#sim ──> tools/sim/badgesim.py
                           └─ USB socket         to the USB/IP server, a separate program (phase 2)
 ```
 
-**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. This way the work needs no new repository. The first version of this plan was to move the code to a fork at the start of phase 2, because a USB/IP server is too large to review as a patch. The present design should avoid that. The server is a program in this repository, outside the emulator, and talks to it over an inherited socket, as `usbserial.py` has done since E07. The patch should then only have to carry USB transfers and connection events between the socket and the controller. E10 has to show that this works. A fork would be public and still needs the maintainer's approval.
+**Where the code lives.** Start with patches in this repository, under `tools/sim/patches`, applied to a pinned upstream commit. This way the work needs no new repository. The first version of this plan was to move the code to a fork at the start of phase 2, because a USB/IP server is too large to review as a patch. The present design should avoid that. The server is a program in this repository, outside the emulator, and talks to it over an inherited socket, as `usbserial.py` has done since E07. The patch should then only have to carry USB transfers and connection events between the socket and the controller. E10 showed that this works: patches 0014 and 0015 add about 500 source lines net, and a program on the [USB host socket](../tools/sim/README.md#usb-host-socket) enumerated the V1 candidate, used its serial port and wrote its drive. The first control transfer after an attach took 3.2 to 3.8 s of the 5 s that Linux allows, so E11 must not leave that one to the kernel. A fork would be public and still needs the maintainer's approval.
 
 **Go stays out of the firmware.** The emulator is its own package. No firmware derivation depends on it, so image digests do not change. The locked nixpkgs has Go 1.27.4, and rp2350sim needs 1.27.3.
 
@@ -102,6 +102,8 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 | E09 | M | Close the gaps: `VMAXNM` and `VMINNM`, a system clock of 250 MHz, as on the badge (before: 150 MHz), and one time axis over resets. | No float instruction in our images halts the emulator. A script can wait across a restart. |
 | E17 | L | Make the emulator itself faster. Profile the V1 image first (boot, launcher after HOME, busy Python code) and fix the largest costs. Work to a fixed time limit. | After HOME the V1 launcher runs at 0.8 of real time or better on the i7-12700H, with the clock chosen in E09. If that is out of reach, the report shows where the time goes. Cycle counts, screenshots and flash files are the same as before the change. |
 
+**E08 result, 25 December 2026.** rp2350sim's own desktop program (`cmd/simui`) was tried with our board and does not fit: it has no keys for the buttons, no way to hold C over a reset, a black recovery screen, no save of the flash file on quit and no USB serial port. So the window is a small program of our own, `tools/sim/window.py`, in pygame-ce. It runs outside the sandbox and talks to the emulator over an inherited socket (patch 0016), as the USB serial relay does, so the emulator never gets the display. tkinter was tried too and rejected, because a held key arrives there as many releases and presses. See [the window](../tools/sim/README.md#the-window).
+
 **System clock.** clk_sys is a fixed 250 MHz, patch 0013. The maintainer decided this on 2026-12-24, because the emulator is for this hardware only. A clock that follows the PLL registers was prototyped too. It would have been a larger change, an estimated 300 to 400 source lines, for cases our images hardly have. Measured on the V1 candidate, from 150 to 250 MHz: the first boot went from 36.9 to 43.7 s, a boot from saved flash from 2.4 to 2.5 s, the launcher after HOME from 2.33 to 2.45 s of computer time per virtual second, and the whole smoke check from 122 to 124 s. Busy code costs up to 1.5 times more per virtual second.
 
 At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is planned and not started.
@@ -114,7 +116,13 @@ At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is pla
 | E11 | L | Add a USB/IP server that listens on localhost only. It is a program in this repository and not part of the emulator. The prototype behind the [research result](emulator-research.md#usb-to-the-linux-host) was 168 lines of Python and is not in this repository. Use a serial number of its own, so that tools never confuse it with a real badge. | A Linux virtual machine sees the serial port and the drive. |
 | E12 | M | Test disk mode in a NixOS virtual machine: mount, copy an app to the drive, eject, restart, start that app. Also pull the cable during a copy. | The test passes in CI, or runs on demand if the runners cannot do it. |
 
-E11 and E12 are tested in virtual machines only. Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. Until E12 is done, `mkflash.py` puts files into a stopped badge.
+E11 and E12 are tested in virtual machines only. Attaching the drive to your own desktop needs root, because the kernel creates the device. The virtual machine test does not touch the host. `mkflash.py` still puts apps into a new flash file, before the badge starts.
+
+**E11 result, 25 December 2026.** `nix run .#sim -- --usbip` offers the badge over USB/IP on 127.0.0.1 with `tools/sim/usbip.py`, and `tufty2350-sim-usbip-v1-candidate` shows in a NixOS virtual machine that Linux sees the serial port and the drive, also in disk mode. The server enumerates the badge before it offers it. That first control transfer took 3.3 s of the 5 s that Linux allows on an i7-12700H, and no control transfer that Linux waited for took more than a few milliseconds in that run. Every emulated chip had the same unique ID, so patch 0017 gives it `eeeeeeeeeeee2350`. With `--usbip` the terminal shows the UART only, because no built-in host reads the badge's console. The check once hung on GitHub: `vhci_hcd` of Linux 6.18 can lose a transfer when a connection ends, and then a close of the serial port never returns. The server now ends the connection only once the client is quiet. A `usbip detach` with the port open can still hang a virtual machine. E12 cuts the cable with the drive busy and the port closed, see its result below. See [USB over IP](../tools/sim/README.md#usb-over-ip).
+
+**E12 result, 25 December 2026.** `tufty2350-sim-usbip-v1-candidate` now also [tests disk mode](../tools/sim/README.md#disk-mode-test) in the same virtual machine. The guest copies an app that is not in the flash image and a 1.5 MiB file, a fresh mount shows the same hashes, and after the eject DOWN and A in the launcher start the app. `usbip detach` then cuts a second copy, once with 552 of at least 3,553 sectors written. The badge stayed in disk mode. `fsck.vfat -n` found only the dirty bit, the files that had not arrived were absent, and the app that was there before was whole. After a repair and a new copy the badge started the app again. A third copy was cut and followed by RESET: the badge showed the launcher, followed the buttons and had an unchanged private partition, also after the boot that followed the cut. The longest write command took 0.70 s on an i7-12700H, far from Linux's 30 s. The disk tests add about 110 s to the check there. A pull with the drive busy did not hang Linux in 103 tries in one virtual machine with both CPUs busy, and no program has the serial port open at any pull.
+
+What it does not show: `usbip detach` is a bus reset for the emulated badge, not a loss of VBUS, and not a power cut. The emulator does not model flash timing or wear. The guest is not a desktop's file manager. One place of the pull per run is tried, and no run left a FAT that needed recovery.
 
 ### Phase 3: more regression tests
 
@@ -133,7 +141,7 @@ First candidates for E13:
 | H4.06 | Punctuation on the recovery screens |
 | H5.02, H5.05, H5.06, H5.07 | Boot apps, HOME, stopping a worker, deleting a package |
 | H5.10, H5.13 | A broken app returns to the launcher, the repaired app starts |
-| H8.2, H8.3, H8.4, H8.6 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.2 to H8.4 need E12. |
+| H8.2, H8.3, H8.4, H8.6 | Cable pulled during a copy, host format, file names, malformed `wifi.json`. H8.2 to H8.4 need E12, which is done. The emulator covers part of H8.2 only, see [the E12 result](#phase-2-usb-disk). |
 
 An emulator pass finds regressions early. It does not replace the recorded badge run for a release.
 
@@ -173,6 +181,6 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 ## Not planned
 
 - **A QEMU machine.** It stays the fallback at the gate.
-- **A desktop build of the shell without the firmware.** The host tests already contain most of it. It would suit app and layout work, but the emulator covers that too once E08 is done.
+- **A desktop build of the shell without the firmware.** The host tests already contain most of it. It would suit app and layout work, but the emulator with its window (E08) covers that too.
 - **Exact timing, or a model of the flash cache.** No result from the emulator should be read as a speed measurement.
 - **The real boot ROM.** Flashing through BOOTSEL stays a badge test.

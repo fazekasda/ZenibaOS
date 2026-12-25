@@ -354,6 +354,18 @@
           inherit pkgs;
           images.v1-candidate = project.${system}.candidate.image;
         }).checks
+        # Task E11. A virtual machine attaches the emulated badge over USB/IP.
+        // (import ./tools/sim/usbipcheck.nix {
+          inherit pkgs;
+          images.v1-candidate = project.${system}.candidate.image;
+          inherit (project.${system}.simSmoke) screens shellScreens;
+        }).checks
+        # Task E08. The emulator's window, with real key events under Xvfb.
+        // (import ./tools/sim/windowcheck.nix {
+          inherit pkgs;
+          images.v1-candidate = project.${system}.candidate.image;
+          inherit (project.${system}.simSmoke) screens;
+        }).checks
         // {
           board-services-tests = boardServices.hostTests;
           network-service-tests = networkService.hostTests;

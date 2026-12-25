@@ -1,0 +1,582 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Thu, 24 Dec 2026 22:51:18 +0100
+Subject: [PATCH 14/15] usb: separate the device controller from the host that
+ drives it
+
+A host touches the controller through a few operations: bus reset, SETUP, an IN packet and an OUT packet with ACK, NAK or STALL. It hears of the pull-up and of chip resets through a small interface. The built-in host is one implementation and behaves as before.
+
+The operations model what the old code did not: a STALL on any endpoint, EP_STALL_ARM for EP0, and an endpoint that answers nothing while it is aborted.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ internal/rp2350/fused.go         |   2 +-
+ internal/rp2350/usb.go           | 177 +++++++++----------------------
+ internal/rp2350/usb_host.go      | 116 ++++++++++++++++++++
+ internal/rp2350/usb_host_test.go | 103 ++++++++++++++++++
+ internal/rp2350/usb_test.go      |   2 +-
+ 5 files changed, 272 insertions(+), 128 deletions(-)
+ create mode 100644 internal/rp2350/usb_host.go
+ create mode 100644 internal/rp2350/usb_host_test.go
+
+diff --git a/internal/rp2350/fused.go b/internal/rp2350/fused.go
+index ba61fb0..f4cb30b 100644
+--- a/internal/rp2350/fused.go
++++ b/internal/rp2350/fused.go
+@@ -942,7 +942,7 @@ func (f *fusedState) pollUSBEndpoints() {
+ 	u := c.usb
+ 	u.pollTick = 0
+ 	u.syncIRQ(c)
+-	u.pollEndpoints(c)
++	u.host.Poll(c.Cycles)
+ 	u.syncIRQ(c)
+ 	f.usbNextPoll = c.Cycles + 512
+ }
+diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
+index 5689fc1..9ba0f77 100644
+--- a/internal/rp2350/usb.go
++++ b/internal/rp2350/usb.go
+@@ -49,6 +49,9 @@ type usbBlock struct {
+ 	bufCompletions [16][2]uint8
+ 	bufDone        [16][2]uint8 // completed-buffer mask for INTERRUPT_PER_DOUBLE_BUFFER
+ 
++	// host drives the controller: usbBuiltin, or one set by SetUSBHost.
++	host USBHost
++
+ 	attached bool
+ 	addr     uint32
+ 	// midi enables the USB-MIDI bulk endpoint, as used by TinyGo's CDCMIDI
+@@ -453,39 +456,13 @@ func (u *usbBlock) reset() {
+ 	u.regs.regs[usbMUXING/4] = usbMuxToPHY
+ 	u.regs.regs[usbPHYTRIM/4] = usbPHYTrimRst
+ 	u.regs.regs[usbLINETUNING/4] = usbLineTuneRst
+-	u.attached = false
+-	u.setConsole(false)
+-	u.addr = 0
+ 	u.sofNum, u.nextSof, u.sofOn = 0, 0, false
+-	u.state = usbHostDetached
+-	u.step = 0
+-	u.wait = 0
+-	u.pollTick = 0
+-	u.outSent = false
+-	u.needStatus = false
+-	u.statusSent = false
+-	u.collected = u.collected[:0]
+-	u.hids = u.hids[:0]
+-	u.hasCDC = true
+-	u.cdcControlIface = 0
+-	u.hasMSC = false
+-	u.mscIn, u.mscOut = 0, 0
+-	u.mscIface, u.mscMaxLun = 0, 0
+-	u.resetMSC()
+-	u.netKind, u.netControlIface, u.netDataIface = usbNetNone, 0, 0
+-	u.netNotify, u.netIn, u.netOut = 0, 0, 0
+-	u.netParams = nil
+-	u.netNtbInMax, u.netNtbOutMax, u.netNtbOutDatagrams = 0, 0, 0
+-	u.net = usbNetHost{}
+-	u.ep0MaxPacket = 64
+-	u.iManufacturer, u.iProduct, u.iSerial = 0, 0, 0
+-	u.requests = append(u.requests[:0], hostEnumerationBase...)
+-	u.tailBuilt = false
+-	u.setEndpointDefaults()
++	u.detach()
+ }
+ 
+ func newUSB(c *Chip) *usbBlock {
+ 	u := &usbBlock{chip: c, ep0MaxPacket: 64}
++	u.host = usbBuiltin{u}
+ 	u.dpram = newRegBlock(usbDPRAMBase, 0x1000)
+ 	u.dpram.noAliases = true
+ 	u.dpram.byteAddressed = true
+@@ -614,22 +591,43 @@ func (u *usbBlock) idleForSkip() bool {
+ 	if !u.attached || !u.enabled() {
+ 		return true
+ 	}
+-	return u.state == usbHostRunning
++	return u.host.Idle()
+ }
+ 
++// attach models setting SIE_CTRL.PULLUP_EN. usbHostRunning makes the fused
++// engine poll the host; the built-in host starts over from its reset wait.
+ func (u *usbBlock) attach() {
+ 	u.attached = true
+-	u.state = usbHostResetWait
+-	u.wait = 2000 // let the device see a settled bus before the reset
++	u.state = usbHostRunning
++	u.host.Attach()
+ }
+ 
+ // detach models clearing SIE_CTRL.PULLUP_EN: the host sees the bus go away and
+ // a later attach starts a fresh enumeration. The controller registers and
+ // DPRAM belong to the firmware and are deliberately left alone.
+ func (u *usbBlock) detach() {
+-	u.setConsole(false)
+ 	u.attached = false
+ 	u.state = usbHostDetached
++	u.host.Detach()
++}
++
++// usbBuiltin is the built-in host: it enumerates the device and serves the
++// console, MSC, networking, HID and MIDI. Its state lives in usbBlock.
++type usbBuiltin struct{ u *usbBlock }
++
++func (h usbBuiltin) Attach() {
++	h.u.state = usbHostResetWait
++	h.u.wait = 2000 // let the device see a settled bus before the reset
++}
++
++func (h usbBuiltin) Poll(uint64) { h.u.pollEndpoints(h.u.chip) }
++
++func (h usbBuiltin) Idle() bool { return h.u.state == usbHostRunning }
++
++func (h usbBuiltin) Detach() {
++	u := h.u
++	u.setConsole(false)
++	u.state = usbHostDetached
+ 	u.step = 0
+ 	u.wait = 0
+ 	u.pollTick = 0
+@@ -891,6 +889,11 @@ func (u *usbBlock) tick(c *Chip) {
+ 	if !u.attached || !u.enabled() {
+ 		return
+ 	}
++	u.host.Tick(c.Cycles)
++}
++
++func (h usbBuiltin) Tick(uint64) {
++	u := h.u
+ 	switch u.state {
+ 	case usbHostResetWait:
+ 		if u.wait--; u.wait <= 0 {
+@@ -912,7 +915,7 @@ func (u *usbBlock) tick(c *Chip) {
+ 		u.pollTick++
+ 		if u.pollTick >= 64 {
+ 			u.pollTick = 0
+-			u.pollEndpoints(c)
++			u.pollEndpoints(u.chip)
+ 		}
+ 	}
+ }
+@@ -926,9 +929,7 @@ func (u *usbBlock) beginStep() {
+ 	}
+ 	req := u.requests[u.step]
+ 	setup := req.bytes()
+-	u.writeBytes(0, setup[:4])
+-	u.writeBytes(4, setup[4:])
+-	u.setSIEStatus(usbSIESetupRec)
++	u.Setup(setup)
+ 	u.outSent = false
+ 	u.needStatus = false
+ 	u.statusSent = false
+@@ -965,17 +966,6 @@ func (u *usbBlock) takeIN(ep int) []byte {
+ 	return data
+ }
+ 
+-func (u *usbBlock) writeEP0OUT(n int, data1 bool) {
+-	buf := u.selectedBuffer(0, false)
+-	ctrl := u.word(usbBufCtrlOffOut(0))
+-	half := uint32(n) | usbBufFull | usbBufferHalf(ctrl, buf)&usbBufLast
+-	if data1 {
+-		half |= usbBufData1
+-	}
+-	u.setWord(usbBufCtrlOffOut(0), usbSetBufferHalf(ctrl, buf, half))
+-	u.completeBuffer(0, false, buf)
+-}
+-
+ func (u *usbBlock) pollControl() {
+ 	req := u.requests[u.step]
+ 	in := req.reqType&0x80 != 0
+@@ -985,13 +975,8 @@ func (u *usbBlock) pollControl() {
+ 	// and a string descriptor it does not implement must not block the
+ 	// console enumeration.
+ 	if req.request == 6 && req.value&0xFF00 == 0x0300 &&
+-		(u.word(usbBufCtrlOff(0))&usbBufStall != 0 ||
+-			u.word(usbBufCtrlOffOut(0))&usbBufStall != 0 ||
+-			u.regs.regs[usbEPSTALLARM/4]&3 != 0) {
++		(u.stalled(0, true) || u.stalled(0, false)) {
+ 		u.chip.Logger.Debug("usb ep0 stall", slog.Int("step", u.step))
+-		u.setWord(usbBufCtrlOff(0), u.word(usbBufCtrlOff(0))&^usbBufStall)
+-		u.setWord(usbBufCtrlOffOut(0), u.word(usbBufCtrlOffOut(0))&^usbBufStall)
+-		u.regs.regs[usbEPSTALLARM/4] &^= 3
+ 		u.finishStep()
+ 		return
+ 	}
+@@ -1000,26 +985,15 @@ func (u *usbBlock) pollControl() {
+ 	// the host. TinyUSB arms the opposite direction and only completes the
+ 	// request (and processes the next SETUP) once that packet arrives.
+ 	if u.needStatus {
+-		ctrl := u.word(usbBufCtrlOffOut(0))
+ 		if !u.statusSent {
+-			// Wait until the firmware acknowledged the IN completion: the
+-			// status buffer is armed from inside that same BUFF_STATUS ISR.
+-			// TinyUSB's EP0 OUT starts unarmed and gets AVAIL when the stack
+-			// arms the status; TinyGo leaves it armed, so AVAIL is enough.
+-			if u.buffStatus&1 != 0 {
+-				return
+-			}
+-			half := usbBufferHalf(ctrl, u.selectedBuffer(0, false))
+-			if half&usbBufAvail == 0 || half&usbBufFull != 0 {
+-				return
+-			}
+-			u.writeEP0OUT(0, true)
+-			u.statusSent = true
++			// The status buffer is armed from inside the BUFF_STATUS ISR of
++			// the last IN, so Out answers NAK until then.
++			u.statusSent = u.Out(0, nil) == USBACK
+ 			return
+ 		}
+ 		// The firmware clears the BUFF_STATUS bit when it handles the status;
+ 		// TinyUSB does not clear FULL afterwards, so the bit is the handshake.
+-		if u.buffStatus&(1<<1) != 0 {
++		if u.EP0Busy() {
+ 			return
+ 		}
+ 		u.needStatus = false
+@@ -1029,18 +1003,10 @@ func (u *usbBlock) pollControl() {
+ 	}
+ 
+ 	if in {
+-		// Do not complete the next packet while the firmware has not yet
+-		// acknowledged the previous IN completion: a multi-packet control
+-		// transfer (a config descriptor over 128 bytes) sends its next chunk
+-		// from the BUFF_STATUS interrupt, and a second completion raised
+-		// before that interrupt reads the register would be cleared unseen.
+-		if u.buffStatus&1 != 0 {
+-			return
+-		}
+-		if !u.epInReady(0) {
++		data, hs := u.In(0)
++		if hs != USBACK {
+ 			return
+ 		}
+-		data := u.takeIN(0)
+ 		u.collected = append(u.collected, data...)
+ 		// bMaxPacketSize0 is the device's answer, not a host assumption. Learn
+ 		// it from the first device-descriptor packet before deciding whether
+@@ -1064,39 +1030,15 @@ func (u *usbBlock) pollControl() {
+ 	}
+ 
+ 	if req.length > 0 && !u.outSent {
+-		// Host-to-device data stage, e.g. SET_LINE_CODING. Wait until the
+-		// firmware has serviced the SETUP request and armed EP0 OUT, then send
+-		// the first packet as DATA1.
+-		if u.intr&usbINTSetupReq != 0 {
+-			return
+-		}
+-		ctrl := u.word(usbBufCtrlOffOut(0))
+-		buf := u.selectedBuffer(0, false)
+-		half := usbBufferHalf(ctrl, buf)
+-		if half&usbBufAvail == 0 || half&usbBufFull != 0 {
+-			return
+-		}
+-		payload := make([]byte, req.length)
+-		u.writeBytes(u.bufferAddr(0, false, buf), payload)
+-		u.writeEP0OUT(int(req.length), true)
+-		u.outSent = true
++		// Host-to-device data stage, e.g. SET_LINE_CODING.
++		u.outSent = u.Out(0, make([]byte, min(int(req.length), 64))) == USBACK
+ 		return
+ 	}
+-	if req.length > 0 && u.outSent {
+-		if u.buffStatus&(1<<1) != 0 {
+-			return // data stage still pending
+-		}
+-	}
+ 
+ 	// Status stage: the firmware arms an IN zero-length packet.
+-	if !u.epInReady(0) {
+-		return
+-	}
+-	u.takeIN(0)
+-	if req.request == 5 { // SET_ADDRESS: the firmware polls ACK_REC
+-		u.setSIEStatus(usbSIEACKRec)
++	if _, hs := u.In(0); hs == USBACK {
++		u.finishStep()
+ 	}
+-	u.finishStep()
+ }
+ 
+ func (u *usbBlock) finishStep() {
+@@ -1387,10 +1329,10 @@ func (u *usbBlock) hidForOut() *usbHIDInterface {
+ // CDC notification (serial state) packets are acknowledged and ignored.
+ func (u *usbBlock) pollEndpoints(c *Chip) {
+ 	for ep := range 16 {
+-		if !u.epInReady(ep) {
++		data, hs := u.In(ep)
++		if hs != USBACK {
+ 			continue
+ 		}
+-		data := u.takeIN(ep)
+ 		if u.netKind != usbNetNone && ep == u.netIn {
+ 			if u.net.active {
+ 				u.netHandleIN(c, data)
+@@ -1456,24 +1398,7 @@ func (u *usbBlock) pollEndpoints(c *Chip) {
+ // sendOUT publishes one host-to-device packet on an OUT endpoint, toggling the
+ // DATA0/DATA1 sequence the device expects.
+ func (u *usbBlock) sendOUT(ep int, data []byte) bool {
+-	if ep <= 0 || !u.epOutReady(ep) {
+-		return false
+-	}
+-	if len(data) > 64 {
+-		data = data[:64]
+-	}
+-	buf := u.selectedBuffer(ep, false)
+-	off := usbBufCtrlOffOut(ep)
+-	ctrl := u.word(off)
+-	armed := usbBufferHalf(ctrl, buf)
+-	u.writeBytes(u.bufferAddr(ep, false, buf), data)
+-	half := uint32(len(data)) | usbBufFull | armed&usbBufLast
+-	if armed&usbBufData1 != 0 {
+-		half |= usbBufData1
+-	}
+-	u.setWord(off, usbSetBufferHalf(ctrl, buf, half))
+-	u.completeBuffer(ep, false, buf)
+-	return true
++	return ep > 0 && u.Out(ep, data[:min(len(data), 64)]) == USBACK
+ }
+ 
+ // MIDIReady reports whether the firmware has armed the MIDI OUT endpoint for
+diff --git a/internal/rp2350/usb_host.go b/internal/rp2350/usb_host.go
+new file mode 100644
+index 0000000..312da32
+--- /dev/null
++++ b/internal/rp2350/usb_host.go
+@@ -0,0 +1,116 @@
++package rp2350
++
++// The boundary between the USB device controller (usbBlock) and whatever plays
++// the host. The built-in host (usb.go) is one implementation and
++// devices.USBHost, which serves a socket, is another. A host touches the
++// controller only through USBController; the pull-up and resets of the chip
++// reach it through Attach and Detach.
++
++// USBHost drives the device. All calls are on the emulation goroutine.
++type USBHost interface {
++	// Attach: the firmware enabled the pull-up.
++	Attach()
++	// Detach: the pull-up went away, or the chip was reset.
++	Detach()
++	// Tick is called every 8 cycles while the device is attached and enabled.
++	Tick(cycles uint64)
++	// Poll runs the endpoints; the fused engine, which does not Tick, calls it.
++	Poll(cycles uint64)
++	// Idle reports that skipping time does not disturb a transfer.
++	Idle() bool
++}
++
++// USBHandshake is what a device answers to a packet.
++type USBHandshake uint8
++
++const (
++	USBACK USBHandshake = iota
++	USBNAK
++	USBSTALL
++)
++
++// USBController is what a host can do to the device controller. Data toggles
++// are not checked.
++type USBController interface {
++	BusReset()
++	// Setup posts a SETUP packet on EP0.
++	Setup(setup [8]byte)
++	// In takes one packet; a zero-length packet is ACK with no data.
++	In(ep int) ([]byte, USBHandshake)
++	// Out gives one packet of at most 64 bytes.
++	Out(ep int, data []byte) USBHandshake
++	// EP0Busy reports that the firmware has not yet acknowledged the last EP0
++	// packet (BUFF_STATUS), so the control transfer is not over for it.
++	EP0Busy() bool
++}
++
++// USBController returns the device controller.
++func (c *Chip) USBController() USBController { return c.usb }
++
++// SetUSBHost replaces the built-in host. It must be called before the firmware
++// enables the pull-up.
++func (c *Chip) SetUSBHost(h USBHost) { c.usb.host = h }
++
++func (u *usbBlock) BusReset() { u.setSIEStatus(usbSIEReset) }
++
++func (u *usbBlock) Setup(setup [8]byte) {
++	u.writeBytes(0, setup[:])
++	u.setSIEStatus(usbSIESetupRec)
++}
++
++func (u *usbBlock) EP0Busy() bool { return u.buffStatus&3 != 0 }
++
++// stalled: EP0 needs EP_STALL_ARM besides the STALL bit, which every SETUP
++// disarms. The one STALL bit of the buffer control word covers both buffers.
++func (u *usbBlock) stalled(ep int, in bool) bool {
++	if ep == 0 && u.regs.regs[usbEPSTALLARM/4]&(1<<usbDirection(in)) == 0 {
++		return false
++	}
++	return u.word(usbBufCtrlOff(ep)+uint32(usbDirection(in))*4)&usbBufStall != 0
++}
++
++// gated reports why the controller would not answer yet: an endpoint being
++// aborted, or on EP0 a SETUP or packet the firmware has not handled. A second
++// completion raised before the interrupt reads BUFF_STATUS would be lost.
++func (u *usbBlock) gated(ep int, in bool) bool {
++	if u.regs.regs[usbEPABORT/4]&usbBufferBit(ep, in) != 0 {
++		return true
++	}
++	return ep == 0 && (u.intr&usbINTSetupReq != 0 || u.EP0Busy())
++}
++
++func (u *usbBlock) In(ep int) ([]byte, USBHandshake) {
++	if u.stalled(ep, true) {
++		return nil, USBSTALL
++	}
++	if u.gated(ep, true) || !u.epInReady(ep) {
++		return nil, USBNAK
++	}
++	data := u.takeIN(ep)
++	// The status stage of SET_ADDRESS: TinyGo polls ACK_REC for it.
++	if ep == 0 && len(data) == 0 && u.word(0)&0xFFFF == 0x0500 {
++		u.setSIEStatus(usbSIEACKRec)
++	}
++	return data, USBACK
++}
++
++func (u *usbBlock) Out(ep int, data []byte) USBHandshake {
++	if u.stalled(ep, false) {
++		return USBSTALL
++	}
++	if u.gated(ep, false) || !u.epOutReady(ep) {
++		return USBNAK
++	}
++	buf := u.selectedBuffer(ep, false)
++	off := usbBufCtrlOffOut(ep)
++	ctrl := u.word(off)
++	armed := usbBufferHalf(ctrl, buf)
++	u.writeBytes(u.bufferAddr(ep, false, buf), data)
++	half := uint32(len(data)) | usbBufFull | armed&(usbBufLast|usbBufData1)
++	if ep == 0 {
++		half |= usbBufData1
++	}
++	u.setWord(off, usbSetBufferHalf(ctrl, buf, half))
++	u.completeBuffer(ep, false, buf)
++	return USBACK
++}
+diff --git a/internal/rp2350/usb_host_test.go b/internal/rp2350/usb_host_test.go
+new file mode 100644
+index 0000000..456bfd0
+--- /dev/null
++++ b/internal/rp2350/usb_host_test.go
+@@ -0,0 +1,103 @@
++package rp2350
++
++import (
++	"slices"
++	"testing"
++)
++
++func TestUSBControllerHandshakes(t *testing.T) {
++	c := New()
++	u := c.usb
++	const in2, out2 = 0, 4
++	if _, hs := u.In(2); hs != USBNAK {
++		t.Fatal("an unarmed endpoint answers")
++	}
++	u.setWord(usbBufCtrlOff(2)+in2, usbBufFull|usbBufAvail)
++	if data, hs := u.In(2); hs != USBACK || len(data) != 0 {
++		t.Fatalf("zero-length packet: %v %v", data, hs)
++	}
++	u.setWord(usbBufCtrlOff(2)+in2, usbBufStall)
++	u.setWord(usbBufCtrlOff(2)+out2, usbBufStall)
++	if _, hs := u.In(2); hs != USBSTALL {
++		t.Fatal("no IN stall")
++	}
++	if u.Out(2, nil) != USBSTALL {
++		t.Fatal("no OUT stall")
++	}
++	// EP0 needs the arm too.
++	u.setWord(usbBufCtrlOff(0), usbBufStall)
++	if _, hs := u.In(0); hs != USBNAK {
++		t.Fatal("EP0 stalls without EP_STALL_ARM")
++	}
++	c.Write32(usbRegsBase+usbEPSTALLARM, 1)
++	if _, hs := u.In(0); hs != USBSTALL {
++		t.Fatal("no EP0 stall")
++	}
++	if u.Out(0, nil) == USBSTALL {
++		t.Fatal("EP0 OUT stalls with the IN arm")
++	}
++	// An endpoint being aborted answers nothing.
++	u.setWord(usbBufCtrlOff(2)+out2, usbBufAvail)
++	c.Write32(usbRegsBase+usbEPABORT, usbBufferBit(2, false))
++	if u.Out(2, []byte{1}) != USBNAK {
++		t.Fatal("an aborted endpoint takes a packet")
++	}
++	c.Write32(usbRegsBase+usbEPABORT, 0)
++	if u.Out(2, []byte{1}) != USBACK {
++		t.Fatal("no OUT packet")
++	}
++}
++
++// A SETUP, and every EP0 packet, waits for the firmware to handle the one before.
++func TestUSBControllerEP0Gate(t *testing.T) {
++	c := New()
++	u := c.usb
++	u.regs.regs[usbSIECTRL/4] |= usbSIEEP0Int1Buf
++	u.Setup([8]byte{0, 5})
++	u.setWord(usbBufCtrlOff(0), usbBufFull|usbBufAvail)
++	if _, hs := u.In(0); hs != USBNAK {
++		t.Fatal("IN before the firmware handled the SETUP")
++	}
++	u.write(c, usbSIESTATUS, usbSIESetupRec)
++	if _, hs := u.In(0); hs != USBACK {
++		t.Fatal("no IN")
++	}
++	if u.sieStatus&usbSIEACKRec == 0 {
++		t.Fatal("no ACK_REC after SET_ADDRESS")
++	}
++	u.setWord(usbBufCtrlOffOut(0), usbBufAvail)
++	if !u.EP0Busy() || u.Out(0, nil) != USBNAK {
++		t.Fatal("a packet before BUFF_STATUS was cleared")
++	}
++	u.write(c, usbBUFFSTATUS, 1)
++	if u.Out(0, nil) != USBACK {
++		t.Fatal("no OUT")
++	}
++}
++
++type recordingHost struct{ calls []string }
++
++func (h *recordingHost) Attach()     { h.calls = append(h.calls, "attach") }
++func (h *recordingHost) Detach()     { h.calls = append(h.calls, "detach") }
++func (h *recordingHost) Tick(uint64) {}
++func (h *recordingHost) Poll(uint64) {}
++func (h *recordingHost) Idle() bool  { return false }
++
++// The pull-up and chip resets reach a host, and it decides about time skips.
++func TestUSBHostCalls(t *testing.T) {
++	c := New()
++	h := &recordingHost{}
++	c.SetUSBHost(h)
++	c.Write32(usbRegsBase+usbMAINCTRL, usbMainEnable)
++	c.Write32(usbRegsBase+usbSIECTRL, usbSIEPullupEn)
++	if c.usb.idleForSkip() {
++		t.Fatal("time skips although the host is not idle")
++	}
++	c.Write32(usbRegsBase+0x3000+usbSIECTRL, usbSIEPullupEn)
++	c.Write32(usbRegsBase+usbSIECTRL, usbSIEPullupEn)
++	c.Reset()
++	got := slices.DeleteFunc(h.calls, func(s string) bool { return s == "" })
++	if len(got) < 4 || !slices.Equal(got[:4], []string{"attach", "detach", "attach", "detach"}) {
++		t.Fatalf("calls: %v", got)
++	}
++}
+diff --git a/internal/rp2350/usb_test.go b/internal/rp2350/usb_test.go
+index afbe7e6..e55b33b 100644
+--- a/internal/rp2350/usb_test.go
++++ b/internal/rp2350/usb_test.go
+@@ -905,7 +905,7 @@ func TestUSBOutKeepsLastBit(t *testing.T) {
+ 			t.Fatalf("EP2 OUT control = %#x, want full with LAST %#x", got, last)
+ 		}
+ 		c.usb.setWord(usbBufCtrlOffOut(0), usbBufAvail|last)
+-		c.usb.writeEP0OUT(7, true)
++		c.usb.Out(0, make([]byte, 7))
+ 		if got := c.usb.word(usbBufCtrlOffOut(0)); got&usbBufFull == 0 || got&usbBufLast != last {
+ 			t.Fatalf("EP0 OUT control = %#x, want full with LAST %#x", got, last)
+ 		}
