@@ -1,0 +1,43 @@
+//! What the VM and its built-ins reach outside the arena.
+
+use core::any::Any;
+
+use crate::heap::Heap;
+use crate::names::Names;
+use crate::{Error, Fault};
+
+/// Words of work that one unit of fuel pays for.
+const WORDS_PER_FUEL: usize = 16;
+
+/// The system around one process.
+pub trait Host {
+    /// Output of the program, such as what `print` writes.
+    fn write(&mut self, bytes: &[u8]);
+    /// How other crates reach their own type.
+    fn as_any(&mut self) -> &mut dyn Any;
+}
+
+/// What an operation of the VM may use.
+pub struct Context<'a, 'm> {
+    pub heap: &'a mut Heap<'m>,
+    pub names: &'a mut Names,
+    pub host: &'a mut dyn Host,
+    /// What is left of the fuel of this run.
+    pub fuel: &'a mut u32,
+    pub(crate) error: &'a mut Option<Error>,
+}
+
+impl Context<'_, '_> {
+    /// Pays for work on `words` words.
+    pub fn charge(&mut self, words: usize) {
+        let fuel = u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX);
+        *self.fuel = self.fuel.saturating_sub(fuel);
+    }
+
+    /// Keeps the error for the VM, which gets the returned fault.
+    #[must_use]
+    pub fn raise(&mut self, error: Error) -> Fault {
+        *self.error = Some(error);
+        Fault::Raise
+    }
+}
