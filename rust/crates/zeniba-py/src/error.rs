@@ -88,6 +88,36 @@ pub enum Error {
     SuperNotClass,
     /// `TypeError: 'int' object isn't callable`.
     NotCallable(Value),
+    /// `TypeError: function takes 1 positional arguments but 2 were given`.
+    ArgumentCount {
+        expected: u32,
+        given: u32,
+    },
+    /// `TypeError: function missing 1 required positional arguments`, of a
+    /// built-in function.
+    ArgumentsMissing(u32),
+    /// `TypeError: function expected at most 2 arguments, got 3`.
+    ArgumentsExcess {
+        max: u32,
+        given: u32,
+    },
+    /// `TypeError: function doesn't take keyword arguments`.
+    NoKeywords,
+    /// `TypeError: function got multiple values for argument 'x'`.
+    MultipleValues(Value),
+    /// `TypeError: unexpected keyword argument 'x'`.
+    UnexpectedKeyword(Value),
+    /// `TypeError: function missing required positional argument #0`.
+    MissingPositional(u32),
+    /// `TypeError: function missing required keyword argument 'x'`.
+    MissingKeyword(Value),
+    /// `TypeError: function missing keyword-only argument`.
+    MissingKeywordOnly,
+    /// `TypeError: can't convert 'int' object to str implicitly`, for the key
+    /// of a keyword argument.
+    KeywordNotStr(Value),
+    /// `TypeError: extra keyword arguments given`, of `print`.
+    ExtraKeywords,
     /// `TypeError: argument has wrong type`, of a method called with the wrong
     /// first argument.
     WrongArgumentType,
@@ -98,7 +128,11 @@ impl Error {
     /// The values that the error holds, which a collection keeps.
     pub(crate) fn values(self) -> [Value; 2] {
         match self {
-            Self::NameNotDefined(value) | Self::Key(value) => [value, Value::NULL],
+            Self::NameNotDefined(value)
+            | Self::Key(value)
+            | Self::MultipleValues(value)
+            | Self::UnexpectedKeyword(value)
+            | Self::MissingKeyword(value) => [value, Value::NULL],
             Self::NoAttribute { name, .. } | Self::TypeNoAttribute { name, .. } => {
                 [name, Value::NULL]
             }

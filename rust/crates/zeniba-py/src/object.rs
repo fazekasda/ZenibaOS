@@ -1,6 +1,7 @@
 //! The static objects: built-in types and functions. They are immediates that
 //! index [`OBJECTS`], so they need no memory and no collection.
 
+use crate::builtins;
 use crate::ops::types;
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
@@ -106,6 +107,8 @@ objects! {
     BOUND_METHOD_TYPE = Object::Type(&types::BOUND_METHOD),
     ITERATOR_TYPE = Object::Type(&types::ITERATOR),
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
+    PRINT = Object::Function(&builtins::PRINT_FUNCTION),
+    LEN = Object::Function(&builtins::LEN_FUNCTION),
 }
 
 /// The static object that a value is.
