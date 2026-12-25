@@ -106,7 +106,7 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 | --- | --- | --- | --- |
 | H5.01 | auto | Copy `apps/clock`, `apps/minutely`, `wifi.json` and `ca.der` to `/system`, eject | Digests match after the eject; `launcher: 2 packages` |
 | H5.02 | manual | Launcher, Settings, Boot apps: foreground clock, worker minutely | `boot apps saved foreground='clock' worker='minutely'` |
-| H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
+| H5.03 | auto | Reset through the REPL | `boot selection foreground='clock' worker='minutely'`, `worker Minutely spawned`, `foreground clock launched`, `Wi-Fi join started` in that order |
 | H5.04 | manual | Read the clock; wait for the first fetch | The time advances; the worker's first fetch ends OK; dnsmasq logs one `example.com` query |
 | H5.05 | manual | HOME | Launcher opens with the clock held; `procman: Home gen=...` |
 | H5.06 | manual | Processes, worker slot, B | `worker Minutely stopped`, slot free, the clock untouched, no request after the stop |
@@ -168,6 +168,8 @@ With clock and minutely running:
 | H8.6 | Malformed `wifi.json` over USB; offline tools still work | S06 |
 
 The emulator's [disk mode test](../tools/sim/README.md#disk-mode-test) covers part of H8.2: a copy is cut with `usbip detach`, the badge stays in disk mode, the volume is repaired and the copy is made again. H8.2 still needs a badge for a real cable and the loss of VBUS on LiPo power, for flash timing and for a desktop's way of writing. It also covers part of [H8.3, H8.4 and H8.6](../tools/sim/README.md#host-format-file-names-and-broken-wi-fi-files), with Linux as the computer: `mkfs.fat -S 4096` keeps the saved selection, the badge handles `Café` and `CLOCK`, and two malformed `wifi.json` files are reported and left unchanged. Those steps still need a badge for the format tool and file manager of a desktop or another system, and for real cable and flash timing. No step here counts as passed because of an emulator test.
+
+The emulator's [power cut check](../tools/sim/README.md#power-cuts) covers the flash states behind H8.1: it cuts one selection save, and one that erases a sector, at every erase and program, whole, half done and torn, and finds the old or the new selection each time. H8.1 still needs a badge for a real loss of power, for what a real sector holds after a stopped operation and for timing. It is not passed because of the emulator.
 
 H9 is retired. Its identifier remains reserved for historical power measurements.
 

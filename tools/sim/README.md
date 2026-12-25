@@ -388,6 +388,70 @@ What it does not show:
 - One screen is not compared: the Settings menu with **System** selected, on the
   way to Boot apps. It names the board and the image.
 
+## Power cuts
+
+`tufty2350-sim-powercut-v1-candidate` cuts the power while the badge writes its flash, then boots the unmodified V1 candidate from what is left (emulator task E14).
+
+The emulator writes every flash erase and program to a file with `-flash-log FILE` (patch 0018), also those that change nothing. [`powercut.py`](powercut.py) splits them into units, a 4 KiB sector erase or a 256-byte page program. A cut is a number N and a state of unit N. All units before N are complete, and none after it happened.
+
+| State of unit N | Content of the flash |
+| --- | --- |
+| `not-begun` | As after unit N-1 |
+| `half` | The first half of the sector is erased, or the first half of the page is programmed |
+| `torn` | Each bit that the unit changes has its old or its new value, chosen by a generator with a fixed seed |
+
+The script writes that flash file and starts a new emulator on it, so the cut badge starts cold. Before it cuts anything, it replays each whole log onto the flash file from before the run and compares the result with the flash file that the emulator saved, byte for byte. That proves the end state only. A log that leaves out an operation which changes nothing, or lists the programs of a sector in another order, passes it. The patch's own Go test covers that the log keeps the order and the operations that change nothing. The script also checks that a boot writes nothing, so that every unit of a save run belongs to the save.
+
+Every cut badge's screen must show more than one colour. The first format's last boot must show the smoke check's launcher screen. Each sweep checks that a cut before unit 1 leaves the flash as it was before the save, and boots one more image after the last unit, which must give the new state. Where a cut badge shows the launcher, its screen must equal the screen of a boot without a cut, before the save or after it.
+
+| Scenario | What is cut | What must hold after each cut |
+| --- | --- | --- |
+| `first` | The first format of the private partition | Launcher. A new selection save survives a boot. If the private volume is not mounted, `zeniba_recovery.format_private()` gives one. |
+| `select` | A selection save | Launcher, the old or the new selection with source `saved`, and a new save survives a boot. Each sweep must give the old and the new one at least once. |
+| `erase` | A selection save that erases a sector | As `select` |
+| `wifi` | `zeniba_wifi.save()` of `wifi.json` | Launcher or recovery, a button changes the screen and the private partition is unchanged. After a cut that loses one of six other files, leaves the volume unmounted or takes more than one cluster, `zeniba_recovery.format_public()` gives a volume with the free space of a new one, on which a new file survives a reset. The cuts must give the old file, the new one and an unmounted volume at least once each. |
+
+The report counts the `wifi` cuts that left the old file, the new one or neither, and those that lost another file. It lists the free clusters of the public volume where they differ from a save without a cut.
+
+A cut in the FAT can leave the volume mounted with files gone or space marked as used. The badge then shows the launcher and offers no recovery. `format_public()` also works on a mounted volume, from the console.
+
+A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
+
+A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop. It is too slow for CI, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
+
+| Scenario | Cuts in CI | What they give |
+| --- | --- | --- |
+| `first` | The first program, `half` and `torn` | Mounted, unmounted |
+| `select` | Before the first and before the second program, the last program `half` | Old, old, new |
+| `erase` | Before the first unit, the erase of the old block `half`, the last program `half` | Old, old, new |
+| `wifi` | Root directory 0x303000 erased and nothing programmed, in its first and in its fourth rewrite | The volume does not mount, on the old file's side and on the new one's |
+| `wifi` | The first erase of the FAT sector 0x301000, `torn` | The old file, others lost on a mounted volume |
+| `wifi` | The second program of 0x303000 in its third rewrite, `half` | The new file |
+
+Each sweep in the part also boots the image after the last unit and keeps every check on every cut.
+
+Run the full sweep by hand after a change of the flash service, the volumes, the boot selection or the Wi-Fi save, and before a release.
+
+```sh
+nix run .#sim-powercut -- --report /tmp/report          # the full sweep
+nix run .#sim-powercut -- --ci                          # what CI runs
+nix run .#sim-powercut -- --scenario wifi --at 2 --state torn --keep /tmp/powercut
+```
+
+The last form boots one cut, prints what the badge reports, leaves the cut flash file in `--keep` and prints the command to run it again. `--keep` must not be under your home folder, as for the smoke check. A flash file holds firmware, so it stays on your computer. The check stores only a text report.
+
+`--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
+
+Limits:
+
+- No bit reads differently from one read to the next.
+- Nothing outside the cut unit is damaged.
+- No brown-out. The supply does not fall slowly, and no operation is stopped by a falling voltage.
+- No wear and no real timing.
+- `half` and `torn` are two models of a stopped operation. A real sector can hold other contents.
+- Only the V1 candidate, and only these four saves. No app writes, no format of the public volume, no USB disk mode.
+- The emulator does not report code that runs from flash during an erase. That is a separate task.
+
 ## USB serial
 
 `nix run .#sim` offers the emulated badge's USB serial port as a
