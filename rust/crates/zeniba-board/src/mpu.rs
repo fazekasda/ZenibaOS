@@ -13,6 +13,13 @@
 //! sets `ACTLR.EXTEXCLALL` on both cores).
 //!
 //! `HFNMIENA` stays off: HardFault ignores the MPU. DMA is not restricted.
+//!
+//! One thing that the image runs does lie in a stack: Embassy's flash routines
+//! copy the XIP set-up code from boot RAM into a buffer on the stack and call it
+//! there, while XIP is off. So core 0's MPU is off around a flash operation, see
+//! [`Off`].
+
+use core::marker::PhantomData;
 
 use cortex_m::peripheral::MPU;
 
@@ -117,8 +124,8 @@ const RLAR_EN: u32 = 1 << 0;
 pub(crate) fn enable() {
     let mpu = MPU::PTR;
     // SAFETY: the MPU is this core's own. The table keeps everything that the
-    // image runs executable and everything that it writes writable, so turning
-    // it on takes away no access that is in use.
+    // image writes writable, and everything that it runs executable except the
+    // flash routines' code on the stack, which `Off` covers.
     unsafe {
         cortex_m::asm::dmb();
         (*mpu).ctrl.write(0);
@@ -140,4 +147,39 @@ pub(crate) fn enable() {
         cortex_m::asm::dsb();
         cortex_m::asm::isb();
     }
+}
+
+/// Turns the calling core's MPU off until it is dropped, and then puts
+/// `MPU_CTRL` back as it was.
+pub(crate) struct Off {
+    ctrl: u32,
+    /// The MPU belongs to one core, so this must not move to the other.
+    _core: PhantomData<*const ()>,
+}
+
+impl Off {
+    pub(crate) fn new() -> Self {
+        // SAFETY: reading this core's `MPU_CTRL` has no effect.
+        let ctrl = unsafe { (*MPU::PTR).ctrl.read() };
+        set_control(0);
+        Self {
+            ctrl,
+            _core: PhantomData,
+        }
+    }
+}
+
+impl Drop for Off {
+    fn drop(&mut self) {
+        set_control(self.ctrl);
+    }
+}
+
+fn set_control(ctrl: u32) {
+    cortex_m::asm::dsb();
+    // SAFETY: only turns this core's MPU off, or back to what it was, under
+    // which the calling code already ran.
+    unsafe { (*MPU::PTR).ctrl.write(ctrl) };
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
 }

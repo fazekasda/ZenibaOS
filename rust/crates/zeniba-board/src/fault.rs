@@ -19,7 +19,7 @@ use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use cortex_m::peripheral::SCB;
 use embassy_rp::peripherals::CORE1;
@@ -40,7 +40,9 @@ const CCR_STKOFHFNMIGN: u32 = 1 << 10;
 const SHCSR_FAULTS_ENABLED: u32 = 0b1111 << 16;
 
 /// Sets up fault handling and memory protection for the calling core. Each core
-/// calls it before it does anything else.
+/// calls it as the first thing of its own code: `main` on core 0, the closure of
+/// [`crate::core1::start`] on core 1. Start-up code, and on core 1 Embassy's
+/// set-up, run before it.
 ///
 /// The stack limit is not set here: cortex-m-rt sets `MSPLIM` for core 0 before
 /// `main` (feature `set-msplim`) and Embassy for core 1 before its first code.
@@ -232,15 +234,26 @@ extern "C" fn fault_exception(frame: *const u32, limit: u32) -> ! {
 /// panic near the end of a stack keeps its message.
 pub fn panic(info: &PanicInfo<'_>) -> ! {
     cortex_m::interrupt::disable();
+    let core = core_number();
+    // A second panic of this core comes from formatting the first one's message.
+    // It is on the fault stack already, and moving to the top of it again would
+    // overwrite its own `info`. It records the place without the message.
+    if PANICKING
+        .get(usize::from(core))
+        .is_some_and(|panicking| panicking.swap(true, Ordering::Relaxed))
+    {
+        end(located(info));
+    }
     let top: u32;
     // SAFETY: loads the address of a symbol of `memory.x` for this core.
     unsafe {
         core::arch::asm!(
             "ldr {top}, =__fault_stack0_top",
-            "cbz {core}, 1f",
+            "cbz r0, 1f",
             "ldr {top}, =__fault_stack1_top",
             "1:",
-            core = in(reg) u32::from(core_number()),
+            // `cbz` takes a low register only.
+            in("r0") u32::from(core),
             top = out(reg) top,
         );
     }
@@ -264,10 +277,11 @@ pub fn panic(info: &PanicInfo<'_>) -> ! {
     }
 }
 
-/// Called by [`panic`], on the fault stack.
-extern "C" fn panic_record(info: *const PanicInfo<'_>) -> ! {
-    // SAFETY: the reference that `panic` got, whose memory nothing has touched.
-    let info = unsafe { &*info };
+/// Set by the first panic of each core.
+static PANICKING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// A record of a panic with its place in the source and no message.
+fn located(info: &PanicInfo<'_>) -> Record {
     let mut record = Record::new(Reason::Panic, core_number());
     record.uptime_ms = uptime_ms();
     if let Some(location) = info.location() {
@@ -275,8 +289,16 @@ extern "C" fn panic_record(info: *const PanicInfo<'_>) -> ! {
         record.text.push_path(location.file());
         record.text.push(": ");
     }
-    // A `Display` that panics comes back through `panic`, and `end` then resets
-    // without waiting. `Text` itself never fails.
+    record
+}
+
+/// Called by [`panic`], on the fault stack.
+extern "C" fn panic_record(info: *const PanicInfo<'_>) -> ! {
+    // SAFETY: the reference that `panic` got, whose memory nothing has touched.
+    let info = unsafe { &*info };
+    let mut record = located(info);
+    // A `Display` that panics comes back through `panic`, which then records the
+    // place alone. `Text` itself never fails.
     let _ = write!(record.text, "{}", info.message());
     end(record)
 }
