@@ -40,6 +40,9 @@ from workflow_walks import CLOCK_FRAMES, CLOCK_SET, WALKS
 # Virtual seconds that a run may take.
 RUN_SECONDS = {"keep": 40, "format": 90, "boot": 30, "held": 12, "busy": 60, "wear": 60, "broken": 60}
 BOOTS = {"broken": 2}
+# The runs with smoke.py's -flash-busy report: core 1 has a worker while the
+# badge writes its flash.
+BUSY_RUNS = ("busy", "wear")
 CONSOLE_LIMIT = "12s"
 PIXEL_LIMIT = "30s"  # the format of the settings volume is inside one wait
 # Between the two pictures of the running clock.
@@ -400,7 +403,8 @@ def main(argv=None):
         """(report text, failed)"""
         before = read_bytes(flash[name])
         s = script(run, screens, keep)
-        failures, log, wall, virtual = smoke.play(a, s, flash[name], 0, RUN_SECONDS[run], BOOTS.get(run, 1))
+        failures, log, wall, virtual = smoke.play(a, s, flash[name], 0, RUN_SECONDS[run], BOOTS.get(run, 1),
+                                                   busy=run in BUSY_RUNS)
         if not any(x.startswith("the emulator exited") for x in failures):
             failures += check(run, log, files)
             failures += check_flash(run, before, read_bytes(flash[name]), defs)

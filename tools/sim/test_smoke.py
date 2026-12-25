@@ -125,6 +125,8 @@ else:
     with open(value("-summary-file"), "w") as f:
         json.dump({"cycles": 1, "boots": plan["boots"]}, f)
 print((sys.stdin.read() if plan.get("stdin") else "") + plan["log"])
+if "-flash-busy" in args:
+    print('level=INFO msg="flash busy" ' + plan.get("timed", "erases=1 programs=16 faults=0"))
 sys.exit(plan["exit"])
 """
 
@@ -161,6 +163,10 @@ class Runs(unittest.TestCase):
         found = self.failures(pictures=False)
         self.assertEqual(len(found), 3)
         self.assertIn("wrote no picture", found[0])
+
+    def test_a_save_run_that_times_nothing_fails(self):
+        self.assertEqual(self.failures(timed="erases=0 programs=0 faults=0"),
+                         ["the emulator timed no erase or program"])
 
     def test_exit_code_fails(self):
         self.assertIn("exited with code 6", self.failures(exit=6)[0])

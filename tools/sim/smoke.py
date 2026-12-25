@@ -460,6 +460,11 @@ def play(a, s, flash, latency, seconds, boots=1, busy=False):
         if step is not None and step < len(s.steps):
             failures.append("waiting at step %d: %s" % (step + 1, json.dumps(s.steps[step])))
             stopped_at = s.at[step]
+    elif busy:
+        # Without a timed call the switch has looked at nothing.
+        timed = re.search(r'msg="flash busy" erases=(\d+) programs=(\d+)', log)
+        if not timed or timed.groups() == ("0", "0"):
+            failures.append("the emulator timed no erase or program")
     for name, png in s.shots:
         # A run that stopped early has not taken its later screenshots.
         if not p.returncode or os.path.exists(png):

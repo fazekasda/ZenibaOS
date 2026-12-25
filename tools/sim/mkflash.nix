@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Unit tests of the emulator's flash file builder (tools/sim/mkflash.py), of the
-# smoke check's picture handling (tools/sim/smoke.py), of the command that runs
+# smoke check's picture handling (tools/sim/smoke.py), of the power-cut check's judgement (tools/sim/powercut.py), of the command that runs
 # a badge (tools/sim/badgesim.py) and of the USB serial relay
 # (tools/sim/usbserial.py), of the USB/IP server (tools/sim/usbip.py) and of the
 # window (tools/sim/window.py, on SDL's dummy display). The output is the test log only; no image is stored.
@@ -20,6 +20,8 @@ pkgs.runCommand "check-sim-mkflash"
     cp ${./test_mkflash.py} tools/sim/test_mkflash.py
     cp ${./smoke.py} tools/sim/smoke.py
     cp ${./test_smoke.py} tools/sim/test_smoke.py
+    cp ${./powercut.py} tools/sim/powercut.py
+    cp ${./test_powercut.py} tools/sim/test_powercut.py
     cp ${./badgesim.py} tools/sim/badgesim.py
     cp ${./test_badgesim.py} tools/sim/test_badgesim.py
     cp ${./usbserial.py} tools/sim/usbserial.py
