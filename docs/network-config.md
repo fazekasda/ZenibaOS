@@ -119,8 +119,9 @@ The emulator's power cut test (task E14 of the [emulator plan](emulator-implemen
 | Sector that was being written | After the boot | Cuts out of 357 |
 | --- | --- | --- |
 | First sector of the root directory | The public volume is `corrupt` and the badge offers recovery. No file on it can be reached. | 28 |
-| First sector of the FAT, of which there is only one copy | The volume mounts and the launcher starts, so nothing offers recovery. The old or the new record loads. The six other files of the test could not be read, and in the cuts looked at, 1,300 to 2,700 of the 3,065 clusters were wrongly marked as used. | 8 |
-| Any sector, all other cuts | The old or the new record, and all other files | 321 |
+| First sector of the FAT, of which there is only one copy | The volume mounts and the launcher starts, so nothing offers recovery. The old or the new record loads. The six other files of the test could not be read, and 1,339 to 2,704 of the 3,065 clusters were wrongly marked as used. | 8 |
+| First sector of the FAT, at a later point | As above, but all files can be read. 86 to 2,647 clusters were wrongly marked as used, so the badge can report a full volume that is not full. | 92 |
+| Any sector, all other cuts | The old or the new record and all other files. At most one cluster was lost. | 229 |
 
 The counts hold for the test's volume, with `wifi.json` and six other files. With more files, other cuts can lose files too. They are counts of cut positions, not a probability. An erase takes much longer than a program, and the emulator does not model that. No badge has been tested.
 
