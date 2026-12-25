@@ -18,7 +18,7 @@ Volumes and what is stored on them. No hardware access, no `unsafe`, no allocato
 
 ### Jobs
 
-A change is a job that the owner of the service steps, one unit at a time. Between sectors the service holds nothing of the job, so another job may run there. Inside a sector it may not: the buffer holds the sector. A job that is dropped between two units leaves its sector erased or partly written, as a power cut would. A filesystem must run a job to its end.
+A change is a job that the owner of the service steps, one unit at a time. Between sectors the service holds nothing of the job, so another job may run there. Inside a sector the buffer holds the job's sector. Each staging has a number that the service and the job both keep. A write or program job that finds another number in the middle of a sector fails with `Busy` before any hardware access, and its sector has to be written again. A job that is dropped between two units leaves its sector erased or partly written, as a power cut would. A filesystem must run a job to its end.
 
 A write has no journal. Power lost between erase and program leaves the sector erased or partly written.
 
@@ -32,7 +32,7 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 
 | V1 | Here |
 | --- | --- |
-| Count of runs over chain graphs, and the fuzz of its register model | Chains are refused. The span of one run is tested by table |
+| Count of runs over chain graphs, and the fuzz of its register model | Chains are refused. The span of one run has table tests, compiled and not run |
 | Statistics lock and its two-core tests | One owner changes the counters, on one core |
 | Service lock with a timeout | The board puts the service behind a lock that a task awaits |
 | Writes from core 1 and from the MicroPython heap | Tasks on core 0 write. Sources in PSRAM are staged as before |
@@ -42,4 +42,4 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 
 ### Simulated flash
 
-`flash::sim` (tests, or the `test-support` feature) is a `Port` over cells that the caller owns: erase sets bits, program clears them, a stuck cell, a power cut at any byte, a second core and DMA channels. RS25 uses it for the filesystems. It models one erase that is cut as bytes done and bytes not done. A real cut can leave any bits.
+`flash::sim` (tests, or the `test-support` feature) is a `Port` over cells that the caller owns: erase sets bits, program clears them, a stuck cell, a power cut at any byte, a second core and DMA channels. RS25 uses it for the filesystems. A cut leaves the bytes before it changed and the rest as they were. With `tear(seed)` the cut unit leaves arbitrary bits: any value in the rest of an erased sector, any mix of old and new bits in a programmed page. It counts units that are not aligned.

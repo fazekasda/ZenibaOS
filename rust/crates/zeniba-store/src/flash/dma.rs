@@ -345,6 +345,23 @@ mod tests {
     }
 
     #[test]
+    fn with_ring_sel_the_ring_bounds_the_write_side() {
+        let ring = 8 << CTRL_RING_SIZE_LSB;
+        let endless = |ctrl, from, to| one([EN | BUSY | ctrl, from, to, ENDLESS | 1, 1]);
+        let fifo = PIO_TXF + 0x20;
+        assert_eq!(endless(W | ring | CTRL_RING_SEL, fifo, SRAM + 0x40), Ok(()));
+        // Without it the write side runs on, into the DMA registers too.
+        assert_eq!(endless(W | ring, fifo, SRAM + 0x40), Err(Reason::Reprogram));
+        // The window itself may lie in a protected region.
+        assert_eq!(
+            endless(W | ring | CTRL_RING_SEL, fifo, PSRAM),
+            Err(Reason::Busy)
+        );
+        // Then the read side is the unbounded one.
+        assert!(endless(R | W | ring | CTRL_RING_SEL, SRAM, SRAM).is_err());
+    }
+
+    #[test]
     fn chains_and_writes_to_the_dma_registers_are_refused() {
         // Busy or idle, a chain to another channel is refused.
         for busy in [0, BUSY] {

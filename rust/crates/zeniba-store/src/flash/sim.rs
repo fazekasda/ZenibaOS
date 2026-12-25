@@ -5,6 +5,10 @@
 //! The caller owns the cells. They stand for a window of the flash that starts
 //! at `base`; what lies outside reads as erased and is counted if written.
 //!
+//! A power cut leaves the bytes before it changed and the rest as they were.
+//! With [`Sim::tear`] a cut unit leaves arbitrary bits instead, as NOR flash
+//! may.
+//!
 //! Time passes by 1 µs with each look at the clock.
 
 use core::cell::Cell;
@@ -41,12 +45,14 @@ pub struct Sim<'a> {
     /// Bytes that can still change before the power fails.
     power: Option<u32>,
     off: bool,
+    /// The state of the noise of a torn unit, never 0.
+    noise: Option<u32>,
     paused: bool,
     pub peer: Peer,
     pub context_ok: bool,
     pub guarded: bool,
-    /// The next unit finds the DMA rule broken after the pause.
-    pub late_hazard: bool,
+    /// So many of the next units find the DMA rule broken after the pause.
+    pub late_hazards: u32,
     /// A cell that keeps bit 0 set.
     pub stuck: Option<u32>,
     /// Units that reached the flash.
@@ -55,6 +61,8 @@ pub struct Sim<'a> {
     pub exposed: u32,
     /// Bytes changed outside the window.
     pub outside: u32,
+    /// Units that did not start at a multiple of their size.
+    pub misaligned: u32,
 }
 
 impl<'a> Sim<'a> {
@@ -67,15 +75,17 @@ impl<'a> Sim<'a> {
             channels: [Channel::default(); dma::CHANNELS],
             power: None,
             off: false,
+            noise: None,
             paused: false,
             peer: Peer::Absent,
             context_ok: true,
             guarded: true,
-            late_hazard: false,
+            late_hazards: 0,
             stuck: None,
             ran: 0,
             exposed: 0,
             outside: 0,
+            misaligned: 0,
         }
     }
 
@@ -87,6 +97,19 @@ impl<'a> Sim<'a> {
     /// nothing changes and the DMA rule refuses, so that a job ends.
     pub fn cut_power_after(&mut self, bytes: u32) {
         self.power = Some(bytes);
+    }
+
+    /// From now on a unit that the power cut falls into leaves arbitrary bits:
+    /// any value in the rest of an erased sector, any mix of old and new bits
+    /// in a programmed page. The same seed gives the same bits.
+    pub fn tear(&mut self, seed: u32) {
+        // Spread, so that small seeds do not start with zero bytes.
+        self.noise = Some(seed.wrapping_mul(0x9e37_79b9) | 1);
+    }
+
+    /// Whether the other core is stopped.
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     /// Sets a channel's `[CTRL, READ_ADDR, WRITE_ADDR, TRANS_COUNT, DBG_TCR]`.
@@ -114,16 +137,27 @@ impl<'a> Sim<'a> {
         self.now.set(self.now.get().saturating_add(us));
     }
 
-    /// Changes one byte, if there is still power.
-    fn change(&mut self, at: u32, change: impl FnOnce(u8) -> u8) {
+    /// Takes the power for one more byte. `false` once it has failed.
+    fn powered(&mut self) -> bool {
         match &mut self.power {
             Some(0) => self.off = true,
             Some(left) => *left -= 1,
             None => {}
         }
-        if self.off {
-            return;
-        }
+        !self.off
+    }
+
+    /// The next byte of a torn unit, xorshift32. `None` without [`Sim::tear`].
+    fn noise(&mut self) -> Option<u8> {
+        let state = self.noise.as_mut()?;
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        Some((*state >> 24) as u8)
+    }
+
+    /// Changes one byte.
+    fn put(&mut self, at: u32, change: impl FnOnce(u8) -> u8) {
         let stuck = self.stuck == Some(at);
         let cell = at
             .checked_sub(self.base)
@@ -189,7 +223,8 @@ impl Port for Sim<'_> {
     }
 
     fn unit(&mut self, unit: Unit<'_>) -> Result<Ran, Refusal> {
-        if core::mem::take(&mut self.late_hazard) {
+        if self.late_hazards > 0 {
+            self.late_hazards -= 1;
             return Err(Refusal {
                 reason: Reason::Busy,
                 channels: 1 << 15,
@@ -202,14 +237,34 @@ impl Port for Sim<'_> {
         self.ran += 1;
         match unit {
             Unit::Erase { at } => {
+                self.misaligned += u32::from(!at.is_multiple_of(SECTOR));
                 for offset in 0..SECTOR {
-                    self.change(at.saturating_add(offset), |_| 0xff);
+                    let at = at.saturating_add(offset);
+                    if self.powered() {
+                        self.put(at, |_| 0xff);
+                    } else if let Some(bits) = self.noise() {
+                        self.put(at, |_| bits);
+                    }
                 }
                 self.advance(u64::from(SECTOR) / 16);
             }
             Unit::Program { at, page } => {
+                self.misaligned += u32::from(!at.is_multiple_of(PAGE));
+                // The bytes of a page are programmed together, so a cut inside
+                // it may leave any of them half done.
+                let torn = self.noise.is_some() && self.power.is_some_and(|left| left < PAGE);
+                if torn {
+                    self.off = true;
+                }
                 for (offset, &byte) in (0..PAGE).zip(page) {
-                    self.change(at.saturating_add(offset), |cell| cell & byte);
+                    let at = at.saturating_add(offset);
+                    if torn {
+                        if let Some(kept) = self.noise() {
+                            self.put(at, |cell| cell & (byte | kept));
+                        }
+                    } else if self.powered() {
+                        self.put(at, |cell| cell & byte);
+                    }
                 }
                 self.advance(u64::from(PAGE) / 16);
             }

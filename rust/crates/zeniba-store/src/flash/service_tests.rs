@@ -159,6 +159,7 @@ fn the_other_core_is_held_for_every_unit_or_nothing_happens() {
     sim.peer = Peer::Running;
     assert_eq!(write(&mut service, &mut sim, 0, &data), Ok(()));
     assert_eq!((sim.ran, sim.exposed), (34, 0));
+    assert!(!sim.paused());
     assert_eq!(service.stats().no_peer, 0);
 
     sim.peer = Peer::Deaf;
@@ -167,6 +168,7 @@ fn the_other_core_is_held_for_every_unit_or_nothing_happens() {
     assert!(sim.now_us() - before >= PAUSE_US);
     assert_eq!(sim.ran, 34);
     assert_eq!(sim.cells(), &data[..]);
+    assert!(!sim.paused());
 }
 
 #[test]
@@ -205,13 +207,107 @@ fn a_rule_that_breaks_after_the_pause_is_tried_again() {
     let mut cells = vec![0xff; SECTOR_BYTES];
     let mut sim = Sim::new(&mut cells, BASE);
     sim.peer = Peer::Running;
-    sim.late_hazard = true;
+    sim.late_hazards = 1;
     let mut service = Service::new();
     let data = pattern(1, 5);
     assert_eq!(write(&mut service, &mut sim, 0, &data), Ok(()));
     let stats = service.stats();
     assert_eq!((stats.dma_rechecks, stats.units), (1, 17));
     assert_eq!(sim.cells(), &data[..]);
+    assert!(!sim.paused());
+}
+
+#[test]
+fn a_rule_that_stays_broken_after_the_pause_releases_everything() {
+    let log = Mutex::new(String::new());
+    let client = Probe {
+        name: 'a',
+        log: &log,
+        refuses: false,
+    };
+    let mut cells = vec![0xff; SECTOR_BYTES];
+    let mut sim = Sim::new(&mut cells, BASE);
+    sim.peer = Peer::Running;
+    sim.late_hazards = u32::MAX;
+    let mut service = Service::new();
+    assert_eq!(service.register(&client), Ok(()));
+    let data = pattern(1, 5);
+    assert_eq!(write(&mut service, &mut sim, 0, &data), Err(Error::Busy));
+    assert!(!sim.paused());
+    assert_eq!(*log.lock().unwrap(), "aA");
+    assert_eq!(sim.ran, 0);
+    assert!(erased(sim.cells()));
+    let stats = service.stats();
+    assert!(stats.dma_rechecks > 1);
+    assert_eq!(stats.dma_refusals[Reason::Busy as usize], 1);
+}
+
+#[test]
+fn a_job_whose_staged_sector_was_replaced_fails_and_touches_nothing_more() {
+    let data = pattern(2, 17);
+    let (first, second) = data.split_at(SECTOR_BYTES);
+    // The job in between is a write of a sector, or a program of one page.
+    for short in [false, true] {
+        let mut cells = vec![0xff; 2 * SECTOR_BYTES];
+        let mut sim = Sim::new(&mut cells, BASE);
+        let mut service = Service::new();
+        let mut a = service.write(&sim, Part::Private, 0, first).unwrap();
+        assert_eq!(service.step(&mut a, &mut sim), Ok(Progress::Unit));
+        let b = if short {
+            service.program(&sim, Part::Private, SECTOR, &second[..256])
+        } else {
+            service.write(&sim, Part::Private, SECTOR, second)
+        };
+        assert_eq!(run(&mut service, b.unwrap(), &mut sim), Ok(()));
+        let ran = sim.ran;
+        assert_eq!(service.step(&mut a, &mut sim), Err(Error::Busy));
+        assert_eq!(sim.ran, ran);
+        assert_eq!((a.done(), a.touched(), a.at_boundary()), (0, true, true));
+        assert!(erased(sector(sim.cells(), 0)));
+    }
+}
+
+#[test]
+fn the_ends_of_both_volumes_are_written_and_nothing_else() {
+    let mut cells = vec![0xff; FLASH_BYTES as usize];
+    let mut sim = Sim::new(&mut cells, 0);
+    let mut service = Service::new();
+    let data = pattern(1, 19);
+    let mut written = Vec::new();
+    for part in [Part::Public, Part::Private] {
+        for offset in [0, part.size() - SECTOR] {
+            let job = service.write(&sim, part, offset, &data).unwrap();
+            assert_eq!(run(&mut service, job, &mut sim), Ok(()));
+            written.push((part.offset() + offset) as usize / SECTOR_BYTES);
+        }
+    }
+    for (number, cells) in sim.cells().chunks(SECTOR_BYTES).enumerate() {
+        if written.contains(&number) {
+            assert_eq!(cells, &data[..], "{number}");
+        } else {
+            assert!(erased(cells), "{number}");
+        }
+    }
+    assert_eq!((sim.outside, sim.misaligned), (0, 0));
+}
+
+#[test]
+fn a_torn_unit_harms_only_its_own_sector() {
+    let old = vec![0x55; 3 * SECTOR_BYTES];
+    let new = pattern(1, 3);
+    // Inside the erase of the middle sector, and inside a page of its program.
+    for cut in [0, 1, 4_095, 4_096, 4_200, 8_191] {
+        for seed in 1..8 {
+            let mut cells = old.clone();
+            let mut sim = Sim::new(&mut cells, BASE);
+            sim.cut_power_after(cut);
+            sim.tear(seed);
+            let result = write(&mut Service::new(), &mut sim, SECTOR, &new);
+            assert!(result.is_err(), "{cut} {seed}");
+            assert_eq!(sector(sim.cells(), 0), sector(&old, 0));
+            assert_eq!(sector(sim.cells(), 2), sector(&old, 2));
+        }
+    }
 }
 
 #[test]
@@ -234,6 +330,7 @@ fn progress_names_the_whole_sectors_and_a_touched_one() {
     };
     assert_eq!(error, Error::Verify);
     assert_eq!((job.done(), job.touched()), (SECTOR, true));
+    assert!(job.at_boundary());
     // A failed job stays failed and is counted once.
     assert_eq!(service.step(&mut job, &mut sim), Err(Error::Verify));
     assert_eq!(service.stats().errors[Error::Verify as usize], 1);
