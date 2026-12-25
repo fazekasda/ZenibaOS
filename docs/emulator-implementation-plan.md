@@ -104,6 +104,13 @@ Each row is one pull request with its own review. Sizes: S is up to about 100 ch
 
 **E08 result, 25 December 2026.** rp2350sim's own desktop program (`cmd/simui`) was tried with our board and does not fit: it has no keys for the buttons, no way to hold C over a reset, a black recovery screen, no save of the flash file on quit and no USB serial port. So the window is a small program of our own, `tools/sim/window.py`, in pygame-ce. It runs outside the sandbox and talks to the emulator over an inherited socket (patch 0016), as the USB serial relay does, so the emulator never gets the display. tkinter was tried too and rejected, because a held key arrives there as many releases and presses. See [the window](../tools/sim/README.md#the-window).
 
+**E08 tried by hand, 25 December 2026.** The maintainer ran the V1 candidate on a KDE Wayland desktop with two monitors, at scales 1 and 1.5. The badge started, the clock opened and the buttons worked. The try found two faults that the check under Xvfb could not see. PR 304 fixed both:
+
+- **Too small.** The window opened at 640 x 495 in place of 960 x 742, because SDL used the scale of the other monitor. It now asks once more, for as much more as was missing.
+- **A boot looked like a crash.** The window was black for about half a minute. It now says that the badge is starting, and later that its screen is off.
+
+The maintainer tried the fixed window on the same desktop. It opened and started, looked much better and sharp, and the buttons worked. They did not report on holding C over a reset, which `tufty2350-sim-window-v1-candidate` tests. No automatic check has monitors with different scales, see the limits of [the window](../tools/sim/README.md#the-window).
+
 **System clock.** clk_sys is a fixed 250 MHz, patch 0013. The maintainer decided this on 2026-12-24, because the emulator is for this hardware only. A clock that follows the PLL registers was prototyped too. It would have been a larger change, an estimated 300 to 400 source lines, for cases our images hardly have. Measured on the V1 candidate, from 150 to 250 MHz: the first boot went from 36.9 to 43.7 s, a boot from saved flash from 2.4 to 2.5 s, the launcher after HOME from 2.33 to 2.45 s of computer time per virtual second, and the whole smoke check from 122 to 124 s. Busy code costs up to 1.5 times more per virtual second.
 
 At the end of phase 0 that launcher ran at 0.41 to 0.44 of real time. E17 is planned and not started.
@@ -153,6 +160,10 @@ Done when `tufty2350-sim-usbip-v1-candidate` shows each of these with a badge in
 3. **Malformed `wifi.json` (H8.6).** Linux writes at least two kinds of broken file, one of them not JSON. For each, the badge prints the reason. Linux finds the file unchanged after the screens named here were open and after one more restart. "Offline tools still work" was not defined. Here it means that the launcher, the clock, Files and the Wi-Fi page of Settings open, and that the page says the file is malformed.
 
 The check must stay below 10 minutes on GitHub's runner. It took 223 to 305 s before.
+
+**E13a result, 25 December 2026.** `tufty2350-sim-usbip-v1-candidate` now does [the three steps](../tools/sim/README.md#host-format-file-names-and-broken-wi-fi-files) after the disk mode test, and all three hold. `mkfs.fat -S 4096` kept the saved selection `clock` and the private partition, and the boot after the eject made `apps` and `assets`. `CLOCK` started from that selection, the launcher and Files showed `Café` as `Caf?` and would not open it, and another copied app started. Two malformed `wifi.json` files were reported on the Wi-Fi page and on the console and stayed byte for byte, also after one more restart. No firmware fault was found. On an i7-12700H, the test script took 173 s before this task and 277 s with the steps as they are after its review, one run each. That is 104 s more. On GitHub's runner it took 399 s at commit `ac06b340`, the first version of these steps, with about 236 s of that in the older part. The shorter steps that followed `ac06b340` were not measured there when this was written.
+
+What it does not show: a desktop's or another system's format tool and file manager, flash and cable timing, or a cut during a format. The console line with the reason comes from a soft restart at the badge's prompt, because the lines of a boot after a reset are lost while nothing has the serial port open.
 
 #### E14: power cuts
 

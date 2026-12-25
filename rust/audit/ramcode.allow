@@ -1,0 +1,5 @@
+# Where code that runs while the flash cannot be read may still name it.
+# function<TAB>address or indirect<TAB>value or *<TAB>why
+zeniba_board::flash::rom::Rom>::run	indirect	*	the boot ROM's routines and the set-up code on the stack
+zeniba_board::flash::rom::Rom>::run	address	0x1bffc001	cleans the cache by set and way, before the flash leaves XIP mode
+zeniba_board::clock::write_flash_timing	address	0x14000000	the read that applies the timing, when the flash can be read again

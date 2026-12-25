@@ -163,7 +163,7 @@ With clock and minutely running:
 | H8.5 | RTC across a LiPo removal with USB unplugged; the oscillator-stop flag | P02, U03 |
 | H8.6 | Malformed `wifi.json` over USB; offline tools still work | S06 |
 
-The emulator's [disk mode test](../tools/sim/README.md#disk-mode-test) covers part of H8.2: a copy is cut with `usbip detach`, the badge stays in disk mode, the volume is repaired and the copy is made again. H8.2 still needs a badge for a real cable and the loss of VBUS on LiPo power, for flash timing and for a desktop's way of writing. H8.3 (host format) and H8.4 (file names) are not tested in the emulator yet. No step here counts as passed because of it.
+The emulator's [disk mode test](../tools/sim/README.md#disk-mode-test) covers part of H8.2: a copy is cut with `usbip detach`, the badge stays in disk mode, the volume is repaired and the copy is made again. H8.2 still needs a badge for a real cable and the loss of VBUS on LiPo power, for flash timing and for a desktop's way of writing. It also covers part of [H8.3, H8.4 and H8.6](../tools/sim/README.md#host-format-file-names-and-broken-wi-fi-files), with Linux as the computer: `mkfs.fat -S 4096` keeps the saved selection, the badge handles `Café` and `CLOCK`, and two malformed `wifi.json` files are reported and left unchanged. Those steps still need a badge for the format tool and file manager of a desktop or another system, and for real cable and flash timing. No step here counts as passed because of an emulator test.
 
 H9 is retired. Its identifier remains reserved for historical power measurements.
 

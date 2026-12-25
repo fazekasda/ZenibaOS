@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# The test script of usbipcheck.nix (emulator tasks E11 and E12). It is not a
+# The test script of usbipcheck.nix (emulator tasks E11, E12 and E13a). It is not a
 # program of its own: the NixOS test driver runs it with `guest` and `driver`
 # defined, after the lines of usbipcheck.nix that set BADGE, APPS, SCREENS,
-# PAYLOAD and BUTTONS, and after diskcheck.py, which holds the disk tests.
+# PAYLOAD and BUTTONS, and after host_walks.py, diskcheck.py, which holds the disk tests, and
+# hostcheck.py, which holds the host tests.
 #
 # The emulator and its USB/IP server (badgesim.py --usbip) run here, on the
 # build side. The virtual machine `guest` reaches them through QEMU's user
@@ -244,6 +245,8 @@ panel = os.path.join(work, "panel")
 with open(panel, "w") as f:
     f.write('#!/bin/sh\nshift\nexec %s %s "$@"\n' % (sys.executable, BUTTONS))
 os.chmod(panel, 0o700)
+# The virtual machine boots while the badge does.
+guest.start()
 badge = subprocess.Popen(
     [sys.executable, *BADGE, "--state", os.path.join(work, "state"), "--usbip", "0", "--window-python", panel],
     stdin=subprocess.DEVNULL,
@@ -330,6 +333,7 @@ try:
         check_kernel("serial port and drive")
 
     disk_tests()
+    host_tests()
 
     with subtest("stop"):
         badge.send_signal(signal.SIGINT)

@@ -20,10 +20,16 @@ import select
 import socket
 import struct
 import sys
+import time
+import warnings
 
 CLOSED = 10
 HELP = "Arrows A B C   H/Esc/Home: HOME   R: RESET"
 FOOTER = 22  # pixels of the margin that holds HELP
+# Shown in place of a dark picture, so that a slow boot does not look like a crash.
+STARTING = ("Starting.", "This can take a minute.")
+DARK = ("The badge's screen is off.", "A restart can take a minute.", "If the badge is off, R starts it.")
+DARK_AFTER = 1  # seconds, so that a short dark moment shows no text
 _HEADER = struct.Struct("<cHHB")
 _MOST = 2048  # a larger side is not a picture
 
@@ -107,6 +113,23 @@ def start_scale(screen_width, screen_height):
     return 3 if screen_width >= 320 * 3 and screen_height >= 240 * 3 + 120 else 2
 
 
+def open_window(pygame, size):
+    """Opens the window with at least `size` pixels, if the desktop lets it.
+
+    On Wayland, SDL divides the size by the scale of one monitor. The desktop can
+    show the window on another one with a smaller scale, and it comes out too
+    small. Asking for the same size again changes nothing, so the second time
+    asks for as much more as was missing."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # "forcibly resized by the OS"
+        screen = pygame.display.set_mode(size, pygame.RESIZABLE)
+        got = screen.get_size()
+        if got[0] < size[0] or got[1] < size[1]:
+            screen = pygame.display.set_mode([max(want, -(-want * want // have)) for want, have in zip(size, got)],
+                                             pygame.RESIZABLE)
+    return screen
+
+
 class Window:
     """The pygame window. `pygame` is the module."""
 
@@ -119,15 +142,30 @@ class Window:
         desktop = pygame.display.get_desktop_sizes()[0]
         scale = start_scale(*desktop)
         self.size = (320, 240)
-        self.screen = pygame.display.set_mode((320 * scale, 240 * scale + FOOTER), pygame.RESIZABLE)
+        self.screen = open_window(pygame, (320 * scale, 240 * scale + FOOTER))
         pygame.display.set_caption(title)
-        font = pygame.font.Font(None, 20)
-        self.help = font.render(HELP, True, (170, 170, 170))
+        self.font = pygame.font.Font(None, 20)
+        self.help = self.font.render(HELP, True, (170, 170, 170))
         self.picture = None
+        self.lit = False  # the backlight is on
+        self.dark_since = None  # when it went off; None before it was ever on
+        self.shown_note = ()
+        self.note_font = pygame.font.Font(None, 28)
         self.keys = Keys({getattr(pygame, name): button for name, button in KEYS.items()})
+
+    def note(self):
+        """The lines to show in place of a dark picture."""
+        if self.lit:
+            return ()
+        if self.dark_since is None:
+            return STARTING
+        return DARK if time.monotonic() - self.dark_since >= DARK_AFTER else ()
 
     def show(self, frame):
         width, height, level, pixels = frame
+        if self.lit and not level:
+            self.dark_since = time.monotonic()
+        self.lit = bool(level)
         if self.picture is None or self.picture.get_size() != (width, height):
             self.picture = self.pg.Surface((width, height), 0, 16, (0xF800, 0x07E0, 0x001F, 0))
         if level:
@@ -148,6 +186,12 @@ class Window:
             width, height = self.size
             scale, x, y = layout(width, height, window_width, window_height)
             self.screen.blit(self.pg.transform.scale(self.picture, (width * scale, height * scale)), (x, y))
+        self.shown_note = self.note()
+        line = self.note_font.get_linesize()
+        top = (window_height - FOOTER - line * len(self.shown_note)) // 2
+        for i, text in enumerate(self.shown_note):
+            text = self.note_font.render(text, True, (170, 170, 170))
+            self.screen.blit(text, ((window_width - text.get_width()) // 2, top + i * line))
         self.screen.blit(self.help, (max(0, (window_width - self.help.get_width()) // 2),
                                      window_height - FOOTER + 4))
         self.pg.display.flip()
@@ -205,7 +249,7 @@ def serve(window, sock):
             if frame:
                 window.show(frame)
                 again = True
-        if again:
+        if again or window.note() != window.shown_note:
             window.draw()
 
 

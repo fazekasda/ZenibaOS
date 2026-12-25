@@ -2,7 +2,8 @@
 # The emulator's USB/IP check (tasks E11 and E12): a Linux virtual machine
 # attaches the emulated badge and uses its serial port and its drive
 # (usbipcheck.py), then copies an app to the drive and pulls the cable during a
-# copy (diskcheck.py). See README.md, "USB over IP". The emulator runs on the
+# copy (diskcheck.py), then formats the drive and writes unusual names and
+# broken Wi-Fi files (hostcheck.py). See README.md, "USB over IP". The emulator runs on the
 # build side. The output holds report.txt only; no firmware image, flash file,
 # screenshot or virtual machine disk is stored.
 {
@@ -29,6 +30,15 @@ let
   '';
   diskScreens = shellScreens "sim-disktest-screens" ./disk_screens.py (
     pkgs.linkFarm "sim-disktest-apps" {
+      clock = ../../apps/clock;
+      disktest = "${payload}/apps/disktest";
+    }
+  );
+  # The screens of the host tests (hostcheck.py).
+  hostScreens = shellScreens "sim-hosttest-screens" (pkgs.writeText "host_screens.py" (
+    builtins.readFile ./host_walks.py + builtins.readFile ./host_screens.py
+  )) (
+    pkgs.linkFarm "sim-hosttest-apps" {
       clock = ../../apps/clock;
       disktest = "${payload}/apps/disktest";
     }
@@ -78,6 +88,7 @@ in
               pkgs.dosfstools
             ];
             environment.etc.disktest.source = payload;
+            environment.etc.sim-apps.source = apps;
           };
         testScript = ''
           # badgesim.py and its arguments, the apps of the flash image and the screens.
@@ -97,7 +108,7 @@ in
             ]
           }
           APPS = "${apps}"
-          SCREENS = ["${screens}", "${diskScreens}"]
+          SCREENS = ["${screens}", "${diskScreens}", "${hostScreens}"]
           PAYLOAD = "${payload}"
           BUTTONS = "${source}/tools/sim/panelbuttons.py"
           import os
@@ -108,7 +119,9 @@ in
             ]
           }"
         ''
+        + builtins.readFile ./host_walks.py
         + builtins.readFile ./diskcheck.py
+        + builtins.readFile ./hostcheck.py
         + builtins.readFile ./usbipcheck.py;
       }
     )
