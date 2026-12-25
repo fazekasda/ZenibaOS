@@ -103,6 +103,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "byteorder"
@@ -525,6 +539,80 @@ dependencies = [
 ]
 
 [[package]]
+name = "hadris-common"
+version = "3.0.0"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
+name = "hadris-fat"
+version = "3.0.0"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "bytemuck",
+ "hadris-common",
+ "hadris-fat-raw",
+ "hadris-fs",
+ "hadris-io",
+ "hadris-macros",
+ "hadris-storage",
+]
+
+[[package]]
+name = "hadris-fat-raw"
+version = "0.3.3"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "bytemuck",
+ "hadris-common",
+ "hadris-fs",
+ "hadris-macros",
+ "hadris-storage",
+]
+
+[[package]]
+name = "hadris-fs"
+version = "3.0.0"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "bitflags",
+ "hadris-io",
+ "hadris-macros",
+ "hadris-storage",
+ "ref-cast",
+ "uuid",
+]
+
+[[package]]
+name = "hadris-io"
+version = "3.0.0"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "hadris-macros",
+]
+
+[[package]]
+name = "hadris-macros"
+version = "3.0.0"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "hadris-storage"
+version = "3.0.0"
+source = "git+https://github.com/hxyulin/hadris?rev=89f7d8861415e21ed75bddf61205a405d63e5e5f#89f7d8861415e21ed75bddf61205a405d63e5e5f"
+dependencies = [
+ "hadris-io",
+ "hadris-macros",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -883,6 +971,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1211,6 +1319,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "uuid"
+version = "1.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1365,6 +1479,11 @@ version = "0.0.0"
 name = "zeniba-store"
 version = "0.0.0"
 dependencies = [
+ "hadris-fat",
+ "hadris-fat-raw",
+ "hadris-fs",
+ "hadris-io",
+ "hadris-storage",
  "zeniba-lfs",
 ]
 

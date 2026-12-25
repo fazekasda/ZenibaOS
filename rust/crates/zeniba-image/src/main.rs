@@ -16,6 +16,7 @@ use zeniba_board::panel::{self, Panel};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{clock, core1, fault, flash, log, psram};
 use zeniba_store::private::{Memory, Private};
+use zeniba_store::public::{self, Public};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
@@ -37,6 +38,8 @@ static STRIP: ConstStaticCell<[u16; panel::WIDTH * STRIP_ROWS]> =
     ConstStaticCell::new([0; panel::WIDTH * STRIP_ROWS]);
 /// What littlefs keeps between two calls on the private volume.
 static PRIVATE_MEMORY: ConstStaticCell<Memory> = ConstStaticCell::new(Memory::new());
+/// The sector and the name list of the public volume.
+static PUBLIC_MEMORY: ConstStaticCell<public::Memory> = ConstStaticCell::new(public::Memory::new());
 
 /// What `picotool info` shows.
 // SAFETY: the section holds only binary info entries, which is what the linker
@@ -132,6 +135,9 @@ async fn main(spawner: Spawner) {
     // volume: preferences (RS81) and apps (RS82).
     let private = Private::open(PRIVATE_MEMORY.take(), flash.blocking(Some(Party::Shell)));
     log!("private volume: {}", private.state());
+    // Writes nothing: only a caller formats or makes folders.
+    let mut public = Public::new(PUBLIC_MEMORY.take(), flash.blocking(Some(Party::Shell)));
+    log!("public volume: {}", public.mount());
 
     let buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
     let mut last = buttons.read();

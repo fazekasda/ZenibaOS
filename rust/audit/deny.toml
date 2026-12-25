@@ -24,5 +24,7 @@ allow-git = [
   "https://github.com/embassy-rs/embassy",
   "https://github.com/embassy-rs/rp-pac",
   "https://github.com/embassy-rs/unitrait",
+  # FAT of the public volume.
+  "https://github.com/hxyulin/hadris",
 ]
 unused-allowed-source = "allow"

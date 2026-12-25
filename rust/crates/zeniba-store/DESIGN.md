@@ -46,7 +46,7 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 
 # Volumes
 
-`device` is a blocking block device over one partition of the flash service. `private` is V1's littlefs on the private partition.
+`device` is a blocking block device over one partition of the flash service. `private` is V1's littlefs on the private partition. `public` is the FAT on the public partition.
 
 ## Who may call a filesystem, from where
 
@@ -92,3 +92,85 @@ The image is built with `panic = "abort"`, and a panic restarts the badge. littl
 Loops over chains of the volume end: littlefs detects cycles in the list of folder blocks, the bounds cover the other chains, `lfs_dir_read` is limited to 65,536 entries of one folder, and a CTZ file longer than the volume is refused by the bound of `lfs_ctz_traverse`.
 
 What is not covered: a volume made on purpose, with valid checksums, can reach the same code as in `lfs.c`, whose assertions V1 also turns off. The plan asks for fuzzing of `littlefs-rust` behind our interface, and that waits for the test stage.
+
+## The FAT crate
+
+`public` uses the embedded driver of `hadris-fat` 3.0.0 (git revision `89f7d88`, MIT). The other candidate was `rust-fatfs` (`38b3a79`, MIT).
+
+| | `hadris-fat` embedded | `rust-fatfs` |
+| --- | --- | --- |
+| Memory | No allocator, one 512 byte block and the caller's device | Works without an allocator |
+| Order of writes | Stated: clusters marked before they are referenced and freed after, long names before their entry, a rename writes the new entry before it removes anything | None stated |
+| Damaged volume | Chains checked for loops and range, directories bounded at 65,536 entries, fuzz targets upstream | `panic!` and `unwrap` that volume content can reach |
+| Age | New, little use | Old and widely used |
+
+It is the larger dependency: with its `hadris-*` crates about 19,000 lines, and `uuid`, `ref-cast` and `bytemuck` come with it. Its age is the main risk. No patch was needed, so it is a git dependency and not a copy.
+
+## The public volume
+
+The states and the mount policy are those of docs/volumes.md. `mounted`, `unreadable` (three attempts), `corrupt` with a reason, `released` and `unmounted`. A mount only reads. The root is listed and checked, then a missing name is looked up. Two names of the root are compared by a hash first, for up to 512 earlier names, which is the whole root of a volume that V1 or this code formatted. A FAT32 root with more names is compared only with its first 512.
+
+No driver handle outlives a call. `session` mounts the driver, runs the caller's operations and writes everything back, so there is nothing to keep consistent between calls and nothing for `release` to close. Two files can be open inside a session. The memory is one sector of 4 KB and 2 KB of name hashes. The driver is on the stack for the time of a session.
+
+The image mounts the volume and does nothing else. `rust-apps/` and `shared/` are made by `make_layout`, and a format is made by `format`, only when a caller asks.
+
+### Names
+
+In a session names are compared without case, with `fold_unicode` of the driver, so `café` and `CAFÉ` are one name as with V1's `ff_wtoupper`. The two tables are of different ages and can differ for rare letters. The table of the driver is Rust's own, from `core`. The check of the root at a mount folds ASCII only, so that it refuses nothing that V1 accepts. `list` gives the UTF-16 units as the volume stores them, decoded from code page 437 for a short name. The other calls take `&str`, so a name with a lone surrogate can be listed but not opened.
+
+### What mounts
+
+As FatFs finds it: the FAT boot sector in sector 0, or else in the first of the four partitions of a table there that holds one. Sectors must be 4 KB. A volume whose FAT type by cluster count is not the one its layout says is refused. A format writes a volume without a table.
+
+A write that fails stops every later write of the session, and the session answers its error. The driver goes on after an error and would recover by freeing clusters, resting on writes that did not happen.
+
+### Order of writes
+
+The device holds one sector and writes it when a write goes to another one, or at the end of a session. The flash therefore goes through states that the driver passed through, in its order, and changes to the same sector cost one erase. The driver's flushes add nothing to that and do nothing.
+
+`replace` empties a file and rewrites it in place, as V1's programs do with `open(path, "w")`. It is not atomic. The table is what a cut leaves, in this image and in V1, which reads the same volume:
+
+| Cut after the sector write that holds | What both see |
+| --- | --- |
+| nothing yet | The old content |
+| the entry with size 0 and no cluster | An empty file. The old clusters are marked used and referred to by nothing |
+| the freed and the newly taken FAT entries | An empty file, and at worst clusters that nothing refers to |
+| the first cluster in the entry, then data | An empty file that owns a chain. The next `replace` writes into that chain |
+| the size | The new content |
+
+The size is written last, so no part of the new content shows. The next `replace` after any of these cuts frees only what the entry of this file holds. A write that fails, for example with `NoSpace`, also leaves the file empty, and a new file that could not be written stays, empty.
+
+`rename` onto a file removes that file first, as V1 does, so there are never two entries of one name:
+
+| Cut after the sector write that holds | What both see |
+| --- | --- |
+| nothing yet | Both files |
+| the removal | The source under its old name, the target gone |
+| the new entry | The source under both names, on one chain |
+| the removal of the old entry | The source under its new name |
+
+A `rename` to a free name has no first two rows and, as in V1, passes through a state with two names on one chain.
+
+The third state is that of V1's rename too, when the two entries lie in different sectors. Removing either name then frees the chain of both. In one sector the last two rows are one write. A change of case alone passes through two names that differ only in case, as in V1, and in the root that mounts as `corrupt` in both.
+
+A rewritten sector is erased first, and a FAT volume has no journal. A cut inside one sector write can lose that sector of the folder or of the FAT, with other files' entries in it. V1 writes its FAT the same way. That the calls here lose no more than V1 at a like cut is reasoned from the order of writes, the two tables above show where a cut leaves something behind, and nothing has measured it.
+
+A format zeroes the boot sector first and writes the new one last, so an interrupted format does not mount.
+
+### Damage and panics
+
+Our code has no `unwrap`, `expect`, `panic!` or unchecked index on volume content. The one `panic!` is evaluated by the compiler. In the `hadris` crates, reading the sources of the paths used:
+
+| In the crates | Stopped by |
+| --- | --- |
+| `panic!` in two constants, `assert!` on the number of file slots and on the size of the driver | Evaluated by the compiler |
+| `unwrap` in the tree writer | Needs `alloc`, which is off |
+| Sector size, cluster size, number of FATs, root size of the boot sector: divisors and shifts | `parse_boot` refuses other values before anything uses them |
+| Cluster numbers from the FAT and from entries | `check_cluster` and `cluster_at` answer `Corrupt` outside the volume |
+| Loops in a cluster chain | `ChainGuard` in every walk |
+| Loops and length of a directory | The same, and at most 65,536 entries |
+| `..` entries that lead in a circle | A depth of 1,024 |
+| A volume larger than the partition | Refused at the mount, and the device checks every block |
+| Slices of names and entries | Lengths are bounded by the assembler of long names and by the fixed sizes of an entry |
+
+This is from reading, not from fuzzing, and not every arithmetic operation was followed. The release profile does not check overflow, so what remains can give wrong offsets, which the device refuses, or a slice out of bounds, which would restart the badge. The crates' fuzzing upstream and ours in the test stage are what covers this.

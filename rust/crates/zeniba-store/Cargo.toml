@@ -15,3 +15,9 @@ workspace = true
 
 [dependencies]
 zeniba-lfs = { path = "../zeniba-lfs" }
+# FAT of the public volume. DESIGN.md says why this crate and which parts of it.
+hadris-fat = { git = "https://github.com/hxyulin/hadris", rev = "89f7d8861415e21ed75bddf61205a405d63e5e5f", default-features = false, features = ["sync", "write"] }
+hadris-fat-raw = { git = "https://github.com/hxyulin/hadris", rev = "89f7d8861415e21ed75bddf61205a405d63e5e5f", default-features = false }
+hadris-fs = { git = "https://github.com/hxyulin/hadris", rev = "89f7d8861415e21ed75bddf61205a405d63e5e5f", default-features = false, features = ["sync"] }
+hadris-io = { git = "https://github.com/hxyulin/hadris", rev = "89f7d8861415e21ed75bddf61205a405d63e5e5f", default-features = false, features = ["sync"] }
+hadris-storage = { git = "https://github.com/hxyulin/hadris", rev = "89f7d8861415e21ed75bddf61205a405d63e5e5f", default-features = false, features = ["sync"] }
