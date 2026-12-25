@@ -1424,6 +1424,7 @@ dependencies = [
  "embassy-usb",
  "static_cell",
  "zeniba-core",
+ "zeniba-draw",
  "zeniba-store",
 ]
 
