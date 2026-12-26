@@ -69,12 +69,13 @@ One call is atomic, a sequence of calls is not:
 
 `machine.disable_irq()` also takes the port's atomic mutex, which both cores use. If core 1 waited for the lock like that while core 0 is in a file call, a USB or timer interrupt on core 0 could wait for that mutex in its handler. Neither core would go on, and only RESET would help. The same holds with the cores exchanged.
 
-So a call that would have to wait with interrupts disabled raises `OSError` 16 (`EBUSY`) and has done nothing. A call that gets the lock at once works. An operation of several calls can stop after its first ones:
+So a call that would have to wait with interrupts disabled raises `OSError` 16 (`EBUSY`), and the library has done nothing. A call that gets the lock at once works. An operation of several calls can stop after its first ones:
 
 | Operation | After EBUSY |
 | --- | --- |
-| `open()`, `read()`, `write()`, `seek()`, `flush()`, `stat()`, `listdir()`, `mkdir()`, `chdir()`, `import` | Nothing has changed. `open(..., "a")` on FAT may have made an empty file. |
+| `open()`, `read()`, `write()`, `seek()`, `flush()`, `stat()`, `listdir()`, `mkdir()`, `chdir()`, `import` | The files have not changed. `open(..., "a")` on FAT may have made an empty file. On littlefs, `write()` sets the modification time in the file object before it asks for the lock. If the file has other data that is not saved yet, the next `flush()` or `close()` saves that later time with it. |
 | `read()` of a whole file, `print()` to a file | A part may be done, and the file position has moved. Seek before a second try. |
+| `readline()`, `readlines()`, `for line in file` | They read byte by byte. The part of the line that was read is lost, and the file position has moved. Note the position with `tell()` before, and seek back to it. |
 | `rename()` onto an existing file on FAT | The old destination may be gone. The source is still there, and a second `rename()` works. |
 | `os.sync()`, `mkfs()` | A part may be done. Repeat it. |
 
@@ -85,12 +86,22 @@ An exception, and not an error code, because much of the code above ignores a co
 | Call | Why it cannot give up |
 | --- | --- |
 | `lfs2_file_close`, `lfs2_dir_close` | littlefs keeps a pointer to the object. The finaliser of a file or listing would lose its error, and the memory would be used again. |
-| `f_close` | MicroPython counts the file as closed after an error, so its last data would be lost. |
+| `f_close` | FatFs leaves the file open if it cannot save the last data, so an app could call `close()` again. The finaliser of a forgotten file cannot: its error goes nowhere, the memory is used again, and the data is lost. |
 | `lfs2_unmount` | The volume is out of the mount table already. |
 | `lfs2_mount` | `vfs.mount()` takes an error here for another file system and tries FAT. With `mkfs=True` it would format the volume. |
 | `lfs2_file_tell` | It is the second half of a `seek()` that has moved the position. |
 
-The loader's files lock, which an import from a package takes first, also waits. So do not use files with interrupts disabled: read before, or after.
+The loader's files lock, which an import from a package takes first, also waits.
+
+**The best rule is still no file access with interrupts disabled**: read before, or after. `EBUSY` alone does not prevent the hang. An exception, this one or any other, skips a plain `machine.enable_irq()` further down. The core then goes on with interrupts disabled, and with the atomic mutex if a worker or thread runs, and the other core stops at its next use of the mutex. So always enable them in a `finally`:
+
+```python
+state = machine.disable_irq()
+try:
+    ...
+finally:
+    machine.enable_irq(state)
+```
 
 The check is only for disabled interrupts, not for a `hard=True` handler. A handler that waits today gets the lock in the end.
 
