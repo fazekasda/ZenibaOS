@@ -1,6 +1,6 @@
 //! The frame that goes through iterables and puts each item into a table, or
-//! looks each one up there: `dict` and `set` from iterables, `update`, `|` and
-//! `fromkeys`.
+//! looks each one up there: `dict` and `set` from iterables, `update`,
+//! `fromkeys`, and the methods and operators of sets.
 //!
 //! Every access goes through `ops::table`, the one door to a table, so a key
 //! that only a frame can hash or compare gets its frame. The frame keeps a
@@ -16,7 +16,7 @@ use super::native::{Native, Step};
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, Access, Operation};
-use crate::{Error, Fault, Value, dict, seq};
+use crate::{Error, Fault, Value, dict, seq, set_methods};
 
 /// What is done with the items of the sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,4 +213,46 @@ fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     ops::check_iterable(cx, source)?;
     Ok(Step::Item { then: 1 })
+}
+
+/// The source in hand has ended.
+fn further(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let what = filling(frame)?;
+    let result = frame.slot(RESULT)?;
+    if what == Filling::Gather {
+        // What has been gathered is what the set is checked against.
+        let set = frame.slot(EXTRA)?;
+        frame.set_slot(SOURCE, set)?;
+        frame.set_slot(POSITION, small(0)?)?;
+        frame.set_slot(WHAT, small(Filling::Subset as usize)?)?;
+        return Ok(Step::More(0));
+    }
+    let intersects = matches!(what, Filling::Intersect | Filling::IntersectUpdate);
+    if intersects {
+        let table = frame.slot(TABLE)?;
+        let cx = &mut frame.context();
+        set_methods::set_keys_to(cx.heap, result, table)?;
+    }
+    let (rest, at) = (frame.slot(REST)?, read(frame.slot(INDEX)?)?);
+    let after = match rest.is_null() {
+        true => None,
+        false => item(frame, rest, at)?,
+    };
+    let Some(after) = after else {
+        return Ok(Step::Done(match what {
+            Filling::IntersectUpdate => Value::NONE,
+            _ => result,
+        }));
+    };
+    if intersects {
+        // Made first, so that a step that finds no room has changed nothing.
+        let empty = dict::new_dict(frame.context().heap)?;
+        let found = frame.slot(TABLE)?;
+        frame.set_slot(EXTRA, found)?;
+        frame.set_slot(TABLE, empty)?;
+    }
+    frame.set_slot(SOURCE, after)?;
+    frame.set_slot(POSITION, small(0)?)?;
+    frame.set_slot(INDEX, small(at + 1)?)?;
+    Ok(Step::More(0))
 }
