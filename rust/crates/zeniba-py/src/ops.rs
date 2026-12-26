@@ -128,6 +128,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Generator => &types::GENERATOR,
             Kind::Exception => return exception_type(cx, value),
             Kind::BigInt => &types::BIGINT,
+            Kind::Float => &types::FLOAT,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -285,6 +286,7 @@ enum Operand {
     Number(i32),
     /// A large integer and its digits. No small one is equal to it.
     BigInt(usize),
+    Float(f32),
     Str,
     Bytes,
     /// A container and its length.
@@ -303,6 +305,7 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
         Class::Constant(Constant::EmptyTuple) => Operand::Container(Kind::Tuple, 0),
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::BigInt => Operand::BigInt(cx.heap.payload(value)?.len()),
+            Kind::Float => Operand::Float(crate::float::get(cx.heap, value)?),
             Kind::Str => Operand::Str,
             Kind::Bytes => Operand::Bytes,
             Kind::Tuple => Operand::Container(Kind::Tuple, cx.heap.values(value)?.len()),
@@ -319,7 +322,8 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
 /// Whether two values are equal, without calling Python. Containers of equal,
 /// non-zero length are compared by RS13.
 pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool, Fault> {
-    if left == right {
+    // A NaN is not equal to itself, so a float is compared by its number.
+    if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(true);
     }
     Ok(match (operand(cx, left)?, operand(cx, right)?) {
@@ -327,6 +331,18 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
         (Operand::BigInt(n), Operand::BigInt(m)) => {
             cx.charge(n.min(m));
             crate::int::eq(cx.heap, left, right)?
+        }
+        (Operand::Float(x), Operand::Float(y)) => x == y,
+        (Operand::Float(x), Operand::Number(n)) | (Operand::Number(n), Operand::Float(x)) => {
+            x == n as f32
+        }
+        (Operand::Float(x), Operand::BigInt(n)) => {
+            cx.charge(n);
+            x == crate::int::to_f32(cx.heap, right)?
+        }
+        (Operand::BigInt(n), Operand::Float(x)) => {
+            cx.charge(n);
+            x == crate::int::to_f32(cx.heap, left)?
         }
         (Operand::Str, Operand::Str) | (Operand::Bytes, Operand::Bytes) => {
             let (a, b) = texts(cx, left, right)?;

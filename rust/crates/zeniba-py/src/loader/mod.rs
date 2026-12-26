@@ -64,8 +64,6 @@ pub enum LoadError {
     NotUtf8,
     BadConstant,
     /// Not made yet.
-    Float,
-    /// Not made yet.
     Complex,
     TooDeep,
     BadPrelude,
@@ -436,7 +434,16 @@ fn constant(heap: &mut Heap<'_>, loader: Value) -> Result<(), Stop> {
                 }
             }
         }
-        OBJ_FLOAT => constants::float()?,
+        OBJ_FLOAT => {
+            let len = reader.uint()? as usize;
+            let start = reader.at;
+            reader.take(len)?;
+            let end = reader.at;
+            let value = constants::float(heap, image, start, end)?;
+            deliver(heap, loader, value)?;
+            set_number(heap, loader, Field::Position, end as u32)?;
+            return Ok(());
+        }
         OBJ_COMPLEX => constants::complex()?,
         OBJ_TUPLE => {
             let len = reader.count()?;

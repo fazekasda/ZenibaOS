@@ -22,6 +22,9 @@ embassy-rp = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7
 embassy-sync = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f" }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f" }
 embassy-usb = { git = "https://github.com/embassy-rs/embassy", rev = "8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f", default-features = false, features = ["device"] }
+# `powf`, `floorf`, `ceilf` and `rintf`, which `core` does not have. Without
+# `arch` it has no assembly.
+libm = { version = "0.2.16", default-features = false }
 critical-section = "1.2"
 static_cell = "2.1"
 

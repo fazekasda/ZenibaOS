@@ -353,7 +353,9 @@ fn names_and_constants() {
     fails(&constant(&[11, 0]), LoadError::BadConstant);
     fails(&constant(&[0]), LoadError::NativeCode);
     fails(&constant(&[5, 1, 0xff, 0]), LoadError::NotUtf8);
-    fails(&constant(&[8, 3, b'1', b'.', b'5']), LoadError::Float);
+    loads(&constant(&[8, 3, b'1', b'.', b'5']));
+    fails(&constant(&[8, 2, b'1', b'x']), LoadError::BadConstant);
+    fails(&constant(&[8, 0]), LoadError::BadConstant);
     fails(&constant(&[9, 2, b'1', b'j']), LoadError::Complex);
 }
 

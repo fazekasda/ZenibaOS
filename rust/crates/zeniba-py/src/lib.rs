@@ -12,6 +12,7 @@ pub mod dict;
 mod error;
 pub mod exception;
 mod fault;
+pub mod float;
 pub mod heap;
 mod host;
 pub mod int;
