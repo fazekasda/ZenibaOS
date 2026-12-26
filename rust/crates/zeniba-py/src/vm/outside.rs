@@ -106,6 +106,24 @@ impl Vm<'_> {
         true
     }
 
+    /// Whether a call of [`Vm::interrupt`] has no frame yet. It stays so while
+    /// there is no room for one, also when the program waits: the owner then
+    /// ends the wait, or raises with [`Vm::raise`].
+    pub fn call_pending(&self) -> bool {
+        !self.call[0].is_null()
+    }
+
+    /// The function that the host keeps under this number, for
+    /// [`Vm::interrupt`]. `None` when it has been released.
+    pub fn callback(&self, number: u32) -> Option<Value> {
+        self.callbacks.get(number)
+    }
+
+    /// Forgets a kept function. `false` when the number is of none.
+    pub fn release_callback(&mut self, number: u32) -> bool {
+        self.callbacks.release(number)
+    }
+
     /// The operation that the process waits for, if nothing else can happen
     /// before it gets the result.
     pub(super) fn blocked(&self) -> Option<u32> {

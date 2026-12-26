@@ -3,6 +3,7 @@
 use core::any::Any;
 use core::num::NonZeroU64;
 
+use crate::callback::Callbacks;
 use crate::heap::Heap;
 use crate::module::Modules;
 use crate::names::Names;
@@ -44,6 +45,7 @@ pub struct Context<'a, 'm> {
     /// What is left of the fuel of this run.
     pub fuel: &'a mut u32,
     pub(crate) modules: Modules,
+    pub(crate) callbacks: &'a mut Callbacks,
     pub(crate) error: &'a mut Option<Error>,
 }
 

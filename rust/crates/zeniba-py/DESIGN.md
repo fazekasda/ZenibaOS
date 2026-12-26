@@ -311,6 +311,12 @@ A function of `bind::Call::Waits` has two parts. The first gets the arguments, l
 - **Exceptions.** An exception from outside drops the frame. The host sees that with `Vm::waits_for` and cancels the operation.
 - **Types.** The macro makes the two parts agree on the kept types.
 
+### Kept functions
+
+A host that calls Python later, for a timer or an event, needs the function to stay alive. A function of a module takes it as `bind::Callable` and hands it over with `Py::commit_callback`. The VM keeps it in a table of 16 places (`callback`), which the collection takes as roots, and the host gets a number that has its place and a generation. `Vm::callback` gives the function of a number, for `Vm::interrupt`; `Vm::release_callback` and `Py::commit_release` forget it. A full table is `RuntimeError`.
+
+`Vm::call_pending` says that a call of `Vm::interrupt` has no frame yet. One that waits with fewer than two free frames or without room on the stack never gets it, so the owner then ends the wait or raises.
+
 ### One resolver
 
 Code that meets a callable or a type as a value asks `module::resolve`, which takes the value and the list of modules, for the classes `Object` and `Module`. A module object, a function and a type of handles are immediates, for which `static_object` answers nothing, so it stays only where the VM's own objects are meant.

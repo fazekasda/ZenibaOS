@@ -164,6 +164,13 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     if output.functions.contains("Literal[") || classes.iter().any(|c| c.contains("Literal[")) {
         section("from typing import Literal\n");
     }
+    if [&output.functions]
+        .into_iter()
+        .chain(&classes)
+        .any(|t| t.contains("Callable["))
+    {
+        section("from typing import Callable\n");
+    }
     section(&output.imports);
     section(&output.constants);
     for class in &classes {

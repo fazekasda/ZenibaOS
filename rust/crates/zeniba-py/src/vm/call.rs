@@ -247,6 +247,7 @@ impl Vm<'_> {
                     host: &mut *self.host,
                     fuel: &mut self.fuel,
                     modules: self.modules,
+                    callbacks: &mut self.callbacks,
                     error: &mut self.error,
                 };
                 let reply = (function.function)(&mut context, slice)?;
@@ -307,6 +308,7 @@ impl Vm<'_> {
             host: &mut *self.host,
             fuel: &mut self.fuel,
             modules: self.modules,
+            callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
         let result = (builtin.function)(&mut context, slice)?;
@@ -333,6 +335,7 @@ impl Vm<'_> {
             host: &mut *self.host,
             fuel: &mut self.fuel,
             modules: self.modules,
+            callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
         let result = function.invoke(&mut context, positional, keywords)?;

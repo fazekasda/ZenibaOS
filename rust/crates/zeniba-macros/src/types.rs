@@ -112,6 +112,7 @@ pub(crate) fn stub(ty: &Type, known: &Known) -> Option<String> {
         "f32" => "float".into(),
         "Str" => "str".into(),
         "Writable" => "bytearray".into(),
+        "Callable" => "Callable[..., object]".into(),
         "Waits" => return None,
         "Count" => "int".into(),
         "Handle" | "NewHandle" => {

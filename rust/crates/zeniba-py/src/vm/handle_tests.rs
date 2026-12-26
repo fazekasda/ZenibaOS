@@ -1,4 +1,4 @@
-//! Handles and functions that wait, run by Python code. The
+//! Handles, functions that wait and kept functions, run by Python code. The
 //! module is written with the macro, as the modules of the badge are.
 
 extern crate std;
@@ -22,6 +22,7 @@ struct Board {
     opened: u64,
     closed: Vec<(u16, u64)>,
     started: u32,
+    kept: Vec<u32>,
 }
 
 impl Board {
@@ -54,7 +55,7 @@ mod sample {
     use super::Board;
     use crate::Fault;
     use crate::Value;
-    use crate::bind::{Py, Waits};
+    use crate::bind::{Callable, Count, Py, Waits};
     use crate::handle::{Handle, NewHandle};
 
     #[py_class(kind = 1, name = "file")]
@@ -86,6 +87,14 @@ mod sample {
     #[py_finish]
     pub fn read_done(_py: Py, outcome: Value, _this: Handle<File>) -> Value {
         outcome
+    }
+
+    /// Keeps a function for the host, which gets its number.
+    #[py_fn(name = "stop")]
+    pub fn keep(py: Py, function: Callable) -> Result<Count, Fault> {
+        let (host, number) = py.commit_callback::<Board>(function)?;
+        host.kept.push(number);
+        Ok(Count(number as usize))
     }
 }
 
@@ -295,14 +304,16 @@ fn a_function_that_waits_gives_the_outcome() {
 /// f = micropython.open()
 /// def g():
 ///     f.close()
+/// micropython.stop(g)
 /// f.read()
 /// ```
-/// A call from outside closes the handle while the program waits for it: the
+/// The kept function closes the handle while the program waits for it: the
 /// call raises `OSError`.
 #[test]
-fn a_handle_closed_during_a_wait_raises_os_error() {
+fn a_kept_function_can_close_a_handle_that_is_waited_for() {
     let mut image = Image::new();
-    let [f, g, close, read] = ["f", "g", "close", "read"].map(|name| image.name(name));
+    let [f, g, close, stop, read, micropython] =
+        ["f", "g", "close", "stop", "read", "micropython"].map(|name| image.name(name));
     let child = Func {
         name: g,
         n_state: 8,
@@ -319,6 +330,11 @@ fn a_handle_closed_during_a_wait_raises_os_error() {
         .with(STORE_NAME, f)
         .with(MAKE_FUNCTION, 0)
         .with(STORE_NAME, g)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, stop)
+        .with(LOAD_NAME, g)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP)
         .with(LOAD_NAME, f)
         .with(LOAD_METHOD, read)
         .with(CALL_METHOD, 0)
@@ -328,15 +344,65 @@ fn a_handle_closed_during_a_wait_raises_os_error() {
     let image = image.build(module);
     let board = board(8 * 1024, &image, |vm, run| {
         assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
-        let globals = vm.globals;
-        let function = vm.global(globals, "g").unwrap();
+        // The first number of the first place.
+        let function = vm.callback(16).unwrap();
         assert!(vm.interrupt(function, &[]));
         assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(!vm.call_pending());
+        assert!(vm.release_callback(16));
+        assert!(vm.callback(16).is_none());
         assert!(vm.deliver(1, Value::NONE));
         assert_eq!(run(vm), Status::Failed);
         assert_eq!(vm.error(), Some(Error::Raised(object::OS_ERROR)));
     });
+    assert_eq!(board.kept, [16]);
     assert_eq!(board.closed, [(1, 1)]);
+}
+
+/// ```python
+/// def g():
+///     pass
+/// micropython.stop(g)
+/// micropython.open().read()
+/// ```
+/// Without a free frame the call stays pending, and the owner sees it.
+#[test]
+fn a_call_without_room_stays_pending() {
+    let mut image = Image::new();
+    let [g, stop, read, micropython] =
+        ["g", "stop", "read", "micropython"].map(|name| image.name(name));
+    let child = Func {
+        name: g,
+        n_state: 8,
+        code: Asm::default().end(),
+        ..Func::default()
+    };
+    let code = imported(&mut image)
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, g)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, stop)
+        .with(LOAD_NAME, g)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP);
+    let code = made(&mut image, code, "open")
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let mut module = Image::module(8, code.end());
+    module.children = std::vec![child];
+    let image = image.build(module);
+    board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(!vm.call_pending());
+        // The frames of the module and of the wait are all that are left.
+        let frames = core::mem::take(&mut vm.frames);
+        vm.frames = &mut frames[..2];
+        let function = vm.callback(16).unwrap();
+        assert!(vm.interrupt(function, &[]));
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.call_pending());
+    });
 }
 
 #[test]

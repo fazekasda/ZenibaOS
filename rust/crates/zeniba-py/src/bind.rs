@@ -551,6 +551,18 @@ impl<K: Keep> Start<K> for Result<Waits<K>, Error> {
     }
 }
 
+/// An argument that can be called: a function, a method or a type that makes
+/// values.
+#[derive(Clone, Copy)]
+pub struct Callable(Value);
+
+impl Arg for Callable {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        ops::callee(cx, value)?;
+        Ok(Self(value))
+    }
+}
+
 /// A type whose values a function can keep while it waits: the value stays in
 /// a slot of the frame, so no collection takes its block.
 pub trait Kept: Sized {
@@ -572,7 +584,7 @@ macro_rules! kept_arguments {
         }
     )*};
 }
-kept_arguments!(Str, Buffer, Writable);
+kept_arguments!(Str, Buffer, Writable, Callable);
 
 impl Kept for Value {
     fn value(&self) -> Value {
@@ -855,6 +867,29 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let lent = args.lend(cx.heap)?;
         let host = cx.host.as_any().downcast_mut();
         Ok((host.ok_or(Fault::Corrupt)?, lent))
+    }
+
+    /// Keeps a function for the host to call later, and lets the host know its
+    /// number, which [`Vm::callback`](crate::Vm::callback) takes. The VM holds
+    /// at most [`CALLBACKS`](crate::callback::CALLBACKS) of them:
+    /// `RuntimeError` beyond.
+    pub fn commit_callback<T: Any>(self, function: Callable) -> Result<(&'p mut T, u32), Fault> {
+        let cx = self.cx;
+        own::<T>(cx)?;
+        let Some(number) = cx.callbacks.keep(function.0) else {
+            return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+        };
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, number))
+    }
+
+    /// Forgets a kept function, if the number is still that of one.
+    pub fn commit_release<T: Any>(self, number: u32) -> Result<&'p mut T, Fault> {
+        let cx = self.cx;
+        own::<T>(cx)?;
+        cx.callbacks.release(number);
+        let host = cx.host.as_any().downcast_mut();
+        host.ok_or(Fault::Corrupt)
     }
 
     /// The host and the bytes of a buffer for it to write into, such as for

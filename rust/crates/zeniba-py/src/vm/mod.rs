@@ -58,6 +58,7 @@ pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 pub(crate) use native::{Native, Step};
 
+use crate::callback::Callbacks;
 use crate::code::{self, Code};
 use crate::exception::trace;
 use crate::handle;
@@ -156,6 +157,8 @@ pub struct Vm<'m> {
     call_arguments: usize,
     /// An interrupting call has a frame.
     calling: bool,
+    /// The functions that the host keeps to call later.
+    callbacks: Callbacks,
     report: Option<Report>,
 }
 
@@ -192,6 +195,7 @@ impl<'m> Vm<'m> {
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
             calling: false,
+            callbacks: Callbacks::default(),
             report: None,
         })
     }
@@ -427,6 +431,7 @@ impl<'m> Vm<'m> {
             fuel: &mut self.fuel,
             modules: self.modules,
             error: &mut self.error,
+            callbacks: &mut self.callbacks,
         }
     }
 
@@ -462,7 +467,7 @@ impl<'m> Vm<'m> {
             self.heap.mark_root(value)?;
         }
         self.heap.mark_root(self.interrupted)?;
-        for value in self.call {
+        for value in self.callbacks.roots().chain(self.call) {
             self.heap.mark_root(value)?;
         }
         Ok(())
