@@ -77,7 +77,19 @@ These rules hold for every structure in this crate. New ways of communication fo
 - The writer is woken by a read from a full stream and by the end of the reader. The reader is woken by a write to an empty stream and by the end of the writer on an empty one.
 - A closed writer leaves its bytes and then the end. A dead writer leaves its bytes and then `PeerGone`. An ended reader frees the memory at once.
 - An offer that nobody accepted ends with its creator. An offer to a process that dies counts as a dead peer.
+- The creator withdraws an offer that nobody accepted, which frees the stream at once. A sender does so when the request that was to carry the handle fails.
+- A creator that writes, closes and exits before the peer accepted takes its bytes with it. So a sender has to live until the peer has its end.
 - A process holds 8 ends at most, its own offers included. So 32 records always suffice.
+
+## Shared buffers
+
+- The creator writes a buffer from the start, in pieces of at most 512 bytes, and seals it. Then nobody writes. Reading and granting need a sealed buffer, so nobody sees a buffer that changes.
+- The length is what was written. A block holds old bytes of others past it, and no call reads them.
+- Each process has its own handle. A grant names one process, which accepts it once. Made-up bytes give nothing. A grant ends with the process that made it and with the process that it names. The one who made it can withdraw it while it waits.
+- A process has 16 handles at most, its waiting grants included. So 64 records always suffice.
+- The buffer is freed with its last handle. Its pages count against the process that made it and against the 512 KB of all buffers until then. If that process dies first, only the total counts them.
+- A read finds its offset by walking the pages from the first, up to 255 steps, so a reader takes pieces of some hundred bytes.
+- Nothing waits, so buffers wake nobody.
 
 ## Health
 

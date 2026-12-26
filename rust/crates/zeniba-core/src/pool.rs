@@ -31,7 +31,6 @@ const PAGES: usize = POOL / PAGE;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Stream,
-    #[allow(dead_code, reason = "shared buffers, RS30 part e, allocate them")]
     Buffer,
 }
 

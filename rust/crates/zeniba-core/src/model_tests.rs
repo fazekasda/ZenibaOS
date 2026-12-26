@@ -6,6 +6,7 @@ extern crate std;
 use std::collections::VecDeque;
 use std::vec::Vec;
 
+use crate::pool::Kind;
 use crate::*;
 
 /// xorshift64, so that a failure repeats.
@@ -874,11 +875,15 @@ impl ModelSide {
 struct ModelStream {
     handle: [u8; codec::HANDLE],
     creator: ProcessId,
+    /// The id that the creator got.
+    made: StreamId,
     writer: ModelSide,
     reader: ModelSide,
     capacity: usize,
     waiting: VecDeque<u8>,
     written: usize,
+    /// Where the bytes of this stream start in the pattern.
+    seed: usize,
 }
 
 impl ModelStream {
@@ -917,6 +922,49 @@ impl ModelStream {
     }
 }
 
+/// Bytes with a prime period, so that two pages of a block differ, and so do
+/// two blocks with other seeds.
+fn pattern(seed: usize, at: usize) -> u8 {
+    ((seed + at) % 251) as u8
+}
+
+/// Takes every page of the pool in one block, which shows that the free list
+/// is whole, and leaves the pool as it was.
+fn whole_pool_works(pool: &mut Pool<'_>, pages: usize, process: ProcessId) {
+    let block = pool
+        .allocate(process, Kind::Buffer, pages * PAGE)
+        .unwrap_or_else(|error| panic!("no whole pool: {error:?}"));
+    let bytes: Vec<u8> = (0..pages * PAGE).map(|at| pattern(0, at)).collect();
+    assert_eq!(pool.write(&block, 0, &bytes), bytes.len());
+    let mut into = std::vec![0; bytes.len()];
+    assert_eq!(pool.read(&block, 0, &mut into), bytes.len());
+    assert!(into == bytes);
+    pool.free(block);
+}
+
+/// Mostly one that is still open, else any.
+fn mostly<T: Copy>(random: &mut Random, all: &[T], open: impl Fn(T) -> bool) -> Option<T> {
+    let live: Vec<T> = all.iter().copied().filter(|item| open(*item)).collect();
+    if random.below(8) != 0 && !live.is_empty() {
+        random.pick(&live)
+    } else {
+        random.pick(all)
+    }
+}
+
+/// How often the states that matter were reached.
+#[derive(Default)]
+struct Reached {
+    full: u32,
+    empty: u32,
+    wrapped: u32,
+    writer_woken: u32,
+    withdrawn: u32,
+}
+
+/// Pages of the pool in the stream test, fewer than the streams may take.
+const STREAM_PAGES: usize = 160;
+
 /// The stream of an open end, and whether it is the writing one.
 fn open_end(streams: &[ModelStream], id: StreamId) -> Option<(usize, bool)> {
     streams.iter().enumerate().find_map(|(at, stream)| {
@@ -927,13 +975,16 @@ fn open_end(streams: &[ModelStream], id: StreamId) -> Option<(usize, bool)> {
 
 #[test]
 fn random_streams_agree_with_the_model() {
-    let mut memory = std::vec![0; POOL];
+    let mut memory = std::vec![0; STREAM_PAGES * PAGE];
+    let mut reached = Reached::default();
     for seed in 1..=64 {
-        run_streams(seed * 0x9e37_79b9_7f4a_7c15, &mut memory);
+        run_streams(seed * 0x9e37_79b9_7f4a_7c15, &mut memory, &mut reached);
     }
+    assert!(reached.full > 0 && reached.empty > 0 && reached.wrapped > 0);
+    assert!(reached.writer_woken > 0 && reached.withdrawn > 0);
 }
 
-fn run_streams(seed: u64, memory: &mut [u8]) {
+fn run_streams(seed: u64, memory: &mut [u8], reached: &mut Reached) {
     let mut random = Random(seed);
     let mut generations = Generations::new();
     let mut pool = Pool::new(memory);
@@ -959,7 +1010,7 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
             },
         };
         let alive = live.contains(&process);
-        match random.below(12) {
+        match random.below(13) {
             0 => {
                 if current.is_none() {
                     let process = generations.issue(slot);
@@ -969,7 +1020,7 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                 }
             }
             1 => {
-                if random.below(8) != 0 {
+                if random.below(32) != 0 {
                     continue;
                 }
                 let got = streams.close_all(&mut pool, process);
@@ -995,7 +1046,7 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                 assert_eq!(got, Ok(wake));
             }
             2 | 3 => {
-                let peer = random.pick(&processes).unwrap();
+                let peer = mostly(&mut random, &processes, |p| live.contains(&p)).unwrap();
                 let own = random
                     .pick(&[StreamEnd::Writer, StreamEnd::Reader])
                     .unwrap();
@@ -1014,7 +1065,7 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                     Some(Error::PeerGone)
                 } else if held == STREAM_ENDS {
                     Some(Error::Limit)
-                } else if taken + capacity / PAGE > STREAM_TOTAL / PAGE {
+                } else if taken + capacity / PAGE > STREAM_PAGES {
                     Some(Error::Busy)
                 } else {
                     None
@@ -1036,15 +1087,22 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                 model.push(ModelStream {
                     handle,
                     creator: process,
+                    made: id,
                     writer,
                     reader,
                     capacity,
                     waiting: VecDeque::new(),
                     written: 0,
+                    seed: 37 * handles.len(),
                 });
             }
             4 => {
-                let Some(handle) = random.pick(&handles) else {
+                let waits = |handle| {
+                    model
+                        .iter()
+                        .any(|s| s.handle == handle && (s.writer.offered() || s.reader.offered()))
+                };
+                let Some(handle) = mostly(&mut random, &handles, waits) else {
                     continue;
                 };
                 let found = model.iter().position(|s| s.handle == handle);
@@ -1087,13 +1145,17 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                 }
             }
             5..=7 => {
-                let Some(id) = random.pick(&ids) else {
+                let writes = |id| open_end(&model, id).is_some_and(|(_, writes)| writes);
+                let Some(id) = mostly(&mut random, &ids, writes) else {
                     continue;
                 };
                 let found = open_end(&model, id);
-                let start = found.map_or(0, |(at, _)| model[at].written);
-                let length = random.below(700) as usize;
-                let bytes: Vec<u8> = (start..start + length).map(|at| at as u8).collect();
+                let (seed, start) =
+                    found.map_or((0, 0), |(at, _)| (model[at].seed, model[at].written));
+                let length = random.below(1500) as usize;
+                let bytes: Vec<u8> = (start..start + length)
+                    .map(|at| pattern(seed, at))
+                    .collect();
                 let got = streams.write(&mut pool, id, &bytes);
                 let Some((at, writes)) = found else {
                     assert_eq!(got, Err(Error::Stale));
@@ -1109,6 +1171,7 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                     let count = length.min(room).min(STREAM_COPY);
                     if count == 0 && length > 0 {
                         assert_eq!(got, Err(Error::Busy));
+                        reached.full += 1;
                         continue;
                     }
                     let mut wake = WakeSet::EMPTY;
@@ -1118,14 +1181,16 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                     assert_eq!(got, Ok((count, wake)));
                     stream.waiting.extend(&bytes[..count]);
                     stream.written += count;
+                    reached.wrapped += u32::from(stream.written > stream.capacity);
                 }
             }
             8 | 9 => {
-                let Some(id) = random.pick(&ids) else {
+                let reads = |id| open_end(&model, id).is_some_and(|(_, writes)| !writes);
+                let Some(id) = mostly(&mut random, &ids, reads) else {
                     continue;
                 };
-                let mut into = [0; 700];
-                let length = random.below(700) as usize;
+                let mut into = [0; 200];
+                let length = random.below(200) as usize;
                 let got = streams.read(&pool, id, &mut into[..length]);
                 let Some((at, writes)) = open_end(&model, id) else {
                     assert_eq!(got, Err(Error::Stale));
@@ -1141,11 +1206,13 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                         _ => Err(Error::Busy),
                     };
                     assert_eq!(got, expected);
+                    reached.empty += u32::from(expected == Err(Error::Busy));
                 } else {
                     let count = length.min(stream.waiting.len()).min(STREAM_COPY);
                     let mut wake = WakeSet::EMPTY;
                     if stream.waiting.len() == stream.capacity {
                         stream.writer.wake(&mut wake);
+                        reached.writer_woken += u32::from(!wake.is_empty());
                     }
                     assert_eq!(got, Ok((count, wake)));
                     assert!(
@@ -1156,11 +1223,39 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
                     );
                 }
             }
-            _ => {
-                if random.below(3) != 0 {
+            10 => {
+                if random.below(4) != 0 {
                     continue;
                 }
                 let Some(id) = random.pick(&ids) else {
+                    continue;
+                };
+                let got = streams.withdraw(&mut pool, id);
+                // Only the id that the creator got works, also after it closed
+                // its writing end.
+                let found = model.iter().position(|s| s.made == id);
+                if !live.contains(&id.process()) {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let Some(at) = found else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                if model[at].writer.offered() || model[at].reader.offered() {
+                    assert_eq!(got, Ok(()));
+                    model.remove(at);
+                    reached.withdrawn += 1;
+                } else {
+                    assert_eq!(got, Err(Error::Busy));
+                }
+            }
+            _ => {
+                if random.below(8) != 0 {
+                    continue;
+                }
+                let Some(id) = mostly(&mut random, &ids, |id| open_end(&model, id).is_some())
+                else {
                     continue;
                 };
                 let got = streams.close(&mut pool, id);
@@ -1190,4 +1285,402 @@ fn run_streams(seed: u64, memory: &mut [u8]) {
         let _ = streams.close_all(&mut pool, process).unwrap();
     }
     assert_eq!(pool.used_pages(), (0, 0, 0));
+    whole_pool_works(&mut pool, STREAM_PAGES, generations.issue(Slot::Repl));
+}
+
+struct ModelBuffer {
+    /// Never used twice, unlike a place in the list.
+    serial: usize,
+    creator: ProcessId,
+    size: usize,
+    written: usize,
+    sealed: bool,
+}
+
+struct ModelHold {
+    buffer: usize,
+    holder: ProcessId,
+    from: ProcessId,
+    /// The id of an accepted handle.
+    id: Option<BufferId>,
+    /// The handle of a grant, waiting or accepted.
+    handle: Option<[u8; codec::HANDLE]>,
+}
+
+impl ModelHold {
+    fn waits(&self) -> bool {
+        self.id.is_none()
+    }
+
+    fn counts_for(&self, process: ProcessId) -> bool {
+        if self.waits() {
+            self.from == process
+        } else {
+            self.holder == process
+        }
+    }
+}
+
+#[derive(Default)]
+struct BufferModel {
+    buffers: Vec<ModelBuffer>,
+    holds: Vec<ModelHold>,
+}
+
+impl BufferModel {
+    /// Drops the buffers that no handle keeps and returns how many.
+    fn sweep(&mut self) -> u32 {
+        let before = self.buffers.len();
+        let holds = &self.holds;
+        self.buffers
+            .retain(|buffer| holds.iter().any(|hold| hold.buffer == buffer.serial));
+        (before - self.buffers.len()) as u32
+    }
+
+    fn count(&self, process: ProcessId) -> usize {
+        let holds = self.holds.iter();
+        holds.filter(|hold| hold.counts_for(process)).count()
+    }
+
+    fn pages(&self, which: impl Fn(&ModelBuffer) -> bool) -> usize {
+        let buffers = self.buffers.iter().filter(|buffer| which(buffer));
+        buffers.map(|buffer| buffer.size.div_ceil(PAGE)).sum()
+    }
+
+    /// The hold of an open id and its buffer.
+    fn open(&self, id: BufferId) -> Option<(usize, usize)> {
+        let hold = self.holds.iter().position(|hold| hold.id == Some(id))?;
+        let serial = self.holds[hold].buffer;
+        let buffer = self.buffers.iter().position(|b| b.serial == serial)?;
+        Some((hold, buffer))
+    }
+}
+
+#[derive(Default)]
+struct BuffersReached {
+    full: u32,
+    limit: u32,
+    freed: u32,
+    outlived_creator: u32,
+    withdrawn: u32,
+}
+
+/// Pages of the pool in the buffer test, so that it fills.
+const BUFFER_PAGES: usize = 96;
+
+#[test]
+fn random_buffers_agree_with_the_model() {
+    let mut memory = std::vec![0; BUFFER_PAGES * PAGE];
+    let mut reached = BuffersReached::default();
+    for seed in 1..=64 {
+        run_buffers(seed * 0x9e37_79b9_7f4a_7c15, &mut memory, &mut reached);
+    }
+    assert!(reached.full > 0 && reached.limit > 0 && reached.freed > 0);
+    assert!(reached.outlived_creator > 0 && reached.withdrawn > 0);
+}
+
+fn run_buffers(seed: u64, memory: &mut [u8], reached: &mut BuffersReached) {
+    let mut random = Random(seed);
+    let mut generations = Generations::new();
+    let mut pool = Pool::new(memory);
+    let mut buffers = Buffers::new();
+    let mut live: Vec<ProcessId> = Vec::new();
+    let mut model = BufferModel::default();
+    let mut processes = Vec::new();
+    let mut handles = Vec::new();
+    let mut ids = Vec::new();
+    let mut serial = 0;
+
+    for _ in 0..6000 {
+        let slot = random.pick(&Slot::ALL).unwrap();
+        let current = live.iter().copied().find(|p| p.slot() == slot);
+        let process = match current {
+            Some(process) if random.below(8) != 0 => process,
+            _ => match random.pick(&processes) {
+                Some(process) => process,
+                None => {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    process
+                }
+            },
+        };
+        let alive = live.contains(&process);
+        match random.below(14) {
+            0 => {
+                if current.is_none() {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    assert_eq!(buffers.start(process), Ok(()));
+                    live.push(process);
+                }
+            }
+            1 => {
+                if random.below(32) != 0 {
+                    continue;
+                }
+                let got = buffers.close_all(&mut pool, process);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                assert_eq!(got, Ok(()));
+                live.retain(|p| *p != process);
+                model
+                    .holds
+                    .retain(|h| h.holder != process && !(h.waits() && h.from == process));
+                reached.freed += model.sweep();
+                let dead = model.buffers.iter().any(|b| b.creator == process);
+                reached.outlived_creator += u32::from(dead);
+            }
+            2 => {
+                let sizes = [0, 1, 1000, PAGE, 3000, 20 * PAGE, 40 * PAGE];
+                let size = random.pick(&sizes).unwrap();
+                let got = buffers.create(&mut pool, process, size);
+                let taken = model.pages(|_| true);
+                let refused = if !alive {
+                    Some(Error::Stale)
+                } else if model.count(process) == BUFFER_HANDLES {
+                    Some(Error::Limit)
+                } else if size == 0 {
+                    Some(Error::Invalid)
+                } else if taken + size.div_ceil(PAGE) > BUFFER_PAGES {
+                    Some(Error::Busy)
+                } else {
+                    None
+                };
+                if let Some(error) = refused {
+                    assert_eq!(got, Err(error));
+                    reached.full += u32::from(error == Error::Busy);
+                    reached.limit += u32::from(error == Error::Limit);
+                    continue;
+                }
+                let id = got.unwrap();
+                assert!(!ids.contains(&id));
+                ids.push(id);
+                serial += 1;
+                model.buffers.push(ModelBuffer {
+                    serial,
+                    creator: process,
+                    size,
+                    written: 0,
+                    sealed: false,
+                });
+                model.holds.push(ModelHold {
+                    buffer: serial,
+                    holder: process,
+                    from: process,
+                    id: Some(id),
+                    handle: None,
+                });
+            }
+            3 | 4 => {
+                let Some(id) = mostly(&mut random, &ids, |id| {
+                    model
+                        .open(id)
+                        .is_some_and(|(_, at)| !model.buffers[at].sealed)
+                }) else {
+                    continue;
+                };
+                let found = model.open(id);
+                let (seed, start) = found.map_or((0, 0), |(_, at)| {
+                    (37 * model.buffers[at].serial, model.buffers[at].written)
+                });
+                let length = random.below(1500) as usize;
+                let bytes: Vec<u8> = (start..start + length)
+                    .map(|at| pattern(seed, at))
+                    .collect();
+                let got = buffers.write(&mut pool, id, &bytes);
+                let Some((_, at)) = found else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let buffer = &mut model.buffers[at];
+                let room = buffer.size - buffer.written;
+                if buffer.sealed || (room == 0 && length > 0) {
+                    assert_eq!(got, Err(Error::Invalid));
+                } else {
+                    let count = length.min(room).min(BUFFER_COPY);
+                    assert_eq!(got, Ok(count));
+                    buffer.written += count;
+                }
+            }
+            5 => {
+                if random.below(4) != 0 {
+                    continue;
+                }
+                let Some(id) = mostly(&mut random, &ids, |id| model.open(id).is_some()) else {
+                    continue;
+                };
+                let got = buffers.seal(id);
+                match model.open(id) {
+                    None => assert_eq!(got, Err(Error::Stale)),
+                    Some((_, at)) if model.buffers[at].sealed => {
+                        assert_eq!(got, Err(Error::Invalid));
+                    }
+                    Some((_, at)) => {
+                        assert_eq!(got, Ok(()));
+                        model.buffers[at].sealed = true;
+                    }
+                }
+            }
+            6 | 7 => {
+                let Some(id) = mostly(&mut random, &ids, |id| model.open(id).is_some()) else {
+                    continue;
+                };
+                // Past the end too.
+                let offset = random.below(42 * PAGE as u64) as usize;
+                let offset = if random.below(2) == 0 {
+                    offset % 3000
+                } else {
+                    offset
+                };
+                let mut into = [0; 600];
+                let got = buffers.read(&pool, id, offset, &mut into);
+                let Some((_, at)) = model.open(id) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let buffer = &model.buffers[at];
+                if !buffer.sealed {
+                    assert_eq!(got, Err(Error::Invalid));
+                    continue;
+                }
+                let count = buffer.written.saturating_sub(offset).min(BUFFER_COPY);
+                assert_eq!(got, Ok(count));
+                let seed = 37 * buffer.serial;
+                let expected = (offset..offset + count).map(|at| pattern(seed, at));
+                assert!(expected.eq(into[..count].iter().copied()));
+            }
+            8 | 9 => {
+                let Some(id) = mostly(&mut random, &ids, |id| {
+                    model
+                        .open(id)
+                        .is_some_and(|(_, at)| model.buffers[at].sealed)
+                }) else {
+                    continue;
+                };
+                let peer = mostly(&mut random, &processes, |p| live.contains(&p)).unwrap();
+                let got = buffers.grant(id, peer);
+                let Some((_, at)) = model.open(id) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let holder = id.process();
+                let refused = if !model.buffers[at].sealed || peer == holder {
+                    Some(Error::Invalid)
+                } else if !live.contains(&peer) {
+                    Some(Error::PeerGone)
+                } else if model.count(holder) == BUFFER_HANDLES {
+                    Some(Error::Limit)
+                } else {
+                    None
+                };
+                if let Some(error) = refused {
+                    assert_eq!(got, Err(error));
+                    reached.limit += u32::from(error == Error::Limit);
+                    continue;
+                }
+                let handle = got.unwrap();
+                assert!(!handles.contains(&handle));
+                handles.push(handle);
+                let buffer = model.buffers[at].serial;
+                model.holds.push(ModelHold {
+                    buffer,
+                    holder: peer,
+                    from: holder,
+                    id: None,
+                    handle: Some(handle),
+                });
+            }
+            10 | 11 => {
+                let waits = |handle| {
+                    model
+                        .holds
+                        .iter()
+                        .any(|h| h.waits() && h.handle == Some(handle))
+                };
+                let Some(handle) = mostly(&mut random, &handles, waits) else {
+                    continue;
+                };
+                let found = model.holds.iter().position(|h| h.handle == Some(handle));
+                // Mostly the one that the grant names.
+                let named = found.map(|at| model.holds[at].holder);
+                let caller = named.filter(|_| random.below(4) != 0).unwrap_or(process);
+                let got = buffers.accept(caller, &handle);
+                if !live.contains(&caller) {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let offered = found.filter(|at| {
+                    let hold = &model.holds[*at];
+                    hold.waits() && hold.holder == caller
+                });
+                let Some(at) = offered else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                if model.count(caller) == BUFFER_HANDLES {
+                    assert_eq!(got, Err(Error::Limit));
+                    continue;
+                }
+                let id = got.unwrap();
+                assert!(!ids.contains(&id));
+                ids.push(id);
+                model.holds[at].id = Some(id);
+            }
+            12 => {
+                let Some(handle) = random.pick(&handles) else {
+                    continue;
+                };
+                let found = model.holds.iter().position(|h| h.handle == Some(handle));
+                // Mostly the one that granted it.
+                let granter = found.map(|at| model.holds[at].from);
+                let caller = granter.filter(|_| random.below(4) != 0).unwrap_or(process);
+                if random.below(4) != 0 {
+                    continue;
+                }
+                let got = buffers.withdraw(&mut pool, caller, &handle);
+                let own = found.filter(|at| model.holds[*at].from == caller);
+                match own {
+                    Some(at) if live.contains(&caller) && model.holds[at].waits() => {
+                        assert_eq!(got, Ok(()));
+                        model.holds.remove(at);
+                        reached.freed += model.sweep();
+                        reached.withdrawn += 1;
+                    }
+                    Some(_) if live.contains(&caller) => assert_eq!(got, Err(Error::Busy)),
+                    _ => assert_eq!(got, Err(Error::Stale)),
+                }
+            }
+            _ => {
+                if random.below(2) != 0 {
+                    continue;
+                }
+                let Some(id) = mostly(&mut random, &ids, |id| model.open(id).is_some()) else {
+                    continue;
+                };
+                let got = buffers.close(&mut pool, id);
+                let Some((hold, _)) = model.open(id) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                assert_eq!(got, Ok(()));
+                model.holds.remove(hold);
+                reached.freed += model.sweep();
+            }
+        }
+        let used = pool.used_pages();
+        assert_eq!(usize::from(used.0), model.pages(|_| true));
+        assert_eq!(used.2, used.0);
+        for process in &live {
+            assert!(model.count(*process) <= BUFFER_HANDLES);
+            assert!(model.pages(|b| b.creator == *process) <= BUFFER_PER_PROCESS / PAGE);
+        }
+    }
+    for process in live {
+        assert_eq!(buffers.close_all(&mut pool, process), Ok(()));
+    }
+    assert_eq!(pool.used_pages(), (0, 0, 0));
+    whole_pool_works(&mut pool, BUFFER_PAGES, generations.issue(Slot::Repl));
 }

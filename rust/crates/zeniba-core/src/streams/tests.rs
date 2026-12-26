@@ -334,3 +334,112 @@ fn limits_and_bad_arguments() {
     let _ = bench.kill(peer);
     assert_eq!(bench.used(), 0);
 }
+
+#[test]
+fn an_offer_refused_for_the_limit_can_be_accepted_later() {
+    let mut memory = memory();
+    let mut bench = Bench::new(&mut memory);
+    let creator = bench.launch(FG);
+    let peer = bench.launch(WK);
+    let ids: Vec<StreamId> = (0..STREAM_ENDS)
+        .map(|_| bench.create(peer, StreamEnd::Writer, creator).0)
+        .collect();
+    let (_, handle) = bench.create(creator, StreamEnd::Writer, peer);
+    assert_eq!(bench.streams.accept(peer, &handle), Err(Error::Limit));
+    assert_eq!(bench.close(ids[0]), Ok(WakeSet::EMPTY));
+    // The closed writer still has an offer out, which counts for its creator.
+    assert_eq!(bench.streams.accept(peer, &handle), Err(Error::Limit));
+    assert_eq!(bench.streams.withdraw(&mut bench.pool, ids[0]), Ok(()));
+    assert!(bench.streams.accept(peer, &handle).is_ok());
+}
+
+#[test]
+fn a_full_writer_hears_of_a_reader_that_dies_before_it_accepts() {
+    let mut memory = memory();
+    let mut bench = Bench::new(&mut memory);
+    let creator = bench.launch(FG);
+    let peer = bench.launch(WK);
+    let (writer, _) = bench.create(creator, StreamEnd::Writer, peer);
+    let bytes = [1; STREAM_COPY];
+    for _ in 0..STREAM_MIN / STREAM_COPY {
+        assert!(bench.write(writer, &bytes).is_ok());
+    }
+    assert_eq!(bench.write(writer, &bytes), Err(Error::Busy));
+    assert_eq!(bench.kill(peer), WakeSet::of(FG));
+    assert_eq!(bench.write(writer, &bytes), Err(Error::PeerGone));
+    assert_eq!(bench.used(), 0);
+}
+
+#[test]
+fn a_replacement_of_the_peer_cannot_accept_the_old_handle() {
+    let mut memory = memory();
+    let mut bench = Bench::new(&mut memory);
+    let creator = bench.launch(FG);
+    let peer = bench.launch(WK);
+    let (_, handle) = bench.create(creator, StreamEnd::Writer, peer);
+    let _ = bench.kill(peer);
+    let next = bench.launch(WK);
+    assert_eq!(bench.streams.accept(next, &handle), Err(Error::Stale));
+}
+
+#[test]
+fn an_old_id_stays_stale_after_its_record_is_used_again() {
+    let mut memory = memory();
+    let mut bench = Bench::new(&mut memory);
+    let from = bench.launch(FG);
+    let to = bench.launch(WK);
+    let (old, reader) = bench.pair(from, to);
+    let _ = bench.close(old).unwrap();
+    let _ = bench.close(reader).unwrap();
+    let (new, _) = bench.pair(from, to);
+    // The same entry under another sequence number.
+    assert_ne!(new.key, old.key);
+    assert_eq!(bench.write(old, &[1]), Err(Error::Stale));
+    assert_eq!(bench.close(old), Err(Error::Stale));
+    assert_eq!(
+        bench.streams.withdraw(&mut bench.pool, old),
+        Err(Error::Stale)
+    );
+    assert!(bench.write(new, &[1]).is_ok());
+}
+
+#[test]
+fn a_reading_creator_may_close_before_the_writer_accepts() {
+    let mut memory = memory();
+    let mut bench = Bench::new(&mut memory);
+    let creator = bench.launch(FG);
+    let peer = bench.launch(WK);
+    let (reader, handle) = bench.create(creator, StreamEnd::Reader, peer);
+    assert_eq!(bench.close(reader), Ok(WakeSet::EMPTY));
+    assert_eq!(bench.used(), 0);
+    assert_eq!(bench.streams.accept(peer, &handle), Err(Error::Stale));
+}
+
+#[test]
+fn only_an_offer_that_waits_can_be_withdrawn_and_only_by_its_creator() {
+    let mut memory = memory();
+    let mut bench = Bench::new(&mut memory);
+    let creator = bench.launch(FG);
+    let peer = bench.launch(WK);
+    let (writer, handle) = bench.create(creator, StreamEnd::Writer, peer);
+    let (closed, later) = bench.create(creator, StreamEnd::Writer, peer);
+    assert_eq!(bench.close(closed), Ok(WakeSet::EMPTY));
+    for id in [writer, closed] {
+        assert_eq!(bench.streams.withdraw(&mut bench.pool, id), Ok(()));
+        assert_eq!(
+            bench.streams.withdraw(&mut bench.pool, id),
+            Err(Error::Stale)
+        );
+    }
+    assert_eq!(bench.used(), 0);
+    for handle in [handle, later] {
+        assert_eq!(bench.streams.accept(peer, &handle), Err(Error::Stale));
+    }
+
+    let (writer, handle) = bench.create(creator, StreamEnd::Writer, peer);
+    let (reader, _) = bench.streams.accept(peer, &handle).unwrap();
+    for (id, error) in [(writer, Error::Busy), (reader, Error::Stale)] {
+        assert_eq!(bench.streams.withdraw(&mut bench.pool, id), Err(error));
+    }
+    assert!(bench.write(writer, &[1]).is_ok());
+}
