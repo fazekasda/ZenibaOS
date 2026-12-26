@@ -238,6 +238,7 @@ static_names! {
         DEFAULT = "default",
         MAX = "max",
         MIN = "min",
+        DICT_VIEW = "dict_view",
         BIN = "bin",
         OCT = "oct",
         BYTEORDER = "byteorder",

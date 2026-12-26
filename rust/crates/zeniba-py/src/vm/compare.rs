@@ -238,7 +238,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         frame.set_slot(LEFT, key)?;
         frame.set_slot(RIGHT, value)?;
         if ops::is_tuple(frame.context().heap, key)? {
-            return Ok(operator(Operation::Find, others, key, 3));
+            return Ok(operator(Operation::Table(Access::Find), others, key, 3));
         }
         let cx = &mut frame.context();
         let Some(found) = dict::get(cx.heap, others, key)? else {
@@ -533,19 +533,29 @@ fn act(frame: &mut Native<'_, '_>, search: &Search, entry: Option<usize>) -> Res
     let access = Access::from_value(frame.slot(3)?)?;
     let cx = &mut frame.context();
     let value = match (access, entry) {
-        (Access::Load | Access::Find, Some(entry)) => dict::entry_at(cx.heap, dict, entry)?.1,
+        (Access::Load | Access::Find | Access::SetDefault, Some(entry)) => {
+            dict::entry_at(cx.heap, dict, entry)?.1
+        }
         (Access::Contains, found) => Value::bool(found.is_some()),
-        (Access::Find, None) => Value::NULL,
-        (Access::Load | Access::Delete, None) => return Err(cx.raise(Error::Key(key))),
+        (Access::Find, None) => new,
+        (Access::Pop, None) if !new.is_null() => new,
+        (Access::Load | Access::Delete | Access::Pop, None) => {
+            return Err(cx.raise(Error::Key(key)));
+        }
         (Access::Delete, Some(entry)) => {
             dict::remove(cx.heap, dict, entry)?;
             Value::NONE
+        }
+        (Access::Pop, Some(entry)) => {
+            let found = dict::entry_at(cx.heap, dict, entry)?.1;
+            dict::remove(cx.heap, dict, entry)?;
+            found
         }
         (Access::Store, Some(entry)) => {
             dict::set_value(cx.heap, dict, entry, new)?;
             Value::NONE
         }
-        (Access::Store, None) => {
+        (Access::Store | Access::SetDefault, None) => {
             if !dict::insert_new(cx.heap, dict, key, search.hash(), new)? {
                 // A rebuild takes as long as the dictionary is large.
                 cx.charge(dict::len(cx.heap, dict)?.saturating_mul(8));
@@ -554,7 +564,10 @@ fn act(frame: &mut Native<'_, '_>, search: &Search, entry: Option<usize>) -> Res
                     return Err(Fault::Corrupt);
                 }
             }
-            Value::NONE
+            match access {
+                Access::SetDefault => new,
+                _ => Value::NONE,
+            }
         }
     };
     Ok(Step::Done(value))
@@ -585,7 +598,11 @@ fn set_fill(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         };
         let keys = ops::types::set_keys(cx, set)?;
         if ops::check_key(cx, next)? {
-            return Ok(operator(Operation::Add, keys, next, 2));
+            return Ok(Step::Operator {
+                operation: Operation::Table(Access::Store),
+                operands: [keys, next, Value::NONE],
+                then: 2,
+            });
         }
         dict::set(cx.heap, keys, next, Value::NONE)?;
     }

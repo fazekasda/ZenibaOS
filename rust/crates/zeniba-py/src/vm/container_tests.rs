@@ -19,12 +19,12 @@ fn a() -> Asm {
 }
 
 /// A list of small numbers.
-fn list(code: Asm, items: &[i32]) -> Asm {
+pub(super) fn list(code: Asm, items: &[i32]) -> Asm {
     let code = items.iter().fold(code, |code, &n| code.int(n));
     code.with(BUILD_LIST, items.len() as u32)
 }
 
-fn tuple(code: Asm, items: &[i32]) -> Asm {
+pub(super) fn tuple(code: Asm, items: &[i32]) -> Asm {
     let code = items.iter().fold(code, |code, &n| code.int(n));
     code.with(BUILD_TUPLE, items.len() as u32)
 }
@@ -46,7 +46,7 @@ fn method(code: Asm, object: u32, name: u32, count: u32, args: impl FnOnce(Asm) 
 }
 
 /// Each code ends in its error, also with one unit of fuel at a time.
-fn fails(image: &mut Image, cases: Vec<(Asm, Error)>) {
+pub(super) fn fails(image: &mut Image, cases: Vec<(Asm, Error)>) {
     for (code, error) in cases {
         let image = image.build(Image::module(16, code.op(POP_TOP).end()));
         for fuel in [u32::MAX, 1] {
@@ -584,7 +584,7 @@ fn a_key_function_may_change_the_list() {
 }
 
 /// Runs the image with a whole collection before every step.
-fn collecting(image: &[u8], expected: &str) {
+pub(super) fn collecting(image: &[u8], expected: &str) {
     let collect = |vm: &mut Vm<'_>| {
         for _ in 0..100_000 {
             vm.start_collection().unwrap();

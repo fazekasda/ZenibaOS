@@ -197,6 +197,40 @@ pub fn remove(heap: &mut Heap<'_>, dict: Value, entry: usize) -> Result<(), Faul
     touch(heap, dict)
 }
 
+/// A new dictionary with the keys and values of `source`. It hashes and
+/// compares nothing, and takes one long step for a large dictionary.
+pub fn copy(heap: &mut Heap<'_>, source: Value) -> Result<Value, Fault> {
+    let made = new_dict(heap)?;
+    for entry in 0..used(heap, source)? {
+        let [key, value, hash] = triple(heap, block(heap, source, ENTRIES)?, entry)?;
+        if key.is_null() {
+            continue;
+        }
+        let hash = hash.as_int().ok_or(Fault::Corrupt)?.cast_unsigned();
+        while !insert_new(heap, made, key, hash, value)? {
+            while !reserve_step(heap, made)? {}
+        }
+    }
+    Ok(made)
+}
+
+/// The last entry that is in use: its number, key and value.
+pub fn last_entry(heap: &Heap<'_>, dict: Value) -> Result<Option<(usize, Value, Value)>, Fault> {
+    let entries = block(heap, dict, ENTRIES)?;
+    for entry in (0..used(heap, dict)?).rev() {
+        let [key, value, _] = triple(heap, entries, entry)?;
+        if !key.is_null() {
+            return Ok(Some((entry, key, value)));
+        }
+    }
+    Ok(None)
+}
+
+/// Completes a rebuild that is under way, so that an entry can be removed.
+pub fn settle(heap: &mut Heap<'_>, dict: Value) -> Result<(), Fault> {
+    finish(heap, dict)
+}
+
 /// Removes every key and gives the storage back.
 pub fn clear(heap: &mut Heap<'_>, dict: Value) -> Result<(), Fault> {
     for n in 0..VALUES {

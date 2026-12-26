@@ -10,6 +10,7 @@ pub(crate) mod number;
 pub(crate) mod types;
 
 use crate::bind::Function;
+use crate::dict_methods::view;
 use crate::exception;
 use crate::handle;
 use crate::heap::{Heap, Kind};
@@ -18,6 +19,7 @@ use crate::module::Resolved;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::seq_builtins::{self, adapter};
 use crate::text;
+use crate::vm::fill::Fill;
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, memoryview, module,
     object, seq, string,
@@ -97,19 +99,26 @@ impl BinaryOp {
 pub enum Access {
     Load,
     Contains,
-    /// The value, `NULL` if there is none.
+    /// The value, or the one given if there is none.
     Find,
     Store,
     Delete,
+    /// The value, which goes. Without one the value given, a `KeyError` if
+    /// that is `NULL`.
+    Pop,
+    /// The value, after storing the one given if there was none.
+    SetDefault,
 }
 
 impl Access {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Load,
         Self::Contains,
         Self::Find,
         Self::Store,
         Self::Delete,
+        Self::Pop,
+        Self::SetDefault,
     ];
 
     pub(crate) fn from_value(value: Value) -> Result<Self, Fault> {
@@ -173,6 +182,8 @@ pub enum Reply {
     Frame(Value, Value, Value),
     /// A dictionary access that a frame makes, for a key that is a tuple.
     Keyed(Keyed),
+    /// Items that a frame puts into a table.
+    Fill(Fill),
     /// The type does not do this.
     Unsupported,
 }
@@ -192,6 +203,8 @@ pub enum Outcome {
     /// As [`Reply::Frame`].
     Frame(Value, Value, Value),
     Keyed(Keyed),
+    /// As [`Reply::Fill`].
+    Fill(Fill),
 }
 
 /// What an operator that has been decided on gives.
@@ -205,6 +218,7 @@ fn outcome(reply: Reply) -> Option<Outcome> {
         Reply::Seq(job) => Some(Outcome::Seq(job)),
         Reply::Frame(operation, a, b) => Some(Outcome::Frame(operation, a, b)),
         Reply::Keyed(keyed) => Some(Outcome::Keyed(keyed)),
+        Reply::Fill(fill) => Some(Outcome::Fill(fill)),
         Reply::More | Reply::Unsupported => None,
     }
 }
@@ -228,11 +242,10 @@ pub(crate) enum Operation {
     Show,
     /// The hash of the tuple left.
     Hash,
-    /// The value of the tuple right in the dictionary left, `NULL` if it has
-    /// none.
-    Find,
-    /// Adds the tuple right to the dictionary left, which holds a set.
-    Add,
+    /// [`table`] with the dictionary left, the key right and the value third.
+    Table(Access),
+    /// `tuple(left)` of any iterable.
+    Collect,
     /// Removes the item of the list left at the position right.
     Cut,
 }
@@ -263,6 +276,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Tuple => &types::TUPLE,
             Kind::List => &types::LIST,
             Kind::Dict => &types::DICT,
+            Kind::View => &types::DICT_VIEW,
             Kind::Set => &types::SET,
             Kind::Slice => &types::SLICE,
             Kind::Iterator => &types::ITERATOR,
@@ -469,8 +483,8 @@ pub(crate) fn operate(
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
         Operation::Hash => Reply::Frame(object::TUPLE_HASH, left, Value::NULL),
-        Operation::Find => Reply::Keyed(Keyed::new(Access::Find, left, right, Value::NULL)),
-        Operation::Add => Reply::Keyed(Keyed::new(Access::Store, left, right, Value::NONE)),
+        Operation::Table(access) => table(cx, Keyed::new(access, left, right, third))?,
+        Operation::Collect => Reply::Frame(object::TUPLE_FROM, left, Value::NULL),
         Operation::Cut => {
             let at = right.as_int().and_then(|at| usize::try_from(at).ok());
             let at = at.ok_or(Fault::Corrupt)?;
@@ -673,6 +687,49 @@ pub fn item(
     }))
 }
 
+/// The one way into a dictionary for a key that a program gives: a subscript,
+/// `in`, a method or a frame. A key that only a frame can hash and compare
+/// gets [`Reply::Keyed`]; any other is dealt with at once.
+pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fault> {
+    let Keyed {
+        access,
+        dict,
+        key,
+        value,
+    } = keyed;
+    if check_key(cx, key)? {
+        return Ok(Reply::Keyed(keyed));
+    }
+    let found = dict::get(cx.heap, dict, key)?;
+    Ok(Reply::Value(match (access, found) {
+        (Access::Load | Access::Find | Access::SetDefault, Some(found)) => found,
+        (Access::Contains, found) => Value::bool(found.is_some()),
+        (Access::Find, None) => value,
+        (Access::Pop, None) if !value.is_null() => value,
+        (Access::Load | Access::Delete | Access::Pop, None) => {
+            return Err(cx.raise(Error::Key(key)));
+        }
+        (Access::Delete | Access::Pop, Some(found)) => {
+            let cost = dict::delete_cost(cx.heap, dict, key)?;
+            cx.charge(cost);
+            dict::delete(cx.heap, dict, key)?;
+            match access {
+                Access::Pop => found,
+                _ => Value::NONE,
+            }
+        }
+        (Access::Store, _) | (Access::SetDefault, None) => {
+            let cost = dict::store_cost(cx.heap, dict, key)?;
+            cx.charge(cost);
+            dict::set(cx.heap, dict, key, value)?;
+            match access {
+                Access::SetDefault => value,
+                _ => Value::NONE,
+            }
+        }
+    }))
+}
+
 /// Fails for a value that no dictionary or set can hold. `true` for a tuple,
 /// which only a frame can look up.
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
@@ -686,16 +743,19 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fa
             let size = cx.heap.payload(key)?.len();
             cx.charge(size);
         }
-        if matches!(
-            kind,
-            Kind::List
-                | Kind::Dict
-                | Kind::Set
-                | Kind::Slice
-                | Kind::Range
-                | Kind::ByteArray
-                | Kind::MemoryView
-        ) {
+        let view = kind == Kind::View && view::which(cx.heap, key)? != view::VALUES;
+        if view
+            || matches!(
+                kind,
+                Kind::List
+                    | Kind::Dict
+                    | Kind::Set
+                    | Kind::Slice
+                    | Kind::Range
+                    | Kind::ByteArray
+                    | Kind::MemoryView
+            )
+        {
             let name = type_name(cx, key)?;
             return Err(cx.raise(Error::Unhashable(name)));
         }
@@ -786,6 +846,11 @@ pub fn attribute(
     let is_int = kind.object == object::INT_TYPE || object == object::INT_TYPE;
     if is_int && name == crate::names::FROM_BYTES {
         return Ok((object::INT_FROM_BYTES, object::INT_TYPE));
+    }
+    // A class method too.
+    let is_dict = kind.object == object::DICT_TYPE || object == object::DICT_TYPE;
+    if is_dict && name == crate::names::FROMKEYS {
+        return Ok((object::DICT_FROMKEYS, object::DICT_TYPE));
     }
     // Also a class method, of `bytes` and of `bytearray`.
     for class in [object::BYTES_TYPE, object::BYTEARRAY_TYPE] {

@@ -532,6 +532,10 @@ What a native frame does after a call reads lengths and items again: a function 
 
 **Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. After an `==` that took a frame, `remove` checks that the item is still at its place and looks again from the start if not, so it never takes away an unequal item. As in CPython and MicroPython, a search over a list that shrinks can pass over an item: `remove` then raises `ValueError` although an equal one is there. `index` gives the position that it compared.
 
+**Dictionaries from Python.** `ops::table` is the one door to a table for a key that a program gives: a subscript, `in`, a method, or a frame. It checks the key and answers at once, or with `Reply::Keyed` for a tuple. `dict` of a source, `update`, `|`, `|=` and `fromkeys` are the frame `FILL` (`vm::fill`). It takes one item at a time, so a source may be any iterable, and it stores each pair through that door. A dictionary source is read by position. What was stored before an error stays stored.
+
+**Views.** `keys`, `values` and `items` give a block (`Kind::View`) that says which one it is and keeps the dictionary. A walk of a view is a walk of the dictionary by position, so a change meanwhile can make it skip or repeat keys, as in MicroPython. It never fails, and it ends unless the program keeps adding keys until memory runs out. `items` makes a tuple for each entry.
+
 **Keys that are tuples.** Only a frame can hash and compare them. `KEYED` has the dictionary, the key, the value to store and what to do, then a `dict::Search` and the answer of `==`. It hashes the key, searches, asks for `==` for a candidate and, when the table has changed meanwhile, searches again. A set of such keys is filled by `SET_FILL`, which has the list, the set and a position.
 
 **Sorting.** `list.sort` and `sorted` work on copies of the items and of their keys. The list is written once, at the end. Until then the program sees it as it was, and a change by the program raises `ValueError` there.
@@ -573,6 +577,7 @@ These are on purpose and stay.
 - A method of a `bytearray` always gives a `bytearray`. MicroPython gives empty `bytes` for a `strip` that leaves nothing and for the empty sides of a `partition` that finds nothing.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
+- A `dict` keeps the order of insertion, as CPython does, and `popitem` takes the last key. MicroPython orders a `dict` by its hash table, so a loop, a `repr` and `popitem` differ.
 - `range` computes its length, its items and its slices exactly. MicroPython's 32 bit arithmetic wraps. A slice whose bounds do not fit 32 bits raises `OverflowError`, and so does a walk beyond 2^30 items.
 - A store or `del` of a slice with a step raises `NotImplementedError` with the text of a load. MicroPython gives no text there.
 - `list.insert` with a place that is no `int` raises `TypeError`. MicroPython reads the value as a number anyway.

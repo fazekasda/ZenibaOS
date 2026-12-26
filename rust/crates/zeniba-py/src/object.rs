@@ -2,6 +2,7 @@
 //! index [`OBJECTS`], so they need no memory and no collection.
 
 use crate::builtins;
+use crate::dict_methods;
 use crate::exception::types as exceptions;
 use crate::module;
 use crate::number_builtins;
@@ -9,7 +10,7 @@ use crate::ops::types;
 use crate::seq_builtins;
 use crate::text_builtins;
 use crate::vm::{
-    Native, Step, compare, display, format_stepped, number_stepped, order, sequence, stepped,
+    Native, Step, compare, display, fill, format_stepped, number_stepped, order, sequence, stepped,
     text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
@@ -104,7 +105,7 @@ pub struct Stepped {
     /// Before which steps a call of [`Vm::interrupt`](crate::Vm::interrupt)
     /// may start. [`Calls::NEVER`] is right unless the frame can go on for
     /// practically ever. The frames that walk containers (`vm::compare`,
-    /// `vm::display`, `vm::order`) take [`Calls::ALWAYS`]: containers that are
+    /// `vm::display`, `vm::order`, `vm::fill`) take [`Calls::ALWAYS`]: containers that are
     /// nested in each other with shared parts make a walk exponential in their
     /// depth, and these frames read every length and item again after each step.
     pub(crate) calls: Calls,
@@ -183,6 +184,22 @@ objects! {
     TUPLE_TYPE = Object::Type(&types::TUPLE),
     LIST_TYPE = Object::Type(&types::LIST),
     DICT_TYPE = Object::Type(&types::DICT),
+    DICT_VIEW_TYPE = Object::Type(&types::DICT_VIEW),
+    DICT_CLEAR = Object::Text(&dict_methods::CLEAR),
+    DICT_COPY = Object::Text(&dict_methods::COPY),
+    DICT_GET = Object::Text(&dict_methods::GET),
+    DICT_POP = Object::Text(&dict_methods::POP),
+    DICT_POPITEM = Object::Text(&dict_methods::POPITEM),
+    DICT_SETDEFAULT = Object::Text(&dict_methods::SETDEFAULT),
+    DICT_UPDATE = Object::Text(&dict_methods::UPDATE),
+    DICT_KEYS = Object::Text(&dict_methods::KEYS),
+    DICT_VALUES = Object::Text(&dict_methods::VALUES),
+    DICT_ITEMS = Object::Text(&dict_methods::ITEMS),
+    DICT_GETITEM = Object::Text(&dict_methods::GETITEM),
+    DICT_SETITEM = Object::Text(&dict_methods::SETITEM),
+    DICT_DELITEM = Object::Text(&dict_methods::DELITEM),
+    DICT_FROMKEYS = Object::Text(&dict_methods::FROMKEYS),
+    DICT_NEW = Object::Text(&dict_methods::NEW),
     SET_TYPE = Object::Type(&types::SET),
     SLICE_TYPE = Object::Type(&types::SLICE),
     FUNCTION_TYPE = Object::Type(&types::FUNCTION),
@@ -214,6 +231,7 @@ objects! {
     TUPLE_HASH = Object::Stepped(&compare::HASH),
     KEYED = Object::Stepped(&compare::KEYED),
     SET_FILL = Object::Stepped(&compare::SET_FILL),
+    FILL = Object::Stepped(&fill::FILL),
     WRITE = Object::Stepped(&display::WRITE),
     SORT = Object::Stepped(&order::SORT),
     SORTED = Object::Stepped(&order::SORTED),

@@ -60,6 +60,7 @@ fn is_identity(kind: Kind) -> bool {
             | Kind::Closure
             | Kind::Iterator
             | Kind::Adapter
+            | Kind::View
             | Kind::Exception
             | Kind::Handle
     )

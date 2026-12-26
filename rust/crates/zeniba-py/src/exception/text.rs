@@ -557,6 +557,8 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::EmptySequence => one(b"arg is an empty sequence"),
         Error::SortChanged => one(b"list modified during sort"),
         Error::DictChanged => one(b"dictionary changed during lookup"),
+        Error::DictEmpty => one(b"popitem(): dictionary is empty"),
+        Error::PairLength => one(b"dict update sequence has wrong length"),
         Error::NotTupleOrList(class) => {
             around(b"object '", Text(class), b"' isn't a tuple or list")
         }

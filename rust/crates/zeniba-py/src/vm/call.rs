@@ -11,6 +11,7 @@
 // Copyright (c) 2014 Paul Sokolovsky
 
 use super::display;
+use super::fill::Fill;
 use super::format_stepped;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::order;
@@ -19,11 +20,12 @@ use super::{Frame, HANDLER_SLOTS, Vm};
 use crate::bind::Function;
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
+use crate::dict_methods;
 use crate::heap::Kind;
 use crate::int;
 use crate::number_builtins;
 use crate::object;
-use crate::object::{Builtin, Stepped};
+use crate::object::{Builtin, Stepped, TextFn};
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
 use crate::seq;
@@ -250,6 +252,11 @@ impl Vm<'_> {
             }
             Target::Module(function) => self.call_module(function, &callee, site)?,
             Target::Text(function) => {
+                if core::ptr::eq(function, &dict_methods::NEW)
+                    || core::ptr::eq(function, &dict_methods::UPDATE)
+                {
+                    return self.call_dict(function, &callee, site, after);
+                }
                 let start = self.frame()?.end();
                 let args = self.gather(&callee, site, start)?;
                 let named;
@@ -282,6 +289,10 @@ impl Vm<'_> {
                     Reply::Frame(object, a, b) => {
                         return self.push_operation(object, &[a, b], site.operands(), after);
                     }
+                    Reply::Keyed(keyed) => {
+                        return self.start_keyed(keyed, site.operands(), after);
+                    }
+                    Reply::Fill(fill) => return self.start_fill(fill, site.operands(), after),
                     _ => return Err(Fault::Corrupt),
                 }
             }
@@ -316,6 +327,67 @@ impl Vm<'_> {
                 Ok(Flow::Stay)
             }
         }
+    }
+
+    /// `dict(...)` and `dict.update(self, ...)`, which take one source and any
+    /// keywords. The frame that fills the dictionary takes the source first and
+    /// the keywords after it.
+    fn call_dict(
+        &mut self,
+        function: &'static TextFn,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let update = core::ptr::eq(function, &dict_methods::UPDATE);
+        let taken = usize::from(update);
+        if update {
+            let first = match args.positional {
+                0 => return Err(self.context().raise(Error::ArgumentsMissing(1))),
+                _ => self.at(args.start)?,
+            };
+            ops::check_receiver(&mut self.context(), function.owner, Some(first))?;
+        }
+        if args.positional > taken + 1 {
+            let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
+            let error = Error::ArgumentsExcess {
+                max: number(taken + 1)?,
+                given: number(args.positional)?,
+            };
+            return Err(self.context().raise(error));
+        }
+        let source = match args.positional > taken {
+            true => self.at(args.start + taken)?,
+            false => Value::NULL,
+        };
+        let table = match update {
+            true => self.at(args.start)?,
+            false => dict::new_dict(&mut self.heap)?,
+        };
+        let result = match update {
+            true => Value::NONE,
+            false => table,
+        };
+        let mut rest = Value::NULL;
+        if args.keywords != 0 {
+            let named = dict::new_dict(&mut self.heap)?;
+            for n in 0..args.keywords {
+                let at = args.start + args.positional + 2 * n;
+                let (name, value) = (self.at(at)?, self.at(at + 1)?);
+                self.context().charge(8);
+                dict::set(&mut self.heap, named, name, value)?;
+            }
+            rest = self.heap.alloc_filling(Kind::Tuple, 1)?;
+            self.heap.fill(rest, &[named])?;
+        }
+        self.clear(args)?;
+        let fill = Fill {
+            rest,
+            ..Fill::pairs(source, table, result)
+        };
+        self.start_fill(fill, site.operands(), after)
     }
 
     fn call_builtin(
