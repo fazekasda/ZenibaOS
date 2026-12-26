@@ -25,6 +25,8 @@ pub mod object;
 pub mod opcode;
 pub mod ops;
 pub mod string;
+mod text;
+mod text_builtins;
 mod value;
 pub mod vm;
 

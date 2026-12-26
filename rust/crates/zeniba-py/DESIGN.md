@@ -380,6 +380,25 @@ The digits of a float come from `core`, which gives the exact value. `repr` and 
 | `EqualsInString` | `'=' alignment not allowed in string format specifier` |
 | `UnknownCode(c)` | `unknown format code 'c' for object of type 'float'` |
 
+## Text and bytes
+
+`string::buffer` gives the bytes of a value that has them: a `str` or `bytes` now, a `bytearray` or `memoryview` with part c4 of RS12. Operators and methods ask it and not the kind of a block.
+
+**The size limit.** Work on a text is linear in its data. One step does about `text::TEXT_STEP`, 16 KiB, of it: bytes copied, compared or scanned. At an estimated 5 MB/s for a loop over bytes in PSRAM, which nobody has measured, that is about 3 ms and leaves room in the 5 ms of a run. Fuel is charged as for any other work, 1 for 64 bytes.
+
+**Jobs.** A `text::Job` is one operation with its state: what it does, a phase, three values and six numbers. It fits `text::SLOTS` slots. The instruction, or the built-in that asks for it, runs steps of the job until `TEXT_STEP` is used up. A job that is done by then has its value at once. One that is not gets a frame, `TEXT_JOB`, which does one step at a time and takes an exception from outside between two steps, as `LONG_JOB` does. So a short operation and a long one are the same code, and no operation has to know its cost in advance.
+
+- A step allocates before it changes anything that Python can see. After `NoSpace` it runs again from the state that was saved, so it may copy or scan a piece twice.
+- A result is allocated once, with a checked size, and then filled. A size that no arena holds is `NoSpace` and ends in `MemoryError`.
+- A step that appends to a list does one append and returns, so that no item is added twice.
+- A search counts each byte that it compares and keeps how far it got in the needle. It is the plain search of MicroPython, so it can take the product of the two lengths, but never in one step.
+
+A position in a `str` is found by walking its bytes, as MicroPython does. So `s[i]` costs `i` characters, from the end for a negative `i`, and a loop over `s[i]` is quadratic. There is no index of characters.
+
+**Shared results.** An empty `str` is the static name and a `str` of one character is interned, as the items of a `for` loop are. Other results are new blocks, also where MicroPython would find a name with the same text. Only `is` can tell.
+
+**Still in one step:** the hash of a key that a dictionary looks up, the growth of a list and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
+
 ## Differences from MicroPython
 
 These are on purpose and stay.

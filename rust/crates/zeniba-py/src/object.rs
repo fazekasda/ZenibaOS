@@ -5,7 +5,8 @@ use crate::builtins;
 use crate::exception::types as exceptions;
 use crate::number_builtins;
 use crate::ops::types;
-use crate::vm::{Native, Step, number_stepped, stepped};
+use crate::text_builtins;
+use crate::vm::{Native, Step, number_stepped, stepped, text_stepped};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -70,6 +71,18 @@ pub struct Builtin {
     pub function: fn(&mut Context<'_, '_>, &[Value]) -> Result<Value, Fault>,
 }
 
+/// A built-in function on text that is short or goes on as a job (`text`).
+pub struct TextFn {
+    pub name: Value,
+    /// As [`Builtin::owner`].
+    pub owner: Value,
+    pub min: u16,
+    pub max: u16,
+    /// It answers [`Reply::Value`] or [`Reply::Text`], and allocates before it
+    /// changes anything that Python can see.
+    pub(crate) function: fn(&mut Context<'_, '_>, &[Value]) -> Result<Reply, Fault>,
+}
+
 /// A built-in operation that runs in a frame of its own, step by step.
 pub struct Stepped {
     pub name: Value,
@@ -92,6 +105,7 @@ pub enum Object {
     Type(&'static Type),
     Function(&'static Builtin),
     Stepped(&'static Stepped),
+    Text(&'static TextFn),
 }
 
 macro_rules! objects {
@@ -135,7 +149,7 @@ objects! {
     GENERATOR_TYPE = Object::Type(&types::GENERATOR),
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
-    LEN = Object::Function(&builtins::LEN_FUNCTION),
+    LEN = Object::Text(&text_builtins::LEN),
     LIST_NEW = Object::Stepped(&stepped::LIST_NEW),
     SUM = Object::Stepped(&stepped::SUM),
     ANY = Object::Stepped(&stepped::ANY),
@@ -175,7 +189,7 @@ objects! {
     FLOAT_TYPE = Object::Type(&types::FLOAT),
     LONG_JOB = Object::Stepped(&stepped::LONG_JOB),
     ABS = Object::Function(&number_builtins::ABS),
-    HASH = Object::Function(&number_builtins::HASH),
+    HASH = Object::Text(&text_builtins::HASH),
     INT_FROM_BYTES = Object::Function(&number_builtins::FROM_BYTES),
     INT_TO_BYTES = Object::Function(&number_builtins::TO_BYTES),
     INT_NEW = Object::Stepped(&number_stepped::INT),
@@ -188,6 +202,12 @@ objects! {
     POW = Object::Stepped(&number_stepped::POW),
     ROUND = Object::Stepped(&number_stepped::ROUND),
     LONG_PRINT = Object::Stepped(&number_stepped::PRINT),
+    TEXT_JOB = Object::Stepped(&text_stepped::TEXT_JOB),
+    BYTES_NEW = Object::Stepped(&text_stepped::BYTES),
+    STR_ENCODE = Object::Text(&text_builtins::ENCODE),
+    BYTES_DECODE = Object::Text(&text_builtins::DECODE),
+    ORD = Object::Text(&text_builtins::ORD),
+    CHR = Object::Function(&text_builtins::CHR),
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),

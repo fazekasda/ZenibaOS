@@ -35,6 +35,7 @@ mod stepped_tests;
 mod testing;
 #[cfg(test)]
 mod tests;
+pub(crate) mod text_stepped;
 #[cfg(test)]
 mod traceback_tests;
 mod unwind;
@@ -242,7 +243,8 @@ impl<'m> Vm<'m> {
         let frame = self.frame()?;
         // A job has changed nothing that the program sees, so dropping it
         // leaves its operator as one that never ran.
-        Ok(frame.waiting || frame.function == object::LONG_JOB || self.at_branch()?)
+        let job = frame.function == object::LONG_JOB || frame.function == object::TEXT_JOB;
+        Ok(frame.waiting || job || self.at_branch()?)
     }
 
     /// One step of the program.

@@ -177,6 +177,27 @@ pub enum Error {
     },
     /// `TypeError: extra positional arguments given`.
     ExtraPositional,
+    /// `TypeError: string indices must be integers, not float`.
+    StringIndex(Value),
+    /// `IndexError: string index out of range`.
+    StringIndexRange,
+    /// `NotImplementedError: only slices with step=1 (aka None) are supported`,
+    /// of `str` and `bytes`.
+    SliceStep,
+    /// `ValueError: slice step can't be zero`.
+    SliceStepZero,
+    /// `LookupError: unknown encoding: x`.
+    UnknownEncoding(Value),
+    /// `TypeError: string argument without an encoding`, of `bytes`.
+    NoEncoding,
+    /// `TypeError: wrong number of arguments`, of `bytes`.
+    WrongArguments,
+    /// `ValueError: bytes value out of range`.
+    ByteRange,
+    /// `ValueError: char not in range(0x110000)`.
+    CharRange,
+    /// `TypeError: ord() expected a character, but string of length 2 found`.
+    OrdLength(u32),
 }
 
 /// The words that an exception block keeps of an error.
@@ -232,6 +253,13 @@ impl Error {
     pub(crate) fn class(self) -> Value {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
+            Self::StringIndexRange => object::INDEX_ERROR,
+            Self::SliceStep => object::NOT_IMPLEMENTED_ERROR,
+            Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
+            Self::SliceStepZero | Self::ByteRange | Self::CharRange => object::VALUE_ERROR,
+            Self::StringIndex(_) | Self::NoEncoding | Self::WrongArguments | Self::OrdLength(_) => {
+                object::TYPE_ERROR
+            }
             Self::Recursion
             | Self::NoActiveException
             | Self::GeneratorStopIteration
@@ -374,6 +402,16 @@ impl Error {
             Self::PowIntegers => none(62),
             Self::UnsupportedDivmod { left, right } => two(63, left, right),
             Self::ExtraPositional => none(64),
+            Self::StringIndex(class) => one(65, class),
+            Self::StringIndexRange => none(66),
+            Self::SliceStep => none(67),
+            Self::SliceStepZero => none(68),
+            Self::UnknownEncoding(name) => one(69, name),
+            Self::NoEncoding => none(70),
+            Self::WrongArguments => none(71),
+            Self::ByteRange => none(72),
+            Self::CharRange => none(73),
+            Self::OrdLength(n) => count(74, n, 0),
         }
     }
 
@@ -472,6 +510,16 @@ impl Error {
                 right: second,
             },
             64 => Self::ExtraPositional,
+            65 => Self::StringIndex(first),
+            66 => Self::StringIndexRange,
+            67 => Self::SliceStep,
+            68 => Self::SliceStepZero,
+            69 => Self::UnknownEncoding(first),
+            70 => Self::NoEncoding,
+            71 => Self::WrongArguments,
+            72 => Self::ByteRange,
+            73 => Self::CharRange,
+            74 => Self::OrdLength(a),
             _ => return None,
         })
     }

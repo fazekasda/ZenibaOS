@@ -31,6 +31,15 @@ impl Hasher {
         }
     }
 
+    /// What a hash that goes on later keeps.
+    pub(crate) fn state(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn resume(state: u32) -> Self {
+        Self(state)
+    }
+
     /// Never 0.
     pub fn finish(self) -> u32 {
         (self.0 & HASH_MASK).max(1)
@@ -68,6 +77,14 @@ pub fn new_bytes(heap: &mut Heap<'_>, bytes: &[u8]) -> Result<Value, Fault> {
 pub(crate) enum Text<'a> {
     Str(&'a [u8]),
     Bytes(&'a [u8]),
+}
+
+/// The bytes of a value that has them, for every operation that works on bytes
+/// and not on the kind of a block. RS12 adds `bytearray` and `memoryview` here.
+pub(crate) fn buffer<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Option<&'a [u8]>, Fault> {
+    Ok(text(heap, value)?.map(|text| match text {
+        Text::Str(bytes) | Text::Bytes(bytes) => bytes,
+    }))
 }
 
 /// `None` for a value of another type.

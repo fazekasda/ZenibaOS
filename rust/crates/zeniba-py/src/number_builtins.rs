@@ -34,7 +34,6 @@ const fn builtin(
 pub(crate) static FLOAT: Builtin = builtin(names::FLOAT, 0, 1, new_float);
 pub(crate) static BOOL: Builtin = builtin(names::BOOL, 0, 1, new_bool);
 pub(crate) static ABS: Builtin = builtin(names::ABS, 1, 1, abs);
-pub(crate) static HASH: Builtin = builtin(names::HASH, 1, 1, hash);
 /// A class method: the class comes first.
 pub(crate) static FROM_BYTES: Builtin = builtin(names::FROM_BYTES, 2, 4, from_bytes);
 /// The VM lays out its arguments as `self`, `length`, `byteorder` and
@@ -101,11 +100,8 @@ fn abs(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
     ops::unary(cx, UnaryOp::Abs, value)
 }
 
-/// The hash of a number. Other values come with their types.
-fn hash(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[value] = args else {
-        return Err(Fault::Corrupt);
-    };
+/// The hash of a number. Texts are hashed by a job (`text_builtins`).
+pub(crate) fn hash(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
     let value = ops::as_number(value);
     if value.as_int().is_some() {
         return Ok(value);
@@ -115,8 +111,6 @@ fn hash(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
     } else if int::is_int(cx.heap, value)? {
         cx.charge(1);
         int::hash(cx.heap, value)?
-    } else if string::text(cx.heap, value)?.is_some() {
-        return ops::not_yet(cx, Later::Rs12);
     } else {
         return ops::not_yet(cx, Later::Rs13);
     };

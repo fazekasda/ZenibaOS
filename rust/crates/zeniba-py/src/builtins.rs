@@ -21,6 +21,8 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::FLOAT, object::FLOAT_TYPE),
     (names::HASH, object::HASH),
     (names::HEX, object::HEX),
+    (names::CHR, object::CHR),
+    (names::ORD, object::ORD),
     (names::OCT, object::OCT),
     (names::POW, object::POW),
     (names::REPR, object::REPR),
@@ -51,14 +53,6 @@ pub(crate) static PRINT_FUNCTION: Builtin = Builtin {
     function: print,
 };
 
-pub(crate) static LEN_FUNCTION: Builtin = Builtin {
-    name: names::LEN,
-    owner: Value::NULL,
-    min: 1,
-    max: 1,
-    function: len,
-};
-
 /// The values with a space between them, and a new line. It allocates nothing,
 /// so it never runs a second time.
 fn print(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
@@ -73,13 +67,6 @@ fn print(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
     }
     cx.host.write(b"\n");
     Ok(Value::NONE)
-}
-
-fn len(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[value] = args else {
-        return Err(Fault::Corrupt);
-    };
-    ops::length(cx, value)
 }
 
 pub(crate) fn print_constant(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
