@@ -69,6 +69,11 @@ These are no steps of the comparison and count in none of its results. [The docu
 | X2 | #364, the file lock: commit | |
 | X3 | The fix that stops the apps before the format: PR and commit | |
 
+| Before the parts | |
+| --- | --- |
+| `simextra.py apps`: the backup is good and the drive is this badge's | |
+| Maintainer's separate yes to delete everything on the drive | |
+
 | X1, scan | First try | Tries | Busy | Other | Slowest call | Last line |
 | --- | --- | --- | --- | --- | --- | --- |
 | App at boot | | | | | | |
@@ -81,7 +86,9 @@ These are no steps of the comparison and count in none of its results. [The docu
 | First list came, number of networks | |
 | Second list after B, number of networks | |
 
-| X2, HOME pressed | First time: loaded, reads | Second time: loaded, reads |
+Write "early refusal not shown" where the first try was accepted.
+
+| X2, HOME pressed | First time: loaded, reads, reads by the launcher in the log | Second time: the same |
 | --- | --- | --- |
 | Not at all | | Not planned |
 | At once | | |
@@ -89,6 +96,7 @@ These are no steps of the comparison and count in none of its results. [The docu
 | At 3 | | |
 | At 5 | | |
 | Again and again, how often | | |
+| Runs repeated because HOME came too late | | |
 
 | X3 | Seen |
 | --- | --- |
@@ -97,7 +105,7 @@ These are no steps of the comparison and count in none of its results. [The docu
 | What the screen said after the third B | |
 | The worker's slot in Processes after it | |
 | The setting was there after the restart | |
-| `worker Load test stopped` in the console log, before the launcher came back | |
+| `simextra.py log`: the worker Load test was stopped before the settings format | |
 
 ## Limits of this comparison
 
