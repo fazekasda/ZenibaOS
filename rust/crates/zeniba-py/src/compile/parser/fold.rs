@@ -304,7 +304,7 @@ fn number_of(heap: &Heap<'_>, value: Value) -> Result<Option<Value>, Fault> {
 }
 
 /// Whether a constant node is true, `None` for a node that is no constant.
-pub(super) fn truth_of(heap: &Heap<'_>, value: Value) -> Result<Option<bool>, Fault> {
+pub(in crate::compile) fn truth_of(heap: &Heap<'_>, value: Value) -> Result<Option<bool>, Fault> {
     let Some(object) = object_of(heap, value)? else {
         return Ok(None);
     };
@@ -381,7 +381,8 @@ fn float_binary(
 }
 
 /// `left op right`, or `None` where MicroPython does not fold, or where an
-/// integer operand or result is larger than [`MAX_FOLD_BITS`].
+/// integer operand or result is larger than [`MAX_FOLD_BITS`]. That limit does
+/// not apply to `/` and a negative power, which go through floats.
 fn binary(
     heap: &mut Heap<'_>,
     op: TokenKind,
@@ -427,8 +428,9 @@ fn integer_binary(
         TokenKind::OpDblLess => {
             let count = int::to_u32(heap, right)?;
             match count {
-                // Zero stays zero, however far it goes.
-                Some(_) if bits_left == 0 => return Ok(Some(left)),
+                // Zero stays zero, however far it goes, but a count beyond an `int`
+                // of C raises OverflowError.
+                Some(count) if bits_left == 0 && count <= i32::MAX as u32 => return Ok(Some(left)),
                 Some(count) if fits(u64::from(bits_left) + u64::from(count)) => {
                     int::shl(heap, left, right)
                 }
