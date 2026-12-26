@@ -19,6 +19,7 @@
 
 mod assign;
 mod block;
+mod comp;
 mod driver;
 mod emit;
 mod error;
@@ -29,6 +30,8 @@ mod scope;
 mod tables;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_comp;
 #[cfg(test)]
 mod tests_expr;
 
