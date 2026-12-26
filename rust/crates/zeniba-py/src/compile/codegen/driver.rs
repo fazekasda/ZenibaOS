@@ -6,6 +6,7 @@
 // The close-over tasks follow `py/scope.c`:
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c, MIT.
 
+use super::assign::Assign;
 use super::block::{get, number, set};
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
@@ -16,7 +17,7 @@ use crate::compile::Rule;
 use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
 use crate::loader::MAX_NAME_LEN;
-use crate::{Class, Fault, Value, dict, string};
+use crate::{BinaryOp, Class, Fault, UnaryOp, Value, dict, string};
 
 macro_rules! tasks {
     ($($(#[$doc:meta])* $name:ident,)*) => {
@@ -53,8 +54,12 @@ tasks! {
 
     /// `(node)`: `compile_node`.
     Node,
-    /// `(node; 0, rest)`: the children from `rest` on, one after the other.
+    /// `(node; 0, rest)`: the children from `rest` on, one after the other, as
+    /// `compile_generic_all_nodes`: an error gets the line of its child.
     Children,
+    /// `(node; end, at)`: the children from `at` to the one before `end`,
+    /// for the loops of `compile.c` that keep no line.
+    Elements,
     /// `(node; jump_if, label)`: `c_if_cond`.
     Cond,
     /// `(node; at, jump_if + 2 * (skip_last + 2 * label))`: `c_if_cond` of each
@@ -62,8 +67,69 @@ tasks! {
     CondEach,
     /// `(if_stmt; at, end)`: the `elif` blocks from `at` on and the `else`.
     Elif,
-    /// `(node)`: `c_assign` with a store.
+    /// `(node; kind)`: `c_assign`.
     Assign,
+    /// `(list; at, last)`: the targets of a chain of assignments.
+    AssignEach,
+    /// `(list; at)`: the stores of an unpacking.
+    UnpackEach,
+    /// `(node)`: `c_del_stmt`.
+    Delete,
+    /// `(list; at)`
+    DeleteEach,
+    /// `(or_test; at, any + 2 * label)`
+    OrAndEach,
+    /// `(comparison; at, label + 1)`
+    CompareEach,
+    /// `(expr; at)`: operands of one operator.
+    Chain,
+    /// `(term; at)`: operands and operators.
+    Term,
+    /// `(atom_expr; at)`: the trailers from `at` on.
+    Trailers,
+    /// `(arglist; at, seen)`
+    Arguments,
+    /// `(arglist; method)`: the call.
+    CallEnd,
+    /// `(; positional)`: a call without keywords.
+    Call,
+    /// `(dictorsetmaker; at, dict)`
+    BraceEach,
+    /// `(node; code)`: an error in its place.
+    Fail,
+    /// `(; op, invert)`
+    Binary,
+    /// `(; op)`
+    Unary,
+    /// `(; op, n)`: one of the `BUILD_*`.
+    Build,
+    /// `(; label, any)`
+    JumpIfOrPop,
+    DupTop,
+    DupTopTwo,
+    RotTwo,
+    RotThree,
+    StoreMap,
+    LoadSubscr,
+    StoreSubscr,
+    DeleteSubscr,
+    /// `(name)`
+    LoadAttr,
+    /// `(name)`
+    StoreAttr,
+    /// `(name)`
+    DeleteAttr,
+    /// `(name; super)`
+    LoadMethod,
+    /// `(name)`
+    LoadId,
+    /// `(name)`: a keyword.
+    LoadStr,
+    LoadNull,
+    /// The depth of the stack goes up by one.
+    Grow,
+    /// The depth of the stack goes down by one.
+    Shrink,
     /// `(statement; at)`: the names of a `global` statement.
     Global,
     /// `(statement; at)`: the names of a `nonlocal` statement.
@@ -217,10 +283,61 @@ impl State {
                     self.push(heap, Task::Children, value, 0, c + 1)?;
                 }
             }
+            Task::Elements => {
+                if c < b {
+                    let child = node::child(heap, value, c)?;
+                    self.push(heap, Task::Node, child, 0, 0)?;
+                    self.push(heap, Task::Elements, value, b, c + 1)?;
+                }
+            }
             Task::Cond => self.cond(heap, value, b != 0, c)?,
             Task::CondEach => self.cond_each(heap, value, b, c)?,
             Task::Elif => self.elif(heap, value, b, c)?,
-            Task::Assign => self.assign(heap, value)?,
+            Task::Assign => self.assign(heap, value, Assign::from_number(b)?)?,
+            Task::AssignEach => self.assign_each(heap, value, b, c)?,
+            Task::UnpackEach => self.unpack_each(heap, value, b)?,
+            Task::Delete => self.delete(heap, value)?,
+            Task::DeleteEach => self.delete_each(heap, value, b)?,
+            Task::OrAndEach => self.or_and_each(heap, value, b, c)?,
+            Task::CompareEach => self.compare_each(heap, value, b, c)?,
+            Task::Chain => self.chain(heap, value, b)?,
+            Task::Term => self.term(heap, value, b)?,
+            Task::Trailers => self.trailers(heap, value, b)?,
+            Task::Arguments => self.arguments(heap, value, b, c)?,
+            Task::CallEnd => self.call_end(heap, value, b)?,
+            Task::Call => self.emit.call(heap, false, b, 0, false)?,
+            Task::BraceEach => self.brace_each(heap, value, b, c != 0)?,
+            Task::Fail => {
+                let error = CompileError::from_code(b).ok_or(Fault::Corrupt)?;
+                return Err(error.into());
+            }
+            Task::Binary => {
+                let op = BinaryOp::from_code(b as u32).ok_or(Fault::Corrupt)?;
+                self.emit.binary_op(heap, op, c != 0)?;
+            }
+            Task::Unary => {
+                let op = UnaryOp::from_code(b as u32).ok_or(Fault::Corrupt)?;
+                self.emit.unary_op(heap, op)?;
+            }
+            Task::Build => self.build(heap, b, c)?,
+            Task::JumpIfOrPop => self.emit.jump_if_or_pop(heap, c != 0, b)?,
+            Task::DupTop => self.emit.dup_top(heap)?,
+            Task::DupTopTwo => self.emit.dup_top_two(heap)?,
+            Task::RotTwo => self.emit.rot_two(heap)?,
+            Task::RotThree => self.emit.rot_three(heap)?,
+            Task::StoreMap => self.emit.store_map(heap)?,
+            Task::LoadSubscr => self.emit.load_subscr(heap)?,
+            Task::StoreSubscr => self.emit.store_subscr(heap)?,
+            Task::DeleteSubscr => self.emit.delete_subscr(heap)?,
+            Task::LoadAttr => self.emit.load_attr(heap, value)?,
+            Task::StoreAttr => self.emit.store_attr(heap, value)?,
+            Task::DeleteAttr => self.emit.delete_attr(heap, value)?,
+            Task::LoadMethod => self.emit.load_method(heap, value, b != 0)?,
+            Task::LoadId => self.emit.load_id(heap, value)?,
+            Task::LoadStr => self.emit.load_str(heap, value)?,
+            Task::LoadNull => self.emit.load_null(heap)?,
+            Task::Grow => self.emit.adjust(heap, 1)?,
+            Task::Shrink => self.emit.adjust(heap, -1)?,
             Task::Global => self.names(heap, value, b, true)?,
             Task::Nonlocal => self.names(heap, value, b, false)?,
             Task::PopJumpIfTrue => self.emit.pop_jump_if(heap, true, b)?,
@@ -387,15 +504,18 @@ impl State {
         Ok(())
     }
 
-    /// `compile_global_nonlocal_stmt` for one name.
+    /// `compile_global_nonlocal_stmt` for the name at `at`, and the task for
+    /// the next one. All tasks are appended before the name changes: after
+    /// `NoSpace` the same name has to be found as it was, or a `nonlocal` one
+    /// counts as redefined.
     pub(super) fn declare(
         &mut self,
         heap: &mut Heap<'_>,
         statement: Value,
         at: usize,
-        name: Value,
         global: bool,
     ) -> Result<(), Stop> {
+        let (name, more) = declared_name(heap, statement, at)?;
         let scope = self.scope(heap, self.scope_index)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);
@@ -405,6 +525,9 @@ impl State {
                 return Err(CompileError::RedefinedGlobal.into());
             }
             id.kind = IdKind::GlobalExplicit;
+            if more {
+                self.push(heap, Task::Global, statement, at + 1, 0)?;
+            }
             if !scope::put(heap, scope, name, id)? {
                 return Err(Stop::Again);
             }
@@ -417,17 +540,21 @@ impl State {
                 }
             }
         } else if id.kind == IdKind::Undecided {
-            // The tasks first: after `NoSpace` the name is still undecided.
             let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
             let index = self.scope_index;
             self.push(heap, Task::CloseSearch, name, parent, index)?;
             self.push(heap, Task::NonlocalCheck, statement, index, at)?;
+            if more {
+                self.push(heap, Task::Nonlocal, statement, at + 1, 0)?;
+            }
             id.kind = IdKind::GlobalImplicit;
             if !scope::put(heap, scope, name, id)? {
                 return Err(Stop::Again);
             }
         } else if id.kind != IdKind::Free {
             return Err(CompileError::RedefinedNonlocal.into());
+        } else if more {
+            self.push(heap, Task::Nonlocal, statement, at + 1, 0)?;
         }
         Ok(())
     }
