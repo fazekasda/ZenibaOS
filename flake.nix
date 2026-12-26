@@ -352,22 +352,26 @@
           citizenQr = import ./tests/citizen/test_qr.nix { inherit pkgs rust reference; };
         in
         project.${system}.simSmoke.checks
-        # Task E07. The emulator's USB serial port with mpremote and hwbench.
+        # Tasks E07 and E19. The emulator's USB serial port with mpremote and
+        # hwbench. These three checks run the release image only.
         // (import ./tools/sim/usbcheck.nix {
           inherit pkgs;
-          images.v1-candidate = project.${system}.candidate.image;
+          images.netnative = project.${system}.netnative.image;
         }).checks
-        # Task E11. A virtual machine attaches the emulated badge over USB/IP.
+        # Tasks E11 and E19. A virtual machine attaches the emulated badge over
+        # USB/IP.
         // (import ./tools/sim/usbipcheck.nix {
           inherit pkgs;
-          images.v1-candidate = project.${system}.candidate.image;
-          inherit (project.${system}.simSmoke) screens shellScreens;
+          images.netnative = project.${system}.netnative.image;
+          screens = project.${system}.simSmoke.nativeScreens;
+          shellScreens = project.${system}.simSmoke.nativeShellScreens;
         }).checks
-        # Task E08. The emulator's window, with real key events under Xvfb.
+        # Tasks E08 and E19. The emulator's window, with real key events under
+        # Xvfb.
         // (import ./tools/sim/windowcheck.nix {
           inherit pkgs;
-          images.v1-candidate = project.${system}.candidate.image;
-          inherit (project.${system}.simSmoke) screens;
+          images.netnative = project.${system}.netnative.image;
+          screens = project.${system}.simSmoke.nativeScreens;
         }).checks
         // {
           board-services-tests = boardServices.hostTests;

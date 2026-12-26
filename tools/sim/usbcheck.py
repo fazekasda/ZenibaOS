@@ -13,6 +13,8 @@ README.md, "USB serial".
              input that the badge has not taken, does not leave it stopped
   stop       Ctrl-C ends the badge while it waits for a reader
 
+With --fault one thing is broken on purpose, and the run must fail (FAULTS).
+
 Every path to the port is checked to be a pseudo-terminal before it is used,
 so that nothing here can reach a real badge.
 """
@@ -73,6 +75,14 @@ while True:
 """
 
 
+# What --fault breaks.
+FAULTS = {
+    "lost-input": "the badge leaves a byte of the input out",
+    "no-ctrl-c": "the badge does not stop for Ctrl-C",
+    "no-selection": "the clock is not saved before hwbench looks for it",
+}
+
+
 class Failure(Exception):
     pass
 
@@ -124,14 +134,15 @@ class Port:
         """Reads until done(bytes) is true and returns the bytes."""
         end = time.monotonic() + limit
         while not done(self.got):
-            check(select.select([self.fd], [], [], max(0, end - time.monotonic()))[0],
+            # Output without an end would always be ready to read.
+            check(time.monotonic() < end and select.select([self.fd], [], [], max(0, end - time.monotonic()))[0],
                   "no %s after %d bytes, the last: %r" % (what, len(self.got), bytes(self.got[-200:])))
             self.got += os.read(self.fd, 65536)
         return bytes(self.got)
 
-    def until(self, mark, what):
+    def until(self, mark, what, limit=300):
         """Reads up to and including mark, and keeps what follows."""
-        at = self.read(lambda got: mark in got, what).index(mark) + len(mark)
+        at = self.read(lambda got: mark in got, what, limit).index(mark) + len(mark)
         head = bytes(self.got[:at])
         del self.got[:at]
         return head
@@ -167,10 +178,13 @@ def from_badge(path, size):
         port.close()
 
 
-def to_badge(path, data):
+def to_badge(path, data, fault=None):
     port = Port(path)
     try:
-        port.start(RECEIVE % len(data))
+        program = RECEIVE % len(data)
+        if fault == "lost-input":
+            program = program.replace("h.update(d)", "h.update(d[1:] if n == len(d) else d)")
+        port.start(program)
         start = time.monotonic()
         port.write(data, 600)
         reply = port.until(b"\x04\x04>", "digest")
@@ -182,13 +196,13 @@ def to_badge(path, data):
         port.close()
 
 
-def interrupt(path):
+def interrupt(path, fault=None):
     port = Port(path)
     try:
-        port.start(ENDLESS)
+        port.start("import micropython\nmicropython.kbd_intr(-1)\n" + ENDLESS if fault == "no-ctrl-c" else ENDLESS)
         port.read(lambda got: len(got) > 100_000, "output")
         port.write(b"\x03")
-        port.until(b"KeyboardInterrupt", "KeyboardInterrupt after Ctrl-C")
+        port.until(b"KeyboardInterrupt", "KeyboardInterrupt after Ctrl-C", 120)
         port.write(b"\x02")
     finally:
         port.close()
@@ -230,7 +244,8 @@ def hwbench(a, link, work, say):
         return p.stdout
 
     # What H5.08 expects: the clock in the foreground and no worker.
-    mpremote(a, port_path(link, console), "exec", "import zeniba_settings as s\ns.save('clock', None)")
+    if a.fault != "no-selection":
+        mpremote(a, port_path(link, console), "exec", "import zeniba_settings as s\ns.save('clock', None)")
     run("init", "--note", "emulator")
     # The one use of the link: the mux opens it again after the reset, when the
     # terminal is another.
@@ -276,9 +291,9 @@ def emulate(a, work, say):
         say("transfer from the badge: %d bytes in %.1f s, %.0f kB/s, after %d s without a read"
             % (a.size, seconds, a.size / seconds / 1000, STALL))
         data = random.Random(13).randbytes(a.size)
-        seconds = to_badge(port_path(link, console), data)
+        seconds = to_badge(port_path(link, console), data, a.fault)
         say("transfer to the badge: %d bytes in %.1f s, %.0f kB/s" % (a.size, seconds, a.size / seconds / 1000))
-        interrupt(port_path(link, console))
+        interrupt(port_path(link, console), a.fault)
         say("Ctrl-C stops endless output")
         hwbench(a, link, work, say)
         out = mpremote(a, port_path(link, console), "exec", "print('back')")
@@ -346,12 +361,15 @@ def main(argv=None):
     p.add_argument("--cp-size", type=int, default=20000, help="bytes of the file that mpremote copies")
     p.add_argument("--cp-target", default="/usbcheck.bin", help="its path on the badge")
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
+    p.add_argument("--fault", choices=sorted(FAULTS), help="break one thing on purpose: the run must fail")
     p.add_argument("--report", help="folder for report.txt and the console log")
     a = p.parse_args(argv)
     check(a.size % 4096 == 0, "--size is not a multiple of 4096")
 
     start = time.monotonic()
     report = ["tufty2350-sim-usb"]
+    if a.fault:
+        report.append("planted fault: " + FAULTS[a.fault])
 
     def say(line):
         report.append(line)

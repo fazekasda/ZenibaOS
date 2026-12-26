@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """The goal of emulator task E08, with a real window and real key events: under
-Xvfb, badgesim.py (the program of `nix run .#sim`) runs the V1 candidate, and
+Xvfb, badgesim.py (the program of `nix run .#sim`) runs a firmware image, and
 xdotool presses keys. What the window shows is compared with the screens that
-smoke_screens.py draws with our own shell.
+smoke_screens.py draws with the shell of that image.
 
   A            the launcher's first row, the clock
   H            back to the launcher
@@ -12,6 +12,8 @@ smoke_screens.py draws with our own shell.
 
 Before the window closes, a marker is written on the badge over USB serial.
 The flash file must hold it afterwards, and not before.
+
+With --fault one thing is broken on purpose, and the run must fail (FAULTS).
 
 It waits for pixels and console text. The only times in it are limits that end a
 failing run. See README.md, "The window".
@@ -38,6 +40,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = b"window-check-7391"
 # A first boot takes up to about 100 s on a CI runner.
 LIMIT = 400
+# What --fault breaks.
+FAULTS = {
+    "wrong-key": "B is pressed in place of A in the launcher",
+    "c-not-held": "R is pressed without C",
+    "other-marker": "the badge writes another marker before the window closes",
+}
 
 
 class Failure(Exception):
@@ -194,11 +202,12 @@ def emulate(a, work, desktop, screens, say):
 
     try:
         wait_for("launcher")
-        desktop.do("key", "a")
+        desktop.do("key", "b" if a.fault == "wrong-key" else "a")
         wait_for("clock-unset")
         desktop.do("key", "h")
         wait_for("launcher-home")
-        desktop.do("keydown", "c")
+        if a.fault != "c-not-held":
+            desktop.do("keydown", "c")
         desktop.do("key", "r")
         wait_for("recovery")
         desktop.do("keyup", "c")
@@ -209,7 +218,8 @@ def emulate(a, work, desktop, screens, say):
         flash = os.path.join(state, "flash.bin")
         # Something that only the save at the end can put into the flash file.
         usbcheck.mpremote(a, usbcheck.port_path(state + ".usb", console), "exec",
-                          "with open('/marker.txt', 'w') as f:\n    f.write('window-check-' + '7391')")
+                          "with open('/marker.txt', 'w') as f:\n    f.write('window-check-' + '%s')"
+                          % ("0000" if a.fault == "other-marker" else "7391"))
         with open(flash, "rb") as f:
             check(MARKER not in f.read(), "the marker was saved before the window closed")
         desktop.close_window()
@@ -243,11 +253,14 @@ def main(argv=None):
     p.add_argument("--xwininfo", required=True)
     p.add_argument("--libx11", required=True, help="libX11.so")
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
+    p.add_argument("--fault", choices=sorted(FAULTS), help="break one thing on purpose: the run must fail")
     p.add_argument("--report", help="folder for report.txt and the console log")
     a = p.parse_args(argv)
 
     start = time.monotonic()
     report = ["tufty2350-sim-window"]
+    if a.fault:
+        report.append("planted fault: " + FAULTS[a.fault])
 
     def say(line):
         report.append(line)
