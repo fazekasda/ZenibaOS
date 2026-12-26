@@ -738,6 +738,9 @@ CMAKE
       # What two cores share above the filesystem lock: relative paths on
       # littlefs, the current volume and the mount table (docs/file-access.md).
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/fs-shared-path.patch}
+      # A read-only volume refuses an erase, so a late close cannot reach the volume
+      # that a format put in its place (docs/file-access.md). ctfImage takes it out.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/readonly-erase.patch}
 
       # K06: the receive pool holds what the receive table may keep, and
       # segments out of order have a limit. The CTF image puts its own figures
@@ -765,6 +768,8 @@ CMAKE
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k16-shell-stuck.patch}
       # A pending launch refuses only its own reference (launch-pending-runtime.patch).
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/launch-pending-shell.patch}
+      # A format stops the apps and closes their files first. ctfImage takes this one out.
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
       # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
@@ -1109,6 +1114,17 @@ CMAKE
         test ! -e tufty2350/modules/zeniba/${baseNameOf m}
         install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
       '') ctf.modules}
+      # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the
+      # change to the two formats, in the shell and in MicroPython, so that it
+      # stays the image that was tested for 40C3. After 40C3, delete this block and
+      # record the new digest. These build the CTF shell from lists of patches of
+      # their own, and then need format-stops-apps.patch as well:
+      # tests/ctf/image.nix, tests/citizen/inbox.nix and tools/sim/smoke.nix
+      # (ctfScreens). Then correct experiment/netnative/README.md,
+      # docs/file-access.md and docs/launcher.md.
+      patch -R -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
+      patch -R -s -p1 --fuzz=0 -d micropython < ${./patches/readonly-erase.patch}
+      ! grep -q ZenibaOS micropython/extmod/vfs_blockdev.c
       ${ctf.patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
     '';
     # The sources and the built-in names go beside the image, so that the
@@ -1709,11 +1725,13 @@ CMAKE
         test -f ${./patches/k09-power-message.patch}
         test -f ${./patches/k16-shell-stuck.patch}
         test -f ${./patches/launch-pending-shell.patch}
+        test -f ${./patches/format-stops-apps.patch}
         test -f ${./patches/k16-vm-abort-gate.patch}
         test -f ${./patches/k16-flash-events.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
         test -f ${./patches/fs-shared-path.patch}
+        test -f ${./patches/readonly-erase.patch}
         test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
@@ -3810,6 +3828,7 @@ PYDUP
         ./patches/n45-volumes-attach.patch
         ./patches/k16-shell-stuck.patch
         ./patches/launch-pending-shell.patch
+        ./patches/format-stops-apps.patch
         ./test/shell/k16_fake.py
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -4055,6 +4074,7 @@ PYDUP
         ./patches/k09-shell-tick.patch
         ./patches/k16-shell-stuck.patch
         ./patches/launch-pending-shell.patch
+        ./patches/format-stops-apps.patch
         ./test/shell/k16_fake.py
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
@@ -5521,6 +5541,7 @@ CMAKE
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < ${./patches/k09-power-message.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k16-shell-stuck.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/launch-pending-shell.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/format-stops-apps.patch}
             ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
             # The fixtures re-import the shell's modules at each boot from the
             # frozen set, so the adapter is one of them.
@@ -5583,6 +5604,24 @@ CMAKE
               || { cat k16-log; exit 1; }
             cat k16-log | tee -a test-log
             grep -qx 'k16_stuck: ok' k16-log
+            # run.py takes the fixture's name from its file name.
+            cp ${./test/shell/format_apps.py} format_apps.py
+            cp ${./test/shell/format_apps_mutants.py} format_apps_mutants.py
+            python3 -I experiment/launcher/test/run.py --upy ${v1Ports.shellReadonlyErase}/bin/micropython \
+              --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+              --fixture ./format_apps.py --mutants ./format_apps_mutants.py \
+              --log logs/format_apps --jobs "$NIX_BUILD_CORES" > format-log 2>&1 \
+              || { cat format-log; exit 1; }
+            cat format-log | tee -a test-log
+            grep -qx 'format_apps host tests: ok' format-log
+            # The seventh mutant: MicroPython without readonly-erase.patch.
+            if MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${v1Ports.shell}/bin/micropython -X heapsize=96M \
+              ./format_apps.py "$src" "$fakes" experiment/volumes/test > erase-log 2>&1; then
+              echo "FAIL format_apps passes without readonly-erase.patch" | tee -a test-log; exit 1
+            fi
+            grep -q '^FAIL .*settings volume: a file that outlived the format changes nothing' erase-log \
+              || { cat erase-log; exit 1; }
+            echo "ok   mutant without readonly-erase.patch: fails" | tee -a test-log
             # CI stores this output''
         ]
         old.buildPhase;

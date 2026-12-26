@@ -226,6 +226,24 @@
     },
     {
       "attr": "postUnpack",
+      "reason": "A read-only volume refuses an erase, by the reviewed readonly-erase.patch",
+      "lines": [
+        {
+          "line": "# A read-only volume refuses an erase, so a late close cannot reach the volume",
+          "count": 1
+        },
+        {
+          "line": "# that a format put in its place (docs/file-access.md). ctfImage takes it out.",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-readonly-erase.patch",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "attr": "postUnpack",
       "reason": "K06: install the native lwIP receive pool, out-of-order bound and TCP PCB lifetime extension",
       "lines": [
         {
@@ -577,6 +595,14 @@
         {
           "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-launch-pending-shell.patch",
           "count": 1
+        },
+        {
+          "line": "# A format stops the apps and closes their files first. ctfImage takes this one out.",
+          "count": 1
+        },
+        {
+          "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-format-stops-apps.patch",
+          "count": 1
         }
       ]
     }
@@ -609,6 +635,13 @@
       "sha256": "65097b330176c65620d48dd784f715b7645a332aeea23826ec496799b6713b61",
       "repo_file": "experiment/netnative/patches/fs-shared-path.patch",
       "reason": "File access of two cores: MicroPython's littlefs paths, current volume and mount table; byte-identical copy of experiment/netnative/patches/fs-shared-path.patch"
+    },
+    {
+      "kind": "source",
+      "name": "readonly-erase.patch",
+      "sha256": "2e93c4983ba7b291123e400fe894a49bc07b4aa09a19fdf96123fe4612f44225",
+      "repo_file": "experiment/netnative/patches/readonly-erase.patch",
+      "reason": "A read-only volume refuses an erase: MicroPython's block device layer; byte-identical copy of experiment/netnative/patches/readonly-erase.patch"
     },
     {
       "kind": "source",
@@ -683,6 +716,13 @@
       "sha256": "eda6ada863c9af5258bc041e52282fc43a336fd613fc560afd2d28ca172e2ec9",
       "repo_file": "experiment/netnative/patches/launch-pending-shell.patch",
       "reason": "A pending launch refuses only its own reference in the shell too; byte-identical copy of experiment/netnative/patches/launch-pending-shell.patch"
+    },
+    {
+      "kind": "source",
+      "name": "format-stops-apps.patch",
+      "sha256": "630bf027b3ba172a3a0c0300bfb29de9536c6427e0523733230782fdcfa27c0c",
+      "repo_file": "experiment/netnative/patches/format-stops-apps.patch",
+      "reason": "The settings format stops the apps, and both formats close their files first; byte-identical copy of experiment/netnative/patches/format-stops-apps.patch"
     }
   ]
 }

@@ -1392,9 +1392,10 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # bytes, static SRAM +4 bytes, GC heap -4 bytes.
 # The lock around FatFs and littlefs: firmware use +1,896
 # bytes, static SRAM +8 bytes, GC heap -8 bytes.
+# The change to the two formats of recovery: firmware use +328 bytes.
 FULL_PINS = {
-    "firmware_use": 1868448,
-    "free": 228704,
+    "firmware_use": 1868776,
+    "free": 228376,
     "static_sram": 440716,
     "gc_heap": 56944,
     "ws_static": 35370,

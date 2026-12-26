@@ -486,6 +486,16 @@ refusal to "Shutdown incomplete". The netnative, full and CTF images take both
 patches. The V1 images keep their shell. `netnative-shell-workflow` runs the
 cases in `test/shell/k09_tick.py`.
 
+**Formats in recovery.** `patches/format-stops-apps.patch` applies after
+`launch-pending-shell.patch`. The format of the settings volume stops both
+slots first, and is refused if one does not stop. Both formats then close the
+[files that the stopped apps left open](../../docs/file-access.md#files-that-a-stopped-app-left-open),
+and make the old volume read-only. `patches/readonly-erase.patch` changes
+MicroPython so that a read-only volume refuses an erase too. The netnative
+and full images have both patches. `ctfImage` takes them out until after
+40C3, and V1 never had them. `netnative-shell-workflow` runs
+`test/shell/format_apps.py` and its seven mutants.
+
 **Settings serialization.** Every call into the Settings rules takes a
 recursive cross-core lock (`zwn_port_lock`). The order is the lock, then
 the transfer table, then CYW43. The test case `serialization` and the

@@ -75,7 +75,7 @@ B on a package while a worker runs shows "Worker slot busy". Stopping a worker i
 | Retry the app volume | `zeniba_recovery.retry()`. On success the launcher opens with "App volume mounted." |
 | USB disk mode | The [stop](#stopping-before-format-and-disk-mode), then `zeniba_disk.request()` |
 | Format the app volume | A confirmation screen, the [stop](#stopping-before-format-and-disk-mode), then `zeniba_recovery.format_public()`. Private settings are kept. The launcher then says "Formatted. Copy apps over USB disk mode." If it fails, recovery opens again with "App volume format failed" and the state. |
-| Format settings volume | A confirmation screen, then `zeniba_recovery.format_private()`. The private volume holds the boot selection and, in images with SET01, the device preferences (`/zeniba/device.json`). The confirmation says it erases "the settings volume (boot apps, device preferences)". The launcher then says "Boot apps and preferences erased. Apps kept.", or recovery says "Boot apps and preferences erased." if the app volume is still unusable. If the format fails, recovery opens again with "Settings format failed" and the state. Until UI01 a failed one opened the launcher and claimed success. |
+| Format settings volume | A confirmation screen, then `zeniba_recovery.format_private()`. The native network images, except the CTF image, stop the apps first, see [below](#stopping-before-format-and-disk-mode). The private volume holds the boot selection and, in images with SET01, the device preferences (`/zeniba/device.json`). The confirmation says it erases "the settings volume (boot apps, device preferences)". The launcher then says "Boot apps and preferences erased. Apps kept.", or recovery says "Boot apps and preferences erased." if the app volume is still unusable. If the format fails, recovery opens again with "Settings format failed" and the state. Until UI01 a failed one opened the launcher and claimed success. |
 | Open the launcher | The launcher, with whatever the public volume offers |
 
 The confirmation screen has a coral title bar, names the volume in double size and fills one of three boxes for each press. It erases only after three presses of B. A, C, UP or DOWN cancels and writes nothing. In a disk-mode boot the menu leaves out retry, disk mode and the app volume format, because the USB host owns the public volume.
@@ -90,7 +90,16 @@ S03 formats the public volume and S05 releases it only after every guest has sto
 
 If a slot is still occupied after 3,000 ms, for example because a callback never returns, nothing touches the volume. The format is refused with "An app did not stop, so nothing was erased." on the recovery screen. Disk mode is refused before `zeniba_disk.request()` releases the volume, with "An app did not stop; USB disk mode was refused.", and the badge does not reset. The app that did not stop and the network keep running, and RESET clears them.
 
-Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. Formatting the settings volume needs no stop: guests do not open the private volume.
+Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. In V1 the settings format does not stop the apps.
+
+The native network images, except the CTF image until after 40C3, add two things:
+
+- The settings format stops both slots too (`Shell.stop_apps()`), and is refused with the same text if one does not stop. The apps are not started again, also when the format fails. The network stays on, because the saved networks are on the app volume.
+- Both formats close the files that the stopped apps left open before they erase (`Shell.drop_files()`). Without that, a late close writes into the new volume or erases a part of it, see [Files that a stopped app left open](file-access.md#files-that-a-stopped-app-left-open).
+
+USB disk mode does not need the second step: it resets the chip before the computer gets the volume, so no file object is left. Sleep does not have it either, and there it is missing. A file that a stopped app left open closes late, after the wake. If the restarted app has saved the same file by then, the old data replaces the new. This is an [open finding](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted). In both, data that an app has not saved can be lost.
+
+A worker that is busy in a loop can delay Sleep. In the emulator the first Sleep press was refused in both runs with such a worker, because it took more than 3 s to stop, and the second press worked. It is not known whether a badge does the same.
 
 The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
 

@@ -15,6 +15,7 @@
 #   netcfgControl   netcfg without the patch
 #   shell           packages plus the S06 patch, the S05 _zeniba_disk and the
 #                   Rust supervisor (U01 to U05); the only one that needs rust
+#   shellReadonlyErase  shell with the native images' readonly-erase.patch
 #   netnative       no sockets, TLS or threads, with the N05b fake clock
 #                   and port and AddressSanitizer and UBSan, for the native
 #                   networking host tests only (N05)
@@ -167,6 +168,38 @@ let
       userModules = "$mods";
       makeFlags = ''ZW_RULES_LIB="$TMPDIR/rules/libwifirules.a"'';
     };
+  # The shell fixtures' port; see `shell` below.
+  shellPort = {
+    name = "shell";
+    variant = ./launcher/test/unix-variant;
+    patch = closePatch;
+    modules = fs.unions [
+      diskModule
+      ./launcher/test/unix
+      ../firmware/Cargo.toml
+      ../firmware/Cargo.lock
+      # N04 build isolation: this port builds the supervisor with
+      # --features vm only, so the net_native skeleton stays out of it.
+      (fs.difference ../firmware/src ../firmware/src/net)
+      ../firmware/runtime/zeniba_supervisor.h
+      ../firmware/runtime/zeniba_loader.c
+      ../firmware/runtime/zeniba_loader.h
+      ../firmware/runtime/tests/unix/zeniba
+    ];
+    nativeBuildInputs = [ rust ];
+    # The supervisor, built for the host as runtime-host-abi builds it.
+    preMake = ''
+      export CARGO_HOME="$TMPDIR/cargo-home"
+      cargo build --offline --locked --release --features vm --manifest-path firmware/Cargo.toml \
+        --target-dir "$TMPDIR/target" > build-log 2>&1 || { cat build-log; exit 1; }
+      mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
+      ln -s "$PWD/firmware/runtime/tests/unix/zeniba" "$mods/zeniba"
+      ln -s "$PWD/firmware/usbdisk/tests/unix/zdisk" "$mods/zdisk"
+      ln -s "$PWD/experiment/launcher/test/unix/zsv" "$mods/zsv"
+    '';
+    userModules = "$mods";
+    makeFlags = ''ZENIBA_RUNTIME_DIR="$PWD/firmware/runtime" ZENIBA_SV_LIB="$TMPDIR/target/release/libzenibaos.a"'';
+  };
 in
 {
   mpyCross = pkgs.stdenv.mkDerivation {
@@ -295,35 +328,15 @@ in
     # A cancel with no service raises.
     cancel = "substituteInPlace firmware/runtime/zeniba_wifi_native.c --replace-fail '        // query it still holds must not raise. Nothing is left to cancel.' '        net_error(\"system code only\");'";
   };
-  shell = mkPort {
-    name = "shell";
-    variant = ./launcher/test/unix-variant;
-    patch = closePatch;
-    modules = fs.unions [
-      diskModule
-      ./launcher/test/unix
-      ../firmware/Cargo.toml
-      ../firmware/Cargo.lock
-      # N04 build isolation: this port builds the supervisor with
-      # --features vm only, so the net_native skeleton stays out of it.
-      (fs.difference ../firmware/src ../firmware/src/net)
-      ../firmware/runtime/zeniba_supervisor.h
-      ../firmware/runtime/zeniba_loader.c
-      ../firmware/runtime/zeniba_loader.h
-      ../firmware/runtime/tests/unix/zeniba
-    ];
-    nativeBuildInputs = [ rust ];
-    # The supervisor, built for the host as runtime-host-abi builds it.
-    preMake = ''
-      export CARGO_HOME="$TMPDIR/cargo-home"
-      cargo build --offline --locked --release --features vm --manifest-path firmware/Cargo.toml \
-        --target-dir "$TMPDIR/target" > build-log 2>&1 || { cat build-log; exit 1; }
-      mods=$(mktemp -d "$TMPDIR/mods.XXXXXX")
-      ln -s "$PWD/firmware/runtime/tests/unix/zeniba" "$mods/zeniba"
-      ln -s "$PWD/firmware/usbdisk/tests/unix/zdisk" "$mods/zdisk"
-      ln -s "$PWD/experiment/launcher/test/unix/zsv" "$mods/zsv"
-    '';
-    userModules = "$mods";
-    makeFlags = ''ZENIBA_RUNTIME_DIR="$PWD/firmware/runtime" ZENIBA_SV_LIB="$TMPDIR/target/release/libzenibaos.a"'';
-  };
+  shell = mkPort shellPort;
+  shellReadonlyErase = mkPort (
+    shellPort
+    // {
+      name = "shell-readonly-erase";
+      variantName = "zeniba-shell";
+      preMake = ''
+        patch -d mp -p1 -s --fuzz=0 --no-backup-if-mismatch < ${./netnative/patches/readonly-erase.patch}
+      '' + shellPort.preMake;
+    }
+  );
 }
