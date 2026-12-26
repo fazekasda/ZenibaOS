@@ -235,6 +235,9 @@ pub enum Error {
     CharOverflow,
     /// `NotImplementedError: attributes not supported`, of a field of `format`.
     AttributesUnsupported,
+    /// A slice of a `bytearray` is replaced by what is no `bytes`,
+    /// `bytearray` or `memoryview`.
+    ArrayRequired,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -332,7 +335,7 @@ impl Error {
             | Self::CharNeeded
             | Self::IntegerNeeded => object::TYPE_ERROR,
             Self::CharOverflow => object::OVERFLOW_ERROR,
-            Self::AttributesUnsupported => object::NOT_IMPLEMENTED_ERROR,
+            Self::AttributesUnsupported | Self::ArrayRequired => object::NOT_IMPLEMENTED_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
             Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
             Self::SliceStepZero
@@ -515,6 +518,7 @@ impl Error {
             Self::IntegerNeeded => none(88),
             Self::CharOverflow => none(89),
             Self::AttributesUnsupported => none(90),
+            Self::ArrayRequired => none(91),
         }
     }
 
@@ -645,6 +649,7 @@ impl Error {
             88 => Self::IntegerNeeded,
             89 => Self::CharOverflow,
             90 => Self::AttributesUnsupported,
+            91 => Self::ArrayRequired,
             _ => return None,
         })
     }

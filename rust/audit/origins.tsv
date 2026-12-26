@@ -122,3 +122,4 @@ crates/zeniba-py/src/text/job.rs	https://github.com/micropython/micropython/blob
 crates/zeniba-draw/src/font.rs	https://github.com/fazekasda/ZenibaOS/blob/f9f2948f089dcc99939b5973fbbfc76916944704/experiment/board-services/src/clockface.c	f9f2948f089dcc99939b5973fbbfc76916944704	Apache-2.0
 crates/zeniba-py/src/format/template.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/format_stepped.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/bytearray.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objarray.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

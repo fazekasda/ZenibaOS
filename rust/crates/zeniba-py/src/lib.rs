@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod builtins;
+mod bytearray;
 pub mod code;
 pub mod compile;
 pub mod dict;

@@ -15,6 +15,8 @@ use crate::{Error, Fault, Later, Value, dict, list};
 const ITER_SLOTS: usize = 4;
 /// The first of them, when the iterator is in the slots themselves.
 const IN_SLOTS: i32 = 0;
+/// The phase of a store whose frame has done the work.
+const STORED: u8 = 1;
 
 fn new_iterator(heap: &mut Heap<'_>, container: Value) -> Result<Value, Fault> {
     let iterator = heap.alloc(Kind::Iterator, 2)?;
@@ -70,6 +72,9 @@ impl Vm<'_> {
                     Outcome::Format(pattern, argument) => {
                         self.start_modulo(pattern, argument, 2, After::Next(instruction.len))
                     }
+                    Outcome::Extend(array, source) => {
+                        self.start_extend(array, source, 2, After::Next(instruction.len))
+                    }
                 }
             }
             (opcode::POP_JUMP_IF_TRUE, Arg::Jump(target)) => self.pop_jump(target, true),
@@ -124,13 +129,22 @@ impl Vm<'_> {
                 }
             }
             (opcode::STORE_SUBSCR, _) => {
+                // A frame has replaced a slice and left its `None`.
+                if self.frame()?.phase == STORED {
+                    self.frame_mut()?.phase = 0;
+                    self.drop_operands(1)?;
+                    return Ok(Flow::Next);
+                }
                 let (object, index) = (self.operand(1)?, self.operand(0)?);
                 let action = match self.peek_value(2)? {
                     Value::NULL => Item::Delete,
                     value => Item::Store(value),
                 };
                 let reply = ops::item(&mut self.context(), object, index, action)?;
-                self.after_store(reply, 3)
+                match reply {
+                    Reply::Text(job) => self.start_text(&job, 3, After::Resume(STORED)),
+                    reply => self.after_store(reply, 3),
+                }
             }
 
             (opcode::BUILD_TUPLE, Arg::Uint(n)) => {

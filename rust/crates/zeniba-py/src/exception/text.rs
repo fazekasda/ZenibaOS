@@ -35,7 +35,7 @@ use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value};
-use crate::{float, format};
+use crate::{bytearray, float, format};
 
 /// The most bytes that one step of [`write_part`] writes.
 const CHUNK: usize = 64;
@@ -220,7 +220,7 @@ fn display(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
 
 /// A value as `repr` shows it.
 fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
-    if string::text(cx.heap, value)?.is_some() {
+    if string::buffer(cx.heap, value)?.is_some() {
         return Ok(Part::Quoted(value));
     }
     Ok(match value.class() {
@@ -537,6 +537,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::IntegerNeeded => one(b"integer needed"),
         Error::CharOverflow => one(b"char not in range(0x110000)"),
         Error::AttributesUnsupported => one(b"attributes not supported"),
+        Error::ArrayRequired => one(b"array/bytes required on right side"),
     };
     parts.get(n).copied().flatten()
 }
@@ -656,9 +657,11 @@ pub(crate) fn write_part(
         cursor.offset += piece.len() as u32;
         return Ok(cursor.offset as usize == text.len());
     };
+    let array = bytearray::is(cx.heap, value)?;
     let (text, is_bytes) = match string::text(cx.heap, value)? {
         Some(Text::Str(text)) => (text, false),
         Some(Text::Bytes(text)) => (text, true),
+        None if array => (bytearray::contents(cx.heap, value)?, true),
         None => return Err(Fault::Corrupt),
     };
     let mut buffer = [0; CHUNK];
@@ -679,7 +682,9 @@ pub(crate) fn write_part(
             b'\''
         };
         scanned = text.len();
-        if is_bytes {
+        if array {
+            put(b"bytearray(b", &mut len)?;
+        } else if is_bytes {
             put(b"b", &mut len)?;
         }
         put(&[cursor.quote], &mut len)?;
@@ -690,6 +695,9 @@ pub(crate) fn write_part(
     while len + 4 <= CHUNK {
         let Some(&byte) = text.get(at) else {
             put(&[cursor.quote], &mut len)?;
+            if array {
+                put(b")", &mut len)?;
+            }
             closed = true;
             break;
         };

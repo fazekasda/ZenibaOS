@@ -14,7 +14,9 @@ use crate::heap::Kind;
 use crate::int::Job;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::text;
-use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, object, string};
+use crate::{
+    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, object, string,
+};
 
 /// A unary operator. The first four have their numbers in the bytecode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +107,8 @@ pub enum Reply {
     Text(text::Job),
     /// `pattern % argument`, which a frame runs.
     Format(Value, Value),
+    /// `array += source`, which a frame runs.
+    Extend(Value, Value),
     /// The type does not do this.
     Unsupported,
 }
@@ -118,6 +122,8 @@ pub enum Outcome {
     Text(text::Job),
     /// As [`Reply::Format`].
     Format(Value, Value),
+    /// As [`Reply::Extend`].
+    Extend(Value, Value),
 }
 
 /// What an operator that has been decided on gives.
@@ -127,6 +133,7 @@ fn outcome(reply: Reply) -> Option<Outcome> {
         Reply::Long(job) => Some(Outcome::Long(job)),
         Reply::Text(job) => Some(Outcome::Text(job)),
         Reply::Format(pattern, argument) => Some(Outcome::Format(pattern, argument)),
+        Reply::Extend(array, source) => Some(Outcome::Extend(array, source)),
         Reply::More | Reply::Unsupported => None,
     }
 }
@@ -160,6 +167,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
             Kind::Bytes => &types::BYTES,
+            Kind::ByteArray => &types::BYTEARRAY,
             Kind::Tuple => &types::TUPLE,
             Kind::List => &types::LIST,
             Kind::Dict => &types::DICT,
@@ -277,6 +285,16 @@ pub fn binary(
     match op {
         BinaryOp::Is => return value(Value::bool(left == right)),
         BinaryOp::Equal | BinaryOp::NotEqual => {
+            // A `bytearray` is equal to anything with the same bytes, from
+            // either side.
+            let pair = match bytearray::is(cx.heap, left)? {
+                true => Some((left, right)),
+                false => bytearray::is(cx.heap, right)?.then_some((right, left)),
+            };
+            if let Some((array, other)) = pair {
+                let reply = binary_slot(cx, op, array, other)?;
+                return outcome(reply).ok_or(Fault::Corrupt);
+            }
             // Two texts can take steps, which `equal` cannot.
             if both_texts(cx, left, right)? {
                 let reply = text::compare(cx, op, left, right)?;
@@ -435,6 +453,19 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
     if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(true);
     }
+    if bytearray::is(cx.heap, left)? || bytearray::is(cx.heap, right)? {
+        let (a, b) = (
+            string::buffer(cx.heap, left)?,
+            string::buffer(cx.heap, right)?,
+        );
+        let cost = a.map_or(0, <[u8]>::len).min(b.map_or(0, <[u8]>::len));
+        cx.charge(cost / 4);
+        let (a, b) = (
+            string::buffer(cx.heap, left)?,
+            string::buffer(cx.heap, right)?,
+        );
+        return Ok(a.is_some() && a == b);
+    }
     Ok(match (operand(cx, left)?, operand(cx, right)?) {
         (Operand::Number(a), Operand::Number(b)) => a == b,
         (Operand::BigInt(n), Operand::BigInt(m)) => {
@@ -514,7 +545,10 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
             let size = cx.heap.payload(key)?.len();
             cx.charge(size);
         }
-        if matches!(kind, Kind::List | Kind::Dict | Kind::Set | Kind::Slice) {
+        if matches!(
+            kind,
+            Kind::List | Kind::Dict | Kind::Set | Kind::Slice | Kind::ByteArray
+        ) {
             let name = type_name(cx, key)?;
             return Err(cx.raise(Error::Unhashable(name)));
         }
@@ -567,9 +601,11 @@ pub fn attribute(
     if is_int && name == crate::names::FROM_BYTES {
         return Ok((object::INT_FROM_BYTES, object::INT_TYPE));
     }
-    let is_bytes = kind.object == object::BYTES_TYPE || object == object::BYTES_TYPE;
-    if is_bytes && name == crate::names::FROMHEX {
-        return Ok((object::BYTES_FROMHEX, object::BYTES_TYPE));
+    // Also a class method, of `bytes` and of `bytearray`.
+    for class in [object::BYTES_TYPE, object::BYTEARRAY_TYPE] {
+        if (kind.object == class || object == class) && name == crate::names::FROMHEX {
+            return Ok((object::BYTES_FROMHEX, class));
+        }
     }
     let member = |kind: &Type| kind.members.iter().find(|m| m.0 == name).map(|m| m.1);
     // An attribute of a type itself: its methods, not bound.

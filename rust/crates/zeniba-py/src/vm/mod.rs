@@ -252,7 +252,12 @@ impl<'m> Vm<'m> {
         // short, which takes nothing until it has used up a step. Its fields
         // may have called `str` or `repr` by then, and with RS13 a `__str__`
         // of the program, whose effects stay.
-        let format = [object::MODULO, object::STR_FORMAT, object::BYTES_FORMAT];
+        let format = [
+            object::MODULO,
+            object::STR_FORMAT,
+            object::BYTES_FORMAT,
+            object::BYTEARRAY_FORMAT,
+        ];
         let job = [object::LONG_JOB, object::TEXT_JOB].contains(&frame.function)
             || format.contains(&frame.function) && self.format_is_long()?;
         Ok(frame.waiting || job || self.at_branch()?)

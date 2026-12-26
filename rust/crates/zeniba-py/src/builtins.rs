@@ -29,6 +29,7 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::ROUND, object::ROUND),
     (names::BOOL, object::BOOL_TYPE),
     (names::BYTES, object::BYTES_TYPE),
+    (names::BYTEARRAY, object::BYTEARRAY_TYPE),
     (names::DICT, object::DICT_TYPE),
     (names::INT, object::INT_TYPE),
     (names::LIST, object::LIST_TYPE),
