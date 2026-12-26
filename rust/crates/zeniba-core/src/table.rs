@@ -11,6 +11,15 @@ pub(crate) struct Key {
     sequence: NonZeroU32,
 }
 
+impl Key {
+    /// The place of the entry, below the size of the table that made the key.
+    /// It says nothing about whether the key is still good, so ask the table
+    /// first.
+    pub(crate) fn index(self) -> usize {
+        usize::from(self.index)
+    }
+}
+
 struct Entry<T> {
     /// Of the present use, or of the last one if the entry is free.
     sequence: u32,
@@ -94,6 +103,7 @@ mod tests {
         let first = table.insert(1).unwrap();
         let second = table.insert(2).unwrap();
         assert!(table.insert(3).is_none());
+        assert_eq!((first.index(), second.index()), (0, 1));
         assert_eq!(table.remove(first), Some(1));
         assert_eq!(table.remove(first), None);
         let third = table.insert(3).unwrap();

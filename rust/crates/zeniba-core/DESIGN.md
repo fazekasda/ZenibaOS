@@ -7,7 +7,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 - A structure is a state machine with `&mut self` methods. It has no clock, waker, lock or allocator, and no `unsafe`.
 - Time comes in as `Time`, milliseconds since start. Only `expire`, the calls that set a deadline and the calls that must refuse a late one, `take` and `reply`, take it.
 - The board puts the structures behind a lock that both cores use. Every method does a small, fixed amount of work and copies little.
-- All sizes are constants. All storage is inside the structure, and `new` is `const`. Large contents are the exception: the owner lends their memory to `new`.
+- All sizes are constants. All storage is inside the structure, and `new` is `const`. Large contents are the exception: the owner lends their memory to `new`. Calls that touch lent memory must not run while a flash write makes PSRAM unavailable, nor from interrupt code. How long a copy of 512 bytes from PSRAM takes under the lock is not measured yet.
 - Nothing panics or loops without an end, whatever the arguments are.
 
 ## Identities
@@ -46,6 +46,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 ## Requests
 
 - A process has one name at most and `OPEN_REQUESTS` request records of its own. No process can use up the records of another.
+- The bytes of requests and replies, 8 KB, are not inside the structure. The owner lends them (`RequestValues`), so the board can put them into PSRAM. Each record has its own place there. A call copies at most 512 bytes under the lock.
 - An ending stays in its record until the client takes it. No queue holds it.
 - Requests and replies are bytes that the table never reads, so a request owns nothing. `close_all` and `cancel` drop it and return nothing. A handle in the bytes gives no right and keeps nothing alive.
 - `take` and `reply` refuse a request whose deadline has come, but only `expire` ends it, because it returns the wake-up. The board calls `expire` at `next_deadline()` and reads that again after `request`.
