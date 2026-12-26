@@ -1,6 +1,6 @@
 # zeniba-ui: the compositor
 
-Code: `src/compositor.rs`, `src/notices.rs`, `src/frame.rs`, `src/pages.rs`. Pure: no clock, lock or allocator. The task that runs it on the badge is `zeniba-image/src/display.rs`. Nothing here has run.
+Code: `src/compositor.rs`, `src/notices.rs`, `src/frame.rs`, `src/pages.rs`, `src/task.rs`. Pure: no clock, lock or allocator. The task that runs it on the badge is `zeniba-image/src/display.rs`. Nothing here has run.
 
 ## Shape
 
@@ -25,7 +25,7 @@ A frame must lie in SRAM. `Panel::send` does not yield while it fills from PSRAM
 ## The panel
 
 - A frame that is lent is sent whole, with the notice over its top rows, and then the process goes on.
-- A notice over a process that draws is sent alone as a strip. When it ends, the saved rows are sent. Without PSRAM the notice stays until the next frame.
+- A notice over a process that draws is sent alone as a strip. When it ends, the saved rows are sent. Without PSRAM it stays until another picture is sent over it. For an app that never draws again that may be never.
 - If no frame was ever sent, a notice lies over the blank screen, and black rows replace it.
 - A page is sent in six strips after the process has stopped. When it closes, the frame is sent again. Until a frame that was asked for has come, the page stays.
 - When a page closes and there is no frame and none is coming, the screen goes blank.
@@ -41,7 +41,7 @@ Plain: a title, the facts, and what each button does.
 | Not responding | Wait | Stop | Wait |
 | Restarted after a fault: code, core, uptime, addresses, text of the record | Continue | | Continue |
 
-HOME gives the answer that loses nothing. Text is kept in the value and cut to its size, 32 bytes of a name, 48 of a class, 256 of a message and 64 of a file name. A cut shows as three dots. Text of an app is only drawn: a control character is a block.
+HOME gives the answer that loses nothing. Text is kept in the value and cut to its size, 32 bytes of a name, 48 of a class, 256 of a message and 64 of a file name. A cut shows as three dots. Text of an app is only drawn: a `\n` breaks the line, and other control characters are blocks.
 
 A notice is the name of the sender, which the system gives, and two lines of up to 25 characters.
 
@@ -77,7 +77,13 @@ A press belongs to the picture that the wearer saw.
 
 ## The task on core 0
 
-`zeniba-image/src/display.rs` owns the panel, the buttons and the compositor. Others talk to it through three channels: commands in, events and input out. A frame comes back on the event channel. The task waits while that channel is full, so whoever sends commands has to read the events too. It does not wait on the input channel: an input that finds it full is lost.
+`zeniba-image/src/display.rs` owns the panel, the buttons and the compositor. `src/task.rs` says what goes over its three channels:
+
+- **Commands** in.
+- **Events** out: what the task asks and answers, the answers of pages with their rank, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
+- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost.
+
+Whoever sends commands has to read the events. **Never await the send of a command without receiving events at the same time.** The task may be waiting to hand out an event, and then it takes no command: both sides would wait for ever.
 
 It never holds a job while it waits for anything but the panel. Between two sends it takes the commands that have come.
 
@@ -89,7 +95,7 @@ It never holds a job while it waits for anything but the panel. Between two send
 | A flash change in between | up to 400 ms |
 
 - **Pause.** The order goes out as soon as the send under way has ended, before the first strip of the page. The 100 ms of the supervisor start when it reads it. The strips follow when the frame is lent.
-- **Watchdog.** The loop beats before each command and order and at least every 20 ms. The longest step, a send with a flash change in it, is under 0.5 s. The limit of the party is 3 s. A supervisor that leaves the event channel full for that long restarts the badge.
+- **Watchdog.** The loop beats before each command and order and at least every 20 ms. The longest step, a send with a flash change in it, is under 0.5 s. The limit of the party is 3 s. An event channel that stays full for that long restarts the badge. That is no watch over the supervisor: one that hangs leaves a single `Pause` unread, which does not fill the channel. It needs its own party of the watchdog (RS31).
 - **Buttons.** While a frame is sent their events wait in the debouncer. Each is routed by its own time.
 
 The strip is 25 KB of SRAM. The saved rows are the first 25 KB of the PSRAM.
@@ -98,7 +104,7 @@ The strip is 25 KB of SRAM. The saved rows are the first 25 KB of the PSRAM.
 
 | Task | May call |
 | --- | --- |
-| RS31, the supervisor | `start`, `lend` (at `present` and after a pause), `end` at any time, `show_page`, `withdraw`, `button`, `notify`. It carries out `Order::Pause` within 100 ms and `Order::Resume`, and it ends the process after `Answer::Stop` |
+| RS31, the supervisor | `start`, `lend` (at `present` and after a pause), `end` at any time, `show_page`, `withdraw`, `button`, `notify`. It carries out `Order::Pause` within 100 ms and `Order::Resume`, and it ends the process after `Answer::Stop`. It has its own party of the watchdog |
 | RS33, the modules | Nothing directly. `present` and `zeniba.notify` reach the compositor through the supervisor and the display task |
 | RS80, the executors | `next`, `deadline` and `Job`, on core 0, from the one task that owns the panel |
 

@@ -51,8 +51,8 @@ pub enum Answer {
 pub enum Input {
     /// For the foreground process.
     App(AppButton, Action),
-    /// A page was answered.
-    Answer(Answer),
+    /// The page of this rank was answered.
+    Answer(Rank, Answer),
     /// HOME, where no page took it.
     Home(Action),
 }
@@ -298,23 +298,24 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                     }
                 }
                 match answer {
-                    Some(answer) => Some(Input::Answer(answer)),
+                    Some((rank, answer)) => Some(Input::Answer(rank, answer)),
                     None => (button == Button::Home).then_some(Input::Home(action)),
                 }
             }
         }
     }
 
-    fn answer(&mut self, serial: u32, button: Button) -> Option<Answer> {
+    fn answer(&mut self, serial: u32, button: Button) -> Option<(Rank, Answer)> {
         for slot in &mut self.pages {
             if let Some((page, held)) = slot
                 && *held == serial
             {
                 let answer = page.answer(button)?;
+                let rank = page.rank();
                 if answer != Answer::Stop {
                     *slot = None;
                 }
-                return Some(answer);
+                return Some((rank, answer));
             }
         }
         None

@@ -93,20 +93,25 @@ struct Block {
 impl Block {
     fn draw<const N: usize>(&self, canvas: &mut Canvas<'_, WIDTH>, text: &Short<N>) {
         let cells = text::fits(PAGE_WIDTH, self.scale);
-        let mut lines = text::lines(text.as_str(), PAGE_WIDTH, self.scale);
+        let whole = text.as_str();
+        let mut lines = text::lines(whole, PAGE_WIDTH, self.scale);
         let mut y = self.y;
         for n in 0..self.lines {
             let Some(line) = lines.next() else { return };
             let more = lines.clone().next().is_some();
             let last = n + 1 == self.lines;
             if (more && last) || (!more && text.cut) {
-                // The end of a full line makes room for the dots.
+                // The end of a full line makes room for the dots. The line is
+                // filled to there: a break at a space would drop a long name.
+                let from = (line.as_ptr() as usize).saturating_sub(whole.as_ptr() as usize);
+                let rest = whole.get(from..).unwrap_or(line);
+                let rest = rest.split('\n').next().unwrap_or(line);
                 let room = cells.saturating_sub(DOTS.len());
-                let head = line
+                let head = rest
                     .char_indices()
                     .nth(room)
-                    .and_then(|(at, _)| line.get(..at))
-                    .unwrap_or(line);
+                    .and_then(|(at, _)| rest.get(..at))
+                    .unwrap_or(rest);
                 canvas.text(LEFT, y, head, self.scale, self.colour);
                 let after = i32::try_from(text::width(head, self.scale)).unwrap_or(i32::MAX);
                 // Past the blank column of the head, if there is one.
@@ -236,7 +241,8 @@ impl Page for SystemPage {
                 line,
             } => {
                 canvas.clear(RED);
-                title(canvas, format_args!("Error in {}", app.as_str()));
+                let dots = if app.cut { DOTS } else { "" };
+                title(canvas, format_args!("Error in {}{dots}", app.as_str()));
                 Block {
                     y: 34,
                     pitch: PITCH,
@@ -269,7 +275,9 @@ impl Page for SystemPage {
             Self::NotResponding { app } => {
                 canvas.clear(AMBER);
                 title(canvas, format_args!("Not responding"));
-                let words = formatted::<64>(format_args!("{} does not answer.", app.as_str()));
+                let dots = if app.cut { DOTS } else { "" };
+                let words =
+                    formatted::<64>(format_args!("{}{dots} does not answer.", app.as_str()));
                 Block {
                     y: 40,
                     pitch: PITCH,

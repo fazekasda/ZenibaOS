@@ -12,8 +12,9 @@ use core::hint::black_box;
 use core::panic::PanicInfo;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
 use embassy_rp::binary_info::{self, EntryAddr};
+use embassy_sync::channel::TrySendError;
 use embassy_time::{Duration, Instant, Timer};
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
@@ -25,9 +26,9 @@ use zeniba_board::{clock, core1, fault, flash, log, psram, reset};
 use zeniba_core::{Generations, Slot};
 use zeniba_store::private::{Memory, Private};
 use zeniba_store::public::{self, Public};
-use zeniba_ui::{Frame, STRIP, Source, Strip, SystemNotice, SystemPage};
+use zeniba_ui::{Command, Event, Frame, STRIP, Source, Strip, SystemNotice, SystemPage};
 
-use crate::display::{COMMANDS, Command, EVENTS, Event, INPUT};
+use crate::display::{COMMANDS, EVENTS, INPUT};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
@@ -227,34 +228,56 @@ fn saved_rows(
 
 /// Does what the supervisor will do, as far as there is something to do: it
 /// keeps the frame of the test picture, lends it when a page asks, and sends
-/// one notice.
+/// one notice. It receives events while it waits for room for a command, as
+/// whoever sends commands has to.
 #[embassy_executor::task]
 async fn stand_in() {
     let mut held = None;
     let mut notice = Some(Instant::now() + Duration::from_secs(NOTICE_AFTER_S));
+    // What is to be said: a frame to lend and a notice.
+    let mut out: [Option<Command<'static>>; 2] = [None, None];
     loop {
+        let waiting = out.iter().any(Option::is_some);
         let due = async {
             match notice {
                 Some(at) => Timer::at(at).await,
                 None => core::future::pending().await,
             }
         };
-        match select3(EVENTS.receive(), INPUT.receive(), due).await {
-            Either3::First(Event::Resume(_, frame) | Event::Returned(frame)) => held = Some(frame),
-            Either3::First(Event::Pause(id)) => {
+        let room = async move {
+            if !waiting {
+                core::future::pending::<()>().await;
+            }
+            core::future::poll_fn(|cx| COMMANDS.poll_ready_to_send(cx)).await;
+        };
+        match select4(EVENTS.receive(), INPUT.receive(), due, room).await {
+            Either4::First(Event::Resume(_, frame) | Event::Returned(frame)) => held = Some(frame),
+            Either4::First(Event::Pause(id)) => {
                 if let Some(frame) = held.take() {
-                    COMMANDS.send(Command::Lend(id, frame)).await;
+                    out[0] = Some(Command::Lend(id, frame));
                 }
             }
-            Either3::First(Event::Notified(source, result)) => {
+            Either4::First(Event::Notified(source, result)) => {
                 log!("notice of {:?}: {:?}", source, result);
             }
-            Either3::Second(input) => log!("input: {:?}", input),
-            Either3::Third(()) => {
+            Either4::First(Event::Answered(rank, answer)) => {
+                log!("page {:?} answered: {:?}", rank, answer);
+            }
+            Either4::First(Event::ShowRefused(rank)) => log!("page {:?} refused", rank),
+            Either4::First(Event::StartRefused(id)) => log!("start of {:?} refused", id),
+            Either4::Second(input) => log!("input: {:?}", input),
+            Either4::Third(()) => {
                 notice = None;
-                let words = "This notice goes away in five seconds.";
-                let shown = SystemNotice::new("System", words);
-                COMMANDS.send(Command::Notify(Source::System, shown)).await;
+                let shown = SystemNotice::new("System", "This is a test notice.");
+                out[1] = Some(Command::Notify(Source::System, shown));
+            }
+            Either4::Fourth(()) => {
+                if let Some(slot) = out.iter_mut().find(|slot| slot.is_some())
+                    && let Some(command) = slot.take()
+                    && let Err(TrySendError::Full(command)) = COMMANDS.try_send(command)
+                {
+                    *slot = Some(command);
+                }
             }
         }
     }

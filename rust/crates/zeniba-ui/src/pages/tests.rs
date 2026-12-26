@@ -125,3 +125,30 @@ fn a_notice_fills_its_strip() {
     assert!(rows[11..25].iter().any(|row| row.contains(&WHITE)));
     assert!(rows[26..40].iter().any(|row| row.contains(&WHITE)));
 }
+
+/// Whether `words` stand at row `y` of a page, and nothing else in their rows.
+fn reads(frame: &High, y: usize, words: &str) -> bool {
+    let background = frame[0][0];
+    let mut rows = Box::new([[background; WIDTH]; STRIP]);
+    Canvas::new(&mut *rows).text(LEFT, 0, words, 2, WHITE);
+    frame[y..y + 16] == rows[..16]
+}
+
+#[test]
+fn a_cut_app_name_says_so() {
+    let long = "weather-station-for-the-living-room";
+    let page = whole(&SystemPage::error(long, "E", "m", "f", 1));
+    assert!(reads(&page, 8, "Error in weather-stati..."));
+    let page = whole(&SystemPage::not_responding(long));
+    assert!(reads(&page, 40, "weather-station-for-the-l"));
+    assert!(reads(&page, 58, "iving-r... does not"));
+    assert!(reads(&page, 76, "answer."));
+
+    // 32 bytes hold ten characters of three bytes, which fit into one line.
+    let long = "€".repeat(20);
+    let page = whole(&SystemPage::error(&long, "E", "m", "f", 1));
+    assert!(reads(&page, 8, "Error in €€€€€€€€€€..."));
+    let page = whole(&SystemPage::not_responding(&long));
+    assert!(reads(&page, 40, "€€€€€€€€€€... does not"));
+    assert!(reads(&page, 58, "answer."));
+}

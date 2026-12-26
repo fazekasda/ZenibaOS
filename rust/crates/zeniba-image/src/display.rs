@@ -12,49 +12,20 @@ use zeniba_board::log;
 use zeniba_board::panel::{Panel, WIDTH};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_core::input::Micros;
-use zeniba_core::{Error, ProcessId};
 use zeniba_ui::{
-    Frame, Input, Order, Rank, STRIP, Source, Strip, SystemNotice, SystemPage, SystemUi,
+    Command, Delivery, Event, Input, Order, STRIP, Strip, SystemUi, carry_out, deliver,
 };
 
 /// How often the watchdog hears from the loop while nothing happens.
 const IDLE_MS: u64 = 20;
 
-/// What the system asks of the display.
-#[allow(
-    dead_code,
-    clippy::large_enum_variant,
-    reason = "the supervisor will send the rest, and a page holds its texts"
-)]
-pub enum Command {
-    Start(ProcessId),
-    /// At `present`, and as the answer to [`Event::Pause`].
-    Lend(ProcessId, Frame<'static>),
-    /// The frame comes back as [`Event::Returned`] if it was lent.
-    End(ProcessId),
-    Show(SystemPage),
-    Withdraw(Rank),
-    /// The answer is [`Event::Notified`].
-    Notify(Source, SystemNotice),
-}
-
-/// What the display asks or gives back. None of these may get lost.
-#[allow(dead_code, reason = "the supervisor will read which process goes on")]
-pub enum Event {
-    /// Stop the process within 100 ms and lend its frame.
-    Pause(ProcessId),
-    Resume(ProcessId, Frame<'static>),
-    /// A lent frame that will not be shown: its process has ended, or was not
-    /// the foreground process.
-    Returned(Frame<'static>),
-    Notified(Source, Result<(), Error>),
-}
-
-/// The task takes these between two sends.
-pub static COMMANDS: Channel<CriticalSectionRawMutex, Command, 4> = Channel::new();
-/// The task waits while it is full. So whoever sends commands reads these too.
-pub static EVENTS: Channel<CriticalSectionRawMutex, Event, 4> = Channel::new();
-/// Button events, answers of pages and HOME. One that finds this full is lost.
+/// The task takes these between two sends. Never await a send here without
+/// receiving [`EVENTS`] at the same time: the task may be waiting to hand out an
+/// event, and then takes no command.
+pub static COMMANDS: Channel<CriticalSectionRawMutex, Command<'static>, 4> = Channel::new();
+/// The task waits while it is full, so it loses nothing.
+pub static EVENTS: Channel<CriticalSectionRawMutex, Event<'static>, 4> = Channel::new();
+/// Button events of the app and HOME. One that finds this full is lost.
 pub static INPUT: Channel<CriticalSectionRawMutex, Input, 8> = Channel::new();
 
 /// 40 rows in SRAM, for notices and pages.
@@ -70,30 +41,10 @@ fn now() -> Micros {
     Micros(Instant::now().as_micros())
 }
 
-/// Carries out one command. Returns what to tell the system.
-fn take(ui: &mut SystemUi<'static>, command: Command) -> Option<Event> {
-    match command {
-        Command::Start(id) => {
-            if ui.start(id).is_err() {
-                log!("display: a process is there already");
-            }
-            None
-        }
-        Command::Lend(id, frame) => ui.lend(id, frame).err().map(Event::Returned),
-        Command::End(id) => ui.end(id).map(Event::Returned),
-        Command::Show(page) => {
-            if ui.show_page(page).is_err() {
-                log!("display: a page was refused");
-            }
-            None
-        }
-        Command::Withdraw(rank) => {
-            ui.withdraw(rank);
-            None
-        }
-        Command::Notify(source, notice) => {
-            Some(Event::Notified(source, ui.notify(source, notice, now())))
-        }
+/// Puts an input into [`INPUT`], if there is room.
+fn offer(input: Input) {
+    if INPUT.try_send(input).is_err() {
+        log!("display: an input was lost");
     }
 }
 
@@ -107,7 +58,7 @@ pub async fn run(mut panel: Panel, mut buttons: Buttons, mut ui: SystemUi<'stati
         // Commands first, so that what was said before the first send counts
         // for it.
         if let Ok(command) = COMMANDS.try_receive() {
-            if let Some(event) = take(&mut ui, command) {
+            if let Some(event) = carry_out(&mut ui, command, now()) {
                 EVENTS.send(event).await;
             }
             continue;
@@ -143,10 +94,10 @@ pub async fn run(mut panel: Panel, mut buttons: Buttons, mut ui: SystemUi<'stati
                 event.edge,
                 event.at.0
             );
-            if let Some(input) = ui.button(event)
-                && INPUT.try_send(input).is_err()
-            {
-                log!("display: an input was lost");
+            match ui.button(event).map(deliver) {
+                Some(Delivery::Event(event)) => EVENTS.send(event).await,
+                Some(Delivery::Input(input)) => offer(input),
+                None => {}
             }
         }
     }

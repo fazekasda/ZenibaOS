@@ -217,7 +217,7 @@ fn a_frame_under_a_notice_and_a_page() {
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Answer::Wait))
+        Some(Input::Answer(Rank::NotResponding, Answer::Wait))
     );
     assert_eq!(ui.button(release(Button::A, AT)), None);
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
@@ -264,7 +264,7 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     assert_eq!(ui.button(press(Button::B, up)), None);
     assert_eq!(
         ui.button(press(Button::Home, up)),
-        Some(Input::Answer(Answer::Close))
+        Some(Input::Answer(Rank::Error, Answer::Close))
     );
     // The page took the press, so the release is nobody's.
     assert_eq!(ui.button(release(Button::Home, up)), None);
@@ -298,7 +298,7 @@ fn pages_by_rank_and_the_end_of_a_process() {
     assert!(screen.all(0..HEIGHT, 0x9000));
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Answer::Close))
+        Some(Input::Answer(Rank::Fault, Answer::Close))
     );
     send(&mut ui, &mut screen, AT);
     assert_eq!(screen.row(0), 0x9002);
@@ -377,7 +377,7 @@ fn stop_keeps_the_page_until_the_end() {
     for _ in 0..2 {
         assert_eq!(
             ui.button(press(Button::C, AT)),
-            Some(Input::Answer(Answer::Stop))
+            Some(Input::Answer(Rank::NotResponding, Answer::Stop))
         );
     }
     assert!(ui.next(AT).is_none());
@@ -402,7 +402,7 @@ fn a_process_that_starts_under_a_page_leaves_it_answerable() {
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Answer::Close))
+        Some(Input::Answer(Rank::Fault, Answer::Close))
     );
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
     // HOME without a page is the system's, press and release.
