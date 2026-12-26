@@ -93,6 +93,9 @@ const BYTES_OUT: u32 = 2;
 const RAW: u32 = 4;
 const NEGATIVE: u32 = 8;
 const HAS_SPEC: u32 = 16;
+/// A step has used all its work, so the operation is a long one, which an
+/// exception from outside may end.
+const LONG: u32 = 256;
 /// The kind of the piece in two bits from here on.
 const PIECE_AT: u32 = 5;
 
@@ -117,6 +120,9 @@ const DIGITS: u8 = 4;
 
 /// The room of the block at first, besides the length of the format string.
 const FIRST_ROOM: usize = 32;
+/// The least work of a piece of the format string, so that one step does not
+/// walk very many of the shortest ones.
+const PIECE_COST: usize = 16;
 /// The work of a field, besides its bytes.
 const FIELD_COST: usize = 32;
 /// The most bytes that a text can have.
@@ -168,6 +174,13 @@ fn initial(pattern: Value, args: Value, dict: Value, modulo: bool) -> Result<[Va
 }
 
 impl Vm<'_> {
+    /// Whether the format on top has had a step that used all its work.
+    pub(super) fn format_is_long(&self) -> Result<bool, Fault> {
+        let below_top = usize::from(self.frame()?.sp).checked_sub(VALUES + FLAGS + 1);
+        let flags = self.peek(below_top.ok_or(Fault::Corrupt)?)?.as_int();
+        Ok(flags.ok_or(Fault::Corrupt)? as u32 & LONG != 0)
+    }
+
     /// Starts `pattern % argument` in place of the `operands` on top.
     pub(super) fn start_modulo(
         &mut self,
@@ -383,7 +396,12 @@ fn format_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 frame.set_slot(VALUE, text)?;
                 Step::More(WORK)
             }
-            None => Step::More(DIGITS),
+            None => {
+                let flags = frame.slot(VALUES + FLAGS)?.as_int();
+                let flags = flags.ok_or(Fault::Corrupt)? as u32 | LONG;
+                frame.set_slot(VALUES + FLAGS, small(flags as usize)?)?;
+                Step::More(DIGITS)
+            }
         },
         _ => return Err(Fault::Corrupt),
     })
@@ -427,6 +445,9 @@ fn work(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         Turn::Stop(then) => then,
         Turn::Go => return Err(Fault::Corrupt),
     };
+    if then == WORK && budget == 0 {
+        state.set_flag(LONG, true);
+    }
     if then == DIGITS {
         for (at, value) in job.into_iter().enumerate() {
             frame.set_slot(JOB + at, value)?;
@@ -603,7 +624,7 @@ fn scan_format(
         Item::Literal { from, len, next } => {
             state.set_size(POS, next)?;
             state.run(from, len)?;
-            spend(budget, 1);
+            spend(budget, PIECE_COST);
         }
         Item::Field {
             name,
@@ -900,7 +921,7 @@ fn scan_percent(
         Percent::Literal { from, len, next } => {
             state.set_size(POS, next)?;
             state.run(from, len)?;
-            spend(budget, 1);
+            spend(budget, PIECE_COST);
             return Ok(Turn::Go);
         }
         Percent::Key { key: name } => {
