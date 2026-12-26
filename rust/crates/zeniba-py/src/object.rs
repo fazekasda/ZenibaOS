@@ -6,8 +6,11 @@ use crate::exception::types as exceptions;
 use crate::module;
 use crate::number_builtins;
 use crate::ops::types;
+use crate::seq_builtins;
 use crate::text_builtins;
-use crate::vm::{Native, Step, format_stepped, number_stepped, stepped, text_stepped, waiting};
+use crate::vm::{
+    Native, Step, format_stepped, number_stepped, sequence, stepped, text_stepped, waiting,
+};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -184,6 +187,27 @@ objects! {
     ITERATOR_TYPE = Object::Type(&types::ITERATOR),
     GENERATOR_TYPE = Object::Type(&types::GENERATOR),
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
+    LIST_CLEAR = Object::Text(&seq_builtins::CLEAR),
+    LIST_COPY = Object::Text(&seq_builtins::COPY),
+    LIST_EXTEND = Object::Text(&seq_builtins::EXTEND),
+    LIST_INSERT = Object::Text(&seq_builtins::INSERT),
+    LIST_POP = Object::Text(&seq_builtins::POP),
+    LIST_REVERSE = Object::Text(&seq_builtins::REVERSE),
+    LIST_IADD = Object::Stepped(&sequence::IADD),
+    LIST_EXTENDING = Object::Stepped(&sequence::EXTEND),
+    CONTAINS = Object::Stepped(&sequence::CONTAINS),
+    COLLECT = Object::Stepped(&sequence::COLLECT),
+    SEQ_JOB = Object::Stepped(&sequence::SEQ_JOB),
+    ADAPTER_NEXT = Object::Stepped(&sequence::ADAPTER_NEXT),
+    TUPLE_FROM = Object::Stepped(&sequence::TUPLE_FROM),
+    TUPLE_NEW = Object::Text(&seq_builtins::TUPLE),
+    ITER = Object::Function(&seq_builtins::ITER),
+    RANGE_TYPE = Object::Type(&types::RANGE),
+    ENUMERATE_TYPE = Object::Type(&types::ENUMERATE),
+    ZIP_TYPE = Object::Type(&types::ZIP),
+    MAP_TYPE = Object::Type(&types::MAP),
+    FILTER_TYPE = Object::Type(&types::FILTER),
+    REVERSED_TYPE = Object::Type(&types::REVERSED),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
     LEN = Object::Text(&text_builtins::LEN),
     LIST_NEW = Object::Stepped(&stepped::LIST_NEW),

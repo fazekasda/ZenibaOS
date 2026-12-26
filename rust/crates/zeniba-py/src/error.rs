@@ -257,6 +257,12 @@ pub enum Error {
     /// `ValueError: the bytes of the view are gone`: the owner of a
     /// `memoryview` has become too short for what is asked of it.
     ViewGone,
+    /// `ValueError: zero step` of `range`.
+    ZeroStep,
+    /// `IndexError: pop from empty list`.
+    PopEmpty,
+    /// `TypeError: object 'int' isn't a tuple or list`.
+    NotTupleOrList(Value),
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -357,7 +363,11 @@ impl Error {
             Self::AttributesUnsupported | Self::ArrayRequired | Self::SharedView => {
                 object::NOT_IMPLEMENTED_ERROR
             }
-            Self::StaleShared | Self::Incompatible | Self::ViewGone => object::VALUE_ERROR,
+            Self::StaleShared | Self::Incompatible | Self::ViewGone | Self::ZeroStep => {
+                object::VALUE_ERROR
+            }
+            Self::PopEmpty => object::INDEX_ERROR,
+            Self::NotTupleOrList(_) => object::TYPE_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
             Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
             Self::SliceStepZero
@@ -552,6 +562,9 @@ impl Error {
             Self::SharedView => none(97),
             Self::Incompatible => none(98),
             Self::ViewGone => none(99),
+            Self::ZeroStep => none(100),
+            Self::PopEmpty => none(101),
+            Self::NotTupleOrList(class) => one(102, class),
         }
     }
 
@@ -691,6 +704,9 @@ impl Error {
             97 => Self::SharedView,
             98 => Self::Incompatible,
             99 => Self::ViewGone,
+            100 => Self::ZeroStep,
+            101 => Self::PopEmpty,
+            102 => Self::NotTupleOrList(first),
             _ => return None,
         })
     }
@@ -725,6 +741,8 @@ mod tests {
             Error::CannotImportName(Value::TRUE),
             Error::ArgumentRequired(Value::NONE),
             Error::CannotCreate(Value::NONE),
+            Error::ZeroStep,
+            Error::NotTupleOrList(Value::TRUE),
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

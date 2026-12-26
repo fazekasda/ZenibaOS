@@ -350,6 +350,11 @@ impl<'m> Heap<'m> {
         self.set_word(block.offset, header.0)
     }
 
+    /// The payload words of a block, also of one that is still being filled.
+    pub(crate) fn payload_len(&self, value: Value) -> Result<usize, Fault> {
+        Ok((self.block(value)?.size - HEADER_WORDS) as usize)
+    }
+
     /// The whole payload as words. Not for a block that is still being filled.
     pub fn payload(&self, value: Value) -> Result<&[u32], Fault> {
         let block = self.block(value)?;

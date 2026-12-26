@@ -12,14 +12,15 @@ pub(crate) mod types;
 use crate::bind::Function;
 use crate::exception;
 use crate::handle;
-use crate::heap::Kind;
+use crate::heap::{Heap, Kind};
 use crate::int::Job;
 use crate::module::Resolved;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
+use crate::seq_builtins::{self, adapter};
 use crate::text;
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, memoryview, module,
-    object, string,
+    object, seq, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -113,6 +114,10 @@ pub enum Reply {
     Format(Value, Value),
     /// `array += source`, which a frame runs.
     Extend(Value, Value),
+    /// Items that a frame moves.
+    Seq(seq::Job),
+    /// The stepped operation of the first value on the other two.
+    Frame(Value, Value, Value),
     /// The type does not do this.
     Unsupported,
 }
@@ -128,6 +133,9 @@ pub enum Outcome {
     Format(Value, Value),
     /// As [`Reply::Extend`].
     Extend(Value, Value),
+    Seq(seq::Job),
+    /// As [`Reply::Frame`].
+    Frame(Value, Value, Value),
 }
 
 /// What an operator that has been decided on gives.
@@ -138,6 +146,8 @@ fn outcome(reply: Reply) -> Option<Outcome> {
         Reply::Text(job) => Some(Outcome::Text(job)),
         Reply::Format(pattern, argument) => Some(Outcome::Format(pattern, argument)),
         Reply::Extend(array, source) => Some(Outcome::Extend(array, source)),
+        Reply::Seq(job) => Some(Outcome::Seq(job)),
+        Reply::Frame(operation, a, b) => Some(Outcome::Frame(operation, a, b)),
         Reply::More | Reply::Unsupported => None,
     }
 }
@@ -152,6 +162,10 @@ pub(crate) enum Operation {
     DivMod,
     /// `pow(left, right, third)`.
     PowMod,
+    /// `left[right]`.
+    Item,
+    /// `tuple(left)` of a list.
+    Tuple,
 }
 
 /// The type of a value.
@@ -183,6 +197,8 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Set => &types::SET,
             Kind::Slice => &types::SLICE,
             Kind::Iterator => &types::ITERATOR,
+            Kind::Range => &types::RANGE,
+            Kind::Adapter => adapter::type_of(cx.heap, value)?,
             Kind::BoundMethod => &types::BOUND_METHOD,
             Kind::Function => &types::FUNCTION,
             Kind::Closure => &types::CLOSURE,
@@ -370,6 +386,8 @@ pub(crate) fn operate(
     let reply = match operation {
         Operation::Binary(op) => return binary(cx, op, left, right),
         Operation::PowMod => number::pow_mod(cx, left, right, third)?,
+        Operation::Item => item(cx, left, right, Item::Load)?,
+        Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::DivMod => {
             let (left, right) = (as_number(left), as_number(right));
             match number::divmod(cx, left, right)? {
@@ -419,10 +437,11 @@ fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<O
     if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
     }
+    let subject = container;
     let container = type_of(cx, container)?;
     match container.iterate {
-        // MicroPython walks the iterator.
-        Some(_) => not_yet(cx, Later::Rs13),
+        // As MicroPython, which walks the iterator.
+        Some(_) => Ok(Outcome::Frame(object::CONTAINS, subject, item)),
         None => Err(cx.raise(Error::NotIterable(container.name))),
     }
 }
@@ -567,7 +586,13 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
         }
         if matches!(
             kind,
-            Kind::List | Kind::Dict | Kind::Set | Kind::Slice | Kind::ByteArray | Kind::MemoryView
+            Kind::List
+                | Kind::Dict
+                | Kind::Set
+                | Kind::Slice
+                | Kind::Range
+                | Kind::ByteArray
+                | Kind::MemoryView
         ) {
             let name = type_name(cx, key)?;
             return Err(cx.raise(Error::Unhashable(name)));
@@ -584,6 +609,30 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
         Some(_) => Ok(()),
         None => not_yet(cx, Later::Rs13),
     }
+}
+
+/// An iterator over a value, which an iterator is itself.
+pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    if is_iterator(cx.heap, value)? {
+        return Ok(value);
+    }
+    check_iterable(cx, value)?;
+    let iterator = cx.heap.alloc(Kind::Iterator, 2)?;
+    let start = Value::int(0).ok_or(Fault::Corrupt)?;
+    let mut values = cx.heap.values_mut(iterator)?;
+    match values.set(0, value) && values.set(1, start) {
+        true => Ok(iterator),
+        false => Err(Fault::Corrupt),
+    }
+}
+
+/// Whether a value is an iterator already.
+pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference()
+        && matches!(
+            heap.kind(value)?,
+            Kind::Iterator | Kind::Generator | Kind::Adapter
+        ))
 }
 
 /// Fails for a value that cannot be iterated.
@@ -757,10 +806,11 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
                 Some(builtin) => Target::Builtin(builtin),
                 None if !class.construct_stepped.is_null() => {
                     let object = class.construct_stepped;
-                    let Some(Object::Stepped(operation)) = static_object(object) else {
-                        return Err(Fault::Corrupt);
-                    };
-                    Target::Stepped(object, operation)
+                    match static_object(object) {
+                        Some(Object::Stepped(operation)) => Target::Stepped(object, operation),
+                        Some(Object::Text(function)) => Target::Text(function),
+                        _ => return Err(Fault::Corrupt),
+                    }
                 }
                 None if exception::is_exception_type(value) => Target::Exception(value),
                 None => return not_yet(cx, Later::Rs13),

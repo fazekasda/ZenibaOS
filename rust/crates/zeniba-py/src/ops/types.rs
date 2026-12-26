@@ -9,10 +9,11 @@ use crate::heap::Kind;
 use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
 use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
+use crate::seq_builtins;
 use crate::string::{self, Text};
 use crate::{
     Context, Error, Fault, Later, Value, builtins, bytearray, code, dict, list, memoryview, names,
-    text, text_builtins,
+    range, seq, text, text_builtins,
 };
 
 pub(crate) const EMPTY_SLOTS: Type = Type {
@@ -136,18 +137,17 @@ const BYTEARRAY_MEMBERS: &[(Value, Value)] = &[
     (names::ISLOWER, object::BYTEARRAY_ISLOWER),
 ];
 
-const LIST_LATER: &[Value] = &[
-    names::CLEAR,
-    names::COPY,
-    names::COUNT,
-    names::EXTEND,
-    names::INDEX,
-    names::INSERT,
-    names::POP,
-    names::REMOVE,
-    names::REVERSE,
-    names::SORT,
+const LIST_MEMBERS: &[(Value, Value)] = &[
+    (names::APPEND, object::LIST_APPEND),
+    (names::CLEAR, object::LIST_CLEAR),
+    (names::COPY, object::LIST_COPY),
+    (names::EXTEND, object::LIST_EXTEND),
+    (names::INSERT, object::LIST_INSERT),
+    (names::POP, object::LIST_POP),
+    (names::REVERSE, object::LIST_REVERSE),
 ];
+
+const LIST_LATER: &[Value] = &[names::COUNT, names::INDEX, names::REMOVE, names::SORT];
 const DICT_LATER: &[Value] = &[
     names::CLEAR,
     names::COPY,
@@ -305,6 +305,7 @@ pub static TUPLE: Type = Type {
     binary: Some(sequence_binary),
     item: Some(tuple_item),
     iterate: Some(tuple_next),
+    construct_stepped: object::TUPLE_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -312,7 +313,7 @@ pub static LIST: Type = Type {
     name: names::LIST,
     object: object::LIST_TYPE,
     later: Some((Later::Rs13, LIST_LATER)),
-    members: &[(names::APPEND, object::LIST_APPEND)],
+    members: LIST_MEMBERS,
     unary: Some(list_unary),
     binary: Some(sequence_binary),
     item: Some(list_item),
@@ -351,6 +352,94 @@ pub static SLICE: Type = Type {
     )),
     ..EMPTY_SLOTS
 };
+
+pub static RANGE: Type = Type {
+    name: names::RANGE,
+    object: object::RANGE_TYPE,
+    unary: Some(range_unary),
+    item: Some(range_item),
+    iterate: Some(range::next),
+    attribute: Some(range_attribute),
+    print: Some(range::print),
+    construct: Some(&range::RANGE),
+    ..EMPTY_SLOTS
+};
+
+/// The types of the iterators that built-ins make. Calling one makes one.
+const fn adapter(name: Value, object: Value, construct: &'static Builtin) -> Type {
+    Type {
+        name,
+        object,
+        members: &[(names::__NEXT__, object::NEXT)],
+        iterate: Some(adapter_next),
+        construct: Some(construct),
+        ..EMPTY_SLOTS
+    }
+}
+
+pub static ENUMERATE: Type = adapter(
+    names::ENUMERATE,
+    object::ENUMERATE_TYPE,
+    &seq_builtins::ENUMERATE,
+);
+pub static ZIP: Type = adapter(names::ZIP, object::ZIP_TYPE, &seq_builtins::ZIP);
+pub static MAP: Type = adapter(names::MAP, object::MAP_TYPE, &seq_builtins::MAP);
+pub static FILTER: Type = adapter(names::FILTER, object::FILTER_TYPE, &seq_builtins::FILTER);
+pub static REVERSED: Type = adapter(
+    names::REVERSED,
+    object::REVERSED_TYPE,
+    &seq_builtins::REVERSED,
+);
+
+/// As [`generator_next`]: the items come from running a frame.
+fn adapter_next(cx: &mut Context<'_, '_>, _: Value, _: u32) -> Result<Option<(Value, u32)>, Fault> {
+    not_yet(cx, Later::Rs13)
+}
+
+fn range_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
+    Ok(match op {
+        UnaryOp::Bool => Reply::Value(Value::bool(range::len(cx.heap, value)? != 0)),
+        UnaryOp::Len => {
+            let len = range::len(cx.heap, value)?;
+            Reply::Value(crate::int::from_i64(cx.heap, len)?)
+        }
+        _ => Reply::Unsupported,
+    })
+}
+
+fn range_item(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    if action != Item::Load {
+        return Ok(Reply::Unsupported);
+    }
+    if is_slice(cx, at)? {
+        return value(range::slice(cx, target, at)?);
+    }
+    let at = index_word(cx, &RANGE, at)?;
+    match range::get(cx.heap, target, at)? {
+        Some(item) => value(item),
+        None => Err(cx.raise(Error::IndexRange(RANGE.name))),
+    }
+}
+
+fn range_attribute(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let [start, stop, step] = range::parts(cx.heap, target)?;
+    let part = match name {
+        names::START => start,
+        names::STOP => stop,
+        names::STEP => step,
+        _ => return Ok(None),
+    };
+    crate::int::from_i32(cx.heap, part).map(Some)
+}
 
 pub static FUNCTION: Type = Type {
     name: names::FUNCTION,
@@ -785,7 +874,7 @@ fn bytearray_append(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, F
     Ok(Value::NONE)
 }
 
-/// Tuples and lists. All of it is RS13's.
+/// Tuples and lists. Order is RS13's next part.
 fn sequence_binary(
     cx: &mut Context<'_, '_>,
     op: BinaryOp,
@@ -794,16 +883,23 @@ fn sequence_binary(
 ) -> Result<Reply, Fault> {
     let kind = type_of(cx, left)?.object;
     let same = kind == type_of(cx, right)?.object;
-    let extends = op == BinaryOp::InplaceAdd && kind == object::LIST_TYPE;
+    let tuple = kind == object::TUPLE_TYPE;
     match op.plain() {
         _ if op.is_ordering() && same => not_yet(cx, Later::Rs13),
-        _ if extends => not_yet(cx, Later::Rs13),
-        BinaryOp::Add if same => not_yet(cx, Later::Rs13),
+        // `list += iterable`, which takes more than `list + list` does.
+        _ if op == BinaryOp::InplaceAdd && !tuple => match seq::items(cx.heap, right)? {
+            Some((_, _)) => {
+                let len = list::len(cx.heap, left)?;
+                seq::splice(cx, left, len, len, seq::New::Items(right), left)
+            }
+            None => Ok(Reply::Frame(object::LIST_IADD, left, right)),
+        },
+        BinaryOp::Add if same => seq::join(cx, tuple, left, right),
         BinaryOp::Multiply if is_count(cx, right)? => {
             super::number::check_count(cx, right)?;
-            not_yet(cx, Later::Rs13)
+            let times = number_builtins::word(cx, right)?;
+            seq::repeat(cx, tuple, left, times)
         }
-        BinaryOp::In => not_yet(cx, Later::Rs13),
         _ => Ok(Reply::Unsupported),
     }
 }
@@ -830,9 +926,8 @@ fn tuple_get(cx: &Context<'_, '_>, tuple: Value, at: usize) -> Result<Option<Val
     }
 }
 
-/// An index into a sequence of `len` items, as `mp_get_index`: negative counts
-/// from the end.
-fn index(cx: &mut Context<'_, '_>, class: &Type, len: usize, index: Value) -> Result<usize, Fault> {
+/// An index of a sequence as a machine word.
+fn index_word(cx: &mut Context<'_, '_>, class: &Type, index: Value) -> Result<i32, Fault> {
     let n = match index {
         Value::FALSE => 0,
         Value::TRUE => 1,
@@ -854,6 +949,18 @@ fn index(cx: &mut Context<'_, '_>, class: &Type, len: usize, index: Value) -> Re
             }
         },
     };
+    Ok(n)
+}
+
+/// An index into a sequence of `len` items, as `mp_get_index`: negative counts
+/// from the end.
+pub(crate) fn index(
+    cx: &mut Context<'_, '_>,
+    class: &Type,
+    len: usize,
+    index: Value,
+) -> Result<usize, Fault> {
+    let n = index_word(cx, class, index)?;
     let at = match n < 0 {
         true => len.checked_sub(n.unsigned_abs() as usize),
         false => Some(n as usize).filter(|&at| at < len),
@@ -874,6 +981,13 @@ fn tuple_item(
         return Ok(Reply::Unsupported);
     }
     let len = tuple_len(cx, tuple)?;
+    if is_slice(cx, at)? {
+        let bounds = seq::bounds(cx, at, len)?;
+        if bounds.step != 1 {
+            return Err(cx.raise(Error::SliceStep));
+        }
+        return seq::copy(cx, true, tuple, bounds.start, bounds.count);
+    }
     let at = index(cx, &TUPLE, len, at)?;
     value(tuple_get(cx, tuple, at)?.ok_or(Fault::Corrupt)?)
 }
@@ -936,7 +1050,13 @@ fn list_item(
     at: Value,
     action: Item,
 ) -> Result<Reply, Fault> {
+    if is_slice(cx, at)? {
+        return list_slice(cx, target, at, action);
+    }
     let len = list::len(cx.heap, target)?;
+    if action == Item::Delete && len == 0 {
+        return Err(cx.raise(Error::PopEmpty));
+    }
     let at = index(cx, &LIST, len, at)?;
     match action {
         Item::Load => value(list::get(cx.heap, target, at)?.ok_or(Fault::Corrupt)?),
@@ -945,11 +1065,36 @@ fn list_item(
             value(Value::NONE)
         }
         Item::Delete => {
-            cx.charge(len - at);
-            list::remove(cx.heap, target, at)?;
-            value(Value::NONE)
+            let nothing = seq::New::Items(Value::EMPTY_TUPLE);
+            seq::splice(cx, target, at, at + 1, nothing, Value::NONE)
         }
     }
+}
+
+/// `list[slice]`. A slice with another step than 1 can only be read, as in
+/// MicroPython. Deleting a slice stores nothing in its place.
+fn list_slice(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    let new = match action {
+        Item::Load => return seq::slice(cx, false, target, at),
+        Item::Store(new) => new,
+        Item::Delete => Value::EMPTY_TUPLE,
+    };
+    let len = list::len(cx.heap, target)?;
+    let bounds = seq::bounds(cx, at, len)?;
+    if bounds.step != 1 {
+        return Err(cx.raise(Error::SliceStep));
+    }
+    if seq::items(cx.heap, new)?.is_none() {
+        let name = type_of(cx, new)?.name;
+        return Err(cx.raise(Error::NotTupleOrList(name)));
+    }
+    let (lo, hi) = (bounds.start, bounds.start + bounds.count);
+    seq::splice(cx, target, lo, hi, seq::New::Items(new), Value::NONE)
 }
 
 fn dict_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {

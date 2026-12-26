@@ -6,10 +6,11 @@ use super::call::After;
 use super::native::Sent;
 use super::step::Flow;
 use crate::code::Code;
-use crate::heap::{Heap, Kind};
+use crate::heap::Kind;
+use crate::object;
 use crate::opcode::{self, Arg, Instruction};
 use crate::ops::{self, BinaryOp, Item, Outcome, Reply, UnaryOp, types};
-use crate::{Error, Fault, Later, Value, dict, list};
+use crate::{Error, Fault, Later, Value, dict, list, seq};
 
 /// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
 const ITER_SLOTS: usize = 4;
@@ -17,17 +18,6 @@ const ITER_SLOTS: usize = 4;
 const IN_SLOTS: i32 = 0;
 /// The phase of a store whose frame has done the work.
 const STORED: u8 = 1;
-
-fn new_iterator(heap: &mut Heap<'_>, container: Value) -> Result<Value, Fault> {
-    let iterator = heap.alloc(Kind::Iterator, 2)?;
-    let start = Value::int(0).ok_or(Fault::Corrupt)?;
-    let mut values = heap.values_mut(iterator)?;
-    if values.set(0, container) && values.set(1, start) {
-        Ok(iterator)
-    } else {
-        Err(Fault::Corrupt)
-    }
-}
 
 /// A number of operands, which the instruction gives.
 fn count(n: u32) -> Result<usize, Fault> {
@@ -74,6 +64,10 @@ impl Vm<'_> {
                     }
                     Outcome::Extend(array, source) => {
                         self.start_extend(array, source, 2, After::Next(instruction.len))
+                    }
+                    Outcome::Seq(job) => self.start_seq(&job, 2, After::Next(instruction.len)),
+                    Outcome::Frame(object, a, b) => {
+                        self.push_operation(object, &[a, b], 2, After::Next(instruction.len))
                     }
                 }
             }
@@ -125,6 +119,7 @@ impl Vm<'_> {
                         Ok(Flow::Next)
                     }
                     Reply::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
+                    Reply::Seq(job) => self.start_seq(&job, 2, After::Next(instruction.len)),
                     _ => Ok(Flow::Stay),
                 }
             }
@@ -143,6 +138,7 @@ impl Vm<'_> {
                 let reply = ops::item(&mut self.context(), object, index, action)?;
                 match reply {
                     Reply::Text(job) => self.start_text(&job, 3, After::Resume(STORED)),
+                    Reply::Seq(job) => self.start_seq(&job, 3, After::Resume(STORED)),
                     reply => self.after_store(reply, 3),
                 }
             }
@@ -219,11 +215,8 @@ impl Vm<'_> {
 
             (opcode::GET_ITER, _) => {
                 let value = self.operand(0)?;
-                if !self.is_iterator(value)? {
-                    ops::check_iterable(&mut self.context(), value)?;
-                    let iterator = new_iterator(&mut self.heap, value)?;
-                    self.set_operand(0, iterator)?;
-                }
+                let iterator = ops::get_iter(&mut self.context(), value)?;
+                self.set_operand(0, iterator)?;
                 Ok(Flow::Next)
             }
             (opcode::GET_ITER_STACK, _) => self.get_iter_stack(),
@@ -309,21 +302,10 @@ impl Vm<'_> {
         }
     }
 
-    /// The length of a tuple or list that is being unpacked. Other iterables
-    /// are RS13's.
-    fn unpack_len(&mut self, source: Value) -> Result<usize, Fault> {
-        if source == Value::EMPTY_TUPLE {
-            return Ok(0);
-        }
-        if source.is_reference() {
-            match self.heap.kind(source)? {
-                Kind::Tuple => return Ok(self.heap.values(source)?.len()),
-                Kind::List => return list::len(&self.heap, source),
-                _ => {}
-            }
-        }
-        ops::check_iterable(&mut self.context(), source)?;
-        Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
+    /// The length of the tuple or list that is being unpacked, `None` for any
+    /// other value.
+    fn unpack_len(&self, source: Value) -> Result<Option<usize>, Fault> {
+        Ok(seq::items(&self.heap, source)?.map(|(_, len)| len))
     }
 
     /// Item `at` of a tuple or list, which has it.
@@ -332,6 +314,27 @@ impl Vm<'_> {
             Kind::List => list::get(&self.heap, source, at)?.ok_or(Fault::Corrupt),
             _ => self.heap.values(source)?.get(at).ok_or(Fault::Corrupt),
         }
+    }
+
+    /// Makes a list of at most `limit` items of an iterable, which takes its
+    /// place in the operand `from_top`, and runs the instruction again.
+    pub(super) fn collect_into_list(
+        &mut self,
+        source: Value,
+        from_top: usize,
+        limit: usize,
+    ) -> Result<Flow, Fault> {
+        ops::check_iterable(&mut self.context(), source)?;
+        let frame = self.frame()?;
+        let at = (frame.base as usize + usize::from(frame.sp))
+            .checked_sub(from_top + 1)
+            .ok_or(Fault::Corrupt)?;
+        let number = |n: usize| {
+            let n = i32::try_from(n).ok().and_then(Value::int);
+            n.ok_or(Fault::Corrupt)
+        };
+        let slots = [source, number(0)?, Value::NULL, number(at)?, number(limit)?];
+        self.push_operation(object::COLLECT, &slots, 0, After::Resume(0))
     }
 
     /// Whether `pushed` more operands than now fit the frame.
@@ -347,7 +350,10 @@ impl Vm<'_> {
     /// Replaces a sequence by its `n` items, the first one on top.
     fn unpack(&mut self, n: usize) -> Result<Flow, Fault> {
         let source = self.operand(0)?;
-        let len = self.unpack_len(source)?;
+        let Some(len) = self.unpack_len(source)? else {
+            // One item more than wanted says that there are too many.
+            return self.collect_into_list(source, 0, n.saturating_add(1));
+        };
         let short = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         if len < n {
             return Err(self.context().raise(Error::TooFewValues(short(len))));
@@ -376,7 +382,9 @@ impl Vm<'_> {
     /// `left` and the last `right` items.
     fn unpack_star(&mut self, left: usize, right: usize) -> Result<Flow, Fault> {
         let source = self.operand(0)?;
-        let len = self.unpack_len(source)?;
+        let Some(len) = self.unpack_len(source)? else {
+            return self.collect_into_list(source, 0, Value::INT_MAX as usize);
+        };
         let Some(middle) = len.checked_sub(left + right) else {
             let len = u32::try_from(len).unwrap_or(u32::MAX);
             return Err(self.context().raise(Error::TooFewValues(len)));
@@ -404,8 +412,7 @@ impl Vm<'_> {
     /// Whether `GET_ITER` has nothing to do: an iterator object or a
     /// generator.
     pub(super) fn is_iterator(&self, value: Value) -> Result<bool, Fault> {
-        Ok(value.is_reference()
-            && matches!(self.heap.kind(value)?, Kind::Iterator | Kind::Generator))
+        ops::is_iterator(&self.heap, value)
     }
 
     fn get_iter_stack(&mut self) -> Result<Flow, Fault> {
@@ -447,10 +454,10 @@ impl Vm<'_> {
             return Err(Fault::Corrupt);
         }
         self.check_room(1)?;
-        if self.is_generator(container)? {
+        if self.is_resumable(container)? {
             // Its frame tells this instruction what came out of it.
             let sent = Sent::Value(Value::NONE);
-            return Ok(match self.resume_generator(container, sent)? {
+            return Ok(match self.resume(container, sent)? {
                 true => Flow::Switched,
                 false => {
                     self.drop_operands(ITER_SLOTS)?;
