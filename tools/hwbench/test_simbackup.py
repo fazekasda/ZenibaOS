@@ -3,7 +3,10 @@
 
 import contextlib
 import io
+import itertools
+import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -76,7 +79,7 @@ class BackupTest(unittest.TestCase):
     def test_save(self):
         folder = self.folder()
         self.assertEqual(sorted(os.listdir(folder)),
-                         ["badge.json", "before.sha256", "firmware.bin", "private.bin", "public.bin"])
+                         ["firmware.bin", "manifest.json", "private.bin", "public.bin"])
         self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
         for name in os.listdir(folder):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(folder, name)).st_mode), 0o400)
@@ -97,7 +100,7 @@ class BackupTest(unittest.TestCase):
                 code, text = self.save()
                 self.assertEqual((wrong, part[0], code, self.finished()), (wrong, part[0], 1, []), text)
         for name in os.listdir(self.out):
-            self.assertNotIn("before.sha256", os.listdir(os.path.join(self.out, name)))
+            self.assertNotIn("manifest.json", os.listdir(os.path.join(self.out, name)))
             self.assertEqual(self.main("check", os.path.join(self.out, name), "--serial", SERIAL)[0], 1)
 
     def test_a_second_backup_is_refused(self):
@@ -131,6 +134,59 @@ class BackupTest(unittest.TestCase):
                     f.write(data)
             self.assertEqual(self.main("restore", folder, "--serial", SERIAL, "--go")[0], 1)
         self.assertEqual(self.badge.calls, [])
+
+    def test_no_mix_of_two_backups_passes(self):
+        """The files of badge B in the folder of badge A, in every mix."""
+        folder = self.folder()
+        self.badge = FakePicotool("8899AABBCCDDEEFF")
+        for first in self.badge.flash:
+            self.badge.flash[first] = bytes(b + 1 for b in self.badge.flash[first])
+        code, text = self.save("8899aabbccddeeff")
+        self.assertEqual(code, 0, text)
+        other = text.splitlines()[-1][len("Backup: "):]
+        names = sorted(os.listdir(other))
+        for n in range(1, len(names) + 1):
+            for mix in itertools.combinations(names, n):
+                with tempfile.TemporaryDirectory() as tmp:
+                    for name in names:
+                        shutil.copy(os.path.join(other if name in mix else folder, name), tmp)
+                    code, text = self.main("check", tmp, "--serial", SERIAL)
+                    self.assertEqual((mix, code), (mix, 1), text)
+
+    def test_a_manifest_of_other_ranges(self):
+        folder = self.folder()
+        path = os.path.join(folder, "manifest.json")
+        with open(path) as f:
+            good = json.load(f)
+        os.chmod(path, 0o600)
+        for key in ("first", "end", "size", "name"):
+            bad = json.loads(json.dumps(good))
+            bad["parts"][1][key] = "x" if key == "name" else bad["parts"][1][key] + 1
+            with open(path, "w") as f:
+                json.dump(bad, f)
+            self.assertEqual((key, self.main("check", folder, "--serial", SERIAL)[0]), (key, 1))
+
+    def test_a_file_that_changes_during_the_restore(self):
+        """The badge then holds what the file has now, and not the backup."""
+        folder = self.folder()
+        path = os.path.join(folder, "public.bin")
+
+        def change(verb, address, count):
+            if (verb, address) == ("load", PARTS[1][1]):
+                os.chmod(path, 0o600)
+                with open(path, "wb") as f:
+                    f.write(bytes(0xC00))
+
+        self.badge.fail = change
+        code, text = self.main("restore", folder, "--serial", SERIAL, "--go")
+        self.assertEqual(code, 1)
+        self.assertIn("public differs from the backup", text)
+
+    def test_not_inside_a_checkout(self):
+        os.makedirs(os.path.join(os.path.dirname(self.out), ".git"))
+        code, text = self.save()
+        self.assertEqual((code, self.badge.calls, os.path.exists(self.out)), (1, [], False))
+        self.assertIn("Git checkout", text)
 
     def test_restore(self):
         folder, before = self.folder(), dict(self.badge.flash)

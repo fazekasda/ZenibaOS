@@ -29,11 +29,21 @@ PARTS = (
     ("private", 0x10F00000, 0x10FFE000),
 )
 VOLUMES = ("public", "private")
-SUMS = "before.sha256"
+MANIFEST = "manifest.json"
 
 
 class BackupError(Exception):
     pass
+
+
+def in_checkout(path):
+    """Is this path inside of a Git checkout, also when it does not exist yet?"""
+    real = os.path.realpath(path)
+    while real != os.path.dirname(real):
+        if os.path.exists(os.path.join(real, ".git")):
+            return True
+        real = os.path.dirname(real)
+    return False
 
 
 def digest(path):
@@ -88,15 +98,17 @@ def backups(out, serial):
 def save(out, serial, tool, say=print, now=time.localtime):
     """Reads every part twice. The folder gets its name when all is good."""
     serial = serial_of(serial)
+    if in_checkout(out):
+        raise BackupError("%s is in a Git checkout. The backup holds the badge's Wi-Fi key: name a folder outside" % out)
     os.makedirs(out, mode=0o700, exist_ok=True)
     there = backups(out, serial)
     if there:
-        raise BackupError("%s has a backup of this badge already: %s. A second one could hold what the comparison wrote."
-                          " Name another folder if you want one" % (out, ", ".join(there)))
+        raise BackupError("%s has a backup of this badge already: %s. A second one could hold what the comparison"
+                          " wrote. Name another folder if you want one" % (out, ", ".join(there)))
     stamp = time.strftime("%Y%m%d-%H%M%S", now())
     work = tempfile.mkdtemp(prefix="incomplete-%s-" % stamp, dir=out)  # mode 700
-    sums = []
-    for name, _, _ in PARTS:
+    parts = []
+    for name, first, end in PARTS:
         say("reading the %s part twice" % name)
         path = tool.read(name, os.path.join(work, name + ".bin"))
         again = tool.read(name, os.path.join(work, name + ".again"))
@@ -105,14 +117,14 @@ def save(out, serial, tool, say=print, now=time.localtime):
             raise BackupError("two reads of the %s part differ. Nothing is a backup in %s" % (name, work))
         os.unlink(again)
         os.chmod(path, 0o400)
-        sums.append((found, name + ".bin"))
-    for name, text in ((SUMS, "".join("%s  %s\n" % x for x in sums)),
-                       ("badge.json", json.dumps({"serial": serial, "made": stamp}) + "\n")):
-        with open(os.path.join(work, name), "x") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(os.path.join(work, name), 0o400)
+        parts.append({"name": name, "first": first, "end": end, "size": os.path.getsize(path), "sha256": found})
+    # One file for all, so that no digest can stand under another serial number.
+    with open(os.path.join(work, MANIFEST), "x") as f:
+        json.dump({"serial": serial, "made": stamp, "parts": parts}, f, indent=1)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(os.path.join(work, MANIFEST), 0o400)
     folder = os.path.join(out, "backup-%s-%s" % (serial, stamp))
     os.rename(work, folder)
     check(folder, serial)
@@ -120,30 +132,34 @@ def save(out, serial, tool, say=print, now=time.localtime):
 
 
 def check(folder, serial):
-    """Raises BackupError unless this is a whole backup of this badge."""
+    """Raises BackupError unless this is a whole backup of this badge. Returns
+    {part: its digest}."""
     serial = serial_of(serial)
     try:
-        with open(os.path.join(folder, "badge.json")) as f:
-            made_of = json.load(f)["serial"]
-        with open(os.path.join(folder, SUMS)) as f:
-            sums = dict(reversed(line.split()) for line in f)
+        with open(os.path.join(folder, MANIFEST)) as f:
+            manifest = json.load(f)
+        made_of = manifest["serial"]
+        ranges = [(x["name"], x["first"], x["end"], x["size"]) for x in manifest["parts"]]
+        sums = {x["name"]: x["sha256"] for x in manifest["parts"]}
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise BackupError("%s is no finished backup: %s" % (folder, e)) from None
     if made_of != serial:
         raise BackupError("it is of the badge %s, not of %s" % (made_of, serial))
-    if set(sums) != {name + ".bin" for name, _, _ in PARTS}:
-        raise BackupError("%s does not name the three parts" % SUMS)
+    if ranges != [(name, first, end, end - first) for name, first, end in PARTS]:
+        raise BackupError("%s does not name the three parts with their ranges and sizes" % MANIFEST)
     for name, first, end in PARTS:
         path = os.path.join(folder, name + ".bin")
         if not os.path.isfile(path) or os.path.getsize(path) != end - first:
             raise BackupError("%s.bin is missing or has the wrong size" % name)
-        if digest(path) != sums[name + ".bin"]:
-            raise BackupError("%s.bin does not match %s" % (name, SUMS))
+        if digest(path) != sums[name]:
+            raise BackupError("%s.bin does not match %s" % (name, MANIFEST))
+    return sums
 
 
 def restore(folder, serial, tool, say=print):
-    """Writes both volumes, reads both back and compares both."""
-    check(folder, serial)
+    """Writes both volumes, reads both back and compares both with the digests
+    that were checked before the first write."""
+    checked = check(folder, serial)
     for name in VOLUMES:
         say("writing the %s volume" % name)
         tool.write(name, os.path.join(folder, name + ".bin"))
@@ -152,7 +168,7 @@ def restore(folder, serial, tool, say=print):
         for name in VOLUMES:
             say("reading the %s volume back" % name)
             back = tool.read(name, os.path.join(work, name + ".bin"))
-            if digest(back) != digest(os.path.join(folder, name + ".bin")):
+            if digest(back) != checked[name]:
                 wrong.append(name)
     if wrong:
         raise BackupError("not restored: the badge's %s differs from the backup. Do not press RESET. Run restore again"
@@ -185,7 +201,7 @@ def main(argv=None, run=subprocess.run):
             print("Backup: %s" % save(a.out, a.serial, tool))
         else:
             restore(a.folder, a.serial, tool)
-            print("Both volumes are as before. Now press RESET once.")
+            print("Both volumes are as before. Now press RESET once, or restore the firmware first.")
     except BackupError as e:
         print("simbackup: %s" % e, file=sys.stderr)
         return 1
