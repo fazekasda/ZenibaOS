@@ -21,7 +21,7 @@ The minute is a guess. Nobody has measured the load on a badge. The fault was se
 The worker loads now, too. Where this guide or the rehearsal says B and A on CTF Controls, **wait between the two**:
 
 1. Press nothing until `Worker CTF Controls running` shows. It comes only if the load ends within 1 second.
-2. If it does not come, wait 1 minute. Then go to **Processes** with UP or DOWN and press A.
+2. If it does not come, wait 1 minute. Then press DOWN until **Processes** is selected, and press A. Do not use UP. With more than five apps on the drive, wait 2 minutes first, as a precaution: **Processes** can then be on another page.
 3. Wait until `WK` shows `running`. Only then leave the page or press anything else. If `WK` shows `free`, the worker has failed: go back and press B on CTF Controls again.
 
 A and C in the launcher read the drive, and so can a change to another page of icons. **Processes** itself does not, but leaving it does. This comes from the source and was not run.
@@ -62,16 +62,9 @@ A and C in the launcher read the drive, and so can a change to another page of i
 Hold C while the badge starts, until the `RECOVERY` screen shows. No saved app starts. **You cannot change the boot slots from here**: after this start the launcher has no **Settings**, also not through **Open the launcher**. Take the apps away instead. You need a computer:
 
 1. Select **USB disk mode** and press A.
-2. Copy the folders `apps/ctf` and `apps/citizen` from the drive to the computer. They hold your settings. Check the copies, then delete both folders on the drive and eject.
+2. Copy the folders `apps/ctf` and `apps/citizen` from the drive to the computer. They hold your settings. Check the copies, then always delete **both** folders on the drive, and eject.
 3. The badge restarts into the launcher. In **Settings**, **Boot apps**, set **both** slots to `none` and save. **Do this before you copy anything back**, or the badge starts the same apps again.
 4. In **USB disk mode**, copy the folders back and eject. Start the worker with B on CTF Controls.
-
-If you took only one folder away, step 3 differs:
-
-| Missing | What starts | Before Settings |
-| --- | --- | --- |
-| Only `ctf` | Citizen, no worker | Press HOME |
-| Only `citizen` | The launcher, and the worker still loads | Press nothing for 1 minute, then wait for `running` in **Processes** as [above](#after-b-on-ctf-controls) |
 
 Without a computer only **Format the app volume** is left: A, then B three times. **It erases every file on the drive**: all apps and their settings, assets, `wifi.json` and anything else you put there. There is no CTF until you copy the apps again. Scores and PIN stay. Afterwards press RESET and do step 3 before you copy.
 
