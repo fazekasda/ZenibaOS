@@ -14,8 +14,24 @@ For now everything is compiled and nothing is run. Write unit tests in the pure 
 | Path | Holds |
 | --- | --- |
 | `crates/` | The workspace. The plan says what each crate is for |
+| `crates/zeniba-host/` | Runs one script in the VM with the arguments of the Unix program of MicroPython |
+| `suite`, `suite.d/` | The MicroPython test suite against `zeniba-host`, and the lists of tests that do not pass |
 | `crates/zeniba-image/memory.x` | Memory map and the limits for flash and static SRAM |
 | `audit/` | The [audits](audit/README.md) |
 | `target/report/` | Report and link map of the last full check |
 
 The image is at `target/thumbv8m.main-none-eabihf/release/zeniba-image`.
+
+## MicroPython's test suite
+
+**Not run yet.** Running tests is not opened, so `rust/suite` refuses to start without `ZENIBA_STAGE_2=1`. All of this is compiled or evaluated only.
+
+```sh
+rust/suite basics float micropython unicode import misc cmdline
+```
+
+It builds `zeniba-host`, the stock MicroPython and `mpy-cross` of the pinned revision (`nix develop rust#suite`), and calls `tests/run-tests.py --via-mpy`. Neither stock tool goes into an image. The reference is the Unix port at the badge's feature level with 32-bit floats and no `complex`. Its output is the expected one where a test has no `.exp` file, and it also answers the runner's feature checks, so a feature that our VM lacks fails a test and does not skip it.
+
+`suite.d/never.txt` and `suite.d/waiting.txt` name the tests that do not pass, each with a reason. A run fails for a failing test on neither list, for a listed test that passes, and for a panic or a corrupt VM also in a listed test. The lists were made by searching the test sources, so the first run has to correct them.
+
+`zeniba-host` needs the variable `MICROPY_MPYCROSS` for source files until the compiler of RS15. Its arena has 2 MiB, the plan's foreground arena, and `-X heapsize` changes it. The value stack has 1,024 slots and the frame table 128 entries. It has no REPL and no `import` yet (RS32).

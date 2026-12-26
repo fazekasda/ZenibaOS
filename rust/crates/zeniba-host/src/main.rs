@@ -208,8 +208,14 @@ fn run(options: &Options) -> ExitCode {
             }
         }
     }
-    finish(&mut vm, options, &errors, traceback_errors)
-        .unwrap_or_else(|_| corrupt("report of the exception"))
+    match finish(&mut vm, options, &errors, traceback_errors) {
+        Ok(code) => code,
+        Err(Fault::Corrupt) => corrupt("report of the exception"),
+        Err(_) => {
+            say("MemoryError: the heap cannot hold the report");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// The report and the exit code after an uncaught exception. `-m` follows

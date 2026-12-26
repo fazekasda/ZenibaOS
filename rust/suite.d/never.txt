@@ -1,0 +1,100 @@
+# Tests of MicroPython 1befe939 that our VM is never expected to pass, with the
+# reason. A line is a test or a pattern with `*`, then the reason.
+#
+# Made by reading: a search of the test sources, not a run. See waiting.txt.
+basics/array_int_repr.py  unittest of micropython-lib is not fetched
+basics/array_limits_intbig.py  unittest of micropython-lib is not fetched
+basics/async_*  async is after the experiment
+basics/builtin_help.py  the module micropython is in no step of the plan
+basics/fun_code_lnotab.py  unittest of micropython-lib is not fetched
+basics/int_big_to_small.py  the module micropython is in no step of the plan
+basics/int_big_to_small_int29.py  the module micropython is in no step of the plan
+basics/memoryview_slice_size.py  the module uctypes is in no step of the plan
+basics/nanbox_smallint.py  the module micropython is in no step of the plan
+basics/string_module_tstring.py  t-strings are not in the plan
+basics/string_tstring_basic.py  t-strings are not in the plan
+basics/string_tstring_basic1.py  t-strings are not in the plan
+basics/string_tstring_constructor.py  t-strings are not in the plan
+basics/string_tstring_errors1.py  t-strings are not in the plan
+basics/string_tstring_format1.py  t-strings are not in the plan
+basics/string_tstring_interpolation1.py  t-strings are not in the plan
+basics/string_tstring_operations.py  t-strings are not in the plan
+basics/string_tstring_parser1.py  t-strings are not in the plan
+basics/struct_micropython.py  the module uctypes is in no step of the plan
+basics/subclass_native_call.py  the module machine is in no step of the plan
+basics/weakref_callback_exception.py  the module weakref is in no step of the plan
+basics/weakref_finalize_basic.py  the module weakref is in no step of the plan
+basics/weakref_finalize_collect.py  the module weakref is in no step of the plan
+basics/weakref_multiple_refs.py  the module weakref is in no step of the plan
+basics/weakref_ref_basic.py  the module weakref is in no step of the plan
+basics/weakref_ref_collect.py  the module weakref is in no step of the plan
+basics/weakref_ref_collect_both.py  the module weakref is in no step of the plan
+cmdline/cmd_compile_only*  needs -X compile-only
+cmdline/cmd_parsetree.py  prints MicroPython's parse tree
+cmdline/cmd_showbc*  prints MicroPython's bytecode listing
+cmdline/cmd_verbose.py  prints MicroPython's verbose compiler output
+cmdline/repl_*  there is no REPL in zeniba-host
+float/cmath_dunder.py  there is no complex
+float/cmath_fun.py  there is no complex
+float/cmath_fun_special.py  there is no complex
+float/complex1.py  there is no complex
+float/complex1_intbig.py  there is no complex
+float/complex1_micropython.py  there is no complex
+float/complex_dunder.py  there is no complex
+float/complex_reverse_op.py  there is no complex
+float/complex_special_methods.py  there is no complex
+float/int_big_float.py  there is no complex
+float/true_value.py  there is no complex
+float/types.py  there is no complex
+micropython/buf_contains_ptrs.py  the module micropython is in no step of the plan; the module weakref is in no step of the plan
+micropython/const.py  the module micropython is in no step of the plan
+micropython/const2.py  the module micropython is in no step of the plan
+micropython/const_alltypes.py  the module micropython is in no step of the plan
+micropython/const_annotated.py  the module micropython is in no step of the plan
+micropython/const_error.py  the module micropython is in no step of the plan
+micropython/const_float.py  the module micropython is in no step of the plan
+micropython/const_intbig.py  the module micropython is in no step of the plan
+micropython/const_math.py  the module micropython is in no step of the plan
+micropython/emg_exc.py  the module micropython is in no step of the plan
+micropython/extreme_exc.py  the module micropython is in no step of the plan
+micropython/heap_lock.py  the module micropython is in no step of the plan
+micropython/heap_locked.py  the module micropython is in no step of the plan
+micropython/heapalloc.py  the module micropython is in no step of the plan
+micropython/heapalloc_bytesio.py  the module micropython is in no step of the plan
+micropython/heapalloc_bytesio2.py  the module micropython is in no step of the plan
+micropython/heapalloc_exc_compressed.py  the module micropython is in no step of the plan
+micropython/heapalloc_exc_compressed_emg_exc.py  the module micropython is in no step of the plan
+micropython/heapalloc_exc_raise.py  the module micropython is in no step of the plan
+micropython/heapalloc_fail_bytearray.py  the module micropython is in no step of the plan
+micropython/heapalloc_fail_dict.py  the module micropython is in no step of the plan
+micropython/heapalloc_fail_list.py  the module micropython is in no step of the plan
+micropython/heapalloc_fail_memoryview.py  the module micropython is in no step of the plan
+micropython/heapalloc_fail_set.py  the module micropython is in no step of the plan
+micropython/heapalloc_fail_tstring.py  the module micropython is in no step of the plan; t-strings are not in the plan
+micropython/heapalloc_fail_tuple.py  the module micropython is in no step of the plan
+micropython/heapalloc_inst_call.py  the module micropython is in no step of the plan
+micropython/heapalloc_int_from_bytes.py  the module micropython is in no step of the plan
+micropython/heapalloc_iter.py  the module micropython is in no step of the plan
+micropython/heapalloc_slice.py  the module micropython is in no step of the plan
+micropython/heapalloc_str.py  the module micropython is in no step of the plan
+micropython/heapalloc_super.py  the module micropython is in no step of the plan
+micropython/heapalloc_traceback.py  the module micropython is in no step of the plan
+micropython/heapalloc_yield_from.py  the module micropython is in no step of the plan
+micropython/kbd_intr.py  the module micropython is in no step of the plan
+micropython/meminfo.py  the module micropython is in no step of the plan
+micropython/memstats.py  the module micropython is in no step of the plan
+micropython/native_*  native and viper emitters are not in the experiment
+micropython/opt_level.py  the module micropython is in no step of the plan
+micropython/opt_level_lineno.py  the module micropython is in no step of the plan
+micropython/ringio.py  the module micropython is in no step of the plan
+micropython/ringio_async.py  asyncio is after the experiment; the module micropython is in no step of the plan; async is after the experiment
+micropython/ringio_big.py  the module micropython is in no step of the plan
+micropython/schedule.py  the module micropython is in no step of the plan
+micropython/schedule_kbd_intr.py  the module micropython is in no step of the plan
+micropython/schedule_sleep.py  the module micropython is in no step of the plan
+micropython/stack_use.py  the module micropython is in no step of the plan
+micropython/viper_*  native and viper emitters are not in the experiment
+misc/sys_settrace_cov.py  sys.settrace is after the experiment
+misc/sys_settrace_features.py  sys.settrace is after the experiment
+misc/sys_settrace_generator.py  sys.settrace is after the experiment
+misc/sys_settrace_loop.py  sys.settrace is after the experiment
