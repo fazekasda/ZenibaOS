@@ -108,8 +108,9 @@ enum Panel {
 /// What the wearer can answer to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seen {
-    /// The frame of the foreground process.
-    App,
+    /// The frame of this process. A later process never matches it: a slot
+    /// counts its generations up and comes back to one only after 4 billion.
+    App(ProcessId),
     /// A whole page.
     Page(u32),
     /// Anything else. Presses go to nobody.
@@ -172,6 +173,8 @@ pub struct Compositor<'m, P: Page, N: Notice> {
     painted: Option<u64>,
     seen: History,
     router: Router,
+    /// A page took the last press of HOME, so its release is nobody's.
+    home_taken: bool,
 }
 
 impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
@@ -197,12 +200,13 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                 before_since: Micros(0),
             },
             router: Router::new(),
+            home_taken: false,
         }
     }
 
     /// A new foreground process, which draws. `Busy` while there is one.
     /// Buttons reach it once its first frame is on the panel.
-    pub fn start(&mut self, id: ProcessId, now: Micros) -> Result<(), Error> {
+    pub fn start(&mut self, id: ProcessId) -> Result<(), Error> {
         if self.fg.is_some() {
             return Err(Error::Busy);
         }
@@ -212,7 +216,6 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             sent: false,
             pause_asked: false,
         });
-        self.seen.set(Seen::Other, now);
         Ok(())
     }
 
@@ -232,19 +235,20 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
     /// The process has ended, at any time. Returns its frame if it was lent,
     /// which is not read again. The panel keeps the last picture, unless a page
     /// was up that nothing replaces.
-    pub fn end(&mut self, id: ProcessId, now: Micros) -> Option<Frame<'m>> {
+    pub fn end(&mut self, id: ProcessId) -> Option<Frame<'m>> {
         let fg = self.fg.take_if(|fg| fg.id == id)?;
         self.withdraw(Rank::NotResponding);
         self.router.end_app();
-        if self.seen.now == Seen::App {
-            self.seen.set(Seen::Other, now);
-        }
         fg.frame
     }
 
     /// Puts a page up, or lets it wait for a more urgent one. Gives it back if
-    /// one of its rank is there.
+    /// one of its rank is there, or if it is "not responding" and there is no
+    /// process that could respond.
     pub fn show_page(&mut self, page: P) -> Result<(), P> {
+        if page.rank() == Rank::NotResponding && self.fg.is_none() {
+            return Err(page);
+        }
         let Some(slot) = self.pages.get_mut(page.rank() as usize) else {
             return Err(page);
         };
@@ -270,21 +274,28 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
     /// Who gets a button event. It goes by what was on the panel at its time.
     pub fn button(&mut self, event: ButtonEvent) -> Option<Input> {
         let seen = self.seen.at(event.at);
-        let focus = if seen == Seen::App && self.fg.is_some() {
-            Focus::App
-        } else {
-            Focus::System
+        let focus = match (&self.fg, seen) {
+            (Some(fg), Seen::App(id)) if fg.id == id => Focus::App,
+            _ => Focus::System,
         };
         match self.router.route(event, focus)? {
             Routed::App(button, action) => Some(Input::App(button, action)),
             Routed::System(button, action) => {
-                if action == Action::Press
-                    && let Seen::Page(serial) = seen
-                    && let Some(answer) = self.answer(serial, button)
-                {
-                    return Some(Input::Answer(answer));
+                let answer = match seen {
+                    Seen::Page(serial) if action == Action::Press => self.answer(serial, button),
+                    _ => None,
+                };
+                if button == Button::Home {
+                    if action == Action::Press {
+                        self.home_taken = answer.is_some();
+                    } else if self.home_taken {
+                        return None;
+                    }
                 }
-                (button == Button::Home).then_some(Input::Home(action))
+                match answer {
+                    Some(answer) => Some(Input::Answer(answer)),
+                    None => (button == Button::Home).then_some(Input::Home(action)),
+                }
             }
         }
     }
@@ -481,13 +492,13 @@ impl<P: Page, N: Notice> Job<'_, '_, P, N> {
             What::Frame { notice } => {
                 if let Some(fg) = &mut ui.fg {
                     fg.sent = true;
+                    ui.seen.set(Seen::App(fg.id), now);
                     if let (Some(saved), Some(frame)) = (&mut ui.saved, &fg.frame) {
                         frame.copy_top(saved);
                     }
                 }
                 ui.panel = Panel::App;
                 ui.top = notice;
-                ui.seen.set(Seen::App, now);
                 if let Some(serial) = notice {
                     ui.notices.shown(serial, now);
                 }

@@ -33,25 +33,25 @@ A frame must lie in SRAM. `Panel::send` does not yield while it fills from PSRAM
 
 ## Pages
 
-There is one page of each rank at most, and the most urgent one is shown: a restart after a fault, then an error, then "not responding". A second one of a rank is refused. The others wait. "Not responding" goes away with its process.
+There is one page of each rank at most, and the most urgent one is shown: a restart after a fault, then an error, then "not responding". A second one of a rank is refused. The others wait. "Not responding" goes away with its process and is refused without one.
 
 `Stop` leaves the page up until the supervisor calls `end`. The other answers close it at once. HOME closes a page if the page gives it an answer.
 
 ## Notices
 
 - They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 10 seconds of its last accepted one.
-- The oldest goes first. It stays 5 seconds from when it is on the panel.
+- The oldest goes first and stays 5 seconds from when it is on the panel. One that was never on the panel is still dropped 60 seconds after it was accepted.
 - While a page is up they wait. One that is up then is hidden and its time goes on. One that waits for 60 seconds is dropped.
 
 ## Buttons
 
 A press belongs to the picture that the wearer saw.
 
-- The app gets buttons once its own frame is on the panel. A process that never presents gets none.
+- The app gets buttons once its own frame is on the panel. A process that never presents gets none, so an app that waits for a button before its first `present` waits for ever. The author guide must say it.
 - A page gets them with its last strip. Until then the wearer has not seen it, and a press was meant for the app.
 - The app gets them again when its frame has been sent again.
-- An event is routed by its own time, so one that is handled late still goes to what was up then.
-- A notice leaves the buttons to the app. HOME never reaches an app. A release goes to whoever got the press.
+- An event is routed by its own time, so one that is handled late still goes to what was up then. A press from the time of an earlier process reaches no app: each frame on the panel is known by its process id, and a slot comes back to a generation only after 4 billion.
+- A notice leaves the buttons to the app. HOME never reaches an app. A release goes to whoever got the press. Where a page took a press of HOME, its release goes nowhere.
 
 ## For later tasks
 
@@ -60,5 +60,9 @@ A press belongs to the picture that the wearer saw.
 | RS31, the supervisor | `start`, `lend` (at `present` and after a pause), `end` at any time, `show_page`, `withdraw`, `button`, `notify`. It carries out `Order::Pause` within 100 ms and `Order::Resume`, and it ends the process after `Answer::Stop` |
 | RS33, the modules | Nothing directly. `present` and `zeniba.notify` reach the compositor through the supervisor and the display task |
 | RS80, the executors | `next`, `deadline` and `Job`, on core 0, from the one task that owns the panel |
+
+The supervisor clears the frame before a new process gets it. A page over a process that never presented takes that frame and shows it when it closes.
+
+RS33, in the author guide: an app gets no button before its first `present`.
 
 Repeats of held buttons are not routed yet. They need `Router::repeat` of the router that the compositor holds.

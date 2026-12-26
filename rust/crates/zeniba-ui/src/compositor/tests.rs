@@ -1,6 +1,7 @@
 extern crate std;
 
 use std::boxed::Box;
+use std::vec::Vec;
 
 use zeniba_core::{Generations, Slot};
 use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, LOW_HEIGHT, LOW_WIDTH, Low, Row};
@@ -160,7 +161,7 @@ fn a_notice_over_an_app_that_draws_is_one_strip_and_goes_again() {
         let mut screen = Screen::new();
         let mut ui = Ui::new(&mut strip, Some(&mut saved));
         let id = id();
-        ui.start(id, AT).unwrap();
+        ui.start(id).unwrap();
         let frame = if low {
             paint_low(&mut small, 1);
             Frame::Low(&mut small)
@@ -196,7 +197,7 @@ fn a_frame_under_a_notice_and_a_page() {
     let mut screen = Screen::new();
     let mut ui = Ui::new(&mut strip, None);
     let id = id();
-    ui.start(id, AT).unwrap();
+    ui.start(id).unwrap();
     paint_high(&mut high, 1);
     ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
     assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
@@ -231,7 +232,7 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     let mut screen = Screen::new();
     let mut ui = Ui::new(&mut strip, None);
     let id = id();
-    ui.start(id, AT).unwrap();
+    ui.start(id).unwrap();
     assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
     // Nothing of this process is on the panel yet.
     assert_eq!(ui.button(press(Button::B, AT)), None);
@@ -265,6 +266,8 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
         ui.button(press(Button::Home, up)),
         Some(Input::Answer(Answer::Close))
     );
+    // The page took the press, so the release is nobody's.
+    assert_eq!(ui.button(release(Button::Home, up)), None);
     // The page is answered and its pixels are still there: nobody's.
     assert_eq!(ui.button(press(Button::C, up)), None);
     send(&mut ui, &mut screen, up);
@@ -281,8 +284,8 @@ fn pages_by_rank_and_the_end_of_a_process() {
     let mut screen = Screen::new();
     let mut ui = Ui::new(&mut strip, None);
     let id = id();
-    ui.start(id, AT).unwrap();
-    assert!(ui.start(id, AT).is_err());
+    ui.start(id).unwrap();
+    assert!(ui.start(id).is_err());
     assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
     assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
     assert!(ui.show_page(page(Rank::NotResponding)).is_err());
@@ -301,8 +304,8 @@ fn pages_by_rank_and_the_end_of_a_process() {
     assert_eq!(screen.row(0), 0x9002);
     // The process ends in the middle of its page: the screen goes blank, and
     // the frame comes back.
-    assert!(ui.end(id, AT).is_some());
-    assert!(ui.end(id, AT).is_none());
+    assert!(ui.end(id).is_some());
+    assert!(ui.end(id).is_none());
     for n in 0..usize::from(STRIPS) {
         assert_eq!(send(&mut ui, &mut screen, AT), (n * STRIP, STRIP));
     }
@@ -313,8 +316,14 @@ fn pages_by_rank_and_the_end_of_a_process() {
 #[test]
 fn stop_keeps_the_page_until_the_end() {
     let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
     let mut screen = Screen::new();
     let mut ui = Ui::new(&mut strip, None);
+    // No process, so none that could respond.
+    assert!(ui.show_page(page(Rank::NotResponding)).is_err());
+    let id = id();
+    ui.start(id).unwrap();
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
     assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
     for _ in 0..STRIPS {
         send(&mut ui, &mut screen, AT);
@@ -326,8 +335,95 @@ fn stop_keeps_the_page_until_the_end() {
         );
     }
     assert!(ui.next(AT).is_none());
-    ui.withdraw(Rank::NotResponding);
+    assert!(ui.end(id).is_some());
     assert_eq!(send(&mut ui, &mut screen, AT), (0, STRIP));
+}
+
+#[test]
+fn a_process_that_starts_under_a_page_leaves_it_answerable() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    assert!(ui.show_page(page(Rank::Fault)).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    let id = id();
+    ui.start(id).unwrap();
+    assert!(matches!(ui.next(AT), Some(Order::Pause(_))));
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.next(AT).is_none());
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::Answer(Answer::Close))
+    );
+    assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
+    // HOME without a page is the system's, press and release.
+    assert_eq!(
+        ui.button(press(Button::Home, AT)),
+        Some(Input::Home(Action::Press))
+    );
+    assert_eq!(
+        ui.button(release(Button::Home, AT)),
+        Some(Input::Home(Action::Release))
+    );
+}
+
+#[test]
+fn a_late_press_does_not_reach_the_next_process() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let mut ids = Generations::new();
+    let first = ids.issue(Slot::Foreground);
+    let second = ids.issue(Slot::Foreground);
+    ui.start(first).unwrap();
+    assert!(ui.lend(first, Frame::High(&mut high)).is_ok());
+    send(&mut ui, &mut screen, AT);
+    let frame = ui.end(first).unwrap();
+    ui.start(second).unwrap();
+    // Pressed while the first process's picture was up.
+    let then = Micros(AT.0 + 1);
+    assert_eq!(ui.button(press(Button::A, then)), None);
+    assert_eq!(ui.button(release(Button::A, then)), None);
+    assert!(ui.lend(second, frame).is_ok());
+    let later = Micros(AT.0 + 2);
+    send(&mut ui, &mut screen, later);
+    assert_eq!(ui.button(press(Button::A, then)), None);
+    assert_eq!(ui.button(release(Button::A, then)), None);
+    assert_eq!(
+        ui.button(press(Button::A, later)),
+        Some(Input::App(AppButton::A, Action::Press))
+    );
+}
+
+#[test]
+fn a_notice_that_never_got_on_the_panel_still_ages() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
+    // Chosen, and not sent before a page comes.
+    assert!(matches!(ui.next(AT), Some(Order::Send(_))));
+    assert!(ui.show_page(page(Rank::Fault)).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    let late = Micros(AT.0 + WAIT_US);
+    assert_eq!(ui.deadline(), Some(late));
+    assert!(ui.next(late).is_none());
+    assert_eq!(ui.deadline(), None);
+    ui.button(press(Button::A, late));
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, late);
+    }
+    assert!(ui.next(late).is_none());
+    assert!(screen.all(0..HEIGHT, 0));
 }
 
 #[test]
@@ -338,11 +434,11 @@ fn an_ended_app_leaves_its_picture() {
     let mut screen = Screen::new();
     let mut ui = Ui::new(&mut strip, Some(&mut saved));
     let id = id();
-    ui.start(id, AT).unwrap();
+    ui.start(id).unwrap();
     paint_high(&mut high, 1);
     assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
     send(&mut ui, &mut screen, AT);
-    assert!(ui.end(id, AT).is_some());
+    assert!(ui.end(id).is_some());
     assert!(ui.next(AT).is_none());
     assert_eq!(ui.button(press(Button::A, AT)), None);
     ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
@@ -415,6 +511,19 @@ impl Random {
     }
 }
 
+/// Whose pixels a strip of the panel holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// Nothing was sent there yet.
+    Unsent,
+    /// A frame: its number and whether it is in the low resolution.
+    App((u16, bool)),
+    /// A page, by its colour, which no other page has.
+    Page(u16),
+    Blank,
+    Notice(u16),
+}
+
 /// The model of the other side: the process, its memory and the panel.
 struct World<'m> {
     screen: Screen,
@@ -428,10 +537,11 @@ struct World<'m> {
     frames: u16,
     /// The frame that was lent last.
     lent: (u16, bool),
-    /// The frame that the panel took last.
-    on_panel: Option<(u16, bool)>,
-    /// A whole page or blank screen is on the panel.
-    page_whole: bool,
+    strips: [Part; STRIPS as usize],
+    /// The page that is whole on the panel: its serial number and colour.
+    up: Option<(u32, u16)>,
+    /// From when on the panel showed which process's frame, or none.
+    shown: Vec<(Micros, Option<ProcessId>)>,
     /// The process has had a frame on the panel.
     seen: bool,
 }
@@ -484,38 +594,88 @@ impl<'m> World<'m> {
                 self.put_back(frame);
             }
             Some(Order::Send(job)) => {
+                let notice = job.ui.notices.current().map(|current| current.notice.0);
+                match job.what {
+                    What::Frame { notice: over } => {
+                        assert_eq!(over.is_some(), notice.is_some());
+                        self.strips = [Part::App(self.lent); STRIPS as usize];
+                        if let Some(colour) = notice {
+                            self.strips[0] = Part::Notice(colour);
+                        }
+                        self.up = None;
+                        self.shown.push((self.now, self.process));
+                        self.seen = true;
+                    }
+                    What::Top { notice: over, .. } => {
+                        self.strips[0] = match (over, notice, self.strips[1]) {
+                            (Some(_), Some(colour), _) => Part::Notice(colour),
+                            (None, _, Part::App(frame)) => Part::App(frame),
+                            (None, _, _) => Part::Blank,
+                            _ => panic!("a notice that is not the current one"),
+                        };
+                    }
+                    What::Strip { surface, n } => {
+                        let part = match surface {
+                            Surface::Blank => Part::Blank,
+                            Surface::Page(serial) => {
+                                let held = job.ui.pages.iter().flatten();
+                                let page = held.into_iter().find(|held| held.1 == serial);
+                                Part::Page(page.unwrap().0.colour)
+                            }
+                        };
+                        self.strips[usize::from(n)] = part;
+                        if n == 0 {
+                            self.up = None;
+                        }
+                        if n + 1 == STRIPS {
+                            assert_eq!(self.strips, [part; STRIPS as usize]);
+                            if let (Surface::Page(serial), Part::Page(colour)) = (surface, part) {
+                                self.up = Some((serial, colour));
+                            }
+                            self.shown.push((self.now, None));
+                        }
+                    }
+                }
                 let picture = job.picture().unwrap();
-                let (top, rows) = (picture.top(), picture.rows());
                 self.screen.take(&picture);
                 job.done(self.now);
-                self.check(top, rows);
+                self.check(ui);
             }
         }
         true
     }
 
-    fn check(&mut self, top: usize, rows: usize) {
-        if rows == HEIGHT {
-            self.on_panel = Some(self.lent);
-            self.page_whole = false;
-            self.seen = true;
-        }
-        for y in 0..HEIGHT {
-            // No row is part app and part system, and an app's pixel is one of
-            // the last frame that was sent whole.
-            let colour = self.screen.row(y);
-            if colour != 0 && colour < 0x8000 {
-                let frame = self.on_panel.unwrap();
-                assert_eq!(colour, shown_row(frame, y), "row {y}");
+    /// The panel holds what the model says, and a page that is up is whole.
+    fn check(&self, ui: &Ui<'m>) {
+        for (k, &part) in self.strips.iter().enumerate() {
+            for y in k * STRIP..(k + 1) * STRIP {
+                let colour = match part {
+                    Part::Unsent => 0xffff,
+                    Part::App(frame) => shown_row(frame, y),
+                    Part::Page(colour) | Part::Notice(colour) => colour,
+                    Part::Blank => 0,
+                };
+                assert_eq!(self.screen.row(y), colour, "row {y} of {part:?}");
             }
         }
-        if rows == STRIP && top == HEIGHT - STRIP {
-            // The last strip of a page or of the blank screen.
-            self.page_whole = true;
-            assert!((0..HEIGHT).all(|y| {
-                let colour = self.screen.row(y);
-                colour == 0 || colour >= 0x8000
-            }));
+        if let Some((serial, colour)) = self.up
+            && ui.pages.iter().flatten().any(|held| held.1 == serial)
+        {
+            assert_eq!(self.strips, [Part::Page(colour); STRIPS as usize]);
+        }
+    }
+
+    /// The process whose frame was on the panel at `at`.
+    fn shown_at(&self, at: Micros) -> Option<ProcessId> {
+        let before = self.shown.iter().rev().find(|&&(since, _)| since <= at);
+        before.and_then(|&(_, process)| process)
+    }
+
+    /// A button event at `at`, which may lie back.
+    fn button(&self, ui: &mut Ui<'m>, event: ButtonEvent) {
+        if let Some(Input::App(_, Action::Press)) = ui.button(event) {
+            assert!(self.process.is_some());
+            assert_eq!(self.shown_at(event.at), self.process);
         }
     }
 }
@@ -538,12 +698,14 @@ fn any_order_of_events() {
             pause_asked: false,
             frames: 0,
             lent: (0, false),
-            on_panel: None,
-            page_whole: false,
+            strips: [Part::Unsent; STRIPS as usize],
+            up: None,
+            shown: Vec::new(),
             seen: false,
         };
         let saved = (seed % 4 != 0).then_some(&mut *saved);
         let mut ui = Ui::new(&mut strip, saved);
+        let mut pages = 0;
         for _ in 0..600 {
             world.now.0 += random.below(100_000);
             let ranks = [Rank::Fault, Rank::Error, Rank::NotResponding];
@@ -552,14 +714,14 @@ fn any_order_of_events() {
                 0 => {
                     if world.process.is_none() {
                         let id = world.ids.issue(Slot::Foreground);
-                        ui.start(id, world.now).unwrap();
+                        ui.start(id).unwrap();
                         world.process = Some(id);
                         world.seen = false;
                     }
                 }
                 1 => {
                     if let Some(id) = world.process.take() {
-                        if let Some(frame) = ui.end(id, world.now) {
+                        if let Some(frame) = ui.end(id) {
                             world.put_back(frame);
                         }
                         world.pause_asked = false;
@@ -567,7 +729,11 @@ fn any_order_of_events() {
                 }
                 2 => world.lend(&mut ui, &mut random),
                 3 => {
-                    let _ = ui.show_page(page(rank));
+                    pages += 1;
+                    let _ = ui.show_page(TestPage {
+                        rank,
+                        colour: 0x9000 + pages,
+                    });
                 }
                 4 => ui.withdraw(rank),
                 5 => {
@@ -578,14 +744,15 @@ fn any_order_of_events() {
                 }
                 6 => {
                     let button = Button::ALL[random.below(6) as usize];
+                    // Half of the events are handled late, up to two seconds.
+                    let late = random.below(2) * random.below(2_000_000);
+                    let at = Micros(world.now.0.saturating_sub(late));
                     let event = if random.below(2) == 0 {
-                        press(button, world.now)
+                        press(button, at)
                     } else {
-                        release(button, world.now)
+                        release(button, at)
                     };
-                    if let Some(Input::App(_, Action::Press)) = ui.button(event) {
-                        assert!(world.process.is_some() && world.seen && !world.page_whole);
-                    }
+                    world.button(&mut ui, event);
                 }
                 7 => world.now.0 += SHOW_US,
                 _ => {
@@ -593,11 +760,8 @@ fn any_order_of_events() {
                 }
             }
         }
-        // Everything is answered and has its time: every wait ends, and the
-        // panel shows the app's frame and nothing else.
-        for rank in [Rank::Fault, Rank::Error, Rank::NotResponding] {
-            ui.withdraw(rank);
-        }
+        // The wearer answers what is up, and everything has its time: every wait
+        // ends, and the panel shows the app's frame and nothing else.
         for _ in 0..16 {
             let mut steps = 0;
             while world.step(&mut ui) {
@@ -606,9 +770,13 @@ fn any_order_of_events() {
             }
             if world.pause_asked {
                 world.lend(&mut ui, &mut random);
+            } else {
+                world.button(&mut ui, press(Button::A, world.now));
+                world.button(&mut ui, release(Button::A, world.now));
             }
             world.now.0 += WAIT_US;
         }
+        assert!(ui.pages.iter().all(Option::is_none), "a page has no answer");
         assert!(!world.pause_asked);
         assert!(
             world.high.is_some() && world.low.is_some(),
@@ -616,11 +784,7 @@ fn any_order_of_events() {
         );
         assert_eq!(ui.deadline(), None);
         if world.process.is_some() && world.seen && seed % 4 != 0 {
-            let frame = world.on_panel.unwrap();
-            assert_eq!(frame, world.lent);
-            for y in 0..HEIGHT {
-                assert_eq!(world.screen.row(y), shown_row(frame, y));
-            }
+            assert_eq!(world.strips, [Part::App(world.lent); STRIPS as usize]);
         }
     }
 }

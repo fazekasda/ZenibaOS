@@ -39,7 +39,16 @@ struct Waiting<N> {
 pub(crate) struct Current<N> {
     pub notice: N,
     pub serial: u64,
+    /// The end of its wait, which holds until it is on the panel.
+    deadline: Micros,
     until: Option<Micros>,
+}
+
+impl<N> Current<N> {
+    /// When it is dropped.
+    fn end(&self) -> Micros {
+        self.until.unwrap_or(self.deadline)
+    }
 }
 
 pub(crate) struct Notices<N> {
@@ -104,11 +113,7 @@ impl<N> Notices<N> {
     /// Drops what has had its time. Without a page, the oldest one that waits
     /// goes up if none is.
     pub(crate) fn tick(&mut self, now: Micros, page_up: bool) {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|c| c.until.is_some_and(|until| until <= now))
-        {
+        if self.current.as_ref().is_some_and(|c| c.end() <= now) {
             self.current = None;
         }
         for held in &mut self.waiting {
@@ -127,6 +132,7 @@ impl<N> Notices<N> {
         self.current = oldest.and_then(Option::take).map(|held| Current {
             notice: held.notice,
             serial: held.serial,
+            deadline: held.deadline,
             until: None,
         });
     }
@@ -147,8 +153,8 @@ impl<N> Notices<N> {
 
     /// When [`Notices::tick`] has something to do next.
     pub(crate) fn deadline(&self) -> Option<Micros> {
-        let shown = self.current.as_ref().and_then(|c| c.until);
+        let current = self.current.as_ref().map(Current::end);
         let waiting = self.waiting.iter().flatten().map(|held| held.deadline);
-        waiting.chain(shown).min()
+        waiting.chain(current).min()
     }
 }
