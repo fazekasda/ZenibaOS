@@ -5,6 +5,7 @@
 // the SET05 scripted driver. Each case prints "ok   <case>" or
 // "FAIL <case>: ..." and the run stops at the first failure, so run.sh can
 // name the case that catches each mutant. Synthetic SSIDs only.
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,14 @@ static const zn_scan_station_port_t port = {NULL, port_read, port_set, port_noti
 
 static const char *current;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s: line %d: %s\n", current, __LINE__, #c); exit(1); } } while (0)
+
+// A call through a null table: name the case, so run.sh can tell who caught it.
+static void on_segv(int sig) {
+    (void)sig;
+    printf("FAIL %s: segmentation fault\n", current);
+    fflush(stdout);
+    _Exit(1);
+}
 
 static uint32_t now;
 
@@ -313,7 +322,40 @@ static void case_failures_reclaimed(void) {
     printf("ok   %s\n", current);
 }
 
+// Runs first: nothing has called zn_scansvc_init() yet, as after a hardware
+// reset. fresh() cannot bring this state back.
+static void case_before_init(void) {
+    current = "calls before init";
+    drv_reset();
+    now = 1000;
+    zn_scansvc_reset(now);
+    CHECK(zn_scansvc_stats().resets == 0);
+    uint32_t r = 77, t = 77;
+    int32_t e = 77;
+    CHECK(zn_scansvc_request(0, now, &r, &e) == ZN_SCANSVC_BUSY && r == 0 && e == 0);
+    CHECK(zn_scansvc_stats().requests == 1 && zn_scansvc_stats().refused == 1);
+    zn_scansvc_step(now);
+    e = 77;
+    CHECK(zn_scansvc_state(1, &t, &e) == ZN_SCANSVC_STALE && t == 0 && e == 0);
+    zn_scansvc_cancel(1, now);
+    zn_scansvc_reset(now);
+    CHECK(drv_st.driver_calls == 0 && !drv_st.active && ups == 0 && downs == 0);
+    // The service starts: the same caller asks again and gets its networks.
+    zr_scan_reinit();
+    zn_scansvc_init(&rules, &port);
+    r = ask();
+    CHECK(ups == 1 && drv_st.driver_calls == 1);
+    drv_heard(1, "net-a", -40, 4, 6);
+    finish();
+    CHECK(st(r, &t) == ZN_SCANSVC_DONE && zn_scan_count(t) == 1);
+    zn_scansvc_cancel(r, now);
+    CHECK(lock_violations == 0 && stub_lock_depth == 0);
+    printf("ok   %s\n", current);
+}
+
 int main(void) {
+    signal(SIGSEGV, on_segv);
+    case_before_init();
     case_activate();
     case_active_kept();
     case_join_meanwhile();

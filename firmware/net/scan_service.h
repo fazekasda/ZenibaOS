@@ -34,7 +34,8 @@
 #include <stdint.h>
 
 // Reasons. Refusals of a request, and why a reader ended without rows.
-#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs or the table drains
+#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs, the table drains or
+                                  // zn_scansvc_init() has not run yet
 #define ZN_SCANSVC_JOINING     2  // the station is joining
 #define ZN_SCANSVC_AP          3  // the access point is up
 #define ZN_SCANSVC_FULL        4  // every reader slot is taken
@@ -106,6 +107,8 @@ typedef struct {
     uint32_t ends, notifies, cancels, resets;
 } zn_scansvc_stats_t;
 
+// Until the first init every other call is safe: a request is refused as BUSY,
+// a state is STALE, and step, cancel and reset do nothing.
 void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port);
 // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or
 // UNSUPPORTED. A start that fails after acceptance still returns 0; the

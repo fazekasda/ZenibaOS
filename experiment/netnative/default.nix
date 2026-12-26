@@ -878,6 +878,13 @@ CMAKE
     mkdir -p "$out"
     cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
     chmod -R u+w "$out"
+    # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the fix for
+    # a scan or a soft reset before the network service has started, so that it
+    # stays the image that was tested for 40C3. An app that scans in start() at
+    # boot stops the badge here (docs/wifi-scan.md). After 40C3, delete this
+    # block and the patch, and record the new digest of the CTF image.
+    patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$out" < ${./patches/scan-before-service.patch}
+    ! grep -q 'ready()' "$out/net/scan_service.c"
     cp ${./ctf/znet_http_lwip.c} "$out/runtime/znet_http_lwip.c"
     cp ${./ctf/znet_http_lwip.h} "$out/runtime/znet_http_lwip.h"
     for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
@@ -2751,8 +2758,8 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 11 cases, 2 builds, the V1
-  # differential, the Arm compile and 12 mutants.
+  # Needs no image and no unix port. 12 cases, 2 builds, the V1
+  # differential, the Arm compile and 18 mutants.
   scanServiceTests =
     pkgs.runCommandCC "check-netnative-scan-service-tests"
       {
@@ -2780,14 +2787,14 @@ PYDUP
           "$TMPDIR/scan_service" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 29
+        test "$(grep -c '^ok   ' test-log)" -eq 36
         grep -qx 'scan service host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         test "$(grep -c '^note differential seed [0-9]: 250 scripts, 15000 events, 0 differences' test-log)" -eq 8
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
         grep -q '^ok   arm references: ' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
         grep -qx 'scan service harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -3563,7 +3570,7 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
-      grep -qx 'service host workflow: ok (71 checks)' test-log
+      grep -qx 'service host workflow: ok (76 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
       grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
       test "$(grep -c 'hung at step' test-log)" -eq 1

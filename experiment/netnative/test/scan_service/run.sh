@@ -92,6 +92,12 @@ fi
 # Each mutant: file (svc or rules), the first case that must catch it, the
 # text and its replacement.
 mutants=(
+  "svc|calls before init|void zn_scansvc_reset(uint32_t now_ms) {\\n    if (!ready()) {|void zn_scansvc_reset(uint32_t now_ms) {\\n    if (0) {"
+  "svc|calls before init|    if (!ready()) {\\n        stats.refused++;|    if (0) {\\n        stats.refused++;"
+  "svc|calls before init|        return ZN_SCANSVC_BUSY;|        return 0;"
+  "svc|calls before init|void zn_scansvc_step(uint32_t now_ms) {\\n    if (!ready()) {|void zn_scansvc_step(uint32_t now_ms) {\\n    if (0) {"
+  "svc|calls before init|    if (!ready()) {\\n        return ZN_SCANSVC_STALE;|    if (0) {\\n        return ZN_SCANSVC_STALE;"
+  "svc|calls before init|void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {\\n    if (!ready()) {|void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {\\n    if (0) {"
   "svc|reset ends readers and restores|        zn_scan_reset(now_ms);\\n|\\n"
   "svc|activate and restore|        (void)P->set_active(P->ctx, 0);|"
   "svc|activate and restore|        P->notify(P->ctx, fx->notify\\[i\\]);|"

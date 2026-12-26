@@ -1,0 +1,97 @@
+ZenibaOS: a scan or a soft reset before the network service has started.
+
+This change is in firmware/net. The CTF image takes it back out with patch -R
+until 40C3 is over (ctfRuntime in default.nix). No other image uses this file.
+
+--- a/net/scan_service.c
++++ b/net/scan_service.c
+@@ -3,6 +3,7 @@
+ // Scan binding (N26). See scan_service.h.
+ #include "scan_service.h"
+
++#include <stdbool.h>
+ #include <string.h>
+
+ #include "scan.h"
+@@ -17,6 +18,12 @@ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t
+     memset(&stats, 0, sizeof stats);
+ }
+
++// False from a hardware reset until the network service first starts. An app
++// can ask for a scan before that, and a soft reset can come before it.
++static bool ready(void) {
++    return R != NULL && P != NULL;
++}
++
+ static zn_scan_station_t station(void) {
+     zn_scan_station_t st;
+     memset(&st, 0, sizeof st);
+@@ -51,6 +58,10 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
+         stats.refused++;
+         return ZN_SCANSVC_UNSUPPORTED;
+     }
++    if (!ready()) {
++        stats.refused++;
++        return ZN_SCANSVC_BUSY;
++    }
+     zn_scan_station_t st = station();
+     uint32_t r = 0;
+     int32_t rc = R->request(R->ctx, 0, &st, zn_scan_active(now_ms), &r);
+@@ -91,6 +102,9 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
+ }
+
+ void zn_scansvc_step(uint32_t now_ms) {
++    if (!ready()) {
++        return;
++    }
+     uint32_t t = R->running(R->ctx);
+     if (t == 0) {
+         return;
+@@ -110,10 +124,16 @@ void zn_scansvc_step(uint32_t now_ms) {
+ int32_t zn_scansvc_state(uint32_t reader, uint32_t *table, int32_t *err) {
+     *table = 0;
+     *err = 0;
++    if (!ready()) {
++        return ZN_SCANSVC_STALE;
++    }
+     return R->state(R->ctx, reader, table, err);
+ }
+
+ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
++    if (!ready()) {
++        return;
++    }
+     zn_scan_station_t st = station();
+     zn_scan_effects_t fx;
+     memset(&fx, 0, sizeof fx);
+@@ -122,6 +142,9 @@ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
+ }
+
+ void zn_scansvc_reset(uint32_t now_ms) {
++    if (!ready()) {
++        return;
++    }
+     zn_scan_station_t st = station();
+     zn_scan_effects_t fx;
+     memset(&fx, 0, sizeof fx);
+--- a/net/scan_service.h
++++ b/net/scan_service.h
+@@ -34,7 +34,8 @@
+ #include <stdint.h>
+
+ // Reasons. Refusals of a request, and why a reader ended without rows.
+-#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs or the table drains
++#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs, the table drains or
++                                  // zn_scansvc_init() has not run yet
+ #define ZN_SCANSVC_JOINING     2  // the station is joining
+ #define ZN_SCANSVC_AP          3  // the access point is up
+ #define ZN_SCANSVC_FULL        4  // every reader slot is taken
+@@ -106,6 +107,8 @@ typedef struct {
+     uint32_t ends, notifies, cancels, resets;
+ } zn_scansvc_stats_t;
+
++// Until the first init every other call is safe: a request is refused as BUSY,
++// a state is STALE, and step, cancel and reset do nothing.
+ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port);
+ // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or
+ // UNSUPPORTED. A start that fails after acceptance still returns 0; the
