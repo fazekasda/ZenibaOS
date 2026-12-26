@@ -7,6 +7,7 @@
 
 mod builtins;
 pub mod code;
+pub mod compile;
 pub mod dict;
 mod error;
 pub mod exception;
