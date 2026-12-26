@@ -217,6 +217,10 @@ impl Spec {
     }
 
     /// Refuses what text cannot have: the `=` alignment and number types.
+    ///
+    /// The `0` flag of `%` sets that alignment. MicroPython accepts `'%05s'`
+    /// and pads with spaces, so the caller resets `after_sign` and `fill` for
+    /// text first.
     pub fn check_text(&self) -> Result<(), FormatError> {
         if self.after_sign {
             return Err(FormatError::EqualsInString);

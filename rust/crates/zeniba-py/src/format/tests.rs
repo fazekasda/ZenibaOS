@@ -10,7 +10,7 @@ use std::vec::Vec;
 use super::*;
 use crate::heap::{Heap, Kind};
 use crate::int::{self, Begun};
-use crate::string::new_str;
+use crate::string::{new_bytes, new_str};
 use crate::{Fault, Value};
 
 const WORDS: usize = 1 << 14;
@@ -100,6 +100,10 @@ fn precision_and_ties() {
     float(0.012, ".12f", "0.012000000100");
     float(0.1, ".15f", "0.100000001000000");
     float(0.1, ".9g", "0.100000001");
+    // The 0 before the point is not one of the 9 digits.
+    float(0.001, ".12f", "0.001000000050");
+    float(0.0001, ".15f", "0.000099999997500");
+    float(1e-10, ".20f", "0.00000000010000000100");
     // 1e-5 is a little below 10^-5.
     float(1e-5, ".5f", "0.00001");
     float(1e-5, "g", "1e-05");
@@ -229,6 +233,15 @@ fn text_in_a_field_and_a_copy_in_steps() {
     let text = &heap.bytes(out).unwrap()[1..201];
     assert_eq!(text, read(&heap, &field).as_bytes());
     assert_eq!(&text[97..103], b"-abc--");
+}
+
+#[test]
+fn bytes_in_a_field() {
+    let mut words = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let value = new_bytes(&mut heap, b"abc").unwrap();
+    let spec = Spec::parse(b">5", false).unwrap();
+    assert_eq!(read(&heap, &text_field(value, 3, &spec)), "  abc");
 }
 
 #[test]

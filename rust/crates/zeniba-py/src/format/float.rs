@@ -140,9 +140,10 @@ pub(super) fn format(x: f32, format: u8, digits: Digits, sign: u8) -> Short {
         wanted += 1;
     }
     // The zeros that a fraction of `f` has in front of its first digit are not
-    // among the significant ones. MicroPython counts some of them.
+    // among the significant ones. MicroPython counts some of them. With
+    // `leading`, the 0 before the point is not among the digits made here.
     let zeros = if fixed && exponent < 0 {
-        (-exponent - leading).clamp(0, MAX_DIGITS)
+        (-exponent - leading - i64::from(leading > 0)).clamp(0, MAX_DIGITS)
     } else {
         0
     };

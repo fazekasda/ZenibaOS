@@ -9,7 +9,7 @@
 use super::float::{self, Digits};
 use super::{Align, Short, Sign, Spec};
 use crate::heap::Heap;
-use crate::string::str_bytes;
+use crate::string::{Text, str_bytes, text};
 use crate::{Fault, Value};
 
 /// Bytes that are copied through the stack at a time.
@@ -178,7 +178,10 @@ impl Field {
                     target.copy_from_slice(bytes.get(skip..skip + count).ok_or(Fault::Corrupt)?);
                 }
                 Part::Text(value, _) => {
-                    let bytes = str_bytes(heap, value)?;
+                    let (Some(Text::Str(bytes)) | Some(Text::Bytes(bytes))) = text(heap, value)?
+                    else {
+                        return Err(Fault::Corrupt);
+                    };
                     target.copy_from_slice(bytes.get(skip..skip + count).ok_or(Fault::Corrupt)?);
                 }
             }
