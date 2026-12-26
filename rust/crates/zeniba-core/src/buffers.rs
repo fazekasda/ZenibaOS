@@ -124,12 +124,15 @@ impl Buffers {
     ) -> Result<(), Error> {
         self.processes.close(process)?;
         // Each turn removes one handle, so this ends.
-        while let Some((key, buffer)) = self
-            .holds
-            .iter()
-            .find(|(_, hold)| hold.ends_with(process))
-            .map(|(key, hold)| (key, hold.buffer))
-        {
+        loop {
+            let next = self
+                .holds
+                .iter()
+                .find(|(_, hold)| hold.ends_with(process))
+                .map(|(key, hold)| (key, hold.buffer));
+            let Some((key, buffer)) = next else {
+                break;
+            };
             self.drop_hold(pool, key, buffer);
         }
         Ok(())
