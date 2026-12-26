@@ -86,8 +86,8 @@ pub(crate) enum Part {
 /// How far a [`Part`] has been written.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Cursor {
-    offset: u32,
-    quote: u8,
+    pub(crate) offset: u32,
+    pub(crate) quote: u8,
 }
 
 /// Where the text of an exception comes from.
@@ -458,6 +458,22 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
             b"'",
         ),
         Error::ExtraPositional => one(b"extra positional arguments given"),
+        Error::StringIndex(given) => {
+            around(b"string indices must be integers, not ", Text(given), b"")
+        }
+        Error::StringIndexRange => one(b"string index out of range"),
+        Error::SliceStep => one(b"only slices with step=1 (aka None) are supported"),
+        Error::SliceStepZero => one(b"slice step can't be zero"),
+        Error::UnknownEncoding(name) => around(b"unknown encoding: ", Text(name), b""),
+        Error::NoEncoding => one(b"string argument without an encoding"),
+        Error::WrongArguments => one(b"wrong number of arguments"),
+        Error::ByteRange => one(b"bytes value out of range"),
+        Error::CharRange => one(b"char not in range(0x110000)"),
+        Error::OrdLength(n) => around(
+            b"ord() expected a character, but string of length ",
+            Num(n),
+            b" found",
+        ),
     };
     parts.get(n).copied().flatten()
 }
@@ -522,7 +538,7 @@ fn plain<'a>(
 }
 
 /// The escape that `repr` writes for a byte: the bytes and their number.
-fn escape(byte: u8, quote: u8, is_bytes: bool) -> ([u8; 4], usize) {
+pub(crate) fn escape(byte: u8, quote: u8, is_bytes: bool) -> ([u8; 4], usize) {
     let short = |c| ([b'\\', c, 0, 0], 2);
     match byte {
         _ if byte == quote || byte == b'\\' => short(byte),

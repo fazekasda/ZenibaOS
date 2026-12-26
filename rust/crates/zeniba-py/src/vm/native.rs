@@ -14,7 +14,7 @@ use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Operation, Outcome};
 use crate::vm::stepped::INTERRUPT;
-use crate::{Context, Error, Fault, Value, exception};
+use crate::{Context, Error, Fault, Value, exception, text};
 
 /// What is sent to a generator.
 #[derive(Clone, Copy)]
@@ -187,6 +187,17 @@ impl<'m> Vm<'m> {
         self.push_operation(object::LONG_JOB, &slots, operands, after)
     }
 
+    /// As [`Self::start_long`], for a job on a text.
+    pub(super) fn start_text(
+        &mut self,
+        job: &text::Job,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = job.save()?;
+        self.push_operation(object::TEXT_JOB, &slots, operands, after)
+    }
+
     /// Starts the operation that `object` stands for, with these values in its
     /// slots, in place of the `operands` on top. None of the slots may reach
     /// into the frame below.
@@ -272,6 +283,9 @@ impl<'m> Vm<'m> {
                     Outcome::Value(value) => self.receive(value, false, then)?,
                     Outcome::Long(job) => {
                         self.start_long(&job, 0, After::Resume(then))?;
+                    }
+                    Outcome::Text(job) => {
+                        self.start_text(&job, 0, After::Resume(then))?;
                     }
                 }
             }

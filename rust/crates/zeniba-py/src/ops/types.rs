@@ -2,6 +2,7 @@
 //! methods and the operations that are not here yet.
 
 use super::{BinaryOp, Item, Reply, UnaryOp, check_key, not_yet, number, type_of};
+use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
 use crate::format;
 use crate::heap::Kind;
@@ -9,7 +10,7 @@ use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
 use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names};
+use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names, text};
 
 pub(crate) const EMPTY_SLOTS: Type = Type {
     name: names::EMPTY,
@@ -38,7 +39,6 @@ const INT_MEMBERS: &[(Value, Value)] = &[
 const STR_LATER: &[Value] = &[
     names::CENTER,
     names::COUNT,
-    names::ENCODE,
     names::ENDSWITH,
     names::FIND,
     names::FORMAT,
@@ -67,7 +67,6 @@ const STR_LATER: &[Value] = &[
 const BYTES_LATER: &[Value] = &[
     names::CENTER,
     names::COUNT,
-    names::DECODE,
     names::ENDSWITH,
     names::FIND,
     names::FORMAT,
@@ -208,9 +207,10 @@ pub static STR: Type = Type {
     name: names::STR,
     object: object::STR_TYPE,
     later: Some((Later::Rs12, STR_LATER)),
+    members: &[(names::ENCODE, object::STR_ENCODE)],
     unary: Some(str_unary),
     binary: Some(text_binary),
-    item: Some(text_item),
+    item: Some(str_item),
     iterate: Some(str_next),
     print: Some(builtins::print_str),
     construct_stepped: object::STR_NEW,
@@ -221,10 +221,13 @@ pub static BYTES: Type = Type {
     name: names::BYTES,
     object: object::BYTES_TYPE,
     later: Some((Later::Rs12, BYTES_LATER)),
+    members: &[(names::DECODE, object::BYTES_DECODE)],
     unary: Some(bytes_unary),
     binary: Some(text_binary),
-    item: Some(text_item),
+    item: Some(bytes_item),
     iterate: Some(bytes_next),
+    print: Some(bytes_print),
+    construct_stepped: object::BYTES_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -355,7 +358,9 @@ fn function_attribute(
         return Ok(None);
     }
     // Only a function of Python has a name (`py/objfun.c`).
-    if let Some(Object::Function(_) | Object::Stepped(_)) = static_object(function) {
+    if let Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_)) =
+        static_object(function)
+    {
         return Ok(None);
     }
     let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;
@@ -412,20 +417,24 @@ pub(crate) fn text_of<'a>(cx: &'a Context<'_, '_>, value: Value) -> Result<&'a [
     }
 }
 
-/// The length of a `str` counts characters.
+/// The length of a `str` counts characters. `len` takes steps for a long one.
 fn str_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
-    if op != UnaryOp::Len {
-        return Ok(Reply::Unsupported);
+    match op {
+        UnaryOp::Bool => self::value(Value::bool(!text_of(cx, value)?.is_empty())),
+        UnaryOp::Len => {
+            let text = text_of(cx, value)?;
+            let bytes = text.len();
+            let count = text.iter().filter(|&&b| !text::is_continuation(b)).count();
+            cx.charge(bytes / 4);
+            int_value(count)
+        }
+        _ => Ok(Reply::Unsupported),
     }
-    let text = text_of(cx, value)?;
-    let bytes = text.len();
-    let count = text.iter().filter(|&&byte| byte & 0xc0 != 0x80).count();
-    cx.charge(bytes / 4);
-    int_value(count)
 }
 
 fn bytes_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
     match op {
+        UnaryOp::Bool => self::value(Value::bool(!text_of(cx, value)?.is_empty())),
         UnaryOp::Len => int_value(text_of(cx, value)?.len()),
         _ => Ok(Reply::Unsupported),
     }
@@ -436,7 +445,7 @@ fn is_count(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
     Ok(super::as_number(value).as_int().is_some() || is_int(cx.heap, value)?)
 }
 
-/// Order between two of a kind. The rest is RS12's.
+/// Order, `+`, `*` and `in` of `str` and `bytes`, as `mp_obj_str_binary_op`.
 fn text_binary(
     cx: &mut Context<'_, '_>,
     op: BinaryOp,
@@ -444,28 +453,16 @@ fn text_binary(
     right: Value,
 ) -> Result<Reply, Fault> {
     let same = type_of(cx, left)?.object == type_of(cx, right)?.object;
-    let count = is_count(cx, right)?;
     // `bytes` takes the bytes of a `str` on its right, `str` takes no `bytes`.
-    let mixed = type_of(cx, left)?.object == object::BYTES_TYPE
-        && type_of(cx, right)?.object == object::STR_TYPE;
+    let joins = same
+        || type_of(cx, left)?.object == object::BYTES_TYPE
+            && type_of(cx, right)?.object == object::STR_TYPE;
     match op.plain() {
-        _ if op.is_ordering() && same => {
-            let (a, b) = super::texts(cx, left, right)?;
-            let result = match op {
-                BinaryOp::Less => a < b,
-                BinaryOp::More => a > b,
-                BinaryOp::LessEqual => a <= b,
-                _ => a >= b,
-            };
-            value(Value::bool(result))
-        }
-        _ if mixed && (op.is_ordering() || op.plain() == BinaryOp::Add) => not_yet(cx, Later::Rs12),
-        BinaryOp::Add if same => not_yet(cx, Later::Rs12),
-        BinaryOp::Multiply if count => {
-            super::number::check_count(cx, right)?;
-            not_yet(cx, Later::Rs12)
-        }
-        BinaryOp::Modulo | BinaryOp::In => not_yet(cx, Later::Rs12),
+        _ if op.is_ordering() && joins => text::compare(cx, op, left, right),
+        BinaryOp::Add if joins => text::concat(cx, left, right),
+        BinaryOp::Multiply if is_count(cx, right)? => text::repeat(cx, left, right),
+        BinaryOp::In => text::contains(cx, left, right),
+        BinaryOp::Modulo => not_yet(cx, Later::Rs12),
         _ => Ok(Reply::Unsupported),
     }
 }
@@ -563,12 +560,49 @@ fn tuple_item(
     value(tuple_get(cx, tuple, at)?.ok_or(Fault::Corrupt)?)
 }
 
-/// Indexing text is RS12's.
-fn text_item(cx: &mut Context<'_, '_>, _: Value, _: Value, action: Item) -> Result<Reply, Fault> {
-    match action {
-        Item::Load => not_yet(cx, Later::Rs12),
-        _ => Ok(Reply::Unsupported),
+fn is_slice(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference() && cx.heap.kind(value)? == Kind::Slice)
+}
+
+fn str_item(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    if action != Item::Load {
+        return Ok(Reply::Unsupported);
     }
+    match is_slice(cx, at)? {
+        true => text::str_slice(cx, target, at),
+        false => text::str_item(cx, target, at),
+    }
+}
+
+fn bytes_item(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    if action != Item::Load {
+        return Ok(Reply::Unsupported);
+    }
+    if is_slice(cx, at)? {
+        return text::bytes_slice(cx, target, at);
+    }
+    let len = text_of(cx, target)?.len();
+    let at = index(cx, &BYTES, len, at)?;
+    let byte = text_of(cx, target)?.get(at).copied();
+    let byte = byte.and_then(|byte| Value::int(i32::from(byte)));
+    value(byte.ok_or(Fault::Corrupt)?)
+}
+
+/// What `print` writes for short `bytes`; a frame writes long ones.
+fn bytes_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let mut cursor = Cursor::default();
+    while !write_part(cx, Part::Quoted(value), &mut cursor)? {}
+    Ok(())
 }
 
 fn list_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {

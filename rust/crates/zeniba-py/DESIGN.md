@@ -298,7 +298,7 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 
 **Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
 
-**Still missing.** `str` and `repr` of a `str` or `bytes`, `str` with an encoding and `hash` of a text raise `NotImplementedError` with `RS12`; RS12c adds them. Other values raise it with `RS13`. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+**Still missing.** `repr` and `str` of values other than numbers, `str`, `bytes` and exceptions raise `NotImplementedError` with `RS13`. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
 A large integer as an index, or as the count of a repeat, raises `OverflowError`. It is a key of a `dict` or `set`.
 
@@ -380,6 +380,27 @@ The digits of a float come from `core`, which gives the exact value. `repr` and 
 | `EqualsInString` | `'=' alignment not allowed in string format specifier` |
 | `UnknownCode(c)` | `unknown format code 'c' for object of type 'float'` |
 
+## Text and bytes
+
+`string::buffer` gives the bytes of a value that has them: a `str` or `bytes` now, a `bytearray` or `memoryview` with part c4 of RS12. Operators and methods ask it and not the kind of a block.
+
+**The size limit.** Work on a text is linear in its data. One step does about `text::TEXT_STEP`, 16 KiB, of it: bytes copied, compared or scanned. At an estimated 5 MB/s for a loop over bytes in PSRAM, which nobody has measured, that is about 3 ms and leaves room in the 5 ms of a run. Fuel is charged as for any other work, 1 for 64 bytes.
+
+**Jobs.** A `text::Job` is one operation with its state: what it does, a phase, three values and six numbers. It fits `text::SLOTS` slots. The instruction, or the built-in that asks for it, runs steps of the job until `TEXT_STEP` is used up. A job that is done by then has its value at once. One that is not gets a frame, `TEXT_JOB`, which does one step at a time and takes an exception from outside between two steps, as `LONG_JOB` does. So a short operation and a long one are the same code, and no operation has to know its cost in advance.
+
+- A step allocates before it changes anything that Python can see. After `NoSpace` it runs again from the state that was saved, so it may copy or scan a piece twice.
+- A result is allocated once, with a checked size, and then filled. A size that no arena holds is `NoSpace` and ends in `MemoryError`.
+- A step that appends to a list does one append and returns, so that no item is added twice.
+- A search counts each byte that it compares and keeps how far it got in the needle. It is the plain search of MicroPython, so it can take the product of the two lengths, but never in one step.
+
+A position in a `str` is found by walking its bytes, as MicroPython does. So `s[i]` costs `i` characters, from the end for a negative `i`, and a loop over `s[i]` is quadratic. There is no index of characters.
+
+**Shared results.** An empty `str` is the static name and a `str` of one character is interned, as the items of a `for` loop are. Other results are new blocks, also where MicroPython would find a name with the same text. Only `is` can tell.
+
+**Who is simple.** `b[i]`, `len` of `bytes`, `bool`, `chr` and `ord` of a short text are done in one step, because their cost does not grow with the data. Everything else that looks at a text is a job: `+`, `*`, `in`, the comparisons, `s[i]`, slices, `len` of a `str`, `hash`, `repr`, `encode` and `decode`. `str` and `bytes` as constructors keep a job in their own frames. `bytes()` of an iterable takes one item in a step. `len`, `hash`, `ord`, `str.encode` and `bytes.decode` are a `TextFn`: a simple function that may answer with a job. `print` gets a frame when it has `sep` or `end`, a large integer or more than `TEXT_STEP` of text.
+
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
+
 ## Differences from MicroPython
 
 These are on purpose and stay.
@@ -398,6 +419,8 @@ These are on purpose and stay.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
 - A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
+- UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
+- `bytes()` with more than three arguments raises with the text for a wrong number of them, which differs from MicroPython's.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 

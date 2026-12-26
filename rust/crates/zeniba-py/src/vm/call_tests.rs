@@ -511,13 +511,13 @@ fn a_closure_has_defaults_and_the_name_of_its_function() {
 /// f(**{1: 2})
 /// list.append(1, 2)
 /// print(x=1)
-/// print(sep="x")
+/// print(file="x")
 /// ```
 #[test]
 fn keywords_and_receivers_that_do_not_fit_fail() {
     let mut image = Image::new();
-    let [m, f, a, x, y, list, append, print, sep] =
-        ["m", "f", "a", "x", "y", "list", "append", "print", "sep"].map(|name| image.name(name));
+    let [m, f, a, x, y, list, append, print, file] =
+        ["m", "f", "a", "x", "y", "list", "append", "print", "file"].map(|name| image.name(name));
     type Arguments = fn(Asm, [u32; 9]) -> Asm;
     type Expected = fn(&Vm<'_>, Error) -> bool;
     let cases: [(Arguments, Expected); 5] = [
@@ -558,9 +558,9 @@ fn keywords_and_receivers_that_do_not_fit_fail() {
             |_, e| matches!(e, Error::ExtraKeywords),
         ),
         (
-            |c, [_, _, _, x, _, _, _, print, sep]| {
+            |c, [_, _, _, x, _, _, _, print, file]| {
                 c.with(LOAD_NAME, print)
-                    .with(LOAD_CONST_STRING, sep)
+                    .with(LOAD_CONST_STRING, file)
                     .with(LOAD_CONST_STRING, x)
                     .with(CALL_FUNCTION, 1 << 8)
             },
@@ -594,7 +594,7 @@ fn keywords_and_receivers_that_do_not_fit_fail() {
             .with(STORE_NAME, m)
             .with(MAKE_FUNCTION, 1)
             .with(STORE_NAME, f);
-        let code = arguments(code, [m, f, a, x, y, list, append, print, sep])
+        let code = arguments(code, [m, f, a, x, y, list, append, print, file])
             .op(POP_TOP)
             .end();
         let image = image.build(module(std::vec![keyword_only, one], code));
