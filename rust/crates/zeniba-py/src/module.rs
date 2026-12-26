@@ -114,9 +114,7 @@ pub const fn ordered<const N: usize>(mut members: [(Value, Member); N]) -> [(Val
     while n < N {
         let mut at = n;
         while at > 0 && members[at].0.bits() < members[at - 1].0.bits() {
-            let moved = members[at];
-            members[at] = members[at - 1];
-            members[at - 1] = moved;
+            members.swap(at, at - 1);
             at -= 1;
         }
         n += 1;
