@@ -48,10 +48,13 @@ impl Power {
         self.usb.is_high()
     }
 
-    /// Waits until USB power differs from `seen`, and returns it. It may change
-    /// several times while a plug goes in.
+    /// Waits until USB power differs from `seen`, and returns it. A level that
+    /// already differs ends the wait at once. A change that goes and comes back
+    /// between two calls is not seen. It may change several times while a plug
+    /// goes in.
     pub async fn usb_changed(&mut self, seen: bool) -> bool {
-        // A wait for a level cannot miss a change that came before it.
+        // A wait for a level, not an edge, sees a change that came before it
+        // and still holds.
         if seen {
             self.usb.wait_for_low().await;
         } else {

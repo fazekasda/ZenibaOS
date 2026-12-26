@@ -174,11 +174,11 @@ There is no filter. A reading is a mean of eight conversions. Load makes the vol
 
 ### USB power
 
-GPIO12 without a pull. `usb_changed` waits for a level through `IO_IRQ_BANK0`, so nothing polls and no change is missed. It does not debounce.
+GPIO12 without a pull. `usb_changed` waits for a level through `IO_IRQ_BANK0`, so nothing polls, and a change that still holds when the call starts is seen. One that goes and comes back between two calls is missed. It does not debounce.
 
 ### Rear lights
 
-GPIO0 to 3 on PWM slices 0 and 1, 250 MHz / 65535 = 3.8 kHz. The compare value is the square of the level. With all four at 0, and when `Lights` is dropped, the slices are stopped and the pads are back in their reset state, held low by their pull-downs and not driven. V1 drives them low. Check on a badge that they stay dark.
+GPIO0 to 3 on PWM slices 0 and 1, 250 MHz / 65535 = 3.8 kHz. The compare value is the square of the level. With all four at 0 the slices are stopped and `Lights` holds the pins as outputs driven low, as V1 does. Dropping `Lights` leaves them so. Between the two states the pins change owner within some microseconds, in which they float or are held low by the pull-down. Nothing here drives them before `Lights::new`: until then they are held low by the pull-down of reset.
 
 ### To check on a badge
 

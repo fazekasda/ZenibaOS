@@ -39,6 +39,7 @@ fn sampling() {
     assert_eq!(mean(of(700) + 3), 700);
     assert_eq!(mean(of(700) + 4), 701);
     assert_eq!(mean(u32::from(u16::MAX) * SAMPLES), u16::MAX);
+    assert_eq!(mean(u32::MAX), u16::MAX);
 }
 
 #[test]

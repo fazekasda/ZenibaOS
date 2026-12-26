@@ -1,9 +1,10 @@
 //! The four white LEDs on the back, on PWM slices 0 and 1 at about 3.8 kHz.
 //!
-//! Off is the state after reset: the slices stopped and the pins held low by
-//! the pull-downs of their pads. Dropping [`Lights`] turns them off.
+//! While they are off the slices are stopped and the pins are driven low.
+//! Dropping [`Lights`] turns them off and leaves the pins so.
 
 use embassy_rp::Peri;
+use embassy_rp::gpio::{Level, Output};
 use embassy_rp::peripherals::{PWM_SLICE0, PWM_SLICE1};
 use embassy_rp::pwm::{Config, Pwm};
 use zeniba_core::power::duty;
@@ -20,22 +21,30 @@ pub struct Parts {
     pub cl3: Peri<'static, config::Light3Pin>,
 }
 
+/// Who has the four pins now.
+enum State {
+    Off(#[allow(dead_code, reason = "held to keep the pins low")] [Output<'static>; 4]),
+    On([Pwm<'static>; 2]),
+}
+
 /// The one owner of the rear lights.
 pub struct Lights {
     parts: Parts,
-    /// The running slices, or `None` while all lights are off.
-    running: Option<[Pwm<'static>; 2]>,
+    /// `None` only between two states, while the pins change hands.
+    state: Option<State>,
     levels: [u8; 4],
 }
 
 impl Lights {
-    /// Touches nothing: the lights are off.
+    /// Drives the four pins low.
     pub fn new(parts: Parts) -> Self {
-        Self {
+        let mut lights = Self {
             parts,
-            running: None,
+            state: None,
             levels: [0; 4],
-        }
+        };
+        lights.off();
+        lights
     }
 
     pub fn levels(&self) -> [u8; 4] {
@@ -46,8 +55,9 @@ impl Lights {
     pub fn set(&mut self, levels: [u8; 4]) {
         self.levels = levels;
         if levels == [0; 4] {
-            // Dropping a slice stops it and releases its pins.
-            self.running = None;
+            if matches!(self.state, Some(State::On(_))) {
+                self.off();
+            }
             return;
         }
         let [l0, l1, l2, l3] = levels;
@@ -59,34 +69,59 @@ impl Lights {
             settings.compare_b = duty(b);
             settings
         });
-        match &mut self.running {
-            Some(slices) => {
-                for (slice, settings) in slices.iter_mut().zip(&settings) {
-                    slice.set_config(settings);
-                }
+        if let Some(State::On(slices)) = &mut self.state {
+            for (slice, settings) in slices.iter_mut().zip(&settings) {
+                slice.set_config(settings);
             }
-            None => {
-                let [first, second] = settings;
-                let parts = &self.parts;
-                // SAFETY: the copies go only into `running`, which is empty
-                // here, and nobody else can reach the originals in `parts`.
-                self.running = Some(unsafe {
-                    [
-                        Pwm::new_output_ab(
-                            parts.slice_0.clone_unchecked(),
-                            parts.cl0.clone_unchecked(),
-                            parts.cl1.clone_unchecked(),
-                            first,
-                        ),
-                        Pwm::new_output_ab(
-                            parts.slice_1.clone_unchecked(),
-                            parts.cl2.clone_unchecked(),
-                            parts.cl3.clone_unchecked(),
-                            second,
-                        ),
-                    ]
-                });
-            }
+            return;
         }
+        // The old owners go first: dropping one later would take the pins from
+        // the new ones. The pins float for the few instructions in between.
+        self.state = None;
+        let [first, second] = settings;
+        let parts = &self.parts;
+        // SAFETY: the copies go only into `state`, which is empty here, and
+        // nobody else can reach the originals in `parts`.
+        self.state = Some(State::On(unsafe {
+            [
+                Pwm::new_output_ab(
+                    parts.slice_0.clone_unchecked(),
+                    parts.cl0.clone_unchecked(),
+                    parts.cl1.clone_unchecked(),
+                    first,
+                ),
+                Pwm::new_output_ab(
+                    parts.slice_1.clone_unchecked(),
+                    parts.cl2.clone_unchecked(),
+                    parts.cl3.clone_unchecked(),
+                    second,
+                ),
+            ]
+        }));
+    }
+
+    /// Stops the slices and drives the pins low.
+    fn off(&mut self) {
+        // Dropping the slices releases the pins to their pull-downs.
+        self.state = None;
+        let parts = &self.parts;
+        // SAFETY: as in `set`.
+        self.state = Some(State::Off(unsafe {
+            [
+                Output::new(parts.cl0.clone_unchecked(), Level::Low),
+                Output::new(parts.cl1.clone_unchecked(), Level::Low),
+                Output::new(parts.cl2.clone_unchecked(), Level::Low),
+                Output::new(parts.cl3.clone_unchecked(), Level::Low),
+            ]
+        }));
+    }
+}
+
+impl Drop for Lights {
+    fn drop(&mut self) {
+        self.set([0; 4]);
+        // Dropping an `Output` would leave its pin floating. Forgetting them
+        // keeps the pins driven low.
+        core::mem::forget(self.state.take());
     }
 }

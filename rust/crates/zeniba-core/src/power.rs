@@ -38,7 +38,7 @@ pub fn sum(mut convert: impl FnMut() -> Option<u16>) -> Option<u32> {
 
 /// The mean of a [`sum`].
 pub fn mean(sum: u32) -> u16 {
-    u16::try_from((sum + SAMPLES / 2) / SAMPLES).unwrap_or(u16::MAX)
+    u16::try_from(sum.saturating_add(SAMPLES / 2) / SAMPLES).unwrap_or(u16::MAX)
 }
 
 /// Millivolts at the cell from the sums of the divided cell and of the
