@@ -34,8 +34,10 @@ PREFIX = "tufty2350-sim-"
 
 MAX_JOBS = 20
 MAX_SETS = 30
-# A set takes 8 to 15 minutes on a GitHub runner. The limit only ends a hang.
-SET_MINUTES = 45
+# A set takes 8 to 15 minutes on a GitHub runner. The limit only ends a hang. A
+# check with a limit of its own must reach that first: the USB/IP check started
+# 6.5 minutes into a set, and ends itself after 40.
+SET_MINUTES = 55
 # GitHub ends a job after 360 minutes. The rest is for Nix and the upload.
 RUN_MINUTES = 330
 

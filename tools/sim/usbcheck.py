@@ -63,17 +63,16 @@ while n:
 micropython.kbd_intr(3)
 print(h.digest().hex())
 """
-# Reads what is left of the input before it ends, or the next program's Ctrl-C
-# would wait behind it.
-LEFT = """import sys, select
+# Ends once it has read the input that the program before left. The byte END
+# from the next program says where that input ends: the port keeps the order.
+END = b"e"
+LEFT = """import sys
 print('ready')
 for i in range(6000):
     print('y' * 60)
 print('usbcheck-' + 'printed')
-p = select.poll()
-p.register(sys.stdin, select.POLLIN)
-while p.poll(500):
-    sys.stdin.buffer.read(1)
+while sys.stdin.buffer.read(1) != b'e':
+    pass
 print('usbcheck-' + 'drained')
 """
 ENDLESS = """print('ready')
@@ -177,26 +176,31 @@ def said(console, text):
 
 def stop_badge(port, code, console, limit=60):
     """Runs code and reads nothing of its output, until the emulator says that
-    the badge is stopped. The next read gives the output from its start.
+    the badge is stopped. The next read gives the output from its "ready".
 
     The emulator says it once for each write that waits, and a write from before
-    can still wait when a program opens the port. So the badge first gets quiet:
-    all its output is read here, and the console, where the emulator's messages
-    and the badge's output have one order, has the mark. Only then are the
-    messages counted, and only then does code run."""
+    can still wait when a program opens the port. So the badge first says a mark
+    and gets quiet, and all its output up to there is read here. Only then does
+    code run. The console has the emulator's messages and the badge's output in
+    one order, so a message behind the "ready" is about output of code."""
     number = said(console, b"usbcheck-quiet ")
     mark = b"usbcheck-quiet %d" % number
     port.start(QUIET % number + code, mark + b"\r\n")
-    end = time.monotonic() + limit
-    while not said(console, mark):
-        check(time.monotonic() < end, "the console does not show %r" % mark)
-        time.sleep(0.1)
-    before = said(console, STOPPED)
     port.write(b"g")
     end = time.monotonic() + limit
-    while said(console, STOPPED) == before:
+    while True:
+        with open(console, "rb") as f:
+            if STOPPED in f.read().partition(mark)[2].partition(b"ready")[2]:
+                return
         check(time.monotonic() < end, "no message that the badge is stopped, in %d s without a read" % limit)
         time.sleep(0.1)
+
+
+def take_leftovers(port):
+    """Lets the program LEFT read what waits in front of us and end, so that
+    none of it reaches the prompt."""
+    port.write(END)
+    port.until(b"usbcheck-drained", "answer to the end of the input that was left")
 
 
 def from_badge(path, size, console, fault=None):
@@ -360,6 +364,8 @@ def leave_then_stop(p, link, console, say):
     port = Port(port_path(link, console))
     try:
         stop_badge(port, LEFT, console)
+        # LEFT reads nothing before its output is out, so all of this waits.
+        # The limit of 1 s only ends the filling.
         sent = 0
         while sent < 1 << 20 and select.select([], [port.fd], [], 1)[1]:
             sent += os.write(port.fd, b"z" * 4096)
@@ -372,12 +378,9 @@ def leave_then_stop(p, link, console, say):
         check(time.monotonic() < end, "the badge is still stopped after the program closed the port")
         time.sleep(0.2)
     say("a program that left with input waiting did not stop the badge")
-    end = time.monotonic() + 300
-    while not said(console, b"usbcheck-drained"):
-        check(time.monotonic() < end, "the badge did not take the input that was left")
-        time.sleep(0.2)
     port = Port(port_path(link, console))
     try:
+        take_leftovers(port)
         stop_badge(port, ENDLESS, console)
         start = time.monotonic()
         p.send_signal(signal.SIGINT)

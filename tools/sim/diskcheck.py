@@ -193,27 +193,31 @@ def left_over(tty):
     return "; ".join(python(tty, code).splitlines())
 
 
-def title_of(picture):
-    """The pixels of the masthead's title, which says which screen it is."""
-    return [picture[y * smoke.WIDTH + x] for y in range(26) for x in range(200)]
+# Where a screen says what it is and that its first entry is selected: (x, y)
+# ranges of pixels. The launcher has the name of the selected app below the
+# icons, "Clock" for the first. Recovery has "1/N" in its title, taken here
+# without the N, which depends on the state of the volumes. The rest of the
+# picture is not known after a cut copy, and the selected icon hops.
+FIRST_ENTRY = {
+    "launcher": ((range(200), range(26)), (range(320), range(148, 164))),
+    "recovery": ((range(304), range(26)),),
+}
+
+
+def at_first_entry(name):
+    """Whether screen.png is this screen with its first entry selected."""
+    found = smoke.read_png(os.path.join(work, "state", "screen.png"))
+    return all(found[y * smoke.WIDTH + x] == screens[name][y * smoke.WIDTH + x]
+               for xs, ys in FIRST_ENTRY[name] for y in ys for x in xs)
 
 
 def boot_screen():
-    """Waits for the launcher or recovery after a RESET and returns its name and
-    the picture."""
-    titles = {name: title_of(screens[name]) for name in ("launcher", "recovery")}
+    """Waits for the launcher or recovery after a RESET and returns its name."""
     end = time.monotonic() + 300
-    path = os.path.join(work, "state", "screen.png")
-    picture, since = None, 0.0
     while True:
-        # The same picture for 3 s, so that none is taken while the badge still
-        # draws it.
-        last, picture = picture, smoke.read_png(path)
-        if picture != last:
-            since = time.monotonic()
-        found = [name for name, title in titles.items() if title_of(picture) == title]
-        if found and time.monotonic() - since >= 3:
-            return found[0], picture
+        for name in FIRST_ENTRY:
+            if at_first_entry(name):
+                return name
         assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
         assert time.monotonic() < end, "no launcher and no recovery screen after RESET"
         time.sleep(0.5)
@@ -295,18 +299,18 @@ def disk_tests():
         before = counts()
         press("reset")
         restarted(before, attached=False)
-        found, picture = boot_screen()
+        found = boot_screen()
         say("RESET without the cable: the badge shows its %s screen" % found)
         end = time.monotonic() + 300
-        path = os.path.join(work, "state", "screen.png")
-        # It takes a button, so it did not hang.
+        # It takes a button, so it did not hang. Nothing else changes these
+        # pixels.
         press("down")
-        while smoke.read_png(path) == picture:
+        while at_first_entry(found):
             assert time.monotonic() < end, "DOWN changed nothing on the screen"
             time.sleep(0.5)
         press("up")
-        while smoke.read_png(path) != picture:
-            assert time.monotonic() < end, "UP did not bring the first picture back"
+        while not at_first_entry(found):
+            assert time.monotonic() < end, "UP did not select the first entry again"
             time.sleep(0.5)
         say("DOWN moves its selection and UP moves it back")
         forget()
@@ -334,4 +338,4 @@ def disk_tests():
         assert private_volume(flash_layout) == private, "the private volume changed"
         say("the private partition of the flash file is as before the first copy, also after that boot")
         # host_tests() goes on with mpremote, which fails while Python boots.
-        say("after that RESET the badge shows its %s screen" % boot_screen()[0])
+        say("after that RESET the badge shows its %s screen" % boot_screen())

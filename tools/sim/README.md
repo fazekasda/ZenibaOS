@@ -1128,7 +1128,7 @@ because no image may leave a runner.
   the log is kept, and the job ends red. GitHub's "re-run" of a job is refused.
   Start a new run instead.
 - **Time.** GitHub ends a job after 6 hours. The script starts no set that could
-  end later than 330 minutes after its own start. A set that takes over 45
+  end later than 330 minutes after its own start. A set that takes over 55
   minutes is stopped. The checks that still ran then count as unfinished.
 
 The summary of the run has passes, failures, the median and the slowest time of

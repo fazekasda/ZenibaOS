@@ -4,6 +4,8 @@ for the badge on a pseudo-terminal."""
 
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +29,7 @@ class Badge(threading.Thread):
         os.set_blocking(self.master, False)
         self.path, self.console = os.ttyname(self.slave), console
         self.ended, self.typed = threading.Event(), b""
+        self.late = False  # a message about an earlier write comes after the mark
 
     def log(self, data):
         with open(self.console, "ab") as f:
@@ -62,6 +65,8 @@ class Badge(threading.Thread):
             if b"\x04" in self.typed:
                 code, _, self.typed = self.typed.partition(b"\x04")
                 self.write(b"OKusbcheck-quiet %s\r\n" % re.search(rb"quiet (\d+)", code)[1])
+                if self.late:
+                    self.log(b'level=WARN msg="' + usbcheck.STOPPED + b'"\n')
                 while b"g" not in self.typed and not self.ended.is_set():
                     self.input()
                 self.typed = b""
@@ -98,21 +103,63 @@ class Stopped(unittest.TestCase):
             self.port = usbcheck.Port(self.badge.path)
         self.addCleanup(self.port.close)
 
-    def test_a_write_that_waited_before_does_not_count(self):
-        usbcheck.stop_badge(self.port, usbcheck.ENDLESS, self.console, 30)
+    def stopped_in(self, number):
+        """Whether the console says it about the program behind this mark."""
         with open(self.console, "rb") as f:
-            text = f.read()
-        self.assertEqual(text.count(usbcheck.STOPPED), 2)
-        self.assertRegex(text, rb"(?s)badge is stopped.*usbcheck-quiet 0\r\nready.*badge is stopped")
-        self.assertEqual(self.port.until(b"ready\r\n", "ready", 30), b"ready\r\n")
-        # Again, with a new mark.
-        usbcheck.stop_badge(self.port, usbcheck.ENDLESS, self.console, 30)
-        self.assertEqual(usbcheck.said(self.console, b"usbcheck-quiet 1\r\n"), 1)
-        self.assertEqual(usbcheck.said(self.console, usbcheck.STOPPED), 3)
+            return re.search(rb"(?s)usbcheck-quiet %d\r\nready\r\n.*badge is stopped" % number, f.read())
+
+    # The real time that a step takes may add messages, but only before a mark.
+    def test_a_write_that_waited_before_does_not_count(self):
+        for number in range(2):
+            usbcheck.stop_badge(self.port, usbcheck.ENDLESS, self.console, 60)
+            self.assertTrue(self.stopped_in(number))
+            self.assertEqual(self.port.until(b"ready\r\n", "ready", 60), b"ready\r\n")
 
     def test_a_program_that_prints_little_fails(self):
+        self.badge.late = True
         with self.assertRaisesRegex(usbcheck.Failure, "no message that the badge is stopped"):
             usbcheck.stop_badge(self.port, "print('ready')\n", self.console, 1)
+
+
+class Leftovers(unittest.TestCase):
+    def test_input_that_comes_late_does_not_reach_the_prompt(self):
+        # LEFT itself runs, in this Python. Between it and the port is a relay
+        # that holds part of the input back for longer than any quiet period
+        # that LEFT could take as the end.
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        stdin, relay = os.pipe()
+        self.addCleanup(os.close, stdin)
+        self.assertIn("range(6000)", usbcheck.LEFT)
+        badge = subprocess.Popen([sys.executable, "-c", usbcheck.LEFT.replace("range(6000)", "range(1)")],
+                                 stdin=stdin, stdout=master)
+        self.addCleanup(badge.wait)
+        self.addCleanup(badge.kill)
+
+        def forward():
+            data = b""
+            while len(data) < 3000:
+                data += os.read(master, 3000 - len(data))
+            os.write(relay, data[:1000])
+            time.sleep(2)
+            os.write(relay, data[1000:])
+            os.write(relay, os.read(master, 100))
+            os.close(relay)
+
+        thread = threading.Thread(target=forward, daemon=True)
+        thread.start()
+        port = usbcheck.Port(os.ttyname(slave))
+        port.write(b"z" * 3000)
+        port.close()
+        port = usbcheck.Port(os.ttyname(slave))
+        self.addCleanup(port.close)
+        usbcheck.take_leftovers(port)
+        self.assertEqual(badge.wait(30), 0)
+        thread.join(30)
+        # What the prompt would get.
+        self.assertEqual(os.read(stdin, 65536), b"")
 
 
 if __name__ == "__main__":
