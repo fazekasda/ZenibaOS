@@ -7,20 +7,26 @@
 
 mod builtins;
 pub mod code;
+pub mod compile;
 pub mod dict;
 mod error;
 pub mod exception;
 mod fault;
+pub mod float;
+pub mod format;
 pub mod heap;
 mod host;
 pub mod int;
 pub mod list;
 pub mod loader;
 pub mod names;
+mod number_builtins;
 pub mod object;
 pub mod opcode;
 pub mod ops;
 pub mod string;
+mod text;
+mod text_builtins;
 mod value;
 pub mod vm;
 
@@ -29,4 +35,4 @@ pub use fault::Fault;
 pub use host::{Context, Host};
 pub use ops::{BinaryOp, Item, Reply, UnaryOp};
 pub use value::{Class, Constant, Value};
-pub use vm::{Frame, Status, Vm};
+pub use vm::{Frame, Status, SystemExit, Vm};

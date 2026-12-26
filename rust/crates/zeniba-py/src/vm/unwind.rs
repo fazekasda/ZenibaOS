@@ -244,7 +244,14 @@ impl Vm<'_> {
         let advance = self.frame()?.advance;
         self.pop_frame()?;
         if self.depth == 0 {
-            self.state = super::State::Finished;
+            // What left an interrupting call and was never taken ends the
+            // program. A class that `raise` asked for is dropped.
+            if exception::is_instance(&self.heap, self.interrupted)? {
+                self.raised = core::mem::replace(&mut self.interrupted, Value::NULL);
+                self.state = super::State::Failed;
+            } else {
+                self.state = super::State::Finished;
+            }
             return Ok(Flow::Switched);
         }
         self.push(value)?;

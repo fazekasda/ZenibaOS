@@ -6,12 +6,15 @@
 //! the dispatch loop can run an instruction again after [`Fault::NoSpace`].
 
 mod int;
+pub(crate) mod number;
 pub(crate) mod types;
 
 use crate::exception;
 use crate::heap::Kind;
-use crate::object::{Builtin, Object, Stepped, Type, static_object};
-use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, string};
+use crate::int::Job;
+use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
+use crate::text;
+use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, object, string};
 
 /// A unary operator. The first four have their numbers in the bytecode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +25,7 @@ pub enum UnaryOp {
     Not,
     Bool,
     Len,
+    Abs,
 }
 
 impl UnaryOp {
@@ -95,8 +99,43 @@ pub enum Reply {
     Value(Value),
     /// The operation has done a part of its work and runs again.
     More,
+    /// The result takes a job that a frame has to run.
+    Long(Job),
+    /// As [`Self::Long`], for a text.
+    Text(text::Job),
     /// The type does not do this.
     Unsupported,
+}
+
+/// How an operator ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Value(Value),
+    /// A job that is under way. A frame runs it, and its result is the value.
+    Long(Job),
+    Text(text::Job),
+}
+
+/// What an operator that has been decided on gives.
+fn outcome(reply: Reply) -> Option<Outcome> {
+    match reply {
+        Reply::Value(value) => Some(Outcome::Value(value)),
+        Reply::Long(job) => Some(Outcome::Long(job)),
+        Reply::Text(job) => Some(Outcome::Text(job)),
+        Reply::More | Reply::Unsupported => None,
+    }
+}
+
+/// An operator, or what a built-in function asks for that is not in the
+/// bytecode.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
+    /// `left op right`.
+    Binary(BinaryOp),
+    /// `divmod(left, right)`.
+    DivMod,
+    /// `pow(left, right, third)`.
+    PowMod,
 }
 
 /// The type of a value.
@@ -111,7 +150,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
         Class::Name(_) => &types::STR,
         Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
             Object::Type(_) => &types::TYPE,
-            Object::Function(_) | Object::Stepped(_) => &types::FUNCTION,
+            Object::Function(_) | Object::Stepped(_) | Object::Text(_) => &types::FUNCTION,
         },
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
@@ -128,6 +167,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Generator => &types::GENERATOR,
             Kind::Exception => return exception_type(cx, value),
             Kind::BigInt => &types::BIGINT,
+            Kind::Float => &types::FLOAT,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -143,7 +183,7 @@ fn exception_type(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, F
 }
 
 /// The name of the type of a value, for an error.
-fn type_name(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+pub(crate) fn type_name(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
     Ok(type_of(cx, value)?.name)
 }
 
@@ -189,7 +229,7 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
     if op == UnaryOp::Not {
         return Ok(Value::bool(!truth(cx, value)?));
     }
-    let value = number(value);
+    let value = as_number(value);
     match unary_slot(cx, op, value)? {
         Reply::Value(result) => Ok(result),
         _ => {
@@ -200,7 +240,7 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
 }
 
 /// `False` and `True` as the integers that they are in arithmetic.
-fn number(value: Value) -> Value {
+pub(crate) fn as_number(value: Value) -> Value {
     let int = |n| Value::int(n).unwrap_or(value);
     match value {
         Value::FALSE => int(0),
@@ -227,32 +267,97 @@ pub fn binary(
     op: BinaryOp,
     left: Value,
     right: Value,
-) -> Result<Value, Fault> {
+) -> Result<Outcome, Fault> {
+    let value = |value| Ok(Outcome::Value(value));
     match op {
-        BinaryOp::Is => return Ok(Value::bool(left == right)),
-        BinaryOp::Equal => return Ok(Value::bool(equal(cx, left, right)?)),
-        BinaryOp::NotEqual => return Ok(Value::bool(!equal(cx, left, right)?)),
-        BinaryOp::ExceptionMatch => return exception_match(cx, left, right),
+        BinaryOp::Is => return value(Value::bool(left == right)),
+        BinaryOp::Equal | BinaryOp::NotEqual => {
+            // Two texts can take steps, which `equal` cannot.
+            if both_texts(cx, left, right)? {
+                let reply = text::compare(cx, op, left, right)?;
+                return outcome(reply).ok_or(Fault::Corrupt);
+            }
+            let equal = equal(cx, left, right)?;
+            return value(Value::bool(equal == (op == BinaryOp::Equal)));
+        }
+        BinaryOp::ExceptionMatch => return value(exception_match(cx, left, right)?),
         BinaryOp::In => return contains(cx, right, left),
         _ => {}
     }
-    let left = number(left);
+    let left = as_number(left);
     let right = match left.as_int() {
-        Some(_) => number(right),
+        Some(_) => as_number(right),
         None => right,
     };
+    // As `mp_obj_int_binary_op_extra_cases`: `3 * "a"` is `"a" * 3`.
+    let (left, right) = match op.plain() == BinaryOp::Multiply
+        && crate::int::is_int(cx.heap, left)?
+        && is_sequence(cx, right)?
+    {
+        true => (right, left),
+        false => (left, right),
+    };
+    // RS13: a class with `__add__` or `__radd__` comes in here, by the slot of
+    // its type.
     let mut reply = binary_slot(cx, op, left, right)?;
-    let op = op.plain();
+    let plain = op.plain();
     if reply == Reply::Unsupported {
-        reply = binary_slot(cx, op, left, right)?;
+        reply = binary_slot(cx, plain, left, right)?;
     }
-    match reply {
-        Reply::Value(result) => Ok(result),
-        _ => {
+    match outcome(reply) {
+        Some(outcome) => Ok(outcome),
+        None => {
+            // For a small integer and a float MicroPython names the operator
+            // as it stands, also in place (`mp_binary_op`).
+            let as_given = left.as_int().is_some() && crate::float::is_float(cx.heap, right)?;
+            let op = if as_given { op } else { plain };
             let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
             Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
         }
     }
+}
+
+/// Any [`Operation`]. `third` is the modulus of [`Operation::PowMod`].
+pub(crate) fn operate(
+    cx: &mut Context<'_, '_>,
+    operation: Operation,
+    left: Value,
+    right: Value,
+    third: Value,
+) -> Result<Outcome, Fault> {
+    let reply = match operation {
+        Operation::Binary(op) => return binary(cx, op, left, right),
+        Operation::PowMod => number::pow_mod(cx, left, right, third)?,
+        Operation::DivMod => {
+            let (left, right) = (as_number(left), as_number(right));
+            match number::divmod(cx, left, right)? {
+                Some(reply) => reply,
+                None => {
+                    let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
+                    return Err(cx.raise(Error::UnsupportedDivmod { left, right }));
+                }
+            }
+        }
+    };
+    outcome(reply).ok_or(Fault::Corrupt)
+}
+
+fn both_texts(cx: &Context<'_, '_>, left: Value, right: Value) -> Result<bool, Fault> {
+    let kind = |value| {
+        Ok::<_, Fault>(string::text(cx.heap, value)?.map(|t| matches!(t, string::Text::Str(_))))
+    };
+    Ok(matches!((kind(left)?, kind(right)?), (Some(a), Some(b)) if a == b))
+}
+
+fn is_sequence(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    let object = type_of(cx, value)?.object;
+    Ok([
+        object::STR_TYPE,
+        object::BYTES_TYPE,
+        object::TUPLE_TYPE,
+        object::LIST_TYPE,
+    ]
+    .contains(&object))
 }
 
 /// `except right:`. A marker of a pending jump is no exception.
@@ -268,8 +373,8 @@ fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Resul
 }
 
 /// `item in container`.
-fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<Value, Fault> {
-    if let Reply::Value(found) = binary_slot(cx, BinaryOp::In, container, item)? {
+fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<Outcome, Fault> {
+    if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
     }
     let container = type_of(cx, container)?;
@@ -285,6 +390,7 @@ enum Operand {
     Number(i32),
     /// A large integer and its digits. No small one is equal to it.
     BigInt(usize),
+    Float(f32),
     Str,
     Bytes,
     /// A container and its length.
@@ -295,7 +401,7 @@ enum Operand {
 }
 
 fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
-    if let Some(n) = number(value).as_int() {
+    if let Some(n) = as_number(value).as_int() {
         return Ok(Operand::Number(n));
     }
     Ok(match value.class() {
@@ -303,6 +409,7 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
         Class::Constant(Constant::EmptyTuple) => Operand::Container(Kind::Tuple, 0),
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::BigInt => Operand::BigInt(cx.heap.payload(value)?.len()),
+            Kind::Float => Operand::Float(crate::float::get(cx.heap, value)?),
             Kind::Str => Operand::Str,
             Kind::Bytes => Operand::Bytes,
             Kind::Tuple => Operand::Container(Kind::Tuple, cx.heap.values(value)?.len()),
@@ -319,7 +426,8 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
 /// Whether two values are equal, without calling Python. Containers of equal,
 /// non-zero length are compared by RS13.
 pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool, Fault> {
-    if left == right {
+    // A NaN is not equal to itself, so a float is compared by its number.
+    if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(true);
     }
     Ok(match (operand(cx, left)?, operand(cx, right)?) {
@@ -327,6 +435,18 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
         (Operand::BigInt(n), Operand::BigInt(m)) => {
             cx.charge(n.min(m));
             crate::int::eq(cx.heap, left, right)?
+        }
+        (Operand::Float(x), Operand::Float(y)) => x == y,
+        (Operand::Float(x), Operand::Number(n)) | (Operand::Number(n), Operand::Float(x)) => {
+            x == n as f32
+        }
+        (Operand::Float(x), Operand::BigInt(n)) => {
+            cx.charge(n);
+            x == crate::int::to_f32(cx.heap, right)?
+        }
+        (Operand::BigInt(n), Operand::Float(x)) => {
+            cx.charge(n);
+            x == crate::int::to_f32(cx.heap, left)?
         }
         (Operand::Str, Operand::Str) | (Operand::Bytes, Operand::Bytes) => {
             let (a, b) = texts(cx, left, right)?;
@@ -384,9 +504,10 @@ pub fn item(
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Fault> {
     if key.is_reference() {
         let kind = cx.heap.kind(key)?;
-        // Equal numbers in two blocks have to be one key.
+        // A search compares the digits of large integers.
         if kind == Kind::BigInt {
-            return not_yet(cx, Later::Rs12);
+            let size = cx.heap.payload(key)?.len();
+            cx.charge(size);
         }
         if matches!(kind, Kind::List | Kind::Dict | Kind::Set | Kind::Slice) {
             let name = type_name(cx, key)?;
@@ -436,6 +557,15 @@ pub fn attribute(
     if name == crate::names::__CLASS__ {
         return Ok((kind.object, Value::NULL));
     }
+    // A class method, which gets the class also from a value of it.
+    let is_int = kind.object == object::INT_TYPE || object == object::INT_TYPE;
+    if is_int && name == crate::names::FROM_BYTES {
+        return Ok((object::INT_FROM_BYTES, object::INT_TYPE));
+    }
+    let is_bytes = kind.object == object::BYTES_TYPE || object == object::BYTES_TYPE;
+    if is_bytes && name == crate::names::FROMHEX {
+        return Ok((object::BYTES_FROMHEX, object::BYTES_TYPE));
+    }
     let member = |kind: &Type| kind.members.iter().find(|m| m.0 == name).map(|m| m.1);
     // An attribute of a type itself: its methods, not bound.
     if let Some(Object::Type(class)) = static_object(object) {
@@ -462,7 +592,7 @@ pub fn attribute(
     // A built-in function has none of the attributes of a Python function.
     let built_in = matches!(
         static_object(object),
-        Some(Object::Function(_) | Object::Stepped(_))
+        Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_))
     );
     if !built_in {
         check_later(cx, kind, name)?;
@@ -506,6 +636,8 @@ pub enum Target {
     Function(Value),
     /// An operation that takes steps, with the object that stands for it.
     Stepped(Value, &'static Stepped),
+    /// A built-in that answers with a value or with a job on a text.
+    Text(&'static TextFn),
     /// A class of exceptions, which the call makes an exception of.
     Exception(Value),
 }
@@ -541,6 +673,7 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
         Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
             Object::Function(builtin) => Target::Builtin(builtin),
             Object::Stepped(operation) => Target::Stepped(value, operation),
+            Object::Text(function) => Target::Text(function),
             Object::Type(class) => match class.construct {
                 Some(builtin) => Target::Builtin(builtin),
                 None if !class.construct_stepped.is_null() => {

@@ -10,9 +10,11 @@
 use super::call::{After, Site};
 use super::step::Flow;
 use super::{Frame, Vm};
-use crate::object::{Object, Stepped, static_object};
-use crate::ops::{self, Callee};
-use crate::{Context, Error, Fault, Value, exception};
+use crate::int::Job;
+use crate::object::{self, Object, Stepped, static_object};
+use crate::ops::{self, Callee, Operation, Outcome};
+use crate::vm::stepped::INTERRUPT;
+use crate::{Context, Error, Fault, Value, exception, text};
 
 /// What is sent to a generator.
 #[derive(Clone, Copy)]
@@ -45,6 +47,25 @@ pub(crate) enum Step {
     /// Resume the generator in slot 0. What it yields or returns is pushed,
     /// and [`Native::exhausted`] says which.
     Resume { sent: Sent, then: u8 },
+    /// Call what is in slot 0 with the `arguments` behind it. What it gives is
+    /// pushed.
+    Call { arguments: usize, then: u8 },
+    /// Wait for the result of an operation, which is pushed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no operation of the product waits yet")
+    )]
+    Wait { operation: u32, then: u8 },
+    /// An operator, or one of the other [`Operation`]s, on values that the
+    /// slots of this frame keep. The result is pushed. The third operand is
+    /// the modulus of `pow` and `NULL` for every other operation.
+    Operator {
+        operation: Operation,
+        operands: [Value; 3],
+        then: u8,
+    },
+    /// Drop the frame and give the frame below nothing.
+    Leave,
 }
 
 /// What a step of an operation reaches: the slots of its frame and what the
@@ -154,6 +175,69 @@ impl<'m> Vm<'m> {
         Ok(Flow::Switched)
     }
 
+    /// Gives a job that is under way its frame, in place of the `operands` on
+    /// top. Its result goes where `after` says.
+    pub(super) fn start_long(
+        &mut self,
+        job: &Job,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = job.save()?;
+        self.push_operation(object::LONG_JOB, &slots, operands, after)
+    }
+
+    /// As [`Self::start_long`], for a job on a text.
+    pub(super) fn start_text(
+        &mut self,
+        job: &text::Job,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = job.save()?;
+        self.push_operation(object::TEXT_JOB, &slots, operands, after)
+    }
+
+    /// Starts the operation that `object` stands for, with these values in its
+    /// slots, in place of the `operands` on top. None of the slots may reach
+    /// into the frame below.
+    pub(super) fn push_operation(
+        &mut self,
+        object: Value,
+        slots: &[Value],
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let base = self.frame()?.end();
+        let size = u16::try_from(slots.len()).map_err(|_| Fault::Corrupt)?;
+        if self.depth >= self.frames.len() || base + slots.len() > self.stack.len() {
+            return Err(self.context().raise(Error::Recursion));
+        }
+        self.context().charge(slots.len());
+        self.stack
+            .get_mut(base..base + slots.len())
+            .ok_or(Fault::Corrupt)?
+            .copy_from_slice(slots);
+        self.drop_operands(operands)?;
+        let advance = match after {
+            After::Next(length) => length,
+            After::Resume(phase) => {
+                self.frame_mut()?.phase = phase;
+                0
+            }
+        };
+        self.push_frame(Frame {
+            function: object,
+            base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
+            size: u32::from(size),
+            n_state: size,
+            sp: size,
+            advance,
+            ..Frame::EMPTY
+        })?;
+        Ok(Flow::Switched)
+    }
+
     fn operation(&self) -> Result<&'static Stepped, Fault> {
         match static_object(self.frame()?.function) {
             Some(Object::Stepped(operation)) => Ok(operation),
@@ -178,6 +262,52 @@ impl<'m> Vm<'m> {
                 let generator = Native { vm: self }.slot(0)?;
                 self.resume_from_native(generator, sent, then)?;
             }
+            Step::Call { arguments, then } => self.call_from_native(arguments, then)?,
+            Step::Wait { operation, then } => {
+                let frame = self.frame_mut()?;
+                // The result needs a slot.
+                if frame.sp >= frame.n_state {
+                    return Err(Fault::Corrupt);
+                }
+                frame.waiting = true;
+                frame.wait = operation;
+                frame.phase = then;
+            }
+            Step::Operator {
+                operation,
+                operands: [left, right, third],
+                then,
+            } => {
+                let mut cx = self.context();
+                match ops::operate(&mut cx, operation, left, right, third)? {
+                    Outcome::Value(value) => self.receive(value, false, then)?,
+                    Outcome::Long(job) => {
+                        self.start_long(&job, 0, After::Resume(then))?;
+                    }
+                    Outcome::Text(job) => {
+                        self.start_text(&job, 0, After::Resume(then))?;
+                    }
+                }
+            }
+            // Only the frame of an interrupting call ends so.
+            Step::Leave => {
+                self.calling = false;
+                self.pop_frame()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn call_from_native(&mut self, arguments: usize, then: u8) -> Result<(), Fault> {
+        for n in 0..=arguments {
+            let value = Native { vm: self }.slot(n)?;
+            self.push(value)?;
+        }
+        let site = Site::positional(arguments);
+        if let Err(fault) = self.call_from(site, After::Resume(then)) {
+            // The step runs again as it was.
+            self.drop_operands(arguments + 1)?;
+            return Err(fault);
         }
         Ok(())
     }
@@ -238,7 +368,15 @@ impl<'m> Vm<'m> {
     /// Passes the raised exception through the native frame on top, which may
     /// end with a value instead.
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
-        if let Some(catch) = self.operation()?.catch {
+        let operation = self.operation()?;
+        if core::ptr::eq(operation, &INTERRUPT) {
+            // Its exception goes into what was interrupted.
+            if self.interrupted.is_null() {
+                self.interrupted = self.raised;
+            }
+            self.raised = Value::NULL;
+            self.calling = false;
+        } else if let Some(catch) = operation.catch {
             let class = exception::class_of(&self.heap, self.raised)?;
             if let Some(value) = catch(&mut Native { vm: self }, class)? {
                 self.raised = Value::NULL;

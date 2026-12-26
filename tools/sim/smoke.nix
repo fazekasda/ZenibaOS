@@ -26,26 +26,39 @@ let
   apps = pkgs.linkFarm "sim-smoke-apps" { clock = ../../apps/clock; };
 
   # The patches that the native image puts on the shell's frozen modules, as the
-  # commands of its own build, on the copies in $src. A patch added to the image
-  # is in the drawn screens too.
-  modulesDir = "tufty2350/modules/zeniba/";
+  # commands of its own build, on the copies in $src. A changed patch file is in
+  # the drawn screens too.
+  #
+  # Anything else that the native image adds to V1's build could change the
+  # image's shell and not the drawn one, and no pattern finds every way to do
+  # that. So the evaluation stops when what it adds is not what a person last
+  # looked at: the end of postUnpack and every other attribute that differs.
+  # The hashes in store paths do not count.
+  nativeBuildDigest = "ed708c7dd17b23eac074219eae5ba3f7583d664650a1bebb730fc64601fb670b";
   patchNativeShell =
     let
-      isPatch = line: lib.hasPrefix "patch " line && lib.hasInfix " ${modulesDir}" line;
-      found = lib.filter isPatch (lib.splitString "\n" images.netnative.postUnpack);
-      patches = lib.concatMapStringsSep "\n" (builtins.replaceStrings [ modulesDir ] [ "$src/" ]) found;
+      native = images.netnative.drvAttrs;
+      v1 = images.v1-candidate.drvAttrs;
+      added =
+        assert lib.hasPrefix v1.postUnpack native.postUnpack;
+        lib.removePrefix v1.postUnpack native.postUnpack;
+      differs = lib.filterAttrs (name: value: (v1.${name} or null) != value) (
+        lib.mapAttrs (_: _: null) v1 // native // { postUnpack = added; }
+      );
+      withoutHashes =
+        text: lib.concatStrings (lib.filter lib.isString (builtins.split "/nix/store/[0-9a-z]{32}-" text));
+      digest = builtins.hashString "sha256" (
+        withoutHashes (builtins.unsafeDiscardStringContext (builtins.toJSON differs))
+      );
+      isPatch = line: lib.hasPrefix "patch " line && lib.hasInfix " tufty2350/modules/zeniba/" line;
+      patches = lib.filter isPatch (lib.splitString "\n" added);
     in
-    # The patches that were there when this was written. Without them the
-    # search above no longer finds what the image does.
-    assert lib.all (p: lib.hasInfix p patches) [
-      "n45-shell-native-service.patch"
-      "n45-volumes-attach.patch"
-      "k09-shell-tick.patch"
-      "k09-power-message.patch"
-      "k16-shell-stuck.patch"
-      "launch-pending-shell.patch"
-    ];
-    patches;
+    assert lib.assertMsg (digest == nativeBuildDigest) ''
+      tools/sim/smoke.nix: what the native image adds to V1's build has changed (${lib.concatStringsSep ", " (lib.attrNames differs)}).
+      Look at the change in experiment/netnative/default.nix. The drawn screens have only the lines that begin with
+      `patch` and name a file in tufty2350/modules/zeniba/. If the change does anything else to the shell's modules, do
+      the same in stageNative. Then set nativeBuildDigest to ${digest}'';
+    lib.concatMapStringsSep "\n" (builtins.replaceStrings [ "tufty2350/modules/zeniba/" ] [ "$src/" ]) patches;
   # After candidate.stage: the modules that the native image freezes. Its
   # network service, C code on the badge, has a stand-in.
   stageNative = ''
@@ -207,6 +220,9 @@ let
     '';
   };
 
+  # The native shell with the same two apps, for its Processes page.
+  pairScreens = nativeShellScreens "sim-smoke-pair-screens" ./smoke_pair_screens.py "${ctfDrive}/apps";
+
   # Only what the runner imports, where mkflash.py expects it.
   runner = lib.fileset.toSource {
     root = ../..;
@@ -256,6 +272,8 @@ let
       "${ctfDrive}/apps"
       "--pair-screens"
       "${ctfScreens}"
+      "--pair-screens"
+      "${pairScreens}"
       "--pair-latency"
       "20"
     ];

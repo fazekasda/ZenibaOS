@@ -110,6 +110,9 @@ pub enum Error {
     /// `TypeError: can't convert 'int' object to str implicitly`, for the key
     /// of a keyword argument.
     KeywordNotStr(Value),
+    /// `TypeError: can't convert 'str' object to bytes implicitly`, for an
+    /// argument of a method of `bytes`.
+    NotBytes(Value),
     /// `TypeError: extra keyword arguments given`, of `print`.
     ExtraKeywords,
     /// `TypeError: argument has wrong type`, of a method called with the wrong
@@ -136,6 +139,78 @@ pub enum Error {
     /// `NotImplementedError`: something that a later task adds. It is none of
     /// the classes that a program catches to find out what a value can do.
     NotImplemented(Later),
+    /// `OverflowError: overflow converting long int to machine word`, of an
+    /// index, a count or a shift.
+    IntOverflow,
+    /// `MemoryError: integer too large`: more than `int::MAX_DIGITS`.
+    IntTooLarge,
+    /// `ValueError: divide by zero`, of `pow` with a modulus of 0.
+    ZeroModulus,
+    /// `OverflowError: can't convert negative int to unsigned`.
+    NegativeUnsigned,
+    /// `OverflowError: value would overflow a n byte buffer`.
+    BytesOverflow(u32),
+    /// `OverflowError: can't convert inf to int`.
+    InfinityToInt,
+    /// `ValueError: can't convert NaN to int`.
+    NanToInt,
+    /// `ValueError: invalid syntax for integer with base n`.
+    IntSyntax(u32),
+    /// `ValueError: int() arg 2 must be >= 2 and <= 36`.
+    IntBase,
+    /// `ValueError: invalid syntax for number`, of `float`.
+    FloatSyntax,
+    /// `ValueError: complex values not supported`.
+    Complex,
+    /// `TypeError: can't convert str to int`.
+    CannotConvertInt(Value),
+    /// `TypeError: can't convert str to float`.
+    CannotConvertFloat(Value),
+    /// `TypeError: object with buffer protocol required`.
+    BufferRequired,
+    /// `ValueError: unknown format code 'b' for object of type 'float'`, of
+    /// `bin`.
+    NotBinary(Value),
+    /// `TypeError: pow() with 3 arguments requires integers`.
+    PowIntegers,
+    /// `TypeError: unsupported types for __divmod__: 'int', 'str'`.
+    UnsupportedDivmod {
+        left: Value,
+        right: Value,
+    },
+    /// `TypeError: extra positional arguments given`.
+    ExtraPositional,
+    /// `TypeError: string indices must be integers, not float`.
+    StringIndex(Value),
+    /// `IndexError: string index out of range`.
+    StringIndexRange,
+    /// `NotImplementedError: only slices with step=1 (aka None) are supported`,
+    /// of `str` and `bytes`.
+    SliceStep,
+    /// `ValueError: slice step can't be zero`.
+    SliceStepZero,
+    /// `LookupError: unknown encoding: x`.
+    UnknownEncoding(Value),
+    /// `TypeError: string argument without an encoding`, of `bytes`.
+    NoEncoding,
+    /// `TypeError: wrong number of arguments`, of `bytes`.
+    WrongArguments,
+    /// `ValueError: bytes value out of range`.
+    ByteRange,
+    /// `ValueError: char not in range(0x110000)`.
+    CharRange,
+    /// `TypeError: ord() expected a character, but string of length 2 found`.
+    OrdLength(u32),
+    /// `str.split` and its like got an empty separator.
+    EmptySeparator,
+    /// `index` and `rindex` found nothing.
+    SubstringNotFound,
+    /// `bytes.fromhex` met what is no pair of hex digits.
+    NonHexDigit,
+    /// `rsplit(None, n)`, which MicroPython does not have.
+    RsplitNone,
+    /// `join` met a value that is not of the kind of the separator.
+    JoinItem,
 }
 
 /// The words that an exception block keeps of an error.
@@ -150,15 +225,16 @@ pub(crate) struct Encoded {
 }
 
 const LATER: [Later; 3] = [Later::Rs12, Later::Rs13, Later::Rs32];
-const UNARY: [UnaryOp; 6] = [
+const UNARY: [UnaryOp; 7] = [
     UnaryOp::Positive,
     UnaryOp::Negative,
     UnaryOp::Invert,
     UnaryOp::Not,
     UnaryOp::Bool,
     UnaryOp::Len,
+    UnaryOp::Abs,
 ];
-const LOAD: [LoadError; 21] = [
+const LOAD: [LoadError; 20] = [
     LoadError::NotMpy,
     LoadError::Version,
     LoadError::NativeCode,
@@ -169,7 +245,6 @@ const LOAD: [LoadError; 21] = [
     LoadError::NameTooLong,
     LoadError::NotUtf8,
     LoadError::BadConstant,
-    LoadError::Float,
     LoadError::Complex,
     LoadError::TooDeep,
     LoadError::BadPrelude,
@@ -191,6 +266,20 @@ impl Error {
     pub(crate) fn class(self) -> Value {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
+            Self::StringIndexRange => object::INDEX_ERROR,
+            Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
+            Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
+            Self::SliceStepZero
+            | Self::ByteRange
+            | Self::CharRange
+            | Self::EmptySeparator
+            | Self::SubstringNotFound
+            | Self::NonHexDigit => object::VALUE_ERROR,
+            Self::StringIndex(_)
+            | Self::NoEncoding
+            | Self::WrongArguments
+            | Self::OrdLength(_)
+            | Self::JoinItem => object::TYPE_ERROR,
             Self::Recursion
             | Self::NoActiveException
             | Self::GeneratorStopIteration
@@ -199,6 +288,24 @@ impl Error {
             Self::NameNotDefined(_) | Self::LocalUnbound => object::NAME_ERROR,
             Self::Key(_) => object::KEY_ERROR,
             Self::ZeroDivision => object::ZERO_DIVISION_ERROR,
+            Self::IntOverflow
+            | Self::NegativeUnsigned
+            | Self::BytesOverflow(_)
+            | Self::InfinityToInt => object::OVERFLOW_ERROR,
+            Self::IntTooLarge => object::MEMORY_ERROR,
+            Self::ZeroModulus
+            | Self::NanToInt
+            | Self::IntSyntax(_)
+            | Self::IntBase
+            | Self::FloatSyntax
+            | Self::Complex
+            | Self::NotBinary(_) => object::VALUE_ERROR,
+            Self::CannotConvertInt(_)
+            | Self::CannotConvertFloat(_)
+            | Self::BufferRequired
+            | Self::PowIntegers
+            | Self::UnsupportedDivmod { .. }
+            | Self::ExtraPositional => object::TYPE_ERROR,
             Self::Load(_)
             | Self::NegativeShift
             | Self::GeneratorRunning
@@ -229,6 +336,7 @@ impl Error {
             | Self::MissingKeyword(_)
             | Self::MissingKeywordOnly
             | Self::KeywordNotStr(_)
+            | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::WrongArgumentType
             | Self::SendNonNone
@@ -297,6 +405,40 @@ impl Error {
             Self::SendNonNone => none(44),
             Self::NotIterator(class) => one(45, class),
             Self::StopIteration(value) => one(46, value),
+            Self::IntOverflow => none(47),
+            Self::IntTooLarge => none(48),
+            Self::ZeroModulus => none(49),
+            Self::NegativeUnsigned => none(50),
+            Self::BytesOverflow(n) => count(51, n, 0),
+            Self::InfinityToInt => none(52),
+            Self::NanToInt => none(53),
+            Self::IntSyntax(base) => count(54, base, 0),
+            Self::IntBase => none(55),
+            Self::FloatSyntax => none(56),
+            Self::Complex => none(57),
+            Self::CannotConvertInt(class) => one(58, class),
+            Self::CannotConvertFloat(class) => one(59, class),
+            Self::BufferRequired => none(60),
+            Self::NotBinary(class) => one(61, class),
+            Self::PowIntegers => none(62),
+            Self::UnsupportedDivmod { left, right } => two(63, left, right),
+            Self::ExtraPositional => none(64),
+            Self::StringIndex(class) => one(65, class),
+            Self::StringIndexRange => none(66),
+            Self::SliceStep => none(67),
+            Self::SliceStepZero => none(68),
+            Self::UnknownEncoding(name) => one(69, name),
+            Self::NoEncoding => none(70),
+            Self::WrongArguments => none(71),
+            Self::ByteRange => none(72),
+            Self::CharRange => none(73),
+            Self::OrdLength(n) => count(74, n, 0),
+            Self::EmptySeparator => none(75),
+            Self::SubstringNotFound => none(76),
+            Self::NonHexDigit => none(77),
+            Self::RsplitNone => none(78),
+            Self::JoinItem => none(79),
+            Self::NotBytes(class) => one(80, class),
         }
     }
 
@@ -374,6 +516,43 @@ impl Error {
             44 => Self::SendNonNone,
             45 => Self::NotIterator(first),
             46 => Self::StopIteration(first),
+            47 => Self::IntOverflow,
+            48 => Self::IntTooLarge,
+            49 => Self::ZeroModulus,
+            50 => Self::NegativeUnsigned,
+            51 => Self::BytesOverflow(a),
+            52 => Self::InfinityToInt,
+            53 => Self::NanToInt,
+            54 => Self::IntSyntax(a),
+            55 => Self::IntBase,
+            56 => Self::FloatSyntax,
+            57 => Self::Complex,
+            58 => Self::CannotConvertInt(first),
+            59 => Self::CannotConvertFloat(first),
+            60 => Self::BufferRequired,
+            61 => Self::NotBinary(first),
+            62 => Self::PowIntegers,
+            63 => Self::UnsupportedDivmod {
+                left: first,
+                right: second,
+            },
+            64 => Self::ExtraPositional,
+            65 => Self::StringIndex(first),
+            66 => Self::StringIndexRange,
+            67 => Self::SliceStep,
+            68 => Self::SliceStepZero,
+            69 => Self::UnknownEncoding(first),
+            70 => Self::NoEncoding,
+            71 => Self::WrongArguments,
+            72 => Self::ByteRange,
+            73 => Self::CharRange,
+            74 => Self::OrdLength(a),
+            75 => Self::EmptySeparator,
+            76 => Self::SubstringNotFound,
+            77 => Self::NonHexDigit,
+            78 => Self::RsplitNone,
+            79 => Self::JoinItem,
+            80 => Self::NotBytes(first),
             _ => return None,
         })
     }

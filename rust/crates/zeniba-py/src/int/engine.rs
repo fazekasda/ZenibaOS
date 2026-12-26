@@ -2,17 +2,13 @@
 //! Neither allocates. Both change blocks as they go, so their state has to be
 //! kept with them after each step.
 
-use super::{CHUNK, Num, write};
+use super::{Budget, CHUNK, Num, write};
 use crate::Fault;
 use crate::Value;
 use crate::heap::Heap;
 
-fn spend(budget: &mut usize, work: usize) {
-    *budget = budget.saturating_sub(work);
-}
-
 /// `a * b` into the first `a.len + b.len` digits of `out`, row by row.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Product {
     /// The digit of `a`, the digit of `b` and the digits of `out` that are 0.
     pub(super) i: usize,
@@ -30,7 +26,7 @@ impl Product {
         a: &Num,
         b: &Num,
         out: Value,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<bool, Fault> {
         if a.len == 0 || b.len == 0 {
             return Ok(true);
@@ -44,8 +40,8 @@ impl Product {
                 .ok_or(Fault::Corrupt)?;
             write(heap, out, self.zeroed, part)?;
             self.zeroed += part.len();
-            spend(budget, part.len());
-            if *budget == 0 {
+            budget.spend(part.len());
+            if budget.is_spent() {
                 return Ok(false);
             }
         }
@@ -67,8 +63,8 @@ impl Product {
                 }
                 write(heap, out, at, part)?;
                 self.j += count;
-                spend(budget, count);
-                if *budget == 0 && self.j < b.len {
+                budget.spend(count);
+                if budget.is_spent() && self.j < b.len {
                     return Ok(false);
                 }
             }
@@ -76,7 +72,7 @@ impl Product {
             self.carry = 0;
             self.j = 0;
             self.i += 1;
-            if *budget == 0 && self.i < a.len {
+            if budget.is_spent() && self.i < a.len {
                 return Ok(false);
             }
         }
@@ -104,7 +100,7 @@ pub(super) enum Phase {
 /// divisor has its top bit set, in one digit more than the dividend has. It
 /// ends with the remainder, shifted by as much. `v` holds the divisor, shifted
 /// alike. `q` gets the quotient. A divisor of one digit is not shifted.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Division {
     /// Digits of the dividend, at least those of the divisor.
     pub(super) len: usize,
@@ -141,20 +137,20 @@ impl Division {
         v: Value,
         q: Value,
         n: usize,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<bool, Fault> {
         loop {
             match self.phase {
                 Phase::Short => self.short(heap, u, v, q, budget)?,
                 Phase::Estimate => {
                     self.estimate(heap, u, v, n)?;
-                    spend(budget, 4);
+                    budget.spend(4);
                 }
                 Phase::Subtract => self.subtract(heap, u, v, q, n, budget)?,
                 Phase::AddBack => self.add_back(heap, u, v, q, n, budget)?,
                 Phase::Done => return Ok(true),
             }
-            if *budget == 0 {
+            if budget.is_spent() {
                 return Ok(self.phase == Phase::Done);
             }
         }
@@ -166,7 +162,7 @@ impl Division {
         u: Value,
         v: Value,
         q: Value,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<(), Fault> {
         let divisor = u64::from(digit(heap, v, 0)?);
         let count = CHUNK.min(self.j);
@@ -185,7 +181,7 @@ impl Division {
         write(heap, q, at, part)?;
         self.carry = rest as u32;
         self.j = at;
-        spend(budget, count);
+        budget.spend(count);
         if at == 0 {
             write(heap, u, 0, &[self.carry])?;
             self.phase = Phase::Done;
@@ -227,7 +223,7 @@ impl Division {
         v: Value,
         q: Value,
         n: usize,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<(), Fault> {
         let factor = u64::from(self.qhat);
         let count = CHUNK.min(n.checked_sub(self.k).ok_or(Fault::Corrupt)?);
@@ -251,7 +247,7 @@ impl Division {
         }
         write(heap, u, at, left)?;
         self.k += count;
-        spend(budget, count);
+        budget.spend(count);
         if self.k < n {
             return Ok(());
         }
@@ -276,7 +272,7 @@ impl Division {
         v: Value,
         q: Value,
         n: usize,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<(), Fault> {
         let count = CHUNK.min(n.checked_sub(self.k).ok_or(Fault::Corrupt)?);
         let at = self.j + self.k;
@@ -296,7 +292,7 @@ impl Division {
         }
         write(heap, u, at, left)?;
         self.k += count;
-        spend(budget, count);
+        budget.spend(count);
         if self.k < n {
             return Ok(());
         }

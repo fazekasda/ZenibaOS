@@ -3,8 +3,10 @@
 
 use crate::builtins;
 use crate::exception::types as exceptions;
+use crate::number_builtins;
 use crate::ops::types;
-use crate::vm::{Native, Step, stepped};
+use crate::text_builtins;
+use crate::vm::{Native, Step, number_stepped, stepped, text_stepped};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -69,6 +71,18 @@ pub struct Builtin {
     pub function: fn(&mut Context<'_, '_>, &[Value]) -> Result<Value, Fault>,
 }
 
+/// A built-in function on text that is short or goes on as a job (`text`).
+pub struct TextFn {
+    pub name: Value,
+    /// As [`Builtin::owner`].
+    pub owner: Value,
+    pub min: u16,
+    pub max: u16,
+    /// It answers [`Reply::Value`] or [`Reply::Text`], and allocates before it
+    /// changes anything that Python can see.
+    pub(crate) function: fn(&mut Context<'_, '_>, &[Value]) -> Result<Reply, Fault>,
+}
+
 /// A built-in operation that runs in a frame of its own, step by step.
 pub struct Stepped {
     pub name: Value,
@@ -91,19 +105,20 @@ pub enum Object {
     Type(&'static Type),
     Function(&'static Builtin),
     Stepped(&'static Stepped),
+    Text(&'static TextFn),
 }
 
 macro_rules! objects {
-    ($($name:ident = $object:expr,)*) => {
+    ($($(#[$only:meta])* $name:ident = $object:expr,)*) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms, reason = "named like the constants")]
         enum Id {
-            $($name,)*
+            $($(#[$only])* $name,)*
         }
 
         /// Every static object at its number.
-        pub static OBJECTS: &[Object] = &[$($object,)*];
+        pub static OBJECTS: &[Object] = &[$($(#[$only])* $object,)*];
 
-        $(pub const $name: Value = object_value(Id::$name as u32);)*
+        $($(#[$only])* pub const $name: Value = object_value(Id::$name as u32);)*
     };
 }
 
@@ -134,7 +149,7 @@ objects! {
     GENERATOR_TYPE = Object::Type(&types::GENERATOR),
     LIST_APPEND = Object::Function(&types::LIST_APPEND),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
-    LEN = Object::Function(&builtins::LEN_FUNCTION),
+    LEN = Object::Text(&text_builtins::LEN),
     LIST_NEW = Object::Stepped(&stepped::LIST_NEW),
     SUM = Object::Stepped(&stepped::SUM),
     ANY = Object::Stepped(&stepped::ANY),
@@ -143,6 +158,7 @@ objects! {
     GENERATOR_SEND = Object::Stepped(&stepped::SEND),
     GENERATOR_THROW = Object::Stepped(&stepped::THROW),
     GENERATOR_CLOSE = Object::Stepped(&stepped::CLOSE),
+    INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
     SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
     KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),
@@ -170,6 +186,83 @@ objects! {
     TYPE_ERROR = Object::Type(&exceptions::TYPE_ERROR),
     VALUE_ERROR = Object::Type(&exceptions::VALUE_ERROR),
     UNICODE_ERROR = Object::Type(&exceptions::UNICODE_ERROR),
+    FLOAT_TYPE = Object::Type(&types::FLOAT),
+    LONG_JOB = Object::Stepped(&stepped::LONG_JOB),
+    ABS = Object::Function(&number_builtins::ABS),
+    HASH = Object::Text(&text_builtins::HASH),
+    INT_FROM_BYTES = Object::Function(&number_builtins::FROM_BYTES),
+    INT_TO_BYTES = Object::Function(&number_builtins::TO_BYTES),
+    INT_NEW = Object::Stepped(&number_stepped::INT),
+    STR_NEW = Object::Stepped(&number_stepped::STR),
+    REPR = Object::Stepped(&number_stepped::REPR),
+    HEX = Object::Stepped(&number_stepped::HEX),
+    OCT = Object::Stepped(&number_stepped::OCT),
+    BIN = Object::Stepped(&number_stepped::BIN),
+    DIVMOD = Object::Stepped(&number_stepped::DIVMOD),
+    POW = Object::Stepped(&number_stepped::POW),
+    ROUND = Object::Stepped(&number_stepped::ROUND),
+    LONG_PRINT = Object::Stepped(&number_stepped::PRINT),
+    TEXT_JOB = Object::Stepped(&text_stepped::TEXT_JOB),
+    BYTES_NEW = Object::Stepped(&text_stepped::BYTES),
+    STR_ENCODE = Object::Text(&text_builtins::ENCODE),
+    BYTES_DECODE = Object::Text(&text_builtins::DECODE),
+    ORD = Object::Text(&text_builtins::ORD),
+    CHR = Object::Function(&text_builtins::CHR),
+    STR_FIND = Object::Text(&text_builtins::FIND[0]),
+    BYTES_FIND = Object::Text(&text_builtins::FIND[1]),
+    STR_RFIND = Object::Text(&text_builtins::RFIND[0]),
+    BYTES_RFIND = Object::Text(&text_builtins::RFIND[1]),
+    STR_INDEX = Object::Text(&text_builtins::INDEX[0]),
+    BYTES_INDEX = Object::Text(&text_builtins::INDEX[1]),
+    STR_RINDEX = Object::Text(&text_builtins::RINDEX[0]),
+    BYTES_RINDEX = Object::Text(&text_builtins::RINDEX[1]),
+    STR_COUNT = Object::Text(&text_builtins::COUNT[0]),
+    BYTES_COUNT = Object::Text(&text_builtins::COUNT[1]),
+    STR_STARTSWITH = Object::Text(&text_builtins::STARTSWITH[0]),
+    BYTES_STARTSWITH = Object::Text(&text_builtins::STARTSWITH[1]),
+    STR_ENDSWITH = Object::Text(&text_builtins::ENDSWITH[0]),
+    BYTES_ENDSWITH = Object::Text(&text_builtins::ENDSWITH[1]),
+    STR_STRIP = Object::Text(&text_builtins::STRIP[0]),
+    BYTES_STRIP = Object::Text(&text_builtins::STRIP[1]),
+    STR_LSTRIP = Object::Text(&text_builtins::LSTRIP[0]),
+    BYTES_LSTRIP = Object::Text(&text_builtins::LSTRIP[1]),
+    STR_RSTRIP = Object::Text(&text_builtins::RSTRIP[0]),
+    BYTES_RSTRIP = Object::Text(&text_builtins::RSTRIP[1]),
+    STR_SPLIT = Object::Text(&text_builtins::SPLIT[0]),
+    BYTES_SPLIT = Object::Text(&text_builtins::SPLIT[1]),
+    STR_RSPLIT = Object::Text(&text_builtins::RSPLIT[0]),
+    BYTES_RSPLIT = Object::Text(&text_builtins::RSPLIT[1]),
+    STR_SPLITLINES = Object::Text(&text_builtins::SPLITLINES[0]),
+    BYTES_SPLITLINES = Object::Text(&text_builtins::SPLITLINES[1]),
+    STR_REPLACE = Object::Text(&text_builtins::REPLACE[0]),
+    BYTES_REPLACE = Object::Text(&text_builtins::REPLACE[1]),
+    STR_PARTITION = Object::Text(&text_builtins::PARTITION[0]),
+    BYTES_PARTITION = Object::Text(&text_builtins::PARTITION[1]),
+    STR_RPARTITION = Object::Text(&text_builtins::RPARTITION[0]),
+    BYTES_RPARTITION = Object::Text(&text_builtins::RPARTITION[1]),
+    STR_CENTER = Object::Text(&text_builtins::CENTER[0]),
+    BYTES_CENTER = Object::Text(&text_builtins::CENTER[1]),
+    STR_LOWER = Object::Text(&text_builtins::LOWER[0]),
+    BYTES_LOWER = Object::Text(&text_builtins::LOWER[1]),
+    STR_UPPER = Object::Text(&text_builtins::UPPER[0]),
+    BYTES_UPPER = Object::Text(&text_builtins::UPPER[1]),
+    STR_ISSPACE = Object::Text(&text_builtins::ISSPACE[0]),
+    BYTES_ISSPACE = Object::Text(&text_builtins::ISSPACE[1]),
+    STR_ISALPHA = Object::Text(&text_builtins::ISALPHA[0]),
+    BYTES_ISALPHA = Object::Text(&text_builtins::ISALPHA[1]),
+    STR_ISDIGIT = Object::Text(&text_builtins::ISDIGIT[0]),
+    BYTES_ISDIGIT = Object::Text(&text_builtins::ISDIGIT[1]),
+    STR_ISUPPER = Object::Text(&text_builtins::ISUPPER[0]),
+    BYTES_ISUPPER = Object::Text(&text_builtins::ISUPPER[1]),
+    STR_ISLOWER = Object::Text(&text_builtins::ISLOWER[0]),
+    BYTES_ISLOWER = Object::Text(&text_builtins::ISLOWER[1]),
+    BYTES_HEX = Object::Text(&text_builtins::HEX),
+    BYTES_FROMHEX = Object::Text(&text_builtins::FROMHEX),
+    STR_JOIN = Object::Stepped(&text_stepped::STR_JOIN),
+    BYTES_JOIN = Object::Stepped(&text_stepped::BYTES_JOIN),
+    // Last, so that it moves no other number.
+    #[cfg(test)]
+    WAIT = Object::Stepped(&stepped::WAIT),
 }
 
 /// The static object that a value is.

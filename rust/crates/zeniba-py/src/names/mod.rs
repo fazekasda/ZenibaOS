@@ -232,6 +232,11 @@ static_names! {
         __POS__ = "__pos__",
         __SUB__ = "__sub__",
         ENUMERATE = "enumerate",
+        BIN = "bin",
+        OCT = "oct",
+        BYTEORDER = "byteorder",
+        LENGTH = "length",
+        SIGNED = "signed",
         FLOAT = "float",
         BOUND_METHOD = "bound_method",
         FUNCTION = "function",
@@ -267,6 +272,7 @@ static_names! {
         UNICODE_ERROR = "UnicodeError",
         ERRNO = "errno",
         __TRACEBACK__ = "__traceback__",
+        KEEPENDS = "keepends",
     }
 }
 

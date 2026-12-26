@@ -12,6 +12,7 @@ mod data;
 mod data_tests;
 #[cfg(test)]
 mod exception_tests;
+mod exit;
 mod frame;
 mod generator;
 #[cfg(test)]
@@ -20,6 +21,12 @@ mod generator_tests;
 mod handler_tests;
 mod names;
 mod native;
+pub(crate) mod number_stepped;
+#[cfg(test)]
+mod number_tests;
+#[cfg(test)]
+mod number_type_tests;
+mod outside;
 mod report;
 mod step;
 pub(crate) mod stepped;
@@ -29,11 +36,17 @@ mod stepped_tests;
 mod testing;
 #[cfg(test)]
 mod tests;
+pub(crate) mod text_stepped;
+#[cfg(test)]
+mod text_tests;
 #[cfg(test)]
 mod traceback_tests;
 mod unwind;
+#[cfg(test)]
+mod wait_tests;
 mod with;
 
+pub use exit::SystemExit;
 pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 pub(crate) use native::{Native, Step};
@@ -46,6 +59,7 @@ use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
 use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
 use frame::HANDLER_SLOTS;
+use outside::CALL_VALUES;
 use report::Report;
 
 /// Fuel that one piece of a collection takes.
@@ -65,6 +79,10 @@ pub enum Status {
     Failed,
     /// The bytecode or the VM broke a rule. The process ends.
     Corrupt,
+    /// The program waits for the result of this operation, which
+    /// [`Vm::deliver`] gives. Running again does nothing until then, unless
+    /// [`Vm::raise`] or [`Vm::interrupt`] has given it something else to do.
+    Waiting(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,8 +136,16 @@ pub struct Vm<'m> {
     /// The `KeyboardInterrupt` that [`Vm::raise`] raises, made at the start as
     /// MicroPython's `mp_kbd_exception` is.
     keyboard_interrupt: Value,
-    /// The class that [`Vm::raise`] has asked for, else `NULL`.
+    /// The exception that is to be raised from outside, else `NULL`: the
+    /// class that [`Vm::raise`] has asked for, or the exception that left an
+    /// interrupting call.
     interrupted: Value,
+    /// The function and arguments of a call that [`Vm::interrupt`] has asked
+    /// for and that has no frame yet. The function is `NULL` without one.
+    call: [Value; CALL_VALUES],
+    call_arguments: usize,
+    /// An interrupting call has a frame.
+    calling: bool,
     report: Option<Report>,
 }
 
@@ -152,6 +178,9 @@ impl<'m> Vm<'m> {
             memory_error: Value::NULL,
             keyboard_interrupt: Value::NULL,
             interrupted: Value::NULL,
+            call: [Value::NULL; CALL_VALUES],
+            call_arguments: 0,
+            calling: false,
             report: None,
         })
     }
@@ -196,6 +225,9 @@ impl<'m> Vm<'m> {
                 State::Corrupt => return Status::Corrupt,
                 State::Loading | State::Entering | State::Running => {}
             }
+            if let Some(operation) = self.blocked() {
+                return Status::Waiting(operation);
+            }
             if self.fuel == 0 {
                 return Status::Spent;
             }
@@ -209,14 +241,34 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// Whether an exception from outside can be raised between two steps
+    /// here.
+    fn may_take(&self) -> Result<bool, Fault> {
+        let frame = self.frame()?;
+        // A job has changed nothing that the program sees, so dropping it
+        // leaves its operator as one that never ran.
+        let job = frame.function == object::LONG_JOB || frame.function == object::TEXT_JOB;
+        Ok(frame.waiting || job || self.at_branch()?)
+    }
+
     /// One step of the program.
     fn advance(&mut self) -> Result<(), Fault> {
         if self.error.is_some() || !self.raised.is_null() {
             return self.propagate();
         }
-        if self.state == State::Running && !self.interrupted.is_null() && self.at_branch()? {
-            self.take_interrupt()?;
-            return self.propagate();
+        if self.state == State::Running {
+            // A wait ends at once, and so does a job, which may else take
+            // practically without end. Other code takes it where it may.
+            if !self.interrupted.is_null() && self.may_take()? {
+                // From here on `deliver` finds no wait to end.
+                self.frame_mut()?.waiting = false;
+                self.take_interrupt()?;
+                return self.propagate();
+            }
+            // Not between a step and its repeat after a collection.
+            if !self.collected && self.call_can_start() {
+                return self.push_call();
+            }
         }
         match self.state {
             State::Loading => self.load_piece(),
@@ -368,6 +420,10 @@ impl<'m> Vm<'m> {
             self.heap.mark_root(value)?;
         }
         for value in exceptions {
+            self.heap.mark_root(value)?;
+        }
+        self.heap.mark_root(self.interrupted)?;
+        for value in self.call {
             self.heap.mark_root(value)?;
         }
         Ok(())
