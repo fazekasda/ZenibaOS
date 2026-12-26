@@ -840,15 +840,21 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-forma
 
 | Check | Name | What is broken | Error text |
 | --- | --- | --- | --- |
-| `tufty2350-sim-usb-netnative` | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
+| `tufty2350-sim-usb-netnative` | `nothing-sent` | The badge sends nothing, so it never waits for the late reader | `no message that the badge is stopped` |
+| | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
 | | `no-ctrl-c` * | The badge does not stop for Ctrl-C | `no KeyboardInterrupt after Ctrl-C` |
 | | `no-selection` * | The clock is not saved before `H5.08` | `FAIL H5.08` |
 | `tufty2350-sim-window-netnative` | `wrong-key` | B in place of A | `the window does not show clock-unset` |
 | | `c-not-held` | R without C | `the window does not show recovery` |
+| | `no-line` | The console loses the line of the recovery gesture | `no recovery gesture in the console` |
+| | `other-reset` | The badge resets itself while C is held | `the reset was not from the RESET button` |
 | | `other-marker` * | The badge writes another marker | `the flash file does not hold what the badge saved last` |
 | `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes | `differ on the drive: ['assets/disktest.bin']` |
 | | `reset-after-pull` | The badge restarts after the cable pull | `the badge restarted: N resets before the pull` |
 | | `private-file` | A file is written to the private volume | `the private volume changed` |
+| | `reset-to-disk` | A double tap of RESET, so that the last reset of the disk mode test does not end in the shell | `no launcher and no recovery screen after RESET` |
+| | `no-reset-line` | The check looks for a reset line that never comes | `no 'msg=no-such-reset ' (number 1)` |
+| | `not-red` | The screen is painted blue before a reset | `the screen did not turn red` |
 | | `no-format` | The drive is not formatted | `the file system was not made again` |
 | | `private-after-format` | A file is written to the private volume after the format | `a boot after the format changed the private partition` |
 | | `cafe-without-accent` | `Cafe` in place of `Café` | `the screen did not show the names-1` |

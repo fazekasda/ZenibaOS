@@ -40,10 +40,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = b"window-check-7391"
 # A first boot takes up to about 100 s on a CI runner.
 LIMIT = 400
+# For a console line of something that the window shows already.
+LINE_LIMIT = 60
 # What --fault breaks.
 FAULTS = {
     "wrong-key": "B is pressed in place of A in the launcher",
     "c-not-held": "R is pressed without C",
+    "no-line": "the console loses the line of the recovery gesture",
+    "other-reset": "the badge resets itself while C is held, in place of the RESET button",
     "other-marker": "the badge writes another marker before the window closes",
 }
 
@@ -198,7 +202,19 @@ def emulate(a, work, desktop, screens, say):
 
     def printed(text):
         with open(console, "rb") as f:
-            return text in f.read()
+            data = f.read()
+        if a.fault == "no-line":
+            data = data.replace(b"recovery gesture", b"")
+        return text in data
+
+    def wait_printed(text, failure):
+        """The console and the window are two ways out of the emulator: a line
+        can come after the picture that belongs to it."""
+        end = time.monotonic() + LINE_LIMIT
+        while not printed(text):
+            check(p.poll() is None, "badgesim ended with code %s while waiting for %r" % (p.returncode, text))
+            check(time.monotonic() < end, failure)
+            time.sleep(0.1)
 
     try:
         wait_for("launcher")
@@ -208,11 +224,15 @@ def emulate(a, work, desktop, screens, say):
         wait_for("launcher-home")
         if a.fault != "c-not-held":
             desktop.do("keydown", "c")
-        desktop.do("key", "r")
+        if a.fault == "other-reset":
+            usbcheck.mpremote(a, usbcheck.port_path(state + ".usb", console), "exec", "--no-follow",
+                              "import machine; machine.reset()")
+        else:
+            desktop.do("key", "r")
         wait_for("recovery")
         desktop.do("keyup", "c")
-        check(printed(b"recovery gesture (C held)"), "no recovery gesture in the console")
-        check(printed(b"reason=run"), "the reset was not from the RESET button")
+        wait_printed(b"recovery gesture (C held)", "no recovery gesture in the console")
+        wait_printed(b"reason=run", "the reset was not from the RESET button")
         check(not printed(b"the window failed"), "the window failed")
         say("C held over R: recovery")
         flash = os.path.join(state, "flash.bin")

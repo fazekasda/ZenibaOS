@@ -67,6 +67,9 @@ let
       "copy-byte"
       "reset-after-pull"
       "private-file"
+      "reset-to-disk"
+      "no-reset-line"
+      "not-red"
     ];
     # These leave the disk tests out, to save time.
     host = [

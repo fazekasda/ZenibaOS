@@ -33,7 +33,7 @@ BY_ID = "/dev/serial/by-id/usb-*_" + SERIAL + "-if00"
 READY = r"usbip: the badge is ready: "
 GONE = r"usbip: the badge is gone"
 # The emulator's line for every reset of the badge, with or without a client.
-RESETS = r"msg=reset "
+RESETS = r"msg=reset " if FAULT != "no-reset-line" else r"msg=no-such-reset "
 BLOCKS, BLOCK = 3072, 4096  # docs/usb-disk.md
 
 sys.path.insert(0, os.path.dirname(BADGE[0]))
@@ -106,15 +106,11 @@ def shows(name):
     return any(smoke.difference(f, found) is None for f in smoke.variants(screens, name))
 
 
-def wait_screen(name, shown=True, limit=300):
+def wait_screen(name, limit=300):
     end = time.monotonic() + limit
-    while shows(name) != shown:
+    while not shows(name):
         assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
-        assert time.monotonic() < end, "the screen %s the %s in %d s" % (
-            "did not show" if shown else "still showed",
-            name,
-            limit,
-        )
+        assert time.monotonic() < end, "the screen did not show the %s in %d s" % (name, limit)
         time.sleep(0.5)
 
 
@@ -159,21 +155,45 @@ def seen(pattern):
     return len(re.findall(pattern, console()))
 
 
+def counts():
+    """What restarted() starts from. Take it before the restart."""
+    return seen(RESETS), seen(GONE), seen(READY)
+
+
+def restarted(before):
+    """Waits until the badge that the guest had attached has been reset and is
+    offered again. Python may still boot then: a program that goes on over the
+    serial port waits for a screen of the new boot first."""
+    resets, gone, ready = before
+    wait_console(RESETS, resets + 1)
+    wait_console(GONE, gone + 1)
+    unplugged()
+    wait_console(READY, ready + 1)
+
+
+def paint(tty):
+    """Makes the whole screen red. The panel keeps its picture over a reset, so
+    only then is a screen of the shell known to be of the next boot."""
+    colour = "0x001F" if FAULT == "not-red" else "0xF800"
+    python(tty, "import _zeniba_board as b; b.fill(0, 0, 160, 120, %s); b.present()" % colour)
+    end = time.monotonic() + 300
+    while set(smoke.read_png(os.path.join(work, "state", "screen.png"))) != {0xF800}:
+        assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
+        assert time.monotonic() < end, "the screen did not turn red"
+        time.sleep(0.5)
+
+
 def enter_disk_mode(tty):
     """Asks for disk mode over the serial port and attaches again. Returns the
     drive."""
-    gone, ready, resets = seen(GONE), seen(READY), seen(RESETS)
+    before = counts()
     # The badge resets while mpremote still waits for the answer, so its exit
     # code says nothing. The unplug below shows that the request worked.
     guest.execute(
         "timeout 240 mpremote connect %s exec --no-follow 'import zeniba_disk; zeniba_disk.request()'" % tty,
         timeout=seconds(300),
     )
-    wait_console(GONE, gone + 1)
-    unplugged()
-    wait_console(READY, ready + 1)
-    # So the pattern does match a reset, which the disk tests count on.
-    assert seen(RESETS) > resets, "no line of the reset into disk mode"
+    restarted(before)
     attach()
     return disk_drive()
 
@@ -188,12 +208,11 @@ def disk_drive():
 
 
 def eject(disk):
-    """Ejects the drive and waits for the badge's launcher."""
-    gone, ready = seen(GONE), seen(READY)
+    """Ejects the drive and waits until the badge is offered again. The caller
+    waits for the screen."""
+    before = counts()
     guest.succeed("eject " + disk, timeout=seconds(300))
-    wait_console(GONE, gone + 1)
-    unplugged()
-    wait_console(READY, ready + 1)
+    restarted(before)
 
 
 def pulled():
@@ -290,9 +309,7 @@ try:
         say("the drive %s has no medium" % disk)
 
     with subtest("disk mode: the drive holds the files of the flash image"):
-        # A red screen, so that the launcher's screen after the eject is new.
-        python(tty, "import _zeniba_board as b; b.fill(0, 0, 160, 120, 0xF800); b.present()")
-        wait_screen("launcher", shown=False)
+        paint(tty)  # so that the launcher's screen after the eject is new
         disk = enter_disk_mode(tty)
         say("the badge restarted into disk mode, which is an unplug for Linux")
         assert int(guest.succeed("blockdev --getss " + disk)) == BLOCK

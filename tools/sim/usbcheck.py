@@ -40,7 +40,8 @@ import usbserial
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The shell has started. A Ctrl-C before this is lost in the boot.
 BOOTED = b"ZenibaOS: launcher: 1 packages"
-STALL = 5  # seconds without a read, longer than the emulator's warning takes
+# What the emulator says once a write of the badge has waited 3 s for a reader.
+STOPPED = b"the client does not read, so the badge is stopped"
 
 # The programs on the badge. Each prints "ready" and then moves bytes.
 SEND = """import sys, random
@@ -78,6 +79,7 @@ while True:
 # What --fault breaks.
 FAULTS = {
     "lost-input": "the badge leaves a byte of the input out",
+    "nothing-sent": "the badge sends nothing, so it never waits for the reader",
     "no-ctrl-c": "the badge does not stop for Ctrl-C",
     "no-selection": "the clock is not saved before hwbench looks for it",
 }
@@ -155,12 +157,27 @@ class Port:
         self.until(b"ready\r\n", "start of the program")
 
 
-def from_badge(path, size):
+def stops(console):
+    """How often the emulator said that the badge is stopped."""
+    with open(console, "rb") as f:
+        return f.read().count(STOPPED)
+
+
+def wait_stopped(console, before, limit=60):
+    """Waits until the emulator has said it once more than before."""
+    end = time.monotonic() + limit
+    while stops(console) <= before:
+        check(time.monotonic() < end, "no message that the badge is stopped, in %d s without a read" % limit)
+        time.sleep(0.1)
+
+
+def from_badge(path, size, console, fault=None):
     """Returns the seconds of a transfer from the badge, without the stall."""
+    before = stops(console)
     port = Port(path)
     try:
-        port.start(SEND % (size // 4096))
-        time.sleep(STALL)
+        port.start(SEND % (0 if fault == "nothing-sent" else size // 4096))
+        wait_stopped(console, before)
         start = time.monotonic()
         port.read(lambda got: len(got) >= size, "data", 600)
         seconds = time.monotonic() - start
@@ -287,9 +304,9 @@ def emulate(a, work, say):
         check("Tufty 2350" in out, "mpremote exec printed %r" % out)
         say("mpremote exec: " + out.strip())
         copy(a, link, work, say)
-        seconds = from_badge(port_path(link, console), a.size)
-        say("transfer from the badge: %d bytes in %.1f s, %.0f kB/s, after %d s without a read"
-            % (a.size, seconds, a.size / seconds / 1000, STALL))
+        seconds = from_badge(port_path(link, console), a.size, console, a.fault)
+        say("transfer from the badge: %d bytes in %.1f s, %.0f kB/s, after the badge stopped for the late reader"
+            % (a.size, seconds, a.size / seconds / 1000))
         data = random.Random(13).randbytes(a.size)
         seconds = to_badge(port_path(link, console), data, a.fault)
         say("transfer to the badge: %d bytes in %.1f s, %.0f kB/s" % (a.size, seconds, a.size / seconds / 1000))
@@ -307,20 +324,17 @@ def emulate(a, work, say):
             p.kill()
         p.wait()
     check(not os.path.lexists(link), "the port is still there")
-    with open(console, "rb") as f:
-        text = f.read().decode(errors="replace")
-    check("the badge is stopped" in text, "no message about the reader that does not read")
-    say("the emulator said that the badge was stopped")
 
 
 def leave_then_stop(p, link, console, say):
     """A program leaves while the badge waits for it, with input that the badge
     has not taken. The badge must go on. Then Ctrl-C at badgesim while the badge
     waits for the next one."""
+    before = stops(console)
     port = Port(port_path(link, console))
     try:
         port.start(LEFT)
-        time.sleep(2)
+        wait_stopped(console, before)
         sent = 0
         while sent < 1 << 20 and select.select([], [port.fd], [], 1)[1]:
             sent += os.write(port.fd, b"z" * 4096)
@@ -336,9 +350,10 @@ def leave_then_stop(p, link, console, say):
         check(time.monotonic() < end, "the badge is still stopped after the program closed the port")
         time.sleep(0.2)
     say("a program that left with input waiting did not stop the badge")
+    before = stops(console)
     port = Port(port_path(link, console))
     try:
-        time.sleep(STALL)
+        wait_stopped(console, before)
         start = time.monotonic()
         p.send_signal(signal.SIGINT)
         code = p.wait(60)

@@ -198,6 +198,27 @@ def title_of(picture):
     return [picture[y * smoke.WIDTH + x] for y in range(26) for x in range(200)]
 
 
+def boot_screen():
+    """Waits for the launcher or recovery after a RESET and returns its name and
+    the picture."""
+    titles = {name: title_of(screens[name]) for name in ("launcher", "recovery")}
+    end = time.monotonic() + 300
+    path = os.path.join(work, "state", "screen.png")
+    picture, since = None, 0.0
+    while True:
+        # The same picture for 3 s, so that none is taken while the badge still
+        # draws it.
+        last, picture = picture, smoke.read_png(path)
+        if picture != last:
+            since = time.monotonic()
+        found = [name for name, title in titles.items() if title_of(picture) == title]
+        if found and time.monotonic() - since >= 3:
+            return found[0], picture
+        assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
+        assert time.monotonic() < end, "no launcher and no recovery screen after RESET"
+        time.sleep(0.5)
+
+
 def disk_tests():
     mkflash = importlib.import_module("mkflash")
     flash_layout = mkflash.read_layout(BADGE[BADGE.index("--layout") + 1])[1]
@@ -274,23 +295,10 @@ def disk_tests():
         ready = seen(READY)
         press("reset")
         wait_console(READY, ready + 1)
-        titles = {name: title_of(screens[name]) for name in ("launcher", "recovery")}
+        found, picture = boot_screen()
+        say("RESET without the cable: the badge shows its %s screen" % found)
         end = time.monotonic() + 300
         path = os.path.join(work, "state", "screen.png")
-        picture, since = None, 0.0
-        while True:
-            # The same picture for 3 s, so that none is taken while the badge
-            # still draws it: UP must bring this one back.
-            last, picture = picture, smoke.read_png(path)
-            if picture != last:
-                since = time.monotonic()
-            found = [name for name, title in titles.items() if title_of(picture) == title]
-            if found and time.monotonic() - since >= 3:
-                break
-            assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
-            assert time.monotonic() < end, "no launcher and no recovery screen after RESET"
-            time.sleep(0.5)
-        say("RESET without the cable: the badge shows its %s screen" % found[0])
         # It takes a button, so it did not hang.
         press("down")
         while smoke.read_png(path) == picture:
@@ -314,10 +322,13 @@ def disk_tests():
             python(tty, 'f = open("/planted.bin", "w"); f.write("x" * 20000); f.close()')
         # The emulator saves flash.bin at a reset. One more, so that the file
         # also holds what the boot after the cut, and all since, wrote.
-        gone, ready = seen(GONE), seen(READY)
+        paint(tty)
+        before = counts()
         press("reset")
-        wait_console(GONE, gone + 1)
-        unplugged()
-        wait_console(READY, ready + 1)
+        if FAULT == "reset-to-disk":  # a double tap, which does not end in the shell
+            press("reset")
+        restarted(before)
         assert private_volume(flash_layout) == private, "the private volume changed"
         say("the private partition of the flash file is as before the first copy, also after that boot")
+        # host_tests() goes on with mpremote, which fails while Python boots.
+        say("after that RESET the badge shows its %s screen" % boot_screen()[0])
