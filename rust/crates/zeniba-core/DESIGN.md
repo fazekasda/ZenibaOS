@@ -15,7 +15,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 - `Slot` names one of the `PROCESSES` places. `Generations` issues a `ProcessId` for a slot. Generation 0 does not exist. The counter skips it when it wraps.
 - Per-process state lives in `PerProcess`. It is the only place that compares generations. Every public method that names a process or an id goes through it and returns `Stale` for an ended process. `start` is the exception: it trusts its caller to pass a fresh id.
 - `Generations` is the only source of ids, and an id is never passed to `start` twice. A new table restarts its sequence numbers, so ids of the first life would match again.
-- The supervisor calls `start` on each structure for a new process, and `close_all` when it ends. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
+- The supervisor calls `Ipc::start` for a new process and `Ipc::close_all` when it ends. They call every part, and nothing else can. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
 - Entries that come and go live in `table::Table`. Its key holds the index and a sequence number, so a key of a freed entry is `Stale`. An id is a `ProcessId` and such a key.
 - A method on something that two processes can name takes the caller and checks it. The server of a request learns its `RequestId`, so `take_reply` and `cancel` are refused to all but the client, and `reply` to all but the server.
 
@@ -90,6 +90,12 @@ These rules hold for every structure in this crate. New ways of communication fo
 - The buffer is freed with its last handle. Its pages count against the process that made it and against the 512 KB of all buffers until then. If that process dies first, only the total counts them.
 - A read finds its offset by walking the pages from the first, up to 255 steps, so a reader takes pieces of some hundred bytes.
 - Nothing waits, so buffers wake nobody.
+
+## One lock
+
+- `Ipc` holds requests, topics, streams, buffers, the pool, operations, timers and events. The board puts it behind one lock.
+- The longest copy under the lock is 512 bytes from or to lent memory. A read or write of a buffer also walks up to 255 page links, which lie in SRAM. `close_all` copies nothing from lent memory: it frees up to 32 streams and 64 buffers in a constant time each, and looks through the handle table once for each handle that it drops, some thousand steps.
+- A copy of 512 bytes between PSRAM and SRAM is 1024 clocks of data on four lines, about 14 microseconds at 75 MHz, plus the cache misses. So the other core waits some tens of microseconds at most, which is small against a frame of 16 ms. These are estimates, not measurements. If a badge shows more, the pool is the part to give its own lock.
 
 ## Health
 
