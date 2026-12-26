@@ -26,6 +26,12 @@ The worker loads now, too. Where this guide or the rehearsal says B and A on CTF
 
 A and C in the launcher read the drive, and so can a change to another page of icons. **Processes** itself does not, but leaving it does. This comes from the source and was not run.
 
+### If your own app or worker uses files
+
+**Use full paths, such as `/notes.txt`, not plain names such as `notes.txt`.** This holds for `open()`, `os.stat`, `os.remove`, `os.rename` (both names), `os.mkdir` and `os.listdir` with a name. Names for `_zeniba.read()` stay as they are: they belong to the package.
+
+Both cores build a plain name's path in the same memory. If an app and a worker do so at the same moment, one can open, change or delete the wrong file, with no error ([what was seen](ctf-stability-performance.md#plain-file-names)).
+
 ## Checklist
 
 1. Battery charged. Cable and a power bank with you.

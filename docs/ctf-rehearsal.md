@@ -17,6 +17,8 @@ A restart, also by ejecting the USB drive, starts whatever is in **Settings**, *
 
 **With the CTF worker in a boot slot, do not press HOME after a restart until the worker is ready.** Do not delete files or save Wi-Fi settings before that either. In Citizen press B, DOWN until **Capture the flag** shows, then B. `NO GAME YET` means ready. For any other answer, and when it fails, follow [the event list](ctf-event-hour.md#after-every-reset). B on CTF Controls loads the worker, too: wherever a step says B and A, [wait until the worker runs](ctf-event-hour.md#after-b-on-ctf-controls) before you press A. The fault behind this was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)).
 
+**If your own app or worker uses files, use full paths, such as `/notes.txt`, not plain names such as `notes.txt`.** With plain names, an app and a worker that use files at the same moment can get the wrong file, with no error ([the rule](ctf-event-hour.md#if-your-own-app-or-worker-uses-files)).
+
 ## Equipment
 
 | Need | For |
