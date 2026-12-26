@@ -30,7 +30,7 @@ pub enum Command {
     Start(ProcessId),
     /// At `present`, and as the answer to [`Event::Pause`].
     Lend(ProcessId, Frame<'static>),
-    /// The answer is [`Event::Ended`] if the frame was lent.
+    /// The frame comes back as [`Event::Returned`] if it was lent.
     End(ProcessId),
     Show(SystemPage),
     Withdraw(Rank),
