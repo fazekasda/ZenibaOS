@@ -41,9 +41,16 @@
 //! handles, whose `kind` no other type of the VM has. Its functions are
 //! `#[py_method(X)]` and `#[py_getter(X)]`, which take `Handle<X>` first,
 //! after `py: Py` if they have that. A function that opens the object returns
-//! `NewHandle<X>`. See `zeniba_py::handle`.
+//! `NewHandle<X>`. See `zeniba_py::handle`. A class of another module is
+//! named with `#[py_class(module = "m", name = "x")] use super::m::X;`.
+//!
+//! `#[py_fn(finish = done)]`, or the same on a method, makes a function that
+//! waits: it returns `Waits`, and `#[py_finish] fn done(py: Py, outcome, ...)`
+//! makes the result. The values that are kept are the parameters after
+//! `outcome`, and the types of the two must agree.
 
 mod class;
+mod finish;
 mod module;
 mod stub;
 mod types;

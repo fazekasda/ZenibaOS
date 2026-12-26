@@ -11,6 +11,7 @@ use syn::{
 };
 
 use crate::class::{self, Class};
+use crate::finish::{self, Finish};
 use crate::stub::{doc, docstring};
 use crate::types::{self, Known, Param};
 
@@ -43,6 +44,7 @@ struct Output {
     items: Vec<TokenStream>,
     known: Known,
     classes: Vec<Class>,
+    finishes: Vec<Finish>,
     constants: String,
     functions: String,
     imports: String,
@@ -80,11 +82,42 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         if let Item::Struct(item) = item
             && let Some(marker) = take_marker(&mut item.attrs, "py_class")
         {
-            match class::class(item, &marker) {
+            match class::class(item, &marker, &full) {
                 Ok(class) => {
                     let row = (class.ident.clone(), class.name.clone());
                     output.known.classes.push(row);
                     output.classes.push(class);
+                }
+                Err(error) => output.errors.push(error),
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        if let Item::Use(item) = item
+            && let Some(marker) = take_marker(&mut item.attrs, "py_class")
+        {
+            match class::imported(item, &marker) {
+                Ok((class, check)) => {
+                    output.items.push(check);
+                    let line = format!("from {} import {}", class.module, class.name);
+                    // The name in Rust may differ, the stub uses Python's.
+                    output.imports.push_str(&line);
+                    output.imports.push('\n');
+                    output.known.classes.push((class.ident, class.name));
+                }
+                Err(error) => output.errors.push(error),
+            }
+        }
+    }
+    // Before the functions, which name them.
+    for item in items.iter_mut() {
+        if let Item::Fn(item) = item
+            && let Some(marker) = take_marker(&mut item.attrs, "py_finish")
+        {
+            match expect_bare(&marker).and_then(|()| finish::finish(item)) {
+                Ok((finish, tokens)) => {
+                    output.finishes.push(finish);
+                    output.items.push(tokens);
                 }
                 Err(error) => output.errors.push(error),
             }
@@ -173,7 +206,7 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
 }
 
 /// Removes the attribute `name` and gives it.
-fn take_marker(attrs: &mut Vec<Attribute>, name: &str) -> Option<Attribute> {
+pub(crate) fn take_marker(attrs: &mut Vec<Attribute>, name: &str) -> Option<Attribute> {
     let at = attrs.iter().position(|a| a.path().is_ident(name))?;
     Some(attrs.remove(at))
 }
@@ -359,6 +392,7 @@ struct Options {
     class: Option<Ident>,
     name: Option<String>,
     keywords: bool,
+    finish: Option<Ident>,
 }
 
 fn options(marker: &Attribute) -> Result<Options> {
@@ -373,6 +407,10 @@ fn options(marker: &Attribute) -> Result<Options> {
             Meta::Path(path) if options.class.is_none() => {
                 options.class = Some(path.require_ident()?.clone());
             }
+            Meta::NameValue(pair) if pair.path.is_ident("finish") => match &pair.value {
+                Expr::Path(path) => options.finish = Some(path.path.require_ident()?.clone()),
+                other => return Err(Error::new_spanned(other, "name a `#[py_finish]`")),
+            },
             Meta::NameValue(pair) if pair.path.is_ident("name") => match &pair.value {
                 Expr::Lit(lit) => match &lit.lit {
                     syn::Lit::Str(name) => options.name = Some(name.value()),
@@ -524,9 +562,25 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
             "a getter takes its handle only",
         ));
     }
-    let result: Type = match &item.sig.output {
-        ReturnType::Default => syn::parse_quote!(()),
-        ReturnType::Type(_, ty) => (**ty).clone(),
+    let finish = match &options.finish {
+        None => None,
+        Some(name) => {
+            if role == Role::Getter || !py {
+                return Err(Error::new(
+                    name.span(),
+                    "a function that waits takes `Py` and is no getter",
+                ));
+            }
+            let found = output.finishes.iter().find(|f| *name == f.ident);
+            let found = found.ok_or_else(|| Error::new(name.span(), "no such `#[py_finish]`"))?;
+            Some(found.clone())
+        }
+    };
+    // A function that waits gives what its second part gives.
+    let result: Type = match (&finish, &item.sig.output) {
+        (Some(finish), _) => finish.result.clone(),
+        (None, ReturnType::Default) => syn::parse_quote!(()),
+        (None, ReturnType::Type(_, ty)) => (**ty).clone(),
     };
     let receiver = class.is_some();
     let line = match role {
@@ -572,13 +626,30 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
         let required = p.default.is_none();
         quote!(::zeniba_py::bind::Param { name: #name, required: #required })
     });
-    let body = wrapper_body(&ident, &params, rest, py);
+    let returns = match &item.sig.output {
+        ReturnType::Default => span,
+        ReturnType::Type(_, ty) => ty.span(),
+    };
+    let body = wrapper_body(&ident, &params, rest, py, finish.as_ref(), returns);
+    let (constructor, gives, finish) = match &finish {
+        None => (quote!(new), quote!(::zeniba_py::Value), None),
+        Some(finish) => {
+            let wrapper = format_ident!("__wrap_{}", finish.ident);
+            (
+                quote!(waiting),
+                quote!(::zeniba_py::bind::Started),
+                Some(wrapper),
+            )
+        }
+    };
+    let finish = finish.into_iter();
     output.items.push(quote! {
-        const #table: ::zeniba_py::bind::Function = ::zeniba_py::bind::Function::new(
+        const #table: ::zeniba_py::bind::Function = ::zeniba_py::bind::Function::#constructor(
             &[#(#rows),*],
             #keywords,
             #rest,
             #wrapper,
+            #(#finish,)*
         );
     });
     output.items.push(quote! {
@@ -586,7 +657,7 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
             __cx: &mut ::zeniba_py::Context<'_, '_>,
             __args: &[::zeniba_py::Value; ::zeniba_py::bind::MAX_PARAMS],
             __rest: &[::zeniba_py::Value],
-        ) -> ::core::result::Result<::zeniba_py::Value, ::zeniba_py::Fault> {
+        ) -> ::core::result::Result<#gives, ::zeniba_py::Fault> {
             #body
         }
     });
@@ -610,7 +681,7 @@ fn params_span(signature: &syn::Signature) -> Span {
     signature.inputs.to_token_stream().span()
 }
 
-fn unknown(ty: &Type) -> Error {
+pub(crate) fn unknown(ty: &Type) -> Error {
     Error::new(
         ty.span(),
         "a Python module cannot take or give this type; an enum needs `#[py_enum]`",
@@ -656,7 +727,14 @@ fn def_line(
 }
 
 /// The conversions, the borrows and the call.
-fn wrapper_body(ident: &Ident, params: &[Parameter], rest: bool, py: bool) -> TokenStream {
+fn wrapper_body(
+    ident: &Ident,
+    params: &[Parameter],
+    rest: bool,
+    py: bool,
+    finish: Option<&Finish>,
+    returns: Span,
+) -> TokenStream {
     let mut takes = Vec::new();
     let mut borrows = Vec::new();
     let mut given = Vec::new();
@@ -741,9 +819,23 @@ fn wrapper_body(ident: &Ident, params: &[Parameter], rest: bool, py: bool) -> To
         },
         false => quote!(#ident(#(#given),*)),
     };
+    let done = match finish {
+        None => quote!(::zeniba_py::bind::Ret::into_value(#call, __cx)),
+        // The types of what is kept must be those that the finish takes.
+        Some(finish) => {
+            let kept = &finish.kept;
+            let call = quote!(#ident(::zeniba_py::bind::Py::new(__cx), #(#given),*));
+            let cx = format_ident!("__cx");
+            // Kept types that differ are reported at what the start returns.
+            quote_spanned! {returns=>
+                let __waits = #call;
+                ::zeniba_py::bind::Start::<(#(#kept,)*)>::started(__waits, #cx)
+            }
+        }
+    };
     quote! {
         #(#takes)*
         #(#borrows)*
-        ::zeniba_py::bind::Ret::into_value(#call, __cx)
+        #done
     }
 }

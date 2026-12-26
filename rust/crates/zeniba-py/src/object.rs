@@ -3,12 +3,11 @@
 
 use crate::builtins;
 use crate::exception::types as exceptions;
-use crate::handle;
 use crate::module;
 use crate::number_builtins;
 use crate::ops::types;
 use crate::text_builtins;
-use crate::vm::{Native, Step, format_stepped, number_stepped, stepped, text_stepped};
+use crate::vm::{Native, Step, format_stepped, number_stepped, stepped, text_stepped, waiting};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -196,6 +195,7 @@ objects! {
     GENERATOR_THROW = Object::Stepped(&stepped::THROW),
     GENERATOR_CLOSE = Object::Stepped(&stepped::CLOSE),
     INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
+    WAIT_JOB = Object::Stepped(&waiting::FINISH),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
     SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
     KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),
@@ -339,9 +339,6 @@ objects! {
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),
-    HANDLE_CLOSE = Object::Function(&handle::CLOSE),
-    HANDLE_ENTER = Object::Function(&handle::ENTER),
-    HANDLE_EXIT = Object::Function(&handle::EXIT),
 }
 
 /// The static object that a value is.

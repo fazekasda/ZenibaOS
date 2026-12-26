@@ -1496,6 +1496,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "libm",
+ "zeniba-macros",
 ]
 
 [[package]]

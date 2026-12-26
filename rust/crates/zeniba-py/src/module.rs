@@ -22,7 +22,7 @@ use crate::bind::Function;
 use crate::handle::PyType;
 use crate::heap::Kind;
 use crate::names::{self, find_static, static_text};
-use crate::object::{self, Type};
+use crate::object::{self, Object, Type, static_object};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::string::{alloc_text, str_bytes};
 use crate::{Class, Context, Error, Fault, Later, Value, float};
@@ -302,6 +302,30 @@ fn module_of(modules: Modules, value: Value) -> Option<(usize, &'static Module)>
 fn member_of(modules: Modules, number: usize, slot: usize) -> Option<Member> {
     let members = modules.get(number)?.members;
     Some(members.get(slot.checked_sub(1)?)?.1)
+}
+
+/// What a value of the classes `Object` and `Module` stands for.
+pub(crate) enum Resolved {
+    /// A static object of the VM.
+    Object(&'static Object),
+    /// A module object.
+    Module,
+    /// A function of a module, or a method of a type of handles.
+    Function(&'static Function),
+    /// A type of handles.
+    Class(&'static PyType),
+}
+
+/// The one place that says what such a value is, for the callables and the
+/// types that code meets as values.
+pub(crate) fn resolve(modules: Modules, value: Value) -> Option<Resolved> {
+    match value.class() {
+        Class::Object(_) => static_object(value).map(Resolved::Object),
+        _ if is_module(value) => Some(Resolved::Module),
+        _ => class(modules, value)
+            .map(Resolved::Class)
+            .or_else(|| function(modules, value).map(Resolved::Function)),
+    }
 }
 
 /// The function that a value of a member or of a method stands for.

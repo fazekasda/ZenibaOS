@@ -14,6 +14,7 @@ use crate::exception;
 use crate::handle;
 use crate::heap::Kind;
 use crate::int::Job;
+use crate::module::Resolved;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::text;
 use crate::{
@@ -163,13 +164,14 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
         Class::Constant(Constant::EmptyTuple) => &types::TUPLE,
         Class::Constant(Constant::Marker) => return Err(Fault::Corrupt),
         Class::Name(_) => &types::STR,
-        Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
-            Object::Type(_) => &types::TYPE,
-            Object::Function(_) | Object::Stepped(_) | Object::Text(_) => &types::FUNCTION,
-        },
-        Class::Module(_) if module::is_module(value) => &module::MODULE,
-        Class::Module(_) if module::class(cx.modules, value).is_some() => &types::TYPE,
-        Class::Module(_) => &module::MODULE_FUNCTION,
+        Class::Object(_) | Class::Module(_) => {
+            match module::resolve(cx.modules, value).ok_or(Fault::Corrupt)? {
+                Resolved::Object(Object::Type(_)) | Resolved::Class(_) => &types::TYPE,
+                Resolved::Object(_) => &types::FUNCTION,
+                Resolved::Module => &module::MODULE,
+                Resolved::Function(_) => &module::MODULE_FUNCTION,
+            }
+        }
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
             Kind::Bytes => &types::BYTES,
@@ -188,11 +190,20 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Exception => return exception_type(cx, value),
             Kind::BigInt => &types::BIGINT,
             Kind::Float => &types::FLOAT,
-            Kind::Handle => &handle::HANDLE,
+            Kind::Handle => handle::type_of(cx, value)?,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
     })
+}
+
+/// The value that stands for the type of a value, which `type` and
+/// `isinstance` give and take.
+pub(crate) fn type_value(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    match handle::class_value(cx.heap, value)? {
+        Some(class) => Ok(class),
+        None => Ok(type_of(cx, value)?.object),
+    }
 }
 
 /// The type of an exception is that of its class.
@@ -608,10 +619,10 @@ pub fn attribute(
         let found = handle::type_attribute(cx, object, class, name)?;
         return Ok((found, Value::NULL));
     }
-    let kind = type_of(cx, object)?;
     if name == crate::names::__CLASS__ {
-        return Ok((kind.object, Value::NULL));
+        return Ok((type_value(cx, object)?, Value::NULL));
     }
+    let kind = type_of(cx, object)?;
     if kind.object == object::MEMORYVIEW_TYPE && name == crate::names::ITEMSIZE {
         // The only type of item is `B`.
         return Ok((Value::int(1).ok_or(Fault::Corrupt)?, Value::NULL));
@@ -755,13 +766,14 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
                 None => return not_yet(cx, Later::Rs13),
             },
         },
-        Class::Module(_) if module::class(cx.modules, value).is_some() => {
-            let class = module::class(cx.modules, value).ok_or(Fault::Corrupt)?;
-            return Err(cx.raise(Error::CannotCreate(class.name())));
-        }
         Class::Module(_) if !module::is_module(value) => {
-            let function = module::function(cx.modules, value);
-            Target::Module(function.ok_or(Fault::Corrupt)?)
+            match module::resolve(cx.modules, value).ok_or(Fault::Corrupt)? {
+                Resolved::Function(function) => Target::Module(function),
+                Resolved::Class(class) => {
+                    return Err(cx.raise(Error::CannotCreate(class.name())));
+                }
+                _ => return Err(Fault::Corrupt),
+            }
         }
         Class::Ref(_) if cx.heap.kind(value)? == Kind::Function => Target::Function(value),
         _ => {
