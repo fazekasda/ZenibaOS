@@ -96,7 +96,7 @@ Python dictionaries, module globals, instances and keyword arguments share one s
 | Rust filling a dictionary to a known, small size (keyword arguments, module set-up) | `set` |
 | Look-up by name | `get` |
 
-**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Floats and large integers are covered too. Tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs.
+**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Floats and large integers are covered too. Tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs. So a dictionary that holds such a key needs `Search` for every look-up and store, also with a simple key.
 
 **Iteration** is by position in the entries. A change between two calls can make it skip or repeat keys, as in MicroPython, but it cannot fail. It ends, unless the program keeps adding keys until memory runs out.
 
@@ -235,6 +235,7 @@ An instruction and a step of a native frame have the same form. They get an opti
 | `Item` | Give me the next item of the iterable in my first slot |
 | `Resume(sent)` | Resume the generator in my first slot with this value or exception |
 | `More` | Not finished, step me again. Used by long work |
+| `Operator(operation, operands)` | For a native frame: do this operator and give me the result |
 | `Fault` | `NoSpace` repeats the same step after a collection with the same resume value. `Raise` unwinds. `Corrupt` ends the process |
 
 A step of a native frame that asks for something changes nothing. The counter moves on only when the request has been made, so after `NoSpace` the step runs again as it was. What an `Item` or a `Resume` gave is pushed on the slots, with a flag that says whether it ended the iterator, and is then the return value and no item. An instruction that needs the outcome of a call, such as `FOR_ITER` over a generator, keeps its instruction offset and is executed again with the resume value. An ordinary call has a shorter way. The offset of the caller stays on the call, so the caller's handlers see the call as the instruction that raised. The frame of the callee records how far to move that offset when it returns, and then the outcome is pushed.
@@ -279,14 +280,17 @@ A small integer is in the value itself. A larger one is a block of kind `BigInt`
 
 A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`. The steps of `Job`, `Parse` and `ToStr` take what they did off the budget that they are given, down to 0, so the caller can charge it.
 
-A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the operands and the result.
+A simple operation is linear and is not sliced, as the growth of a list is not. So an operator refuses an integer of more than `MAX_DIGITS`, which is 8,192 digits of 32 bits or about 78,900 decimal digits, as an operand or as a result: `MemoryError: integer too large`. At an estimated 0.5 microseconds for a digit in PSRAM, which nobody has measured, a linear operation then takes about 4 ms. A shift, a product and a power are refused before their blocks are made, where the size is known by then. A product or a power that passes this check and ends too large is refused when it is done. The fuel is charged by the digits of the operands and the result. `==` does not check, so two constants of a program that are longer than the cap take longer to compare.
 
-**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `ops` refuses a `BigInt` as a key, although `dict::key` can hash and compare it. These tables say what connects each operator and each error.
+**Operators.** `ops/number.rs` decides what an operator does with numbers. Two small integers are done in `ops/int.rs` without a block or a frame, unless the result does not fit. The instruction does the first piece of a job, at most `JOB_BUDGET`, which is 4,096 digit operations. A job that is not done then gets a frame, `LONG_JOB`, with the 29 slots that `Job::save` fills, and does one piece in each step. Its result goes where the result of a call goes. If the frame does not fit, the recursion error is raised.
 
-Two gaps are left:
+**From a native frame.** A step returns `Step::Operator` with the operation, up to three values that its slots keep, and the step to go on with. The result is pushed on its slots, from the same step or from a `LONG_JOB` frame above it. The frame needs a free slot for it. `sum` does this. RS13 uses it for `<` and `==` in `sorted`, `max` and the comparison of containers.
 
-- A large integer inside an exception is not written out. `print` of the exception raises `NotImplementedError`, and the report of an uncaught one shows `...`. The report allocates nothing, and `to_str` needs blocks.
-- `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+**A `KeyboardInterrupt`** during a long operator waits for it. A job takes no exception, and as in MicroPython one from `Vm::raise` is taken at the next branch. So `3 ** 100000` is computed to the end first. The cap bounds the wait, to seconds by the same estimate. A call from `Vm::interrupt` can run between two steps of a job. The host can stop at any step by dropping the VM.
+
+**Still missing.** `print` of a large integer, also inside an exception, raises `NotImplementedError` with `RS12`, and the report of an uncaught one shows `...`. So do `int()` with arguments and the other built-in functions that take numbers, and `from_bytes` and `to_bytes`. They are the second half of RS12d. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+
+A large integer as an index, or as the count of a repeat, raises `OverflowError`. It is a key of a `dict` or `set`.
 
 | Python | Function |
 | --- | --- |
@@ -322,7 +326,7 @@ A float is a block of kind `Float` with the bits of one `f32`. `float` has the o
 
 `float::parse` reads text for `float()`, for constants, and later for the lexer and `json`. It takes what MicroPython takes, its quirks too: `.` is 0.0 and `1e ` is 1.0. It keeps 128 significant digits and a mark for the rest, and `core` rounds those to the nearest float. It is one pass over the text and is not sliced.
 
-**Connected so far.** A float constant of an image becomes a float. Floats and large integers are dictionary keys in `dict::key`. `==`, `!=` and truth work. `print` writes a float. The other operators and attributes raise `NotImplementedError` with `RS12`. RS12d connects them.
+**Connected so far.** A float constant of an image becomes a float, a float is a key, and `print` writes it. The operators work through `ops/number.rs`. The built-in functions that take numbers come with the second half of RS12d.
 
 | Python | Function |
 | --- | --- |
@@ -382,6 +386,7 @@ These are on purpose and stay.
 - Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: an integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both. Integers above 2^24 can do this, small and large ones: `16777217 == 16777216.0` is true. A NaN is not equal to itself under `==`, but a dictionary finds it by the object, as MicroPython does.
 - Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
+- An integer has at most 8,192 digits. MicroPython has what its memory holds.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 

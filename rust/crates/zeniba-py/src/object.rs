@@ -172,6 +172,7 @@ objects! {
     VALUE_ERROR = Object::Type(&exceptions::VALUE_ERROR),
     UNICODE_ERROR = Object::Type(&exceptions::UNICODE_ERROR),
     FLOAT_TYPE = Object::Type(&types::FLOAT),
+    LONG_JOB = Object::Stepped(&stepped::LONG_JOB),
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),

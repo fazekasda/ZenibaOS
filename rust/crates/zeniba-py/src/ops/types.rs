@@ -1,7 +1,7 @@
 //! The tables of the types that exist, and their slots. RS12 and RS13 add the
 //! methods and the operations that are not here yet.
 
-use super::{BinaryOp, Item, Reply, UnaryOp, check_key, int, not_yet, type_of};
+use super::{BinaryOp, Item, Reply, UnaryOp, check_key, not_yet, number, type_of};
 use crate::float;
 use crate::format;
 use crate::heap::Kind;
@@ -29,6 +29,7 @@ pub(crate) const EMPTY_SLOTS: Type = Type {
 };
 
 // The methods of MicroPython that do not exist here yet.
+const INT_LATER: &[Value] = &[names::FROM_BYTES, names::TO_BYTES];
 const STR_LATER: &[Value] = &[
     names::CENTER,
     names::COUNT,
@@ -167,33 +168,30 @@ pub static BOOL: Type = Type {
 pub static INT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
-    later: Some((Later::Rs12, &[names::FROM_BYTES, names::TO_BYTES])),
-    unary: Some(int_unary),
-    binary: Some(int_binary),
+    later: Some((Later::Rs12, INT_LATER)),
+    unary: Some(number::int_unary),
+    binary: Some(number::binary),
     print: Some(builtins::print_int),
     ..EMPTY_SLOTS
 };
 
-/// A float. It takes the slots of an integer block, but for its truth and
-/// `print`.
+/// A float.
 pub static FLOAT: Type = Type {
     name: names::FLOAT,
     object: object::FLOAT_TYPE,
-    unary: Some(float_unary),
-    binary: Some(bigint_binary),
-    attribute: Some(bigint_attribute),
+    unary: Some(number::float_unary),
+    binary: Some(number::binary),
     print: Some(float_print),
     ..EMPTY_SLOTS
 };
 
-/// An integer that is a block. It is an `int` too. Until RS12d connects the
-/// operators to [`crate::int`], all but its truth is not made yet.
+/// An integer that is a block. It is an `int` too.
 pub static BIGINT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
-    unary: Some(bigint_unary),
-    binary: Some(bigint_binary),
-    attribute: Some(bigint_attribute),
+    later: Some((Later::Rs12, INT_LATER)),
+    unary: Some(number::int_unary),
+    binary: Some(number::binary),
     print: Some(bigint_print),
     ..EMPTY_SLOTS
 };
@@ -382,95 +380,14 @@ fn value(value: Value) -> Result<Reply, Fault> {
     Ok(Reply::Value(value))
 }
 
-fn int_unary(cx: &mut Context<'_, '_>, op: UnaryOp, operand: Value) -> Result<Reply, Fault> {
-    let n = operand.as_int().ok_or(Fault::Corrupt)?;
-    let result = match op {
-        UnaryOp::Positive => Some(operand),
-        // Only the smallest has no negative among the small integers.
-        UnaryOp::Negative => n.checked_neg().and_then(Value::int),
-        UnaryOp::Invert => Value::int(!n),
-        UnaryOp::Bool => Some(Value::bool(n != 0)),
-        UnaryOp::Not | UnaryOp::Len => return Ok(Reply::Unsupported),
-    };
-    match result {
-        Some(result) => value(result),
-        None => not_yet(cx, Later::Rs12),
-    }
-}
-
-/// A block is never 0.
-fn bigint_unary(cx: &mut Context<'_, '_>, op: UnaryOp, _: Value) -> Result<Reply, Fault> {
-    match op {
-        UnaryOp::Bool => value(Value::TRUE),
-        UnaryOp::Len => Ok(Reply::Unsupported),
-        _ => not_yet(cx, Later::Rs12),
-    }
-}
-
-/// Until RS12d connects the operators to [`crate::float`], all but its truth
-/// and `print` is not made yet.
-fn float_unary(cx: &mut Context<'_, '_>, op: UnaryOp, operand: Value) -> Result<Reply, Fault> {
-    match op {
-        UnaryOp::Bool => value(Value::bool(float::truth(float::get(cx.heap, operand)?))),
-        UnaryOp::Len => Ok(Reply::Unsupported),
-        _ => not_yet(cx, Later::Rs12),
-    }
-}
-
 fn float_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
     let text = format::float_repr(float::get(cx.heap, value)?);
     cx.host.write(text.as_bytes());
     Ok(())
 }
 
-fn bigint_binary(
-    cx: &mut Context<'_, '_>,
-    op: BinaryOp,
-    _: Value,
-    _: Value,
-) -> Result<Reply, Fault> {
-    match op {
-        // An `int` contains nothing, which is a `TypeError`.
-        BinaryOp::In => Ok(Reply::Unsupported),
-        _ => not_yet(cx, Later::Rs12),
-    }
-}
-
-fn bigint_attribute(cx: &mut Context<'_, '_>, _: Value, _: Value) -> Result<Option<Value>, Fault> {
-    not_yet(cx, Later::Rs12)
-}
-
 fn bigint_print(cx: &mut Context<'_, '_>, _: Value) -> Result<(), Fault> {
     not_yet(cx, Later::Rs12)
-}
-
-fn int_binary(
-    cx: &mut Context<'_, '_>,
-    op: BinaryOp,
-    left: Value,
-    right: Value,
-) -> Result<Reply, Fault> {
-    let x = left.as_int().ok_or(Fault::Corrupt)?;
-    if let Some(y) = right.as_int() {
-        return int::binary(cx, op, x, y);
-    }
-    if op != BinaryOp::In && (is_int(cx.heap, right)? || float::is_float(cx.heap, right)?) {
-        return not_yet(cx, Later::Rs12);
-    }
-    // A count times a sequence is the sequence times the count.
-    let sequence = type_of(cx, right)?;
-    let repeats = [
-        object::STR_TYPE,
-        object::BYTES_TYPE,
-        object::TUPLE_TYPE,
-        object::LIST_TYPE,
-    ];
-    match sequence.binary {
-        Some(slot) if op.plain() == BinaryOp::Multiply && repeats.contains(&sequence.object) => {
-            slot(cx, BinaryOp::Multiply, right, left)
-        }
-        _ => Ok(Reply::Unsupported),
-    }
 }
 
 /// The bytes of a `str` or `bytes` value.
@@ -502,7 +419,7 @@ fn bytes_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Re
 
 /// Whether a value can say how often a sequence is repeated.
 fn is_count(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
-    Ok(super::number(value).as_int().is_some() || is_int(cx.heap, value)?)
+    Ok(super::as_number(value).as_int().is_some() || is_int(cx.heap, value)?)
 }
 
 /// Order between two of a kind. The rest is RS12's.
@@ -528,6 +445,9 @@ fn text_binary(
             };
             value(Value::bool(result))
         }
+        BinaryOp::Multiply if super::number::is_large(cx, right)? => {
+            Err(cx.raise(Error::IntOverflow))
+        }
         _ if mixed && (op.is_ordering() || op.plain() == BinaryOp::Add) => not_yet(cx, Later::Rs12),
         BinaryOp::Add if same => not_yet(cx, Later::Rs12),
         BinaryOp::Multiply if count => not_yet(cx, Later::Rs12),
@@ -550,6 +470,9 @@ fn sequence_binary(
         _ if op.is_ordering() && same => not_yet(cx, Later::Rs13),
         _ if extends => not_yet(cx, Later::Rs13),
         BinaryOp::Add if same => not_yet(cx, Later::Rs13),
+        BinaryOp::Multiply if super::number::is_large(cx, right)? => {
+            Err(cx.raise(Error::IntOverflow))
+        }
         BinaryOp::Multiply if is_count(cx, right)? => not_yet(cx, Later::Rs13),
         BinaryOp::In => not_yet(cx, Later::Rs13),
         _ => Ok(Reply::Unsupported),
@@ -589,7 +512,7 @@ fn index(cx: &mut Context<'_, '_>, class: &Type, len: usize, index: Value) -> Re
             None => {
                 let given = type_of(cx, index)?;
                 if is_int(cx.heap, index)? {
-                    return not_yet(cx, Later::Rs12);
+                    return Err(cx.raise(Error::IntOverflow));
                 }
                 if given.object == object::SLICE_TYPE {
                     return not_yet(cx, Later::Rs13);

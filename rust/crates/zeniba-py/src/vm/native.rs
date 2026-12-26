@@ -10,8 +10,9 @@
 use super::call::{After, Site};
 use super::step::Flow;
 use super::{Frame, Vm};
-use crate::object::{Object, Stepped, static_object};
-use crate::ops::{self, Callee};
+use crate::int::{Job, SLOTS};
+use crate::object::{self, Object, Stepped, static_object};
+use crate::ops::{self, Callee, Operation, Outcome};
 use crate::vm::stepped::INTERRUPT;
 use crate::{Context, Error, Fault, Value, exception};
 
@@ -55,6 +56,14 @@ pub(crate) enum Step {
         expect(dead_code, reason = "no operation of the product waits yet")
     )]
     Wait { operation: u32, then: u8 },
+    /// An operator, or one of the other [`Operation`]s, on values that the
+    /// slots of this frame keep. The result is pushed. The third operand is
+    /// the modulus of `pow` and `NULL` for every other operation.
+    Operator {
+        operation: Operation,
+        operands: [Value; 3],
+        then: u8,
+    },
     /// Drop the frame and give the frame below nothing.
     Leave,
 }
@@ -166,6 +175,45 @@ impl<'m> Vm<'m> {
         Ok(Flow::Switched)
     }
 
+    /// Gives a job that is under way its frame, in place of the `operands` on
+    /// top. Its result goes where `after` says.
+    pub(super) fn start_long(
+        &mut self,
+        job: &Job,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = job.save()?;
+        let base = self.frame()?.end();
+        if self.depth >= self.frames.len() || base + SLOTS > self.stack.len() {
+            return Err(self.context().raise(Error::Recursion));
+        }
+        self.context().charge(SLOTS);
+        self.stack
+            .get_mut(base..base + SLOTS)
+            .ok_or(Fault::Corrupt)?
+            .copy_from_slice(&slots);
+        self.drop_operands(operands)?;
+        let advance = match after {
+            After::Next(length) => length,
+            After::Resume(phase) => {
+                self.frame_mut()?.phase = phase;
+                0
+            }
+        };
+        let size = u16::try_from(SLOTS).map_err(|_| Fault::Corrupt)?;
+        self.push_frame(Frame {
+            function: object::LONG_JOB,
+            base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
+            size: u32::from(size),
+            n_state: size,
+            sp: size,
+            advance,
+            ..Frame::EMPTY
+        })?;
+        Ok(Flow::Switched)
+    }
+
     fn operation(&self) -> Result<&'static Stepped, Fault> {
         match static_object(self.frame()?.function) {
             Some(Object::Stepped(operation)) => Ok(operation),
@@ -200,6 +248,19 @@ impl<'m> Vm<'m> {
                 frame.waiting = true;
                 frame.wait = operation;
                 frame.phase = then;
+            }
+            Step::Operator {
+                operation,
+                operands: [left, right, third],
+                then,
+            } => {
+                let mut cx = self.context();
+                match ops::operate(&mut cx, operation, left, right, third)? {
+                    Outcome::Value(value) => self.receive(value, false, then)?,
+                    Outcome::Long(job) => {
+                        self.start_long(&job, 0, After::Resume(then))?;
+                    }
+                }
             }
             // Only the frame of an interrupting call ends so.
             Step::Leave => {
