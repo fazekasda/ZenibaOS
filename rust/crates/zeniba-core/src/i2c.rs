@@ -22,7 +22,7 @@ impl Address {
 /// is no short count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BusError {
-    /// Nothing acknowledged.
+    /// The address or a byte was not acknowledged.
     NoDevice,
     /// SDA or SCL stayed low, also after an attempt to free the bus.
     Stuck,

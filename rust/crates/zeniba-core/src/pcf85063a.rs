@@ -4,7 +4,8 @@
 //!
 //! The chip keeps UTC. The bits that are used:
 //!
-//! - `Control_1` (00h) is read. `EXT_TEST` (bit 7), `STOP` (bit 5) and `12_24`
+//! - `Control_1` (00h) is read. A byte with bit 6, 4 or 3 set is not believed:
+//!   those always read as 0. `EXT_TEST` (bit 7), `STOP` (bit 5) and `12_24`
 //!   (bit 1) must be 0: the crystal drives a running clock in 24-hour mode.
 //!   Otherwise the software reset command 58h is written there, and then
 //!   `CAP_SEL` (bit 0) as it was, because it belongs to the board's crystal.
@@ -24,6 +25,8 @@ const STOP: u8 = 1 << 5;
 const TWELVE_HOUR: u8 = 1 << 1;
 const CAP_SEL: u8 = 1 << 0;
 const SOFTWARE_RESET: u8 = 0x58;
+/// The bits of `Control_1` that always read as 0: unused, `SR` and unused.
+const ALWAYS_ZERO: u8 = 1 << 6 | 1 << 4 | 1 << 3;
 const OSCILLATOR_STOPPED: u8 = 1 << 7;
 
 /// The registers 00h to 0Ah, read in one access.
@@ -69,7 +72,8 @@ pub enum ClockError {
     StillNotSet,
     /// The time read back is not the one written.
     Mismatch,
-    /// The chip stays stopped, in test mode or in 12-hour mode after a reset.
+    /// `Control_1` is not what a chip can say, or the chip stays stopped, in
+    /// test mode or in 12-hour mode after a reset.
     Control,
 }
 
@@ -150,6 +154,11 @@ impl<B: ClockBus> Clock<B> {
         let mut all = [0; ALL];
         self.bus.write_read(&[CONTROL_1], &mut all).await?;
         let [control, _, _, _, time @ ..] = all;
+        // One bad byte, such as FFh, must not reset a chip that holds a good
+        // time.
+        if control & ALWAYS_ZERO != 0 {
+            return Err(ClockError::Control);
+        }
         Ok((control, time))
     }
 
