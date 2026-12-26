@@ -114,6 +114,7 @@ const ID_KINDS: [IdKind; 7] = [
 /// `ID_FLAG_*`.
 pub(super) const IS_PARAM: u8 = 1;
 pub(super) const IS_STAR_PARAM: u8 = 2;
+pub(super) const IS_DBL_STAR_PARAM: u8 = 4;
 
 /// What a scope knows of a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
