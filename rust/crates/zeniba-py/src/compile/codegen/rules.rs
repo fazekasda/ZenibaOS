@@ -97,6 +97,16 @@ impl State {
             }
             Rule::Subscript2 | Rule::Subscript3 => self.slice(heap, value)?,
             Rule::DictorsetmakerItem => self.pair(heap, value)?,
+            Rule::Lambdef | Rule::LambdefNocond => self.lambda(heap, value)?,
+            Rule::NamedexprTest => {
+                let target = node::child(heap, value, 0)?;
+                self.named(heap, target, node::child(heap, value, 1)?)?;
+            }
+            Rule::YieldExpr => self.yield_expr(heap, value)?,
+            Rule::YieldStmt => {
+                self.compile(heap, node::child(heap, value, 0)?)?;
+                self.then(heap, Task::PopTop, 0)?;
+            }
             Rule::IfStmt => self.if_stmt(heap, value)?,
             Rule::GlobalStmt | Rule::NonlocalStmt => {
                 self.global_stmt(heap, value, branch.rule == Rule::GlobalStmt)?;
