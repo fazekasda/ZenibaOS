@@ -80,6 +80,16 @@ These rules hold for every structure in this crate. New ways of communication fo
 - A creator that writes, closes and exits before the peer accepted takes its bytes with it. So a sender has to live until the peer has its end.
 - A process holds 8 ends at most, its own offers included. So 32 records always suffice.
 
+## Shared buffers
+
+- The creator writes a buffer from the start, in pieces of at most 512 bytes, and seals it. Then nobody writes. Reading and granting need a sealed buffer, so nobody sees a buffer that changes.
+- The length is what was written. A block holds old bytes of others past it, and no call reads them.
+- Each process has its own handle. A grant names one process, which accepts it once. Made-up bytes give nothing. A grant ends with the process that made it and with the process that it names. The one who made it can withdraw it while it waits.
+- A process has 16 handles at most, its waiting grants included. So 64 records always suffice.
+- The buffer is freed with its last handle. Its pages count against the process that made it and against the 512 KB of all buffers until then. If that process dies first, only the total counts them.
+- A read finds its offset by walking the pages from the first, up to 255 steps, so a reader takes pieces of some hundred bytes.
+- Nothing waits, so buffers wake nobody.
+
 ## Health
 
 `health` holds the rules for a system that fails. The shape above applies, without processes or wake-ups.

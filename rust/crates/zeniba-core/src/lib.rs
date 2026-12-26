@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod buffers;
 pub mod codec;
 mod events;
 pub mod health;
@@ -21,6 +22,7 @@ mod topics;
 #[cfg(test)]
 mod model_tests;
 
+pub use buffers::{BUFFER_COPY, BUFFER_HANDLES, BufferId, Buffers};
 pub use events::{EVENTS, Event, Events};
 pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
 pub use name::{NAME_MAX, valid_name};
