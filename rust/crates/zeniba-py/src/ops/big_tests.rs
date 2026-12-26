@@ -21,6 +21,10 @@ impl Host for Silent {
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// Runs `check` with a context and the number 10000000000 in two blocks.
@@ -39,6 +43,8 @@ fn with(check: impl FnOnce(&mut Context<'_, '_>, Value, Value)) {
         names: &mut names,
         host: &mut host,
         fuel: &mut fuel,
+        modules: Default::default(),
+        callbacks: &mut Default::default(),
         error: &mut error,
     };
     check(&mut cx, x, twin);

@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 zeniba-py = { path = "../zeniba-py" }
+zeniba-pyapi = { path = "../zeniba-pyapi" }

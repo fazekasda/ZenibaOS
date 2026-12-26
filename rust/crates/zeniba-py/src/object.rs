@@ -3,10 +3,11 @@
 
 use crate::builtins;
 use crate::exception::types as exceptions;
+use crate::module;
 use crate::number_builtins;
 use crate::ops::types;
 use crate::text_builtins;
-use crate::vm::{Native, Step, number_stepped, stepped, text_stepped};
+use crate::vm::{Native, Step, format_stepped, number_stepped, stepped, text_stepped, waiting};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -96,6 +97,41 @@ pub struct Stepped {
     /// For an exception of the given class that passes through: the value that
     /// the operation ends with instead, `None` to let it pass.
     pub(crate) catch: Option<CatchFn>,
+    /// Before which steps a call of [`Vm::interrupt`](crate::Vm::interrupt)
+    /// may start. [`Calls::NEVER`] is right unless the frame can go on for
+    /// practically ever.
+    pub(crate) calls: Calls,
+}
+
+/// The steps of a frame before which a call from outside may start. The call
+/// runs Python, which can change what a frame reads or writes over several
+/// steps, such as a `bytearray`. So a step is named here only if the frame
+/// keeps no length, offset or block of such a value across it. A frame that
+/// waits takes a call at any step. A `TEXT_JOB` is the one frame that is not
+/// judged by this. A call starts between its steps when its operands cannot
+/// change (`text::operands_are_fixed`, where a tuple of prefixes counts as
+/// fixed) and the frame below it lets a call in as well.
+#[derive(Clone, Copy)]
+pub(crate) struct Calls(u32);
+
+impl Calls {
+    pub(crate) const NEVER: Self = Self(0);
+    pub(crate) const ALWAYS: Self = Self(u32::MAX);
+
+    /// Before these steps.
+    pub(crate) const fn at(steps: &[u8]) -> Self {
+        let mut bits = 0;
+        let mut rest = steps;
+        while let [step, more @ ..] = rest {
+            bits |= 1_u32 << (*step % 32);
+            rest = more;
+        }
+        Self(bits)
+    }
+
+    pub(crate) fn lets_in(self, step: u8) -> bool {
+        step < 32 && self.0 >> step & 1 != 0 || self.0 == u32::MAX
+    }
 }
 
 pub(crate) type CatchFn = fn(&mut Native<'_, '_>, Value) -> Result<Option<Value>, Fault>;
@@ -159,6 +195,7 @@ objects! {
     GENERATOR_THROW = Object::Stepped(&stepped::THROW),
     GENERATOR_CLOSE = Object::Stepped(&stepped::CLOSE),
     INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
+    WAIT_JOB = Object::Stepped(&waiting::FINISH),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
     SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
     KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),
@@ -260,6 +297,45 @@ objects! {
     BYTES_FROMHEX = Object::Text(&text_builtins::FROMHEX),
     STR_JOIN = Object::Stepped(&text_stepped::STR_JOIN),
     BYTES_JOIN = Object::Stepped(&text_stepped::BYTES_JOIN),
+    MODULO = Object::Stepped(&format_stepped::MODULO),
+    STR_FORMAT = Object::Stepped(&format_stepped::STR_FORMAT),
+    BYTES_FORMAT = Object::Stepped(&format_stepped::BYTES_FORMAT),
+    BYTEARRAY_FORMAT = Object::Stepped(&format_stepped::BYTEARRAY_FORMAT),
+    MEMORYVIEW_TYPE = Object::Type(&types::MEMORYVIEW),
+    MEMORYVIEW_HEX = Object::Text(&text_builtins::HEX_VIEW),
+    BYTEARRAY_TYPE = Object::Type(&types::BYTEARRAY),
+    BYTEARRAY_NEW = Object::Stepped(&text_stepped::BYTEARRAY),
+    BYTEARRAY_APPEND = Object::Function(&types::BYTEARRAY_APPEND),
+    BYTEARRAY_EXTEND = Object::Stepped(&text_stepped::EXTEND),
+    BYTEARRAY_IEXTEND = Object::Stepped(&text_stepped::INPLACE_EXTEND),
+    BYTEARRAY_JOIN = Object::Stepped(&text_stepped::BYTEARRAY_JOIN),
+    BYTEARRAY_DECODE = Object::Text(&text_builtins::DECODE_ARRAY),
+    BYTEARRAY_HEX = Object::Text(&text_builtins::HEX_ARRAY),
+    BYTEARRAY_FIND = Object::Text(&text_builtins::FIND[2]),
+    BYTEARRAY_RFIND = Object::Text(&text_builtins::RFIND[2]),
+    BYTEARRAY_INDEX = Object::Text(&text_builtins::INDEX[2]),
+    BYTEARRAY_RINDEX = Object::Text(&text_builtins::RINDEX[2]),
+    BYTEARRAY_COUNT = Object::Text(&text_builtins::COUNT[2]),
+    BYTEARRAY_STARTSWITH = Object::Text(&text_builtins::STARTSWITH[2]),
+    BYTEARRAY_ENDSWITH = Object::Text(&text_builtins::ENDSWITH[2]),
+    BYTEARRAY_STRIP = Object::Text(&text_builtins::STRIP[2]),
+    BYTEARRAY_LSTRIP = Object::Text(&text_builtins::LSTRIP[2]),
+    BYTEARRAY_RSTRIP = Object::Text(&text_builtins::RSTRIP[2]),
+    BYTEARRAY_SPLIT = Object::Text(&text_builtins::SPLIT[2]),
+    BYTEARRAY_RSPLIT = Object::Text(&text_builtins::RSPLIT[2]),
+    BYTEARRAY_SPLITLINES = Object::Text(&text_builtins::SPLITLINES[2]),
+    BYTEARRAY_REPLACE = Object::Text(&text_builtins::REPLACE[2]),
+    BYTEARRAY_PARTITION = Object::Text(&text_builtins::PARTITION[2]),
+    BYTEARRAY_RPARTITION = Object::Text(&text_builtins::RPARTITION[2]),
+    BYTEARRAY_CENTER = Object::Text(&text_builtins::CENTER[2]),
+    BYTEARRAY_LOWER = Object::Text(&text_builtins::LOWER[2]),
+    BYTEARRAY_UPPER = Object::Text(&text_builtins::UPPER[2]),
+    BYTEARRAY_ISSPACE = Object::Text(&text_builtins::ISSPACE[2]),
+    BYTEARRAY_ISALPHA = Object::Text(&text_builtins::ISALPHA[2]),
+    BYTEARRAY_ISDIGIT = Object::Text(&text_builtins::ISDIGIT[2]),
+    BYTEARRAY_ISUPPER = Object::Text(&text_builtins::ISUPPER[2]),
+    BYTEARRAY_ISLOWER = Object::Text(&text_builtins::ISLOWER[2]),
+    MODULE_TYPE = Object::Type(&module::MODULE),
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),

@@ -21,7 +21,9 @@ pub fn direct_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
         // `True` and 1 are one key.
         Class::Constant(Constant::False) => Some(0),
         Class::Constant(Constant::True) => Some(1),
-        Class::Constant(_) | Class::Object(_) => Some(fold_hash(key.bits().cast_signed())),
+        Class::Constant(_) | Class::Object(_) | Class::Module(_) => {
+            Some(fold_hash(key.bits().cast_signed()))
+        }
         Class::Ref(_) => match heap.kind(key)? {
             // And so are `1.0` and 1.
             Kind::Float => Some(fold_hash(float::hash(float::get(heap, key)?))),
@@ -44,7 +46,7 @@ fn text_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
 fn is_identity(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Function | Kind::Closure | Kind::Iterator | Kind::Exception
+        Kind::Function | Kind::Closure | Kind::Iterator | Kind::Exception | Kind::Handle
     )
 }
 
@@ -66,7 +68,7 @@ fn operand<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Operand<'a>, Fault> {
         Class::Int(n) => Operand::Int(n),
         Class::Constant(Constant::False) => Operand::Int(0),
         Class::Constant(Constant::True) => Operand::Int(1),
-        Class::Constant(_) | Class::Object(_) => Operand::Identity,
+        Class::Constant(_) | Class::Object(_) | Class::Module(_) => Operand::Identity,
         Class::Ref(_) => match heap.kind(value)? {
             Kind::Float => Operand::Float(float::get(heap, value)?),
             Kind::BigInt => Operand::BigInt(value),

@@ -13,12 +13,18 @@ mod data_tests;
 #[cfg(test)]
 mod exception_tests;
 mod exit;
+pub(crate) mod format_stepped;
 mod frame;
 mod generator;
 #[cfg(test)]
 mod generator_tests;
 #[cfg(test)]
+mod handle_tests;
+#[cfg(test)]
 mod handler_tests;
+mod import;
+#[cfg(test)]
+mod import_tests;
 mod names;
 mod native;
 pub(crate) mod number_stepped;
@@ -44,6 +50,7 @@ mod traceback_tests;
 mod unwind;
 #[cfg(test)]
 mod wait_tests;
+pub(crate) mod waiting;
 mod with;
 
 pub use exit::SystemExit;
@@ -51,10 +58,13 @@ pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 pub(crate) use native::{Native, Step};
 
+use crate::callback::Callbacks;
 use crate::code::{self, Code};
 use crate::exception::trace;
+use crate::handle;
 use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
+use crate::module::{ModuleList, Modules};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
 use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
@@ -117,6 +127,7 @@ pub struct Vm<'m> {
     depth: usize,
     host: &'m mut dyn Host,
     fuel: u32,
+    modules: Modules,
     state: State,
     collection: Collection,
     /// The step that runs next has already caused a collection.
@@ -146,6 +157,8 @@ pub struct Vm<'m> {
     call_arguments: usize,
     /// An interrupting call has a frame.
     calling: bool,
+    /// The functions that the host keeps to call later.
+    callbacks: Callbacks,
     report: Option<Report>,
 }
 
@@ -167,6 +180,7 @@ impl<'m> Vm<'m> {
             depth: 0,
             host,
             fuel: 0,
+            modules: Modules::default(),
             state: State::Idle,
             collection: Collection::Off,
             collected: false,
@@ -181,8 +195,25 @@ impl<'m> Vm<'m> {
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
             calling: false,
+            callbacks: Callbacks::default(),
             report: None,
         })
+    }
+
+    /// Adds the modules that `import` finds, to be called before
+    /// [`Vm::start`].
+    #[must_use]
+    pub fn with_modules(mut self, modules: &ModuleList) -> Self {
+        self.modules = Modules::new(modules);
+        self
+    }
+
+    /// What a built-in gets to work with, so that the tests of a module can
+    /// call its functions without a program. Its values are not kept alive by
+    /// a collection.
+    #[doc(hidden)]
+    pub fn context_for_tests(&mut self) -> Context<'_, 'm> {
+        self.context()
     }
 
     /// Takes a program in the `.mpy` format, which [`Vm::run`] then loads and
@@ -245,9 +276,20 @@ impl<'m> Vm<'m> {
     /// here.
     fn may_take(&self) -> Result<bool, Fault> {
         let frame = self.frame()?;
-        // A job has changed nothing that the program sees, so dropping it
-        // leaves its operator as one that never ran.
-        let job = frame.function == object::LONG_JOB || frame.function == object::TEXT_JOB;
+        // A job has a frame only if its operator did not finish at once. It
+        // has changed nothing that the program sees, so dropping it leaves the
+        // operator as one that never ran. A format has a frame also when it is
+        // short, which takes nothing until it has used up a step. Its fields
+        // may have called `str` or `repr` by then, and with RS13 a `__str__`
+        // of the program, whose effects stay.
+        let format = [
+            object::MODULO,
+            object::STR_FORMAT,
+            object::BYTES_FORMAT,
+            object::BYTEARRAY_FORMAT,
+        ];
+        let job = [object::LONG_JOB, object::TEXT_JOB].contains(&frame.function)
+            || format.contains(&frame.function) && self.format_is_long()?;
         Ok(frame.waiting || job || self.at_branch()?)
     }
 
@@ -387,7 +429,9 @@ impl<'m> Vm<'m> {
             names: &mut self.names,
             host: &mut *self.host,
             fuel: &mut self.fuel,
+            modules: self.modules,
             error: &mut self.error,
+            callbacks: &mut self.callbacks,
         }
     }
 
@@ -423,7 +467,7 @@ impl<'m> Vm<'m> {
             self.heap.mark_root(value)?;
         }
         self.heap.mark_root(self.interrupted)?;
-        for value in self.call {
+        for value in self.callbacks.roots().chain(self.call) {
             self.heap.mark_root(value)?;
         }
         Ok(())
@@ -434,8 +478,11 @@ impl<'m> Vm<'m> {
         let fuel = self.fuel.min(PIECE_FUEL);
         self.fuel -= fuel;
         match self.collection {
-            // Handles do not exist yet, so nobody waits to hear of their death.
-            Collection::Heap => match self.heap.gc_step(fuel, |_| {})? {
+            Collection::Heap => match self.heap.gc_step(fuel, |payload| {
+                if let Some((kind, number)) = handle::dead(payload) {
+                    self.host.close_handle(kind, number);
+                }
+            })? {
                 Progress::More => {}
                 Progress::Marked => self.collection = Collection::Names,
                 Progress::Done => self.collection = Collection::Off,

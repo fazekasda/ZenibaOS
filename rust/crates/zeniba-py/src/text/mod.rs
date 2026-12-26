@@ -27,7 +27,10 @@ mod methods;
 mod scan;
 mod walk;
 
-pub(crate) use job::{ASCII, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, shared};
+pub(crate) use job::{
+    ASCII, CHUNK, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, operands_are_fixed,
+    shared, spend, valid_utf8,
+};
 pub(crate) use methods::{
     ALPHA, DIGIT, LEFT, LOWER, RIGHT, SPACE, UPPER, affix, case, center, find, from_hex, hex,
     is_all, lines, occurrences, partition, replace, split, strip,
@@ -39,7 +42,7 @@ use crate::int::{is_int, to_word};
 use crate::number_builtins::word;
 use crate::ops::{self, BinaryOp, Reply};
 use crate::string::{self, Text, buffer};
-use crate::{Context, Error, Fault, Value, float, names};
+use crate::{Context, Error, Fault, Value, bytearray, float, memoryview, names};
 
 // `n[1]` of a comparison.
 pub(crate) const LESS: u32 = 0;
@@ -87,8 +90,9 @@ pub(crate) fn compare(
 pub(crate) fn concat(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Reply, Fault> {
     let (a, b) = (length(cx, left)?, length(cx, right)?);
     let str = is_str(cx, left)?;
-    // MicroPython gives an operand back where the other one is empty.
-    if a == 0 && str == is_str(cx, right)? {
+    // MicroPython gives an operand back where the other one is empty: the
+    // right one only if it has the type of the result.
+    if a == 0 && string::text(cx.heap, right)?.is_some() && str == is_str(cx, right)? {
         return Ok(Reply::Value(right));
     }
     if b == 0 {
@@ -97,6 +101,18 @@ pub(crate) fn concat(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Res
     let kind = if str { Kind::Str } else { Kind::Bytes };
     let mut job = Job::new(Op::Fill, left, right);
     job.filling(cx, kind, (left, 0, a), a, right)?;
+    job.begin(cx)
+}
+
+/// `array + other`, a new `bytearray`.
+pub(crate) fn concat_array(
+    cx: &mut Context<'_, '_>,
+    array: Value,
+    other: Value,
+) -> Result<Reply, Fault> {
+    let a = length(cx, array)?;
+    let mut job = Job::new(Op::Fill, array, other);
+    job.filling(cx, Kind::Bytes, (array, 0, a), a, other)?;
     job.begin(cx)
 }
 
@@ -129,6 +145,11 @@ pub(crate) fn contains(
     let found = match string::text(cx.heap, item)? {
         Some(Text::Str(_)) => item,
         Some(Text::Bytes(_)) if !str => item,
+        None if !str && bytearray::is(cx.heap, item)? => item,
+        None if !str && memoryview::is(cx.heap, item)? => {
+            memoryview::refuse_unreadable(cx, item)?;
+            item
+        }
         _ if str => {
             let given = ops::type_name(cx, item)?;
             return Err(cx.raise(Error::KeywordNotStr(given)));
@@ -142,7 +163,7 @@ pub(crate) fn contains(
 }
 
 /// The byte that a number is equal to.
-fn byte_number(cx: &Context<'_, '_>, item: Value) -> Result<Option<u8>, Fault> {
+pub(crate) fn byte_number(cx: &Context<'_, '_>, item: Value) -> Result<Option<u8>, Fault> {
     let item = ops::as_number(item);
     if let Some(n) = item.as_int() {
         return Ok(u8::try_from(n).ok());
@@ -214,13 +235,13 @@ pub(crate) fn str_slice(
     job.begin(cx)
 }
 
-/// `b[start:stop]` of `bytes`, which has no steps either. The bounds are cut
-/// as `mp_obj_slice_indices` does.
-pub(crate) fn bytes_slice(
+/// The bounds of a slice of `len` bytes, which has no steps either. They are
+/// cut as `mp_obj_slice_indices` does, and the end is not before the start.
+pub(crate) fn byte_bounds(
     cx: &mut Context<'_, '_>,
-    bytes: Value,
+    len: usize,
     slice: Value,
-) -> Result<Reply, Fault> {
+) -> Result<(usize, usize), Fault> {
     let [start, stop, step] = parts(cx, slice)?;
     let step = match step {
         Value::NONE => 1,
@@ -229,7 +250,6 @@ pub(crate) fn bytes_slice(
     if step == 0 {
         return Err(cx.raise(Error::SliceStepZero));
     }
-    let len = length(cx, bytes)?;
     let size = i32::try_from(len).map_err(|_| Fault::Corrupt)?;
     let mut bound = |value: Value, otherwise: i32| -> Result<i32, Fault> {
         Ok(match value {
@@ -246,8 +266,21 @@ pub(crate) fn bytes_slice(
     if step != 1 {
         return Err(cx.raise(Error::SliceStep));
     }
-    let count = usize::try_from(stop.saturating_sub(start)).unwrap_or(0);
     let start = usize::try_from(start).map_err(|_| Fault::Corrupt)?;
+    let stop = usize::try_from(stop).map_err(|_| Fault::Corrupt)?;
+    Ok((start, stop.max(start)))
+}
+
+/// `b[start:stop]` of `bytes` or of a `bytearray`, as new `bytes`, which the
+/// job hands out as a `bytearray` for one.
+pub(crate) fn bytes_slice(
+    cx: &mut Context<'_, '_>,
+    bytes: Value,
+    slice: Value,
+) -> Result<Reply, Fault> {
+    let len = length(cx, bytes)?;
+    let (start, stop) = byte_bounds(cx, len, slice)?;
+    let count = stop - start;
     if count == 0 {
         return Ok(Reply::Value(string::new_bytes(cx.heap, b"")?));
     }
@@ -279,6 +312,7 @@ pub(crate) fn decode(
     name: Value,
     errors: Value,
 ) -> Result<Job, Fault> {
+    memoryview::refuse_unreadable(cx, source)?;
     if buffer(cx.heap, source)?.is_none() {
         return Err(cx.raise(Error::BufferRequired));
     }

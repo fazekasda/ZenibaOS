@@ -5,7 +5,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+// The macro names the crate, also in its own tests.
+#[cfg(test)]
+extern crate self as zeniba_py;
+
+pub mod bind;
 mod builtins;
+mod bytearray;
+pub mod callback;
 pub mod code;
 pub mod compile;
 pub mod dict;
@@ -14,11 +21,14 @@ pub mod exception;
 mod fault;
 pub mod float;
 pub mod format;
+pub mod handle;
 pub mod heap;
 mod host;
 pub mod int;
 pub mod list;
 pub mod loader;
+mod memoryview;
+pub mod module;
 pub mod names;
 mod number_builtins;
 pub mod object;
@@ -30,9 +40,10 @@ mod text_builtins;
 mod value;
 pub mod vm;
 
-pub use error::{Error, Later};
+pub use error::{Error, FormatText, Later};
 pub use fault::Fault;
 pub use host::{Context, Host};
+pub use memoryview::new_shared as new_shared_view;
 pub use ops::{BinaryOp, Item, Reply, UnaryOp};
 pub use value::{Class, Constant, Value};
 pub use vm::{Frame, Status, SystemExit, Vm};

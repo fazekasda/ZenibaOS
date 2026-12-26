@@ -13,18 +13,21 @@ use core::cmp::Ordering;
 
 use super::native::{Native, Step};
 use super::text_stepped::{push_job, step_job};
+use crate::bytearray;
 use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
 use crate::format;
+use crate::handle;
 use crate::heap::Kind;
 use crate::int::{self, Begun, Budget, MAX_DIGITS, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr};
+use crate::module;
 use crate::number_builtins::word;
-use crate::object::Stepped;
+use crate::object::{Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
-use crate::ops::{self, BinaryOp, Operation, types};
+use crate::ops::{self, BinaryOp, Operation};
 use crate::string::{self, Text, alloc_text, buffer};
 use crate::text::{self, Job, Op};
-use crate::{Context, Error, Fault, Later, Value, names};
+use crate::{Context, Error, Fault, Later, Value, memoryview, names};
 
 const fn stepped(
     name: Value,
@@ -41,6 +44,7 @@ const fn stepped(
         slots,
         step,
         catch: None,
+        calls: Calls::NEVER,
     }
 }
 
@@ -97,7 +101,13 @@ fn int_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
     };
     let cx = &mut frame.context();
-    let is_text = string::text(cx.heap, value)?.is_some();
+    memoryview::refuse_unreadable(cx, value)?;
+    let is_text = buffer(cx.heap, value)?.is_some();
+    // With a base MicroPython takes a `str` or `bytes` only.
+    if base.is_some() && (bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)?) {
+        let name = ops::type_name(cx, value)?;
+        return Err(cx.raise(Error::KeywordNotStr(name)));
+    }
     if !is_text {
         if base.is_some() {
             let name = ops::type_name(cx, value)?;
@@ -118,7 +128,7 @@ fn int_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return Err(cx.raise(Error::CannotConvertInt(name)));
     }
     let base = base.unwrap_or(10);
-    if types::text_of(cx, value)?.len() > longest_text(base) {
+    if buffer(cx.heap, value)?.ok_or(Fault::Corrupt)?.len() > longest_text(base) {
         return Err(cx.raise(Error::IntTooLarge));
     }
     match int::parse(cx.heap, value, base) {
@@ -185,7 +195,7 @@ fn text_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 }
 
 /// Does a piece of the [`ToStr`] in the slots from `at` on.
-fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Option<Value>, Fault> {
+pub(super) fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Option<Value>, Fault> {
     let mut slots = [Value::NULL; TO_STR_SLOTS];
     for (n, slot) in slots.iter_mut().enumerate() {
         *slot = frame.slot(at + n)?;
@@ -203,6 +213,12 @@ fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Option<Value>, F
 /// `str(value)`, or `repr(value)`, of a value that is a number or `None`.
 fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
+    if module::is_module(value) {
+        return Ok(Step::Done(module::repr(cx, value)?));
+    }
+    if handle::is(cx.heap, value)? {
+        return Ok(Step::Done(handle::repr(cx, value)?));
+    }
     match value {
         Value::NONE => return new_str(cx, b"None"),
         Value::FALSE => return new_str(cx, b"False"),
@@ -216,7 +232,10 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     if int::is_int(cx.heap, value)? {
         return integer_text(frame, value, Style::DECIMAL);
     }
-    match string::text(cx.heap, value)? {
+    if memoryview::is(cx.heap, value)? {
+        return new_str(cx, b"<memoryview>");
+    }
+    match buffer(cx.heap, value)? {
         Some(_) => push_job(frame, &Job::new(Op::Repr, value, Value::NULL), 1, 2),
         None => ops::not_yet(cx, Later::Rs13),
     }
@@ -524,6 +543,7 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     match string::text(cx.heap, value)? {
         Some(Text::Str(_)) => return write_raw(frame, at, value, 1),
         Some(Text::Bytes(_)) => return write_quoted(frame, at, value),
+        None if bytearray::is(cx.heap, value)? => return write_quoted(frame, at, value),
         None => {}
     }
     match ops::type_of(cx, value)?.print {

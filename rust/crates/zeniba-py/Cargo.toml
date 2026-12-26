@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 bytemuck = { workspace = true }
 libm = { workspace = true }
+
+[dev-dependencies]
+# The tests of the VM write their modules with the macro.
+zeniba-macros = { path = "../zeniba-macros" }

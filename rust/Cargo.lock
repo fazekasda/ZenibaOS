@@ -1424,6 +1424,7 @@ dependencies = [
  "cortex-m-rt",
  "critical-section",
  "embassy-executor",
+ "embassy-futures",
  "embassy-rp",
  "embassy-sync",
  "embassy-time",
@@ -1447,20 +1448,26 @@ name = "zeniba-host"
 version = "0.0.0"
 dependencies = [
  "zeniba-py",
+ "zeniba-pyapi",
 ]
 
 [[package]]
 name = "zeniba-image"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "cortex-m",
  "cortex-m-rt",
  "embassy-executor",
+ "embassy-futures",
  "embassy-rp",
+ "embassy-sync",
  "embassy-time",
  "static_cell",
  "zeniba-board",
+ "zeniba-core",
  "zeniba-store",
+ "zeniba-ui",
 ]
 
 [[package]]
@@ -1468,6 +1475,15 @@ name = "zeniba-lfs"
 version = "0.0.0"
 dependencies = [
  "littlefs-rust-core",
+]
+
+[[package]]
+name = "zeniba-macros"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1480,11 +1496,16 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "libm",
+ "zeniba-macros",
 ]
 
 [[package]]
 name = "zeniba-pyapi"
 version = "0.0.0"
+dependencies = [
+ "zeniba-macros",
+ "zeniba-py",
+]
 
 [[package]]
 name = "zeniba-store"
@@ -1501,3 +1522,7 @@ dependencies = [
 [[package]]
 name = "zeniba-ui"
 version = "0.0.0"
+dependencies = [
+ "zeniba-core",
+ "zeniba-draw",
+]

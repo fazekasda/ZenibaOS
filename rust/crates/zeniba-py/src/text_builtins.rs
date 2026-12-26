@@ -11,7 +11,9 @@
 
 use crate::object::{self, Builtin, TextFn};
 use crate::string::{self, Text};
-use crate::{Context, Fault, Reply, Value, names, number_builtins, ops, text};
+use crate::{
+    Context, Error, Fault, Reply, Value, bytearray, memoryview, names, number_builtins, ops, text,
+};
 
 const fn function(
     name: Value,
@@ -33,6 +35,8 @@ pub(crate) static HASH: TextFn = function(names::HASH, Value::NULL, (1, 1), hash
 pub(crate) static ORD: TextFn = function(names::ORD, Value::NULL, (1, 1), ord);
 pub(crate) static ENCODE: TextFn = function(names::ENCODE, object::STR_TYPE, (1, 3), encode);
 pub(crate) static DECODE: TextFn = function(names::DECODE, object::BYTES_TYPE, (1, 3), decode);
+pub(crate) static DECODE_ARRAY: TextFn =
+    function(names::DECODE, object::BYTEARRAY_TYPE, (1, 3), decode);
 pub(crate) static CHR: Builtin = Builtin {
     name: names::CHR,
     owner: Value::NULL,
@@ -57,6 +61,10 @@ fn hash(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let value = argument(args, 0)?;
     match string::text(cx.heap, value)? {
         Some(_) => text::Job::new(text::Op::Hash, value, Value::NULL).begin(cx),
+        None if bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)? => {
+            let name = ops::type_name(cx, value)?;
+            Err(cx.raise(Error::Unhashable(name)))
+        }
         None => number_builtins::hash(cx, value).map(Reply::Value),
     }
 }
@@ -89,13 +97,14 @@ fn decode(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
 macro_rules! methods {
     ($($id:ident $name:ident ($min:literal, $max:literal) |$cx:ident, $args:ident| $body:expr;)*) => {
         $(
-            pub(crate) static $id: [TextFn; 2] = {
+            pub(crate) static $id: [TextFn; 3] = {
                 fn $name($cx: &mut Context<'_, '_>, $args: &[Value]) -> Result<Reply, Fault> {
                     $body
                 }
                 [
                     function(names::$id, object::STR_TYPE, ($min, $max), $name),
                     function(names::$id, object::BYTES_TYPE, ($min, $max), $name),
+                    function(names::$id, object::BYTEARRAY_TYPE, ($min, $max), $name),
                 ]
             };
         )*
@@ -130,6 +139,21 @@ methods! {
 }
 
 pub(crate) static HEX: TextFn = function(names::HEX, object::BYTES_TYPE, (1, 2), hex);
+pub(crate) static HEX_ARRAY: TextFn = function(names::HEX, object::BYTEARRAY_TYPE, (1, 2), hex);
+pub(crate) static HEX_VIEW: TextFn = function(names::HEX, object::MEMORYVIEW_TYPE, (1, 2), hex);
+/// `memoryview(source)`.
+pub(crate) static MEMORYVIEW: Builtin = Builtin {
+    name: names::MEMORYVIEW,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    function: view,
+};
+
+fn view(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    let source = argument(args, 0)?;
+    memoryview::new(cx, source)
+}
 /// A class method: the first argument is the class.
 pub(crate) static FROMHEX: TextFn = function(names::FROMHEX, Value::NULL, (2, 2), from_hex);
 

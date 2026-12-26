@@ -9,7 +9,7 @@
 //! Copyright (c) 2026 Pimoroni Ltd, licenses/tufty2350-MIT.txt.
 
 use embassy_rp::dma;
-use embassy_rp::gpio::{self, Drive, Input, Level, Output, Pull, SlewRate};
+use embassy_rp::gpio::{Drive, Input, Level, Output, Pull, SlewRate};
 use embassy_rp::mode::Async;
 use embassy_rp::peripherals::{DMA_CH0, PIO1};
 use embassy_rp::pio::program::pio_asm;
@@ -27,11 +27,11 @@ pub use zeniba_draw::picture::{
 };
 
 use crate::config;
+use crate::irq::Bank0;
 
 bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => InterruptHandler<PIO1>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
-    IO_IRQ_BANK0 => gpio::InterruptHandler<config::LcdTePin>;
 });
 
 mod command {
@@ -142,6 +142,12 @@ pub struct Parts {
     pub d7: Peri<'static, config::LcdD7Pin>,
 }
 
+/// Shows that the rail of the panel and the I2C devices is on and has had its
+/// time to settle. Only a started panel hands it out, and the panel has to stay
+/// for as long as the rail is needed.
+#[derive(Clone, Copy)]
+pub struct Rail(());
+
 /// The panel. Keep it: dropping it releases the pins, the one of the rail too.
 pub struct Panel {
     sm: StateMachine<'static, PIO1, 0>,
@@ -193,7 +199,7 @@ impl Panel {
         }
         let power = Output::new(parts.power, Level::High);
         // V1 leaves the pull-down of reset on this input.
-        let te = Input::new_async(parts.te, Irqs, Pull::Down);
+        let te = Input::new_async(parts.te, Bank0, Pull::Down);
         Timer::after_millis(config::POWER_SETTLE_MS).await;
 
         let Pio {
@@ -346,6 +352,10 @@ impl Panel {
             Ok(()) => self.stats.te_waits = self.stats.te_waits.wrapping_add(1),
             Err(_) => self.stats.te_timeouts = self.stats.te_timeouts.wrapping_add(1),
         }
+    }
+
+    pub fn rail(&self) -> Rail {
+        Rail(())
     }
 
     pub fn stats(&self) -> Stats {

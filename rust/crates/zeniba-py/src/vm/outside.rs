@@ -2,7 +2,8 @@
 //! call that interrupts what runs (`DESIGN.md`).
 
 use super::{Collection, Frame, State, Vm};
-use crate::object;
+use crate::object::{self, Object, static_object};
+use crate::text::{self, SLOTS};
 use crate::vm::stepped::INTERRUPT;
 use crate::{Fault, Value};
 
@@ -10,6 +11,17 @@ use crate::{Fault, Value};
 pub(super) const CALL_ARGUMENTS: usize = 4;
 /// The function and its arguments.
 pub(super) const CALL_VALUES: usize = CALL_ARGUMENTS + 1;
+
+/// Whether a call may start before what `frame` does next. Python code takes
+/// it between any two instructions.
+fn takes_call(frame: &Frame) -> bool {
+    !frame.code.is_null()
+        || frame.waiting
+        || match static_object(frame.function) {
+            Some(Object::Stepped(operation)) => operation.calls.lets_in(frame.phase),
+            _ => false,
+        }
+}
 
 /// Whether a value from outside needs nothing that a collection could free.
 fn is_immediate(value: Value) -> bool {
@@ -94,6 +106,26 @@ impl Vm<'_> {
         true
     }
 
+    /// Whether a call of [`Vm::interrupt`] has no frame yet. That is normal
+    /// while an earlier call still runs or waits: this one starts after it.
+    /// It also stays so while there is no room for a frame, also when the
+    /// program waits: the owner then ends the wait, or raises with
+    /// [`Vm::raise`].
+    pub fn call_pending(&self) -> bool {
+        !self.call[0].is_null()
+    }
+
+    /// The function that the host keeps under this number, for
+    /// [`Vm::interrupt`]. `None` when it has been released.
+    pub fn callback(&self, number: u32) -> Option<Value> {
+        self.callbacks.get(number)
+    }
+
+    /// Forgets a kept function. `false` when the number is of none.
+    pub fn release_callback(&mut self, number: u32) -> bool {
+        self.callbacks.release(number)
+    }
+
     /// The operation that the process waits for, if nothing else can happen
     /// before it gets the result.
     pub(super) fn blocked(&self) -> Option<u32> {
@@ -112,16 +144,37 @@ impl Vm<'_> {
     /// Whether a pending call gets its frame now. None starts while an
     /// exception waits, so that it meets the code that was interrupted and no
     /// later call. None starts inside another, as MicroPython locks its
-    /// scheduler. The frame table has to hold the frame of the call as well.
+    /// scheduler. A native frame says before which of its steps one may start
+    /// ([`Calls`](crate::object::Calls)). The frame table has to hold the
+    /// frame of the call as well.
     pub(super) fn call_can_start(&self) -> bool {
         let Some(top) = self.depth.checked_sub(1).and_then(|n| self.frames.get(n)) else {
             return false;
         };
-        !self.call[0].is_null()
+        // A job over texts says by its operands whether one may start, and the
+        // frame that asked for it has to let one in as well.
+        let between = match top.function == object::TEXT_JOB {
+            true => {
+                let below = self.depth.checked_sub(2).and_then(|n| self.frames.get(n));
+                below.is_some_and(takes_call) && self.job_is_fixed(top)
+            }
+            false => takes_call(top),
+        };
+        between
+            && !self.call[0].is_null()
             && self.interrupted.is_null()
             && !self.calling
             && self.depth + 1 < self.frames.len()
             && top.end() + usize::from(INTERRUPT.slots) <= self.stack.len()
+    }
+
+    /// Whether the `TEXT_JOB` of `frame` reads nothing that a call could
+    /// change.
+    fn job_is_fixed(&self, frame: &Frame) -> bool {
+        let base = frame.base as usize;
+        let slots = self.stack.get(base..base + SLOTS);
+        let slots = slots.and_then(|slots| <&[Value; SLOTS]>::try_from(slots).ok());
+        slots.is_some_and(|slots| text::operands_are_fixed(&self.heap, slots).unwrap_or(false))
     }
 
     /// Puts the frame of the pending call on top.

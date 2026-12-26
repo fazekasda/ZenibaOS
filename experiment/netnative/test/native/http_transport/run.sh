@@ -40,6 +40,9 @@ cp -R --no-preserve=mode "$root/firmware" "$stage/firmware"
 cp -R --no-preserve=mode "$root/experiment/netnative" "$stage/experiment/netnative"
 cp -R --no-preserve=mode "$root/experiment/launcher" "$stage/experiment/launcher"
 cp "$root/experiment/netnative/ctf/"znet_http_lwip.[ch] "$stage/firmware/runtime/"
+# Without the scan fix, as the image is until 40C3 is over (ctfRuntime).
+patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$stage/firmware" \
+  < "$root/experiment/netnative/patches/scan-before-service.patch"
 patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$stage" \
   < "$root/experiment/netnative/patches/ctf11-service-http.patch"
 echo "ok   sources staged"

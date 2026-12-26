@@ -10,9 +10,11 @@
 // Copyright (c) 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
+use super::format_stepped;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
+use crate::bind::Function;
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
 use crate::heap::Kind;
@@ -22,7 +24,7 @@ use crate::object;
 use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
-use crate::string::{buffer, str_bytes};
+use crate::string::{self, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{Class, Context, Error, Fault, Later, Reply, Value, dict, exception, list, names};
@@ -98,7 +100,7 @@ pub(super) struct Args {
 }
 
 impl Args {
-    fn end(self) -> usize {
+    pub(super) fn end(self) -> usize {
         self.start + self.positional + 2 * self.keywords
     }
 
@@ -108,6 +110,10 @@ impl Args {
 
     pub(super) fn positional(self) -> usize {
         self.positional
+    }
+
+    pub(super) fn keywords(self) -> usize {
+        self.keywords
     }
 }
 
@@ -219,6 +225,10 @@ impl Vm<'_> {
                 }
                 self.call_builtin(builtin, &callee, site)?
             }
+            Target::Module(function) if function.waits() => {
+                return self.call_waiting(function, &callee, site, after);
+            }
+            Target::Module(function) => self.call_module(function, &callee, site)?,
             Target::Text(function) => {
                 let start = self.frame()?.end();
                 let args = self.gather(&callee, site, start)?;
@@ -236,6 +246,8 @@ impl Vm<'_> {
                     names: &mut self.names,
                     host: &mut *self.host,
                     fuel: &mut self.fuel,
+                    modules: self.modules,
+                    callbacks: &mut self.callbacks,
                     error: &mut self.error,
                 };
                 let reply = (function.function)(&mut context, slice)?;
@@ -258,6 +270,9 @@ impl Vm<'_> {
             }
             Target::Exception(class) => self.call_exception(class, &callee, site)?,
             Target::Stepped(object, operation) => {
+                if format_stepped::is_format(operation) {
+                    return self.call_format(object, operation, &callee, site, after);
+                }
                 return self.call_stepped(object, operation, &callee, site, after);
             }
         };
@@ -292,9 +307,38 @@ impl Vm<'_> {
             names: &mut self.names,
             host: &mut *self.host,
             fuel: &mut self.fuel,
+            modules: self.modules,
+            callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
         let result = (builtin.function)(&mut context, slice)?;
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        self.load(result)
+    }
+
+    fn call_module(
+        &mut self,
+        function: &'static Function,
+        callee: &Callee,
+        site: Site,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let given = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
+        let (positional, keywords) = given
+            .split_at_checked(args.positional)
+            .ok_or(Fault::Corrupt)?;
+        let mut context = Context {
+            heap: &mut self.heap,
+            names: &mut self.names,
+            host: &mut *self.host,
+            fuel: &mut self.fuel,
+            modules: self.modules,
+            callbacks: &mut self.callbacks,
+            error: &mut self.error,
+        };
+        let result = function.invoke(&mut context, positional, keywords)?;
         self.clear(args)?;
         self.drop_operands(site.operands())?;
         self.load(result)
@@ -462,7 +506,7 @@ impl Vm<'_> {
             return Err(self.context().raise(Error::NotImplemented(Later::Rs13)));
         }
         for value in [sep, end] {
-            if buffer(&self.heap, value)?.is_none() {
+            if string::text(&self.heap, value)?.is_none() {
                 let mut cx = self.context();
                 let given = ops::type_name(&cx, value)?;
                 return Err(cx.raise(Error::KeywordNotStr(given)));
@@ -824,7 +868,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn at(&self, slot: usize) -> Result<Value, Fault> {
+    pub(super) fn at(&self, slot: usize) -> Result<Value, Fault> {
         self.stack.get(slot).copied().ok_or(Fault::Corrupt)
     }
 

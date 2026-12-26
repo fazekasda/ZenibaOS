@@ -125,6 +125,8 @@ void zn_time_cancel(zn_time_t *t, uint32_t id) { (void)t;(void)id; }
 uint32_t zn_time_wait_ms(zn_time_t *t) { (void)t; return 0; }
 
 void zn_scansvc_init(const zn_scan_rules_t *r, const zn_scan_station_port_t *p) { (void)r;(void)p; }
+void zn_scansvc_open(void) { }
+void zn_scansvc_close(void) { }
 void zn_scansvc_step(uint32_t now) { (void)now; }
 void (*fake_scan_reset_hook)(void);
 void zn_scansvc_reset(uint32_t now) { (void)now; if (fake_scan_reset_hook) fake_scan_reset_hook(); }

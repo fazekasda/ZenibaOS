@@ -9,12 +9,18 @@ mod int;
 pub(crate) mod number;
 pub(crate) mod types;
 
+use crate::bind::Function;
 use crate::exception;
+use crate::handle;
 use crate::heap::Kind;
 use crate::int::Job;
+use crate::module::Resolved;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::text;
-use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, object, string};
+use crate::{
+    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, memoryview, module,
+    object, string,
+};
 
 /// A unary operator. The first four have their numbers in the bytecode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +109,10 @@ pub enum Reply {
     Long(Job),
     /// As [`Self::Long`], for a text.
     Text(text::Job),
+    /// `pattern % argument`, which a frame runs.
+    Format(Value, Value),
+    /// `array += source`, which a frame runs.
+    Extend(Value, Value),
     /// The type does not do this.
     Unsupported,
 }
@@ -114,6 +124,10 @@ pub enum Outcome {
     /// A job that is under way. A frame runs it, and its result is the value.
     Long(Job),
     Text(text::Job),
+    /// As [`Reply::Format`].
+    Format(Value, Value),
+    /// As [`Reply::Extend`].
+    Extend(Value, Value),
 }
 
 /// What an operator that has been decided on gives.
@@ -122,6 +136,8 @@ fn outcome(reply: Reply) -> Option<Outcome> {
         Reply::Value(value) => Some(Outcome::Value(value)),
         Reply::Long(job) => Some(Outcome::Long(job)),
         Reply::Text(job) => Some(Outcome::Text(job)),
+        Reply::Format(pattern, argument) => Some(Outcome::Format(pattern, argument)),
+        Reply::Extend(array, source) => Some(Outcome::Extend(array, source)),
         Reply::More | Reply::Unsupported => None,
     }
 }
@@ -148,13 +164,19 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
         Class::Constant(Constant::EmptyTuple) => &types::TUPLE,
         Class::Constant(Constant::Marker) => return Err(Fault::Corrupt),
         Class::Name(_) => &types::STR,
-        Class::Object(_) => match static_object(value).ok_or(Fault::Corrupt)? {
-            Object::Type(_) => &types::TYPE,
-            Object::Function(_) | Object::Stepped(_) | Object::Text(_) => &types::FUNCTION,
-        },
+        Class::Object(_) | Class::Module(_) => {
+            match module::resolve(cx.modules, value).ok_or(Fault::Corrupt)? {
+                Resolved::Object(Object::Type(_)) | Resolved::Class(_) => &types::TYPE,
+                Resolved::Object(_) => &types::FUNCTION,
+                Resolved::Module => &module::MODULE,
+                Resolved::Function(_) => &module::MODULE_FUNCTION,
+            }
+        }
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
             Kind::Bytes => &types::BYTES,
+            Kind::ByteArray => &types::BYTEARRAY,
+            Kind::MemoryView => &types::MEMORYVIEW,
             Kind::Tuple => &types::TUPLE,
             Kind::List => &types::LIST,
             Kind::Dict => &types::DICT,
@@ -168,10 +190,20 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Exception => return exception_type(cx, value),
             Kind::BigInt => &types::BIGINT,
             Kind::Float => &types::FLOAT,
+            Kind::Handle => handle::type_of(cx, value)?,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
     })
+}
+
+/// The value that stands for the type of a value, which `type` and
+/// `isinstance` give and take.
+pub(crate) fn type_value(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    match handle::class_value(cx.heap, value)? {
+        Some(class) => Ok(class),
+        None => Ok(type_of(cx, value)?.object),
+    }
 }
 
 /// The type of an exception is that of its class.
@@ -272,6 +304,16 @@ pub fn binary(
     match op {
         BinaryOp::Is => return value(Value::bool(left == right)),
         BinaryOp::Equal | BinaryOp::NotEqual => {
+            // A `bytearray` or a `memoryview` is equal to anything with the
+            // same bytes, from either side.
+            let pair = match is_window(cx, left)? {
+                true => Some((left, right)),
+                false => is_window(cx, right)?.then_some((right, left)),
+            };
+            if let Some((array, other)) = pair {
+                let reply = binary_slot(cx, op, array, other)?;
+                return outcome(reply).ok_or(Fault::Corrupt);
+            }
             // Two texts can take steps, which `equal` cannot.
             if both_texts(cx, left, right)? {
                 let reply = text::compare(cx, op, left, right)?;
@@ -430,6 +472,20 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
     if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(true);
     }
+    if is_window(cx, left)? || is_window(cx, right)? {
+        memoryview::refuse_compare(cx, left, right)?;
+        let (a, b) = (
+            string::buffer(cx.heap, left)?,
+            string::buffer(cx.heap, right)?,
+        );
+        let cost = a.map_or(0, <[u8]>::len).min(b.map_or(0, <[u8]>::len));
+        cx.charge(cost / 4);
+        let (a, b) = (
+            string::buffer(cx.heap, left)?,
+            string::buffer(cx.heap, right)?,
+        );
+        return Ok(a.is_some() && a == b);
+    }
     Ok(match (operand(cx, left)?, operand(cx, right)?) {
         (Operand::Number(a), Operand::Number(b)) => a == b,
         (Operand::BigInt(n), Operand::BigInt(m)) => {
@@ -509,7 +565,10 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
             let size = cx.heap.payload(key)?.len();
             cx.charge(size);
         }
-        if matches!(kind, Kind::List | Kind::Dict | Kind::Set | Kind::Slice) {
+        if matches!(
+            kind,
+            Kind::List | Kind::Dict | Kind::Set | Kind::Slice | Kind::ByteArray | Kind::MemoryView
+        ) {
             let name = type_name(cx, key)?;
             return Err(cx.raise(Error::Unhashable(name)));
         }
@@ -553,18 +612,31 @@ pub fn attribute(
     object: Value,
     name: Value,
 ) -> Result<(Value, Value), Fault> {
-    let kind = type_of(cx, object)?;
+    if handle::is(cx.heap, object)? {
+        return handle::attribute(cx, object, name);
+    }
+    if let Some(class) = module::class(cx.modules, object) {
+        let found = handle::type_attribute(cx, object, class, name)?;
+        return Ok((found, Value::NULL));
+    }
     if name == crate::names::__CLASS__ {
-        return Ok((kind.object, Value::NULL));
+        return Ok((type_value(cx, object)?, Value::NULL));
+    }
+    let kind = type_of(cx, object)?;
+    if kind.object == object::MEMORYVIEW_TYPE && name == crate::names::ITEMSIZE {
+        // The only type of item is `B`.
+        return Ok((Value::int(1).ok_or(Fault::Corrupt)?, Value::NULL));
     }
     // A class method, which gets the class also from a value of it.
     let is_int = kind.object == object::INT_TYPE || object == object::INT_TYPE;
     if is_int && name == crate::names::FROM_BYTES {
         return Ok((object::INT_FROM_BYTES, object::INT_TYPE));
     }
-    let is_bytes = kind.object == object::BYTES_TYPE || object == object::BYTES_TYPE;
-    if is_bytes && name == crate::names::FROMHEX {
-        return Ok((object::BYTES_FROMHEX, object::BYTES_TYPE));
+    // Also a class method, of `bytes` and of `bytearray`.
+    for class in [object::BYTES_TYPE, object::BYTEARRAY_TYPE] {
+        if (kind.object == class || object == class) && name == crate::names::FROMHEX {
+            return Ok((object::BYTES_FROMHEX, class));
+        }
     }
     let member = |kind: &Type| kind.members.iter().find(|m| m.0 == name).map(|m| m.1);
     // An attribute of a type itself: its methods, not bound.
@@ -609,6 +681,11 @@ fn check_later(cx: &mut Context<'_, '_>, kind: &Type, name: Value) -> Result<(),
     }
 }
 
+/// What compares by its bytes although it is no `str` or `bytes`.
+fn is_window(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)?)
+}
+
 /// `object.name = value`, or `del object.name` for a `NULL` value.
 pub fn set_attribute(
     cx: &mut Context<'_, '_>,
@@ -632,6 +709,8 @@ pub fn set_attribute(
 #[derive(Clone, Copy)]
 pub enum Target {
     Builtin(&'static Builtin),
+    /// A function of a built-in module.
+    Module(&'static Function),
     /// A function block.
     Function(Value),
     /// An operation that takes steps, with the object that stands for it.
@@ -687,6 +766,15 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
                 None => return not_yet(cx, Later::Rs13),
             },
         },
+        Class::Module(_) if !module::is_module(value) => {
+            match module::resolve(cx.modules, value).ok_or(Fault::Corrupt)? {
+                Resolved::Function(function) => Target::Module(function),
+                Resolved::Class(class) => {
+                    return Err(cx.raise(Error::CannotCreate(class.name())));
+                }
+                _ => return Err(Fault::Corrupt),
+            }
+        }
         Class::Ref(_) if cx.heap.kind(value)? == Kind::Function => Target::Function(value),
         _ => {
             let name = type_name(cx, value)?;

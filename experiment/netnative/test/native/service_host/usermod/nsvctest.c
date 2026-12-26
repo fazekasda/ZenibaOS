@@ -178,6 +178,7 @@ void m_tracked_free(void *ptr) {
 // ---- recursive port lock ----------------------------------------------------
 
 static int lock_depth;
+static uint32_t scan_calls; // cyw43_wifi_scan() of the fake driver
 static uint32_t lock_violations;
 static const char *lock_where = "";
 
@@ -266,8 +267,11 @@ void zl_port_files_unlock(void) {
 }
 #endif
 
+// `_nsvctest.worker_ready`: false once a soft reset has retired core 1.
+static bool host_worker_ready = true;
+
 bool zr_worker_ready(void) {
-    return true;
+    return host_worker_ready;
 }
 
 #ifdef ZSVC_WORKFLOW
@@ -667,6 +671,7 @@ int cyw43_wifi_link_status(cyw43_t *self, int itf) {
 int cyw43_wifi_scan(cyw43_t *self, cyw43_wifi_scan_options_t *opts, void *env,
     int (*result_cb)(void *, const cyw43_ev_scan_result_t *)) {
     (void)opts;
+    scan_calls++;
     self->wifi_scan_env = env;
     self->wifi_scan_cb = result_cb;
     self->wifi_scan_state = 1;
@@ -1361,6 +1366,32 @@ static mp_obj_t t_driver(void) {
     return mp_obj_new_tuple(8, items);
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(t_driver_obj, t_driver);
+
+// scan_radio() -> (scans the driver was asked for, interfaces that are up).
+static mp_obj_t t_scan_radio(void) {
+    mp_obj_t items[2] = {int_u(scan_calls), int_u((uint32_t)cyw43_state.itf_state)};
+    return mp_obj_new_tuple(2, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(t_scan_radio_obj, t_scan_radio);
+
+// scan_done(ssid): the running driver scan hears one open network and ends.
+static mp_obj_t t_scan_done(mp_obj_t ssid_in) {
+    size_t n;
+    const char *ssid = mp_obj_str_get_data(ssid_in, &n);
+    cyw43_ev_scan_result_t res;
+    memset(&res, 0, sizeof res);
+    if (cyw43_state.wifi_scan_state != 1 || n > sizeof res.ssid) {
+        mp_raise_ValueError(MP_ERROR_TEXT("scan"));
+    }
+    memcpy(res.ssid, ssid, n);
+    res.ssid_len = (uint8_t)n;
+    res.channel = 6;
+    res.rssi = -40;
+    cyw43_state.wifi_scan_cb(cyw43_state.wifi_scan_env, &res);
+    cyw43_state.wifi_scan_state = 2;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_scan_done_obj, t_scan_done);
 
 static mp_obj_t t_dhcp(void) {
     mp_obj_t items[5] = {int_u(srv.discovers), int_u(srv.offers), int_u(srv.acks),
@@ -2181,6 +2212,12 @@ static mp_obj_t t_instance(mp_obj_t slot_in, mp_obj_t generation_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_instance_obj, t_instance);
 
+static mp_obj_t t_worker_ready(mp_obj_t ready) {
+    host_worker_ready = mp_obj_is_true(ready);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_worker_ready_obj, t_worker_ready);
+
 // The signal the fake radio reports from now on.
 static mp_obj_t t_set_rssi(mp_obj_t rssi) {
     drv.rssi = (int32_t)mp_obj_get_int(rssi);
@@ -2199,9 +2236,12 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nsvctest)},
 #if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
     {MP_ROM_QSTR(MP_QSTR_instance), MP_ROM_PTR(&t_instance_obj)},
+    {MP_ROM_QSTR(MP_QSTR_worker_ready), MP_ROM_PTR(&t_worker_ready_obj)},
     {MP_ROM_QSTR(MP_QSTR_facade), MP_ROM_PTR(&t_facade_obj)},
     {MP_ROM_QSTR(MP_QSTR_set_rssi), MP_ROM_PTR(&t_set_rssi_obj)},
 #endif
+    {MP_ROM_QSTR(MP_QSTR_scan_radio), MP_ROM_PTR(&t_scan_radio_obj)},
+    {MP_ROM_QSTR(MP_QSTR_scan_done), MP_ROM_PTR(&t_scan_done_obj)},
     {MP_ROM_QSTR(MP_QSTR_link_fault), MP_ROM_PTR(&t_link_fault_obj)},
     {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&t_init_obj)},
     {MP_ROM_QSTR(MP_QSTR_vm_start), MP_ROM_PTR(&t_vm_start_obj)},

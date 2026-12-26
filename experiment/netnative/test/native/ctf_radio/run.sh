@@ -41,6 +41,9 @@ cp "$root/experiment/netnative/ctf/"znet_*.[ch] "$stage/firmware/runtime/"
 cp "$root/firmware/net/znet_pools.h" "$stage/firmware/runtime/" # which znet_ctf_lwip.h includes
 # K03: znet_ctf_guard.c is called from the stack guard's fault handler.
 cp "$root/experiment/netnative/stack/zeniba_stack_guard.h" "$stage/firmware/runtime/"
+# Without the scan fix, as the image is until 40C3 is over (ctfRuntime). With it
+# shutdown() refuses beside a worker, and the cases that end so must change.
+patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$stage/firmware" < "$patches/scan-before-service.patch"
 apply() {
   patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$1" < "$patches/$2.patch"
 }

@@ -114,6 +114,35 @@ Several of these cases come from how the pinned driver tracks a scan. `cyw43_wif
 
 The token travels to the callback as the driver's argument, and the table is static memory. A callback that arrives after a timeout, cancel, reset or soft reset finds no running scan with its token, so it cannot reach freed memory. The token alone does not protect a later scan, because the driver passes the token of the current scan with old events too. The drain does that.
 
+### While the network service does not run
+
+This is about the native images. A scan is refused, and the radio is not touched, while the network service does not run:
+
+- At boot, until the service has started. The saved apps start before it.
+- On wake from Sleep, in the same way. The network stops with Sleep, and the saved apps start before it starts again.
+- From a soft reset until the service has started again.
+- After a boot with C held. The network does not start then, so every scan is refused until the next reset.
+
+The refusal looks like this:
+
+- `Scanner.start()` returns `False` with `state` `failed`, `reason` `busy` and `errno` `None`.
+- `scan()` and `scan_start()` of the `znet.WLAN` alias raise `OSError(EBUSY)`. No image links the alias.
+
+It is the same `busy` as during a [drain](#draining), so the same answer fits: try `start()` again every half second or so, with the same `Scanner`. A scan that runs when the network stops ends as `cancelled`, and it drains like any other.
+
+The native images have this since 26 December 2026. The CTF image does not: there a scan in `start()` of a saved app can [halt a core or leave every later scan busy](network-native-reference.md#a-scan-while-the-service-does-not-run).
+
+`Service.shutdown()` [refuses](network-native-reference.md#shutdown-watchdog-cover) while a worker runs, so the network cannot stop in the middle of a worker's scan request.
+
+### A start that takes long
+
+This is also about the native images, and nothing here is fixed. `Scanner.start()` runs on the core of the app that calls it, so a worker's call holds core 1. Two waits can make it long, both under the lock that also guards the driver and lwIP:
+
+- **The power-up.** With the radio off, `start()` first brings the chip up: 20 ms and then 250 ms of waiting in `cyw43_spi_reset()` of the Pico SDK, and then the firmware download.
+- **The scan command.** `zn_scan_start()` in `firmware/net/scan.c` sends it with a driver call that waits for the reply, up to 1 s (`CYW43_IOCTL_TIMEOUT_US`).
+
+This is read from the source. Nobody has measured either wait on a badge. In the emulator, whose detector stops a core that spins for 200 ms, a worker's first scan was stopped in the 250 ms wait: the return address in the detector's message lies in `cyw43_spi_reset()`, right behind it. The emulator then has no working radio, so the scan ends as `radio` with `errno` -1 there.
+
 ### Draining
 
 The driver has no call to stop a scan, so the firmware goes on after a cancel or a timeout. Each escan request carries a sync ID and the firmware returns it with the results, but the pinned driver always sends 0 and drops the ID it gets back. It hands every escan event to the callback and argument of the current scan. If a new scan started too early, the old scan's rows would enter its table and the old completion would end it, and nothing would show that.

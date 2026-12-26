@@ -8,6 +8,7 @@
 extern crate std;
 
 use core::any::Any;
+use core::num::NonZeroU64;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
@@ -279,7 +280,31 @@ impl Host for Output {
         self.0.extend(bytes);
     }
 
+    /// Shared buffers, given in pieces of 2: number 7, and number 9, of which
+    /// the host has only the first 2 bytes left.
+    fn read_shared(
+        &mut self,
+        _: u16,
+        number: NonZeroU64,
+        offset: usize,
+        into: &mut [u8],
+    ) -> Option<usize> {
+        let text: &[u8] = match number.get() {
+            7 => b"hello",
+            9 => b"he",
+            _ => return None,
+        };
+        let rest = text.get(offset..).filter(|rest| !rest.is_empty())?;
+        let count = rest.len().min(into.len()).min(2);
+        into.get_mut(..count)?.copy_from_slice(rest.get(..count)?);
+        Some(count)
+    }
+
     fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
         self
     }
 }
