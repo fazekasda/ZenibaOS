@@ -1,12 +1,18 @@
-//! `str` and `bytes` literals, adjacent ones joined.
+//! `str` and `bytes` literals, adjacent ones joined, and f-strings.
+//!
+//! An f-string is rewritten as MicroPython does it. The string keeps its
+//! `{...}` without the expressions, and `.format((expression),...)` is read
+//! after the last of the adjacent strings, before the rest of the source.
 
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/lexer.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 
 use super::state::{Phase, Purpose, State};
 use super::{Char, EOF, Token, TokenKind};
-use crate::Fault;
-use crate::heap::Heap;
+use crate::heap::{Heap, Kind};
+use crate::{Fault, Value};
+
+const FORMAT: &[u8] = b".format(";
 
 fn is_quote(c: u8) -> bool {
     matches!(c, b'\'' | b'"')
@@ -17,18 +23,27 @@ struct Prefix {
     len: usize,
     bytes: bool,
     raw: bool,
+    format: bool,
 }
 
 fn prefix(first: u8, second: u8) -> Prefix {
-    let (len, bytes, raw) = match (first, second) {
-        (b'u', _) => (1, false, false),
-        (b'b', b'r') => (2, true, true),
-        (b'b', _) => (1, true, false),
-        (b'r', b'b') => (2, true, true),
-        (b'r', _) => (1, false, true),
-        _ => (0, false, false),
+    let (len, bytes, raw, format) = match (first, second) {
+        (b'u', _) => (1, false, false, false),
+        (b'b', b'r') => (2, true, true, false),
+        (b'b', _) => (1, true, false, false),
+        (b'r', b'b') => (2, true, true, false),
+        (b'r', b'f') => (2, false, true, true),
+        (b'r', _) => (1, false, true, false),
+        (b'f', b'r') => (2, false, true, true),
+        (b'f', _) => (1, false, false, true),
+        _ => (0, false, false, false),
     };
-    Prefix { len, bytes, raw }
+    Prefix {
+        len,
+        bytes,
+        raw,
+        format,
+    }
 }
 
 impl State {
@@ -38,14 +53,17 @@ impl State {
         if is_quote(first) {
             return Ok(true);
         }
-        if !matches!(first, b'r' | b'u' | b'b') {
+        if !matches!(first, b'r' | b'u' | b'b' | b'f') {
             return Ok(false);
         }
         let second = self.peek(heap, 1)?;
         if is_quote(second) {
             return Ok(true);
         }
-        let pair = matches!((first, second), (b'r', b'b') | (b'b', b'r'));
+        let pair = matches!(
+            (first, second),
+            (b'r', b'f') | (b'f', b'r') | (b'r', b'b') | (b'b', b'r')
+        );
         Ok(pair && is_quote(self.peek(heap, 2)?))
     }
 
@@ -61,7 +79,7 @@ impl State {
             self.kind = kind;
         } else if self.kind != kind {
             // A `str` and a `bytes` are not joined, and an error ends it too.
-            return Ok(Some(self.finish()));
+            return self.strings_ended(heap);
         }
         for _ in 0..prefix.len {
             self.bump(heap)?;
@@ -74,11 +92,18 @@ impl State {
         }
         self.closing = 0;
         self.raw = prefix.raw;
+        self.format = prefix.format;
+        if self.format && self.arguments_len == 0 {
+            self.reserve_arguments(heap, FORMAT.len() as u32)?;
+            for &byte in FORMAT {
+                self.push_argument(heap, byte)?;
+            }
+        }
         self.phase = Phase::StringBody;
         Ok(None)
     }
 
-    /// One character or escape of a literal.
+    /// One character, escape or brace of a literal.
     pub(super) fn string_body(&mut self, heap: &mut Heap<'_>) -> Result<Option<Token>, Fault> {
         let quotes = if self.triple { 3 } else { 1 };
         let c = self.peek(heap, 0)?;
@@ -96,12 +121,87 @@ impl State {
             self.push(heap, c)?;
         } else {
             self.closing = 0;
-            if c == b'\\' {
+            if self.format && c == b'{' {
+                self.brace(heap)?;
+            } else if c == b'\\' {
                 return self.escape(heap);
+            } else {
+                let c = self.bump(heap)?;
+                self.push(heap, c)?;
             }
-            let c = self.bump(heap)?;
-            self.push(heap, c)?;
         }
+        Ok(None)
+    }
+
+    /// `{{` stays for `format`. A single `{` starts an argument.
+    fn brace(&mut self, heap: &mut Heap<'_>) -> Result<(), Fault> {
+        let open = self.bump(heap)?;
+        if self.peek(heap, 0)? == b'{' {
+            self.push(heap, open)?;
+            let second = self.bump(heap)?;
+            return self.push(heap, second);
+        }
+        self.push_argument(heap, b'(')?;
+        self.argument_start = self.arguments_len;
+        self.argument_depth = 0;
+        self.phase = Phase::Argument;
+        Ok(())
+    }
+
+    /// The expression of `{...}`, up to the `}`, `:` or `!r`. Like MicroPython
+    /// it counts `[` and `{` and does not know about quotes.
+    pub(super) fn argument(&mut self, heap: &mut Heap<'_>) -> Result<Option<Token>, Fault> {
+        let c = self.peek(heap, 0)?;
+        let ends = self.argument_depth == 0
+            && match c {
+                b':' | b'}' => true,
+                // `!=` belongs to the expression.
+                b'!' => {
+                    matches!(self.peek(heap, 1)?, b'r' | b's')
+                        && matches!(self.peek(heap, 2)?, b':' | b'}')
+                }
+                _ => false,
+            };
+        if c != EOF && !ends {
+            match c {
+                b'[' | b'{' => self.argument_depth = self.argument_depth.saturating_add(1),
+                b']' | b'}' => self.argument_depth = self.argument_depth.saturating_sub(1),
+                _ => {}
+            }
+            self.push_argument(heap, c)?;
+            self.bump(heap)?;
+            return Ok(None);
+        }
+
+        let debug = self.last_argument(heap)? == Some(b'=');
+        let start = self.argument_start;
+        let len = self.arguments_len.saturating_sub(start);
+        // All room is made first, so that nothing below fails half way.
+        self.own_text(heap, if debug { len + 1 } else { 1 })?;
+        self.reserve_arguments(heap, 2)?;
+        if debug {
+            // `{a=}` writes `a=` in front of the value.
+            if len > 0 {
+                heap.copy_bytes(
+                    self.arguments,
+                    start as usize,
+                    self.buffer,
+                    self.text_len as usize,
+                    len as usize,
+                )?;
+                self.text_len += len;
+                self.charge(len);
+            }
+            self.arguments_len = self.arguments_len.saturating_sub(1);
+        }
+        if self.arguments_len == start {
+            self.kind = TokenKind::MalformedFString;
+        }
+        self.push_argument(heap, b')')?;
+        self.push_argument(heap, b',')?;
+        // The `}`, `:` or `!` that follows is read as part of the string.
+        self.push_byte(heap, b'{')?;
+        self.phase = Phase::StringBody;
         Ok(None)
     }
 
@@ -222,5 +322,31 @@ impl State {
             Some(_) => self.kind = TokenKind::Invalid,
         }
         Ok(())
+    }
+
+    /// The last of the adjacent strings has ended. The arguments of the
+    /// f-strings among them are read next.
+    pub(super) fn strings_ended(&mut self, heap: &mut Heap<'_>) -> Result<Option<Token>, Fault> {
+        if self.arguments_len > 0 {
+            self.push_argument(heap, b')')?;
+            let old = if self.inject == Value::NULL {
+                0
+            } else {
+                heap.bytes(self.inject)?.len()
+            };
+            let rest = old.saturating_sub(self.cursor.inject as usize);
+            let len = self.arguments_len as usize;
+            let total = len.checked_add(rest).ok_or(Fault::NoSpace)?;
+            let inject = heap.alloc_bytes_uninit(Kind::Bytes, total)?;
+            heap.copy_bytes(self.arguments, 0, inject, 0, len)?;
+            if rest > 0 {
+                heap.copy_bytes(self.inject, self.cursor.inject as usize, inject, len, rest)?;
+            }
+            self.charge(u32::try_from(total).unwrap_or(u32::MAX));
+            self.inject = inject;
+            self.cursor.inject = 0;
+            self.arguments_len = 0;
+        }
+        Ok(Some(self.finish()))
     }
 }

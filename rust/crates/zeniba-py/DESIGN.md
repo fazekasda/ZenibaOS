@@ -109,16 +109,17 @@ The compiler starts with `compile::lexer`, which gives MicroPython's tokens.
 - Names, numbers, `str` and `bytes` have a text. A number has no underscores and is not checked: `int::parse` with base 0 reads an integer, the float reader of RS12b the rest.
 - The bytes of a `str` are not checked for UTF-8. The parser refuses one that is not, also from a `\ud800` escape.
 - Names of more than 255 bytes are for the parser to refuse.
-- Errors are tokens: `Invalid`, `DedentMismatch`, `LonelyStringOpen`, `IndentTooDeep`, `BracketsTooDeep` and `UnicodeName`. The parser stops at the first one.
+- Errors are tokens: `Invalid`, `DedentMismatch`, `LonelyStringOpen`, `MalformedFString`, `IndentTooDeep`, `BracketsTooDeep` and `UnicodeName`. The parser stops at the first one.
 
 **Steps.** A step takes one character or a few. 32 steps cost 1 fuel, and a call costs at least 1. All state is in the lexer block, so a collection may run between two calls. After `NoSpace` the same call can be repeated.
 
-**Limits.** At most 100 levels of indentation and 200 open brackets, as in CPython.
+**Limits.** At most 100 levels of indentation and 200 open brackets, as in CPython. There is no limit of its own for f-strings.
 
-**F-strings** are not read yet. The second part of RS14a adds them.
+**F-strings** are rewritten as MicroPython does it. The string keeps its braces, formats and `!r`, without the expressions. After the last of the adjacent strings the lexer reads `.format((expression),...)` from a block of its own, and then the rest of the source. An f-string in such an expression is rewritten in the same way, each level taking a shorter text than the one around it. `{a=}` writes `a=` into the string. The expression ends at the first `}`, `:` or `!r` outside `[` and `{`, also inside quotes.
 
 **Differences from MicroPython.**
 
+- Newlines in the expression of an f-string are counted once. MicroPython counts them again when it reads the expression, so later line numbers are too large there.
 - A backslash in front of a character that is not ASCII, in a raw string or as an unknown escape, keeps the bytes of the source. MicroPython encodes the first byte as a character of its own, which garbles the text.
 - The limits of indentation and brackets above. MicroPython has none.
 - `\N{...}` is a token. MicroPython raises `NotImplementedError` from the lexer, so the parser does that here.
