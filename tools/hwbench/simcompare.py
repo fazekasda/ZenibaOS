@@ -3,8 +3,9 @@
 
 ``agreed``          both sides are the same, and both show what the step must show
 ``same failure``    both sides are the same, and both miss something that the step
-                    must show (simsteps.EXPECT)
-``different``       a line or a value differs or is on one side only
+                    must show (simsteps.EXPECT) or show a crash
+``different``       a line or a value differs or is on one side only, or only one
+                    side misses something
 ``not comparable``  neither side has a record of the step
 
 What RULES take away or change is counted and named in the report, and so is
@@ -34,7 +35,7 @@ RULES = (
 SERIAL = ("serial number", "each chip has its own. Only the side's own number is replaced")
 # Values of the state that are shown and not compared.
 FREE_VALUES = {"free memory": "it depends on when the garbage collector ran"}
-ABSENT = "(absent)"
+ABSENT = simsteps.ABSENT
 
 
 class OtherImage(ValueError):
@@ -107,6 +108,38 @@ def packages(state):
     return sorted({x[len(prefix):].split("/")[0] for x in files if x.startswith(prefix) and x != prefix})
 
 
+def crashes(lines, allowed=()):
+    """The lines that say that something crashed. A traceback counts by its
+    exception, the first line below it that is not indented."""
+    out = []
+    for i, line in enumerate(lines):
+        if not any(re.search(x, line) for x in simsteps.CRASHES):
+            continue
+        if re.search(simsteps.CRASHES[0], line):
+            line = next((x for x in lines[i + 1:] if x.strip() and not x[0].isspace()), line)
+            if line.split(":")[0].strip() in allowed:
+                continue
+        out.append(line)
+    return out
+
+
+def _unwanted(id, record):
+    """What no step may show, in all lines that were kept: a crash, and the
+    Wi-Fi key of H8.6."""
+    out, named = [], tuple(simsteps.EXPECT[id].get("crashes", ()))
+    for kind in ("console", "console not compared"):
+        for part, lines in record[kind].items():
+            typed = kind != "console" and part.startswith(simsteps.TYPED)
+            what = "%s, %s" % (kind, part)
+            found = crashes(lines, named + (simsteps.CTRL_C,) if typed else named)
+            if found:
+                out.append((what, "no crash", found))
+            # Joined, so that a line break inside of it hides nothing.
+            if simsteps.WIFI_KEY in "".join(lines):
+                out.append((what, "no Wi-Fi key", "the key is in it"))
+    return out
+
+
 def missed(id, record):
     """[(what, wanted, found)]: what the step must show and this record does
     not. A step without an entry in EXPECT misses that."""
@@ -129,9 +162,9 @@ def missed(id, record):
         for pattern in patterns:
             if not any(re.search(pattern, line) for line in lines):
                 out.append(("console, " + part, "a line like " + pattern, "no such line"))
-    for name, found in record["facts"].items():
-        if name.startswith("port closed: "):
-            value("found: " + name, 1, found)
+    planned = {"port closed: " + part: n for part, n in simsteps.restarts(id).items()}
+    for name in planned | {x: 0 for x in record["facts"] if x.startswith("port closed: ") and x not in planned}:
+        value("found: " + name, planned.get(name, 0), record["facts"].get(name, ABSENT))
     for name, wanted in want.get("facts", {}).items():
         value("found: " + name, wanted, record["facts"].get(name, ABSENT))
     if "state" in want:
@@ -142,7 +175,7 @@ def missed(id, record):
             if not isinstance(record["state"].get(name), dict):
                 out.append(("read back: " + name, "the files", record["state"].get(name, ABSENT)))
     value("screens", want.get("looks", 0) + len(simsteps.WALKS.get(id, ())), len(record["screens"]))
-    return out
+    return out + _unwanted(id, record)
 
 
 # ---- the comparison ----
@@ -191,11 +224,15 @@ def compare(a, b):
             differences += _values("found", x["facts"], y["facts"], used)
             differences += _values("screens", {"number": len(x["screens"])}, {"number": len(y["screens"])}, used)
             verdict = DIFFERENT if differences else AGREED
-        for name, s in zip(names, (x, y)):
-            if s is not None:
-                failures += [(name,) + m for m in missed(id, s)]
+        misses = [missed(id, s) if s is not None else [] for s in (x, y)]
+        for name, found in zip(names, misses):
+            failures += [(name,) + m for m in found]
         if verdict == AGREED and failures:
-            verdict = SAME_FAILURE
+            # Lines that are not compared can fail on one side only.
+            one, two = [{m[:2] for m in found} for found in misses]
+            verdict = SAME_FAILURE if one == two else DIFFERENT
+            differences = [("only one side misses it: " + what, ABSENT if m in one else wanted,
+                            ABSENT if m in two else wanted) for m in sorted(one ^ two) for what, wanted in (m,)]
         results.append({
             "id": id, "title": step.title if step else "a step that this program does not know", "verdict": verdict,
             "differences": differences, "failures": failures, "reasons": reasons, "rules": used,

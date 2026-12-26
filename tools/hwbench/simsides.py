@@ -235,7 +235,7 @@ class Person:
     def numbers(self, question, highest):
         while True:
             got = self.text(question).replace(",", " ").split()
-            if all(x.isdigit() and 1 <= int(x) <= highest for x in got):
+            if got and all(x.isdecimal() and 1 <= int(x) <= highest for x in got):
                 return sorted({int(x) for x in got})
 
     def beep(self):

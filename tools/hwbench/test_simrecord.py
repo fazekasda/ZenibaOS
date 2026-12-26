@@ -20,6 +20,7 @@ import simbackup
 import simrecord
 import simsides
 import simsteps
+import test_simbackup
 
 FLASH = bytes(range(256)) * 32
 
@@ -75,6 +76,7 @@ class FakeImage:
 
 class FakeSide(simsides.Side):
     name = "emulator"
+    serial = simsides.EMULATED_SERIAL
     boot_s = 3.0
     recovered = 0
 
@@ -194,6 +196,56 @@ class RecorderTest(unittest.TestCase):
         self.assertIn("Guru meditation", " ".join(got["console"]["boot"]))
         self.assertEqual(got["facts"]["port closed: boot"], 2)
 
+    def crash(self):
+        """A restart that the recorder did not ask for."""
+        self.fake.reboot()
+        self.side.badge.wait_disconnected(3.0)
+        self.side.badge.wait_connected(3.0)
+        self.side.quiet()
+
+    def test_every_close_outside_of_a_planned_restart_is_kept(self):
+        def silent():
+            self.fake.boot_text = ""
+            self.crash()
+
+        def edit(operations):
+            self.crash()
+            silent()
+
+        with self.r.step("H5.05"):
+            self.crash()
+            self.r.take("buttons")
+        silent()
+        self.r.aside("between the steps")
+        with mock.patch.object(self.side, "disk_mode", self.crash), mock.patch.object(self.side, "edit", edit), \
+                mock.patch.object(self.r, "set_clock"):
+            with self.r.step("H5.01"):
+                self.r.drive([])
+        self.assertEqual(self.saved("H5.05")["facts"], {"port closed: buttons": 1})
+        self.assertEqual(self.saved("H5.01")["facts"], {
+            "port closed: between the steps": 1, "port closed: disk mode": 1, "port closed: boot after the drive": 2})
+
+    def test_the_restart_after_the_drive_is_a_fact_without_text(self):
+        with mock.patch.object(self.side, "disk_mode"), mock.patch.object(self.side, "edit"), \
+                mock.patch.object(self.r, "set_clock"):
+            with self.r.step("H5.01"):
+                self.r.drive([])
+        self.assertEqual(self.saved("H5.01")["facts"]["port closed: boot after the drive"], 0)
+
+    def test_restarts_after_a_cut_are_counted(self):
+        def cut(number, total):
+            for _ in range(number):
+                self.crash()
+
+        loop = mock.Mock(loop_code=lambda *_: "print('CUTLOOP saved x')", check_code=lambda: "pass",
+                         parse_check=lambda _: {"private": "x"}, judge=lambda *_: {})
+        with mock.patch.object(self.side, "cut_power", cut):
+            with self.r.step("H8.1"):
+                self.r.cut_save(1, loop)
+                self.r.cut_save(2, loop)
+        self.assertEqual(self.saved("H8.1")["facts"], {
+            "port closed: saves, cut and boot 1": 1, "port closed: saves, cut and boot 2": 2})
+
     def test_no_line_falls_between_two_reads(self):
         """A line that comes right after the reading of the log."""
         read, late = simrecord.read_log, ["in between"]
@@ -296,6 +348,54 @@ class RecorderTest(unittest.TestCase):
         self.assertIn("in the step H5.08: KeyboardInterrupt", data["stops"][0])
         self.assertIn("KeyboardInterrupt", data["steps"]["H5.08"]["stopped"])
 
+    def test_the_step_that_stopped_is_not_the_one_with_the_same_reason(self):
+        """An older attempt that stopped for the same reason stays in the record."""
+        reason = "RuntimeError: x"
+        with open(self.path, "w") as f:
+            json.dump({"side": "emulator", "serial": self.side.serial, "sessions": [], "steps": {"SMOKE.1": {"stopped": reason}},
+                       "image": simrecord.identify(self.side, self.uf2)}, f)
+
+        def group(r):
+            with r.step("H5.08"):
+                raise RuntimeError("x")
+
+        with mock.patch.object(self.side, "open"), mock.patch.object(self.side, "close"), \
+                mock.patch.object(self.side, "restart"), mock.patch.object(self.side, "disk_mode"), \
+                mock.patch.object(self.side, "edit"):
+            _, err, data = self.record(group, "H5.08")
+        self.assertIn("in the step H5.08: " + reason, err)
+        self.assertIn("go on with --from H5.08", err)
+        self.assertEqual(data["stops"], ["in the step H5.08: " + reason])
+
+    def test_a_stop_outside_of_a_step_names_the_step_to_go_on_with(self):
+        def group(r):
+            raise RuntimeError("x")
+
+        with mock.patch.object(self.side, "open"), mock.patch.object(self.side, "close"):
+            _, err, data = self.record(group)
+            self.assertIn("outside of a step", err)
+            self.assertIn("go on with --from H5.08", err)
+            # Before the first group: the badge is known, and no step has run.
+            with mock.patch.object(self.side, "prompt", side_effect=RuntimeError("x")), \
+                    mock.patch.object(simrecord, "identify", return_value=data["image"]):
+                self.assertIn("go on with --from SMOKE.1", self.record(group)[1])
+            os.unlink(self.path)
+            args = types.SimpleNamespace(start=None, uf2=self.uf2, pair_drive=None)
+            with mock.patch.object(simrecord, "identify", side_effect=RuntimeError("x")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(simrecord.record(args, self.side, self.path), 1)
+        self.assertIn("without --from", err.getvalue())
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_goes_on_only_with_the_record_of_the_same_badge(self):
+        for side, serial in (("badge", self.side.serial), ("emulator", "8899aabbccddeeff"), (None, None)):
+            with open(self.path, "w") as f:
+                json.dump({"side": side, "serial": serial, "steps": {}}, f)
+            with mock.patch.object(self.side, "open", side_effect=AssertionError("opened")), \
+                    mock.patch.object(self.side, "close"):
+                with self.assertRaisesRegex(SystemExit, "is the record of the .*Nothing was touched"):
+                    self.record(lambda r: None, "H5.08")
+
     def test_identity(self):
         got = simrecord.identify(self.side, self.uf2)
         self.assertEqual((got["version"], got["machine"], got["flash_sha256"]),
@@ -326,6 +426,19 @@ class FileTest(unittest.TestCase):
             self.assertEqual(out.getvalue().count("Nothing was touched"), 2)
             with self.assertRaisesRegex(SystemExit, "backup is not good.*Nothing was touched"):
                 simrecord.main(command + ["--go", "--backup", tmp])
+
+    def test_the_backup_of_another_badge(self):
+        other = "8899aabbccddeeff"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(simbackup, "PARTS", test_simbackup.PARTS), \
+                mock.patch.object(simsides, "Hardware", side_effect=AssertionError("opened")):
+            tool = simbackup.Picotool(other.upper(), run=test_simbackup.FakePicotool(other.upper()))
+            folder = simbackup.save(os.path.join(tmp, "backups"), other, tool, say=lambda text: None)
+            command = ["badge", "--uf2", "x", "--work", tmp, "--backup", folder, "--go", "--serial"]
+            with self.assertRaisesRegex(SystemExit, "it is of the badge 8899AABBCCDDEEFF.*Nothing was touched"):
+                simrecord.main(command + ["0011223344556677"])
+            with self.assertRaisesRegex(AssertionError, "opened"):  # its own badge goes on
+                simrecord.main(command + [other])
 
     def test_an_old_record_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -409,7 +522,7 @@ class HardwareTest(unittest.TestCase):
             boot = "launcher: 1 packages\r\nZenibaOS: Wi-Fi stays off (absent)\r\n"
             actions = []
             # A number that is not on the list and an empty reason are asked again.
-            numbers, reasons = iter(["", "4", "2"]), iter(["", "no seconds"])
+            numbers, reasons = iter(["", ",", " , ,", "\u00b2", "4", "2"]), iter(["", "no seconds"])
 
             def recovery():
                 fake.boot_text = "ZenibaOS: recovery gesture (C held): saved apps not started\r\n"
@@ -490,6 +603,19 @@ class HardwareTest(unittest.TestCase):
             with self.assertRaises(simsides.SideError):
                 side.edit([("format",)])
             self.assertEqual(done, ["unmount /dev/sdx"])
+
+    def test_a_device_that_changed_before_the_mount_or_the_eject(self):
+        good, other = ("/dev/sdx", "0011223344556677", "usb"), ("/dev/sdx", "8899aabbccddeeff", "usb")
+        side, done = self.drive([good, other, other])
+        side.badge = mock.Mock()
+        with self.assertRaisesRegex(simsides.SideError, "no longer the badge's drive"):
+            side.edit([("clear",)])
+        self.assertEqual(done, [])
+        side, done = self.drive([good, good, other])
+        side.badge = mock.Mock()
+        with self.assertRaisesRegex(simsides.SideError, "no longer the badge's drive"):
+            side.edit([])
+        self.assertEqual(done, ["unmount /dev/sdx"])
 
     def test_the_drive_is_let_go_after_a_stop(self):
         good = ("/dev/sdx", "0011223344556677", "usb")

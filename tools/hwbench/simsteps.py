@@ -16,7 +16,6 @@ purpose it is.
 """
 
 import base64
-import json
 import os
 import random
 
@@ -404,7 +403,6 @@ def names(r):
         r.boot()
         r.look("the clock, the seconds advancing")
         r.probe()
-        r.fact("the console shows the Wi-Fi key", WIFI_KEY in json.dumps(r.record))
 
 
 def cut_copy(r):
@@ -451,6 +449,9 @@ def power(r):
 # Two sides that fail in the same way are equal, so equal is not enough. Each
 # step names what it must show. `state` has the parts of STATE, and "packages"
 # for the folders in /system/apps. A value in ANY(...) is one of several.
+# "restarts" has the parts in which the port closes, and how often, if
+# restarts() does not know them. "crashes" would name the exceptions that a
+# step prints on purpose. None does today.
 
 
 class ANY(tuple):
@@ -458,6 +459,7 @@ class ANY(tuple):
         return tuple.__new__(cls, values)
 
 
+ABSENT = "(absent)"  # a value that the record does not have
 NO_APP = "no app was started"
 NOTHING_SAVED = [None, None, "default", "no saved selection"]
 BOTH = ["clock", "minutely", "saved", ""]
@@ -499,6 +501,7 @@ EXPECT = {
         "state": state(BOTH, ["clock", "minutely"]), "looks": 1},
     "SOFT": {
         "console": {"soft reset": []},
+        "restarts": {"soft reset": ANY(ABSENT, 1)},
         "facts": {"after the soft reset": ANY("started the shell again", "restarted the whole badge"),
                   "soft reset: the port is there at the end": True, "soft reset: error": "none"}},
     "H5.03": {
@@ -538,7 +541,7 @@ EXPECT = {
                                          r"^ZenibaOS: foreground CLOCK launched as instance 1$"]),
         "state": state(CLOCK_ALONE, ["CLOCK", "Caf\\x82", "disktest"], slots=[1, 0, 2, 0],
                        counts=[[1, 0], [0, 0]], wifi="present"),
-        "facts": {"the console shows the Wi-Fi key": False}, "looks": 2},
+        "looks": 2},
     "H8.2": {
         "console": dict(DISK_MODE, boot=[CLOCK_STARTED]),
         "state": state(CLOCK_ALONE, ["clock", "disktest"], slots=[1, 0, 2, 0], counts=[[1, 0], [0, 0]]),
@@ -550,10 +553,32 @@ EXPECT = {
                        counts=[[1, 1], [0, 0]]), "looks": 2},
     "H8.1": {
         "console": dict(DISK_MODE, boot=[SHELL]),
+        "restarts": {"saves, cut and boot %d" % n: 1 for n in range(1, CUTS + 1)},
         "facts": {"cuts": CUTS, "saves were made before each cut": True,
                   "the last selection saved or the one being saved, after each cut": True,
                   "private volume after each cut": ["('mounted', '')"]}, "looks": 1},
 }
+
+
+def restarts(id):
+    """{part: how often the port closes in it}. In every other part it must
+    not close at all: that is a restart which nobody asked for."""
+    want = EXPECT.get(id, {})
+    out = {part: 1 for part in ("boot", "boot with C held", "disk mode") if part in want.get("console", {})}
+    if "disk mode" in out:
+        out["boot after the drive"] = 1
+    out.update(want.get("restarts", {}))
+    return out
+
+
+# Lines that no step may show, also when both sides have them.
+CRASHES = (r"\bTraceback\b", r"(?i)\bpanic\b", r"(?i)\bguru meditation\b", r"(?i)\bhalt(ed)?\b", r"\bFATAL\b",
+           r"; rebooting$", r"the watchdog rebooted")
+# The parts in which the recorder types at the prompt. Its Ctrl-C ends the
+# shell with a traceback of this exception.
+TYPED = ("the start of the recording", "at the prompt", "between the steps", "a file sent to the badge",
+         "endless output", "saves, cut and boot")
+CTRL_C = "KeyboardInterrupt"
 
 
 # ---- the table ----

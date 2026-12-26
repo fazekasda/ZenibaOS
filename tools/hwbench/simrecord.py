@@ -10,9 +10,10 @@ compares two records. See docs/emulator-badge-comparison.md.
     simrecord.py sheet    EMULATOR.json --out SHEET.html
 
 `badge` erases both volumes of the badge. It needs --go and a backup made by
-simbackup.py, which it checks first. It never flashes. Both recordings read the firmware back from the flash and refuse a
-badge that does not hold the UF2. The work folder and the sheet hold pictures
-of the firmware: keep them outside the repository and publish neither.
+simbackup.py, which it checks first. It never flashes. Both recordings read the
+firmware back from the flash and refuse a badge that does not hold the UF2. The
+work folder and the sheet hold pictures of the firmware: keep them outside the
+repository and publish neither.
 """
 
 import argparse
@@ -130,9 +131,9 @@ class _Step:
 
     def __enter__(self):
         r = self.recorder
-        r.record = {"console": {}, "state": {}, "facts": {}, "screens": [], "notes": {},
+        r.record = {"console": {}, "state": {}, "facts": r.pending_facts, "screens": [], "notes": {},
                     "console not compared": r.pending}
-        r.pending = {}
+        r.pending, r.pending_facts = {}, {}
         r.current, r.began = self.id, time.time()
         r.late("between the steps")
         r.side.badge.mark("step " + self.id)
@@ -143,6 +144,7 @@ class _Step:
         if error is not None:
             # The step's own result: a side that stops is recorded, and this
             # recording ends here.
+            r.stopped_in = self.id
             r.record["stopped"] = reason(error)
             if r.side.ended():
                 r.record["notes"]["the side"] = r.side.ended()
@@ -169,8 +171,9 @@ class Recorder:
         self.pair_drive, self.say = pair_drive, say
         self.shots = os.path.join(side.work, "shots")
         os.makedirs(self.shots, exist_ok=True)
-        self.record = self.current = None
-        self.pending = {}  # lines between two steps, for the next one's record
+        self.record = self.current = self.stopped_in = None
+        # Lines and closes of the port between two steps, for the next one's record.
+        self.pending, self.pending_facts = {}, {}
         self.mark = 0
 
     def save(self):
@@ -210,9 +213,13 @@ class Recorder:
             if any(x.strip() for x in before):
                 self._put(self.record["console not compared"], "at the prompt, before " + part, before)
             records = records[closed[0]:]
-        name = self._put(self.record["console"], part, texts(records))
-        if restarted or closed:
-            self.fact("port closed: " + name, len(closed))
+        self._closed(self._put(self.record["console"], part, texts(records)), len(closed), restarted)
+
+    def _closed(self, part, n, restarted=False):
+        """Compared: how often the port closed in a part. Without a planned
+        restart it is written down only if it closed, and is then a failure."""
+        if restarted or n:
+            self._put(self.record["facts"] if self.current else self.pending_facts, "port closed: " + part, n)
 
     def late(self, part):
         """Lines that came after the last take, so that none is lost."""
@@ -220,11 +227,18 @@ class Recorder:
         if any(x.strip() for x in texts(records)) or closes(records):
             self.take(part)
 
-    def aside(self, part):
-        """The lines since the mark, kept in the record and not compared."""
-        lines = texts(self._advance())
+    def aside(self, part, restarted=False, count=True):
+        """The lines since the mark, kept in the record and not compared. How
+        often the port closed is compared, also when no line came with it.
+        Without `count` it is only a note, because the sides differ there."""
+        records = self._advance()
+        lines, closed = texts(records), len(closes(records))
         if any(x.strip() for x in lines):
-            self._put(self.record["console not compared"] if self.current else self.pending, part, lines)
+            part = self._put(self.record["console not compared"] if self.current else self.pending, part, lines)
+        if count:
+            self._closed(part, closed, restarted)
+        elif self.current:
+            self.note("port closed: " + part, closed)
 
     # -- what a step does --
 
@@ -319,10 +333,10 @@ class Recorder:
         if cut:
             self.late("before the cut")
             self.note("cut", self.side.cut_copy(*cut))
-            self.aside("the cut")
+            self.aside("the cut", count=False)
         self.late("before the eject")
         self.side.edit(operations)
-        self.aside("boot after the drive")
+        self.aside("boot after the drive", restarted=True)
 
     def feed(self, code, ready, data, last):
         """Runs code that reads `data` from the console. Returns its lines. The
@@ -353,8 +367,10 @@ class Recorder:
         time.sleep(1)
         stopped = side.badge.interrupt(timeout=20.0)
         side.quiet(0.3)
-        lines = texts(self._advance())
-        self._put(self.record["console not compared"], "endless output, its last lines", lines[-20:])
+        records = self._advance()
+        lines = texts(records)
+        self._closed(self._put(self.record["console not compared"], "endless output, its last lines", lines[-20:]),
+                     len(closes(records)))
         self.note("endless output, lines", len(lines))
         return stopped
 
@@ -391,7 +407,7 @@ class Recorder:
         self.take("soft reset")
         if error is not None:
             side.recover()
-            self.aside("boot after the recorder brought it back")
+            self.aside("boot after the recorder brought it back", count=False)
 
     def no_battery(self):
         self.side.no_battery()
@@ -405,7 +421,7 @@ class Recorder:
         side.badge.exec_nowait("print()\n" + loop.loop_code(number, pairs))
         side.wait_line(r"^CUTLOOP saved ", since)
         side.cut_power(number, simsteps.CUTS)
-        self.aside("saves, cut and boot %d" % number)
+        self.aside("saves, cut and boot %d" % number, restarted=True)
         saved = loop.parse_saved([x.text for x in side.badge.lines_since(since)])
         check = loop.parse_check(self.run(loop.check_code()).splitlines())
         return dict(loop.judge(saved, check, pairs), private=check["private"])
@@ -415,12 +431,9 @@ class Recorder:
 
 
 def outside_repository(path):
-    real = os.path.realpath(path)
-    while real != os.path.dirname(real):
-        if os.path.exists(os.path.join(real, ".git")):
-            sys.exit("simrecord: %s is in a Git checkout. It would hold pictures of the firmware: name a folder"
-                     " outside." % path)
-        real = os.path.dirname(real)
+    if simbackup.in_checkout(path):
+        sys.exit("simrecord: %s is in a Git checkout. It would hold pictures of the firmware: name a folder"
+                 " outside." % path)
 
 
 def groups_from(step):
@@ -438,7 +451,12 @@ def record(a, side, path):
     if a.start:
         with open(path) as f:
             data = json.load(f)
-    r = None
+        found = str(data.get("side")), str(data.get("serial"))
+        if (found[0], found[1].lower()) != (side.name, side.serial.lower()):
+            side.close()
+            sys.exit("simrecord: %s is the record of the %s %s, not of the %s %s. Nothing was touched."
+                     % (path, *found, side.name, side.serial))
+    r, goes_on = None, a.start or simsteps.STEPS[0].id
     try:
         side.open()
         image = identify(side, a.uf2)
@@ -462,23 +480,27 @@ def record(a, side, path):
             side.edit(operations)
         side.prompt()
         side.quiet(0.3)
-        r.aside("the start of the recording")
-        for group, _ in groups:
+        r.aside("the start of the recording", count=False)
+        for group, steps in groups:
+            goes_on = steps[0].id
             group(r)
         if side.name == "badge":
             now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
             side.run(simsteps.SET_CLOCK % now)
             print("the badge's clock is set to %s UTC" % now)
     except TROUBLE as e:
-        done = [x.id for x in simsteps.STEPS if x.id in data["steps"]]
-        at = next((x for x in done if data["steps"][x].get("stopped") == reason(e)), None)
+        at = r.stopped_in if r is not None else None
         where = "in the step " + at if at else "outside of a step"
         data.setdefault("stops", []).append("%s: %s" % (where, reason(e)))
         if r is not None:
             r.save()
         print("simrecord: stopped %s: %s" % (where, reason(e)), file=sys.stderr)
-        print("The record is in %s. After the cause is found, go on with --from STEP. Before that, on a badge: press"
-              " RESET, with the battery connected." % path, file=sys.stderr)
+        if os.path.exists(path):
+            print("The record is in %s. After the cause is found, go on with --from %s. Before that, on a badge: press"
+                  " RESET, with the battery connected." % (path, at or goes_on), file=sys.stderr)
+        else:
+            print("Nothing was recorded yet. After the cause is found, start the same command again, without --from."
+                  " Before that, on a badge: press RESET, with the battery connected.", file=sys.stderr)
         return 130 if isinstance(e, KeyboardInterrupt) else 1
     finally:
         side.close()

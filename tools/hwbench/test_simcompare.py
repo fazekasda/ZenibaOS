@@ -3,6 +3,7 @@
 
 import copy
 import unittest
+from unittest import mock
 
 import simcompare
 import simsteps
@@ -33,6 +34,9 @@ def step(lines=BOOT, part="boot", facts=None, screens=0, **more):
                  "screens": [{"button": None, "shows": "x"} for _ in range(screens)]}, **more)
 
 
+# How often the port closes in a good step that changes the drive.
+DRIVE = {"port closed: disk mode": 1, "port closed: boot after the drive": 1, "port closed: boot": 1}
+CTRL_C = [">>> Traceback (most recent call last):", '  File "main.py", line 1, in <module>', "KeyboardInterrupt: "]
 DISK = ["ZenibaOS: USB disk mode. The computer now owns the public volume"]
 
 
@@ -45,17 +49,18 @@ def usb1(**facts):
 
 def h81(**facts):
     return step(console={"disk mode": DISK, "boot": ["ZenibaOS: launcher: 2 packages (scanned)"]}, state={}, screens=1,
-                facts=dict({"cuts": 3, "saves were made before each cut": True,
+                facts=dict(DRIVE, **{"port closed: saves, cut and boot %d" % n: 1 for n in (1, 2, 3)}, **{
+                            "cuts": 3, "saves were made before each cut": True,
                             "the last selection saved or the one being saved, after each cut": True,
-                            "private volume after each cut": ["('mounted', '')"]}, **facts))
+                            "private volume after each cut": ["('mounted', '')"]}) | facts)
 
 
-def h86(shown=False):
+def h86(**aside):
     return step(console={"disk mode": DISK, "boot": [
         "ZenibaOS: Wi-Fi settings malformed: wifi.json: network 1: unknown field (allowed: ssid, key)",
         "ZenibaOS: foreground CLOCK launched as instance 1", "ZenibaOS: Wi-Fi stays off (malformed)"]},
         state=state(["clock", None, "saved", ""], ["CLOCK", "Caf\\x82", "disktest"], [1, 0, 2, 0], [[1, 0], [0, 0]],
-                    "present"), facts={"the console shows the Wi-Fi key": shown}, screens=2)
+                    "present"), facts=dict(DRIVE), screens=2, **{"console not compared": aside})
 
 
 def soft(result, error="none", there=True):
@@ -96,12 +101,17 @@ class CompareTest(unittest.TestCase):
         unread = step()
         unread["state"]["public files"] = "OSError(19,)"
         twice = step(facts={"port closed: boot": 2})
+        leaked = h86()
+        leaked["console"]["boot"].append("key " + simsteps.WIFI_KEY)
+        leaked["facts"]["the console shows the Wi-Fi key"] = False
         for id, record, what in (
                 ("H8.1", h81(**{selection: False}), selection),
                 ("H8.1", h81(cuts=0), "cuts"),
                 ("USB.1", usb1(**{"the badge computed the same SHA-256": False}), "computed the same"),
                 ("USB.1", usb1(**{"Ctrl-C stops endless output": False}), "Ctrl-C"),
-                ("H8.6", h86(shown=True), "Wi-Fi key"),
+                ("H8.6", h86(x=["the file has " + simsteps.WIFI_KEY]), "Wi-Fi key"),
+                # Also when an old record says that it is not there.
+                ("H8.6", leaked, "Wi-Fi key"),
                 ("SOFT", soft("no answer in 60 s", "ReplTimeout"), "no answer in 60 s"),
                 ("H5.08", probe, "slots"), ("H5.08", unread, "public files"), ("H5.08", twice, "port closed: boot"),
                 ("H5.08", step(stopped="Stopped: no line"), "no line"),
@@ -123,6 +133,67 @@ class CompareTest(unittest.TestCase):
         for id, record in (("H5.08", no_state), ("H5.08", no_part), ("H5.02", boot_only), ("USB.1", no_fact),
                            ("H8.6", dict(h86(), screens=[]))):
             self.assertEqual((id, self.verdict(id, record)[0]["verdict"]), (id, "same failure"))
+
+    def test_a_restart_that_nobody_planned(self):
+        """One close is right only in a part with a planned restart."""
+        buttons = step()
+        buttons["console"]["buttons"] = []
+        for part in ("buttons", "between the steps", "until the prompt", "at the prompt", "boot 2"):
+            buttons["facts"] = {"port closed: boot": 1, "port closed: " + part: 1}
+            got, text, clean = self.verdict("H5.08", buttons)
+            self.assertEqual((part, got["verdict"], clean), (part, "same failure", False))
+            self.assertIn("found: port closed: %s: must be 0, is `1`" % part, text)
+
+    def test_a_planned_restart_that_is_missing(self):
+        self.assertEqual(self.verdict("H5.08", step(facts={}))[0]["verdict"], "same failure")
+        for id, record in (("H8.1", h81()), ("H8.6", h86())):
+            for name in [x for x in record["facts"] if x.startswith("port closed: ")]:
+                for n in (None, 0, 2):
+                    bad = copy.deepcopy(record)
+                    bad["facts"][name] = n
+                    if n is None:
+                        del bad["facts"][name]
+                    self.assertEqual((id, name, n, self.verdict(id, bad)[0]["verdict"]), (id, name, n, "same failure"))
+
+    def test_a_soft_reset_may_restart_the_badge_once(self):
+        record = soft("restarted the whole badge")
+        for n, verdict in ((1, "agreed"), (2, "same failure")):
+            record["facts"]["port closed: soft reset"] = n
+            self.assertEqual(self.verdict("SOFT", record)[0]["verdict"], verdict)
+
+    def test_a_crash_on_both_sides(self):
+        trace = ["Traceback (most recent call last):", '  File "main.py", line 1, in <module>', "ValueError: x"]
+        for lines in (trace, ["*** PANIC ***"], ["Rust panic on core 0 (file 81234567, line 4321)"],
+                      ["Guru meditation"], ["core0 halted"], ["FATAL: uncaught NLR 0x2000"], CTRL_C,
+                      ["ZenibaOS: core 1 did not return to a safepoint; rebooting"],
+                      ["ZenibaOS: network shutdown (x) hung at step y; the watchdog rebooted"]):
+            got, text, clean = self.verdict("H5.08", step(BOOT + tuple(lines)))
+            self.assertEqual((lines, got["verdict"], clean), (lines, "same failure", False))
+            self.assertIn("console, boot: must be no crash", text)
+
+    def test_only_the_recorders_own_ctrl_c_is_no_crash(self):
+        def verdict(part, lines):
+            return self.verdict("H5.08", step(**{"console not compared": {part: lines}}))[0]["verdict"]
+        for part in ("the start of the recording", "at the prompt", "at the prompt 3", "endless output, its last lines"):
+            self.assertEqual((part, verdict(part, CTRL_C)), (part, "agreed"))
+            self.assertEqual((part, verdict(part, CTRL_C[:2] + ["OSError: 5"])), (part, "same failure"))
+        self.assertEqual(verdict("boot after the drive", CTRL_C), "same failure")
+
+    def test_a_step_can_name_an_exception_that_it_expects(self):
+        lines = BOOT + ("Traceback (most recent call last):", "  File", "AttributeError: x")
+        want = dict(simsteps.EXPECT["H5.08"], crashes=["AttributeError"])
+        with mock.patch.dict(simsteps.EXPECT, {"H5.08": want}):
+            self.assertEqual(self.verdict("H5.08", step(lines))[0]["verdict"], "agreed")
+            self.assertEqual(self.verdict("H5.08", step(lines + ("PANIC",)))[0]["verdict"], "same failure")
+
+    def test_a_crash_in_the_lines_of_one_side_that_are_not_compared(self):
+        for side in (0, 1):
+            records = sides(H5_08=step())
+            records[side]["steps"]["H5.08"]["console not compared"]["at the prompt"] = ["PANIC"]
+            got = self.one(*records)
+            self.assertEqual(got["verdict"], "different")
+            self.assertEqual([f[0] for f in got["failures"]], [records[side]["side"]])
+            self.assertIn("## H5.08: different", simcompare.report(*records, simcompare.compare(*records)))
 
     def test_a_failure_of_one_side_is_a_difference(self):
         a, b = sides(H8_1=h81())
