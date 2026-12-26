@@ -10,15 +10,64 @@ import simsteps
 IMAGE = {"uf2_sha256": "a" * 64, "flash_sha256": "b" * 64, "version": "v1", "machine": "Tufty"}
 
 
-def step(lines=("ZenibaOS: time settings 12:00",), state=None, facts=None, **more):
-    return dict({"console": {"boot": list(lines)}, "state": state or {}, "facts": facts or {}, "screens": [],
-                 "notes": {}, "seconds": 1.0}, **more)
+BOOT = ("ZenibaOS: time settings 12:00, UTC+00:00",
+        "ZenibaOS: boot selection foreground='clock' worker=None (saved)",
+        "ZenibaOS: foreground clock launched as instance 1")
+
+
+def files(*apps):
+    return dict({"/system/apps/": "folder"}, **{"/system/apps/%s/main.py" % a: "1" for a in apps})
+
+
+def state(selection, apps, slots, counts, wifi="absent"):
+    return {"selection": selection, "slots": slots, "starts and stops": counts, "public files": files(*apps),
+            "private files": {"/zeniba/": "folder"}, "free memory": 1,
+            "volumes": {"public": "mounted", "private": "mounted", "wifi_file": wifi}}
+
+
+def step(lines=BOOT, part="boot", facts=None, screens=0, **more):
+    """A good H5.08 without arguments."""
+    return dict({"console": {part: list(lines)}, "console not compared": {}, "notes": {}, "seconds": 1.0,
+                 "state": state(["clock", None, "saved", ""], ["clock"], [1, 0, 2, 0], [[1, 0], [0, 0]]),
+                 "facts": facts if facts is not None else {"port closed: boot": 1},
+                 "screens": [{"button": None, "shows": "x"} for _ in range(screens)]}, **more)
+
+
+DISK = ["ZenibaOS: USB disk mode. The computer now owns the public volume"]
+
+
+def usb1(**facts):
+    return step([], facts=dict({
+        "bytes that arrived": 262128, "the badge computed the same SHA-256": True,
+        "a file sent to the badge has the right SHA-256": True, "Ctrl-C stops endless output": True,
+        "SHA-256 of them": "1"}, **facts), console={}, state={})
+
+
+def h81(**facts):
+    return step(console={"disk mode": DISK, "boot": ["ZenibaOS: launcher: 2 packages (scanned)"]}, state={}, screens=1,
+                facts=dict({"cuts": 3, "saves were made before each cut": True,
+                            "the last selection saved or the one being saved, after each cut": True,
+                            "private volume after each cut": ["('mounted', '')"]}, **facts))
+
+
+def h86(shown=False):
+    return step(console={"disk mode": DISK, "boot": [
+        "ZenibaOS: Wi-Fi settings malformed: wifi.json: network 1: unknown field (allowed: ssid, key)",
+        "ZenibaOS: foreground CLOCK launched as instance 1", "ZenibaOS: Wi-Fi stays off (malformed)"]},
+        state=state(["clock", None, "saved", ""], ["CLOCK", "Caf\\x82", "disktest"], [1, 0, 2, 0], [[1, 0], [0, 0]],
+                    "present"), facts={"the console shows the Wi-Fi key": shown}, screens=2)
+
+
+def soft(result, error="none", there=True):
+    return step([], "soft reset", state={}, facts={
+        "after the soft reset": result, "soft reset: the port is there at the end": there, "soft reset: error": error})
 
 
 def sides(**steps):
-    a = {"side": "emulator", "image": dict(IMAGE), "steps": {k.replace("_", "."): v for k, v in steps.items()}}
+    a = {"side": "emulator", "serial": "eeeeeeeeeeee2350", "image": dict(IMAGE),
+         "steps": {k.replace("_", "."): v for k, v in steps.items()}}
     b = copy.deepcopy(a)
-    b["side"] = "badge"
+    b.update(side="badge", serial="0011223344556677")
     return a, b
 
 
@@ -26,27 +75,77 @@ class CompareTest(unittest.TestCase):
     def one(self, a, b, id="H5.08"):
         return next(x for x in simcompare.compare(a, b) if x["id"] == id)
 
+    def verdict(self, id, record):
+        """Of two equal records, with the headline and the exit."""
+        a, b = sides(**{id.replace(".", "_"): record})
+        results = simcompare.compare(a, b)
+        got = next(x for x in results if x["id"] == id)
+        return got, simcompare.report(a, b, results), simcompare.clean([got])
+
     def test_agreed(self):
-        a, b = sides(H5_08=step(state={"selection": ["clock", None]}, facts={"cuts": 3}))
-        got = self.one(a, b)
-        self.assertEqual((got["verdict"], got["differences"]), ("agreed", []))
+        for id, record in (("H5.08", step()), ("USB.1", usb1()), ("H8.1", h81()), ("H8.6", h86()),
+                           ("SOFT", soft("started the shell again"))):
+            got, _, clean = self.verdict(id, record)
+            self.assertEqual((id, got["verdict"], got["differences"], got["failures"]), (id, "agreed", [], []))
+            self.assertTrue(clean)
+
+    def test_the_same_failure_on_both_sides(self):
+        selection = "the last selection saved or the one being saved, after each cut"
+        probe = step()
+        probe["state"].update({"slots": "RuntimeError('x',)", "starts and stops": "RuntimeError('x',)"})
+        unread = step()
+        unread["state"]["public files"] = "OSError(19,)"
+        twice = step(facts={"port closed: boot": 2})
+        for id, record, what in (
+                ("H8.1", h81(**{selection: False}), selection),
+                ("H8.1", h81(cuts=0), "cuts"),
+                ("USB.1", usb1(**{"the badge computed the same SHA-256": False}), "computed the same"),
+                ("USB.1", usb1(**{"Ctrl-C stops endless output": False}), "Ctrl-C"),
+                ("H8.6", h86(shown=True), "Wi-Fi key"),
+                ("SOFT", soft("no answer in 60 s", "ReplTimeout"), "no answer in 60 s"),
+                ("H5.08", probe, "slots"), ("H5.08", unread, "public files"), ("H5.08", twice, "port closed: boot"),
+                ("H5.08", step(stopped="Stopped: no line"), "no line"),
+                ("H5.08", step(BOOT[:2]), "clock launched")):
+            got, text, clean = self.verdict(id, record)
+            self.assertEqual((id, what, got["verdict"]), (id, what, "same failure"))
+            self.assertFalse(clean)
+            self.assertIn("0 agreed, 1 same failure, 0 different", text)
+            self.assertIn("## %s: what the step must show and did not" % id, text)
+            self.assertIn(what, text)
+
+    def test_the_same_missing_evidence_on_both_sides(self):
+        no_state = step(state={})
+        no_part = step(console={})
+        boot_only = step(["ZenibaOS: launcher: 2 packages (scanned)"], screens=12, state=state(
+            ["clock", "minutely", "saved", ""], ["clock", "minutely"], "no app was started", "no app was started"))
+        no_fact = usb1()
+        del no_fact["facts"]["Ctrl-C stops endless output"]
+        for id, record in (("H5.08", no_state), ("H5.08", no_part), ("H5.02", boot_only), ("USB.1", no_fact),
+                           ("H8.6", dict(h86(), screens=[]))):
+            self.assertEqual((id, self.verdict(id, record)[0]["verdict"]), (id, "same failure"))
+
+    def test_a_failure_of_one_side_is_a_difference(self):
+        a, b = sides(H8_1=h81())
+        b["steps"]["H8.1"]["facts"]["cuts"] = 2
+        got = self.one(a, b, "H8.1")
+        self.assertEqual(got["verdict"], "different")
+        self.assertEqual([f[:2] for f in got["failures"]], [("badge", "found: cuts")])
 
     def test_different_value_shows_both(self):
-        a, b = sides(H5_08=step(state={"volumes": {"private": "mounted"}, "selection": ["clock", None]}))
+        a, b = sides(H5_08=step())
         b["steps"]["H5.08"]["state"]["selection"] = [None, "minutely"]
         got = self.one(a, b)
         self.assertEqual(got["verdict"], "different")
-        self.assertEqual(got["differences"], [("read back: selection", ["clock", None], [None, "minutely"])])
+        self.assertEqual(got["differences"], [("read back: selection", ["clock", None, "saved", ""], [None, "minutely"])])
         text = simcompare.report(a, b, simcompare.compare(a, b))
-        self.assertIn("['clock', None]", text)
+        self.assertIn("['clock', None, 'saved', '']", text)
         self.assertIn("[None, 'minutely']", text)
 
     def test_missing_package(self):
-        files = {"/system/apps/": "folder", "/system/apps/clock/main.py": "1", "/system/apps/minutely/main.py": "2"}
-        a, b = sides(H5_08=step(state={"public files": files}))
-        del b["steps"]["H5.08"]["state"]["public files"]["/system/apps/minutely/main.py"]
+        a, b = sides(H5_08=step())
+        del b["steps"]["H5.08"]["state"]["public files"]["/system/apps/clock/main.py"]
         self.assertEqual(self.one(a, b)["differences"],
-                         [("read back: public files / /system/apps/minutely/main.py", "2", "(absent)")])
+                         [("read back: public files / /system/apps/clock/main.py", "1", "(absent)")])
 
     def test_changed_line(self):
         a, b = sides(H5_08=step(["one", "two"]))
@@ -100,22 +199,18 @@ class CompareTest(unittest.TestCase):
         for r in results:
             self.assertIn("| %s | " % r["id"], text)
 
-    def test_an_empty_step_does_not_agree(self):
-        a, b = sides(H5_05=step([]))
-        self.assertEqual(self.one(a, b, "H5.05")["verdict"], "not comparable")
-
     def test_stopped_side(self):
         a, b = sides(H5_08=step())
         a["steps"]["H5.08"]["stopped"] = "Stopped: no line"
-        self.assertEqual(self.one(a, b)["differences"], [("the recording stopped", "Stopped: no line", "no")])
+        self.assertEqual(self.one(a, b)["differences"], [("the recording: stopped", "Stopped: no line", "no")])
 
     def test_normalised_values_are_named(self):
-        a, b = sides(H5_08=step(["ZenibaOS: time settings 12:00", "id 0011223344556677"], {"free memory": 1}))
+        home = "ZenibaOS: procman: Home gen=1 queued=0 free=%d alloc=%d"
+        a, b = sides(H5_08=step(BOOT + ("id eeeeeeeeeeee2350", home % (7, 8))))
         other = b["steps"]["H5.08"]
-        other["console"]["boot"] = ["ZenibaOS: time settings 12:01", "id 8899aabbccddeeff"]
+        other["console"]["boot"][0] = "ZenibaOS: time settings 12:01, UTC+00:00"
+        other["console"]["boot"][3:] = ["id 0011223344556677", home % (5, 9)]
         other["state"]["free memory"] = 2
-        a["steps"]["H5.08"]["console"]["boot"].append("ZenibaOS: procman: Home gen=1 queued=0 free=7 alloc=8")
-        other["console"]["boot"].append("ZenibaOS: procman: Home gen=1 queued=0 free=5 alloc=9")
         got = self.one(a, b)
         self.assertEqual(got["verdict"], "agreed")
         self.assertEqual(got["rules"], {"time of day": 2, "serial number": 2, "free memory in the Home line": 2,
@@ -124,19 +219,55 @@ class CompareTest(unittest.TestCase):
         for name in got["rules"]:
             self.assertIn("- %s: " % name, text)
         # A side without the value is still a difference.
-        other["state"] = {}
+        del other["state"]["free memory"]
         self.assertEqual(self.one(a, b)["verdict"], "different")
+
+    def test_rules_are_no_wider_than_needed(self):
+        for one, two in (("key 0123456789abcdef", "key fedcba9876543210"),
+                         ("ZenibaOS: heap free=5 alloc=6", "ZenibaOS: heap free=6 alloc=6"),
+                         ("ZenibaOS: procman: Home gen=1 queued=0 free=5 alloc=6",
+                          "ZenibaOS: procman: Home gen=2 queued=0 free=5 alloc=6")):
+            a, b = sides(H5_08=step(BOOT + (one,)))
+            b["steps"]["H5.08"]["console"]["boot"][3] = two
+            self.assertEqual((one, self.one(a, b)["verdict"]), (one, "different"))
 
     def test_the_time_of_other_lines_is_compared(self):
         a, b = sides(H5_08=step(["alarm at 12:00"]))
         b["steps"]["H5.08"]["console"]["boot"] = ["alarm at 12:01"]
         self.assertEqual(self.one(a, b)["verdict"], "different")
 
-    def test_a_persons_no_is_shown(self):
+    def test_a_persons_no_is_counted_and_placed(self):
+        a, b = sides(H5_03=step(screens=1), H5_08=step())
+        b["steps"]["H5.03"]["screens"][0]["judged"] = "not the same: no seconds"
+        results = simcompare.compare(a, b)
+        text = simcompare.report(a, b, results)
+        self.assertIn("Screens to which the person said no: 1.", text)
+        self.assertIn('- H5.03, badge, screen 1, "x": not the same: no seconds', text)
+        agreed = [dict(r, verdict="agreed") for r in results]
+        self.assertFalse(simcompare.clean(agreed))
+        b["steps"]["H5.03"]["screens"][0]["judged"] = "same"
+        self.assertTrue(simcompare.clean([dict(r, verdict="agreed") for r in simcompare.compare(a, b)]))
+
+    def test_replaced_attempts_and_stops_are_shown(self):
         a, b = sides(H5_08=step())
-        b["steps"]["H5.08"]["judged"] = ["same", "not the same: no seconds"]
+        b["replaced"] = {"H5.08": [step(BOOT[:2], stopped="Stopped: no line")]}
+        b["stops"] = ["in the step H5.08: Stopped: no line"]
         text = simcompare.report(a, b, simcompare.compare(a, b))
-        self.assertIn("same; not the same: no seconds", text)
+        self.assertIn("Attempts that a later one replaced: 1. Stops: 1.", text)
+        self.assertIn("- H5.08, badge: stopped: Stopped: no line.", text)
+        self.assertIn("- badge, in the step H5.08: Stopped: no line", text)
+
+    def test_the_checked_flash_is_named(self):
+        a, b = sides(H5_08=step())
+        a["image"]["flash_ranges"] = [[0x10000000, 0x10180000]]
+        text = simcompare.report(a, b, simcompare.compare(a, b))
+        self.assertIn("0x10000000 to 0x10180000", text)
+        self.assertIn("RP2350-E10", text)
+
+    def test_every_step_says_what_it_must_show(self):
+        self.assertEqual(set(simsteps.EXPECT), set(simsteps.BY_ID))
+        for id, want in simsteps.EXPECT.items():
+            self.assertTrue(want.get("facts") or want.get("state") or any(want["console"].values()), id)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,7 @@ class Side:
     """What both sides share: the multiplexer and the REPL client."""
 
     name = None
+    serial = None  # its USB serial number
     boot_s = 60.0  # how long a restart may take, wall time
 
     def __init__(self, work, device):
@@ -157,16 +158,24 @@ class Side:
         """Brings a side back that stopped answering."""
         raise NotImplementedError
 
+    def release(self):
+        """Lets go of what a stopped step may still hold."""
+
+    def ended(self):
+        """Why the side itself is gone, or None. Only the emulator can know."""
+        return None
+
     def hold_c(self):
         raise NotImplementedError
 
     def walk(self, presses, shots):
         """Presses the buttons. `presses` are (button, what the screen then
-        shows). `shots(n)` gives the file for the picture after press n."""
+        shows). `shots(n)` gives the file for the picture after press n. Returns
+        the person's answer for each press, or None."""
         raise NotImplementedError
 
     def look(self, text, shot):
-        """A screen to judge. Returns the person's answer, or None."""
+        """A screen to judge. Returns [the person's answer], or None."""
         raise NotImplementedError
 
     def edit(self, operations):
@@ -174,8 +183,8 @@ class Side:
         raise NotImplementedError
 
     def cut_copy(self, data, path):
-        """In disk mode: a copy that is cut in the middle. What is left of it is
-        removed. Returns what is known about the cut. The badge stays in disk
+        """In disk mode: a copy that is cut in the middle. What is left of it
+        stays. Returns what is known about the cut. The badge stays in disk
         mode."""
         raise NotImplementedError
 
@@ -216,6 +225,19 @@ class Person:
             if got in words:
                 return got
 
+    def text(self, question):
+        """Asks until something is typed."""
+        while True:
+            got = self._ask(question + " ").strip()
+            if got:
+                return got
+
+    def numbers(self, question, highest):
+        while True:
+            got = self.text(question).replace(",", " ").split()
+            if all(x.isdigit() and 1 <= int(x) <= highest for x in got):
+                return sorted({int(x) for x in got})
+
     def beep(self):
         if self._wav:
             subprocess.Popen([self._player, self._wav], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -248,8 +270,10 @@ class Hardware(Side):
         super().__init__(work, devices.serial_glob(serial))
         self.serial = serial
         self.person = person or Person()
+        self._mounted = None
 
     def close(self):
+        self.release()
         super().close()
         self.person.close()
 
@@ -274,15 +298,21 @@ class Hardware(Side):
             self.person.say("  %2d. %-5s -> %s" % (n, button.upper(), text))
         self.person.word("Type done after the last press.", "done")
         self.quiet(1.0)
-        return self._judge("Were all these screens as on the sheet?")
+        answers = ["same"] * len(presses)
+        if self.person.word("Were all these screens as on the sheet?", "y", "n") == "n":
+            wrong = self.person.numbers("The numbers of the screens that differ, for example 2 5:", len(presses))
+            for n in wrong:
+                answers[n - 1] = self._reason("Screen %d: what differs?" % n)
+        return answers
 
     def look(self, text, shot):
         self.person.say("Look at the badge: " + text)
-        return self._judge("Is the screen as on the sheet?")
+        if self.person.word("Is the screen as on the sheet?", "y", "n") == "y":
+            return ["same"]
+        return [self._reason("What differs?")]
 
-    def _judge(self, question):
-        answer = self.person.word(question, "y", "n")
-        return "same" if answer == "y" else "not the same: " + self.person._ask("What differs? ").strip()
+    def _reason(self, question):
+        return "not the same: " + self.person.text(question)
 
     # -- the drive, through udisks --
 
@@ -292,20 +322,47 @@ class Hardware(Side):
             raise SideError("the badge's drive did not appear")
         return found["path"]
 
+    def _same(self, path):
+        """Looks at the device again, directly before something is done to it.
+        After a drop the kernel can give the name /dev/sdX to another disk.
+        find_volume wants USB and this badge's serial number."""
+        found = devices.find_volume(devices.lsblk(), serial=self.serial)
+        if found is None or found["path"] != path:
+            raise SideError("%s is no longer the badge's drive. Nothing was done to it" % path)
+        return path
+
+    def _mount(self, path):
+        self._mounted = path
+        return devices.mount(self._same(path))
+
+    def _unmount(self, path):
+        devices.unmount(self._same(path))
+        self._mounted = None
+
+    def release(self):
+        """After a stop: leaves the drive unmounted, if it is still there."""
+        if self._mounted is None:
+            return
+        try:
+            self._unmount(self._mounted)
+        except Exception as e:  # noqa: BLE001 the first error is the one to report
+            self.person.say("The drive could not be unmounted: %s. Eject it in the file manager." % e)
+
     def edit(self, operations):
         path = self._volume()
         for operation in operations:
             if operation[0] == "format":
-                devices.unmount(path)
+                self._unmount(path)
+                self._same(path)
                 subprocess.run(["gdbus", "call", "--system", "--dest", "org.freedesktop.UDisks2", "--object-path",
                                 "/org/freedesktop/UDisks2/block_devices/" + os.path.basename(path), "--method",
                                 "org.freedesktop.UDisks2.Block.Format", "vfat", "{}"], check=True, capture_output=True)
                 path = self._volume()
             else:
-                self._apply(devices.mount(path), operation)
+                self._apply(self._mount(path), operation)
         since = self.badge.mark("eject")
-        devices.unmount(path)
-        devices.eject(path)
+        self._unmount(path)
+        devices.eject(self._same(path))
         self.wait_restart(BOOTED, since)
         self.quiet()
 
@@ -339,7 +396,7 @@ class Hardware(Side):
 
     def cut_copy(self, data, path):
         volume = self._volume()
-        target = os.path.join(devices.mount(volume), path)
+        target = os.path.join(self._mount(volume), path)
         since = self.badge.mark("cut copy")
         written, failed = [0], []
 
@@ -369,9 +426,9 @@ class Hardware(Side):
             raise SideError("the copy was complete before the cable was pulled")
         if not self.person.timed("Plug the cable in again.", self.badge.connected):
             raise SideError("the cable did not come back")
-        volume = self._volume()
+        self._mounted = None  # the pull took the mount away
+        self._volume()
         restarted = bool(self.badge.find_since(since, [r"^ZenibaOS: "])[0])
-        self._remove(os.path.join(devices.mount(volume), path))
         return {"restarted by the pull": restarted, "bytes before the pull": written[0]}
 
     def no_battery(self):
@@ -396,6 +453,7 @@ class Emulator(Side):
     """The emulated badge. `program` is the program of the package sim-run."""
 
     name = "emulator"
+    serial = EMULATED_SERIAL
     boot_s = 300.0
 
     def __init__(self, work, program, uf2, apps):
@@ -463,6 +521,15 @@ class Emulator(Side):
                 raise Stopped("the emulator did not end") from None
         if process.returncode:
             raise Stopped("the emulator ended with code %d, see %s" % (process.returncode, self.console))
+
+    def ended(self):
+        if self.process is None or self.process.poll() is None:
+            return None
+        with open(self.console, "rb") as f:
+            f.seek(max(0, os.path.getsize(self.console) - 20000))
+            halted = re.findall(r'msg="(core\d halted)" reason="([^"]*)"', f.read().decode("utf-8", "replace"))
+        return "the emulator ended with code %d" % self.process.returncode + (
+            ": %s, %s" % halted[-1] if halted else "")
 
     def recover(self):
         try:
@@ -608,7 +675,8 @@ class Emulator(Side):
             cls._folders(volume, operation[2])
             cls._mtools(volume, "mcopy", "-o", source, "::" + operation[2])
         elif kind == "remove":
-            cls._mtools(volume, "mdeltree", "::" + operation[1])
+            if operation[1] in cls._entries(volume, os.path.dirname(operation[1])):
+                cls._mtools(volume, "mdeltree", "::" + operation[1])
         else:
             raise ValueError(kind)
 

@@ -7,12 +7,16 @@ import io
 import json
 import os
 import struct
+import subprocess
 import tempfile
 import types
 import unittest
 from unittest import mock
 
+import devices
 import fakebadge
+import repl
+import simbackup
 import simrecord
 import simsides
 import simsteps
@@ -117,7 +121,8 @@ class RecorderTest(unittest.TestCase):
         got = self.saved("H5.08")
         # Our own typing at the prompt before the restart is not a part of it.
         self.assertEqual(got["console"]["boot"][:2], ["launcher: 1 packages", "ZenibaOS: Wi-Fi stays off (absent)"])
-        self.assertNotIn("rtc_set", json.dumps(got))
+        self.assertNotIn(">>>", json.dumps(got["console"]["boot"][:2]))
+        self.assertEqual(got["facts"], {"port closed: boot": 1})
         self.assertEqual(got["state"]["selection"], ["clock", None, "saved", ""])
         self.assertEqual(got["state"]["slots"], ["clock", None, 2, 2])
         self.assertEqual(got["state"]["starts and stops"], [[1, 0], [0, 0]])
@@ -127,11 +132,32 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(got["state"]["private files"], {"/settings.json": simsides.sha256(b"{}")})
         self.assertEqual(got["screens"], [{"button": None, "shows": "the clock", "shot": "H5.08-01.png"}])
 
+    def test_each_compared_restart_sets_the_clock_first(self):
+        done = []
+        self.side.restart = self.side.hold_c = self.side.disk_mode = lambda: done.append("restart")
+        self.side.edit = lambda operations: None
+        with mock.patch.object(self.r, "set_clock", lambda: done.append("clock")):
+            with self.r.step("H4.03"):
+                for restart in (self.r.boot, self.r.hold_c, lambda: self.r.drive([])):
+                    done.clear()
+                    restart()
+                    self.assertEqual(done, ["clock", "restart"])
+
     def test_state_without_a_runtime(self):
         self.image.started = False
         with self.r.step("H4.03"):
             self.r.probe()
-        self.assertIn("call init() first", self.saved("H4.03")["state"]["slots"])
+        self.assertEqual(self.saved("H4.03")["state"]["slots"], simsteps.NO_APP)
+
+    def test_another_error_of_the_supervisor_is_no_state(self):
+        def broken(n):
+            raise RuntimeError("broken")
+        self.image.occupant = broken
+        self.fake.namespace["__builtins__"]["__import__"]("_zeniba").occupant = broken
+        with self.assertRaises(repl.ReplError):
+            with self.r.step("H4.03"):
+                self.r.probe()
+        self.assertIn("broken", self.saved("H4.03")["stopped"])
 
     def test_lines_between_the_parts_are_kept(self):
         with self.r.step("H5.05"):
@@ -150,19 +176,133 @@ class RecorderTest(unittest.TestCase):
         self.assertIn("Stopped: no line like", got["stopped"])
         self.assertIn("ZenibaOS: boot", " ".join(got["console"]["until it stopped"]))
 
-    def test_soft_reset_without_an_answer(self):
+    def test_a_second_restart_is_not_lost(self):
+        """A crash after the boot: the lines before it stay, and it counts."""
+        def restart():
+            since = self.side.badge.mark("restart")
+            self.fake.reboot()
+            self.side.wait_restart(simsides.BOOTED, since)
+            self.fake.emit("Guru meditation\r\n")
+            self.side.quiet()
+            since = self.side.badge.mark("the crash")
+            self.fake.reboot()
+            self.side.wait_restart(simsides.BOOTED, since)
+        with mock.patch.object(self.side, "restart", restart):
+            with self.r.step("H5.08"):
+                self.r.boot()
+        got = self.saved("H5.08")
+        self.assertIn("Guru meditation", " ".join(got["console"]["boot"]))
+        self.assertEqual(got["facts"]["port closed: boot"], 2)
+
+    def test_no_line_falls_between_two_reads(self):
+        """A line that comes right after the reading of the log."""
+        read, late = simrecord.read_log, ["in between"]
+
+        def read_log(path, offset):
+            got = read(path, offset)
+            if late:
+                text = late.pop()
+                self.fake.emit(text + "\r\n")
+                self.side.badge.expect(text, 3.0, 0)
+            return got
+
+        with self.r.step("H5.05"):
+            self.fake.emit("first\r\n")
+            self.side.badge.expect("first", 3.0, 0)
+            with mock.patch.object(simrecord, "read_log", read_log):
+                self.r.take("one")
+            self.r.take("two")
+        console = self.saved("H5.05")["console"]
+        self.assertIn("first", " ".join(console["one"]))
+        self.assertIn("in between", " ".join(console["two"]))
+
+    def test_lines_at_the_prompt_are_kept(self):
+        """What a running app prints between the Ctrl-C and the end of the code,
+        and what comes between two steps."""
+        with self.r.step("H5.05"):
+            self.r.run("print('a worker says so')")
+        self.r.run("print('between two steps')")
+        with self.r.step("H5.06"):
+            pass
+        for id, text in (("H5.05", "a worker says so"), ("H5.06", "between two steps")):
+            got = self.saved(id)
+            self.assertIn(text, json.dumps(got["console not compared"]))
+            self.assertNotIn(text, json.dumps(got["console"]))
+
+    def soft(self):
         with mock.patch.object(simrecord.Recorder, "SOFT_S", 0.5):
             with self.r.step("SOFT"):
                 self.r.soft_reset()
-        got = self.saved("SOFT")
-        self.assertIn("no answer", got["facts"]["after the soft reset"])
+        facts = self.saved("SOFT")["facts"]
+        return (facts["after the soft reset"], facts["soft reset: the port closed, times"],
+                facts["soft reset: the port is there at the end"], facts["soft reset: error"])
+
+    def test_soft_reset_without_an_answer(self):
+        self.assertEqual(self.soft(), ("no answer in 0 s", 0, True, "ReplTimeout"))
         self.assertEqual(self.side.recovered, 1)
+
+    def test_soft_reset_that_takes_the_port_away(self):
+        with mock.patch.object(self.side.badge, "write", lambda data: self.fake.disconnect()):
+            self.assertEqual(self.soft(), ("the port is gone", 1, False, "ReplTimeout"))
+        self.assertEqual(self.side.recovered, 1)
+
+    def test_soft_reset_that_answers(self):
+        with mock.patch.object(self.side.badge, "write", lambda data: self.fake.emit(self.fake.boot_text)):
+            self.assertEqual(self.soft(), ("started the shell again", 0, True, "none"))
+        self.assertEqual(self.side.recovered, 0)
+
+    def test_trouble_at_the_bench_is_recorded(self):
+        for error in (RuntimeError("unmount failed"), devices.AmbiguousDevice("two drives"), KeyboardInterrupt(),
+                      subprocess.CalledProcessError(1, "gdbus", stderr=b"not authorised")):
+            with self.assertRaises(type(error)):
+                with self.r.step("H8.3"):
+                    raise error
+            self.assertIn(type(error).__name__, self.saved("H8.3")["stopped"])
+            self.assertIsInstance(error, simrecord.TROUBLE)
+        self.assertIn("not authorised", self.saved("H8.3")["stopped"])
+
+    def test_an_earlier_attempt_is_kept(self):
+        with self.assertRaises(RuntimeError):
+            with self.r.step("H5.08"):
+                raise RuntimeError("first")
+        with self.r.step("H5.08"):
+            pass
+        with open(self.path) as f:
+            data = json.load(f)
+        self.assertNotIn("stopped", data["steps"]["H5.08"])
+        self.assertEqual([x["stopped"] for x in data["replaced"]["H5.08"]], ["RuntimeError: first"])
+
+    def record(self, group, start=None):
+        """The command's own loop, with one group."""
+        args = types.SimpleNamespace(start=start, uf2=self.uf2, pair_drive=None)
+        with mock.patch.object(simsteps, "GROUPS", ((group, (simsteps.BY_ID["H5.08"],)),)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = simrecord.record(args, self.side, self.path)
+        with open(self.path) as f:
+            return code, err.getvalue(), json.load(f)
+
+    def test_the_command_names_the_step_that_stopped(self):
+        released = []
+
+        def group(r):
+            with r.step("H5.08"):
+                raise KeyboardInterrupt
+
+        with mock.patch.object(self.side, "open", lambda: None), \
+                mock.patch.object(self.side, "close", lambda: released.append(1)):
+            code, err, data = self.record(group)
+        self.assertEqual((code, released), (130, [1]))
+        self.assertIn("in the step H5.08: KeyboardInterrupt", err)
+        self.assertIn("in the step H5.08: KeyboardInterrupt", data["stops"][0])
+        self.assertIn("KeyboardInterrupt", data["steps"]["H5.08"]["stopped"])
 
     def test_identity(self):
         got = simrecord.identify(self.side, self.uf2)
         self.assertEqual((got["version"], got["machine"], got["flash_sha256"]),
                          ("v1", "Tufty", simsides.sha256(FLASH)))
         self.assertEqual(got["uf2_sha256"], simsides.sha256(uf2()))
+        # Without the RP2350-E10 block.
+        self.assertEqual(got["flash_ranges"], [[0x10000000, 0x10000000 + len(FLASH)]])
 
     def test_refuses_another_image(self):
         self.image.flash = FLASH[:-1] + b"\0"
@@ -180,8 +320,23 @@ class FileTest(unittest.TestCase):
     def test_badge_needs_go(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out, \
                 mock.patch.object(simsides, "Hardware", side_effect=AssertionError("opened")):
-            self.assertEqual(simrecord.main(["badge", "--uf2", "x", "--work", tmp, "--serial", "0" * 16]), 0)
-        self.assertIn("Nothing was touched", out.getvalue())
+            command = ["badge", "--uf2", "x", "--work", tmp, "--serial", "0" * 16]
+            self.assertEqual(simrecord.main(command), 0)
+            self.assertEqual(simrecord.main(command + ["--go"]), 0)
+            self.assertEqual(out.getvalue().count("Nothing was touched"), 2)
+            with self.assertRaisesRegex(SystemExit, "backup is not good.*Nothing was touched"):
+                simrecord.main(command + ["--go", "--backup", tmp])
+
+    def test_an_old_record_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "apps"))
+            command = ["emulator", "--uf2", "x", "--work", tmp, "--program", "x"]
+            with self.assertRaisesRegex(SystemExit, "no record"):
+                simrecord.main(command + ["--from", "H5.08"])
+            with open(os.path.join(tmp, "emulator.json"), "w") as f:
+                f.write("{}")
+            with self.assertRaisesRegex(SystemExit, "there already"):
+                simrecord.main(command)
 
     def test_refuses_another_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,6 +361,19 @@ class StepsTest(unittest.TestCase):
         self.assertLessEqual(set(simsteps.WALKS), set(simsteps.BY_ID))
         for name, presses in simsteps.WALKS.items():
             self.assertLessEqual({b for b, _ in presses}, {"a", "b", "c", "up", "down", "home"}, name)
+
+    def test_the_interrupted_copy_is_made_again(self):
+        calls, facts = [], {}
+        stub = mock.MagicMock()
+        stub.drive = lambda operations, cut=None: calls.append((operations, cut))
+        stub.fact = facts.__setitem__
+        with mock.patch.object(simsteps, "CUT_BYTES", 1000), mock.patch.object(simsteps, "test_app", list):
+            stub.digest = lambda path: simsides.sha256(calls[0][1][0]) if path == "/system/cut.bin" else None
+            simsteps.cut_copy(stub)
+        operations, (data, path) = calls[0]
+        self.assertEqual((len(data), path), (1000, "cut.bin"))
+        self.assertIn(("file", data, path), operations)
+        self.assertEqual(facts, {"the repeated copy is whole on the badge": True})
 
     def test_code_for_the_badge_compiles(self):
         for code in (simsteps.STATE, simsteps.SETTINGS_PARTITION, simsteps.ERASE_SETTINGS, simsteps.SPOIL_SETTINGS,
@@ -240,6 +408,8 @@ class HardwareTest(unittest.TestCase):
             fake = fakebadge.FakeBadge(os.path.join(tmp, "badge"))
             boot = "launcher: 1 packages\r\nZenibaOS: Wi-Fi stays off (absent)\r\n"
             actions = []
+            # A number that is not on the list and an empty reason are asked again.
+            numbers, reasons = iter(["", "4", "2"]), iter(["", "no seconds"])
 
             def recovery():
                 fake.boot_text = "ZenibaOS: recovery gesture (C held): saved apps not started\r\n"
@@ -256,8 +426,10 @@ class HardwareTest(unittest.TestCase):
                     return "done"
                 if "y/n" in text:
                     return "n"
-                if "differs" in text:
-                    return "no seconds"
+                if "numbers" in text:
+                    return next(numbers)
+                if "differs?" in text:
+                    return next(reasons)
                 actions.pop(0)()
                 return "ready"
 
@@ -270,7 +442,8 @@ class HardwareTest(unittest.TestCase):
                 try:
                     side.open()
                     since = side.badge.mark("test")
-                    self.assertEqual(side.walk((("b", "WK free"),), None), "not the same: no seconds")
+                    self.assertEqual(side.walk((("b", "WK free"), ("a", "x"), ("a", "y")), None),
+                                     ["same", "not the same: no seconds", "same"])
                     side.wait_line("worker Minutely stopped", since, 3.0)
                     actions += [recovery, fake.disconnect, back]
                     side.hold_c()
@@ -280,6 +453,64 @@ class HardwareTest(unittest.TestCase):
                 finally:
                     side.close()
                     fake.stop()
+
+    def drive(self, answers):
+        """A badge's side whose lsblk gives these answers, and what was done."""
+        done = []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        side = simsides.Hardware(tmp.name, "0011223344556677", simsides.Person(say=done.append, sound=False))
+        answers = iter(answers)
+
+        def lsblk():
+            path, serial, tran = next(answers)
+            return [{"path": path, "fstype": "vfat", "size": 1, "serial": serial, "tran": tran}]
+
+        for name, value in (("lsblk", lsblk), ("mount", lambda path: done.append("mount " + path)),
+                            ("unmount", lambda path: done.append("unmount " + path)),
+                            ("eject", lambda path: done.append("eject " + path))):
+            patch = mock.patch.object(devices, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(simsides.subprocess, "run", lambda *a, **k: done.append("format"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return side, done
+
+    def test_a_device_that_changed_is_left_alone(self):
+        good = ("/dev/sdx", "0011223344556677", "usb")
+        for other in (("/dev/sdx", "8899aabbccddeeff", "usb"), ("/dev/sdx", good[1], "sata"), ("/dev/sdy",) + good[1:]):
+            # The drive is found, and then something else has its name.
+            side, done = self.drive([good, other, other])
+            with self.assertRaisesRegex(simsides.SideError, "no longer the badge's drive"):
+                side.edit([("format",)])
+            self.assertEqual(done, [])
+            # The same after the unmount: nothing is formatted.
+            side, done = self.drive([good, good, other])
+            with self.assertRaises(simsides.SideError):
+                side.edit([("format",)])
+            self.assertEqual(done, ["unmount /dev/sdx"])
+
+    def test_the_drive_is_let_go_after_a_stop(self):
+        good = ("/dev/sdx", "0011223344556677", "usb")
+        side, done = self.drive([good] * 9)
+        with mock.patch.object(simsides.Hardware, "_apply", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                side.edit([("clear",)])
+        side.release()
+        side.release()
+        self.assertEqual(done, ["mount /dev/sdx", "unmount /dev/sdx"])
+
+    def test_the_emulator_says_why_it_ended(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            side = simsides.Emulator(tmp, "x", "x", "x")
+            self.addCleanup(side.close)
+            self.assertIsNone(side.ended())
+            with open(side.console, "w") as f:
+                f.write('time=1 level=ERROR msg="core0 halted" reason="execution from address 0" pc=0\n')
+            side.process = types.SimpleNamespace(poll=lambda: 3, returncode=3)
+            self.assertEqual(side.ended(), "the emulator ended with code 3: core0 halted, execution from address 0")
+            side.process = None
 
     def test_changes_of_the_drive(self):
         with tempfile.TemporaryDirectory() as tmp:

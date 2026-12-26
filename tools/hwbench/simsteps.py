@@ -29,6 +29,7 @@ REPOSITORY = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 CLOCK = "2026-12-25 12:00:00"
 # The file whose copy is cut. A badge took about 1 MB/s or less in session 2.
 CUT_BYTES = 9 << 20
+CUTS = 3  # the power cuts of H8.1
 TRANSFER = 1 << 18
 WIFI_KEY = "synthetic-key-9"
 # The two broken files of the emulator's host check (tools/sim/host_walks.py).
@@ -171,7 +172,10 @@ try:
     stats = _zeniba.stats()
     counts = [list(stats['launches']), list(stats['stops'])]
 except RuntimeError as e:
-    slots = counts = repr(e)
+    # The supervisor has no runtime before the first app is started.
+    if e.args != ('call init() first',):
+        raise
+    slots = counts = 'no app was started'
 selection = zeniba_settings.load()
 print('STATE ' + json.dumps({
     'selection': [selection[k] for k in ('foreground', 'worker', 'source', 'reason')],
@@ -290,10 +294,10 @@ def serial(r):
         data = b"".join(base64.b64decode(x[2:]) for x in lines if x.startswith("T "))
         r.fact("bytes that arrived", len(data))
         r.fact("SHA-256 of them", sha256(data))
-        r.fact("SHA-256 on the badge", r.tagged(lines, "SHA"))
+        r.fact("the badge computed the same SHA-256", r.tagged(lines, "SHA") == sha256(data))
         data = random.Random(13).randbytes(TRANSFER)
         lines = r.feed(RECEIVE % TRANSFER, "ready for input", data, "SHA ")
-        r.fact("SHA-256 of a file sent to the badge", r.tagged(lines, "SHA") == sha256(data))
+        r.fact("a file sent to the badge has the right SHA-256", r.tagged(lines, "SHA") == sha256(data))
         r.fact("Ctrl-C stops endless output", r.endless(ENDLESS))
 
 
@@ -364,11 +368,14 @@ def broken_app(r):
         r.look("the launcher: clock failed to start: AttributeError")
         r.walk("H5.09")
         r.probe()
+        r.fact("main.py on the drive is the first half", r.digest("/system/apps/clock/main.py") == sha256(
+            whole[:len(whole) // 2]))
     with r.step("H5.12"):
         r.drive([("file", whole, "apps/clock/main.py")])
         r.boot()
         r.look("the clock, the seconds advancing")
         r.probe()
+        r.fact("main.py on the drive is whole", r.digest("/system/apps/clock/main.py") == sha256(whole))
 
 
 def host_format(r):
@@ -395,6 +402,7 @@ def names(r):
     with r.step("H8.6"):
         r.drive([("file", BROKEN_WIFI[1][1], "wifi.json")])
         r.boot()
+        r.look("the clock, the seconds advancing")
         r.probe()
         r.fact("the console shows the Wi-Fi key", WIFI_KEY in json.dumps(r.record))
 
@@ -402,10 +410,13 @@ def names(r):
 def cut_copy(r):
     r.run(SAVE % ("clock", None))
     with r.step("H8.2"):
-        r.drive([("clear",)] + [("tree", os.path.join(REPOSITORY, "apps", "clock"), "apps/clock")] + test_app(),
-                cut=(random.Random(14).randbytes(CUT_BYTES), "cut.bin"))
+        # The interrupted copy is made again over what is left of it.
+        data = random.Random(14).randbytes(CUT_BYTES)
+        r.drive([("file", data, "cut.bin"), ("remove", "wifi.json"), ("remove", "apps"),
+                 ("tree", os.path.join(REPOSITORY, "apps", "clock"), "apps/clock")] + test_app(), cut=(data, "cut.bin"))
         r.boot()
         r.probe()
+        r.fact("the repeated copy is whole on the badge", r.digest("/system/cut.bin") == sha256(data))
 
 
 def pair(r):
@@ -426,12 +437,123 @@ def power(r):
         r.boot()
         r.no_battery()
         results = []
-        for number in range(1, r.cuts + 1):
+        for number in range(1, CUTS + 1):
             results.append(r.cut_save(number, cutloop))
         r.fact("cuts", len(results))
+        r.fact("saves were made before each cut", all(x["saves"] > 0 for x in results))
         r.fact("the last selection saved or the one being saved, after each cut", all(x["ok"] for x in results))
         r.fact("private volume after each cut", sorted({x["private"] for x in results}))
         r.note("cuts", results)
+
+
+# ---- what each step must show ----
+#
+# Two sides that fail in the same way are equal, so equal is not enough. Each
+# step names what it must show. `state` has the parts of STATE, and "packages"
+# for the folders in /system/apps. A value in ANY(...) is one of several.
+
+
+class ANY(tuple):
+    def __new__(cls, *values):
+        return tuple.__new__(cls, values)
+
+
+NO_APP = "no app was started"
+NOTHING_SAVED = [None, None, "default", "no saved selection"]
+BOTH = ["clock", "minutely", "saved", ""]
+CLOCK_ALONE = ["clock", None, "saved", ""]
+CLOCK_STARTED = r"^ZenibaOS: foreground clock launched as instance 1$"
+WORKER_STARTED = r"^ZenibaOS: worker Minutely spawned as instance 1$"
+SHELL = r"^ZenibaOS: launcher: 2 packages"
+DISK_MODE = {"disk mode": [r"^ZenibaOS: USB disk mode\. The computer now owns"]}
+
+
+def state(selection, packages, private="mounted", slots=NO_APP, counts=NO_APP, wifi="absent"):
+    return {"selection": selection, "packages": packages, "volumes / public": "mounted",
+            "volumes / private": private, "volumes / wifi_file": wifi, "slots": slots, "starts and stops": counts}
+
+
+EXPECT = {
+    "SMOKE.1": {
+        "console": {"boot": [SHELL], "buttons": [CLOCK_STARTED, r"^ZenibaOS: procman: Home gen=1 "]},
+        "state": state(NOTHING_SAVED, ["clock", "minutely"], "formatted", [1, 0, 3, 0], [[1, 0], [0, 0]]), "looks": 1},
+    "SMOKE.2": {
+        "console": {"boot": [r"boot selection foreground=None worker=None \(saved\)", SHELL]},
+        "state": dict(state([None, None, "saved", ""], ["clock", "minutely"]), **{
+            "private files / /smoke.txt": sha256(b"kept-7391")}), "looks": 1},
+    "USB.1": {"facts": {
+        "bytes that arrived": TRANSFER // 48 * 48, "the badge computed the same SHA-256": True,
+        "a file sent to the badge has the right SHA-256": True, "Ctrl-C stops endless output": True}},
+    "H4.02a": {
+        "console": {"boot": [r"private volume not mounted", SHELL], "buttons": []},
+        "state": state([None, None, "default", "private volume not mounted"], ["clock", "minutely"], "unmounted"),
+        "facts": {"the settings partition is unchanged": True}, "looks": 1},
+    "H4.02b": {
+        "console": {"boot": [r"private volume not mounted", SHELL], "buttons": [SHELL]},
+        "state": state(NOTHING_SAVED, ["clock", "minutely"], "formatted")},
+    "H5.02": {
+        "console": {"boot": [SHELL], "buttons": [r"^ZenibaOS: boot apps saved foreground='clock' worker='minutely'$"]},
+        "state": state(BOTH, ["clock", "minutely"])},
+    "H4.03": {
+        "console": {"boot with C held": [r"^ZenibaOS: recovery gesture \(C held\): saved apps not started$"]},
+        "state": state(BOTH, ["clock", "minutely"]), "looks": 1},
+    "SOFT": {
+        "console": {"soft reset": []},
+        "facts": {"after the soft reset": ANY("started the shell again", "restarted the whole badge"),
+                  "soft reset: the port is there at the end": True, "soft reset: error": "none"}},
+    "H5.03": {
+        "console": {"boot": [r"boot selection foreground='clock' worker='minutely' \(saved\)", WORKER_STARTED,
+                             CLOCK_STARTED]}, "looks": 1},
+    "H5.07b": {
+        "console": {"buttons": [r"^ZenibaOS: worker Minutely stopped$", r"^ZenibaOS: deleted package minutely$"]},
+        "state": state(CLOCK_ALONE, ["clock"], slots=[1, 0, 3, 0], counts=[[1, 1], [0, 1]])},
+    "H5.01": {"console": dict(DISK_MODE, boot=[WORKER_STARTED, CLOCK_STARTED]), "looks": 1},
+    "H5.05": {"console": {"buttons": [r"^ZenibaOS: procman: Home gen=1 "]}},
+    "H5.06": {"console": {"buttons": [r"^ZenibaOS: worker Minutely stopped$"]}},
+    "H5.07": {
+        "console": {"buttons": [r"^ZenibaOS: deleted package minutely$"]},
+        "state": state(CLOCK_ALONE, ["clock"], slots=[1, 0, 3, 0], counts=[[1, 1], [0, 1]])},
+    "H5.08": {
+        "console": {"boot": [r"boot selection foreground='clock' worker=None \(saved\)", CLOCK_STARTED]},
+        "state": state(CLOCK_ALONE, ["clock"], slots=[1, 0, 2, 0], counts=[[1, 0], [0, 0]])},
+    "H5.09": {
+        "console": dict(DISK_MODE, boot=[r"^ZenibaOS: foreground clock failed to start: \w"], buttons=[]),
+        "state": state(CLOCK_ALONE, ["clock"], slots=[0, 0, 0, 0], counts=[[1, 0], [1, 0]]),
+        "facts": {"main.py on the drive is the first half": True}, "looks": 2},
+    "H5.12": {
+        "console": dict(DISK_MODE, boot=[CLOCK_STARTED]),
+        "state": state(CLOCK_ALONE, ["clock"], slots=[1, 0, 2, 0], counts=[[1, 0], [0, 0]]),
+        "facts": {"main.py on the drive is whole": True}, "looks": 2},
+    "H8.3": {
+        "console": dict(DISK_MODE, boot=[r"foreground 'clock' is missing", r"^ZenibaOS: launcher: 0 packages"]),
+        "state": state(CLOCK_ALONE, []), "facts": {"the settings partition is unchanged": True}, "looks": 2},
+    "H8.4": {
+        "console": dict(DISK_MODE, boot=[r"wifi\.json: not JSON", r"^ZenibaOS: foreground CLOCK launched as instance 1$",
+                                         r"Wi-Fi stays off \(malformed\)"],
+                        buttons=[r"^ZenibaOS: foreground Disk test launched as instance 2$"]),
+        "state": state(CLOCK_ALONE, ["CLOCK", "Caf\\x82", "disktest"], slots=[2, 0, 3, 0],
+                       counts=[[2, 0], [1, 0]], wifi="present"), "looks": 1},
+    "H8.6": {
+        "console": dict(DISK_MODE, boot=[r"wifi\.json: network 1: unknown field", r"Wi-Fi stays off \(malformed\)",
+                                         r"^ZenibaOS: foreground CLOCK launched as instance 1$"]),
+        "state": state(CLOCK_ALONE, ["CLOCK", "Caf\\x82", "disktest"], slots=[1, 0, 2, 0],
+                       counts=[[1, 0], [0, 0]], wifi="present"),
+        "facts": {"the console shows the Wi-Fi key": False}, "looks": 2},
+    "H8.2": {
+        "console": dict(DISK_MODE, boot=[CLOCK_STARTED]),
+        "state": state(CLOCK_ALONE, ["clock", "disktest"], slots=[1, 0, 2, 0], counts=[[1, 0], [0, 0]]),
+        "facts": {"the repeated copy is whole on the badge": True}, "looks": 1},
+    "PAIR": {
+        "console": dict(DISK_MODE, boot=[r"^ZenibaOS: worker CTF Controls spawned as instance 1$",
+                                         r"^ZenibaOS: foreground Model Citizens launched as instance 1$"]),
+        "state": state(["citizen", "ctf", "saved", ""], ["citizen", "ctf"], slots=[1, 1, 2, 2],
+                       counts=[[1, 1], [0, 0]]), "looks": 2},
+    "H8.1": {
+        "console": dict(DISK_MODE, boot=[SHELL]),
+        "facts": {"cuts": CUTS, "saves were made before each cut": True,
+                  "the last selection saved or the one being saved, after each cut": True,
+                  "private volume after each cut": ["('mounted', '')"]}, "looks": 1},
+}
 
 
 # ---- the table ----
@@ -469,7 +591,7 @@ GROUPS = (
     (recovery, (
         Step("H4.03", "H4.03 and H5.11: C held at reset, nothing starts", 40, other=2),
         Step("SOFT", "EXTRA: a soft reset after a recovery boot", 40,
-             ("Nothing is left out. The emulator is known to stop here, and a badge has not been tried.",)),
+             ("Nothing is left out. No badge has done this step with this image.",)),
     )),
     (wearer, (
         Step("H5.03", "Both saved apps start", 20, ("Wi-Fi join: the drive has no wifi.json.",)),
@@ -489,11 +611,11 @@ GROUPS = (
     (names, (
         Step("H8.4", "Café, CLOCK and a malformed wifi.json", 150, (USB_COPY,)),
         Step("H8.6", "A wifi.json with an unknown field", 50, (
-            USB_COPY, "Its screens. The first malformed file shows them in H8.4.")),
+            USB_COPY, "The Wi-Fi page with this file. No one looks at it. H8.4 shows the page with the other file.")),
     )),
-    (cut_copy, (Step("H8.2", "The cable pulled during a copy, then the copy made again", 100, (
+    (cut_copy, (Step("H8.2", "The cable pulled during a copy, then the copy made again", 130, (
         USB_COPY, "The cut. The emulator has no cable to pull in this set-up. Only the badge's own record shows "
-                  "whether it stayed in disk mode. Compared is the state after the repair."), cables=2),)),
+                  "whether it stayed in disk mode. Compared is the same file copied again."), cables=2),)),
     (pair, (Step("PAIR", "Two apps that load at the same time, one on each core", 60, (
         USB_COPY, "The PSRAM delay, which the emulator's own check sets.")),)),
     (power, (Step("H8.1", "Power cut during selection saves", 150, (
