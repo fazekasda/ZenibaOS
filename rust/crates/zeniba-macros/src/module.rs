@@ -633,7 +633,11 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
         let required = p.default.is_none();
         quote!(::zeniba_py::bind::Param { name: #name, required: #required })
     });
-    let body = wrapper_body(&ident, &params, rest, py, finish.as_ref());
+    let returns = match &item.sig.output {
+        ReturnType::Default => span,
+        ReturnType::Type(_, ty) => ty.span(),
+    };
+    let body = wrapper_body(&ident, &params, rest, py, finish.as_ref(), returns);
     let (constructor, gives, finish) = match &finish {
         None => (quote!(new), quote!(::zeniba_py::Value), None),
         Some(finish) => {
@@ -736,6 +740,7 @@ fn wrapper_body(
     rest: bool,
     py: bool,
     finish: Option<&Finish>,
+    returns: Span,
 ) -> TokenStream {
     let mut takes = Vec::new();
     let mut borrows = Vec::new();
@@ -827,9 +832,11 @@ fn wrapper_body(
         Some(finish) => {
             let kept = &finish.kept;
             let call = quote!(#ident(::zeniba_py::bind::Py::new(__cx), #(#given),*));
-            quote! {
+            let cx = format_ident!("__cx");
+            // Kept types that differ are reported at what the start returns.
+            quote_spanned! {returns=>
                 let __waits = #call;
-                ::zeniba_py::bind::Start::<(#(#kept,)*)>::started(__waits, __cx)
+                ::zeniba_py::bind::Start::<(#(#kept,)*)>::started(__waits, #cx)
             }
         }
     };
