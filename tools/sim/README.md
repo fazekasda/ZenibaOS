@@ -241,8 +241,9 @@ The native image prints no line when a worker has loaded or has its network
 object, so the run reads both elsewhere:
 
 1. After the name card it waits a fixed time, in which the worker loads. Then it
-   presses HOME, which holds Citizen, and opens **Processes**. That page must change from `starting` to `running` for the
-   worker. The shell draws it again when the supervisor reports the start.
+   presses HOME, which holds Citizen, and opens **Processes**. That page must
+   show `running` for the worker; if it still shows `starting`, the run waits.
+   The shell draws the page again when the supervisor reports the start.
    The page also counts the events that wait for the held Citizen. That number
    depends on the moment, so each one from 0 to 8 has its own expected picture.
    The fixed time steps around a [fault](#home-while-a-worker-loads).
@@ -372,10 +373,13 @@ a screen changes both sides. The V1 candidate's screens come from its own shell
 sources. For the native image the same sources get the patches of its build
 (`patchNativeShell` in `smoke.nix` reads them from there) and a stand-in for its
 network service (`native_netsvc.py`). `smoke.nix` also has a digest of
-everything that the native image adds to V1's build. When that changes, the
-evaluation stops until somebody has looked whether the drawn shell needs the
-same change, and has set the new digest. `smoke_pair_screens.py` draws the shell's pages of the two-app
-run. Pictures are
+the build commands and attributes in which the native image differs from V1.
+When it changes, the evaluation stops until somebody has looked whether the
+drawn shell needs the same change, and has set the new digest. The digest does
+not see changed content of a file under the same name, V1's own part of the
+build, or the CTF image's list of patches in `ctfScreens`. There the comparison
+of the pictures is the guard. `smoke_pair_screens.py` draws the shell's pages of
+the two-app run. Pictures are
 compared in RGB565 with no tolerance. The four screens have no changing parts:
 the emulated clock is unset.
 

@@ -286,7 +286,8 @@ def build_script(run, screens, keep, fault=None):
                    "exec('while z.phase(1) == 1 and time.ticks_diff(time.ticks_ms(), t) < 10000: z.run(5)')", *asked)
             return s
         # No console line says that a worker has loaded. The Processes page
-        # does: "starting" becomes "running", and the page follows by itself.
+        # does: it must show "running"; if it still shows "starting", the run
+        # waits, and the page follows by itself.
         # Not before the worker has loaded. HOME makes the shell read the
         # packages on core 0 without the lock that the loader's reads on core 1
         # take, and then the worker can fail to start. This wait steps around
