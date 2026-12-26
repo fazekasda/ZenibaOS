@@ -272,6 +272,7 @@ static_names! {
         UNICODE_ERROR = "UnicodeError",
         ERRNO = "errno",
         __TRACEBACK__ = "__traceback__",
+        KEEPENDS = "keepends",
     }
 }
 

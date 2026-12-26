@@ -198,6 +198,16 @@ pub enum Error {
     CharRange,
     /// `TypeError: ord() expected a character, but string of length 2 found`.
     OrdLength(u32),
+    /// `str.split` and its like got an empty separator.
+    EmptySeparator,
+    /// `index` and `rindex` found nothing.
+    SubstringNotFound,
+    /// `bytes.fromhex` met what is no pair of hex digits.
+    NonHexDigit,
+    /// `rsplit(None, n)`, which MicroPython does not have.
+    RsplitNone,
+    /// `join` met a value that is not of the kind of the separator.
+    JoinItem,
 }
 
 /// The words that an exception block keeps of an error.
@@ -254,12 +264,19 @@ impl Error {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
             Self::StringIndexRange => object::INDEX_ERROR,
-            Self::SliceStep => object::NOT_IMPLEMENTED_ERROR,
+            Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
             Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
-            Self::SliceStepZero | Self::ByteRange | Self::CharRange => object::VALUE_ERROR,
-            Self::StringIndex(_) | Self::NoEncoding | Self::WrongArguments | Self::OrdLength(_) => {
-                object::TYPE_ERROR
-            }
+            Self::SliceStepZero
+            | Self::ByteRange
+            | Self::CharRange
+            | Self::EmptySeparator
+            | Self::SubstringNotFound
+            | Self::NonHexDigit => object::VALUE_ERROR,
+            Self::StringIndex(_)
+            | Self::NoEncoding
+            | Self::WrongArguments
+            | Self::OrdLength(_)
+            | Self::JoinItem => object::TYPE_ERROR,
             Self::Recursion
             | Self::NoActiveException
             | Self::GeneratorStopIteration
@@ -412,6 +429,11 @@ impl Error {
             Self::ByteRange => none(72),
             Self::CharRange => none(73),
             Self::OrdLength(n) => count(74, n, 0),
+            Self::EmptySeparator => none(75),
+            Self::SubstringNotFound => none(76),
+            Self::NonHexDigit => none(77),
+            Self::RsplitNone => none(78),
+            Self::JoinItem => none(79),
         }
     }
 
@@ -520,6 +542,11 @@ impl Error {
             72 => Self::ByteRange,
             73 => Self::CharRange,
             74 => Self::OrdLength(a),
+            75 => Self::EmptySeparator,
+            76 => Self::SubstringNotFound,
+            77 => Self::NonHexDigit,
+            78 => Self::RsplitNone,
+            79 => Self::JoinItem,
             _ => return None,
         })
     }

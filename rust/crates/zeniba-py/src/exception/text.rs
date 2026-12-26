@@ -474,6 +474,13 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
             Num(n),
             b" found",
         ),
+        Error::EmptySeparator => one(b"empty separator"),
+        Error::SubstringNotFound => one(b"substring not found"),
+        Error::NonHexDigit => one(b"non-hex digit"),
+        Error::RsplitNone => one(b"rsplit(None,n)"),
+        Error::JoinItem => {
+            one(b"join expects a list of str/bytes objects consistent with self object")
+        }
     };
     parts.get(n).copied().flatten()
 }

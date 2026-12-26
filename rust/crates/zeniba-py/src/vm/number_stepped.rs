@@ -47,7 +47,15 @@ const fn stepped(
 /// The slots of `int`: the argument, the base and a [`Parse`].
 const INT_SLOTS: u16 = 2 + PARSE_SLOTS as u16;
 /// The slots of a function that writes a number: the argument and a [`ToStr`].
-const TEXT_SLOTS: u16 = 1 + TO_STR_SLOTS as u16;
+const TEXT_SLOTS: u16 = {
+    // A job on a text starts at slot 3 at the latest.
+    let (number, text) = (1 + TO_STR_SLOTS, 3 + text::SLOTS);
+    if number > text {
+        number as u16
+    } else {
+        text as u16
+    }
+};
 
 pub(crate) static INT: Stepped = stepped(names::INT, 0, 2, INT_SLOTS, int_new);
 // With more arguments `str` decodes.

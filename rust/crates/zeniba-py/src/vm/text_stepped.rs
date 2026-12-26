@@ -1,6 +1,7 @@
-//! The native frames of text: the one that goes on with a job, and `bytes()`.
+//! The native frames of text: the one that goes on with a job, `bytes()` and
+//! `join`.
 
-// `bytes()` follows `bytes_make_new`.
+// `bytes()` follows `bytes_make_new`, and `join` follows `str_join`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2018 Paul Sokolovsky
@@ -12,7 +13,7 @@ use crate::object::{self, Stepped};
 use crate::ops;
 use crate::string::{self, Text, alloc_text, buffer};
 use crate::text::{self, Job, Op, SLOTS};
-use crate::{Error, Fault, Value, int, names};
+use crate::{Context, Error, Fault, Value, int, list, names};
 
 /// Finishes a [`Job`] that the instruction, or a built-in, has begun. The
 /// slots are what [`Job::save`] writes. An exception from outside is taken
@@ -191,4 +192,154 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<(), Fault> {
     frame.set_slot(2, made)?;
     frame.set_slot(3, small(count + 1)?)?;
     frame.pop()
+}
+
+/// `sep.join(iterable)`. The items go into a list first, so that the iterable
+/// may run Python code, and then into a block of the size that they give.
+/// Slots: the iterable, its position, the separator, the list, the number of
+/// the piece, how far it is, the block, how much of it is written and its
+/// size.
+const fn join(owner: Value) -> Stepped {
+    Stepped {
+        name: names::JOIN,
+        owner,
+        min: 2,
+        max: 2,
+        slots: 10,
+        step: join_step,
+        catch: None,
+    }
+}
+
+pub(crate) static STR_JOIN: Stepped = join(object::STR_TYPE);
+pub(crate) static BYTES_JOIN: Stepped = join(object::BYTES_TYPE);
+
+const ITERABLE: usize = 0;
+const SEPARATOR: usize = 2;
+const PARTS: usize = 3;
+const PIECE: usize = 4;
+const WITHIN: usize = 5;
+const OUT: usize = 6;
+const WRITTEN: usize = 7;
+const SIZE: usize = 8;
+
+/// The fuel, in bytes, that looking at one item costs.
+const ITEM_COST: usize = 16;
+
+/// The length of an item, which has to be of the kind of the separator.
+fn part_len(cx: &mut Context<'_, '_>, separator: Value, part: Value) -> Result<usize, Fault> {
+    let str = matches!(string::text(cx.heap, separator)?, Some(Text::Str(_)));
+    match string::text(cx.heap, part)? {
+        Some(Text::Str(text)) if str => Ok(text.len()),
+        Some(Text::Bytes(bytes)) if !str => Ok(bytes.len()),
+        _ => Err(cx.raise(Error::JoinItem)),
+    }
+}
+
+fn join_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            // The arguments are the separator and the iterable.
+            let (separator, iterable) = (frame.slot(0)?, frame.slot(1)?);
+            let cx = &mut frame.context();
+            ops::check_iterable(cx, iterable)?;
+            let parts = list::new_list(cx.heap, &[])?;
+            frame.set_slot(ITERABLE, iterable)?;
+            frame.set_slot(1, small(0)?)?;
+            frame.push(separator)?;
+            frame.push(parts)?;
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        2 if frame.exhausted()? => {
+            frame.pop()?;
+            for _ in PIECE..=SIZE {
+                frame.push(small(0)?)?;
+            }
+            Step::More(3)
+        }
+        2 => {
+            let (parts, item) = (frame.slot(PARTS)?, frame.top()?);
+            let cx = &mut frame.context();
+            let cost = list::growth_cost(cx.heap, parts)?;
+            list::append(cx.heap, parts, item)?;
+            cx.charge(cost);
+            frame.pop()?;
+            Step::More(1)
+        }
+        3 => measure(frame)?,
+        _ => write(frame)?,
+    })
+}
+
+/// Adds up the sizes, and allocates the block once they are all seen.
+fn measure(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (separator, parts) = (frame.slot(SEPARATOR)?, frame.slot(PARTS)?);
+    let (mut index, mut size) = (read(frame.slot(PIECE)?)?, read(frame.slot(SIZE)?)?);
+    let cx = &mut frame.context();
+    let count = list::len(cx.heap, parts)?;
+    let between = buffer(cx.heap, separator)?.ok_or(Fault::Corrupt)?.len();
+    let end = count.min(index.saturating_add(text::TEXT_STEP / ITEM_COST));
+    cx.charge((end - index) * ITEM_COST / 4);
+    while index < end {
+        let part = list::get(cx.heap, parts, index)?.ok_or(Fault::Corrupt)?;
+        let len = part_len(cx, separator, part)?;
+        let len = if index == 0 {
+            len
+        } else {
+            len.checked_add(between).ok_or(Fault::NoSpace)?
+        };
+        size = size.checked_add(len).ok_or(Fault::NoSpace)?;
+        index += 1;
+    }
+    if index < count {
+        frame.set_slot(PIECE, small(index)?)?;
+        frame.set_slot(SIZE, small(size)?)?;
+        return Ok(Step::More(3));
+    }
+    let str = matches!(string::text(cx.heap, separator)?, Some(Text::Str(_)));
+    let kind = if str { Kind::Str } else { Kind::Bytes };
+    let out = cx.heap.alloc_bytes_uninit(kind, size)?;
+    frame.set_slot(PIECE, small(0)?)?;
+    frame.set_slot(SIZE, small(size)?)?;
+    frame.set_slot(OUT, out)?;
+    Ok(Step::More(4))
+}
+
+/// Writes the items with the separator between them: piece `2 * n` is item `n`
+/// and the odd ones are the separator.
+fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (separator, parts) = (frame.slot(SEPARATOR)?, frame.slot(PARTS)?);
+    let (mut piece, mut within) = (read(frame.slot(PIECE)?)?, read(frame.slot(WITHIN)?)?);
+    let (out, mut written) = (frame.slot(OUT)?, read(frame.slot(WRITTEN)?)?);
+    let cx = &mut frame.context();
+    let pieces = list::len(cx.heap, parts)?
+        .saturating_mul(2)
+        .saturating_sub(1);
+    let mut budget = text::TEXT_STEP;
+    while piece < pieces && budget > 0 {
+        let source = match piece % 2 {
+            0 => list::get(cx.heap, parts, piece / 2)?.ok_or(Fault::Corrupt)?,
+            _ => separator,
+        };
+        let len = buffer(cx.heap, source)?.ok_or(Fault::Corrupt)?.len();
+        let count = len.saturating_sub(within).min(budget);
+        text::copy(cx.heap, source, within, out, written, count)?;
+        written += count;
+        within += count;
+        budget = budget.saturating_sub(count.max(ITEM_COST));
+        if within >= len {
+            piece += 1;
+            within = 0;
+        }
+    }
+    cx.charge((text::TEXT_STEP - budget) / 4);
+    if piece >= pieces {
+        let value = text::shared(cx, out)?;
+        return Ok(Step::Done(value));
+    }
+    frame.set_slot(PIECE, small(piece)?)?;
+    frame.set_slot(WITHIN, small(within)?)?;
+    frame.set_slot(WRITTEN, small(written)?)?;
+    Ok(Step::More(4))
 }

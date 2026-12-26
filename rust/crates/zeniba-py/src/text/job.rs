@@ -14,9 +14,9 @@ use crate::{Class, Context, Error, Fault, Reply, Value};
 /// The bytes that one step copies, compares or scans.
 pub(crate) const TEXT_STEP: usize = 16 * 1024;
 /// The values that [`Job::save`] writes.
-pub(crate) const SLOTS: usize = 10;
+pub(crate) const SLOTS: usize = 14;
 /// The bytes of a chunk that a step looks at through a copy on the stack.
-const CHUNK: usize = 64;
+pub(super) const CHUNK: usize = 64;
 
 /// What a job does. The values are `v` and the numbers are `n`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +43,23 @@ pub(crate) enum Op {
     Hash,
     /// What `repr` writes for `v[0]`.
     Repr,
+    // The methods (`methods.rs`).
+    Find,
+    Occurrences,
+    Affix,
+    Is,
+    Strip,
+    Case,
+    Center,
+    Split,
+    Lines,
+    Partition,
+    Replace,
+    Hex,
+    Unhex,
 }
 
-const OPS: [Op; 10] = [
+const OPS: [Op; 23] = [
     Op::Fill,
     Op::Zero,
     Op::Decode,
@@ -56,6 +70,19 @@ const OPS: [Op; 10] = [
     Op::Count,
     Op::Hash,
     Op::Repr,
+    Op::Find,
+    Op::Occurrences,
+    Op::Affix,
+    Op::Is,
+    Op::Strip,
+    Op::Case,
+    Op::Center,
+    Op::Split,
+    Op::Lines,
+    Op::Partition,
+    Op::Replace,
+    Op::Hex,
+    Op::Unhex,
 ];
 
 /// `n[1]` of [`Op::Decode`].
@@ -66,16 +93,18 @@ pub(crate) const ASCII: u32 = 1;
 pub struct Job {
     pub(crate) op: Op,
     pub(crate) phase: u8,
-    pub(crate) v: [Value; 3],
-    pub(crate) n: [u32; 6],
+    /// `v[4]` is a block that a piece of `v[0]` is being copied into, from
+    /// `n[6]` on, with `n[7]` bytes written. `NULL` without one.
+    pub(crate) v: [Value; 5],
+    pub(crate) n: [u32; 8],
 }
 
 /// The bytes of a value that has them.
-fn bytes<'a>(heap: &'a Heap<'_>, value: Value) -> Result<&'a [u8], Fault> {
+pub(super) fn bytes<'a>(heap: &'a Heap<'_>, value: Value) -> Result<&'a [u8], Fault> {
     buffer(heap, value)?.ok_or(Fault::Corrupt)
 }
 
-fn int(n: u32) -> Result<Value, Fault> {
+pub(super) fn int(n: u32) -> Result<Value, Fault> {
     let n = i32::try_from(n).ok().and_then(Value::int);
     n.ok_or(Fault::Corrupt)
 }
@@ -86,7 +115,7 @@ pub(crate) fn number(n: usize) -> Result<u32, Fault> {
 }
 
 /// Takes `n` bytes of work from a budget.
-fn spend(budget: &mut usize, n: usize) {
+pub(super) fn spend(budget: &mut usize, n: usize) {
     *budget = budget.saturating_sub(n);
 }
 
@@ -208,44 +237,48 @@ impl Job {
         Self {
             op,
             phase: 0,
-            v: [a, b, Value::NULL],
-            n: [0; 6],
+            v: [a, b, Value::NULL, Value::NULL, Value::NULL],
+            n: [0; 8],
         }
     }
 
     pub(crate) fn save(&self) -> Result<[Value; SLOTS], Fault> {
-        let [a, b, c] = self.v;
-        let [n0, n1, n2, n3, n4, n5] = self.n;
+        let [a, b, c, d, e] = self.v;
+        let [n0, n1, n2, n3, n4, n5, n6, n7] = self.n;
         let tag = self.op as u32 * 8 + u32::from(self.phase);
         Ok([
             int(tag)?,
             a,
             b,
             c,
+            d,
+            e,
             int(n0)?,
             int(n1)?,
             int(n2)?,
             int(n3)?,
             int(n4)?,
             int(n5)?,
+            int(n6)?,
+            int(n7)?,
         ])
     }
 
     pub(crate) fn load(slots: &[Value; SLOTS]) -> Result<Self, Fault> {
-        let [tag, a, b, c, rest @ ..] = *slots;
+        let [tag, a, b, c, d, e, rest @ ..] = *slots;
         let read = |value: Value| {
             let n = value.as_int().and_then(|n| u32::try_from(n).ok());
             n.ok_or(Fault::Corrupt)
         };
         let tag = read(tag)?;
-        let mut n = [0; 6];
+        let mut n = [0; 8];
         for (to, from) in n.iter_mut().zip(rest) {
             *to = read(from)?;
         }
         Ok(Self {
             op: *OPS.get((tag / 8) as usize).ok_or(Fault::Corrupt)?,
             phase: (tag % 8) as u8,
-            v: [a, b, c],
+            v: [a, b, c, d, e],
             n,
         })
     }
@@ -256,7 +289,11 @@ impl Job {
         let mut budget = TEXT_STEP;
         let mut done = None;
         while done.is_none() && budget > 0 {
-            done = self.advance(cx, &mut budget)?;
+            if self.v[4].is_null() {
+                done = self.advance(cx, &mut budget)?;
+            } else {
+                self.copy_piece(cx, &mut budget)?;
+            }
         }
         cx.charge((TEXT_STEP - budget) / 4);
         Ok(done)
@@ -287,6 +324,19 @@ impl Job {
             Op::Count => self.count(cx, budget),
             Op::Hash => self.hash(cx, budget),
             Op::Repr => self.repr(cx, budget),
+            Op::Find => self.find(cx, budget),
+            Op::Occurrences => self.occurrences(cx, budget),
+            Op::Affix => self.affix(cx, budget),
+            Op::Is => self.is_all(cx, budget),
+            Op::Strip => self.strip(cx, budget),
+            Op::Case => self.case(cx, budget),
+            Op::Center => self.center(cx, budget),
+            Op::Split => self.split(cx, budget),
+            Op::Lines => self.lines(cx, budget),
+            Op::Partition => self.partition(cx, budget),
+            Op::Replace => self.replace(cx, budget),
+            Op::Hex => self.hex(cx, budget),
+            Op::Unhex => self.unhex(cx, budget),
         }
     }
 
@@ -308,8 +358,17 @@ impl Job {
         let out = cx.heap.alloc_bytes_uninit(kind, len)?;
         self.op = Op::Fill;
         self.phase = 0;
-        self.v = [source, then, out];
-        self.n = [0, number(start)?, number(window)?, number(repeated)?, 0, 0];
+        self.v = [source, then, out, Value::NULL, Value::NULL];
+        self.n = [
+            0,
+            number(start)?,
+            number(window)?,
+            number(repeated)?,
+            0,
+            0,
+            0,
+            0,
+        ];
         Ok(())
     }
 
@@ -318,7 +377,7 @@ impl Job {
         cx: &mut Context<'_, '_>,
         budget: &mut usize,
     ) -> Result<Option<Value>, Fault> {
-        let [source, then, out] = self.v;
+        let [source, then, out, ..] = self.v;
         let [done, start, window, repeated, ..] = self.n.map(|n| n as usize);
         let len = cx.heap.bytes(out)?.len();
         if done >= len {
@@ -369,8 +428,8 @@ impl Job {
         cx: &mut Context<'_, '_>,
         budget: &mut usize,
     ) -> Result<Option<Value>, Fault> {
-        let [source, errors, out] = self.v;
-        let [at, encoding, written, kind, replace, _] = self.n.map(|n| n as usize);
+        let [source, errors, out, ..] = self.v;
+        let [at, encoding, written, kind, replace, ..] = self.n.map(|n| n as usize);
         let kind = if kind == 0 { Kind::Str } else { Kind::Bytes };
         let text = bytes(cx.heap, source)?;
         let len = text.len();
@@ -493,7 +552,11 @@ impl Job {
 
     /// Walks on in the text `v[0]`, with the position in `n[0]`, the
     /// characters left in `n[1]` and the direction in `n[2]`.
-    fn walk(&mut self, cx: &Context<'_, '_>, budget: &mut usize) -> Result<Place, Fault> {
+    pub(super) fn walk(
+        &mut self,
+        cx: &Context<'_, '_>,
+        budget: &mut usize,
+    ) -> Result<Place, Fault> {
         let text = bytes(cx.heap, self.v[0])?;
         let (mut pos, mut left) = (self.n[0] as usize, self.n[1] as usize);
         let place = walk(text, &mut pos, &mut left, self.n[2] != 0, budget);
@@ -612,7 +675,16 @@ impl Job {
         hasher.update(text.get(at..at + count).ok_or(Fault::Corrupt)?);
         spend(budget, count);
         let state = hasher.state();
-        self.n = [number(at + count)?, state & 0xffff, state >> 16, 0, 0, 0];
+        self.n = [
+            number(at + count)?,
+            state & 0xffff,
+            state >> 16,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         Ok(None)
     }
 
@@ -623,7 +695,7 @@ impl Job {
         cx: &mut Context<'_, '_>,
         budget: &mut usize,
     ) -> Result<Option<Value>, Fault> {
-        let [source, _, out] = self.v;
+        let [source, _, out, ..] = self.v;
         let [at, len, written, quotes, ..] = self.n.map(|n| n as usize);
         let is_bytes = matches!(string::text(cx.heap, source)?, Some(string::Text::Bytes(_)));
         let prefix = usize::from(is_bytes);
