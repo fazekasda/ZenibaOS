@@ -1,5 +1,5 @@
 //! The state of a lexer, as a plain value and as the block that keeps it, and
-//! the buffer it writes.
+//! the two buffers it writes.
 
 use super::token::TokenKind;
 use super::{Char, Cursor, EOF};
@@ -19,9 +19,11 @@ pub(super) enum Phase {
     Number,
     StringStart,
     StringBody,
+    /// The expression of a replacement field of an f-string.
+    Argument,
 }
 
-const PHASES: [Phase; 7] = [
+const PHASES: [Phase; 8] = [
     Phase::Begin,
     Phase::Space,
     Phase::Comment,
@@ -29,6 +31,7 @@ const PHASES: [Phase; 7] = [
     Phase::Number,
     Phase::StringStart,
     Phase::StringBody,
+    Phase::Argument,
 ];
 
 /// Why white space is skipped.
@@ -45,14 +48,19 @@ pub(super) enum Purpose {
 const PURPOSES: [Purpose; 3] = [Purpose::Token, Purpose::Indent, Purpose::Adjacent];
 
 /// The values of the block of a lexer.
-pub(super) const FIELDS: usize = 23;
+pub(super) const FIELDS: usize = 30;
 
 #[derive(Clone, Copy)]
 pub(super) struct State {
     pub source: Value,
+    /// Text that is read before the rest of the source, or `NULL`.
+    pub inject: Value,
     pub indents: Value,
     /// The text of a token that is no range of a block, or `NULL`.
     pub buffer: Value,
+    /// The `.format(...)` of the f-strings of the token, or `NULL`.
+    pub arguments: Value,
+    pub arguments_len: u32,
     /// The block of which the text is a range, `NULL` if it is in `buffer`.
     pub text_in: Value,
     pub text_start: u32,
@@ -75,6 +83,10 @@ pub(super) struct State {
     pub triple: bool,
     pub closing: u8,
     pub raw: bool,
+    pub format: bool,
+    /// Open brackets in the argument of an f-string, and where it starts.
+    pub argument_depth: i32,
+    pub argument_start: u32,
     /// The number has a base, such as `0x`.
     pub based: bool,
     /// No token is complete yet.
@@ -87,12 +99,16 @@ impl State {
     pub fn new(source: Value, indents: Value) -> Self {
         Self {
             source,
+            inject: Value::NULL,
             indents,
             buffer: Value::NULL,
+            arguments: Value::NULL,
+            arguments_len: 0,
             text_in: Value::NULL,
             text_start: 0,
             text_len: 0,
             cursor: Cursor {
+                inject: 0,
                 source: 0,
                 last: EOF,
             },
@@ -110,6 +126,9 @@ impl State {
             triple: false,
             closing: 0,
             raw: false,
+            format: false,
+            argument_depth: 0,
+            argument_start: 0,
             based: false,
             first: true,
             budget: 0,
@@ -126,11 +145,15 @@ impl State {
         }
         let fields: [Value; FIELDS] = [
             self.source,
+            self.inject,
             self.indents,
             self.buffer,
+            self.arguments,
+            number(self.arguments_len),
             self.text_in,
             number(self.text_start),
             number(self.text_len),
+            number(self.cursor.inject),
             number(self.cursor.source),
             number(self.cursor.last.into()),
             number(self.line),
@@ -147,6 +170,9 @@ impl State {
             number(self.triple.into()),
             number(self.closing.into()),
             number(self.raw.into()),
+            number(self.format.into()),
+            signed(self.argument_depth),
+            number(self.argument_start),
             number(u32::from(self.based) | u32::from(self.first) << 1),
         ];
         let mut values = heap.values_mut(block)?;
@@ -168,32 +194,39 @@ impl State {
         let number = |index: usize| u32::try_from(signed(index)?).map_err(|_| Fault::Corrupt);
         let byte = |index: usize| u8::try_from(number(index)?).map_err(|_| Fault::Corrupt);
         let flag = |index: usize| Ok::<_, Fault>(number(index)? != 0);
-        let flags = number(22)?;
+        let flags = number(29)?;
         Ok(Self {
             source: value(0)?,
-            indents: value(1)?,
-            buffer: value(2)?,
-            text_in: value(3)?,
-            text_start: number(4)?,
-            text_len: number(5)?,
+            inject: value(1)?,
+            indents: value(2)?,
+            buffer: value(3)?,
+            arguments: value(4)?,
+            arguments_len: number(5)?,
+            text_in: value(6)?,
+            text_start: number(7)?,
+            text_len: number(8)?,
             cursor: Cursor {
-                source: number(6)?,
-                last: byte(7)?,
+                inject: number(9)?,
+                source: number(10)?,
+                last: byte(11)?,
             },
-            line: number(8)?,
-            column: number(9)?,
-            dents: signed(10)?,
-            depth: number(11)?,
-            brackets: signed(12)?,
-            phase: *PHASES.get(number(13)? as usize).ok_or(Fault::Corrupt)?,
-            purpose: *PURPOSES.get(number(14)? as usize).ok_or(Fault::Corrupt)?,
-            kind: TokenKind::from_number(number(15)?).ok_or(Fault::Corrupt)?,
-            token_line: number(16)?,
-            token_column: number(17)?,
-            quote: byte(18)?,
-            triple: flag(19)?,
-            closing: byte(20)?,
-            raw: flag(21)?,
+            line: number(12)?,
+            column: number(13)?,
+            dents: signed(14)?,
+            depth: number(15)?,
+            brackets: signed(16)?,
+            phase: *PHASES.get(number(17)? as usize).ok_or(Fault::Corrupt)?,
+            purpose: *PURPOSES.get(number(18)? as usize).ok_or(Fault::Corrupt)?,
+            kind: TokenKind::from_number(number(19)?).ok_or(Fault::Corrupt)?,
+            token_line: number(20)?,
+            token_column: number(21)?,
+            quote: byte(22)?,
+            triple: flag(23)?,
+            closing: byte(24)?,
+            raw: flag(25)?,
+            format: flag(26)?,
+            argument_depth: signed(27)?,
+            argument_start: number(28)?,
             based: flags & 1 != 0,
             first: flags & 2 != 0,
             budget: 0,
@@ -253,6 +286,28 @@ impl State {
             self.text_start = 0;
         }
         Ok(())
+    }
+
+    /// Makes room for `more` bytes of arguments.
+    pub fn reserve_arguments(&mut self, heap: &mut Heap<'_>, more: u32) -> Result<(), Fault> {
+        let need = self.arguments_len.checked_add(more).ok_or(Fault::NoSpace)?;
+        self.arguments = self.grow(heap, self.arguments, self.arguments_len, need)?;
+        Ok(())
+    }
+
+    pub fn push_argument(&mut self, heap: &mut Heap<'_>, byte: u8) -> Result<(), Fault> {
+        self.reserve_arguments(heap, 1)?;
+        put(heap, self.arguments, self.arguments_len, byte)?;
+        self.arguments_len += 1;
+        Ok(())
+    }
+
+    /// The last byte of the arguments.
+    pub fn last_argument(&self, heap: &Heap<'_>) -> Result<Option<u8>, Fault> {
+        let Some(index) = self.arguments_len.checked_sub(1) else {
+            return Ok(None);
+        };
+        Ok(heap.bytes(self.arguments)?.get(index as usize).copied())
     }
 
     /// A copy of bytes costs less than reading them one by one.

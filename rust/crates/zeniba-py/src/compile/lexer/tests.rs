@@ -230,12 +230,56 @@ fn errors() {
         (r"'\x0 '", Invalid),
         (r"'\U00110000'", Invalid),
         (r"'\N{DASH}'", UnicodeName),
+        ("f'{}'", MalformedFString),
+        ("f'{=}'", MalformedFString),
         ("$", Invalid),
         ("!", Invalid),
         ("\0", Invalid),
     ] {
         assert_eq!(first(source).0, kind, "{source:?}");
     }
+}
+
+#[test]
+fn f_strings() {
+    let call = [(DelPeriod, ""), (Name, "format"), (DelParenOpen, "")];
+    let mut expected = std::vec![(TokenKind::String, "a {} b={:08x}{!r}{{")];
+    expected.extend(call);
+    for name in ["x", "b", "c"] {
+        expected.extend([
+            (DelParenOpen, ""),
+            (Name, name),
+            (DelParenClose, ""),
+            (DelComma, ""),
+        ]);
+    }
+    expected.extend([(DelParenClose, ""), (Newline, ""), (End, "")]);
+    check("f'a {x} ' rf'{b=:08x}' f'{c!r}{{'", &expected);
+
+    let mut nested = std::vec![(TokenKind::String, "{}")];
+    nested.extend(call);
+    nested.extend([(DelParenOpen, ""), (TokenKind::String, "{}")]);
+    nested.extend(call);
+    nested.extend([
+        (DelParenOpen, ""),
+        (Name, "x"),
+        (DelParenClose, ""),
+        (DelComma, ""),
+        (DelParenClose, ""),
+        (DelParenClose, ""),
+        (DelComma, ""),
+        (DelParenClose, ""),
+        (Newline, ""),
+        (End, ""),
+    ]);
+    check("f'{f\"{x}\"}'", &nested);
+}
+
+#[test]
+fn lines_behind_an_f_string_are_counted_once() {
+    let seen = lex("f'''{a +\nb}'''\nc");
+    let c = seen.iter().find(|s| s.text == "c").unwrap();
+    assert_eq!(c.token.line, 3);
 }
 
 #[test]

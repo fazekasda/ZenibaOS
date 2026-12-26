@@ -44,7 +44,8 @@ const EOF: u8 = 0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
-    /// From 1.
+    /// From 1. Tokens of the arguments of an f-string have the line and column
+    /// behind the string.
     pub line: u32,
     /// From 1, in bytes, with tabs to every 8th column.
     pub column: u32,
@@ -128,9 +129,11 @@ struct Char {
     at: Option<(Value, u32)>,
 }
 
-/// Where the reading has got.
+/// Where the reading has got. First comes what is left of the injected text,
+/// then the source.
 #[derive(Clone, Copy)]
 struct Cursor {
+    inject: u32,
     source: u32,
     /// The last character read, to end a source with a newline.
     last: u8,
@@ -149,6 +152,14 @@ impl State {
     /// The next character after `cursor`, which it moves. CR and CR LF are a
     /// newline, and a source that does not end with one gets one.
     fn read(&self, heap: &Heap<'_>, cursor: &mut Cursor) -> Result<Char, Fault> {
+        if self.inject != Value::NULL
+            && let Some(&byte) = heap.bytes(self.inject)?.get(cursor.inject as usize)
+        {
+            let at = Some((self.inject, cursor.inject));
+            cursor.inject += 1;
+            cursor.last = byte;
+            return Ok(Char { byte, at });
+        }
         let source = heap.bytes(self.source)?;
         let index = cursor.source;
         let Some(&raw) = source.get(index as usize) else {
@@ -184,20 +195,26 @@ impl State {
         Ok(self.read(heap, &mut cursor)?.byte)
     }
 
-    /// Takes the current character.
+    /// Takes the current character. The line and column stay behind the
+    /// f-string while its arguments are read again, so that they are counted
+    /// once. MicroPython counts their newlines twice.
     fn bump(&mut self, heap: &Heap<'_>) -> Result<Char, Fault> {
+        let injected = self.inject != Value::NULL
+            && (self.cursor.inject as usize) < heap.bytes(self.inject)?.len();
         let mut cursor = self.cursor;
         let c = self.read(heap, &mut cursor)?;
         self.cursor = cursor;
-        match c.byte {
-            b'\n' => {
-                self.line = self.line.saturating_add(1);
-                self.column = 1;
+        if !injected {
+            match c.byte {
+                b'\n' => {
+                    self.line = self.line.saturating_add(1);
+                    self.column = 1;
+                }
+                b'\t' => {
+                    self.column = (self.column - 1 + TAB_SIZE) / TAB_SIZE * TAB_SIZE + 1;
+                }
+                _ => self.column = self.column.saturating_add(1),
             }
-            b'\t' => {
-                self.column = (self.column - 1 + TAB_SIZE) / TAB_SIZE * TAB_SIZE + 1;
-            }
-            _ => self.column = self.column.saturating_add(1),
         }
         Ok(c)
     }
@@ -226,6 +243,7 @@ impl State {
             Phase::Number => self.number(heap),
             Phase::StringStart => self.string_start(heap),
             Phase::StringBody => self.string_body(heap),
+            Phase::Argument => self.argument(heap),
         }
     }
 
@@ -265,7 +283,7 @@ impl State {
                     self.phase = Phase::StringStart;
                     Ok(None)
                 } else {
-                    Ok(Some(self.finish()))
+                    self.strings_ended(heap)
                 }
             }
         }
