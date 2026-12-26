@@ -184,7 +184,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 
 **Memory.** Not measured. For a module of 1,000 lines the tree is about 80 KB. The tables of names and constants and the scopes are guessed at 10 to 30 KB, the labels at a few KB, the work stack at a few KB, and the code and the image at about 10 KB each. The image grows by doubling, so for a moment it takes up to three times its size. Once the code of all scopes is written, the compiler drops its references to the tree and the labels before it writes the image, so the tree goes if the parser is dropped too.
 
-**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is that of the node where it is found, else of the last statement that was begun.
+**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is found as `compile_error_set_line` finds it: that of the node where the error is, else of the nearest statement of a list around it, else of the tree of the scope.
 
 **Differences from MicroPython.**
 
@@ -192,6 +192,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 - A `str` of more than 10 bytes is a constant unless it is a static name. MicroPython also makes it a name when it is one already.
 - The constants of modules are not folded, see the parser.
 - A constant tuple that nests more than 31 deep, and functions that nest more than 32 deep, are refused, as the loader would refuse them.
+- A function with more than 65,535 locals and stack slots is `RuntimeError: function too large`, and a file name of more than 255 bytes `RuntimeError: name too long`. Neither would load.
 - The limit of the work stack above, and no native or viper code.
 
 ## Programs

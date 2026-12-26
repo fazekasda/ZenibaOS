@@ -304,7 +304,7 @@ fn number_of(heap: &Heap<'_>, value: Value) -> Result<Option<Value>, Fault> {
 }
 
 /// Whether a constant node is true, `None` for a node that is no constant.
-pub(super) fn truth_of(heap: &Heap<'_>, value: Value) -> Result<Option<bool>, Fault> {
+pub(in crate::compile) fn truth_of(heap: &Heap<'_>, value: Value) -> Result<Option<bool>, Fault> {
     let Some(object) = object_of(heap, value)? else {
         return Ok(None);
     };

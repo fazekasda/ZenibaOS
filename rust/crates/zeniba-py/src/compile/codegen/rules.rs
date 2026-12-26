@@ -2,8 +2,6 @@
 
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c, MIT.
 // Copyright (c) 2013-2020 Damien P. George
-// `const_truth` follows `mp_parse_node_is_const`:
-// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/parse.c, MIT.
 
 use super::State;
 use super::driver::Task;
@@ -13,8 +11,9 @@ use super::scope::{self, ScopeKind};
 use crate::compile::Rule;
 use crate::compile::lexer::TokenKind;
 use crate::compile::node::{self, Branch, Node};
+use crate::compile::parser::truth_of;
 use crate::heap::{Heap, Kind};
-use crate::{Class, Fault, Value, float, opcode};
+use crate::{Class, Fault, Value, opcode};
 
 /// A `str` up to this length is a name in the image, as in MicroPython.
 const INTERN_LEN: usize = 10;
@@ -31,12 +30,18 @@ impl State {
                 TokenKind::KwNone => self.emit.load_none(heap)?,
                 TokenKind::KwTrue => self.emit.load_bool(heap, true)?,
                 TokenKind::KwFalse => self.emit.load_bool(heap, false)?,
-                TokenKind::Ellipsis => self.emit.load_object(heap, Value::ELLIPSIS)?,
+                TokenKind::Ellipsis => self.load_object(heap, Value::ELLIPSIS)?,
                 _ => return Err(Fault::Corrupt.into()),
             },
             Node::Branch(branch) => self.branch(heap, branch)?,
         }
         Ok(())
+    }
+
+    /// A constant of the table, which is searched one by one.
+    fn load_object(&mut self, heap: &mut Heap<'_>, object: Value) -> Result<(), Stop> {
+        self.cost += (self.emit.tables.const_count / 8) as u32;
+        self.emit.load_object(heap, object)
     }
 
     fn branch(&mut self, heap: &mut Heap<'_>, branch: Branch) -> Result<(), Stop> {
@@ -48,7 +53,7 @@ impl State {
                 return self.emit.load_str(heap, object);
             }
             self.emit.set_source_line(heap, branch.line)?;
-            return self.emit.load_object(heap, object);
+            return self.load_object(heap, object);
         }
         self.emit.set_source_line(heap, branch.line)?;
         match branch.rule {
@@ -126,7 +131,7 @@ impl State {
         let condition = node::child(heap, value, 0)?;
         let block = node::child(heap, value, 1)?;
         let end = self.label();
-        let truth = const_truth(heap, condition)?;
+        let truth = truth_of(heap, condition)?;
         // Nothing is emitted for `if False`.
         if truth != Some(false) {
             let fail = self.label();
@@ -165,7 +170,7 @@ impl State {
             return self.push(heap, Task::Place, Value::NULL, end, 0);
         };
         let condition = node::child(heap, item, 0)?;
-        let truth = const_truth(heap, condition)?;
+        let truth = truth_of(heap, condition)?;
         if truth != Some(false) {
             let fail = self.label();
             self.push(heap, Task::Cond, condition, 0, fail)?;
@@ -188,7 +193,7 @@ impl State {
         jump_if: bool,
         label: usize,
     ) -> Result<(), Stop> {
-        if let Some(truth) = const_truth(heap, value)? {
+        if let Some(truth) = truth_of(heap, value)? {
             if truth == jump_if {
                 self.push(heap, Task::Jump, Value::NULL, label, 0)?;
             }
@@ -291,33 +296,5 @@ fn is_name(heap: &Heap<'_>, object: Value) -> Result<bool, Fault> {
         Class::Name(_) => true,
         Class::Ref(_) => heap.kind(object)? == Kind::Str && heap.bytes(object)?.len() <= INTERN_LEN,
         _ => false,
-    })
-}
-
-/// The truth of a node that is a constant, `None` for any other node.
-fn const_truth(heap: &Heap<'_>, value: Value) -> Result<Option<bool>, Fault> {
-    Ok(match node::node(heap, value)? {
-        Node::Int(n) => Some(n != 0),
-        Node::Token(TokenKind::KwNone | TokenKind::KwFalse) => Some(false),
-        Node::Token(TokenKind::KwTrue | TokenKind::Ellipsis) => Some(true),
-        Node::Branch(branch) if branch.rule == Rule::ConstObject => {
-            let object = node::child(heap, value, 0)?;
-            Some(match object.class() {
-                Class::Name(_) => object != crate::names::EMPTY,
-                Class::Ref(_) => match heap.kind(object)? {
-                    Kind::Str | Kind::Bytes => !heap.bytes(object)?.is_empty(),
-                    Kind::Float => float::truth(float::get(heap, object)?),
-                    Kind::Tuple => !heap.values(object)?.is_empty(),
-                    // A large integer is not 0.
-                    Kind::BigInt => true,
-                    _ => return Err(Fault::Corrupt),
-                },
-                _ => return Err(Fault::Corrupt),
-            })
-        }
-        Node::Branch(branch) if branch.rule == Rule::AtomParen => {
-            node::child(heap, value, 0)?.is_null().then_some(false)
-        }
-        _ => None,
     })
 }

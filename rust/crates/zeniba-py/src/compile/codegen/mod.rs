@@ -221,8 +221,10 @@ impl State {
         }
         let mut array = get(heap, self.tasks, 0)?;
         let used = self.next * TASK_VALUES;
-        if block::grow(heap, &mut array, used, used + TASK_VALUES)? > 0 {
+        let copied = block::grow(heap, &mut array, used, used + TASK_VALUES)?;
+        if copied > 0 {
             set(heap, self.tasks, 0, array)?;
+            self.cost += (copied / 64) as u32;
         }
         set_number(heap, array, used, task as usize)?;
         set(heap, array, used + 1, value)?;
@@ -282,18 +284,18 @@ impl State {
         get(heap, get(heap, self.scopes, 0)?, index)
     }
 
-    /// Ends the compilation as failed. An error that no node names is on the
-    /// line of the last statement that was begun.
+    /// Ends the compilation as failed, with the scope `index` as the block.
     fn fail(
         &mut self,
         heap: &Heap<'_>,
         error: CompileError,
-        node_line: Option<u32>,
+        index: usize,
+        line: u32,
     ) -> Result<(), Fault> {
-        let scope = self.scope(heap, self.scope_index)?;
+        let scope = self.scope(heap, index)?;
         self.status = Status::Failed;
         self.error = error.code();
-        self.error_line = node_line.unwrap_or_else(|| self.emit.line());
+        self.error_line = line;
         self.error_block = get(heap, scope, scope::NAME)?;
         Ok(())
     }
@@ -366,17 +368,22 @@ pub fn compile_step(
 ) -> Result<Compiled, Fault> {
     let mut state = State::load(heap, compiler)?;
     while state.status == Status::Running {
-        let before = state;
         state.cost = 0;
+        let before = state;
         match state.piece(heap) {
             Ok(()) => {}
-            // A dictionary grew by a part: the same piece again.
-            Err(Stop::Again) => state = before,
-            Err(Stop::Error(error)) => {
-                // The line of the node whose task failed.
-                let line = before.task_line(heap)?;
+            // A dictionary grew by a part: the same piece again. What was done
+            // for it stays charged.
+            Err(Stop::Again) => {
+                let cost = state.cost;
                 state = before;
-                state.fail(heap, error, line)?;
+                state.cost = cost;
+            }
+            Err(Stop::Error(error)) => {
+                let (index, line) = before.error_place(heap)?;
+                state = before;
+                state.cost = 0;
+                state.fail(heap, error, index, line)?;
             }
             Err(Stop::Fault(fault)) => {
                 before.save(heap, compiler)?;

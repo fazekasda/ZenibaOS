@@ -27,7 +27,7 @@ use crate::{Fault, Value, dict};
 /// The nesting of functions, and of the constants with their tuples.
 pub const MAX_DEPTH: usize = 32;
 /// The longest name, as in MicroPython.
-const MAX_NAME_LEN: usize = 255;
+pub(crate) const MAX_NAME_LEN: usize = 255;
 /// Bytes of a `str` or `bytes` constant that one piece copies.
 const COPY_PIECE: usize = 256;
 /// The work of one piece on a long integer constant, in bytes and digits.

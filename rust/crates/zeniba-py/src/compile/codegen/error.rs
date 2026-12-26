@@ -16,6 +16,10 @@ pub enum CompileError {
     TooManyClosedOver,
     /// The frame of a function is beyond the 65,535 slots of the prelude.
     TooManyLocals,
+    /// More locals and stack than the head of a function can say.
+    TooMuchState,
+    /// The name of the source file is longer than a name may be.
+    NameTooLong,
     CantAssign,
     RedefinedGlobal,
     RedefinedNonlocal,
@@ -23,12 +27,14 @@ pub enum CompileError {
     NonlocalInModule,
 }
 
-const ERRORS: [CompileError; 10] = [
+const ERRORS: [CompileError; 12] = [
     CompileError::NotSupported,
     CompileError::TooDeep,
     CompileError::BytecodeOverflow,
     CompileError::TooManyClosedOver,
     CompileError::TooManyLocals,
+    CompileError::TooMuchState,
+    CompileError::NameTooLong,
     CompileError::CantAssign,
     CompileError::RedefinedGlobal,
     CompileError::RedefinedNonlocal,
@@ -44,7 +50,9 @@ impl CompileError {
             Self::TooDeep
             | Self::BytecodeOverflow
             | Self::TooManyClosedOver
-            | Self::TooManyLocals => object::RUNTIME_ERROR,
+            | Self::TooManyLocals
+            | Self::TooMuchState
+            | Self::NameTooLong => object::RUNTIME_ERROR,
             _ => object::SYNTAX_ERROR,
         }
     }
@@ -67,6 +75,8 @@ impl fmt::Display for CompileError {
             Self::BytecodeOverflow => "bytecode overflow",
             Self::TooManyClosedOver => "too many closed-over variables",
             Self::TooManyLocals => "too many local variables",
+            Self::TooMuchState => "function too large",
+            Self::NameTooLong => "name too long",
             Self::CantAssign => "can't assign to expression",
             Self::RedefinedGlobal => "identifier redefined as global",
             Self::RedefinedNonlocal => "identifier redefined as nonlocal",

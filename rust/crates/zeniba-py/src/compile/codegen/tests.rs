@@ -8,10 +8,10 @@ use super::emit::{Pass, encode_uint};
 use super::scope::{self, IS_PARAM, IS_STAR_PARAM, Id, IdKind, ScopeKind};
 use super::{CompileError, Compiled, MAX_TASKS, State, Stop, compile_step, new_compiler};
 use crate::compile::parser::{Input, Parsed, new_parser, parse_step};
-use crate::heap::{Heap, Progress};
+use crate::heap::{Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::names::Names;
-use crate::string::new_bytes;
+use crate::string::{new_bytes, new_str};
 use crate::{Fault, Value, code};
 
 const WORDS: usize = 1 << 16;
@@ -248,6 +248,180 @@ fn errors() {
     );
     assert!(compile("x = 1\nglobal x\n").is_err());
     assert!(compile("global x\nx = 1\n").is_ok());
+    // The `1` has no line, so it is that of the statement of the module.
+    assert_eq!(
+        failed("x = 1\nif x:\n    1 = x\n"),
+        (CompileError::CantAssign, 2)
+    );
+    assert_eq!(
+        failed("x = 1\nif x:\n    x = 2\n    1 = x\n"),
+        (CompileError::CantAssign, 4)
+    );
+}
+
+#[test]
+fn every_constant_that_const_can_give_is_a_condition() {
+    // `y = 1` and the end, where `y` is the third name of the image.
+    let store_y = [0x81, 0x16, 0x03, 0x51, 0x63];
+    let cases = [
+        ("True", true),
+        ("False", false),
+        ("None", false),
+        ("...", true),
+        ("()", false),
+        ("(1, 2)", true),
+        ("0", false),
+        ("7", true),
+        ("''", false),
+        ("'a'", true),
+        ("'a longer text'", true),
+        ("b''", false),
+        ("0.0", false),
+        ("100000000000000000000", true),
+    ];
+    for (constant, truth) in cases {
+        let source = std::format!("A = const({constant})\nif A:\n    y = 1\n");
+        assert_eq!(body(&source).ends_with(&store_y), truth, "{constant}");
+    }
+}
+
+#[test]
+fn a_file_name_that_no_image_can_hold() {
+    let mut memory = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let source = new_bytes(&mut heap, b"pass\n").unwrap();
+    let parser = new_parser(&mut heap, source, Input::File).unwrap();
+    let mut fuel = 1000;
+    let Parsed::Done(root) = parse_step(&mut heap, &mut names, parser, &mut fuel).unwrap() else {
+        panic!("not parsed");
+    };
+    let file = new_str(&mut heap, &[b'a'; 256]).unwrap().unwrap();
+    let compiler = new_compiler(&mut heap, root, file).unwrap();
+    let got = run(&mut heap, &mut names, compiler, 1000);
+    assert!(matches!(
+        got,
+        Compiled::Failed {
+            error: CompileError::NameTooLong,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn more_state_than_a_function_can_have() {
+    let mut memory = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, "pass\n");
+    let mut state = State::load(&heap, compiler).unwrap();
+    let module = state.scope(&heap, 0).unwrap();
+    set_number(&mut heap, module, scope::LOCALS, 0x1_0000).unwrap();
+    let started = state.emit.start_pass(&mut heap, Pass::StackSize, module);
+    assert!(matches!(
+        started,
+        Err(Stop::Error(CompileError::TooMuchState))
+    ));
+}
+
+#[test]
+fn a_long_jump() {
+    // 25 statements of 3 bytes are more than a short jump goes over.
+    let source = std::format!("if x:\n{}", "    y = 1\n".repeat(25));
+    let mut expected = std::vec![0x11, 0x02, 0x44, 0xcb, 0x80];
+    for _ in 0..25 {
+        expected.extend_from_slice(&[0x81, 0x16, 0x03]);
+    }
+    expected.extend_from_slice(&[0x51, 0x63]);
+    assert_eq!(body(&source), expected);
+}
+
+#[test]
+fn a_jump_that_gets_short_takes_a_second_pass_that_writes() {
+    // The offset of the outer jump is found short only when the inner ones are,
+    // in the first pass that writes, so the code is written twice.
+    let source = std::format!("if a:\n{}", "    if b:\n        pass\n".repeat(13));
+    let mut expected = std::vec![0x11, 0x02, 0x44, 0x40 + 52];
+    for _ in 0..13 {
+        expected.extend_from_slice(&[0x11, 0x03, 0x44, 0x40]);
+    }
+    expected.extend_from_slice(&[0x51, 0x63]);
+    assert_eq!(body(&source), expected);
+}
+
+#[test]
+fn a_line_entry_of_two_bytes() {
+    // Line 9 starts 3 bytes on, 8 lines down.
+    let expected = image(
+        4,
+        &[
+            &[2, b'x', 0, 2, b'y', 0],
+            &[13 << 3],
+            &[0x00, 0x06, 0x01, 0x83, 0x08],
+            &[0x81, 0x16, 0x02, 0x82, 0x16, 0x03, 0x51, 0x63],
+        ],
+    );
+    assert_eq!(compile("x = 1\n\n\n\n\n\n\n\ny = 2\n").unwrap(), expected);
+}
+
+#[test]
+fn a_tuple_and_a_large_integer_as_constants() {
+    let got = compile("x = (1, 'a', None)\ny = 100000000000000000000\n").unwrap();
+    let text = |bytes: &[u8]| got.windows(bytes.len()).any(|at| at == bytes);
+    // A tuple of 3: the integer as text, the `str` and `None`.
+    assert!(text(b"\x0a\x03\x07\x011\x05\x01a\x00\x01"));
+    assert!(text(b"\x07\x15100000000000000000000"));
+}
+
+/// Runs a compiler that has `free` blocks of 4 words left, so that one of its
+/// allocations fails, after which the collection takes the ballast away. It
+/// gives the image and whether an allocation failed.
+fn compile_short_of_memory(source: &str, free: usize) -> (Vec<u8>, bool) {
+    let mut memory = std::vec![0; 1 << 13];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, source);
+    collect(&mut heap, &mut names, &[compiler]);
+    let mut ballast = Vec::new();
+    while let Ok(block) = heap.alloc(Kind::Raw, 4) {
+        ballast.push(block);
+    }
+    for block in ballast.into_iter().rev().take(free) {
+        heap.free(block).unwrap();
+    }
+    let mut failed = false;
+    loop {
+        let mut fuel = 3;
+        match compile_step(&mut heap, compiler, &mut fuel) {
+            Ok(Compiled::More) => {}
+            Ok(Compiled::Done(image)) => return (loaded(&mut heap, &mut names, image), failed),
+            Err(Fault::NoSpace) => {
+                assert!(!failed, "the arena is full");
+                failed = true;
+                collect(&mut heap, &mut names, &[compiler]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn every_allocation_that_fails_can_be_repeated() {
+    let source = "global g\nif a or b:\n    c = 'a longer text'\n    d = 1.5\n\
+                  elif not c:\n    e = 100000000000000000000\nelse:\n    f = (1, 'x')\n\
+                  g = -100000\nh = b'bytes'\ni = 'another longer text'\nj = 2.5\n\
+                  k = 3.5\nl = 4.5\nm = 5.5\nn = 6.5\no = 7.5\np = 8.5\n";
+    let expected = compile(source).unwrap();
+    let mut failures = 0;
+    for free in 0..2000 {
+        let (image, failed) = compile_short_of_memory(source, free);
+        assert_eq!(image, expected, "{free}");
+        if !failed {
+            break;
+        }
+        failures += 1;
+    }
+    assert!(failures > 0);
 }
 
 #[test]
@@ -275,10 +449,12 @@ fn the_work_stack_has_a_limit() {
     let mut names = Names::new();
     let compiler = compiler(&mut heap, &mut names, "pass\n");
     let mut state = State::load(&heap, compiler).unwrap();
-    state.next = MAX_TASKS - 1;
-    state
-        .push(&mut heap, Task::Return, Value::NULL, 0, 0)
-        .unwrap();
+    state.next = 0;
+    for _ in 0..MAX_TASKS {
+        state
+            .push(&mut heap, Task::Return, Value::NULL, 0, 0)
+            .unwrap();
+    }
     let full = state.push(&mut heap, Task::Return, Value::NULL, 0, 0);
     assert!(matches!(full, Err(Stop::Error(CompileError::TooDeep))));
 }
@@ -359,7 +535,7 @@ fn a_function_put_together_by_hand() {
     set_number(&mut heap, function, scope::POS, 1).unwrap();
     assert!(scope::compute_things(&mut heap, module, None).unwrap());
     assert!(scope::compute_things(&mut heap, function, Some(module)).unwrap());
-    state.emit.labels = heap.alloc(crate::heap::Kind::Raw, 1).unwrap();
+    state.emit.labels = heap.alloc(Kind::Raw, 1).unwrap();
     for (scope, body) in [
         (module, &module_body as &dyn Fn(&mut Heap<'_>, &mut State)),
         (function, &function_body),

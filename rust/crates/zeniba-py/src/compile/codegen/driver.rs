@@ -6,7 +6,7 @@
 // The close-over tasks follow `py/scope.c`:
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c, MIT.
 
-use super::block::{get, set};
+use super::block::{get, number, set};
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
 use super::scope::{self, IdKind, ScopeKind};
@@ -14,7 +14,8 @@ use super::{State, TASK_VALUES};
 use crate::compile::Rule;
 use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
-use crate::{Fault, Value};
+use crate::loader::MAX_NAME_LEN;
+use crate::{Class, Fault, Value, dict, string};
 
 macro_rules! tasks {
     ($($(#[$doc:meta])* $name:ident,)*) => {
@@ -102,6 +103,17 @@ tasks! {
     Finish,
 }
 
+/// The line of a value that is a node with one.
+fn node_line(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
+    if let Class::Ref(_) = value.class()
+        && heap.kind(value)? == Kind::Values
+        && let Node::Branch(branch) = node::node(heap, value)?
+    {
+        return Ok(Some(branch.line).filter(|&line| line > 0));
+    }
+    Ok(None)
+}
+
 impl Task {
     pub fn from_number(number: usize) -> Result<Self, Fault> {
         TASKS.get(number).copied().ok_or(Fault::Corrupt)
@@ -111,19 +123,39 @@ impl Task {
 const PASSES: [Pass; 4] = [Pass::Scope, Pass::StackSize, Pass::CodeSize, Pass::Emit];
 
 impl State {
-    /// The line of the node of the task on top, if it has one.
-    pub(super) fn task_line(&self, heap: &Heap<'_>) -> Result<Option<u32>, Fault> {
-        let Some(at) = self.top.checked_sub(1) else {
-            return Ok(None);
+    /// The scope and the line of an error of the task on top. The line is that
+    /// of the node of the task, else of the nearest statement around it, else
+    /// of the tree of the scope (`compile_error_set_line`).
+    pub(super) fn error_place(&self, heap: &Heap<'_>) -> Result<(usize, u32), Fault> {
+        let top = self.top.checked_sub(1).ok_or(Fault::Corrupt)?;
+        let array = get(heap, self.tasks, 0)?;
+        let task = Task::from_number(number(heap, array, top * TASK_VALUES)?)?;
+        // The numbers of the locals are computed after all scope passes.
+        let index = if task == Task::Compute {
+            number(heap, array, top * TASK_VALUES + 2)?
+        } else {
+            self.scope_index
         };
-        let value = get(heap, get(heap, self.tasks, 0)?, at * TASK_VALUES + 1)?;
-        if let crate::Class::Ref(_) = value.class()
-            && heap.kind(value)? == Kind::Values
-            && let Node::Branch(branch) = node::node(heap, value)?
-        {
-            return Ok(Some(branch.line).filter(|&line| line > 0));
+        if let Some(line) = node_line(heap, get(heap, array, top * TASK_VALUES + 1)?)? {
+            return Ok((index, line));
         }
-        Ok(None)
+        // The statement lists below are those around the task, the inner ones
+        // first. Each has the place of the statement after its current one.
+        for at in (0..top).rev() {
+            let from = at * TASK_VALUES;
+            if number(heap, array, from)? != Task::Children as usize {
+                continue;
+            }
+            let Some(item) = number(heap, array, from + 3)?.checked_sub(1) else {
+                continue;
+            };
+            let list = get(heap, array, from + 1)?;
+            if let Some(line) = node_line(heap, node::child(heap, list, item)?)? {
+                return Ok((index, line));
+            }
+        }
+        let tree = get(heap, self.scope(heap, index)?, scope::NODE)?;
+        Ok((index, node_line(heap, tree)?.unwrap_or(1)))
     }
 
     pub(super) fn run(
@@ -162,7 +194,11 @@ impl State {
                 if !scope::compute_things(heap, scope, outer)? {
                     return Err(CompileError::TooManyLocals.into());
                 }
-                self.cost += (scope::id_count(heap, scope)? / 8) as u32;
+                let mut names = scope::id_count(heap, scope)?;
+                if let Some(outer) = outer {
+                    names += scope::id_count(heap, outer)?;
+                }
+                self.cost += (names / 8) as u32;
             }
             Task::Labels => {
                 self.emit.labels = heap.alloc(Kind::Raw, self.max_labels.max(1))?;
@@ -211,6 +247,13 @@ impl State {
         let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
         self.scope_index = index;
         self.next_label = 0;
+        if index == 0 && pass == Pass::Scope {
+            // The first name is that of the file.
+            let (file, _) = dict::entry_at(heap, self.emit.tables.names, 0)?;
+            if string::str_bytes(heap, file)?.len() > MAX_NAME_LEN {
+                return Err(CompileError::NameTooLong.into());
+            }
+        }
         let scope = self.scope(heap, index)?;
         self.emit.start_pass(heap, pass, scope)?;
         let root = get(heap, scope, scope::NODE)?;

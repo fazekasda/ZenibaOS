@@ -298,6 +298,10 @@ impl Emit {
 
         let field = |heap: &Heap<'_>, at| number(heap, scope, at);
         let n_state = (field(heap, scope::LOCALS)? + field(heap, scope::STACK)?).max(1);
+        // The loader and MicroPython keep this in 16 bits.
+        if n_state > usize::from(u16::MAX) {
+            return Err(CompileError::TooMuchState.into());
+        }
         self.signature(
             heap,
             [

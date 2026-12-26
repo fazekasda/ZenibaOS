@@ -25,6 +25,7 @@ mod tests;
 
 pub use error::ParseError;
 pub use fold::MAX_FOLD_BITS;
+pub(super) use fold::truth_of;
 
 use super::Rule;
 use super::lexer::{TokenKind, new_lexer, next_token};
