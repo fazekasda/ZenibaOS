@@ -11,7 +11,9 @@
 
 use crate::object::{self, Builtin, TextFn};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Reply, Value, bytearray, names, number_builtins, ops, text};
+use crate::{
+    Context, Error, Fault, Reply, Value, bytearray, memoryview, names, number_builtins, ops, text,
+};
 
 const fn function(
     name: Value,
@@ -59,7 +61,7 @@ fn hash(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let value = argument(args, 0)?;
     match string::text(cx.heap, value)? {
         Some(_) => text::Job::new(text::Op::Hash, value, Value::NULL).begin(cx),
-        None if bytearray::is(cx.heap, value)? => {
+        None if bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)? => {
             let name = ops::type_name(cx, value)?;
             Err(cx.raise(Error::Unhashable(name)))
         }
@@ -138,6 +140,20 @@ methods! {
 
 pub(crate) static HEX: TextFn = function(names::HEX, object::BYTES_TYPE, (1, 2), hex);
 pub(crate) static HEX_ARRAY: TextFn = function(names::HEX, object::BYTEARRAY_TYPE, (1, 2), hex);
+pub(crate) static HEX_VIEW: TextFn = function(names::HEX, object::MEMORYVIEW_TYPE, (1, 2), hex);
+/// `memoryview(source)`.
+pub(crate) static MEMORYVIEW: Builtin = Builtin {
+    name: names::MEMORYVIEW,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    function: view,
+};
+
+fn view(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    let source = argument(args, 0)?;
+    memoryview::new(cx, source)
+}
 /// A class method: the first argument is the class.
 pub(crate) static FROMHEX: TextFn = function(names::FROMHEX, Value::NULL, (2, 2), from_hex);
 

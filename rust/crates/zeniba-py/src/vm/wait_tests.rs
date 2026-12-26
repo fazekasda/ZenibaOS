@@ -549,14 +549,18 @@ fn say_len(image: &mut Image, code: Asm, value: impl FnOnce(Asm) -> Asm) -> Asm 
     })
 }
 
-/// Whether `frame` is a `TEXT_JOB` that searches.
-fn searches(vm: &Vm<'_>, frame: &Frame) -> bool {
+/// Whether `frame` is a `TEXT_JOB` that does `op`.
+fn runs(vm: &Vm<'_>, frame: &Frame, op: Op) -> bool {
     if frame.function != object::TEXT_JOB {
         return false;
     }
     let base = frame.base as usize;
     let slots = <&[Value; SLOTS]>::try_from(&vm.stack[base..base + SLOTS]).unwrap();
-    Job::load(slots).unwrap().op == Op::Find
+    Job::load(slots).unwrap().op == op
+}
+
+fn searches(vm: &Vm<'_>, frame: &Frame) -> bool {
+    runs(vm, frame, Op::Find)
 }
 
 /// Asks for a call of `cb` before every step of the job, which `job` tells by
@@ -603,6 +607,24 @@ fn a_call_waits_for_a_job_that_reads_a_bytearray() {
         let code = say_len(image, code, |code| {
             code.with(LOAD_NAME, bytes)
                 .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 1)
+        });
+        say_len(image, code, |code| code.with(LOAD_NAME, a))
+    });
+    let job = |_: &Vm<'_>, f: &Frame| f.function == object::BYTES_NEW && f.phase == 1;
+    call_during(&image, job, b"40000\n0\n");
+}
+
+/// As above, with `bytes(memoryview(a))`: a job that reads through a view.
+#[test]
+fn a_call_waits_for_a_job_that_reads_through_a_view() {
+    let image = changing(empties, |image, code| {
+        let [a, bytes, view] = ["a", "bytes", "memoryview"].map(|name| image.name(name));
+        let code = say_len(image, code, |code| {
+            code.with(LOAD_NAME, bytes)
+                .with(LOAD_NAME, view)
+                .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 1)
                 .with(CALL_FUNCTION, 1)
         });
         say_len(image, code, |code| code.with(LOAD_NAME, a))
@@ -777,4 +799,28 @@ fn a_call_waits_for_a_long_search_in_a_bytearray() {
         )
     });
     call_during(&image, searches, b"-1\n");
+}
+
+/// A view over `bytes` cannot change:
+/// `print(memoryview(bytes(40000)) == bytes(40000))`.
+#[test]
+fn a_call_comes_in_during_a_long_comparison_through_a_view_of_bytes() {
+    let nothing = |_: &mut Image, code: Asm| code;
+    let image = changing(nothing, |image, code| {
+        let [print, bytes, view] = ["print", "bytes", "memoryview"].map(|name| image.name(name));
+        let code = code
+            .with(LOAD_NAME, print)
+            .with(LOAD_NAME, view)
+            .with(LOAD_NAME, bytes)
+            .int(40_000)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+            .with(LOAD_NAME, bytes)
+            .int(40_000)
+            .with(CALL_FUNCTION, 1);
+        code.binary(crate::BinaryOp::Equal)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+    });
+    call_starts_at(&image, |vm, f| runs(vm, f, Op::Compare));
 }

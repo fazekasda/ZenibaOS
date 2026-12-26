@@ -253,6 +253,8 @@ static_names! {
         __GLOBALS__ = "__globals__",
         ENCODE = "encode",
         FROMHEX = "fromhex",
+        MEMORYVIEW = "memoryview",
+        ITEMSIZE = "itemsize",
         FROMKEYS = "fromkeys",
         HEX = "hex",
         INDICES = "indices",

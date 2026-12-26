@@ -35,7 +35,7 @@ use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value};
-use crate::{bytearray, float, format};
+use crate::{bytearray, float, format, memoryview};
 
 /// The most bytes that one step of [`write_part`] writes.
 const CHUNK: usize = 64;
@@ -220,6 +220,10 @@ fn display(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
 
 /// A value as `repr` shows it.
 fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
+    // A view has a buffer and does not show it.
+    if memoryview::is(cx.heap, value)? {
+        return Ok(Part::Lit(b"<memoryview>"));
+    }
     if string::buffer(cx.heap, value)?.is_some() {
         return Ok(Part::Quoted(value));
     }
@@ -542,6 +546,10 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::CharOverflow => one(b"char not in range(0x110000)"),
         Error::AttributesUnsupported => one(b"attributes not supported"),
         Error::ArrayRequired => one(b"array/bytes required on right side"),
+        Error::StaleShared => one(b"the shared buffer is gone"),
+        Error::SharedView => one(b"copy a shared buffer with bytes() first"),
+        Error::Incompatible => one(b"lhs and rhs should be compatible"),
+        Error::ViewGone => one(b"the bytes of the view are gone"),
     };
     parts.get(n).copied().flatten()
 }

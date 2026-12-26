@@ -247,6 +247,16 @@ pub enum Error {
     ArgumentRequired(Value),
     /// `TypeError: cannot create 'x' instances`, of a type of handles.
     CannotCreate(Value),
+    /// `ValueError: the shared buffer is gone`.
+    StaleShared,
+    /// `NotImplementedError: copy a shared buffer with bytes() first`.
+    SharedView,
+    /// `ValueError: lhs and rhs should be compatible`, of a slice of a
+    /// `memoryview` that is given another length.
+    Incompatible,
+    /// `ValueError: the bytes of the view are gone`: the owner of a
+    /// `memoryview` has become too short for what is asked of it.
+    ViewGone,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -344,7 +354,10 @@ impl Error {
             | Self::CharNeeded
             | Self::IntegerNeeded => object::TYPE_ERROR,
             Self::CharOverflow => object::OVERFLOW_ERROR,
-            Self::AttributesUnsupported | Self::ArrayRequired => object::NOT_IMPLEMENTED_ERROR,
+            Self::AttributesUnsupported | Self::ArrayRequired | Self::SharedView => {
+                object::NOT_IMPLEMENTED_ERROR
+            }
+            Self::StaleShared | Self::Incompatible | Self::ViewGone => object::VALUE_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
             Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
             Self::SliceStepZero
@@ -535,6 +548,10 @@ impl Error {
             Self::CannotImportName(name) => one(93, name),
             Self::ArgumentRequired(name) => one(94, name),
             Self::CannotCreate(name) => one(95, name),
+            Self::StaleShared => none(96),
+            Self::SharedView => none(97),
+            Self::Incompatible => none(98),
+            Self::ViewGone => none(99),
         }
     }
 
@@ -670,6 +687,10 @@ impl Error {
             93 => Self::CannotImportName(first),
             94 => Self::ArgumentRequired(first),
             95 => Self::CannotCreate(first),
+            96 => Self::StaleShared,
+            97 => Self::SharedView,
+            98 => Self::Incompatible,
+            99 => Self::ViewGone,
             _ => return None,
         })
     }
