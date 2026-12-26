@@ -66,10 +66,6 @@ async fn main(spawner: Spawner) {
     // Before anything slow: the window of a second tap of RESET opens here.
     let reset = reset::take_kind();
     let p = clock::init();
-    // It needs the clock. It runs at the first wait of this task.
-    if let Ok(task) = reset::close_window() {
-        spawner.spawn(task);
-    }
     // Before any DMA and before core 1 runs.
     let flash = flash::init(p.FLASH, &p.CORE1);
     // From here the feeder runs. PSRAM, USB, core 1 and the panel together take

@@ -430,9 +430,10 @@ impl Port for Chip {
         }
         let rom = rom::Rom::find();
         let setup = rom::Setup::copy();
-        let off = buttons::now();
         cortex_m::interrupt::free(|_| {
             self.dma_check()?;
+            // Read with interrupts off: an edge handled before has an earlier time.
+            let off = buttons::now();
             // The set-up code runs from the stack. On again when dropped.
             let _mpu_off = mpu::Off::new();
             // SAFETY: the range and the source are checked above. Interrupts
@@ -440,7 +441,7 @@ impl Port for Chip {
             // only a channel's own transfers can change that. The MPU is off
             // and the table is that of `fault::flash_vectors`.
             let qmi_repaired = unsafe { rom.run(&setup, self.vectors, at, page) };
-            buttons::unseen_since(off);
+            buttons::take_late_edges(off);
             Ok(Ran { qmi_repaired })
         })
     }

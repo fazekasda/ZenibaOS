@@ -4,8 +4,10 @@
 //! asks. The other core would go on, and SIO spinlock 31, which the critical
 //! section uses, would stay held.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use embassy_rp::pac;
-use embassy_time::{Instant, Timer};
+use zeniba_core::Time;
 pub use zeniba_core::health::reset::ResetKind;
 use zeniba_core::health::reset::{Cause, classify};
 
@@ -45,6 +47,9 @@ const MARK: u32 = 0x5afe_0001;
 const SET_ALIAS: usize = 0x2000;
 const CLEAR_ALIAS: usize = 0x3000;
 
+/// The mark is set and its window runs.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
 fn write_mark(alias: usize) {
     let register = (pac::POWMAN.chip_reset().as_ptr() as usize + alias) as *mut u32;
     // SAFETY: an atomic alias of `CHIP_RESET`, whose other writable bit the
@@ -56,8 +61,8 @@ fn write_mark(alias: usize) {
 /// clears it after any other start, so that a mark left by a start that failed
 /// makes no double tap later.
 ///
-/// Call once, early in `main`, after [`watchdog::arm`]. After it, run
-/// [`close_window`].
+/// Call once, early in `main`, after [`watchdog::arm`]. The watchdog's feeder
+/// clears a set mark when its window has passed, see [`watchdog::watch`].
 pub fn take_kind() -> ResetKind {
     let chip = pac::POWMAN.chip_reset().read();
     let reason = pac::WATCHDOG.reason().read();
@@ -68,6 +73,7 @@ pub fn take_kind() -> ResetKind {
         run_pin: chip.had_run_low(),
         mark: chip.double_tap(),
     });
+    OPEN.store(kind == ResetKind::Button, Ordering::Relaxed);
     write_mark(if kind == ResetKind::Button {
         SET_ALIAS
     } else {
@@ -76,10 +82,12 @@ pub fn take_kind() -> ResetKind {
     kind
 }
 
-/// Clears the mark when the window of a second tap has passed. A task of its
-/// own, so that the start does not wait.
-#[embassy_executor::task]
-pub async fn close_window() {
-    Timer::at(Instant::from_millis(DOUBLE_TAP_MS)).await;
-    write_mark(CLEAR_ALIAS);
+/// Clears the mark when the window of a second tap has passed. The feeder calls
+/// it, an exception, so that blocking work at the start does not make the window
+/// longer.
+pub(crate) fn close_window(now: Time) {
+    if now.0 >= DOUBLE_TAP_MS && OPEN.load(Ordering::Relaxed) {
+        OPEN.store(false, Ordering::Relaxed);
+        write_mark(CLEAR_ALIAS);
+    }
 }

@@ -79,7 +79,7 @@ Times are 64-bit microseconds, so a button held or left alone for any time behav
 
 ### Interrupts off during flash changes
 
-A sector erase has interrupts off for up to 400 ms. The vector table is another one then, so the button handler cannot run and does not have to lie in SRAM. The latches remember that there were edges, not when. The flash service tells the debouncer when interrupts went off, and a level recorded before that is judged only up to then.
+A sector erase has interrupts off for up to 400 ms. The vector table is another one then, so the button handler cannot run and does not have to lie in SRAM. The latches remember that there were edges, not when. Before it turns interrupts on again, the flash service has the latches that are set then serviced, with the time at which interrupts went off, read while they were off. A level recorded by then is judged only up to then. A pin without a latch did not change, and later edges are judged as usual.
 
 | While interrupts are off | Result |
 | --- | --- |
@@ -106,6 +106,10 @@ Each button holds 8 events. When they are full the oldest whole tap is dropped a
 
 RESET pulls the RUN pin and resets the chip. `reset::take_kind` says why the chip started: power on, button, double tap, watchdog or software. A crash resets through the watchdog and counts as software. Its record says more.
 
-The mark of a first tap is `POWMAN.CHIP_RESET.DOUBLE_TAP`. A RUN reset keeps it and a loss of power clears it (RP2350 data sheet). It is not in the memory that `fault.rs` and `watchdog.rs` use. V1's vendor driver uses the same bit. It is set only after a single RESET, cleared 1 s later by a task, and cleared at once after any other start. A watchdog or software reset is therefore never a tap. A second tap before `main` sets the mark, a short time after the reset, is not seen.
+The mark of a first tap is `POWMAN.CHIP_RESET.DOUBLE_TAP`. A RUN reset keeps it and a loss of power clears it (RP2350 data sheet). It is not in the memory that `fault.rs` and `watchdog.rs` use. V1's vendor driver uses the same bit. It is set only after a single RESET, and cleared at once after any other start. The watchdog's feeder clears it 1 s after the clock starts, within its 50 ms. It is an exception, so blocking work at the start does not make the window longer. A watchdog or software reset is therefore never a tap. A second tap before `main` sets the mark, a short time after the reset, is not seen.
 
 The boot ROM treats a double tap of RUN itself only if `BOOT_FLAGS1.DOUBLE_TAP` is set in OTP (`varm_boot_path.c` of pico-bootrom-rp2350). Then it uses the same bit, so a second tap within our second would start the USB bootloader. Stock firmware and V1 reach their disk mode with a double tap on the tested badge, which shows that its OTP does not have the bit ([session 2](../../../docs/evidence/v1-hw-session-2-report.md), H4.04). Nothing here reads or writes OTP.
+
+To check on a badge: whether a plain power on also sets `HAD_RUN_LOW`. It would then be logged as a RESET, and one quick RESET after it would be a double tap. The other way round is not tried: whether `HAD_POR` is left set after a RESET is not known either, and a rule that reads both could stop every double tap.
+
+A debugger's reset (`SYSRESETREQ`) may show as a RESET or a double tap, because the bits of an earlier one stay.

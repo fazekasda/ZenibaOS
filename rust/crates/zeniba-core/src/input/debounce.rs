@@ -135,10 +135,10 @@ impl Debouncer {
     /// An interrupt: the latches, then the level read after clearing them, then
     /// the time.
     ///
-    /// `unseen_since` is the start of the last time in which interrupts were
-    /// off. The edge of a level that was recorded before it may be much older
-    /// than `at`, but not older than that start, so the level is only judged up
-    /// to there.
+    /// `unseen_since` is for a latch that was set while interrupts were off, and
+    /// is the start of that time. The edge may be much older than `at`, but not
+    /// older than that start, so a level recorded by then is only judged up to
+    /// there. `None` for an interrupt that came on time.
     pub fn edge(
         &mut self,
         button: Button,
@@ -150,7 +150,7 @@ impl Debouncer {
         let Some(channel) = self.channels.get_mut(button as usize) else {
             return;
         };
-        let unseen = unseen_since.filter(|&start| channel.since < start);
+        let unseen = unseen_since.filter(|&start| channel.since <= start);
         let one = latched == Latched::One(if down { Edge::Press } else { Edge::Release });
         if let Some(start) = unseen
             && channel.judge(start)

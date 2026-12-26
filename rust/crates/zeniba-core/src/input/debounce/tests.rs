@@ -290,6 +290,47 @@ fn interrupts_off() {
 }
 
 #[test]
+fn a_time_without_interrupts_is_only_for_its_own_edges() {
+    // Home down at 1000, a flash change from 1500 with no latch at its end, the
+    // release long after it: judged as usual.
+    let after = [Down(1000), Up(201_000), Look(false, 300_000)];
+    assert_eq!(run(false, &after), [(P, 1000), (R, 201_000)]);
+}
+
+#[test]
+fn a_fall_in_the_microsecond_that_interrupts_go_off() {
+    // Recorded at the same time as the start, and up again soon after, seen only
+    // at the end of an erase. Nothing says that it lasted.
+    let glitch = [
+        Down(100_000),
+        UpLate(500_000, 100_000),
+        Look(false, 600_000),
+    ];
+    assert_eq!(run(false, &glitch), []);
+}
+
+#[test]
+fn two_times_without_interrupts_in_a_row() {
+    // Pressed during the first, released during the second, with 50 ms between.
+    let tap = [
+        DownLate(400_000, 1000),
+        UpLate(850_000, 450_000),
+        Look(false, 900_000),
+    ];
+    assert_eq!(run(false, &tap), [(P, 400_000), (R, 850_000)]);
+    // Pressed in the gap, less than SETTLE_US before the second.
+    let short = [
+        Down(400_100),
+        UpLate(850_000, 400_500),
+        Look(false, 900_000),
+    ];
+    assert_eq!(run(false, &short), []);
+    // Pressed in the gap and held over the second: judged as usual.
+    let held = [Down(400_100), Up(900_000), Look(false, 910_000)];
+    assert_eq!(run(false, &held), [(P, 400_100), (R, 900_000)]);
+}
+
+#[test]
 fn taps_keep_their_times() {
     let steps: Vec<Step> = (0..3)
         .flat_map(|k| [Down(1000 + 6000 * k), Up(4000 + 6000 * k)])

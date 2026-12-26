@@ -10,8 +10,10 @@ pub enum ResetKind {
     DoubleTap,
     /// The watchdog timer ran out.
     Watchdog,
-    /// Any other reset: the firmware's own, the boot ROM's after a download, a
-    /// debugger's. A crash ends here too and has its record.
+    /// Any other reset: the firmware's own or the boot ROM's after a download. A
+    /// crash ends here too and has its record. A debugger's reset
+    /// (`SYSRESETREQ`) may leave the `CHIP_RESET` bits of an earlier RESET, and
+    /// then shows as [`ResetKind::Button`] or [`ResetKind::DoubleTap`].
     Software,
 }
 

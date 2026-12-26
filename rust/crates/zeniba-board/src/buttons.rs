@@ -21,16 +21,7 @@ const SET_ALIAS: usize = 0x2000;
 /// Time for the pull-ups to charge the pins before the first read.
 const PULL_UP_US: u32 = 50;
 
-struct State {
-    debouncer: Option<Debouncer>,
-    /// When interrupts were last turned off for long.
-    unseen: Option<Micros>,
-}
-
-static STATE: Mutex<CriticalSectionRawMutex, State> = Mutex::new(State {
-    debouncer: None,
-    unseen: None,
-});
+static DEBOUNCER: Mutex<CriticalSectionRawMutex, Option<Debouncer>> = Mutex::new(None);
 /// The handler saw an edge.
 static EDGE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -38,10 +29,24 @@ pub(crate) fn now() -> Micros {
     Micros(Instant::now().as_micros())
 }
 
-/// Says that core 0's interrupts were off since `start`, as a flash change
-/// does. Call before they are on again: the handler runs at once then.
-pub(crate) fn unseen_since(start: Micros) {
-    STATE.lock(|state| state.unseen = Some(start));
+/// Takes the edges that came while core 0's interrupts were off, as in a flash
+/// change. `start` was read with them off already, and they are still off.
+///
+/// Only the latches that are set now can be that old. A pin without one did not
+/// change, and every later edge has its interrupt on time.
+pub(crate) fn take_late_edges(start: Micros) {
+    handle(Some(start));
+}
+
+/// Services the latches and wakes the receiver if there was one.
+fn handle(unseen: Option<Micros>) {
+    DEBOUNCER.lock(|debouncer| {
+        if let Some(debouncer) = debouncer
+            && service_all(debouncer, unseen)
+        {
+            EDGE.signal(());
+        }
+    });
 }
 
 /// The pins of `config`, in the order of [`Button::ALL`].
@@ -111,13 +116,7 @@ impl Handler<IO_IRQ_BANK0> for Edges {
         if pins().all(|(_, pin)| latches(pin).is_none()) {
             return;
         }
-        STATE.lock(|state| {
-            if let Some(debouncer) = &mut state.debouncer
-                && service_all(debouncer, state.unseen)
-            {
-                EDGE.signal(());
-            }
-        });
+        handle(None);
     }
 }
 
@@ -150,7 +149,7 @@ impl Buttons {
         ];
         cortex_m::asm::delay(config::SYS_HZ / 1_000_000 * PULL_UP_US);
         let core = pac::SIO.cpuid().read() as usize;
-        STATE.lock(|state| {
+        DEBOUNCER.lock(|debouncer| {
             for (_, pin) in pins() {
                 acknowledge(pin, Latched::Several);
                 let register = pac::IO_BANK0.int_proc(core).inte(pin / 8);
@@ -165,7 +164,7 @@ impl Buttons {
             let held = pins()
                 .filter(|&(_, pin)| is_down(pin))
                 .fold(ButtonSet::EMPTY, |set, (button, _)| set.with(button));
-            state.debouncer = Some(Debouncer::new(held, now()));
+            *debouncer = Some(Debouncer::new(held, now()));
         });
         // SAFETY: the handler is bound, and its state is ready.
         unsafe { IO_IRQ_BANK0::enable() };
@@ -176,11 +175,11 @@ impl Buttons {
     /// future loses nothing.
     pub async fn next(&mut self) -> ButtonEvent {
         loop {
-            let (event, deadline) = STATE.lock(|state| {
-                let Some(debouncer) = &mut state.debouncer else {
+            let (event, deadline) = DEBOUNCER.lock(|debouncer| {
+                let Some(debouncer) = debouncer else {
                     return (None, None);
                 };
-                look(debouncer, state.unseen);
+                look(debouncer);
                 (debouncer.next(), debouncer.deadline())
             });
             if let Some(event) = event {
@@ -201,8 +200,8 @@ impl Buttons {
 /// Pending latches first, then the pins, the time and the latches again. A pin
 /// with a latch by then changed somewhere in between: it is left to the handler,
 /// which runs right after with a later time.
-fn look(debouncer: &mut Debouncer, unseen: Option<Micros>) {
-    service_all(debouncer, unseen);
+fn look(debouncer: &mut Debouncer) {
+    service_all(debouncer, None);
     let down = Button::ALL.into_iter().zip(config::BUTTON_PINS).fold(
         ButtonSet::EMPTY,
         |set, (button, pin)| {
