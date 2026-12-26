@@ -334,6 +334,18 @@ pub fn to_u32(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
     Ok(to_u64(heap, value)?.and_then(|n| u32::try_from(n).ok()))
 }
 
+/// The low 8 bits of the two's complement of an `int`, of any size.
+pub fn low_byte(heap: &Heap<'_>, value: Value) -> Result<u8, Fault> {
+    let n = Num::of(heap, value)?;
+    let low = match n.len {
+        0 => 0,
+        _ => n.digit(heap, 0)?,
+    };
+    let low = if n.neg { low.wrapping_neg() } else { low };
+    let [byte, ..] = low.to_le_bytes();
+    Ok(byte)
+}
+
 /// Whether a value is an `int` of either form. `bool` is not.
 pub fn is_int(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(match value.class() {

@@ -1,5 +1,5 @@
-//! The native frames of text: the one that goes on with a job, `bytes()` and
-//! `join`.
+//! The native frames of text: the one that goes on with a job, `bytes()`,
+//! `bytearray()`, `extend` and `join`.
 
 // `bytes()` follows `bytes_make_new`, and `join` follows `str_join`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c, MIT.
@@ -13,7 +13,7 @@ use crate::object::{self, Stepped};
 use crate::ops;
 use crate::string::{self, Text, alloc_text, buffer};
 use crate::text::{self, Job, Op, SLOTS};
-use crate::{Context, Error, Fault, Value, int, list, names};
+use crate::{Context, Error, Fault, Value, bytearray, int, list, names};
 
 /// Finishes a [`Job`] that the instruction, or a built-in, has begun. The
 /// slots are what [`Job::save`] writes. An exception from outside is taken
@@ -68,17 +68,23 @@ pub(super) fn push_job(
     Ok(Step::More(then))
 }
 
-/// `bytes()`. Slots: up to three arguments and then a job, or the iterable, the
-/// position, the block that collects the bytes, their number and an item.
-pub(crate) static BYTES: Stepped = Stepped {
-    name: names::BYTES,
-    owner: Value::NULL,
-    min: 0,
-    max: 3,
-    slots: 3 + SLOTS as u16,
-    step: new_bytes,
-    catch: None,
-};
+/// `bytes()` and `bytearray()`. Slots: up to three arguments and then a job,
+/// or the iterable, the position, the block that collects the bytes, their
+/// number and an item.
+const fn constructor(name: Value, step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>) -> Stepped {
+    Stepped {
+        name,
+        owner: Value::NULL,
+        min: 0,
+        max: 3,
+        slots: 3 + SLOTS as u16,
+        step,
+        catch: None,
+    }
+}
+
+pub(crate) static BYTES: Stepped = constructor(names::BYTES, new_bytes);
+pub(crate) static BYTEARRAY: Stepped = constructor(names::BYTEARRAY, new_bytearray);
 
 /// Where the job of [`BYTES`] starts.
 const JOB: usize = 3;
@@ -96,7 +102,16 @@ fn read(value: Value) -> Result<usize, Fault> {
 }
 
 fn new_bytes(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    construct(frame, false)
+}
+
+fn new_bytearray(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    construct(frame, true)
+}
+
+fn construct(frame: &mut Native<'_, '_>, array: bool) -> Result<Step, Fault> {
     Ok(match frame.step()? {
+        0 if array => return bytearray_begin(frame),
         0 => return bytes_begin(frame),
         1 => match step_job(frame, JOB)? {
             Some(value) => Step::Done(value),
@@ -105,20 +120,43 @@ fn new_bytes(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         2 => Step::Item { then: 3 },
         _ if frame.exhausted()? => {
             let (made, count) = (frame.slot(2)?, read(frame.slot(3)?)?);
-            frame.context().heap.shrink_bytes(made, count)?;
-            Step::Done(made)
+            let cx = &mut frame.context();
+            cx.heap.shrink_bytes(made, count)?;
+            Step::Done(match array {
+                true => bytearray::wrap(cx.heap, made)?,
+                false => made,
+            })
         }
         _ => {
-            collect(frame)?;
+            collect(frame, array)?;
             Step::More(2)
         }
     })
 }
 
+/// A job that writes `len` bytes of zeros, or the bytes of `source`, into a
+/// new block, which `mutable` makes a `bytearray` of.
+fn new_block(
+    frame: &mut Native<'_, '_>,
+    source: Value,
+    len: usize,
+    mutable: bool,
+) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    let mut job = Job::new(Op::Zero, source, Value::NULL);
+    if source.is_null() {
+        job.v[2] = cx.heap.alloc_bytes_uninit(Kind::Bytes, len)?;
+    } else {
+        job.filling(cx, Kind::Bytes, (source, 0, len), len, Value::NULL)?;
+    }
+    job.mutable = mutable;
+    push_job(frame, &job, JOB, 1)
+}
+
 fn bytes_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let given = frame.len()?;
-    let cx = &mut frame.context();
     if given == 0 {
+        let cx = &mut frame.context();
         return Ok(Step::Done(alloc_text(cx.heap, Kind::Bytes, b"")?));
     }
     let value = frame.slot(0)?;
@@ -137,22 +175,49 @@ fn bytes_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         None => {}
     }
     if let Some(len) = value.as_int() {
-        let cx = &mut frame.context();
         let Ok(len) = usize::try_from(len) else {
-            return Err(cx.raise(Error::Raised(object::VALUE_ERROR)));
+            return Err(frame.context().raise(Error::Raised(object::VALUE_ERROR)));
         };
-        let mut job = Job::new(Op::Zero, Value::NULL, Value::NULL);
-        job.v[2] = cx.heap.alloc_bytes_uninit(Kind::Bytes, len)?;
-        return push_job(frame, &job, JOB, 1);
+        return new_block(frame, Value::NULL, len, false);
     }
+    if let Some(len) = buffer(frame.context().heap, value)?.map(<[u8]>::len) {
+        return new_block(frame, value, len, false);
+    }
+    collect_from(frame, value)
+}
+
+/// As `bytearray_make_new`: it takes up to three arguments and looks at the
+/// first one only, apart from a `str` alone.
+fn bytearray_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let given = frame.len()?;
+    if given == 0 {
+        return Ok(Step::Done(bytearray::empty(frame.context().heap)?));
+    }
+    let value = frame.slot(0)?;
     let cx = &mut frame.context();
-    if let Some(len) = buffer(cx.heap, value)?.map(<[u8]>::len) {
-        let mut job = Job::new(Op::Fill, value, Value::NULL);
-        job.filling(cx, Kind::Bytes, (value, 0, len), len, Value::NULL)?;
-        return push_job(frame, &job, JOB, 1);
+    if value.as_int().is_some() || int::is_int(cx.heap, value)? {
+        // A negative length is a huge one in MicroPython, which no arena holds.
+        let len = usize::try_from(word(cx, value)?).map_err(|_| Fault::NoSpace)?;
+        return new_block(frame, Value::NULL, len, true);
     }
-    ops::check_iterable(cx, value)?;
+    if given == 1 && matches!(string::text(cx.heap, value)?, Some(Text::Str(_))) {
+        return Err(cx.raise(Error::NoEncoding));
+    }
+    if let Some(len) = buffer(cx.heap, value)?.map(<[u8]>::len) {
+        return new_block(frame, value, len, true);
+    }
+    collect_from(frame, value)
+}
+
+/// Starts to collect the items of `iterable`.
+fn collect_from(frame: &mut Native<'_, '_>, iterable: Value) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    ops::check_iterable(cx, iterable)?;
     let made = cx.heap.alloc_bytes_uninit(Kind::Bytes, FIRST_ROOM)?;
+    // The arguments behind the first one have been looked at.
+    while frame.len()? > 1 {
+        frame.pop()?;
+    }
     frame.push(small(0)?)?;
     frame.push(made)?;
     frame.push(small(0)?)?;
@@ -160,22 +225,13 @@ fn bytes_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 }
 
 /// Puts the item on top into the block, which grows by doubling in one step,
-/// as a list does.
-fn collect(frame: &mut Native<'_, '_>) -> Result<(), Fault> {
+/// as a list does. A `bytearray` takes the low 8 bits of any `int`.
+fn collect(frame: &mut Native<'_, '_>, array: bool) -> Result<(), Fault> {
     let (mut made, count, item) = (frame.slot(2)?, read(frame.slot(3)?)?, frame.top()?);
     let cx = &mut frame.context();
-    let number = ops::as_number(item).as_int();
-    let byte = match number {
-        Some(n) => u8::try_from(n).ok(),
-        // One that is no machine word is an overflow, as for `mp_obj_get_int`.
-        None if int::is_int(cx.heap, item)? => u8::try_from(word(cx, item)?).ok(),
-        None => {
-            let name = ops::type_name(cx, item)?;
-            return Err(cx.raise(Error::CannotConvertInt(name)));
-        }
-    };
-    let Some(byte) = byte else {
-        return Err(cx.raise(Error::ByteRange));
+    let byte = match array {
+        true => bytearray::low_byte(cx, item)?,
+        false => byte_of(cx, item)?,
     };
     let room = cx.heap.bytes(made)?.len();
     if count >= room {
@@ -192,6 +248,92 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<(), Fault> {
     frame.set_slot(2, made)?;
     frame.set_slot(3, small(count + 1)?)?;
     frame.pop()
+}
+
+/// The byte of an item of `bytes()`, which has to be one.
+fn byte_of(cx: &mut Context<'_, '_>, item: Value) -> Result<u8, Fault> {
+    let byte = match ops::as_number(item).as_int() {
+        Some(n) => u8::try_from(n).ok(),
+        // One that is no machine word is an overflow, as for `mp_obj_get_int`.
+        None if int::is_int(cx.heap, item)? => u8::try_from(word(cx, item)?).ok(),
+        None => {
+            let name = ops::type_name(cx, item)?;
+            return Err(cx.raise(Error::CannotConvertInt(name)));
+        }
+    };
+    byte.ok_or_else(|| cx.raise(Error::ByteRange))
+}
+
+/// `array.extend(source)`. Slots: the source, its position, the `bytearray`
+/// and then an item, or a job.
+const fn extend(
+    name: Value,
+    owner: Value,
+    step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>,
+) -> Stepped {
+    Stepped {
+        name,
+        owner,
+        min: 2,
+        max: 2,
+        slots: EXTEND_JOB as u16 + SLOTS as u16,
+        step,
+        catch: None,
+    }
+}
+
+const EXTEND_JOB: usize = 3;
+
+pub(crate) static EXTEND: Stepped = extend(names::EXTEND, object::BYTEARRAY_TYPE, extend_step);
+/// `+=`, which gives the `bytearray`.
+pub(crate) static INPLACE_EXTEND: Stepped = extend(Value::NULL, Value::NULL, inplace_step);
+
+fn extend_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    extending(frame, bytearray::GIVES_NONE)
+}
+
+fn inplace_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    extending(frame, bytearray::GIVES_TARGET)
+}
+
+/// What has a buffer is copied by a job. Other iterables give their items one
+/// by one, and those that are in stay if one of them is wrong.
+fn extending(frame: &mut Native<'_, '_>, gives: u32) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let (array, source) = (frame.slot(0)?, frame.slot(1)?);
+            let cx = &mut frame.context();
+            if buffer(cx.heap, source)?.is_some() {
+                let job = bytearray::extending(cx, array, source, gives)?;
+                return push_job(frame, &job, EXTEND_JOB, 3);
+            }
+            ops::check_iterable(cx, source)?;
+            frame.set_slot(0, source)?;
+            frame.set_slot(1, small(0)?)?;
+            frame.push(array)?;
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        2 if frame.exhausted()? => {
+            let array = frame.slot(2)?;
+            Step::Done(match gives {
+                bytearray::GIVES_TARGET => array,
+                _ => Value::NONE,
+            })
+        }
+        2 => {
+            let (array, item) = (frame.slot(2)?, frame.top()?);
+            let cx = &mut frame.context();
+            let byte = bytearray::low_byte(cx, item)?;
+            bytearray::append(cx, array, byte)?;
+            frame.pop()?;
+            Step::More(1)
+        }
+        _ => match step_job(frame, EXTEND_JOB)? {
+            Some(value) => Step::Done(value),
+            None => Step::More(3),
+        },
+    })
 }
 
 /// `sep.join(iterable)`. The items go into a list first, so that the iterable
@@ -213,6 +355,7 @@ const fn join(owner: Value) -> Stepped {
 
 pub(crate) static STR_JOIN: Stepped = join(object::STR_TYPE);
 pub(crate) static BYTES_JOIN: Stepped = join(object::BYTES_TYPE);
+pub(crate) static BYTEARRAY_JOIN: Stepped = join(object::BYTEARRAY_TYPE);
 
 const ITERABLE: usize = 0;
 const SEPARATOR: usize = 2;
@@ -236,6 +379,7 @@ fn part_len(cx: &mut Context<'_, '_>, separator: Value, part: Value) -> Result<u
     match string::text(cx.heap, part)? {
         Some(Text::Str(text)) if str => Ok(text.len()),
         Some(Text::Bytes(bytes)) if !str => Ok(bytes.len()),
+        None if !str && bytearray::is(cx.heap, part)? => bytearray::len(cx.heap, part),
         _ => Err(cx.raise(Error::JoinItem)),
     }
 }
@@ -343,7 +487,11 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     cx.charge((text::TEXT_STEP - budget) / 4);
     if piece >= pieces {
-        let value = text::shared(cx, out)?;
+        // A `bytearray` joins into one.
+        let value = match bytearray::is(cx.heap, separator)? {
+            true => bytearray::wrap(cx.heap, out)?,
+            false => text::shared(cx, out)?,
+        };
         return Ok(Step::Done(value));
     }
     frame.set_slot(PIECE, small(piece)?)?;

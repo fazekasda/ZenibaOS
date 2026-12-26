@@ -5,7 +5,7 @@
 
 use crate::heap::{Heap, Kind};
 use crate::names::static_text;
-use crate::{Class, Fault, Value};
+use crate::{Class, Fault, Value, bytearray};
 
 /// The flag of a `str` block that is in the table of names.
 pub const INTERNED: u8 = 1;
@@ -79,9 +79,12 @@ pub(crate) enum Text<'a> {
     Bytes(&'a [u8]),
 }
 
-/// The bytes of a value that has them, for every operation that works on bytes
-/// and not on the kind of a block. RS12 adds `bytearray` and `memoryview` here.
+/// The bytes of a value that has them: a `str`, `bytes` or `bytearray`. Every
+/// operation that works on bytes and not on the kind of a block asks here.
 pub(crate) fn buffer<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Option<&'a [u8]>, Fault> {
+    if bytearray::is(heap, value)? {
+        return bytearray::contents(heap, value).map(Some);
+    }
     Ok(text(heap, value)?.map(|text| match text {
         Text::Str(bytes) | Text::Bytes(bytes) => bytes,
     }))

@@ -13,9 +13,10 @@ use super::{Job, Op, is_str, str_index};
 use crate::heap::{Kind, MAX_WORDS};
 use crate::int::is_int;
 use crate::number_builtins::word;
+use crate::object;
 use crate::ops::{self, Reply};
 use crate::string::{self, Text, buffer};
-use crate::{Context, Error, Fault, Value, list, names};
+use crate::{Context, Error, Fault, Value, bytearray, list, names};
 
 /// A bound, a width or a limit beyond any text of the largest arena, small
 /// enough that the packed form of a bound fits a slot.
@@ -82,6 +83,7 @@ fn check_kind(cx: &mut Context<'_, '_>, own: Value, arg: Value) -> Result<(), Fa
     match string::text(cx.heap, arg)? {
         Some(Text::Str(_)) if str => Ok(()),
         Some(Text::Bytes(_)) if !str => Ok(()),
+        None if !str && bytearray::is(cx.heap, arg)? => Ok(()),
         _ if str => Err(raise_type(cx, arg)?),
         _ => {
             let given = ops::type_name(cx, arg)?;
@@ -342,7 +344,12 @@ pub(crate) fn from_hex(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply
     };
     let mut job = Job::new(Op::Unhex, source, Value::NULL);
     job.v[2] = cx.heap.alloc_bytes_uninit(Kind::Bytes, len / 2)?;
-    job.begin(cx)
+    // The class says what comes out, not the source.
+    job.mutable = argument(args, 0)? == object::BYTEARRAY_TYPE;
+    Ok(match job.run_step(cx)? {
+        Some(value) => Reply::Value(value),
+        None => Reply::Text(job),
+    })
 }
 
 /// The characters of `text`, which `count` and `center` count.

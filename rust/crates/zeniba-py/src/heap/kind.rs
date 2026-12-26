@@ -91,4 +91,7 @@ kinds! {
     Generator = 22 => Layout::Values {
         prefix: crate::vm::GENERATOR_RAW_WORDS as u32,
     },
+    /// Raw word: the length. Value: a `bytes` block with room for the data,
+    /// `NULL` without one. See `bytearray`.
+    ByteArray = 23 => Layout::Values { prefix: crate::bytearray::RAW_WORDS as u32 },
 }
