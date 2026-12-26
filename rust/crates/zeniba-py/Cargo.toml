@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 bytemuck = { workspace = true }
+libm = { workspace = true }

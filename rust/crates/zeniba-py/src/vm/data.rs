@@ -2,12 +2,13 @@
 //! containers, unpacking, iteration and the jumps that test a value.
 
 use super::Vm;
+use super::call::After;
 use super::native::Sent;
 use super::step::Flow;
 use crate::code::Code;
 use crate::heap::{Heap, Kind};
 use crate::opcode::{self, Arg, Instruction};
-use crate::ops::{self, BinaryOp, Item, Reply, UnaryOp, types};
+use crate::ops::{self, BinaryOp, Item, Outcome, Reply, UnaryOp, types};
 use crate::{Error, Fault, Later, Value, dict, list};
 
 /// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
@@ -56,10 +57,17 @@ impl Vm<'_> {
                     return Err(Fault::Corrupt);
                 }
                 let right = self.operand(0)?;
-                let result = ops::binary(&mut self.context(), op, left, right)?;
-                self.drop_operands(1)?;
-                self.set_operand(0, result)?;
-                Ok(Flow::Next)
+                match ops::binary(&mut self.context(), op, left, right)? {
+                    Outcome::Value(result) => {
+                        self.drop_operands(1)?;
+                        self.set_operand(0, result)?;
+                        Ok(Flow::Next)
+                    }
+                    // A frame finishes it and leaves the result here, as a
+                    // call does.
+                    Outcome::Long(job) => self.start_long(&job, 2, After::Next(instruction.len)),
+                    Outcome::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
+                }
             }
             (opcode::POP_JUMP_IF_TRUE, Arg::Jump(target)) => self.pop_jump(target, true),
             (opcode::POP_JUMP_IF_FALSE, Arg::Jump(target)) => self.pop_jump(target, false),
@@ -108,6 +116,7 @@ impl Vm<'_> {
                         self.set_operand(0, value)?;
                         Ok(Flow::Next)
                     }
+                    Reply::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
                     _ => Ok(Flow::Stay),
                 }
             }

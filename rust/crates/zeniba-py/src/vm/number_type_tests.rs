@@ -1,0 +1,500 @@
+//! The types and built-in functions of numbers, in programs.
+
+extern crate std;
+
+use std::string::String;
+use std::vec::Vec;
+
+use super::exception_tests::{output, prints};
+use super::generator_tests::{for_loop, module};
+use super::stepped_tests::show;
+use super::testing::{Asm, Image, Room, run, run_with};
+use super::*;
+use crate::BinaryOp;
+use crate::heap::Kind;
+use crate::opcode::*;
+
+/// `name(args)`, where `args` pushes `count` of them.
+fn function(image: &mut Image, code: Asm, name: &str, count: u32, args: &[Operand]) -> Asm {
+    let name = image.name(name);
+    let mut code = code.with(LOAD_NAME, name);
+    for &arg in args {
+        code = load(image, code, arg);
+    }
+    code.with(CALL_FUNCTION, count)
+}
+
+#[derive(Clone, Copy)]
+enum Operand {
+    Int(i32),
+    /// `1 << n`.
+    Power(i32),
+    /// `a / b`, which is a float.
+    Ratio(i32, i32),
+    Text(&'static str),
+    None,
+}
+
+fn load(image: &mut Image, code: Asm, arg: Operand) -> Asm {
+    match arg {
+        Operand::Int(n) => code.int(n),
+        Operand::Power(n) => code.small(1).int(n).binary(BinaryOp::Lshift),
+        Operand::Ratio(a, b) => code.int(a).int(b).binary(BinaryOp::TrueDivide),
+        Operand::Text(text) => {
+            let name = image.name(text);
+            code.with(LOAD_CONST_STRING, name)
+        }
+        Operand::None => code.op(LOAD_CONST_NONE),
+    }
+}
+
+/// Prints each `name(args)` and expects its line.
+fn check(cases: &[(&str, &[Operand], &str)]) {
+    let mut image = Image::new();
+    let print = image.name("print");
+    let mut code = Asm::default();
+    let mut expected = String::new();
+    for &(name, args, line) in cases {
+        let count = args.len() as u32;
+        code = show(code, print, |code| {
+            function(&mut image, code, name, count, args)
+        });
+        expected.push_str(line);
+        expected.push('\n');
+    }
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, &expected);
+}
+
+#[test]
+fn the_types_make_numbers() {
+    use Operand::{Int, Power, Ratio, Text};
+    check(&[
+        ("int", &[], "0"),
+        ("int", &[Ratio(-7, 2)], "-3"),
+        ("int", &[Text(" 42 ")], "42"),
+        ("int", &[Text("ff"), Int(16)], "255"),
+        ("int", &[Text("0x10"), Int(0)], "16"),
+        (
+            "int",
+            &[Text("12345678901234567890")],
+            "12345678901234567890",
+        ),
+        ("int", &[Power(40)], "1099511627776"),
+        ("float", &[], "0.0"),
+        ("float", &[Int(3)], "3.0"),
+        ("float", &[Text("2.5")], "2.5"),
+        ("float", &[Power(31)], "2147483600.0"),
+        ("bool", &[], "False"),
+        ("bool", &[Power(40)], "True"),
+        ("bool", &[Ratio(0, 1)], "False"),
+    ]);
+}
+
+#[test]
+fn numbers_are_written() {
+    use Operand::{Int, None, Power, Ratio, Text};
+    check(&[
+        ("str", &[], ""),
+        ("str", &[Text("a")], "a"),
+        ("str", &[Int(-5)], "-5"),
+        ("str", &[Power(70)], "1180591620717411303424"),
+        ("repr", &[Ratio(1, 2)], "0.5"),
+        ("repr", &[None], "None"),
+        ("hex", &[Int(-255)], "-0xff"),
+        ("hex", &[Power(72)], "0x1000000000000000000"),
+        ("oct", &[Int(8)], "0o10"),
+        ("bin", &[Int(5)], "0b101"),
+    ]);
+}
+
+#[test]
+fn the_functions_of_numbers() {
+    use Operand::{Int, None, Power, Ratio};
+    check(&[
+        ("abs", &[Int(-3)], "3"),
+        ("abs", &[Ratio(-1, 2)], "0.5"),
+        ("pow", &[Int(3), Int(4)], "81"),
+        ("pow", &[Int(3), Int(4), None], "81"),
+        ("pow", &[Int(3), Int(4), Int(5)], "1"),
+        ("pow", &[Int(2), Int(100), Int(1_000_000)], "205376"),
+        ("hash", &[Int(7)], "7"),
+        ("round", &[Ratio(5, 2)], "2"),
+        ("round", &[Int(25), Int(-1)], "20"),
+        ("round", &[Int(35), Int(-1)], "40"),
+        ("round", &[Int(-26), Int(-1)], "-30"),
+        ("round", &[Power(40), Int(-3)], "1099511628000"),
+        ("round", &[Int(5), Int(2)], "5"),
+    ]);
+}
+
+/// ```python
+/// r = int.from_bytes(n.to_bytes(8, "little"), "little") for n = 2**40 + 5
+/// ```
+#[test]
+fn an_integer_goes_to_bytes_and_back() {
+    let mut image = Image::new();
+    let [int, from, to, r] = ["int", "from_bytes", "to_bytes", "r"].map(|name| image.name(name));
+    let [little, length, order] = ["little", "length", "byteorder"].map(|name| image.name(name));
+    let code = Asm::default().with(LOAD_NAME, int).with(LOAD_METHOD, from);
+    let code = code.small(1).small(40).binary(BinaryOp::Lshift).small(5);
+    let code = code
+        .binary(BinaryOp::Add)
+        .with(LOAD_METHOD, to)
+        .with(LOAD_CONST_STRING, length)
+        .small(8)
+        .with(LOAD_CONST_STRING, order)
+        .with(LOAD_CONST_STRING, little)
+        // Two keyword pairs.
+        .with(CALL_METHOD, 2 << 8)
+        .with(LOAD_CONST_STRING, little)
+        .with(CALL_METHOD, 2)
+        .with(STORE_NAME, r)
+        .end();
+    let image = image.build(Image::module(16, code));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        let globals = vm.globals;
+        let r = vm.global(globals, "r").unwrap();
+        assert_eq!(crate::int::to_i64(&vm.heap, r), Ok(Some((1 << 40) + 5)));
+    });
+}
+
+/// `print(1, 3 ** 700, 2)`, where the power has more digits than `print`
+/// writes at once.
+#[test]
+fn print_writes_a_long_integer_in_steps() {
+    let mut image = Image::new();
+    let [print, r] = ["print", "r"].map(|name| image.name(name));
+    let code = Asm::default()
+        .small(3)
+        .int(700)
+        .binary(BinaryOp::Power)
+        .with(STORE_NAME, r)
+        .with(LOAD_NAME, print)
+        .small(1)
+        .with(LOAD_NAME, r)
+        .small(2)
+        .with(CALL_FUNCTION, 3)
+        .op(POP_TOP)
+        .end();
+    let image = image.build(Image::module(8, code));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            let text: Vec<u8> = output(vm);
+            // 3^700 has 334 digits, starts with 9 and ends with 1.
+            assert_eq!(text.len(), 2 + 334 + 2 + 1);
+            assert!(text.starts_with(b"1 9"));
+            assert!(text.ends_with(b"1 2\n"));
+        });
+    }
+}
+
+/// Each of these ends the program with its error.
+#[test]
+fn the_functions_refuse_what_micropython_refuses() {
+    use Operand::{Int, None, Power, Ratio, Text};
+    let cases: [(&str, &[Operand], Error); 10] = [
+        (
+            "int",
+            &[None],
+            Error::CannotConvertInt(crate::names::NONE_TYPE),
+        ),
+        ("int", &[Text("x")], Error::IntSyntax(10)),
+        ("int", &[Text("1"), Int(1)], Error::IntBase),
+        (
+            "float",
+            &[None],
+            Error::CannotConvertFloat(crate::names::NONE_TYPE),
+        ),
+        ("float", &[Text("x")], Error::FloatSyntax),
+        ("pow", &[Ratio(1, 2), Int(2), Int(3)], Error::PowIntegers),
+        ("pow", &[Int(1), Int(2), Int(0)], Error::ZeroModulus),
+        ("bin", &[None], Error::NotBinary(crate::names::NONE_TYPE)),
+        ("round", &[Int(1), Power(40)], Error::IntOverflow),
+        // The value is converted before the digits.
+        (
+            "round",
+            &[Text("a"), Text("b")],
+            Error::CannotConvertFloat(crate::names::STR),
+        ),
+    ];
+    for (name, args, expected) in cases {
+        let mut image = Image::new();
+        let count = args.len() as u32;
+        let code = function(&mut image, Asm::default(), name, count, args);
+        let image = image.build(Image::module(8, code.op(POP_TOP).end()));
+        run(Room::default(), &image, |vm, status| {
+            assert_eq!(status, Status::Failed, "{name}");
+            assert_eq!(vm.error(), Some(expected), "{name}");
+        });
+    }
+}
+
+/// ```python
+/// print(divmod(-7, 2)[0])
+/// print(divmod(-7, 2)[1])
+/// ```
+#[test]
+fn divmod_gives_a_tuple() {
+    let mut image = Image::new();
+    let print = image.name("print");
+    let mut code = Asm::default();
+    for at in 0..2 {
+        code = show(code, print, |code| {
+            let args = [Operand::Int(-7), Operand::Int(2)];
+            function(&mut image, code, "divmod", 2, &args)
+                .small(at)
+                .op(LOAD_SUBSCR)
+        });
+    }
+    let image = image.build(Image::module(8, code.end()));
+    prints(16 * 1024, &image, "-4\n1\n");
+}
+
+/// `divmod` and `pow` of large numbers, whose jobs a native frame starts, ten
+/// times in an arena that the garbage fills, so that also the tuple of a
+/// finished job can be made after a collection.
+///
+/// ```python
+/// a = pow(3, 3000)
+/// b = 3 ** 1500
+/// for x in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9):
+///     print(divmod(a, b)[0] == b)
+/// ```
+#[test]
+fn a_job_of_a_native_frame_gives_its_result_to_it() {
+    let mut image = Image::new();
+    let [a, b, x, print] = ["a", "b", "x", "print"].map(|name| image.name(name));
+    let args = [Operand::Int(3), Operand::Int(3000)];
+    let code = function(&mut image, Asm::default(), "pow", 2, &args).with(STORE_NAME, a);
+    let code = code.small(3).int(1500).binary(BinaryOp::Power);
+    let divmod = image.name("divmod");
+    let code = for_loop(
+        0,
+        code.with(STORE_NAME, b),
+        |code| {
+            (0..10)
+                .fold(code, |code, n| code.small(n))
+                .with(BUILD_TUPLE, 10)
+        },
+        x,
+        |code| {
+            show(code, print, |code| {
+                code.with(LOAD_NAME, divmod)
+                    .with(LOAD_NAME, a)
+                    .with(LOAD_NAME, b)
+                    .with(CALL_FUNCTION, 2)
+                    .small(0)
+                    .op(LOAD_SUBSCR)
+                    .with(LOAD_NAME, b)
+                    .binary(BinaryOp::Equal)
+            })
+        },
+    );
+    let image = image.build(module(0, std::vec![], code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 3 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            let expected = "True\n".repeat(10);
+            assert_eq!(output(vm), expected.as_bytes());
+            assert!(vm.heap.stats().collections > 0);
+        });
+    }
+}
+
+/// The text of a large number back to a number, so that `int` parses in a
+/// frame: `print(int(str(3 ** 3000)) == 3 ** 3000)`.
+#[test]
+fn a_long_text_is_parsed_in_a_frame() {
+    let mut image = Image::new();
+    let [int, str, x, print] = ["int", "str", "x", "print"].map(|name| image.name(name));
+    let code = Asm::default()
+        .small(3)
+        .int(3000)
+        .binary(BinaryOp::Power)
+        .with(STORE_NAME, x);
+    let code = show(code, print, |code| {
+        code.with(LOAD_NAME, int)
+            .with(LOAD_NAME, str)
+            .with(LOAD_NAME, x)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+            .with(LOAD_NAME, x)
+            .binary(BinaryOp::Equal)
+    });
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, "True\n");
+}
+
+/// A large integer among the arguments of an exception is written, and one
+/// that is too long for that is `...`. 2^70 is 1180591620717411303424.
+#[test]
+fn a_large_integer_in_an_exception_is_written() {
+    use Operand::Power;
+    let cases: [(&[Operand], &str); 3] = [
+        (&[Power(70)], "1180591620717411303424\n"),
+        (&[Power(2000)], "...\n"),
+        (&[Power(70), Power(2000)], "(1180591620717411303424, ...)\n"),
+    ];
+    for (args, expected) in cases {
+        let mut image = Image::new();
+        let print = image.name("print");
+        let count = args.len() as u32;
+        let code = show(Asm::default(), print, |code| {
+            function(&mut image, code, "ValueError", count, args)
+        });
+        let image = image.build(Image::module(8, code.end()));
+        prints(16 * 1024, &image, expected);
+    }
+}
+
+/// A long `print` and a `str` job, again and again in an arena that the
+/// garbage fills: a repeat after a collection writes nothing twice.
+///
+/// ```python
+/// a = 3 ** 700
+/// for x in (0, 1, ..., 19):
+///     print(a)
+///     print(str(a))
+/// ```
+#[test]
+fn a_long_print_after_a_collection_writes_once() {
+    let mut image = Image::new();
+    let [a, x, print, str] = ["a", "x", "print", "str"].map(|name| image.name(name));
+    let code = Asm::default()
+        .small(3)
+        .int(700)
+        .binary(BinaryOp::Power)
+        .with(STORE_NAME, a);
+    let code = for_loop(
+        0,
+        code,
+        |code| {
+            (0..20)
+                .fold(code, |code, n| code.small(n))
+                .with(BUILD_TUPLE, 20)
+        },
+        x,
+        |code| {
+            let code = show(code, print, |code| code.with(LOAD_NAME, a));
+            show(code, print, |code| {
+                code.with(LOAD_NAME, str)
+                    .with(LOAD_NAME, a)
+                    .with(CALL_FUNCTION, 1)
+            })
+        },
+    );
+    let image = image.build(module(0, std::vec![], code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 2 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            let text = output(vm);
+            // 40 lines of 334 digits, all the same.
+            assert_eq!(text.len(), 40 * 335);
+            let first = text.get(..335).unwrap();
+            assert!(text.chunks(335).all(|line| line == first));
+            assert!(vm.heap.stats().collections > 0);
+        });
+    }
+}
+
+/// Loads the module, then puts `len` bytes of `'1'` in the global `s`.
+fn with_global(vm: &mut Vm<'_>, kind: Kind, len: usize) {
+    for _ in 0..1000 {
+        if vm.depth == 1 {
+            break;
+        }
+        vm.run(1);
+    }
+    let text = vm.heap.alloc_bytes_uninit(kind, len).unwrap();
+    vm.heap.bytes_mut(text).unwrap().fill(b'1');
+    let name = vm.names.intern(&mut vm.heap, b"s").unwrap().unwrap();
+    crate::dict::set(&mut vm.heap, vm.globals, name, text).unwrap();
+}
+
+/// `int(s)` of a text that is too long for the cap, and `int.from_bytes(s)` of
+/// too many bytes.
+#[test]
+fn too_long_a_text_or_bytes_is_refused_before_it_is_read() {
+    // A base 10 digit counts as 3 bits.
+    let longest = crate::int::MAX_DIGITS * 32 / 3 + 64;
+    let mut image = Image::new();
+    let [int, s] = ["int", "s"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, int)
+        .with(LOAD_NAME, s)
+        .with(CALL_FUNCTION, 1);
+    let parse = image.build(Image::module(8, code.op(POP_TOP).end()));
+    let from = image.name("from_bytes");
+    let code = Asm::default()
+        .with(LOAD_NAME, int)
+        .with(LOAD_METHOD, from)
+        .with(LOAD_NAME, s)
+        .with(CALL_METHOD, 1);
+    let bytes = image.build(Image::module(8, code.op(POP_TOP).end()));
+    let cases = [
+        (parse, Kind::Str, longest + 1),
+        (bytes, Kind::Bytes, crate::int::MAX_DIGITS * 4 + 1),
+    ];
+    for (image, kind, len) in cases {
+        let room = Room {
+            arena: 64 * 1024,
+            ..Room::default()
+        };
+        let prepare = |vm: &mut Vm<'_>| with_global(vm, kind, len);
+        run_with(room, &image, prepare, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            assert_eq!(vm.error(), Some(Error::IntTooLarge));
+        });
+    }
+}
+
+/// The arguments that `int.to_bytes` refuses.
+#[test]
+fn to_bytes_refuses_wrong_arguments() {
+    // The positional arguments and the keyword pairs.
+    type Case = (&'static [i32], &'static [(&'static str, i32)], Error);
+    let cases: [Case; 6] = [
+        (&[], &[], Error::ArgumentsMissing(1)),
+        (&[5, 1, 1, 1], &[], Error::ExtraPositional),
+        (&[5], &[("size", 1)], Error::ExtraKeywords),
+        (&[5, 1], &[("length", 1)], Error::ExtraKeywords),
+        (&[5, -1], &[], Error::Raised(crate::object::VALUE_ERROR)),
+        (&[5, 32_769], &[], Error::IntTooLarge),
+    ];
+    for (args, keywords, expected) in cases {
+        let mut image = Image::new();
+        let [int, to] = ["int", "to_bytes"].map(|name| image.name(name));
+        let mut code = Asm::default().with(LOAD_NAME, int).with(LOAD_METHOD, to);
+        for &arg in args {
+            code = code.int(arg);
+        }
+        for &(name, value) in keywords {
+            let name = image.name(name);
+            code = code.with(LOAD_CONST_STRING, name).int(value);
+        }
+        let count = args.len() as u32 | (keywords.len() as u32) << 8;
+        let code = code.with(CALL_METHOD, count).op(POP_TOP).end();
+        let image = image.build(Image::module(16, code));
+        run(Room::default(), &image, |vm, status| {
+            assert_eq!(status, Status::Failed, "{args:?} {keywords:?}");
+            assert_eq!(vm.error(), Some(expected), "{args:?} {keywords:?}");
+        });
+    }
+}

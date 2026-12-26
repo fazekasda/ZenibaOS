@@ -22,6 +22,8 @@ pub type BacklightPin = peripherals::PIN_26;
 pub type BacklightSlice = peripherals::PWM_SLICE5;
 pub type LcdCsPin = peripherals::PIN_27;
 pub type LcdDcPin = peripherals::PIN_28;
+/// Tearing signal of the panel.
+pub type LcdTePin = peripherals::PIN_21;
 /// Write strobe.
 pub type LcdWrPin = peripherals::PIN_30;
 /// Read strobe, held high.
@@ -89,7 +91,8 @@ pub const USB_PID: u16 = 0x000a;
 pub const POWER_SETTLE_MS: u64 = 50;
 
 /// PIO clock limit of the panel writes, the cap of the vendor driver. Two PIO
-/// cycles send one byte.
+/// cycles send one byte. At 250 MHz that is 48 ns a byte, under the 66 ns that the
+/// data sheet gives as the shortest write cycle, see DESIGN.md.
 pub const LCD_PIO_MAX_HZ: u32 = 44_000_000;
 
 /// The lowest backlight level of the vendor driver. Below about 11% duty some

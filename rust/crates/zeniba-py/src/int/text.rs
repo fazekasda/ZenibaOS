@@ -13,7 +13,8 @@
 
 use super::convert::text;
 use super::{
-    CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits, trimmed, write,
+    Budget, CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits,
+    trimmed, write,
 };
 use crate::heap::{Heap, Kind};
 use crate::string::alloc_text;
@@ -239,12 +240,12 @@ impl Parse {
         Ok((piece, count))
     }
 
-    /// Reads about `budget` bytes and digits, at least a piece, takes what it
-    /// did off `budget`, and returns the number once it is there.
+    /// Reads about `budget` bytes and digits, at least a piece, adds what it
+    /// did to `budget`, and returns the number once it is there.
     pub fn step(
         &mut self,
         heap: &mut Heap<'_>,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<Option<Value>, Failure> {
         while self.part != Part::Done {
             let (piece, count) = self.piece(heap)?;
@@ -253,8 +254,8 @@ impl Parse {
             if self.part == Part::Done {
                 self.block = finish(heap, self.block, self.len, self.has(NEG))?;
             }
-            *budget = budget.saturating_sub(work);
-            if *budget == 0 && self.part != Part::Done {
+            budget.spend(work);
+            if budget.is_spent() && self.part != Part::Done {
                 return Ok(None);
             }
         }
@@ -509,12 +510,12 @@ pub struct ToStr {
 }
 
 impl ToStr {
-    /// Writes about `budget` digits, at least a few, takes what it did off
+    /// Writes about `budget` digits, at least a few, adds what it did to
     /// `budget`, and returns the `str` once it is complete.
     pub fn step(
         &mut self,
         heap: &mut Heap<'_>,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<Option<Value>, Fault> {
         loop {
             let work = match self.way {
@@ -522,8 +523,8 @@ impl ToStr {
                 Way::Divide => self.divide(heap)?,
                 Way::Done => return Ok(Some(self.out)),
             };
-            *budget = budget.saturating_sub(work);
-            if *budget == 0 && self.way != Way::Done {
+            budget.spend(work);
+            if budget.is_spent() && self.way != Way::Done {
                 return Ok(None);
             }
         }
@@ -725,4 +726,64 @@ fn short_text(heap: &mut Heap<'_>, n: &Num, style: Style) -> Result<Value, Fault
     }
     let len = style.assemble(out, count, n.neg)?;
     alloc_text(heap, Kind::Str, out.get(..len).ok_or(Fault::Corrupt)?)
+}
+
+/// The digits of the longest integer that [`short_decimal`] writes.
+pub(crate) const PRINT_DIGITS: usize = 32;
+/// Room for its text: at most 309 digits, written 9 at a time, and a `-`.
+pub(crate) const PRINT_TEXT: usize = 320;
+
+/// Whether a value is an integer that is too long for [`short_decimal`].
+pub(crate) fn is_long(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference()
+        && heap.kind(value)? == Kind::BigInt
+        && heap.payload(value)?.len() > PRINT_DIGITS)
+}
+
+/// The decimal text of an integer of at most [`PRINT_DIGITS`], in `buffer`,
+/// without memory of the arena: for `print` and the report of an exception,
+/// which allocate nothing. `None` for a longer one.
+pub(crate) fn short_decimal<'a>(
+    heap: &Heap<'_>,
+    value: Value,
+    buffer: &'a mut [u8; PRINT_TEXT],
+) -> Result<Option<&'a [u8]>, Fault> {
+    let n = Num::of(heap, value)?;
+    let mut digits = [0; PRINT_DIGITS];
+    let Some(digits) = digits.get_mut(..n.len) else {
+        return Ok(None);
+    };
+    for (at, digit) in digits.iter_mut().enumerate() {
+        *digit = n.digit(heap, at)?;
+    }
+    let mut len = digits.len();
+    let mut start = PRINT_TEXT;
+    loop {
+        let mut rest = 0;
+        for digit in digits.iter_mut().take(len).rev() {
+            let part = (rest << 32) | u64::from(*digit);
+            *digit = (part / GROUP_OF_NINE) as u32;
+            rest = part % GROUP_OF_NINE;
+        }
+        while len > 0 && digits.get(len - 1) == Some(&0) {
+            len -= 1;
+        }
+        // Each group but the highest has its zeros.
+        for _ in 0..9 {
+            start = start.checked_sub(1).ok_or(Fault::Corrupt)?;
+            *buffer.get_mut(start).ok_or(Fault::Corrupt)? = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if len == 0 && rest == 0 {
+                break;
+            }
+        }
+        if len == 0 {
+            break;
+        }
+    }
+    if n.neg {
+        start = start.checked_sub(1).ok_or(Fault::Corrupt)?;
+        *buffer.get_mut(start).ok_or(Fault::Corrupt)? = b'-';
+    }
+    Ok(buffer.get(start..))
 }

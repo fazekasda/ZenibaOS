@@ -1,14 +1,13 @@
-//! What a program gets for a large integer before RS12d connects the
-//! operators: equality and truth, and else an error that Python can catch.
+//! A large integer in the functions of `ops`, without a program: comparisons,
+//! simple operators, what is not an index, and its attributes and `print`.
 
 extern crate std;
 
 use core::any::Any;
 
 use super::*;
-use crate::dict::new_dict;
 use crate::heap::Heap;
-use crate::int::from_i64;
+use crate::int::{from_i64, to_i64};
 use crate::list::new_list;
 use crate::names::Names;
 use crate::string::new_str;
@@ -51,8 +50,6 @@ fn raised<T: core::fmt::Debug>(cx: &mut Context<'_, '_>, result: Result<T, Fault
     cx.error.take().unwrap()
 }
 
-const LATER: Error = Error::NotImplemented(Later::Rs12);
-
 #[test]
 fn large_integers_in_two_blocks_compare_by_their_numbers() {
     with(|cx, x, twin| {
@@ -71,8 +68,8 @@ fn large_integers_in_two_blocks_compare_by_their_numbers() {
             (Value::FALSE, x, false),
             (x, Value::NONE, false),
         ] {
-            assert_eq!(binary(cx, BinaryOp::Equal, a, b), Ok(Value::bool(same)));
-            assert_eq!(binary(cx, BinaryOp::NotEqual, a, b), Ok(Value::bool(!same)));
+            assert_eq!(value(cx, BinaryOp::Equal, a, b), Value::bool(same));
+            assert_eq!(value(cx, BinaryOp::NotEqual, a, b), Value::bool(!same));
         }
     });
 }
@@ -86,36 +83,60 @@ fn a_large_integer_is_an_int_that_is_true() {
     });
 }
 
+/// The value of an operator that needs no frame.
+fn value(cx: &mut Context<'_, '_>, op: BinaryOp, a: Value, b: Value) -> Value {
+    match binary(cx, op, a, b) {
+        Ok(Outcome::Value(value)) => value,
+        other => panic!("{op:?}: {other:?}"),
+    }
+}
+
+/// The sum, the difference and the comparisons of 10000000000 with itself and
+/// with 1, by hand.
 #[test]
-fn operators_on_a_large_integer_are_not_made_yet() {
+fn operators_on_a_large_integer_give_numbers() {
     with(|cx, x, twin| {
         let one = Value::int(1).unwrap();
-        for op in [UnaryOp::Positive, UnaryOp::Negative, UnaryOp::Invert] {
-            let result = unary(cx, op, x);
-            assert_eq!(raised(cx, result), LATER, "{op:?}");
-        }
-        let text = new_str(cx.heap, b"a").unwrap().unwrap();
-        for op in [
-            BinaryOp::Add,
-            BinaryOp::InplaceAdd,
-            BinaryOp::Multiply,
-            BinaryOp::Less,
+        for (op, a, b, expected) in [
+            (BinaryOp::Add, x, twin, 20_000_000_000),
+            (BinaryOp::InplaceAdd, x, one, 10_000_000_001),
+            (BinaryOp::Add, one, x, 10_000_000_001),
+            (BinaryOp::Subtract, one, x, -9_999_999_999),
+            (BinaryOp::Add, x, Value::TRUE, 10_000_000_001),
+            (BinaryOp::Multiply, x, one, 10_000_000_000),
         ] {
-            for (a, b) in [
-                (x, twin),
-                (x, one),
-                (one, x),
-                (x, Value::TRUE),
-                (Value::TRUE, x),
-            ] {
-                let result = binary(cx, op, a, b);
-                assert_eq!(raised(cx, result), LATER, "{op:?}");
-            }
+            let result = value(cx, op, a, b);
+            assert_eq!(to_i64(cx.heap, result), Ok(Some(expected)), "{op:?}");
         }
-        for (a, b) in [(text, x), (x, text)] {
+        for (op, a, b, expected) in [
+            (BinaryOp::Less, x, twin, false),
+            (BinaryOp::LessEqual, x, twin, true),
+            (BinaryOp::More, x, one, true),
+            (BinaryOp::Less, x, one, false),
+        ] {
+            assert_eq!(value(cx, op, a, b), Value::bool(expected), "{op:?}");
+        }
+        let negated = unary(cx, UnaryOp::Negative, x).unwrap();
+        assert_eq!(to_i64(cx.heap, negated), Ok(Some(-10_000_000_000)));
+        let inverted = unary(cx, UnaryOp::Invert, x).unwrap();
+        assert_eq!(to_i64(cx.heap, inverted), Ok(Some(-10_000_000_001)));
+        assert_eq!(unary(cx, UnaryOp::Positive, x), Ok(x));
+    });
+}
+
+#[test]
+fn a_large_count_or_index_does_not_fit() {
+    with(|cx, x, _| {
+        let one = Value::int(1).unwrap();
+        let list = new_list(cx.heap, &[one]).unwrap();
+        let text = new_str(cx.heap, b"a").unwrap().unwrap();
+        for (a, b) in [(text, x), (x, text), (list, x), (x, list)] {
             let result = binary(cx, BinaryOp::Multiply, a, b);
-            assert_eq!(raised(cx, result), LATER);
+            assert_eq!(raised(cx, result), Error::IntOverflow);
         }
+        // `[1][x]`.
+        let result = item(cx, list, x, Item::Load);
+        assert_eq!(raised(cx, result), Error::IntOverflow);
     });
 }
 
@@ -124,7 +145,6 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
     with(|cx, x, _| {
         let one = Value::int(1).unwrap();
         let list = new_list(cx.heap, &[one]).unwrap();
-        let dict = new_dict(cx.heap).unwrap();
 
         // `x in [1]`.
         let result = binary(cx, BinaryOp::In, x, list);
@@ -132,9 +152,6 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
         // `1 in x`.
         let result = binary(cx, BinaryOp::In, one, x);
         assert_eq!(raised(cx, result), Error::NotIterable(crate::names::INT));
-        // `x in {}`.
-        let result = binary(cx, BinaryOp::In, x, dict);
-        assert_eq!(raised(cx, result), LATER);
         // `[1] + x`.
         let result = binary(cx, BinaryOp::Add, list, x);
         assert_eq!(
@@ -145,12 +162,6 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
                 right: crate::names::INT,
             }
         );
-        // `[1] * x`.
-        let result = binary(cx, BinaryOp::Multiply, list, x);
-        assert_eq!(raised(cx, result), Error::NotImplemented(Later::Rs13));
-        // `[1][x]`.
-        let result = item(cx, list, x, Item::Load);
-        assert_eq!(raised(cx, result), LATER);
         // `x[1]`.
         let result = item(cx, x, one, Item::Load);
         assert_eq!(
@@ -167,10 +178,9 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
                 ..
             }
         ));
-        // `x.real`.
-        let name = cx.names.intern(cx.heap, b"real").unwrap().unwrap();
-        let result = attribute(cx, x, name);
-        assert_eq!(raised(cx, result), LATER);
+        // `x.to_bytes`.
+        let found = attribute(cx, x, crate::names::TO_BYTES);
+        assert_eq!(found, Ok((object::INT_TO_BYTES, x)));
         // `x()`.
         let result = callee(cx, x).map(|_| ());
         assert_eq!(raised(cx, result), Error::NotCallable(crate::names::INT));
@@ -182,7 +192,39 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
         assert_eq!(raised(cx, result), Error::NoLen(crate::names::INT));
         // `print(x)`.
         let slot = type_of(cx, x).unwrap().print.unwrap();
-        let result = slot(cx, x);
-        assert_eq!(raised(cx, result), LATER);
+        assert_eq!(slot(cx, x), Ok(()));
+    });
+}
+
+/// An `int` in a block that fits a machine word is no overflow. The values are
+/// at 2^30, below -2^30, at 2^31 and at -2^31.
+#[test]
+fn an_index_or_count_overflows_beyond_a_machine_word_only() {
+    with(|cx, _, _| {
+        let one = Value::int(1).unwrap();
+        let list = new_list(cx.heap, &[one]).unwrap();
+        for (n, fits) in [
+            (1_i64 << 30, true),
+            (-(1 << 30) - 1, true),
+            ((1 << 31) - 1, true),
+            (1 << 31, false),
+            (-(1 << 31), false),
+        ] {
+            let big = from_i64(cx.heap, n).unwrap();
+            for action in [Item::Load, Item::Store(one), Item::Delete] {
+                let expected = match fits {
+                    true => Error::IndexRange(crate::names::LIST),
+                    false => Error::IntOverflow,
+                };
+                let result = item(cx, list, big, action);
+                assert_eq!(raised(cx, result), expected, "{n}");
+            }
+            let expected = match fits {
+                true => Error::NotImplemented(Later::Rs13),
+                false => Error::IntOverflow,
+            };
+            let result = binary(cx, BinaryOp::Multiply, list, big);
+            assert_eq!(raised(cx, result), expected, "{n}");
+        }
     });
 }

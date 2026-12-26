@@ -12,7 +12,7 @@ use embassy_rp::binary_info::{self, EntryAddr};
 use embassy_time::{Instant, Timer};
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
-use zeniba_board::panel::{self, Panel};
+use zeniba_board::panel::{self, Panel, Picture};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{clock, core1, fault, flash, log, psram};
 use zeniba_store::private::{Memory, Private};
@@ -32,10 +32,10 @@ const PLANT_AFTER_MS: u64 = 5_000;
 /// How often each party beats: far inside its limit, see [`watchdog`].
 const BEAT_MS: u64 = 250;
 
-/// Rows drawn at a time.
-const STRIP_ROWS: usize = 40;
-static STRIP: ConstStaticCell<[u16; panel::WIDTH * STRIP_ROWS]> =
-    ConstStaticCell::new([0; panel::WIDTH * STRIP_ROWS]);
+/// The test picture's frame, where the app's frame will be later. The low
+/// resolution uses its first quarter.
+static FRAME: ConstStaticCell<panel::High> =
+    ConstStaticCell::new([[0; panel::WIDTH]; panel::HEIGHT]);
 /// What littlefs keeps between two calls on the private volume.
 static PRIVATE_MEMORY: ConstStaticCell<Memory> = ConstStaticCell::new(Memory::new());
 /// The sector and the name list of the public volume.
@@ -112,6 +112,7 @@ async fn main(spawner: Spawner) {
         power: p.PIN_41,
         backlight_slice: p.PWM_SLICE5,
         backlight: p.PIN_26,
+        te: p.PIN_21,
         cs: p.PIN_27,
         dc: p.PIN_28,
         wr: p.PIN_30,
@@ -127,9 +128,7 @@ async fn main(spawner: Spawner) {
     })
     .await;
     panel.set_backlight(230);
-    if draw(&mut panel, STRIP.take()).await.is_err() {
-        log!("panel: a strip does not fit");
-    }
+    draw(&mut panel, FRAME.take()).await;
 
     // Mounts it, and formats it if the partition is blank. Later tasks use the
     // volume: preferences (RS81) and apps (RS82).
@@ -158,30 +157,48 @@ async fn main(spawner: Spawner) {
     }
 }
 
+/// Sends the test picture in the high resolution, then in the low one.
+async fn draw(panel: &mut Panel, frame: &mut panel::High) {
+    paint(frame);
+    panel.send(&Picture::high(frame)).await;
+    log_panel(panel);
+    // The same picture, in the start of the same memory.
+    let (rows, _) = frame
+        .as_flattened_mut()
+        .as_chunks_mut::<{ panel::LOW_WIDTH }>();
+    if let Some(low) = rows.first_chunk_mut::<{ panel::LOW_HEIGHT }>() {
+        paint(low);
+        panel.send(&Picture::low(low)).await;
+        log_panel(panel);
+    }
+}
+
 /// One plain colour above, eight colour bars below.
-async fn draw(panel: &mut Panel, strip: &mut [u16]) -> Result<(), panel::BadArea> {
+fn paint<const W: usize>(rows: &mut [[u16; W]]) {
     const PLAIN: u16 = 0x001f;
     const BARS: [u16; 8] = [
         0xffff, 0xffe0, 0x07ff, 0x07e0, 0xf81f, 0xf800, 0x001f, 0x0000,
     ];
-    for y in (0..panel::HEIGHT).step_by(STRIP_ROWS) {
-        if y < panel::HEIGHT / 2 {
-            strip.fill(PLAIN);
+    let half = rows.len() / 2;
+    for (y, row) in rows.iter_mut().enumerate() {
+        if y < half {
+            row.fill(PLAIN);
         } else {
-            for row in strip.as_chunks_mut::<{ panel::WIDTH }>().0 {
-                for (bar, colour) in row
-                    .as_chunks_mut::<{ panel::WIDTH / BARS.len() }>()
-                    .0
-                    .iter_mut()
-                    .zip(BARS)
-                {
-                    bar.fill(colour);
-                }
+            for (bar, colour) in row.chunks_mut(W / BARS.len()).zip(BARS) {
+                bar.fill(colour);
             }
         }
-        panel.write_rows(y, strip).await?;
     }
-    Ok(())
+}
+
+fn log_panel(panel: &Panel) {
+    let stats = panel.stats();
+    log!(
+        "panel: {} us, tearing signal {} seen {} missed",
+        stats.last_us,
+        stats.te_waits,
+        stats.te_timeouts,
+    );
 }
 
 /// Core 1's sign of life: it runs as long as the thread executor there does.
@@ -208,20 +225,38 @@ async fn core1_task(memory: Option<&'static mut [u8]>) {
 /// Writes a different word to every place, then counts those that read back
 /// wrong.
 ///
+/// Both go through the uncached alias, so that every word comes back from the
+/// chip and none from the XIP cache.
+///
 /// The later hardware gate also asks that such a pattern survives 1,000 flash
 /// writes. The write part is left out: docs/storage.md lists no flash that is
 /// free for it. The reserved tail is never written, and the volumes hold data.
 fn pattern(memory: &mut [u8]) -> usize {
-    let word = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9).to_le_bytes();
-    for (i, place) in memory.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *place = word(i);
+    /// From a cached XIP address to its uncached alias (RP2350 data sheet).
+    const UNCACHED: usize = 0x0400_0000;
+    /// Words between two beats: a quarter of a megabyte.
+    const BEAT_WORDS: usize = 64 * 1024;
+    let word = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9);
+    let words = memory.len() / 4;
+    let base = (memory.as_mut_ptr() as usize + UNCACHED) as *mut u32;
+    let beat = |i: usize| {
+        if i.is_multiple_of(BEAT_WORDS) {
+            watchdog::beat(Party::Core1);
+        }
+    };
+    for i in 0..words {
+        beat(i);
+        // SAFETY: a word inside the PSRAM, which starts at a multiple of 4 and
+        // which only this function holds, through its other address.
+        unsafe { base.wrapping_add(i).write_volatile(word(i)) };
     }
-    memory
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-        .filter(|&(i, place)| *place != word(i))
+    cortex_m::asm::dsb();
+    (0..words)
+        .filter(|&i| {
+            beat(i);
+            // SAFETY: as above.
+            unsafe { base.wrapping_add(i).read_volatile() != word(i) }
+        })
         .count()
 }
 

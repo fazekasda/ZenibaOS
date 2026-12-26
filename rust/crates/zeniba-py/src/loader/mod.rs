@@ -19,7 +19,7 @@ mod tests;
 
 use crate::code::{self, ModuleContext};
 use crate::heap::{Heap, Kind};
-use crate::int::{self, Begun, Failure, PARSE_SLOTS, Parse};
+use crate::int::{self, Begun, Budget, Failure, MAX_DIGITS, PARSE_SLOTS, Parse};
 use crate::names::{Names, find_static, mpy_name};
 use crate::opcode::{self, DecodeError};
 use crate::{Fault, Value, dict};
@@ -32,6 +32,8 @@ const MAX_NAME_LEN: usize = 255;
 const COPY_PIECE: usize = 256;
 /// The work of one piece on a long integer constant, in bytes and digits.
 const INTEGER_PIECE: usize = 1024;
+/// A decimal text that is longer, with its `-`, is beyond [`MAX_DIGITS`].
+const LONGEST_INTEGER: usize = (MAX_DIGITS as u64 * 32 * 30_103 / 100_000) as usize + 3;
 
 // Kinds of constants, `MP_PERSISTENT_OBJ_*`.
 const OBJ_FUN_TABLE: u8 = 0;
@@ -63,8 +65,6 @@ pub enum LoadError {
     NameTooLong,
     NotUtf8,
     BadConstant,
-    /// Not made yet.
-    Float,
     /// Not made yet.
     Complex,
     TooDeep,
@@ -436,7 +436,16 @@ fn constant(heap: &mut Heap<'_>, loader: Value) -> Result<(), Stop> {
                 }
             }
         }
-        OBJ_FLOAT => constants::float()?,
+        OBJ_FLOAT => {
+            let len = reader.uint()? as usize;
+            let start = reader.at;
+            reader.take(len)?;
+            let end = reader.at;
+            let value = constants::float(heap, image, start, end)?;
+            deliver(heap, loader, value)?;
+            set_number(heap, loader, Field::Position, end as u32)?;
+            return Ok(());
+        }
         OBJ_COMPLEX => constants::complex()?,
         OBJ_TUPLE => {
             let len = reader.count()?;
@@ -471,6 +480,18 @@ fn integer_failure(failure: Failure) -> Stop {
     }
 }
 
+/// Delivers an integer constant, unless it has more than [`MAX_DIGITS`]. No
+/// larger integer can be made, so comparisons and keys need not check.
+fn deliver_integer(heap: &mut Heap<'_>, loader: Value, value: Value) -> Result<(), Stop> {
+    if value.is_reference()
+        && heap.kind(value)? == Kind::BigInt
+        && heap.payload(value)?.len() > MAX_DIGITS
+    {
+        return Err(Stop::Bad(LoadError::BadConstant));
+    }
+    Ok(deliver(heap, loader, value)?)
+}
+
 /// Makes an integer constant that lies at `start..end` of the image, or
 /// begins to.
 fn long_integer(
@@ -480,8 +501,12 @@ fn long_integer(
     start: usize,
     end: usize,
 ) -> Result<(), Stop> {
+    // Refused before the work of reading it.
+    if end - start > LONGEST_INTEGER {
+        return Err(Stop::Bad(LoadError::BadConstant));
+    }
     match int::parse_constant(heap, image, start, end).map_err(integer_failure)? {
-        Begun::Done(value) => deliver(heap, loader, value)?,
+        Begun::Done(value) => deliver_integer(heap, loader, value)?,
         Begun::Job(parse) => {
             // Both blocks before the loader changes.
             let state = heap.alloc(Kind::Values, PARSE_SLOTS)?;
@@ -511,12 +536,12 @@ fn integer_piece(heap: &mut Heap<'_>, loader: Value, state: Value) -> Result<(),
         *slot = value;
     }
     let mut parse = Parse::load(&slots)?;
-    let mut budget = INTEGER_PIECE;
+    let mut budget = Budget::new(INTEGER_PIECE);
     let done = parse.step(heap, &mut budget).map_err(integer_failure)?;
     // The step changed blocks, so its state is kept at once.
     save_parse(heap, state, &parse)?;
     if let Some(value) = done {
-        deliver(heap, loader, value)?;
+        deliver_integer(heap, loader, value)?;
         set(heap, loader, Field::Pending, Value::NULL)?;
     }
     Ok(())

@@ -9,7 +9,7 @@
 use super::engine::{Division, Phase, Product};
 use super::linear::{add_signed, shift_left, subtract_magnitudes};
 use super::{
-    CHUNK, Failure, IntError, Num, add, alloc, compare_magnitudes, copy, finish, from_i64,
+    Budget, CHUNK, Failure, IntError, Num, add, alloc, compare_magnitudes, copy, finish, from_i64,
     magnitude_bits, trimmed, write,
 };
 use crate::heap::{Heap, MAX_WORDS};
@@ -97,7 +97,7 @@ pub enum Start {
 }
 
 /// An operation under way.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
     op: Op,
     stage: Stage,
@@ -145,14 +145,14 @@ impl Job {
         Ok(())
     }
 
-    /// Does about `budget` digit operations, at least a few, takes what it did
-    /// off `budget`, down to 0, and returns the result once it is there. It
+    /// Does about `budget` digit operations, at least a few, adds what it did
+    /// to `budget`, and returns the result once it is there. It
     /// allocates nothing. After it has returned the result it returns the same
     /// again.
     pub fn step(
         &mut self,
         heap: &mut Heap<'_>,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<Option<Output>, Fault> {
         loop {
             match self.stage {
@@ -174,7 +174,7 @@ impl Job {
                     if !self.division.step(heap, u, v, q, n, budget)? {
                         return Ok(None);
                     }
-                    *budget = budget.saturating_sub(self.division.len);
+                    budget.spend(self.division.len);
                     self.signs(heap)?;
                 }
                 Stage::Square | Stage::Times => {
@@ -203,14 +203,14 @@ impl Job {
                     let (dest, _) = self.reduced_into()?;
                     remainder(heap, u, n, shift, dest)?;
                     let len = trimmed(heap, dest, n)?;
-                    *budget = budget.saturating_sub(n);
+                    budget.spend(n);
                     self.reduced(heap, len)?;
                 }
             }
             // A change of stage counts too: with a value of 0 it is all that
             // happens, once for every bit of an exponent.
-            *budget = budget.saturating_sub(1);
-            if *budget == 0 {
+            budget.spend(1);
+            if budget.is_spent() {
                 return Ok(None);
             }
         }
@@ -299,14 +299,14 @@ impl Job {
         self.after_power_product(heap, after)
     }
 
-    fn load_dividend(&mut self, heap: &mut Heap<'_>, budget: &mut usize) -> Result<(), Fault> {
+    fn load_dividend(&mut self, heap: &mut Heap<'_>, budget: &mut Budget) -> Result<(), Fault> {
         let modulus = Num::of(heap, self.m)?;
         let (dest, source) = self.reduced_into()?;
         let source = match self.after {
             After::Base => Num::of(heap, source)?,
             _ => Num::buffer(source, self.source_len),
         };
-        *budget = budget.saturating_sub(source.len);
+        budget.spend(source.len);
         if source.len < modulus.len {
             copy(heap, &source, dest)?;
             return self.reduced(heap, source.len);

@@ -96,9 +96,72 @@ Python dictionaries, module globals, instances and keyword arguments share one s
 | Rust filling a dictionary to a known, small size (keyword arguments, module set-up) | `set` |
 | Look-up by name | `get` |
 
-**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Numbers of other types and tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs.
+**Keys that need Python.** `direct_hash` and `direct_equal` cover small integers, booleans, `None` and the other immediates, names, `str` and `bytes`. Floats and large integers are covered too. Tuples are added there when they exist. For other keys the caller supplies the hash, and `Search` answers `Found`, `Absent`, `Compare(entry)`, `More` or `Changed`. It keeps its state in five slots of a frame. If an `__eq__` changes the keys, the search begins again, at most 8 times, and then says `Changed`, for which the VM raises `RuntimeError`. `get`, `set_step` and `delete` take such stored keys as different from theirs. So a dictionary that holds such a key needs `Search` for every look-up and store, also with a simple key.
 
 **Iteration** is by position in the entries. A change between two calls can make it skip or repeat keys, as in MicroPython, but it cannot fail. It ends, unless the program keeps adding keys until memory runs out.
+
+## The lexer
+
+The compiler starts with `compile::lexer`, which gives MicroPython's tokens.
+
+**Interface.** `new_lexer(heap, source)` takes a `str` or `bytes` block and returns one `Value`, the lexer. `next_token(heap, lexer, fuel)` returns a token, or `None` when the fuel is used up. A token has a `TokenKind`, its line and column from 1, and a range of a block. `text` reads that range and `copy_text` copies it into a new block. The range is the source itself where the bytes are the same, and a buffer of the lexer else. It is valid until the next call. The kinds are in MicroPython's order, so the binary operators of one group follow each other.
+
+- Names, numbers, `str` and `bytes` have a text. A number has no underscores and is not checked: `int::parse` with base 0 reads an integer, `float::parse` the rest.
+- The bytes of a `str` are not checked for UTF-8. The parser refuses one that is not, also from a `\ud800` escape.
+- Names of more than 255 bytes are for the parser to refuse.
+- Errors are tokens: `Invalid`, `DedentMismatch`, `LonelyStringOpen`, `MalformedFString`, `IndentTooDeep`, `BracketsTooDeep` and `UnicodeName`. The parser stops at the first one.
+
+**Steps.** A step takes one character or a few. 32 steps cost 1 fuel, and a call costs at least 1. All state is in the lexer block, so a collection may run between two calls. After `NoSpace` the same call can be repeated.
+
+**Limits.** At most 100 levels of indentation and 200 open brackets, as in CPython. Each f-string inside the expression of another one opens two brackets, so about 100 levels of f-strings fit, fewer inside other brackets. A token's text is copied into the lexer's buffer in one piece, so a very long one is charged too little fuel, and the buffer stays until the lexer is dropped. Many f-strings inside the expression of one f-string cost quadratic time, as in MicroPython, and the host can stop it.
+
+`__debug__` is always `True`.
+
+**F-strings** are rewritten as MicroPython does it. The string keeps its braces, formats and `!r`, without the expressions. After the last of the adjacent strings the lexer reads `.format((expression),...)` from a block of its own, and then the rest of the source. An f-string in such an expression is rewritten in the same way, each level taking a shorter text than the one around it. `{a=}` writes `a=` into the string. The expression ends at the first `}`, `:` or `!r` outside `[` and `{`, also inside quotes.
+
+**Differences from MicroPython.**
+
+- Newlines in the expression of an f-string are counted once. MicroPython counts them again when it reads the expression, so later line numbers are too large there.
+- A backslash in front of a character that is not ASCII, in a raw `str` or as an unknown escape of a `str`, keeps the bytes of the source. MicroPython encodes the first byte as a character of its own, which garbles the text. In `bytes` it keeps the byte, as here.
+- The limits of indentation and brackets above. MicroPython has none.
+- `\N{...}` is a token. MicroPython raises `NotImplementedError` from the lexer, so the parser does that here.
+
+## The parser
+
+`compile::parser` follows MicroPython's `parse.c`: its grammar table, its rule stack and the stack of results, none of which recurses.
+
+**Interface.** `new_parser(heap, source, input)` returns one `Value`, the parser. `parse_step(heap, names, parser, fuel)` returns `More`, `Done(root)` or `Failed { error, line }`. `ParseError` gives the exception class and, with `Display`, the message. The caller keeps the parser, and with it the tree, alive.
+
+**Steps.** A step matches one token or rule, makes one leaf or makes one node. All state is in the parser block and what it refers to. After `NoSpace` the same call can be repeated. The stacks double when they fill. A long list is copied into its node and into a larger stack in one step, like the growth of a list.
+
+**Depth.** The rule stack holds at most 8192 rules. Each `(` or `[` leaves 16 rules on it, so the 200 brackets of the lexer fit. Beyond it the error is `RuntimeError: maximum recursion depth exceeded`. No branch of the tree is deeper than this.
+
+**The tree** has MicroPython's shape, with its rule numbers (`compile::Rule`). `compile::node` reads it. A child is one `Value`:
+
+| Value | Node |
+| --- | --- |
+| `NULL` | no node |
+| small integer | an integer literal |
+| static name or interned `str` block | an identifier |
+| an immediate that is no Python value | a token, such as `None` or `+` |
+| `Values` block | a branch: first a small integer with the line above the rule, then the children |
+
+A branch of the rule `ConstObject` has one child, which is the object of a literal: a `str`, `bytes`, a large `int` or a name. A name there stands for the `str` of that text, where MicroPython has a string leaf. A `str` of up to 10 bytes becomes a name, a longer one only if it is a static name. MicroPython also uses a name for a longer `str` if the text happens to be one already. Lines beyond 4,194,303 count as that line.
+
+**Memory.** A branch with `n` children takes `n + 3` words, so 12 bytes plus 4 for each child. A guess for ordinary code, not measured, is 3 to 4 branches of about 2 children for each line, which is about 80 bytes for each line and 80 KB for a module of 1,000 lines, plus names and literals. The source and the two stacks come on top. Nothing frees the tree but dropping the parser.
+
+**Folding** is MicroPython's: `and`, `or` and `not` of constants, integer and float arithmetic, tuples of constants, `name = const(value)` and statements that are only a constant, such as docstrings, which become `pass`. An integer result or operand of more than 4,096 bits is left for the program to compute, so `X = const(1 << 5000)` is `SyntaxError: not a constant`. An operation that raises, such as a division by zero, stays in the tree. The constants of modules, such as `errno.ENOENT`, are not folded.
+
+**`async` and `await`** are `SyntaxError: async and await are not supported`.
+
+**Numbers.** `float::parse` reads a float literal. A complex literal is `SyntaxError: complex values not supported`, because the VM has no `complex`.
+
+**Differences from MicroPython.**
+
+- The depth limit above. MicroPython's parser has none.
+- No complex literals.
+- A `str` or name that is not UTF-8, also from `\ud800`, is `SyntaxError: invalid syntax`.
+- After a broken expression in an f-string, such as `f'''{x))\n}'''`, the error can be an `IndentationError` where MicroPython says `invalid syntax`.
 
 ## Programs
 
@@ -106,7 +169,7 @@ Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` 
 
 A **code** block refers to its image and holds offsets into it. Bytecode is not copied. All code blocks of a module refer to one **module context** block, which holds the image, the name table, the constants and the globals. The opcodes and the one decoder of instructions are in `opcode.rs`.
 
-The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Constants that are floats or complex numbers are refused until RS12. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
+The loader keeps all its state in one block, so a collection may run between two of its steps. Tuples in tuples and functions in functions go onto a stack of its own, 32 deep at most: functions may nest 32 deep, tuples 31. Names have at most 255 bytes, as in MicroPython. Float constants are made. Complex constants are refused. An integer constant of any size is made, a long one in steps of its own (`int`). Each refusal has a reason (`LoadError`), which Python will see as a `ValueError`. The check of the jumps of a function takes one bit of memory for each byte of its bytecode and time in proportion to its length.
 
 ## What the loader leaves to the VM
 
@@ -172,6 +235,7 @@ An instruction and a step of a native frame have the same form. They get an opti
 | `Item` | Give me the next item of the iterable in my first slot |
 | `Resume(sent)` | Resume the generator in my first slot with this value or exception |
 | `More` | Not finished, step me again. Used by long work |
+| `Operator(operation, operands)` | For a native frame: do this operator and give me the result |
 | `Fault` | `NoSpace` repeats the same step after a collection with the same resume value. `Raise` unwinds. `Corrupt` ends the process |
 
 A step of a native frame that asks for something changes nothing. The counter moves on only when the request has been made, so after `NoSpace` the step runs again as it was. What an `Item` or a `Resume` gave is pushed on the slots, with a flag that says whether it ended the iterator, and is then the return value and no item. An instruction that needs the outcome of a call, such as `FOR_ITER` over a generator, keeps its instruction offset and is executed again with the resume value. An ordinary call has a shorter way. The offset of the caller stays on the call, so the caller's handlers see the call as the instruction that raised. The frame of the callee records how far to move that offset when it returns, and then the outcome is pushed.
@@ -184,7 +248,17 @@ The frame below a generator's frame is the one that resumed it. A Python frame s
 
 **Sending and throwing.** The methods of a generator and `next` are stepped operations. A generator remembers whether it stopped at a `yield` or inside `yield from`. An exception thrown into a delegation goes on to a generator below it, one frame for each step. When that one returns instead, a thrown `GeneratorExit` is raised again in the delegator. A built-in iterator takes nothing, so the exception is raised at the `yield from`. As in MicroPython, `throw` into a generator that has ended raises `StopIteration` and not what was thrown.
 
-**Calls from Rust.** `Vm::interrupt(function, arguments)` puts a frame with a mark on top of a paused process. When it returns, the frame below is as before, still waiting or in the middle of its code. A result that arrives in between is kept in the waiting frame.
+**Waiting.** A step of a native frame can say that it waits for an operation, which the host started for it and named by a number. `Vm::run` then returns `Waiting` with that number, and no fuel is used until `Vm::deliver` gives the result, which is pushed on the slots of the frame. Only small integers, `None` and `bool` can be given, so nothing from outside has to be kept alive. An operation reads anything larger from the host in its next step.
+
+A number names one wait. It is free again only after its result has been given to `deliver`, or after the operation has been cancelled and no result of it can come any more. A finished operation whose result is still queued at the host keeps its number, because a late result would end a new wait with the same number. An exception can end a wait without a result. `Vm::waits_for(operation)` says whether the program still waits. The host asks after each `run` for every operation that is open, and cancels one that the program does not wait for. The operations of RS30 learn of their end this way. While a call runs above a wait, `Vm::raise` goes to the call first, and `deliver` still answers `true` for the wait below until an exception reaches its frame.
+
+**Calls from Rust.** `Vm::interrupt(function, arguments)` asks for a call on top of the process. The VM makes its frame, a stepped operation, before the next step or while the process waits. The frame table needs room for that frame and for the frame of the call, and the value stack for the first. A call whose region does not fit the stack raises the recursion error, which counts as an exception that left the call. While the program waits and there is no room for the two frames, or for the slots of the first one, the call stays pending and `run` keeps returning `Waiting`. The host cannot see the reason yet. The task that adds callbacks (RS31) has to give the host a way to see it. When the call returns, the frame below is as before, still waiting or in the middle of its code, and does not see the value. A result that arrives in between goes to the frame that waits for it, below the call.
+
+One call can be pending at a time, and `interrupt` answers `false` for another. Only one runs at a time, as MicroPython locks its scheduler during a callback, so a pending call starts when the running one has ended. An exception that leaves the call is kept and raised in what was interrupted, at the points where one from `Vm::raise` is taken. No call starts while an exception waits, so a later call cannot get it or catch it. A program that ends before an exception of a call was taken ends as `Failed` with it. A class from `Vm::raise` that was not taken is dropped then, and so is a pending call. `Vm::raise` replaces an exception of a call that still waits. The other way round, when the host calls `Vm::raise` while a call still runs and the call then raises by itself, the exception of the call is dropped, because the one from `Vm::raise` already waits. If the program then ends without taking it, `run` returns `Finished`. A program that ends with its own uncaught exception reports that one, and not the exception of a call that still waits.
+
+A function that the host keeps to call later has to be a root. The task that adds callbacks (RS31, RS33) gives the VM a slot or a table for it. `interrupt` with a value that has been collected is a fault of the host.
+
+**Forced stop.** Dropping the VM runs no `finally`, `__exit__` or generator. The owner of the VM then closes the handles of the process, cancels the operations that it started for it and forgets the function values that it has kept.
 
 **`with`.** `SETUP_WITH` and `WITH_CLEANUP` each call Python, so they run several times. A byte in the frame says how far they are, and it is cleared when the offset moves. `SETUP_WITH` replaces the manager with `__exit__` and its `self`, calls `__enter__`, then sets up a `finally` handler below its value. `WITH_CLEANUP` puts the three arguments behind `__exit__`, calls it and leaves what `END_FINALLY` expects. While `__exit__` runs for an exception, the handler keeps the exception, because the call consumes its arguments.
 
@@ -206,14 +280,27 @@ A small integer is in the value itself. A larger one is a block of kind `BigInt`
 
 A stepped operation allocates everything when it starts. Its `Job::step` cannot end in `NoSpace`, but it changes its blocks in place. So the frame saves the job's slots right after a step, before it allocates anything, such as the tuple of `divmod`. The steps of `Job`, `Parse` and `ToStr` take what they did off the budget that they are given, down to 0, so the caller can charge it.
 
-A simple operation is linear and is not sliced, as the growth of a list is not. The largest number that fits the arena makes a long step of addition, a shift, a bit operation or a `bytes` conversion. The caller charges the fuel by the size of the operands and the result.
+A simple operation is linear and is not sliced, as the growth of a list is not. So an operator refuses an integer of more than `MAX_DIGITS`, which is 8,192 digits of 32 bits or about 78,900 decimal digits, as an operand or as a result: `MemoryError: integer too large`. At an estimated 0.5 microseconds for a digit in PSRAM, which nobody has measured, a linear operation then takes about 4 ms. A shift, a product and a power are refused before their blocks are made, where the size is known by then. A product or a power that passes this check and ends too large is refused when it is done. The fuel is charged by the digits of the operands and the result. No integer beyond the cap can be made: the loader refuses such a constant of an image as a bad constant, the parser refuses such a literal with `SyntaxError: integer too large`, and `int(text)`, `from_bytes` and the operators check what they give. So `==`, an operand of a float operation and a key of a dictionary need no check.
 
-**Not connected yet (RS12d).** `ops` compares two `BigInt` blocks with `==` and `!=`, and knows that one is true. Its type is named `int`, and its operators, attributes and `print`, an index with it, a repeat count of a `str` or `bytes` and a `dict` or `set` key raise `NotImplementedError` with `RS12`. A repeat count of a `tuple` or `list` raises it with `RS13`. So do the operators of a small `int` with one on the right. `x[0]`, `x()`, `len(x)`, iteration, `1 in x` and `except x:` raise MicroPython's `TypeError`. MicroPython raises `AttributeError` for an attribute that an `int` does not have, and `OverflowError` for such an index or repeat count. `dict::key` does not hash or compare a `BigInt`. These tables say what connects each operator and each error.
+**Operators.** `ops/number.rs` decides what an operator does with numbers. Two small integers are done in `ops/int.rs` without a block or a frame, unless the result does not fit. The instruction does the first piece of a job, at most `JOB_BUDGET`, which is 4,096 digit operations. A job that is not done then gets a frame, `LONG_JOB`, with the 29 slots that `Job::save` fills, and does one piece in each step. Its result goes where the result of a call goes. If the frame does not fit, the recursion error is raised.
 
-Two gaps are left:
+**From a native frame.** A step returns `Step::Operator` with the operation, up to three values that its slots keep, and the step to go on with. The result is pushed on its slots, from the same step or from a `LONG_JOB` frame above it. The frame needs a free slot for it. `sum` does this. RS13 uses it for `<` and `==` in `sorted`, `max` and the comparison of containers.
 
-- A large integer inside an exception is not written out. `print` of the exception raises `NotImplementedError`, and the report of an uncaught one shows `...`. The report allocates nothing, and `to_str` needs blocks.
-- `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+**A `KeyboardInterrupt`** during a long operator drops its job. An exception from `Vm::raise`, or from a call of `Vm::interrupt`, is also taken between two steps of a `LONG_JOB`, and is raised at the instruction that started it, or that called the built-in function whose frame started it. The job has changed nothing that the program sees. This matters for `pow` with three arguments: near the cap its exponent has hundreds of thousands of bits and each of its steps of the exponent multiplies and divides numbers of 8,192 digits, so it runs practically without end, although the cap bounds its memory. MicroPython takes no exception there. A call from `Vm::interrupt` can run between two steps of a job. The jobs of `int(text)`, `str` and `print` take no exception; the cap bounds them to seconds by the same estimate.
+
+**Built-in functions.** `int`, `float` and `bool` are the types, and `abs`, `divmod`, `pow`, `round`, `hex`, `oct`, `bin`, `hash`, `str` and `repr` take numbers. `int.from_bytes` and `int.to_bytes` are the methods of `int`. `from_bytes` is a class method, so it gets the class also from a number. Which are simple and which take a frame:
+
+| Simple | A frame |
+| --- | --- |
+| `float`, `bool`, `abs`, `hash`, `from_bytes`, `to_bytes` | `int` (a `Parse`), `str`, `repr`, `hex`, `oct`, `bin` (a `ToStr`), `divmod`, `pow`, `round` (operators) |
+
+`int(text)` refuses a text that is longer than the digits of `MAX_DIGITS` need, with 64 characters of room, before it reads it. `to_bytes` and `from_bytes` take at most 32,768 bytes. `float(text)` reads its text in one step.
+
+**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
+
+**Still missing.** `repr` and `str` of values other than numbers, `str`, `bytes` and exceptions raise `NotImplementedError` with `RS13`. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+
+A large integer as an index, or as the count of a repeat, raises `OverflowError`. It is a key of a `dict` or `set`.
 
 | Python | Function |
 | --- | --- |
@@ -241,10 +328,86 @@ Two gaps are left:
 
 A `Fault` in place of an `IntError` goes on as it is. A result that no arena can hold is `NoSpace` before any work, which ends in `MemoryError`.
 
+## Floats
+
+A float is a block of kind `Float` with the bits of one `f32`. `float` has the operations, on `f32`. `operand` turns a `float`, an `int` of either form or a `bool` into one. As in MicroPython, an `int` next to a `float` becomes a float, also in a comparison, and two integers that are divided with `/` are both converted first. An integer beyond the largest float becomes infinity without an error. So `1 / 3` is the `f32` quotient, and `10**100 / 10**99` is NaN.
+
+`core` has no `powf`, `floorf`, `ceilf` or `rintf` for `f32`, so these come from the crate `libm` without its assembly. `%` of `f32` is `fmod` and is in `core`. RS16 takes the other functions of `math` from the same crate.
+
+`float::parse` reads text for `float()`, for constants, and later for the lexer and `json`. It takes what MicroPython takes, its quirks too: `.` is 0.0 and `1e ` is 1.0. It keeps 128 significant digits and a mark for the rest, and `core` rounds those to the nearest float. It is one pass over the text and is not sliced.
+
+**Connected.** A float constant of an image becomes a float, and a float is a key. The operators work through `ops/number.rs`, and the built-in functions of numbers take floats.
+
+| Python | Function |
+| --- | --- |
+| `+` `-` `*` `/` `//` `%` `**` | `add`, `sub`, `mul`, `true_div`, `floor_div`, `modulo`, `pow` |
+| `divmod(a, b)`, `int ** negative` | `divmod`, `pow` |
+| unary `-`, `abs`, truth, `hash` | `neg`, `abs`, `truth`, `hash` |
+| `<` `<=` `>` `>=`, `==` | `compare`, `eq` |
+| `int(x)` | `int::from_f32` |
+| `round(x)`, `round(x, n)`, `math.floor`, `math.ceil` | `round`, `round_to`, `floor`, `ceil` |
+
+| `FloatError` | Exception |
+| --- | --- |
+| `ZeroDivision` | `ZeroDivisionError: divide by zero` |
+| `Complex` | `ValueError: complex values not supported` |
+| `Syntax` | `ValueError: invalid syntax for number` |
+
+`round` of an `int` with a negative number of digits is integer arithmetic and is not here.
+
+## Numbers as text
+
+`format` turns a number and a specification into a `Field`: the value with the spaces, sign, prefix and padding around it. A field takes no memory of the arena. Any part of its text can be read at any time, so one form serves all users. `print` reads it in pieces and writes them to the host. `str` and the formatting of RS12c allocate a block of `Field::len` bytes first and copy into it in steps (`copy_step`), because a width can be larger than the arena. A print that is stepped keeps one offset.
+
+`Spec::parse` reads `[[fill]align][sign][#][0][width][,_][.precision][type]`, and `Spec::percent_flag` the flags of `%`. The layout is MicroPython's (`py/formatfloat.c`, `py/mpprint.c`), with its limits on long precisions and its way of grouping only the zeros of the padding of a float.
+
+The digits of a float come from `core`, which gives the exact value. `repr` and `str` write the shortest text that reads back as the same float. A precision is rounded from the exact value, ties to even. At most 9 significant digits are written, which tell every float from its neighbours, and the places behind them are zeros, as MicroPython writes them. The exact digits take about 1 KB of stack in `core`.
+
+| Python | Function |
+| --- | --- |
+| `repr`, `str` of a float | `float_repr` |
+| `e` `E` `f` `F` `g` `G` `n` `%` and no type, of a float | `float_field` |
+| `b` `o` `d` `n` `x` `X` of an integer | `Spec::integer`, `int::to_str`, `integer_field` |
+| `str` and `bytes` in a width | `Spec::check_text`, `text_field` |
+
+`print` of a float and a float among the arguments of an exception, in `print` and in the report, are written with `float_repr`.
+
+| `FormatError` | `ValueError` |
+| --- | --- |
+| `Invalid` | `invalid format specifier` |
+| `SignInString` | `sign not allowed in string format specifier` |
+| `SignWithChar` | `sign not allowed with integer format specifier 'c'` |
+| `EqualsInString` | `'=' alignment not allowed in string format specifier` |
+| `UnknownCode(c)` | `unknown format code 'c' for object of type 'float'` |
+
+## Text and bytes
+
+`string::buffer` gives the bytes of a value that has them: a `str` or `bytes` now, a `bytearray` or `memoryview` with part c4 of RS12. Operators and methods ask it and not the kind of a block.
+
+**The size limit.** Work on a text is linear in its data. One step does about `text::TEXT_STEP`, 16 KiB, of it: bytes copied, compared or scanned. At an estimated 5 MB/s for a loop over bytes in PSRAM, which nobody has measured, that is about 3 ms and leaves room in the 5 ms of a run. Fuel is charged as for any other work, 1 for 64 bytes.
+
+**Jobs.** A `text::Job` is one operation with its state: what it does, a phase, five values and eight numbers. It fits `text::SLOTS` slots. The instruction, or the built-in that asks for it, runs steps of the job until `TEXT_STEP` is used up. A job that is done by then has its value at once. One that is not gets a frame, `TEXT_JOB`, which does one step at a time and takes an exception from outside between two steps, as `LONG_JOB` does. So a short operation and a long one are the same code, and no operation has to know its cost in advance.
+
+- A step allocates before it changes anything that Python can see. After `NoSpace` it runs again from the state that was saved, so it may copy or scan a piece twice.
+- A result is allocated once, with a checked size, and then filled. A size that no arena holds is `NoSpace` and ends in `MemoryError`.
+- A step of a job in a frame that appends to a list does one append and ends, so that no item is added twice after `NoSpace`. A job that its instruction runs appends on until `TEXT_STEP` is used up, an item counting as 32 bytes, because the instruction makes a new list when it runs again. So a short `split` needs no frame.
+- A search counts each byte that it compares and keeps how far it got in the needle. It is the plain search of MicroPython, so it can take the product of the two lengths, but never in one step.
+
+A position in a `str` is found by walking its bytes, as MicroPython does. So `s[i]` costs `i` characters, from the end for a negative `i`, and a loop over `s[i]` is quadratic. There is no index of characters.
+
+**Shared results.** An empty `str` is the static name and a `str` of one character is interned, as the items of a `for` loop are. Other results are new blocks, also where MicroPython would find a name with the same text. Only `is` can tell.
+
+**Who is simple.** `b[i]`, `len` of `bytes`, `bool`, `chr` and `ord` of a short text are done in one step, because their cost does not grow with the data. Everything else that looks at a text is a job: `+`, `*`, `in`, the comparisons, `s[i]`, slices, `len` of a `str`, `hash`, `repr`, `encode` and `decode`. `str` and `bytes` as constructors keep a job in their own frames. `bytes()` of an iterable takes one item in a step. `len`, `hash`, `ord`, `str.encode` and `bytes.decode` are a `TextFn`: a simple function that may answer with a job. `print` gets a frame when it has `sep` or `end`, a large integer or more than `TEXT_STEP` of text.
+
+**Methods.** A method of `str` and `bytes` is a `TextFn`, one object for each of the two types, so that `str.upper(b"a")` is a `TypeError`. It checks its arguments and begins a job (`text/methods.rs`, `text/scan.rs`). `join` is a native frame: it collects the items of any iterable into a list, which may run Python code, then adds up their sizes and writes them into one block. `split`, `rsplit`, `splitlines` and `partition` make their items one after another, and one that is longer than the step is copied by the next steps. `rsplit` with a limit collects from the end and then turns the list round. `splitlines` is the one method that takes a keyword.
+
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
+
 ## Differences from MicroPython
 
 These are on purpose and stay.
 
+- MicroPython prints the exception that leaves a scheduled callback, and the program goes on. Here it is raised in the program that was interrupted, as CPython does for signal handlers.
 - A call whose arguments do not fit the value stack, such as one with a very large `*args`, raises the recursion error. MicroPython puts the arguments in the heap.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
@@ -253,6 +416,18 @@ These are on purpose and stay.
 - Every `MemoryError` that the VM raises for lack of memory is the same object, the one that is made at the start. `raise MemoryError()` makes a new one as usual.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 - `int` to `float` rounds to the nearest value. MicroPython adds the digits of a large integer one by one in `float`, which can differ in the last bit: it gives 2^40 for 2^40 + 2^16 + 1, and this gives 2^40 + 2^17.
+- Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: an integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both. Integers above 2^24 can do this, small and large ones: `16777217 == 16777216.0` is true. A NaN is not equal to itself under `==`, but a dictionary finds it by the object, as MicroPython does.
+- Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
+- `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
+- An integer has at most 8,192 digits. MicroPython has what its memory holds.
+- A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
+- UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
+- `strip` works on characters of a `str`, and `replace` of an empty `str` puts the new text between characters. MicroPython works on bytes in both, which can cut a character apart.
+- `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.
+- `bytes()` with more than three arguments raises with the text for a wrong number of them, which differs from MicroPython's.
+- `hex("")` raises `ValueError`. MicroPython writes a NUL byte between the digits.
+- There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
+- A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 
 ## Exceptions
 
@@ -272,7 +447,7 @@ Another: `a, b = g()`, `x in g()` and `f(*g())` over a generator `g` raise `NotI
 
 **The report.** After `Failed`, `Vm::print_exception` writes the traceback and the message as MicroPython's `mp_obj_print_exception` does. It writes piece by piece until its fuel is used up and allocates nothing. A value whose `repr` does not exist yet shows as `...`.
 
-**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it only at a branch: at `JUMP`, the conditional jumps and `UNWIND_JUMP`, and never between the steps of one instruction. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. It is not taken at `POP_EXCEPT_JUMP`, where MicroPython takes it too: just before that jump the handler of a finished `try` body still counts, and a rollback could undo work that is done. A body that ends in a loop, a conditional expression or an `if` with `else` still has a jump behind its last statement, as in MicroPython. Every loop of `compile.c` has one of the jumps above, so each can be stopped. `yield from` over a built-in iterator repeats inside one instruction and takes nothing, because each item goes to a consumer that is stopped by itself: a `for` loop with its jump, a native frame with its count, or one `next` or `send` call, which gives one item. A chain of `yield from` only hands the item on. A native frame such as `list()` has no instructions. It counts the items that it asks for and takes the exception at every 1,024th, from a built-in iterator or a generator. MicroPython's `list`, `sum`, `any` and `all` take none, so a short one behaves as there: an `__enter__` or a `finally` that uses one is not cut off. Over a long iterator it differs, because here the exception can end the built-in. A consumer that RS13 adds has to count or to have a jump. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. An outside exception waits for the end of an instruction, so a later host function that waits (sleep, input) has to end its wait itself.
+**From outside.** `Vm::raise` takes an exception type. As in MicroPython, the VM takes it in Python code only at a branch: at `JUMP`, the conditional jumps and `UNWIND_JUMP`, and never between the steps of one instruction. So it cannot come between an `__enter__` and its handler, or between the end of a body and its cleanup. MicroPython raises just after the jump, here it is just before, so the handlers around the jump get it. It is not taken at `POP_EXCEPT_JUMP`, where MicroPython takes it too: just before that jump the handler of a finished `try` body still counts, and a rollback could undo work that is done. A body that ends in a loop, a conditional expression or an `if` with `else` still has a jump behind its last statement, as in MicroPython. Every loop of `compile.c` has one of the jumps above, so each can be stopped. `yield from` over a built-in iterator repeats inside one instruction and takes nothing, because each item goes to a consumer that is stopped by itself: a `for` loop with its jump, a native frame with its count, or one `next` or `send` call, which gives one item. A chain of `yield from` only hands the item on. A native frame such as `list()` has no instructions. It counts the items that it asks for and takes the exception at every 1,024th, from a built-in iterator or a generator. MicroPython's `list`, `sum`, `any` and `all` take none, so a short one behaves as there: an `__enter__` or a `finally` that uses one is not cut off. Over a long iterator it differs, because here the exception can end the built-in. A consumer that RS13 adds has to count or to have a jump. A `LONG_JOB`, the frame of a long operator, takes the exception between any two of its steps, also inside an `__exit__` or a `finally` that has a long operator. Code without a branch runs on to the next one or to its end, and recursion without one ends at the stack limit. A program can catch what is raised, also in a loop, so a host that must stop a program drops the `Vm`. The wait of the frame on top ends at once: the exception is raised in that frame, its `with` and `finally` blocks run, and `deliver` then answers `false` for it. A wait below a running call ends only when the exception reaches its frame.
 
 The `KeyboardInterrupt` is made at the start with room for 8 traceback entries, which are emptied before each use, so it needs no memory. Another type needs memory and becomes `MemoryError` without it.
 
@@ -286,4 +461,4 @@ The slots are all there now: operators, items, iteration, attributes to read, to
 
 An iterator is a container and a position. A `for` loop keeps them in its four slots as 0, the container, the position and `NULL`. `GET_ITER` makes an iterator object of the two, which keeps its own position.
 
-A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.
+The functions of numbers are in `number_builtins.rs` and `vm/number_stepped.rs`. A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.

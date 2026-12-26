@@ -28,11 +28,13 @@
 
 use super::{error_of, is_instance};
 use crate::heap::{Heap, Kind};
+use crate::int::{self, PRINT_TEXT, short_decimal};
 use crate::names::static_text;
 use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value};
+use crate::{float, format};
 
 /// The most bytes that one step of [`write_part`] writes.
 const CHUNK: usize = 64;
@@ -71,6 +73,10 @@ pub(crate) enum Part {
     Text(Value),
     Num(u32),
     Int(i32),
+    /// The bits of a float.
+    Float(u32),
+    /// An integer in a block that is short enough to write without memory.
+    Big(Value),
     /// A `str` or `bytes` as `repr` writes it.
     Quoted(Value),
     /// A value whose `repr` comes with RS13.
@@ -80,8 +86,8 @@ pub(crate) enum Part {
 /// How far a [`Part`] has been written.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Cursor {
-    offset: u32,
-    quote: u8,
+    pub(crate) offset: u32,
+    pub(crate) quote: u8,
 }
 
 /// Where the text of an exception comes from.
@@ -218,6 +224,12 @@ fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
         Class::Constant(Constant::True) => Part::Lit(b"True"),
         Class::Constant(Constant::Ellipsis) => Part::Lit(b"Ellipsis"),
         Class::Constant(Constant::EmptyTuple) => Part::Lit(b"()"),
+        Class::Ref(_) if float::is_float(cx.heap, value)? => {
+            Part::Float(float::get(cx.heap, value)?.to_bits())
+        }
+        // The report allocates nothing, so a long integer is left out.
+        Class::Ref(_) if int::is_long(cx.heap, value)? => Part::Lit(b"..."),
+        Class::Ref(_) if int::is_int(cx.heap, value)? => Part::Big(value),
         _ => Part::Unprintable,
     })
 }
@@ -230,6 +242,7 @@ fn unary_name(op: UnaryOp) -> &'static [u8] {
         UnaryOp::Invert => b"__invert__",
         UnaryOp::Not | UnaryOp::Bool => b"__bool__",
         UnaryOp::Len => b"__len__",
+        UnaryOp::Abs => b"__abs__",
     }
 }
 
@@ -417,6 +430,62 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::GeneratorIgnoredExit => one(b"generator ignored GeneratorExit"),
         Error::SendNonNone => one(b"can't send non-None value to a just-started generator"),
         Error::NotIterator(class) => around(b"'", Text(class), b"' object isn't an iterator"),
+        Error::IntOverflow => one(b"overflow converting long int to machine word"),
+        Error::IntTooLarge => one(b"integer too large"),
+        Error::ZeroModulus => one(b"divide by zero"),
+        Error::NegativeUnsigned => one(b"can't convert negative int to unsigned"),
+        Error::BytesOverflow(n) => around(b"value would overflow a ", Num(n), b" byte buffer"),
+        Error::InfinityToInt => one(b"can't convert inf to int"),
+        Error::NanToInt => one(b"can't convert NaN to int"),
+        Error::IntSyntax(base) => around(b"invalid syntax for integer with base ", Num(base), b""),
+        Error::IntBase => one(b"int() arg 2 must be >= 2 and <= 36"),
+        Error::FloatSyntax => one(b"invalid syntax for number"),
+        Error::Complex => one(b"complex values not supported"),
+        Error::CannotConvertInt(class) => around(b"can't convert ", Text(class), b" to int"),
+        Error::CannotConvertFloat(class) => around(b"can't convert ", Text(class), b" to float"),
+        Error::BufferRequired => one(b"object with buffer protocol required"),
+        Error::NotBinary(class) => around(
+            b"unknown format code 'b' for object of type '",
+            Text(class),
+            b"'",
+        ),
+        Error::PowIntegers => one(b"pow() with 3 arguments requires integers"),
+        Error::UnsupportedDivmod { left, right } => two(
+            b"unsupported types for __divmod__: '",
+            Text(left),
+            b"', '",
+            Text(right),
+            b"'",
+        ),
+        Error::ExtraPositional => one(b"extra positional arguments given"),
+        Error::StringIndex(given) => {
+            around(b"string indices must be integers, not ", Text(given), b"")
+        }
+        Error::StringIndexRange => one(b"string index out of range"),
+        Error::SliceStep => one(b"only slices with step=1 (aka None) are supported"),
+        Error::SliceStepZero => one(b"slice step can't be zero"),
+        Error::UnknownEncoding(name) => around(b"unknown encoding: ", Text(name), b""),
+        Error::NoEncoding => one(b"string argument without an encoding"),
+        Error::WrongArguments => one(b"wrong number of arguments"),
+        Error::ByteRange => one(b"bytes value out of range"),
+        Error::CharRange => one(b"char not in range(0x110000)"),
+        Error::OrdLength(n) => around(
+            b"ord() expected a character, but string of length ",
+            Num(n),
+            b" found",
+        ),
+        Error::NotBytes(class) => around(
+            b"can't convert '",
+            Text(class),
+            b"' object to bytes implicitly",
+        ),
+        Error::EmptySeparator => one(b"empty separator"),
+        Error::SubstringNotFound => one(b"substring not found"),
+        Error::NonHexDigit => one(b"non-hex digit"),
+        Error::RsplitNone => one(b"rsplit(None,n)"),
+        Error::JoinItem => {
+            one(b"join expects a list of str/bytes objects consistent with self object")
+        }
     };
     parts.get(n).copied().flatten()
 }
@@ -436,8 +505,16 @@ fn digits(n: u32, buffer: &mut [u8; 10]) -> &[u8] {
     buffer.get(start..).unwrap_or_default()
 }
 
+/// The longest part that is made in a buffer: a float such as
+/// `-1000000000000000.0`.
+const PLAIN: usize = 24;
+
 /// The bytes of a part that is copied as it is.
-fn plain<'a>(heap: &'a Heap<'_>, part: Part, buffer: &'a mut [u8; 11]) -> Result<&'a [u8], Fault> {
+fn plain<'a>(
+    heap: &'a Heap<'_>,
+    part: Part,
+    buffer: &'a mut [u8; PLAIN],
+) -> Result<&'a [u8], Fault> {
     Ok(match part {
         Part::Lit(text) => text,
         Part::Text(value) => string::str_bytes(heap, value)?,
@@ -460,13 +537,20 @@ fn plain<'a>(heap: &'a Heap<'_>, part: Part, buffer: &'a mut [u8; 11]) -> Result
             target.copy_from_slice(text);
             buffer.get(..end).ok_or(Fault::Corrupt)?
         }
+        Part::Float(bits) => {
+            let text = format::float_repr(f32::from_bits(bits));
+            let text = text.as_bytes();
+            let target = buffer.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(text);
+            target
+        }
         Part::Unprintable => b"...",
-        Part::Quoted(_) => return Err(Fault::Corrupt),
+        Part::Big(_) | Part::Quoted(_) => return Err(Fault::Corrupt),
     })
 }
 
 /// The escape that `repr` writes for a byte: the bytes and their number.
-fn escape(byte: u8, quote: u8, is_bytes: bool) -> ([u8; 4], usize) {
+pub(crate) fn escape(byte: u8, quote: u8, is_bytes: bool) -> ([u8; 4], usize) {
     let short = |c| ([b'\\', c, 0, 0], 2);
     match byte {
         _ if byte == quote || byte == b'\\' => short(byte),
@@ -491,8 +575,17 @@ pub(crate) fn write_part(
     cx.charge(CHUNK / 4);
     let mut scanned = 0;
     let done = cursor.offset as usize;
+    if let Part::Big(value) = part {
+        let mut buffer = [0; PRINT_TEXT];
+        let text = short_decimal(cx.heap, value, &mut buffer)?.ok_or(Fault::Corrupt)?;
+        let rest = text.get(done..).ok_or(Fault::Corrupt)?;
+        let piece = rest.get(..CHUNK).unwrap_or(rest);
+        cx.host.write(piece);
+        cursor.offset += piece.len() as u32;
+        return Ok(cursor.offset as usize == text.len());
+    }
     let Part::Quoted(value) = part else {
-        let mut buffer = [0; 11];
+        let mut buffer = [0; PLAIN];
         let text = plain(cx.heap, part, &mut buffer)?;
         let rest = text.get(done..).ok_or(Fault::Corrupt)?;
         let piece = rest.get(..CHUNK).unwrap_or(rest);
@@ -568,7 +661,7 @@ pub(super) fn message_str(cx: &mut Context<'_, '_>, error: Error) -> Result<Opti
     let mut len = 0;
     let mut count = 0;
     while let Some(part) = error_part(error, count) {
-        let mut buffer = [0; 11];
+        let mut buffer = [0; PLAIN];
         len += plain(cx.heap, part, &mut buffer)?.len();
         count += 1;
     }
@@ -594,7 +687,7 @@ pub(super) fn message_str(cx: &mut Context<'_, '_>, error: Error) -> Result<Opti
                 put_at(cx.heap, text, &mut at, name)?;
             }
             part => {
-                let mut buffer = [0; 11];
+                let mut buffer = [0; PLAIN];
                 let bytes = match part {
                     Part::Lit(bytes) => bytes,
                     Part::Num(n) => digits(n, buffer.first_chunk_mut().ok_or(Fault::Corrupt)?),

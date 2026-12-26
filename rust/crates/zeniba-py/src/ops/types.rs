@@ -1,12 +1,16 @@
 //! The tables of the types that exist, and their slots. RS12 and RS13 add the
 //! methods and the operations that are not here yet.
 
-use super::{BinaryOp, Item, Reply, UnaryOp, check_key, int, not_yet, type_of};
+use super::{BinaryOp, Item, Reply, UnaryOp, check_key, not_yet, number, type_of};
+use crate::exception::text::{Cursor, Part, write_part};
+use crate::float;
+use crate::format;
 use crate::heap::Kind;
-use crate::int::is_int;
+use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
+use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names};
+use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names, text};
 
 pub(crate) const EMPTY_SLOTS: Type = Type {
     name: names::EMPTY,
@@ -26,67 +30,74 @@ pub(crate) const EMPTY_SLOTS: Type = Type {
     base: Value::NULL,
 };
 
+const INT_MEMBERS: &[(Value, Value)] = &[
+    (names::FROM_BYTES, object::INT_FROM_BYTES),
+    (names::TO_BYTES, object::INT_TO_BYTES),
+];
+
 // The methods of MicroPython that do not exist here yet.
-const STR_LATER: &[Value] = &[
-    names::CENTER,
-    names::COUNT,
-    names::ENCODE,
-    names::ENDSWITH,
-    names::FIND,
-    names::FORMAT,
-    names::INDEX,
-    names::ISALPHA,
-    names::ISDIGIT,
-    names::ISLOWER,
-    names::ISSPACE,
-    names::ISUPPER,
-    names::JOIN,
-    names::LOWER,
-    names::LSTRIP,
-    names::PARTITION,
-    names::REPLACE,
-    names::RFIND,
-    names::RINDEX,
-    names::RPARTITION,
-    names::RSPLIT,
-    names::RSTRIP,
-    names::SPLIT,
-    names::SPLITLINES,
-    names::STARTSWITH,
-    names::STRIP,
-    names::UPPER,
+const STR_MEMBERS: &[(Value, Value)] = &[
+    (names::ENCODE, object::STR_ENCODE),
+    (names::JOIN, object::STR_JOIN),
+    (names::FIND, object::STR_FIND),
+    (names::RFIND, object::STR_RFIND),
+    (names::INDEX, object::STR_INDEX),
+    (names::RINDEX, object::STR_RINDEX),
+    (names::COUNT, object::STR_COUNT),
+    (names::STARTSWITH, object::STR_STARTSWITH),
+    (names::ENDSWITH, object::STR_ENDSWITH),
+    (names::STRIP, object::STR_STRIP),
+    (names::LSTRIP, object::STR_LSTRIP),
+    (names::RSTRIP, object::STR_RSTRIP),
+    (names::SPLIT, object::STR_SPLIT),
+    (names::RSPLIT, object::STR_RSPLIT),
+    (names::SPLITLINES, object::STR_SPLITLINES),
+    (names::REPLACE, object::STR_REPLACE),
+    (names::PARTITION, object::STR_PARTITION),
+    (names::RPARTITION, object::STR_RPARTITION),
+    (names::CENTER, object::STR_CENTER),
+    (names::LOWER, object::STR_LOWER),
+    (names::UPPER, object::STR_UPPER),
+    (names::ISSPACE, object::STR_ISSPACE),
+    (names::ISALPHA, object::STR_ISALPHA),
+    (names::ISDIGIT, object::STR_ISDIGIT),
+    (names::ISUPPER, object::STR_ISUPPER),
+    (names::ISLOWER, object::STR_ISLOWER),
 ];
-const BYTES_LATER: &[Value] = &[
-    names::CENTER,
-    names::COUNT,
-    names::DECODE,
-    names::ENDSWITH,
-    names::FIND,
-    names::FORMAT,
-    names::FROMHEX,
-    names::HEX,
-    names::INDEX,
-    names::ISALPHA,
-    names::ISDIGIT,
-    names::ISLOWER,
-    names::ISSPACE,
-    names::ISUPPER,
-    names::JOIN,
-    names::LOWER,
-    names::LSTRIP,
-    names::PARTITION,
-    names::REPLACE,
-    names::RFIND,
-    names::RINDEX,
-    names::RPARTITION,
-    names::RSPLIT,
-    names::RSTRIP,
-    names::SPLIT,
-    names::SPLITLINES,
-    names::STARTSWITH,
-    names::STRIP,
-    names::UPPER,
+
+const STR_LATER: &[Value] = &[names::FORMAT];
+const BYTES_MEMBERS: &[(Value, Value)] = &[
+    (names::DECODE, object::BYTES_DECODE),
+    (names::HEX, object::BYTES_HEX),
+    (names::FROMHEX, object::BYTES_FROMHEX),
+    (names::JOIN, object::BYTES_JOIN),
+    (names::FIND, object::BYTES_FIND),
+    (names::RFIND, object::BYTES_RFIND),
+    (names::INDEX, object::BYTES_INDEX),
+    (names::RINDEX, object::BYTES_RINDEX),
+    (names::COUNT, object::BYTES_COUNT),
+    (names::STARTSWITH, object::BYTES_STARTSWITH),
+    (names::ENDSWITH, object::BYTES_ENDSWITH),
+    (names::STRIP, object::BYTES_STRIP),
+    (names::LSTRIP, object::BYTES_LSTRIP),
+    (names::RSTRIP, object::BYTES_RSTRIP),
+    (names::SPLIT, object::BYTES_SPLIT),
+    (names::RSPLIT, object::BYTES_RSPLIT),
+    (names::SPLITLINES, object::BYTES_SPLITLINES),
+    (names::REPLACE, object::BYTES_REPLACE),
+    (names::PARTITION, object::BYTES_PARTITION),
+    (names::RPARTITION, object::BYTES_RPARTITION),
+    (names::CENTER, object::BYTES_CENTER),
+    (names::LOWER, object::BYTES_LOWER),
+    (names::UPPER, object::BYTES_UPPER),
+    (names::ISSPACE, object::BYTES_ISSPACE),
+    (names::ISALPHA, object::BYTES_ISALPHA),
+    (names::ISDIGIT, object::BYTES_ISDIGIT),
+    (names::ISUPPER, object::BYTES_ISUPPER),
+    (names::ISLOWER, object::BYTES_ISLOWER),
 ];
+
+const BYTES_LATER: &[Value] = &[names::FORMAT];
 const LIST_LATER: &[Value] = &[
     names::CLEAR,
     names::COPY,
@@ -159,27 +170,39 @@ pub static BOOL: Type = Type {
     name: names::BOOL,
     object: object::BOOL_TYPE,
     print: Some(builtins::print_constant),
+    construct: Some(&number_builtins::BOOL),
     ..EMPTY_SLOTS
 };
 
 pub static INT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
-    later: Some((Later::Rs12, &[names::FROM_BYTES, names::TO_BYTES])),
-    unary: Some(int_unary),
-    binary: Some(int_binary),
+    members: INT_MEMBERS,
+    unary: Some(number::int_unary),
+    binary: Some(number::binary),
     print: Some(builtins::print_int),
+    construct_stepped: object::INT_NEW,
     ..EMPTY_SLOTS
 };
 
-/// An integer that is a block. It is an `int` too. Until RS12d connects the
-/// operators to [`crate::int`], all but its truth is not made yet.
+/// A float.
+pub static FLOAT: Type = Type {
+    name: names::FLOAT,
+    object: object::FLOAT_TYPE,
+    unary: Some(number::float_unary),
+    binary: Some(number::binary),
+    print: Some(float_print),
+    construct: Some(&number_builtins::FLOAT),
+    ..EMPTY_SLOTS
+};
+
+/// An integer that is a block. It is an `int` too.
 pub static BIGINT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
-    unary: Some(bigint_unary),
-    binary: Some(bigint_binary),
-    attribute: Some(bigint_attribute),
+    members: INT_MEMBERS,
+    unary: Some(number::int_unary),
+    binary: Some(number::binary),
     print: Some(bigint_print),
     ..EMPTY_SLOTS
 };
@@ -188,11 +211,13 @@ pub static STR: Type = Type {
     name: names::STR,
     object: object::STR_TYPE,
     later: Some((Later::Rs12, STR_LATER)),
+    members: STR_MEMBERS,
     unary: Some(str_unary),
     binary: Some(text_binary),
-    item: Some(text_item),
+    item: Some(str_item),
     iterate: Some(str_next),
     print: Some(builtins::print_str),
+    construct_stepped: object::STR_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -200,10 +225,13 @@ pub static BYTES: Type = Type {
     name: names::BYTES,
     object: object::BYTES_TYPE,
     later: Some((Later::Rs12, BYTES_LATER)),
+    members: BYTES_MEMBERS,
     unary: Some(bytes_unary),
     binary: Some(text_binary),
-    item: Some(text_item),
+    item: Some(bytes_item),
     iterate: Some(bytes_next),
+    print: Some(bytes_print),
+    construct_stepped: object::BYTES_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -334,7 +362,9 @@ fn function_attribute(
         return Ok(None);
     }
     // Only a function of Python has a name (`py/objfun.c`).
-    if let Some(Object::Function(_) | Object::Stepped(_)) = static_object(function) {
+    if let Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_)) =
+        static_object(function)
+    {
         return Ok(None);
     }
     let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;
@@ -368,79 +398,19 @@ fn value(value: Value) -> Result<Reply, Fault> {
     Ok(Reply::Value(value))
 }
 
-fn int_unary(cx: &mut Context<'_, '_>, op: UnaryOp, operand: Value) -> Result<Reply, Fault> {
-    let n = operand.as_int().ok_or(Fault::Corrupt)?;
-    let result = match op {
-        UnaryOp::Positive => Some(operand),
-        // Only the smallest has no negative among the small integers.
-        UnaryOp::Negative => n.checked_neg().and_then(Value::int),
-        UnaryOp::Invert => Value::int(!n),
-        UnaryOp::Bool => Some(Value::bool(n != 0)),
-        UnaryOp::Not | UnaryOp::Len => return Ok(Reply::Unsupported),
-    };
-    match result {
-        Some(result) => value(result),
-        None => not_yet(cx, Later::Rs12),
-    }
+fn float_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let text = format::float_repr(float::get(cx.heap, value)?);
+    cx.host.write(text.as_bytes());
+    Ok(())
 }
 
-/// A block is never 0.
-fn bigint_unary(cx: &mut Context<'_, '_>, op: UnaryOp, _: Value) -> Result<Reply, Fault> {
-    match op {
-        UnaryOp::Bool => value(Value::TRUE),
-        UnaryOp::Len => Ok(Reply::Unsupported),
-        _ => not_yet(cx, Later::Rs12),
-    }
-}
-
-fn bigint_binary(
-    cx: &mut Context<'_, '_>,
-    op: BinaryOp,
-    _: Value,
-    _: Value,
-) -> Result<Reply, Fault> {
-    match op {
-        // An `int` contains nothing, which is a `TypeError`.
-        BinaryOp::In => Ok(Reply::Unsupported),
-        _ => not_yet(cx, Later::Rs12),
-    }
-}
-
-fn bigint_attribute(cx: &mut Context<'_, '_>, _: Value, _: Value) -> Result<Option<Value>, Fault> {
-    not_yet(cx, Later::Rs12)
-}
-
-fn bigint_print(cx: &mut Context<'_, '_>, _: Value) -> Result<(), Fault> {
-    not_yet(cx, Later::Rs12)
-}
-
-fn int_binary(
-    cx: &mut Context<'_, '_>,
-    op: BinaryOp,
-    left: Value,
-    right: Value,
-) -> Result<Reply, Fault> {
-    let x = left.as_int().ok_or(Fault::Corrupt)?;
-    if let Some(y) = right.as_int() {
-        return int::binary(cx, op, x, y);
-    }
-    if op != BinaryOp::In && is_int(cx.heap, right)? {
-        return not_yet(cx, Later::Rs12);
-    }
-    // A count times a sequence is the sequence times the count.
-    let sequence = type_of(cx, right)?;
-    let repeats = [
-        object::STR_TYPE,
-        object::BYTES_TYPE,
-        object::TUPLE_TYPE,
-        object::LIST_TYPE,
-    ];
-    match sequence.binary {
-        Some(slot) if op.plain() == BinaryOp::Multiply && repeats.contains(&sequence.object) => {
-            slot(cx, BinaryOp::Multiply, right, left)
-        }
-        _ => Ok(Reply::Unsupported),
-    }
+fn bigint_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let mut buffer = [0; PRINT_TEXT];
+    // A longer one is printed by a frame, which does not come here.
+    let text = short_decimal(cx.heap, value, &mut buffer)?.unwrap_or(b"...");
+    cx.charge(text.len() / 4);
+    cx.host.write(text);
+    Ok(())
 }
 
 /// The bytes of a `str` or `bytes` value.
@@ -451,20 +421,24 @@ pub(crate) fn text_of<'a>(cx: &'a Context<'_, '_>, value: Value) -> Result<&'a [
     }
 }
 
-/// The length of a `str` counts characters.
+/// The length of a `str` counts characters. `len` takes steps for a long one.
 fn str_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
-    if op != UnaryOp::Len {
-        return Ok(Reply::Unsupported);
+    match op {
+        UnaryOp::Bool => self::value(Value::bool(!text_of(cx, value)?.is_empty())),
+        UnaryOp::Len => {
+            let text = text_of(cx, value)?;
+            let bytes = text.len();
+            let count = text.iter().filter(|&&b| !text::is_continuation(b)).count();
+            cx.charge(bytes / 4);
+            int_value(count)
+        }
+        _ => Ok(Reply::Unsupported),
     }
-    let text = text_of(cx, value)?;
-    let bytes = text.len();
-    let count = text.iter().filter(|&&byte| byte & 0xc0 != 0x80).count();
-    cx.charge(bytes / 4);
-    int_value(count)
 }
 
 fn bytes_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
     match op {
+        UnaryOp::Bool => self::value(Value::bool(!text_of(cx, value)?.is_empty())),
         UnaryOp::Len => int_value(text_of(cx, value)?.len()),
         _ => Ok(Reply::Unsupported),
     }
@@ -472,10 +446,10 @@ fn bytes_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Re
 
 /// Whether a value can say how often a sequence is repeated.
 fn is_count(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
-    Ok(super::number(value).as_int().is_some() || is_int(cx.heap, value)?)
+    Ok(super::as_number(value).as_int().is_some() || is_int(cx.heap, value)?)
 }
 
-/// Order between two of a kind. The rest is RS12's.
+/// Order, `+`, `*` and `in` of `str` and `bytes`, as `mp_obj_str_binary_op`.
 fn text_binary(
     cx: &mut Context<'_, '_>,
     op: BinaryOp,
@@ -483,25 +457,16 @@ fn text_binary(
     right: Value,
 ) -> Result<Reply, Fault> {
     let same = type_of(cx, left)?.object == type_of(cx, right)?.object;
-    let count = is_count(cx, right)?;
     // `bytes` takes the bytes of a `str` on its right, `str` takes no `bytes`.
-    let mixed = type_of(cx, left)?.object == object::BYTES_TYPE
-        && type_of(cx, right)?.object == object::STR_TYPE;
+    let joins = same
+        || type_of(cx, left)?.object == object::BYTES_TYPE
+            && type_of(cx, right)?.object == object::STR_TYPE;
     match op.plain() {
-        _ if op.is_ordering() && same => {
-            let (a, b) = super::texts(cx, left, right)?;
-            let result = match op {
-                BinaryOp::Less => a < b,
-                BinaryOp::More => a > b,
-                BinaryOp::LessEqual => a <= b,
-                _ => a >= b,
-            };
-            value(Value::bool(result))
-        }
-        _ if mixed && (op.is_ordering() || op.plain() == BinaryOp::Add) => not_yet(cx, Later::Rs12),
-        BinaryOp::Add if same => not_yet(cx, Later::Rs12),
-        BinaryOp::Multiply if count => not_yet(cx, Later::Rs12),
-        BinaryOp::Modulo | BinaryOp::In => not_yet(cx, Later::Rs12),
+        _ if op.is_ordering() && joins => text::compare(cx, op, left, right),
+        BinaryOp::Add if joins => text::concat(cx, left, right),
+        BinaryOp::Multiply if is_count(cx, right)? => text::repeat(cx, left, right),
+        BinaryOp::In => text::contains(cx, left, right),
+        BinaryOp::Modulo => not_yet(cx, Later::Rs12),
         _ => Ok(Reply::Unsupported),
     }
 }
@@ -520,7 +485,10 @@ fn sequence_binary(
         _ if op.is_ordering() && same => not_yet(cx, Later::Rs13),
         _ if extends => not_yet(cx, Later::Rs13),
         BinaryOp::Add if same => not_yet(cx, Later::Rs13),
-        BinaryOp::Multiply if is_count(cx, right)? => not_yet(cx, Later::Rs13),
+        BinaryOp::Multiply if is_count(cx, right)? => {
+            super::number::check_count(cx, right)?;
+            not_yet(cx, Later::Rs13)
+        }
         BinaryOp::In => not_yet(cx, Later::Rs13),
         _ => Ok(Reply::Unsupported),
     }
@@ -556,11 +524,14 @@ fn index(cx: &mut Context<'_, '_>, class: &Type, len: usize, index: Value) -> Re
         Value::TRUE => 1,
         _ => match index.as_int() {
             Some(n) => n,
+            // An `int` in a block that fits a machine word is an index like
+            // any other, and out of the range of every sequence.
+            None if is_int(cx.heap, index)? => match to_word(cx.heap, index)? {
+                Some(n) => n,
+                None => return Err(cx.raise(Error::IntOverflow)),
+            },
             None => {
                 let given = type_of(cx, index)?;
-                if is_int(cx.heap, index)? {
-                    return not_yet(cx, Later::Rs12);
-                }
                 if given.object == object::SLICE_TYPE {
                     return not_yet(cx, Later::Rs13);
                 }
@@ -593,12 +564,49 @@ fn tuple_item(
     value(tuple_get(cx, tuple, at)?.ok_or(Fault::Corrupt)?)
 }
 
-/// Indexing text is RS12's.
-fn text_item(cx: &mut Context<'_, '_>, _: Value, _: Value, action: Item) -> Result<Reply, Fault> {
-    match action {
-        Item::Load => not_yet(cx, Later::Rs12),
-        _ => Ok(Reply::Unsupported),
+fn is_slice(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference() && cx.heap.kind(value)? == Kind::Slice)
+}
+
+fn str_item(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    if action != Item::Load {
+        return Ok(Reply::Unsupported);
     }
+    match is_slice(cx, at)? {
+        true => text::str_slice(cx, target, at),
+        false => text::str_item(cx, target, at),
+    }
+}
+
+fn bytes_item(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    if action != Item::Load {
+        return Ok(Reply::Unsupported);
+    }
+    if is_slice(cx, at)? {
+        return text::bytes_slice(cx, target, at);
+    }
+    let len = text_of(cx, target)?.len();
+    let at = index(cx, &BYTES, len, at)?;
+    let byte = text_of(cx, target)?.get(at).copied();
+    let byte = byte.and_then(|byte| Value::int(i32::from(byte)));
+    value(byte.ok_or(Fault::Corrupt)?)
+}
+
+/// What `print` writes for short `bytes`; a frame writes long ones.
+fn bytes_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let mut cursor = Cursor::default();
+    while !write_part(cx, Part::Quoted(value), &mut cursor)? {}
+    Ok(())
 }
 
 fn list_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {

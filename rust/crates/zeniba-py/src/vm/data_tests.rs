@@ -4,9 +4,9 @@ use std::vec::Vec;
 
 use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
+use crate::list;
 use crate::opcode::*;
 use crate::ops::{BinaryOp, UnaryOp};
-use crate::{Later, list};
 
 /// The items of the list in the global `name`.
 fn items(vm: &mut Vm<'_>, name: &str) -> Vec<Value> {
@@ -154,10 +154,6 @@ fn operators_that_fail() {
         (FloorDivide, 1, 0, Error::ZeroDivision),
         (Modulo, 1, 0, Error::ZeroDivision),
         (Lshift, 1, -1, Error::NegativeShift),
-        (Add, Value::INT_MAX, 1, Error::NotImplemented(Later::Rs12)),
-        (Lshift, 1, 30, Error::NotImplemented(Later::Rs12)),
-        (Power, 3, 40, Error::NotImplemented(Later::Rs12)),
-        (TrueDivide, 1, 2, Error::NotImplemented(Later::Rs12)),
     ];
     for (op, a, b, error) in cases {
         let image = Image::new().build(Image::module(
@@ -658,4 +654,70 @@ fn a_dictionary_that_grows_in_a_loop_keeps_its_entries() {
             }
         },
     );
+}
+
+/// ```python
+/// a = n == n
+/// b = n != n
+/// c = x == x
+/// e = x != x
+/// d = {}
+/// d[n] = 1
+/// f = n in d
+/// g = d[n]
+/// ```
+///
+/// `n` is a NaN and `x` is 1.5.
+#[test]
+fn a_nan_is_not_equal_to_itself_and_is_found_as_a_key() {
+    let mut image = Image::new();
+    let [n, x, a, b, c, d, e, f, g] =
+        ["n", "x", "a", "b", "c", "d", "e", "f", "g"].map(|name| image.name(name));
+    let mut code = Asm::default();
+    for (operand, op, target) in [
+        (n, BinaryOp::Equal, a),
+        (n, BinaryOp::NotEqual, b),
+        (x, BinaryOp::Equal, c),
+        (x, BinaryOp::NotEqual, e),
+    ] {
+        code = code
+            .with(LOAD_NAME, operand)
+            .with(LOAD_NAME, operand)
+            .binary(op)
+            .with(STORE_NAME, target);
+    }
+    let code = code
+        .with(BUILD_MAP, 0)
+        .with(STORE_NAME, d)
+        .small(1)
+        .with(LOAD_NAME, d)
+        .with(LOAD_NAME, n)
+        .op(STORE_SUBSCR)
+        .with(LOAD_NAME, n)
+        .with(LOAD_NAME, d)
+        .binary(BinaryOp::In)
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, d)
+        .with(LOAD_NAME, n)
+        .op(LOAD_SUBSCR)
+        .with(STORE_NAME, g)
+        .end();
+    let image = image.build(Image::module(3, code));
+    let floats = |vm: &mut Vm<'_>| {
+        for (name, number) in [("n", f32::NAN), ("x", 1.5)] {
+            let number = crate::float::new(&mut vm.heap, number).unwrap();
+            let name = vm.names.intern(&mut vm.heap, name.as_bytes());
+            let name = name.unwrap().unwrap();
+            crate::dict::set(&mut vm.heap, vm.globals, name, number).unwrap();
+        }
+    };
+    run_with(Room::default(), &image, floats, |vm, status| {
+        assert_eq!(status, Status::Finished);
+        expect(vm, "a", Value::FALSE);
+        expect(vm, "b", Value::TRUE);
+        expect(vm, "c", Value::TRUE);
+        expect(vm, "e", Value::FALSE);
+        expect(vm, "f", Value::TRUE);
+        expect(vm, "g", int(1));
+    });
 }
