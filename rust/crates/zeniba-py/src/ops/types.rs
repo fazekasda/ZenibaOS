@@ -5,8 +5,7 @@ use super::{BinaryOp, Item, Reply, UnaryOp, check_key, not_yet, number, type_of}
 use crate::float;
 use crate::format;
 use crate::heap::Kind;
-use crate::int::is_int;
-use crate::int::{PRINT_TEXT, short_decimal};
+use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
 use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
@@ -30,11 +29,11 @@ pub(crate) const EMPTY_SLOTS: Type = Type {
     base: Value::NULL,
 };
 
-// The methods of MicroPython that do not exist here yet.
 const INT_MEMBERS: &[(Value, Value)] = &[
     (names::FROM_BYTES, object::INT_FROM_BYTES),
     (names::TO_BYTES, object::INT_TO_BYTES),
 ];
+// The methods of MicroPython that do not exist here yet.
 const STR_LATER: &[Value] = &[
     names::CENTER,
     names::COUNT,
@@ -459,12 +458,12 @@ fn text_binary(
             };
             value(Value::bool(result))
         }
-        BinaryOp::Multiply if super::number::is_large(cx, right)? => {
-            Err(cx.raise(Error::IntOverflow))
-        }
         _ if mixed && (op.is_ordering() || op.plain() == BinaryOp::Add) => not_yet(cx, Later::Rs12),
         BinaryOp::Add if same => not_yet(cx, Later::Rs12),
-        BinaryOp::Multiply if count => not_yet(cx, Later::Rs12),
+        BinaryOp::Multiply if count => {
+            super::number::check_count(cx, right)?;
+            not_yet(cx, Later::Rs12)
+        }
         BinaryOp::Modulo | BinaryOp::In => not_yet(cx, Later::Rs12),
         _ => Ok(Reply::Unsupported),
     }
@@ -484,10 +483,10 @@ fn sequence_binary(
         _ if op.is_ordering() && same => not_yet(cx, Later::Rs13),
         _ if extends => not_yet(cx, Later::Rs13),
         BinaryOp::Add if same => not_yet(cx, Later::Rs13),
-        BinaryOp::Multiply if super::number::is_large(cx, right)? => {
-            Err(cx.raise(Error::IntOverflow))
+        BinaryOp::Multiply if is_count(cx, right)? => {
+            super::number::check_count(cx, right)?;
+            not_yet(cx, Later::Rs13)
         }
-        BinaryOp::Multiply if is_count(cx, right)? => not_yet(cx, Later::Rs13),
         BinaryOp::In => not_yet(cx, Later::Rs13),
         _ => Ok(Reply::Unsupported),
     }
@@ -523,11 +522,14 @@ fn index(cx: &mut Context<'_, '_>, class: &Type, len: usize, index: Value) -> Re
         Value::TRUE => 1,
         _ => match index.as_int() {
             Some(n) => n,
+            // An `int` in a block that fits a machine word is an index like
+            // any other, and out of the range of every sequence.
+            None if is_int(cx.heap, index)? => match to_word(cx.heap, index)? {
+                Some(n) => n,
+                None => return Err(cx.raise(Error::IntOverflow)),
+            },
             None => {
                 let given = type_of(cx, index)?;
-                if is_int(cx.heap, index)? {
-                    return Err(cx.raise(Error::IntOverflow));
-                }
                 if given.object == object::SLICE_TYPE {
                     return not_yet(cx, Later::Rs13);
                 }

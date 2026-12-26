@@ -100,7 +100,7 @@ impl<'m> Vm<'m> {
     fn load(&mut self, image: &[u8]) -> (Value, Load) {
         let image = new_bytes(&mut self.heap, image).unwrap();
         let loader = new_loader(&mut self.heap, image).unwrap();
-        for _ in 0..10_000 {
+        for _ in 0..100_000 {
             match load_step(&mut self.heap, &mut self.names, loader, 1).unwrap() {
                 Load::More => self.collect(&[loader]),
                 end => return (loader, end),
@@ -553,4 +553,19 @@ fn the_null_name_as_an_operand() {
         0x30, 0x08, 0x02, 0x00, 0x11, 0x01, 0x63,
     ];
     fails(&image, LoadError::BadIndex);
+}
+
+/// An integer constant beyond the cap: by the length of its text, and by its
+/// number when the text is just short enough to be read. 2^262144 has 78,914
+/// decimal digits.
+#[test]
+fn an_integer_constant_beyond_the_cap_is_refused() {
+    for digits in [80_000, 78_914] {
+        let mut text = std::vec![7];
+        uint(&mut text, digits);
+        text.resize(text.len() + digits, b'9');
+        let mut words = std::vec![0; 1 << 17];
+        let found = Vm::new(&mut words).load(&constant(&text)).1;
+        assert_eq!(found, Load::Failed(LoadError::BadConstant), "{digits}");
+    }
 }

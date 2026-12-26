@@ -9,7 +9,7 @@ use crate::compile::Rule;
 use crate::compile::lexer::{Token, TokenKind, copy_text, text};
 use crate::compile::node;
 use crate::heap::{Heap, Kind};
-use crate::int::{self, Begun, Budget, Failure, IntError, Parse};
+use crate::int::{self, Begun, Budget, Failure, IntError, MAX_DIGITS, Parse};
 use crate::names::{Names, find_static};
 use crate::{Fault, Value, dict, float};
 
@@ -116,9 +116,12 @@ impl State {
     }
 
     /// A small integer is in the tree itself, a large one in a node.
-    fn number(&mut self, heap: &mut Heap<'_>, number: Value) -> Result<(), Fault> {
+    fn number(&mut self, heap: &mut Heap<'_>, number: Value) -> Result<(), Stop> {
         if number.as_int().is_some() {
-            self.push_leaf(heap, number)
+            Ok(self.push_leaf(heap, number)?)
+        } else if heap.payload(number)?.len() > MAX_DIGITS {
+            // No image may hold it, and no program could use it.
+            Err(ParseError::IntegerTooLarge.into())
         } else {
             self.pending = number;
             self.phase = Phase::Wrap;
