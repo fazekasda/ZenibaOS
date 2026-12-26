@@ -13,6 +13,7 @@ use super::{Frame, Vm};
 use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Operation, Outcome};
+use crate::seq;
 use crate::vm::stepped::INTERRUPT;
 use crate::{Context, Error, Fault, Value, exception, text};
 
@@ -64,6 +65,12 @@ pub(crate) enum Step {
         operands: [Value; 3],
         then: u8,
     },
+    /// As [`Self::Call`] of the function in slot 0, with the items of the
+    /// tuple in slot 1 as its arguments.
+    CallStar { then: u8 },
+    /// Put a value into a slot of the value stack that belongs to a frame
+    /// below, and drop this frame.
+    Store { at: usize, value: Value },
     /// Drop the frame and give the frame below nothing.
     Leave,
 }
@@ -198,6 +205,17 @@ impl<'m> Vm<'m> {
         self.push_operation(object::TEXT_JOB, &slots, operands, after)
     }
 
+    /// As [`Self::start_long`], for items that move.
+    pub(super) fn start_seq(
+        &mut self,
+        job: &seq::Job,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = job.save()?;
+        self.push_operation(object::SEQ_JOB, &slots, operands, after)
+    }
+
     /// `array += source`.
     pub(super) fn start_extend(
         &mut self,
@@ -272,13 +290,24 @@ impl<'m> Vm<'m> {
     /// One step of the native frame on top.
     pub(super) fn native_step(&mut self) -> Result<(), Fault> {
         let operation = self.operation()?;
+        // The frame of an iterator that a built-in made gives its item as a
+        // generator does.
+        let adapter = !self.frame()?.generator.is_null();
         match (operation.step)(&mut Native { vm: self })? {
             Step::Done(value) => {
-                self.leave_frame(value)?;
+                if adapter {
+                    self.pop_frame()?;
+                    self.receive_yield(value)?;
+                } else {
+                    self.leave_frame(value)?;
+                }
             }
             Step::Exhausted(value) => {
                 self.pop_frame()?;
-                return Err(self.context().raise(Error::StopIteration(value)));
+                if !adapter {
+                    return Err(self.context().raise(Error::StopIteration(value)));
+                }
+                self.deliver_end(value)?;
             }
             Step::More(then) => self.frame_mut()?.phase = then,
             Step::Item { then } => self.next_item(then)?,
@@ -287,6 +316,11 @@ impl<'m> Vm<'m> {
                 self.resume_from_native(generator, sent, then)?;
             }
             Step::Call { arguments, then } => self.call_from_native(arguments, then)?,
+            Step::CallStar { then } => self.call_star_from_native(then)?,
+            Step::Store { at, value } => {
+                *self.stack.get_mut(at).ok_or(Fault::Corrupt)? = value;
+                self.pop_frame()?;
+            }
             Step::Wait { operation, then } => {
                 let frame = self.frame_mut()?;
                 // The result needs a slot.
@@ -317,6 +351,12 @@ impl<'m> Vm<'m> {
                     Outcome::Extend(array, source) => {
                         self.start_extend(array, source, 0, After::Resume(then))?;
                     }
+                    Outcome::Seq(job) => {
+                        self.start_seq(&job, 0, After::Resume(then))?;
+                    }
+                    Outcome::Frame(object, a, b) => {
+                        self.push_operation(object, &[a, b], 0, After::Resume(then))?;
+                    }
                 }
             }
             // Only the frame of an interrupting call ends so.
@@ -342,6 +382,22 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    fn call_star_from_native(&mut self, then: u8) -> Result<(), Fault> {
+        let called = Native { vm: self }.slot(0)?;
+        let arguments = Native { vm: self }.slot(1)?;
+        let stars = Value::int(1).ok_or(Fault::Corrupt)?;
+        for value in [called, arguments, stars] {
+            self.push(value)?;
+        }
+        let site = Site::starred();
+        if let Err(fault) = self.call_from(site, After::Resume(then)) {
+            // The step runs again as it was.
+            self.drop_operands(site.operands())?;
+            return Err(fault);
+        }
+        Ok(())
+    }
+
     fn next_item(&mut self, then: u8) -> Result<(), Fault> {
         let at = self.depth.checked_sub(1).ok_or(Fault::Corrupt)?;
         let number = self.frame()?.asked.wrapping_add(1);
@@ -359,7 +415,7 @@ impl<'m> Vm<'m> {
     fn request_item(&mut self, then: u8) -> Result<(), Fault> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
-        if self.is_generator(container)? {
+        if self.is_resumable(container)? {
             return self.resume_from_native(container, Sent::Value(Value::NONE), then);
         }
         let position = position.as_int().and_then(|n| u32::try_from(n).ok());
@@ -375,10 +431,10 @@ impl<'m> Vm<'m> {
     }
 
     fn resume_from_native(&mut self, generator: Value, sent: Sent, then: u8) -> Result<(), Fault> {
-        if !self.is_generator(generator)? {
+        if !self.is_resumable(generator)? {
             return Err(Fault::Corrupt);
         }
-        if !self.resume_generator(generator, sent)? {
+        if !self.resume(generator, sent)? {
             return self.receive(Value::NONE, true, then);
         }
         // The frame of the generator is on top now.
@@ -399,6 +455,7 @@ impl<'m> Vm<'m> {
     /// end with a value instead.
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
         let operation = self.operation()?;
+        let adapter = !self.frame()?.generator.is_null();
         if core::ptr::eq(operation, &INTERRUPT) {
             // Its exception goes into what was interrupted.
             if self.interrupted.is_null() {
@@ -414,6 +471,14 @@ impl<'m> Vm<'m> {
                 return Ok(());
             }
         }
-        self.pop_frame()
+        self.pop_frame()?;
+        if adapter {
+            let class = exception::class_of(&self.heap, self.raised)?;
+            if exception::is_subclass(class, object::STOP_ITERATION) && self.in_for_loop()? {
+                self.raised = Value::NULL;
+                self.deliver_end(Value::NONE)?;
+            }
+        }
+        Ok(())
     }
 }

@@ -125,7 +125,10 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
         }
         _ => {
-            let at = frame.slot(3)?.as_int().and_then(|at| u32::try_from(at).ok());
+            let at = frame
+                .slot(3)?
+                .as_int()
+                .and_then(|at| u32::try_from(at).ok());
             Step::Store {
                 at: at.ok_or(Fault::Corrupt)? as usize,
                 value: frame.slot(2)?,
@@ -281,7 +284,7 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let item = frame.top()?;
             let count = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
             let count = count.checked_add(1).ok_or(Fault::Corrupt)?;
-            let mut context = frame.context();
+            let context = frame.context();
             let next = int::from_i64(context.heap, count)?;
             let pair = context.heap.alloc_filling(Kind::Tuple, 2)?;
             context.heap.fill(pair, &[second, item])?;

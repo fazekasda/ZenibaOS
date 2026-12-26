@@ -72,7 +72,10 @@ pub(crate) mod adapter {
         if heap.kind(adapter)? != Kind::Adapter {
             return Err(Fault::Corrupt);
         }
-        heap.payload(adapter)?.first().copied().ok_or(Fault::Corrupt)
+        heap.payload(adapter)?
+            .first()
+            .copied()
+            .ok_or(Fault::Corrupt)
     }
 
     pub(crate) fn values(heap: &Heap<'_>, adapter: Value) -> Result<[Value; 2], Fault> {

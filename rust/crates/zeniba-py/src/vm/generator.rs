@@ -15,6 +15,7 @@
 // Copyright (c) 2013-2019 Damien P. George
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
+use super::call::After;
 use super::native::Sent;
 use super::step::Flow;
 use super::{Frame, Vm};
@@ -55,6 +56,26 @@ const ITERATOR_SLOTS: usize = 4;
 impl Vm<'_> {
     pub(super) fn is_generator(&self, value: Value) -> Result<bool, Fault> {
         Ok(value.is_reference() && self.heap.kind(value)? == Kind::Generator)
+    }
+
+    /// A generator, or an iterator that a built-in made: what gives its items
+    /// from a frame.
+    pub(super) fn is_resumable(&self, value: Value) -> Result<bool, Fault> {
+        Ok(value.is_reference()
+            && matches!(self.heap.kind(value)?, Kind::Generator | Kind::Adapter))
+    }
+
+    /// Takes the next item: [`Self::resume_generator`], or for an iterator of
+    /// a built-in the frame that makes its item. It ignores what is sent.
+    pub(super) fn resume(&mut self, iterator: Value, sent: Sent) -> Result<bool, Fault> {
+        if self.is_generator(iterator)? {
+            return self.resume_generator(iterator, sent);
+        }
+        let zero = Value::int(0).ok_or(Fault::Corrupt)?;
+        let slots = [Value::NULL, zero, iterator, zero, Value::NULL];
+        self.push_operation(object::ADAPTER_NEXT, &slots, 0, After::Next(0))?;
+        self.frame_mut()?.generator = iterator;
+        Ok(true)
     }
 
     /// A generator that has not started, with a copy of the region at `base`,
@@ -253,12 +274,17 @@ impl Vm<'_> {
     fn delegate(&mut self) -> Result<Flow, Fault> {
         let (iterator, sent) = (self.operand(1)?, self.operand(0)?);
         let thrown = self.frame()?.phase == THROWN;
-        if self.is_generator(iterator)? {
+        if self.is_resumable(iterator)? {
+            // An iterator of a built-in takes no value.
+            if !self.is_generator(iterator)? && sent != Value::NONE {
+                let (class, name) = (ops::type_of(&self.context(), iterator)?.name, names::SEND);
+                return Err(self.context().raise(Error::NoAttribute { class, name }));
+            }
             let sent = match thrown {
                 true => Sent::Throw(sent),
                 false => Sent::Value(sent),
             };
-            return Ok(match self.resume_generator(iterator, sent)? {
+            return Ok(match self.resume(iterator, sent)? {
                 true => Flow::Switched,
                 false => {
                     self.end_yield_from(Value::NONE)?;
@@ -309,7 +335,7 @@ impl Vm<'_> {
     }
 
     /// Gives a yielded value to the frame on top, which resumed the generator.
-    fn receive_yield(&mut self, value: Value) -> Result<(), Fault> {
+    pub(super) fn receive_yield(&mut self, value: Value) -> Result<(), Fault> {
         if self.frame()?.code.is_null() {
             self.push(value)?;
             self.frame_mut()?.exhausted = false;
@@ -338,6 +364,12 @@ impl Vm<'_> {
         let generator = self.frame()?.generator;
         self.pop_frame()?;
         self.finish_generator(generator)?;
+        self.deliver_end(value)
+    }
+
+    /// Tells the frame on top, which asked for an item, that there is none
+    /// left, with what the iterator returned.
+    pub(super) fn deliver_end(&mut self, value: Value) -> Result<Flow, Fault> {
         if self.frame()?.code.is_null() {
             self.push(value)?;
             self.frame_mut()?.exhausted = true;
@@ -360,6 +392,12 @@ impl Vm<'_> {
             _ => return Err(Fault::Corrupt),
         }
         Ok(Flow::Switched)
+    }
+
+    /// Whether the frame on top is a `for` loop that waits for its item. A
+    /// `StopIteration` ends such a loop, as in MicroPython.
+    pub(super) fn in_for_loop(&self) -> Result<bool, Fault> {
+        Ok(!self.frame()?.code.is_null() && self.resumer()?.op == opcode::FOR_ITER)
     }
 
     /// Takes off the frame that an exception leaves. A generator ends with it,

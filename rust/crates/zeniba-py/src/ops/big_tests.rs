@@ -152,9 +152,9 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
         let one = Value::int(1).unwrap();
         let list = new_list(cx.heap, &[one]).unwrap();
 
-        // `x in [1]`.
+        // `x in [1]`, which a frame walks.
         let result = binary(cx, BinaryOp::In, x, list);
-        assert_eq!(raised(cx, result), Error::NotImplemented(Later::Rs13));
+        assert_eq!(result, Ok(Outcome::Frame(object::CONTAINS, list, x)));
         // `1 in x`.
         let result = binary(cx, BinaryOp::In, one, x);
         assert_eq!(raised(cx, result), Error::NotIterable(crate::names::INT));
@@ -225,12 +225,13 @@ fn an_index_or_count_overflows_beyond_a_machine_word_only() {
                 let result = item(cx, list, big, action);
                 assert_eq!(raised(cx, result), expected, "{n}");
             }
-            let expected = match fits {
-                true => Error::NotImplemented(Later::Rs13),
-                false => Error::IntOverflow,
-            };
+            // More items than the arena holds, or none.
             let result = binary(cx, BinaryOp::Multiply, list, big);
-            assert_eq!(raised(cx, result), expected, "{n}");
+            match (fits, n < 0) {
+                (false, _) => assert_eq!(raised(cx, result), Error::IntOverflow, "{n}"),
+                (true, false) => assert_eq!(result, Err(Fault::NoSpace), "{n}"),
+                (true, true) => assert!(matches!(result, Ok(Outcome::Value(_))), "{n}"),
+            }
         }
     });
 }

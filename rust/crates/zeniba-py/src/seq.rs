@@ -263,6 +263,13 @@ impl Job {
                 heap.free(old)?;
             }
         }
+        // A list that has lost most of its items gives half of its room back.
+        if self.mode == MOVE && self.len < self.d {
+            let room = heap.values(self.base)?.len();
+            if room > list::MIN_CAPACITY && room / 2 >= size(self.len)? {
+                heap.shrink(self.base, room / 2)?;
+            }
+        }
         list::set_len(heap, self.list, size(self.len)?)
     }
 
@@ -297,7 +304,6 @@ fn size(n: i32) -> Result<usize, Fault> {
     usize::try_from(n).map_err(|_| Fault::Corrupt)
 }
 
-
 fn read(heap: &Heap<'_>, block: Value, at: usize) -> Result<Value, Fault> {
     heap.values(block)?.get(at).ok_or(Fault::Corrupt)
 }
@@ -326,7 +332,12 @@ pub(crate) fn items(heap: &Heap<'_>, value: Value) -> Result<Option<(Value, usiz
 }
 
 /// A new tuple or list, with the block that the job writes `count` items into.
-fn new_sequence(heap: &mut Heap<'_>, job: &mut Job, tuple: bool, count: usize) -> Result<(), Fault> {
+fn new_sequence(
+    heap: &mut Heap<'_>,
+    job: &mut Job,
+    tuple: bool,
+    count: usize,
+) -> Result<(), Fault> {
     job.len = number(count)?;
     if count == 0 {
         job.result = match tuple {
@@ -516,7 +527,8 @@ pub(crate) fn indices(
     len: i64,
 ) -> Result<(i64, i64, i32), Fault> {
     let values = cx.heap.values(slice)?;
-    let (Some(start), Some(stop), Some(step)) = (values.get(0), values.get(1), values.get(2)) else {
+    let (Some(start), Some(stop), Some(step)) = (values.get(0), values.get(1), values.get(2))
+    else {
         return Err(Fault::Corrupt);
     };
     let step = match step {
@@ -580,5 +592,11 @@ pub(crate) fn slice(
     // A step longer than the sequence takes one item, like any other such.
     let longest = number(len)?.saturating_add(1);
     let step = bounds.step.clamp(-longest, longest);
-    stride(cx, tuple, block, (number(bounds.start)?, step, 0), bounds.count)
+    stride(
+        cx,
+        tuple,
+        block,
+        (number(bounds.start)?, step, 0),
+        bounds.count,
+    )
 }

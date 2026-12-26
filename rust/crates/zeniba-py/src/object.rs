@@ -5,8 +5,8 @@ use crate::builtins;
 use crate::exception::types as exceptions;
 use crate::module;
 use crate::number_builtins;
-use crate::seq_builtins;
 use crate::ops::types;
+use crate::seq_builtins;
 use crate::text_builtins;
 use crate::vm::{
     Native, Step, format_stepped, number_stepped, sequence, stepped, text_stepped, waiting,

@@ -13,8 +13,7 @@ use crate::seq_builtins;
 use crate::string::{self, Text};
 use crate::{
     Context, Error, Fault, Later, Value, builtins, bytearray, code, dict, list, memoryview, names,
-    range, seq,
-    text, text_builtins,
+    range, seq, text, text_builtins,
 };
 
 pub(crate) const EMPTY_SLOTS: Type = Type {
@@ -393,11 +392,7 @@ pub static REVERSED: Type = adapter(
 );
 
 /// As [`generator_next`]: the items come from running a frame.
-fn adapter_next(
-    cx: &mut Context<'_, '_>,
-    _: Value,
-    _: u32,
-) -> Result<Option<(Value, u32)>, Fault> {
+fn adapter_next(cx: &mut Context<'_, '_>, _: Value, _: u32) -> Result<Option<(Value, u32)>, Fault> {
     not_yet(cx, Later::Rs13)
 }
 

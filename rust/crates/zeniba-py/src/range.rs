@@ -47,11 +47,9 @@ pub(crate) fn parts(heap: &Heap<'_>, range: Value) -> Result<[i32; 3], Fault> {
         return Err(Fault::Corrupt);
     }
     match *heap.payload(range)? {
-        [start, stop, step] if step != 0 => Ok([
-            start.cast_signed(),
-            stop.cast_signed(),
-            step.cast_signed(),
-        ]),
+        [start, stop, step] if step != 0 => {
+            Ok([start.cast_signed(), stop.cast_signed(), step.cast_signed()])
+        }
         _ => Err(Fault::Corrupt),
     }
 }
@@ -108,11 +106,7 @@ pub(crate) fn get(heap: &mut Heap<'_>, range: Value, index: i32) -> Result<Optio
 }
 
 /// `range[slice]`, which is a range.
-pub(crate) fn slice(
-    cx: &mut Context<'_, '_>,
-    range: Value,
-    slice: Value,
-) -> Result<Value, Fault> {
+pub(crate) fn slice(cx: &mut Context<'_, '_>, range: Value, slice: Value) -> Result<Value, Fault> {
     let [start, _, step] = parts(cx.heap, range)?.map(i64::from);
     let len = len(cx.heap, range)?;
     let (from, to, by) = seq::indices(cx, slice, len)?;
