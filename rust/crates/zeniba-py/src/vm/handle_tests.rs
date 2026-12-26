@@ -41,6 +41,19 @@ impl Host for Board {
         self.closed.push((kind, number.get()));
     }
 
+    fn read_shared(
+        &mut self,
+        _: u16,
+        _: NonZeroU64,
+        offset: usize,
+        into: &mut [u8],
+    ) -> Option<usize> {
+        let rest = b"hello".get(offset..)?;
+        let count = rest.len().min(into.len());
+        into.get_mut(..count)?.copy_from_slice(rest.get(..count)?);
+        Some(count)
+    }
+
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
@@ -75,6 +88,21 @@ mod sample {
     pub fn start(mut py: Py) -> Result<NewHandle<Other>, Fault> {
         let handle = py.new_handle::<Other>()?;
         py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    /// A view of the shared buffer of this handle.
+    #[py_method(File, name = "write")]
+    pub fn file_view(mut py: Py, this: Handle<File>) -> Result<Value, Fault> {
+        py.shared_view(&this, 5)
+    }
+
+    /// A view of the shared buffer of a new handle, which nothing else holds.
+    #[py_fn(name = "send")]
+    pub fn share(mut py: Py) -> Result<Value, Fault> {
+        let handle = py.new_handle::<File>()?;
+        let view = py.shared_view(&handle, 5)?;
+        py.commit_open(handle, (), |host: &mut Board, ()| host.open())?;
+        Ok(view)
     }
 
     #[py_method(File, name = "read", finish = read_done)]
@@ -403,6 +431,83 @@ fn a_call_without_room_stays_pending() {
         assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
         assert!(vm.call_pending());
     });
+}
+
+/// `v = micropython.send()`, maybe `v = None`, then enough dead handles for
+/// collections, then maybe `print(bytes(v))`.
+fn shared_view(dropped: bool) -> Board {
+    let mut image = Image::new();
+    let [v, n, send, micropython, print, bytes] =
+        ["v", "n", "send", "micropython", "print", "bytes"].map(|name| image.name(name));
+    let mut code = imported(&mut image)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, send)
+        .with(CALL_METHOD, 0)
+        .with(STORE_NAME, v);
+    if dropped {
+        code = code.op(LOAD_CONST_NONE).with(STORE_NAME, v);
+    }
+    let code = code.int(3000).with(STORE_NAME, n).label(0);
+    let mut code = made(&mut image, code, "open")
+        .op(POP_TOP)
+        .with(LOAD_NAME, n)
+        .small(1)
+        .binary(BinaryOp::Subtract)
+        .with(STORE_NAME, n)
+        .with(LOAD_NAME, n)
+        .jump(POP_JUMP_IF_TRUE, 0);
+    if !dropped {
+        code = code
+            .with(LOAD_NAME, print)
+            .with(LOAD_NAME, bytes)
+            .with(LOAD_NAME, v)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP);
+    }
+    let image = image.build(Image::module(8, code.end()));
+    ran(8 * 1024, &image, Status::Finished).0
+}
+
+#[test]
+fn a_view_keeps_its_handle_alive() {
+    let board = shared_view(false);
+    assert!(board.closed.iter().all(|closed| closed.1 != 1));
+    assert_eq!(board.written, b"b'hello'\n");
+    let board = shared_view(true);
+    assert!(board.closed.contains(&(1, 1)));
+}
+
+/// ```python
+/// f = micropython.open()
+/// v = f.write()
+/// f.close()
+/// bytes(v)
+/// ```
+#[test]
+fn a_view_of_a_closed_handle_is_gone() {
+    let mut image = Image::new();
+    let [f, v, close, write, bytes] =
+        ["f", "v", "close", "write", "bytes"].map(|name| image.name(name));
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "open")
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, write)
+        .with(CALL_METHOD, 0)
+        .with(STORE_NAME, v)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, close)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP)
+        .with(LOAD_NAME, bytes)
+        .with(LOAD_NAME, v)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let (board, error) = ran(8 * 1024, &image, Status::Failed);
+    assert_eq!(error, Some(Error::StaleShared));
+    assert_eq!(board.closed, [(1, 1)]);
 }
 
 #[test]

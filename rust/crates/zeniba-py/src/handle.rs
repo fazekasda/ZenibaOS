@@ -19,6 +19,7 @@ use core::num::NonZeroU64;
 use crate::bind::MAX_PARAMS;
 use crate::bind::{Arg, Done, Function, Kept, Lend, NewBytes, Param, Py, Ret, own};
 use crate::heap::{Heap, Kind};
+use crate::memoryview;
 use crate::object::{self, Type};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::{Class, Context, Error, Fault, Value, module, names};
@@ -260,6 +261,22 @@ pub(crate) fn dead(payload: &[u32]) -> Option<(u16, NonZeroU64)> {
     let number = NonZeroU64::new(number_of(payload)?)?;
     let kind = u16::try_from(*payload.get(KIND)?).ok()?;
     Some((kind, number))
+}
+
+/// The kind and number of a handle block that is open.
+pub(crate) fn open(heap: &Heap<'_>, value: Value) -> Result<Option<(u16, NonZeroU64)>, Fault> {
+    let block = parts(heap, value)?.ok_or(Fault::Corrupt)?;
+    Ok(NonZeroU64::new(block.number).map(|number| (block.kind, number)))
+}
+
+/// A handle block without a type, for tests of what reads shared buffers.
+#[cfg(test)]
+pub(crate) fn for_tests(heap: &mut Heap<'_>, kind: u16, number: u64) -> Result<Value, Fault> {
+    let value = heap.alloc(Kind::Handle, WORDS)?;
+    set_number(heap, value, number)?;
+    let target = heap.raw_mut(value)?.get_mut(KIND);
+    *target.ok_or(Fault::Corrupt)? = u32::from(kind);
+    Ok(value)
 }
 
 /// The attribute `name` of a handle: its value and what it is bound to.
@@ -509,7 +526,32 @@ impl<T: PyClass> Kept for NewHandle<T> {
     }
 }
 
+/// A handle whose object can have a view: [`Handle`] and [`NewHandle`].
+pub trait Viewed {
+    #[doc(hidden)]
+    fn block(&self) -> Value;
+}
+
+impl<T> Viewed for Handle<T> {
+    fn block(&self) -> Value {
+        self.value
+    }
+}
+
+impl<T> Viewed for NewHandle<T> {
+    fn block(&self) -> Value {
+        self.value
+    }
+}
+
 impl<'p> Py<'p, '_, '_> {
+    /// A `memoryview` of the `len` bytes of the shared buffer of a handle,
+    /// which the view keeps alive. For a new handle, make it before the host
+    /// opens the buffer.
+    pub fn shared_view(&mut self, handle: &impl Viewed, len: usize) -> Result<Value, Fault> {
+        memoryview::new_shared(self.cx.heap, handle.block(), len)
+    }
+
     /// A handle for an object that the host is about to open. `RuntimeError`
     /// if no module of this VM has the type.
     pub fn new_handle<T: PyClass>(&mut self) -> Result<NewHandle<T>, Fault> {

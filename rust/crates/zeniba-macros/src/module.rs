@@ -711,7 +711,7 @@ fn def_line(
         }
     }
     for param in params {
-        let ty = types::stub(&param.ty, known).ok_or_else(|| unknown(&param.ty))?;
+        let ty = types::stub_taken(&param.ty, known).ok_or_else(|| unknown(&param.ty))?;
         let default = if param.default.is_some() {
             " = ..."
         } else {

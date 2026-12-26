@@ -92,6 +92,25 @@ pub(crate) struct Known {
     pub classes: Vec<(String, String)>,
 }
 
+/// The type of a parameter in a stub: a buffer takes more than what a result of
+/// the same type gives.
+pub(crate) fn stub_taken(ty: &Type, known: &Known) -> Option<String> {
+    const BUFFER: &str = "str | bytes | bytearray | memoryview";
+    if borrowed(ty) == Some(true) {
+        return Some(BUFFER.into());
+    }
+    let (name, args) = match last(ty) {
+        Some(found) => found,
+        None => return stub(ty, known),
+    };
+    Some(match name.as_str() {
+        "Buffer" => BUFFER.into(),
+        "Writable" => "bytearray | memoryview".into(),
+        "Option" => format!("{} | None", stub_taken(args.first()?, known)?),
+        _ => return stub(ty, known),
+    })
+}
+
 /// The type in a `.pyi` stub, `None` for a type that is not supported.
 pub(crate) fn stub(ty: &Type, known: &Known) -> Option<String> {
     if let Some(bytes) = borrowed(ty) {
@@ -111,7 +130,6 @@ pub(crate) fn stub(ty: &Type, known: &Known) -> Option<String> {
         "u8" | "u16" | "i16" | "i32" | "u32" | "i64" => "int".into(),
         "f32" => "float".into(),
         "Str" => "str".into(),
-        "Writable" => "bytearray".into(),
         "Callable" => "Callable[..., object]".into(),
         "Waits" => return None,
         "Count" => "int".into(),

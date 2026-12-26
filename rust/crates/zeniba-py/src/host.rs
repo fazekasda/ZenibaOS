@@ -16,11 +16,18 @@ const WORDS_PER_FUEL: usize = 16;
 pub trait Host {
     /// Output of the program, such as what `print` writes.
     fn write(&mut self, bytes: &[u8]);
-    /// Copies bytes of the shared buffer `handle` from `offset` on into
+    /// Copies bytes of the shared buffer that a handle of `kind` with `number`
+    /// stands for, from `offset` on into
     /// `into`, and says how many, which may be fewer than `into` holds. `None`
     /// if the buffer is gone. A host without shared buffers has none.
-    fn read_shared(&mut self, handle: u32, offset: usize, into: &mut [u8]) -> Option<usize> {
-        let _ = (handle, offset, into);
+    fn read_shared(
+        &mut self,
+        kind: u16,
+        number: NonZeroU64,
+        offset: usize,
+        into: &mut [u8],
+    ) -> Option<usize> {
+        let _ = (kind, number, offset, into);
         None
     }
 

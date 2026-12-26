@@ -4,8 +4,8 @@
 //! length.
 //!
 //! A view names its owner and an offset, never an address. The owner is a
-//! `str`, `bytes` or `bytearray`, or a shared buffer of the host, which the
-//! view names by the number that the host gave. A view of a view names the
+//! `str`, `bytes` or `bytearray`, or a handle of a shared buffer of the host,
+//! so the handle lives as long as a view of it. A view of a view names the
 //! owner of the first one, so views do not nest.
 //!
 //! The owner of a view may grow or shrink, and its data may move. The view
@@ -17,22 +17,23 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
-use crate::heap::{Heap, Kind};
-use crate::{Context, Error, Fault, Value, bytearray, string, text};
+use core::num::NonZeroU64;
 
-/// Raw words: the start in the owner, the length and the number of the shared
-/// buffer. Value: the owner, `NULL` for a shared buffer.
-pub(crate) const RAW_WORDS: usize = 3;
+use crate::heap::{Heap, Kind};
+use crate::{Context, Error, Fault, Value, bytearray, handle, string, text};
+
+/// Raw words: the start in the owner and the length. Value: the owner, a
+/// handle for a shared buffer.
+pub(crate) const RAW_WORDS: usize = 2;
 const OWNER: usize = 0;
 
 /// What a view was made with.
 #[derive(Clone, Copy)]
 pub(crate) struct View {
-    /// `NULL` for a shared buffer.
+    /// A handle for a shared buffer.
     owner: Value,
     start: u32,
     len: u32,
-    handle: u32,
 }
 
 pub(crate) fn is(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
@@ -40,23 +41,18 @@ pub(crate) fn is(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
 }
 
 fn parts(heap: &Heap<'_>, view: Value) -> Result<View, Fault> {
-    let &[start, len, handle, ..] = heap.payload(view)? else {
+    let &[start, len, ..] = heap.payload(view)? else {
         return Err(Fault::Corrupt);
     };
     let owner = heap.values(view)?.get(OWNER).ok_or(Fault::Corrupt)?;
-    Ok(View {
-        owner,
-        start,
-        len,
-        handle,
-    })
+    Ok(View { owner, start, len })
 }
 
 fn make(heap: &mut Heap<'_>, view: View) -> Result<Value, Fault> {
     let made = heap.alloc(Kind::MemoryView, RAW_WORDS + 1)?;
     let raw = heap.raw_mut(made)?.get_mut(..RAW_WORDS);
     raw.ok_or(Fault::Corrupt)?
-        .copy_from_slice(&[view.start, view.len, view.handle]);
+        .copy_from_slice(&[view.start, view.len]);
     match heap.values_mut(made)?.set(OWNER, view.owner) {
         true => Ok(made),
         false => Err(Fault::Corrupt),
@@ -76,19 +72,20 @@ pub(crate) fn new(cx: &mut Context<'_, '_>, source: Value) -> Result<Value, Faul
         owner: source,
         start: 0,
         len: text::number(len)?,
-        handle: 0,
     };
     make(cx.heap, view)
 }
 
-/// A view of the `len` bytes of the shared buffer that the host calls
-/// `handle`. A shared buffer is written once, so it keeps its length.
-pub fn new_shared(heap: &mut Heap<'_>, handle: u32, len: usize) -> Result<Value, Fault> {
+/// A view of the `len` bytes of the shared buffer that `handle` stands for, a
+/// handle block. A shared buffer is written once, so it keeps its length.
+pub fn new_shared(heap: &mut Heap<'_>, handle: Value, len: usize) -> Result<Value, Fault> {
+    if !handle::is(heap, handle)? {
+        return Err(Fault::Corrupt);
+    }
     let view = View {
-        owner: Value::NULL,
+        owner: handle,
         start: 0,
         len: u32::try_from(len).map_err(|_| Fault::NoSpace)?,
-        handle,
     };
     // A length is an `int` in a slot.
     if len > Value::INT_MAX as usize {
@@ -116,7 +113,7 @@ pub(crate) fn slice(
 /// Every question whether a view is shared comes here.
 pub(crate) fn owner(heap: &Heap<'_>, view: Value) -> Result<Option<Value>, Fault> {
     let owner = parts(heap, view)?.owner;
-    Ok((!owner.is_null()).then_some(owner))
+    Ok((!handle::is(heap, owner)?).then_some(owner))
 }
 
 pub(crate) fn is_shared(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
@@ -222,19 +219,29 @@ pub(crate) fn copy(
     if !is_shared(cx.heap, from)? {
         return text::copy(cx.heap, from, at, to, to_at, count);
     }
-    let View { start, handle, .. } = parts(cx.heap, from)?;
-    let from = (start as usize).checked_add(at).ok_or(Fault::Corrupt)?;
+    let (kind, number, start) = shared(cx, from)?;
+    let from = start.checked_add(at).ok_or(Fault::Corrupt)?;
     let mut done = 0;
     while done < count {
         let target = cx.heap.bytes_mut(to)?.get_mut(to_at + done..to_at + count);
         let target = target.ok_or(Fault::Corrupt)?;
         let room = target.len();
-        match cx.host.read_shared(handle, from + done, target) {
+        match cx.host.read_shared(kind, number, from + done, target) {
             Some(got) if got > 0 && got <= room => done += got,
             _ => return Err(cx.raise(Error::StaleShared)),
         }
     }
     Ok(())
+}
+
+/// What the host needs to read a shared view, and the start of the view. A
+/// view whose handle was closed raises what a buffer that is gone does.
+fn shared(cx: &mut Context<'_, '_>, view: Value) -> Result<(u16, NonZeroU64, usize), Fault> {
+    let View { owner, start, .. } = parts(cx.heap, view)?;
+    match handle::open(cx.heap, owner)? {
+        Some((kind, number)) => Ok((kind, number, start as usize)),
+        None => Err(cx.raise(Error::StaleShared)),
+    }
 }
 
 /// The byte at `at`, which must be in the view.
@@ -244,9 +251,9 @@ pub(crate) fn byte(cx: &mut Context<'_, '_>, view: Value, at: usize) -> Result<u
         let all = string::buffer(cx.heap, owner)?.ok_or(Fault::Corrupt)?;
         return all.get(start + at).copied().ok_or(Fault::Corrupt);
     }
-    let View { start, handle, .. } = parts(cx.heap, view)?;
+    let (kind, number, start) = shared(cx, view)?;
     let mut byte = [0];
-    match cx.host.read_shared(handle, start as usize + at, &mut byte) {
+    match cx.host.read_shared(kind, number, start + at, &mut byte) {
         Some(1) => Ok(byte[0]),
         _ => Err(cx.raise(Error::StaleShared)),
     }

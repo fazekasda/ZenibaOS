@@ -84,6 +84,7 @@ pub mod example {
 - **Be short.** A function runs at most 5 ms. Longer work waits.
 - **A stale number is the host's to see.** A closed handle raises `OSError` by itself. The host answers `Err` for one whose object is gone.
 - **A closed handle ends its operations.** The host still delivers a result for an operation on it.
+- **A view of a shared buffer** comes from `py.shared_view(&handle, len)`, which keeps the handle alive. For a new handle, make it before the host opens the buffer.
 - **A getter only reads.**
 - **A class of another module** is named with `#[py_class(module = "m", name = "x")] use super::m::X;`.
 - **Errors** are `Error` values: return `Err` or `Result`, and never panic.
