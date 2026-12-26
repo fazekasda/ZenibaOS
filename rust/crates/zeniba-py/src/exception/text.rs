@@ -33,6 +33,7 @@ use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value};
+use crate::{float, format};
 
 /// The most bytes that one step of [`write_part`] writes.
 const CHUNK: usize = 64;
@@ -71,6 +72,8 @@ pub(crate) enum Part {
     Text(Value),
     Num(u32),
     Int(i32),
+    /// The bits of a float.
+    Float(u32),
     /// A `str` or `bytes` as `repr` writes it.
     Quoted(Value),
     /// A value whose `repr` comes with RS13.
@@ -218,6 +221,9 @@ fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
         Class::Constant(Constant::True) => Part::Lit(b"True"),
         Class::Constant(Constant::Ellipsis) => Part::Lit(b"Ellipsis"),
         Class::Constant(Constant::EmptyTuple) => Part::Lit(b"()"),
+        Class::Ref(_) if float::is_float(cx.heap, value)? => {
+            Part::Float(float::get(cx.heap, value)?.to_bits())
+        }
         _ => Part::Unprintable,
     })
 }
@@ -436,8 +442,16 @@ fn digits(n: u32, buffer: &mut [u8; 10]) -> &[u8] {
     buffer.get(start..).unwrap_or_default()
 }
 
+/// The longest part that is made in a buffer: a float such as
+/// `-1000000000000000.0`.
+const PLAIN: usize = 24;
+
 /// The bytes of a part that is copied as it is.
-fn plain<'a>(heap: &'a Heap<'_>, part: Part, buffer: &'a mut [u8; 11]) -> Result<&'a [u8], Fault> {
+fn plain<'a>(
+    heap: &'a Heap<'_>,
+    part: Part,
+    buffer: &'a mut [u8; PLAIN],
+) -> Result<&'a [u8], Fault> {
     Ok(match part {
         Part::Lit(text) => text,
         Part::Text(value) => string::str_bytes(heap, value)?,
@@ -459,6 +473,13 @@ fn plain<'a>(heap: &'a Heap<'_>, part: Part, buffer: &'a mut [u8; 11]) -> Result
             let target = buffer.get_mut(start..end).ok_or(Fault::Corrupt)?;
             target.copy_from_slice(text);
             buffer.get(..end).ok_or(Fault::Corrupt)?
+        }
+        Part::Float(bits) => {
+            let text = format::float_repr(f32::from_bits(bits));
+            let text = text.as_bytes();
+            let target = buffer.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(text);
+            target
         }
         Part::Unprintable => b"...",
         Part::Quoted(_) => return Err(Fault::Corrupt),
@@ -492,7 +513,7 @@ pub(crate) fn write_part(
     let mut scanned = 0;
     let done = cursor.offset as usize;
     let Part::Quoted(value) = part else {
-        let mut buffer = [0; 11];
+        let mut buffer = [0; PLAIN];
         let text = plain(cx.heap, part, &mut buffer)?;
         let rest = text.get(done..).ok_or(Fault::Corrupt)?;
         let piece = rest.get(..CHUNK).unwrap_or(rest);
@@ -568,7 +589,7 @@ pub(super) fn message_str(cx: &mut Context<'_, '_>, error: Error) -> Result<Opti
     let mut len = 0;
     let mut count = 0;
     while let Some(part) = error_part(error, count) {
-        let mut buffer = [0; 11];
+        let mut buffer = [0; PLAIN];
         len += plain(cx.heap, part, &mut buffer)?.len();
         count += 1;
     }
@@ -594,7 +615,7 @@ pub(super) fn message_str(cx: &mut Context<'_, '_>, error: Error) -> Result<Opti
                 put_at(cx.heap, text, &mut at, name)?;
             }
             part => {
-                let mut buffer = [0; 11];
+                let mut buffer = [0; PLAIN];
                 let bytes = match part {
                     Part::Lit(bytes) => bytes,
                     Part::Num(n) => digits(n, buffer.first_chunk_mut().ok_or(Fault::Corrupt)?),

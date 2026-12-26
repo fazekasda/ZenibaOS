@@ -3,6 +3,7 @@
 
 use super::{BinaryOp, Item, Reply, UnaryOp, check_key, int, not_yet, type_of};
 use crate::float;
+use crate::format;
 use crate::heap::Kind;
 use crate::int::is_int;
 use crate::object::{self, Builtin, Object, Type, static_object};
@@ -173,14 +174,15 @@ pub static INT: Type = Type {
     ..EMPTY_SLOTS
 };
 
-/// A float. It takes the slots of an integer block, but for its truth.
+/// A float. It takes the slots of an integer block, but for its truth and
+/// `print`.
 pub static FLOAT: Type = Type {
     name: names::FLOAT,
     object: object::FLOAT_TYPE,
     unary: Some(float_unary),
     binary: Some(bigint_binary),
     attribute: Some(bigint_attribute),
-    print: Some(bigint_print),
+    print: Some(float_print),
     ..EMPTY_SLOTS
 };
 
@@ -405,14 +407,20 @@ fn bigint_unary(cx: &mut Context<'_, '_>, op: UnaryOp, _: Value) -> Result<Reply
     }
 }
 
-/// Until RS12d connects the operators to [`crate::float`], all but its truth is
-/// not made yet.
+/// Until RS12d connects the operators to [`crate::float`], all but its truth
+/// and `print` is not made yet.
 fn float_unary(cx: &mut Context<'_, '_>, op: UnaryOp, operand: Value) -> Result<Reply, Fault> {
     match op {
         UnaryOp::Bool => value(Value::bool(float::truth(float::get(cx.heap, operand)?))),
         UnaryOp::Len => Ok(Reply::Unsupported),
         _ => not_yet(cx, Later::Rs12),
     }
+}
+
+fn float_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let text = format::float_repr(float::get(cx.heap, value)?);
+    cx.host.write(text.as_bytes());
+    Ok(())
 }
 
 fn bigint_binary(

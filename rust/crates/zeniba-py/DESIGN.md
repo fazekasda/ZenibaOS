@@ -259,7 +259,7 @@ A float is a block of kind `Float` with the bits of one `f32`. `float` has the o
 
 `float::parse` reads text for `float()`, for constants, and later for the lexer and `json`. It takes what MicroPython takes, its quirks too: `.` is 0.0 and `1e ` is 1.0. It keeps 128 significant digits and a mark for the rest, and `core` rounds those to the nearest float. It is one pass over the text and is not sliced.
 
-**Connected so far.** A float constant of an image becomes a float. Floats and large integers are dictionary keys in `dict::key`. `==`, `!=` and truth work. The other operators, attributes and `print` of a float raise `NotImplementedError` with `RS12`. RS12d connects them.
+**Connected so far.** A float constant of an image becomes a float. Floats and large integers are dictionary keys in `dict::key`. `==`, `!=` and truth work. `print` writes a float. The other operators and attributes raise `NotImplementedError` with `RS12`. RS12d connects them.
 
 | Python | Function |
 | --- | --- |
@@ -278,6 +278,31 @@ A float is a block of kind `Float` with the bits of one `f32`. `float` has the o
 
 `round` of an `int` with a negative number of digits is integer arithmetic and is not here.
 
+## Numbers as text
+
+`format` turns a number and a specification into a `Field`: the value with the spaces, sign, prefix and padding around it. A field takes no memory of the arena. Any part of its text can be read at any time, so one form serves all users. `print` reads it in pieces and writes them to the host. `str` and the formatting of RS12c allocate a block of `Field::len` bytes first and copy into it in steps (`copy_step`), because a width can be larger than the arena. A print that is stepped keeps one offset.
+
+`Spec::parse` reads `[[fill]align][sign][#][0][width][,_][.precision][type]`, and `Spec::percent_flag` the flags of `%`. The layout is MicroPython's (`py/formatfloat.c`, `py/mpprint.c`), with its limits on long precisions and its way of grouping only the zeros of the padding of a float.
+
+The digits of a float come from `core`, which gives the exact value. `repr` and `str` write the shortest text that reads back as the same float. A precision is rounded from the exact value, ties to even. At most 9 significant digits are written, which tell every float from its neighbours, and the places behind them are zeros, as MicroPython writes them. The exact digits take about 1 KB of stack in `core`.
+
+| Python | Function |
+| --- | --- |
+| `repr`, `str` of a float | `float_repr` |
+| `e` `E` `f` `F` `g` `G` `n` `%` and no type, of a float | `float_field` |
+| `b` `o` `d` `n` `x` `X` of an integer | `Spec::integer`, `int::to_str`, `integer_field` |
+| `str` and `bytes` in a width | `Spec::check_text`, `text_field` |
+
+`print` of a float and a float among the arguments of an exception, in `print` and in the report, are written with `float_repr`.
+
+| `FormatError` | `ValueError` |
+| --- | --- |
+| `Invalid` | `invalid format specifier` |
+| `SignInString` | `sign not allowed in string format specifier` |
+| `SignWithChar` | `sign not allowed with integer format specifier 'c'` |
+| `EqualsInString` | `'=' alignment not allowed in string format specifier` |
+| `UnknownCode(c)` | `unknown format code 'c' for object of type 'float'` |
+
 ## Differences from MicroPython
 
 These are on purpose and stay.
@@ -295,6 +320,7 @@ These are on purpose and stay.
 - Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
+- A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 
 ## Exceptions
 
