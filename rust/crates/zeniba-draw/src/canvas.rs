@@ -175,7 +175,11 @@ mod tests {
         let drawn = |x, y, w, h| {
             let mut rows: Rows = [[0; 4]; 3];
             Canvas::new(&mut rows).fill_rect(x, y, w, h, 1);
-            rows.map(|row| row.iter().rev().fold(0, |bits, &p| bits << 1 | u8::from(p)))
+            rows.map(|row| {
+                row.iter()
+                    .rev()
+                    .fold(0, |bits, &p| bits << 1 | u8::from(p != 0))
+            })
         };
         // Bit 0 is the left column.
         assert_eq!(drawn(-1, 0, 2, 1), [1, 0, 0]);
@@ -195,7 +199,10 @@ mod tests {
         let drawn = |x, y, scale| {
             let mut rows = [[0; 4]; 3];
             Canvas::new(&mut rows).text(x, y, "€€€", scale, 1);
-            rows.as_flattened().iter().filter(|&&pixel| pixel == 1).count()
+            rows.as_flattened()
+                .iter()
+                .filter(|&&pixel| pixel == 1)
+                .count()
         };
         assert_eq!(drawn(0, 0, 1), 12);
         assert_eq!(drawn(-4, 0, 1), 3 + 6);
