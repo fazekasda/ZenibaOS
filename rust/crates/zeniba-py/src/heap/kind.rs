@@ -102,4 +102,7 @@ kinds! {
     /// Raw word: which built-in made it. Values: what it goes through and what
     /// it keeps. See `vm::sequence`.
     Adapter = 26 => Layout::Values { prefix: 1 },
+    /// A view of a dictionary. Raw word: keys, values or items. Value: the
+    /// dictionary. See `dict_methods::view`.
+    View = 27 => Layout::Values { prefix: 1 },
 }

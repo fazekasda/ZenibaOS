@@ -130,25 +130,11 @@ basics/deque1.py  RS13 RS83: container methods, module collections
 basics/deque2.py  RS13 RS83: list, dict or set, container methods, built-ins, module collections
 basics/deque_micropython.py  RS13 RS83: container methods, list, dict or set, module collections
 basics/deque_slice.py  RS13 RS83: list, dict or set, module collections
-basics/dict1.py  RS13: list, dict or set
 basics/dict2.py  RS13: list, dict or set, built-ins
-basics/dict_clear.py  RS13: list, dict or set
-basics/dict_construct.py  RS13: list, dict or set
-basics/dict_copy.py  RS13: list, dict or set, built-ins, container methods
 basics/dict_del.py  RS12c RS13: formatting, built-ins, list, dict or set
 basics/dict_fixed.py  RS13 RS83: container methods, list, dict or set, module errno
-basics/dict_from_iter.py  RS13: list, dict or set, built-ins, container methods
-basics/dict_fromkeys.py  RS13: container methods, list, dict or set
 basics/dict_fromkeys2.py  RS13: built-ins, container methods
-basics/dict_get.py  RS13: list, dict or set, container methods
-basics/dict_intern.py  RS13: list, dict or set
-basics/dict_iterator.py  RS13: list, dict or set, built-ins
-basics/dict_pop.py  RS13: list, dict or set, container methods
-basics/dict_popitem.py  RS13: list, dict or set, container methods, built-ins
-basics/dict_setdefault.py  RS13: list, dict or set, container methods
 basics/dict_specialmeth.py  RS13: list, dict or set
-basics/dict_union.py  RS13: list, dict or set, built-ins, container methods
-basics/dict_update.py  RS13: list, dict or set, container methods
 basics/dict_views.py  RS13: list, dict or set, container methods
 basics/equal_class.py  RS13: classes
 basics/errno1.py  RS13 RS83: list, dict or set, module errno

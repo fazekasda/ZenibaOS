@@ -69,6 +69,7 @@ impl Vm<'_> {
                     Outcome::Keyed(keyed) => {
                         self.start_keyed(keyed, 2, After::Next(instruction.len))
                     }
+                    Outcome::Fill(fill) => self.start_fill(fill, 2, After::Next(instruction.len)),
                     Outcome::Frame(object, a, b) => {
                         self.push_operation(object, &[a, b], 2, After::Next(instruction.len))
                     }

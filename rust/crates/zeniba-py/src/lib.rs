@@ -16,6 +16,7 @@ pub mod callback;
 pub mod code;
 pub mod compile;
 pub mod dict;
+mod dict_methods;
 mod error;
 pub mod exception;
 mod fault;

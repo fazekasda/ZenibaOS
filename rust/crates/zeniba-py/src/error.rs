@@ -271,6 +271,10 @@ pub enum Error {
     SortChanged,
     /// `RuntimeError: dictionary changed during lookup`.
     DictChanged,
+    /// `KeyError: popitem(): dictionary is empty`.
+    DictEmpty,
+    /// `ValueError: dict update sequence has wrong length`.
+    PairLength,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -374,7 +378,10 @@ impl Error {
             Self::StaleShared | Self::Incompatible | Self::ViewGone | Self::ZeroStep => {
                 object::VALUE_ERROR
             }
-            Self::NotInSequence | Self::EmptySequence | Self::SortChanged => object::VALUE_ERROR,
+            Self::NotInSequence | Self::EmptySequence | Self::SortChanged | Self::PairLength => {
+                object::VALUE_ERROR
+            }
+            Self::DictEmpty => object::KEY_ERROR,
             Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -579,6 +586,8 @@ impl Error {
             Self::EmptySequence => none(104),
             Self::SortChanged => none(105),
             Self::DictChanged => none(106),
+            Self::DictEmpty => none(107),
+            Self::PairLength => none(108),
         }
     }
 
@@ -725,6 +734,8 @@ impl Error {
             104 => Self::EmptySequence,
             105 => Self::SortChanged,
             106 => Self::DictChanged,
+            107 => Self::DictEmpty,
+            108 => Self::PairLength,
             _ => return None,
         })
     }

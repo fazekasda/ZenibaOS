@@ -13,10 +13,13 @@ mod container_tests;
 mod data;
 #[cfg(test)]
 mod data_tests;
+#[cfg(test)]
+mod dict_tests;
 pub(crate) mod display;
 #[cfg(test)]
 mod exception_tests;
 mod exit;
+pub(crate) mod fill;
 pub(crate) mod format_stepped;
 mod frame;
 mod generator;

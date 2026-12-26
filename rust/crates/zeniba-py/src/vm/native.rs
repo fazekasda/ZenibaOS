@@ -8,6 +8,7 @@
 //! [`Fault::NoSpace`], or whose request does, runs again as it was.
 
 use super::call::{After, Site};
+use super::fill::Fill;
 use super::step::Flow;
 use super::{Frame, Vm};
 use crate::int::Job;
@@ -228,6 +229,17 @@ impl<'m> Vm<'m> {
         self.push_operation(object::KEYED, &slots, operands, after)
     }
 
+    /// Items that go into a table.
+    pub(super) fn start_fill(
+        &mut self,
+        fill: Fill,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = fill.slots()?;
+        self.push_operation(object::FILL, &slots, operands, after)
+    }
+
     /// `array += source`.
     pub(super) fn start_extend(
         &mut self,
@@ -379,6 +391,9 @@ impl<'m> Vm<'m> {
                     }
                     Outcome::Keyed(keyed) => {
                         self.start_keyed(keyed, 0, After::Resume(then))?;
+                    }
+                    Outcome::Fill(fill) => {
+                        self.start_fill(fill, 0, After::Resume(then))?;
                     }
                 }
             }

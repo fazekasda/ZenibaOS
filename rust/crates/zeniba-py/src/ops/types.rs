@@ -1,7 +1,10 @@
 //! The tables of the types that exist, and their slots. RS12 and RS13 add the
 //! methods and the operations that are not here yet.
 
-use super::{Access, BinaryOp, Item, Keyed, Reply, UnaryOp, check_key, not_yet, number, type_of};
+use super::{
+    Access, BinaryOp, Item, Keyed, Reply, UnaryOp, check_key, not_yet, number, table, type_of,
+};
+use crate::dict_methods::view;
 use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
 use crate::format;
@@ -11,6 +14,7 @@ use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::seq_builtins;
 use crate::string::{self, Text};
+use crate::vm::fill::Fill;
 use crate::{
     Context, Error, Fault, Later, Value, builtins, bytearray, code, dict, list, memoryview, names,
     range, seq, text, text_builtins,
@@ -156,21 +160,20 @@ const TUPLE_MEMBERS: &[(Value, Value)] = &[
     (names::INDEX, object::TUPLE_INDEX),
 ];
 
-const DICT_LATER: &[Value] = &[
-    names::CLEAR,
-    names::COPY,
-    names::FROMKEYS,
-    names::GET,
-    names::ITEMS,
-    names::KEYS,
-    names::POP,
-    names::POPITEM,
-    names::SETDEFAULT,
-    names::UPDATE,
-    names::VALUES,
-    names::__DELITEM__,
-    names::__GETITEM__,
-    names::__SETITEM__,
+const DICT_MEMBERS: &[(Value, Value)] = &[
+    (names::CLEAR, object::DICT_CLEAR),
+    (names::COPY, object::DICT_COPY),
+    (names::GET, object::DICT_GET),
+    (names::ITEMS, object::DICT_ITEMS),
+    (names::KEYS, object::DICT_KEYS),
+    (names::POP, object::DICT_POP),
+    (names::POPITEM, object::DICT_POPITEM),
+    (names::SETDEFAULT, object::DICT_SETDEFAULT),
+    (names::UPDATE, object::DICT_UPDATE),
+    (names::VALUES, object::DICT_VALUES),
+    (names::__DELITEM__, object::DICT_DELITEM),
+    (names::__GETITEM__, object::DICT_GETITEM),
+    (names::__SETITEM__, object::DICT_SETITEM),
 ];
 const SET_LATER: &[Value] = &[
     names::ADD,
@@ -332,11 +335,21 @@ pub static LIST: Type = Type {
 pub static DICT: Type = Type {
     name: names::DICT,
     object: object::DICT_TYPE,
-    later: Some((Later::Rs13, DICT_LATER)),
+    members: DICT_MEMBERS,
+    construct_stepped: object::DICT_NEW,
     unary: Some(dict_unary),
     binary: Some(dict_binary),
     item: Some(dict_item),
     iterate: Some(dict_next),
+    ..EMPTY_SLOTS
+};
+
+pub static DICT_VIEW: Type = Type {
+    name: names::DICT_VIEW,
+    object: object::DICT_VIEW_TYPE,
+    unary: Some(view_unary),
+    binary: Some(view_binary),
+    iterate: Some(view_next),
     ..EMPTY_SLOTS
 };
 
@@ -1131,20 +1144,62 @@ fn dict_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Rep
 fn dict_binary(
     cx: &mut Context<'_, '_>,
     op: BinaryOp,
-    dict: Value,
-    key: Value,
+    target: Value,
+    other: Value,
 ) -> Result<Reply, Fault> {
-    match op.plain() {
-        BinaryOp::In => {
-            if check_key(cx, key)? {
-                let keyed = Keyed::new(Access::Contains, dict, key, Value::NULL);
-                return Ok(Reply::Keyed(keyed));
-            }
-            value(Value::bool(dict::get(cx.heap, dict, key)?.is_some()))
+    match op {
+        BinaryOp::In => table(cx, Keyed::new(Access::Contains, target, other, Value::NULL)),
+        // As MicroPython, which takes on the right what `update` takes.
+        BinaryOp::Or => {
+            let made = dict::copy(cx.heap, target)?;
+            cx.charge(dict::len(cx.heap, target)?.saturating_mul(8));
+            Ok(Reply::Fill(Fill::pairs(other, made, made)))
         }
-        BinaryOp::Or => not_yet(cx, Later::Rs13),
+        BinaryOp::InplaceOr => Ok(Reply::Fill(Fill::pairs(other, target, target))),
         _ => Ok(Reply::Unsupported),
     }
+}
+
+fn view_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
+    match op {
+        UnaryOp::Len => {
+            let dictionary = view::dictionary(cx.heap, value)?;
+            int_value(dict::len(cx.heap, dictionary)?)
+        }
+        _ => Ok(Reply::Unsupported),
+    }
+}
+
+/// A view of the keys looks one up. The other views are walked.
+fn view_binary(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    target: Value,
+    other: Value,
+) -> Result<Reply, Fault> {
+    if op != BinaryOp::In || view::which(cx.heap, target)? != view::KEYS {
+        return Ok(Reply::Unsupported);
+    }
+    let dictionary = view::dictionary(cx.heap, target)?;
+    table(
+        cx,
+        Keyed::new(Access::Contains, dictionary, other, Value::NULL),
+    )
+}
+
+fn view_next(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: u32,
+) -> Result<Option<(Value, u32)>, Fault> {
+    let found = view::next(cx.heap, target, at as usize)?;
+    // The search walks over every deleted entry in front of the next one.
+    let end = match found {
+        Some((_, next)) => next,
+        None => dict::used(cx.heap, view::dictionary(cx.heap, target)?)?,
+    };
+    cx.charge(end.saturating_sub(at as usize).saturating_mul(3));
+    Ok(found.map(|(item, next)| (item, next as u32)))
 }
 
 /// Stores under a checked key. A dictionary that grows answers `More`.
@@ -1168,28 +1223,15 @@ fn dict_item(
     key: Value,
     action: Item,
 ) -> Result<Reply, Fault> {
-    if check_key(cx, key)? {
-        let (access, new) = match action {
-            Item::Load => (Access::Load, Value::NULL),
-            Item::Store(new) => (Access::Store, new),
-            Item::Delete => (Access::Delete, Value::NULL),
-        };
-        return Ok(Reply::Keyed(Keyed::new(access, target, key, new)));
-    }
+    let (access, new) = match action {
+        Item::Load => (Access::Load, Value::NULL),
+        Item::Store(new) => (Access::Store, new),
+        Item::Delete => (Access::Delete, Value::NULL),
+    };
+    // A store of an instruction grows a large dictionary in steps.
     match action {
-        Item::Load => match dict::get(cx.heap, target, key)? {
-            Some(found) => value(found),
-            None => Err(cx.raise(Error::Key(key))),
-        },
-        Item::Store(new) => store(cx, target, key, new),
-        Item::Delete => {
-            let cost = dict::delete_cost(cx.heap, target, key)?;
-            cx.charge(cost);
-            match dict::delete(cx.heap, target, key)? {
-                true => value(Value::NONE),
-                false => Err(cx.raise(Error::Key(key))),
-            }
-        }
+        Item::Store(new) if !check_key(cx, key)? => store(cx, target, key, new),
+        _ => table(cx, Keyed::new(access, target, key, new)),
     }
 }
 
@@ -1221,13 +1263,8 @@ fn set_binary(
     let same = type_of(cx, other)?.object == object::SET_TYPE;
     match op.plain() {
         BinaryOp::In => {
-            let tuple = check_key(cx, other)?;
             let keys = set_keys(cx, set)?;
-            if tuple {
-                let keyed = Keyed::new(Access::Contains, keys, other, Value::NULL);
-                return Ok(Reply::Keyed(keyed));
-            }
-            value(Value::bool(dict::get(cx.heap, keys, other)?.is_some()))
+            table(cx, Keyed::new(Access::Contains, keys, other, Value::NULL))
         }
         BinaryOp::Or | BinaryOp::And | BinaryOp::Xor | BinaryOp::Subtract if same => {
             not_yet(cx, Later::Rs13)

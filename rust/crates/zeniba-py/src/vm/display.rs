@@ -13,6 +13,7 @@
 use super::compare::{item, read, reserve, small};
 use super::native::{Native, Step};
 use super::number_stepped::step_to_str;
+use crate::dict_methods::view;
 use crate::exception::text::{self, Cursor, Part, Shown, write_part_to};
 use crate::heap::Kind;
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
@@ -67,6 +68,7 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
                 | Kind::Range
                 | Kind::Slice
                 | Kind::Exception
+                | Kind::View
         ))
 }
 
@@ -207,6 +209,7 @@ fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         Kind::List => b"[",
         Kind::Tuple => b"(",
         Kind::Dict | Kind::Set => b"{",
+        Kind::View => view::opening(frame.context().heap, value)?,
         Kind::Range => b"range(",
         Kind::Slice => b"slice(",
         Kind::Exception => return exception_piece(frame, value, at),
@@ -260,6 +263,14 @@ fn before_item(
     let mut separator = comma;
     let next = match kind {
         Kind::List | Kind::Tuple => item(frame, value, n)?,
+        Kind::View => {
+            let cx = &mut frame.context();
+            let found = view::next(cx.heap, value, position)?;
+            found.map(|(next, after)| {
+                position = after;
+                next
+            })
+        }
         Kind::Slice => frame.context().heap.values(value)?.get(n),
         Kind::Range => {
             let cx = &frame.context();
@@ -295,6 +306,7 @@ fn before_item(
             Kind::List => b"]",
             Kind::Tuple if n == 1 => b",)",
             Kind::Dict | Kind::Set => b"}",
+            Kind::View => b"])",
             _ => b")",
         };
         literal(frame, closing)?;
