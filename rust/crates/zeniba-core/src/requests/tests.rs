@@ -4,7 +4,7 @@
 extern crate std;
 
 use super::*;
-use crate::{Generations, PROCESSES, Slot};
+use crate::{Generations, PROCESSES, Slot, valid_name};
 
 const FG: Slot = Slot::Foreground;
 const WK: Slot = Slot::Background0;

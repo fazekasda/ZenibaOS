@@ -9,22 +9,29 @@ pub mod codec;
 mod events;
 pub mod health;
 mod id;
+mod name;
 mod ops;
 mod requests;
 mod table;
 mod timers;
+mod topics;
 
 #[cfg(test)]
 mod model_tests;
 
 pub use events::{EVENTS, Event, Events};
 pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
+pub use name::{NAME_MAX, valid_name};
 pub use ops::{Completion, OPERATIONS, OpId, Operations};
 pub use requests::{
-    MESSAGE, NAME_MAX, OPEN_REQUESTS, QUEUE_DEPTH, RequestId, Requests, TIMEOUT_DEFAULT_MS,
-    TIMEOUT_MAX_MS, Target, Token, valid_name,
+    MESSAGE, OPEN_REQUESTS, QUEUE_DEPTH, RequestId, Requests, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS,
+    Target, Token,
 };
 pub use timers::{TIMERS, TimerId, Timers};
+pub use topics::{
+    News, SUBSCRIPTIONS, SubscriptionId, TOPIC_VALUE, TOPICS, TOPICS_PER_PUBLISHER, TopicValues,
+    Topics,
+};
 
 /// Milliseconds since the badge started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

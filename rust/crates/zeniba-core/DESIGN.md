@@ -7,7 +7,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 - A structure is a state machine with `&mut self` methods. It has no clock, waker, lock or allocator, and no `unsafe`.
 - Time comes in as `Time`, milliseconds since start. Only `expire`, the calls that set a deadline and the calls that must refuse a late one, `take` and `reply`, take it.
 - The board puts the structures behind a lock that both cores use. Every method does a small, fixed amount of work and copies little.
-- All sizes are constants. All storage is inside the structure, and `new` is `const`.
+- All sizes are constants. All storage is inside the structure, and `new` is `const`. Large contents are the exception: the owner lends their memory to `new`.
 - Nothing panics or loops without an end, whatever the arguments are.
 
 ## Identities
@@ -50,6 +50,14 @@ These rules hold for every structure in this crate. New ways of communication fo
 - Requests and replies are bytes that the table never reads, so a request owns nothing. `close_all` and `cancel` drop it and return nothing. A handle in the bytes gives no right and keeps nothing alive.
 - `take` and `reply` refuse a request whose deadline has come, but only `expire` ends it, because it returns the wake-up. The board calls `expire` at `next_deadline()` and reads that again after `request`.
 - A dead server's requests end with `PeerGone`. A dead client's are dropped, and a late `reply` gets `Stale`.
+
+## Topics
+
+- A name has one publisher at a time and one value. The value lies once, in the place of the topic in its publisher's part of the values. Reading copies it.
+- The values, 16 KB, are not inside the structure. The owner lends them (`TopicValues`), so the board can put them into PSRAM. The records stay inside. A publish or a take copies at most 512 bytes under the lock.
+- A subscription holds a name, not a topic, so it can come before the topic and outlives a publisher.
+- News is not queued. A subscription remembers the sequence number that it saw and whether it owes a loss.
+- `take` serves the subscription with news that has waited longest for its turn.
 
 ## Health
 

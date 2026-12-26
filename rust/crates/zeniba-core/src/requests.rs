@@ -10,6 +10,7 @@
 //! [`Error::Limit`], [`Error::Timeout`] and [`Error::PeerGone`].
 
 use crate::id::{PerProcess, ProcessId, WakeSet};
+use crate::name::Name;
 use crate::table::{Key, Table};
 use crate::{Error, Time};
 
@@ -19,8 +20,6 @@ pub const MESSAGE: usize = 512;
 pub const OPEN_REQUESTS: usize = 4;
 /// Requests that wait for one service to take them.
 pub const QUEUE_DEPTH: usize = 4;
-/// Bytes in a service name.
-pub const NAME_MAX: usize = 16;
 /// The time limit of a request whose caller names none.
 pub const TIMEOUT_DEFAULT_MS: u64 = 2_000;
 /// The longest time limit.
@@ -52,35 +51,6 @@ pub struct RequestId {
 impl RequestId {
     pub const fn client(self) -> ProcessId {
         self.client
-    }
-}
-
-/// A valid name, filled up with zeros, which no name contains.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Name([u8; NAME_MAX]);
-
-/// Whether a service can have this name: 1 to [`NAME_MAX`] bytes of `a` to
-/// `z`, `0` to `9`, `_`, `-` and `.`, starting with a letter.
-pub fn valid_name(name: &str) -> bool {
-    Name::parse(name).is_some()
-}
-
-impl Name {
-    fn parse(text: &str) -> Option<Self> {
-        let allowed = |byte: u8| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
-        };
-        let bytes = text.as_bytes();
-        // Before the scan, which runs under the lock.
-        if bytes.len() > NAME_MAX {
-            return None;
-        }
-        if !bytes.first()?.is_ascii_lowercase() || !bytes.iter().all(|byte| allowed(*byte)) {
-            return None;
-        }
-        let mut name = [0; NAME_MAX];
-        name.get_mut(..bytes.len())?.copy_from_slice(bytes);
-        Some(Self(name))
     }
 }
 
