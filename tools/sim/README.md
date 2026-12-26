@@ -470,11 +470,15 @@ and **open for the CTF image**, which stays as it is until after 40C3. The [faul
 HOME while a worker loads](#home-while-a-worker-loads) is another one.
 
 On the fixed native image (UF2 `40950324…`) the USB serial and window checks pass.
-They do the first two cases of the table below. A saved app and a saved worker that
-scan in `start()` were run by hand for the fix (pull request 347): the scan is
-refused as busy, and the next try is accepted. No check does those, and the other
-cases with a scan were not repeated. No scan completes in the emulator, because its
-radio does not work: an accepted scan ends as `radio`.
+The window check does the first case of the table below: recovery is open, so the
+network has not started when `mpremote` does its soft reset. The USB serial check may
+miss the second case. It sends its first command after the console's
+`launcher: 1 packages`, and the network service can start before the soft reset arrives.
+
+A saved app and a saved worker that scan in `start()` were run by hand for the fix
+(pull request 347): the scan is refused as busy, and the next try is accepted. No check
+does those, and the other cases with a scan were not repeated. No scan completes in the
+emulator, because its radio does not work: an accepted scan ends as `radio`.
 
 The rest of this section describes images without the fix. The scan service
 (`firmware/net/scan_service.c`) uses a port that only the start of the network
