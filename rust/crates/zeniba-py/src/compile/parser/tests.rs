@@ -787,6 +787,7 @@ fn errors() {
     assert_eq!(error("'\\ud800'"), (NotUtf8, 1));
     assert_eq!(error("'\\N{DASH}'").0, UnicodeName);
     assert_eq!(error("1j"), (Complex, 1));
+    assert_eq!(error("0x1j"), (Number, 1));
     assert!(matches!(error("1a").0, Integer(_)));
     assert_eq!(error(&"a".repeat(256)).0, NameTooLong);
     assert_eq!(error(&"(".repeat(201)).0, BracketsTooDeep);
@@ -865,6 +866,37 @@ fn folded_floats() {
     // A float that is zero is false.
     let dump = parse("x = 0.0 or y").unwrap();
     assert!(!dump.contains("literal"), "{dump}");
+}
+
+#[test]
+fn the_limit_of_a_folded_integer() {
+    // 3**2584 has 4,096 bits and 3**2585 has 4,098.
+    for source in [
+        "x = 2 ** 3000",
+        "x = 2 ** 4095",
+        "x = 1 << 4095",
+        "x = 3 ** 2584",
+        "x = 10 ** 1100",
+        "X = const(2 ** 3000)",
+    ] {
+        let dump = parse(source).unwrap();
+        assert!(dump.contains("literal const="), "{source}: {dump}");
+        assert!(!dump.contains("power("), "{source}: {dump}");
+        assert!(!dump.contains("shift_expr("), "{source}: {dump}");
+    }
+    for (source, rule) in [
+        ("x = 2 ** 4096", "power("),
+        ("x = 1 << 4096", "shift_expr("),
+        ("x = 3 ** 2585", "power("),
+    ] {
+        let dump = parse(source).unwrap();
+        assert!(dump.contains(rule), "{source}: {dump}");
+    }
+    // 0, 1 and -1 stay small.
+    expr("0 << 5000", &["int(0)"]);
+    expr("0 ** 5000", &["int(0)"]);
+    expr("1 ** 5000", &["int(1)"]);
+    expr("(-1) ** 5001", &["int(-1)"]);
 }
 
 #[test]

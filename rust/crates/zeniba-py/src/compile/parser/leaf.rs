@@ -62,7 +62,9 @@ impl State {
             TokenKind::FloatOrImag => {
                 let bytes = text(heap, &token)?;
                 charge(fuel, bytes.len() / 4);
-                if matches!(bytes.last(), Some(b'j' | b'J')) {
+                if let Some((b'j' | b'J', number)) = bytes.split_last() {
+                    // Only a number in front of the `j` makes it complex.
+                    float::parse(number).map_err(|_| ParseError::Number)?;
                     return Err(ParseError::Complex.into());
                 }
                 let x = float::parse(bytes).map_err(|_| ParseError::Number)?;

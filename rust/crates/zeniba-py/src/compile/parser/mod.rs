@@ -196,7 +196,7 @@ impl State {
             Phase::Wrap => self.wrap(heap)?,
             Phase::Reduce => self.reduce(heap)?,
             Phase::Logical => self.logical(heap, fuel)?,
-            Phase::Define => self.define_const(heap)?,
+            Phase::Define => self.define_const(heap, fuel)?,
             Phase::Arithmetic => self.arithmetic(heap, fuel)?,
             Phase::Tuple => self.tuple(heap, fuel)?,
             Phase::Node => self.build_node(heap, fuel)?,

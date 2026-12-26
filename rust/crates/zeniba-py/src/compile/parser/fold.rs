@@ -218,7 +218,7 @@ impl State {
     /// `name = const(value)`, which also puts the value in place of the call
     /// and of later uses of the name. A name that starts with `_` gets no store
     /// at all.
-    pub(super) fn define_const(&mut self, heap: &mut Heap<'_>) -> Result<(), Stop> {
+    pub(super) fn define_const(&mut self, heap: &mut Heap<'_>, fuel: &mut u32) -> Result<(), Stop> {
         self.phase = Phase::Node;
         let right = self.result(heap, 0)?;
         let mut call = match node::node(heap, right)? {
@@ -253,7 +253,12 @@ impl State {
             return Err(Stop::FailAt(ParseError::NotConstant, branch.line));
         };
         let private = str_bytes(heap, name)?.first() == Some(&b'_');
-        dict::set(heap, self.consts, name, object)?;
+        // A large table is rebuilt over several pieces.
+        charge(fuel, dict::store_cost(heap, self.consts, name)?);
+        if !dict::set_step(heap, self.consts, name, object)? {
+            self.phase = Phase::Define;
+            return Ok(());
+        }
         if private {
             // The statement is `pass`.
             self.result_top = self.result_top.checked_sub(2).ok_or(Fault::Corrupt)?;
@@ -332,12 +337,21 @@ fn unary(heap: &mut Heap<'_>, op: TokenKind, operand: Value) -> Result<Option<Va
     if int::bit_length(heap, operand)? > MAX_FOLD_BITS {
         return Ok(None);
     }
-    match op {
-        TokenKind::OpPlus => Ok(Some(operand)),
-        TokenKind::OpMinus => int::neg(heap, operand).map(Some),
-        TokenKind::OpTilde => int::invert(heap, operand).map(Some),
-        _ => Err(Fault::Corrupt),
-    }
+    let result = match op {
+        TokenKind::OpPlus => operand,
+        TokenKind::OpMinus => int::neg(heap, operand)?,
+        TokenKind::OpTilde => int::invert(heap, operand)?,
+        _ => return Err(Fault::Corrupt),
+    };
+    limited(heap, Some(result))
+}
+
+/// Drops an integer of more than [`MAX_FOLD_BITS`].
+fn limited(heap: &Heap<'_>, result: Option<Value>) -> Result<Option<Value>, Fault> {
+    Ok(match result {
+        Some(value) if int::bit_length(heap, value)? <= MAX_FOLD_BITS => Some(value),
+        _ => None,
+    })
 }
 
 /// `left op right` as floats, or `None` for an operator that floats do not have
@@ -367,7 +381,7 @@ fn float_binary(
 }
 
 /// `left op right`, or `None` where MicroPython does not fold, or where an
-/// integer result could be larger than [`MAX_FOLD_BITS`].
+/// integer operand or result is larger than [`MAX_FOLD_BITS`].
 fn binary(
     heap: &mut Heap<'_>,
     op: TokenKind,
@@ -377,31 +391,44 @@ fn binary(
     if float::is_float(heap, left)? || float::is_float(heap, right)? {
         return float_binary(heap, op, left, right);
     }
+    let zero = Value::int(0).ok_or(Fault::Corrupt)?;
+    // `/` and a negative power of integers give a float.
+    if op == TokenKind::OpSlash
+        || (op == TokenKind::OpDblStar && int::compare(heap, right, zero)?.is_lt())
+    {
+        return float_binary(heap, op, left, right);
+    }
+    let result = integer_binary(heap, op, left, right)?;
+    limited(heap, result)
+}
+
+/// An operator of integers that gives an integer. It does not start where the
+/// result is certain to be too large, so what it computes has at most about
+/// twice [`MAX_FOLD_BITS`].
+fn integer_binary(
+    heap: &mut Heap<'_>,
+    op: TokenKind,
+    left: Value,
+    right: Value,
+) -> Result<Option<Value>, Fault> {
     let bits_left = int::bit_length(heap, left)?;
     let bits_right = int::bit_length(heap, right)?;
     if bits_left > MAX_FOLD_BITS || bits_right > MAX_FOLD_BITS {
         return Ok(None);
     }
-    let longest = bits_left.max(bits_right);
     let negative = int::compare(heap, right, Value::int(0).ok_or(Fault::Corrupt)?)?.is_lt();
-    // `/` and a negative power of integers give a float.
-    if op == TokenKind::OpSlash || (op == TokenKind::OpDblStar && negative) {
-        return float_binary(heap, op, left, right);
-    }
     let fits = |bits: u64| bits <= u64::from(MAX_FOLD_BITS);
     let result = match op {
         TokenKind::OpPipe => int::or(heap, left, right).map_err(Failure::from),
         TokenKind::OpCaret => int::xor(heap, left, right).map_err(Failure::from),
         TokenKind::OpAmpersand => int::and(heap, left, right).map_err(Failure::from),
-        TokenKind::OpPlus if fits(u64::from(longest) + 1) => {
-            int::add(heap, left, right).map_err(Failure::from)
-        }
-        TokenKind::OpMinus if fits(u64::from(longest) + 1) => {
-            int::sub(heap, left, right).map_err(Failure::from)
-        }
+        TokenKind::OpPlus => int::add(heap, left, right).map_err(Failure::from),
+        TokenKind::OpMinus => int::sub(heap, left, right).map_err(Failure::from),
         TokenKind::OpDblLess => {
             let count = int::to_u32(heap, right)?;
             match count {
+                // Zero stays zero, however far it goes.
+                Some(_) if bits_left == 0 => return Ok(Some(left)),
                 Some(count) if fits(u64::from(bits_left) + u64::from(count)) => {
                     int::shl(heap, left, right)
                 }
@@ -409,7 +436,8 @@ fn binary(
             }
         }
         TokenKind::OpDblMore if !negative => int::shr(heap, left, right),
-        TokenKind::OpStar if fits(u64::from(bits_left) + u64::from(bits_right)) => {
+        // A product has at least one bit less than its factors together.
+        TokenKind::OpStar if fits(u64::from(bits_left + bits_right).saturating_sub(1)) => {
             let job = int::mul(heap, left, right);
             return finish(heap, job);
         }
@@ -425,7 +453,8 @@ fn binary(
             // Powers of 0, 1 and -1 stay that small.
             let small = bits_left <= 1;
             match int::to_u32(heap, right)? {
-                Some(e) if small || fits(u64::from(bits_left) * u64::from(e)) => {}
+                // The least bits that the power can have.
+                Some(e) if small || fits(u64::from(bits_left - 1) * u64::from(e) + 1) => {}
                 None if small => {}
                 _ => return Ok(None),
             }
