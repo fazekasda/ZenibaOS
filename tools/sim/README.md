@@ -455,7 +455,7 @@ checks found these (task E19b, 25 and 26 December 2026):
 | | V1 candidate | Native image |
 | --- | --- | --- |
 | USB product name, as in the path under `/dev/serial/by-id/` | `..._Tufty_2350__ZenibaOS_V1_candidate__...` | `..._Tufty_2350__ZenibaOS_netnative__...` |
-| A soft reset before the network has started | Works | Stops core 0, see below |
+| A soft reset before the network has started | Works | Works since 26 December 2026. Before that it stopped core 0, see below |
 
 These are the same: the reasons for the two broken `wifi.json` files, on the page
 and on the console, the 33 expected screens of the disk and host tests, what the
@@ -464,13 +464,22 @@ reset after a disk eject does not restart the native image.
 
 ### Soft reset before the network has started
 
-A firmware fault of the native image, found by task E19b. On 26 December 2026 the
-maintainer approved a fix for the native image. It comes in a pull request of its
-own, and until it is merged the USB serial and window checks fail. The [fault of HOME
-while a worker loads](#home-while-a-worker-loads) is another one. The scan service (`firmware/net/scan_service.c`) uses a port that only the
-start of the network service sets. Until the network service has started since the
-badge's last hardware reset (a soft reset does not count), two calls use a null
-pointer and stop the core:
+A firmware fault that task E19b found. It is **closed for the native images** since
+26 December 2026 ([what
+changed](../../docs/network-native-reference.md#a-scan-while-the-service-does-not-run))
+and **open for the CTF image**, which stays as it is until after 40C3. The [fault of
+HOME while a worker loads](#home-while-a-worker-loads) is another one.
+
+On the fixed native image (UF2 `40950324…`) the USB serial and window checks pass.
+They do the first two cases of the table below. The cases with a scanning app were
+run by hand in the pull request of the fix: the scan is refused as busy, and the
+next try is accepted. No check does those. No scan completes in the emulator,
+because its radio does not work: an accepted scan ends as `radio`.
+
+The rest of this section describes images without the fix. The scan service
+(`firmware/net/scan_service.c`) uses a port that only the start of the network
+service sets. Until the network service has started since the badge's last hardware
+reset (a soft reset does not count), two calls use a null pointer and stop the core:
 
 - `zn_scansvc_reset()`, at every soft reset: the end of the Python VM
   (`zns_vm_end()`) calls `zwn_reset()`, and that calls it.
@@ -483,7 +492,7 @@ msg="core0 halted" reason="execution from unmapped bootrom address 0x00000000" p
 sim: the emulator ended with code 3: a core halted
 ```
 
-`lr` is in `station()`. Seen on the emulator:
+`lr` is in `station()`, here of the native image. Seen on the emulator with the native image `6dfdeed9…`:
 
 | What | Result |
 | --- | --- |
@@ -843,9 +852,9 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-forma
 | | `wifi-valid` | A good `wifi.json` in place of the first broken one | `the screen did not show the names-10` |
 | | `wifi-byte` | A byte is added to `wifi.json` | `Linux finds other files` |
 
-\* These four need the fix of the [firmware
-fault](#soft-reset-before-the-network-has-started). Until then they end with
-`a core halted`, as the check itself does, and show nothing about the planted fault.
+\* On an image without the fix of the [soft reset
+fault](#soft-reset-before-the-network-has-started) these four end with `a core
+halted`, as the check itself does, and show nothing about the planted fault.
 
 The last six leave out the disk mode test, to save time. No other run leaves
 anything out.
