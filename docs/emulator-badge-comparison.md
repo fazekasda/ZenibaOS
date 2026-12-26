@@ -14,21 +14,24 @@ The same steps run once on a badge and once in the emulator, both with the same 
 
 ## How it works
 
-**The record.** Each step keeps every console line, and at the Python prompt the boot selection with its source and reason, the volume states, the two slots, the counts of starts and stops, and the SHA-256 of every file on both volumes. The badge's side goes through hwbench's serial multiplexer to the USB port. The emulator's side uses the same multiplexer on the terminal that `nix run .#sim` makes.
+**The record.** Each step keeps the console lines and reads, at the Python prompt, the boot selection with its source and reason, the volume states, the two slots, the counts of starts and stops, and the SHA-256 of every file on both volumes. The badge's side goes through hwbench's serial multiplexer to the USB port. The emulator's side uses the same multiplexer on the terminal that `nix run .#sim` makes. Lines that belong to the recorder's own work at the prompt, and the first boot after a change of the drive, are kept in the record and not compared. The report names and counts them. How often the port closed is compared, so a second restart shows.
 
-**The same start.** The recorder reads back the flash ranges that the UF2 writes and compares their SHA-256 with that of the file. It stops if they differ. The comparer refuses records with another UF2, flash digest, version or machine. The drive then gets `apps/clock` and `apps/minutely` from this checkout and nothing else, so use the same commit for both records. The settings volume is erased. Both clocks are set to 12:00 on 25 December 2026 before each boot that is compared.
+**The same start.** The recorder reads back the flash ranges that the UF2 writes and compares their SHA-256 with that of the file. It stops if they differ. The report names these ranges. The block at 0x10FFFF00, which `picotool` adds for the erratum RP2350-E10, is left out. The comparer refuses records with another UF2, flash digest, version or machine. The drive then gets `apps/clock` and `apps/minutely` from this checkout and nothing else, so use the same commit for both records. The settings volume is erased. Both clocks are set to 12:00 on 25 December 2026 before each boot that is compared.
 
 **The verdicts.**
 
 | Verdict | Meaning |
 | --- | --- |
-| `agreed` | Every console line, in the same order, and every value read back is the same |
-| `different` | At least one line or value differs or is on one side only, or one side stopped or has no record. The report shows both sides |
-| `not comparable` | Nothing was recorded that can be compared, with the reason |
+| `agreed` | Both sides are the same, and both show what the step must show |
+| `same failure` | Both sides are the same, and both miss something that the step must show: a wrong value, a missing line or missing evidence |
+| `different` | At least one line or value differs or is on one side only, or one side stopped or has no record |
+| `not comparable` | Neither side has a record of the step |
 
-An agreed step can still have a part that is not compared. The report names it beside the verdict. A person's "no" to a screen is shown in its own column and changes no verdict.
+What each step must show is written in `EXPECT` in [`simsteps.py`](../tools/hwbench/simsteps.py). The report prints both sides of each difference, and what was missed. `compare` ends with code 0 only if every step agreed and the person said no to no screen. **With the firmware of 26 December 2026 the step SOFT is `same failure` in two emulator recordings**, so the code is 1. See [below](#the-soft-reset-after-recovery).
 
-**What the comparer changes or leaves out.** Three things, each named and counted in the report: the time of day in the line `time settings HH:MM`, a serial number of 16 hexadecimal digits, and the free memory, at the prompt and in the line that HOME prints. Instance numbers did not vary between two recordings, so they are compared.
+An agreed step can still have a part that is not compared. The report names it beside the verdict. A person's "no" to a screen changes no verdict. The headline counts it, and the report says which screen it was and why.
+
+**What the comparer changes or leaves out.** Three things, each named and counted in the report: the time of day in the line `time settings HH:MM`, the side's own serial number, and the free memory, at the prompt and in the line that HOME prints. Instance numbers did not vary between two recordings, so they are compared.
 
 **The buttons.** On the badge a person presses them. In the emulator the recorder sends the same presses to the board model through the socket that the window uses.
 
@@ -60,7 +63,7 @@ They run in this order, so that each start state is made once. The times are est
 | H8.3 | The computer formats the drive | 0 | 0 | 50 s |
 | H8.4 | Café, CLOCK and a malformed wifi.json | 17 | 0 | 150 s |
 | H8.6 | A wifi.json with an unknown field | 0 | 0 | 50 s |
-| H8.2 | The cable pulled during a copy, then the copy made again | 0 | 2 | 100 s |
+| H8.2 | The cable pulled during a copy, then the copy made again | 0 | 2 | 130 s |
 | PAIR | Two apps that load at the same time, one on each core | 0 | 0 | 60 s |
 | H8.1 | Power cut during selection saves | 0 | 6 | 150 s |
 | Total | | 77 | 8 | 23 min |
@@ -80,22 +83,27 @@ How each step is done, and what is compared besides the console lines:
 | H5.03, H5.05, H5.06, H5.07b, H5.07, H5.08 | Restarts at the prompt, buttons | The same | Start and stop lines, slots, counts, files, selection |
 | H5.01, H5.09, H5.10, H5.12, H5.13 | Files copied in USB disk mode, eject | Files copied while the emulator is off | Boot lines, the reason of the failed start, file digests |
 | H8.3 | UDisks formats the drive | `mkfs.fat -S 4096` | The boot without a package, the settings partition unchanged |
-| H8.4, H8.6 | Files copied in USB disk mode, buttons | Files copied while the emulator is off, same presses | Package list, lines about `wifi.json`, no key in the console |
-| H8.2 | The cable is pulled during a copy, then the copy is repaired | Only the repaired state is made | The boot and the files after the repair |
+| H8.4, H8.6 | Files copied in USB disk mode, in H8.4 buttons too | Files copied while the emulator is off, same presses | Package list, lines about `wifi.json`, no key in the console |
+| H8.2 | The cable is pulled during a copy, then the same file is copied again over what is left | The file is copied once | The digest of the file on the badge, the boot and the other files |
 | PAIR | The apps of `.#ctf-drive`, one for each core | The same | Both start, slots |
 | H8.1 | Three times the cable is pulled while the badge saves, without a battery | RESET while it saves | After each cut the last selection or the one being saved is there, and the volume mounts |
 
 ### The soft reset after recovery
 
-SOFT is an extra comparison and no step of the hardware plan. In the emulator the native image stops for good at a soft reset (Ctrl-D, also sent by `mpremote exec`) if its network service has not started since power-on. After a recovery boot it has not. If a badge stops too, this is a fault of the firmware. If it does not, the emulator differs. The recorder waits 60 s, writes down the result and brings the side back. On the badge that takes one press of RESET. No other step makes a soft reset.
+SOFT is an extra comparison and no step of the hardware plan. A soft reset (Ctrl-D, also sent by `mpremote exec`) follows a recovery boot, in which the network service was never started. What was seen in each recording: no answer came within 60 s, and the emulator's port was gone, because the emulator ends itself when a core halts. It reported `core0 halted` with "execution from unmapped bootrom address 0x00000000". The likely cause is a call through a null pointer in `firmware/net/scan_service.c`. That is known from the source and the emulator's trace. No badge has done this step with this image.
+
+A badge with the same fault can behave in another way: its port can stay, or it can restart. So `different` in this step does not show by itself that the badge is free of the fault. Read both sides.
+
+The recorder waits 60 s and writes down whether an answer came, whether the port closed and whether it is there at the end, so that a hang and a vanished port are two results. For the emulator it also notes why it ended. Then it brings the side back. On the badge that takes one press of RESET. The step agrees only when both sides answer. No other step makes a soft reset.
 
 ## What cannot be compared
 
 | Item | Why |
 | --- | --- |
 | H8.1, the cut itself | A badge loses its power and can stop in the middle of a flash operation, at a moment nobody chooses. The emulator gets a RESET between two operations. Only the rule for what may be there afterwards is compared. The emulator's own [power cut check](../tools/sim/README.md#power-cuts) has cuts inside an operation |
-| H8.2, the cut itself | There is no cable in this set-up. The badge's record notes whether it restarted and how far the copy came |
+| H8.2, the cut itself | There is no cable in this set-up. The badge's record notes whether it restarted and how far the copy came. The same file copied again is compared |
 | Copies over USB, eject, speed, mount and format by the desktop | See [The drive](#how-it-works) |
+| The Wi-Fi page in H8.6 | No one looks at it. H8.4 shows the page with another malformed file |
 | Screens | A person compares them with the sheet. Colours, brightness and tearing are the panel's |
 | Times | The emulator's processor and flash are not cycle exact |
 | Radio | The emulator has none. The steps run without `wifi.json`, so the badge joins nothing |
@@ -141,7 +149,7 @@ At a desk, without a badge. Do this with the image that H01 will use.
    rec compare "$CMP/emu1/emulator.json" "$CMP/emu2/emulator.json"
    ```
 
-   All steps must be `agreed`. If one is `different`, find out why before the session.
+   All steps must be `agreed`, apart from SOFT as long as the firmware does not answer there. If another step is not, find out why before the session.
 
 4. Make the sheet and open it in a browser, on a screen that stands beside the badge:
 
@@ -157,54 +165,76 @@ You need the badge with its battery, a USB cable that carries data, this compute
 
 **The buttons.** The instructions use the names A, B, C, UP, DOWN, HOME and RESET. Find all seven on the badge before you start. HOME is also the BOOT button. This document does not say where each one is, because no source in the repository does: write it into the evidence document at the first session.
 
-**How a timed step goes.** The recorder prints what to do and waits. Read it, put your fingers in place, type `ready` and press Enter. Act when you hear the sound. The sound repeats every 2 seconds until the badge has registered your action, and then the terminal prints `registered`. For a list of buttons there is no hurry: press them one after the other, compare the screen after each press with the sheet, and type `done` after the last one. Then answer `y` or `n`. After `n`, write in a few words what differs.
+**How a timed step goes.** The recorder prints what to do and waits. Read it, put your fingers in place, type `ready` and press Enter. Act when you hear the sound. The sound repeats every 2 seconds until the badge has registered your action, and then the terminal prints `registered`. For a list of buttons there is no hurry: press them one after the other, compare the screen after each press with the sheet, and type `done` after the last one. Then answer `y` or `n`. After `n`, type the numbers of the screens that differ, and for each one what differs.
 
 If you press a wrong button, stop the recorder with Ctrl-C and go on as under [If something stops](#if-something-stops).
 
 ### 1. Prepare
 
 1. Close every program that uses the badge's serial port, also `hwbench.py mux`.
-2. Connect the badge. Find its serial number, 16 characters, in `ls /dev/serial/by-id`:
+2. Open a new terminal in the checkout, at the commit of the desk part, and set everything that the commands below need. `UF2`, `SHA` and `CMP` are those of the desk part:
+
+   ```sh
+   nix develop .#bench
+   umask 077
+   export CMP="$HOME/badge-comparison"
+   export UF2=/path/to/zenibaos-netnative.uf2 SHA=...
+   rec() { python3 tools/hwbench/simrecord.py "$@"; }
+   bak() { python3 tools/hwbench/simbackup.py "$@"; }
+   ls "$CMP/emu1/emulator.json" "$CMP/ctf-drive" "$UF2"
+   ```
+
+3. Connect the badge. Find its serial number, 16 characters, in `ls /dev/serial/by-id`. `picotool` compares the serial number with case. The boot ROM has it in upper case and MicroPython in lower case, so keep both:
 
    ```sh
    export SERIAL=...
+   export BOOTSERIAL="$(echo "$SERIAL" | tr a-f A-F)"
    ```
+
+   This was read in the sources of `picotool` 2.3.1, of the boot ROM and of MicroPython. It was not tried on a badge.
 
 ### 2. Back up
 
-The recording erases both volumes. No hwbench step can put both back: H1.04 and H10.03 are for the drive of the stock firmware, and `ctfbench.py backup` copies files but does not restore them. So this backup is a copy of the flash, as in the H01 sessions.
+The recording erases both volumes. No hwbench step can put both back: H1.04 and H10.03 are for the drive of the stock firmware, and `ctfbench.py backup` copies files but does not restore them. So [`simbackup.py`](../tools/hwbench/simbackup.py) copies the flash with `picotool`, as the H01 sessions did.
 
 1. Hold HOME, press and release RESET, then release HOME. The screen goes dark, and the computer shows a drive `RP2350`. Do not open it.
-2. Save the firmware and both volumes. Each command must end without an error:
+2. Read the firmware and both volumes. Use a new folder name for each session:
 
    ```sh
-   picotool save -v -r 0x10000000 0x10300000 "$CMP/firmware-before.bin" --ser "$SERIAL"
-   picotool save -v -r 0x10300000 0x10F00000 "$CMP/public-before.bin" --ser "$SERIAL"
-   picotool save -v -r 0x10F00000 0x10FFE000 "$CMP/private-before.bin" --ser "$SERIAL"
-   sha256sum "$CMP"/*-before.bin | tee "$CMP/before.sha256"
+   bak save --serial "$SERIAL" --out "$CMP/backup-session-1" --go
    ```
 
-3. Check the sizes with `ls -l "$CMP"/*-before.bin`: 3145728, 12582912 and 1040384 bytes. If one is wrong, stop here. The files hold the Wi-Fi key of the badge, so keep them private.
+   It reads every part twice and compares the two reads and the sizes. Only then the backup gets its name, a list of digests and read-only files. It writes nothing to the badge. It refuses if the folder has a backup of this badge already.
+3. It ends with `Backup: FOLDER`. If it ends in another way, stop here. Set the folder and check it:
+
+   ```sh
+   export BACKUP=...
+   bak check "$BACKUP" --serial "$SERIAL"
+   ```
+
+   It must print `good`. The files hold the Wi-Fi key of the badge, so keep them private.
 
 ### 3. Flash, only with a separate yes
 
-**Ask the maintainer: "Shall I flash this UF2 onto this badge now?" Go on only after a clear yes to this question.** A yes to the session or to the backup is not enough. If H01 has flashed the same file already, skip this part: the recorder checks the flash.
+**Ask the maintainer: "Shall I flash this UF2 onto this badge now?" Go on only after a clear yes to this question.** A yes to the session or to the backup is not enough.
+
+If H01 has flashed the same file already, or the answer is no, do not flash. Press RESET once: the badge leaves the boot ROM and shows the launcher or an app. The recorder checks the flash and stops if it holds another image.
 
 1. The badge is still in the boot ROM. If not, do step 1 of the backup again.
 2. Check the file and write it:
 
    ```sh
-   echo "$SHA  $UF2" | sha256sum -c && picotool load -v -x "$UF2" --ser "$SERIAL"
+   echo "$SHA  $UF2" | sha256sum -c && picotool load -v -x "$UF2" --ser "$BOOTSERIAL"
    ```
 
 3. The badge restarts and shows the launcher or an app.
 
 ### 4. Record
 
-1. Start the recorder. `--go` says that the backup is made:
+1. Start the recorder. It checks the backup first, its badge, its sizes and its digests, and erases nothing if the backup is not good. `--go` says that it may erase both volumes:
 
    ```sh
-   rec badge --uf2 "$UF2" --sha256 "$SHA" --work "$CMP/badge" --serial "$SERIAL" --pair-drive "$CMP/ctf-drive" --go
+   rec badge --uf2 "$UF2" --sha256 "$SHA" --work "$CMP/badge" --serial "$SERIAL" --pair-drive "$CMP/ctf-drive" --backup "$BACKUP" --go
    ```
 
 2. It checks the image, empties the drive and copies two apps. A file manager may open the drive. Close it and write nothing there.
@@ -230,26 +260,27 @@ The recording erases both volumes. No hwbench step can put both back: H1.04 and 
 2. Put both volumes back:
 
    ```sh
-   picotool load -v "$CMP/public-before.bin" -t bin -o 0x10300000 --ser "$SERIAL"
-   picotool load -v "$CMP/private-before.bin" -t bin -o 0x10F00000 --ser "$SERIAL"
+   bak restore "$BACKUP" --serial "$SERIAL" --go
    ```
 
-3. Only if the maintainer wants the earlier firmware back, and after a separate yes, because this is flashing too: `picotool load -v "$CMP/firmware-before.bin" -t bin -o 0x10000000 --ser "$SERIAL"`.
-4. Read both volumes back before the badge starts, and compare them with the backup. `cmp` must print nothing:
+   It checks the backup before it writes, writes both volumes, reads both back and compares both.
+3. Only if it ends with `Both volumes are as before`: press RESET once. The badge starts with its own apps and settings. If it ends in another way, leave the badge in the boot ROM and run the same command again. The recorder has set its clock to UTC.
+4. Only if the maintainer wants the earlier firmware back: this is flashing too and needs its own yes. Do it before the RESET of step 3:
 
    ```sh
-   picotool save -v -r 0x10300000 0x10F00000 "$CMP/public-after.bin" --ser "$SERIAL"
-   picotool save -v -r 0x10F00000 0x10FFE000 "$CMP/private-after.bin" --ser "$SERIAL"
-   cmp "$CMP/public-before.bin" "$CMP/public-after.bin"; cmp "$CMP/private-before.bin" "$CMP/private-after.bin"
+   bak check "$BACKUP" --serial "$SERIAL" && picotool load -v "$BACKUP/firmware.bin" -t bin -o 0x10000000 --ser "$BOOTSERIAL"
    ```
-
-5. Press RESET once. The badge starts with its own apps and settings. The recorder has set its clock to UTC.
 
 ### If something stops
 
-The recorder saves after every step. If it stops, it prints why, and the step has `stopped` in the record, which counts as a difference. It never tries a step again by itself. To go on, start the same command with `--from STEP`, with the step that the message names or the next one. It begins again at the first step of that step's group, because each group sets its own start state, and replaces the records of the steps it does again. Write down in the evidence document that a step was repeated, and why.
+The recorder saves after every step. If it stops, also by Ctrl-C, it prints the step and the reason, and both are in the record. It unmounts the drive. It never tries a step again by itself. To go on:
 
-If the badge does not answer at all, press RESET once. If that does not help, go to [Restore](#5-restore): the boot ROM does not need the firmware.
+1. Connect the battery, if it is out, and the USB cable.
+2. Press RESET once and wait for the launcher or an app. Do this also when the badge still answers: in USB disk mode it does, but it refuses to enter that mode again.
+3. Start the same command with `--from STEP`, with the step that the message names or the next one. It begins again at the first step of that step's group, because each group sets its own start state. The earlier attempts stay in the record, and the report shows them.
+4. Write down in the evidence document that a step was repeated, and why.
+
+If the badge does not answer after RESET, go to [Restore](#5-restore): the boot ROM does not need the firmware.
 
 ## After the session
 
@@ -259,7 +290,7 @@ If the badge does not answer at all, press RESET once. If that does not help, go
    rec compare "$CMP/emu1/emulator.json" "$CMP/badge/badge.json" --out "$CMP/report.md"
    ```
 
-2. Copy [the template](evidence/emulator-comparison-template.md) to `docs/evidence/` under a new name and fill it in from the report. For each difference, add the cause: a limit of the emulator that its [README](../tools/sim/README.md) names, a fault of its model that was fixed, or a fault of the firmware.
+2. Copy [the template](evidence/emulator-comparison-template.md) to `docs/evidence/` under a new name and fill it in from the report. For each step that is not `agreed`, add the cause: a limit of the emulator that its [README](../tools/sim/README.md) names, a fault of its model that was fixed, or a fault of the firmware.
 3. Commit no picture, no log, no backup and no JSON record. Leave out the serial number.
 
 ## The buttons of each step

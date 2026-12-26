@@ -14,16 +14,16 @@
 | Version read from the badge | |
 | Flash read back equals the UF2, badge and emulator | |
 | Two emulator recordings agree | |
-| Backup of both volumes made and its sizes checked | |
+| `simbackup.py check` prints good before the recording | |
 | Maintainer's separate yes to flash | |
-| Both volumes restored and read back equal | |
+| `simbackup.py restore` ends with both volumes as before | |
 | Steps repeated, and why | |
 | Where the buttons A, B, C, UP, DOWN, HOME and RESET are | |
 | Measured time at the bench | |
 
 ## Results
 
-Result: `agreed`, `different` or `not comparable`, from the report. Screens: the maintainer's judgement.
+Result: `agreed`, `same failure`, `different` or `not comparable`, from the report. Screens: the maintainer's judgement.
 
 | Step | What | Result | Screens | Not compared, and why |
 | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ Result: `agreed`, `different` or `not comparable`, from the report. Screens: the
 | PAIR | Two apps that load at the same time, one on each core | | | |
 | H8.1 | Power cut during selection saves | | | |
 
-## Differences
+## Differences and same failures
 
 For each: both values, the cause, and one of: a limit that the emulator's README names, a fault of the model with its fix, a fault of the firmware with its issue.
 
