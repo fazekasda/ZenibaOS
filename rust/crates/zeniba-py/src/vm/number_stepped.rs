@@ -185,7 +185,7 @@ fn text_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 }
 
 /// Does a piece of the [`ToStr`] in the slots from `at` on.
-fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Option<Value>, Fault> {
+pub(super) fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Option<Value>, Fault> {
     let mut slots = [Value::NULL; TO_STR_SLOTS];
     for (n, slot) in slots.iter_mut().enumerate() {
         *slot = frame.slot(at + n)?;

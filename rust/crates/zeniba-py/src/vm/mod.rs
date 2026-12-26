@@ -13,6 +13,7 @@ mod data_tests;
 #[cfg(test)]
 mod exception_tests;
 mod exit;
+pub(crate) mod format_stepped;
 mod frame;
 mod generator;
 #[cfg(test)]
@@ -247,7 +248,14 @@ impl<'m> Vm<'m> {
         let frame = self.frame()?;
         // A job has changed nothing that the program sees, so dropping it
         // leaves its operator as one that never ran.
-        let job = frame.function == object::LONG_JOB || frame.function == object::TEXT_JOB;
+        let job = [
+            object::LONG_JOB,
+            object::TEXT_JOB,
+            object::MODULO,
+            object::STR_FORMAT,
+            object::BYTES_FORMAT,
+        ]
+        .contains(&frame.function);
         Ok(frame.waiting || job || self.at_branch()?)
     }
 

@@ -7,8 +7,6 @@ use crate::{BinaryOp, UnaryOp, Value, object};
 /// A part of the plan that a program needs and that does not exist yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Later {
-    /// Text, bytes, large integers and floats.
-    Rs12,
     /// Containers, classes and built-in functions.
     Rs13,
     /// Modules.
@@ -211,7 +209,65 @@ pub enum Error {
     RsplitNone,
     /// `join` met a value that is not of the kind of the separator.
     JoinItem,
+    /// A format string or a specification is wrong. All are `ValueError`.
+    Format(FormatText),
+    /// `ValueError: unknown format code 'c' for object of type 'str'`.
+    UnknownFormat {
+        code: u8,
+        class: Value,
+    },
+    /// `ValueError: unsupported format character 'y' (0x79) at index 3`.
+    UnsupportedFormat {
+        code: u8,
+        index: u32,
+    },
+    /// `TypeError: format needs a dict`.
+    FormatNeedsDict,
+    /// `TypeError: format string needs more arguments`.
+    NotEnoughArguments,
+    /// `TypeError: format string didn't convert all arguments`.
+    NotAllConverted,
+    /// `TypeError: %c needs int or char`.
+    CharNeeded,
+    /// `TypeError: integer needed`, of `%c`.
+    IntegerNeeded,
+    /// `OverflowError: char not in range(0x110000)`, of `%c` and `{:c}`.
+    CharOverflow,
+    /// `NotImplementedError: attributes not supported`, of a field of `format`.
+    AttributesUnsupported,
 }
+
+/// What is wrong with a format string of `format` or `%`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatText {
+    Invalid,
+    SignInString,
+    SignWithChar,
+    EqualsInString,
+    SingleBrace,
+    BadConversion,
+    Unmatched,
+    ExpectedColon,
+    ToManual,
+    ToAutomatic,
+    Incomplete,
+    IncompleteKey,
+}
+
+const FORMAT: [FormatText; 12] = [
+    FormatText::Invalid,
+    FormatText::SignInString,
+    FormatText::SignWithChar,
+    FormatText::EqualsInString,
+    FormatText::SingleBrace,
+    FormatText::BadConversion,
+    FormatText::Unmatched,
+    FormatText::ExpectedColon,
+    FormatText::ToManual,
+    FormatText::ToAutomatic,
+    FormatText::Incomplete,
+    FormatText::IncompleteKey,
+];
 
 /// The words that an exception block keeps of an error.
 #[derive(Clone, Copy)]
@@ -224,7 +280,7 @@ pub(crate) struct Encoded {
     pub(crate) values: [Value; 2],
 }
 
-const LATER: [Later; 3] = [Later::Rs12, Later::Rs13, Later::Rs32];
+const LATER: [Later; 2] = [Later::Rs13, Later::Rs32];
 const UNARY: [UnaryOp; 7] = [
     UnaryOp::Positive,
     UnaryOp::Negative,
@@ -267,6 +323,16 @@ impl Error {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
             Self::StringIndexRange => object::INDEX_ERROR,
+            Self::Format(_) | Self::UnknownFormat { .. } | Self::UnsupportedFormat { .. } => {
+                object::VALUE_ERROR
+            }
+            Self::FormatNeedsDict
+            | Self::NotEnoughArguments
+            | Self::NotAllConverted
+            | Self::CharNeeded
+            | Self::IntegerNeeded => object::TYPE_ERROR,
+            Self::CharOverflow => object::OVERFLOW_ERROR,
+            Self::AttributesUnsupported => object::NOT_IMPLEMENTED_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
             Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
             Self::SliceStepZero
@@ -439,6 +505,16 @@ impl Error {
             Self::RsplitNone => none(78),
             Self::JoinItem => none(79),
             Self::NotBytes(class) => one(80, class),
+            Self::Format(text) => count(81, position(&FORMAT, &text), 0),
+            Self::UnknownFormat { code, class } => new(82, u32::from(code), 0, class, Value::NULL),
+            Self::UnsupportedFormat { code, index } => count(83, u32::from(code), index),
+            Self::FormatNeedsDict => none(84),
+            Self::NotEnoughArguments => none(85),
+            Self::NotAllConverted => none(86),
+            Self::CharNeeded => none(87),
+            Self::IntegerNeeded => none(88),
+            Self::CharOverflow => none(89),
+            Self::AttributesUnsupported => none(90),
         }
     }
 
@@ -553,6 +629,22 @@ impl Error {
             78 => Self::RsplitNone,
             79 => Self::JoinItem,
             80 => Self::NotBytes(first),
+            81 => Self::Format(*FORMAT.get(a as usize)?),
+            82 => Self::UnknownFormat {
+                code: u8::try_from(a).ok()?,
+                class: first,
+            },
+            83 => Self::UnsupportedFormat {
+                code: u8::try_from(a).ok()?,
+                index: b,
+            },
+            84 => Self::FormatNeedsDict,
+            85 => Self::NotEnoughArguments,
+            86 => Self::NotAllConverted,
+            87 => Self::CharNeeded,
+            88 => Self::IntegerNeeded,
+            89 => Self::CharOverflow,
+            90 => Self::AttributesUnsupported,
             _ => return None,
         })
     }
@@ -583,6 +675,15 @@ mod tests {
             },
             Error::ArgumentsExcess { max: 2, given: 3 },
             Error::NotImplemented(Later::Rs32),
+            Error::Format(FormatText::IncompleteKey),
+            Error::UnsupportedFormat {
+                code: 0xff,
+                index: 7,
+            },
+            Error::UnknownFormat {
+                code: b'd',
+                class: Value::NONE,
+            },
         ] {
             assert_eq!(Error::decode(error.encode()), Some(error));
         }
