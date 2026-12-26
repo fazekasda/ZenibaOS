@@ -69,6 +69,10 @@ fn parse(source: &str) -> Result<String, (ParseError, u32)> {
 /// The dump without the lines in front.
 fn tree(source: &str) -> String {
     let dump = parse(source).unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
+    strip(&dump)
+}
+
+fn strip(dump: &str) -> String {
     dump.lines()
         .map(|line| format!("{}\n", &line[7..]))
         .collect()
@@ -79,13 +83,16 @@ fn check(source: &str, expected: &[&str]) {
     assert_eq!(tree(source), expected, "{source:?}");
 }
 
-/// Checks the tree of one expression, which is a statement of its own.
+/// Checks the tree of one expression, which is a statement of its own. It is
+/// read as an interactive one, which keeps a statement that is a constant.
 fn expr(source: &str, expected: &[&str]) {
     let mut lines = std::vec!["expr_stmt(5) (n=2)".to_string()];
     lines.extend(expected.iter().map(|line| format!("  {line}")));
     lines.push("  NULL".to_string());
-    let lines: Vec<_> = lines.iter().map(String::as_str).collect();
-    check(source, &lines);
+    let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let dump = parse_in(WORDS, Input::Single, source.as_bytes(), 1000);
+    let dump = dump.unwrap_or_else(|error| panic!("{source:?}: {error:?}"));
+    assert_eq!(strip(&dump), expected, "{source:?}");
 }
 
 fn error(source: &str) -> (ParseError, u32) {
@@ -717,18 +724,19 @@ fn literals() {
     expr("'ab' 'cd'", &["str(abcd)"]);
     // A `str` of up to 10 bytes becomes a name, and a longer one does not.
     expr("'abcdefghij'", &["str(abcdefghij)"]);
-    let dump = parse("'abcdefghijk'").unwrap();
+    let dump = parse("x = 'abcdefghijk'").unwrap();
     assert!(dump.contains("literal const='abcdefghijk'"), "{dump}");
-    let dump = parse("b'x'").unwrap();
+    let dump = parse("x = b'x'").unwrap();
     assert!(dump.contains("literal const=b'x'"), "{dump}");
-    let dump = parse("123456789012345678901").unwrap();
+    let dump = parse("x = 123456789012345678901").unwrap();
     assert!(
         dump.contains("literal const=123456789012345678901"),
         "{dump}"
     );
     // Long enough for a job of several steps.
     let digits = "7".repeat(400);
-    let dump = parse_in(WORDS, Input::File, digits.as_bytes(), 1).unwrap();
+    let source = format!("x = {digits}");
+    let dump = parse_in(WORDS, Input::File, source.as_bytes(), 1).unwrap();
     assert!(dump.contains(&format!("literal const={digits}")));
 }
 
@@ -811,4 +819,125 @@ fn fuel_and_collections_change_nothing() {
         parse_in(1 << 13, Input::File, long.as_bytes(), 1000).unwrap(),
         whole
     );
+}
+
+#[test]
+fn folded_integers() {
+    expr("1 + 2 * 3", &["int(7)"]);
+    expr("1 << 4 | 3", &["int(19)"]);
+    expr("7 // 2 - 7 % 2", &["int(2)"]);
+    expr("6 ^ 5 & 3", &["int(7)"]);
+    expr("2 ** 10", &["int(1024)"]);
+    expr("-5", &["int(-5)"]);
+    expr("~5", &["int(-6)"]);
+    expr("+5", &["int(5)"]);
+    let big = parse("x = 1 << 100").unwrap();
+    assert!(
+        big.contains("literal const=1267650600228229401496703205376"),
+        "{big}"
+    );
+    assert!(big.contains("[   0]   literal"), "{big}");
+}
+
+#[test]
+fn what_is_not_folded() {
+    // MicroPython gives a float or an error for these when it runs them.
+    expr(
+        "1 / 2",
+        &["term(40) (n=3)", "  int(1)", "  tok(68)", "  int(2)"],
+    );
+    expr(
+        "1 // 0",
+        &["term(40) (n=3)", "  int(1)", "  tok(67)", "  int(0)"],
+    );
+    expr(
+        "1 << -1",
+        &["shift_expr(38) (n=3)", "  int(1)", "  tok(61)", "  int(-1)"],
+    );
+    expr("2 ** -1", &["power(42) (n=2)", "  int(2)", "  int(-1)"]);
+    expr(
+        "1 + a",
+        &["arith_expr(39) (n=3)", "  int(1)", "  tok(63)", "  id(a)"],
+    );
+    // Larger than the limit.
+    expr(
+        "1 << 5000",
+        &[
+            "shift_expr(38) (n=3)",
+            "  int(1)",
+            "  tok(61)",
+            "  int(5000)",
+        ],
+    );
+    expr("3 ** 5000", &["power(42) (n=2)", "  int(3)", "  int(5000)"]);
+    expr("1 ** 5000", &["int(1)"]);
+}
+
+#[test]
+fn folded_logic() {
+    expr("not 0", &["tok(16)"]);
+    expr("not 'x'", &["tok(14)"]);
+    expr("0 or a", &["id(a)"]);
+    expr("1 or a", &["int(1)"]);
+    expr("1 and a", &["id(a)"]);
+    expr("0 and a", &["int(0)"]);
+    expr("a or 0 or b", &["or_test(30) (n=2)", "  id(a)", "  id(b)"]);
+    expr("a or 1 or b", &["or_test(30) (n=2)", "  id(a)", "  int(1)"]);
+    expr("() or a", &["id(a)"]);
+}
+
+#[test]
+fn tuples_of_constants() {
+    for (source, repr) in [
+        ("x = 1, 2", "(1, 2)"),
+        ("x = (1,)", "(1,)"),
+        ("x = (1, 'a', None)", "(1, 'a', None)"),
+        ("x = (1, (2, ()), ...)", "(1, (2, ()), Ellipsis)"),
+        ("for a in 1, 2: pass", "(1, 2)"),
+        ("a[1, 2]", "(1, 2)"),
+    ] {
+        let dump = parse(source).unwrap();
+        let wanted = format!("literal const={repr}");
+        assert!(dump.contains(&wanted), "{source:?}: {dump}");
+    }
+    // A list is not a tuple, and a name is no constant.
+    let dump = parse("[1, 2]").unwrap();
+    assert!(dump.contains("testlist_comp(146) (n=2)"), "{dump}");
+    let dump = parse("x = (a, 2)").unwrap();
+    assert!(dump.contains("testlist_comp(146) (n=2)"), "{dump}");
+}
+
+#[test]
+fn consts_and_docstrings() {
+    check(
+        "A = const(1 + 1)\nB = const(A << 2)\nB",
+        &[
+            "file_input_2(1) (n=3)",
+            "  expr_stmt(5) (n=2)",
+            "    id(A)",
+            "    int(2)",
+            "  expr_stmt(5) (n=2)",
+            "    id(B)",
+            "    int(8)",
+            "  pass_stmt(8) (n=0)",
+        ],
+    );
+    // A name that starts with `_` is not stored.
+    check(
+        "_A = const('x')\ny = _A",
+        &[
+            "file_input_2(1) (n=2)",
+            "  pass_stmt(8) (n=0)",
+            "  expr_stmt(5) (n=2)",
+            "    id(y)",
+            "    str(x)",
+        ],
+    );
+    // Statements that are only a constant.
+    check("'''doc'''", &["pass_stmt(8) (n=0)"]);
+    check("1", &["pass_stmt(8) (n=0)"]);
+    let single = parse_in(WORDS, Input::Single, b"1\n", 1000).unwrap();
+    assert!(single.contains("expr_stmt"), "{single}");
+    assert_eq!(error("x = const(a)"), (ParseError::NotConstant, 1));
+    assert_eq!(error("\nx = const()"), (ParseError::NotConstant, 2));
 }

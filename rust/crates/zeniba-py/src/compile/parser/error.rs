@@ -26,11 +26,13 @@ pub enum ParseError {
     UnicodeName,
     /// A float or complex literal, which the reader of RS12b will make.
     Float,
+    /// `const()` of something that is no constant.
+    NotConstant,
     /// An integer literal that is no number, with its base.
     Integer(u8),
 }
 
-const ERRORS: [ParseError; 12] = [
+const ERRORS: [ParseError; 13] = [
     ParseError::InvalidSyntax,
     ParseError::UnexpectedIndent,
     ParseError::Unindent,
@@ -43,6 +45,7 @@ const ERRORS: [ParseError; 12] = [
     ParseError::NotUtf8,
     ParseError::UnicodeName,
     ParseError::Float,
+    ParseError::NotConstant,
 ];
 
 impl ParseError {
@@ -91,6 +94,7 @@ impl fmt::Display for ParseError {
             Self::NameTooLong => "name too long",
             Self::UnicodeName => "unicode name escapes",
             Self::Float => "float and complex literals are not supported yet (RS12)",
+            Self::NotConstant => "not a constant",
             Self::Integer(base) => {
                 return write!(f, "invalid syntax for integer with base {base}");
             }

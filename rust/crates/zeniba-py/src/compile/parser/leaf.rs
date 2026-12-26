@@ -11,7 +11,7 @@ use crate::compile::node;
 use crate::heap::{Heap, Kind};
 use crate::int::{self, Begun, Failure, IntError, Parse};
 use crate::names::{Names, find_static};
-use crate::{Fault, Value};
+use crate::{Fault, Value, dict};
 
 /// The longest name, as in MicroPython.
 const MAX_NAME_LEN: usize = 255;
@@ -33,7 +33,20 @@ impl State {
         match token.kind {
             TokenKind::Name => {
                 let name = intern(heap, names, &token)?;
-                self.push_leaf(heap, name)?;
+                // A name on its own that `const()` gave a value to is that
+                // value.
+                let value = if self.leaf_rule == Rule::Atom {
+                    dict::get(heap, self.consts, name)?
+                } else {
+                    None
+                };
+                match value {
+                    Some(value) if value.as_int().is_none() => {
+                        self.pending = value;
+                        self.phase = Phase::Wrap;
+                    }
+                    value => self.push_leaf(heap, value.unwrap_or(name))?,
+                }
             }
             TokenKind::Integer => {
                 let digits = copy_text(heap, &token, Kind::Bytes)?;
@@ -104,12 +117,7 @@ impl State {
 
     /// Makes the node of the object in `pending`.
     pub(super) fn wrap(&mut self, heap: &mut Heap<'_>) -> Result<(), Stop> {
-        let branch = heap.alloc(Kind::Values, 2)?;
-        let head = node::head(Rule::ConstObject, self.token.line)?;
-        let mut values = heap.values_mut(branch)?;
-        if !(values.set(0, head) && values.set(1, self.pending)) {
-            return Err(Fault::Corrupt.into());
-        }
+        let branch = node::object(heap, self.pending, self.token.line)?;
         self.pending = Value::NULL;
         self.push_leaf(heap, branch)?;
         Ok(())

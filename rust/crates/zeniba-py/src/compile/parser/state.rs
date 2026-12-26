@@ -36,13 +36,21 @@ pub(super) enum Phase {
     Wrap,
     /// Make a node of the results of a rule.
     Reduce,
+    /// Fold `and`, `or` and `not`.
+    Logical,
+    /// Take `name = const(value)`.
+    Define,
+    /// Fold one operator of integers.
+    Arithmetic,
+    /// Make a tuple of constants.
+    Tuple,
     /// Make the node that `reduce_rule` says, after the special cases.
     Node,
     Done,
     Failed,
 }
 
-const PHASES: [Phase; 10] = [
+const PHASES: [Phase; 14] = [
     Phase::Start,
     Phase::Lex,
     Phase::Grammar,
@@ -50,6 +58,10 @@ const PHASES: [Phase; 10] = [
     Phase::Integer,
     Phase::Wrap,
     Phase::Reduce,
+    Phase::Logical,
+    Phase::Define,
+    Phase::Arithmetic,
+    Phase::Tuple,
     Phase::Node,
     Phase::Done,
     Phase::Failed,
@@ -81,6 +93,9 @@ enum Field {
     ReduceCount,
     ReduceLine,
     Root,
+    Consts,
+    FoldAcc,
+    FoldIndex,
     Error,
     ErrorLine,
     /// The first of the [`PARSE_SLOTS`] of a long integer.
@@ -108,13 +123,18 @@ pub(super) struct State {
     pub reduce_count: usize,
     pub reduce_line: u32,
     pub root: Value,
+    /// The names that `const()` gave a value, a dictionary.
+    pub consts: Value,
+    /// The number so far of a chain of integers, and how far it has got.
+    pub fold_acc: Value,
+    pub fold_index: usize,
     pub error: Option<ParseError>,
     pub error_line: u32,
     pub integer: [Value; PARSE_SLOTS],
 }
 
 impl State {
-    pub fn new(lexer: Value, rules: Value, results: Value, input: Input) -> Self {
+    pub fn new(lexer: Value, rules: Value, results: Value, consts: Value, input: Input) -> Self {
         Self {
             lexer,
             rules,
@@ -138,6 +158,9 @@ impl State {
             reduce_count: 0,
             reduce_line: 0,
             root: Value::NULL,
+            consts,
+            fold_acc: Value::NULL,
+            fold_index: 0,
             error: None,
             error_line: 0,
             integer: [Value::NULL; PARSE_SLOTS],
@@ -177,6 +200,9 @@ impl State {
         set(Field::ReduceCount, number(self.reduce_count))?;
         set(Field::ReduceLine, number(self.reduce_line as usize))?;
         set(Field::Root, self.root)?;
+        set(Field::Consts, self.consts)?;
+        set(Field::FoldAcc, self.fold_acc)?;
+        set(Field::FoldIndex, number(self.fold_index))?;
         let error = self.error.map_or(0, |e| e.code() as usize + 1);
         set(Field::Error, number(error))?;
         set(Field::ErrorLine, number(self.error_line as usize))?;
@@ -233,6 +259,9 @@ impl State {
             reduce_count: size(Field::ReduceCount)?,
             reduce_line: number(Field::ReduceLine)?,
             root: value(Field::Root)?,
+            consts: value(Field::Consts)?,
+            fold_acc: value(Field::FoldAcc)?,
+            fold_index: size(Field::FoldIndex)?,
             error,
             error_line: number(Field::ErrorLine)?,
             integer,

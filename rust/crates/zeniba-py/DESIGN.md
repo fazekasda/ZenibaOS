@@ -150,6 +150,8 @@ A branch of the rule `ConstObject` has one child, which is the object of a liter
 
 **Memory.** A branch with `n` children takes `n + 3` words, so 12 bytes plus 4 for each child. A guess for ordinary code, not measured, is 3 to 4 branches of about 2 children for each line, which is about 80 bytes for each line and 80 KB for a module of 1,000 lines, plus names and literals. The source and the two stacks come on top. Nothing frees the tree but dropping the parser.
 
+**Folding** is MicroPython's: `and`, `or` and `not` of constants, integer arithmetic, tuples of constants, `name = const(value)` and statements that are only a constant, such as docstrings, which become `pass`. A result or an operand of more than 4,096 bits is left for the program to compute, so `X = const(1 << 5000)` is `SyntaxError: not a constant`. Floats are not folded, and nor are the constants of modules, such as `errno.ENOENT`.
+
 **`async` and `await`** are `SyntaxError: async and await are not supported`.
 
 **Not made yet.** Float and complex literals raise `NotImplementedError` (RS12b).
