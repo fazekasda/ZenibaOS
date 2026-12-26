@@ -96,7 +96,7 @@ Follow the [lifecycle gate](lifecycle-gate.md#bench-procedure) as written. P08 r
 
 The first-frame time after a reset (U01) comes from the log timestamps of H4.01 and H5.03.
 
-The emulator does H4.02 and H4.03 on the candidate ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)); both still need their badge run, for the panel, the real stock volume and the C button.
+The emulator does H4.02 and H4.03 on the native image, and no longer on the candidate, which this plan tests ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)); both still need their badge run, for the panel, the real stock volume and the C button.
 
 ### H5 · The wearer workflow
 
@@ -121,7 +121,7 @@ The 13 steps of the [V1 bench](v1-bench.md#the-wearer-workflow-on-a-badge), in t
 
 Gates: U05's integrated workflow, and the U01, U02, U03, U04 and S04 to S06 items it exercises: the shell frozen on the rp2 port, a real USB copy and eject, HTTPS with `/system/ca.der` and the set clock, the Processes and Files screens on the panel, real stop and delete times.
 
-An emulator check, `tufty2350-sim-workflow-v1-candidate`, does H5.02, H5.05 to H5.07, H5.10, H5.11 and H5.13 with the same buttons ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)). It finds regressions early. It passes no step of this plan. A badge is still needed for the real panel, the Wi-Fi join and the first fetch, the network silence after a stop, real stop and delete times, the copies over USB and the buttons.
+An emulator check, `tufty2350-sim-workflow-netnative`, does H5.02, H5.05 to H5.07, H5.10, H5.11 and H5.13 with the same buttons ([what it covers](../tools/sim/README.md#recovery-and-the-wearers-workflow)). It finds regressions early. It passes no step of this plan. Since 25 December 2026 it runs the native image and no longer the candidate. The candidate then has only the [smoke check](../tools/sim/README.md#smoke-check) in the emulator, so a fault in these steps that only the candidate has shows on a badge first. A badge is still needed for the real panel, the Wi-Fi join and the first fetch, the network silence after a stop, real stop and delete times, the copies over USB and the buttons.
 
 ### H6 · Benches from the candidate's REPL
 

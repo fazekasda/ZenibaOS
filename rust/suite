@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Runs MicroPython's test suite against zeniba-host and compares the result with
+# the lists in suite.d/.
+#
+#   rust/suite GROUP...     basics float micropython unicode import misc cmdline
+#
+# Running tests is not opened yet (the plan, stages of testing), so it does
+# nothing without ZENIBA_STAGE_2=1. It takes the lock of rust/check.
+set -euo pipefail
+export LC_ALL=C
+
+usage() {
+  echo "usage: rust/suite GROUP..." >&2
+  echo "groups: basics float micropython unicode import misc cmdline" >&2
+  exit 2
+}
+(($#)) || usage
+for group in "$@"; do
+  case $group in
+    basics | float | micropython | unicode | import | misc | cmdline) ;;
+    *) usage ;;
+  esac
+done
+if [[ ${ZENIBA_STAGE_2-} != 1 ]]; then
+  echo "suite: running tests is not opened yet. Nothing was built or run. ZENIBA_STAGE_2=1 overrides." >&2
+  exit 2
+fi
+
+rust=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# The shell builds the reference program and mpy-cross when it is first used.
+if [[ ${ZENIBA_SUITE_SHELL-} != 1 ]]; then
+  export ZENIBA_SUITE_SHELL=1
+  lock=${ZENIBA_HEAVY_LOCK:-$HOME/.cache/zeniba-heavy.lock}
+  mkdir -p "$(dirname "$lock")"
+  # flock holds it from the parent, so it does not matter which files the
+  # programs below keep open.
+  echo "suite: taking $lock"
+  exec flock "$lock" nice -n 15 nix --extra-experimental-features 'nix-command flakes' \
+    develop "$rust#suite" --no-update-lock-file --max-jobs 1 --cores 4 \
+    --command "$rust/suite" "$@"
+fi
+
+cd "$rust"
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER CARGO_BUILD_TARGET
+export CARGO_BUILD_JOBS=4
+export CARGO_TARGET_DIR=$rust/target
+cargo build --locked -p zeniba-host
+
+# The runner writes next to the tests, so it gets a copy of them.
+work=$CARGO_TARGET_DIR/suite
+rm -rf "$work"
+mkdir -p "$work/micropython"
+for part in tests tools extmod; do
+  cp -r --no-preserve=mode "$MICROPYTHON_SOURCE/$part" "$work/micropython/"
+done
+: >"$work/crashes.log"
+
+export MICROPY_MICROPYTHON=$CARGO_TARGET_DIR/debug/zeniba-host
+export ZENIBA_CRASH_LOG=$work/crashes.log
+export PYTHONDONTWRITEBYTECODE=1
+(
+  cd "$work/micropython/tests"
+  python3 "$rust/suite.d/runner.py" "$work/micropython/tests" "$work/results.tsv" \
+    --via-mpy --jobs 4 --result-dir "$work/results" --test-dirs "$@"
+)
+"$CARGO_TARGET_DIR/debug/suite-check" "$work/results.tsv" "$work/crashes.log" \
+  suite.d/never.txt suite.d/waiting.txt -- "$@"
