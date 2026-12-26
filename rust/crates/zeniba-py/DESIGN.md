@@ -191,6 +191,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 - A float constant is written with the shortest digits of the `f32`. `mpy-cross` computes in `f64` and writes more digits, and it can fold to another value.
 - A `str` of more than 10 bytes is a constant unless it is a static name. MicroPython also makes it a name when it is one already.
 - The constants of modules are not folded, see the parser.
+- A short `str` that `const()` named is loaded like one written in place, not as a constant object. The tree does not tell the two apart.
 - A constant tuple that nests more than 31 deep, and functions that nest more than 32 deep, are refused, as the loader would refuse them.
 - A function with more than 65,535 locals and stack slots is `RuntimeError: function too large`, and a file name of more than 255 bytes `RuntimeError: name too long`. Neither would load.
 - The limit of the work stack above, and no native or viper code.

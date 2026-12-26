@@ -9,6 +9,7 @@
 use super::block::{get, number, set};
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
+use super::rules::declared_name;
 use super::scope::{self, IdKind, ScopeKind};
 use super::{State, TASK_VALUES};
 use crate::compile::Rule;
@@ -42,7 +43,8 @@ tasks! {
     /// `(name; walk)`: makes the name free in `walk` and out, up to the scope
     /// that has it.
     CloseParents,
-    /// `(name; scope)`: a `nonlocal` name must have been found.
+    /// `(statement; scope, at)`: the name at `at` of a `nonlocal` statement
+    /// must have been found.
     NonlocalCheck,
     /// `(; scope)`: the numbers of the locals.
     Compute,
@@ -62,9 +64,9 @@ tasks! {
     Elif,
     /// `(node)`: `c_assign` with a store.
     Assign,
-    /// `(list; at)`: the names of a `global` statement.
+    /// `(statement; at)`: the names of a `global` statement.
     Global,
-    /// `(list; at)`: the names of a `nonlocal` statement.
+    /// `(statement; at)`: the names of a `nonlocal` statement.
     Nonlocal,
     /// `(; label)`
     PopJumpIfTrue,
@@ -130,8 +132,9 @@ impl State {
         let top = self.top.checked_sub(1).ok_or(Fault::Corrupt)?;
         let array = get(heap, self.tasks, 0)?;
         let task = Task::from_number(number(heap, array, top * TASK_VALUES)?)?;
-        // The numbers of the locals are computed after all scope passes.
-        let index = if task == Task::Compute {
+        // A pass starts, or the numbers of the locals are computed, while the
+        // scope index is still that of the scope before.
+        let index = if matches!(task, Task::Begin | Task::Compute) {
             number(heap, array, top * TASK_VALUES + 2)?
         } else {
             self.scope_index
@@ -174,7 +177,8 @@ impl State {
             Task::CloseParents => self.close_parents(heap, value, b)?,
             Task::NonlocalCheck => {
                 let scope = self.scope(heap, b)?;
-                let id = scope::find(heap, scope, value)?.ok_or(Fault::Corrupt)?;
+                let (name, _) = declared_name(heap, value, c)?;
+                let id = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 if id.kind == IdKind::GlobalImplicit {
                     return Err(CompileError::NoNonlocal.into());
                 }
@@ -387,6 +391,8 @@ impl State {
     pub(super) fn declare(
         &mut self,
         heap: &mut Heap<'_>,
+        statement: Value,
+        at: usize,
         name: Value,
         global: bool,
     ) -> Result<(), Stop> {
@@ -415,7 +421,7 @@ impl State {
             let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
             let index = self.scope_index;
             self.push(heap, Task::CloseSearch, name, parent, index)?;
-            self.push(heap, Task::NonlocalCheck, name, index, 0)?;
+            self.push(heap, Task::NonlocalCheck, statement, index, at)?;
             id.kind = IdKind::GlobalImplicit;
             if !scope::put(heap, scope, name, id)? {
                 return Err(Stop::Again);

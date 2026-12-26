@@ -261,30 +261,24 @@ impl State {
         if !global && scope::kind(heap, scope)? == ScopeKind::Module {
             return Err(CompileError::NonlocalInModule.into());
         }
-        let list = node::child(heap, value, 0)?;
         let task = if global { Task::Global } else { Task::Nonlocal };
-        self.push(heap, task, list, 0, 0)
+        self.push(heap, task, value, 0, 0)
     }
 
-    /// The names of a `global` or `nonlocal` statement from `at` on.
+    /// The names of a `global` or `nonlocal` statement from `at` on. The tasks
+    /// hold the statement, whose line an error has.
     pub(super) fn names(
         &mut self,
         heap: &mut Heap<'_>,
-        list: Value,
+        statement: Value,
         at: usize,
         global: bool,
     ) -> Result<(), Stop> {
-        let (name, more) = match node::node(heap, list)? {
-            Node::Name(name) => (name, false),
-            Node::Branch(branch) if branch.rule == Rule::NameList => {
-                (node::child(heap, list, at)?, at + 1 < branch.len)
-            }
-            _ => return Err(Fault::Corrupt.into()),
-        };
-        self.declare(heap, name, global)?;
+        let (name, more) = declared_name(heap, statement, at)?;
+        self.declare(heap, statement, at, name, global)?;
         if more {
             let task = if global { Task::Global } else { Task::Nonlocal };
-            self.push(heap, task, list, at + 1, 0)?;
+            self.push(heap, task, statement, at + 1, 0)?;
         }
         Ok(())
     }
@@ -296,5 +290,22 @@ fn is_name(heap: &Heap<'_>, object: Value) -> Result<bool, Fault> {
         Class::Name(_) => true,
         Class::Ref(_) => heap.kind(object)? == Kind::Str && heap.bytes(object)?.len() <= INTERN_LEN,
         _ => false,
+    })
+}
+
+/// The name at `at` of a `global` or `nonlocal` statement, and whether more
+/// follow.
+pub(super) fn declared_name(
+    heap: &Heap<'_>,
+    statement: Value,
+    at: usize,
+) -> Result<(Value, bool), Fault> {
+    let list = node::child(heap, statement, 0)?;
+    Ok(match node::node(heap, list)? {
+        Node::Name(name) => (name, false),
+        Node::Branch(branch) if branch.rule == Rule::NameList => {
+            (node::child(heap, list, at)?, at + 1 < branch.len)
+        }
+        _ => return Err(Fault::Corrupt),
     })
 }

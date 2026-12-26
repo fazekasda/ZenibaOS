@@ -257,12 +257,15 @@ fn errors() {
         failed("x = 1\nif x:\n    x = 2\n    1 = x\n"),
         (CompileError::CantAssign, 4)
     );
+    // The error of a name of a statement has the line of the statement.
+    assert_eq!(
+        failed("x = 1\nif x:\n    global x\n"),
+        (CompileError::RedefinedGlobal, 3)
+    );
 }
 
 #[test]
 fn every_constant_that_const_can_give_is_a_condition() {
-    // `y = 1` and the end, where `y` is the third name of the image.
-    let store_y = [0x81, 0x16, 0x03, 0x51, 0x63];
     let cases = [
         ("True", true),
         ("False", false),
@@ -281,7 +284,11 @@ fn every_constant_that_const_can_give_is_a_condition() {
     ];
     for (constant, truth) in cases {
         let source = std::format!("A = const({constant})\nif A:\n    y = 1\n");
-        assert_eq!(body(&source).ends_with(&store_y), truth, "{constant}");
+        // It ends with `y = 1` and the return, or with the store of `A`. The
+        // number of `y` depends on whether the constant is a name.
+        let got = body(&source);
+        let stored = matches!(got[..], [.., 0x81, 0x16, _, 0x51, 0x63]);
+        assert_eq!(stored, truth, "{constant}");
     }
 }
 
@@ -373,28 +380,32 @@ fn a_tuple_and_a_large_integer_as_constants() {
     assert!(text(b"\x07\x15100000000000000000000"));
 }
 
-/// Runs a compiler that has `free` blocks of 4 words left, so that one of its
+/// Runs a compiler that has a hole of `free` words left, so that one of its
 /// allocations fails, after which the collection takes the ballast away. It
 /// gives the image and whether an allocation failed.
 fn compile_short_of_memory(source: &str, free: usize) -> (Vec<u8>, bool) {
-    let mut memory = std::vec![0; 1 << 13];
+    let mut memory = std::vec![0; 1 << 14];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
     let compiler = compiler(&mut heap, &mut names, source);
     collect(&mut heap, &mut names, &[compiler]);
-    let mut ballast = Vec::new();
-    while let Ok(block) = heap.alloc(Kind::Raw, 4) {
-        ballast.push(block);
+    // All but one hole of `free` words is taken by ballast. It is one block,
+    // as freed blocks are not joined before a collection.
+    let hole = heap.alloc(Kind::Raw, free).unwrap();
+    for words in [1024, 256, 64, 16, 4, 1, 0] {
+        while heap.alloc(Kind::Raw, words).is_ok() {}
     }
-    for block in ballast.into_iter().rev().take(free) {
-        heap.free(block).unwrap();
-    }
+    heap.free(hole).unwrap();
     let mut failed = false;
     loop {
         let mut fuel = 3;
         match compile_step(&mut heap, compiler, &mut fuel) {
             Ok(Compiled::More) => {}
-            Ok(Compiled::Done(image)) => return (loaded(&mut heap, &mut names, image), failed),
+            Ok(Compiled::Done(image)) => {
+                // The ballast is in the way of the loader.
+                collect(&mut heap, &mut names, &[compiler]);
+                return (loaded(&mut heap, &mut names, image), failed);
+            }
             Err(Fault::NoSpace) => {
                 assert!(!failed, "the arena is full");
                 failed = true;
@@ -413,15 +424,17 @@ fn every_allocation_that_fails_can_be_repeated() {
                   k = 3.5\nl = 4.5\nm = 5.5\nn = 6.5\no = 7.5\np = 8.5\n";
     let expected = compile(source).unwrap();
     let mut failures = 0;
-    for free in 0..2000 {
+    let mut finished = false;
+    for free in 1..8000 {
         let (image, failed) = compile_short_of_memory(source, free);
         assert_eq!(image, expected, "{free}");
         if !failed {
+            finished = true;
             break;
         }
         failures += 1;
     }
-    assert!(failures > 0);
+    assert!(finished && failures > 0);
 }
 
 #[test]
