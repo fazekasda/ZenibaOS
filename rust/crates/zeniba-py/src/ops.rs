@@ -11,6 +11,7 @@ pub(crate) mod types;
 
 use crate::bind::Function;
 use crate::exception;
+use crate::handle;
 use crate::heap::Kind;
 use crate::int::Job;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
@@ -167,6 +168,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Object::Function(_) | Object::Stepped(_) | Object::Text(_) => &types::FUNCTION,
         },
         Class::Module(_) if module::is_module(value) => &module::MODULE,
+        Class::Module(_) if module::class(cx.modules, value).is_some() => &types::TYPE,
         Class::Module(_) => &module::MODULE_FUNCTION,
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
@@ -186,6 +188,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Exception => return exception_type(cx, value),
             Kind::BigInt => &types::BIGINT,
             Kind::Float => &types::FLOAT,
+            Kind::Handle => &handle::HANDLE,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -598,6 +601,13 @@ pub fn attribute(
     object: Value,
     name: Value,
 ) -> Result<(Value, Value), Fault> {
+    if handle::is(cx.heap, object)? {
+        return handle::attribute(cx, object, name);
+    }
+    if let Some(class) = module::class(cx.modules, object) {
+        let found = handle::type_attribute(cx, object, class, name)?;
+        return Ok((found, Value::NULL));
+    }
     let kind = type_of(cx, object)?;
     if name == crate::names::__CLASS__ {
         return Ok((kind.object, Value::NULL));
@@ -745,6 +755,10 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
                 None => return not_yet(cx, Later::Rs13),
             },
         },
+        Class::Module(_) if module::class(cx.modules, value).is_some() => {
+            let class = module::class(cx.modules, value).ok_or(Fault::Corrupt)?;
+            return Err(cx.raise(Error::CannotCreate(class.name())));
+        }
         Class::Module(_) if !module::is_module(value) => {
             let function = module::function(cx.modules, value);
             Target::Module(function.ok_or(Fault::Corrupt)?)

@@ -7,7 +7,8 @@ use crate::py_module;
 pub mod micropython {
     use super::super::Output;
     use zeniba_py::Value;
-    use zeniba_py::bind::{Buffer, NewBytes, Py, PyResult, Str};
+    use zeniba_py::bind::{Buffer, Count, NewBytes, Py, PyResult, Str, Writable};
+    use zeniba_py::handle::{Handle, NewHandle};
     use zeniba_py::{Error, Fault};
 
     /// Whether numbers have a sign.
@@ -30,6 +31,38 @@ pub mod micropython {
     pub enum Order {
         Little,
         Signed,
+    }
+
+    /// A file of the owner.
+    #[py_class(kind = 1, name = "file")]
+    pub struct File;
+
+    // The memory of the handle is taken before the host opens anything.
+    #[py_fn]
+    pub fn open(mut py: Py) -> Result<NewHandle<File>, Fault> {
+        let handle = py.new_handle::<File>()?;
+        let (host, opening) = py.commit_opening::<Output, _>(handle)?;
+        host.opened += 1;
+        Ok(opening.opened(host.opened))
+    }
+
+    /// Fills the buffer with what the file has.
+    #[py_method(File, name = "readinto")]
+    pub fn file_readinto(py: Py, this: Handle<File>, buffer: Writable) -> Result<Count, Fault> {
+        let (host, target) = py.commit_into::<Output>(buffer)?;
+        let count = target.len().min(host.pending.len());
+        for (to, from) in target.iter_mut().zip(host.pending.drain(..count)) {
+            *to = from;
+        }
+        let _ = this.number();
+        Ok(Count(count))
+    }
+
+    #[py_getter(File, name = "length")]
+    pub fn file_length(mut py: Py, this: Handle<File>) -> Result<Value, Fault> {
+        let number = this.number();
+        let length = py.ask_as::<Output>()?.pending.len() as u32 + number;
+        py.value(length)
     }
 
     /// The sum.
@@ -115,9 +148,26 @@ pub mod micropython {
     // Changes something: the host comes last and nothing is made after it.
     #[py_fn]
     pub fn write(py: Py, data: Buffer) -> Result<(), Fault> {
-        let (host, bytes) = py.commit_with::<Output>(data)?;
+        let (host, bytes) = py.commit_with::<Output, _>(data)?;
         host.written.extend_from_slice(bytes);
         Ok(())
+    }
+
+    // Two arguments are handed over together.
+    #[py_fn]
+    pub fn send(py: Py, topic: Str, data: Buffer) -> Result<(), Fault> {
+        let (host, (topic, data)) = py.commit_with::<Output, _>((topic, data))?;
+        host.written.extend_from_slice(topic.as_bytes());
+        host.written.extend_from_slice(data);
+        Ok(())
+    }
+
+    // Asks about a path, which lies in the arena.
+    #[py_fn]
+    pub fn rfind(mut py: Py, path: Str) -> Result<Value, Fault> {
+        let (host, path) = py.ask_with::<Output, _>(path)?;
+        let size = host.size(path);
+        py.value(size)
     }
 
     // Asks for a length, takes the memory and only then lets the host write.

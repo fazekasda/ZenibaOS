@@ -279,9 +279,15 @@ impl Host for Output {
         self.0.extend(bytes);
     }
 
-    /// One shared buffer, number 7, given in pieces of 2.
+    /// Shared buffers, given in pieces of 2: number 7, and number 9, of which
+    /// the host has only the first 2 bytes left.
     fn read_shared(&mut self, handle: u32, offset: usize, into: &mut [u8]) -> Option<usize> {
-        let rest = b"hello".get(offset..).filter(|_| handle == 7)?;
+        let text: &[u8] = match handle {
+            7 => b"hello",
+            9 => b"he",
+            _ => return None,
+        };
+        let rest = text.get(offset..).filter(|rest| !rest.is_empty())?;
         let count = rest.len().min(into.len()).min(2);
         into.get_mut(..count)?.copy_from_slice(rest.get(..count)?);
         Some(count)

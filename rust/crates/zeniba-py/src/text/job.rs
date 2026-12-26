@@ -140,10 +140,10 @@ pub(crate) fn operands_are_fixed(heap: &Heap<'_>, slots: &[Value; SLOTS]) -> Res
     };
     for mut value in [job.v[0], job.v[1], new] {
         if memoryview::is(heap, value)? {
-            value = memoryview::owner(heap, value)?;
-            if value.is_null() {
+            let Some(owner) = memoryview::owner(heap, value)? else {
                 return Ok(false);
-            }
+            };
+            value = owner;
         }
         if value.is_reference()
             && !matches!(heap.kind(value)?, Kind::Str | Kind::Bytes | Kind::Tuple)
@@ -190,7 +190,7 @@ pub(crate) fn copy(
             true => bytearray::data(heap, from)?,
             false if memoryview::is(heap, from)? => {
                 let start = memoryview::start(heap, from)?;
-                let owner = memoryview::owner(heap, from)?;
+                let owner = memoryview::owner(heap, from)?.ok_or(Fault::Corrupt)?;
                 // A view is of no view, so this goes one level deep.
                 return copy(heap, owner, start + at, to, to_at, count);
             }

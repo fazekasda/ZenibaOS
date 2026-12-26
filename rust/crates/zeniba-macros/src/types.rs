@@ -84,8 +84,16 @@ pub(crate) fn param(ty: &Type) -> Param {
 /// The names of the enums of the module, with what their stubs say.
 pub(crate) type Enums = Vec<(String, Vec<String>)>;
 
+/// What the types of a stub refer to: the enums, and the Python names of the
+/// classes by their Rust names.
+#[derive(Default)]
+pub(crate) struct Known {
+    pub enums: Enums,
+    pub classes: Vec<(String, String)>,
+}
+
 /// The type in a `.pyi` stub, `None` for a type that is not supported.
-pub(crate) fn stub(ty: &Type, enums: &Enums) -> Option<String> {
+pub(crate) fn stub(ty: &Type, known: &Known) -> Option<String> {
     if let Some(bytes) = borrowed(ty) {
         return Some(if bytes { "bytes" } else { "str" }.into());
     }
@@ -93,22 +101,28 @@ pub(crate) fn stub(ty: &Type, enums: &Enums) -> Option<String> {
         if tuple.elems.is_empty() {
             return Some("None".into());
         }
-        let items: Option<Vec<_>> = tuple.elems.iter().map(|ty| stub(ty, enums)).collect();
+        let items: Option<Vec<_>> = tuple.elems.iter().map(|ty| stub(ty, known)).collect();
         return Some(format!("tuple[{}]", items?.join(", ")));
     }
     let (name, args) = last(ty)?;
-    let inner = || args.first().and_then(|ty| stub(ty, enums));
+    let inner = || args.first().and_then(|ty| stub(ty, known));
     Some(match name.as_str() {
         "bool" => "bool".into(),
         "u8" | "u16" | "i16" | "i32" | "u32" | "i64" => "int".into(),
         "f32" => "float".into(),
         "Str" => "str".into(),
+        "Writable" => "bytearray".into(),
+        "Count" => "int".into(),
+        "Handle" | "NewHandle" => {
+            let (class, _) = last(args.first()?)?;
+            known.classes.iter().find(|c| c.0 == class)?.1.clone()
+        }
         "Buffer" | "NewBytes" => "bytes".into(),
         "Value" => "object".into(),
         "Option" => format!("{} | None", inner()?),
         "Result" | "PyResult" => inner()?,
         _ => {
-            let (_, choices) = enums.iter().find(|(known, _)| *known == name)?;
+            let (_, choices) = known.enums.iter().find(|(e, _)| *e == name)?;
             let choices: Vec<_> = choices.iter().map(|c| format!("\"{c}\"")).collect();
             format!("Literal[{}] | int", choices.join(", "))
         }

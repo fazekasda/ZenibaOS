@@ -26,7 +26,7 @@ use crate::int;
 use crate::names::{self, find_static};
 use crate::object;
 use crate::string::{self, Text, alloc_text, new_bytes, str_bytes};
-use crate::{Context, Error, Fault, Host, Value, float, ops};
+use crate::{Context, Error, Fault, Host, Value, bytearray, float, memoryview, ops};
 
 /// The most parameters of a function, without a rest.
 pub const MAX_PARAMS: usize = 12;
@@ -295,7 +295,9 @@ impl Str {
     }
 }
 
-/// An argument with a buffer: `bytes`, `bytearray` or `str`. The wrapper
+/// An argument with a buffer: `bytes`, `bytearray`, `str` or a `memoryview` of
+/// one of them. A view of a shared buffer, and one whose `bytearray` has become
+/// too short for it, raise as they do elsewhere. The wrapper
 /// borrows it from the arena for a parameter of type `&[u8]`; a function with
 /// [`Py`] asks [`Py::bytes`].
 #[derive(Clone, Copy)]
@@ -304,6 +306,7 @@ pub struct Buffer(Value);
 impl Arg for Buffer {
     /// Pays for the whole buffer, which the function may go through.
     fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        memoryview::refuse_unreadable(cx, value)?;
         match string::buffer(cx.heap, value)?.map(<[u8]>::len) {
             Some(len) => {
                 cx.charge(len / 4);
@@ -326,6 +329,39 @@ impl Buffer {
         string::buffer(heap, self.0)?.ok_or(Fault::Corrupt)
     }
 }
+
+/// An argument with a buffer that may be written: a `bytearray` or a
+/// `memoryview` of one, never `bytes` or `str`.
+#[derive(Clone, Copy)]
+pub struct Writable(Value);
+
+impl Arg for Writable {
+    /// Pays for the whole buffer, which the function may write.
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        let len = if bytearray::is(cx.heap, value)? {
+            bytearray::len(cx.heap, value)?
+        } else if memoryview::is(cx.heap, value)? && memoryview::writable(cx.heap, value)?.is_some()
+        {
+            memoryview::refuse_unreadable(cx, value)?;
+            memoryview::len(cx.heap, value)?
+        } else {
+            return Err(cx.raise(Error::BufferRequired));
+        };
+        cx.charge(len / 4);
+        Ok(Self(value))
+    }
+}
+
+/// A length or a count of bytes as a result: it is never too large for a
+/// small integer, so a function with [`Py`] can return it.
+pub struct Count(pub usize);
+
+impl Ret for Count {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        small(i32::try_from(self.0).map_err(|_| Fault::Corrupt)?)
+    }
+}
+impl Done for Count {}
 
 /// For `#[py_enum]`: an argument that is one of a few names, given as text or
 /// as number.
@@ -498,7 +534,7 @@ tuple_results!(A 0, B 1, C 2, D 3);
 /// What a function that changes something gets as first parameter. It reads
 /// the arguments, makes values and, at the end, gives the host.
 pub struct Py<'p, 'a, 'm> {
-    cx: &'p mut Context<'a, 'm>,
+    pub(crate) cx: &'p mut Context<'a, 'm>,
 }
 
 impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
@@ -602,13 +638,35 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         own::<T>(self.cx)?.downcast_mut().ok_or(Fault::Corrupt)
     }
 
-    /// The host and the bytes of an argument, to hand them over.
-    pub fn commit_with<T: Any>(self, buffer: Buffer) -> Result<(&'p mut T, &'p [u8]), Fault> {
+    /// The owner's host and arguments from the arena, to hand them over: a
+    /// [`Str`], a [`Buffer`] or a tuple of them.
+    pub fn commit_with<T: Any, L: Lend>(self, args: L) -> Result<(&'p mut T, L::Out<'p>), Fault> {
         let cx = self.cx;
         own::<T>(cx)?;
-        let bytes = buffer.get(cx.heap)?;
+        let lent = args.lend(cx.heap)?;
         let host = cx.host.as_any().downcast_mut();
-        Ok((host.ok_or(Fault::Corrupt)?, bytes))
+        Ok((host.ok_or(Fault::Corrupt)?, lent))
+    }
+
+    /// The host and the bytes of a buffer for it to write into, such as for
+    /// `readinto`.
+    pub fn commit_into<T: Any>(self, buffer: Writable) -> Result<(&'p mut T, &'p mut [u8]), Fault> {
+        let cx = self.cx;
+        own::<T>(cx)?;
+        let target = memoryview::writable_contents(cx.heap, buffer.0)?;
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, target))
+    }
+
+    /// As [`Py::ask_as`] with arguments from the arena, such as a path to ask
+    /// about. Both are borrowed, so nothing can be made while they are held.
+    pub fn ask_with<T: Any, L: Lend>(&mut self, args: L) -> Result<(&T, L::Out<'_>), Fault> {
+        if !self.cx.host.as_any_ref().is::<T>() {
+            return Err(self.cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+        }
+        let lent = args.lend(self.cx.heap)?;
+        let host = self.cx.host.as_any_ref().downcast_ref();
+        Ok((host.ok_or(Fault::Corrupt)?, lent))
     }
 
     /// The host and new bytes for it to write into: the memory is taken first,
@@ -625,8 +683,48 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     }
 }
 
+/// A new `bytearray` with a copy of `bytes`, for a host of a test.
+pub fn new_bytearray(heap: &mut Heap<'_>, bytes: &[u8]) -> Result<Value, Fault> {
+    let block = heap.alloc_bytes_uninit(Kind::Bytes, bytes.len())?;
+    heap.bytes_mut(block)?.copy_from_slice(bytes);
+    bytearray::wrap(heap, block)
+}
+
+/// Arguments that are borrowed from the arena together.
+pub trait Lend {
+    type Out<'h>;
+    fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<Self::Out<'h>, Fault>;
+}
+
+impl Lend for Str {
+    type Out<'h> = &'h str;
+    fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<&'h str, Fault> {
+        self.get(heap)
+    }
+}
+
+impl Lend for Buffer {
+    type Out<'h> = &'h [u8];
+    fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<&'h [u8], Fault> {
+        self.get(heap)
+    }
+}
+
+macro_rules! lend_tuples {
+    ($($type:ident $n:tt),*) => {
+        impl<$($type: Lend),*> Lend for ($($type,)*) {
+            type Out<'h> = ($($type::Out<'h>,)*);
+            fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<Self::Out<'h>, Fault> {
+                Ok(($(self.$n.lend(heap)?,)*))
+            }
+        }
+    };
+}
+lend_tuples!(A 0, B 1);
+lend_tuples!(A 0, B 1, C 2);
+
 /// The host, if it is of type `T`.
-fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
+pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
     if !cx.host.as_any_ref().is::<T>() {
         return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
     }

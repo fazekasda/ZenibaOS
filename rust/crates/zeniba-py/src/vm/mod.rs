@@ -57,6 +57,7 @@ pub(crate) use native::{Native, Step};
 
 use crate::code::{self, Code};
 use crate::exception::trace;
+use crate::handle;
 use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::module::{ModuleList, Modules};
@@ -469,8 +470,11 @@ impl<'m> Vm<'m> {
         let fuel = self.fuel.min(PIECE_FUEL);
         self.fuel -= fuel;
         match self.collection {
-            // Handles do not exist yet, so nobody waits to hear of their death.
-            Collection::Heap => match self.heap.gc_step(fuel, |_| {})? {
+            Collection::Heap => match self.heap.gc_step(fuel, |payload| {
+                if let Some((kind, number)) = handle::dead(payload) {
+                    self.host.close_handle(kind, number);
+                }
+            })? {
                 Progress::More => {}
                 Progress::Marked => self.collection = Collection::Names,
                 Progress::Done => self.collection = Collection::Off,

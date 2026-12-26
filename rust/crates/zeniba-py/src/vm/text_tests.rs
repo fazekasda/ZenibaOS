@@ -10,10 +10,12 @@ use std::vec::Vec;
 use super::exception_tests::{output, prints};
 use super::generator_tests::module;
 use super::stepped_tests::{catching, finally, say, show};
-use super::testing::{Asm, Image, Room, run, run_with};
+use super::testing::{Asm, Image, Output, Room, run, run_with};
 use super::*;
 use crate::BinaryOp;
+use crate::bind::{self, Arg};
 use crate::heap::Kind;
+use crate::memoryview;
 use crate::opcode::*;
 
 /// An expression, which pushes one value.
@@ -1459,6 +1461,20 @@ fn what_a_memoryview_refuses() {
     });
 }
 
+/// Names a view of the buffer 7 of the test host `shared`, one of a buffer that
+/// the host does not have `gone`, and one of buffer 9 `torn`.
+fn share(vm: &mut Vm<'_>) {
+    while vm.depth == 0 {
+        assert_eq!(vm.run(1), Status::Spent);
+    }
+    for (name, handle) in [("shared", 7), ("gone", 8), ("torn", 9)] {
+        let made = crate::new_shared_view(&mut vm.heap, handle, 5).unwrap();
+        let name = vm.names.intern(&mut vm.heap, name.as_bytes());
+        let name = name.unwrap().unwrap();
+        while !dict::set_step(&mut vm.heap, vm.globals, name, made).unwrap() {}
+    }
+}
+
 /// Runs the value with `shared` naming a view of the buffer 7 of the test host
 /// and `gone` one of a buffer that the host does not have, and gives the check
 /// the output and the error.
@@ -1473,18 +1489,7 @@ fn with_shared(value: E, check: impl Fn(&[u8], Option<Error>)) {
             fuel,
             ..Room::default()
         };
-        let prepare = |vm: &mut Vm<'_>| {
-            while vm.depth == 0 {
-                assert_eq!(vm.run(1), Status::Spent);
-            }
-            for (name, handle) in [("shared", 7), ("gone", 8)] {
-                let made = crate::new_shared_view(&mut vm.heap, handle, 5).unwrap();
-                let name = vm.names.intern(&mut vm.heap, name.as_bytes());
-                let name = name.unwrap().unwrap();
-                while !dict::set_step(&mut vm.heap, vm.globals, name, made).unwrap() {}
-            }
-        };
-        run_with(room, &image, prepare, |vm, _| {
+        run_with(room, &image, share, |vm, _| {
             let error = vm.error();
             check(&output(vm), error);
         });
@@ -1562,6 +1567,150 @@ fn a_shared_buffer_is_read_from_the_host() {
     });
     with_shared(op(BinaryOp::Equal, shared(), b("hello")), |_, error| {
         assert_eq!(error, Some(Error::SharedView));
+    });
+}
+
+#[test]
+fn a_view_is_the_source_of_a_splice_of_its_own_owner() {
+    let part = |start, stop| E::Slice(Some(start), Some(stop), Option::None);
+    let inserted = bind(array("abcd"), &[put(part(1, 1), view(x()))]);
+    check(64 * 1024, &[(inserted, "bytearray(b'aabcdbcd')")]);
+    // Longer than a step, so it is built in a new block.
+    let long = || call("bytearray", &[op(BinaryOp::Multiply, b("ab"), I(20_000))]);
+    let moved = || {
+        let source = slice(view(x()), Some(0), Some(30_000));
+        bind(long(), &[put(part(1, 30_001), source)])
+    };
+    check(
+        512 * 1024,
+        &[
+            (
+                call("bytes", &[slice(moved(), Some(0), Some(4))]),
+                "b'aaba'",
+            ),
+            (
+                call("bytes", &[slice(moved(), Some(29_998), Some(30_003))]),
+                "b'babba'",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_view_that_is_too_short_is_no_source() {
+    let part = |start, stop| E::Slice(Some(start), Some(stop), Option::None);
+    let v = || E::Name("v");
+    let cut = || put(part(1, 3), b(""));
+    let extends = method(array("z"), "extend", &[v()]);
+    fails(after(&[cut()], extends), |e| e == Error::ViewGone);
+    let stores = [
+        cut(),
+        let_("y", array("zzzz")),
+        store(E::Name("y"), part(0, 4), v()),
+    ];
+    fails(after(&stores, I(0)), |e| e == Error::ViewGone);
+}
+
+#[test]
+fn what_reads_the_arena_refuses_a_shared_buffer() {
+    let shared = || E::Name("shared");
+    for value in [
+        op(BinaryOp::Add, array("a"), shared()),
+        op(BinaryOp::In, shared(), b("hello")),
+    ] {
+        with_shared(value, |_, error| {
+            assert_eq!(error, Some(Error::SharedView));
+        });
+    }
+}
+
+/// The host has 2 of the 5 bytes: `x[0:5] = torn` raises and changes nothing.
+#[test]
+fn a_shared_source_that_ends_early_changes_nothing() {
+    let mut image = Image::new();
+    let [x, torn, bytearray] = ["x", "torn", "bytearray"].map(|name| image.name(name));
+    let code = Asm::default().with(LOAD_NAME, bytearray);
+    let code = push(&mut image, code, &b("abcdef"))
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, x)
+        .with(LOAD_NAME, torn)
+        .with(LOAD_NAME, x)
+        .small(0)
+        .small(5)
+        .with(BUILD_SLICE, 2)
+        .op(STORE_SUBSCR);
+    let image = image.build(Image::module(16, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 64 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        run_with(room, &image, share, |vm, _| {
+            assert_eq!(vm.error(), Some(Error::StaleShared));
+            let array = vm.global(vm.globals, "x").unwrap();
+            let bytes = crate::bytearray::contents(&vm.heap, array).unwrap();
+            assert_eq!(bytes, b"abcdef");
+        });
+    }
+}
+
+/// Runs `check` with what a built-in gets, on a VM of its own.
+fn with_context(check: impl FnOnce(&mut Context<'_, '_>)) {
+    let mut arena = std::vec![0; 4096];
+    let mut stack = std::vec![Value::NULL; 64];
+    let mut frames = std::vec![Frame::EMPTY; 8];
+    let mut host = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut host).unwrap();
+    check(&mut vm.context_for_tests());
+}
+
+/// A new `bytearray` of `abcd`, a view of its two middle bytes, and then only
+/// two bytes of it left.
+fn cut_under_a_view(cx: &mut Context<'_, '_>) -> (Value, Value) {
+    let array = bind::new_bytearray(cx.heap, b"abcd").unwrap();
+    let whole = memoryview::new(cx, array).unwrap();
+    let middle = memoryview::slice(cx.heap, whole, (1, 3)).unwrap();
+    (array, middle)
+}
+
+fn cut(cx: &mut Context<'_, '_>, array: Value) {
+    let nothing = crate::string::new_bytes(cx.heap, b"").unwrap();
+    let job = crate::bytearray::splice(array, nothing, (0, 2)).unwrap();
+    crate::bytearray::begin(cx, job).unwrap();
+}
+
+#[test]
+fn a_function_of_a_module_takes_a_view_as_a_buffer() {
+    with_context(|cx| {
+        let (array, middle) = cut_under_a_view(cx);
+        let buffer = bind::Buffer::take(cx, middle).unwrap();
+        assert_eq!(buffer.get(cx.heap).unwrap(), b"bc");
+        let shared = crate::new_shared_view(cx.heap, 7, 5).unwrap();
+        assert!(bind::Buffer::take(cx, shared).is_err());
+        assert_eq!(cx.pending_error(), Some(Error::SharedView));
+        cut(cx, array);
+        assert!(bind::Buffer::take(cx, middle).is_err());
+        assert_eq!(cx.pending_error(), Some(Error::ViewGone));
+    });
+}
+
+#[test]
+fn a_function_of_a_module_writes_through_a_view_of_a_bytearray() {
+    with_context(|cx| {
+        let (array, middle) = cut_under_a_view(cx);
+        assert!(bind::Writable::take(cx, middle).is_ok());
+        let target = memoryview::writable_contents(cx.heap, middle).unwrap();
+        target.copy_from_slice(b"XY");
+        let bytes = crate::bytearray::contents(cx.heap, array).unwrap();
+        assert_eq!(bytes, b"aXYd");
+        let text = crate::string::new_bytes(cx.heap, b"ab").unwrap();
+        let fixed = memoryview::new(cx, text).unwrap();
+        assert!(bind::Writable::take(cx, fixed).is_err());
+        assert_eq!(cx.pending_error(), Some(Error::BufferRequired));
+        cut(cx, array);
+        assert!(bind::Writable::take(cx, middle).is_err());
+        assert_eq!(cx.pending_error(), Some(Error::ViewGone));
     });
 }
 

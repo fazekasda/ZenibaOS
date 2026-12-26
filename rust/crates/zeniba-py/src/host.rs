@@ -21,6 +21,14 @@ pub trait Host {
         let _ = (handle, offset, into);
         None
     }
+
+    /// Closes the object of a handle: `close()`, the end of a `with`, or the
+    /// handle died in a collection. `number` is what the host gave for it, and
+    /// `kind` that of its type. It is called once. When the VM is dropped, the
+    /// host closes all objects of the process by itself.
+    fn close_handle(&mut self, kind: u16, number: u32) {
+        let _ = (kind, number);
+    }
     /// How other crates reach their own type.
     fn as_any(&mut self) -> &mut dyn Any;
     /// The same to ask only, see `bind::Py::ask`.

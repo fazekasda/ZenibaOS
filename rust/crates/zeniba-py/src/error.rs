@@ -245,6 +245,8 @@ pub enum Error {
     CannotImportName(Value),
     /// `TypeError: 'x' argument required`, of a built-in function with keywords.
     ArgumentRequired(Value),
+    /// `TypeError: cannot create 'x' instances`, of a type of handles.
+    CannotCreate(Value),
     /// `ValueError: the shared buffer is gone`.
     StaleShared,
     /// `NotImplementedError: copy a shared buffer with bytes() first`.
@@ -429,6 +431,7 @@ impl Error {
             | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::ArgumentRequired(_)
+            | Self::CannotCreate(_)
             | Self::WrongArgumentType
             | Self::SendNonNone
             | Self::NotIterator(_)
@@ -544,10 +547,11 @@ impl Error {
             Self::NoModule(name) => one(92, name),
             Self::CannotImportName(name) => one(93, name),
             Self::ArgumentRequired(name) => one(94, name),
-            Self::StaleShared => none(95),
-            Self::SharedView => none(96),
-            Self::Incompatible => none(97),
-            Self::ViewGone => none(98),
+            Self::CannotCreate(name) => one(95, name),
+            Self::StaleShared => none(96),
+            Self::SharedView => none(97),
+            Self::Incompatible => none(98),
+            Self::ViewGone => none(99),
         }
     }
 
@@ -682,10 +686,11 @@ impl Error {
             92 => Self::NoModule(first),
             93 => Self::CannotImportName(first),
             94 => Self::ArgumentRequired(first),
-            95 => Self::StaleShared,
-            96 => Self::SharedView,
-            97 => Self::Incompatible,
-            98 => Self::ViewGone,
+            95 => Self::CannotCreate(first),
+            96 => Self::StaleShared,
+            97 => Self::SharedView,
+            98 => Self::Incompatible,
+            99 => Self::ViewGone,
             _ => return None,
         })
     }
@@ -719,6 +724,7 @@ mod tests {
             Error::NoModule(Value::NONE),
             Error::CannotImportName(Value::TRUE),
             Error::ArgumentRequired(Value::NONE),
+            Error::CannotCreate(Value::NONE),
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

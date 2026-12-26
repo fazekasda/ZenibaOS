@@ -112,14 +112,39 @@ pub(crate) fn slice(
     make(heap, made)
 }
 
+/// The owner of a view in the arena, `None` for a view of a shared buffer.
+/// Every question whether a view is shared comes here.
+pub(crate) fn owner(heap: &Heap<'_>, view: Value) -> Result<Option<Value>, Fault> {
+    let owner = parts(heap, view)?.owner;
+    Ok((!owner.is_null()).then_some(owner))
+}
+
 pub(crate) fn is_shared(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
-    Ok(is(heap, value)? && parts(heap, value)?.owner.is_null())
+    Ok(is(heap, value)? && owner(heap, value)?.is_none())
 }
 
 /// The owner of a view if items may be stored through it.
 pub(crate) fn writable(heap: &Heap<'_>, view: Value) -> Result<Option<Value>, Fault> {
-    let owner = parts(heap, view)?.owner;
-    Ok(bytearray::is(heap, owner)?.then_some(owner))
+    Ok(match owner(heap, view)? {
+        Some(owner) if bytearray::is(heap, owner)? => Some(owner),
+        _ => None,
+    })
+}
+
+/// The bytes to write of a `bytearray` or of a view of one. The caller has
+/// asked [`refuse_unreadable`] that a view still has them all.
+pub(crate) fn writable_contents<'a>(
+    heap: &'a mut Heap<'_>,
+    value: Value,
+) -> Result<&'a mut [u8], Fault> {
+    if !is(heap, value)? {
+        return bytearray::contents_mut(heap, value);
+    }
+    let array = writable(heap, value)?.ok_or(Fault::Corrupt)?;
+    let (start, len) = (start(heap, value)?, len(heap, value)?);
+    let all = bytearray::contents_mut(heap, array)?;
+    let end = start.checked_add(len).ok_or(Fault::Corrupt)?;
+    all.get_mut(start..end).ok_or(Fault::Corrupt)
 }
 
 /// Where a view starts in its owner or in the shared buffer.
@@ -135,12 +160,12 @@ pub(crate) fn len(heap: &Heap<'_>, view: Value) -> Result<usize, Fault> {
 /// Whether the owner has the first `end` bytes of the view now. A shared
 /// buffer is written once, and the host says when it is gone.
 fn reaches(heap: &Heap<'_>, view: Value, end: usize) -> Result<bool, Fault> {
-    let View { owner, start, .. } = parts(heap, view)?;
-    if owner.is_null() {
+    let Some(owner) = owner(heap, view)? else {
         return Ok(true);
-    }
+    };
+    let start = start(heap, view)?;
     let all = string::buffer(heap, owner)?.ok_or(Fault::Corrupt)?.len();
-    Ok((start as usize).saturating_add(end) <= all)
+    Ok(start.saturating_add(end) <= all)
 }
 
 /// The start of the view, if the owner has the first `end` bytes of it.
@@ -151,23 +176,18 @@ pub(crate) fn reach(cx: &mut Context<'_, '_>, view: Value, end: usize) -> Result
     }
 }
 
-/// The owner of a view, `NULL` for a shared buffer.
-pub(crate) fn owner(heap: &Heap<'_>, view: Value) -> Result<Value, Fault> {
-    Ok(parts(heap, view)?.owner)
-}
-
 /// The bytes of a view. `None` for a shared buffer, which is not in the arena,
 /// and for a view whose owner has become too short for it.
 pub(crate) fn contents<'a>(heap: &'a Heap<'_>, view: Value) -> Result<Option<&'a [u8]>, Fault> {
-    let View {
-        owner, start, len, ..
-    } = parts(heap, view)?;
-    if owner.is_null() || !reaches(heap, view, len as usize)? {
+    let Some(owner) = owner(heap, view)? else {
+        return Ok(None);
+    };
+    let (start, len) = (start(heap, view)?, len(heap, view)?);
+    if !reaches(heap, view, len)? {
         return Ok(None);
     }
-    let start = start as usize;
     let all = string::buffer(heap, owner)?.ok_or(Fault::Corrupt)?;
-    let bytes = all.get(start..start + len as usize);
+    let bytes = all.get(start..start + len);
     bytes.map(Some).ok_or(Fault::Corrupt)
 }
 
@@ -220,8 +240,7 @@ pub(crate) fn copy(
 /// The byte at `at`, which must be in the view.
 pub(crate) fn byte(cx: &mut Context<'_, '_>, view: Value, at: usize) -> Result<u8, Fault> {
     let start = reach(cx, view, at + 1)?;
-    let owner = owner(cx.heap, view)?;
-    if !owner.is_null() {
+    if let Some(owner) = owner(cx.heap, view)? {
         let all = string::buffer(cx.heap, owner)?.ok_or(Fault::Corrupt)?;
         return all.get(start + at).copied().ok_or(Fault::Corrupt);
     }
@@ -239,7 +258,7 @@ pub(crate) fn refuse_unreadable(cx: &mut Context<'_, '_>, value: Value) -> Resul
     if !is(cx.heap, value)? {
         return Ok(());
     }
-    if owner(cx.heap, value)?.is_null() {
+    if is_shared(cx.heap, value)? {
         return Err(cx.raise(Error::SharedView));
     }
     let all = len(cx.heap, value)?;

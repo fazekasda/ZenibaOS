@@ -19,6 +19,7 @@
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
 use crate::bind::Function;
+use crate::handle::PyType;
 use crate::heap::Kind;
 use crate::names::{self, find_static, static_text};
 use crate::object::{self, Type};
@@ -50,6 +51,8 @@ pub enum Member {
     Bytes(&'static [u8]),
     /// A function. It is short and needs no Python.
     Function(&'static Function),
+    /// A type of handles.
+    Type(&'static PyType),
     /// A submodule. Its name is that of the module, a dot and the name of the
     /// member, and the [`ModuleList`] holds it too.
     Module(&'static Module),
@@ -178,12 +181,41 @@ impl ModuleList {
                 if let Member::Module(inner) = members[n].1 {
                     assert!(listed(modules, inner.name), "a submodule is not listed");
                 }
+                if let Member::Type(class) = members[n].1 {
+                    assert!(
+                        types_of_kind(modules, class.kind()) == 1,
+                        "two types have one kind"
+                    );
+                }
                 n += 1;
             }
             at += 1;
         }
         Self { modules }
     }
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "evaluated by the compiler, which rejects an index out of range"
+)]
+const fn types_of_kind(modules: &[&Module], kind: u16) -> usize {
+    let mut count = 0;
+    let mut at = 0;
+    while at < modules.len() {
+        let members = modules[at].members;
+        let mut n = 0;
+        while n < members.len() {
+            if let Member::Type(class) = members[n].1
+                && class.kind() == kind
+            {
+                count += 1;
+            }
+            n += 1;
+        }
+        at += 1;
+    }
+    count
 }
 
 #[allow(
@@ -242,12 +274,13 @@ fn immediate(number: usize, slot: usize) -> Result<Value, Fault> {
     Value::module((number << MEMBER_BITS | slot) << METHOD_BITS).ok_or(Fault::Corrupt)
 }
 
-/// The number of the module and the slot of an immediate.
-fn parts(value: Value) -> Option<(usize, usize)> {
+/// The number of the module, the slot and the method of an immediate.
+fn parts(value: Value) -> Option<(usize, usize, usize)> {
     match value.class() {
-        Class::Module(index) if index & ((1 << METHOD_BITS) - 1) == 0 => Some((
+        Class::Module(index) => Some((
             (index >> (METHOD_BITS + MEMBER_BITS)) as usize,
             (index >> METHOD_BITS & MEMBER_MASK) as usize,
+            (index & ((1 << METHOD_BITS) - 1)) as usize,
         )),
         _ => None,
     }
@@ -255,23 +288,65 @@ fn parts(value: Value) -> Option<(usize, usize)> {
 
 /// Whether a value is a module object.
 pub(crate) fn is_module(value: Value) -> bool {
-    matches!(parts(value), Some((_, 0)))
+    matches!(parts(value), Some((_, 0, 0)))
 }
 
 fn module_of(modules: Modules, value: Value) -> Option<(usize, &'static Module)> {
     match parts(value)? {
-        (number, 0) => Some((number, modules.get(number)?)),
+        (number, 0, 0) => Some((number, modules.get(number)?)),
         _ => None,
     }
 }
 
-/// The function that a value of a member stands for.
+/// The member of a module that a value with a slot stands for.
+fn member_of(modules: Modules, number: usize, slot: usize) -> Option<Member> {
+    let members = modules.get(number)?.members;
+    Some(members.get(slot.checked_sub(1)?)?.1)
+}
+
+/// The function that a value of a member or of a method stands for.
 pub(crate) fn function(modules: Modules, value: Value) -> Option<&'static Function> {
-    let (number, slot) = parts(value)?;
-    match modules.get(number)?.members.get(slot.checked_sub(1)?)?.1 {
-        Member::Function(function) => Some(function),
+    let (number, slot, method) = parts(value)?;
+    match (member_of(modules, number, slot)?, method.checked_sub(1)) {
+        (Member::Function(function), None) => Some(function),
+        (Member::Type(class), Some(method)) => class.method_at(method),
         _ => None,
     }
+}
+
+/// The type of handles that a value stands for.
+pub(crate) fn class(modules: Modules, value: Value) -> Option<&'static PyType> {
+    match parts(value)? {
+        (number, slot, 0) => match member_of(modules, number, slot)? {
+            Member::Type(class) => Some(class),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The value of method `at` of the type that `class` is.
+pub(crate) fn method(class: Value, at: usize) -> Result<Value, Fault> {
+    let (number, slot, _) = parts(class).ok_or(Fault::Corrupt)?;
+    let value = immediate(number, slot)?;
+    let index = match value.class() {
+        Class::Module(index) => index,
+        _ => return Err(Fault::Corrupt),
+    };
+    let method = u32::try_from(at + 1).map_err(|_| Fault::Corrupt)?;
+    Value::module(index | method).ok_or(Fault::Corrupt)
+}
+
+/// The value of the type of handles of this kind.
+pub(crate) fn type_of_kind(modules: Modules, kind: u16) -> Result<Option<Value>, Fault> {
+    for (number, module) in modules.all().enumerate() {
+        for (at, &(_, member)) in module.members.iter().enumerate() {
+            if matches!(member, Member::Type(class) if class.kind() == kind) {
+                return immediate(number, at + 1).map(Some);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The value of a member, which is made now if the table cannot hold it.
@@ -295,7 +370,7 @@ fn value_of(
             cx.charge(bytes.len() / 4);
             alloc_text(cx.heap, Kind::Bytes, bytes)
         }
-        Member::Function(_) => immediate(number, at + 1),
+        Member::Function(_) | Member::Type(_) => immediate(number, at + 1),
         Member::Module(module) => {
             let number = cx.modules.find(module.name).ok_or(Fault::Corrupt)?.0;
             immediate(number, 0)
@@ -434,6 +509,11 @@ fn print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
 /// `repr(module)` as a new `str`.
 pub(crate) fn repr(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
     let parts = shown(cx, value)?;
+    joined(cx, parts)
+}
+
+/// A new `str` of static parts.
+pub(crate) fn joined(cx: &mut Context<'_, '_>, parts: [&[u8]; 3]) -> Result<Value, Fault> {
     let len = parts.iter().map(|part| part.len()).sum();
     let text = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
     let mut target = cx.heap.bytes_mut(text)?;

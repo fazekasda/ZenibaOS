@@ -79,6 +79,18 @@ pub(crate) fn contents<'a>(heap: &'a Heap<'_>, array: Value) -> Result<&'a [u8],
     heap.bytes(block)?.get(..len).ok_or(Fault::Corrupt)
 }
 
+/// [`contents`], to change.
+pub(crate) fn contents_mut<'a>(
+    heap: &'a mut Heap<'_>,
+    array: Value,
+) -> Result<&'a mut [u8], Fault> {
+    let (block, len) = (data(heap, array)?, len(heap, array)?);
+    if block.is_null() {
+        return Ok(&mut []);
+    }
+    heap.bytes_mut(block)?.get_mut(..len).ok_or(Fault::Corrupt)
+}
+
 fn room(heap: &Heap<'_>, array: Value) -> Result<usize, Fault> {
     let block = data(heap, array)?;
     if block.is_null() {
@@ -208,8 +220,11 @@ impl Job {
             let kept = old.checked_sub(stop.saturating_sub(start));
             let new_len = kept.ok_or(Fault::Corrupt)?.saturating_add(added);
             // A short replacement of the same length is written in place, in
-            // one step. It may overlap its source, as `memmove` may.
-            if new_len == old && added <= text::TEXT_STEP {
+            // one step. It may overlap its source, as `memmove` may. A shared
+            // source is read into a new block first, so that a host that stops
+            // giving bytes leaves the target as it was.
+            let shared = memoryview::is_shared(cx.heap, source)?;
+            if new_len == old && added <= text::TEXT_STEP && !shared {
                 if added != 0 {
                     let target = data(cx.heap, array)?;
                     memoryview::copy(cx, source, 0, target, start, added)?;
