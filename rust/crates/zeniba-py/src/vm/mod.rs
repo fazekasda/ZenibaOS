@@ -12,6 +12,7 @@ mod data;
 mod data_tests;
 #[cfg(test)]
 mod exception_tests;
+mod exit;
 mod frame;
 mod generator;
 #[cfg(test)]
@@ -42,6 +43,7 @@ mod unwind;
 mod wait_tests;
 mod with;
 
+pub use exit::SystemExit;
 pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 pub(crate) use native::{Native, Step};

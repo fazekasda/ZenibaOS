@@ -1445,6 +1445,9 @@ version = "0.0.0"
 [[package]]
 name = "zeniba-host"
 version = "0.0.0"
+dependencies = [
+ "zeniba-py",
+]
 
 [[package]]
 name = "zeniba-image"
