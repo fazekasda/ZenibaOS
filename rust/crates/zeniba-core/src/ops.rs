@@ -43,7 +43,7 @@ impl Operations {
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
-    pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+    pub(crate) fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         self.processes.start(process, Table::new())
     }
 
@@ -51,7 +51,7 @@ impl Operations {
     /// `Stale`. The results that were accepted and not taken come back, so that
     /// the caller can release what they refer to.
     #[must_use = "release what the results refer to"]
-    pub fn close_all(
+    pub(crate) fn close_all(
         &mut self,
         process: ProcessId,
     ) -> Result<[Option<Completion>; OPERATIONS], Error> {

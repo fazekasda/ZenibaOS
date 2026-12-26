@@ -166,13 +166,17 @@ impl Streams {
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
-    pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+    pub(crate) fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         self.processes.start(process, ())
     }
 
     /// Ends what the process had of any stream. A stream with an offer of this
     /// process that nobody accepted is freed.
-    pub fn close_all(&mut self, pool: &mut Pool<'_>, process: ProcessId) -> Result<WakeSet, Error> {
+    pub(crate) fn close_all(
+        &mut self,
+        pool: &mut Pool<'_>,
+        process: ProcessId,
+    ) -> Result<WakeSet, Error> {
         self.processes.close(process)?;
         let mut wake = WakeSet::EMPTY;
         self.streams.retain(|stream| {
