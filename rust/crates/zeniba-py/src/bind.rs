@@ -26,7 +26,7 @@ use crate::int;
 use crate::names::{self, find_static};
 use crate::object;
 use crate::string::{self, Text, alloc_text, new_bytes, str_bytes};
-use crate::{Context, Error, Fault, Host, Value, float, ops};
+use crate::{Context, Error, Fault, Host, Value, bytearray, float, ops};
 
 /// The most parameters of a function, without a rest.
 pub const MAX_PARAMS: usize = 12;
@@ -327,6 +327,34 @@ impl Buffer {
     }
 }
 
+/// An argument with a buffer that may be written: a `bytearray`, never `bytes`
+/// or `str`. A `memoryview` of one comes with views (RS12).
+#[derive(Clone, Copy)]
+pub struct Writable(Value);
+
+impl Arg for Writable {
+    /// Pays for the whole buffer, which the function may write.
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        if !bytearray::is(cx.heap, value)? {
+            return Err(cx.raise(Error::BufferRequired));
+        }
+        let len = bytearray::len(cx.heap, value)?;
+        cx.charge(len / 4);
+        Ok(Self(value))
+    }
+}
+
+/// A length or a count of bytes as a result: it is never too large for a
+/// small integer, so a function with [`Py`] can return it.
+pub struct Count(pub usize);
+
+impl Ret for Count {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        small(i32::try_from(self.0).map_err(|_| Fault::Corrupt)?)
+    }
+}
+impl Done for Count {}
+
 /// For `#[py_enum]`: an argument that is one of a few names, given as text or
 /// as number.
 pub fn take_choice(
@@ -498,7 +526,7 @@ tuple_results!(A 0, B 1, C 2, D 3);
 /// What a function that changes something gets as first parameter. It reads
 /// the arguments, makes values and, at the end, gives the host.
 pub struct Py<'p, 'a, 'm> {
-    cx: &'p mut Context<'a, 'm>,
+    pub(crate) cx: &'p mut Context<'a, 'm>,
 }
 
 impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
@@ -612,6 +640,16 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Ok((host.ok_or(Fault::Corrupt)?, lent))
     }
 
+    /// The host and the bytes of a buffer for it to write into, such as for
+    /// `readinto`.
+    pub fn commit_into<T: Any>(self, buffer: Writable) -> Result<(&'p mut T, &'p mut [u8]), Fault> {
+        let cx = self.cx;
+        own::<T>(cx)?;
+        let target = bytearray::contents_mut(cx.heap, buffer.0)?;
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, target))
+    }
+
     /// As [`Py::ask_as`] with arguments from the arena, such as a path to ask
     /// about. Both are borrowed, so nothing can be made while they are held.
     pub fn ask_with<T: Any, L: Lend>(&mut self, args: L) -> Result<(&T, L::Out<'_>), Fault> {
@@ -635,6 +673,13 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let host = cx.host.as_any().downcast_mut();
         Ok((host.ok_or(Fault::Corrupt)?, target))
     }
+}
+
+/// A new `bytearray` with a copy of `bytes`, for a host of a test.
+pub fn new_bytearray(heap: &mut Heap<'_>, bytes: &[u8]) -> Result<Value, Fault> {
+    let block = heap.alloc_bytes_uninit(Kind::Bytes, bytes.len())?;
+    heap.bytes_mut(block)?.copy_from_slice(bytes);
+    bytearray::wrap(heap, block)
 }
 
 /// Arguments that are borrowed from the arena together.
@@ -671,7 +716,7 @@ lend_tuples!(A 0, B 1);
 lend_tuples!(A 0, B 1, C 2);
 
 /// The host, if it is of type `T`.
-fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
+pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
     if !cx.host.as_any_ref().is::<T>() {
         return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
     }

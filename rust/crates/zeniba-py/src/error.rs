@@ -245,6 +245,8 @@ pub enum Error {
     CannotImportName(Value),
     /// `TypeError: 'x' argument required`, of a built-in function with keywords.
     ArgumentRequired(Value),
+    /// `TypeError: cannot create 'x' instances`, of a type of handles.
+    CannotCreate(Value),
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -416,6 +418,7 @@ impl Error {
             | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::ArgumentRequired(_)
+            | Self::CannotCreate(_)
             | Self::WrongArgumentType
             | Self::SendNonNone
             | Self::NotIterator(_)
@@ -531,6 +534,7 @@ impl Error {
             Self::NoModule(name) => one(92, name),
             Self::CannotImportName(name) => one(93, name),
             Self::ArgumentRequired(name) => one(94, name),
+            Self::CannotCreate(name) => one(95, name),
         }
     }
 
@@ -665,6 +669,7 @@ impl Error {
             92 => Self::NoModule(first),
             93 => Self::CannotImportName(first),
             94 => Self::ArgumentRequired(first),
+            95 => Self::CannotCreate(first),
             _ => return None,
         })
     }
@@ -698,6 +703,7 @@ mod tests {
             Error::NoModule(Value::NONE),
             Error::CannotImportName(Value::TRUE),
             Error::ArgumentRequired(Value::NONE),
+            Error::CannotCreate(Value::NONE),
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

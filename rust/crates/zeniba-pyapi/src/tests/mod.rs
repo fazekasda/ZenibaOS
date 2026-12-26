@@ -10,6 +10,7 @@ use std::vec;
 use std::vec::Vec;
 
 use zeniba_py::module::Module;
+use zeniba_py::ops::{self, Target};
 use zeniba_py::{
     Context, Error, Fault, Frame, Host, Value, Vm, bind, float, names, object, string,
 };
@@ -22,6 +23,8 @@ struct Output {
     written: Vec<u8>,
     pending: Vec<u8>,
     clock: u32,
+    opened: u32,
+    closed: Vec<(u16, u32)>,
 }
 
 impl Output {
@@ -34,6 +37,10 @@ impl Output {
 impl Host for Output {
     fn write(&mut self, bytes: &[u8]) {
         self.written.extend_from_slice(bytes);
+    }
+
+    fn close_handle(&mut self, kind: u16, number: u32) {
+        self.closed.push((kind, number));
     }
 
     fn as_any(&mut self) -> &mut dyn Any {
@@ -58,6 +65,11 @@ fn with_context<R>(host: &mut Output, check: impl FnOnce(&mut Context<'_, '_>) -
 
 fn int(n: i32) -> Value {
     Value::int(n).unwrap()
+}
+
+/// A `bytearray` of `len` zeros.
+fn bytearray_of(cx: &mut Context<'_, '_>, len: usize) -> Value {
+    bind::new_bytearray(cx.heap, &vec![0; len]).unwrap()
 }
 
 /// Calls a function of the sample with positional arguments.
@@ -228,6 +240,64 @@ fn lends_arguments_with_the_host() {
     assert_eq!(output.written, b"a/bc");
 }
 
+/// Looks up `object.name` as the VM does and calls it.
+fn method(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, Fault> {
+    let (function, bound) = ops::attribute(cx, object, bind::name(name))?;
+    let mut all = vec![];
+    all.extend((!bound.is_null()).then_some(bound));
+    all.extend_from_slice(args);
+    match ops::callee(cx, function)?.target {
+        Target::Module(function) => function.invoke(cx, &all, &[]),
+        Target::Builtin(builtin) => (builtin.function)(cx, &all),
+        _ => Err(Fault::Corrupt),
+    }
+}
+
+#[test]
+fn a_handle_has_methods_and_is_closed_once() {
+    let mut output = Output {
+        pending: b"abc".to_vec(),
+        ..Output::default()
+    };
+    with_context(&mut output, |cx| {
+        let file = call(cx, "open", &[]).unwrap();
+        let data = bytearray_of(cx, 2);
+        assert_eq!(method(cx, file, "readinto", &[data]), Ok(int(2)));
+        assert_eq!(
+            ops::attribute(cx, file, bind::name("length")),
+            Ok((int(2), Value::NULL))
+        );
+        let (class, _) = ops::attribute(cx, file, names::__CLASS__).unwrap();
+        let name = ops::attribute(cx, class, names::__NAME__).unwrap().0;
+        assert_eq!(name, bind::name("file"));
+        assert_eq!(method(cx, file, "__enter__", &[]), Ok(file));
+        let none = [Value::NONE; 3];
+        assert_eq!(method(cx, file, "__exit__", &none), Ok(Value::NONE));
+        assert_eq!(method(cx, file, "close", &[]), Ok(Value::NONE));
+        // Closed: its methods raise.
+        assert_eq!(method(cx, file, "readinto", &[data]), Err(Fault::Raise));
+        assert_eq!(cx.pending_error(), Some(Error::Raised(object::OS_ERROR)));
+        // The method of the type, called with something that is no file.
+        let unbound = ops::attribute(cx, class, bind::name("readinto")).unwrap().0;
+        let Ok(Target::Module(function)) = ops::callee(cx, unbound).map(|c| c.target) else {
+            panic!("a method of a module");
+        };
+        assert_eq!(function.invoke(cx, &[int(1), data], &[]), Err(Fault::Raise));
+        assert_eq!(cx.pending_error(), Some(Error::WrongArgumentType));
+        assert_eq!(ops::callee(cx, class).map(|_| ()), Err(Fault::Raise));
+        assert_eq!(
+            cx.pending_error(),
+            Some(Error::CannotCreate(bind::name("file")))
+        );
+    });
+    assert_eq!(output.closed, [(1, 1)]);
+}
+
 #[test]
 fn writes_a_stub() {
     assert_eq!(STUBS.len(), 3);
@@ -236,6 +306,10 @@ fn writes_a_stub() {
     assert!(stub.starts_with("\"\"\"A module with each type of argument.\"\"\"\n"));
     assert!(stub.contains("from typing import Literal\n"));
     assert!(stub.contains("signed: bool\n"));
+    assert!(stub.contains("class file:\n    \"\"\"A file of the owner.\"\"\"\n"));
+    assert!(stub.contains("    def readinto(self, buffer: bytearray, /) -> int:\n"));
+    assert!(stub.contains("    @property\n    def length(self) -> object:\n"));
+    assert!(stub.contains("def open() -> file:\n"));
     assert!(stub.contains("def add(a: int, b: int = ..., /) -> int:\n    \"\"\"The sum.\"\"\"\n"));
     assert!(stub.contains("def set(value: int = ...) -> int:\n"));
     assert!(stub.contains("def sum(*rest: object) -> int:\n"));

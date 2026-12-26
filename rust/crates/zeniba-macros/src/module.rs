@@ -3,14 +3,16 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Error, Expr, FnArg, Ident, Item, ItemConst, ItemEnum, ItemFn, ItemMod, ItemUse,
     LitStr, Meta, Pat, Result, ReturnType, Token, Type, UseTree,
 };
 
+use crate::class::{self, Class};
 use crate::stub::{doc, docstring};
-use crate::types::{self, Enums, Param};
+use crate::types::{self, Known, Param};
 
 /// As `zeniba_py::bind::MAX_PARAMS`, which checks it too.
 const MAX_PARAMS: usize = 12;
@@ -39,7 +41,8 @@ struct Output {
     members: Vec<TokenStream>,
     /// Items that are added to the module.
     items: Vec<TokenStream>,
-    enums: Enums,
+    known: Known,
+    classes: Vec<Class>,
     constants: String,
     functions: String,
     imports: String,
@@ -74,11 +77,32 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         }
     }
     for item in items.iter_mut() {
+        if let Item::Struct(item) = item
+            && let Some(marker) = take_marker(&mut item.attrs, "py_class")
+        {
+            match class::class(item, &marker) {
+                Ok(class) => {
+                    let row = (class.ident.clone(), class.name.clone());
+                    output.known.classes.push(row);
+                    output.classes.push(class);
+                }
+                Err(error) => output.errors.push(error),
+            }
+        }
+    }
+    for item in items.iter_mut() {
         let result = match item {
-            Item::Fn(item) => match take_marker(&mut item.attrs, "py_fn") {
-                Some(marker) => function(item, &marker, &mut output),
-                None => Ok(()),
-            },
+            Item::Fn(item) => {
+                if let Some(marker) = take_marker(&mut item.attrs, "py_fn") {
+                    function(item, &marker, Role::Function, &mut output)
+                } else if let Some(marker) = take_marker(&mut item.attrs, "py_method") {
+                    function(item, &marker, Role::Method, &mut output)
+                } else if let Some(marker) = take_marker(&mut item.attrs, "py_getter") {
+                    function(item, &marker, Role::Getter, &mut output)
+                } else {
+                    Ok(())
+                }
+            }
             Item::Const(item) => match take_marker(&mut item.attrs, "py_const") {
                 Some(marker) => constant(item, &marker, &mut output),
                 None => Ok(()),
@@ -103,12 +127,19 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             text.push_str(part);
         }
     };
-    if output.functions.contains("Literal[") {
+    let classes: Vec<_> = output.classes.iter().map(Class::stub).collect();
+    if output.functions.contains("Literal[") || classes.iter().any(|c| c.contains("Literal[")) {
         section("from typing import Literal\n");
     }
     section(&output.imports);
     section(&output.constants);
+    for class in &classes {
+        section(class);
+    }
     section(&output.functions);
+    for class in &output.classes {
+        class.expand(&mut output.items, &mut output.members);
+    }
 
     let count = output.members.len();
     let members = &output.members;
@@ -151,7 +182,7 @@ fn expect_bare(marker: &Attribute) -> Result<()> {
     marker.meta.require_path_only().map(drop)
 }
 
-fn member_name(ident: &Ident) -> String {
+pub(crate) fn member_name(ident: &Ident) -> String {
     let text = ident.to_string();
     text.strip_prefix("r#").map_or(text.clone(), str::to_owned)
 }
@@ -180,7 +211,7 @@ const KEYWORDS: &[&str] = &[
     "with", "yield",
 ];
 
-fn python_name(name: &str, span: Span) -> Result<()> {
+pub(crate) fn python_name(name: &str, span: Span) -> Result<()> {
     match KEYWORDS.contains(&name) {
         true => Err(Error::new(span, "a keyword of Python cannot be a name")),
         false => Ok(()),
@@ -189,7 +220,7 @@ fn python_name(name: &str, span: Span) -> Result<()> {
 
 /// The static name of a module or member. The VM's list not having it is
 /// reported at `span`.
-fn static_name(name: &str, span: Span) -> TokenStream {
+pub(crate) fn static_name(name: &str, span: Span) -> TokenStream {
     let name = LitStr::new(name, span);
     quote_spanned!(span=> ::zeniba_py::bind::name(#name))
 }
@@ -223,7 +254,7 @@ fn choices(item: &ItemEnum, output: &mut Output) -> Result<()> {
     if names.is_empty() {
         return Err(Error::new(item.span(), "a choice needs a variant"));
     }
-    output.enums.push((ident.to_string(), names));
+    output.known.enums.push((ident.to_string(), names));
     output.items.push(quote! {
         impl ::zeniba_py::bind::Arg for #ident {
             fn take(
@@ -313,21 +344,89 @@ fn default_of(attrs: &mut Vec<Attribute>) -> Result<Option<Expr>> {
     Ok(Some(pair.value))
 }
 
-fn options(marker: &Attribute) -> Result<bool> {
-    match &marker.meta {
-        Meta::Path(_) => Ok(false),
-        _ => {
-            let word: Ident = marker.parse_args()?;
-            match word == "keywords" {
-                true => Ok(true),
-                false => Err(Error::new(word.span(), "expected `keywords`")),
+/// What a marked function is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Function,
+    Method,
+    Getter,
+}
+
+/// What a marker says: the class of a method or getter, another Python name
+/// and whether the parameters can be given by name.
+#[derive(Default)]
+struct Options {
+    class: Option<Ident>,
+    name: Option<String>,
+    keywords: bool,
+}
+
+fn options(marker: &Attribute) -> Result<Options> {
+    let mut options = Options::default();
+    if matches!(marker.meta, Meta::Path(_)) {
+        return Ok(options);
+    }
+    let list = marker.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+    for meta in list {
+        match meta {
+            Meta::Path(path) if path.is_ident("keywords") => options.keywords = true,
+            Meta::Path(path) if options.class.is_none() => {
+                options.class = Some(path.require_ident()?.clone());
             }
+            Meta::NameValue(pair) if pair.path.is_ident("name") => match &pair.value {
+                Expr::Lit(lit) => match &lit.lit {
+                    syn::Lit::Str(name) => options.name = Some(name.value()),
+                    _ => return Err(Error::new_spanned(lit, "a name is a string")),
+                },
+                other => return Err(Error::new_spanned(other, "a name is a string")),
+            },
+            other => return Err(Error::new_spanned(other, "not an option here")),
+        }
+    }
+    Ok(options)
+}
+
+/// The class that a method or getter belongs to.
+fn class_of(
+    options: &Options,
+    role: Role,
+    marker: &Attribute,
+    output: &Output,
+) -> Result<Option<usize>> {
+    match (role, &options.class) {
+        (Role::Function, None) => Ok(None),
+        (Role::Function, Some(class)) => {
+            Err(Error::new(class.span(), "expected `keywords` or `name`"))
+        }
+        (_, None) => Err(Error::new_spanned(marker, "name the class of the method")),
+        (_, Some(class)) => {
+            let at = output.classes.iter().position(|c| *class == c.ident);
+            at.map(Some)
+                .ok_or_else(|| Error::new(class.span(), "no `#[py_class]` has this name"))
         }
     }
 }
 
-fn function(item: &mut ItemFn, marker: &Attribute, output: &mut Output) -> Result<()> {
-    let keywords = options(marker)?;
+/// Whether the parameter is `Handle<class>`.
+fn is_receiver(ty: &Type, class: &str) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return false;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return false;
+    };
+    segment.ident == "Handle"
+        && matches!(args.args.first(), Some(syn::GenericArgument::Type(Type::Path(inner)))
+            if inner.path.segments.last().is_some_and(|s| s.ident == class))
+}
+
+fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Output) -> Result<()> {
+    let options = options(marker)?;
+    let class = class_of(&options, role, marker, output)?;
+    let keywords = options.keywords;
     let signature = &mut item.sig;
     if signature.asyncness.is_some()
         || signature.unsafety.is_some()
@@ -404,29 +503,70 @@ fn function(item: &mut ItemFn, marker: &Attribute, output: &mut Output) -> Resul
     }
 
     let ident = item.sig.ident.clone();
-    let name = member_name(&ident);
-    python_name(&name, ident.span())?;
+    let span = ident.span();
+    let name = options.name.unwrap_or_else(|| member_name(&ident));
+    python_name(&name, span)?;
+    let class_ident = class
+        .and_then(|at| output.classes.get(at))
+        .map(|c| c.ident.clone());
+    if let Some(class) = &class_ident {
+        let receiver = params.first().filter(|p| p.default.is_none());
+        if !receiver.is_some_and(|p| is_receiver(&p.ty, class)) {
+            return Err(Error::new(
+                params_span(&item.sig),
+                "the first parameter of a method is `Handle` of its class",
+            ));
+        }
+    }
+    if role == Role::Getter && (params.len() != 1 || rest || keywords) {
+        return Err(Error::new(
+            params_span(&item.sig),
+            "a getter takes its handle only",
+        ));
+    }
     let result: Type = match &item.sig.output {
         ReturnType::Default => syn::parse_quote!(()),
         ReturnType::Type(_, ty) => (**ty).clone(),
     };
-    let line = def_line(
-        &name,
-        &params,
-        rest_name.as_deref(),
-        keywords,
-        &result,
-        output,
-    )?;
-    output.functions.push_str(&line);
+    let receiver = class.is_some();
+    let line = match role {
+        Role::Getter => {
+            let ty = types::stub(&result, &output.known).ok_or_else(|| unknown(&result))?;
+            format!("@property\ndef {name}(self) -> {ty}:\n")
+        }
+        _ => def_line(
+            &name,
+            &params,
+            rest_name.as_deref(),
+            keywords,
+            &result,
+            receiver,
+            &output.known,
+        )?,
+    };
+    let mut block = line;
     let body = docstring(&doc(&item.attrs), "    ");
     match body.is_empty() {
-        true => output.functions.push_str("    ...\n"),
-        false => output.functions.push_str(&body),
+        true => block.push_str("    ...\n"),
+        false => block.push_str(&body),
+    }
+    match class.and_then(|at| output.classes.get_mut(at)) {
+        // Indented into the class.
+        Some(class) => {
+            for line in block.lines() {
+                if !line.is_empty() {
+                    class.stubs.push_str("    ");
+                    class.stubs.push_str(line);
+                }
+                class.stubs.push('\n');
+            }
+        }
+        None => output.functions.push_str(&block),
     }
 
-    let table = format_ident!("__FN_{}", name.to_ascii_uppercase());
-    let wrapper = format_ident!("__wrap_{}", name);
+    let rust_name = member_name(&ident);
+    let table = format_ident!("__FN_{}", rust_name.to_ascii_uppercase());
+    let wrapper = format_ident!("__wrap_{}", rust_name);
     let rows = params.iter().map(|p| {
         let name = &p.name;
         let required = p.default.is_none();
@@ -450,10 +590,19 @@ fn function(item: &mut ItemFn, marker: &Attribute, output: &mut Output) -> Resul
             #body
         }
     });
-    let key = static_name(&name, ident.span());
-    output.members.push(quote! {
-        (#key, ::zeniba_py::module::Member::Function(&#table))
-    });
+    let key = static_name(&name, span);
+    match class.and_then(|at| output.classes.get_mut(at)) {
+        Some(class) => {
+            let row = quote!((#key, &#table));
+            match role {
+                Role::Getter => class.getters.push(row),
+                _ => class.methods.push(row),
+            }
+        }
+        None => output.members.push(quote! {
+            (#key, ::zeniba_py::module::Member::Function(&#table))
+        }),
+    }
     Ok(())
 }
 
@@ -461,24 +610,34 @@ fn params_span(signature: &syn::Signature) -> Span {
     signature.inputs.to_token_stream().span()
 }
 
-/// The `def` line of a function, ending in a newline.
+fn unknown(ty: &Type) -> Error {
+    Error::new(
+        ty.span(),
+        "a Python module cannot take or give this type; an enum needs `#[py_enum]`",
+    )
+}
+
+/// The `def` line of a function or method, ending in a newline.
 fn def_line(
     name: &str,
     params: &[Parameter],
     rest: Option<&str>,
     keywords: bool,
     result: &Type,
-    output: &Output,
+    receiver: bool,
+    known: &Known,
 ) -> Result<String> {
-    let unknown = |ty: &Type| {
-        Error::new(
-            ty.span(),
-            "a Python module cannot take or give this type; an enum needs `#[py_enum]`",
-        )
-    };
     let mut list = Vec::new();
+    let mut params = params.iter();
+    if receiver && params.next().is_some() {
+        list.push("self".into());
+        // It is bound, never given by name.
+        if keywords {
+            list.push("/".into());
+        }
+    }
     for param in params {
-        let ty = types::stub(&param.ty, &output.enums).ok_or_else(|| unknown(&param.ty))?;
+        let ty = types::stub(&param.ty, known).ok_or_else(|| unknown(&param.ty))?;
         let default = if param.default.is_some() {
             " = ..."
         } else {
@@ -492,7 +651,7 @@ fn def_line(
     if let Some(rest) = rest {
         list.push(format!("*{rest}: object"));
     }
-    let result = types::stub(result, &output.enums).ok_or_else(|| unknown(result))?;
+    let result = types::stub(result, known).ok_or_else(|| unknown(result))?;
     Ok(format!("def {name}({}) -> {result}:\n", list.join(", ")))
 }
 
