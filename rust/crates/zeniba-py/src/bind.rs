@@ -32,6 +32,9 @@ pub const MAX_PARAMS: usize = 12;
 /// parameters, `NULL` for one that was not given, and then the further ones.
 pub type Wrapper = fn(&mut Context<'_, '_>, &[Value; MAX_PARAMS], &[Value]) -> Result<Value, Fault>;
 
+/// What a function returns that can raise.
+pub type PyResult<T> = Result<T, Error>;
+
 /// A function of a built-in module.
 pub struct Function {
     pub params: &'static [Param],
@@ -56,12 +59,7 @@ impl Function {
         clippy::panic,
         reason = "evaluated by the compiler for a static table, which rejects both"
     )]
-    pub const fn new(
-        params: &'static [Param],
-        keywords: bool,
-        rest: bool,
-        call: Wrapper,
-    ) -> Self {
+    pub const fn new(params: &'static [Param], keywords: bool, rest: bool, call: Wrapper) -> Self {
         assert!(params.len() <= MAX_PARAMS, "too many parameters");
         let mut at = 1;
         while at < params.len() {
@@ -288,6 +286,13 @@ impl Arg for Buffer {
     }
 }
 
+/// A `str` has a buffer.
+impl From<Str> for Buffer {
+    fn from(text: Str) -> Self {
+        Self(text.0)
+    }
+}
+
 impl Buffer {
     pub fn get<'h>(self, heap: &'h Heap<'_>) -> Result<&'h [u8], Fault> {
         string::buffer(heap, self.0)?.ok_or(Fault::Corrupt)
@@ -296,20 +301,20 @@ impl Buffer {
 
 /// For `#[py_enum]`: an argument that is one of a few names, given as text or
 /// as number.
-pub fn take_choice<T: Copy>(
+pub fn take_choice(
     cx: &mut Context<'_, '_>,
     value: Value,
-    choices: &[(&str, i32, T)],
-) -> Result<T, Fault> {
+    choices: &[(&str, i32)],
+) -> Result<usize, Fault> {
     let found = match string::text(cx.heap, value)? {
-        Some(Text::Str(text)) => choices.iter().find(|c| c.0.as_bytes() == text),
+        Some(Text::Str(text)) => choices.iter().position(|c| c.0.as_bytes() == text),
         _ => {
             let n = i32::take(cx, value)?;
-            choices.iter().find(|c| c.1 == n)
+            choices.iter().position(|c| c.1 == n)
         }
     };
     match found {
-        Some(&(_, _, choice)) => Ok(choice),
+        Some(at) => Ok(at),
         None => Err(cx.raise(Error::Raised(object::VALUE_ERROR))),
     }
 }
@@ -323,6 +328,11 @@ pub trait Ret {
 /// with [`Py`] returns one of these, so that it cannot fail for lack of memory
 /// after it has changed something.
 pub trait Done: Ret {}
+
+/// For the wrapper of a function with [`Py`]: its result is one of these.
+pub fn done<T: Done>(result: T) -> T {
+    result
+}
 
 fn small(n: i32) -> Result<Value, Fault> {
     Value::int(n).ok_or(Fault::Corrupt)
@@ -568,4 +578,17 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
 /// name that is not in the list does not compile.
 pub const fn name(text: &str) -> Value {
     names::required(text)
+}
+
+/// The value of an integer constant of `#[py_module]`. One that needs memory
+/// does not compile.
+#[allow(
+    clippy::panic,
+    reason = "evaluated by the compiler for a static table, which rejects it"
+)]
+pub const fn small_constant(n: i32) -> Value {
+    match Value::int(n) {
+        Some(value) => value,
+        None => panic!("a constant of a module is a small integer"),
+    }
 }
