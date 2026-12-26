@@ -6,10 +6,12 @@
 //! can take a record that another is entitled to, and its ending waits there
 //! until the client takes it. The table never reads the bytes.
 //!
+//! The bytes lie in memory that the owner lends, which may be PSRAM.
+//!
 //! The statuses of V1 are `Ok` and [`Error::Missing`], [`Error::Busy`],
 //! [`Error::Limit`], [`Error::Timeout`] and [`Error::PeerGone`].
 
-use crate::id::{PerProcess, ProcessId, WakeSet};
+use crate::id::{PROCESSES, PerProcess, ProcessId, WakeSet};
 use crate::name::Name;
 use crate::table::{Key, Table};
 use crate::{Error, Time};
@@ -24,6 +26,13 @@ pub const QUEUE_DEPTH: usize = 4;
 pub const TIMEOUT_DEFAULT_MS: u64 = 2_000;
 /// The longest time limit.
 pub const TIMEOUT_MAX_MS: u64 = 60_000;
+
+/// Request records of all processes.
+const RECORDS: usize = PROCESSES * OPEN_REQUESTS;
+
+/// Where [`Requests`] keeps the bytes of the requests and replies: 8 KB. It
+/// may hold anything at the start.
+pub type RequestValues = [[u8; MESSAGE]; RECORDS];
 
 /// Names one registration. It does not name the next one of the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,30 +93,14 @@ struct Request {
     deadline: Time,
     /// The place in the service's queue.
     order: u64,
+    /// Of the request, or of the reply once there is one.
     length: usize,
-    bytes: [u8; MESSAGE],
 }
 
 impl Request {
     /// Not ended yet.
     fn pending(&self) -> bool {
         !matches!(self.state, State::Ended(_))
-    }
-
-    /// The caller has checked that `bytes` fits.
-    fn fill(&mut self, bytes: &[u8]) {
-        if let Some(to) = self.bytes.get_mut(..bytes.len()) {
-            to.copy_from_slice(bytes);
-            self.length = bytes.len();
-        }
-    }
-
-    fn copy_to(&self, into: &mut [u8; MESSAGE]) -> usize {
-        let from = self.bytes.get(..self.length);
-        if let Some((from, to)) = from.zip(into.get_mut(..self.length)) {
-            to.copy_from_slice(from);
-        }
-        self.length
     }
 }
 
@@ -117,23 +110,27 @@ struct Process {
 }
 
 /// The services and requests of all processes. Every method looks at no more
-/// than `PROCESSES * OPEN_REQUESTS` requests.
-pub struct Requests {
+/// than `PROCESSES * OPEN_REQUESTS` requests and copies no more than
+/// [`MESSAGE`] bytes.
+pub struct Requests<'m> {
     processes: PerProcess<Process>,
     /// Requests accepted so far.
     accepted: u64,
+    /// The bytes of record `i` of the client in slot `s` are at
+    /// `s * OPEN_REQUESTS + i`.
+    values: &'m mut RequestValues,
 }
 
-impl Requests {
-    pub const fn new() -> Self {
+impl<'m> Requests<'m> {
+    pub const fn new(values: &'m mut RequestValues) -> Self {
         Self {
             processes: PerProcess::new(),
             accepted: 0,
+            values,
         }
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
-    /// It moves the empty records of the process, about 2 KB.
     pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         let empty = Process {
             service: Table::new(),
@@ -144,7 +141,7 @@ impl Requests {
 
     /// Drops the registration and the requests of the process. What it had not
     /// answered ends with `PeerGone`. A request holds only bytes, so nothing
-    /// comes back. It moves the records of the process, about 2 KB.
+    /// comes back.
     pub fn close_all(&mut self, process: ProcessId) -> Result<WakeSet, Error> {
         self.processes.close(process)?;
         Ok(self.fail_requests(process))
@@ -187,8 +184,7 @@ impl Requests {
         self.find(Name::parse(name)?)
     }
 
-    /// Queues a request and wakes the server. It copies the bytes and moves one
-    /// record of [`MESSAGE`] bytes.
+    /// Queues a request and wakes the server. It copies the bytes.
     ///
     /// `Invalid` for more than [`MESSAGE`] bytes or a time limit outside 1 to
     /// [`TIMEOUT_MAX_MS`], `Missing` if nothing serves the target, `Limit` if
@@ -221,20 +217,20 @@ impl Requests {
         if waiting >= QUEUE_DEPTH {
             return Err(Error::Busy);
         }
-        let mut request = Request {
+        let request = Request {
             client,
             server,
             state: State::Queued,
             deadline: Time(now.0.saturating_add(timeout_ms)),
             order: self.accepted,
-            length: 0,
-            bytes: [0; MESSAGE],
+            length: bytes.len(),
         };
-        request.fill(bytes);
         let sent = &mut self.processes.get_mut(client)?.sent;
         let key = sent.insert(request).ok_or(Error::Limit)?;
+        let id = RequestId { client, key };
+        self.store(id, bytes);
         self.accepted = self.accepted.wrapping_add(1);
-        Ok((RequestId { client, key }, WakeSet::of(server.slot())))
+        Ok((id, WakeSet::of(server.slot())))
     }
 
     /// Hands the server its oldest waiting request and copies the bytes, of
@@ -259,7 +255,9 @@ impl Requests {
         };
         let request = self.get_mut(id)?;
         request.state = State::Serving;
-        Ok(Some((id, request.copy_to(into))))
+        let length = request.length;
+        self.load(id, length, into);
+        Ok(Some((id, length)))
     }
 
     /// Stores the reply and wakes the client. It copies the bytes.
@@ -286,8 +284,9 @@ impl Requests {
         if bytes.len() > MESSAGE {
             return Err(Error::Invalid);
         }
-        request.fill(bytes);
+        request.length = bytes.len();
         request.state = State::Ended(Ok(()));
+        self.store(id, bytes);
         Ok(WakeSet::of(id.client.slot()))
     }
 
@@ -308,7 +307,11 @@ impl Requests {
         let State::Ended(status) = request.state else {
             return Ok(None);
         };
-        let ending = status.map(|()| request.copy_to(into));
+        let length = request.length;
+        let ending = status.map(|()| {
+            self.load(id, length, into);
+            length
+        });
         self.cancel(caller, id)?;
         Ok(Some(ending))
     }
@@ -382,16 +385,32 @@ impl Requests {
             })
     }
 
+    /// Writes to the place of the record, which the caller has found under
+    /// `id`. The caller has checked that `bytes` fits.
+    fn store(&mut self, id: RequestId, bytes: &[u8]) {
+        let value = self.values.get_mut(record_index(id));
+        if let Some(to) = value.and_then(|value| value.get_mut(..bytes.len())) {
+            to.copy_from_slice(bytes);
+        }
+    }
+
+    /// Copies the first `length` bytes of the record's place into `into`.
+    fn load(&self, id: RequestId, length: usize, into: &mut [u8; MESSAGE]) {
+        let value = self.values.get(record_index(id));
+        let from = value.and_then(|value| value.get(..length));
+        if let Some((from, to)) = from.zip(into.get_mut(..length)) {
+            to.copy_from_slice(from);
+        }
+    }
+
     fn get_mut(&mut self, id: RequestId) -> Result<&mut Request, Error> {
         let sent = &mut self.processes.get_mut(id.client)?.sent;
         sent.get_mut(id.key).ok_or(Error::Stale)
     }
 }
 
-impl Default for Requests {
-    fn default() -> Self {
-        Self::new()
-    }
+fn record_index(id: RequestId) -> usize {
+    id.client.slot() as usize * OPEN_REQUESTS + id.key.index()
 }
 
 #[cfg(test)]
