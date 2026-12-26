@@ -242,3 +242,18 @@ fn start() {
     fake.deaf = true;
     assert_eq!(run(Clock::new(&mut fake).start()), Err(ClockError::Control));
 }
+
+#[test]
+fn impossible_control_byte() {
+    for control in [0xff, 1 << 6, 1 << 4, 1 << 3, STOP | 1 << 3] {
+        let mut fake = Fake::holding(WANT);
+        fake.registers[0] = control;
+        let mut clock = Clock::new(&mut fake);
+        assert_eq!(run(clock.start()), Err(ClockError::Control), "{control:#x}");
+        assert_eq!(run(clock.read()), Err(ClockError::Control));
+        assert_eq!(run(clock.set(want())), Err(ClockError::Control));
+        // Nothing was written: no reset, and the time is kept.
+        assert_eq!((fake.reads, fake.transfers), (3, 3));
+        assert_eq!(fake.time(), WANT);
+    }
+}
