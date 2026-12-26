@@ -233,7 +233,7 @@ impl State {
             b'v' => Some(11),
             b'f' => Some(12),
             b'r' => Some(13),
-            // `b'ሴ'` is `b'\\u1234'`.
+            // `b'\u1234'` is `b'\\u1234'`.
             b'u' | b'U' if self.kind == TokenKind::Bytes => {
                 self.push_byte(heap, b'\\')?;
                 None

@@ -113,16 +113,52 @@ The compiler starts with `compile::lexer`, which gives MicroPython's tokens.
 
 **Steps.** A step takes one character or a few. 32 steps cost 1 fuel, and a call costs at least 1. All state is in the lexer block, so a collection may run between two calls. After `NoSpace` the same call can be repeated.
 
-**Limits.** At most 100 levels of indentation and 200 open brackets, as in CPython. There is no limit of its own for f-strings.
+**Limits.** At most 100 levels of indentation and 200 open brackets, as in CPython. Each f-string inside the expression of another one opens two brackets, so about 100 levels of f-strings fit, fewer inside other brackets. A token's text is copied into the lexer's buffer in one piece, so a very long one is charged too little fuel, and the buffer stays until the lexer is dropped. Many f-strings inside the expression of one f-string cost quadratic time, as in MicroPython, and the host can stop it.
+
+`__debug__` is always `True`.
 
 **F-strings** are rewritten as MicroPython does it. The string keeps its braces, formats and `!r`, without the expressions. After the last of the adjacent strings the lexer reads `.format((expression),...)` from a block of its own, and then the rest of the source. An f-string in such an expression is rewritten in the same way, each level taking a shorter text than the one around it. `{a=}` writes `a=` into the string. The expression ends at the first `}`, `:` or `!r` outside `[` and `{`, also inside quotes.
 
 **Differences from MicroPython.**
 
 - Newlines in the expression of an f-string are counted once. MicroPython counts them again when it reads the expression, so later line numbers are too large there.
-- A backslash in front of a character that is not ASCII, in a raw string or as an unknown escape, keeps the bytes of the source. MicroPython encodes the first byte as a character of its own, which garbles the text.
+- A backslash in front of a character that is not ASCII, in a raw `str` or as an unknown escape of a `str`, keeps the bytes of the source. MicroPython encodes the first byte as a character of its own, which garbles the text. In `bytes` it keeps the byte, as here.
 - The limits of indentation and brackets above. MicroPython has none.
 - `\N{...}` is a token. MicroPython raises `NotImplementedError` from the lexer, so the parser does that here.
+
+## The parser
+
+`compile::parser` follows MicroPython's `parse.c`: its grammar table, its rule stack and the stack of results, none of which recurses.
+
+**Interface.** `new_parser(heap, source, input)` returns one `Value`, the parser. `parse_step(heap, names, parser, fuel)` returns `More`, `Done(root)` or `Failed { error, line }`. `ParseError` gives the exception class and, with `Display`, the message. The caller keeps the parser, and with it the tree, alive.
+
+**Steps.** A step matches one token or rule, makes one leaf or makes one node. All state is in the parser block and what it refers to. After `NoSpace` the same call can be repeated. The stacks double when they fill. A long list is copied into its node and into a larger stack in one step, like the growth of a list.
+
+**Depth.** The rule stack holds at most 8192 rules. Each `(` or `[` leaves 16 rules on it, so the 200 brackets of the lexer fit. Beyond it the error is `RuntimeError: maximum recursion depth exceeded`. No branch of the tree is deeper than this.
+
+**The tree** has MicroPython's shape, with its rule numbers (`compile::Rule`). `compile::node` reads it. A child is one `Value`:
+
+| Value | Node |
+| --- | --- |
+| `NULL` | no node |
+| small integer | an integer literal |
+| static name or interned `str` block | an identifier |
+| an immediate that is no Python value | a token, such as `None` or `+` |
+| `Values` block | a branch: first a small integer with the line above the rule, then the children |
+
+A branch of the rule `ConstObject` has one child, which is the object of a literal: a `str`, `bytes`, a large `int` or a name. A name there stands for the `str` of that text, where MicroPython has a string leaf. A `str` of up to 10 bytes becomes a name, a longer one only if it is a static name. MicroPython also uses a name for a longer `str` if the text happens to be one already. Lines beyond 4,194,303 count as that line.
+
+**Memory.** A branch with `n` children takes `n + 3` words, so 12 bytes plus 4 for each child. A guess for ordinary code, not measured, is 3 to 4 branches of about 2 children for each line, which is about 80 bytes for each line and 80 KB for a module of 1,000 lines, plus names and literals. The source and the two stacks come on top. Nothing frees the tree but dropping the parser.
+
+**`async` and `await`** are `SyntaxError: async and await are not supported`.
+
+**Not made yet.** Float and complex literals raise `NotImplementedError` (RS12b).
+
+**Differences from MicroPython.**
+
+- The depth limit above. MicroPython's parser has none.
+- A `str` or name that is not UTF-8, also from `\ud800`, is `SyntaxError: invalid syntax`.
+- After a broken expression in an f-string, such as `f'''{x))\n}'''`, the error can be an `IndentationError` where MicroPython says `invalid syntax`.
 
 ## Programs
 

@@ -26,7 +26,9 @@ mod token;
 pub use token::TokenKind;
 
 use crate::heap::{Heap, Kind};
-use crate::{Fault, Value};
+use crate::names::static_text;
+use crate::string::alloc_text;
+use crate::{Class, Fault, Value};
 use state::{Phase, Purpose, State};
 
 /// The levels of indentation, as in CPython. MicroPython has no limit.
@@ -78,8 +80,16 @@ pub fn copy_text(heap: &mut Heap<'_>, token: &Token, kind: Kind) -> Result<Value
     Ok(copy)
 }
 
-/// A lexer of the source in a `str` or `bytes` block.
+/// A lexer of the source in a `str` or `bytes` block, or of a `str` that is a
+/// static name, such as the text of `eval("x")`, which is copied into a block.
 pub fn new_lexer(heap: &mut Heap<'_>, source: Value) -> Result<Value, Fault> {
+    let source = match source.class() {
+        Class::Name(number) => {
+            let text = static_text(number).ok_or(Fault::Corrupt)?;
+            alloc_text(heap, Kind::Str, text)?
+        }
+        _ => source,
+    };
     if !matches!(heap.kind(source)?, Kind::Str | Kind::Bytes) {
         return Err(Fault::Corrupt);
     }
