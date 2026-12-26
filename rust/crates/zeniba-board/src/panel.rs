@@ -142,6 +142,12 @@ pub struct Parts {
     pub d7: Peri<'static, config::LcdD7Pin>,
 }
 
+/// Shows that the rail of the panel and the I2C devices is on and has had its
+/// time to settle. Only a started panel hands it out, and the panel has to stay
+/// for as long as the rail is needed.
+#[derive(Clone, Copy)]
+pub struct Rail(());
+
 /// The panel. Keep it: dropping it releases the pins, the one of the rail too.
 pub struct Panel {
     sm: StateMachine<'static, PIO1, 0>,
@@ -346,6 +352,10 @@ impl Panel {
             Ok(()) => self.stats.te_waits = self.stats.te_waits.wrapping_add(1),
             Err(_) => self.stats.te_timeouts = self.stats.te_timeouts.wrapping_add(1),
         }
+    }
+
+    pub fn rail(&self) -> Rail {
+        Rail(())
     }
 
     pub fn stats(&self) -> Stats {

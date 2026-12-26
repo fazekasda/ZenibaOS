@@ -47,6 +47,10 @@ pub type LcdDma = peripherals::DMA_CH0;
 /// Switched rail of the panel and the I2C devices, high is on.
 pub type PowerEnPin = peripherals::PIN_41;
 
+// I2C0: the clock chip and the sensor connector.
+pub type SdaPin = peripherals::PIN_4;
+pub type SclPin = peripherals::PIN_5;
+
 /// Crystal of the RP2350 reference design.
 pub const XOSC_HZ: u32 = 12_000_000;
 
@@ -101,3 +105,10 @@ pub const LCD_PIO_MAX_HZ: u32 = 44_000_000;
 /// The lowest backlight level of the vendor driver. Below about 11% duty some
 /// boards stay dark, docs/hardware.md "Display".
 pub const BACKLIGHT_MIN_DUTY: u16 = 8192;
+
+/// The I2C clock, the most that the clock chip takes.
+pub const I2C_HZ: u32 = 400_000;
+
+/// Time limit for one part of an I2C transfer, V1's. Nine bytes take about
+/// 230 us.
+pub const I2C_TIMEOUT_MS: u64 = 5;
