@@ -2,7 +2,7 @@
 # The test script of usbipcheck.nix (emulator tasks E11, E12 and E13a). It is not a
 # program of its own: the NixOS test driver runs it with `guest` and `driver`
 # defined, after the lines of usbipcheck.nix that set BADGE, APPS, SCREENS,
-# PAYLOAD and BUTTONS, and after host_walks.py, diskcheck.py, which holds the disk tests, and
+# PAYLOAD, FAULT, HOST_FAULTS and BUTTONS, and after host_walks.py, diskcheck.py, which holds the disk tests, and
 # hostcheck.py, which holds the host tests.
 #
 # The emulator and its USB/IP server (badgesim.py --usbip) run here, on the
@@ -45,6 +45,8 @@ screens = {
     if f.endswith(".ppm")
 }
 report = ["tufty2350-sim-usbip"]
+if FAULT:
+    report.append("planted fault: " + FAULT)
 work = tempfile.mkdtemp(prefix="usbip-")
 console_path = os.path.join(work, "console.log")
 started = time.monotonic()
@@ -307,10 +309,14 @@ try:
     with subtest("eject goes back to the launcher"):
         eject(disk)
         wait_screen("launcher")
+        resets = seen(RESETS)
         say("eject restarted the badge into the launcher")
         attach()
         tty = serial_port()
+        # The first soft reset after an eject once restarted a badge ("Spent
+        # watchdog fault" in docs/evidence/station-rc1-h01-report.md).
         assert python(tty, "print(6 * 7)").strip() == "42"
+        assert seen(RESETS) == resets, "the first soft reset after the eject restarted the badge"
         assert sectors(drive()) == 0
         say("attached again; the serial port answers and the drive has no medium")
 
@@ -332,7 +338,9 @@ try:
     with subtest("the guest's kernel saw no trouble"):
         check_kernel("serial port and drive")
 
-    disk_tests()
+    # No other run leaves a part out.
+    if FAULT not in HOST_FAULTS:
+        disk_tests()
     host_tests()
 
     with subtest("stop"):

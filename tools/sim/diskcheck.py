@@ -62,6 +62,8 @@ def wrong(got):
 def copy_app(disk):
     mount(disk)
     guest.succeed(COPY, timeout=seconds(300))
+    if FAULT == "copy-byte":  # one byte of a copied file changes on the way
+        guest.succeed("printf x | dd of=%s/assets/disktest.bin conv=notrunc bs=1 seek=70000 && sync" % DISK)
     unmount()
     bad = wrong(fresh_hashes(disk))
     assert not bad, "differ on the drive: %s" % bad
@@ -225,6 +227,11 @@ def disk_tests():
         resets = seen(RESETS)
         assert resets, "the console shows no reset, so their number proves nothing"
         pull_during_copy(disk)
+        if FAULT == "reset-after-pull":  # the badge restarts, into disk mode again
+            ready = seen(READY)
+            press("reset")
+            press("reset")
+            wait_console(READY, ready + 1)
         attach()
         disk = disk_drive()
         say("attached again: the badge did not restart and the drive is there")
@@ -303,6 +310,8 @@ def disk_tests():
         say("what the badge has of the cut copy: " + left_over(tty))
         assert sectors(drive()) == 0
         check_kernel("after the cable pull and RESET")
+        if FAULT == "private-file":  # something writes to the private volume
+            python(tty, 'f = open("/planted.bin", "w"); f.write("x" * 20000); f.close()')
         # The emulator saves flash.bin at a reset. One more, so that the file
         # also holds what the boot after the cut, and all since, wrote.
         gone, ready = seen(GONE), seen(READY)
