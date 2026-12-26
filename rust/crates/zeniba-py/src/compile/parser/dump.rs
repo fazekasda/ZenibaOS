@@ -79,7 +79,7 @@ fn repr(heap: &mut Heap<'_>, value: Value) -> String {
                 let text = match int::to_str(heap, value, style).unwrap() {
                     Begun::Done(text) => text,
                     Begun::Job(mut job) => loop {
-                        if let Some(text) = job.step(heap, &mut 1000).unwrap() {
+                        if let Some(text) = job.step(heap, &mut int::Budget::new(1000)).unwrap() {
                             break text;
                         }
                     },

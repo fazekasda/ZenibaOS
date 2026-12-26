@@ -6,7 +6,7 @@ use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
 use crate::opcode::*;
 use crate::ops::{BinaryOp, UnaryOp};
-use crate::{Later, list};
+use crate::list;
 
 /// The items of the list in the global `name`.
 fn items(vm: &mut Vm<'_>, name: &str) -> Vec<Value> {
@@ -154,10 +154,6 @@ fn operators_that_fail() {
         (FloorDivide, 1, 0, Error::ZeroDivision),
         (Modulo, 1, 0, Error::ZeroDivision),
         (Lshift, 1, -1, Error::NegativeShift),
-        (Add, Value::INT_MAX, 1, Error::NotImplemented(Later::Rs12)),
-        (Lshift, 1, 30, Error::NotImplemented(Later::Rs12)),
-        (Power, 3, 40, Error::NotImplemented(Later::Rs12)),
-        (TrueDivide, 1, 2, Error::NotImplemented(Later::Rs12)),
     ];
     for (op, a, b, error) in cases {
         let image = Image::new().build(Image::module(
