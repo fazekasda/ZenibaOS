@@ -208,7 +208,7 @@ fn specifications_that_are_refused() {
 fn text_in_a_field_and_a_copy_in_steps() {
     let mut words = std::vec![0; WORDS];
     let mut heap = Heap::new(&mut words).unwrap();
-    let value = new_str(&mut heap, "abc").unwrap();
+    let value = new_str(&mut heap, b"abc").unwrap().unwrap();
     let spec = Spec::parse(b"-^200", false).unwrap();
     let field = text_field(value, 3, &spec);
     assert_eq!(field.len(), 200);
