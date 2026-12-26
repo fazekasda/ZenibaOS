@@ -119,7 +119,6 @@ impl WakeSet {
         self.0 == 0
     }
 
-    #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
