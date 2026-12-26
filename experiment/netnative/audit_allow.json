@@ -579,7 +579,7 @@
           "count": 1
         },
         {
-          "line": "# The settings format stops the apps first. ctfImage takes this one out.",
+          "line": "# A format stops the apps and closes their files first. ctfImage takes this one out.",
           "count": 1
         },
         {
@@ -695,9 +695,9 @@
     {
       "kind": "source",
       "name": "format-stops-apps.patch",
-      "sha256": "7b125c171f84202ce349849383e5af2f8743f963b233fe7b3f98e8a2e0ec6187",
+      "sha256": "630bf027b3ba172a3a0c0300bfb29de9536c6427e0523733230782fdcfa27c0c",
       "repo_file": "experiment/netnative/patches/format-stops-apps.patch",
-      "reason": "The settings format stops the apps and closes their files first; byte-identical copy of experiment/netnative/patches/format-stops-apps.patch"
+      "reason": "The settings format stops the apps, and both formats close their files first; byte-identical copy of experiment/netnative/patches/format-stops-apps.patch"
     }
   ]
 }

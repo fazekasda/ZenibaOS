@@ -765,7 +765,7 @@ CMAKE
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k16-shell-stuck.patch}
       # A pending launch refuses only its own reference (launch-pending-runtime.patch).
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/launch-pending-shell.patch}
-      # The settings format stops the apps first. ctfImage takes this one out.
+      # A format stops the apps and closes their files first. ctfImage takes this one out.
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
@@ -1111,8 +1111,8 @@ CMAKE
         test ! -e tufty2350/modules/zeniba/${baseNameOf m}
         install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
       '') ctf.modules}
-      # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the stop
-      # before the settings format, so that it stays the image that was tested
+      # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the
+      # change to the two formats, so that it stays the image that was tested
       # for 40C3. After 40C3, delete this block and record the new digest.
       patch -R -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
       ${ctf.patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}

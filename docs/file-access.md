@@ -63,7 +63,7 @@ One call is atomic, a sequence of calls is not:
 - The long name buffer is set at the start of each call and not used after it.
 - A listing (`os.ilistdir`) shows changes that the other core makes while it runs.
 - `os.rename()` onto an existing file on FAT is several calls. The other core can find the file missing in between.
-- Unmounting or formatting a volume that the other core uses is not made safe by the lock. The shell stops the apps before it unmounts or formats `/system`.
+- Unmounting or formatting a volume that the other core uses is not made safe by the lock. The shell stops the apps first, see [below](#files-that-a-stopped-app-left-open).
 
 ### With interrupts disabled
 
@@ -118,16 +118,36 @@ MicroPython's file system layer keeps state of its own above the calls that the 
 | The current volume (`vfs_cur`) | **Closed** for memory: a name lookup and `getcwd()` load it once. |
 | The mount table | **Closed** for memory: `mount()` and `umount()` change it in an atomic section. A reader on the other core follows the old list or the new one. |
 | One current directory for the whole badge | **Open, by design of MicroPython.** An `os.chdir()` in the app also moves the worker's relative names. Use absolute paths. Of two `chdir()` at once the last one counts. |
-| Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`. |
+| Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`, and in the native image before it formats `/` too. |
 | One file or listing object used by both cores | **Open.** Each library call is locked. The checks around it are not: if one core closes a littlefs file while the other reads it, the read can go through a null pointer or a closed file. Give each core its own object. |
 | `stat()` on littlefs, `remove()`, `rename()` and `rmdir()` on FAT, `seek()` | **Open, no memory at risk.** Each is several library calls. The other core can change the file in between, so the time can be another file's, or the second step fails with an error. `remove()` on FAT can delete the wrong thing: it looks whether the name is a file, and if the other core then puts an empty directory in its place, that directory is removed. |
 | A block device's arguments (`vfs_blockdev.c`) | Closed by the lock, which every read, write and control call of a mounted volume holds. |
 | A block device that `vfs.mount()` probes for its file system | Closed for the arguments, which are on the caller's stack. The probe itself runs without the lock, so a device in Python that is also mounted can be called by both cores. |
-| Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Nothing in the image does this. |
+| Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Only a [format](#files-that-a-stopped-app-left-open) in the native image does this, after both apps have stopped. |
 
 A lock around the whole operation would also have closed the relative names. It would have needed a change in each of the ten operations and a new entry into the lock from MicroPython's sources, and `getcwd()` would wait for a flash write. The copy needs neither.
 
-**Open finding, 26 December 2026:** the settings format (**Format settings volume** in recovery) does not stop a running worker first, the app volume's format does (`confirm_key()` in `zeniba_shell.py`). A worker that has a file open on `/` at that moment keeps an object of the old volume. It is not fixed here.
+### Files that a stopped app left open
+
+Stopping an app does not close its files. The garbage collector closes them, at some later moment. If a format came in between, that late close wrote the file's last data and its directory entry into the new volume, at places that belonged to the old one. Found in the source on 26 December 2026. The writes were then shown with the shell's own code on MicroPython's unix port.
+
+| Format in recovery | The fault | How to reach it |
+| --- | --- | --- |
+| **Format app volume** | It stopped the apps, but did not close their files | With the buttons: an app or worker has data in a file on `/system` that it has not saved, and runs or is held while the wearer formats |
+| **Format settings volume** | It did not even stop the apps | Only with a developer's console. Recovery offers this format only while `/` counts as unmounted, and then an app has no file there. The exception is a format that Ctrl-C interrupted after its mount. |
+
+| Image | State |
+| --- | --- |
+| `tufty2350-netnative`, `-netnative-full` and their two test images | **Both closed** by [`format-stops-apps.patch`](../experiment/netnative/patches/format-stops-apps.patch) |
+| `tufty2350-ctf` | **Both open** until after 40C3. `ctfImage` takes the patch out. |
+| `tufty2350-v1-candidate` | **Both open.** |
+
+Both formats now do the same: stop both apps, or refuse and erase nothing. Then close what they left open (`Shell.drop_files()`). Then format. The second step is two things:
+
+1. **A garbage collection, and one pass of the dispatcher.** The collection itself closes nothing. It puts up to 32 unreachable files in a queue, and the pass closes all of them. An error in one close is printed, and the others still run.
+2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. So a stopped worker's file can survive a collection, and more than 32 files need a second one. A late close of such a file now gets an error in place of a write.
+
+**What is left:** the read-only state stops writes, not erases. FatFs never erases by itself. littlefs does, so a late close on the old settings volume could still erase a sector of the new one. That needs the interrupted format of the table, a file with unsaved data on `/`, and a file that survives the collection. Nobody has seen it.
 
 ## Checks
 
@@ -149,6 +169,8 @@ HOME at 31 moments between 3.0 and 9.7 s after `worker CTF Controls spawned`, an
 | With the lock | 33 | 32 | 0 | not counted | not counted |
 | Build with counters, lock off | 33 | 33 | 3: at 7.0 s in both runs, and at 7.75 s | in 14 runs | in 5 runs |
 | The same build, lock on | 25 | 25 | 0, both failing moments among them | in none | in none |
+
+The two runs at 7.0 s in a row of the table are repeats of one moment, not two findings. A sweep of 21 completed runs is not in the table: it was meant to have the lock on, but the lock was off by mistake. It failed at the same moments as the row with the lock off, 7.0 and 7.75 s.
 
 The run with the lock that did not complete is one of the two at 7.0 s. They ran at the same time and shared a folder, and one ended with an emulator error, which says nothing about the lock. The other one completed and passed.
 

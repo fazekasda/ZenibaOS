@@ -92,7 +92,12 @@ If a slot is still occupied after 3,000 ms, for example because a callback never
 
 Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. In V1 the settings format does not stop the apps.
 
-In the native network images, except the CTF image until after 40C3, the settings format stops both slots too (`Shell.stop_apps()`). If one does not stop, nothing is erased and recovery says "An app did not stop, so nothing was erased." It then runs a garbage collection. A stopped app's open file closes only when it is collected, and a late close would write its last data into the new volume. The apps are not started again, also when the format fails. The network stays on, because the saved networks are on the app volume. Recovery offers this format only while `/` counts as unmounted, and an app can have no file there then. The exception is a format that Ctrl-C at the console interrupted after its mount.
+The native network images, except the CTF image until after 40C3, add two things:
+
+- The settings format stops both slots too (`Shell.stop_apps()`), and is refused with the same text if one does not stop. The apps are not started again, also when the format fails. The network stays on, because the saved networks are on the app volume.
+- Both formats close the files that the stopped apps left open before they erase (`Shell.drop_files()`). Without that, a late close writes into the new volume, see [Files that a stopped app left open](file-access.md#files-that-a-stopped-app-left-open).
+
+Sleep and USB disk mode do not need the second step. Sleep formats nothing, so a late close writes to the volume it belongs to. USB disk mode resets the chip before the computer gets the volume, so no file object is left. In both, data that an app has not saved can be lost.
 
 The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
 
