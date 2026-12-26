@@ -153,7 +153,9 @@ MicroPython's read-only state stops writes only, and littlefs erases through ano
 
 ### Open finding: a stopped app's file, when the app starts again or its package is deleted
 
-**Open in every image. Accepted on 26 December 2026 as a known limit of the release candidate; the fix comes after it.** The fix above covers the two formats only. After any other stop the file of the old instance stays open on a volume that stays in use, and its late close writes the old data and the old directory entry over whatever is there by then. No error is raised. It needs a file that was written and neither closed nor flushed when the app was stopped.
+**Open in every image. Accepted on 26 December 2026 as a known limit of the release candidate; the fix comes after it.** The fix above covers the two formats only. After any other stop the file of the old instance stays open on a volume that stays in use, and its late close writes the old data and the old directory entry over whatever is there by then. No error is raised. It needs a file with any change that is not flushed when the app is stopped. **Opening a file for writing already counts as one:** in host tests on FAT and littlefs, the late close after `open(path, "w")` without a write emptied the newly saved file. `"a"` without a write brought the old content back on littlefs. `open()` followed by `flush()` was safe.
+
+A normal stop and Sleep let the running callback finish, so `with` has closed the file by then. `KeyboardInterrupt` and `SystemExit` close it too. The forced stop by holding HOME for 4 s runs no Python, but the soft reset after it closes the file before the app starts again, so it cannot overwrite a later save.
 
 **The app starts again.** Seen in the emulator with `tufty2350-netnative`, using the buttons only:
 

@@ -91,13 +91,15 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 
 ### Saving files
 
-Your app can be stopped at any time, also by Sleep, and the system does not close its files. **Save with `with open(...)`, or call `flush()` after each write.** Otherwise the old file can close later and overwrite what your app saved after its restart, with no error ([what was seen](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted)).
+Your app can be stopped at any time, also by Sleep, and the system does not close its files. **Save with `with open(...)`. If you keep a file open, call `flush()` right after `open()` and after each write, in the same callback.** Otherwise the old file can close later and overwrite what your app saved after its restart, with no error ([what was seen](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted)).
 
 ```python
 def save(text):
     with open("/system/notes.txt", "w") as f:
         f.write(text)
 ```
+
+`with` prevents the late overwrite, not a half-written file after a forced stop.
 
 On the CTF image, [more rules apply](ctf-event-hour.md#if-your-own-app-or-worker-uses-files): there a worker must not use files.
 
