@@ -82,8 +82,8 @@ struct Process {
 }
 
 /// The topics and subscriptions of all processes. Every method looks at no
-/// more than `SUBSCRIPTIONS * TOPICS` names and copies no more than
-/// [`TOPIC_VALUE`] bytes.
+/// more than `(SUBSCRIPTIONS + 1) * TOPICS` names, which `take` does, and
+/// copies no more than [`TOPIC_VALUE`] bytes.
 pub struct Topics<'m> {
     processes: PerProcess<Process>,
     /// The value of topic `i` of the process in slot `s` is at
@@ -128,7 +128,9 @@ impl<'m> Topics<'m> {
     ///
     /// `Invalid` for a bad name or more than [`TOPIC_VALUE`] bytes, `Busy`
     /// while another process publishes the name, `Limit` for a new topic when
-    /// the process has [`TOPICS_PER_PUBLISHER`].
+    /// the process has [`TOPICS_PER_PUBLISHER`]. A caller that got `Busy` and
+    /// wants to know when the name is free subscribes first and then publishes
+    /// again.
     pub fn publish(
         &mut self,
         process: ProcessId,

@@ -11,6 +11,8 @@ pub mod health;
 mod id;
 mod name;
 mod ops;
+#[allow(dead_code, reason = "streams, the next change, use it")]
+mod pool;
 mod requests;
 mod table;
 mod timers;
@@ -23,6 +25,7 @@ pub use events::{EVENTS, Event, Events};
 pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
 pub use name::{NAME_MAX, valid_name};
 pub use ops::{Completion, OPERATIONS, OpId, Operations};
+pub use pool::{BUFFER_PER_PROCESS, BUFFER_TOTAL, PAGE, POOL, Pool, STREAM_TOTAL};
 pub use requests::{
     MESSAGE, OPEN_REQUESTS, QUEUE_DEPTH, RequestId, Requests, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS,
     Target, Token,

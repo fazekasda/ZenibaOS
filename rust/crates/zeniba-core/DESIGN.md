@@ -53,11 +53,21 @@ These rules hold for every structure in this crate. New ways of communication fo
 
 ## Topics
 
-- A name has one publisher at a time and one value. The value lies once, in the place of the topic in its publisher's part of the values. Reading copies it.
+- A name has one publisher at a time and one value. A second publisher gets `Busy`. The value lies once, in the place of the topic in its publisher's part of the values. Reading copies it.
+- The value goes with its publisher. Each subscriber is told once.
+- A process publishes 8 topics and has 8 subscriptions.
 - The values, 16 KB, are not inside the structure. The owner lends them (`TopicValues`), so the board can put them into PSRAM. The records stay inside. A publish or a take copies at most 512 bytes under the lock.
 - A subscription holds a name, not a topic, so it can come before the topic and outlives a publisher.
 - News is not queued. A subscription remembers the sequence number that it saw and whether it owes a loss.
 - `take` serves the subscription with news that has waited longest for its turn.
+
+## Pool
+
+- Streams and shared buffers keep their bytes in the `Pool`. The owner lends its memory, up to 768 KB, which may be PSRAM. The page links and counts, about 1.6 KB, stay inside.
+- A block is a chain of pages of 1 KB that need not lie side by side. It is read and written by offset, never by address.
+- Streams have 192 KB together. Shared buffers have 512 KB together and 256 KB for each process that made them.
+- A new block holds old bytes, maybe of another process. Nobody may read what was not written since.
+- A block is not `Clone`. The record that owns it frees it on every way out.
 
 ## Health
 
