@@ -153,7 +153,7 @@ MicroPython's read-only state stops writes only, and littlefs erases through ano
 
 ### Open finding: a stopped app's file, when the app starts again or its package is deleted
 
-**Open in every image, 26 December 2026.** The fix above covers the two formats only. After any other stop the file of the old instance stays open on a volume that stays in use, and its late close writes the old data and the old directory entry over whatever is there by then. No error is raised. It needs a file that was written and neither closed nor flushed when the app was stopped.
+**Open in every image. Accepted on 26 December 2026 as a known limit of the release candidate; the fix comes after it.** The fix above covers the two formats only. After any other stop the file of the old instance stays open on a volume that stays in use, and its late close writes the old data and the old directory entry over whatever is there by then. No error is raised. It needs a file that was written and neither closed nor flushed when the app was stopped.
 
 **The app starts again.** Seen in the emulator with `tufty2350-netnative`, using the buttons only:
 
@@ -173,8 +173,14 @@ It happened in all ten runs that got as far as the new save: with the file in a 
 
 The volume cannot become read-only here, and a collection right after the stop does not reliably find a worker's file. Until this is fixed:
 
-- In an app, close a file as soon as it is written, for example with `with open(...)`. A file that stays open is safe to stop once `flush()` has saved its last write.
+- In an app, follow the [rule for saving files](author-guide.md#saving-files).
 - After deleting the package of a running app that keeps a file open, press RESET before anything new is saved. A soft reset closes the old file and is not enough.
+
+**Planned fix, not designed in detail or tried:** each file object remembers the instance that opened it, and a close, flush or write by a file whose instance is gone writes nothing. That covers stop and start, Sleep, the package delete and both formats, by a first estimate in about 40 lines of C across FAT, littlefs and the runtime. Risks:
+
+- Today a late close can also save data, as after `open(p, "w").write(x)` without a close. With the fix that data is lost if the app stops first.
+- Files that system code or an app's own `machine.Timer` opens carry no instance, so they need a rule of their own.
+- A soft reset closes every file while the instances end, so the order there decides what is still saved.
 
 ## Checks
 

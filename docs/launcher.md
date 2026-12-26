@@ -99,6 +99,8 @@ The native network images, except the CTF image until after 40C3, add two things
 
 USB disk mode does not need the second step: it resets the chip before the computer gets the volume, so no file object is left. Sleep does not have it either, and there it is missing. A file that a stopped app left open closes late, after the wake. If the restarted app has saved the same file by then, the old data replaces the new. This is an [open finding](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted). In both, data that an app has not saved can be lost.
 
+A worker that is busy in a loop can delay Sleep. In the emulator the first Sleep press was refused in both runs with such a worker, because it took more than 3 s to stop, and the second press worked. It is not known whether a badge does the same.
+
 The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
 
 **USB disk mode.** "USB DISK MODE" with the instructions. The screen is drawn before `zeniba_disk.run()` exports the volume. After the eject it says "Drive ejected; restarting".
