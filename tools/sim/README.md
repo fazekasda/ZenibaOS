@@ -464,8 +464,10 @@ reset after a disk eject does not restart the native image.
 
 ### Soft reset before the network has started
 
-A firmware fault of the native image, found by task E19b and open on 26 December
-2026. The scan service (`firmware/net/scan_service.c`) uses a port that only the
+A firmware fault of the native image, found by task E19b. On 26 December 2026 the
+maintainer approved a fix for the native image. It comes in a pull request of its
+own, and until it is merged the USB serial and window checks fail. The [fault of HOME
+while a worker loads](#home-while-a-worker-loads) is another one. The scan service (`firmware/net/scan_service.c`) uses a port that only the
 start of the network service sets. Until the network service has started since the
 badge's last hardware reset (a soft reset does not count), two calls use a null
 pointer and stop the core:
