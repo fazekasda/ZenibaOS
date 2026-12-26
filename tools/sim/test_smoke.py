@@ -146,7 +146,8 @@ class Runs(unittest.TestCase):
         board = os.path.join(self.dir, "board.yaml")
         with open(board, "w") as f:
             f.write("boards:\n  - id: tufty\n")
-        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None, psram_latency=0)
+        self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None, psram_latency=0,
+                                       fault=None)
         self.screens = {name: PICTURE for name in ("launcher", "clock-unset", "launcher-home", "recovery")}
 
     def failures(self, **plan):
@@ -212,18 +213,43 @@ class Runs(unittest.TestCase):
         found = smoke.emulate(self.args, "boot", "flash.bin", screens, self.dir)[0]
         self.assertIn("the console shows 'raised: '", found)
 
-    def test_the_pairs_worker_must_have_loaded(self):
+    def pair(self, log):
         self.args.name, self.args.pair_latency = "netnative", 0
+        with open(self.plan, "w") as f:
+            json.dump({"pictures": True, "boots": 1, "exit": 0, "log": log}, f)
+        screens = dict.fromkeys(("name", "pair-launcher", "pair-launcher-processes", "pair-processes",
+                                 "pair-processes-starting", "pair-processes-worker"), PICTURE)
+        return smoke.emulate(self.args, "pair-boot", "flash.bin", screens, self.dir)[0]
+
+    def test_the_pairs_worker_must_run_and_have_its_network_object(self):
         good = "\n".join(smoke.expected("netnative", "pair-boot")).replace(
             "worker CTF Controls spawned", "worker CTF Controls spawned as instance 1")
-        lost = "the worker is not running"
-        # The phase at the prompt: running, still loading, failed, another instance, never asked.
-        for state, fails in (("worker phase 2 instance 1", False), ("worker phase 1 instance 1", True),
-                             ("worker phase 0 instance 0", True), ("worker phase 2 instance 3", True), ("", True)):
-            with open(self.plan, "w") as f:
-                json.dump({"pictures": True, "boots": 1, "exit": 0, "log": good + "\n" + state}, f)
-            found = smoke.emulate(self.args, "pair-boot", "flash.bin", {"name": PICTURE}, self.dir)[0]
-            self.assertEqual([lost in f for f in found], [True] if fails else [], (state, found))
+        runs, net = "worker phase 2 instance 1 starts 1 stops 0", "worker has zeniba_net True"
+        lost, bare = "the worker is not running", "did not get its network object"
+        # What the prompt says: all is well, still loading, failed, another
+        # instance, started twice, stopped once, no object, never asked.
+        for state, wanted in (((runs, net), []),
+                              (("worker phase 1 instance 1 starts 1 stops 0", net), [lost]),
+                              (("worker phase 0 instance 0 starts 1 stops 0", net), [lost]),
+                              (("worker phase 2 instance 3 starts 1 stops 0", net), [lost]),
+                              (("worker phase 2 instance 1 starts 2 stops 0", net), [lost]),
+                              (("worker phase 2 instance 1 starts 1 stops 1", net), [lost]),
+                              ((runs, "worker has zeniba_net False"), [bare]),
+                              ((), [lost, bare])):
+            found = self.pair("\n".join((good,) + state))
+            self.assertEqual(len(found), len(wanted), (state, found))
+            for text, part in zip(found, wanted):
+                self.assertIn(part, text)
+
+    def test_a_screen_is_told_from_the_one_before_it(self):
+        # Between two pages that differ in little, the wait must look at that.
+        size = smoke.WIDTH * smoke.HEIGHT
+        starting, running = [7] * size, [7] * size
+        running[5000] = 9
+        s = smoke.Script("pair-boot", {"starting": starting, "running": running}, self.dir)
+        s.screen("running", unlike="starting")
+        self.assertIn({"x": 5000 % smoke.WIDTH, "y": 5000 // smoke.WIDTH, "color": smoke.hex888(9), "tolerance": 0,
+                       "timeout": "20s"}, [step.get("wait_pixel") for step in s.steps])
 
     def test_an_apps_own_text_is_no_extension(self):
         log = "\n".join(smoke.expected("v1-candidate", "first") + ["app: extension cord attached"])
