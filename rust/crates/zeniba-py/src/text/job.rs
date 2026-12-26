@@ -26,7 +26,7 @@ pub(crate) const TEXT_STEP: usize = 16 * 1024;
 /// The values that [`Job::save`] writes.
 pub(crate) const SLOTS: usize = 14;
 /// The bytes of a chunk that a step looks at through a copy on the stack.
-pub(super) const CHUNK: usize = 64;
+pub(crate) const CHUNK: usize = 64;
 
 /// What a job does. The values are `v` and the numbers are `n`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub(crate) fn intern(cx: &mut Context<'_, '_>, text: &[u8]) -> Result<Value, Fau
 
 /// How many bytes of a chunk are whole characters of UTF-8, or `None` for a
 /// chunk that is none. `last` says that the text ends with the chunk.
-fn valid_utf8(chunk: &[u8], last: bool) -> Option<usize> {
+pub(crate) fn valid_utf8(chunk: &[u8], last: bool) -> Option<usize> {
     match core::str::from_utf8(chunk) {
         Ok(_) => Some(chunk.len()),
         // Cut in the middle of a character, which the next chunk has whole.

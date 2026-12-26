@@ -357,7 +357,7 @@ A float is a block of kind `Float` with the bits of one `f32`. `float` has the o
 
 ## Numbers as text
 
-`format` turns a number and a specification into a `Field`: the value with the spaces, sign, prefix and padding around it. A field takes no memory of the arena. Any part of its text can be read at any time, so one form serves all users. `print` reads it in pieces and writes them to the host. `str` and the formatting of RS12c allocate a block of `Field::len` bytes first and copy into it in steps (`copy_step`), because a width can be larger than the arena. A print that is stepped keeps one offset.
+`format` turns a number and a specification into a `Field`: the value with the spaces, sign, prefix and padding around it. A field takes no memory of the arena. Any part of its text can be read at any time, so one form serves all users. `print` reads it in pieces and writes them to the host. `str.format` and `%` make room for `Field::len` bytes in their block and copy into it in steps (`copy_step`), because a width can be larger than the arena. A print that is stepped keeps one offset.
 
 `Spec::parse` reads `[[fill]align][sign][#][0][width][,_][.precision][type]`, and `Spec::percent_flag` the flags of `%`. The layout is MicroPython's (`py/formatfloat.c`, `py/mpprint.c`), with its limits on long precisions and its way of grouping only the zeros of the padding of a float.
 
@@ -397,11 +397,19 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 
 **Shared results.** An empty `str` is the static name and a `str` of one character is interned, as the items of a `for` loop are. Other results are new blocks, also where MicroPython would find a name with the same text. Only `is` can tell.
 
-**Who is simple.** `b[i]`, `len` of `bytes`, `bool`, `chr` and `ord` of a short text are done in one step, because their cost does not grow with the data. Everything else that looks at a text is a job: `+`, `*`, `in`, the comparisons, `s[i]`, slices, `len` of a `str`, `hash`, `repr`, `encode` and `decode`. `str` and `bytes` as constructors keep a job in their own frames. `bytes()` of an iterable takes one item in a step. `len`, `hash`, `ord`, `str.encode` and `bytes.decode` are a `TextFn`: a simple function that may answer with a job. `print` gets a frame when it has `sep` or `end`, a large integer or more than `TEXT_STEP` of text.
+**Who is simple.** `b[i]`, `len` of `bytes`, `bool`, `chr` and `ord` of a short text are done in one step, because their cost does not grow with the data. Everything else that looks at a text is a job: `+`, `*`, `in`, the comparisons, `s[i]`, slices, `len` of a `str`, `hash`, `repr`, `encode` and `decode`. `str` and `bytes` as constructors keep a job in their own frames. `bytes()` of an iterable takes one item in a step. `str.format` and `%` are native frames of their own (`vm/format_stepped.rs`), described below. `len`, `hash`, `ord`, `str.encode` and `bytes.decode` are a `TextFn`: a simple function that may answer with a job. `print` gets a frame when it has `sep` or `end`, a large integer or more than `TEXT_STEP` of text.
 
 **Methods.** A method of `str` and `bytes` is a `TextFn`, one object for each of the two types, so that `str.upper(b"a")` is a `TypeError`. It checks its arguments and begins a job (`text/methods.rs`, `text/scan.rs`). `join` is a native frame: it collects the items of any iterable into a list, which may run Python code, then adds up their sizes and writes them into one block. `split`, `rsplit`, `splitlines` and `partition` make their items one after another, and one that is longer than the step is copied by the next steps. `rsplit` with a limit collects from the end and then turns the list round. `splitlines` is the one method that takes a keyword.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
+**`str.format` and `%`.** One native frame (`vm/format_stepped.rs`) does both. `%` is an operator that asks for that frame, and `format` is a method whose call packs the positional arguments into a tuple and the keywords into a dictionary. An f-string is a call of `format` after the lexer. MicroPython has no `format` built-in. `bytes` has both `format` and `%`.
+
+- The text goes into one block that starts with the length of the format string and 32 bytes and doubles. It is moved in pieces of `TEXT_STEP`. A field wider than the largest arena is `NoSpace`.
+- A step does about `TEXT_STEP` bytes of work and then saves its state. It writes behind the text that the saved state has, so a repeat after `NoSpace` writes the same bytes. The end of a nested specification takes text back, and its step ends at once.
+- A value that is no `str` and is written by its `str` or `repr` is asked for by a call of `str` or `repr`. What RS13 adds to those works here too. A value with a specification and without a conversion has to be a number, a `str` or `bytes`.
+- Nested specifications go 4 deep, then `RuntimeError`. MicroPython goes as deep as its C stack.
+- An exception from outside is taken between two steps.
+
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` collects an iterable in, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text.
 
 ## Differences from MicroPython
 
@@ -426,6 +434,10 @@ These are on purpose and stay.
 - `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.
 - `bytes()` with more than three arguments raises with the text for a wrong number of them, which differs from MicroPython's.
 - `hex("")` raises `ValueError`. MicroPython writes a NUL byte between the digits.
+- A precision of `format` or `%` cuts a `str` between characters. MicroPython cuts its bytes.
+- A `str` result of `format` that holds bytes of a `bytes` argument is checked, and raises `UnicodeError` when it is not UTF-8. So does `%c` of a surrogate.
+- A key of a field or of `%(...)` in a `bytes` format string that is not UTF-8 raises `UnicodeError`.
+- The message of `unsupported format character` shows `?` for a byte beyond ASCII.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 

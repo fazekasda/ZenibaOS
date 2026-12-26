@@ -5,10 +5,13 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
+use crate::Value;
 use crate::int::Style;
 
 /// Larger widths and precisions are cut to this. No arena holds such a text.
 const LIMIT: u32 = 1 << 30;
+/// A width or precision that no text reaches, which fits a slot.
+const BEYOND: u32 = 1 << 24;
 
 /// Why a specification is refused. Each is a Python exception of MicroPython,
 /// with the text that is given here. All are `ValueError`.
@@ -233,7 +236,7 @@ impl Spec {
 }
 
 /// The number at the start of the text, if there is one.
-fn number(text: &mut &[u8]) -> Option<u32> {
+pub(super) fn number(text: &mut &[u8]) -> Option<u32> {
     let mut found = None;
     while let [digit @ b'0'..=b'9', ref after @ ..] = **text {
         let n = found.unwrap_or(0_u32);
@@ -242,4 +245,71 @@ fn number(text: &mut &[u8]) -> Option<u32> {
         *text = after;
     }
     found
+}
+
+// A packed specification is a word of flags and two numbers, each below
+// `Value::INT_MAX` for every specification: the flags take 27 bits, and a
+// width or precision is cut to `BEYOND`, which no text reaches.
+const _: () = assert!(BEYOND <= Value::INT_MAX as u32 && 1 << 27 <= Value::INT_MAX as u32 + 1);
+
+impl Spec {
+    /// The specification in three numbers, each of which a slot holds.
+    pub(crate) fn pack(&self) -> [u32; 3] {
+        let align = match self.align {
+            Align::Right => 0,
+            Align::Left => 1,
+            Align::Center => 2,
+        };
+        let sign = match self.sign {
+            Sign::Minus => 0,
+            Sign::Plus => 1,
+            Sign::Space => 2,
+        };
+        let group = match self.group {
+            None => 0,
+            Some(b',') => 1,
+            Some(_) => 2,
+        };
+        let flags = u32::from(self.fill)
+            | align << 8
+            | u32::from(self.after_sign) << 10
+            | sign << 11
+            | u32::from(self.prefix) << 13
+            | u32::from(self.percent) << 14
+            | u32::from(self.width.is_some()) << 15
+            | u32::from(self.precision.is_some()) << 16
+            | group << 17
+            | u32::from(self.kind.unwrap_or(0)) << 19;
+        let cut = |n: Option<u32>| n.unwrap_or(0).min(BEYOND);
+        [flags, cut(self.width), cut(self.precision)]
+    }
+
+    pub(crate) fn unpack([flags, width, precision]: [u32; 3]) -> Self {
+        let bit = |n: u32| flags >> n & 1 != 0;
+        let kind = (flags >> 19 & 0xff) as u8;
+        Self {
+            fill: (flags & 0xff) as u8,
+            align: match flags >> 8 & 3 {
+                1 => Align::Left,
+                2 => Align::Center,
+                _ => Align::Right,
+            },
+            after_sign: bit(10),
+            sign: match flags >> 11 & 3 {
+                1 => Sign::Plus,
+                2 => Sign::Space,
+                _ => Sign::Minus,
+            },
+            prefix: bit(13),
+            percent: bit(14),
+            width: bit(15).then_some(width),
+            precision: bit(16).then_some(precision),
+            group: match flags >> 17 & 3 {
+                1 => Some(b','),
+                2 => Some(b'_'),
+                _ => None,
+            },
+            kind: (kind != 0).then_some(kind),
+        }
+    }
 }

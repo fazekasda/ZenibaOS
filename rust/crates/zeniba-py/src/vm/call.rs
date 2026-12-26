@@ -10,6 +10,7 @@
 // Copyright (c) 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
+use super::format_stepped;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
@@ -108,6 +109,10 @@ impl Args {
 
     pub(super) fn positional(self) -> usize {
         self.positional
+    }
+
+    pub(super) fn keywords(self) -> usize {
+        self.keywords
     }
 }
 
@@ -258,6 +263,9 @@ impl Vm<'_> {
             }
             Target::Exception(class) => self.call_exception(class, &callee, site)?,
             Target::Stepped(object, operation) => {
+                if format_stepped::is_format(operation) {
+                    return self.call_format(object, operation, &callee, site, after);
+                }
                 return self.call_stepped(object, operation, &callee, site, after);
             }
         };
@@ -824,7 +832,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn at(&self, slot: usize) -> Result<Value, Fault> {
+    pub(super) fn at(&self, slot: usize) -> Result<Value, Fault> {
         self.stack.get(slot).copied().ok_or(Fault::Corrupt)
     }
 

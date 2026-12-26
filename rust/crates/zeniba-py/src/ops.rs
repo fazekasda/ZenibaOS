@@ -103,6 +103,8 @@ pub enum Reply {
     Long(Job),
     /// As [`Self::Long`], for a text.
     Text(text::Job),
+    /// `pattern % argument`, which a frame runs.
+    Format(Value, Value),
     /// The type does not do this.
     Unsupported,
 }
@@ -114,6 +116,8 @@ pub enum Outcome {
     /// A job that is under way. A frame runs it, and its result is the value.
     Long(Job),
     Text(text::Job),
+    /// As [`Reply::Format`].
+    Format(Value, Value),
 }
 
 /// What an operator that has been decided on gives.
@@ -122,6 +126,7 @@ fn outcome(reply: Reply) -> Option<Outcome> {
         Reply::Value(value) => Some(Outcome::Value(value)),
         Reply::Long(job) => Some(Outcome::Long(job)),
         Reply::Text(job) => Some(Outcome::Text(job)),
+        Reply::Format(pattern, argument) => Some(Outcome::Format(pattern, argument)),
         Reply::More | Reply::Unsupported => None,
     }
 }

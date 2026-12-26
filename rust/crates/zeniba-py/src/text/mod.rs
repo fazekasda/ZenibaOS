@@ -27,7 +27,9 @@ mod methods;
 mod scan;
 mod walk;
 
-pub(crate) use job::{ASCII, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, shared};
+pub(crate) use job::{
+    ASCII, CHUNK, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, shared, valid_utf8,
+};
 pub(crate) use methods::{
     ALPHA, DIGIT, LEFT, LOWER, RIGHT, SPACE, UPPER, affix, case, center, find, from_hex, hex,
     is_all, lines, occurrences, partition, replace, split, strip,

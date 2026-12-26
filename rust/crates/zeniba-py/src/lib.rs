@@ -30,7 +30,7 @@ mod text_builtins;
 mod value;
 pub mod vm;
 
-pub use error::{Error, Later};
+pub use error::{Error, FormatText, Later};
 pub use fault::Fault;
 pub use host::{Context, Host};
 pub use ops::{BinaryOp, Item, Reply, UnaryOp};
