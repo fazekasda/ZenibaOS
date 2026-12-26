@@ -399,28 +399,54 @@ reset after a disk eject does not restart the native image.
 ### Soft reset before the network has started
 
 A firmware fault of the native image, found by task E19b and open on 26 December
-2026. A soft reset that comes before the network service has started for the
-first time since power-on calls a null pointer. The emulator then ends with
+2026. The scan service (`firmware/net/scan_service.c`) uses a port that only the
+start of the network service sets. Until the network service has started since the
+badge's last hardware reset (a soft reset does not count), two calls use a null
+pointer and stop the core:
+
+- `zn_scansvc_reset()`, at every soft reset: the end of the Python VM
+  (`zns_vm_end()`) calls `zwn_reset()`, and that calls it.
+- `zn_scansvc_request()`, when an app calls `zeniba_wifiscan.Scanner().start()`.
+
+The emulator then ends with
 
 ```text
-msg="core0 halted" reason="execution from unmapped bootrom address 0x00000000" pc=0x00000000
+msg="core0 halted" reason="execution from unmapped bootrom address 0x00000000" pc=0x00000000 lr=0x100c6a99
 sim: the emulator ended with code 3: a core halted
 ```
 
-Two ways to see it, each seen twice:
+`lr` is in `station()`. Seen on the emulator:
 
-1. Hold C over a reset, so that recovery opens and the network is not started.
-   Then `mpremote connect <state>.usb exec 'print(1)'`.
-2. The same command right after the console's `launcher: 1 packages`, before
-   `Wi-Fi stays off`.
+| What | Result |
+| --- | --- |
+| C held at a reset, so recovery opens and the network is not started. Then `mpremote connect <state>.usb exec 'print(1)'` | Halts |
+| The same command right after the console's `launcher: 1 packages`, before `Wi-Fi stays off` | Halts |
+| C held at a reset, **Open the launcher**, then an app that starts a scan | Halts. This needs only the buttons |
+| Ordinary boot, saved boot app that scans in `start()` or 1 ms after it | Halts, and again at every boot |
+| Ordinary boot, saved worker that scans in `start()` | Core 1 halts |
+| Ordinary boot, saved boot app that scans 50 ms or 1 s after `start()` | Works |
+| The scanning app opened from the launcher after `Wi-Fi stays off` | Works |
 
-The end of the Python VM (`zns_vm_end()`) always calls `zwn_reset()`, and that
-calls `zn_scansvc_reset()` in `firmware/net/scan_service.c`. It uses a port that
-only the start of the service sets. After a first start a soft reset works.
+A delay in the app only wins a race with the start of the network. It is no fix.
+After a C-held boot the launcher has no Settings, so the Wi-Fi page is not a way
+to the fault.
 
-`zn_scansvc_request()` uses the same port. By reading the source, a wearer
-reaches it with the buttons alone: C held at a reset, **Open the launcher**,
-Settings, Wi-Fi, **Join a network**. That was not run.
+The CTF image (UF2 `42460fca…`) has the same fault: a saved boot app that scans in
+`start()` halts it at every boot. Its own two apps, saved as boot app and
+worker, started twice without a halt, and neither calls the scan.
+
+**Way out.** When a saved app halts the badge at each boot, hold C at a reset.
+Recovery opens. Then one of these, each run once on the native image:
+
+- **USB disk mode**: delete the app's folder. In the run, disk mode started and the
+  folder was deleted in the flash file, not over USB.
+- **Format the app volume**: buttons only, but it erases all apps.
+- `mpremote connect PORT resume exec "import zeniba_settings as s; s.save(None, None)"`.
+  The run saved another app in place of `None`.
+  Without `resume`, `mpremote` does a soft reset first, and that halts core 0.
+
+The next ordinary boot then came up. The boot apps cannot be changed with the
+buttons there, because **Open the launcher** shows no Settings after a C-held boot.
 
 No badge was tried. What a badge does is not known, because its boot ROM has
 other data at address 0.
@@ -726,29 +752,34 @@ figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
 
 The USB serial, window and [USB/IP](#usb-over-ip) checks can break one thing on
 purpose, to see the check fail. Such a run is the attribute `faults.NAME` of the
-check. No check and no CI job builds it. Each of these must end with an error:
+check. No check and no CI job builds it. Each must end with the error text of its
+row. Any other error is not a pass:
 
 ```bash
-nix build -L .#checks.x86_64-linux.tufty2350-sim-usb-netnative.faults.lost-input
+nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-format
 ```
 
-| Check | Name | What is broken |
-| --- | --- | --- |
-| `tufty2350-sim-usb-netnative` | `lost-input` | The badge leaves out a byte that it got |
-| | `no-ctrl-c` | The badge does not stop for Ctrl-C |
-| | `no-selection` | The clock is not saved before `H5.08` |
-| `tufty2350-sim-window-netnative` | `wrong-key` | B in place of A |
-| | `c-not-held` | R without C |
-| | `other-marker` | The badge writes another marker |
-| `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes |
-| | `reset-after-pull` | The badge restarts after the cable pull |
-| | `private-file` | A file is written to the private volume |
-| | `no-format` | The drive is not formatted |
-| | `private-after-format` | A file is written to the private volume after the format |
-| | `cafe-without-accent` | `Cafe` in place of `Café` |
-| | `clock-lower-case` | `Clock` in place of `CLOCK` |
-| | `wifi-valid` | A good `wifi.json` in place of the first broken one |
-| | `wifi-byte` | A byte is added to `wifi.json` |
+| Check | Name | What is broken | Error text |
+| --- | --- | --- | --- |
+| `tufty2350-sim-usb-netnative` | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
+| | `no-ctrl-c` * | The badge does not stop for Ctrl-C | `no KeyboardInterrupt after Ctrl-C` |
+| | `no-selection` * | The clock is not saved before `H5.08` | `FAIL H5.08` |
+| `tufty2350-sim-window-netnative` | `wrong-key` | B in place of A | `the window does not show clock-unset` |
+| | `c-not-held` | R without C | `the window does not show recovery` |
+| | `other-marker` * | The badge writes another marker | `the flash file does not hold what the badge saved last` |
+| `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes | `differ on the drive: ['assets/disktest.bin']` |
+| | `reset-after-pull` | The badge restarts after the cable pull | `the badge restarted: N resets before the pull` |
+| | `private-file` | A file is written to the private volume | `the private volume changed` |
+| | `no-format` | The drive is not formatted | `the file system was not made again` |
+| | `private-after-format` | A file is written to the private volume after the format | `a boot after the format changed the private partition` |
+| | `cafe-without-accent` | `Cafe` in place of `Café` | `the screen did not show the names-1` |
+| | `clock-lower-case` | `Clock` in place of `CLOCK` | `the screen did not show the names-3` |
+| | `wifi-valid` | A good `wifi.json` in place of the first broken one | `the screen did not show the names-10` |
+| | `wifi-byte` | A byte is added to `wifi.json` | `Linux finds other files` |
+
+\* These four need the fix of the [firmware
+fault](#soft-reset-before-the-network-has-started). Until then they end with
+`a core halted`, as the check itself does, and show nothing about the planted fault.
 
 The last six leave out the disk mode test, to save time. No other run leaves
 anything out.
