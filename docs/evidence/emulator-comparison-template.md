@@ -71,6 +71,7 @@ These are no steps of the comparison and count in none of its results. [The docu
 
 | Before the parts | |
 | --- | --- |
+| Name of this session's log, which is not published | |
 | `simextra.py apps`: the backup is good and the drive is this badge's | |
 | Maintainer's separate yes to delete everything on the drive | |
 
@@ -88,7 +89,7 @@ These are no steps of the comparison and count in none of its results. [The docu
 
 Write "early refusal not shown" where the first try was accepted.
 
-| X2, HOME pressed | First time: loaded, reads, reads by the launcher in the log | Second time: the same |
+| X2, HOME pressed | First time: loaded, reads, verdict of the log | Second time: the same |
 | --- | --- | --- |
 | Not at all | | Not planned |
 | At once | | |
@@ -96,16 +97,16 @@ Write "early refusal not shown" where the first try was accepted.
 | At 3 | | |
 | At 5 | | |
 | Again and again, how often | | |
-| Runs repeated because HOME came too late | | |
+| Runs repeated, and why | | |
 
 | X3 | Seen |
 | --- | --- |
 | Maintainer's separate yes to erase the settings | |
 | The worker ran before the format | |
-| What the screen said after the third B | |
+| Format finished, 1: what the screen said after the third B | |
 | The worker's slot in Processes after it | |
-| The setting was there after the restart | |
-| `simextra.py log`: the worker Load test was stopped before the settings format | |
+| Format finished, 2: Load test started by itself after RESET | |
+| Worker stopped first: the line of `simextra.py log`, with its time | |
 
 ## Limits of this comparison
 

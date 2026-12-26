@@ -366,10 +366,17 @@ Two small apps do the work. They are in [`tools/hwbench/packages`](../tools/hwbe
    ```
 
    The badge restarts. Go to the launcher. It has Load test and Scan test.
-6. Open a second terminal with the same settings as in [Prepare](#1-prepare). Keep a log of the console there. It goes on over a restart. Ctrl-C ends it, and the same command later adds to the same file:
+6. Choose a new log file for this session. An old log must never stand in for today's run:
 
    ```sh
-   python3 tools/hwbench/serialmux.py --device "/dev/serial/by-id/*$SERIAL*" --log "$CMP/extra.jsonl" --sock "$CMP/extra.sock"
+   export XLOG="$CMP/extra-$(date +%Y%m%d-%H%M%S).jsonl"
+   echo "export XLOG='$XLOG'"
+   ```
+
+7. Open a second terminal with the same settings as in [Prepare](#1-prepare), and also enter the line there that the last command printed. Keep a log of the console there. It goes on over a restart. Ctrl-C ends it, and the same command later in this session adds to the same file:
+
+   ```sh
+   python3 tools/hwbench/serialmux.py --device "/dev/serial/by-id/*$SERIAL*" --log "$XLOG" --sock "$CMP/extra.sock"
    ```
 
 ### X1. A real Wi-Fi scan
@@ -410,14 +417,25 @@ Be where at least one 2.4 GHz network is in reach. The badge has no saved networ
 
    - Expect: `LOADED` in every run, after about 10 seconds.
    - Write down for each run: `LOADED` or `NOT LOADED`, the number of reads, and in run 6 how often you pressed HOME.
-   - If the screen does not change for 10 seconds after a press, or the count stands still, the badge does not answer. Write down the run, the press and what stands on the screen. Press RESET. Do step 3 and end this part.
+   - Press RESET for the next run only after `LOADED` or `NOT LOADED`. If you pressed it earlier by mistake, write that down.
+   - If the count stands still, or the screen does not change for 10 seconds after a press, the badge does not answer. **That is a failure of X2.** Write down the run, the press and what stands on the screen. Wait until 30 seconds have passed since the start of the run, so that the log shows it too. Then press RESET, do step 3 and end this part.
 3. Let the log say which runs count:
 
    ```sh
-   extra log "$CMP/extra.jsonl"
+   extra log "$XLOG"
    ```
 
-   It has one line for each start, in the order of your runs. A run with HOME counts only if the launcher read the drive before the worker was loaded: its line then gives the number of reads by the launcher. If the line says `no run with HOME`, HOME came too late. Repeat the run and press HOME 1 second earlier, run 2 as fast as you can. `NO END` belongs to a RESET that came too early. Repeat that run too. Do not repeat a run because it says `NOT LOADED`.
+   It has one line for each start, in the order of your runs, with the date and time. Check that the date is today. A run with HOME counts only if the launcher read the drive before the worker was loaded.
+
+   | The line says | What it means | What you do |
+   | --- | --- | --- |
+   | `GOOD` | The worker loaded, and the launcher read the drive during the load | Write it down |
+   | `INCONCLUSIVE ... did not read the drive in that time` | **Run 1: right, because it has no HOME. Do not repeat it.** Any other run: HOME came too late | Repeat runs 2 to 6 with HOME 1 second earlier, runs 2 and 3 as fast as you can |
+   | `FAILED`, also `NOT LOADED` or a crash | X2 has failed | Write it down. Never repeat it to get another result |
+   | `INCONCLUSIVE ... NO END: the port closed` | The log ends before the load did | Repeat the run only if you pressed RESET yourself before 30 seconds while the count was still moving. If the screen said `NOT LOADED`, the count stood still or the badge did not answer, X2 has failed: write it down and do not repeat it |
+   | Any other `INCONCLUSIVE` | The log is cut or does not fit the run | Write it down. Repeat the run only if the screen said `LOADED` |
+
+   The screen and the log must agree. If the screen said `NOT LOADED`, X2 has failed, whatever the log says.
 4. Do runs 2 to 6 a second time, and step 3 again.
 
 One `NOT LOADED` is a failure of the part, on the screen or in the log. The log has the error.
@@ -449,11 +467,12 @@ The app can show the fault. In the emulator, on the image of 26 December without
    - Expect: the worker's slot, `WK`, is free. Write down what stands there.
 8. Set the boot apps: `FG: loadtest`, `WK: none`. Press RESET.
    - Expect: LOAD TEST counts the seconds, so the new volume kept the setting over a restart. No worker runs now, so `NOT LOADED` after 30 s is right. You need not wait for it.
-9. Run `extra log "$CMP/extra.jsonl"` again.
-   - Expect: `format of the settings volume: the worker Load test was stopped before it`. Write down the line. `NOT STOPPED BEFORE IT` is a failure, also when the screen looked right.
+9. Run `extra log "$XLOG"` again. Look at the line of the format, with the time of today. Write down two separate things:
+   - **The worker stopped first.** Expect `GOOD ... the worker was stopped first`. `FAILED` is a failure, also when the screen looked right. `INCONCLUSIVE` proves nothing.
+   - **The format finished.** The log cannot show this, because the badge prints its line before it begins. It finished if the screen said `Boot apps and preferences erased` in step 6 and Load test started by itself after the RESET in step 8.
 10. End the log with Ctrl-C and go on with [Restore](#5-restore).
 
-`Format the app volume` is not tried here. A file that a stopped app left open could be closed after that format and write into the new volume. A trial app with such a file did not show this in the emulator, also not on the image without the fix and after a forced memory collection. So a good result on a badge would prove nothing. The host test of the fix covers it.
+`Format the app volume` is not tried here. Without its fix, a file that a stopped app left open is closed after that format and writes into the new volume. The author of the fix has shown this in the emulator: a worker had a file open, the volume was formatted, four new files were written from the prompt, and a soft reset followed. One of the new files was damaged, and there was a lost cluster. A shorter trial for this document, with a RESET in place of the new files and the soft reset, showed nothing on the image without the fix. So the short steps would prove nothing on a badge, and the steps that show the fault need the prompt and a check of the volume. The emulator run and the host test of the fix cover it.
 
 ## After the session
 

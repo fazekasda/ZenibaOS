@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host tests of simextra.py. No badge and no drive."""
 import io
+import itertools
+import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 from unittest import mock
@@ -13,66 +16,184 @@ import simsides
 
 BOOT = "ZenibaOS: boot selection foreground='loadtest' worker='loadtest' (saved)"
 SPAWN = "ZenibaOS: worker Load test spawned as instance 1"
-SCAN = "ZenibaOS: launcher: 3 packages (scanned)"
+FRONT = "ZenibaOS: foreground Load test launched as instance 1"
+SCAN = "ZenibaOS: launcher: 2 packages (scanned)"
 LOADED = "LOADTEST worker loaded, reads 1600"
 FAILED = "ZenibaOS: worker Load test failed to start: OSError at line 30"
 STOPPED = "ZenibaOS: worker Load test stopped"
-ERASE = "This erases every file on the private volume (boot selections). Type X to continue; anything else cancels."
+FRONT_STOPPED = "ZenibaOS: foreground Load test stopped by the shell"
+ERASE = ("This erases every file on the private volume (boot selections, OS state). Type ERASE PRIVATE to continue;"
+         " anything else cancels.")
+ERASE_APPS = ERASE.replace("private", "public")
+OPEN, CLOSE = ("ev", "open x"), ("ev", "close eof")
+RUN = (OPEN, BOOT, SPAWN, FRONT, SCAN, LOADED)
+FORMAT = (OPEN, SCAN, SPAWN, LOADED, FRONT, SCAN, FRONT_STOPPED, STOPPED, ERASE, SCAN)
 SERIAL = "0011223344556677"
+GOOD, BAD, NOTHING = simextra.GOOD, simextra.FAILED, simextra.INCONCLUSIVE
 
 
-def log(*boots):
-    """The records of a log. The port closes after each boot but the last."""
-    out = []
-    for n, lines in enumerate(boots):
-        if n:
-            out.append({"d": "ev", "s": "close eof"})
-        out.append({"d": "ev", "s": "open x"})
-        out += [{"d": "rx", "s": x, "t": 0.0, "m": 0.0} for x in lines]
+def log(*items):
+    """The records of a log, 0.1 s apart. A number is a pause in seconds, and a
+    line that ends with ~ never got its end."""
+    out, m = [], 0.0
+    for x in items:
+        if isinstance(x, (int, float)):
+            m += x
+            continue
+        m += 0.1
+        d, s = ("rx", x) if isinstance(x, str) else x
+        out.append({"d": d, "s": s.rstrip("~"), "t": 1.8e9 + m, "m": m})
+        if d == "rx":
+            out[-1]["p"] = s.endswith("~")
     return out
 
 
+def without(items, *gone):
+    return tuple(x for x in items if x not in gone)
+
+
 class LogTest(unittest.TestCase):
-    def runs(self, *boots):
-        return [x for x in map(simextra.load_run, simextra.boots(log(*boots))) if x]
+    def verdicts(self, *items):
+        return [x[1] for x in simextra.judge(log(*items))]
 
-    def test_only_a_scan_during_the_load_counts(self):
-        for lines, text, counts in (
-                ((BOOT, SPAWN, SCAN, LOADED), "loaded. ", True),
-                ((BOOT, SPAWN, SCAN, SCAN, LOADED, SCAN), "in that time: 2", True),
-                ((SPAWN, SCAN, LOADED), "loaded. ", True),
-                ((BOOT, SPAWN, LOADED, SCAN), "no run with HOME", False),
-                ((BOOT, SPAWN, LOADED), "no run with HOME", False),
-                ((BOOT, SPAWN, SCAN, FAILED), "NOT LOADED: ", False),
-                ((BOOT, SPAWN, SCAN), "NO END", False)):
-            (found, good), = self.runs(lines)
-            self.assertIn(text, found, lines)
-            self.assertEqual(good, counts, lines)
+    def one(self, items, verdict, text=""):
+        found = simextra.judge(log(*items))
+        self.assertEqual([x[1] for x in found], [verdict], (items, found))
+        self.assertIn(text, found[0][2])
 
-    def test_a_worker_that_was_started_by_hand_is_no_run(self):
-        self.assertEqual(self.runs((SCAN, SPAWN, SCAN, LOADED), ("nothing",)), [])
+    def test_a_good_run_and_a_good_format(self):
+        self.one(RUN, GOOD, "in that time: 1")
+        self.one(RUN[:5] + (SCAN, SCAN, LOADED, SCAN, CLOSE), GOOD, "in that time: 3")
+        self.one(FORMAT, GOOD, "Whether the format finished is not in the log")
 
-    def test_a_reset_ends_a_run(self):
-        """The end of the next boot is not taken for the end of this one."""
-        got = self.runs((BOOT, SPAWN, SCAN), (BOOT, SPAWN, SCAN, LOADED))
-        self.assertEqual([x[1] for x in got], [False, True])
+    def test_every_line_is_needed(self):
+        for x in RUN[1:]:
+            self.assertNotIn(GOOD, self.verdicts(*without(RUN, x)), x)
+        for x in (SPAWN, LOADED, SCAN, STOPPED, ERASE):
+            self.assertNotIn(GOOD, self.verdicts(*without(FORMAT, x)), x)
 
-    def test_the_worker_must_stop_before_the_erase(self):
-        for lines, good in (((SCAN, SPAWN, SCAN, STOPPED, ERASE, SCAN), True),
-                            ((SCAN, SPAWN, SCAN, ERASE, STOPPED, SCAN), False),
-                            ((SCAN, SPAWN, SCAN, ERASE, SCAN), False),
-                            ((SCAN, SPAWN, STOPPED, SPAWN, ERASE), False),
-                            ((SCAN, SPAWN, STOPPED.replace("Load", "Other"), ERASE), False),
-                            ((SCAN, ERASE, SCAN), False)):
-            (_, verdict), = simextra.formats([*lines])
-            self.assertEqual(verdict, good, lines)
+    def test_every_order_of_a_run(self):
+        """Good only where the launcher comes after the app and before the load
+        has ended."""
+        for order in itertools.permutations(RUN[1:]):
+            good = order.index(SPAWN) < order.index(FRONT) < order.index(SCAN) < order.index(LOADED)
+            # A second boot begins at BOOT, so it must be the first line.
+            self.assertEqual(GOOD in self.verdicts(OPEN, *order), good and order[0] == BOOT, order)
 
-    def test_the_report(self):
-        got = simextra.judge(log((BOOT, SPAWN, SCAN, LOADED), (BOOT, SPAWN, LOADED),
-                                 (SCAN, SPAWN, LOADED, ERASE, STOPPED)))
-        self.assertEqual(len(got), 4)
-        self.assertIn("NOT STOPPED BEFORE", got[2])
-        self.assertEqual(got[3], "2 starts of Load test, 1 of them loaded with HOME in the right time")
+    def test_every_order_of_a_format(self):
+        lines = (SPAWN, LOADED, SCAN, STOPPED, ERASE)
+        for order in itertools.permutations(lines):
+            self.assertEqual(GOOD in self.verdicts(OPEN, *order), order == lines, order)
+
+    def test_two_logs_joined_without_a_close(self):
+        """A multiplexer that is ended with Ctrl-C writes no close."""
+        for items in (RUN, FORMAT):
+            for cut in range(3, len(items) - (items is FORMAT)):
+                self.assertNotIn(GOOD, self.verdicts(*items[:cut], OPEN, *items[cut:]), cut)
+                self.assertNotIn(GOOD, self.verdicts(*items[:cut], CLOSE, OPEN, *items[cut:]), cut)
+        self.assertEqual(self.verdicts(*RUN[:5], *RUN), [NOTHING, GOOD])
+
+    def test_a_soft_reset_or_a_second_boot_parts_the_log(self):
+        for line in (BOOT, "MPY: soft reboot"):
+            for items in (RUN, FORMAT):
+                for cut in range(3, len(items) - (items is FORMAT)):
+                    self.assertNotIn(GOOD, self.verdicts(*items[:cut], line, *items[cut:]), (line, cut))
+
+    def test_a_new_boot_shows_also_behind_a_cut_line(self):
+        self.assertNotIn(GOOD, self.verdicts(*RUN[:4], "LOADTEST wor~", BOOT, SCAN, LOADED))
+        self.assertNotIn(GOOD, self.verdicts(*RUN[:4], "ZenibaOS: laun~", "MPY: soft reboot", SCAN, LOADED))
+
+    def test_joined_lines_can_hide_something(self):
+        self.one(RUN[:4] + ("LOAD~", STOPPED, SCAN, LOADED), NOTHING, "joined")
+        self.one(FORMAT[:3] + ("LOAD~", STOPPED) + FORMAT[3:], NOTHING, "joined")
+
+    def test_a_cut_line_is_no_evidence(self):
+        for end in ((), (CLOSE,), (OPEN, SCAN)):
+            self.one(RUN[:5] + ("LOADTEST worker loaded~",) + end, NOTHING, "the log was cut" if end != (CLOSE,) else "")
+            self.one(RUN[:5] + (LOADED + "~",) + end, NOTHING)
+            self.assertEqual(self.verdicts(*FORMAT[:8], ERASE + "~", *end), [])
+        self.one(RUN[:5] + ("LOADTEST worker loaded",), NOTHING, "not whole")
+        self.one(RUN[:5] + (">>> " + LOADED,), NOTHING, "not whole")
+        self.assertEqual(self.verdicts(*FORMAT[:8], ERASE[:60], SCAN), [])
+
+    def test_a_record_that_is_cut_in_the_file(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
+            text = "".join(json.dumps(x) + "\n" for x in log(*RUN))
+            for size, last in ((len(text), "1 GOOD, 0 FAILED, 0 INCONCLUSIVE"),
+                               (len(text) - 1, "0 GOOD, 0 FAILED, 1 INCONCLUSIVE")):
+                f.seek(0)
+                f.truncate()
+                f.write(text[:size])
+                f.flush()
+                self.assertEqual(simextra.report(simextra.logparse.read_log(f.name))[-1], last)
+
+    def test_a_run_without_home(self):
+        for items in (without(RUN, SCAN), without(RUN, SCAN) + (SCAN,)):
+            self.one(items, NOTHING, "Right for run 1")
+
+    def test_a_scan_that_read_nothing_does_not_count(self):
+        for scan in ("ZenibaOS: launcher: 0 packages (scanned)", "ZenibaOS: launcher: 2 packages (truncated)",
+                     SCAN + ", and then an error"):
+            self.one([scan if x == SCAN else x for x in RUN], NOTHING)
+
+    def test_a_worker_that_does_not_load(self):
+        self.one(RUN[:5] + (FAILED,), BAD, "NOT LOADED: " + FAILED)
+        self.one(RUN[:5] + (FAILED, SPAWN, SCAN, LOADED), BAD)
+
+    def test_a_worker_that_was_stopped_or_started_by_hand(self):
+        self.one(RUN[:5] + (STOPPED, SPAWN, SCAN, LOADED), NOTHING, "stopped or started again")
+        self.one(RUN[:5] + (SPAWN, SCAN, LOADED), NOTHING, "stopped or started again")
+        self.assertEqual(self.verdicts(OPEN, SCAN, SPAWN, FRONT, SCAN, LOADED), [])
+
+    def test_no_end(self):
+        """After 30 s the app has said NOT LOADED, so that is a failure. Before,
+        only the person knows why the port closed."""
+        self.one(RUN[:5] + (31, CLOSE), BAD, "Do not repeat")
+        self.one(RUN[:5] + (31, CLOSE) + (OPEN, SCAN), BAD)
+        self.one(RUN[:5] + (12, CLOSE), NOTHING, "If not, X2 has failed")
+        self.one(RUN[:5], NOTHING, "the log was cut")
+
+    def test_a_format_without_a_stop_before_it(self):
+        self.one(FORMAT[:6] + (ERASE, STOPPED, SCAN), BAD, "NOT stopped before it")
+        self.one(FORMAT[:6] + (ERASE, SCAN), BAD)
+        self.one(FORMAT[:6] + ("ZenibaOS: worker Other stopped", ERASE), NOTHING)
+
+    def test_a_stop_by_something_else_does_not_count(self):
+        for items, text in (
+                # In Processes, and back over the launcher.
+                (FORMAT[:6] + (STOPPED, SCAN, ERASE), "had ended before"),
+                (FORMAT[:6] + (STOPPED, 9, ERASE), "long before"),
+                # The other format, which failed or was refused.
+                (FORMAT[:6] + (STOPPED, ERASE_APPS, ERASE), "something else"),
+                (FORMAT[:6] + ("ZenibaOS: apps did not stop within 3000 ms (foreground 0, worker 1)", STOPPED, ERASE),
+                 "something else"),
+                (FORMAT[:6] + (FAILED, SCAN, STOPPED, ERASE), "had ended before")):
+            self.one(items, NOTHING, text)
+        # A second format in the same boot has no worker to stop.
+        self.assertEqual(self.verdicts(*FORMAT, ERASE), [GOOD, NOTHING])
+        self.assertEqual(self.verdicts(*FORMAT, STOPPED, ERASE), [GOOD, NOTHING])
+
+    def test_a_worker_that_had_not_loaded_or_another_one(self):
+        self.one((OPEN, SCAN, SPAWN, SCAN, STOPPED, ERASE), NOTHING, "no worker of Load test")
+        self.one((OPEN, SCAN, SPAWN, LOADED, SPAWN, SCAN, STOPPED, ERASE), NOTHING, "no worker of Load test")
+        other = "ZenibaOS: worker Other spawned as instance 2"
+        self.one((OPEN, SCAN, SPAWN, LOADED, other, SCAN, STOPPED, ERASE), NOTHING, "no worker of Load test")
+        self.one((OPEN, SCAN, SPAWN, other, LOADED, SCAN, STOPPED, ERASE), NOTHING, "no worker of Load test")
+        self.one((OPEN, SCAN, SPAWN, LOADED, STOPPED, ERASE), NOTHING, "no launcher between")
+
+    def test_a_crash_shows(self):
+        for line in ("Traceback (most recent call last):", "ZenibaOS: the watchdog rebooted the badge"):
+            self.assertEqual(self.verdicts(*RUN, line), [GOOD, BAD])
+
+    def test_the_report_has_the_date_of_each_verdict(self):
+        old, new = log(*FORMAT, CLOSE), log(*FORMAT[:6], ERASE)
+        for x in new:
+            x["t"] += 10 * 86400
+        got = simextra.report(old + new)
+        days = [time.strftime("%Y-%m-%d ", time.localtime(1.8e9 + n * 86400)) for n in (0, 10)]
+        self.assertTrue(got[0].startswith(days[0]) and "GOOD" in got[0], got)
+        self.assertTrue(got[1].startswith(days[1]) and "FAILED" in got[1], got)
+        self.assertEqual(got[2], "1 GOOD, 1 FAILED, 0 INCONCLUSIVE")
 
 
 class DriveTest(unittest.TestCase):

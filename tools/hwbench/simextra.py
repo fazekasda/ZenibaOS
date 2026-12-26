@@ -18,82 +18,171 @@ import os
 import re
 import sys
 import tempfile
+import time
 
 import logparse
 import simbackup
 import simsides
+import simsteps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPS = ("loadtest", "scantest")
-SCAN = "ZenibaOS: launcher: "
-SPAWNED = re.compile(r"ZenibaOS: worker (.+) spawned as instance ")
-LOADED = "LOADTEST worker loaded"
-NOT_LOADED = "ZenibaOS: worker Load test failed to start"
-ERASES = "This erases every file on the private volume"
 
 
 # ---- the console log ----
+#
+# A verdict is GOOD only if every line that it needs is there, whole, in one boot
+# and in the right order. FAILED is what the badge did wrong. INCONCLUSIVE is
+# everything else: it proves nothing, also when the screen looked right.
+
+GOOD, FAILED, INCONCLUSIVE = "GOOD", "FAILED", "INCONCLUSIVE"
+SELECTED = re.compile(r"ZenibaOS: boot selection foreground='loadtest' worker='loadtest' \(saved\)")
+NEW_BOOT = re.compile(r"ZenibaOS: boot selection |MPY: soft reboot")
+SPAWNED = re.compile(r"ZenibaOS: worker (.+) spawned as instance \d+")
+LAUNCHED = re.compile(r"ZenibaOS: foreground Load test launched as instance \d+")
+SCANNED = re.compile(r"ZenibaOS: launcher: [1-9]\d* packages \(scanned\)")
+LOADED = re.compile(r"LOADTEST worker loaded, reads \d+")
+WORKER = "ZenibaOS: worker Load test "
+STOPPED = WORKER + "stopped"
+FAILED_START = WORKER + "failed to start"
+ERASES = re.compile(r"This erases every file on the private volume .*anything else cancels\.")
+FOREGROUND_STOPPED = re.compile(r"ZenibaOS: foreground .+ stopped( by the shell)?")
+CRASH = re.compile("|".join("(?:%s)" % x.replace("(?i)", "") for x in simsteps.CRASHES), re.IGNORECASE)
+JOINED = re.compile(r".+(ZenibaOS: |LOADTEST |This erases every file)")  # one line lost its end to the next
+LOAD_S = 30.0  # when the app says NOT LOADED
+STOP_S = 2.0  # the format prints its line right after the stop
+
+
+class Boot:
+    """The whole lines of one boot. `closed` is False if the log ended or was
+    ended before the port closed, and `end` is the time of its last record."""
+
+    def __init__(self, lines, end, closed):
+        self.lines, self.end, self.closed = lines, end, closed
+        self.texts = [x.text.strip() for x in lines]
+
+    def find(self, pattern, first=0, last=None):
+        """The places of the lines that match as a whole."""
+        return [i for i in range(first, len(self.texts) if last is None else last) if pattern.fullmatch(self.texts[i])]
+
 
 def boots(records):
-    """The lines of each time that the port was open. RESET closes it."""
+    """The log in pieces that hold no more than one boot each. The port closes at
+    a RESET. A multiplexer that is ended with Ctrl-C writes no "close", and the
+    next one begins with "open". A soft reset does neither."""
     out, part = [], []
-    for x in records + [{"d": "ev", "s": "close"}]:
+
+    def flush(closed):
+        rx = [x for x in part if x["d"] == "rx"]
+        if rx:
+            lines = logparse.lines(part)
+            if rx[-1].get("p"):
+                lines = lines[:-1]  # it never got its end
+            starts = [i for i, x in enumerate(lines) if NEW_BOOT.search(x.text)]
+            cuts = sorted({0, len(lines), *starts})
+            for a, b in zip(cuts, cuts[1:]):
+                last = b == len(lines)
+                out.append(Boot(lines[a:b], part[-1]["m"] if last else lines[b].m, closed or not last))
+        part.clear()
+
+    for x in records:
+        if x["d"] == "ev" and x["s"].startswith("open"):
+            flush(False)
         part.append(x)
         if x["d"] == "ev" and x["s"].startswith("close"):
-            out.append([line.text.strip() for line in logparse.lines(part)])
-            part = []
+            flush(True)
+    flush(False)
     return out
 
 
-def load_run(lines):
-    """(the verdict, whether it counts as a run with HOME) of a start of Load
-    test at boot, or None if this boot has none."""
-    spawned = next((i for i, x in enumerate(lines) if x.startswith("ZenibaOS: worker Load test spawned")), None)
-    if spawned is None or any(x.startswith(SCAN) for x in lines[:spawned]):
-        return None  # not there, or started by hand from the launcher
-    end = next((i for i, x in enumerate(lines) if i > spawned and x.startswith((LOADED, NOT_LOADED))), None)
+def load_run(boot):
+    """(place of the line, verdict, text) of the start of Load test's worker at
+    boot, or None if this boot has none."""
+    if not boot.find(SELECTED):
+        return None
+    spawned = [i for i in boot.find(SPAWNED) if boot.texts[i].startswith(WORKER)]
+    if not spawned:
+        return 0, INCONCLUSIVE, "the log has no line about the start of the worker"
+    at = spawned[0]
+    end = next((i for i in range(at + 1, len(boot.texts))
+                if LOADED.fullmatch(boot.texts[i]) or boot.texts[i].startswith(WORKER)), None)
     if end is None:
-        return "NO END: the worker neither loaded nor failed before the port closed or the log ended", False
-    if lines[end].startswith(NOT_LOADED):
-        return "NOT LOADED: " + lines[end], False
-    homes = sum(x.startswith(SCAN) for x in lines[spawned:end])
-    if not homes:
-        return "loaded, but the launcher did not read the drive in that time: no run with HOME", False
-    return "loaded. Reads of the drive by the launcher in that time: %d" % homes, True
+        if any("LOADTEST" in x for x in boot.texts[at:]):
+            return at, INCONCLUSIVE, "the line about the load is not whole"
+        seconds = boot.end - boot.lines[at].m
+        if seconds >= LOAD_S:
+            return at, FAILED, "NO END: neither loaded nor failed in %d s. Do not repeat it" % seconds
+        if not boot.closed:
+            return at, INCONCLUSIVE, "NO END: the log was cut after %d s" % seconds
+        return at, INCONCLUSIVE, ("NO END: the port closed after %d s. Repeat it only if you pressed RESET while the count"
+                                  " was still moving. If not, X2 has failed" % seconds)
+    text = boot.texts[end]
+    if not LOADED.fullmatch(text):
+        if text == STOPPED or SPAWNED.fullmatch(text):
+            return at, INCONCLUSIVE, "the worker was stopped or started again during the load"
+        return at, FAILED, "NOT LOADED: " + text
+    if any(JOINED.match(x) for x in boot.texts[at:end]):
+        return at, INCONCLUSIVE, "two lines of the log are joined"
+    launched = boot.find(LAUNCHED, at, end)
+    scans = boot.find(SCANNED, launched[0], end) if launched else []
+    if not scans:
+        return at, INCONCLUSIVE, ("loaded, and the launcher did not read the drive in that time. Right for run 1, which has"
+                                  " no HOME. In any other run HOME came too late: repeat it")
+    return at, GOOD, "loaded. Reads of the drive by the launcher in that time: %d" % len(scans)
 
 
-def formats(lines):
-    """(the verdict, whether it is good) of each format of the settings volume."""
+def formats(boot):
+    """The same for each format of the settings volume. The line is printed
+    before the format begins, so this says nothing about its end."""
     out = []
-    for i, line in enumerate(lines):
-        if not line.startswith(ERASES):
-            continue
-        name = "format of the settings volume: "
-        started = [(n, SPAWNED.match(x)[1]) for n, x in enumerate(lines[:i]) if SPAWNED.match(x)]
-        if not started:
-            out.append((name + "NO WORKER was started before it, so it shows nothing", False))
-            continue
-        at, worker = started[-1]
-        stopped = next((n for n, x in enumerate(lines) if n > at and x == "ZenibaOS: worker %s stopped" % worker), None)
-        if stopped is not None and stopped < i:
-            out.append((name + "the worker %s was stopped before it" % worker, True))
+    for i in boot.find(ERASES):
+        spawned = boot.find(SPAWNED, 0, i)
+        at = spawned[-1] if spawned else None
+        loaded = boot.find(LOADED, at, i) if spawned else []
+        opened = boot.find(SCANNED, 0, i)
+        verdict = INCONCLUSIVE
+        if not loaded or not boot.texts[at].startswith(WORKER):
+            text = "no worker of Load test had loaded in this boot"
+        elif not opened or opened[-1] < loaded[-1]:
+            text = "the log has no launcher between the load and the format"
         else:
-            out.append((name + "THE WORKER %s WAS NOT STOPPED BEFORE IT" % worker, False))
+            earlier = [x for x in boot.texts[at + 1:opened[-1]] if x.startswith(WORKER)]
+            between = boot.texts[opened[-1] + 1:i]
+            other = [x for x in between if x != STOPPED and not FOREGROUND_STOPPED.fullmatch(x)]
+            if any(JOINED.match(x) for x in boot.texts[at:i]):
+                text = "two lines of the log are joined"
+            elif earlier:
+                text = "the worker had ended before the recovery screen was opened: " + earlier[0]
+            elif other:
+                text = "something else came between the launcher and the format: " + other[0]
+            elif STOPPED not in between:
+                verdict, text = FAILED, "the worker was NOT stopped before it"
+            elif boot.lines[i].m - boot.lines[opened[-1] + 1 + between.index(STOPPED)].m > STOP_S:
+                text = "the worker had stopped long before it"
+            else:
+                verdict, text = GOOD, "the worker was stopped first. Whether the format finished is not in the log"
+        out.append((i, verdict, "format of the settings volume: " + text))
     return out
 
 
 def judge(records):
-    """The lines of the report."""
-    out, runs, good = [], 0, 0
-    for lines in boots(records):
-        run = load_run(lines)
-        if run:
-            runs += 1
-            good += run[1]
-            out.append("start %d of Load test: %s" % (runs, run[0]))
-        out += [text for text, _ in formats(lines)]
-    out.append("%d starts of Load test, %d of them loaded with HOME in the right time" % (runs, good))
+    """[(time, verdict, text)] in the order of the log."""
+    out = []
+    for boot in boots(records):
+        run = load_run(boot)
+        found = [(run[0], run[1], "start of Load test: " + run[2])] if run else []
+        found += formats(boot)
+        found += [(i, FAILED, "a crash in the log: " + x) for i, x in enumerate(boot.texts) if CRASH.search(x)][:1]
+        out += [(boot.lines[i].t, verdict, text) for i, verdict, text in found]
     return out
+
+
+def report(records):
+    found = judge(records)
+    out = ["%s  %-12s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)), verdict, text)
+           for t, verdict, text in found]
+    return out + ["%d GOOD, %d FAILED, %d INCONCLUSIVE" % tuple(
+        sum(x[1] == verdict for x in found) for verdict in (GOOD, FAILED, INCONCLUSIVE))]
 
 
 # ---- the drive in USB disk mode ----
@@ -137,7 +226,7 @@ def main(argv=None):
         if a.command == "apps":
             apps(a.serial, a.backup, a.go)
         else:
-            print("\n".join(judge(logparse.read_log(a.log))))
+            print("\n".join(report(logparse.read_log(a.log))))
     except (simbackup.BackupError, simsides.SideError, OSError, RuntimeError, ValueError) as e:
         print("simextra: %s" % e, file=sys.stderr)
         return 1
