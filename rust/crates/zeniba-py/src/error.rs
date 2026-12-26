@@ -243,6 +243,8 @@ pub enum Error {
     NoModule(Value),
     /// `ImportError: can't import name x`.
     CannotImportName(Value),
+    /// `TypeError: 'x' argument required`, of a built-in function with keywords.
+    ArgumentRequired(Value),
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -413,6 +415,7 @@ impl Error {
             | Self::KeywordNotStr(_)
             | Self::NotBytes(_)
             | Self::ExtraKeywords
+            | Self::ArgumentRequired(_)
             | Self::WrongArgumentType
             | Self::SendNonNone
             | Self::NotIterator(_)
@@ -527,6 +530,7 @@ impl Error {
             Self::ArrayRequired => none(91),
             Self::NoModule(name) => one(92, name),
             Self::CannotImportName(name) => one(93, name),
+            Self::ArgumentRequired(name) => one(94, name),
         }
     }
 
@@ -660,6 +664,7 @@ impl Error {
             91 => Self::ArrayRequired,
             92 => Self::NoModule(first),
             93 => Self::CannotImportName(first),
+            94 => Self::ArgumentRequired(first),
             _ => return None,
         })
     }
@@ -692,6 +697,7 @@ mod tests {
             Error::NotImplemented(Later::Rs32),
             Error::NoModule(Value::NONE),
             Error::CannotImportName(Value::TRUE),
+            Error::ArgumentRequired(Value::NONE),
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

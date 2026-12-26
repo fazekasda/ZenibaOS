@@ -1,0 +1,663 @@
+//! Functions of built-in modules: how their arguments are bound and converted,
+//! and how their results become values.
+//!
+//! `#[py_fn]` of `zeniba-macros` writes a [`Function`] for each function, with
+//! a wrapper that calls [`Arg`] for each argument and [`Ret`] for the result.
+//! The conversions are here and not in the wrapper, so each is in the image
+//! once.
+//!
+//! A step that runs out of memory runs again after a collection. A function
+//! must therefore take its memory before it changes anything outside the VM.
+//! The two forms of a function enforce this:
+//!
+//! - A function without [`Py`] has no way to the host. It may take `&str` and
+//!   `&[u8]` that lie in the arena, and returns a value of its own.
+//! - A function with [`Py`] may make values as it goes, but reaches the host
+//!   to change something only through [`Py::commit`] and its like, which consume
+//!   the `Py`, so nothing is allocated afterwards. Its result is one of the
+//!   [`Done`] types. It may ask the host through [`Py::ask`] at any time.
+//!
+//! A function is short: at most 5 ms.
+
+use core::any::Any;
+
+use crate::heap::{Heap, Kind};
+use crate::int;
+use crate::names::{self, find_static};
+use crate::object;
+use crate::string::{self, Text, alloc_text, new_bytes, str_bytes};
+use crate::{Context, Error, Fault, Host, Value, float, ops};
+
+/// The most parameters of a function, without a rest.
+pub const MAX_PARAMS: usize = 12;
+
+/// The wrapper of a function: it gets the arguments in the order of the
+/// parameters, `NULL` for one that was not given, and then the further ones.
+pub type Wrapper = fn(&mut Context<'_, '_>, &[Value; MAX_PARAMS], &[Value]) -> Result<Value, Fault>;
+
+/// What a function returns that can raise.
+pub type PyResult<T> = Result<T, Error>;
+
+/// A function of a built-in module.
+pub struct Function {
+    pub params: &'static [Param],
+    /// The parameters can be given by name.
+    pub keywords: bool,
+    /// It takes any number of further positional arguments.
+    pub rest: bool,
+    /// Takes the arguments and calls the function.
+    pub call: Wrapper,
+}
+
+pub struct Param {
+    pub name: &'static str,
+    pub required: bool,
+}
+
+impl Function {
+    /// For constants only: more than [`MAX_PARAMS`] parameters do not compile,
+    /// nor does an optional one before a required one, which no stub can say.
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::panic,
+        reason = "evaluated by the compiler for a static table, which rejects both"
+    )]
+    pub const fn new(params: &'static [Param], keywords: bool, rest: bool, call: Wrapper) -> Self {
+        assert!(params.len() <= MAX_PARAMS, "too many parameters");
+        let mut at = 1;
+        while at < params.len() {
+            assert!(
+                params[at - 1].required || !params[at].required,
+                "a required parameter follows an optional one"
+            );
+            at += 1;
+        }
+        Self {
+            params,
+            keywords,
+            rest,
+            call,
+        }
+    }
+
+    /// Binds the arguments as the VM holds them, the keywords as pairs of a
+    /// name and a value, and calls the function.
+    ///
+    /// The errors are those of MicroPython's built-ins and do not name the
+    /// function: with `keywords` those of `mp_arg_parse_all` in
+    /// `py/argcheck.c`, else those of a function of fixed arguments.
+    pub fn invoke(
+        &self,
+        cx: &mut Context<'_, '_>,
+        positional: &[Value],
+        keywords: &[Value],
+    ) -> Result<Value, Fault> {
+        let mut bound = [Value::NULL; MAX_PARAMS];
+        let params = self.params.len();
+        let rest = positional.get(params..).unwrap_or_default();
+        for (target, &value) in bound.iter_mut().take(params).zip(positional) {
+            *target = value;
+        }
+        if self.keywords {
+            self.bind_keywords(cx, &mut bound, positional.len(), keywords)?;
+        } else {
+            let required = self.params.iter().filter(|p| p.required).count();
+            if !keywords.is_empty() {
+                return Err(cx.raise(Error::NoKeywords));
+            }
+            if positional.len() < required || (!self.rest && !rest.is_empty()) {
+                return Err(self.wrong_count(cx, positional.len()));
+            }
+        }
+        (self.call)(cx, &bound, rest)
+    }
+
+    /// Takes the keywords for the parameters behind the `given` positional
+    /// arguments, and checks in the order of `mp_arg_parse_all`.
+    fn bind_keywords(
+        &self,
+        cx: &mut Context<'_, '_>,
+        bound: &mut [Value; MAX_PARAMS],
+        given: usize,
+        keywords: &[Value],
+    ) -> Result<(), Fault> {
+        let mut found = 0;
+        for (param, target) in self.params.iter().zip(bound).skip(given) {
+            for &[key, value] in keywords.as_chunks::<2>().0 {
+                if str_bytes(cx.heap, key)? == param.name.as_bytes() {
+                    *target = value;
+                    found += 1;
+                    break;
+                }
+            }
+            if target.is_null() && param.required {
+                let name = match find_static(param.name.as_bytes()) {
+                    Some(name) => name,
+                    None => cx
+                        .names
+                        .intern(cx.heap, param.name.as_bytes())?
+                        .map_err(|_| Fault::Corrupt)?,
+                };
+                return Err(cx.raise(Error::ArgumentRequired(name)));
+            }
+        }
+        if !self.rest && given > self.params.len() {
+            return Err(cx.raise(Error::ExtraPositional));
+        }
+        // A name that is unknown, given twice or taken by position is left.
+        if found < keywords.len() / 2 {
+            return Err(cx.raise(Error::ExtraKeywords));
+        }
+        Ok(())
+    }
+
+    /// The error for a number of positional arguments that does not fit, in
+    /// the words that the VM uses for its own built-ins.
+    fn wrong_count(&self, cx: &mut Context<'_, '_>, given: usize) -> Fault {
+        let max = self.params.len();
+        let min = self.params.iter().filter(|p| p.required).count();
+        let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        cx.raise(if min == max && !self.rest {
+            Error::ArgumentCount {
+                expected: number(min),
+                given: number(given),
+            }
+        } else if given < min {
+            Error::ArgumentsMissing(number(min - given))
+        } else {
+            Error::ArgumentsExcess {
+                max: number(max),
+                given: number(given),
+            }
+        })
+    }
+}
+
+/// A type that an argument is converted to.
+pub trait Arg: Sized {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault>;
+}
+
+fn type_name(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    Ok(ops::type_of(cx, value)?.name)
+}
+
+/// An `int` or a `bool`, as `mp_obj_get_int`. A `float` is not one.
+fn integer(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    let number = ops::as_number(value);
+    if int::is_int(cx.heap, number)? {
+        return Ok(number);
+    }
+    let name = type_name(cx, value)?;
+    Err(cx.raise(Error::CannotConvertInt(name)))
+}
+
+impl Arg for Value {
+    fn take(_: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        Ok(value)
+    }
+}
+
+impl Arg for bool {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        ops::truth(cx, value)
+    }
+}
+
+impl Arg for i32 {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        let number = integer(cx, value)?;
+        match int::to_word(cx.heap, number)? {
+            Some(n) => Ok(n),
+            None => Err(cx.raise(Error::IntOverflow)),
+        }
+    }
+}
+
+impl Arg for u32 {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        let number = integer(cx, value)?;
+        match int::to_u32(cx.heap, number)? {
+            Some(n) => Ok(n),
+            None if int::compare(cx.heap, number, Value::int(0).ok_or(Fault::Corrupt)?)?
+                .is_lt() =>
+            {
+                Err(cx.raise(Error::NegativeUnsigned))
+            }
+            None => Err(cx.raise(Error::IntOverflow)),
+        }
+    }
+}
+
+impl Arg for i64 {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        let number = integer(cx, value)?;
+        match int::to_i64(cx.heap, number)? {
+            Some(n) => Ok(n),
+            None => Err(cx.raise(Error::IntOverflow)),
+        }
+    }
+}
+
+impl Arg for f32 {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        match float::operand(cx.heap, value)? {
+            Some(x) => Ok(x),
+            None => {
+                let name = type_name(cx, value)?;
+                Err(cx.raise(Error::CannotConvertFloat(name)))
+            }
+        }
+    }
+}
+
+/// `None`, or the value converted.
+impl<T: Arg> Arg for Option<T> {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        match value {
+            Value::NONE => Ok(None),
+            _ => T::take(cx, value).map(Some),
+        }
+    }
+}
+
+/// An argument that is a `str`, or `bytes` with the text of one, as
+/// `mp_obj_str_get_data`. The wrapper borrows it from the arena for a
+/// parameter of type `&str`; a function with [`Py`] asks [`Py::str`].
+#[derive(Clone, Copy)]
+pub struct Str(Value);
+
+impl Arg for Str {
+    /// Pays for the whole text, which the function may go through.
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        let len = match string::text(cx.heap, value)? {
+            Some(Text::Str(bytes)) => bytes.len(),
+            Some(Text::Bytes(bytes)) => {
+                if core::str::from_utf8(bytes).is_err() {
+                    return Err(cx.raise(Error::Raised(object::UNICODE_ERROR)));
+                }
+                bytes.len()
+            }
+            None => {
+                let name = type_name(cx, value)?;
+                return Err(cx.raise(Error::KeywordNotStr(name)));
+            }
+        };
+        cx.charge(len / 4);
+        Ok(Self(value))
+    }
+}
+
+impl Str {
+    pub fn get<'h>(self, heap: &'h Heap<'_>) -> Result<&'h str, Fault> {
+        let bytes = string::buffer(heap, self.0)?.ok_or(Fault::Corrupt)?;
+        core::str::from_utf8(bytes).map_err(|_| Fault::Corrupt)
+    }
+}
+
+/// An argument with a buffer: `bytes`, `bytearray` or `str`. The wrapper
+/// borrows it from the arena for a parameter of type `&[u8]`; a function with
+/// [`Py`] asks [`Py::bytes`].
+#[derive(Clone, Copy)]
+pub struct Buffer(Value);
+
+impl Arg for Buffer {
+    /// Pays for the whole buffer, which the function may go through.
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        match string::buffer(cx.heap, value)?.map(<[u8]>::len) {
+            Some(len) => {
+                cx.charge(len / 4);
+                Ok(Self(value))
+            }
+            None => Err(cx.raise(Error::BufferRequired)),
+        }
+    }
+}
+
+/// A `str` has a buffer.
+impl From<Str> for Buffer {
+    fn from(text: Str) -> Self {
+        Self(text.0)
+    }
+}
+
+impl Buffer {
+    pub fn get<'h>(self, heap: &'h Heap<'_>) -> Result<&'h [u8], Fault> {
+        string::buffer(heap, self.0)?.ok_or(Fault::Corrupt)
+    }
+}
+
+/// For `#[py_enum]`: an argument that is one of a few names, given as text or
+/// as number.
+pub fn take_choice(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    choices: &[(&str, i32)],
+) -> Result<usize, Fault> {
+    let found = match string::text(cx.heap, value)? {
+        Some(Text::Str(text)) => choices.iter().position(|c| c.0.as_bytes() == text),
+        _ => {
+            let n = i32::take(cx, value)?;
+            choices.iter().position(|c| c.1 == n)
+        }
+    };
+    match found {
+        Some(at) => Ok(at),
+        None => Err(cx.raise(Error::Raised(object::VALUE_ERROR))),
+    }
+}
+
+/// A type that a function may return.
+pub trait Ret {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault>;
+}
+
+/// A result that needs no memory, or a value that was made already. A function
+/// with [`Py`] returns one of these, so that it cannot fail for lack of memory
+/// after it has changed something.
+pub trait Done: Ret {}
+
+/// For the wrapper of a function with [`Py`]: its result is one of these.
+pub fn done<T: Done>(result: T) -> T {
+    result
+}
+
+fn small(n: i32) -> Result<Value, Fault> {
+    Value::int(n).ok_or(Fault::Corrupt)
+}
+
+macro_rules! small_results {
+    ($($type:ty),*) => {$(
+        impl Ret for $type {
+            fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+                small(i32::from(self))
+            }
+        }
+        impl Done for $type {}
+    )*};
+}
+small_results!(u8, u16, i16);
+
+impl Ret for () {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        Ok(Value::NONE)
+    }
+}
+impl Done for () {}
+
+impl Ret for bool {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        Ok(Value::bool(self))
+    }
+}
+impl Done for bool {}
+
+impl Ret for Value {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        match self.is_null() {
+            true => Err(Fault::Corrupt),
+            false => Ok(self),
+        }
+    }
+}
+impl Done for Value {}
+
+impl Ret for i32 {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        int::from_i32(cx.heap, self)
+    }
+}
+
+impl Ret for u32 {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        int::from_u32(cx.heap, self)
+    }
+}
+
+impl Ret for i64 {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        int::from_i64(cx.heap, self)
+    }
+}
+
+impl Ret for f32 {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        float::new(cx.heap, self)
+    }
+}
+
+impl Ret for &'static str {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        match find_static(self.as_bytes()) {
+            Some(name) => Ok(name),
+            None => {
+                cx.charge(self.len() / 4);
+                alloc_text(cx.heap, Kind::Str, self.as_bytes())
+            }
+        }
+    }
+}
+
+impl Ret for &'static [u8] {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        cx.charge(self.len() / 4);
+        new_bytes(cx.heap, self)
+    }
+}
+
+impl<T: Ret> Ret for Option<T> {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        match self {
+            Some(value) => value.into_value(cx),
+            None => Ok(Value::NONE),
+        }
+    }
+}
+impl<T: Done> Done for Option<T> {}
+
+/// An error is raised as its exception.
+impl<T: Ret> Ret for Result<T, Error> {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        match self {
+            Ok(value) => value.into_value(cx),
+            Err(error) => Err(cx.raise(error)),
+        }
+    }
+}
+impl<T: Done> Done for Result<T, Error> {}
+
+impl<T: Ret> Ret for Result<T, Fault> {
+    fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        self?.into_value(cx)
+    }
+}
+impl<T: Done> Done for Result<T, Fault> {}
+
+fn tuple(cx: &mut Context<'_, '_>, items: &[Value]) -> Result<Value, Fault> {
+    let tuple = cx.heap.alloc_filling(Kind::Tuple, items.len())?;
+    cx.heap.fill(tuple, items)?;
+    Ok(tuple)
+}
+
+macro_rules! tuple_results {
+    ($($type:ident $n:tt),*) => {
+        impl<$($type: Ret),*> Ret for ($($type,)*) {
+            fn into_value(self, cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
+                // Nothing is collected before the tuple holds them.
+                let items = [$(self.$n.into_value(cx)?),*];
+                tuple(cx, &items)
+            }
+        }
+    };
+}
+tuple_results!(A 0);
+tuple_results!(A 0, B 1);
+tuple_results!(A 0, B 1, C 2);
+tuple_results!(A 0, B 1, C 2, D 3);
+
+/// What a function that changes something gets as first parameter. It reads
+/// the arguments, makes values and, at the end, gives the host.
+pub struct Py<'p, 'a, 'm> {
+    cx: &'p mut Context<'a, 'm>,
+}
+
+impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
+    /// For the wrapper.
+    pub fn new(cx: &'p mut Context<'a, 'm>) -> Self {
+        Self { cx }
+    }
+
+    /// The text of an argument. While it is borrowed, nothing can be made.
+    pub fn str(&self, text: Str) -> Result<&str, Fault> {
+        text.get(self.cx.heap)
+    }
+
+    /// The bytes of an argument. While they are borrowed, nothing can be made.
+    pub fn bytes(&self, buffer: Buffer) -> Result<&[u8], Fault> {
+        buffer.get(self.cx.heap)
+    }
+
+    /// Pays for work on `words` words.
+    pub fn charge(&mut self, words: usize) {
+        self.cx.charge(words);
+    }
+
+    /// Keeps the error for the VM, which gets the returned fault.
+    #[must_use]
+    pub fn raise(&mut self, error: Error) -> Fault {
+        self.cx.raise(error)
+    }
+
+    /// The value of a result.
+    pub fn value(&mut self, result: impl Ret) -> Result<Value, Fault> {
+        result.into_value(self.cx)
+    }
+
+    /// A new `str` with a copy of `text`, which is not in the arena.
+    pub fn new_str(&mut self, text: &str) -> Result<Value, Fault> {
+        self.cx.charge(text.len() / 4);
+        alloc_text(self.cx.heap, Kind::Str, text.as_bytes())
+    }
+
+    /// New `bytes` with a copy of `bytes`, which are not in the arena.
+    pub fn new_bytes(&mut self, bytes: &[u8]) -> Result<Value, Fault> {
+        self.cx.charge(bytes.len() / 4);
+        new_bytes(self.cx.heap, bytes)
+    }
+
+    /// New `bytes` of length `len`, all zero, to be filled. Only these can be
+    /// written to.
+    pub fn zeroed_bytes(&mut self, len: usize) -> Result<NewBytes, Fault> {
+        self.cx.charge(len / 4);
+        let bytes = self.cx.heap.alloc_bytes_uninit(Kind::Bytes, len)?;
+        self.cx.heap.bytes_mut(bytes)?.fill(0);
+        Ok(NewBytes(bytes))
+    }
+
+    /// Copies a whole argument into `to`, from byte `at` on.
+    pub fn copy(&mut self, to: &NewBytes, at: usize, from: Buffer) -> Result<(), Fault> {
+        let len = self.bytes(from)?.len();
+        self.cx.charge(len / 4);
+        // Through a small piece: both lie in the arena.
+        let mut piece = [0; 32];
+        let mut done = 0;
+        while done < len {
+            let now = piece.len().min(len - done);
+            let source = from.get(self.cx.heap)?.get(done..done + now);
+            piece
+                .get_mut(..now)
+                .ok_or(Fault::Corrupt)?
+                .copy_from_slice(source.ok_or(Fault::Corrupt)?);
+            let start = at.checked_add(done).ok_or(Fault::Corrupt)?;
+            let end = start.checked_add(now).ok_or(Fault::Corrupt)?;
+            let target = self.cx.heap.bytes_mut(to.0)?;
+            let target = target.get_mut(start..end).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(piece.get(..now).ok_or(Fault::Corrupt)?);
+            done += now;
+        }
+        Ok(())
+    }
+
+    /// The host, to ask it something. A shared reference changes nothing, so
+    /// memory may be taken afterwards and the step may run again. What the
+    /// host offers through `&self` must not change anything.
+    #[must_use]
+    pub fn ask(&self) -> &dyn Host {
+        &*self.cx.host
+    }
+
+    /// As [`Py::ask`], with the owner's own type of host. `RuntimeError` for
+    /// another host.
+    pub fn ask_as<T: Any>(&mut self) -> Result<&T, Fault> {
+        if !self.cx.host.as_any_ref().is::<T>() {
+            return Err(self.cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+        }
+        let host = self.cx.host.as_any_ref().downcast_ref();
+        host.ok_or(Fault::Corrupt)
+    }
+
+    /// The owner's host, to change something. No value can be made
+    /// afterwards. `RuntimeError` for a host of another type.
+    pub fn commit<T: Any>(self) -> Result<&'p mut T, Fault> {
+        own::<T>(self.cx)?.downcast_mut().ok_or(Fault::Corrupt)
+    }
+
+    /// The host and the bytes of an argument, to hand them over.
+    pub fn commit_with<T: Any>(self, buffer: Buffer) -> Result<(&'p mut T, &'p [u8]), Fault> {
+        let cx = self.cx;
+        own::<T>(cx)?;
+        let bytes = buffer.get(cx.heap)?;
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, bytes))
+    }
+
+    /// The host and new bytes for it to write into: the memory is taken first,
+    /// so what is read is not lost.
+    pub fn commit_filling<T: Any>(
+        self,
+        bytes: &NewBytes,
+    ) -> Result<(&'p mut T, &'p mut [u8]), Fault> {
+        let cx = self.cx;
+        own::<T>(cx)?;
+        let target = cx.heap.bytes_mut(bytes.0)?;
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, target))
+    }
+}
+
+/// The host, if it is of type `T`.
+fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
+    if !cx.host.as_any_ref().is::<T>() {
+        return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+    }
+    Ok(cx.host.as_any())
+}
+
+/// `bytes` that a function has just made and may still write to.
+pub struct NewBytes(Value);
+
+impl Ret for NewBytes {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        Ok(self.0)
+    }
+}
+impl Done for NewBytes {}
+
+/// The static name of a module or member, for the code of `#[py_module]`. A
+/// name that is not in the list does not compile.
+pub const fn name(text: &str) -> Value {
+    names::required(text)
+}
+
+/// The value of an integer constant of `#[py_module]`. One that needs memory
+/// does not compile.
+#[allow(
+    clippy::panic,
+    reason = "evaluated by the compiler for a static table, which rejects it"
+)]
+pub const fn small_constant(n: i32) -> Value {
+    match Value::int(n) {
+        Some(value) => value,
+        None => panic!("a constant of a module is a small integer"),
+    }
+}

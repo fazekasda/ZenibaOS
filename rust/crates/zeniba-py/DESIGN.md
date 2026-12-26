@@ -276,14 +276,26 @@ Vm::print_exception(fuel)
 
 ## Modules
 
-A built-in module is a `static` table (`module::Module`) of static names and members: an immediate value, a float, a text, `bytes`, a function (`object::Builtin`, without keywords so far) or a submodule. The VM has a list of its own modules, and the owner adds its list with `Vm::with_modules` before the program starts.
+A built-in module is a `static` table (`module::Module`) of static names and members: an immediate value, a float, a text, `bytes`, a function (`bind::Function`) or a submodule. The VM has a list of its own modules, and the owner adds its list with `Vm::with_modules` before the program starts. `#[py_module]` of `zeniba-macros` writes the tables.
 
-- **Immediates.** A module object and a function of a module are values of a class of their own, so they cost no memory and are told apart from the static objects above by their class bits. The index holds the number of the module in the two lists (15 bits) and the member (12 bits, 0 for the module itself). A module therefore has at most 4094 members.
+- **Immediates.** A module object and a function of a module are values of a class of their own, so they cost no memory and are told apart from the static objects above by their class bits. The 27 bits of the index are the number of the module in the two lists (9 bits), the member (10 bits, 0 for the module itself) and a method (8 bits, 0 for now). So there are at most 512 modules of 1022 members.
 - **Made when read.** A float, a `str` that is no static name and `bytes` are made at each read, so `math.pi is math.pi` is `False`. MicroPython keeps one object in its table.
-- **Names.** All names of modules and members are in the one list of static names. A table takes them with the `const fn` `names::required`, which does not compile for a name that is missing. `module::Module::new` does not compile for a table that is out of order or has a name twice; `module::ordered` puts it in order. A member is found by binary search, a module by a look through the short lists.
+- **Names.** All names of modules and members are in the one list of static names. A table takes them with the `const fn` `names::required`, which does not compile for a name that is missing. `module::Module::new` does not compile for a table that is out of order or has a name twice; `module::ordered` puts it in order. All three are for constants only, where their checks happen at compile time. A member is found by binary search, a module by a look through the short lists.
 - **Attributes.** `__name__` is there for every module. A store or a delete raises `AttributeError`, as for a built-in module of MicroPython. `__dict__` is missing.
 - **`import`.** A dotted name goes through the submodules of the first module, as `MICROPY_MODULE_BUILTIN_SUBPACKAGES` does. A name in a built-in module that has no such submodule is `ImportError`. A module that is not in the lists, and a relative import, raise `NotImplementedError` for RS32, from one function, `module::not_built_in`. `from a import *` stores all names without a leading `_` in one step, because a table is short and firmware.
+- **Submodules** have their full name, such as `net.wifi` for the member `wifi` of `net`, and `Module::new` checks it. So no search at the top level finds one by its last part. The owner's list is a `module::ModuleList`, which does not compile when a submodule is missing from it, a name is there twice or it is too long.
 - **`sys.modules`** and the contents of the modules are RS17.
+
+### Functions of modules
+
+`bind::Function` has the names of the parameters, which of them are required, whether they may be given by name and whether a rest follows, and one wrapper. `Function::invoke` binds the arguments in one place into an array of 12, and the wrapper converts them with `bind::Arg` and the result with `bind::Ret`. The errors are those of MicroPython's built-ins and do not name the function: a function with keywords has those of `mp_arg_parse_all`. A parameter with a default comes after those without, also with keywords, because a stub cannot say anything else. Conversions: `int` takes a `bool` and not a `float`, a number out of range is `OverflowError`, `str` takes `bytes` with UTF-8 text, a buffer is `bytes`, `bytearray` or `str`. Taking a `str` or a buffer pays fuel for its length.
+
+A step runs again after a collection, so a function must take its memory before it changes anything outside the VM. The types enforce it. A function without `bind::Py` cannot reach the host. It may borrow `&str` and `&[u8]` from the arena, because it cannot allocate. A function with `Py` makes values as it goes. It asks the host through `Py::ask`, a shared reference, which changes nothing, so memory may be taken afterwards. It changes the host only through `Py::commit`, `commit_with` and `commit_filling`, which consume the `Py`. What it returns needs no memory or was made before (`bind::Done`). Only the `bytes` that `Py::zeroed_bytes` has just made can be written to (`bind::NewBytes`). The owner's host type is found by `Any`, and another type is `RuntimeError`. A function is short, at most 5 ms.
+
+### Two rules for what comes next
+
+- **One resolver.** Code that meets a callable or a type as a value asks one function that takes the value and the list of modules and answers with an `Object`, for the classes `Object` and `Module`. `static_object` stays where only the VM's own are meant. RS16 part c changes `vm/native.rs` and `vm/outside.rs`, which need it for functions that wait.
+- **Types of other crates.** A type is a member of a module, and its identity is the immediate of that member: class `Module`, the number of its module and the member, method 0. A block of a handle keeps this value next to its number. So a foreign `Type` needs no fixed `object`: `type(h)`, `h.__class__`, `isinstance` and the check of a receiver read the value from the block, without a search. The methods of the type are the values with the method bits set, and the receiver check gets the type from such a value by clearing them.
 
 ## Integers
 
@@ -447,6 +459,7 @@ These are on purpose and stay.
 - `int` to `float` rounds to the nearest value. MicroPython adds the digits of a large integer one by one in `float`, which can differ in the last bit: it gives 2^40 for 2^40 + 2^16 + 1, and this gives 2^40 + 2^17.
 - Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: an integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both. Integers above 2^24 can do this, small and large ones: `16777217 == 16777216.0` is true. A NaN is not equal to itself under `==`, but a dictionary finds it by the object, as MicroPython does.
 - Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
+- A float, a long text or `bytes` of a built-in module is made at each read, so `math.pi is math.pi` is `False`.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
 - A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.

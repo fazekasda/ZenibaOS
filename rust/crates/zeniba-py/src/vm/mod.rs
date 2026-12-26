@@ -59,7 +59,7 @@ use crate::code::{self, Code};
 use crate::exception::trace;
 use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
-use crate::module::{Module, Modules};
+use crate::module::{ModuleList, Modules};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
 use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
@@ -195,9 +195,17 @@ impl<'m> Vm<'m> {
     /// Adds the modules that `import` finds, to be called before
     /// [`Vm::start`].
     #[must_use]
-    pub fn with_modules(mut self, modules: &'static [&'static Module]) -> Self {
-        self.modules = Modules { given: modules };
+    pub fn with_modules(mut self, modules: &ModuleList) -> Self {
+        self.modules = Modules::new(modules);
         self
+    }
+
+    /// What a built-in gets to work with, so that the tests of a module can
+    /// call its functions without a program. Its values are not kept alive by
+    /// a collection.
+    #[doc(hidden)]
+    pub fn context_for_tests(&mut self) -> Context<'_, 'm> {
+        self.context()
     }
 
     /// Takes a program in the `.mpy` format, which [`Vm::run`] then loads and
