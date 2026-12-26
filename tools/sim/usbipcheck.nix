@@ -35,14 +35,17 @@ let
     }
   );
   # The screens of the host tests (hostcheck.py).
-  hostScreens = shellScreens "sim-hosttest-screens" (pkgs.writeText "host_screens.py" (
-    builtins.readFile ./host_walks.py + builtins.readFile ./host_screens.py
-  )) (
-    pkgs.linkFarm "sim-hosttest-apps" {
-      clock = ../../apps/clock;
-      disktest = "${payload}/apps/disktest";
-    }
-  );
+  hostScreens =
+    shellScreens "sim-hosttest-screens"
+      (pkgs.writeText "host_screens.py" (
+        builtins.readFile ./host_walks.py + builtins.readFile ./host_screens.py
+      ))
+      (
+        pkgs.linkFarm "sim-hosttest-apps" {
+          clock = ../../apps/clock;
+          disktest = "${payload}/apps/disktest";
+        }
+      );
   # Only what badgesim.py imports, where mkflash.py expects it.
   source = lib.fileset.toSource {
     root = ../..;
@@ -57,72 +60,103 @@ let
       ../../experiment/storage/layout.py
     ];
   };
+
+  # What a run can break on purpose, each at the FAULT == line of its script.
+  faults = {
+    disk = [
+      "copy-byte"
+      "reset-after-pull"
+      "private-file"
+    ];
+    # These leave the disk tests out, to save time.
+    host = [
+      "no-format"
+      "private-after-format"
+      "cafe-without-accent"
+      "clock-lower-case"
+      "wifi-valid"
+      "wifi-byte"
+    ];
+  };
+
+  check =
+    name: image: fault:
+    pkgs.testers.runNixOSTest {
+      name = "tufty2350-sim-usbip-${name}${lib.optionalString (fault != "") "-fault-${fault}"}";
+      # A process stuck in the guest's kernel (state D) ignores `timeout`, and
+      # the driver's own limits wait for the guest's shell. This limit ends
+      # the whole check with a failure. It takes a few minutes when it passes.
+      globalTimeout = 20 * 60;
+      nodes.guest =
+        { config, pkgs, ... }:
+        {
+          virtualisation.memorySize = 1024;
+          virtualisation.cores = 2;
+          # Puts the stack of a stuck process into the log before the limit.
+          boot.kernel.sysctl."kernel.hung_task_timeout_secs" = pkgs.lib.mkForce 180;
+          boot.kernelModules = [
+            "vhci-hcd"
+            "cdc-acm"
+            "usb-storage"
+            "vfat"
+          ];
+          environment.systemPackages = [
+            config.boot.kernelPackages.usbip
+            pkgs.mpremote
+            pkgs.util-linux
+            pkgs.dosfstools
+          ];
+          environment.etc.disktest.source = payload;
+          environment.etc.sim-apps.source = apps;
+        };
+      testScript = ''
+        # badgesim.py and its arguments, the apps of the flash image and the screens.
+        BADGE = ${
+          builtins.toJSON [
+            "${source}/tools/sim/badgesim.py"
+            "--emulator"
+            (lib.getExe emulator)
+            "--board"
+            "${./tufty.yaml}"
+            "--layout"
+            "${../../firmware/storage/zeniba_layout.h}"
+            "--image"
+            "${image}/zenibaos-${name}.uf2"
+            "--apps"
+            "${apps}"
+          ]
+        }
+        APPS = "${apps}"
+        SCREENS = ["${screens}", "${diskScreens}", "${hostScreens}"]
+        PAYLOAD = "${payload}"
+        def planted_fault() -> str:  # a type of its own: str, not this text
+            return "${fault}"
+        FAULT = planted_fault()
+        HOST_FAULTS = ${builtins.toJSON faults.host}
+        BUTTONS = "${source}/tools/sim/panelbuttons.py"
+        import os
+        os.environ["PATH"] += ":${
+          lib.makeBinPath [
+            pkgs.dosfstools
+            pkgs.mtools
+          ]
+        }"
+      ''
+      + builtins.readFile ./host_walks.py
+      + builtins.readFile ./diskcheck.py
+      + builtins.readFile ./hostcheck.py
+      + builtins.readFile ./usbipcheck.py;
+    };
 in
 {
+  # The attribute `faults` of a check has the same run with one thing broken on
+  # purpose. Nothing builds these. Each must fail.
   checks = lib.mapAttrs' (
     name: image:
     lib.nameValuePair "tufty2350-sim-usbip-${name}" (
-      pkgs.testers.runNixOSTest {
-        name = "tufty2350-sim-usbip-${name}";
-        # A process stuck in the guest's kernel (state D) ignores `timeout`, and
-        # the driver's own limits wait for the guest's shell. This limit ends
-        # the whole check with a failure. It takes a few minutes when it passes.
-        globalTimeout = 20 * 60;
-        nodes.guest =
-          { config, pkgs, ... }:
-          {
-            virtualisation.memorySize = 1024;
-            virtualisation.cores = 2;
-            # Puts the stack of a stuck process into the log before the limit.
-            boot.kernel.sysctl."kernel.hung_task_timeout_secs" = pkgs.lib.mkForce 180;
-            boot.kernelModules = [
-              "vhci-hcd"
-              "cdc-acm"
-              "usb-storage"
-              "vfat"
-            ];
-            environment.systemPackages = [
-              config.boot.kernelPackages.usbip
-              pkgs.mpremote
-              pkgs.util-linux
-              pkgs.dosfstools
-            ];
-            environment.etc.disktest.source = payload;
-            environment.etc.sim-apps.source = apps;
-          };
-        testScript = ''
-          # badgesim.py and its arguments, the apps of the flash image and the screens.
-          BADGE = ${
-            builtins.toJSON [
-              "${source}/tools/sim/badgesim.py"
-              "--emulator"
-              (lib.getExe emulator)
-              "--board"
-              "${./tufty.yaml}"
-              "--layout"
-              "${../../firmware/storage/zeniba_layout.h}"
-              "--image"
-              "${image}/zenibaos-${name}.uf2"
-              "--apps"
-              "${apps}"
-            ]
-          }
-          APPS = "${apps}"
-          SCREENS = ["${screens}", "${diskScreens}", "${hostScreens}"]
-          PAYLOAD = "${payload}"
-          BUTTONS = "${source}/tools/sim/panelbuttons.py"
-          import os
-          os.environ["PATH"] += ":${
-            lib.makeBinPath [
-              pkgs.dosfstools
-              pkgs.mtools
-            ]
-          }"
-        ''
-        + builtins.readFile ./host_walks.py
-        + builtins.readFile ./diskcheck.py
-        + builtins.readFile ./hostcheck.py
-        + builtins.readFile ./usbipcheck.py;
+      check name image ""
+      // {
+        faults = lib.genAttrs (faults.disk ++ faults.host) (check name image);
       }
     )
   ) images;

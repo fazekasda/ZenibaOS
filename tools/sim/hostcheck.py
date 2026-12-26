@@ -52,10 +52,17 @@ def saved_selection(tty, resume=False):
     return out.split()
 
 
+def names_of_clock():
+    """The two folders that Linux copies the clock app to. The screens expect
+    Café and CLOCK."""
+    cafe = "Cafe" if FAULT == "cafe-without-accent" else "Café"
+    return (cafe, "Clock" if FAULT == "clock-lower-case" else "CLOCK")
+
+
 def expected_names():
     """{path on the drive: SHA-256} of what Linux writes after the format."""
     clock = {path.removeprefix("clock/"): digest for path, digest in files(APPS).items()}
-    want = {"apps/%s/%s" % (name, path): digest for name in ("Café", "CLOCK") for path, digest in clock.items()}
+    want = {"apps/%s/%s" % (name, path): digest for name in names_of_clock() for path, digest in clock.items()}
     want.update({path: digest for path, digest in files(PAYLOAD).items() if path.startswith("apps/")})
     return want
 
@@ -107,6 +114,10 @@ def after_restart(label, reason, written, attached=False):
     assert WIFI_KEY not in out, "the badge printed the key"
     say("wifi.json '%s': at a soft restart the badge prints: %s" % (label, line))
     disk = enter_disk_mode(serial_port())
+    if FAULT == "wifi-byte":  # something adds a byte to the file
+        mount(disk)
+        guest.succeed("printf ' ' >> %s/wifi.json && sync" % DISK)
+        unmount()
     got = fresh_hashes(disk)
     assert got == written, "Linux finds other files: %s" % got
     return disk
@@ -133,7 +144,8 @@ def host_tests():
         unmount()
         volume_id = "blkid -p -o value -s UUID " + disk
         before = guest.succeed(volume_id, timeout=seconds(300)).strip()
-        guest.succeed("mkfs.fat -S 4096 %s < /dev/null && udevadm settle" % disk, timeout=seconds(300))
+        if FAULT != "no-format":
+            guest.succeed("mkfs.fat -S 4096 %s < /dev/null && udevadm settle" % disk, timeout=seconds(300))
         after = guest.succeed(volume_id, timeout=seconds(300)).strip()
         assert before and after and before != after, "the file system was not made again: " + after
         guest.succeed("echo 3 > /proc/sys/vm/drop_caches")
@@ -151,17 +163,21 @@ def host_tests():
         assert out.strip() == "['/system/apps', '/system/assets']", "not made by this boot: " + out
         assert saved_selection(tty, resume=True) == ["saved", "clock", "None"]
         say("this boot made apps and assets; the badge reads 'clock' back as the saved selection")
+        if FAULT == "private-after-format":  # something writes to the private volume
+            python(tty, 'f = open("/planted.bin", "w"); f.write("x" * 20000); f.close()')
         disk = enter_disk_mode(serial_port())
         assert private_volume(flash_layout) == private, "a boot after the format changed the private partition"
         say("the private partition is byte for byte as before the format")
         check_kernel("host format")
 
     label, data, reason = BROKEN_WIFI[0]
+    if FAULT == "wifi-valid":
+        data = '{"v": 1, "networks": []}'
     with subtest("names CLOCK and Café and a malformed wifi.json written by Linux"):
         mount(disk)
         found = guest.succeed("cd %s && find . | sort" % DISK).split()
         assert found == [".", "./apps", "./assets"], "not an empty drive: %s" % found
-        for name in ("Café", "CLOCK"):
+        for name in names_of_clock():
             guest.succeed('cp -rL --no-preserve=mode /etc/sim-apps/clock "%s/%s"' % (NEW_APPS, name))
         guest.succeed(
             "cp -r --no-preserve=mode /etc/disktest/apps/disktest %s/ && sync" % NEW_APPS, timeout=seconds(300))
