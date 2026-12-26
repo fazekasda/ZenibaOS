@@ -41,7 +41,7 @@ use zeniba_store::flash::{
 };
 
 use crate::watchdog::{self, Party};
-use crate::{core1, fault, mpu};
+use crate::{buttons, core1, fault, mpu};
 
 /// Longest wait for another caller's sector.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
@@ -432,6 +432,8 @@ impl Port for Chip {
         let setup = rom::Setup::copy();
         cortex_m::interrupt::free(|_| {
             self.dma_check()?;
+            // Read with interrupts off: an edge handled before has an earlier time.
+            let off = buttons::now();
             // The set-up code runs from the stack. On again when dropped.
             let _mpu_off = mpu::Off::new();
             // SAFETY: the range and the source are checked above. Interrupts
@@ -439,6 +441,7 @@ impl Port for Chip {
             // only a channel's own transfers can change that. The MPU is off
             // and the table is that of `fault::flash_vectors`.
             let qmi_repaired = unsafe { rom.run(&setup, self.vectors, at, page) };
+            buttons::take_late_edges(off);
             Ok(Ran { qmi_repaired })
         })
     }

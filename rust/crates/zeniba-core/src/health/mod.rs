@@ -3,3 +3,4 @@
 pub mod boot;
 pub mod heartbeat;
 pub mod record;
+pub mod reset;
