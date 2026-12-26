@@ -15,7 +15,7 @@ use crate::heap::{Heap, Kind, MAX_WORDS};
 use crate::int::{self, is_int};
 use crate::ops::{self, Reply};
 use crate::text::{self, Job, Op};
-use crate::{Context, Error, Fault, Value, string};
+use crate::{Context, Error, Fault, Value, memoryview};
 
 /// Raw word: the length. Value: the block of data, `NULL` without room.
 pub(crate) const RAW_WORDS: usize = 1;
@@ -165,7 +165,7 @@ fn source_len(heap: &Heap<'_>, source: Value) -> Result<usize, Fault> {
     if source.is_null() {
         return Ok(0);
     }
-    Ok(string::buffer(heap, source)?.ok_or(Fault::Corrupt)?.len())
+    memoryview::source_len(heap, source)?.ok_or(Fault::Corrupt)
 }
 
 /// Puts the bytes of `source`, which has a buffer, in place of the bytes
@@ -220,11 +220,14 @@ impl Job {
             let kept = old.checked_sub(stop.saturating_sub(start));
             let new_len = kept.ok_or(Fault::Corrupt)?.saturating_add(added);
             // A short replacement of the same length is written in place, in
-            // one step. It may overlap its source, as `memmove` may.
-            if new_len == old && added <= text::TEXT_STEP {
+            // one step. It may overlap its source, as `memmove` may. A shared
+            // source is read into a new block first, so that a host that stops
+            // giving bytes leaves the target as it was.
+            let shared = memoryview::is_shared(cx.heap, source)?;
+            if new_len == old && added <= text::TEXT_STEP && !shared {
                 if added != 0 {
                     let target = data(cx.heap, array)?;
-                    text::copy(cx.heap, source, 0, target, start, added)?;
+                    memoryview::copy(cx, source, 0, target, start, added)?;
                 }
                 text::spend(budget, added.max(1));
                 return Ok(Some(gave(array, gives)));
@@ -266,7 +269,7 @@ impl Job {
                 (array, done - added - start + stop, new_len)
             };
             let count = (end - done).min(*budget);
-            text::copy(cx.heap, from, at, target, done, count)?;
+            memoryview::copy(cx, from, at, target, done, count)?;
             text::spend(budget, count.max(1));
             self.n[2] = text::number(done + count)?;
             return Ok(None);
