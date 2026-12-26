@@ -111,30 +111,46 @@ def closes(records):
     return [i for i, x in enumerate(records) if x["d"] == "ev" and x["s"].startswith("close")]
 
 
-def _unfinished(records):
-    """Does a line that is not a prompt still wait for its end here?"""
-    last = next((x for x in reversed(records) if x["d"] == "rx" or closes([x])), None)
-    return bool(last and last.get("p")) and not texts(records)[-1].endswith(repl.logparse.PROMPT)
+def _whole(window, i, records):
+    """Is this a whole KeyboardInterrupt traceback from line i of the window
+    on? Returns the index of its last line, or None."""
+    last = next((n for n in range(i + 1, len(window)) if not window[n][:1].isspace()), None)
+    if last is None or window[last].strip() not in (simsteps.CTRL_C, simsteps.CTRL_C + ":"):
+        return None
+    if last == len(window) - 1:
+        rx = next(x for x in reversed(records) if x["d"] == "rx")
+        if rx.get("p"):
+            return None  # its last line has no end yet
+    return last
 
 
 def answers(records):
-    """The lines where a traceback begins that answers a Ctrl-C of the
-    recorder: at most one for each. It comes after the Ctrl-C was written, and
-    before a fresh prompt, a close of the port or the next Ctrl-C. The
-    multiplexer logs a write when it is done, before it reads again."""
-    lines, out = texts(records), []
+    """The lines where a traceback begins that answers a Ctrl-C of the recorder.
+
+    Excused is only a complete KeyboardInterrupt traceback whose first and last
+    line came after one logged Ctrl-C and before the next prompt, close or
+    Ctrl-C, and only the first traceback there. Everything else is a crash,
+    also when in doubt.
+
+    "After" needs both the place in the log and the time. The multiplexer logs
+    the beginning of a line that just came in behind a write that came later."""
+    found, out = repl.logparse.lines(records), []
     sent = [i for i, x in enumerate(records) if x["d"] == "tx" and "\x03" in x["s"]]
+    prompt = repl.logparse.PROMPT.strip()
     for at in sent:
         end = min([i for i in sent + closes(records) if i > at], default=len(records))
-        first = len(texts(records[:at]))
-        for i in range(first, len(texts(records[:end]))):
-            if re.search(simsteps.CRASHES[0], lines[i]):
-                if simcompare.exception(lines, i).split(":")[0].strip() == simsteps.CTRL_C:
-                    out.append(i)
+        before, window = texts(records[:at]), texts(records[:end])
+        first = len(before)
+        # The line that the Ctrl-C cut in two can become the prompt.
+        if before and window[first - 1] != before[-1] and prompt in window[first - 1]:
+            continue
+        for i in range(first, len(window)):
+            if prompt in window[i]:
                 break
-            # As in repl._fresh_prompt: a prompt is fresh if a line ended
-            # between the Ctrl-C and it.
-            if lines[i].endswith(repl.logparse.PROMPT) and (i > first or _unfinished(records[:at])):
+            if re.search(simsteps.CRASHES[0], window[i]):
+                last = _whole(window, i, records[:end])
+                if last is not None and min(found[i].m, found[last].m) >= records[at]["m"]:
+                    out.append(i)
                 break
     return out
 

@@ -296,7 +296,7 @@ If the badge does not answer after RESET, go to [Restore](#5-restore): the boot 
 
 ## After the session
 
-1. The report of [Record](#4-record), step 5, is `$CMP/report.md`.
+1. The report of [Record](#4-record), step 5, is `$CMP/report.md`. If there is no report yet, run that command now.
 2. Copy [the template](evidence/emulator-comparison-template.md) to `docs/evidence/` under a new name and fill it in from the report. For each step that is not `agreed`, add the cause: a limit of the emulator that its [README](../tools/sim/README.md) names, a fault of its model that was fixed, or a fault of the firmware.
 3. Commit no picture, no log, no backup and no JSON record. Leave out the serial number.
 

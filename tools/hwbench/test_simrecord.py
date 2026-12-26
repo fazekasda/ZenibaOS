@@ -4,8 +4,10 @@
 import contextlib
 import gc
 import io
+import itertools
 import json
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -16,6 +18,7 @@ from unittest import mock
 import devices
 import fakebadge
 import repl
+import serialmux
 import simbackup
 import simcompare
 import simrecord
@@ -259,7 +262,12 @@ class RecorderTest(unittest.TestCase):
 
         loop = mock.Mock(loop_code=lambda *_: "print('CUTLOOP saved x')", check_code=lambda: "pass",
                          parse_check=lambda _: {"private": "x"}, judge=lambda *_: {})
-        self.fake.app_running = True  # the shell runs, so our Ctrl-C has an answer
+        # The boot's prompt must be in the log, or the traceback joins it.
+        self.side.badge.expect("^>>> $", 3.0, 0)
+        # The shell runs, so our Ctrl-C has an answer. Until then no other byte
+        # has one: an app does not read the console.
+        self.fake.app_running, feed = True, self.fake._feed_friendly
+        self.fake._feed_friendly = lambda byte: feed(byte) if byte == 3 or not self.fake.app_running else None
         with mock.patch.object(self.side, "cut_power", cut):
             with self.r.step("H8.1"):
                 self.r.cut_save(1, loop)
@@ -292,28 +300,70 @@ class RecorderTest(unittest.TestCase):
         self.assertIn(("console not compared, at the prompt", "no crash", ["KeyboardInterrupt: "]),
                       simcompare.missed("H8.1", got))
 
-    def test_which_traceback_answers_the_ctrl_c(self):
-        def log(*texts):
-            """Marks, closes, writes and lines in their order. A line with ~ at
-            its end is not finished."""
-            return [{"d": "ev" if x.startswith(("mark", "close")) else "tx" if "\x03" in x else "rx",
-                     "s": x.rstrip("~"), "p": x.endswith("~")} for x in texts]
-        ctrl_c, trace = "\r\x03\x03", self.TRACE.split("\r\n")[:3]
-        for records, wanted in (
-                (log(ctrl_c, *trace, ">>> "), [0]),
-                (log(*trace, ctrl_c, "", ">>> "), []),  # before it was sent
-                (log("mark interrupt", *trace, ctrl_c, "", ">>> ~"), []),  # after the mark, before it was sent
-                (log(ctrl_c, "", ">>> ~", *trace), []),  # after the prompt
-                (log(">~", ctrl_c, "", ">>> ~", *trace), []),  # the prompt ends no line of its own
-                (log(ctrl_c, ">>> ~", *trace, ">>> ~"), [1]),  # an old prompt that came late
-                (log(ctrl_c, ctrl_c, *trace, ">>> ~"), [0]),
-                (log(ctrl_c, "x", ctrl_c, *trace, *trace, ">>> ~"), [1]),
-                (log(ctrl_c, *trace, *trace, ">>> "), [0]),  # a second one
-                (log(ctrl_c, "a worker's line", *trace, ">>> "), [1]),
-                (log(ctrl_c, "close eof", *trace, ">>> "), []),
-                (log(ctrl_c, *trace, ">>> ", ctrl_c, *trace, ">>> "), [0, 4]),
-                (log(ctrl_c, *trace[:2], "ValueError: x", *trace, ">>> "), [])):
-            self.assertEqual((records, simrecord.answers(records)), (records, wanted))
+    # What can stand in the log: a write of Ctrl-C, a close, a prompt, and the
+    # header, a frame and the last line of a traceback, of ours or another one.
+    # A small letter is the same line, whose first byte came before the last
+    # write although it stands behind it.
+    LOG = {"W": ("tx", "\r\x03\x03"), "C": ("ev", "close eof"), "P": ("rx", ">>> "), "F": ("rx", '  File "x"'),
+           "H": ("rx", "Traceback (most recent call last):"), "E": ("rx", "KeyboardInterrupt: "),
+           "V": ("rx", "ValueError: x")}
+
+    def log(self, order):
+        out, written = [], 0.0
+        for n, x in enumerate(order, 1):
+            d, s = self.LOG[x.upper()]
+            out.append({"d": d, "s": s, "m": written - 0.5 if x.islower() else float(n)})
+            if d == "rx":
+                out[-1]["p"] = x in "Pp"
+            if x == "W":
+                written = float(n)
+        return out
+
+    def test_which_tracebacks_are_excused_in_every_order(self):
+        """The rule, written a second time as a pattern over the letters: after
+        a write only lines that are no header, prompt or close, then a header,
+        frames and the exception, none of which came early."""
+        rule, excused = re.compile("W[FfEeV]*(H)F*E"), 0
+        for size in range(1, 7):
+            for order in itertools.product("WCPHhFEeV" if size < 6 else "WPHhEe", repeat=size):
+                order = "".join(order)
+                wanted = [len(re.sub("[WC]", "", order[:x.start(1)])) for x in rule.finditer(order)]
+                excused += len(wanted)
+                if simrecord.answers(self.log(order)) != wanted:
+                    self.fail("%s: %s, not %s" % (order, simrecord.answers(self.log(order)), wanted))
+        self.assertGreater(excused, 100)
+
+    def test_lines_that_a_write_cuts_in_two(self):
+        header, end, ctrl_c = "Traceback (most recent call last):", "KeyboardInterrupt: ", None
+        for texts, wanted in (
+                ((ctrl_c, "Trace~", header[5:], end), [0]),
+                (("Trace~", ctrl_c, header[5:], end), []),
+                ((ctrl_c, header, "Keyboard~", ctrl_c, "Interrupt: "), []),
+                ((ctrl_c, header, end + "~", ctrl_c, ""), []),
+                ((ctrl_c, header, end + "~"), []),
+                ((">~", ctrl_c, ">> ~", header, end), []),
+                ((">>> ~", ctrl_c, header, end), [1]),
+                ((ctrl_c, ">>> " + header, end), []),
+                ((ctrl_c, header, end + ">>> ~"), []),
+                ((ctrl_c, header, "", end), [])):
+            records = [{"d": "tx", "s": "\r\x03\x03", "m": n} if x is None else
+                       {"d": "rx", "s": x.rstrip("~"), "p": x.endswith("~"), "m": n} for n, x in enumerate(texts)]
+            self.assertEqual((texts, simrecord.answers(records)), (texts, wanted))
+
+    def test_the_multiplexer_logs_a_new_partial_line_behind_a_later_write(self):
+        """Why the time counts too: only an old partial line is logged before
+        the write."""
+        mux = serialmux.Mux("x", os.path.join(self.tmp, "mux.jsonl"), os.path.join(self.tmp, "x.sock"),
+                            partial_ms=60000)
+        mux._log_fd = os.open(mux._log_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, mux._log_fd)
+        mux._ingest(b"Traceback (most")
+        mux._write_record("tx", "\r\x03\x03")
+        mux._ingest(b" recent call last):\r\nKeyboardInterrupt: \r\n")
+        records = repl.logparse.read_log(mux._log_path)
+        self.assertEqual([x["d"] for x in records], ["tx", "rx", "rx"])
+        self.assertLess(records[1]["m"], records[0]["m"])
+        self.assertEqual(simrecord.answers(records), [])
 
     def test_no_line_falls_between_two_reads(self):
         """A line that comes right after the reading of the log."""
