@@ -106,7 +106,8 @@ pub struct Stepped {
 /// runs Python, which can change what a frame reads or writes over several
 /// steps, such as a `bytearray`. So a step is named here only if the frame
 /// keeps no length, offset or block of such a value across it. A frame that
-/// waits takes a call at any step.
+/// waits takes a call at any step. A `TEXT_JOB` is the one frame that is not
+/// judged by this: its operands say whether a call may start.
 #[derive(Clone, Copy)]
 pub(crate) struct Calls(u32);
 

@@ -28,7 +28,8 @@ mod scan;
 mod walk;
 
 pub(crate) use job::{
-    ASCII, CHUNK, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, shared, spend, valid_utf8,
+    ASCII, CHUNK, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, operands_are_fixed,
+    shared, spend, valid_utf8,
 };
 pub(crate) use methods::{
     ALPHA, DIGIT, LEFT, LOWER, RIGHT, SPACE, UPPER, affix, case, center, find, from_hex, hex,

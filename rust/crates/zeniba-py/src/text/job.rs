@@ -124,6 +124,28 @@ pub struct Job {
     pub(super) ended: bool,
 }
 
+/// Whether the job in `slots` reads and writes no value that a call could
+/// change, so one may start between two of its steps. It looks at the operands:
+/// `v[0]`, `v[1]` and the new text of `replace`. A block that the job builds
+/// has no other owner yet. A `str` and `bytes` cannot change. A tuple is the
+/// prefixes of `startswith`, which reads only a `str` or `bytes` in it and
+/// refuses anything else. Every other block counts as one that can change.
+pub(crate) fn operands_are_fixed(heap: &Heap<'_>, slots: &[Value; SLOTS]) -> Result<bool, Fault> {
+    let job = Job::load(slots)?;
+    let new = match job.op {
+        Op::Replace => job.v[2],
+        _ => Value::NULL,
+    };
+    for value in [job.v[0], job.v[1], new] {
+        if value.is_reference()
+            && !matches!(heap.kind(value)?, Kind::Str | Kind::Bytes | Kind::Tuple)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The bytes of a value that has them.
 pub(super) fn bytes<'a>(heap: &'a Heap<'_>, value: Value) -> Result<&'a [u8], Fault> {
     buffer(heap, value)?.ok_or(Fault::Corrupt)

@@ -3,6 +3,7 @@
 
 use super::{Collection, Frame, State, Vm};
 use crate::object::{self, Object, static_object};
+use crate::text::{self, SLOTS};
 use crate::vm::stepped::INTERRUPT;
 use crate::{Fault, Value};
 
@@ -10,6 +11,17 @@ use crate::{Fault, Value};
 pub(super) const CALL_ARGUMENTS: usize = 4;
 /// The function and its arguments.
 pub(super) const CALL_VALUES: usize = CALL_ARGUMENTS + 1;
+
+/// Whether a call may start before what `frame` does next. Python code takes
+/// it between any two instructions.
+fn takes_call(frame: &Frame) -> bool {
+    !frame.code.is_null()
+        || frame.waiting
+        || match static_object(frame.function) {
+            Some(Object::Stepped(operation)) => operation.calls.lets_in(frame.phase),
+            _ => false,
+        }
+}
 
 /// Whether a value from outside needs nothing that a collection could free.
 fn is_immediate(value: Value) -> bool {
@@ -119,19 +131,30 @@ impl Vm<'_> {
         let Some(top) = self.depth.checked_sub(1).and_then(|n| self.frames.get(n)) else {
             return false;
         };
-        // Python code takes it between any two instructions.
-        let between = !top.code.is_null()
-            || top.waiting
-            || match static_object(top.function) {
-                Some(Object::Stepped(operation)) => operation.calls.lets_in(top.phase),
-                _ => false,
-            };
+        // A job over texts says by its operands whether one may start, and the
+        // frame that asked for it has to let one in as well.
+        let between = match top.function == object::TEXT_JOB {
+            true => {
+                let below = self.depth.checked_sub(2).and_then(|n| self.frames.get(n));
+                below.is_some_and(takes_call) && self.job_is_fixed(top)
+            }
+            false => takes_call(top),
+        };
         between
             && !self.call[0].is_null()
             && self.interrupted.is_null()
             && !self.calling
             && self.depth + 1 < self.frames.len()
             && top.end() + usize::from(INTERRUPT.slots) <= self.stack.len()
+    }
+
+    /// Whether the `TEXT_JOB` of `frame` reads nothing that a call could
+    /// change.
+    fn job_is_fixed(&self, frame: &Frame) -> bool {
+        let base = frame.base as usize;
+        let slots = self.stack.get(base..base + SLOTS);
+        let slots = slots.and_then(|slots| <&[Value; SLOTS]>::try_from(slots).ok());
+        slots.is_some_and(|slots| text::operands_are_fixed(&self.heap, slots).unwrap_or(false))
     }
 
     /// Puts the frame of the pending call on top.

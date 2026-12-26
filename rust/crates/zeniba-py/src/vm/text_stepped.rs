@@ -17,7 +17,9 @@ use crate::{Context, Error, Fault, Value, bytearray, int, list, names};
 
 /// Finishes a [`Job`] that the instruction, or a built-in, has begun. The
 /// slots are what [`Job::save`] writes. An exception from outside is taken
-/// between two of its steps.
+/// between two of its steps. A call of [`Vm::interrupt`](crate::Vm::interrupt)
+/// starts between two steps only when the operands cannot change, which the VM
+/// looks at instead of `calls`.
 pub(crate) static TEXT_JOB: Stepped = Stepped {
     name: Value::NULL,
     owner: Value::NULL,
