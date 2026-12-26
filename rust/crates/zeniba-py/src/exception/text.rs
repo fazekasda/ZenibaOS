@@ -27,6 +27,7 @@
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
 use super::{error_of, is_instance};
+use crate::error::FormatText;
 use crate::heap::{Heap, Kind};
 use crate::int::{self, PRINT_TEXT, short_decimal};
 use crate::names::static_text;
@@ -69,6 +70,11 @@ const ERRNO: &[(i32, &[u8])] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
     Lit(&'static [u8]),
+    /// One byte of a format code. One that is not ASCII is written as `?`,
+    /// because a message is a `str`.
+    Char(u8),
+    /// A byte in hex, without a leading zero.
+    Hex(u8),
     /// The bytes of a `str`.
     Text(Value),
     Num(u32),
@@ -279,9 +285,30 @@ fn binary_name(op: BinaryOp) -> &'static [u8] {
 /// The task that adds what `NotImplementedError` misses.
 fn task(part: Later) -> &'static [u8] {
     match part {
-        Later::Rs12 => b"RS12",
         Later::Rs13 => b"RS13",
         Later::Rs32 => b"RS32",
+    }
+}
+
+/// The message of a wrong format string.
+fn format_text(text: FormatText) -> &'static [u8] {
+    match text {
+        FormatText::Invalid => b"invalid format specifier",
+        FormatText::SignInString => b"sign not allowed in string format specifier",
+        FormatText::SignWithChar => b"sign not allowed with integer format specifier 'c'",
+        FormatText::EqualsInString => b"'=' alignment not allowed in string format specifier",
+        FormatText::SingleBrace => b"single '}' encountered in format string",
+        FormatText::BadConversion => b"bad conversion specifier",
+        FormatText::Unmatched => b"unmatched '{' in format",
+        FormatText::ExpectedColon => b"expected ':' after format specifier",
+        FormatText::ToManual => {
+            b"can't switch from automatic field numbering to manual field specification"
+        }
+        FormatText::ToAutomatic => {
+            b"can't switch from manual field specification to automatic field numbering"
+        }
+        FormatText::Incomplete => b"incomplete format",
+        FormatText::IncompleteKey => b"incomplete format key",
     }
 }
 
@@ -486,6 +513,30 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::JoinItem => {
             one(b"join expects a list of str/bytes objects consistent with self object")
         }
+        Error::Format(text) => one(format_text(text)),
+        Error::UnknownFormat { code, class } => two(
+            b"unknown format code '",
+            Part::Char(code),
+            b"' for object of type '",
+            Text(class),
+            b"'",
+        ),
+        Error::UnsupportedFormat { code, index } => [
+            Some(Lit(b"unsupported format character '")),
+            Some(Part::Char(code)),
+            Some(Lit(b"' (0x")),
+            Some(Part::Hex(code)),
+            Some(Lit(b") at index ")),
+            Some(Num(index)),
+            None,
+        ],
+        Error::FormatNeedsDict => one(b"format needs a dict"),
+        Error::NotEnoughArguments => one(b"format string needs more arguments"),
+        Error::NotAllConverted => one(b"format string didn't convert all arguments"),
+        Error::CharNeeded => one(b"%c needs int or char"),
+        Error::IntegerNeeded => one(b"integer needed"),
+        Error::CharOverflow => one(b"char not in range(0x110000)"),
+        Error::AttributesUnsupported => one(b"attributes not supported"),
     };
     parts.get(n).copied().flatten()
 }
@@ -545,6 +596,18 @@ fn plain<'a>(
             target
         }
         Part::Unprintable => b"...",
+        Part::Char(code) => {
+            *buffer.first_mut().ok_or(Fault::Corrupt)? = if code.is_ascii() { code } else { b'?' };
+            buffer.get(..1).ok_or(Fault::Corrupt)?
+        }
+        Part::Hex(byte) => {
+            let hex = |n: u8| n + if n < 10 { b'0' } else { b'a' - 10 };
+            let both = [hex(byte >> 4), hex(byte & 0xf)];
+            let text = both.get(usize::from(byte < 16)..).ok_or(Fault::Corrupt)?;
+            let target = buffer.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(text);
+            target
+        }
         Part::Big(_) | Part::Quoted(_) => return Err(Fault::Corrupt),
     })
 }
@@ -691,6 +754,15 @@ pub(super) fn message_str(cx: &mut Context<'_, '_>, error: Error) -> Result<Opti
                 let bytes = match part {
                     Part::Lit(bytes) => bytes,
                     Part::Num(n) => digits(n, buffer.first_chunk_mut().ok_or(Fault::Corrupt)?),
+                    Part::Char(_) | Part::Hex(_) => {
+                        let mut own = [0; PLAIN];
+                        let text = plain(cx.heap, part, &mut own)?;
+                        buffer
+                            .get_mut(..text.len())
+                            .ok_or(Fault::Corrupt)?
+                            .copy_from_slice(text);
+                        buffer.get(..text.len()).ok_or(Fault::Corrupt)?
+                    }
                     _ => return Err(Fault::Corrupt),
                 };
                 put_at(cx.heap, text, &mut at, bytes)?;

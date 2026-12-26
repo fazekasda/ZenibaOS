@@ -67,6 +67,9 @@ impl Vm<'_> {
                     // call does.
                     Outcome::Long(job) => self.start_long(&job, 2, After::Next(instruction.len)),
                     Outcome::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
+                    Outcome::Format(pattern, argument) => {
+                        self.start_modulo(pattern, argument, 2, After::Next(instruction.len))
+                    }
                 }
             }
             (opcode::POP_JUMP_IF_TRUE, Arg::Jump(target)) => self.pop_jump(target, true),

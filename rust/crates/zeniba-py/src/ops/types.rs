@@ -35,10 +35,10 @@ const INT_MEMBERS: &[(Value, Value)] = &[
     (names::TO_BYTES, object::INT_TO_BYTES),
 ];
 
-// The methods of MicroPython that do not exist here yet.
 const STR_MEMBERS: &[(Value, Value)] = &[
     (names::ENCODE, object::STR_ENCODE),
     (names::JOIN, object::STR_JOIN),
+    (names::FORMAT, object::STR_FORMAT),
     (names::FIND, object::STR_FIND),
     (names::RFIND, object::STR_RFIND),
     (names::INDEX, object::STR_INDEX),
@@ -65,12 +65,12 @@ const STR_MEMBERS: &[(Value, Value)] = &[
     (names::ISLOWER, object::STR_ISLOWER),
 ];
 
-const STR_LATER: &[Value] = &[names::FORMAT];
 const BYTES_MEMBERS: &[(Value, Value)] = &[
     (names::DECODE, object::BYTES_DECODE),
     (names::HEX, object::BYTES_HEX),
     (names::FROMHEX, object::BYTES_FROMHEX),
     (names::JOIN, object::BYTES_JOIN),
+    (names::FORMAT, object::BYTES_FORMAT),
     (names::FIND, object::BYTES_FIND),
     (names::RFIND, object::BYTES_RFIND),
     (names::INDEX, object::BYTES_INDEX),
@@ -97,7 +97,6 @@ const BYTES_MEMBERS: &[(Value, Value)] = &[
     (names::ISLOWER, object::BYTES_ISLOWER),
 ];
 
-const BYTES_LATER: &[Value] = &[names::FORMAT];
 const LIST_LATER: &[Value] = &[
     names::CLEAR,
     names::COPY,
@@ -210,7 +209,6 @@ pub static BIGINT: Type = Type {
 pub static STR: Type = Type {
     name: names::STR,
     object: object::STR_TYPE,
-    later: Some((Later::Rs12, STR_LATER)),
     members: STR_MEMBERS,
     unary: Some(str_unary),
     binary: Some(text_binary),
@@ -224,7 +222,6 @@ pub static STR: Type = Type {
 pub static BYTES: Type = Type {
     name: names::BYTES,
     object: object::BYTES_TYPE,
-    later: Some((Later::Rs12, BYTES_LATER)),
     members: BYTES_MEMBERS,
     unary: Some(bytes_unary),
     binary: Some(text_binary),
@@ -466,7 +463,7 @@ fn text_binary(
         BinaryOp::Add if joins => text::concat(cx, left, right),
         BinaryOp::Multiply if is_count(cx, right)? => text::repeat(cx, left, right),
         BinaryOp::In => text::contains(cx, left, right),
-        BinaryOp::Modulo => not_yet(cx, Later::Rs12),
+        BinaryOp::Modulo => Ok(Reply::Format(left, right)),
         _ => Ok(Reply::Unsupported),
     }
 }

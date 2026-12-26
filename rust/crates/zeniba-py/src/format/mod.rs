@@ -14,6 +14,7 @@
 //! | --- | --- |
 //! | [`float_repr`], [`float_field`], [`integer_field`], [`text_field`] | simple: constant time |
 //! | [`Spec::parse`] | simple: linear in the specification |
+//! | `item`, `percent`, `conversion` | simple: linear in one piece of a format string, a literal run at most `RUN` |
 //! | [`Field::read`] | simple: linear in the piece that is read |
 //! | [`Field::copy_step`] | stepped: a width can be larger than the arena |
 //!
@@ -23,9 +24,11 @@
 mod field;
 mod float;
 mod spec;
+mod template;
 #[cfg(test)]
 mod tests;
 
 pub use field::{Field, float_field, integer_field, text_field};
 pub use float::{Short, float_repr};
 pub use spec::{Align, FormatError, Integer, Sign, Spec};
+pub(crate) use template::{Amount, Item, Percent, Range, conversion, item, percent};

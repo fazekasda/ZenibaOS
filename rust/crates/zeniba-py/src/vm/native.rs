@@ -199,7 +199,7 @@ impl<'m> Vm<'m> {
     }
 
     /// Starts the operation that `object` stands for, with these values in its
-    /// slots, in place of the `operands` on top. None of the slots may reach
+    /// first slots, in place of the `operands` on top. None of the slots may reach
     /// into the frame below.
     pub(super) fn push_operation(
         &mut self,
@@ -209,13 +209,25 @@ impl<'m> Vm<'m> {
         after: After,
     ) -> Result<Flow, Fault> {
         let base = self.frame()?.end();
-        let size = u16::try_from(slots.len()).map_err(|_| Fault::Corrupt)?;
-        if self.depth >= self.frames.len() || base + slots.len() > self.stack.len() {
+        let Some(Object::Stepped(operation)) = static_object(object) else {
+            return Err(Fault::Corrupt);
+        };
+        let size = usize::from(operation.slots);
+        let used = slots.len();
+        if used > size {
+            return Err(Fault::Corrupt);
+        }
+        if self.depth >= self.frames.len() || base + size > self.stack.len() {
             return Err(self.context().raise(Error::Recursion));
         }
-        self.context().charge(slots.len());
-        self.stack
-            .get_mut(base..base + slots.len())
+        self.context().charge(size);
+        let region = self
+            .stack
+            .get_mut(base..base + size)
+            .ok_or(Fault::Corrupt)?;
+        region.fill(Value::NULL);
+        region
+            .get_mut(..used)
             .ok_or(Fault::Corrupt)?
             .copy_from_slice(slots);
         self.drop_operands(operands)?;
@@ -229,9 +241,9 @@ impl<'m> Vm<'m> {
         self.push_frame(Frame {
             function: object,
             base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
-            size: u32::from(size),
-            n_state: size,
-            sp: size,
+            size: u32::from(operation.slots),
+            n_state: operation.slots,
+            sp: u16::try_from(used).map_err(|_| Fault::Corrupt)?,
             advance,
             ..Frame::EMPTY
         })?;
@@ -286,6 +298,9 @@ impl<'m> Vm<'m> {
                     }
                     Outcome::Text(job) => {
                         self.start_text(&job, 0, After::Resume(then))?;
+                    }
+                    Outcome::Format(pattern, argument) => {
+                        self.start_modulo(pattern, argument, 0, After::Resume(then))?;
                     }
                 }
             }
