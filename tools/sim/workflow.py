@@ -48,7 +48,7 @@ PIXEL_LIMIT = "30s"  # the format of the settings volume is inside one wait
 CLOCK_GAP = 3
 # --fault: what is broken on purpose, by the run that must then fail.
 FAULTS = {
-    "third-press": "keep",  # the three presses that format, after the walk
+    "third-press": "keep",  # three more presses, which format the private volume
     "public-file": "format",  # a file on the public volume
     "no-worker": "boot",  # the selection saved again without a worker
     "no-gesture": "held",  # C is not held

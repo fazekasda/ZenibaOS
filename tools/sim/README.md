@@ -235,12 +235,30 @@ with the drive of `nix build .#ctf-drive`, saves `citizen` and `ctf` in the boot
 slots and boots with a PSRAM delay of 20 (task HF16). Both apps are compiled at
 the same time, one on each core. The run needs Citizen to draw its name card,
 the Python prompt to answer and the worker to finish loading, with no failed or
-raising app. No console line of the native image says that a worker has loaded,
-so the run asks the supervisor at the prompt: `_zeniba.phase(1)` must become 2,
-which it does when the worker's `start()` has returned, for the instance that
-the shell spawned. The small reference apps do not show the fault: they booted
-at every delay tried. The CTF app is made for the CTF image and its worker is
-only loaded here, not used.
+raising app.
+
+The native image prints no line when a worker has loaded or has its network
+object, so the run reads both elsewhere:
+
+1. After the name card it presses HOME, which holds Citizen, and opens
+   **Processes**. That page must change from `starting` to `running` for the
+   worker. The shell draws it again when the supervisor reports the start.
+   The page also counts the events that wait for the held Citizen. That number
+   depends on the moment, so each one from 0 to 8 has its own expected picture.
+2. The shell polls the network service in its loop. Three polls with the worker
+   running hand `zeniba_net` to the worker. The run presses DOWN and waits for
+   the new picture, by which time the shell has polled many more times.
+3. Then it stops the shell with Ctrl-C and asks at the prompt. The worker must
+   be the instance that the shell spawned, in phase 2 (running), started once
+   and never stopped, and `zeniba_net` must be in its modules.
+
+What Citizen does when Ctrl-C comes does not count. `--fault no-handover` stops
+the shell right after the name card and lets the worker load without the shell's
+polls. The worker then runs without its network object, and the check fails.
+
+The small reference apps do not show the HF16 fault: they booted at every delay
+tried. The CTF app is made for the CTF image and its worker is only loaded here,
+not used.
 
 The native image without the parser fix fails this run. No package builds that
 image. To make it from a checkout, in the repository's root:
@@ -256,7 +274,7 @@ nix run .#sim-smoke -- netnative --uf2 "$(realpath arena)/zenibaos-netnative.uf2
 
 It has the name of the real image, so do not flash it. Until task E19a the V1
 candidate did these two runs, and its image without the fix (UF2 SHA-256
-`e14e78a3…`) failed them. The two runs take about 70 s on an i7-12700H.
+`e14e78a3…`) failed them. The two runs take about 85 s on an i7-12700H.
 
 ### The CTF image
 
@@ -313,7 +331,10 @@ port, and `preview/replay.c` turns the draw calls into pictures, so a change to
 a screen changes both sides. The V1 candidate's screens come from its own shell
 sources. For the native image the same sources get the patches of its build
 (`patchNativeShell` in `smoke.nix` reads them from there) and a stand-in for its
-network service (`native_netsvc.py`). Pictures are
+network service (`native_netsvc.py`). If the native image's build gets another
+line that names those modules and is not such a patch, the evaluation stops and
+shows the line. `smoke_pair_screens.py` draws the shell's pages of the two-app
+run. Pictures are
 compared in RGB565 with no tolerance. The four screens have no changing parts:
 the emulated clock is unset.
 
@@ -362,7 +383,7 @@ line by line.
 | | V1 candidate | Native image |
 | --- | --- | --- |
 | Extensions | Also `zeniba_netapi` | Has none. Its built-in `zeniba_net` takes its place. |
-| A worker gets the network | `netapi: zeniba_net handed to worker 1 (post 0)` | No line. `_zeniba.phase(1)` tells whether the worker runs. |
+| A worker gets the network | `netapi: zeniba_net handed to worker 1 (post 0)` | No line. The two-app run looks for `zeniba_net` in the worker's modules. |
 | Python heap in use at HOME, smoke check | 165,024 bytes | 142,240 bytes |
 | Python heap in use at HOME, workflow check | 124,672 bytes | 113,024 bytes |
 | Shell | As in the sources | Patched, so tracebacks have other line numbers and one more function, `_tick` |
@@ -416,7 +437,7 @@ port. It presses the same buttons (`workflow_walks.py`). The check takes about
 
 | Kind | Run that must fail | What is broken |
 | --- | --- | --- |
-| `third-press` | keep | The three presses that format, after the walk |
+| `third-press` | keep | Three more presses are added after the walk. They format the private volume. |
 | `public-file` | format | A file written to the public volume |
 | `no-worker` | boot | The selection saved again without a worker |
 | `no-gesture` | held | C is not held |
@@ -497,7 +518,7 @@ The last form boots one cut, prints what the badge reports, leaves the cut flash
 
 `--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
 
-The full sweep passed on both images. Its counts are the same:
+The full sweep passed on both images, with the same counts:
 
 | Sweep | V1 candidate, 25 December 2026 | Native image, 25 December 2026 |
 | --- | --- | --- |
@@ -506,10 +527,8 @@ The full sweep passed on both images. Its counts are the same:
 | `erase`, 2 erases and 3 programs | 14 old, 1 new | The same |
 | `wifi`, 7 erases and 112 programs | 191 old, 138 new, 28 neither. 36 cuts lost other files. | The same |
 | `wifi`, recovery's format | After 128 cuts | The same |
-| `wifi`, fewest free clusters after a cut that leaves the volume mounted | 393 of 3065 | 336 of 3065 |
+| `wifi`, fewest free clusters on a mounted volume | 336 of 3065 | The same |
 | Time with 4 jobs on a 14-core laptop | 670 s | 657 s |
-
-The free clusters differ from the older record, but not because of the image: the CI part, run on both images on one commit, gave the same report, with 337 free clusters after its FAT cut on both. What changed since the record was not looked for.
 
 Limits:
 
