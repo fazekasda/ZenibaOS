@@ -24,6 +24,8 @@ use crate::object;
 use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
+use crate::seq;
+use crate::seq_builtins;
 use crate::string::{self, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
@@ -59,6 +61,17 @@ pub(super) struct Site {
 }
 
 impl Site {
+    /// A call of the function below a tuple of arguments and the bitmap that
+    /// stars it.
+    pub(super) fn starred() -> Self {
+        Self {
+            method: false,
+            var: true,
+            n_pos: 1,
+            n_kw: 0,
+        }
+    }
+
     /// A call with `n` positional arguments and nothing else.
     pub(super) fn positional(n: usize) -> Self {
         Self {
@@ -209,6 +222,11 @@ impl Vm<'_> {
             n_pos: (argument & 0xff) as usize,
             n_kw: ((argument >> 8) & 0xff) as usize,
         };
+        if site.var
+            && let Some(flow) = self.collect_stars(site)?
+        {
+            return Ok(flow);
+        }
         self.call_from(site, After::Next(instruction.len))
     }
 
@@ -258,6 +276,10 @@ impl Vm<'_> {
                         self.load(value)?
                     }
                     Reply::Text(job) => return self.start_text(&job, site.operands(), after),
+                    Reply::Seq(job) => return self.start_seq(&job, site.operands(), after),
+                    Reply::Frame(object, a, b) => {
+                        return self.push_operation(object, &[a, b], site.operands(), after);
+                    }
                     _ => return Err(Fault::Corrupt),
                 }
             }
@@ -295,9 +317,13 @@ impl Vm<'_> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
         let named;
+        let named_pair;
         let slice = if core::ptr::eq(builtin, &number_builtins::TO_BYTES) {
             named = self.bytes_arguments(args)?;
             &named[..]
+        } else if core::ptr::eq(builtin, &seq_builtins::ENUMERATE) {
+            named_pair = self.enumerate_arguments(args)?;
+            &named_pair[..]
         } else {
             self.check_builtin_args(args, (builtin.owner, builtin.min, builtin.max))?;
             self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?
@@ -422,6 +448,55 @@ impl Vm<'_> {
             }
         }
         Ok(named)
+    }
+
+    /// The names of `enumerate(iterable, start)`, with `NULL` for no start.
+    fn enumerate_arguments(&mut self, args: Args) -> Result<[Value; 2], Fault> {
+        let mut named = [Value::NULL; 2];
+        let given = args.positional;
+        if given > named.len() {
+            return Err(self.context().raise(Error::ExtraPositional));
+        }
+        for (n, slot) in named.iter_mut().take(given).enumerate() {
+            *slot = self.at(args.start + n)?;
+        }
+        let known = [names::ITERABLE, names::START];
+        for n in 0..args.keywords {
+            let key = self.at(args.start + given + 2 * n)?;
+            let value = self.at(args.start + given + 2 * n + 1)?;
+            let slot = known.iter().position(|&name| name == key);
+            match slot.and_then(|at| named.get_mut(at)) {
+                Some(slot) if slot.is_null() => *slot = value,
+                _ => return Err(self.context().raise(Error::ExtraKeywords)),
+            }
+        }
+        match named {
+            [Value::NULL, _] => {
+                let name = names::ITERABLE;
+                Err(self.context().raise(Error::ArgumentRequired(name)))
+            }
+            _ => Ok(named),
+        }
+    }
+
+    /// The `*` arguments of a call have to be tuples or lists. Any other
+    /// iterable is made a list first, in its place, and the instruction runs
+    /// again. `None` if there is none left.
+    fn collect_stars(&mut self, site: Site) -> Result<Option<Flow>, Fault> {
+        let stars = self.operand(0)?.as_int().ok_or(Fault::Corrupt)?;
+        for n in 0..site.n_pos.min(STAR_BITS) {
+            if (stars >> n) & 1 == 0 {
+                continue;
+            }
+            let from_top = site.operands() - 1 - (site.first() + n);
+            let value = self.operand(from_top)?;
+            if seq::items(&self.heap, value)?.is_none() {
+                return self
+                    .collect_into_list(value, from_top, Value::INT_MAX as usize)
+                    .map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Starts the frame that prints, if there is a keyword, an integer that

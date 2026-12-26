@@ -161,11 +161,14 @@ fn the_scopes_stop_and_start_anywhere() {
                   z = f(a for a in (lambda: x)(), k=1)\n";
     let expected = compile(source).unwrap();
     assert_eq!(compile_in(WORDS, source, 1).unwrap(), expected);
+    let mut enough = false;
     for free in 1..8000 {
         let (image, failed) = compile_short_of_memory(source, free);
         assert_eq!(image, expected, "{free}");
         if !failed {
+            enough = true;
             break;
         }
     }
+    assert!(enough);
 }

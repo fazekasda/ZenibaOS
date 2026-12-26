@@ -17,7 +17,7 @@ use crate::heap::Heap;
 use crate::{Fault, UnaryOp, Value, opcode};
 
 /// A `str` up to this length is a name in the image, as in MicroPython.
-const INTERN_LEN: usize = 10;
+pub(super) const INTERN_LEN: usize = 10;
 
 impl State {
     /// `compile_node`.

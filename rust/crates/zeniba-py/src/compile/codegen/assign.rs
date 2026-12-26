@@ -294,7 +294,8 @@ impl State {
                 }
                 self.push(heap, Task::StoreAttr, name, 0, 0)
             }
-            _ => Err(CompileError::CantAssign.into()),
+            // After the tasks of the subject, which may have an error too.
+            _ => self.fail_at(heap, target, CompileError::CantAssign),
         }
     }
 
@@ -314,13 +315,18 @@ impl State {
                         let name = node::child(heap, trailer, 0)?;
                         self.push(heap, Task::DeleteAttr, name, 0, 0)
                     }
-                    _ => cannot,
+                    // After the tasks of the subject, as in `assign_trailer`.
+                    _ => self.fail_at(heap, target, CompileError::CantDelete),
                 }
             }
             Node::Branch(branch) if branch.rule == Rule::AtomParen => {
                 let inside = node::child(heap, target, 0)?;
-                if inside.is_null() || has_comprehension(heap, inside)? {
+                if inside.is_null() {
                     return cannot;
+                }
+                if has_comprehension(heap, inside)? {
+                    // The error has the line of the generator expression.
+                    return self.fail_at(heap, inside, CompileError::CantDelete);
                 }
                 self.push(heap, Task::DeleteEach, inside, 0, 0)
             }
@@ -357,7 +363,9 @@ impl State {
 
     pub(super) fn build(&mut self, heap: &mut Heap<'_>, op: usize, n: usize) -> Result<(), Stop> {
         let op = u8::try_from(op).map_err(|_| Fault::Corrupt)?;
-        debug_assert!((opcode::BUILD_TUPLE..=opcode::BUILD_SLICE).contains(&op));
+        if !(opcode::BUILD_TUPLE..=opcode::BUILD_SLICE).contains(&op) {
+            return Err(Fault::Corrupt.into());
+        }
         Ok(self.emit.build(heap, op, n)?)
     }
 }
