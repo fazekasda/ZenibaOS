@@ -6,7 +6,8 @@
 #
 # Links the pinned unix port, with threads, both filesystems and the patch of the VM
 # abort, as the native images link the guard. Then plants defects. Each must fail in
-# the case named for it, or stop there for one that waits for ever.
+# the case named for it, and say so: a run that only reaches the time limit counts as
+# not caught. The limit is for a test that hangs, not for a slow machine.
 set -euo pipefail
 
 root=$1
@@ -19,6 +20,7 @@ port=$work/mp/ports/unix
 exe=$port/build-$variant/micropython
 guard=zeniba_fs_guard.c
 status=0
+limit=300
 
 mkdir -p "$work/src" "$work/mods"
 cp -R --no-preserve=mode "$mpy" "$work/mp"
@@ -43,20 +45,23 @@ build() {
     > "$work/build-log" 2>&1 || { tail -n 30 "$work/build-log"; return 1; }
 }
 run() {
-  ASAN_OPTIONS=detect_leaks=0 timeout -k 5 "$2" "$exe" -X heapsize=64M "$here/test_fs_guard.py" $3 > "$1" 2>&1
+  local rc=0 start=$SECONDS
+  ASAN_OPTIONS=detect_leaks=0 timeout -k 5 "$2" "$exe" -X heapsize=64M "$here/test_fs_guard.py" $3 > "$1" 2>&1 || rc=$?
+  took=$((SECONDS - start))
+  return "$rc"
 }
 
 cp "$root/firmware/runtime/$guard" "$work/src/"
 chmod u+w "$work/src/$guard"
 build
 rc=0
-run "$work/log" 300 "" || rc=$?
+run "$work/log" "$limit" "" || rc=$?
 cat "$work/log"
+echo "the test took $took s of $limit s"
 [ "$rc" -eq 0 ] || { echo "FAIL test run (exit $rc)"; exit 1; }
 
 # <case that must fail>@<what the test does not look at>@<sed expression>[@<file in extmod>]
-# Without a file the defect is in the guard. The one in rename() has a pause as well,
-# longer than a chdir(), so that the other core comes in between. "unpatched" takes the whole patch out.
+# Without a file the defect is in the guard. "unpatched" takes the whole patch out.
 # Without the look at the scheduler in the block device, the callback and the abort have
 # to notice the missing lock on their own.
 nosched="s/^        mp_sched_lock();//;s/^        mp_sched_unlock();//"
@@ -81,9 +86,10 @@ mutants=(
   "paths@memory@@unpatched"
   "cwd@memory paths rename@@unpatched"
   "plain_names@memory paths rename cwd@@unpatched"
-  "rename@@s/^    const char \*path_new = MP_VFS_LFSx(join_path)(dir,/    mp_hal_delay_ms(5);\n    const char *path_new = MP_VFS_LFSx(join_path)(CUR_DIR(self),/@vfs_lfsx.c"
+  "rename@@s/^    const char \*path_new = MP_VFS_LFSx(join_path)(dir,/    const char *path_new = MP_VFS_LFSx(join_path)(CUR_DIR(self),/@vfs_lfsx.c"
   "cwd_volume@@s/cur->/MP_STATE_VM(vfs_cur)->/g@vfs.c"
   "mounts@@/ATOMIC_SECTION/d@vfs.c"
+  "mounts@@/mp_uint_t atomic_state = /{N;s/^\(.*\)\n\(.*existing_mount = .*\)$/\2\n\1/}@vfs.c"
   "memory@@/^    const char \*path = MP_VFS_LFSx(make_path)/d;s/^    int ret = LFSx_API(file_opencfg)/    const char *path = MP_VFS_LFSx(make_path)(self, path_in);\n&/@vfs_lfsx_file.c"
 )
 for m in "${!mutants[@]}"; do
@@ -101,10 +107,11 @@ for m in "${!mutants[@]}"; do
   fi
   build
   rc=0
-  run "$work/mutant.log" 60 "$skip" || rc=$?
+  run "$work/mutant.log" "$limit" "$skip" || rc=$?
   if [ "$rc" -ne 0 ] && [ "$(grep '^run ' "$work/mutant.log" | tail -n 1)" = "run $expect" ] \
-    && { [ "$rc" -eq 124 ] || grep -q "^FAIL $expect\|^SUMMARY: \|runtime error: \|Assertion .* failed" "$work/mutant.log"; }; then
-    echo "ok   mutant $((m + 1)) caught by: $expect"
+    && [ "$rc" -ne 124 ] \
+    && grep -q "^FAIL $expect\|^SUMMARY: \|runtime error: \|Assertion .* failed" "$work/mutant.log"; then
+    echo "ok   mutant $((m + 1)) caught by: $expect ($took s)"
   else
     cat "$work/mutant.log"; echo "FAIL mutant $((m + 1)) (exit $rc)"; status=1
   fi

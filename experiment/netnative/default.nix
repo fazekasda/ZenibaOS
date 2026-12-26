@@ -1476,7 +1476,7 @@ CMAKE
   # The lock around FatFs and littlefs on the unix port with threads: every
   # call of both filesystems, two cores at once, an exception, a callback and
   # a VM abort in the middle of a call. Then what the cores share above the lock
-  # (patches/fs-shared-path.patch). 24 mutants.
+  # (patches/fs-shared-path.patch). 25 mutants.
   fsGuardTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-fs-guard-tests";
     src = fs.toSource {
@@ -1505,7 +1505,7 @@ CMAKE
         grep -qx "case $c: ok" test-log
       done
       grep -qx 'fs_guard: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 24
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 25
       test "$(tail -n 1 test-log)" = "filesystem lock tests: ok"
     '';
     installPhase = ''

@@ -3,6 +3,11 @@
 # The lock around FatFs and littlefs with two threads, which run at once: the
 # unix port has no global lock. The block device below them is Python and looks
 # at the lock from inside every call.
+#
+# No result depends on the speed of the machine. Where the order of the two threads
+# matters, one of them waits until the other is at a certain place. The two cases in
+# which both just work, both_work and collect, do a fixed amount of work, and no planted
+# fault counts on them.
 import gc
 import os
 import sys
@@ -18,7 +23,8 @@ import micropython
 # thread that the collection stopped. The badge runs them later (docs/threaded-vm.md).
 # So only the case "collect" collects by itself, and it leaves nothing open.
 gc.disable()
-WAIT_MS = 10000
+# Only for something that never comes. No planted fault needs it.
+WAIT_MS = 120000
 # For a mutant: what not to look at, so that a later case has to find it.
 SKIP = sys.argv[1:]
 
@@ -109,16 +115,33 @@ def read(path):
         return f.read()
 
 
-def wait(what):
+def wait(what, limit=True):
     end = time.ticks_add(time.ticks_ms(), WAIT_MS)
     while not what():
-        if time.ticks_diff(end, time.ticks_ms()) < 0:
+        if limit and time.ticks_diff(end, time.ticks_ms()) < 0:
             return False
         time.sleep_ms(1)
     return True
 
 
+def on_core1(op):
+    """Does all of op on core 1 while core 0 stands still here."""
+    end = []
+
+    def core1():
+        try:
+            op()
+            end.append("")
+        except Exception as e:
+            end.append(repr(e))
+
+    _thread.start_new_thread(core1, ())
+    check(wait(lambda: end), "core 1 did not end")
+    check(end == [""], end[0])
+
+
 case("setup")
+check(g.recursive(), "the lock was not initialised")
 fat = volume(vfs.VfsFat, "/fat")
 lfs = volume(vfs.VfsLfs2, "/lfs")
 DISKS = (("/fat", fat), ("/lfs", lfs))
@@ -176,13 +199,13 @@ passed()
 # While core 1 is in a call, core 0 does not get to the block device.
 for path, disk in DISKS:
     case("exclusive_" + path[1:])
-    state = {"in": False, "a": None, "timed": False}
+    state = {"in": False, "a": None, "b": None, "timed": False}
 
     def hook(op):
         if g.core() == 1 and not state["in"]:
             state["in"] = True
-            # Until core 0 is here as well or waits for the lock.
-            wait(lambda: disk.inside[0] or g.span())
+            # Until core 0 waits for the lock, or has read its file without it.
+            wait(lambda: g.waits() or state["b"] is not None)
             state["timed"] = g.span() == 1
 
     def core1():
@@ -194,11 +217,14 @@ for path, disk in DISKS:
     disk.hook = hook
     _thread.start_new_thread(core1, ())
     check(wait(lambda: state["in"]), "core 1 did not start")
-    b = read(path + "/another long name.bin")
+    try:
+        state["b"] = read(path + "/another long name.bin")
+    except Exception as e:
+        state["b"] = repr(e)
     check(wait(lambda: state["a"] is not None), "core 1 did not end")
     disk.hook = None
     check(not disk.overlap, "both cores in one volume")
-    check(state["a"] == A and b == B, "wrong bytes")
+    check(state["a"] == A and state["b"] == B, "wrong bytes")
     check(state["timed"] and g.span() == 0, "the wait of core 0 is not timed")
     passed()
 
@@ -331,12 +357,13 @@ W = "/lfs/w"
 
 
 def against(other, op):
-    state = {"in": False, "met": False, "end": None}
+    state = {"in": False, "met": False, "done": False, "end": None}
 
     def hook(_):
         if g.core() == 1 and not state["in"]:
             state["in"] = True
-            state["met"] = wait(lambda: g.span())
+            wait(lambda: g.waits() or state["done"])
+            state["met"] = g.span() == 1
             other()
 
     def core1():
@@ -351,8 +378,9 @@ def against(other, op):
     check(wait(lambda: state["in"]), "core 1 did not start")
     try:
         got = op()
-    except OSError as e:
+    except Exception as e:
         got = e
+    state["done"] = True
     check(wait(lambda: state["end"] is not None), "core 1 did not end")
     fat.hook = None
     check(state["end"] == "", str(state["end"]))
@@ -408,46 +436,26 @@ if "paths" not in SKIP:
     os.chdir(W)
     passed()
 
-# rename() takes the directory of both names at one moment. "x" is in one of the two
-# directories that core 1 sets by turns. A mix of them would move it to the other.
+# rename() takes the directory of both names at one moment. Core 1 changes the directory
+# at each allocation of the call. A mix would move "x" to the other directory.
 if "rename" not in SKIP:
     case("rename")
     for name in ("r_a", "r_b"):
         os.mkdir(W + "/" + name)
     write(W + "/r_a/x", A)
-    state = {"stop": False, "end": None}
-
-    def core1():
-        try:
-            n = 0
-            while not state["stop"]:
-                os.chdir(W + ("/r_b" if n % 2 else "/r_a"))
-                # Pauses, because the lock of this port is not fair. Of different
-                # lengths, so that no fixed time brings it back to the same directory.
-                time.sleep_us(50 * (1 + n % 5))
-                n += 1
-            state["end"] = ""
-        except Exception as e:
-            state["end"] = repr(e)
-
-    _thread.start_new_thread(core1, ())
-    done = missing = 0
-    for i in range(300):
+    n = 0
+    hooked = True
+    while hooked:
+        n += 1
+        os.chdir(W + "/r_a")
+        g.at_malloc(n, lambda: on_core1(lambda: os.chdir(W + "/r_b")))
         try:
             os.rename("x", "x")
-            done += 1
         except OSError as e:
             check(e.errno == 2, repr(e))
-            missing += 1
-        # Every time: a second mix would move it back.
-        there = names(W + "/r_a") == ["x"]
-        if not there:
-            break
-    state["stop"] = True
-    check(wait(lambda: state["end"] is not None), "core 1 did not end")
-    check(state["end"] == "", str(state["end"]))
-    check(there, "moved to the other directory")
-    check(done and missing, "core 1 did not change the directory in time")
+        hooked = g.hooked()
+        check(names(W + "/r_a") == ["x"], "moved to the other directory")
+    check(n > 2, "core 1 did not come in between the names")
     os.chdir(W)
     passed()
 
@@ -465,7 +473,8 @@ state = {"in": False, "go": False, "end": None}
 def hook(_):
     if g.core() == 1:
         state["in"] = True
-        wait(lambda: state["go"])
+        # Or until core 0 waits, which it must not do here.
+        wait(lambda: state["go"] or g.waits())
 
 
 def core1():
@@ -572,32 +581,41 @@ check(any(at == "/more" and isinstance(fs, vfs.VfsLfs2) for fs, at in vfs.mount(
 vfs.umount("/more")
 passed()
 
-# getcwd() gives one of the directories that the other core sets, never a mix.
+# getcwd() gives the old directory or the new one, never a mix, when the other core
+# changes it at any allocation of the call. The same in the middle of a chdir().
 if "cwd" not in SKIP:
     case("cwd")
     DIRS = [W + "/" + c * n for c, n in (("a", 3), ("b", 60), ("c", 200))]
     for path in DIRS:
         os.mkdir(path)
-    os.chdir(DIRS[0])
-    state = {"stop": False, "end": None}
+    seen = []
 
-    def core1():
+    def getcwd():
         try:
-            while not state["stop"]:
-                for path in DIRS:
-                    os.chdir(path)
-            state["end"] = ""
+            seen.append(os.getcwd())
         except Exception as e:
-            state["end"] = repr(e)
+            seen.append(repr(e))
 
-    _thread.start_new_thread(core1, ())
-    seen = set()
-    for i in range(100000):
-        seen.add(os.getcwd())
-    state["stop"] = True
-    check(wait(lambda: state["end"] is not None), "core 1 did not end")
-    check(state["end"] == "", str(state["end"]))
-    check(seen == set(DIRS), str(seen - set(DIRS))[:300])
+    for op in ("getcwd", "chdir"):
+        for old in DIRS:
+            for new in DIRS:
+                n = 0
+                hooked = old != new
+                while hooked:
+                    n += 1
+                    os.chdir(old)
+                    seen.clear()
+                    if op == "getcwd":
+                        g.at_malloc(n, lambda: on_core1(lambda: os.chdir(new)))
+                        getcwd()
+                    else:
+                        g.at_malloc(n, lambda: on_core1(getcwd))
+                        os.chdir(new)
+                    hooked = g.hooked()
+                    getcwd()
+                    check(set(seen) <= {old, new}, op + ": " + str(seen)[:300])
+                    check(seen[-1] == (new if hooked or op == "chdir" else old), op + " after it")
+                check(old == new or n > 1, "core 1 did not come in between")
     os.chdir("/")
     passed()
 os.chdir("/")
@@ -606,28 +624,14 @@ os.chdir("/")
 # A plain name on the volume at "/", as on the badge, with no chdir().
 case("plain_names")
 root = volume(vfs.VfsLfs2, "/")
-write("two.txt", b"2" * 500)
-ended = []
-
-
-def core1():
-    try:
-        for i in range(400):
-            write("one.txt", b"1" * 3000)
-        ended.append(None)
-    except Exception as e:
-        ended.append(repr(e))
-
-
-_thread.start_new_thread(core1, ())
-while not ended:
-    try:
-        got = read("two.txt")
-    except OSError as e:
-        got = e
-    check(got == b"2" * 500, "the other core's file: " + str(got)[:20])
-check(ended == [None], str(ended))
-check(read("one.txt") == b"1" * 3000 and not root.overlap and not root.unlocked)
+ONE, TWO = b"1" * 3000, b"2" * 500
+write("one.txt", b"")
+write("two.txt", TWO)
+got = against(lambda: os.stat("one.txt"), lambda: read("two.txt"))
+check(got == TWO, "read the other core's file: " + str(got)[:20])
+got = against(lambda: os.stat("two.txt"), lambda: write("one.txt", ONE))
+check(got is None and read("two.txt") == TWO, "wrote the other core's file: " + str(got))
+check(read("one.txt") == ONE and not root.unlocked)
 vfs.umount("/")
 passed()
 
@@ -655,27 +659,51 @@ check(os.getcwd() == "/py/x" and os.getcwd() == "/")
 vfs.umount("/py")
 passed()
 
-# Both cores change the mount table.
+# One core at a time looks into the mount table and changes it.
 case("mounts")
 table = vfs.mount()
-ended = []
+one = Volume()
 
 
-def mounts(root):
+def excluded(what, op):
+    """op waits for the atomic section of core 1, and changes the table after it."""
+    state = {"in": False, "done": False, "same": False, "end": False}
+    before = vfs.mount()
+
+    def core1():
+        g.atomic(True)
+        state["in"] = True
+        wait(lambda: g.atomic_waits() or state["done"])
+        state["same"] = g.atomic_waits() and vfs.mount() == before
+        g.atomic(False)
+        state["end"] = True
+
+    _thread.start_new_thread(core1, ())
+    check(wait(lambda: state["in"]), "core 1 did not start")
+    op()
+    state["done"] = True
+    check(wait(lambda: state["end"]), "core 1 did not end")
+    check(state["same"], what + " in the section of the other core")
+    check(vfs.mount() != before, what + " did nothing")
+
+
+def beaten(what, other, op, errno):
+    """The other core does the same just before the section of op."""
+    g.at_atomic(lambda: on_core1(other))
     try:
-        for i in range(20000):
-            fs = Volume()
-            vfs.mount(fs, root)
-            vfs.umount(fs)
-        ended.append(None)
-    except Exception as e:
-        ended.append(repr(e))
+        op()
+        got = None
+    except OSError as e:
+        got = e.errno
+    check(g.hooked() and got == errno, what + " after the other core: " + str(got))
 
 
-_thread.start_new_thread(mounts, ("/one",))
-mounts("/zero")
-check(wait(lambda: len(ended) == 2), "core 1 did not end")
-check(ended == [None, None], str(ended))
+excluded("mount", lambda: vfs.mount(one, "/one"))
+excluded("umount", lambda: vfs.umount("/one"))
+check(vfs.mount() == table, "the table has changed")
+beaten("mount", lambda: vfs.mount(one, "/one"), lambda: vfs.mount(Volume(), "/one"), 1)
+check([fs for fs, at in vfs.mount() if at == "/one"] == [one], "two volumes in one place")
+beaten("umount", lambda: vfs.umount("/one"), lambda: vfs.umount("/one"), 22)
 check(vfs.mount() == table, "the table has changed")
 passed()
 
@@ -701,7 +729,7 @@ def work(name, data):
 
 _thread.start_new_thread(work, ("core one", A))
 work("core zero", B)
-check(wait(lambda: len(ended) == 2), "core 1 did not end")
+wait(lambda: len(ended) == 2, limit=False)
 check(ended == [None, None], str(ended))
 check(not fat.overlap and not lfs.overlap and not fat.unlocked and not lfs.unlocked, "a call without the lock")
 passed()
@@ -730,7 +758,7 @@ gc.enable()
 free = gc.mem_free()
 _thread.start_new_thread(collects, ("core one", A))
 collects("core zero", B)
-check(wait(lambda: len(ended) == 2), "core 1 did not end")
+wait(lambda: len(ended) == 2, limit=False)
 gc.disable()
 check(ended == [None, None], str(ended))
 check(free - gc.mem_free() < 1000000, "nothing was collected")

@@ -3,3 +3,6 @@
 SRC_USERMOD_C += $(USERMOD_DIR)/fsgtest.c
 CFLAGS_USERMOD += -I$(USERMOD_DIR) -I$(FSG_SRC) -I$(FSG_STUCK)
 LDFLAGS_USERMOD += $(FSG_WRAP)
+# Where fsgtest.c lets the other core in.
+LDFLAGS_USERMOD += -Wl,--wrap=m_malloc -Wl,--wrap=mp_thread_recursive_mutex_lock
+LDFLAGS_USERMOD += -Wl,--wrap=mp_thread_unix_begin_atomic_section
