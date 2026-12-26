@@ -458,6 +458,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::NotImplemented(part) => around(b"not supported yet (", Lit(task(part)), b")"),
         Error::NoModule(name) => around(b"no module named '", Text(name), b"'"),
         Error::CannotImportName(name) => around(b"can't import name ", Text(name), b""),
+        Error::ArgumentRequired(name) => around(b"'", Text(name), b"' argument required"),
         Error::GeneratorRunning => one(b"generator already executing"),
         Error::GeneratorStopIteration => one(b"generator raised StopIteration"),
         Error::GeneratorIgnoredExit => one(b"generator ignored GeneratorExit"),

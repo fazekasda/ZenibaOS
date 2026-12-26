@@ -21,6 +21,10 @@ impl Host for Silent {
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// Runs `check` with a context and the number 10000000000 in two blocks.

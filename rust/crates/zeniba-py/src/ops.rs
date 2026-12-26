@@ -9,6 +9,7 @@ mod int;
 pub(crate) mod number;
 pub(crate) mod types;
 
+use crate::bind::Function;
 use crate::exception;
 use crate::heap::Kind;
 use crate::int::Job;
@@ -687,6 +688,8 @@ pub fn set_attribute(
 #[derive(Clone, Copy)]
 pub enum Target {
     Builtin(&'static Builtin),
+    /// A function of a built-in module.
+    Module(&'static Function),
     /// A function block.
     Function(Value),
     /// An operation that takes steps, with the object that stands for it.
@@ -744,7 +747,7 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
         },
         Class::Module(_) if !module::is_module(value) => {
             let function = module::function(cx.modules, value);
-            Target::Builtin(function.ok_or(Fault::Corrupt)?)
+            Target::Module(function.ok_or(Fault::Corrupt)?)
         }
         Class::Ref(_) if cx.heap.kind(value)? == Kind::Function => Target::Function(value),
         _ => {

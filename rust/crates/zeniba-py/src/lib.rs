@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bind;
 mod builtins;
 mod bytearray;
 pub mod code;

@@ -49,6 +49,10 @@ impl Host for Terminal {
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// Flushed at once, so both streams keep their order in a shared pipe. A closed

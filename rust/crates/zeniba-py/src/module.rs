@@ -18,16 +18,21 @@
 // Copyright (c) 2013-2019 Damien P. George
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
+use crate::bind::Function;
 use crate::heap::Kind;
 use crate::names::{self, find_static, static_text};
-use crate::object::{self, Builtin, Type};
+use crate::object::{self, Type};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::string::{alloc_text, str_bytes};
 use crate::{Class, Context, Error, Fault, Later, Value, float};
 
-/// Bits of an index that give the member: 0 is the module, `n` is member `n-1`.
-const MEMBER_BITS: u32 = 12;
+/// The 27 bits of an index are the number of the module, then the member (0 is
+/// the module, `n` is member `n-1`), then a method of a type that is a member
+/// (RS16 part c; 0 until then).
+const METHOD_BITS: u32 = 8;
+const MEMBER_BITS: u32 = 10;
 const MEMBER_MASK: u32 = (1 << MEMBER_BITS) - 1;
+const MAX_MODULES: usize = 1 << (27 - MEMBER_BITS - METHOD_BITS);
 /// A name has at most this many bytes, which the loader checks.
 const MAX_NAME: usize = 255;
 
@@ -43,10 +48,10 @@ pub enum Member {
     Str(&'static str),
     /// Made each time it is read.
     Bytes(&'static [u8]),
-    /// A function without keywords. It is short and needs no Python.
-    Function(&'static Builtin),
-    /// A submodule, which has to be in the list of the VM too, under its full
-    /// name.
+    /// A function. It is short and needs no Python.
+    Function(&'static Function),
+    /// A submodule. Its name is that of the module, a dot and the name of the
+    /// member, and the [`ModuleList`] holds it too.
     Module(&'static Module),
 }
 
@@ -58,8 +63,9 @@ pub struct Module {
 }
 
 impl Module {
-    /// `members` in the order that [`ordered`] gives. Meant for a `static`,
-    /// where a broken rule does not compile.
+    /// `members` in the order that [`ordered`] gives. For constants only: in a
+    /// `static` or `const` a broken rule does not compile. At run time it would
+    /// panic.
     #[allow(
         clippy::indexing_slicing,
         clippy::panic,
@@ -85,6 +91,12 @@ impl Module {
                     "a value of a table is an immediate"
                 );
             }
+            if let Member::Module(inner) = member {
+                assert!(
+                    names::is_inner(inner.name, name, key),
+                    "a submodule is named after its module and member"
+                );
+            }
             at += 1;
         }
         Self { name, members }
@@ -93,6 +105,14 @@ impl Module {
     /// The static name of the module.
     pub const fn name(&self) -> Value {
         self.name
+    }
+
+    /// The function that is the member with this static name.
+    pub fn function(&self, name: Value) -> Option<&'static Function> {
+        match self.find(name)?.1 {
+            Member::Function(function) => Some(function),
+            _ => None,
+        }
     }
 
     fn find(&self, name: Value) -> Option<(usize, Member)> {
@@ -104,7 +124,7 @@ impl Module {
     }
 }
 
-/// The members in the order that [`Module::new`] wants.
+/// The members in the order that [`Module::new`] wants. For constants only.
 #[allow(
     clippy::indexing_slicing,
     reason = "evaluated by the compiler, which rejects an index out of range"
@@ -124,14 +144,76 @@ pub const fn ordered<const N: usize>(mut members: [(Value, Member); N]) -> [(Val
 
 /// The modules that the VM itself has. `sys` and the like come here.
 const OWN: &[&Module] = &[];
+const _: ModuleList = ModuleList::new(OWN);
 
-/// The list of the modules of one VM: its own and then the ones of its owner.
+/// The modules that an owner adds to a VM, checked as a whole.
+pub struct ModuleList {
+    modules: &'static [&'static Module],
+}
+
+impl ModuleList {
+    /// For constants only: a list that is too long, has a name twice or lacks
+    /// a submodule of one of its modules does not compile. At run time it
+    /// would panic.
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::panic,
+        reason = "evaluated by the compiler for a static list, which rejects both"
+    )]
+    pub const fn new(modules: &'static [&'static Module]) -> Self {
+        assert!(modules.len() <= MAX_MODULES - OWN.len(), "too many modules");
+        let mut at = 0;
+        while at < modules.len() {
+            let mut other = at + 1;
+            while other < modules.len() {
+                assert!(
+                    modules[at].name.bits() != modules[other].name.bits(),
+                    "two modules have one name"
+                );
+                other += 1;
+            }
+            let members = modules[at].members;
+            let mut n = 0;
+            while n < members.len() {
+                if let Member::Module(inner) = members[n].1 {
+                    assert!(listed(modules, inner.name), "a submodule is not listed");
+                }
+                n += 1;
+            }
+            at += 1;
+        }
+        Self { modules }
+    }
+}
+
+#[allow(
+    clippy::indexing_slicing,
+    reason = "evaluated by the compiler, which rejects an index out of range"
+)]
+const fn listed(modules: &[&Module], name: Value) -> bool {
+    let mut at = 0;
+    while at < modules.len() {
+        if modules[at].name.bits() == name.bits() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The modules of one VM: its own and then the ones of its owner.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Modules {
-    pub(crate) given: &'static [&'static Module],
+    given: &'static [&'static Module],
 }
 
 impl Modules {
+    pub(crate) fn new(list: &ModuleList) -> Self {
+        Self {
+            given: list.modules,
+        }
+    }
+
     fn get(self, number: usize) -> Option<&'static Module> {
         let module = match OWN.get(number) {
             Some(module) => module,
@@ -148,28 +230,24 @@ impl Modules {
     fn find(self, name: Value) -> Option<(usize, &'static Module)> {
         self.all().enumerate().find(|(_, m)| m.name == name)
     }
-
-    fn number_of(self, module: &Module) -> Option<usize> {
-        self.all().position(|m| core::ptr::eq(m, module))
-    }
 }
 
 /// The value of member `slot` of module `number`, where slot 0 is the module.
 fn immediate(number: usize, slot: usize) -> Result<Value, Fault> {
     let number = u32::try_from(number).map_err(|_| Fault::Corrupt)?;
     let slot = u32::try_from(slot).map_err(|_| Fault::Corrupt)?;
-    if number > Value::INDEX_MAX >> MEMBER_BITS || slot > MEMBER_MASK {
+    if number as usize >= MAX_MODULES || slot > MEMBER_MASK {
         return Err(Fault::Corrupt);
     }
-    Value::module(number << MEMBER_BITS | slot).ok_or(Fault::Corrupt)
+    Value::module((number << MEMBER_BITS | slot) << METHOD_BITS).ok_or(Fault::Corrupt)
 }
 
 /// The number of the module and the slot of an immediate.
 fn parts(value: Value) -> Option<(usize, usize)> {
     match value.class() {
-        Class::Module(index) => Some((
-            (index >> MEMBER_BITS) as usize,
-            (index & MEMBER_MASK) as usize,
+        Class::Module(index) if index & ((1 << METHOD_BITS) - 1) == 0 => Some((
+            (index >> (METHOD_BITS + MEMBER_BITS)) as usize,
+            (index >> METHOD_BITS & MEMBER_MASK) as usize,
         )),
         _ => None,
     }
@@ -188,7 +266,7 @@ fn module_of(modules: Modules, value: Value) -> Option<(usize, &'static Module)>
 }
 
 /// The function that a value of a member stands for.
-pub(crate) fn function(modules: Modules, value: Value) -> Option<&'static Builtin> {
+pub(crate) fn function(modules: Modules, value: Value) -> Option<&'static Function> {
     let (number, slot) = parts(value)?;
     match modules.get(number)?.members.get(slot.checked_sub(1)?)?.1 {
         Member::Function(function) => Some(function),
@@ -219,7 +297,7 @@ fn value_of(
         }
         Member::Function(_) => immediate(number, at + 1),
         Member::Module(module) => {
-            let number = cx.modules.number_of(module).ok_or(Fault::Corrupt)?;
+            let number = cx.modules.find(module.name).ok_or(Fault::Corrupt)?.0;
             immediate(number, 0)
         }
     }
@@ -300,7 +378,7 @@ pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Resul
         match inner {
             Some((_, Member::Module(inner))) => {
                 module = inner;
-                number = cx.modules.number_of(inner).ok_or(Fault::Corrupt)?;
+                number = cx.modules.find(inner.name).ok_or(Fault::Corrupt)?.0;
             }
             // A built-in module is no package, so no file can be in it.
             _ => {

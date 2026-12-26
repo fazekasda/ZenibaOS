@@ -49,7 +49,7 @@ target=thumbv8m.main-none-eabihf
 # `unsafe` among them.
 pure=(zeniba-core zeniba-net zeniba-py zeniba-pyapi zeniba-draw zeniba-store zeniba-ui zeniba-lfs)
 badge=("${pure[@]}" zeniba-board zeniba-image)
-host=(zeniba-host zb)
+host=(zeniba-host zeniba-macros zb)
 
 # "-p a -p b" from crate names.
 packages() {

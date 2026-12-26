@@ -23,6 +23,8 @@ pub trait Host {
     }
     /// How other crates reach their own type.
     fn as_any(&mut self) -> &mut dyn Any;
+    /// The same to ask only, see `bind::Py::ask`.
+    fn as_any_ref(&self) -> &dyn Any;
 }
 
 /// What an operation of the VM may use.
@@ -41,6 +43,13 @@ impl Context<'_, '_> {
     pub fn charge(&mut self, words: usize) {
         let fuel = u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX);
         *self.fuel = self.fuel.saturating_sub(fuel);
+    }
+
+    /// The error that was raised and waits for the VM, for tests of built-ins.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_error(&self) -> Option<Error> {
+        *self.error
     }
 
     /// Keeps the error for the VM, which gets the returned fault.

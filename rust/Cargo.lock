@@ -1448,6 +1448,7 @@ name = "zeniba-host"
 version = "0.0.0"
 dependencies = [
  "zeniba-py",
+ "zeniba-pyapi",
 ]
 
 [[package]]
@@ -1477,6 +1478,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeniba-macros"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "zeniba-net"
 version = "0.0.0"
 
@@ -1491,6 +1501,10 @@ dependencies = [
 [[package]]
 name = "zeniba-pyapi"
 version = "0.0.0"
+dependencies = [
+ "zeniba-macros",
+ "zeniba-py",
+]
 
 [[package]]
 name = "zeniba-store"

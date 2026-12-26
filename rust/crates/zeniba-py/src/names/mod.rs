@@ -15,7 +15,7 @@ mod tests;
 
 pub use table::{Names, NotUtf8};
 
-use crate::Value;
+use crate::{Class, Value};
 
 macro_rules! static_names {
     (mpy { $($mpy:ident = $mpy_text:literal,)* } own { $($own:ident = $own_text:literal,)* }) => {
@@ -276,6 +276,9 @@ static_names! {
         __TRACEBACK__ = "__traceback__",
         KEEPENDS = "keepends",
         MODULE = "module",
+        NET = "net",
+        WIFI = "wifi",
+        NET_WIFI = "net.wifi",
     }
 }
 
@@ -341,8 +344,8 @@ pub fn static_text(id: u32) -> Option<&'static [u8]> {
     TEXTS.get(id as usize).map(|text| text.as_bytes())
 }
 
-/// The static name with this text, for a table that the compiler makes. A
-/// text that is not in the list above does not compile there.
+/// The static name with this text. For constants only: there a text that is
+/// not in the list above does not compile. At run time it would panic.
 #[allow(
     clippy::indexing_slicing,
     clippy::panic,
@@ -351,8 +354,12 @@ pub fn static_text(id: u32) -> Option<&'static [u8]> {
 pub const fn required(text: &str) -> Value {
     let mut id = 1;
     while id < NAME_COUNT {
-        let known = TEXTS[id].as_bytes();
-        if !less(known, text.as_bytes()) && !less(text.as_bytes(), known) {
+        // The lengths first, which keeps a large table within what the
+        // compiler allows one constant to do.
+        if TEXTS[id].len() == text.len()
+            && !less(TEXTS[id].as_bytes(), text.as_bytes())
+            && !less(text.as_bytes(), TEXTS[id].as_bytes())
+        {
             return name(id as u32);
         }
         id += 1;
@@ -366,6 +373,40 @@ pub fn find_static(text: &[u8]) -> Option<Value> {
         .binary_search_by(|&id| static_text(u32::from(id)).unwrap_or_default().cmp(text))
         .ok()?;
     Value::static_name(u32::from(*BY_TEXT.get(at)?))
+}
+
+/// Whether the static name `inner` is `outer`, a dot and `key`.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "evaluated by the compiler, which rejects an index out of range"
+)]
+pub(crate) const fn is_inner(inner: Value, outer: Value, key: Value) -> bool {
+    let (Class::Name(inner), Class::Name(outer), Class::Name(key)) =
+        (inner.class(), outer.class(), key.class())
+    else {
+        return false;
+    };
+    let inner = TEXTS[inner as usize].as_bytes();
+    let outer = TEXTS[outer as usize].as_bytes();
+    let key = TEXTS[key as usize].as_bytes();
+    if inner.len() != outer.len() + 1 + key.len() || inner[outer.len()] != b'.' {
+        return false;
+    }
+    let mut at = 0;
+    while at < outer.len() {
+        if inner[at] != outer[at] {
+            return false;
+        }
+        at += 1;
+    }
+    let mut at = 0;
+    while at < key.len() {
+        if inner[outer.len() + 1 + at] != key[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
 }
 
 /// FNV-1a over MicroPython's names, each followed by a 0 byte.
