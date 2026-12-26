@@ -42,7 +42,7 @@ It was seen in the emulator: HOME while a worker loads makes the launcher read t
 | Case | What happens |
 | --- | --- |
 | A call raises, because a block device in Python raised | The exception unwinds the C stack and releases the lock on its way |
-| A worker is stopped, on the Processes page or by Sleep, USB disk mode or a format of the app volume | The stop is asked for and the callback ends by itself. `KeyboardInterrupt` for a worker that ignores it arrives at a bytecode, never inside FatFs or littlefs. |
+| A worker is stopped, on the Processes page or by Sleep, USB disk mode or a format of the app volume, in the native image also of the settings volume | The stop is asked for and the callback ends by itself. `KeyboardInterrupt` for a worker that ignores it arrives at a bytecode, never inside FatFs or littlefs. |
 | HOME is held in an app that is inside a call | The interrupt and the abort wait for the end of the call |
 | Soft reset | Core 1 is asked to leave first. If it does not within 2 s, the whole chip reboots. Core 1 is never reset alone, so the lock cannot stay with a dead core. |
 | Rust panic, watchdog reboot | The chip starts again and the lock is new. The panic handler uses no files. |
@@ -138,16 +138,29 @@ Stopping an app does not close its files. The garbage collector closes them at s
 
 | Image | State |
 | --- | --- |
-| `tufty2350-netnative`, `-netnative-full` and their two test images | **Both closed** by [`format-stops-apps.patch`](../experiment/netnative/patches/format-stops-apps.patch) |
-| `tufty2350-ctf` | **Both open** until after 40C3. `ctfImage` takes the patch out. |
+| `tufty2350-netnative`, `-netnative-full` and their two test images | **Both closed** by [`format-stops-apps.patch`](../experiment/netnative/patches/format-stops-apps.patch) and [`readonly-erase.patch`](../experiment/netnative/patches/readonly-erase.patch) |
+| `tufty2350-ctf` | **Both open** until after 40C3. `ctfImage` takes the patches out. |
 | `tufty2350-v1-candidate` | **Both open.** |
 
 Both formats now do the same: stop both apps, or refuse and erase nothing. Then close what they left open (`Shell.drop_files()`). Then format. The second step is two things:
 
 1. **A garbage collection, and one pass of the dispatcher.** The collection itself closes nothing. It puts up to 32 unreachable files in a queue, and the pass closes all of them. An error in one close is printed, and the others still run.
-2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. **In the emulator the worker's file survived two collections in every run**, because an old word on that stack still pointed to its timer callback. So for a worker this second step is the one that protects the volume. More than 32 files also need a second collection. A late close of such a file now gets an error in place of a write.
+2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. **In the emulator the worker's file survived two collections in every run**, because an old word on that stack still pointed to its timer callback. So for a worker this second step is the one that protects the volume. More than 32 files also need a second collection. A late close of such a file now gets an error in place of a write or an erase. The same holds for an app's own `machine.Timer` that still writes to its old file.
 
-**What is left:** the read-only state stops writes, not erases. FatFs never erases by itself. littlefs does, so a late close on the old settings volume could still erase a sector of the new one. That needs the interrupted format of the table, a file with unsaved data on `/`, and a file that survives the collection. Nobody has seen it.
+MicroPython's read-only state stops writes only, and littlefs erases through another call. On the unix port that lost data: the settings format was interrupted after its mount, 14 small files were saved on `/`, and a file with unsaved data stayed open. After the second format, a new file was saved. The late close then failed with an error, but only after it had erased one sector, and the new file was gone. `readonly-erase.patch` makes a read-only volume refuse an erase as well. Only littlefs asks a block device to erase. FAT never does, and `mkfs()` and a mount make a new volume object, which can write. An ordinary read-only littlefs mount refused every write before, but could still lose a sector to an erase, and no longer does.
+
+**What is left:** Ctrl-C at the console between the read-only step and the unmount ends the format before it erases anything. The old volume then stays mounted and read-only until a reset, and its state still says "mounted".
+
+### Open finding: deleting a package whose file is still open
+
+**Open in every image, 26 December 2026.** Found by reading the source, not tried. It is a known limit of the release candidate, to be fixed after it.
+
+1. An app or worker opens a file in its own package folder on `/system` and writes data that it does not save.
+2. The wearer deletes that package in **Files**. The shell stops the app and removes the folder (`delete_package()` in `zeniba_files.py`). It does not close the file. FatFs keeps no list of open files, so nothing refuses the delete.
+3. Something else saves a new file, which can get the same clusters and the same place in a directory.
+4. The old file closes late, by a garbage collection or a soft reset. It writes its data and its directory entry to the old places.
+
+The new file can then have a wrong length or another file's data, as after the format above. The volume stays in use here, so it cannot become read-only, and a collection alone does not find a worker's file. Until it is fixed: reset the badge after such a delete, with RESET and not with a soft reset, before anything new is saved.
 
 ## Checks
 

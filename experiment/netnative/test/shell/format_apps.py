@@ -14,6 +14,13 @@
 # The app volume is mounted when it is formatted, so there any worker can have
 # a file open.
 #
+# This port closes files inside the collection, so nothing here needs the
+# self.pump(0) of drop_files(), which closes them on the badge, and no case
+# fails without it.
+#
+# It needs a port with patches/readonly-erase.patch. On one without it
+# case_kept_file() must fail, which netnative-shell-workflow checks.
+#
 # Prints "format_apps: ok".
 import gc
 
@@ -21,6 +28,7 @@ from shellkit import (A, B, BASE, FG, HOME, WIFI, WK, check, h, last_shell_text,
                       to_recovery, volume, z)
 
 ITEM = "Format settings volume"
+PADS = 14
 WRITER = b"""import _zeniba as z
 PATH = "/note"
 OUT = [None, 0]
@@ -86,10 +94,14 @@ def interrupted():
     return sh
 
 
-def with_writer():
+def with_writer(pads=0):
     """interrupted(), then the clock held by HOME and a worker that has a file
-    with unsaved data open on "/"."""
+    with unsaved data open on "/". pads: files written there before, which fill
+    the root directory's block until the next save has to erase the other one."""
     sh = interrupted()
+    for _ in range(pads):
+        with open("/pad", "w") as f:
+            f.write("abc")
     check(sh.launch(package(sh, "writer"), "worker"), "the worker starts")
     check(sh.launch(package(sh, "clock"), "foreground"), "the clock starts")
     run(sh, 2000)
@@ -177,7 +189,7 @@ def late_write(f, region, name):
         f.close()
     except OSError:
         pass
-    check(h.digest(region) == before, "%s: a file that outlived the format writes nothing" % name)
+    check(h.digest(region) == before, "%s: a file that outlived the format changes nothing" % name)
 
 
 def case_kept_file():
@@ -187,6 +199,26 @@ def case_kept_file():
     erase(sh)
     check(sh.reason == "Boot apps and preferences erased. Apps kept.", "formatted: %r" % sh.reason)
     late_write(kept, h.PRIVATE, "settings volume")
+    h.down()
+
+
+def case_kept_file_erase():
+    h.case("settings format: the late close would erase a block of the new volume")
+    sh = with_writer(PADS)
+    kept = z.modules(WK)["w"].OUT[0]
+    erase(sh)
+    check(sh.reason == "Boot apps and preferences erased. Apps kept.", "formatted: %r" % sh.reason)
+    with open("/boot", "w") as f:
+        f.write("clock")
+    late_write(kept, h.PRIVATE, "settings volume")
+    h.down()
+    b = h.boot()
+    try:
+        left = h.read("/boot")
+    except OSError as e:
+        left = e
+    check(b.private[0] == b.zs.MOUNTED and left == b"clock",
+          "after a reset the new volume still has its file (%r, %r)" % (b.private, left))
     h.down()
 
 
@@ -270,6 +302,7 @@ def case_refused(slot, name):
 
 case_open_file()
 case_kept_file()
+case_kept_file_erase()
 case_app_volume()
 case_app_volume_kept_file()
 case_refused(WK, "worker")

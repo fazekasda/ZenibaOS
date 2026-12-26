@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The mutants of format_apps.py, for experiment/launcher/test/run.py. The
-first and the fourth are the shell without format-stops-apps.patch."""
+first and the fourth are the shell without format-stops-apps.patch. The check
+itself has a seventh, MicroPython without readonly-erase.patch."""
 STOP = "        elif not self.stop_apps():\n            self.note(\"format_refused\")\n"
 DROP = "        self.drop_files(zv.PUBLIC_ROOT if"
 COLLECT = "        gc.collect()\n        self.pump(0)\n"
@@ -15,7 +16,7 @@ MUTANTS = (
      "the settings format is refused"),
     ("settings format with a stopped app's file still open",
      [(DROP, "        if self.confirm == \"format_public\":\n    " + DROP)],
-     "settings volume: a file that outlived the format writes nothing"),
+     "settings volume: a file that outlived the format changes nothing"),
     ("app volume format with a stopped app's file still open",
      [(DROP, "        if self.confirm != \"format_public\":\n    " + DROP)],
      "app volume: no file of a stopped app closes after the format"),
@@ -24,5 +25,5 @@ MUTANTS = (
      "no file of a stopped app closes after the format"),
     ("a format that leaves the old volume its write method",
      [(READONLY, "                pass")],
-     "app volume: a file that outlived the format writes nothing"),
+     "app volume: a file that outlived the format changes nothing"),
 )
