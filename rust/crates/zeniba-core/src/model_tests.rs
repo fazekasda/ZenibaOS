@@ -348,7 +348,8 @@ fn random_requests_agree_with_the_model() {
 fn run_requests(seed: u64) {
     let mut random = Random(seed);
     let mut generations = Generations::new();
-    let mut requests = Requests::new();
+    let mut values = [[0xee; MESSAGE]; PROCESSES * OPEN_REQUESTS];
+    let mut requests = Requests::new(&mut values);
     let mut model = RequestModel::default();
     let mut processes = Vec::new();
     let mut tokens = Vec::new();

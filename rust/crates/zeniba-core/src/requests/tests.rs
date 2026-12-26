@@ -12,17 +12,22 @@ const WK: Slot = Slot::Background0;
 /// The ending of a request, with the first byte of a reply.
 type Ending = Option<Result<(u8, usize), Error>>;
 
-struct Bench {
+/// Lent memory may hold anything.
+fn lent() -> RequestValues {
+    [[0xee; MESSAGE]; RECORDS]
+}
+
+struct Bench<'m> {
     generations: Generations,
-    requests: Requests,
+    requests: Requests<'m>,
     now: Time,
 }
 
-impl Bench {
-    fn new() -> Self {
+impl<'m> Bench<'m> {
+    fn new(values: &'m mut RequestValues) -> Self {
         Self {
             generations: Generations::new(),
-            requests: Requests::new(),
+            requests: Requests::new(values),
             now: Time(1000),
         }
     }
@@ -75,8 +80,8 @@ impl Bench {
 }
 
 /// A client and a server that holds the name `weather`.
-fn pair() -> (Bench, ProcessId, ProcessId, Token) {
-    let mut bench = Bench::new();
+fn pair(values: &mut RequestValues) -> (Bench<'_>, ProcessId, ProcessId, Token) {
+    let mut bench = Bench::new(values);
     let client = bench.launch(FG);
     let server = bench.launch(WK);
     let token = bench.requests.register(server, "weather").unwrap();
@@ -103,7 +108,8 @@ fn names() {
 
 #[test]
 fn registrations() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let requests = &mut bench.requests;
     assert_eq!(requests.lookup("weather"), Some(token));
     assert_eq!(requests.lookup("clock"), None);
@@ -131,7 +137,8 @@ fn registrations() {
 
 #[test]
 fn a_round_trip_with_replies_in_reverse_order() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let first = bench.send(client, token, 0x11, 3, 1000).unwrap();
     let second = bench.send(client, token, 0x22, MESSAGE, 1000).unwrap();
     assert_ne!(first, second);
@@ -153,7 +160,8 @@ fn a_round_trip_with_replies_in_reverse_order() {
 
 #[test]
 fn refused_arguments_hold_nothing() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let long = [0; MESSAGE + 1];
     let requests = &mut bench.requests;
     let target = Target::Token(token);
@@ -173,7 +181,8 @@ fn refused_arguments_hold_nothing() {
 
 #[test]
 fn full_queue_and_the_limit_of_each_client() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     // Two from each, and the next one is refused BUSY, not LIMIT.
     for from in [client, client, server, server] {
         bench.send(from, token, 1, 1, 1000).unwrap();
@@ -190,22 +199,57 @@ fn full_queue_and_the_limit_of_each_client() {
 
 #[test]
 fn every_process_has_its_own_records() {
-    let mut bench = Bench::new();
+    let mut values = lent();
+    let mut bench = Bench::new(&mut values);
     let processes: [ProcessId; PROCESSES] = Slot::ALL.map(|slot| bench.launch(slot));
     let tokens = ["a", "b", "c", "d"].into_iter().zip(processes);
     let tokens: std::vec::Vec<Token> = tokens
         .map(|(name, process)| bench.requests.register(process, name).unwrap())
         .collect();
-    for (client, token) in processes.into_iter().zip(tokens) {
+    // Every record gets bytes of its own.
+    let mut value = 0;
+    for (client, token) in processes.into_iter().zip(&tokens) {
         for _ in 0..OPEN_REQUESTS {
-            bench.send(client, token, 1, MESSAGE, 1000).unwrap();
+            value += 1;
+            bench.send(client, *token, value, MESSAGE, 1000).unwrap();
+        }
+    }
+    let mut value = 0;
+    for server in processes {
+        for _ in 0..OPEN_REQUESTS {
+            value += 1;
+            let mut into = [0; MESSAGE];
+            let taken = bench.requests.take(server, bench.now, &mut into);
+            assert!(taken.unwrap().is_some());
+            assert_eq!(into, [value; MESSAGE]);
         }
     }
 }
 
+/// A reply or a new request that is shorter than what lay in the place gives
+/// no more than itself.
+#[test]
+fn a_shorter_message_shows_nothing_of_the_one_before() {
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
+    let id = bench.send(client, token, 1, MESSAGE, 1000).unwrap();
+    assert!(bench.take(server).is_some());
+    assert!(bench.reply(server, id, 2, 1).is_ok());
+    let mut into = [0; MESSAGE];
+    let ending = bench.requests.take_reply(client, id, &mut into);
+    assert_eq!(ending, Ok(Some(Ok(1))));
+    assert_eq!(&into[..2], &[2, 0]);
+    bench.send(client, token, 3, 1, 1000).unwrap();
+    let mut into = [0; MESSAGE];
+    let taken = bench.requests.take(server, bench.now, &mut into);
+    assert!(matches!(taken, Ok(Some((_, 1)))));
+    assert_eq!(&into[..2], &[3, 0]);
+}
+
 #[test]
 fn timeouts_while_queued_and_while_serving() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let serving = bench.send(client, token, 1, 1, 50).unwrap();
     assert!(bench.take(server).is_some());
     let queued = bench.send(client, token, 2, 1, 50).unwrap();
@@ -224,7 +268,8 @@ fn timeouts_while_queued_and_while_serving() {
 /// The deadline holds for a take and a reply that come before `expire`.
 #[test]
 fn deadlines_without_expire() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let early = bench.send(client, token, 1, 1, 50).unwrap();
     bench.now.0 += 49;
     assert_eq!(bench.take(server), Some((early, 1, 1)));
@@ -252,7 +297,8 @@ fn deadlines_without_expire() {
 
 #[test]
 fn a_stopped_server_and_a_new_one_under_its_name() {
-    let (mut bench, client, old, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, old, token) = pair(&mut values);
     let serving = bench.send(client, token, 1, 1, 5000).unwrap();
     assert!(bench.take(old).is_some());
     let queued = bench.send(client, token, 2, 1, 5000).unwrap();
@@ -276,7 +322,8 @@ fn a_stopped_server_and_a_new_one_under_its_name() {
 
 #[test]
 fn a_stopped_client() {
-    let (mut bench, old, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, old, server, token) = pair(&mut values);
     let taken = bench.send(old, token, 1, 1, 5000).unwrap();
     assert!(bench.take(server).is_some());
     let queued = bench.send(old, token, 2, 1, 5000).unwrap();
@@ -295,7 +342,8 @@ fn a_stopped_client() {
 /// A client that takes nothing keeps its endings and no more than its records.
 #[test]
 fn a_client_that_does_not_run() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let ids: [RequestId; OPEN_REQUESTS] =
         [1, 2, 3, 4].map(|value| bench.send(client, token, value, 1, 100).unwrap());
     for id in &ids[..3] {
@@ -313,7 +361,8 @@ fn a_client_that_does_not_run() {
 
 #[test]
 fn cancel_and_unregister() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let taken = bench.send(client, token, 1, 1, 5000).unwrap();
     let queued = bench.send(client, token, 2, 1, 5000).unwrap();
     assert_eq!(bench.take(server), Some((taken, 1, 1)));
@@ -330,7 +379,8 @@ fn cancel_and_unregister() {
 
 #[test]
 fn only_the_server_replies() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let id = bench.send(client, token, 1, 1, 5000).unwrap();
     // Not before it was taken, and never anyone else.
     assert_eq!(bench.reply(server, id, 2, 1), Err(Error::Stale));
@@ -341,7 +391,8 @@ fn only_the_server_replies() {
 
 #[test]
 fn a_server_cannot_end_the_request_of_its_client() {
-    let (mut bench, client, server, token) = pair();
+    let mut values = lent();
+    let (mut bench, client, server, token) = pair(&mut values);
     let id = bench.send(client, token, 1, 1, 5000).unwrap();
     assert_eq!(bench.take(server), Some((id, 1, 1)));
     let mut into = [0; MESSAGE];
