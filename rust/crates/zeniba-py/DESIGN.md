@@ -14,7 +14,7 @@ A `Value` is one `u32` on every target, also on a 64-bit computer.
 | --- | --- |
 | `...1` | Small integer, 31 bits, signed |
 | `..00` | Reference: word offset of a block in the arena, shifted left by 2. Offset 0 is never a block, so the word 0 is `NULL`: an unset local, an empty slot |
-| `..10` | Immediate: 3 more bits for the class, then a 27-bit index. The classes are constants (`None`, `False`, `True`, `Ellipsis`, `NotImplemented`, the empty tuple), static names, and static objects such as built-in types, functions and modules |
+| `..10` | Immediate: 3 more bits for the class, then a 27-bit index. The classes are constants (`None`, `False`, `True`, `Ellipsis`, `NotImplemented`, the empty tuple), static names, and static objects such as built-in types and functions, and modules with their functions |
 
 `NULL` never reaches Python code. Floats are 32-bit and live in a block. Identity (`is`) is equality of the word, except where MicroPython's rules say otherwise.
 
@@ -274,6 +274,17 @@ Vm::print_exception(fuel)
 
 `run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
 
+## Modules
+
+A built-in module is a `static` table (`module::Module`) of static names and members: an immediate value, a float, a text, `bytes`, a function (`object::Builtin`, without keywords so far) or a submodule. The VM has a list of its own modules, and the owner adds its list with `Vm::with_modules` before the program starts.
+
+- **Immediates.** A module object and a function of a module are values of a class of their own, so they cost no memory and are told apart from the static objects above by their class bits. The index holds the number of the module in the two lists (15 bits) and the member (12 bits, 0 for the module itself). A module therefore has at most 4094 members.
+- **Made when read.** A float, a `str` that is no static name and `bytes` are made at each read, so `math.pi is math.pi` is `False`. MicroPython keeps one object in its table.
+- **Names.** All names of modules and members are in the one list of static names. A table takes them with the `const fn` `names::required`, which does not compile for a name that is missing. `module::Module::new` does not compile for a table that is out of order or has a name twice; `module::ordered` puts it in order. A member is found by binary search, a module by a look through the short lists.
+- **Attributes.** `__name__` is there for every module. A store or a delete raises `AttributeError`, as for a built-in module of MicroPython. `__dict__` is missing.
+- **`import`.** A dotted name goes through the submodules of the first module, as `MICROPY_MODULE_BUILTIN_SUBPACKAGES` does. A name in a built-in module that has no such submodule is `ImportError`. A module that is not in the lists, and a relative import, raise `NotImplementedError` for RS32, from one function, `module::not_built_in`. `from a import *` stores all names without a leading `_` in one step, because a table is short and firmware.
+- **`sys.modules`** and the contents of the modules are RS17.
+
 ## Integers
 
 A small integer is in the value itself. A larger one is a block of kind `BigInt`: the magnitude in 32-bit digits, the lowest first and the highest not 0, and one flag for the sign. A number that fits 31 bits is never a block, so each number has one form. `int` has the operations on both forms. Its module documentation says which are simple and which are stepped.
@@ -465,7 +476,7 @@ The `KeyboardInterrupt` is made at the start with room for 8 traceback entries, 
 
 ## Built-in types and functions
 
-They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Modules of other crates come in as one more table when the VM is made, and only the exception types have a base type so far.
+They are `static` tables: a type (`object::Type`) has its name, a table of methods, and optional functions for operators (`bool` and `len` are unary operators), item access, iteration, attributes, printing, hashing and construction. A static object is an immediate value with an index into `object::OBJECTS`, so it needs no memory and no collection. Only the exception types have a base type so far.
 
 `ops.rs` is the one place that decides what an operation on a type does. It finds the type of the operand and calls the type's function, which answers with a value, "call me again" or "not mine". An operation that a later task adds to a type answers `Error::NotImplemented` and not a `TypeError`, so that nobody takes it for Python's behaviour. A function that will have to call Python (classes, RS13) gets a fault of its own, which the loop handles like `NoSpace`: it makes the call and runs the instruction again with the outcome. So the signatures stay.
 

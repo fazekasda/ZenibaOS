@@ -1,0 +1,376 @@
+//! Modules that are built in: static tables of names and values, and `import`
+//! of them.
+//!
+//! A module object, or a function of a module, is an immediate of its own class
+//! ([`Class::Module`]), so it needs no memory. Its index holds the number of
+//! the module in the VM's list and the member. Every other member is made from
+//! the table when it is read.
+
+// `import`, the attributes and `repr` follow MicroPython.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/builtinimport.c, MIT.
+// Copyright (c) 2013-2019 Damien P. George
+// Copyright (c) 2014 Paul Sokolovsky
+// Copyright (c) 2021 Jim Mussared
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/runtime.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2018 Paul Sokolovsky
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objmodule.c, MIT.
+// Copyright (c) 2013-2019 Damien P. George
+// Copyright (c) 2014-2015 Paul Sokolovsky
+
+use crate::heap::Kind;
+use crate::names::{self, find_static, static_text};
+use crate::object::{self, Builtin, Type};
+use crate::ops::types::EMPTY_SLOTS;
+use crate::string::{alloc_text, str_bytes};
+use crate::{Class, Context, Error, Fault, Later, Value, float};
+
+/// Bits of an index that give the member: 0 is the module, `n` is member `n-1`.
+const MEMBER_BITS: u32 = 12;
+const MEMBER_MASK: u32 = (1 << MEMBER_BITS) - 1;
+/// A name has at most this many bytes, which the loader checks.
+const MAX_NAME: usize = 255;
+
+/// What a name of a module holds.
+#[derive(Clone, Copy)]
+pub enum Member {
+    /// An immediate: `None`, a `bool`, a small integer, a static name (a short
+    /// `str`) or a static object such as a built-in type.
+    Value(Value),
+    /// A float, which is made each time it is read.
+    Float(f32),
+    /// A `str` that is no static name, made each time it is read.
+    Str(&'static str),
+    /// Made each time it is read.
+    Bytes(&'static [u8]),
+    /// A function without keywords. It is short and needs no Python.
+    Function(&'static Builtin),
+    /// A submodule, which has to be in the list of the VM too, under its full
+    /// name.
+    Module(&'static Module),
+}
+
+/// A built-in module. [`Module::new`] checks the table, so a table that
+/// compiles is one that the look-up can search.
+pub struct Module {
+    name: Value,
+    members: &'static [(Value, Member)],
+}
+
+impl Module {
+    /// `members` in the order that [`ordered`] gives. Meant for a `static`,
+    /// where a broken rule does not compile.
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::panic,
+        reason = "evaluated by the compiler for a static table, which rejects both"
+    )]
+    pub const fn new(name: Value, members: &'static [(Value, Member)]) -> Self {
+        assert!(
+            matches!(name.class(), Class::Name(_)),
+            "a module has a name"
+        );
+        assert!(members.len() < MEMBER_MASK as usize, "too many members");
+        let mut at = 0;
+        while at < members.len() {
+            let (key, member) = members[at];
+            assert!(matches!(key.class(), Class::Name(_)), "a key is a name");
+            assert!(
+                at == 0 || members[at - 1].0.bits() < key.bits(),
+                "the members are not ordered, or a name is there twice"
+            );
+            if let Member::Value(value) = member {
+                assert!(
+                    !value.is_reference() && !value.is_null(),
+                    "a value of a table is an immediate"
+                );
+            }
+            at += 1;
+        }
+        Self { name, members }
+    }
+
+    /// The static name of the module.
+    pub const fn name(&self) -> Value {
+        self.name
+    }
+
+    fn find(&self, name: Value) -> Option<(usize, Member)> {
+        let at = self
+            .members
+            .binary_search_by_key(&name.bits(), |entry| entry.0.bits())
+            .ok()?;
+        Some((at, self.members.get(at)?.1))
+    }
+}
+
+/// The members in the order that [`Module::new`] wants.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "evaluated by the compiler, which rejects an index out of range"
+)]
+pub const fn ordered<const N: usize>(mut members: [(Value, Member); N]) -> [(Value, Member); N] {
+    let mut n = 1;
+    while n < N {
+        let mut at = n;
+        while at > 0 && members[at].0.bits() < members[at - 1].0.bits() {
+            let moved = members[at];
+            members[at] = members[at - 1];
+            members[at - 1] = moved;
+            at -= 1;
+        }
+        n += 1;
+    }
+    members
+}
+
+/// The modules that the VM itself has. `sys` and the like come here.
+const OWN: &[&Module] = &[];
+
+/// The list of the modules of one VM: its own and then the ones of its owner.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Modules {
+    pub(crate) given: &'static [&'static Module],
+}
+
+impl Modules {
+    fn get(self, number: usize) -> Option<&'static Module> {
+        let module = match OWN.get(number) {
+            Some(module) => module,
+            None => self.given.get(number.checked_sub(OWN.len())?)?,
+        };
+        Some(*module)
+    }
+
+    fn all(self) -> impl Iterator<Item = &'static Module> {
+        OWN.iter().chain(self.given).copied()
+    }
+
+    /// The module with this name and its number. The lists are short and fixed.
+    fn find(self, name: Value) -> Option<(usize, &'static Module)> {
+        self.all().enumerate().find(|(_, m)| m.name == name)
+    }
+
+    fn number_of(self, module: &Module) -> Option<usize> {
+        self.all().position(|m| core::ptr::eq(m, module))
+    }
+}
+
+/// The value of member `slot` of module `number`, where slot 0 is the module.
+fn immediate(number: usize, slot: usize) -> Result<Value, Fault> {
+    let number = u32::try_from(number).map_err(|_| Fault::Corrupt)?;
+    let slot = u32::try_from(slot).map_err(|_| Fault::Corrupt)?;
+    if number > Value::INDEX_MAX >> MEMBER_BITS || slot > MEMBER_MASK {
+        return Err(Fault::Corrupt);
+    }
+    Value::module(number << MEMBER_BITS | slot).ok_or(Fault::Corrupt)
+}
+
+/// The number of the module and the slot of an immediate.
+fn parts(value: Value) -> Option<(usize, usize)> {
+    match value.class() {
+        Class::Module(index) => Some((
+            (index >> MEMBER_BITS) as usize,
+            (index & MEMBER_MASK) as usize,
+        )),
+        _ => None,
+    }
+}
+
+/// Whether a value is a module object.
+pub(crate) fn is_module(value: Value) -> bool {
+    matches!(parts(value), Some((_, 0)))
+}
+
+fn module_of(modules: Modules, value: Value) -> Option<(usize, &'static Module)> {
+    match parts(value)? {
+        (number, 0) => Some((number, modules.get(number)?)),
+        _ => None,
+    }
+}
+
+/// The function that a value of a member stands for.
+pub(crate) fn function(modules: Modules, value: Value) -> Option<&'static Builtin> {
+    let (number, slot) = parts(value)?;
+    match modules.get(number)?.members.get(slot.checked_sub(1)?)?.1 {
+        Member::Function(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// The value of a member, which is made now if the table cannot hold it.
+fn value_of(
+    cx: &mut Context<'_, '_>,
+    number: usize,
+    at: usize,
+    member: Member,
+) -> Result<Value, Fault> {
+    match member {
+        Member::Value(value) => Ok(value),
+        Member::Float(x) => float::new(cx.heap, x),
+        Member::Str(text) => match find_static(text.as_bytes()) {
+            Some(name) => Ok(name),
+            None => {
+                cx.charge(text.len() / 4);
+                alloc_text(cx.heap, Kind::Str, text.as_bytes())
+            }
+        },
+        Member::Bytes(bytes) => {
+            cx.charge(bytes.len() / 4);
+            alloc_text(cx.heap, Kind::Bytes, bytes)
+        }
+        Member::Function(_) => immediate(number, at + 1),
+        Member::Module(module) => {
+            let number = cx.modules.number_of(module).ok_or(Fault::Corrupt)?;
+            immediate(number, 0)
+        }
+    }
+}
+
+/// The attribute `name` of a module, `None` if there is none or the value is no
+/// module. `__name__` is there for every module.
+pub(crate) fn member(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let Some((number, module)) = module_of(cx.modules, value) else {
+        return Ok(None);
+    };
+    if name == names::__NAME__ {
+        return Ok(Some(module.name));
+    }
+    match module.find(name) {
+        Some((at, member)) => value_of(cx, number, at, member).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The `n`-th name that `from module import *` stores, and its value. `None`
+/// behind the last one. Names that start with `_` are not public.
+pub(crate) fn public(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    n: usize,
+) -> Result<Option<(Value, Value)>, Fault> {
+    let Some((number, module)) = module_of(cx.modules, value) else {
+        return Err(cx.raise(Error::WrongArgumentType));
+    };
+    let mut seen = 0;
+    for (at, &(name, member)) in module.members.iter().enumerate() {
+        let Class::Name(id) = name.class() else {
+            return Err(Fault::Corrupt);
+        };
+        if static_text(id).ok_or(Fault::Corrupt)?.starts_with(b"_") {
+            continue;
+        }
+        if seen == n {
+            return Ok(Some((name, value_of(cx, number, at, member)?)));
+        }
+        seen += 1;
+    }
+    Ok(None)
+}
+
+/// The one place for a module that is not built in. RS32 looks for files,
+/// folders and packages here.
+pub(crate) fn not_built_in<T>(cx: &mut Context<'_, '_>) -> Result<T, Fault> {
+    Err(cx.raise(Error::NotImplemented(Later::Rs32)))
+}
+
+/// `import name`: the module, or with `leaf` unset the first package of a
+/// dotted name, as `mp_builtin___import___default`.
+pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Result<Value, Fault> {
+    let mut buffer = [0; MAX_NAME];
+    let text = str_bytes(cx.heap, name)?;
+    let len = text.len();
+    buffer
+        .get_mut(..len)
+        .ok_or(Fault::Corrupt)?
+        .copy_from_slice(text);
+    let text = buffer.get(..len).ok_or(Fault::Corrupt)?;
+    cx.charge(len / 4);
+
+    let mut parts = text.split(|&byte| byte == b'.');
+    let first = parts.next().ok_or(Fault::Corrupt)?;
+    let found = find_static(first).and_then(|name| cx.modules.find(name));
+    let Some((top, mut module)) = found else {
+        return not_built_in(cx);
+    };
+    let mut number = top;
+    // The bytes of the name that have been found.
+    let mut end = first.len();
+    for part in parts {
+        end += 1 + part.len();
+        let inner = find_static(part).and_then(|name| module.find(name));
+        match inner {
+            Some((_, Member::Module(inner))) => {
+                module = inner;
+                number = cx.modules.number_of(inner).ok_or(Fault::Corrupt)?;
+            }
+            // A built-in module is no package, so no file can be in it.
+            _ => {
+                let missing = match end == len {
+                    true => name,
+                    false => {
+                        let prefix = text.get(..end).ok_or(Fault::Corrupt)?;
+                        let interned = cx.names.intern(cx.heap, prefix)?;
+                        interned.map_err(|_| Fault::Corrupt)?
+                    }
+                };
+                return Err(cx.raise(Error::NoModule(missing)));
+            }
+        }
+    }
+    immediate(if leaf { number } else { top }, 0)
+}
+
+/// The type of a module object.
+pub(crate) static MODULE: Type = Type {
+    name: names::MODULE,
+    object: object::MODULE_TYPE,
+    attribute: Some(member),
+    print: Some(print),
+    ..EMPTY_SLOTS
+};
+
+/// The type of a function of a module: that of any function, without the
+/// attributes of a function of Python.
+pub(crate) static MODULE_FUNCTION: Type = Type {
+    name: names::FUNCTION,
+    object: object::FUNCTION_TYPE,
+    ..EMPTY_SLOTS
+};
+
+/// The parts of `<module 'name'>`.
+fn shown(cx: &Context<'_, '_>, value: Value) -> Result<[&'static [u8]; 3], Fault> {
+    let (_, module) = module_of(cx.modules, value).ok_or(Fault::Corrupt)?;
+    let Class::Name(id) = module.name.class() else {
+        return Err(Fault::Corrupt);
+    };
+    let name = static_text(id).ok_or(Fault::Corrupt)?;
+    Ok([b"<module '", name, b"'>"])
+}
+
+fn print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    for part in shown(cx, value)? {
+        cx.host.write(part);
+    }
+    Ok(())
+}
+
+/// `repr(module)` as a new `str`.
+pub(crate) fn repr(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    let parts = shown(cx, value)?;
+    let len = parts.iter().map(|part| part.len()).sum();
+    let text = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
+    let mut target = cx.heap.bytes_mut(text)?;
+    for part in parts {
+        let (now, rest) = target
+            .split_at_mut_checked(part.len())
+            .ok_or(Fault::Corrupt)?;
+        now.copy_from_slice(part);
+        target = rest;
+    }
+    Ok(text)
+}

@@ -39,6 +39,7 @@ fn with(check: impl FnOnce(&mut Context<'_, '_>, Value, Value)) {
         names: &mut names,
         host: &mut host,
         fuel: &mut fuel,
+        modules: Default::default(),
         error: &mut error,
     };
     check(&mut cx, x, twin);

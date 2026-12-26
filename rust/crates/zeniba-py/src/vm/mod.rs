@@ -20,6 +20,9 @@ mod generator;
 mod generator_tests;
 #[cfg(test)]
 mod handler_tests;
+mod import;
+#[cfg(test)]
+mod import_tests;
 mod names;
 mod native;
 pub(crate) mod number_stepped;
@@ -56,6 +59,7 @@ use crate::code::{self, Code};
 use crate::exception::trace;
 use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
+use crate::module::{Module, Modules};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::new_bytes;
 use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
@@ -118,6 +122,7 @@ pub struct Vm<'m> {
     depth: usize,
     host: &'m mut dyn Host,
     fuel: u32,
+    modules: Modules,
     state: State,
     collection: Collection,
     /// The step that runs next has already caused a collection.
@@ -168,6 +173,7 @@ impl<'m> Vm<'m> {
             depth: 0,
             host,
             fuel: 0,
+            modules: Modules::default(),
             state: State::Idle,
             collection: Collection::Off,
             collected: false,
@@ -184,6 +190,14 @@ impl<'m> Vm<'m> {
             calling: false,
             report: None,
         })
+    }
+
+    /// Adds the modules that `import` finds, to be called before
+    /// [`Vm::start`].
+    #[must_use]
+    pub fn with_modules(mut self, modules: &'static [&'static Module]) -> Self {
+        self.modules = Modules { given: modules };
+        self
     }
 
     /// Takes a program in the `.mpy` format, which [`Vm::run`] then loads and
@@ -394,6 +408,7 @@ impl<'m> Vm<'m> {
             names: &mut self.names,
             host: &mut *self.host,
             fuel: &mut self.fuel,
+            modules: self.modules,
             error: &mut self.error,
         }
     }
