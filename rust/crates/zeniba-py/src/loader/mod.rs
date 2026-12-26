@@ -19,7 +19,7 @@ mod tests;
 
 use crate::code::{self, ModuleContext};
 use crate::heap::{Heap, Kind};
-use crate::int::{self, Begun, Failure, PARSE_SLOTS, Parse};
+use crate::int::{self, Begun, Budget, Failure, PARSE_SLOTS, Parse};
 use crate::names::{Names, find_static, mpy_name};
 use crate::opcode::{self, DecodeError};
 use crate::{Fault, Value, dict};
@@ -518,7 +518,7 @@ fn integer_piece(heap: &mut Heap<'_>, loader: Value, state: Value) -> Result<(),
         *slot = value;
     }
     let mut parse = Parse::load(&slots)?;
-    let mut budget = INTEGER_PIECE;
+    let mut budget = Budget::new(INTEGER_PIECE);
     let done = parse.step(heap, &mut budget).map_err(integer_failure)?;
     // The step changed blocks, so its state is kept at once.
     save_parse(heap, state, &parse)?;

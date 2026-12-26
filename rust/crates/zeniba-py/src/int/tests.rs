@@ -101,10 +101,10 @@ fn run(heap: &mut Heap<'_>, start: Start, budget: usize, keep: &[Value]) -> Outp
         Start::Job(job) => job,
     };
     loop {
-        let done = job.step(heap, &mut { budget }).unwrap();
+        let done = job.step(heap, &mut Budget::new(budget)).unwrap();
         let slots = job.save().unwrap();
         if let Some(output) = done {
-            assert_eq!(job.step(heap, &mut { budget }), Ok(Some(output)));
+            assert_eq!(job.step(heap, &mut Budget::new(budget)), Ok(Some(output)));
             return output;
         }
         let mut roots = slots.to_vec();
@@ -585,7 +585,7 @@ fn run_parse(
         Begun::Job(job) => job,
     };
     loop {
-        let done = job.step(heap, &mut { budget })?;
+        let done = job.step(heap, &mut Budget::new(budget))?;
         let slots = job.save()?;
         if let Some(value) = done {
             return Ok(value);
@@ -602,10 +602,10 @@ fn run_to_str(heap: &mut Heap<'_>, value: Value, style: Style, budget: usize) ->
     let out = match to_str(heap, value, style).unwrap() {
         Begun::Done(out) => out,
         Begun::Job(mut job) => loop {
-            let done = job.step(heap, &mut { budget }).unwrap();
+            let done = job.step(heap, &mut Budget::new(budget)).unwrap();
             let slots = job.save().unwrap();
             if let Some(out) = done {
-                assert_eq!(job.step(heap, &mut { budget }), Ok(Some(out)));
+                assert_eq!(job.step(heap, &mut Budget::new(budget)), Ok(Some(out)));
                 break out;
             }
             let mut roots = slots.to_vec();
@@ -887,9 +887,9 @@ fn writing_goes_on_after_an_allocation_that_fails() {
     let Ok(Begun::Job(mut job)) = to_str(&mut heap, value, Style::DECIMAL) else {
         panic!("no job");
     };
-    let mut budget = 1;
+    let mut budget = Budget::new(1);
     assert_eq!(job.step(&mut heap, &mut budget), Ok(None));
-    assert_eq!(budget, 0);
+    assert!(budget.is_spent());
     let slots = job.save().unwrap();
     // The frame needs memory between two steps and has none.
     fill(&mut heap, 8);
@@ -899,7 +899,10 @@ fn writing_goes_on_after_an_allocation_that_fails() {
     collect(&mut heap, &roots);
     heap.alloc_uninit(16).unwrap();
     let mut job = ToStr::load(&slots).unwrap();
-    let out = job.step(&mut heap, &mut { usize::MAX }).unwrap().unwrap();
+    let out = job
+        .step(&mut heap, &mut Budget::new(usize::MAX))
+        .unwrap()
+        .unwrap();
     let text = String::from_utf8(str_bytes(&heap, out).unwrap().to_vec()).unwrap();
     assert_eq!(
         text,
@@ -916,9 +919,9 @@ fn reading_goes_on_after_an_allocation_that_fails() {
     let Ok(Begun::Job(mut job)) = parse(&mut heap, source, 10) else {
         panic!("no job");
     };
-    let mut budget = 1;
+    let mut budget = Budget::new(1);
     assert!(matches!(job.step(&mut heap, &mut budget), Ok(None)));
-    assert_eq!(budget, 0);
+    assert!(budget.is_spent());
     let slots = job.save().unwrap();
     fill(&mut heap, 8);
     assert_eq!(heap.alloc_uninit(16), Err(Fault::NoSpace));
@@ -927,8 +930,8 @@ fn reading_goes_on_after_an_allocation_that_fails() {
     collect(&mut heap, &roots);
     heap.alloc_uninit(16).unwrap();
     let mut job = Parse::load(&slots).unwrap();
-    let mut budget = usize::MAX;
+    let mut budget = Budget::new(usize::MAX);
     let value = job.step(&mut heap, &mut budget).unwrap().unwrap();
-    assert!(budget < usize::MAX);
+    assert!(budget.used() > 0);
     assert_eq!(run_to_str(&mut heap, value, Style::DECIMAL, 1), digits);
 }
