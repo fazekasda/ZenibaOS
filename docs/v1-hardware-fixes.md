@@ -268,7 +268,7 @@ The emulator repeats a run exactly, so more runs at one delay add nothing. The d
 
 **Cost.** Loading a file now takes its parse tree from the heap in PSRAM. On the 64-bit unix port the smallest heap that compiles a file grew from 141 to 195 KiB for Citizen's `main.py`, from 211 to 294 KiB for `ctf.py` and from 163 to 245 KiB for the CTF worker. These are not badge figures: pointers there are twice as wide. The badge's GC heap is 8 MB. How much slower an app loads on a badge has not been measured.
 
-**Host tests.** The candidate audit requires the empty function and checks that the U01 image still has a body, so the check can fail. The emulator's check `tufty2350-sim-smoke-v1-candidate` boots [both slots with a PSRAM delay of 20](../tools/sim/README.md#both-slots-on-v1); the candidate `e14e78a3…` fails it.
+**Host tests.** The candidate audit requires the empty function and checks that the U01 image still has a body, so the check can fail. The emulator's check `tufty2350-sim-smoke-netnative` boots [both slots with a PSRAM delay of 20](../tools/sim/README.md#both-slots-on-the-native-image) on the native image, which inherits the patch. Until 25 December 2026 the check of the V1 candidate did that; the candidate `e14e78a3…` fails it.
 
 **Hardware re-check.** On a badge with the [current build](v1-qualification.md#current-build): with Citizen and the CTF app on the drive and both in the boot slots, five cold boots each show the name card with no freeze and no failed app. Then the runs that the new digest has not had: [V1 bench procedure](v1-bench.md#what-to-repeat-for-hf16).
 

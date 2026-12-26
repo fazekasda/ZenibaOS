@@ -25,10 +25,57 @@ let
   };
   apps = pkgs.linkFarm "sim-smoke-apps" { clock = ../../apps/clock; };
 
+  # The patches that the native image puts on the shell's frozen modules, as the
+  # commands of its own build, on the copies in $src. A changed patch file is in
+  # the drawn screens too.
+  #
+  # Anything else that the native image adds to V1's build could change the
+  # image's shell and not the drawn one, and no pattern finds every way to do
+  # that. So the evaluation stops when what it adds is not what a person last
+  # looked at: the end of postUnpack and every other attribute that differs.
+  # The hashes in store paths do not count.
+  nativeBuildDigest = "ed708c7dd17b23eac074219eae5ba3f7583d664650a1bebb730fc64601fb670b";
+  patchNativeShell =
+    let
+      native = images.netnative.drvAttrs;
+      v1 = images.v1-candidate.drvAttrs;
+      added =
+        assert lib.hasPrefix v1.postUnpack native.postUnpack;
+        lib.removePrefix v1.postUnpack native.postUnpack;
+      differs = lib.filterAttrs (name: value: (v1.${name} or null) != value) (
+        lib.mapAttrs (_: _: null) v1 // native // { postUnpack = added; }
+      );
+      withoutHashes =
+        text: lib.concatStrings (lib.filter lib.isString (builtins.split "/nix/store/[0-9a-z]{32}-" text));
+      digest = builtins.hashString "sha256" (
+        withoutHashes (builtins.unsafeDiscardStringContext (builtins.toJSON differs))
+      );
+      isPatch = line: lib.hasPrefix "patch " line && lib.hasInfix " tufty2350/modules/zeniba/" line;
+      patches = lib.filter isPatch (lib.splitString "\n" added);
+    in
+    assert lib.assertMsg (digest == nativeBuildDigest) ''
+      tools/sim/smoke.nix: what the native image adds to V1's build has changed (${lib.concatStringsSep ", " (lib.attrNames differs)}).
+      Look at the change in experiment/netnative/default.nix. The drawn screens have only the lines that begin with
+      `patch` and name a file in tufty2350/modules/zeniba/. If the change does anything else to the shell's modules, do
+      the same in stageNative. Then set nativeBuildDigest to ${digest}'';
+    lib.concatMapStringsSep "\n" (builtins.replaceStrings [ "tufty2350/modules/zeniba/" ] [ "$src/" ]) patches;
+  # After candidate.stage: the modules that the native image freezes. Its
+  # network service, C code on the badge, has a stand-in.
+  stageNative = ''
+    ${patchNativeShell}
+    rm "$src/zeniba_netapi.py"
+    cp ${./native_netsvc.py} "$src/zeniba_netsvc.py"
+    cat ${../../experiment/netnative/test/shell/k16_fake.py} >> "$fakes/_zeniba.py"
+    # The fixtures import the frozen modules by name.
+    sed -i 's/"zeniba_netapi"/"zeniba_netsvc"/' experiment/candidate/test/screens.py
+    grep -q '"zeniba_netsvc"' experiment/candidate/test/screens.py
+  '';
+
   # The expected screens: our shell's draw calls, replayed through the badge's
-  # font and panel conversion.
-  shellScreens =
-    name: script: apps:
+  # font and panel conversion. stage: more to do to the shell of the V1
+  # candidate before it draws.
+  drawScreens =
+    stage: name: script: apps:
     pkgs.stdenv.mkDerivation {
       inherit name;
       src = candidate.hostSource;
@@ -39,7 +86,8 @@ let
         ${candidate.stage}
         $CC -std=c11 -Wall -Wextra -Werror -I${board}/include ${../../experiment/candidate/preview/replay.c} \
           ${board}/src/clockface.c ${board}/src/frame.c ${board}/src/time.c -o replay
-        cp ${script} experiment/candidate/test/screens.py
+        cp --no-preserve=mode ${script} experiment/candidate/test/screens.py
+        ${stage}
         (cd experiment/candidate/test
           MICROPYPATH=.frozen:$PWD/../../launcher/test ${port}/bin/micropython \
             -X heapsize=96M screens.py "$src" "$fakes" "$PWD/../../volumes/test" ${apps}) > log 2>&1 \
@@ -54,7 +102,10 @@ let
         cp ppm/*.ppm "$out/"
       '';
     };
+  shellScreens = drawScreens "";
+  nativeShellScreens = drawScreens stageNative;
   screens = shellScreens "sim-smoke-screens" ./smoke_screens.py apps;
+  nativeScreens = nativeShellScreens "sim-smoke-native-screens" ./smoke_screens.py apps;
 
   # Task E13b. The walks of workflow.py, drawn by the same shell.
   workflowApps = pkgs.linkFarm "sim-workflow-apps" {
@@ -62,7 +113,7 @@ let
     minutely = ../../apps/minutely;
   };
   workflowScreens =
-    shellScreens "sim-workflow-screens"
+    nativeShellScreens "sim-workflow-screens"
       (pkgs.concatText "workflow-screens.py" [
         ./workflow_walks.py
         ./workflow_screens.py
@@ -169,6 +220,9 @@ let
     '';
   };
 
+  # The native shell with the same two apps, for its Processes page.
+  pairScreens = nativeShellScreens "sim-smoke-pair-screens" ./smoke_pair_screens.py "${ctfDrive}/apps";
+
   # Only what the runner imports, where mkflash.py expects it.
   runner = lib.fileset.toSource {
     root = ../..;
@@ -198,18 +252,28 @@ let
       "--layout"
       "${../../firmware/storage/zeniba_layout.h}"
       "--screens"
-      "${if name == "ctf" then ctfScreens else screens}"
+      "${
+        {
+          v1-candidate = screens;
+          netnative = nativeScreens;
+          ctf = ctfScreens;
+        }
+        .${name}
+      }"
       "--psram-latency"
       (toString (if name == "ctf" then 20 else 0))
       "--reproduce"
       reproduce
     ]
-    # V1 also loads Citizen and the CTF app at boot, one on each core (HF16).
-    ++ lib.optionals (name == "v1-candidate") [
+    # The native image also loads Citizen and the CTF app at boot, one on each
+    # core (HF16).
+    ++ lib.optionals (name == "netnative") [
       "--pair-apps"
       "${ctfDrive}/apps"
       "--pair-screens"
       "${ctfScreens}"
+      "--pair-screens"
+      "${pairScreens}"
       "--pair-latency"
       "20"
     ];
@@ -219,13 +283,16 @@ let
     mtools
   ];
 
+  # Task E19a: this check and the power cuts run on the release image.
   workflowArguments = [
+    "--name"
+    "netnative"
     "--emulator"
     (lib.getExe emulator)
     "--board"
     "${./tufty.yaml}"
     "--uf2"
-    "${images.v1-candidate}/zenibaos-v1-candidate.uf2"
+    "${images.netnative}/zenibaos-netnative.uf2"
     "--apps"
     "${workflowApps}"
     "--layout"
@@ -243,17 +310,24 @@ let
     "--board"
     "${./tufty.yaml}"
     "--uf2"
-    "${images.v1-candidate}/zenibaos-v1-candidate.uf2"
+    "${images.netnative}/zenibaos-netnative.uf2"
     "--apps"
     "${apps}"
     "--layout"
     "${../../firmware/storage/zeniba_layout.h}"
     "--screens"
-    "${screens}"
+    "${nativeScreens}"
   ];
 in
 {
-  inherit screens ctfScreens shellScreens;
+  # native*: drawn by the shell of the native image, the others by V1's.
+  inherit
+    screens
+    ctfScreens
+    shellScreens
+    nativeScreens
+    nativeShellScreens
+    ;
 
   workflowApp = pkgs.writeShellApplication {
     name = "sim-workflow";
@@ -284,8 +358,8 @@ in
     )
   ) images
   // {
-    tufty2350-sim-workflow-v1-candidate =
-      pkgs.runCommand "check-tufty2350-sim-workflow-v1-candidate"
+    tufty2350-sim-workflow-netnative =
+      pkgs.runCommand "check-tufty2350-sim-workflow-netnative"
         {
           nativeBuildInputs = tools;
           PYTHONDONTWRITEBYTECODE = 1;
@@ -295,8 +369,8 @@ in
           python3 ${runner}/tools/sim/workflow.py ${lib.escapeShellArgs workflowArguments} \
             --keep "$TMPDIR/run" --report "$out"
         '';
-    tufty2350-sim-powercut-v1-candidate =
-      pkgs.runCommand "check-tufty2350-sim-powercut-v1-candidate"
+    tufty2350-sim-powercut-netnative =
+      pkgs.runCommand "check-tufty2350-sim-powercut-netnative"
         {
           nativeBuildInputs = tools;
           PYTHONDONTWRITEBYTECODE = 1;

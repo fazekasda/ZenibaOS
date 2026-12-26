@@ -1424,6 +1424,7 @@ dependencies = [
  "cortex-m-rt",
  "critical-section",
  "embassy-executor",
+ "embassy-futures",
  "embassy-rp",
  "embassy-sync",
  "embassy-time",
@@ -1445,6 +1446,9 @@ version = "0.0.0"
 [[package]]
 name = "zeniba-host"
 version = "0.0.0"
+dependencies = [
+ "zeniba-py",
+]
 
 [[package]]
 name = "zeniba-image"
@@ -1453,6 +1457,7 @@ dependencies = [
  "cortex-m",
  "cortex-m-rt",
  "embassy-executor",
+ "embassy-futures",
  "embassy-rp",
  "embassy-time",
  "static_cell",

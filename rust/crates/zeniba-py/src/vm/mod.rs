@@ -12,6 +12,7 @@ mod data;
 mod data_tests;
 #[cfg(test)]
 mod exception_tests;
+mod exit;
 pub(crate) mod format_stepped;
 mod frame;
 mod generator;
@@ -46,6 +47,7 @@ mod unwind;
 mod wait_tests;
 mod with;
 
+pub use exit::SystemExit;
 pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 pub(crate) use native::{Native, Step};
@@ -244,17 +246,20 @@ impl<'m> Vm<'m> {
     /// here.
     fn may_take(&self) -> Result<bool, Fault> {
         let frame = self.frame()?;
-        // A job has changed nothing that the program sees, so dropping it
-        // leaves its operator as one that never ran.
-        let job = [
-            object::LONG_JOB,
-            object::TEXT_JOB,
+        // A job has a frame only if its operator did not finish at once. It
+        // has changed nothing that the program sees, so dropping it leaves the
+        // operator as one that never ran. A format has a frame also when it is
+        // short, which takes nothing until it has used up a step. Its fields
+        // may have called `str` or `repr` by then, and with RS13 a `__str__`
+        // of the program, whose effects stay.
+        let format = [
             object::MODULO,
             object::STR_FORMAT,
             object::BYTES_FORMAT,
             object::BYTEARRAY_FORMAT,
-        ]
-        .contains(&frame.function);
+        ];
+        let job = [object::LONG_JOB, object::TEXT_JOB].contains(&frame.function)
+            || format.contains(&frame.function) && self.format_is_long()?;
         Ok(frame.waiting || job || self.at_branch()?)
     }
 

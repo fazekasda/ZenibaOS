@@ -7,12 +7,13 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::exception_tests::prints;
+use super::exception_tests::{output, prints};
 use super::generator_tests::module;
-use super::stepped_tests::show;
+use super::stepped_tests::{catching, finally, say, show};
 use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
 use crate::BinaryOp;
+use crate::heap::Kind;
 use crate::opcode::*;
 
 /// An expression, which pushes one value.
@@ -1226,4 +1227,123 @@ fn what_a_bytearray_refuses() {
     fails(method(s("a"), "find", &[array("a")]), |e| {
         matches!(e, Error::KeywordNotStr(_))
     });
+}
+
+/// ```python
+/// try:
+///     pass
+/// finally:
+///     s = "n=%d" % 1
+///     "n={}".format(2)
+///     print("cleanup")
+/// while True:
+///     pass
+/// ```
+#[test]
+fn a_short_format_takes_no_exception_from_outside() {
+    let mut image = Image::new();
+    let [print, cleanup, text] = ["print", "cleanup", "s"].map(|name| image.name(name));
+    let code = finally(
+        0,
+        Asm::default(),
+        |code| code,
+        |code| {
+            let code = push(&mut image, code, &modulo(s("n=%d"), I(1)));
+            let code = code.with(STORE_NAME, text);
+            let code = push(&mut image, code, &format("n={}", &[I(2)]));
+            say(code.op(POP_TOP), print, cleanup)
+        },
+    );
+    let mut module = Image::module(8, code.label(1).jump(JUMP, 1).end());
+    module.n_exc_stack = 1;
+    let image = image.build(module);
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        let raise = |vm: &mut Vm<'_>| vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        run_with(room, &image, raise, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
+            assert_eq!(vm.error(), Some(interrupt));
+            assert_eq!(output(vm), b"cleanup\n");
+        });
+    }
+}
+
+/// Runs until the format on top has used up a step.
+fn until_a_long_format(vm: &mut Vm<'_>) {
+    for _ in 0..10_000 {
+        assert_eq!(vm.run(1), Status::Spent);
+        let format = vm.frame().is_ok_and(|f| f.function == object::STR_FORMAT);
+        if format && vm.format_is_long().unwrap() {
+            return;
+        }
+    }
+    panic!("no long format");
+}
+
+#[test]
+fn a_long_format_is_stopped_from_outside() {
+    let mut image = Image::new();
+    let [x, print, stop] = ["x", "print", "KeyboardInterrupt"].map(|name| image.name(name));
+    let code = catching(
+        0,
+        Asm::default(),
+        LOAD_NAME,
+        stop,
+        |code| {
+            let code = push(&mut image, code, &format("{:>60000}", &[s("a")]));
+            show(code.with(STORE_NAME, x), print, |code| code.small(2))
+        },
+        |code| show(code, print, |code| code.small(1)),
+    );
+    let mut module = Image::module(8, code.end());
+    module.n_exc_stack = 1;
+    let image = image.build(module);
+    let room = Room {
+        arena: 256 * 1024,
+        ..Room::default()
+    };
+    let raise = |vm: &mut Vm<'_>| {
+        until_a_long_format(vm);
+        vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+    };
+    run_with(room, &image, raise, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), b"1\n");
+        let globals = vm.globals;
+        assert_eq!(vm.global(globals, "x"), None);
+    });
+}
+
+/// The heap is filled in the middle of a format whose later fields need a
+/// larger block, so a collection falls between two of its steps.
+#[test]
+fn a_long_format_goes_on_after_a_collection() {
+    let mut image = Image::new();
+    let print = image.name("print");
+    let fields = format("{:>60000}{:>60000}{:x>60000}", &[s("a"), s("b"), s("c")]);
+    let code = show(Asm::default(), print, |code| {
+        push(&mut image, code, &call("len", &[fields]))
+    });
+    let image = image.build(Image::module(16, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 512 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        let fill = |vm: &mut Vm<'_>| {
+            until_a_long_format(vm);
+            assert_eq!(vm.heap.stats().collections, 0);
+            while vm.heap.alloc(Kind::Raw, 4).is_ok() {}
+        };
+        run_with(room, &image, fill, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            assert!(vm.heap.stats().collections > 0);
+            assert_eq!(output(vm), b"180000\n");
+        });
+    }
 }

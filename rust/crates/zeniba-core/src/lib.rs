@@ -10,6 +10,7 @@ pub mod codec;
 mod events;
 pub mod health;
 mod id;
+pub mod input;
 mod ipc;
 mod name;
 mod ops;

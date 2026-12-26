@@ -9,7 +9,7 @@
 //! Copyright (c) 2026 Pimoroni Ltd, licenses/tufty2350-MIT.txt.
 
 use embassy_rp::dma;
-use embassy_rp::gpio::{self, Drive, Input, Level, Output, Pull, SlewRate};
+use embassy_rp::gpio::{Drive, Input, Level, Output, Pull, SlewRate};
 use embassy_rp::mode::Async;
 use embassy_rp::peripherals::{DMA_CH0, PIO1};
 use embassy_rp::pio::program::pio_asm;
@@ -27,11 +27,11 @@ pub use zeniba_draw::picture::{
 };
 
 use crate::config;
+use crate::irq::Bank0;
 
 bind_interrupts!(struct Irqs {
     PIO1_IRQ_0 => InterruptHandler<PIO1>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
-    IO_IRQ_BANK0 => gpio::InterruptHandler<config::LcdTePin>;
 });
 
 mod command {
@@ -193,7 +193,7 @@ impl Panel {
         }
         let power = Output::new(parts.power, Level::High);
         // V1 leaves the pull-down of reset on this input.
-        let te = Input::new_async(parts.te, Irqs, Pull::Down);
+        let te = Input::new_async(parts.te, Bank0, Pull::Down);
         Timer::after_millis(config::POWER_SETTLE_MS).await;
 
         let Pio {

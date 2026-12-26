@@ -11,12 +11,13 @@ Emulator runs on one flash file. For v1-candidate and netnative:
   second    the setting is read back and nothing is formatted
   recovery  C held at reset: the recovery screen, the setting is still there
 
-v1-candidate then takes two more runs on a new flash file, with Citizen and the
+netnative then takes two more runs on a new flash file, with Citizen and the
 CTF app on the drive (--pair-apps). Both slots load at boot, one app on each
 core, with a PSRAM delay (HF16):
 
   pair-save  save citizen and ctf in the boot slots
-  pair-boot  the worker is loaded, Citizen launches and draws its name card
+  pair-boot  Citizen launches and draws its name card; Processes shows that the
+             worker runs; the worker has got its network object
 
 For ctf, with Citizen and the CTF app on the drive and a PSRAM delay:
 
@@ -60,6 +61,9 @@ ALL_RUNS = ("first", "reset", "second", "recovery")
 BOOTS = {"reset": 2}
 # The CTF image parses in PSRAM, so it waits longer.
 LIMITS = {"boot": "20s", "pair-boot": "20s"}
+# From the name card in pair-boot. The worker needs 2 s more at a PSRAM delay of
+# 20, the one that CI uses, and 5 s at 40.
+WORKER_LOADS = "6s"
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
@@ -194,12 +198,17 @@ class Script:
     def console(self, text):
         self.add("wait_console", {"text": text, "timeout": self.console_limit})
 
-    def screen(self, name):
+    def screen(self, name, unlike=None):
+        """Waits for a screen and takes a picture of it. unlike: a screen that
+        may come before it and differs in little."""
         picture = self.screens[name]
         # Of a moving screen, wait for pixels that every frame has.
         frames = variants(self.screens, name)
         stable = [c if all(f[i] == c for f in frames) else self.last[i] for i, c in enumerate(picture)]
-        for x, y, c in wait_points(self.last, stable):
+        points = wait_points(self.last, stable)
+        if unlike:
+            points += wait_points(self.screens[unlike], picture)
+        for x, y, c in points:
             self.add("wait_pixel", {"x": x, "y": y, "color": hex888(c), "tolerance": 0,
                                     "timeout": self.pixel_limit}, name)
         self.add("wait", SETTLE, name)
@@ -226,7 +235,7 @@ def variants(screens, name):
     return [screens[name]] + [screens[k] for k in sorted(screens) if k.startswith(name + ".")]
 
 
-def build_script(run, screens, keep):
+def build_script(run, screens, keep, fault=None):
     s = Script(run, screens, keep)
     storage = "import zeniba_storage as t, zeniba_settings as s, os"
     if run == "first":
@@ -260,13 +269,47 @@ def build_script(run, screens, keep):
         s.console("launcher: 2 packages")
         s.repl(storage, "print('private', t.private_state())", "print('saved', s.save('citizen', 'ctf'))")
     elif run == "pair-boot":
-        # Both apps are compiled here, one on each core. The last line comes
-        # after the worker's load.
+        # Both apps are compiled here, one on each core.
         s.console("worker CTF Controls spawned")
         s.console("foreground Model Citizens launched")
-        s.console("netapi: zeniba_net handed to worker 1")
+        # The network service has started. Wait for this line before the card:
+        # it can come first, and a wait sees only what is printed after it.
+        s.console("Wi-Fi stays off")
         s.screen("name")
-        s.repl("print('still here')")
+        asked = ("print('worker phase', z.phase(1), 'instance', z.occupant(1), 'starts', z.stats()['launches'][1],"
+                 " 'stops', z.stats()['stops'][1])",
+                 "print('worker has zeniba_net', 'zeniba_net' in (z.modules(1) or ()))", "print('still here')")
+        if fault == "no-handover":
+            # Without the shell's loop nothing polls the network service. The
+            # worker still loads, but nobody gives it the network object.
+            s.repl("import _zeniba as z, time; t = time.ticks_ms()",
+                   "exec('while z.phase(1) == 1 and time.ticks_diff(time.ticks_ms(), t) < 10000: z.run(5)')", *asked)
+            return s
+        # No console line says that a worker has loaded. The Processes page
+        # does: it must show "running"; if it still shows "starting", the run
+        # waits, and the page follows by itself.
+        # Not before the worker has loaded. HOME makes the shell read the
+        # packages on core 0 without the lock that the loader's reads on core 1
+        # take, and then the worker can fail to start. This wait steps around
+        # that fault, it does not test it: README.md, "HOME while a worker
+        # loads". It is a fixed time, since nothing shows the end of the loading
+        # until Processes is open.
+        s.add("wait", WORKER_LOADS)
+        s.button("home")  # holds Citizen, so Ctrl-C cannot land in it
+        s.screen("pair-launcher")
+        s.button("down")
+        s.add("wait", "1s")
+        s.button("down")
+        s.screen("pair-launcher-processes")
+        s.button("a")
+        s.screen("pair-processes", unlike="pair-processes-starting")
+        # The shell polls the network service every few milliseconds. The first
+        # poll with the worker running opens the hand-over, and the worker's
+        # dispatcher on core 1 then installs the object. Both are long done when
+        # the shell has drawn its answer to another press.
+        s.button("down")
+        s.screen("pair-processes-worker")
+        s.repl("import _zeniba as z", *asked)
     elif run == "boot":
         # Both apps are compiled here, one on each core.
         s.console("worker CTF Controls spawned")
@@ -314,7 +357,7 @@ _PAGES = ("procman", "prefs", "files", "power", "display", "wifi_page", "power_p
 EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES, "ctf": _PAGES + ("ctfstore", "mailbox")}
 
 
-def expected(image, run):
+def expected(image, run, fault=None):
     """What the firmware must have printed in this run."""
     attached = ["extension zeniba_%s attached" % n for n in EXTENSIONS[image]]
     if run == "save":
@@ -326,7 +369,7 @@ def expected(image, run):
     if run == "pair-boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched",
-                           "netapi: zeniba_net handed to worker 1", "still here"]
+                           "still here"] + ([] if fault == "no-handover" else ["procman: Home gen="])
     if run == "boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched", "still here"]
@@ -338,6 +381,21 @@ def expected(image, run):
                               "marker kept-7391", "saved {"],
         "recovery": ["private ('mounted', '')", "'source': 'saved'", "'worker': 'smoke-worker'", "apps ['clock']"],
     }[run]
+
+
+def worker_running(log):
+    """The worker that the shell spawned has loaded, is the one that runs, was
+    started once and never stopped, and has its network object. What Citizen
+    did when Ctrl-C came does not count."""
+    spawned = re.findall(r"worker CTF Controls spawned as instance (\d+)", log)
+    state = re.findall(r"^worker phase (\d) instance (\d+) starts (\d+) stops (\d+)$", log, re.M)
+    out = []
+    if len(spawned) != 1 or state != [("2", spawned[0], "1", "0")]:
+        out.append("the worker is not running: spawned as instance %r, (phase, instance, starts, stops) at the"
+                   " prompt %r, expected phase 2, one start and no stop" % (spawned, state))
+    if re.findall(r"^worker has zeniba_net (\w+)$", log, re.M) != ["True"]:
+        out.append("the worker did not get its network object, zeniba_net")
+    return out
 
 
 # What no run may print.
@@ -477,13 +535,15 @@ def play(a, s, flash, latency, seconds, boots=1, busy=False):
 
 def emulate(a, run, flash, screens, keep):
     """One run of the smoke check. Returns what play() does."""
-    s = build_script(run, screens, keep)
+    s = build_script(run, screens, keep, a.fault)
     latency = a.pair_latency if run == "pair-boot" else 0 if run in ("save", "pair-save") else a.psram_latency
     failures, log, wall, virtual = play(a, s, flash, latency, RUN_SECONDS[run], BOOTS.get(run, 1),
                                        busy=run in SAVES)
     exit_ok = not any(f.startswith("the emulator exited") for f in failures)
     if exit_ok:
-        failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
+        failures += ["the console lacks %r" % t for t in expected(a.name, run, a.fault) if t not in log]
+        if run == "pair-boot":
+            failures += worker_running(log)
     listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}
     attached = set(re.findall(r"^ZenibaOS: extension (\S+) attached", log, re.M))
     failures += ["the console shows 'extension %s attached', which is not listed: add it to EXTENSIONS in"
@@ -526,22 +586,24 @@ def main(argv=None):
     p.add_argument("--layout", required=True)
     p.add_argument("--psram-latency", type=int, default=0, help="delay of the PSRAM, a board setting of the emulator")
     p.add_argument("--pair-apps", help="apps folder with citizen and ctf, for the pair-* runs")
-    p.add_argument("--pair-screens", help="folder with Citizen's name card, for the pair-boot run")
+    p.add_argument("--pair-screens", action="append", default=[],
+                   help="folder with screens of the pair-boot run; may be given again")
     p.add_argument("--pair-latency", type=int, default=0, help="PSRAM delay of the pair-boot run")
     p.add_argument("--screens", required=True, help="folder with the expected .ppm files")
     p.add_argument("--reproduce", required=True, help="command that runs this again, for the failure text")
     p.add_argument("--report", help="folder for report.txt and the console logs")
     p.add_argument("--keep", help="keep the flash file and every screenshot in this folder")
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
-    p.add_argument("--fault", choices=("wrong-reference", "no-public", "fresh-second-boot"),
+    p.add_argument("--fault", choices=("wrong-reference", "no-public", "fresh-second-boot", "no-handover"),
                    help="break something on purpose, to see the check fail")
     a = p.parse_args(argv)
 
     start = time.monotonic()
     screens = {f[:-4]: read_ppm(os.path.join(a.screens, f)) for f in os.listdir(a.screens) if f.endswith(".ppm")}
     if a.pair_apps:
-        screens.update({f[:-4]: read_ppm(os.path.join(a.pair_screens, f)) for f in os.listdir(a.pair_screens)
-                        if re.fullmatch(r"name(\.\d+)?\.ppm", f)})
+        # The CTF image's folder has other screens too. Only Citizen's name card counts here.
+        screens.update({f[:-4]: read_ppm(os.path.join(d, f)) for d in a.pair_screens for f in os.listdir(d)
+                        if re.fullmatch(r"(name(\.\d+)?|pair-.*)\.ppm", f)})
     if a.fault == "wrong-reference":
         # A few pixels of one screen, away from the points waited for.
         wrong = "clock-unset" if "clock-unset" in screens else "controls"

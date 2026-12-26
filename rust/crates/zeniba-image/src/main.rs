@@ -1,5 +1,5 @@
 //! The badge image. It protects memory, sets the clock, finds the PSRAM, starts the serial log
-//! and core 1, draws a test picture and logs the buttons.
+//! and core 1, draws a test picture and logs the button events.
 
 #![no_std]
 #![no_main]
@@ -8,13 +8,14 @@ use core::hint::black_box;
 use core::panic::PanicInfo;
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_rp::binary_info::{self, EntryAddr};
 use embassy_time::{Instant, Timer};
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
 use zeniba_board::panel::{self, Panel, Picture};
 use zeniba_board::watchdog::{self, Party};
-use zeniba_board::{clock, core1, fault, flash, log, psram};
+use zeniba_board::{clock, core1, fault, flash, log, psram, reset};
 use zeniba_store::private::{Memory, Private};
 use zeniba_store::public::{self, Public};
 
@@ -62,6 +63,8 @@ async fn main(spawner: Spawner) {
     watchdog::arm();
     // Before anything that can fail, so that such a failure counts.
     let start = watchdog::count_start();
+    // Before anything slow: the window of a second tap of RESET opens here.
+    let reset = reset::take_kind();
     let p = clock::init();
     // Before any DMA and before core 1 runs.
     let flash = flash::init(p.FLASH, &p.CORE1);
@@ -73,6 +76,7 @@ async fn main(spawner: Spawner) {
     let crash = fault::take(&p.CORE1);
 
     log::start(spawner, p.USB);
+    log!("reset: {:?}", reset);
     if start.failed > 0 {
         log!("starts that failed before this one: {}", start.failed);
     }
@@ -138,10 +142,9 @@ async fn main(spawner: Spawner) {
     let mut public = Public::new(PUBLIC_MEMORY.take(), flash.blocking(Some(Party::Shell)));
     log!("public volume: {}", public.mount());
 
-    let buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
-    let mut last = buttons.read();
+    let mut buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
     loop {
-        Timer::after_millis(20).await;
+        let next = select(buttons.next(), Timer::after_millis(20)).await;
         watchdog::beat(Party::Shell);
         if !PLANT_ON_CORE1
             && let Some(failure) = PLANT
@@ -149,10 +152,13 @@ async fn main(spawner: Spawner) {
         {
             plant(failure);
         }
-        let now = buttons.read();
-        if now != last {
-            log!("buttons: {:06b}", now.bits());
-            last = now;
+        if let Either::First(event) = next {
+            log!(
+                "button {:?} {:?} at {} us",
+                event.button,
+                event.edge,
+                event.at.0
+            );
         }
     }
 }

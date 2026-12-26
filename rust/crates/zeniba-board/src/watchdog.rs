@@ -187,6 +187,7 @@ fn SysTick() {
         fault::stalled(names);
     }
     feed();
+    reset::close_window(now);
     if now >= PROVEN_AFTER && !PROVEN.load(Ordering::Relaxed) {
         PROVEN.store(true, Ordering::Relaxed);
         critical_section::with(|_| BOOTS.write(boot::survived()));

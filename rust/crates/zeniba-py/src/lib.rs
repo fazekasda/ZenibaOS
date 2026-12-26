@@ -36,4 +36,4 @@ pub use fault::Fault;
 pub use host::{Context, Host};
 pub use ops::{BinaryOp, Item, Reply, UnaryOp};
 pub use value::{Class, Constant, Value};
-pub use vm::{Frame, Status, Vm};
+pub use vm::{Frame, Status, SystemExit, Vm};

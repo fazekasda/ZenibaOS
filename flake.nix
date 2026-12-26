@@ -226,6 +226,7 @@
               picotool
               openssl
               dosfstools
+              mtools
               ffmpeg
               v4l-utils
               glib

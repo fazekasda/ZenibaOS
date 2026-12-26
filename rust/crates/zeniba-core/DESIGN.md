@@ -5,7 +5,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 ## Shape
 
 - A structure is a state machine with `&mut self` methods. It has no clock, waker, lock or allocator, and no `unsafe`.
-- Time comes in as `Time`, milliseconds since start. Only `expire`, the calls that set a deadline and the calls that must refuse a late one, `take` and `reply`, take it.
+- Time comes in as `Time`, milliseconds since start. Only `input` takes microseconds, `input::Micros`, for its edges. Only `expire`, the calls that set a deadline and the calls that must refuse a late one, `take` and `reply`, take it.
 - The board puts the structures behind a lock that both cores use. Every method does a small, fixed amount of work and copies little.
 - All sizes are constants. All storage is inside the structure, and `new` is `const`. Large contents are the exception: the owner lends their memory to `new`. Calls that touch lent memory must not run while a flash write makes PSRAM unavailable, nor from interrupt code. How long a copy of 512 bytes from PSRAM takes under the lock is not measured yet.
 - Nothing panics or loops without an end, whatever the arguments are.

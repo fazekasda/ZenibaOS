@@ -131,7 +131,7 @@ A transient read failure is retried, up to three reads. `load()` never repairs o
 
 [`zeniba_recovery`](../experiment/volumes/zeniba_recovery.py) is frozen into the firmware partition. It never depends on a volume. The audit checks that it is flashed below `0x10200000`, and that the image writes nothing into the public or private partitions, so formatting either volume cannot remove it.
 
-- `lines()` / `show()`: the state of both volumes with reasons and any layout issues. When public is unusable, it also says how to keep its bytes before formatting: in BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.bin`. `picotool` rejects a name that ends in `.img`, which images built before 25 December 2026 print.
+- `lines()` / `show()`: the state of both volumes with reasons and any layout issues. When public is unusable, it also says how to keep its bytes before formatting: in BOOTSEL mode, `picotool save -r 0x10300000 0x10F00000 public.bin`. `picotool` rejects a name that ends in `.img`, which images built from source before E18 print.
 - `menu(read=input, log=print)`: a console loop. `r` retries the public mount. `p` formats the public volume after the wearer types `ERASE PUBLIC`. `s`, offered only while the private volume is unmounted, formats it after `ERASE PRIVATE`. `q` leaves. Any other answer to a confirmation, including EOF and Ctrl-C at the prompt, cancels and writes nothing. An interrupt during a retry or format leaves the menu with `/system` covered (above).
 - `retry()`, `format_public(read, log)`, `format_private(read, log)`: the same steps for U01's screen.
 
