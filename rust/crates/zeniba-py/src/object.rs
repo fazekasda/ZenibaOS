@@ -96,6 +96,38 @@ pub struct Stepped {
     /// For an exception of the given class that passes through: the value that
     /// the operation ends with instead, `None` to let it pass.
     pub(crate) catch: Option<CatchFn>,
+    /// Before which steps a call of [`Vm::interrupt`](crate::Vm::interrupt)
+    /// may start. [`Calls::NEVER`] is right unless the frame can go on for
+    /// practically ever.
+    pub(crate) calls: Calls,
+}
+
+/// The steps of a frame before which a call from outside may start. The call
+/// runs Python, which can change what a frame reads or writes over several
+/// steps, such as a `bytearray`. So a step is named here only if the frame
+/// keeps no length, offset or block of such a value across it. A frame that
+/// waits takes a call at any step.
+#[derive(Clone, Copy)]
+pub(crate) struct Calls(u32);
+
+impl Calls {
+    pub(crate) const NEVER: Self = Self(0);
+    pub(crate) const ALWAYS: Self = Self(u32::MAX);
+
+    /// Before these steps.
+    pub(crate) const fn at(steps: &[u8]) -> Self {
+        let mut bits = 0;
+        let mut rest = steps;
+        while let [step, more @ ..] = rest {
+            bits |= 1_u32 << (*step % 32);
+            rest = more;
+        }
+        Self(bits)
+    }
+
+    pub(crate) fn lets_in(self, step: u8) -> bool {
+        step < 32 && self.0 >> step & 1 != 0 || self.0 == u32::MAX
+    }
 }
 
 pub(crate) type CatchFn = fn(&mut Native<'_, '_>, Value) -> Result<Option<Value>, Fault>;

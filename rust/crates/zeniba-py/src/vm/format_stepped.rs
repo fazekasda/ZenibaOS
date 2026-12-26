@@ -26,7 +26,7 @@ use crate::format::{self, Align, Amount, Field, FormatError, Integer, Item, Perc
 use crate::heap::{Heap, Kind, MAX_WORDS};
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::number_builtins::word;
-use crate::object::{self, Stepped};
+use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, Callee, number};
 use crate::string::{self, Text, buffer};
 use crate::text::{self, TEXT_STEP};
@@ -144,6 +144,7 @@ const fn format_frame(name: Value, owner: Value) -> Stepped {
         slots: (USED + 2) as u16,
         step: format_step,
         catch: None,
+        calls: Calls::NEVER,
     }
 }
 

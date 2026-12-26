@@ -502,3 +502,199 @@ fn a_wait_has_ended_while_its_exception_is_being_made() {
         assert_eq!(output(vm), b"v\n");
     });
 }
+
+/// A module with `a = bytearray(40000)`, the function `cb` with the body that
+/// `change` writes, and then the statements that `rest` writes.
+fn changing(
+    change: impl FnOnce(&mut Image, Asm) -> Asm,
+    rest: impl FnOnce(&mut Image, Asm) -> Asm,
+) -> Vec<u8> {
+    let mut image = Image::new();
+    let [a, cb, bytearray] = ["a", "cb", "bytearray"].map(|name| image.name(name));
+    let body = change(&mut image, Asm::default());
+    let body = body.op(LOAD_CONST_NONE).op(RETURN_VALUE).end();
+    let code = define(&[cb])
+        .with(LOAD_NAME, bytearray)
+        .small(40_000)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, a);
+    let code = rest(&mut image, code);
+    let function = Func {
+        name: cb,
+        n_state: 8,
+        code: body,
+        ..Func::default()
+    };
+    image.build(module(0, std::vec![function], code.end()))
+}
+
+/// `a[:] = bytes()`
+fn empties(image: &mut Image, code: Asm) -> Asm {
+    let [a, bytes] = ["a", "bytes"].map(|name| image.name(name));
+    code.with(LOAD_GLOBAL, bytes)
+        .with(CALL_FUNCTION, 0)
+        .with(LOAD_GLOBAL, a)
+        .op(LOAD_CONST_NONE)
+        .op(LOAD_CONST_NONE)
+        .with(BUILD_SLICE, 2)
+        .op(STORE_SUBSCR)
+}
+
+/// `print(len(value))` for the value that `value` pushes.
+fn say_len(image: &mut Image, code: Asm, value: impl FnOnce(Asm) -> Asm) -> Asm {
+    let [print, len] = ["print", "len"].map(|name| image.name(name));
+    show(code, print, |code| {
+        value(code.with(LOAD_NAME, len)).with(CALL_FUNCTION, 1)
+    })
+}
+
+/// Asks for a call of `cb` before every step of the job, which `job` tells by
+/// the function and the step of its frame, and expects the output.
+fn call_during(image: &[u8], job: impl Fn(Value, u8) -> bool, expected: &[u8]) {
+    let room = Room {
+        arena: 512 * 1024,
+        ..Room::default()
+    };
+    let asks = |vm: &mut Vm<'_>| {
+        let mut steps = 0;
+        for _ in 0..10_000 {
+            assert_eq!(vm.run(1), Status::Spent);
+            if vm.frame().is_ok_and(|f| job(f.function, f.phase)) {
+                let cb = vm.global(vm.globals, "cb").unwrap();
+                vm.interrupt(cb, &[]);
+                steps += 1;
+            } else if steps > 0 {
+                break;
+            }
+        }
+        assert!(steps > 1, "the job takes steps");
+        // The call has not started on top of the job.
+        let mut frames = vm.frames.iter().take(vm.depth);
+        assert!(!frames.any(|f| job(f.function, f.phase)));
+    };
+    run_with(room, image, asks, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), expected);
+    });
+}
+
+/// ```python
+/// def cb():
+///     a[:] = bytes()
+/// a = bytearray(40000)
+/// print(len(bytes(a)))
+/// print(len(a))
+/// ```
+#[test]
+fn a_call_waits_for_a_job_that_reads_a_bytearray() {
+    let image = changing(empties, |image, code| {
+        let [a, bytes] = ["a", "bytes"].map(|name| image.name(name));
+        let code = say_len(image, code, |code| {
+            code.with(LOAD_NAME, bytes)
+                .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 1)
+        });
+        say_len(image, code, |code| code.with(LOAD_NAME, a))
+    });
+    let job = |function, step| function == object::BYTES_NEW && step == 1;
+    call_during(&image, job, b"40000\n0\n");
+}
+
+/// `print(len(bytes().join([a, bytearray(40000)])))`, while `cb` makes `a`
+/// shorter.
+#[test]
+fn a_call_waits_for_a_join_that_writes() {
+    let image = changing(empties, |image, code| {
+        let [a, bytes, bytearray, join] =
+            ["a", "bytes", "bytearray", "join"].map(|name| image.name(name));
+        let code = say_len(image, code, |code| {
+            code.with(LOAD_NAME, bytes)
+                .with(CALL_FUNCTION, 0)
+                .with(LOAD_METHOD, join)
+                .with(LOAD_NAME, a)
+                .with(LOAD_NAME, bytearray)
+                .small(40_000)
+                .with(CALL_FUNCTION, 1)
+                .with(BUILD_LIST, 2)
+                .with(CALL_METHOD, 1)
+        });
+        say_len(image, code, |code| code.with(LOAD_NAME, a))
+    });
+    let job = |function, step| function == object::BYTES_JOIN && step >= 3;
+    call_during(&image, job, b"80000\n0\n");
+}
+
+/// `a += bytearray(40000)`, while `cb` appends to `a`: its byte comes after
+/// what was added.
+#[test]
+fn a_call_waits_for_a_splice() {
+    let appends = |image: &mut Image, code: Asm| {
+        let [a, append] = ["a", "append"].map(|name| image.name(name));
+        code.with(LOAD_GLOBAL, a)
+            .with(LOAD_METHOD, append)
+            .small(1)
+            .with(CALL_METHOD, 1)
+            .op(POP_TOP)
+    };
+    let image = changing(appends, |image, code| {
+        let [a, bytearray] = ["a", "bytearray"].map(|name| image.name(name));
+        let code = code
+            .with(LOAD_NAME, a)
+            .with(LOAD_NAME, bytearray)
+            .small(40_000)
+            .with(CALL_FUNCTION, 1)
+            .binary(crate::BinaryOp::InplaceAdd)
+            .with(STORE_NAME, a);
+        say_len(image, code, |code| code.with(LOAD_NAME, a))
+    });
+    let job = |function, step| function == object::BYTEARRAY_IEXTEND && step == 3;
+    call_during(&image, job, b"80001\n");
+}
+
+/// Runs until the frame of `function` is on top at `step`, asks for a call of
+/// `cb` and expects its frame on top of that one at once.
+fn call_starts_at(image: &[u8], function: Value, step: u8) {
+    let asks = move |vm: &mut Vm<'_>| {
+        for _ in 0..10_000 {
+            assert_eq!(vm.run(1), Status::Spent);
+            if vm
+                .frame()
+                .is_ok_and(|f| f.function == function && f.phase == step)
+            {
+                break;
+            }
+        }
+        let cb = vm.global(vm.globals, "cb").unwrap();
+        assert!(vm.interrupt(cb, &[]));
+        assert_eq!(vm.run(1), Status::Spent);
+        assert_eq!(vm.frame().unwrap().function, object::INTERRUPT);
+        let below = vm.frames.get(vm.depth - 2).unwrap();
+        assert_eq!(below.function, function);
+    };
+    run_with(Room::default(), image, asks, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+    });
+}
+
+#[test]
+fn a_call_comes_in_during_a_long_operator_and_between_items() {
+    let nothing = |_: &mut Image, code: Asm| code;
+    let power = changing(nothing, |_, code| {
+        code.small(3)
+            .small(3000)
+            .binary(crate::BinaryOp::Power)
+            .op(POP_TOP)
+    });
+    call_starts_at(&power, object::LONG_JOB, 0);
+    let extends = changing(nothing, |image, code| {
+        let [a, extend] = ["a", "extend"].map(|name| image.name(name));
+        code.with(LOAD_NAME, a)
+            .with(LOAD_METHOD, extend)
+            .small(1)
+            .small(2)
+            .with(BUILD_LIST, 2)
+            .with(CALL_METHOD, 1)
+            .op(POP_TOP)
+    });
+    call_starts_at(&extends, object::BYTEARRAY_EXTEND, 1);
+}

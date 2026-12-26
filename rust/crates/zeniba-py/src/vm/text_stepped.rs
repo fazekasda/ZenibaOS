@@ -9,7 +9,7 @@
 use super::native::{Native, Step};
 use crate::heap::{Kind, MAX_WORDS};
 use crate::number_builtins::word;
-use crate::object::{self, Stepped};
+use crate::object::{self, Calls, Stepped};
 use crate::ops;
 use crate::string::{self, Text, alloc_text, buffer};
 use crate::text::{self, Job, Op, SLOTS};
@@ -26,6 +26,7 @@ pub(crate) static TEXT_JOB: Stepped = Stepped {
     slots: SLOTS as u16,
     step: text_job,
     catch: None,
+    calls: Calls::NEVER,
 };
 
 fn text_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -80,6 +81,7 @@ const fn constructor(name: Value, step: fn(&mut Native<'_, '_>) -> Result<Step, 
         slots: 3 + SLOTS as u16,
         step,
         catch: None,
+        calls: Calls::at(&[2, 3]),
     }
 }
 
@@ -279,6 +281,7 @@ const fn extend(
         slots: EXTEND_JOB as u16 + SLOTS as u16,
         step,
         catch: None,
+        calls: Calls::at(&[1, 2]),
     }
 }
 
@@ -350,6 +353,7 @@ const fn join(owner: Value) -> Stepped {
         slots: 10,
         step: join_step,
         catch: None,
+        calls: Calls::at(&[1, 2]),
     }
 }
 

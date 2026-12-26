@@ -2,7 +2,7 @@
 //! call that interrupts what runs (`DESIGN.md`).
 
 use super::{Collection, Frame, State, Vm};
-use crate::object;
+use crate::object::{self, Object, static_object};
 use crate::vm::stepped::INTERRUPT;
 use crate::{Fault, Value};
 
@@ -112,12 +112,22 @@ impl Vm<'_> {
     /// Whether a pending call gets its frame now. None starts while an
     /// exception waits, so that it meets the code that was interrupted and no
     /// later call. None starts inside another, as MicroPython locks its
-    /// scheduler. The frame table has to hold the frame of the call as well.
+    /// scheduler. A native frame says before which of its steps one may start
+    /// ([`Calls`](crate::object::Calls)). The frame table has to hold the
+    /// frame of the call as well.
     pub(super) fn call_can_start(&self) -> bool {
         let Some(top) = self.depth.checked_sub(1).and_then(|n| self.frames.get(n)) else {
             return false;
         };
-        !self.call[0].is_null()
+        // Python code takes it between any two instructions.
+        let between = !top.code.is_null()
+            || top.waiting
+            || match static_object(top.function) {
+                Some(Object::Stepped(operation)) => operation.calls.lets_in(top.phase),
+                _ => false,
+            };
+        between
+            && !self.call[0].is_null()
             && self.interrupted.is_null()
             && !self.calling
             && self.depth + 1 < self.frames.len()

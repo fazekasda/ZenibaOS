@@ -551,8 +551,8 @@ fn bytearray_binary(
         BinaryOp::In => match has_bytes {
             true => text::contains(cx, array, other),
             false => {
-                let number = super::as_number(other);
-                if is_int(cx.heap, number)? || float::is_float(cx.heap, number)? {
+                // A `bool` is no number here, as for `mp_obj_is_int`.
+                if is_int(cx.heap, other)? || float::is_float(cx.heap, other)? {
                     return Err(cx.raise(Error::Raised(object::NOT_IMPLEMENTED_ERROR)));
                 }
                 value(Value::FALSE)

@@ -20,7 +20,7 @@ use crate::format;
 use crate::heap::Kind;
 use crate::int::{self, Begun, Budget, MAX_DIGITS, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr};
 use crate::number_builtins::word;
-use crate::object::Stepped;
+use crate::object::{Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::string::{self, Text, alloc_text, buffer};
@@ -42,6 +42,7 @@ const fn stepped(
         slots,
         step,
         catch: None,
+        calls: Calls::NEVER,
     }
 }
 
