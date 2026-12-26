@@ -343,7 +343,9 @@ impl State {
         kind: ScopeKind,
     ) -> Result<(), Stop> {
         let scope = self.scope(heap, self.scope_index)?;
-        // The parameter has the empty name, which no program can use.
+        // The parameter has the empty name, which no program can use. Both
+        // changes give the same when they are done again, so a step that is
+        // repeated after `NoSpace` may do them before what allocates.
         if self.emit.pass == Pass::Scope {
             if scope::find_or_add(heap, scope, names::EMPTY, IdKind::Local)?.is_none() {
                 return Err(Stop::Again);

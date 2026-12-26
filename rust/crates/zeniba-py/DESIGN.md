@@ -198,6 +198,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 - A function with more than 65,535 locals and stack slots is `RuntimeError: function too large`, and a file name of more than 255 bytes `RuntimeError: name too long`. Neither would load.
 - The limit of the work stack above, and no native or viper code.
 - A call with more than 255 positional or 255 keyword arguments is `SyntaxError: too many args`, and more than 255 targets before or after a `*x` are `SyntaxError: too many targets around *x`. The instructions have 8 bits for each count, and `mpy-cross` writes bytes that mean something else.
+- More than 255 variables closed over by one function, or a cell whose local number is above 255, is `RuntimeError: too many closed-over variables`. `mpy-cross` asserts or cuts the byte.
 - A jump that would leave more than 127 handlers is `RuntimeError: maximum recursion depth exceeded`, for the same reason.
 
 ## Programs
