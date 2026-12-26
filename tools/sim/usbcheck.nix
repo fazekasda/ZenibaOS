@@ -66,7 +66,12 @@ in
     lib.nameValuePair "tufty2350-sim-usb-${name}" (
       check name image null
       // {
-        faults = lib.genAttrs [ "lost-input" "no-ctrl-c" "no-selection" ] (check name image);
+        faults = lib.genAttrs [
+          "nothing-sent"
+          "lost-input"
+          "no-ctrl-c"
+          "no-selection"
+        ] (check name image);
       }
     )
   ) images;

@@ -41,6 +41,8 @@ import phases  # noqa: E402
 EXIT_DONE = 0
 EXIT_FAIL = 1
 EXIT_MANUAL = 3
+# `run --emulated` waits this many times longer than for a badge.
+EMULATED_WAIT = 4
 
 
 class Ctx:
@@ -57,6 +59,14 @@ class Ctx:
         self.check_from = None
         # False while `done --fail` runs a step's `after`: no long waits.
         self.operator_passed = True
+        # True only with `run --emulated`.
+        self.emulated = False
+
+    def limit(self, seconds):
+        """How long to wait at most for something that a badge does within
+        `seconds`. The emulator can be much slower, so it gets longer. Every
+        other run keeps the badge's limit."""
+        return seconds * EMULATED_WAIT if self.emulated else seconds
 
     @property
     def path(self):
@@ -301,6 +311,8 @@ def run_one(ctx, step, resumed=None):
     started = time.time()
     offset = resumed["offset"] if resumed else _mark(ctx, step)
     data = dict(resumed.get("data", {})) if resumed else {}
+    if ctx.emulated:
+        data["emulated"] = True
     files = list(resumed.get("attachments", ())) if resumed else []
     ctx.session.set_state({"phase": step.phase, "next": step.id})
     ctx.check_from = None
@@ -338,7 +350,7 @@ def run_one(ctx, step, resumed=None):
         })
         _prompt(step, {})
         return EXIT_MANUAL
-    checks = _checks(ctx, step, ctx.check_from or offset, time.monotonic() + step.timeout)
+    checks = _checks(ctx, step, ctx.check_from or offset, time.monotonic() + ctx.limit(step.timeout))
     ok = all(c["ok"] for c in checks)
     verdict = "pass" if ok else "fail"
     _record(ctx, step, verdict, checks=checks, data=data, started=started, attachments=files,
@@ -507,6 +519,12 @@ def cmd_list(args):
 
 def cmd_run(args):
     ctx = Ctx(open_session(recording=True), repo_root())
+    if args.emulated:
+        # The emulator's port is a pseudo-terminal, a badge's never is.
+        device = os.path.realpath(ctx.session.info.get("mux_device") or "")
+        if not device.startswith("/dev/pts/"):
+            raise SystemExit("--emulated is only for the emulator's port, and the mux has another device")
+        ctx.emulated = True
     return run_steps(ctx, args.phase, start=args.start, only=args.only)
 
 
@@ -617,6 +635,8 @@ def main(argv=None):
     p.add_argument("phase")
     p.add_argument("--from", dest="start")
     p.add_argument("--only")
+    p.add_argument("--emulated", action="store_true",
+                   help="the port is the emulator's: wait %d times longer than for a badge" % EMULATED_WAIT)
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("done")
     p.add_argument("id")

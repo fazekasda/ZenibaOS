@@ -16,6 +16,7 @@ import evidence
 import fakebadge
 import hwbench
 import phases
+import repl
 
 
 def _quiet(argv):
@@ -186,6 +187,114 @@ class RunnerTest(unittest.TestCase):
                                                     "foreground clock failed to start: AttributeError"),
                                 fail_on=(phases._FG_FAILED,), settle=1.0, timeout=3.0))
         self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+
+    def _limits_of_a_reset(self, *flags):
+        """Runs H5.08, whose waits all end at once, and returns their limits."""
+        limits = []
+
+        def wait(name):
+            def ends(badge, *args, **named):
+                limits.append((name, named["timeout"] if named else args[-1]))
+                return True
+            return ends
+
+        def checks(ctx, step, offset, deadline):
+            limits.append(("boot lines", round(deadline - time.monotonic())))
+            return []
+
+        with mock.patch.multiple(repl.Badge, wait_connected=wait("port"), interrupt=wait("prompt"),
+                                 reset=wait("raw prompt"), wait_closed=wait("unplug"),
+                                 wait_reopened=wait("port")), \
+                mock.patch.object(hwbench, "_checks", checks):
+            rc, out = _quiet(["run", "H5", "--only", "H5.08", *flags])
+        self.assertEqual(rc, 0, out)
+        return limits
+
+    def _until_recorded(self, event, count):
+        """Waits until the mux has written this record so many times."""
+        end = time.monotonic() + 30
+        while (self.session / "serial.jsonl").read_text().count('"%s ' % event) < count:
+            self.assertLess(time.monotonic(), end, event)
+            time.sleep(0.01)
+
+    def _restart_ends(self):
+        """The port closes and opens again, and both are over on return."""
+        path = self.session / "serial.jsonl"
+        self._until_recorded("open", 1)
+        closed, opened = (path.read_text().count('"%s ' % event) for event in ("close", "open"))
+        self.fake.disconnect()
+        self._until_recorded("close", closed + 1)
+        self.fake.connect()
+        self._until_recorded("open", opened + 1)
+
+    def test_a_restart_that_is_over_before_the_first_look_counts(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        with mock.patch.object(repl.Badge, "reset", lambda badge, timeout: self._restart_ends()):
+            phases.reset_via_repl(ctx)
+
+    def test_a_badge_that_does_not_reset_fails(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        self._restart_ends()  # before the mark, so it must not count
+        phases.badge_ready(ctx)
+        with mock.patch.object(repl.Badge, "reset", lambda badge, timeout: None), \
+                mock.patch.object(phases, "badge_ready", lambda ctx: ctx.badge()), \
+                mock.patch.object(ctx, "limit", lambda seconds: 0.5):
+            with self.assertRaisesRegex(phases.StepError, "the badge did not reset"):
+                phases.reset_via_repl(ctx)
+
+    def _eject(self, restart):
+        """Runs eject() on a drive whose eject does `restart`."""
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        drive = mock.Mock()
+        drive.eject.side_effect = lambda path: restart() or "eject"
+        with mock.patch.object(phases, "devices", lambda: drive):
+            return phases.eject(ctx, {"path": "/dev/none"})
+
+    def test_an_eject_whose_restart_is_over_before_the_first_look(self):
+        def restart():
+            self._restart_ends()
+            self.fake.emit("ZenibaOS: launcher: 2 packages\r\n")
+
+        self.assertEqual(self._eject(restart), "eject")
+
+    def test_an_eject_without_a_restart_fails(self):
+        self._restart_ends()  # before the mark, so it must not count
+        wait = repl.Badge.wait_closed
+        with mock.patch.object(repl.Badge, "wait_closed", lambda badge, since, timeout: wait(badge, since, 0.5)):
+            with self.assertRaisesRegex(phases.StepError, "did not reset after the eject"):
+                self._eject(lambda: None)
+
+    def test_a_badge_that_stays_away_fails(self):
+        ctx = hwbench.Ctx(hwbench.open_session(recording=True), hwbench.repo_root())
+        phases.badge_ready(ctx)
+
+        def leave(badge, timeout):
+            self.fake.disconnect()
+            self._until_recorded("close", 1)
+
+        with mock.patch.object(repl.Badge, "reset", leave), \
+                mock.patch.object(phases, "badge_ready", lambda ctx: ctx.badge()), \
+                mock.patch.object(ctx, "limit", lambda seconds: 0.5):
+            with self.assertRaisesRegex(phases.StepError, "did not come back after the reset"):
+                phases.reset_via_repl(ctx)
+
+    def test_a_badge_keeps_its_limits(self):
+        self.assertEqual(self._limits_of_a_reset(), [
+            ("port", 20), ("prompt", 5), ("raw prompt", 30), ("unplug", 10), ("port", 30), ("boot lines", 30)])
+        self.assertNotIn("emulated", self._last("H5.08")["data"])
+
+    def test_the_emulator_gets_longer(self):
+        self.assertEqual(self._limits_of_a_reset("--emulated"), [
+            ("port", 80), ("prompt", 20), ("raw prompt", 120), ("unplug", 40), ("port", 120), ("boot lines", 120)])
+        self.assertIs(self._last("H5.08")["data"]["emulated"], True)
+
+    def test_a_badge_never_gets_the_emulators_limits(self):
+        for device in ("/dev/ttyACM0", "", None):
+            evidence.Session.open(self.session).update_info(mux_device=device)
+            with self.assertRaises(SystemExit) as e:
+                _quiet(["run", "T9", "--emulated"])
+            self.assertIn("only for the emulator's port", str(e.exception))
+        self.assertEqual(self._verdicts(), {})
 
     def test_expected_lines_out_of_order_fail(self):
         for first, second, want in (("one", "two", "pass"), ("two", "one", "fail")):

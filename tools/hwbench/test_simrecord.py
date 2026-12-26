@@ -11,6 +11,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -199,6 +200,25 @@ class RecorderTest(unittest.TestCase):
         got = self.saved("H5.08")
         self.assertIn("Guru meditation", " ".join(got["console"]["boot"]))
         self.assertEqual(got["facts"]["port closed: boot"], 2)
+
+    def test_a_restart_that_is_over_before_the_first_look_counts(self):
+        def port(event, count):
+            end = time.monotonic() + 30
+            while open(self.side.log).read().count('"%s ' % event) < count:
+                self.assertLess(time.monotonic(), end, event)
+                time.sleep(0.01)
+
+        badge = self.side.badge
+        badge.wait_connected(3.0)
+        early = badge.mark("restart")
+        self.fake.disconnect()
+        port("close", 1)
+        self.fake.connect()
+        port("open", 2)
+        self.fake.emit("ZenibaOS: Wi-Fi stays off\r\n")
+        self.side.wait_restart(simsides.BOOTED, early, 3.0)
+        with self.assertRaisesRegex(simsides.Stopped, "no restart"):
+            self.side.wait_restart(simsides.BOOTED, badge.mark("later"), 0.5)
 
     def crash(self):
         """A restart that the recorder did not ask for."""

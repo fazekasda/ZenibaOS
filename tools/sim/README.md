@@ -225,7 +225,7 @@ image and has the full set of checks; the V1 candidate has only these four runs.
 | Run | Steps | What it shows |
 | --- | --- | --- |
 | first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
-| reset | `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
+| reset | The screen is painted red, then `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
 
@@ -397,8 +397,8 @@ files it sees only `/nix/store`, read-only, and the kept folder. `/tmp` is
 private. If your system does not allow unprivileged user namespaces, the
 command stops with a message and does not run the emulator. The kept files
 contain the firmware: do not publish them. `--fault wrong-reference`,
-`--fault no-public` and `--fault fresh-second-boot` break one thing on purpose,
-to see the check fail.
+`--fault no-public`, `--fault fresh-second-boot` and `--fault no-reset` break
+one thing on purpose, to see the check fail.
 
 What it does not cover:
 
@@ -761,7 +761,7 @@ export HWBENCH_SESSION=/tmp/sim-bench/s BENCH=/tmp/sim-bench/b
 install -d -m 700 "$BENCH"
 python3 tools/hwbench/hwbench.py init --note emulator
 python3 tools/hwbench/hwbench.py mux start --device <state>.usb
-python3 tools/hwbench/hwbench.py run H5 --only H5.08
+python3 tools/hwbench/hwbench.py run H5 --only H5.08 --emulated
 python3 tools/hwbench/hwbench.py mux stop
 ```
 
@@ -769,7 +769,9 @@ python3 tools/hwbench/hwbench.py mux stop
 find a real badge. Wait for the launcher before the first command: the port
 appears as soon as USB is up, and a Ctrl-C during the boot is lost. `H5.08`
 expects the clock as the saved foreground app and no worker, which the first
-command saves. A fresh badge has nothing saved. Keep the hwbench
+command saves. A fresh badge has nothing saved. `--emulated` waits four times
+longer than for a badge, 120 s for the boot in place of 30 s. It refuses a port
+that is not a pseudo-terminal. Keep the hwbench
 session in a short path, because it holds a Unix socket. The other hwbench
 steps that flash or use the USB drive do not work here.
 
@@ -840,27 +842,35 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-forma
 
 | Check | Name | What is broken | Error text |
 | --- | --- | --- | --- |
-| `tufty2350-sim-usb-netnative` | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
+| `tufty2350-sim-usb-netnative` | `nothing-sent` | The badge sends nothing, so it never waits for the late reader | `no message that the badge is stopped` |
+| | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
 | | `no-ctrl-c` * | The badge does not stop for Ctrl-C | `no KeyboardInterrupt after Ctrl-C` |
 | | `no-selection` * | The clock is not saved before `H5.08` | `FAIL H5.08` |
 | `tufty2350-sim-window-netnative` | `wrong-key` | B in place of A | `the window does not show clock-unset` |
 | | `c-not-held` | R without C | `the window does not show recovery` |
+| | `no-line` | The console loses the line of the recovery gesture | `no recovery gesture in the console` |
+| | `other-reset` | The badge resets itself while C is held | `the reset was not from the RESET button` |
 | | `other-marker` * | The badge writes another marker | `the flash file does not hold what the badge saved last` |
 | `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes | `differ on the drive: ['assets/disktest.bin']` |
 | | `reset-after-pull` | The badge restarts after the cable pull | `the badge restarted: N resets before the pull` |
 | | `private-file` | A file is written to the private volume | `the private volume changed` |
+| | `reset-to-disk` | The last reset of the disk mode test goes into disk mode, not to the shell | `no launcher and no recovery screen after RESET` |
+| | `double-reset` | A double tap of RESET, where the test asks for one reset | `N resets of the badge, the test asked for` |
+| | `no-reset-line` | The check looks for a reset line that never comes | `no 'msg=no-such-reset ' (number 1)` |
+| | `not-red` | The screen is painted blue before a reset | `the screen did not turn red` |
 | | `no-format` | The drive is not formatted | `the file system was not made again` |
 | | `private-after-format` | A file is written to the private volume after the format | `a boot after the format changed the private partition` |
 | | `cafe-without-accent` | `Cafe` in place of `Café` | `the screen did not show the names-1` |
 | | `clock-lower-case` | `Clock` in place of `CLOCK` | `the screen did not show the names-3` |
 | | `wifi-valid` | A good `wifi.json` in place of the first broken one | `the screen did not show the names-10` |
 | | `wifi-byte` | A byte is added to `wifi.json` | `Linux finds other files` |
+| | `no-reader` | No program reads the serial port at a soft restart | `no program reads the serial port` |
 
 \* On an image without the fix of the [soft reset
 fault](#soft-reset-before-the-network-has-started) these four end with `a core
 halted`, as the check itself does, and show nothing about the planted fault.
 
-The last six leave out the disk mode test, to save time. No other run leaves
+The last seven leave out the disk mode test, to save time. No other run leaves
 anything out.
 
 ## USB host socket
@@ -997,7 +1007,7 @@ Limits:
 above, on the native image: the serial port, the drive without a medium, disk
 mode, eject, and detach and attach again. The first soft reset after the eject
 must not restart the badge ([why](../../docs/evidence/station-rc1-h01-report.md#spent-watchdog-fault)). It needs KVM. Its output is a text report. The check
-ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
+ends with a failure after 40 minutes, so that a hung guest cannot hold it. Then
 there is no report, and the log has the steps so far and the stacks of the
 stuck processes.
 
@@ -1120,7 +1130,7 @@ because no image may leave a runner.
   the log is kept, and the job ends red. GitHub's "re-run" of a job is refused.
   Start a new run instead.
 - **Time.** GitHub ends a job after 6 hours. The script starts no set that could
-  end later than 330 minutes after its own start. A set that takes over 45
+  end later than 330 minutes after its own start. A set that takes over 55
   minutes is stopped. The checks that still ran then count as unfinished.
 
 The summary of the run has passes, failures, the median and the slowest time of

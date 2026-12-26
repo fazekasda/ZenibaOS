@@ -61,7 +61,7 @@ def wrong(got):
 
 def copy_app(disk):
     mount(disk)
-    guest.succeed(COPY, timeout=seconds(300))
+    guest.succeed(COPY, timeout=seconds(600))  # 68 s on a busy runner of CI
     if FAULT == "copy-byte":  # one byte of a copied file changes on the way
         guest.succeed("printf x | dd of=%s/assets/disktest.bin conv=notrunc bs=1 seek=70000 && sync" % DISK)
     unmount()
@@ -193,9 +193,34 @@ def left_over(tty):
     return "; ".join(python(tty, code).splitlines())
 
 
-def title_of(picture):
-    """The pixels of the masthead's title, which says which screen it is."""
-    return [picture[y * smoke.WIDTH + x] for y in range(26) for x in range(200)]
+# Where a screen says what it is and that its first entry is selected: (x, y)
+# ranges of pixels. The launcher has the name of the selected app below the
+# icons, "Clock" for the first. Recovery has "1/N" in its title, taken here
+# without the N, which depends on the state of the volumes. The rest of the
+# picture is not known after a cut copy, and the selected icon hops.
+FIRST_ENTRY = {
+    "launcher": ((range(200), range(26)), (range(320), range(148, 164))),
+    "recovery": ((range(304), range(26)),),
+}
+
+
+def at_first_entry(name):
+    """Whether screen.png is this screen with its first entry selected."""
+    found = smoke.read_png(os.path.join(work, "state", "screen.png"))
+    return all(found[y * smoke.WIDTH + x] == screens[name][y * smoke.WIDTH + x]
+               for xs, ys in FIRST_ENTRY[name] for y in ys for x in xs)
+
+
+def boot_screen():
+    """Waits for the launcher or recovery after a RESET and returns its name."""
+    end = time.monotonic() + 300
+    while True:
+        for name in FIRST_ENTRY:
+            if at_first_entry(name):
+                return name
+        assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
+        assert time.monotonic() < end, "no launcher and no recovery screen after RESET"
+        time.sleep(0.5)
 
 
 def disk_tests():
@@ -271,34 +296,21 @@ def disk_tests():
     with subtest("cable pulled during a copy, then RESET"):
         disk = enter_disk_mode(serial_port())
         pull_during_copy(disk)
-        ready = seen(READY)
+        before = counts()
         press("reset")
-        wait_console(READY, ready + 1)
-        titles = {name: title_of(screens[name]) for name in ("launcher", "recovery")}
+        restarted(before, attached=False)
+        found = boot_screen()
+        say("RESET without the cable: the badge shows its %s screen" % found)
         end = time.monotonic() + 300
-        path = os.path.join(work, "state", "screen.png")
-        picture, since = None, 0.0
-        while True:
-            # The same picture for 3 s, so that none is taken while the badge
-            # still draws it: UP must bring this one back.
-            last, picture = picture, smoke.read_png(path)
-            if picture != last:
-                since = time.monotonic()
-            found = [name for name, title in titles.items() if title_of(picture) == title]
-            if found and time.monotonic() - since >= 3:
-                break
-            assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
-            assert time.monotonic() < end, "no launcher and no recovery screen after RESET"
-            time.sleep(0.5)
-        say("RESET without the cable: the badge shows its %s screen" % found[0])
-        # It takes a button, so it did not hang.
+        # It takes a button, so it did not hang. Nothing else changes these
+        # pixels.
         press("down")
-        while smoke.read_png(path) == picture:
+        while at_first_entry(found):
             assert time.monotonic() < end, "DOWN changed nothing on the screen"
             time.sleep(0.5)
         press("up")
-        while smoke.read_png(path) != picture:
-            assert time.monotonic() < end, "UP did not bring the first picture back"
+        while not at_first_entry(found):
+            assert time.monotonic() < end, "UP did not select the first entry again"
             time.sleep(0.5)
         say("DOWN moves its selection and UP moves it back")
         forget()
@@ -314,10 +326,16 @@ def disk_tests():
             python(tty, 'f = open("/planted.bin", "w"); f.write("x" * 20000); f.close()')
         # The emulator saves flash.bin at a reset. One more, so that the file
         # also holds what the boot after the cut, and all since, wrote.
-        gone, ready = seen(GONE), seen(READY)
-        press("reset")
-        wait_console(GONE, gone + 1)
-        unplugged()
-        wait_console(READY, ready + 1)
+        paint(tty)
+        before = counts()
+        if FAULT == "reset-to-disk":  # one reset, which does not end in the shell
+            request_disk_mode(tty)
+        else:
+            press("reset")
+        if FAULT == "double-reset":
+            press("reset")
+        restarted(before)
         assert private_volume(flash_layout) == private, "the private volume changed"
         say("the private partition of the flash file is as before the first copy, also after that boot")
+        # host_tests() goes on with mpremote, which fails while Python boots.
+        say("after that RESET the badge shows its %s screen" % boot_screen())

@@ -274,10 +274,10 @@ def badge_ready(ctx, timeout=20.0):
     if not ctx.mux_running():
         raise StepError("the serial mux is not running: hwbench.py mux start")
     b = ctx.badge()
-    if not b.wait_connected(timeout):
+    if not b.wait_connected(ctx.limit(timeout)):
         raise NeedOperator("Connect the badge with the USB data cable and make sure it is powered on.",
                            "Any screen; the host must see its serial port")
-    if not b.interrupt(timeout=5.0):
+    if not b.interrupt(timeout=ctx.limit(5.0)):
         raise StepError("no REPL prompt after Ctrl-C")
     return b
 
@@ -377,12 +377,13 @@ def eject(ctx, vol):
     closing and opening again, then the shell's boot lines."""
     d = devices()
     b = ctx.badge()
+    b.wait_connected(15.0)  # a port that is not open cannot show a close
     off = b.mark("eject")
     d.unmount(vol["path"])
     how = d.eject(vol["path"])
-    if not b.wait_disconnected(15.0):
+    if not b.wait_closed(off, 15.0):
         raise StepError("the badge did not reset after the eject (%s)" % how)
-    if not b.wait_connected(30.0):
+    if not b.wait_reopened(off, 30.0):
         raise StepError("the badge did not come back on serial after the eject")
     try:
         b.expect(_ZEN + r"launcher: \d+ packages|foreground \S+ launched|recovery|Recovery", 40.0, since=off)
@@ -459,10 +460,10 @@ def reset_via_repl(ctx):
     an earlier one of the same step."""
     b = badge_ready(ctx)
     ctx.check_from = b.mark("reset")
-    b.reset()
-    if not b.wait_disconnected(10.0):
+    b.reset(ctx.limit(30.0))
+    if not b.wait_closed(ctx.check_from, ctx.limit(10.0)):
         raise StepError("the badge did not reset")
-    if not b.wait_connected(30.0):
+    if not b.wait_reopened(ctx.check_from, ctx.limit(30.0)):
         raise StepError("the badge did not come back after the reset")
 
 
@@ -1201,11 +1202,11 @@ def h8_cuts(ctx, cuts=10, wait_s=120):
     for cut in range(1, cuts + 1):
         off = b.mark("cut %d" % cut)
         b.exec_nowait("print()\n" + cutloop.loop_code(cut, CUT_PAIRS))
-        if not b.wait_disconnected(wait_s):
+        if not b.wait_closed(off, wait_s):
             raise StepError("cut %d: the cable was not pulled in %d s" % (cut, wait_s))
         saved = cutloop.parse_saved([ln.text for ln in b.lines_since(off)])
         saves += [x["us"] for x in saved]
-        if not b.wait_connected(wait_s):
+        if not b.wait_reopened(off, wait_s):
             raise StepError("cut %d: the cable did not come back in %d s" % (cut, wait_s))
         time.sleep(4.0)  # let the shell boot and start the saved apps
         b = badge_ready(ctx)

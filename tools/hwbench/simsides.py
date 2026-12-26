@@ -112,7 +112,7 @@ class Side:
     def wait_restart(self, line, since, timeout=None):
         """Waits until the port went away, came back and `line` was printed."""
         limit = timeout or self.boot_s
-        if not self.badge.wait_disconnected(limit):
+        if not self.badge.wait_closed(since, limit):
             raise Stopped("no restart in %d s" % limit)
         self.wait_line(line, since, limit)
 
@@ -688,8 +688,8 @@ class Emulator(Side):
     def cut_power(self, number, total):
         """The RESET button stands for the cut. It ends the save between two
         flash operations, never inside one."""
-        since = self.badge.mark("cut %d" % number)
         time.sleep(1.0 + 0.37 * number)
+        since = self.badge.mark("cut %d" % number)  # a restart before the cut must not count
         self._button("press reset", "release reset")
         self.wait_restart(BOOTED, since)
         self.quiet()
