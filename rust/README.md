@@ -30,8 +30,12 @@ The image is at `target/thumbv8m.main-none-eabihf/release/zeniba-image`.
 rust/suite basics float micropython unicode import misc cmdline
 ```
 
-It builds `zeniba-host`, the stock MicroPython and `mpy-cross` of the pinned revision (`nix develop rust#suite`), and calls `tests/run-tests.py --via-mpy`. Neither stock tool goes into an image. The reference is the Unix port at the badge's feature level with 32-bit floats and no `complex`. Its output is the expected one where a test has no `.exp` file, and it also answers the runner's feature checks, so a feature that our VM lacks fails a test and does not skip it.
+It builds `zeniba-host`, the stock MicroPython and `mpy-cross` of the pinned revision (`nix develop rust#suite`), and calls `tests/run-tests.py --via-mpy`. Neither stock tool goes into an image. The reference is the Unix port at the badge's feature level with 32-bit floats and no `complex`. Its output is the expected one where a test has no `.exp` file, and it also answers the runner's feature checks, so a `# requires:` line never skips a test because our VM lacks something.
 
 `suite.d/never.txt` and `suite.d/waiting.txt` name the tests that do not pass, each with a reason. A run fails for a failing test on neither list, for a listed test that passes, and for a panic or a corrupt VM also in a listed test. The lists were made by searching the test sources, so the first run has to correct them.
+
+A float test can also differ for one more reason: `mpy-cross` folds float constants in double precision, and the reference in 32 bits. `mpy-cross` sets its float type without `#ifndef`, so a build flag cannot change it.
+
+A test that skips itself counts as failed unless the reference skips it too.
 
 `zeniba-host` needs the variable `MICROPY_MPYCROSS` for source files until the compiler of RS15. Its arena has 2 MiB, the plan's foreground arena, and `-X heapsize` changes it. The value stack has 1,024 slots and the frame table 128 entries. It has no REPL and no `import` yet (RS32).

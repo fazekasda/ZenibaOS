@@ -2,13 +2,16 @@
 
     runner.py TESTS_FOLDER RESULTS_FILE [arguments of run-tests.py]
 
-Two things differ from a plain call:
+Three things differ from a plain call:
 
 - Expected output without a .exp file comes from the reference MicroPython and
   not from CPython, so floats and the feature level are those of the badge.
 - The feature checks ask the reference too. Asked of our VM, they would skip
   tests for what is only not written yet, and they need `import sys` to start
   at all. A missing feature has to show as a failing test on a list.
+- A test that skips itself counts as failed unless the reference skips it too.
+  Else what our VM lacks, or raises NotImplementedError for, would vanish from
+  the count.
 
 The results go to RESULTS_FILE, one test a line with its status, for
 suite-check, which decides.
@@ -16,6 +19,7 @@ suite-check, which decides.
 
 import importlib.util
 import os
+import subprocess
 import sys
 
 
@@ -42,6 +46,39 @@ def main():
             runner.MICROPYTHON = ours
 
     runner.run_feature_check = feature_check_of_reference
+
+    run_test = runner.run_micropython
+
+    # A test guards itself with print("SKIP") on a missing name, module or
+    # NotImplementedError, and the runner believes it. SKIP-TOO-LARGE is the
+    # same for memory. The runner also returns SKIP itself, for a repl_ test on
+    # a host without a terminal to give it: that is no skip of the reference, so
+    # it counts as failed here too, and repl_ tests are on the never list.
+    def checked_run(pyb, args, test, is_special=False, is_feature_check=False):
+        output = run_test(pyb, args, test, is_special, is_feature_check)
+        if is_feature_check:
+            return output
+        if output in (b"SKIP\n", b"SKIP-TOO-LARGE\n") and output != run_reference(test):
+            return b"zeniba: skipped, and the reference does not\n"
+        # The runner ends the whole run on this line. Here it is one failed test.
+        line = b"ImportError: no module named 'unittest'"
+        return output.replace(line, b"zeniba: " + line)
+
+    # As the runner works out expected output, and without touching
+    # runner.MICROPYTHON, because the tests run in threads.
+    def run_reference(test):
+        try:
+            output = subprocess.check_output(
+                [reference, test.canonical_path()],
+                cwd=os.path.dirname(test.path()),
+                stderr=subprocess.STDOUT,
+                timeout=runner.TEST_TIMEOUT,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return None
+        return runner.normalize_newlines(output)
+
+    runner.run_micropython = checked_run
 
     report = runner.create_test_report
 

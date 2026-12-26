@@ -46,16 +46,27 @@ impl Vm<'_> {
         }))
     }
 
-    /// Writes the message of the exception that ended the program, without
-    /// traceback and class. For one argument that is `str` of it. It runs to
-    /// the end, so it is for a host without a limit on time.
+    /// Writes `str` of the first argument of that `SystemExit` and a new line, as
+    /// `pyexec.c` prints `mp_obj_exception_get_value`. It runs to the end, so it
+    /// is for a host without a limit on time.
     pub fn print_system_exit(&mut self) -> Result<(), Fault> {
         let Some(raised) = self.exception() else {
             return Ok(());
         };
         self.fuel = u32::MAX;
         let mut context = self.context();
-        let shown = text::shown(&mut context, raised)?;
+        let args = exception::args(&mut context, raised)?;
+        if args == Value::EMPTY_TUPLE {
+            return Ok(());
+        }
+        let value = context.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;
+        // A list, another container or a class still shows as `...`: RS13 brings
+        // their `repr`.
+        let shown = if exception::is_instance(context.heap, value)? {
+            text::shown(&mut context, value)?
+        } else {
+            text::Shown::One(value)
+        };
         let mut n = 0;
         while let Some(part) = text::part(&context, shown, n)? {
             let mut cursor = text::Cursor::default();

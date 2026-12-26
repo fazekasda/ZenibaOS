@@ -2,6 +2,9 @@
 # reason. A line is a test or a pattern with `*`, then the reason.
 #
 # Made by reading: a search of the test sources, not a run. See waiting.txt.
+#
+# cmd_compile_only_error.py and cmd_sys_exit_error.py are on neither list. They
+# expect CRASH, so any failure of ours passes them, also for the wrong reason.
 basics/array_int_repr.py  unittest of micropython-lib is not fetched
 basics/array_limits_intbig.py  unittest of micropython-lib is not fetched
 basics/async_*  async is after the experiment
@@ -29,7 +32,7 @@ basics/weakref_multiple_refs.py  the module weakref is in no step of the plan
 basics/weakref_ref_basic.py  the module weakref is in no step of the plan
 basics/weakref_ref_collect.py  the module weakref is in no step of the plan
 basics/weakref_ref_collect_both.py  the module weakref is in no step of the plan
-cmdline/cmd_compile_only*  needs -X compile-only
+cmdline/cmd_compile_only.py  needs -X compile-only
 cmdline/cmd_parsetree.py  prints MicroPython's parse tree
 cmdline/cmd_showbc*  prints MicroPython's bytecode listing
 cmdline/cmd_verbose.py  prints MicroPython's verbose compiler output
