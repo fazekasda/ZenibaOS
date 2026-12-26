@@ -34,7 +34,8 @@
 #include <stdint.h>
 
 // Reasons. Refusals of a request, and why a reader ended without rows.
-#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs or the table drains
+#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs, the table drains or
+                                  // the service is closed, see zn_scansvc_open()
 #define ZN_SCANSVC_JOINING     2  // the station is joining
 #define ZN_SCANSVC_AP          3  // the access point is up
 #define ZN_SCANSVC_FULL        4  // every reader slot is taken
@@ -106,7 +107,21 @@ typedef struct {
     uint32_t ends, notifies, cancels, resets;
 } zn_scansvc_stats_t;
 
+// Binds the rules and the station and leaves the service closed.
 void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port);
+// The service is closed from a hardware reset until the network service has
+// started, and again from the beginning of its stop until the next start. An
+// app can call at any of these times. While closed a request is refused as BUSY,
+// a state is STALE, and step and cancel do nothing. zn_scansvc_reset() works
+// while closed: the stop closes first and then ends the running scan with it.
+// Before the first init it does nothing.
+//
+// Closing does not wait for a call that is already inside on core 1. No stop
+// can meet one: a soft reset retires core 1 first (zeniba_soft_reset_begin()),
+// and Service.shutdown() refuses while a worker holds its slot. On wake the
+// saved worker starts before the network does; it finds the service closed.
+void zn_scansvc_open(void);
+void zn_scansvc_close(void);
 // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or
 // UNSUPPORTED. A start that fails after acceptance still returns 0; the
 // reader's state then gives -RADIO or -BUSY, and *err stays 0. A failed

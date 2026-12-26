@@ -1,9 +1,10 @@
 //! Handles: Python objects that stand for a system object of the host, and the
 //! types that they have.
 //!
-//! A handle is a block with three words: the number that the host gave, the
-//! value of its type and the kind of the type. The number has its own
-//! generation, so the host tells a stale one from a new one; 0 means closed.
+//! A handle is a block with four words: the number that the host gave, which
+//! takes two, the value of its type and the kind of the type. The number is as
+//! wide as a key of `zeniba-core`, with its own generation, so the host tells a
+//! stale one from a new one; 0 means closed.
 //! The arena holds nothing else of the object, so no Rust reference to it
 //! lives there. A handle that dies in a collection is closed by the host.
 //!
@@ -13,19 +14,25 @@
 
 use core::any::Any;
 use core::marker::PhantomData;
+use core::num::NonZeroU64;
 
-use crate::bind::{Arg, Done, Function, Py, Ret, own};
+use crate::bind::MAX_PARAMS;
+use crate::bind::{Arg, Done, Function, Kept, Lend, NewBytes, Param, Py, Ret, own};
 use crate::heap::{Heap, Kind};
-use crate::object::{self, Builtin, Type};
+use crate::memoryview;
+use crate::object::{self, Type};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::{Class, Context, Error, Fault, Value, module, names};
 
+/// The low and the high word of the number.
 const NUMBER: usize = 0;
-const KIND: usize = 2;
-const WORDS: usize = 3;
+const CLASS: usize = 2;
+const KIND: usize = 3;
+const WORDS: usize = 4;
 
-/// The methods per type that a value has room for, less than 256.
-pub(crate) const MAX_METHODS: usize = 255;
+/// The methods per type that a value has room for. The three method numbers
+/// behind them are those of `close`, `__enter__` and `__exit__`.
+pub(crate) const MAX_METHODS: usize = 252;
 
 /// A type of handles, as `#[py_class]` writes it.
 pub struct PyType {
@@ -36,6 +43,10 @@ pub struct PyType {
     methods: &'static [(Value, &'static Function)],
     /// Attributes that are read by a function of the handle.
     getters: &'static [(Value, &'static Function)],
+    /// `close`, `__enter__` and `__exit__`, which check the kind of this type.
+    shared: [Function; 3],
+    /// The type for the operators and in errors.
+    slots: Type,
 }
 
 /// The names that every handle has, which a type cannot use for its own.
@@ -69,21 +80,52 @@ const fn check(table: &[(Value, &Function)]) {
 }
 
 impl PyType {
-    /// For constants only: the tables in the order that [`ordered`] gives.
-    pub const fn new(
+    /// For constants only: the tables in the order that [`ordered`] gives. A
+    /// name is in one of the two only.
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::panic,
+        reason = "evaluated by the compiler for a static table, which rejects both"
+    )]
+    pub const fn new<T: PyClass>(
         name: Value,
-        kind: u16,
         methods: &'static [(Value, &'static Function)],
         getters: &'static [(Value, &'static Function)],
     ) -> Self {
         check(methods);
         check(getters);
+        let mut at = 0;
+        while at < getters.len() {
+            let mut other = 0;
+            while other < methods.len() {
+                assert!(
+                    getters[at].0.bits() != methods[other].0.bits(),
+                    "a getter and a method have one name"
+                );
+                other += 1;
+            }
+            at += 1;
+        }
         Self {
             name,
-            kind,
+            kind: T::KIND,
             methods,
             getters,
+            shared: [
+                Function::new(SELF, false, false, close_of::<T>),
+                Function::new(SELF, false, false, enter_of::<T>),
+                Function::new(EXIT_PARAMS, false, false, exit_of::<T>),
+            ],
+            slots: Type {
+                name,
+                print: Some(print),
+                ..EMPTY_SLOTS
+            },
         }
+    }
+
+    pub(crate) const fn slots(&self) -> &Type {
+        &self.slots
     }
 
     pub const fn name(&self) -> Value {
@@ -94,8 +136,11 @@ impl PyType {
         self.kind
     }
 
-    pub(crate) fn method_at(&self, at: usize) -> Option<&'static Function> {
-        self.methods.get(at).map(|m| m.1)
+    pub(crate) fn method_at(&'static self, at: usize) -> Option<&'static Function> {
+        match at.checked_sub(MAX_METHODS) {
+            Some(shared) => self.shared.get(shared),
+            None => self.methods.get(at).map(|m| m.1),
+        }
     }
 
     fn find(
@@ -132,16 +177,35 @@ pub const fn ordered<const N: usize>(
 
 /// The words of a handle block.
 struct Block {
-    number: u32,
+    /// 0 when closed.
+    number: u64,
     class: Value,
     kind: u16,
+}
+
+fn words(number: u64) -> [u32; 2] {
+    let [a, b, c, d, e, f, g, h] = number.to_le_bytes();
+    [
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g, h]),
+    ]
+}
+
+fn number_of(payload: &[u32]) -> Option<u64> {
+    let &[low, high] = payload.get(NUMBER..NUMBER + 2)? else {
+        return None;
+    };
+    Some(u64::from(high) << 32 | u64::from(low))
 }
 
 fn parts(heap: &Heap<'_>, value: Value) -> Result<Option<Block>, Fault> {
     if !value.is_reference() || heap.kind(value)? != Kind::Handle {
         return Ok(None);
     }
-    let &[number, class, kind, ..] = heap.payload(value)? else {
+    let payload = heap.payload(value)?;
+    let (Some(number), Some(&class), Some(&kind)) =
+        (number_of(payload), payload.get(CLASS), payload.get(KIND))
+    else {
         return Err(Fault::Corrupt);
     };
     Ok(Some(Block {
@@ -158,16 +222,61 @@ fn block(cx: &mut Context<'_, '_>, value: Value) -> Result<Block, Fault> {
     }
 }
 
+/// A handle of the kind `kind`, else `TypeError`.
+fn of_kind(cx: &mut Context<'_, '_>, value: Value, kind: u16) -> Result<Block, Fault> {
+    let block = block(cx, value)?;
+    if block.kind != kind {
+        return Err(cx.raise(Error::WrongArgumentType));
+    }
+    Ok(block)
+}
+
+fn set_number(heap: &mut Heap<'_>, handle: Value, number: u64) -> Result<(), Fault> {
+    let target = heap.raw_mut(handle)?.get_mut(NUMBER..NUMBER + 2);
+    target
+        .ok_or(Fault::Corrupt)?
+        .copy_from_slice(&words(number));
+    Ok(())
+}
+
+/// The type of a handle: the value that stands for it.
+pub(crate) fn class_value(heap: &Heap<'_>, value: Value) -> Result<Option<Value>, Fault> {
+    Ok(parts(heap, value)?.map(|block| block.class))
+}
+
+/// The type of a handle for the operators and errors.
+pub(crate) fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Fault> {
+    let block = parts(cx.heap, value)?.ok_or(Fault::Corrupt)?;
+    let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
+    Ok(class.slots())
+}
+
 /// Whether a value is a handle.
 pub(crate) fn is(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference() && heap.kind(value)? == Kind::Handle)
 }
 
 /// The kind and number of a dead handle that the host has not closed yet.
-pub(crate) fn dead(payload: &[u32]) -> Option<(u16, u32)> {
-    let number = *payload.get(NUMBER)?;
+pub(crate) fn dead(payload: &[u32]) -> Option<(u16, NonZeroU64)> {
+    let number = NonZeroU64::new(number_of(payload)?)?;
     let kind = u16::try_from(*payload.get(KIND)?).ok()?;
-    (number != 0).then_some((kind, number))
+    Some((kind, number))
+}
+
+/// The kind and number of a handle block that is open.
+pub(crate) fn open(heap: &Heap<'_>, value: Value) -> Result<Option<(u16, NonZeroU64)>, Fault> {
+    let block = parts(heap, value)?.ok_or(Fault::Corrupt)?;
+    Ok(NonZeroU64::new(block.number).map(|number| (block.kind, number)))
+}
+
+/// A handle block without a type, for tests of what reads shared buffers.
+#[cfg(test)]
+pub(crate) fn for_tests(heap: &mut Heap<'_>, kind: u16, number: u64) -> Result<Value, Fault> {
+    let value = heap.alloc(Kind::Handle, WORDS)?;
+    set_number(heap, value, number)?;
+    let target = heap.raw_mut(value)?.get_mut(KIND);
+    *target.ok_or(Fault::Corrupt)? = u32::from(kind);
+    Ok(value)
 }
 
 /// The attribute `name` of a handle: its value and what it is bound to.
@@ -180,8 +289,8 @@ pub(crate) fn attribute(
     if name == names::__CLASS__ {
         return Ok((block.class, Value::NULL));
     }
-    if let Some(builtin) = shared(name) {
-        return Ok((builtin, handle));
+    if let Some(at) = shared(name) {
+        return Ok((module::method(block.class, at)?, handle));
     }
     let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
     if let Some((at, _)) = PyType::find(class.methods, name) {
@@ -207,8 +316,8 @@ pub(crate) fn type_attribute(
     if name == names::__NAME__ {
         return Ok(class.name);
     }
-    if let Some(builtin) = shared(name) {
-        return Ok(builtin);
+    if let Some(at) = shared(name) {
+        return module::method(value, at);
     }
     if let Some((at, _)) = PyType::find(class.methods, name) {
         return module::method(value, at);
@@ -219,65 +328,80 @@ pub(crate) fn type_attribute(
     }))
 }
 
-/// The methods that every handle has.
-fn shared(name: Value) -> Option<Value> {
-    match name {
-        names::CLOSE => Some(object::HANDLE_CLOSE),
-        names::__ENTER__ => Some(object::HANDLE_ENTER),
-        names::__EXIT__ => Some(object::HANDLE_EXIT),
-        _ => None,
-    }
+/// The method number of a name that every handle has.
+fn shared(name: Value) -> Option<usize> {
+    let at = match name {
+        names::CLOSE => 0,
+        names::__ENTER__ => 1,
+        names::__EXIT__ => 2,
+        _ => return None,
+    };
+    Some(MAX_METHODS + at)
 }
 
+const SELF: &[Param] = &[Param {
+    name: "self",
+    required: true,
+}];
+
+/// `__exit__(type, value, traceback)`.
+const EXIT_PARAMS: &[Param] = &[
+    Param {
+        name: "self",
+        required: true,
+    },
+    Param {
+        name: "type",
+        required: true,
+    },
+    Param {
+        name: "value",
+        required: true,
+    },
+    Param {
+        name: "traceback",
+        required: true,
+    },
+];
+
 /// `close()`: the host hears of it once. It allocates nothing.
-fn close(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[handle, ..] = args else {
-        return Err(Fault::Corrupt);
-    };
-    let found = block(cx, handle)?;
-    if found.number != 0 {
-        *cx.heap
-            .raw_mut(handle)?
-            .get_mut(NUMBER)
-            .ok_or(Fault::Corrupt)? = 0;
-        cx.host.close_handle(found.kind, found.number);
+fn close(cx: &mut Context<'_, '_>, handle: Value, kind: u16) -> Result<Value, Fault> {
+    let found = of_kind(cx, handle, kind)?;
+    if let Some(number) = NonZeroU64::new(found.number) {
+        set_number(cx.heap, handle, 0)?;
+        cx.host.close_handle(found.kind, number);
     }
     Ok(Value::NONE)
 }
 
-fn enter(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[handle] = args else {
-        return Err(Fault::Corrupt);
-    };
-    block(cx, handle)?;
+fn close_of<T: PyClass>(
+    cx: &mut Context<'_, '_>,
+    args: &[Value; MAX_PARAMS],
+    _: &[Value],
+) -> Result<Value, Fault> {
+    let [handle, ..] = *args;
+    close(cx, handle, T::KIND)
+}
+
+fn enter_of<T: PyClass>(
+    cx: &mut Context<'_, '_>,
+    args: &[Value; MAX_PARAMS],
+    _: &[Value],
+) -> Result<Value, Fault> {
+    let [handle, ..] = *args;
+    of_kind(cx, handle, T::KIND)?;
     Ok(handle)
 }
 
-pub(crate) static CLOSE: Builtin = Builtin {
-    name: names::CLOSE,
-    owner: Value::NULL,
-    min: 1,
-    max: 1,
-    function: close,
-};
-
-pub(crate) static ENTER: Builtin = Builtin {
-    name: names::__ENTER__,
-    owner: Value::NULL,
-    min: 1,
-    max: 1,
-    function: enter,
-};
-
-/// `__exit__(type, value, traceback)`, which closes and lets the exception go
-/// on.
-pub(crate) static EXIT: Builtin = Builtin {
-    name: names::__EXIT__,
-    owner: Value::NULL,
-    min: 4,
-    max: 4,
-    function: close,
-};
+/// Closes and lets the exception go on.
+fn exit_of<T: PyClass>(
+    cx: &mut Context<'_, '_>,
+    args: &[Value; MAX_PARAMS],
+    _: &[Value],
+) -> Result<Value, Fault> {
+    let [handle, ..] = *args;
+    close(cx, handle, T::KIND)
+}
 
 /// `<name>`, the parts of `repr` of a handle.
 fn shown(cx: &Context<'_, '_>, value: Value) -> Result<[&'static [u8]; 3], Fault> {
@@ -303,22 +427,31 @@ pub(crate) fn repr(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Faul
     module::joined(cx, parts)
 }
 
-/// The type of every handle for the operators. Its own name and `__class__` come
-/// from the block, so it has no object of its own.
-pub(crate) static HANDLE: Type = Type {
-    name: names::OBJECT,
-    print: Some(print),
-    ..EMPTY_SLOTS
-};
-
 /// The Rust type that `#[py_class]` gives a type of handles.
 pub trait PyClass {
     const KIND: u16;
+    /// The Python name of the type and of its module.
+    const NAME: &'static str;
+    const MODULE: &'static str;
 }
 
-/// An argument that is a handle of the type `T`: its number, which is not 0.
+/// For the code of `#[py_class]` on a `use`: whether the names that it gives
+/// are those of the class.
+pub const fn same_text(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let ([x, rest_a @ ..], [y, rest_b @ ..]) = (a, b) {
+        if *x != *y {
+            return false;
+        }
+        (a, b) = (rest_a, rest_b);
+    }
+    a.is_empty() && b.is_empty()
+}
+
+/// An argument that is a handle of the type `T`.
 pub struct Handle<T> {
-    number: u32,
+    value: Value,
+    number: NonZeroU64,
     class: PhantomData<T>,
 }
 
@@ -333,7 +466,7 @@ impl<T> Copy for Handle<T> {}
 impl<T> Handle<T> {
     /// The number that the host gave. The host may still say that it is
     /// stale, such as for an object whose other side is gone.
-    pub fn number(self) -> u32 {
+    pub fn number(self) -> NonZeroU64 {
         self.number
     }
 }
@@ -342,17 +475,26 @@ impl<T> Handle<T> {
 /// one.
 impl<T: PyClass> Arg for Handle<T> {
     fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
-        let block = block(cx, value)?;
-        if block.kind != T::KIND {
-            return Err(cx.raise(Error::WrongArgumentType));
-        }
-        if block.number == 0 {
+        let block = of_kind(cx, value, T::KIND)?;
+        let Some(number) = NonZeroU64::new(block.number) else {
             return Err(cx.raise(Error::Raised(object::OS_ERROR)));
-        }
+        };
         Ok(Self {
-            number: block.number,
+            value,
+            number,
             class: PhantomData,
         })
+    }
+}
+
+/// Kept over a wait: the handle stays alive, and the finish function gets it
+/// only if it is still open.
+impl<T: PyClass> Kept for Handle<T> {
+    fn value(&self) -> Value {
+        self.value
+    }
+    fn take_kept(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        Self::take(cx, value)
     }
 }
 
@@ -370,23 +512,46 @@ impl<T> Ret for NewHandle<T> {
 }
 impl<T> Done for NewHandle<T> {}
 
-/// Where the number of an opened object goes.
-pub struct Opening<'p, T> {
-    words: &'p mut [u32],
-    value: NewHandle<T>,
+/// Kept over a wait, for a function that opens its object when it is over.
+impl<T: PyClass> Kept for NewHandle<T> {
+    fn value(&self) -> Value {
+        self.value
+    }
+    fn take_kept(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        of_kind(cx, value, T::KIND)?;
+        Ok(Self {
+            value,
+            class: PhantomData,
+        })
+    }
 }
 
-impl<T> Opening<'_, T> {
-    /// Gives the handle the number of what the host opened, which is not 0.
-    pub fn opened(self, number: u32) -> NewHandle<T> {
-        if let Some(word) = self.words.get_mut(NUMBER) {
-            *word = number;
-        }
+/// A handle whose object can have a view: [`Handle`] and [`NewHandle`].
+pub trait Viewed {
+    #[doc(hidden)]
+    fn block(&self) -> Value;
+}
+
+impl<T> Viewed for Handle<T> {
+    fn block(&self) -> Value {
+        self.value
+    }
+}
+
+impl<T> Viewed for NewHandle<T> {
+    fn block(&self) -> Value {
         self.value
     }
 }
 
 impl<'p> Py<'p, '_, '_> {
+    /// A `memoryview` of the `len` bytes of the shared buffer of a handle,
+    /// which the view keeps alive. For a new handle, make it before the host
+    /// opens the buffer.
+    pub fn shared_view(&mut self, handle: &impl Viewed, len: usize) -> Result<Value, Fault> {
+        memoryview::new_shared(self.cx.heap, handle.block(), len)
+    }
+
     /// A handle for an object that the host is about to open. `RuntimeError`
     /// if no module of this VM has the type.
     pub fn new_handle<T: PyClass>(&mut self) -> Result<NewHandle<T>, Fault> {
@@ -395,31 +560,63 @@ impl<'p> Py<'p, '_, '_> {
             return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
         };
         let value = cx.heap.alloc(Kind::Handle, WORDS)?;
-        let words = cx.heap.raw_mut(value)?;
-        let words = words.get_mut(..WORDS).ok_or(Fault::Corrupt)?;
-        words.copy_from_slice(&[0, class.bits(), u32::from(T::KIND)]);
+        let target = cx.heap.raw_mut(value)?.get_mut(CLASS..WORDS);
+        target
+            .ok_or(Fault::Corrupt)?
+            .copy_from_slice(&[class.bits(), u32::from(T::KIND)]);
         Ok(NewHandle {
             value,
             class: PhantomData,
         })
     }
 
-    /// The owner's host and the place for the number of the object that it
-    /// opens. A handle that gets no number is not closed.
-    pub fn commit_opening<H: Any, T>(
+    /// A tuple of a new handle and new `bytes`, such as for `accept`, made
+    /// before the host opens the handle.
+    pub fn new_pair<T>(&mut self, handle: &NewHandle<T>, bytes: &NewBytes) -> Result<Value, Fault> {
+        let items = [handle.value, bytes.value()];
+        let tuple = self.cx.heap.alloc_filling(Kind::Tuple, items.len())?;
+        self.cx.heap.fill(tuple, &items)?;
+        Ok(tuple)
+    }
+
+    /// Lets the owner's host open the object of a new handle: `open` gets the
+    /// host and the arguments from the arena, as [`Py::commit_with`] gives
+    /// them, and returns the number. An error of `open` is raised, and the
+    /// handle is then not closed.
+    pub fn commit_open<H: Any, T, L: Lend>(
         self,
         handle: NewHandle<T>,
-    ) -> Result<(&'p mut H, Opening<'p, T>), Fault> {
+        args: L,
+        open: impl FnOnce(&mut H, L::Out<'_>) -> Result<NonZeroU64, Error>,
+    ) -> Result<NewHandle<T>, Fault> {
         let cx = self.cx;
         own::<H>(cx)?;
-        let words = cx.heap.raw_mut(handle.value)?;
+        let lent = args.lend(cx.heap)?;
         let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
-        Ok((
-            host,
-            Opening {
-                words,
-                value: handle,
-            },
-        ))
+        match open(host, lent) {
+            Ok(number) => {
+                set_number(cx.heap, handle.value, number.get())?;
+                Ok(handle)
+            }
+            Err(error) => Err(cx.raise(error)),
+        }
+    }
+
+    /// As [`Py::commit_open`], where the host also writes into new `bytes`,
+    /// such as the name of a peer.
+    pub fn commit_open_filling<H: Any, T>(
+        self,
+        handle: NewHandle<T>,
+        bytes: &NewBytes,
+        open: impl FnOnce(&mut H, &mut [u8]) -> Result<NonZeroU64, Error>,
+    ) -> Result<(), Fault> {
+        let cx = self.cx;
+        own::<H>(cx)?;
+        let target = cx.heap.bytes_mut(bytes.value())?;
+        let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
+        match open(host, target) {
+            Ok(number) => set_number(cx.heap, handle.value, number.get()),
+            Err(error) => Err(cx.raise(error)),
+        }
     }
 }

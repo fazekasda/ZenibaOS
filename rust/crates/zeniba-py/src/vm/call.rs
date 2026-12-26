@@ -100,7 +100,7 @@ pub(super) struct Args {
 }
 
 impl Args {
-    fn end(self) -> usize {
+    pub(super) fn end(self) -> usize {
         self.start + self.positional + 2 * self.keywords
     }
 
@@ -225,6 +225,9 @@ impl Vm<'_> {
                 }
                 self.call_builtin(builtin, &callee, site)?
             }
+            Target::Module(function) if function.waits() => {
+                return self.call_waiting(function, &callee, site, after);
+            }
             Target::Module(function) => self.call_module(function, &callee, site)?,
             Target::Text(function) => {
                 let start = self.frame()?.end();
@@ -244,6 +247,7 @@ impl Vm<'_> {
                     host: &mut *self.host,
                     fuel: &mut self.fuel,
                     modules: self.modules,
+                    callbacks: &mut self.callbacks,
                     error: &mut self.error,
                 };
                 let reply = (function.function)(&mut context, slice)?;
@@ -304,6 +308,7 @@ impl Vm<'_> {
             host: &mut *self.host,
             fuel: &mut self.fuel,
             modules: self.modules,
+            callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
         let result = (builtin.function)(&mut context, slice)?;
@@ -330,6 +335,7 @@ impl Vm<'_> {
             host: &mut *self.host,
             fuel: &mut self.fuel,
             modules: self.modules,
+            callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
         let result = function.invoke(&mut context, positional, keywords)?;

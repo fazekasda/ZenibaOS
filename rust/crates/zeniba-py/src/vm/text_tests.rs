@@ -1468,7 +1468,8 @@ fn share(vm: &mut Vm<'_>) {
         assert_eq!(vm.run(1), Status::Spent);
     }
     for (name, handle) in [("shared", 7), ("gone", 8), ("torn", 9)] {
-        let made = crate::new_shared_view(&mut vm.heap, handle, 5).unwrap();
+        let block = crate::handle::for_tests(&mut vm.heap, 1, handle).unwrap();
+        let made = crate::new_shared_view(&mut vm.heap, block, 5).unwrap();
         let name = vm.names.intern(&mut vm.heap, name.as_bytes());
         let name = name.unwrap().unwrap();
         while !dict::set_step(&mut vm.heap, vm.globals, name, made).unwrap() {}
@@ -1686,7 +1687,8 @@ fn a_function_of_a_module_takes_a_view_as_a_buffer() {
         let (array, middle) = cut_under_a_view(cx);
         let buffer = bind::Buffer::take(cx, middle).unwrap();
         assert_eq!(buffer.get(cx.heap).unwrap(), b"bc");
-        let shared = crate::new_shared_view(cx.heap, 7, 5).unwrap();
+        let block = crate::handle::for_tests(cx.heap, 1, 7).unwrap();
+        let shared = crate::new_shared_view(cx.heap, block, 5).unwrap();
         assert!(bind::Buffer::take(cx, shared).is_err());
         assert_eq!(cx.pending_error(), Some(Error::SharedView));
         cut(cx, array);
