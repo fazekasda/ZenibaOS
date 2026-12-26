@@ -311,9 +311,9 @@ A function of `bind::Call::Waits` has two parts. The first gets the arguments, l
 - **Exceptions.** An exception from outside drops the frame. The host sees that with `Vm::waits_for` and cancels the operation.
 - **Types.** The macro makes the two parts agree on the kept types.
 
-### A rule for what comes next
+### One resolver
 
-- **One resolver.** Code that meets a callable or a type as a value asks one function that takes the value and the list of modules and answers with an `Object`, for the classes `Object` and `Module`. `static_object` stays where only the VM's own are meant. Functions that wait change `vm/native.rs` and `vm/outside.rs`, which need it. A module object, a function and a type of handles are immediates, for which `static_object` answers nothing.
+Code that meets a callable or a type as a value asks `module::resolve`, which takes the value and the list of modules, for the classes `Object` and `Module`. A module object, a function and a type of handles are immediates, for which `static_object` answers nothing, so it stays only where the VM's own objects are meant.
 
 ## Integers
 
