@@ -11,10 +11,13 @@
 
 use core::cmp::Ordering;
 
+use super::compare::reserve;
+use super::display;
 use super::native::{Native, Step};
 use super::text_stepped::{push_job, step_job};
 use crate::bytearray;
-use crate::exception::text::{Cursor, Part, write_part};
+use crate::exception;
+use crate::exception::text::{Cursor, Part, Shown, write_part, write_part_to};
 use crate::float;
 use crate::format;
 use crate::handle;
@@ -235,9 +238,81 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     if memoryview::is(cx.heap, value)? {
         return new_str(cx, b"<memoryview>");
     }
+    if display::needs(cx, value)? {
+        return start_show(frame, value);
+    }
     match buffer(cx.heap, value)? {
         Some(_) => push_job(frame, &Job::new(Op::Repr, value, Value::NULL), 1, 2),
         None => ops::not_yet(cx, Later::Rs13),
+    }
+}
+
+/// Has a frame write `value` into a `bytearray` in slot 1, of which the step
+/// 5 makes the text.
+fn start_show(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    // Made first: a step that finds no room runs again, and `str` decides by the
+    // number of slots.
+    let sink = bytearray::empty(frame.context().heap)?;
+    reserve(frame, 2)?;
+    frame.set_slot(0, value)?;
+    frame.set_slot(1, sink)?;
+    Ok(Step::More(4))
+}
+
+fn show(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    reserve(frame, 2)?;
+    Ok(Step::Operator {
+        operation: Operation::Show,
+        operands: [frame.slot(0)?, frame.slot(1)?, Value::NULL],
+        then: 5,
+    })
+}
+
+fn shown(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let sink = frame.slot(1)?;
+    Ok(Step::Done(sink_text(&mut frame.context(), sink)?))
+}
+
+/// A `str` of what a `bytearray` holds.
+fn sink_text(cx: &mut Context<'_, '_>, sink: Value) -> Result<Value, Fault> {
+    let len = bytearray::len(cx.heap, sink)?;
+    if len == 0 {
+        return Ok(names::EMPTY);
+    }
+    cx.charge(len / 4);
+    let made = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
+    let data = bytearray::data(cx.heap, sink)?;
+    cx.heap.copy_bytes(data, 0, made, 0, len)?;
+    Ok(made)
+}
+
+/// `str` of an exception: its argument, its arguments or its message.
+fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    match exception::text::shown(cx, value)? {
+        Shown::Nothing => Ok(Step::Done(names::EMPTY)),
+        Shown::One(only) => {
+            if matches!(string::text(cx.heap, only)?, Some(Text::Str(_))) {
+                return Ok(Step::Done(only));
+            }
+            frame.set_slot(0, only)?;
+            written(frame, only)
+        }
+        Shown::Tuple(args) => start_show(frame, args),
+        message => {
+            // A message is short, but for a long `str` in an `OSError`.
+            let sink = bytearray::empty(cx.heap)?;
+            let mut n = 0;
+            while let Some(part) = exception::text::part(cx, message, n)? {
+                if part == Part::Unprintable {
+                    return ops::not_yet(cx, Later::Rs13);
+                }
+                let mut cursor = Cursor::default();
+                while !write_part_to(cx, part, &mut cursor, sink)? {}
+                n += 1;
+            }
+            Ok(Step::Done(sink_text(cx, sink)?))
+        }
     }
 }
 
@@ -257,15 +332,23 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => {}
         2 => return text_step(frame, 1, 2),
         3 => return text_step(frame, 3, 3),
+        4 => return show(frame),
+        5 => return shown(frame),
         _ => return text_job(frame),
     }
     match frame.len()? {
         0 => Ok(Step::Done(names::EMPTY)),
         1 => {
             let value = frame.slot(0)?;
-            match string::text(frame.context().heap, value)? {
-                Some(Text::Str(_)) => Ok(Step::Done(value)),
-                _ => written(frame, value),
+            if matches!(
+                string::text(frame.context().heap, value)?,
+                Some(Text::Str(_))
+            ) {
+                return Ok(Step::Done(value));
+            }
+            match exception::is_instance(frame.context().heap, value)? {
+                true => str_exception(frame, value),
+                false => written(frame, value),
             }
         }
         given => {
@@ -287,6 +370,8 @@ fn repr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             written(frame, value)
         }
         2 => text_step(frame, 1, 2),
+        4 => show(frame),
+        5 => shown(frame),
         _ => text_job(frame),
     }
 }
@@ -476,7 +561,8 @@ const QUOTE: usize = PRINT_END + 1;
 ///
 /// Position `k` is what is written next: argument `k / 2` for an even `k`, and
 /// `sep` behind it for an odd one, `end` behind the last.
-pub(crate) static PRINT: Stepped = stepped(names::PRINT, 0, 0, PRINT_SLOTS, print);
+// One slot more, for what a frame that writes a value gives.
+pub(crate) static PRINT: Stepped = stepped(names::PRINT, 0, 0, PRINT_SLOTS + 1, print);
 
 fn small(n: usize) -> Result<Value, Fault> {
     i32::try_from(n)
@@ -504,6 +590,11 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let args = frame.slot(0)?;
     let at = read(frame.slot(1)?)?;
+    // A frame has written the value at this position.
+    if step == 4 {
+        frame.pop()?;
+        return next_piece(frame, at);
+    }
     if step == 3 {
         let text = frame.slot(TEXT)?;
         return write_raw(frame, at, text, 3);
@@ -526,6 +617,13 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let cx = &mut frame.context();
     let value = cx.heap.values(args)?.get(at / 2).ok_or(Fault::Corrupt)?;
+    if let Some(target) = display::str_target(cx, value)? {
+        return Ok(Step::Operator {
+            operation: Operation::Show,
+            operands: [target, Value::NULL, Value::NULL],
+            then: 4,
+        });
+    }
     if int::is_long(cx.heap, value)? {
         return Ok(match int::to_str(cx.heap, value, Style::DECIMAL)? {
             Begun::Done(text) => {

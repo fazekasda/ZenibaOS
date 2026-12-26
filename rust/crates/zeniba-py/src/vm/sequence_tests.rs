@@ -916,3 +916,89 @@ fn a_list_shrinks_when_three_quarters_are_empty() {
         });
     }
 }
+
+/// ```python
+/// def bare(x):
+///     raise StopIteration
+///
+/// def five(x):
+///     raise StopIteration(5)
+///
+/// def h(f):
+///     print((yield from map(f, (1,))))
+///
+/// for x in h(bare):
+///     print(x)
+/// for x in h(five):
+///     print(x)
+/// ```
+#[test]
+fn yield_from_takes_the_value_of_a_raised_stop_iteration() {
+    let mut image = Image::new();
+    let [bare, five, h, x, f] = ["bare", "five", "h", "x", "f"].map(|name| image.name(name));
+    let [print, map, stop] = ["print", "map", "StopIteration"].map(|name| image.name(name));
+    let raising = Asm::default().with(LOAD_GLOBAL, stop).op(RAISE_OBJ);
+    let with_value = Asm::default()
+        .with(LOAD_GLOBAL, stop)
+        .small(5)
+        .with(CALL_FUNCTION, 1)
+        .op(RAISE_OBJ);
+    let delegating = Asm::default()
+        .with(LOAD_GLOBAL, print)
+        .with(LOAD_GLOBAL, map)
+        .load(0)
+        .small(1)
+        .with(BUILD_TUPLE, 1)
+        .with(CALL_FUNCTION, 2)
+        .op(GET_ITER)
+        .op(LOAD_CONST_NONE)
+        .op(YIELD_FROM)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .end();
+    let code = [(0, bare), (2, five)].into_iter().fold(
+        define(&[bare, five, h]),
+        |code, (at, function)| {
+            for_loop(
+                at,
+                code,
+                |code| {
+                    code.with(LOAD_NAME, h)
+                        .with(LOAD_NAME, function)
+                        .with(CALL_FUNCTION, 1)
+                },
+                x,
+                |code| show(code, print, |code| code.with(LOAD_NAME, x)),
+            )
+        },
+    );
+    let children = std::vec![
+        function(bare, x, raising),
+        function(five, x, with_value),
+        generator(h, std::vec![f], 8, delegating),
+    ];
+    let image = image.build(module(0, children, code.end()));
+    prints(16 * 1024, &image, "None\n5\n");
+}
+
+/// `print(*range(300))`: the arguments do not fit the value stack, which is an
+/// error and does not cut them off.
+#[test]
+fn a_star_argument_with_too_many_items_is_not_cut_off() {
+    let mut image = Image::new();
+    let [print, range] = ["print", "range"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, range)
+        .int(300)
+        .with(CALL_FUNCTION, 1)
+        .small(1)
+        .with(CALL_FUNCTION_VAR_KW, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(16, code.end()));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::Recursion));
+        assert_eq!(output(vm), b"");
+    });
+}

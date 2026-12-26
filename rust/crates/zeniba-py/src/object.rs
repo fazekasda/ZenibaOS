@@ -9,7 +9,8 @@ use crate::ops::types;
 use crate::seq_builtins;
 use crate::text_builtins;
 use crate::vm::{
-    Native, Step, format_stepped, number_stepped, sequence, stepped, text_stepped, waiting,
+    Native, Step, compare, display, format_stepped, number_stepped, order, sequence, stepped,
+    text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
@@ -102,7 +103,10 @@ pub struct Stepped {
     pub(crate) catch: Option<CatchFn>,
     /// Before which steps a call of [`Vm::interrupt`](crate::Vm::interrupt)
     /// may start. [`Calls::NEVER`] is right unless the frame can go on for
-    /// practically ever.
+    /// practically ever. The frames that walk containers (`vm::compare`,
+    /// `vm::display`, `vm::order`) take [`Calls::ALWAYS`]: containers that are
+    /// nested in each other with shared parts make a walk exponential in their
+    /// depth, and these frames read every length and item again after each step.
     pub(crate) calls: Calls,
 }
 
@@ -196,6 +200,25 @@ objects! {
     LIST_IADD = Object::Stepped(&sequence::IADD),
     LIST_EXTENDING = Object::Stepped(&sequence::EXTEND),
     CONTAINS = Object::Stepped(&sequence::CONTAINS),
+    EQUAL = Object::Stepped(&compare::EQUAL),
+    NOT_EQUAL = Object::Stepped(&compare::NOT_EQUAL),
+    LESS = Object::Stepped(&compare::LESS),
+    MORE = Object::Stepped(&compare::MORE),
+    LESS_EQUAL = Object::Stepped(&compare::LESS_EQUAL),
+    MORE_EQUAL = Object::Stepped(&compare::MORE_EQUAL),
+    LIST_COUNT = Object::Stepped(&compare::LIST_COUNT),
+    LIST_INDEX = Object::Stepped(&compare::LIST_INDEX),
+    LIST_REMOVE = Object::Stepped(&compare::LIST_REMOVE),
+    TUPLE_COUNT = Object::Stepped(&compare::TUPLE_COUNT),
+    TUPLE_INDEX = Object::Stepped(&compare::TUPLE_INDEX),
+    TUPLE_HASH = Object::Stepped(&compare::HASH),
+    KEYED = Object::Stepped(&compare::KEYED),
+    SET_FILL = Object::Stepped(&compare::SET_FILL),
+    WRITE = Object::Stepped(&display::WRITE),
+    SORT = Object::Stepped(&order::SORT),
+    SORTED = Object::Stepped(&order::SORTED),
+    MIN = Object::Stepped(&order::MIN),
+    MAX = Object::Stepped(&order::MAX),
     COLLECT = Object::Stepped(&sequence::COLLECT),
     SEQ_JOB = Object::Stepped(&sequence::SEQ_JOB),
     ADAPTER_NEXT = Object::Stepped(&sequence::ADAPTER_NEXT),

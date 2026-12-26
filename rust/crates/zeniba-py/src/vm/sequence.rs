@@ -21,7 +21,7 @@
 use super::native::{Native, Step};
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
-use crate::ops::{self, Operation};
+use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
 use crate::{Fault, Value, int, list, names, seq};
 
@@ -71,11 +71,12 @@ fn append(frame: &mut Native<'_, '_>, target: Value, item: Value) -> Result<(), 
 }
 
 /// `item in container` for a container that is walked. Slots: the container,
-/// the position, what is looked for and an item. The arguments are the
+/// the position, what is looked for, an item and what the operator said. The
+/// arguments are the
 /// container and what is looked for.
 pub(crate) static CONTAINS: Stepped = Stepped {
     calls: Calls::at(&[1]),
-    ..frame(4, contains)
+    ..frame(6, contains)
 };
 
 fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -87,14 +88,29 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(1)
         }
         1 => Step::Item { then: 2 },
+        3 => match frame.top()? == Value::TRUE {
+            true => Step::Done(Value::TRUE),
+            false => {
+                frame.pop()?;
+                frame.pop()?;
+                Step::More(1)
+            }
+        },
         _ if frame.exhausted()? => Step::Done(Value::FALSE),
         _ => {
             let (item, wanted) = (frame.top()?, frame.slot(2)?);
-            if ops::equal(&mut frame.context(), item, wanted)? {
-                return Ok(Step::Done(Value::TRUE));
+            match ops::equality(&mut frame.context(), item, wanted)? {
+                Some(true) => Step::Done(Value::TRUE),
+                Some(false) => {
+                    frame.pop()?;
+                    Step::More(1)
+                }
+                None => Step::Operator {
+                    operation: Operation::Binary(BinaryOp::Equal),
+                    operands: [item, wanted, Value::NULL],
+                    then: 3,
+                },
             }
-            frame.pop()?;
-            Step::More(1)
         }
     })
 }

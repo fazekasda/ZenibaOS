@@ -10,8 +10,10 @@
 // Copyright (c) 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
+use super::display;
 use super::format_stepped;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
+use super::order;
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
 use crate::bind::Function;
@@ -21,7 +23,7 @@ use crate::heap::Kind;
 use crate::int;
 use crate::number_builtins;
 use crate::object;
-use crate::object::Builtin;
+use crate::object::{Builtin, Stepped};
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
 use crate::seq;
@@ -295,6 +297,14 @@ impl Vm<'_> {
                 if format_stepped::is_format(operation) {
                     return self.call_format(object, operation, &callee, site, after);
                 }
+                if core::ptr::eq(operation, &order::SORT)
+                    || core::ptr::eq(operation, &order::SORTED)
+                {
+                    return self.call_sort(object, operation, &callee, site, after);
+                }
+                if core::ptr::eq(operation, &order::MIN) || core::ptr::eq(operation, &order::MAX) {
+                    return self.call_extreme(object, &callee, site, after);
+                }
                 return self.call_stepped(object, operation, &callee, site, after);
             }
         };
@@ -450,6 +460,84 @@ impl Vm<'_> {
         Ok(named)
     }
 
+    /// `list.sort(*, key, reverse)` and `sorted(iterable, *, key, reverse)`.
+    fn call_sort(
+        &mut self,
+        object: Value,
+        operation: &'static Stepped,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        if args.positional == 0 {
+            return Err(self.context().raise(Error::ArgumentsMissing(1)));
+        }
+        let source = self.at(args.start)?;
+        ops::check_receiver(&mut self.context(), operation.owner, Some(source))?;
+        if args.positional > 1 {
+            return Err(self.context().raise(Error::ExtraPositional));
+        }
+        let [key, reverse] = self.keywords(args, [names::KEY, names::REVERSE])?;
+        let reverse = match reverse.is_null() {
+            true => false,
+            false => ops::truth(&mut self.context(), reverse)?,
+        };
+        let key = if key == Value::NONE { Value::NULL } else { key };
+        let slots = [source, Value::NULL, key, Value::bool(reverse)];
+        self.clear(args)?;
+        self.push_operation(object, &slots, site.operands(), after)
+    }
+
+    /// `min` and `max`, of an iterable or of the arguments.
+    fn call_extreme(
+        &mut self,
+        object: Value,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let source = match args.positional {
+            0 => return Err(self.context().raise(Error::ArgumentsMissing(1))),
+            1 => self.at(args.start)?,
+            count => {
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                let items = self.stack.get(start..start + count);
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
+        let [key, default] = self.keywords(args, [names::KEY, names::DEFAULT])?;
+        let key = if key == Value::NONE { Value::NULL } else { key };
+        // MicroPython ignores a default beside several arguments.
+        let default = match args.positional {
+            1 => default,
+            _ => Value::NULL,
+        };
+        let slots = [source, Value::NULL, key, default];
+        self.clear(args)?;
+        self.push_operation(object, &slots, site.operands(), after)
+    }
+
+    /// The values of the keywords of these two names, `NULL` for one that is
+    /// not given.
+    fn keywords(&mut self, args: Args, known: [Value; 2]) -> Result<[Value; 2], Fault> {
+        let mut named = [Value::NULL; 2];
+        for n in 0..args.keywords {
+            let key = self.at(args.start + args.positional + 2 * n)?;
+            let value = self.at(args.start + args.positional + 2 * n + 1)?;
+            let slot = known.iter().position(|&name| name == key);
+            match slot.and_then(|at| named.get_mut(at)) {
+                Some(slot) if slot.is_null() => *slot = value,
+                _ => return Err(self.context().raise(Error::ExtraKeywords)),
+            }
+        }
+        Ok(named)
+    }
+
     /// The names of `enumerate(iterable, start)`, with `NULL` for no start.
     fn enumerate_arguments(&mut self, args: Args) -> Result<[Value; 2], Fault> {
         let mut named = [Value::NULL; 2];
@@ -515,6 +603,7 @@ impl Vm<'_> {
         for n in 0..args.positional {
             let value = self.at(args.start + n)?;
             long |= int::is_long(&self.heap, value)?;
+            long |= display::str_target(&mut self.context(), value)?.is_some();
             text = text.saturating_add(buffer(&self.heap, value)?.map_or(0, <[u8]>::len));
         }
         if !long && text <= TEXT_STEP {

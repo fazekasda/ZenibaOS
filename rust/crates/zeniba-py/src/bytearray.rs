@@ -286,3 +286,33 @@ impl Job {
 pub(crate) fn begin(cx: &mut Context<'_, '_>, mut job: Job) -> Result<Reply, Fault> {
     Ok(job.run_step(cx)?.map_or(Reply::Text(job), Reply::Value))
 }
+
+/// Adds bytes at the end, all of them or none. The room grows as that of
+/// [`append`] does.
+pub(crate) fn extend_bytes(
+    cx: &mut Context<'_, '_>,
+    array: Value,
+    bytes: &[u8],
+) -> Result<(), Fault> {
+    let len = len(cx.heap, array)?;
+    let end = len.checked_add(bytes.len()).ok_or(Fault::NoSpace)?;
+    if end > room(cx.heap, array)? {
+        let larger = end.saturating_mul(2).max(MIN_ROOM);
+        let new = cx.heap.alloc_bytes_uninit(Kind::Bytes, larger)?;
+        let old = data(cx.heap, array)?;
+        if !old.is_null() {
+            cx.charge(len / 4);
+            cx.heap.copy_bytes(old, 0, new, 0, len)?;
+        }
+        let rest = cx.heap.bytes_mut(new)?.get_mut(len..);
+        rest.ok_or(Fault::Corrupt)?.fill(0);
+        set_data(cx.heap, array, new)?;
+        if !old.is_null() {
+            cx.heap.free(old)?;
+        }
+    }
+    let block = data(cx.heap, array)?;
+    let target = cx.heap.bytes_mut(block)?.get_mut(len..end);
+    target.ok_or(Fault::Corrupt)?.copy_from_slice(bytes);
+    set_len(cx.heap, array, end)
+}

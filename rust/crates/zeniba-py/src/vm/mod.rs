@@ -7,9 +7,13 @@
 mod call;
 #[cfg(test)]
 mod call_tests;
+pub(crate) mod compare;
+#[cfg(test)]
+mod container_tests;
 mod data;
 #[cfg(test)]
 mod data_tests;
+pub(crate) mod display;
 #[cfg(test)]
 mod exception_tests;
 mod exit;
@@ -32,6 +36,7 @@ pub(crate) mod number_stepped;
 mod number_tests;
 #[cfg(test)]
 mod number_type_tests;
+pub(crate) mod order;
 mod outside;
 mod report;
 pub(crate) mod sequence;
@@ -154,6 +159,8 @@ pub struct Vm<'m> {
     /// class that [`Vm::raise`] has asked for, or the exception that left an
     /// interrupting call.
     interrupted: Value,
+    /// Counts the frames that walks ask for.
+    walked: u32,
     /// The function and arguments of a call that [`Vm::interrupt`] has asked
     /// for and that has no frame yet. The function is `NULL` without one.
     call: [Value; CALL_VALUES],
@@ -195,6 +202,7 @@ impl<'m> Vm<'m> {
             memory_error: Value::NULL,
             keyboard_interrupt: Value::NULL,
             interrupted: Value::NULL,
+            walked: 0,
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
             calling: false,

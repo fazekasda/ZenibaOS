@@ -92,6 +92,59 @@ impl BinaryOp {
     }
 }
 
+/// What a frame does with a dictionary and a key that is a tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Load,
+    Contains,
+    /// The value, `NULL` if there is none.
+    Find,
+    Store,
+    Delete,
+}
+
+impl Access {
+    const ALL: [Self; 5] = [
+        Self::Load,
+        Self::Contains,
+        Self::Find,
+        Self::Store,
+        Self::Delete,
+    ];
+
+    pub(crate) fn from_value(value: Value) -> Result<Self, Fault> {
+        let n = value.as_int().and_then(|n| usize::try_from(n).ok());
+        let found = n.and_then(|n| Self::ALL.get(n).copied());
+        found.ok_or(Fault::Corrupt)
+    }
+}
+
+/// A dictionary access that a frame makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keyed {
+    pub access: Access,
+    pub dict: Value,
+    pub key: Value,
+    pub value: Value,
+}
+
+impl Keyed {
+    pub(crate) fn new(access: Access, dict: Value, key: Value, value: Value) -> Self {
+        Self {
+            access,
+            dict,
+            key,
+            value,
+        }
+    }
+
+    /// The arguments of the frame.
+    pub(crate) fn slots(self) -> Result<[Value; 4], Fault> {
+        let access = Value::int(self.access as i32).ok_or(Fault::Corrupt)?;
+        Ok([self.dict, self.key, self.value, access])
+    }
+}
+
 /// What to do at an index of an object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -118,6 +171,8 @@ pub enum Reply {
     Seq(seq::Job),
     /// The stepped operation of the first value on the other two.
     Frame(Value, Value, Value),
+    /// A dictionary access that a frame makes, for a key that is a tuple.
+    Keyed(Keyed),
     /// The type does not do this.
     Unsupported,
 }
@@ -136,6 +191,7 @@ pub enum Outcome {
     Seq(seq::Job),
     /// As [`Reply::Frame`].
     Frame(Value, Value, Value),
+    Keyed(Keyed),
 }
 
 /// What an operator that has been decided on gives.
@@ -148,6 +204,7 @@ fn outcome(reply: Reply) -> Option<Outcome> {
         Reply::Extend(array, source) => Some(Outcome::Extend(array, source)),
         Reply::Seq(job) => Some(Outcome::Seq(job)),
         Reply::Frame(operation, a, b) => Some(Outcome::Frame(operation, a, b)),
+        Reply::Keyed(keyed) => Some(Outcome::Keyed(keyed)),
         Reply::More | Reply::Unsupported => None,
     }
 }
@@ -166,6 +223,18 @@ pub(crate) enum Operation {
     Item,
     /// `tuple(left)` of a list.
     Tuple,
+    /// The `repr` of left, written to the `bytearray` right, or to the host
+    /// if it is `NULL`.
+    Show,
+    /// The hash of the tuple left.
+    Hash,
+    /// The value of the tuple right in the dictionary left, `NULL` if it has
+    /// none.
+    Find,
+    /// Adds the tuple right to the dictionary left, which holds a set.
+    Add,
+    /// Removes the item of the list left at the position right.
+    Cut,
 }
 
 /// The type of a value.
@@ -335,8 +404,18 @@ pub fn binary(
                 let reply = text::compare(cx, op, left, right)?;
                 return outcome(reply).ok_or(Fault::Corrupt);
             }
-            let equal = equal(cx, left, right)?;
-            return value(Value::bool(equal == (op == BinaryOp::Equal)));
+            let negate = op == BinaryOp::NotEqual;
+            return Ok(match equality(cx, left, right)? {
+                Some(equal) => Outcome::Value(Value::bool(equal != negate)),
+                None => {
+                    let walk = if negate {
+                        object::NOT_EQUAL
+                    } else {
+                        object::EQUAL
+                    };
+                    Outcome::Frame(walk, left, right)
+                }
+            });
         }
         BinaryOp::ExceptionMatch => return value(exception_match(cx, left, right)?),
         BinaryOp::In => return contains(cx, right, left),
@@ -388,6 +467,20 @@ pub(crate) fn operate(
         Operation::PowMod => number::pow_mod(cx, left, right, third)?,
         Operation::Item => item(cx, left, right, Item::Load)?,
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
+        Operation::Show => Reply::Frame(object::WRITE, left, right),
+        Operation::Hash => Reply::Frame(object::TUPLE_HASH, left, Value::NULL),
+        Operation::Find => Reply::Keyed(Keyed::new(Access::Find, left, right, Value::NULL)),
+        Operation::Add => Reply::Keyed(Keyed::new(Access::Store, left, right, Value::NONE)),
+        Operation::Cut => {
+            let at = right.as_int().and_then(|at| usize::try_from(at).ok());
+            let at = at.ok_or(Fault::Corrupt)?;
+            // The program can change a list, so no position is taken on trust.
+            if at >= crate::list::len(cx.heap, left)? {
+                return Err(cx.raise(Error::NotInSequence));
+            }
+            let none = seq::New::Items(Value::EMPTY_TUPLE);
+            seq::splice(cx, left, at, at + 1, none, Value::NONE)?
+        }
         Operation::DivMod => {
             let (left, right) = (as_number(left), as_number(right));
             match number::divmod(cx, left, right)? {
@@ -484,12 +577,17 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
     })
 }
 
-/// Whether two values are equal, without calling Python. Containers of equal,
-/// non-zero length are compared by RS13.
-pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool, Fault> {
+/// Whether two values are equal, `None` if it takes a frame to say: for two
+/// containers of the same type and the same length, which is not 0.
+//
+pub fn equality(
+    cx: &mut Context<'_, '_>,
+    left: Value,
+    right: Value,
+) -> Result<Option<bool>, Fault> {
     // A NaN is not equal to itself, so a float is compared by its number.
     if left == right && !crate::float::is_float(cx.heap, left)? {
-        return Ok(true);
+        return Ok(Some(true));
     }
     if is_window(cx, left)? || is_window(cx, right)? {
         memoryview::refuse_compare(cx, left, right)?;
@@ -503,9 +601,9 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
             string::buffer(cx.heap, left)?,
             string::buffer(cx.heap, right)?,
         );
-        return Ok(a.is_some() && a == b);
+        return Ok(Some(a.is_some() && a == b));
     }
-    Ok(match (operand(cx, left)?, operand(cx, right)?) {
+    Ok(Some(match (operand(cx, left)?, operand(cx, right)?) {
         (Operand::Number(a), Operand::Number(b)) => a == b,
         (Operand::BigInt(n), Operand::BigInt(m)) => {
             cx.charge(n.min(m));
@@ -530,14 +628,14 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
         (Operand::Container(a, n), Operand::Container(b, m)) if a == b => match (n, m) {
             (0, 0) => true,
             _ if n != m => false,
-            _ => return not_yet(cx, Later::Rs13),
+            _ => return Ok(None),
         },
         (Operand::BoundMethod, Operand::BoundMethod) => {
             let (a, b) = (cx.heap.values(left)?, cx.heap.values(right)?);
             a.get(0) == b.get(0) && a.get(1) == b.get(1)
         }
         _ => false,
-    })
+    }))
 }
 
 /// The bytes of two `str` or `bytes` values, paid for.
@@ -575,10 +673,14 @@ pub fn item(
     }))
 }
 
-/// Fails for a value that no dictionary or set can hold now.
-pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Fault> {
+/// Fails for a value that no dictionary or set can hold. `true` for a tuple,
+/// which only a frame can look up.
+pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
     if key.is_reference() {
         let kind = cx.heap.kind(key)?;
+        if kind == Kind::Tuple {
+            return Ok(true);
+        }
         // A search compares the digits of large integers.
         if kind == Kind::BigInt {
             let size = cx.heap.payload(key)?.len();
@@ -604,9 +706,8 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
         let len = bytes.len();
         cx.charge(len / 2);
     }
-    // Tuples and bound methods hash by their parts, which RS13 adds.
     match dict::direct_hash(cx.heap, key)? {
-        Some(_) => Ok(()),
+        Some(_) => Ok(false),
         None => not_yet(cx, Later::Rs13),
     }
 }
@@ -624,6 +725,11 @@ pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, 
         true => Ok(iterator),
         false => Err(Fault::Corrupt),
     }
+}
+
+/// Whether a value is a tuple with items.
+pub(crate) fn is_tuple(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference() && heap.kind(value)? == Kind::Tuple)
 }
 
 /// Whether a value is an iterator already.

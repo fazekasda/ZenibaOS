@@ -263,6 +263,14 @@ pub enum Error {
     PopEmpty,
     /// `TypeError: object 'int' isn't a tuple or list`.
     NotTupleOrList(Value),
+    /// `ValueError: object not in sequence`, of `index` and `remove`.
+    NotInSequence,
+    /// `ValueError: arg is an empty sequence`, of `min` and `max`.
+    EmptySequence,
+    /// `ValueError: list modified during sort`.
+    SortChanged,
+    /// `RuntimeError: dictionary changed during lookup`.
+    DictChanged,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -366,6 +374,8 @@ impl Error {
             Self::StaleShared | Self::Incompatible | Self::ViewGone | Self::ZeroStep => {
                 object::VALUE_ERROR
             }
+            Self::NotInSequence | Self::EmptySequence | Self::SortChanged => object::VALUE_ERROR,
+            Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
@@ -565,6 +575,10 @@ impl Error {
             Self::ZeroStep => none(100),
             Self::PopEmpty => none(101),
             Self::NotTupleOrList(class) => one(102, class),
+            Self::NotInSequence => none(103),
+            Self::EmptySequence => none(104),
+            Self::SortChanged => none(105),
+            Self::DictChanged => none(106),
         }
     }
 
@@ -707,6 +721,10 @@ impl Error {
             100 => Self::ZeroStep,
             101 => Self::PopEmpty,
             102 => Self::NotTupleOrList(first),
+            103 => Self::NotInSequence,
+            104 => Self::EmptySequence,
+            105 => Self::SortChanged,
+            106 => Self::DictChanged,
             _ => return None,
         })
     }
