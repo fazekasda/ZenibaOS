@@ -236,6 +236,7 @@ fn unary_name(op: UnaryOp) -> &'static [u8] {
         UnaryOp::Invert => b"__invert__",
         UnaryOp::Not | UnaryOp::Bool => b"__bool__",
         UnaryOp::Len => b"__len__",
+        UnaryOp::Abs => b"__abs__",
     }
 }
 
@@ -423,6 +424,34 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::GeneratorIgnoredExit => one(b"generator ignored GeneratorExit"),
         Error::SendNonNone => one(b"can't send non-None value to a just-started generator"),
         Error::NotIterator(class) => around(b"'", Text(class), b"' object isn't an iterator"),
+        Error::IntOverflow => one(b"overflow converting long int to machine word"),
+        Error::IntTooLarge => one(b"integer too large"),
+        Error::ZeroModulus => one(b"divide by zero"),
+        Error::NegativeUnsigned => one(b"can't convert negative int to unsigned"),
+        Error::BytesOverflow(n) => around(b"value would overflow a ", Num(n), b" byte buffer"),
+        Error::InfinityToInt => one(b"can't convert inf to int"),
+        Error::NanToInt => one(b"can't convert NaN to int"),
+        Error::IntSyntax(base) => around(b"invalid syntax for integer with base ", Num(base), b""),
+        Error::IntBase => one(b"int() arg 2 must be >= 2 and <= 36"),
+        Error::FloatSyntax => one(b"invalid syntax for number"),
+        Error::Complex => one(b"complex values not supported"),
+        Error::CannotConvertInt(class) => around(b"can't convert ", Text(class), b" to int"),
+        Error::CannotConvertFloat(class) => around(b"can't convert ", Text(class), b" to float"),
+        Error::BufferRequired => one(b"object with buffer protocol required"),
+        Error::NotBinary(class) => around(
+            b"unknown format code 'b' for object of type '",
+            Text(class),
+            b"'",
+        ),
+        Error::PowIntegers => one(b"pow() with 3 arguments requires integers"),
+        Error::UnsupportedDivmod { left, right } => two(
+            b"unsupported types for __divmod__: '",
+            Text(left),
+            b"', '",
+            Text(right),
+            b"'",
+        ),
+        Error::ExtraPositional => one(b"extra positional arguments given"),
     };
     parts.get(n).copied().flatten()
 }

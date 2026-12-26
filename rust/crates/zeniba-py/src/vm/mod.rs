@@ -20,6 +20,8 @@ mod generator_tests;
 mod handler_tests;
 mod names;
 mod native;
+#[cfg(test)]
+mod number_tests;
 mod outside;
 mod report;
 mod step;

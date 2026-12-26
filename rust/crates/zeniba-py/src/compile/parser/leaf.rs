@@ -9,7 +9,7 @@ use crate::compile::Rule;
 use crate::compile::lexer::{Token, TokenKind, copy_text, text};
 use crate::compile::node;
 use crate::heap::{Heap, Kind};
-use crate::int::{self, Begun, Failure, IntError, Parse};
+use crate::int::{self, Begun, Budget, Failure, IntError, MAX_DIGITS, Parse};
 use crate::names::{Names, find_static};
 use crate::{Fault, Value, dict, float};
 
@@ -101,12 +101,12 @@ impl State {
     pub(super) fn integer(&mut self, heap: &mut Heap<'_>, fuel: &mut u32) -> Result<(), Stop> {
         let mut job = Parse::load(&self.integer)?;
         let before = (*fuel).max(1).saturating_mul(64);
-        let mut budget = before as usize;
+        let mut budget = Budget::new(before as usize);
         let done = job.step(heap, &mut budget).map_err(integer_error)?;
         // The job changed its blocks in place, so it is kept before anything
         // else can fail.
         self.integer = job.save()?;
-        let used = before.saturating_sub(u32::try_from(budget).unwrap_or(0));
+        let used = u32::try_from(budget.used()).map_or(before, |used| used.min(before));
         *fuel = fuel.saturating_sub(used / 64);
         if let Some(number) = done {
             self.integer = [Value::NULL; int::PARSE_SLOTS];
@@ -116,9 +116,12 @@ impl State {
     }
 
     /// A small integer is in the tree itself, a large one in a node.
-    fn number(&mut self, heap: &mut Heap<'_>, number: Value) -> Result<(), Fault> {
+    fn number(&mut self, heap: &mut Heap<'_>, number: Value) -> Result<(), Stop> {
         if number.as_int().is_some() {
-            self.push_leaf(heap, number)
+            Ok(self.push_leaf(heap, number)?)
+        } else if heap.payload(number)?.len() > MAX_DIGITS {
+            // No image may hold it, and no program could use it.
+            Err(ParseError::IntegerTooLarge.into())
         } else {
             self.pending = number;
             self.phase = Phase::Wrap;

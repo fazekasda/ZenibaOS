@@ -13,7 +13,8 @@
 
 use super::convert::text;
 use super::{
-    CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits, trimmed, write,
+    Budget, CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits,
+    trimmed, write,
 };
 use crate::heap::{Heap, Kind};
 use crate::string::alloc_text;
@@ -239,12 +240,12 @@ impl Parse {
         Ok((piece, count))
     }
 
-    /// Reads about `budget` bytes and digits, at least a piece, takes what it
-    /// did off `budget`, and returns the number once it is there.
+    /// Reads about `budget` bytes and digits, at least a piece, adds what it
+    /// did to `budget`, and returns the number once it is there.
     pub fn step(
         &mut self,
         heap: &mut Heap<'_>,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<Option<Value>, Failure> {
         while self.part != Part::Done {
             let (piece, count) = self.piece(heap)?;
@@ -253,8 +254,8 @@ impl Parse {
             if self.part == Part::Done {
                 self.block = finish(heap, self.block, self.len, self.has(NEG))?;
             }
-            *budget = budget.saturating_sub(work);
-            if *budget == 0 && self.part != Part::Done {
+            budget.spend(work);
+            if budget.is_spent() && self.part != Part::Done {
                 return Ok(None);
             }
         }
@@ -509,12 +510,12 @@ pub struct ToStr {
 }
 
 impl ToStr {
-    /// Writes about `budget` digits, at least a few, takes what it did off
+    /// Writes about `budget` digits, at least a few, adds what it did to
     /// `budget`, and returns the `str` once it is complete.
     pub fn step(
         &mut self,
         heap: &mut Heap<'_>,
-        budget: &mut usize,
+        budget: &mut Budget,
     ) -> Result<Option<Value>, Fault> {
         loop {
             let work = match self.way {
@@ -522,8 +523,8 @@ impl ToStr {
                 Way::Divide => self.divide(heap)?,
                 Way::Done => return Ok(Some(self.out)),
             };
-            *budget = budget.saturating_sub(work);
-            if *budget == 0 && self.way != Way::Done {
+            budget.spend(work);
+            if budget.is_spent() && self.way != Way::Done {
                 return Ok(None);
             }
         }

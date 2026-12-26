@@ -45,8 +45,41 @@ use crate::{Class, Constant, Fault, Value};
 
 /// The flag of a `BigInt` block whose number is below 0.
 pub const NEGATIVE: u8 = 1;
+/// The most digits of 32 bits that an operator takes or gives: 262,144 bits,
+/// which are about 78,900 decimal digits. The operations that are linear in
+/// their operands are not sliced. At an estimated 0.5 microseconds for a digit
+/// in PSRAM, which nobody has measured, one of this size takes about 4 ms.
+pub const MAX_DIGITS: usize = 8192;
 /// Digits that are copied or worked on through the stack at a time.
 const CHUNK: usize = 32;
+
+/// The work that one step of a job, a [`Parse`] or a [`ToStr`] may do, in
+/// digit operations or bytes. A step goes over it by one piece at most, and
+/// [`Budget::used`] says by how much.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    limit: usize,
+    used: usize,
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub fn spend(&mut self, work: usize) {
+        self.used = self.used.saturating_add(work);
+    }
+
+    pub fn is_spent(&self) -> bool {
+        self.used >= self.limit
+    }
+
+    /// All the work so far, also what went beyond the limit.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+}
 
 /// Why an operation has no result. Each is a Python exception of MicroPython,
 /// with the text that is given here.
@@ -288,6 +321,13 @@ pub fn to_u64(heap: &Heap<'_>, value: Value) -> Result<Option<u64>, Fault> {
 
 pub fn to_i32(heap: &Heap<'_>, value: Value) -> Result<Option<i32>, Fault> {
     Ok(to_i64(heap, value)?.and_then(|n| i32::try_from(n).ok()))
+}
+
+/// The number of an `int` as a machine word of the badge, which an index or a
+/// count has to fit, as `mpz_as_int_checked`: `None` beyond 32 bits, and also
+/// for -2^31, which MicroPython refuses.
+pub fn to_word(heap: &Heap<'_>, value: Value) -> Result<Option<i32>, Fault> {
+    Ok(to_i32(heap, value)?.filter(|&n| n != i32::MIN))
 }
 
 pub fn to_u32(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {

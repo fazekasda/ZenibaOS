@@ -6,10 +6,12 @@
 //! the dispatch loop can run an instruction again after [`Fault::NoSpace`].
 
 mod int;
+pub(crate) mod number;
 pub(crate) mod types;
 
 use crate::exception;
 use crate::heap::Kind;
+use crate::int::Job;
 use crate::object::{Builtin, Object, Stepped, Type, static_object};
 use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, string};
 
@@ -22,6 +24,7 @@ pub enum UnaryOp {
     Not,
     Bool,
     Len,
+    Abs,
 }
 
 impl UnaryOp {
@@ -95,8 +98,32 @@ pub enum Reply {
     Value(Value),
     /// The operation has done a part of its work and runs again.
     More,
+    /// The result takes a job that a frame has to run.
+    Long(Job),
     /// The type does not do this.
     Unsupported,
+}
+
+/// How an operator ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Value(Value),
+    /// A job that is under way. A frame runs it, and its result is the value.
+    Long(Job),
+}
+
+/// An operator, or what a built-in function asks for that is not in the
+/// bytecode.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
+    /// `left op right`.
+    Binary(BinaryOp),
+    /// `divmod(left, right)`.
+    #[expect(dead_code, reason = "`divmod` comes with the second half of RS12d")]
+    DivMod,
+    /// `pow(left, right, third)`.
+    #[expect(dead_code, reason = "`pow` comes with the second half of RS12d")]
+    PowMod,
 }
 
 /// The type of a value.
@@ -190,7 +217,7 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
     if op == UnaryOp::Not {
         return Ok(Value::bool(!truth(cx, value)?));
     }
-    let value = number(value);
+    let value = as_number(value);
     match unary_slot(cx, op, value)? {
         Reply::Value(result) => Ok(result),
         _ => {
@@ -201,7 +228,7 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
 }
 
 /// `False` and `True` as the integers that they are in arithmetic.
-fn number(value: Value) -> Value {
+fn as_number(value: Value) -> Value {
     let int = |n| Value::int(n).unwrap_or(value);
     match value {
         Value::FALSE => int(0),
@@ -228,31 +255,68 @@ pub fn binary(
     op: BinaryOp,
     left: Value,
     right: Value,
-) -> Result<Value, Fault> {
+) -> Result<Outcome, Fault> {
+    let value = |value| Ok(Outcome::Value(value));
     match op {
-        BinaryOp::Is => return Ok(Value::bool(left == right)),
-        BinaryOp::Equal => return Ok(Value::bool(equal(cx, left, right)?)),
-        BinaryOp::NotEqual => return Ok(Value::bool(!equal(cx, left, right)?)),
-        BinaryOp::ExceptionMatch => return exception_match(cx, left, right),
-        BinaryOp::In => return contains(cx, right, left),
+        BinaryOp::Is => return value(Value::bool(left == right)),
+        BinaryOp::Equal => return value(Value::bool(equal(cx, left, right)?)),
+        BinaryOp::NotEqual => return value(Value::bool(!equal(cx, left, right)?)),
+        BinaryOp::ExceptionMatch => return value(exception_match(cx, left, right)?),
+        BinaryOp::In => return value(contains(cx, right, left)?),
         _ => {}
     }
-    let left = number(left);
+    let left = as_number(left);
     let right = match left.as_int() {
-        Some(_) => number(right),
+        Some(_) => as_number(right),
         None => right,
     };
+    // RS13: a class with `__add__` or `__radd__` comes in here, by the slot of
+    // its type.
     let mut reply = binary_slot(cx, op, left, right)?;
-    let op = op.plain();
+    let plain = op.plain();
     if reply == Reply::Unsupported {
-        reply = binary_slot(cx, op, left, right)?;
+        reply = binary_slot(cx, plain, left, right)?;
     }
     match reply {
-        Reply::Value(result) => Ok(result),
+        Reply::Value(result) => value(result),
+        Reply::Long(job) => Ok(Outcome::Long(job)),
         _ => {
+            // For a small integer and a float MicroPython names the operator
+            // as it stands, also in place (`mp_binary_op`).
+            let as_given = left.as_int().is_some() && crate::float::is_float(cx.heap, right)?;
+            let op = if as_given { op } else { plain };
             let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
             Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
         }
+    }
+}
+
+/// Any [`Operation`]. `third` is the modulus of [`Operation::PowMod`].
+pub(crate) fn operate(
+    cx: &mut Context<'_, '_>,
+    operation: Operation,
+    left: Value,
+    right: Value,
+    third: Value,
+) -> Result<Outcome, Fault> {
+    let reply = match operation {
+        Operation::Binary(op) => return binary(cx, op, left, right),
+        Operation::PowMod => number::pow_mod(cx, left, right, third)?,
+        Operation::DivMod => {
+            let (left, right) = (as_number(left), as_number(right));
+            match number::divmod(cx, left, right)? {
+                Some(reply) => reply,
+                None => {
+                    let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
+                    return Err(cx.raise(Error::UnsupportedDivmod { left, right }));
+                }
+            }
+        }
+    };
+    match reply {
+        Reply::Value(result) => Ok(Outcome::Value(result)),
+        Reply::Long(job) => Ok(Outcome::Long(job)),
+        _ => Err(Fault::Corrupt),
     }
 }
 
@@ -297,7 +361,7 @@ enum Operand {
 }
 
 fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
-    if let Some(n) = number(value).as_int() {
+    if let Some(n) = as_number(value).as_int() {
         return Ok(Operand::Number(n));
     }
     Ok(match value.class() {
@@ -400,9 +464,10 @@ pub fn item(
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Fault> {
     if key.is_reference() {
         let kind = cx.heap.kind(key)?;
-        // Equal numbers in two blocks have to be one key.
+        // A search compares the digits of large integers.
         if kind == Kind::BigInt {
-            return not_yet(cx, Later::Rs12);
+            let size = cx.heap.payload(key)?.len();
+            cx.charge(size);
         }
         if matches!(kind, Kind::List | Kind::Dict | Kind::Set | Kind::Slice) {
             let name = type_name(cx, key)?;

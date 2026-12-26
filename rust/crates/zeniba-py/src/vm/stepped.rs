@@ -13,8 +13,10 @@
 // Copyright (c) 2014-2017 Paul Sokolovsky
 
 use super::native::{Native, Sent, Step};
+use crate::int::{Budget, Job, SLOTS};
 use crate::object::{self, Stepped};
-use crate::ops::{self, BinaryOp};
+use crate::ops::number::{self, JOB_BUDGET};
+use crate::ops::{self, BinaryOp, Operation};
 use crate::{Error, Fault, Value, exception, list, names};
 
 fn zero() -> Result<Value, Fault> {
@@ -58,14 +60,14 @@ fn new_list(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     })
 }
 
-/// `sum(iterable, start)`. Slots: the iterable, the position, the total and an
-/// item.
+/// `sum(iterable, start)`. Slots: the iterable, the position, the total, an
+/// item and what its addition gives.
 pub(crate) static SUM: Stepped = Stepped {
     name: names::SUM,
     owner: Value::NULL,
     min: 1,
     max: 2,
-    slots: 4,
+    slots: 5,
     step: sum,
     catch: None,
 };
@@ -86,14 +88,53 @@ fn sum(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(1)
         }
         1 => Step::Item { then: 2 },
-        _ if frame.exhausted()? => Step::Done(frame.slot(2)?),
+        2 if frame.exhausted()? => Step::Done(frame.slot(2)?),
+        // The addition of large numbers takes steps of its own.
+        2 => Step::Operator {
+            operation: Operation::Binary(BinaryOp::Add),
+            operands: [frame.slot(2)?, frame.top()?, Value::NULL],
+            then: 3,
+        },
         _ => {
-            let (total, item) = (frame.slot(2)?, frame.top()?);
-            let total = ops::binary(&mut frame.context(), BinaryOp::Add, total, item)?;
+            let total = frame.top()?;
             frame.set_slot(2, total)?;
+            frame.pop()?;
             frame.pop()?;
             Step::More(1)
         }
+    })
+}
+
+/// Finishes a [`Job`]: an operator on large integers that its instruction, or a
+/// native frame, has started. The slots are what [`Job::save`] writes.
+pub(crate) static LONG_JOB: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    // As `int::SLOTS`, which `Vm::start_long` uses.
+    slots: SLOTS as u16,
+    step: long_job,
+    catch: None,
+};
+
+fn long_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let mut slots = [Value::NULL; SLOTS];
+    for (n, slot) in slots.iter_mut().enumerate() {
+        *slot = frame.slot(n)?;
+    }
+    let mut job = Job::load(&slots)?;
+    let mut budget = Budget::new(JOB_BUDGET);
+    let done = job.step(frame.context().heap, &mut budget)?;
+    frame.context().charge(budget.used());
+    // Saved at once: what follows may end in `NoSpace`, and then the finished
+    // job gives the same result again.
+    for (n, value) in job.save()?.into_iter().enumerate() {
+        frame.set_slot(n, value)?;
+    }
+    Ok(match done {
+        Some(output) => Step::Done(number::job_value(&mut frame.context(), output)?),
+        None => Step::More(0),
     })
 }
 

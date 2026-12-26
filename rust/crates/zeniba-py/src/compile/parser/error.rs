@@ -30,11 +30,13 @@ pub enum ParseError {
     Complex,
     /// `const()` of something that is no constant.
     NotConstant,
+    /// An integer literal beyond [`MAX_DIGITS`](crate::int::MAX_DIGITS).
+    IntegerTooLarge,
     /// An integer literal that is no number, with its base.
     Integer(u8),
 }
 
-const ERRORS: [ParseError; 14] = [
+const ERRORS: [ParseError; 15] = [
     ParseError::InvalidSyntax,
     ParseError::UnexpectedIndent,
     ParseError::Unindent,
@@ -49,6 +51,7 @@ const ERRORS: [ParseError; 14] = [
     ParseError::Number,
     ParseError::Complex,
     ParseError::NotConstant,
+    ParseError::IntegerTooLarge,
 ];
 
 impl ParseError {
@@ -99,6 +102,7 @@ impl fmt::Display for ParseError {
             Self::Number => "invalid syntax for number",
             Self::Complex => "complex values not supported",
             Self::NotConstant => "not a constant",
+            Self::IntegerTooLarge => "integer too large",
             Self::Integer(base) => {
                 return write!(f, "invalid syntax for integer with base {base}");
             }
