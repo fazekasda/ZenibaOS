@@ -18,6 +18,7 @@ mod name;
 mod ops;
 pub mod pcf85063a;
 mod pool;
+pub mod power;
 mod requests;
 mod streams;
 mod table;
