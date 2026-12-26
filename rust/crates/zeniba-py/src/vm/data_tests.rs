@@ -4,9 +4,9 @@ use std::vec::Vec;
 
 use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
+use crate::list;
 use crate::opcode::*;
 use crate::ops::{BinaryOp, UnaryOp};
-use crate::list;
 
 /// The items of the list in the global `name`.
 fn items(vm: &mut Vm<'_>, name: &str) -> Vec<Value> {
