@@ -198,3 +198,39 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
         assert_eq!(raised(cx, result), LATER);
     });
 }
+
+/// An `int` in a block that fits a machine word is no overflow. The values are
+/// at 2^30, below -2^30, at 2^31 and at -2^31.
+#[test]
+fn an_index_or_count_overflows_beyond_a_machine_word_only() {
+    with(|cx, _, _| {
+        let one = Value::int(1).unwrap();
+        let list = new_list(cx.heap, &[one]).unwrap();
+        let text = new_str(cx.heap, b"a").unwrap().unwrap();
+        for (n, fits) in [
+            (1_i64 << 30, true),
+            (-(1 << 30) - 1, true),
+            ((1 << 31) - 1, true),
+            (1 << 31, false),
+            (-(1 << 31), false),
+        ] {
+            let big = from_i64(cx.heap, n).unwrap();
+            for action in [Item::Load, Item::Store(one), Item::Delete] {
+                let expected = match fits {
+                    true => Error::IndexRange(crate::names::LIST),
+                    false => Error::IntOverflow,
+                };
+                let result = item(cx, list, big, action);
+                assert_eq!(raised(cx, result), expected, "{n}");
+            }
+            for (sequence, later) in [(list, Later::Rs13), (text, Later::Rs12)] {
+                let expected = match fits {
+                    true => Error::NotImplemented(later),
+                    false => Error::IntOverflow,
+                };
+                let result = binary(cx, BinaryOp::Multiply, sequence, big);
+                assert_eq!(raised(cx, result), expected, "{n}");
+            }
+        }
+    });
+}

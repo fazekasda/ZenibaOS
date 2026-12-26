@@ -323,6 +323,13 @@ pub fn to_i32(heap: &Heap<'_>, value: Value) -> Result<Option<i32>, Fault> {
     Ok(to_i64(heap, value)?.and_then(|n| i32::try_from(n).ok()))
 }
 
+/// The number of an `int` as a machine word of the badge, which an index or a
+/// count has to fit, as `mpz_as_int_checked`: `None` beyond 32 bits, and also
+/// for -2^31, which MicroPython refuses.
+pub fn to_word(heap: &Heap<'_>, value: Value) -> Result<Option<i32>, Fault> {
+    Ok(to_i32(heap, value)?.filter(|&n| n != i32::MIN))
+}
+
 pub fn to_u32(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
     Ok(to_u64(heap, value)?.and_then(|n| u32::try_from(n).ok()))
 }

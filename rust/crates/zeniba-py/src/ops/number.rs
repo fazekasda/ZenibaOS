@@ -413,7 +413,11 @@ pub(super) fn pow_mod(
     begin(cx, started)
 }
 
-/// Whether a value is an `int` that is a block, which no count or index can be.
-pub(super) fn is_large(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
-    Ok(matches!(operand(cx, value)?, Operand::Big))
+/// Refuses an integer that is too large to say how often a sequence is
+/// repeated. A small one and one that fits a machine word pass.
+pub(super) fn check_count(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    if matches!(operand(cx, value)?, Operand::Big) && int::to_word(cx.heap, value)?.is_none() {
+        return Err(cx.raise(Error::IntOverflow));
+    }
+    Ok(())
 }
