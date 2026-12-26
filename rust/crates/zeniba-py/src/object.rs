@@ -6,7 +6,7 @@ use crate::exception::types as exceptions;
 use crate::number_builtins;
 use crate::ops::types;
 use crate::text_builtins;
-use crate::vm::{Native, Step, number_stepped, stepped, text_stepped};
+use crate::vm::{Native, Step, format_stepped, number_stepped, stepped, text_stepped};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -260,6 +260,9 @@ objects! {
     BYTES_FROMHEX = Object::Text(&text_builtins::FROMHEX),
     STR_JOIN = Object::Stepped(&text_stepped::STR_JOIN),
     BYTES_JOIN = Object::Stepped(&text_stepped::BYTES_JOIN),
+    MODULO = Object::Stepped(&format_stepped::MODULO),
+    STR_FORMAT = Object::Stepped(&format_stepped::STR_FORMAT),
+    BYTES_FORMAT = Object::Stepped(&format_stepped::BYTES_FORMAT),
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),
