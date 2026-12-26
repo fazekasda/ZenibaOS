@@ -32,7 +32,7 @@ A and C in the launcher read the drive, and so can a change to another page of i
 
    An import is file use, too: the loader looks in the package before it takes a built-in module such as `json`. So import every module the worker needs at the top of its file, not later in an event handler. The exceptions are the objects that the system hands over, `zeniba_net`, `zeniba_wearer` and, for the CTF worker only, `zeniba_ctfstore`. Import each once its event has arrived ([Frozen services](ctf-interfaces.md#frozen-services)).
 2. **Use full paths, such as `/notes.txt`, not plain names such as `notes.txt`.** This holds for every call that takes a file or folder name. It prevents one more fault: both cores build a plain name's path in the same memory, so a call can open, change or delete the wrong file, with no error ([what was seen](ctf-stability-performance.md#plain-file-names)). Do not use `os.chdir()`: it also moves the plain names of the other core. Names for `_zeniba.read()` stay as they are.
-3. **Leave the drive (`/system`) alone until your worker answers.** Workers load from there. `/notes.txt` is on the settings volume, which loading does not use. If the worker does not answer within 1 minute, look in **Processes** ([how](#after-b-on-ctf-controls)): `WK` shows `running` only after the load.
+3. **Leave the drive (`/system`) alone until your worker answers.** Workers load from there. `/notes.txt` is on the settings volume, which loading does not use. No answer after 1 minute: do not press HOME, because the launcher reads the drive. Press RESET and wait again.
 
 ## Checklist
 
