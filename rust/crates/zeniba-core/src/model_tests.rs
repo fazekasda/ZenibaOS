@@ -844,3 +844,349 @@ fn run_topics(seed: u64) {
         }
     }
 }
+
+/// One end of a stream as the model sees it.
+#[derive(Clone, Copy, PartialEq)]
+enum ModelSide {
+    Offered(ProcessId),
+    Held(ProcessId, StreamId),
+    Closed,
+    Gone,
+}
+
+impl ModelSide {
+    fn offered(self) -> bool {
+        matches!(self, Self::Offered(_))
+    }
+
+    fn is(self, process: ProcessId) -> bool {
+        matches!(self, Self::Offered(p) | Self::Held(p, _) if p == process)
+    }
+
+    fn wake(self, wake: &mut WakeSet) {
+        if let Self::Held(process, _) = self {
+            wake.insert(process.slot());
+        }
+    }
+}
+
+struct ModelStream {
+    handle: [u8; codec::HANDLE],
+    creator: ProcessId,
+    writer: ModelSide,
+    reader: ModelSide,
+    capacity: usize,
+    waiting: VecDeque<u8>,
+    written: usize,
+}
+
+impl ModelStream {
+    fn end_writer(&mut self, how: ModelSide, wake: &mut WakeSet) {
+        self.writer = how;
+        if self.waiting.is_empty() {
+            self.reader.wake(wake);
+        }
+    }
+
+    fn end_reader(&mut self, wake: &mut WakeSet) {
+        if self.waiting.len() == self.capacity {
+            self.writer.wake(wake);
+        }
+        self.reader = ModelSide::Gone;
+        self.waiting.clear();
+    }
+
+    fn finished(&self) -> bool {
+        self.reader == ModelSide::Gone && !matches!(self.writer, ModelSide::Held(..))
+    }
+
+    fn counts_for(&self, process: ProcessId) -> bool {
+        matches!(self.writer, ModelSide::Held(p, _) if p == process)
+            || matches!(self.reader, ModelSide::Held(p, _) if p == process)
+            || (self.creator == process && (self.writer.offered() || self.reader.offered()))
+    }
+
+    /// Pages that the stream takes from the pool.
+    fn pages(&self) -> usize {
+        if self.reader == ModelSide::Gone {
+            0
+        } else {
+            self.capacity / PAGE
+        }
+    }
+}
+
+/// The stream of an open end, and whether it is the writing one.
+fn open_end(streams: &[ModelStream], id: StreamId) -> Option<(usize, bool)> {
+    streams.iter().enumerate().find_map(|(at, stream)| {
+        let is = |side| side == ModelSide::Held(id.process(), id);
+        (is(stream.writer) || is(stream.reader)).then(|| (at, is(stream.writer)))
+    })
+}
+
+#[test]
+fn random_streams_agree_with_the_model() {
+    let mut memory = std::vec![0; POOL];
+    for seed in 1..=64 {
+        run_streams(seed * 0x9e37_79b9_7f4a_7c15, &mut memory);
+    }
+}
+
+fn run_streams(seed: u64, memory: &mut [u8]) {
+    let mut random = Random(seed);
+    let mut generations = Generations::new();
+    let mut pool = Pool::new(memory);
+    let mut streams = Streams::new();
+    let mut live: Vec<ProcessId> = Vec::new();
+    let mut model: Vec<ModelStream> = Vec::new();
+    let mut processes = Vec::new();
+    let mut handles = Vec::new();
+    let mut ids = Vec::new();
+
+    for _ in 0..6000 {
+        let slot = random.pick(&Slot::ALL).unwrap();
+        let current = live.iter().copied().find(|p| p.slot() == slot);
+        let process = match current {
+            Some(process) if random.below(8) != 0 => process,
+            _ => match random.pick(&processes) {
+                Some(process) => process,
+                None => {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    process
+                }
+            },
+        };
+        let alive = live.contains(&process);
+        match random.below(12) {
+            0 => {
+                if current.is_none() {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    assert_eq!(streams.start(process), Ok(()));
+                    live.push(process);
+                }
+            }
+            1 => {
+                if random.below(8) != 0 {
+                    continue;
+                }
+                let got = streams.close_all(&mut pool, process);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                live.retain(|p| *p != process);
+                let mut wake = WakeSet::EMPTY;
+                model.retain_mut(|stream| {
+                    let offer_out = stream.writer.offered() || stream.reader.offered();
+                    if stream.creator == process && offer_out {
+                        return false;
+                    }
+                    if stream.writer.is(process) {
+                        stream.end_writer(ModelSide::Gone, &mut wake);
+                    }
+                    if stream.reader.is(process) {
+                        stream.end_reader(&mut wake);
+                    }
+                    !stream.finished()
+                });
+                assert_eq!(got, Ok(wake));
+            }
+            2 | 3 => {
+                let peer = random.pick(&processes).unwrap();
+                let own = random
+                    .pick(&[StreamEnd::Writer, StreamEnd::Reader])
+                    .unwrap();
+                // Mostly small, so that streams fill up.
+                let sizes = [100, STREAM_MIN, STREAM_MIN, STREAM_MIN + 1, STREAM_MAX];
+                let bytes = random.pick(&sizes).unwrap();
+                let got = streams.create(&mut pool, process, own, bytes, peer);
+                let held = model.iter().filter(|s| s.counts_for(process)).count();
+                let taken: usize = model.iter().map(ModelStream::pages).sum();
+                let capacity = bytes.next_multiple_of(PAGE);
+                let refused = if !alive {
+                    Some(Error::Stale)
+                } else if peer == process || bytes < STREAM_MIN {
+                    Some(Error::Invalid)
+                } else if !live.contains(&peer) {
+                    Some(Error::PeerGone)
+                } else if held == STREAM_ENDS {
+                    Some(Error::Limit)
+                } else if taken + capacity / PAGE > STREAM_TOTAL / PAGE {
+                    Some(Error::Busy)
+                } else {
+                    None
+                };
+                if let Some(error) = refused {
+                    assert_eq!(got, Err(error));
+                    continue;
+                }
+                let (id, handle) = got.unwrap();
+                assert!(!ids.contains(&id) && !handles.contains(&handle));
+                ids.push(id);
+                handles.push(handle);
+                let mine = ModelSide::Held(process, id);
+                let theirs = ModelSide::Offered(peer);
+                let (writer, reader) = match own {
+                    StreamEnd::Writer => (mine, theirs),
+                    StreamEnd::Reader => (theirs, mine),
+                };
+                model.push(ModelStream {
+                    handle,
+                    creator: process,
+                    writer,
+                    reader,
+                    capacity,
+                    waiting: VecDeque::new(),
+                    written: 0,
+                });
+            }
+            4 => {
+                let Some(handle) = random.pick(&handles) else {
+                    continue;
+                };
+                let found = model.iter().position(|s| s.handle == handle);
+                // Mostly the one that the offer names.
+                let named = found.and_then(|at| {
+                    [model[at].writer, model[at].reader]
+                        .into_iter()
+                        .find_map(|side| match side {
+                            ModelSide::Offered(p) => Some(p),
+                            _ => None,
+                        })
+                });
+                let caller = named.filter(|_| random.below(4) != 0).unwrap_or(process);
+                let got = streams.accept(caller, &handle);
+                if !live.contains(&caller) {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let offered = ModelSide::Offered(caller);
+                let Some(at) = found.filter(|at| {
+                    let stream = &model[*at];
+                    stream.writer == offered || stream.reader == offered
+                }) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                if model.iter().filter(|s| s.counts_for(caller)).count() == STREAM_ENDS {
+                    assert_eq!(got, Err(Error::Limit));
+                    continue;
+                }
+                let (id, end) = got.unwrap();
+                assert!(!ids.contains(&id));
+                ids.push(id);
+                if model[at].writer == offered {
+                    assert_eq!(end, StreamEnd::Writer);
+                    model[at].writer = ModelSide::Held(caller, id);
+                } else {
+                    assert_eq!(end, StreamEnd::Reader);
+                    model[at].reader = ModelSide::Held(caller, id);
+                }
+            }
+            5..=7 => {
+                let Some(id) = random.pick(&ids) else {
+                    continue;
+                };
+                let found = open_end(&model, id);
+                let start = found.map_or(0, |(at, _)| model[at].written);
+                let length = random.below(700) as usize;
+                let bytes: Vec<u8> = (start..start + length).map(|at| at as u8).collect();
+                let got = streams.write(&mut pool, id, &bytes);
+                let Some((at, writes)) = found else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let stream = &mut model[at];
+                if !writes {
+                    assert_eq!(got, Err(Error::Invalid));
+                } else if stream.reader == ModelSide::Gone {
+                    assert_eq!(got, Err(Error::PeerGone));
+                } else {
+                    let room = stream.capacity - stream.waiting.len();
+                    let count = length.min(room).min(STREAM_COPY);
+                    if count == 0 && length > 0 {
+                        assert_eq!(got, Err(Error::Busy));
+                        continue;
+                    }
+                    let mut wake = WakeSet::EMPTY;
+                    if count > 0 && stream.waiting.is_empty() {
+                        stream.reader.wake(&mut wake);
+                    }
+                    assert_eq!(got, Ok((count, wake)));
+                    stream.waiting.extend(&bytes[..count]);
+                    stream.written += count;
+                }
+            }
+            8 | 9 => {
+                let Some(id) = random.pick(&ids) else {
+                    continue;
+                };
+                let mut into = [0; 700];
+                let length = random.below(700) as usize;
+                let got = streams.read(&pool, id, &mut into[..length]);
+                let Some((at, writes)) = open_end(&model, id) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let stream = &mut model[at];
+                if writes || length == 0 {
+                    assert_eq!(got, Err(Error::Invalid));
+                } else if stream.waiting.is_empty() {
+                    let expected = match stream.writer {
+                        ModelSide::Closed => Ok((0, WakeSet::EMPTY)),
+                        ModelSide::Gone => Err(Error::PeerGone),
+                        _ => Err(Error::Busy),
+                    };
+                    assert_eq!(got, expected);
+                } else {
+                    let count = length.min(stream.waiting.len()).min(STREAM_COPY);
+                    let mut wake = WakeSet::EMPTY;
+                    if stream.waiting.len() == stream.capacity {
+                        stream.writer.wake(&mut wake);
+                    }
+                    assert_eq!(got, Ok((count, wake)));
+                    assert!(
+                        stream
+                            .waiting
+                            .drain(..count)
+                            .eq(into[..count].iter().copied())
+                    );
+                }
+            }
+            _ => {
+                if random.below(3) != 0 {
+                    continue;
+                }
+                let Some(id) = random.pick(&ids) else {
+                    continue;
+                };
+                let got = streams.close(&mut pool, id);
+                let Some((at, writes)) = open_end(&model, id) else {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                };
+                let mut wake = WakeSet::EMPTY;
+                if writes {
+                    model[at].end_writer(ModelSide::Closed, &mut wake);
+                } else {
+                    model[at].end_reader(&mut wake);
+                }
+                if model[at].finished() {
+                    model.remove(at);
+                }
+                assert_eq!(got, Ok(wake));
+            }
+        }
+        let taken: usize = model.iter().map(ModelStream::pages).sum();
+        let used = pool.used_pages();
+        assert_eq!(usize::from(used.0), taken);
+        assert_eq!(used.1, used.0);
+        assert!(taken <= STREAM_TOTAL / PAGE);
+    }
+    for process in live {
+        let _ = streams.close_all(&mut pool, process).unwrap();
+    }
+    assert_eq!(pool.used_pages(), (0, 0, 0));
+}

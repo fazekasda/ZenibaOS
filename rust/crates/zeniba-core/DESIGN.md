@@ -69,6 +69,15 @@ These rules hold for every structure in this crate. New ways of communication fo
 - A new block holds old bytes, maybe of another process. Nobody may read what was not written since.
 - A block is not `Clone`. The record that owns it frees it on every way out.
 
+## Streams
+
+- A stream has one writer and one reader process and 4 to 64 KB. The creator holds one end and offers the other to a named process. The handle gives that process the end, once. To anyone else it gives nothing.
+- A write or a read copies at most 512 bytes. A process waits only after `Busy`, which means full or empty.
+- The writer is woken by a read from a full stream and by the end of the reader. The reader is woken by a write to an empty stream and by the end of the writer on an empty one.
+- A closed writer leaves its bytes and then the end. A dead writer leaves its bytes and then `PeerGone`. An ended reader frees the memory at once.
+- An offer that nobody accepted ends with its creator. An offer to a process that dies counts as a dead peer.
+- A process holds 8 ends at most, its own offers included. So 32 records always suffice.
+
 ## Health
 
 `health` holds the rules for a system that fails. The shape above applies, without processes or wake-ups.
