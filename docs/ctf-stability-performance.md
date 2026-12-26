@@ -40,6 +40,12 @@ In the emulator, HOME during the load made the worker fail in some runs. This wa
 
 The CTF image stays as it is for the event, so the wearer has to [wait after a RESET](ctf-event-hour.md#after-every-reset). The fix is planned for the native image.
 
+## Plain file names
+
+For a plain name such as `notes.txt` on a littlefs volume, MicroPython builds the path in one buffer that both cores share. Two calls at the same moment can overwrite each other's path. A full path such as `/notes.txt` avoids this buffer. **It does not replace the missing lock** described [above](#boot-freeze): file use on both cores at once stays unsafe on the CTF image ([the rules](ctf-event-hour.md#if-your-own-app-or-worker-uses-files)).
+
+This comes from a review of the source and a test on a unix build with a littlefs volume at `/`. That build had the new file system lock, which the CTF image does not have. Even with the lock, plain names went wrong: `two.txt` then held the data of `one.txt`, and no call reported an error. The full-path run showed no mix-up. Full paths without the lock were not tested. Nothing of this was shown on a badge or on the CTF image. The CTF image keeps this fault.
+
 ## Hotspot start
 
 The hotspot has failed on the badge with "the radio did not keep the rates". The driver sets the allowed rates with ioctl 72 and reads them back with ioctl 71.
