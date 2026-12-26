@@ -578,3 +578,269 @@ fn run_requests(seed: u64) {
         assert_eq!(requests.next_deadline(), next.map(Time));
     }
 }
+
+struct ModelTopic {
+    owner: ProcessId,
+    name: &'static str,
+    sequence: u64,
+    value: u8,
+    length: usize,
+}
+
+struct ModelSubscription {
+    id: SubscriptionId,
+    name: &'static str,
+    seen: u64,
+    lost: bool,
+    turn: u64,
+}
+
+#[derive(Default)]
+struct TopicModel {
+    live: Vec<ProcessId>,
+    topics: Vec<ModelTopic>,
+    subscriptions: Vec<ModelSubscription>,
+    /// Turns given so far. One count for all keeps each process's order.
+    turns: u64,
+}
+
+impl TopicModel {
+    /// Marks the subscribers of the name as told of a loss if `lost`, and
+    /// returns who to wake.
+    fn touch(&mut self, name: &str, lost: bool) -> WakeSet {
+        let mut wake = WakeSet::EMPTY;
+        for subscription in &mut self.subscriptions {
+            if subscription.name == name {
+                if lost {
+                    subscription.seen = 0;
+                    subscription.lost = true;
+                }
+                wake.insert(subscription.id.process().slot());
+            }
+        }
+        wake
+    }
+
+    fn turn(&mut self) -> u64 {
+        self.turns += 1;
+        self.turns
+    }
+}
+
+#[test]
+fn random_topics_agree_with_the_model() {
+    for seed in 1..=64 {
+        run_topics(seed * 0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+fn run_topics(seed: u64) {
+    let mut random = Random(seed);
+    let mut generations = Generations::new();
+    let mut values = [[0; TOPIC_VALUE]; TOPICS];
+    let mut topics = Topics::new(&mut values);
+    let mut model = TopicModel::default();
+    let mut processes = Vec::new();
+    let mut ids = Vec::new();
+    let mut into = [0; TOPIC_VALUE];
+
+    for step in 0..6000_u32 {
+        let slot = random.pick(&Slot::ALL).unwrap();
+        let current = model.live.iter().copied().find(|p| p.slot() == slot);
+        let process = match current {
+            Some(process) if random.below(8) != 0 => process,
+            _ => match random.pick(&processes) {
+                Some(process) => process,
+                None => {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    process
+                }
+            },
+        };
+        let alive = model.live.contains(&process);
+        // More names than one publisher may hold.
+        let name = random
+            .pick(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+            .unwrap();
+        let value = step as u8;
+        match random.below(10) {
+            0 => {
+                if current.is_none() {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    assert_eq!(topics.start(process), Ok(()));
+                    model.live.push(process);
+                }
+            }
+            1 => {
+                if random.below(8) != 0 {
+                    continue;
+                }
+                let got = topics.close_all(process);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                model.live.retain(|p| *p != process);
+                model.subscriptions.retain(|s| s.id.process() != process);
+                let published: Vec<&str> = model
+                    .topics
+                    .iter()
+                    .filter(|t| t.owner == process)
+                    .map(|t| t.name)
+                    .collect();
+                model.topics.retain(|t| t.owner != process);
+                let mut expected = WakeSet::EMPTY;
+                for name in published {
+                    let woken = model.touch(name, true);
+                    for slot in Slot::ALL {
+                        if woken.contains(slot) {
+                            expected.insert(slot);
+                        }
+                    }
+                }
+                assert_eq!(got, Ok(expected));
+            }
+            2..=4 => {
+                let length = random.below(TOPIC_VALUE as u64 + 1) as usize;
+                let bytes = [value; TOPIC_VALUE];
+                let got = topics.publish(process, name, &bytes[..length]);
+                let held = model.topics.iter().filter(|t| t.owner == process).count();
+                let found = model.topics.iter().position(|t| t.name == name);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                match found {
+                    Some(at) if model.topics[at].owner != process => {
+                        assert_eq!(got, Err(Error::Busy));
+                        continue;
+                    }
+                    Some(at) => {
+                        let topic = &mut model.topics[at];
+                        topic.sequence += 1;
+                        topic.value = value;
+                        topic.length = length;
+                    }
+                    None if held == TOPICS_PER_PUBLISHER => {
+                        assert_eq!(got, Err(Error::Limit));
+                        continue;
+                    }
+                    None => model.topics.push(ModelTopic {
+                        owner: process,
+                        name,
+                        sequence: 1,
+                        value,
+                        length,
+                    }),
+                }
+                assert_eq!(got, Ok(model.touch(name, false)));
+            }
+            5 => {
+                if random.below(3) != 0 {
+                    continue;
+                }
+                let got = topics.withdraw(process, name);
+                let found = model
+                    .topics
+                    .iter()
+                    .position(|t| t.name == name && t.owner == process);
+                match found {
+                    Some(at) => {
+                        model.topics.remove(at);
+                        assert_eq!(got, Ok(model.touch(name, true)));
+                    }
+                    None => {
+                        let error = if alive { Error::Missing } else { Error::Stale };
+                        assert_eq!(got, Err(error));
+                    }
+                }
+            }
+            6 => {
+                let got = topics.subscribe(process, name);
+                let held = model
+                    .subscriptions
+                    .iter()
+                    .filter(|s| s.id.process() == process)
+                    .count();
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                } else if held == SUBSCRIPTIONS {
+                    assert_eq!(got, Err(Error::Limit));
+                } else {
+                    let id = got.unwrap();
+                    assert!(!ids.contains(&id));
+                    ids.push(id);
+                    let turn = model.turn();
+                    model.subscriptions.push(ModelSubscription {
+                        id,
+                        name,
+                        seen: 0,
+                        lost: false,
+                        turn,
+                    });
+                }
+            }
+            7 => {
+                let Some(id) = random.pick(&ids) else {
+                    continue;
+                };
+                // Mostly the owner, sometimes someone else.
+                let caller = if random.below(4) != 0 {
+                    id.process()
+                } else {
+                    process
+                };
+                let got = topics.unsubscribe(caller, id);
+                let found = model.subscriptions.iter().position(|s| s.id == id);
+                match found.filter(|_| caller == id.process()) {
+                    Some(at) => {
+                        assert_eq!(got, Ok(()));
+                        model.subscriptions.remove(at);
+                    }
+                    None => assert_eq!(got, Err(Error::Stale)),
+                }
+            }
+            _ => {
+                let got = topics.take(process, &mut into);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let turn = model.turn();
+                let held = &model.topics;
+                let next = model
+                    .subscriptions
+                    .iter_mut()
+                    .filter(|s| s.id.process() == process)
+                    .filter(|s| {
+                        s.lost
+                            || held
+                                .iter()
+                                .any(|t| t.name == s.name && t.sequence != s.seen)
+                    })
+                    .min_by_key(|s| s.turn);
+                let Some(subscription) = next else {
+                    assert_eq!(got, Ok(None));
+                    continue;
+                };
+                subscription.turn = turn;
+                let id = subscription.id;
+                if subscription.lost {
+                    subscription.lost = false;
+                    assert_eq!(got, Ok(Some((id, News::PeerGone))));
+                    continue;
+                }
+                let topic = held.iter().find(|t| t.name == subscription.name).unwrap();
+                subscription.seen = topic.sequence;
+                let news = News::Value {
+                    length: topic.length,
+                    sequence: topic.sequence,
+                };
+                assert_eq!(got, Ok(Some((id, news))));
+                assert!(into[..topic.length].iter().all(|b| *b == topic.value));
+            }
+        }
+    }
+}
