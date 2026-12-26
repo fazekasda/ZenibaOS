@@ -188,6 +188,21 @@ pub fn class_of(heap: &Heap<'_>, exception: Value) -> Result<Value, Fault> {
     get(heap, exception, CLASS)
 }
 
+/// The value of a `StopIteration`, its first argument. It allocates nothing.
+pub(crate) fn stop_value(heap: &Heap<'_>, exception: Value) -> Result<Value, Fault> {
+    let args = get(heap, exception, ARGS)?;
+    if args.is_null() {
+        return Ok(match error_of(heap, exception)? {
+            Some(Error::StopIteration(value)) => value,
+            _ => Value::NONE,
+        });
+    }
+    Ok(match args == Value::EMPTY_TUPLE {
+        true => Value::NONE,
+        false => heap.values(args)?.get(0).ok_or(Fault::Corrupt)?,
+    })
+}
+
 /// The error that the VM raised this exception for, `None` for one that a
 /// program made.
 pub(crate) fn error_of(heap: &Heap<'_>, exception: Value) -> Result<Option<Error>, Fault> {

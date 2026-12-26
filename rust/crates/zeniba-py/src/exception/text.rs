@@ -550,6 +550,11 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::SharedView => one(b"copy a shared buffer with bytes() first"),
         Error::Incompatible => one(b"lhs and rhs should be compatible"),
         Error::ViewGone => one(b"the bytes of the view are gone"),
+        Error::ZeroStep => one(b"zero step"),
+        Error::PopEmpty => one(b"pop from empty list"),
+        Error::NotTupleOrList(class) => {
+            around(b"object '", Text(class), b"' isn't a tuple or list")
+        }
     };
     parts.get(n).copied().flatten()
 }

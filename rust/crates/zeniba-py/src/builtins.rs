@@ -34,6 +34,13 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::DICT, object::DICT_TYPE),
     (names::INT, object::INT_TYPE),
     (names::LIST, object::LIST_TYPE),
+    (names::RANGE, object::RANGE_TYPE),
+    (names::ENUMERATE, object::ENUMERATE_TYPE),
+    (names::ZIP, object::ZIP_TYPE),
+    (names::MAP, object::MAP_TYPE),
+    (names::FILTER, object::FILTER_TYPE),
+    (names::REVERSED, object::REVERSED_TYPE),
+    (names::ITER, object::ITER),
     (names::SET, object::SET_TYPE),
     (names::SLICE, object::SLICE_TYPE),
     (names::STR, object::STR_TYPE),
@@ -84,7 +91,11 @@ pub(crate) fn print_constant(cx: &mut Context<'_, '_>, value: Value) -> Result<(
 
 pub(crate) fn print_int(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
     let n = value.as_int().ok_or(Fault::Corrupt)?;
-    // A small integer has at most 10 digits.
+    write_decimal(cx, n)
+}
+
+pub(crate) fn write_decimal(cx: &mut Context<'_, '_>, n: i32) -> Result<(), Fault> {
+    // A 32 bit integer has at most 10 digits.
     let mut text = [0; 11];
     let mut rest = n.unsigned_abs();
     let mut start = text.len();
