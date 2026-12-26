@@ -420,6 +420,7 @@ These are on purpose and stay.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
 - A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
 - UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
+- `bytes()` with more than three arguments raises with the text for a wrong number of them, which differs from MicroPython's.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 
