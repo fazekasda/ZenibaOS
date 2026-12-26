@@ -1005,3 +1005,12 @@ fn consts_and_docstrings() {
     assert_eq!(error("x = const(a)"), (ParseError::NotConstant, 1));
     assert_eq!(error("\nx = const()"), (ParseError::NotConstant, 2));
 }
+
+/// 65,536 hex digits are the 262,144 bits of the cap, and one more is beyond
+/// it.
+#[test]
+fn an_integer_literal_beyond_the_cap_is_refused() {
+    let source = format!("x = 0x1{}", "0".repeat(65_536));
+    let found = parse_in(1 << 17, Input::File, source.as_bytes(), 1000);
+    assert_eq!(found, Err((ParseError::IntegerTooLarge, 1)));
+}
