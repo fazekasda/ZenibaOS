@@ -12,7 +12,7 @@ use super::step::Flow;
 use super::{Frame, Vm};
 use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
-use crate::ops::{self, Callee, Operation, Outcome};
+use crate::ops::{self, Callee, Keyed, Operation, Outcome};
 use crate::seq;
 use crate::vm::stepped::INTERRUPT;
 use crate::{Context, Error, Fault, Value, exception, text};
@@ -216,6 +216,18 @@ impl<'m> Vm<'m> {
         self.push_operation(object::SEQ_JOB, &slots, operands, after)
     }
 
+    /// A dictionary access with a key that is a tuple, in place of the
+    /// `operands` on top.
+    pub(super) fn start_keyed(
+        &mut self,
+        keyed: Keyed,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = keyed.slots()?;
+        self.push_operation(object::KEYED, &slots, operands, after)
+    }
+
     /// `array += source`.
     pub(super) fn start_extend(
         &mut self,
@@ -355,7 +367,18 @@ impl<'m> Vm<'m> {
                         self.start_seq(&job, 0, After::Resume(then))?;
                     }
                     Outcome::Frame(object, a, b) => {
+                        // Frames that ask for each other make no jump, so
+                        // this is where a long walk is stopped.
+                        self.walked = self.walked.wrapping_add(1);
+                        if self.walked.is_multiple_of(ITEMS_PER_LOOK) && !self.interrupted.is_null()
+                        {
+                            self.take_interrupt()?;
+                            return Err(Fault::Raise);
+                        }
                         self.push_operation(object, &[a, b], 0, After::Resume(then))?;
+                    }
+                    Outcome::Keyed(keyed) => {
+                        self.start_keyed(keyed, 0, After::Resume(then))?;
                     }
                 }
             }

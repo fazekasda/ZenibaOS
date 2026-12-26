@@ -34,6 +34,7 @@ use crate::names::static_text;
 use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
+use crate::vm::display::emit;
 use crate::{Class, Constant, Context, Error, Fault, Later, Value};
 use crate::{bytearray, float, format, memoryview};
 
@@ -219,7 +220,7 @@ fn display(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
 }
 
 /// A value as `repr` shows it.
-fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
+pub(crate) fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
     // A view has a buffer and does not show it.
     if memoryview::is(cx.heap, value)? {
         return Ok(Part::Lit(b"<memoryview>"));
@@ -552,6 +553,10 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::ViewGone => one(b"the bytes of the view are gone"),
         Error::ZeroStep => one(b"zero step"),
         Error::PopEmpty => one(b"pop from empty list"),
+        Error::NotInSequence => one(b"object not in sequence"),
+        Error::EmptySequence => one(b"arg is an empty sequence"),
+        Error::SortChanged => one(b"list modified during sort"),
+        Error::DictChanged => one(b"dictionary changed during lookup"),
         Error::NotTupleOrList(class) => {
             around(b"object '", Text(class), b"' isn't a tuple or list")
         }
@@ -653,6 +658,17 @@ pub(crate) fn write_part(
     part: Part,
     cursor: &mut Cursor,
 ) -> Result<bool, Fault> {
+    write_part_to(cx, part, cursor, Value::NULL)
+}
+
+/// As [`write_part`], into a `bytearray` or, if `sink` is `NULL`, to the host.
+/// A piece is written whole or not at all. The cursor has moved on then also.
+pub(crate) fn write_part_to(
+    cx: &mut Context<'_, '_>,
+    part: Part,
+    cursor: &mut Cursor,
+    sink: Value,
+) -> Result<bool, Fault> {
     cx.charge(CHUNK / 4);
     let mut scanned = 0;
     let done = cursor.offset as usize;
@@ -661,18 +677,24 @@ pub(crate) fn write_part(
         let text = short_decimal(cx.heap, value, &mut buffer)?.ok_or(Fault::Corrupt)?;
         let rest = text.get(done..).ok_or(Fault::Corrupt)?;
         let piece = rest.get(..CHUNK).unwrap_or(rest);
-        cx.host.write(piece);
-        cursor.offset += piece.len() as u32;
-        return Ok(cursor.offset as usize == text.len());
+        let (len, last) = (piece.len(), piece.len() == rest.len());
+        emit(cx, sink, piece)?;
+        cursor.offset += len as u32;
+        return Ok(last);
     }
     let Part::Quoted(value) = part else {
         let mut buffer = [0; PLAIN];
         let text = plain(cx.heap, part, &mut buffer)?;
         let rest = text.get(done..).ok_or(Fault::Corrupt)?;
-        let piece = rest.get(..CHUNK).unwrap_or(rest);
-        cx.host.write(piece);
-        cursor.offset += piece.len() as u32;
-        return Ok(cursor.offset as usize == text.len());
+        // A copy, because the text may lie in the heap that the sink is in.
+        let mut piece = [0; CHUNK];
+        let len = rest.len().min(CHUNK);
+        let target = piece.get_mut(..len).ok_or(Fault::Corrupt)?;
+        target.copy_from_slice(rest.get(..len).ok_or(Fault::Corrupt)?);
+        let last = len == rest.len();
+        emit(cx, sink, target)?;
+        cursor.offset += len as u32;
+        return Ok(last);
     };
     let array = bytearray::is(cx.heap, value)?;
     let (text, is_bytes) = match string::text(cx.heap, value)? {
@@ -723,7 +745,7 @@ pub(crate) fn write_part(
         at += 1;
     }
     cursor.offset = at as u32 + 1;
-    cx.host.write(buffer.get(..len).ok_or(Fault::Corrupt)?);
+    emit(cx, sink, buffer.get(..len).ok_or(Fault::Corrupt)?)?;
     cx.charge(scanned / 4);
     Ok(closed)
 }

@@ -1,7 +1,7 @@
 //! The tables of the types that exist, and their slots. RS12 and RS13 add the
 //! methods and the operations that are not here yet.
 
-use super::{BinaryOp, Item, Reply, UnaryOp, check_key, not_yet, number, type_of};
+use super::{Access, BinaryOp, Item, Keyed, Reply, UnaryOp, check_key, not_yet, number, type_of};
 use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
 use crate::format;
@@ -144,10 +144,18 @@ const LIST_MEMBERS: &[(Value, Value)] = &[
     (names::EXTEND, object::LIST_EXTEND),
     (names::INSERT, object::LIST_INSERT),
     (names::POP, object::LIST_POP),
+    (names::COUNT, object::LIST_COUNT),
+    (names::INDEX, object::LIST_INDEX),
+    (names::REMOVE, object::LIST_REMOVE),
     (names::REVERSE, object::LIST_REVERSE),
+    (names::SORT, object::SORT),
 ];
 
-const LIST_LATER: &[Value] = &[names::COUNT, names::INDEX, names::REMOVE, names::SORT];
+const TUPLE_MEMBERS: &[(Value, Value)] = &[
+    (names::COUNT, object::TUPLE_COUNT),
+    (names::INDEX, object::TUPLE_INDEX),
+];
+
 const DICT_LATER: &[Value] = &[
     names::CLEAR,
     names::COPY,
@@ -300,7 +308,7 @@ pub static BYTEARRAY: Type = Type {
 pub static TUPLE: Type = Type {
     name: names::TUPLE,
     object: object::TUPLE_TYPE,
-    later: Some((Later::Rs13, &[names::COUNT, names::INDEX])),
+    members: TUPLE_MEMBERS,
     unary: Some(tuple_unary),
     binary: Some(sequence_binary),
     item: Some(tuple_item),
@@ -312,7 +320,6 @@ pub static TUPLE: Type = Type {
 pub static LIST: Type = Type {
     name: names::LIST,
     object: object::LIST_TYPE,
-    later: Some((Later::Rs13, LIST_LATER)),
     members: LIST_MEMBERS,
     unary: Some(list_unary),
     binary: Some(sequence_binary),
@@ -885,7 +892,10 @@ fn sequence_binary(
     let same = kind == type_of(cx, right)?.object;
     let tuple = kind == object::TUPLE_TYPE;
     match op.plain() {
-        _ if op.is_ordering() && same => not_yet(cx, Later::Rs13),
+        BinaryOp::Less if same => Ok(Reply::Frame(object::LESS, left, right)),
+        BinaryOp::More if same => Ok(Reply::Frame(object::MORE, left, right)),
+        BinaryOp::LessEqual if same => Ok(Reply::Frame(object::LESS_EQUAL, left, right)),
+        BinaryOp::MoreEqual if same => Ok(Reply::Frame(object::MORE_EQUAL, left, right)),
         // `list += iterable`, which takes more than `list + list` does.
         _ if op == BinaryOp::InplaceAdd && !tuple => match seq::items(cx.heap, right)? {
             Some((_, _)) => {
@@ -924,6 +934,20 @@ fn tuple_get(cx: &Context<'_, '_>, tuple: Value, at: usize) -> Result<Option<Val
         Value::EMPTY_TUPLE => Ok(None),
         _ => Ok(cx.heap.values(tuple)?.get(at)),
     }
+}
+
+/// An end of the search of `index`, as `mp_get_index` has one of a slice.
+pub(crate) fn slice_end(
+    cx: &mut Context<'_, '_>,
+    class: &Type,
+    len: usize,
+    index: Value,
+) -> Result<usize, Fault> {
+    let n = index_word(cx, class, index)?;
+    Ok(match n < 0 {
+        true => len.saturating_sub(n.unsigned_abs() as usize),
+        false => len.min(n as usize),
+    })
 }
 
 /// An index of a sequence as a machine word.
@@ -1112,7 +1136,10 @@ fn dict_binary(
 ) -> Result<Reply, Fault> {
     match op.plain() {
         BinaryOp::In => {
-            check_key(cx, key)?;
+            if check_key(cx, key)? {
+                let keyed = Keyed::new(Access::Contains, dict, key, Value::NULL);
+                return Ok(Reply::Keyed(keyed));
+            }
             value(Value::bool(dict::get(cx.heap, dict, key)?.is_some()))
         }
         BinaryOp::Or => not_yet(cx, Later::Rs13),
@@ -1141,7 +1168,14 @@ fn dict_item(
     key: Value,
     action: Item,
 ) -> Result<Reply, Fault> {
-    check_key(cx, key)?;
+    if check_key(cx, key)? {
+        let (access, new) = match action {
+            Item::Load => (Access::Load, Value::NULL),
+            Item::Store(new) => (Access::Store, new),
+            Item::Delete => (Access::Delete, Value::NULL),
+        };
+        return Ok(Reply::Keyed(Keyed::new(access, target, key, new)));
+    }
     match action {
         Item::Load => match dict::get(cx.heap, target, key)? {
             Some(found) => value(found),
@@ -1187,8 +1221,12 @@ fn set_binary(
     let same = type_of(cx, other)?.object == object::SET_TYPE;
     match op.plain() {
         BinaryOp::In => {
-            check_key(cx, other)?;
+            let tuple = check_key(cx, other)?;
             let keys = set_keys(cx, set)?;
+            if tuple {
+                let keyed = Keyed::new(Access::Contains, keys, other, Value::NULL);
+                return Ok(Reply::Keyed(keyed));
+            }
             value(Value::bool(dict::get(cx.heap, keys, other)?.is_some()))
         }
         BinaryOp::Or | BinaryOp::And | BinaryOp::Xor | BinaryOp::Subtract if same => {

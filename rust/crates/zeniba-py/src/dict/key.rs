@@ -29,6 +29,16 @@ pub fn direct_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
             Kind::Float => Some(fold_hash(float::hash(float::get(heap, key)?))),
             Kind::BigInt => Some(fold_hash(int::hash(heap, key)?)),
             kind if is_identity(kind) => Some(fold_hash(key.bits().cast_signed())),
+            // A method bound to an object is equal to one of the same two.
+            Kind::BoundMethod => {
+                let parts = heap.values(key)?;
+                let part = |n| parts.get(n).map(|v| v.bits().cast_signed());
+                let (a, b) = (
+                    part(0).ok_or(Fault::Corrupt)?,
+                    part(1).ok_or(Fault::Corrupt)?,
+                );
+                Some(fold_hash(a.wrapping_mul(31).wrapping_add(b)))
+            }
             _ => text_hash(heap, key)?,
         },
         Class::Name(_) => text_hash(heap, key)?,
@@ -64,7 +74,10 @@ enum Operand<'a> {
     Text(Text<'a>),
     /// Equal to itself only: the other constants and static objects.
     Identity,
-    /// May have `__eq__`. Tuples belong here until they are compared here.
+    /// Items are compared by a frame.
+    Tuple,
+    BoundMethod(Value, Value),
+    /// May have `__eq__`.
     Other,
 }
 
@@ -78,6 +91,12 @@ fn operand<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Operand<'a>, Fault> {
             Kind::Float => Operand::Float(float::get(heap, value)?),
             Kind::BigInt => Operand::BigInt(value),
             kind if is_identity(kind) => Operand::Identity,
+            Kind::Tuple => Operand::Tuple,
+            Kind::BoundMethod => {
+                let parts = heap.values(value)?;
+                let part = |n| parts.get(n).ok_or(Fault::Corrupt);
+                Operand::BoundMethod(part(0)?, part(1)?)
+            }
             _ => text_operand(heap, value)?,
         },
         Class::Name(_) => text_operand(heap, value)?,
@@ -105,6 +124,8 @@ pub fn direct_equal(heap: &Heap<'_>, a: Value, b: Value) -> Result<Option<bool>,
     }
     Ok(match (operand(heap, a)?, operand(heap, b)?) {
         (Operand::Other, _) | (_, Operand::Other) => None,
+        (Operand::Tuple, Operand::Tuple) => None,
+        (Operand::BoundMethod(a, b), Operand::BoundMethod(c, d)) => Some(a == c && b == d),
         (Operand::Int(x), Operand::Int(y)) => Some(x == y),
         (Operand::Float(x), Operand::Float(y)) => Some(x == y),
         (Operand::Int(x), Operand::Float(y)) | (Operand::Float(y), Operand::Int(x)) => {

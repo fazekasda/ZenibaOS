@@ -9,7 +9,7 @@ use crate::code::Code;
 use crate::heap::Kind;
 use crate::object;
 use crate::opcode::{self, Arg, Instruction};
-use crate::ops::{self, BinaryOp, Item, Outcome, Reply, UnaryOp, types};
+use crate::ops::{self, Access, BinaryOp, Item, Keyed, Outcome, Reply, UnaryOp, types};
 use crate::{Error, Fault, Later, Value, dict, list, seq};
 
 /// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
@@ -66,6 +66,9 @@ impl Vm<'_> {
                         self.start_extend(array, source, 2, After::Next(instruction.len))
                     }
                     Outcome::Seq(job) => self.start_seq(&job, 2, After::Next(instruction.len)),
+                    Outcome::Keyed(keyed) => {
+                        self.start_keyed(keyed, 2, After::Next(instruction.len))
+                    }
                     Outcome::Frame(object, a, b) => {
                         self.push_operation(object, &[a, b], 2, After::Next(instruction.len))
                     }
@@ -120,14 +123,12 @@ impl Vm<'_> {
                     }
                     Reply::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
                     Reply::Seq(job) => self.start_seq(&job, 2, After::Next(instruction.len)),
+                    Reply::Keyed(keyed) => self.start_keyed(keyed, 2, After::Next(instruction.len)),
                     _ => Ok(Flow::Stay),
                 }
             }
             (opcode::STORE_SUBSCR, _) => {
-                // A frame has replaced a slice and left its `None`.
-                if self.frame()?.phase == STORED {
-                    self.frame_mut()?.phase = 0;
-                    self.drop_operands(1)?;
+                if self.stored()? {
                     return Ok(Flow::Next);
                 }
                 let (object, index) = (self.operand(1)?, self.operand(0)?);
@@ -139,6 +140,7 @@ impl Vm<'_> {
                 match reply {
                     Reply::Text(job) => self.start_text(&job, 3, After::Resume(STORED)),
                     Reply::Seq(job) => self.start_seq(&job, 3, After::Resume(STORED)),
+                    Reply::Keyed(keyed) => self.start_keyed(keyed, 3, After::Resume(STORED)),
                     reply => self.after_store(reply, 3),
                 }
             }
@@ -172,7 +174,18 @@ impl Vm<'_> {
                 let n = count(n)?;
                 let range = self.operands(n)?;
                 let keys = dict::new_dict(&mut self.heap)?;
-                for at in range {
+                let mut tuples = false;
+                for at in range.clone() {
+                    let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
+                    tuples |= ops::is_tuple(&self.heap, item)?;
+                }
+                let mut walked = Value::NULL;
+                if tuples {
+                    // A frame adds them one by one.
+                    let items = self.stack.get(range.clone()).ok_or(Fault::Corrupt)?;
+                    walked = list::new_list(&mut self.heap, items)?;
+                }
+                for at in range.filter(|_| !tuples) {
                     let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
                     ops::check_key(&mut self.context(), item)?;
                     dict::set(&mut self.heap, keys, item, Value::NONE)?;
@@ -180,6 +193,11 @@ impl Vm<'_> {
                 let set = self.heap.alloc(Kind::Set, 1)?;
                 if !self.heap.values_mut(set)?.set(0, keys) {
                     return Err(Fault::Corrupt);
+                }
+                if tuples {
+                    let slots = [walked, set];
+                    let after = After::Next(instruction.len);
+                    return self.push_operation(object::SET_FILL, &slots, n, after);
                 }
                 self.replace(n, set)
             }
@@ -199,12 +217,18 @@ impl Vm<'_> {
                 self.replace(n, slice)
             }
             (opcode::STORE_MAP, _) => {
+                if self.stored()? {
+                    return Ok(Flow::Next);
+                }
                 let (target, value, key) = (self.operand(2)?, self.operand(1)?, self.operand(0)?);
                 if self.heap.kind(target)? != Kind::Dict {
                     return Err(Fault::Corrupt);
                 }
                 let reply = ops::item(&mut self.context(), target, key, Item::Store(value))?;
-                self.after_store(reply, 2)
+                match reply {
+                    Reply::Keyed(keyed) => self.start_keyed(keyed, 2, After::Resume(STORED)),
+                    reply => self.after_store(reply, 2),
+                }
             }
             (opcode::STORE_COMP, Arg::Uint(n)) => self.store_comprehension(n),
 
@@ -257,6 +281,17 @@ impl Vm<'_> {
         }
     }
 
+    /// Whether a frame has done the store of this instruction, and left its
+    /// `None`, which goes.
+    fn stored(&mut self) -> Result<bool, Fault> {
+        if self.frame()?.phase != STORED {
+            return Ok(false);
+        }
+        self.frame_mut()?.phase = 0;
+        self.drop_operands(1)?;
+        Ok(true)
+    }
+
     /// The end of an instruction that stores: it drops its operands, unless the
     /// container only grew a part of the way.
     fn after_store(&mut self, reply: Reply, pop: usize) -> Result<Flow, Fault> {
@@ -277,6 +312,9 @@ impl Vm<'_> {
     }
 
     fn store_comprehension(&mut self, arg: u32) -> Result<Flow, Fault> {
+        if self.stored()? {
+            return Ok(Flow::Next);
+        }
         let target = self.operand(count(arg >> 2)?)?;
         let value = self.operand(0)?;
         match (arg & 3, self.heap.kind(target)?) {
@@ -290,11 +328,18 @@ impl Vm<'_> {
                 // The key is on top.
                 let item = Item::Store(self.operand(1)?);
                 let reply = ops::item(&mut self.context(), target, value, item)?;
-                self.after_store(reply, 2)
+                match reply {
+                    Reply::Keyed(keyed) => self.start_keyed(keyed, 2, After::Resume(STORED)),
+                    reply => self.after_store(reply, 2),
+                }
             }
             (2, Kind::Set) => {
-                ops::check_key(&mut self.context(), value)?;
+                let tuple = ops::check_key(&mut self.context(), value)?;
                 let keys = types::set_keys(&self.context(), target)?;
+                if tuple {
+                    let keyed = Keyed::new(Access::Store, keys, value, Value::NONE);
+                    return self.start_keyed(keyed, 1, After::Resume(STORED));
+                }
                 let reply = types::store(&mut self.context(), keys, value, Value::NONE)?;
                 self.after_store(reply, 1)
             }
