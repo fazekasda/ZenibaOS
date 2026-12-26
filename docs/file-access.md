@@ -129,7 +129,7 @@ A lock around the whole operation would also have closed the relative names. It 
 
 ### Files that a stopped app left open
 
-Stopping an app does not close its files. The garbage collector closes them at some later moment, or a soft reset does, such as the one before `mpremote exec`. If a format came in between, that late close wrote the file's last data and its directory entry into the new volume, at places that belonged to the old one. Found in the source on 26 December 2026, and then seen in the emulator on the image without the fix: a worker had a file open in `/system/apps`, the app volume was formatted, four new files were written there from the prompt, and a soft reset followed. One of the four then had the old file's length and another new file's data, and `fsck.fat` found a lost cluster.
+Stopping an app does not close its files. The garbage collector closes them at some later moment, or a soft reset does, such as the one before `mpremote exec`. If a format came in between, that late close wrote the file's last data and its directory entry into the new volume, at places that belonged to the old one. Found in the source on 26 December 2026, and then seen in the emulator on the image without the fix: a worker had a file open in `/system/apps`, the app volume was formatted, four new files were written there from the prompt, and a soft reset followed. One of the four then had the old file's length and another new file's data, and `fsck.fat` found a lost cluster. With the fix the same steps end with an `OSError` on the console, and the volume is byte for byte that of a run whose worker opened no file. No badge has run this.
 
 | Format in recovery | The fault | How to reach it |
 | --- | --- | --- |
