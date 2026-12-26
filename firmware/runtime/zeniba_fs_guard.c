@@ -121,7 +121,8 @@ static bool fs_enter(nlr_jump_callback_node_t *node, int busy) {
     }
 
 WRAP(FRESULT, f_open, (FATFS *fs, FIL *fp, const TCHAR *path, BYTE mode), (fs, fp, path, mode), RAISES)
-// The file counts as closed after an error, and its last data would be lost.
+// FatFs leaves the file open after an error, but a finaliser cannot try again:
+// its error goes nowhere, and the last data would be lost.
 WRAP(FRESULT, f_close, (FIL *fp), (fp), WAITS)
 WRAP(FRESULT, f_read, (FIL *fp, void *buf, UINT len, UINT *done), (fp, buf, len, done), RAISES)
 WRAP(FRESULT, f_write, (FIL *fp, const void *buf, UINT len, UINT *done), (fp, buf, len, done), RAISES)

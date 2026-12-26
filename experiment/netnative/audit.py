@@ -136,6 +136,10 @@ import sys
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
 V1_UF2_SHA256 = "1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695"
+# The CTF image that was tested for 40C3, pinned on 26 December 2026. It goes
+# without the fixes that default.nix marks as DELIBERATE EXCEPTION. After 40C3
+# this pin goes away together with those exceptions (docs/ctf-network.md).
+CTF_UF2_SHA256 = "42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -596,6 +600,12 @@ def digest_checks(cand_sha, nn_sha):
         (nn_sha != cand_sha,
          "netnative UF2 digest differs from the V1 digest", nn_sha),
     ]
+
+
+def ctf_digest_checks(ctf_sha):
+    """The digest of the CTF image that was tested for 40C3."""
+    return [(ctf_sha == CTF_UF2_SHA256,
+             "ctf: the UF2 is the image tested for 40C3", ctf_sha)]
 
 
 def binary_info_string(elf, wanted_id):
@@ -1380,12 +1390,13 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # The refusal of a scan while the network service does not run, and of a
 # shutdown beside a worker: firmware use +136
 # bytes, static SRAM +4 bytes, GC heap -4 bytes.
-# The lock around FatFs and littlefs: firmware use +1,520 bytes, static SRAM +8.
+# The lock around FatFs and littlefs: firmware use +1,896
+# bytes, static SRAM +8 bytes, GC heap -8 bytes.
 FULL_PINS = {
-    "firmware_use": 1866552,
-    "free": 230600,
-    "static_sram": 440708,
-    "gc_heap": 56952,
+    "firmware_use": 1868448,
+    "free": 228704,
+    "static_sram": 440716,
+    "gc_heap": 56944,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
@@ -1795,7 +1806,7 @@ def ctf_main(args):
         check(ok, label, detail)
 
     ctf_sha, nn_sha = sha256(ctf_uf2), sha256(nn_uf2)
-    for ok, label, detail in digest_checks(sha256(cand_uf2), ctf_sha):
+    for ok, label, detail in digest_checks(sha256(cand_uf2), ctf_sha) + ctf_digest_checks(ctf_sha):
         check(ok, label, detail)
     check(ctf_sha != nn_sha, "the CTF UF2 digest differs from the N45 digest",
           f"ctf {ctf_sha}, N45 {nn_sha}")

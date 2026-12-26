@@ -1597,6 +1597,13 @@ CMAKE
         fi
         mutant map "http_static is the pinned measurement"
         test "$(grep -c '^FAIL' out-map.txt)" -eq 1
+        # One byte behind the payload of the first UF2 block, which no board reads.
+        for f in uf2 elf elf.map; do
+          install -Dm644 ${ctfImage}/zenibaos-ctf.$f mutant-digest/zenibaos-ctf.$f
+        done
+        printf '\001' | dd of=mutant-digest/zenibaos-ctf.uf2 bs=1 seek=400 conv=notrunc status=none
+        mutant digest "the UF2 is the image tested for 40C3"
+        test "$(grep -c '^FAIL' out-digest.txt)" -eq 1
         }
 
         # ap DIRECTORY [ARGUMENT...]
