@@ -7,12 +7,16 @@
 
 // The steps of the iterators follow `objenumerate.c`, `objzip.c`, `objmap.c`,
 // `objfilter.c` and `objreversed.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objenumerate.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objzip.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objmap.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objfilter.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objreversed.c, MIT.
+// Copyright (c) 2014 Damien P. George
 
 use super::native::{Native, Step};
 use crate::heap::Kind;

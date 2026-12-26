@@ -6,6 +6,8 @@
 // follow the files of those names.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objlist.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modbuiltins.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objtuple.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objenumerate.c, MIT.

@@ -527,3 +527,99 @@ fn a_called_function_may_change_the_container_and_raise() {
         });
     }
 }
+
+/// ```python
+/// def g():
+///     yield 1
+///     yield 2
+///
+/// def clearing():
+///     a.clear()
+///     yield 5
+///
+/// def bad():
+///     yield 3
+///     next(iter(()))
+///
+/// a = [0]
+/// a.extend(g()); a += g(); print(*a)
+/// b = tuple(g()); print(*b)
+/// print(2 in g()); print(*g())
+/// x, y = g(); print(x); print(y)
+/// a.extend(clearing()); print(*a)
+/// a.extend(bad())
+/// ```
+/// Each of these takes the items in a frame of its own, in an arena that is
+/// soon full.
+#[test]
+fn frames_take_the_items_of_a_generator() {
+    let mut image = Image::new();
+    let [g, clearing, bad, a, b, x, y] =
+        ["g", "clearing", "bad", "a", "b", "x", "y"].map(|name| image.name(name));
+    let [print, extend, tuple, clear, next, iter] =
+        ["print", "extend", "tuple", "clear", "next", "iter"].map(|name| image.name(name));
+    let yielding = |code: Asm, n: i32| code.small(n).op(YIELD_VALUE).op(POP_TOP);
+    let two = yielding(yielding(Asm::default(), 1), 2).end();
+    let empties = Asm::default()
+        .with(LOAD_GLOBAL, a)
+        .with(LOAD_METHOD, clear)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let empties = yielding(empties, 5).end();
+    let failing = yielding(Asm::default(), 3)
+        .with(LOAD_GLOBAL, next)
+        .with(LOAD_GLOBAL, iter)
+        .with(BUILD_TUPLE, 0)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .end();
+    let made = |code: Asm, name: u32| code.with(LOAD_NAME, name).with(CALL_FUNCTION, 0);
+    let code = define(&[g, clearing, bad])
+        .small(0)
+        .with(BUILD_LIST, 1)
+        .with(STORE_NAME, a);
+    let code = method(code, a, extend, 1, |code| made(code, g));
+    let code = made(code.with(LOAD_NAME, a), g)
+        .binary(BinaryOp::InplaceAdd)
+        .with(STORE_NAME, a);
+    let code = show_all(code, print, a);
+    let code = made(code.with(LOAD_NAME, tuple), g)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, b);
+    let code = show_all(code, print, b);
+    let code = show(code, print, |code| {
+        made(code.small(2), g).binary(BinaryOp::In)
+    });
+    let code = made(code.with(LOAD_NAME, print), g)
+        .small(1)
+        .with(CALL_FUNCTION_VAR_KW, 1)
+        .op(POP_TOP);
+    let code = made(code, g)
+        .with(UNPACK_SEQUENCE, 2)
+        .with(STORE_NAME, x)
+        .with(STORE_NAME, y);
+    let code = show(code, print, |code| code.with(LOAD_NAME, x));
+    let code = show(code, print, |code| code.with(LOAD_NAME, y));
+    let code = method(code, a, extend, 1, |code| made(code, clearing));
+    let code = show_all(code, print, a);
+    let code = method(code, a, extend, 1, |code| made(code, bad));
+    let children = std::vec![
+        generator(g, Vec::new(), 4, two),
+        generator(clearing, Vec::new(), 4, empties),
+        generator(bad, Vec::new(), 4, failing),
+    ];
+    let image = image.build(module(0, children, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 4096,
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            assert_eq!(vm.error(), Some(Error::GeneratorStopIteration));
+            assert_eq!(output(vm), b"0 1 2 1 2\n1 2\nTrue\n1 2\n1\n2\n5\n");
+        });
+    }
+}
