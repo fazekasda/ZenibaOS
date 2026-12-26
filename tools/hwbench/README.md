@@ -36,6 +36,8 @@ Every module is a flat file in this directory. Tests are `test_<module>.py` next
 | `packages/probe/` | A foreground app that shows the minutely worker's latest result, installed on the badge for the bench |
 | `packages/ipcsrv/` | A worker serving "weather" over IPC, answering parked requests every 2 s, for the S01 bench |
 | `packages/ipcfg/` | A foreground keeping 4 "weather" requests outstanding and printing every ending, for the S01 bench |
+| `packages/scantest/` | Scans for Wi-Fi networks from `start()`, as an app or as a worker, for the [extra parts](../../docs/emulator-badge-comparison.md#extra-parts-for-the-badge-only) of the E21 session. Counts networks, shows no names |
+| `packages/loadtest/` | A worker that takes about 8 s to load and checks every byte, with an app that shows when to press HOME, for the same session |
 | `ctfbench.py` | The CTF hotspot run, its own command line ([docs/ctf-bench.md](../../docs/ctf-bench.md)) |
 | `ctfair.py` | Pure parsers for `iw` scans and radiotap captures, and the judgement of the radio profile and of the end of the access point |
 | `ctflaptop.py` | The laptop's Wi-Fi: scans, the monitor adapter, joining, and restoring the state from before the run |
