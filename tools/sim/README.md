@@ -160,12 +160,13 @@ it frames and takes button events over an inherited socket. A slow or stopped
 window never stops the badge: one unsent frame is kept and a newer one replaces
 it.
 
-`tufty2350-sim-window-v1-candidate` (`windowcheck.py`) runs the V1 candidate
+`tufty2350-sim-window-netnative` (`windowcheck.py`) runs the native image
 with `badgesim.py` under Xvfb and presses keys with `xdotool`: it opens the
 clock, goes home, holds C over a reset and compares what the window shows with
 the screens of the smoke check. It then closes the window and finds in the
 flash file what the badge saved last. It takes about half a minute on a desktop
-PC, most of it the first boot.
+PC, most of it the first boot. [Planted faults](#planted-faults) show that it
+can fail.
 
 ## The emulator itself
 
@@ -381,6 +382,48 @@ These are the same:
 
 The network is off in all of these runs, so nothing here compares the two
 network services.
+
+The [USB serial](#usb-serial), [window](#the-window) and [USB/IP](#usb-over-ip)
+checks found these (task E19b, 25 and 26 December 2026):
+
+| | V1 candidate | Native image |
+| --- | --- | --- |
+| USB product name, as in the path under `/dev/serial/by-id/` | `..._Tufty_2350__ZenibaOS_V1_candidate__...` | `..._Tufty_2350__ZenibaOS_netnative__...` |
+| A soft reset before the network has started | Works | Stops core 0, see below |
+
+These are the same: the reasons for the two broken `wifi.json` files, on the page
+and on the console, the 33 expected screens of the disk and host tests, what the
+badge makes on a formatted drive, and the times, to a few seconds. The first soft
+reset after a disk eject does not restart the native image.
+
+### Soft reset before the network has started
+
+A firmware fault of the native image, found by task E19b and open on 26 December
+2026. A soft reset that comes before the network service has started for the
+first time since power-on calls a null pointer. The emulator then ends with
+
+```text
+msg="core0 halted" reason="execution from unmapped bootrom address 0x00000000" pc=0x00000000
+sim: the emulator ended with code 3: a core halted
+```
+
+Two ways to see it, each seen twice:
+
+1. Hold C over a reset, so that recovery opens and the network is not started.
+   Then `mpremote connect <state>.usb exec 'print(1)'`.
+2. The same command right after the console's `launcher: 1 packages`, before
+   `Wi-Fi stays off`.
+
+The end of the Python VM (`zns_vm_end()`) always calls `zwn_reset()`, and that
+calls `zn_scansvc_reset()` in `firmware/net/scan_service.c`. It uses a port that
+only the start of the service sets. After a first start a soft reset works.
+
+`zn_scansvc_request()` uses the same port. By reading the source, a wearer
+reaches it with the buttons alone: C held at a reset, **Open the launcher**,
+Settings, Wi-Fi, **Join a network**. That was not run.
+
+No badge was tried. What a badge does is not known, because its boot ROM has
+other data at address 0.
 
 ## Recovery and the wearer's workflow
 
@@ -669,7 +712,7 @@ Limits:
   the port, the link leads to a new terminal within a second.
 - `usbcheck.py` refuses a port that is not the terminal the relay made.
 
-`tufty2350-sim-usb-v1-candidate` (`usbcheck.py`) runs the V1 candidate with
+`tufty2350-sim-usb-netnative` (`usbcheck.py`) runs the native image with
 `badgesim.py`, the program of `nix run .#sim`. It uses `mpremote exec` and `cp`,
 moves 256 KiB of random bytes in each direction, stops endless output with
 Ctrl-C, runs `hwbench` step H5.08, closes the port while the badge waits and
@@ -678,6 +721,37 @@ reader. It takes about 1 minute on a desktop PC. For the 1 MiB
 figures, run `usbcheck.py` by hand with the arguments of `usbcheck.nix`, plus
 `--sandbox "$(command -v bwrap)" --size 1048576 --cp-size 1048576
 --cp-target /system/usbcheck.bin`.
+
+### Planted faults
+
+The USB serial, window and [USB/IP](#usb-over-ip) checks can break one thing on
+purpose, to see the check fail. Such a run is the attribute `faults.NAME` of the
+check. No check and no CI job builds it. Each of these must end with an error:
+
+```bash
+nix build -L .#checks.x86_64-linux.tufty2350-sim-usb-netnative.faults.lost-input
+```
+
+| Check | Name | What is broken |
+| --- | --- | --- |
+| `tufty2350-sim-usb-netnative` | `lost-input` | The badge leaves out a byte that it got |
+| | `no-ctrl-c` | The badge does not stop for Ctrl-C |
+| | `no-selection` | The clock is not saved before `H5.08` |
+| `tufty2350-sim-window-netnative` | `wrong-key` | B in place of A |
+| | `c-not-held` | R without C |
+| | `other-marker` | The badge writes another marker |
+| `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes |
+| | `reset-after-pull` | The badge restarts after the cable pull |
+| | `private-file` | A file is written to the private volume |
+| | `no-format` | The drive is not formatted |
+| | `private-after-format` | A file is written to the private volume after the format |
+| | `cafe-without-accent` | `Cafe` in place of `Café` |
+| | `clock-lower-case` | `Clock` in place of `CLOCK` |
+| | `wifi-valid` | A good `wifi.json` in place of the first broken one |
+| | `wifi-byte` | A byte is added to `wifi.json` |
+
+The last six leave out the disk mode test, to save time. No other run leaves
+anything out.
 
 ## USB host socket
 
@@ -808,10 +882,11 @@ Limits:
 - Speed depends on the emulator. See the figures of the
   [USB host socket](#usb-host-socket).
 
-`tufty2350-sim-usbip-v1-candidate` (`usbipcheck.nix`, with the scripts
+`tufty2350-sim-usbip-netnative` (`usbipcheck.nix`, with the scripts
 `usbipcheck.py`, `diskcheck.py` and `hostcheck.py`) is a NixOS virtual machine test of the
-above: the serial port, the drive without a medium, disk mode, eject, and
-detach and attach again. It needs KVM. Its output is a text report. The check
+above, on the native image: the serial port, the drive without a medium, disk
+mode, eject, and detach and attach again. The first soft reset after the eject
+must not restart the badge ([why](../../docs/evidence/station-rc1-h01-report.md#spent-watchdog-fault)). It needs KVM. Its output is a text report. The check
 ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
 there is no report, and the log has the steps so far and the stacks of the
 stuck processes.
@@ -843,7 +918,7 @@ use it (task E12):
   the private partition must be as before the first copy.
 
 The buttons go over the [panel socket](#the-window): `panelbuttons.py` stands in
-for `window.py`. The expected screens are drawn by our own shell
+for `window.py`. The expected screens are drawn by the shell of the native image
 (`disk_screens.py`).
 
 What it does not cover:
@@ -885,7 +960,7 @@ the [hardware plan](../../docs/v1-hardware-validation.md) (task E13a,
   its prompt the badge prints the reason and not the key, and Linux finds
   every file unchanged.
 
-The screens are drawn by our own shell (`host_screens.py`). `host_walks.py`
+The screens are drawn by the shell of the native image (`host_screens.py`). `host_walks.py`
 holds the button presses for both sides.
 
 What it does not cover:
