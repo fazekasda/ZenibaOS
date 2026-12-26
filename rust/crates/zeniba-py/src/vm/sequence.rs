@@ -299,7 +299,8 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let iterator = frame.context().heap.values(iterators)?.get(at);
             ask(frame, iterator.ok_or(Fault::Corrupt)?)?
         }
-        (1, _) if frame.exhausted()? => Step::Exhausted(Value::NONE),
+        // With what the iterator returned.
+        (1, _) if frame.exhausted()? => Step::Exhausted(frame.top()?),
         (1, adapter::ENUMERATE) => {
             let item = frame.top()?;
             let count = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;

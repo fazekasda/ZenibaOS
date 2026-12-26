@@ -147,3 +147,12 @@ crates/zeniba-py/src/vm/compare.rs	https://github.com/micropython/micropython/bl
 crates/zeniba-py/src/vm/compare.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objtuple.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/display.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/obj.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/order.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modbuiltins.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/driver.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/driver.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/rules.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/mod.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/scope.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/emit.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/emitbc.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/emit.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.h	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/tables.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/emitcommon.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/compile/codegen/image.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/persistentcode.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

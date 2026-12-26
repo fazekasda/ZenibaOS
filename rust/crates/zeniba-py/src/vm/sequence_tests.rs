@@ -623,3 +623,296 @@ fn frames_take_the_items_of_a_generator() {
         });
     }
 }
+
+/// ```python
+/// a, *b = range(300); print(a); print(len(b))
+/// *c, d = range(300); print(len(c)); print(d)
+/// ```
+/// More items than the value stack holds.
+#[test]
+fn starred_unpacking_takes_more_items_than_the_stack_holds() {
+    let mut image = Image::new();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| image.name(name));
+    let [print, range, len] = ["print", "range", "len"].map(|name| image.name(name));
+    let many = |code: Asm| code.with(LOAD_NAME, range).int(300).with(CALL_FUNCTION, 1);
+    let code = many(Asm::default())
+        .with(UNPACK_EX, 1)
+        .with(STORE_NAME, a)
+        .with(STORE_NAME, b);
+    let code = show(code, print, |code| code.with(LOAD_NAME, a));
+    let code = show(code, print, |code| call(code, len, b));
+    let code = many(code)
+        .with(UNPACK_EX, 1 << 8)
+        .with(STORE_NAME, c)
+        .with(STORE_NAME, d);
+    let code = show(code, print, |code| call(code, len, c));
+    let code = show(code, print, |code| code.with(LOAD_NAME, d));
+    let image = image.build(Image::module(16, code.end()));
+    prints(16 * 1024, &image, "0\n299\n299\n299\n");
+}
+
+/// ```python
+/// def g():
+///     return 42
+///     yield
+///
+/// def stop(x):
+///     return next(g())
+///
+/// def h():
+///     print((yield from map(stop, (1,))))
+///
+/// for x in h():
+///     print(x)
+/// next(enumerate(g()))
+/// ```
+#[test]
+fn a_stop_iteration_keeps_its_value_through_the_iterators_of_built_ins() {
+    let mut image = Image::new();
+    let [g, stop, h, x] = ["g", "stop", "h", "x"].map(|name| image.name(name));
+    let [print, map, next, enumerate] =
+        ["print", "map", "next", "enumerate"].map(|name| image.name(name));
+    let returning = Asm::default().small(42).op(RETURN_VALUE);
+    let stopping = Asm::default()
+        .with(LOAD_GLOBAL, next)
+        .with(LOAD_GLOBAL, g)
+        .with(CALL_FUNCTION, 0)
+        .with(CALL_FUNCTION, 1)
+        .op(RETURN_VALUE);
+    let delegating = Asm::default()
+        .with(LOAD_GLOBAL, print)
+        .with(LOAD_GLOBAL, map)
+        .with(LOAD_GLOBAL, stop)
+        .small(1)
+        .with(BUILD_TUPLE, 1)
+        .with(CALL_FUNCTION, 2)
+        .op(GET_ITER)
+        .op(LOAD_CONST_NONE)
+        .op(YIELD_FROM)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .end();
+    let code = for_loop(
+        0,
+        define(&[g, stop, h]),
+        |code| code.with(LOAD_NAME, h).with(CALL_FUNCTION, 0),
+        x,
+        |code| show(code, print, |code| code.with(LOAD_NAME, x)),
+    );
+    let code = code
+        .with(LOAD_NAME, next)
+        .with(LOAD_NAME, enumerate)
+        .with(LOAD_NAME, g)
+        .with(CALL_FUNCTION, 0)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let children = std::vec![
+        generator(g, Vec::new(), 8, returning),
+        function(stop, x, stopping),
+        generator(h, Vec::new(), 8, delegating),
+    ];
+    let image = image.build(module(0, children, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            let answer = Value::int(42).unwrap();
+            assert_eq!(vm.error(), Some(Error::StopIteration(answer)));
+            assert_eq!(output(vm), b"42\n");
+        });
+    }
+}
+
+/// ```python
+/// print(range(10)[2:8:2]); print(range(10)[::-1])
+/// print(len(range(10, 0, -3))); print(range(10, 0, -3).start)
+/// print(range(10, 0, -3).step); print(*range(10, 0, -3)[1:])
+/// ```
+#[test]
+fn a_range_has_a_length_attributes_and_slices() {
+    let mut image = Image::new();
+    let [print, range, len] = ["print", "range", "len"].map(|name| image.name(name));
+    let [start, step] = ["start", "step"].map(|name| image.name(name));
+    let ten = |code: Asm| code.with(LOAD_NAME, range).small(10).with(CALL_FUNCTION, 1);
+    let down = |code: Asm| {
+        code.with(LOAD_NAME, range)
+            .small(10)
+            .small(0)
+            .small(-3)
+            .with(CALL_FUNCTION, 3)
+    };
+    let code = show(Asm::default(), print, |code| {
+        ten(code)
+            .small(2)
+            .small(8)
+            .small(2)
+            .with(BUILD_SLICE, 3)
+            .op(LOAD_SUBSCR)
+    });
+    let code = show(code, print, |code| {
+        ten(code)
+            .op(LOAD_CONST_NONE)
+            .op(LOAD_CONST_NONE)
+            .small(-1)
+            .with(BUILD_SLICE, 3)
+            .op(LOAD_SUBSCR)
+    });
+    let code = show(code, print, |code| {
+        down(code.with(LOAD_NAME, len)).with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| down(code).with(LOAD_ATTR, start));
+    let code = show(code, print, |code| down(code).with(LOAD_ATTR, step));
+    let code = down(code.with(LOAD_NAME, print))
+        .small(1)
+        .op(LOAD_CONST_NONE)
+        .with(BUILD_SLICE, 2)
+        .op(LOAD_SUBSCR)
+        .small(1)
+        .with(CALL_FUNCTION_VAR_KW, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(16, code.end()));
+    prints(
+        16 * 1024,
+        &image,
+        "range(2, 8, 2)\nrange(9, -1, -1)\n4\n10\n-3\n7 4 1\n",
+    );
+}
+
+/// ```python
+/// def pop(x):
+///     a.pop()
+///     return x
+///
+/// def bad(x):
+///     return {}[x]
+///
+/// a = [1, 2, 3]
+/// print(3 in map(pop, a)); print(*a)
+/// a = [1, 2, 3]
+/// for x in reversed(a):
+///     print(x); a.pop()
+/// 1 in map(bad, (1,))
+/// ```
+/// A `reversed` whose list has become shorter than its position raises
+/// `IndexError`, as in MicroPython:
+///
+/// ```python
+/// a = [1, 2]
+/// for x in reversed(a):
+///     a.clear()
+/// ```
+#[test]
+fn in_and_reversed_over_a_container_that_changes() {
+    let mut image = Image::new();
+    let [pop, bad, a, x] = ["pop", "bad", "a", "x"].map(|name| image.name(name));
+    let [print, map, reversed] = ["print", "map", "reversed"].map(|name| image.name(name));
+    let popping = Asm::default()
+        .with(LOAD_GLOBAL, a)
+        .with(LOAD_METHOD, pop)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP)
+        .load(0)
+        .op(RETURN_VALUE);
+    let missing = Asm::default()
+        .with(BUILD_MAP, 0)
+        .load(0)
+        .op(LOAD_SUBSCR)
+        .op(RETURN_VALUE);
+    let filled = |code: Asm| {
+        code.small(1)
+            .small(2)
+            .small(3)
+            .with(BUILD_LIST, 3)
+            .with(STORE_NAME, a)
+    };
+    let backwards = |code: Asm| {
+        code.with(LOAD_NAME, reversed)
+            .with(LOAD_NAME, a)
+            .with(CALL_FUNCTION, 1)
+    };
+    let code = filled(define(&[pop, bad]));
+    let code = show(code, print, |code| {
+        code.small(3)
+            .with(LOAD_NAME, map)
+            .with(LOAD_NAME, pop)
+            .with(LOAD_NAME, a)
+            .with(CALL_FUNCTION, 2)
+            .binary(BinaryOp::In)
+    });
+    let code = show_all(code, print, a);
+    let code = for_loop(0, filled(code), backwards, x, |code| {
+        let code = show(code, print, |code| code.with(LOAD_NAME, x));
+        method(code, a, pop, 0, |code| code)
+    });
+    let code = code
+        .small(1)
+        .with(LOAD_NAME, map)
+        .with(LOAD_NAME, bad)
+        .small(1)
+        .with(BUILD_TUPLE, 1)
+        .with(CALL_FUNCTION, 2)
+        .binary(BinaryOp::In)
+        .op(POP_TOP);
+    let children = std::vec![function(pop, x, popping), function(bad, x, missing)];
+    let image = image.build(module(0, children, code.end()));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::Key(Value::int(1).unwrap())));
+        assert_eq!(output(vm), b"False\n1\n3\n2\n1\n");
+    });
+
+    let mut image = Image::new();
+    let [a, x, reversed, clear] = ["a", "x", "reversed", "clear"].map(|name| image.name(name));
+    let code = Asm::default()
+        .small(1)
+        .small(2)
+        .with(BUILD_LIST, 2)
+        .with(STORE_NAME, a);
+    let code = for_loop(
+        0,
+        code,
+        |code| {
+            code.with(LOAD_NAME, reversed)
+                .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 1)
+        },
+        x,
+        |code| method(code, a, clear, 0, |code| code),
+    );
+    let image = image.build(Image::module(16, code.end()));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::IndexRange(names::LIST)));
+    });
+}
+
+/// `a = [0] * 16` and then this many times `a.pop()`. A list gives half of its
+/// room back when it is three quarters empty, and not when it is half empty.
+#[test]
+fn a_list_shrinks_when_three_quarters_are_empty() {
+    for (pops, room) in [(8, 16), (11, 16), (12, 8)] {
+        let mut image = Image::new();
+        let [a, pop] = ["a", "pop"].map(|name| image.name(name));
+        let mut code = Asm::default()
+            .small(0)
+            .with(BUILD_LIST, 1)
+            .int(16)
+            .binary(BinaryOp::Multiply)
+            .with(STORE_NAME, a);
+        for _ in 0..pops {
+            code = method(code, a, pop, 0, |code| code);
+        }
+        let image = image.build(Image::module(16, code.end()));
+        run(Room::default(), &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            let globals = vm.globals;
+            let a = vm.global(globals, "a").unwrap();
+            let block = crate::list::items(&vm.heap, a).unwrap();
+            assert_eq!(vm.heap.values(block).unwrap().len(), room, "{pops} pops");
+        });
+    }
+}

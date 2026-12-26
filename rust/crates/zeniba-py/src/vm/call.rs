@@ -580,7 +580,7 @@ impl Vm<'_> {
             let value = self.operand(from_top)?;
             if seq::items(&self.heap, value)?.is_none() {
                 return self
-                    .collect_into_list(value, from_top, self.stack.len())
+                    .collect_into_list(value, from_top, Value::INT_MAX as usize)
                     .map(Some);
             }
         }

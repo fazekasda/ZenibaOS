@@ -428,7 +428,7 @@ impl Vm<'_> {
     fn unpack_star(&mut self, left: usize, right: usize) -> Result<Flow, Fault> {
         let source = self.operand(0)?;
         let Some(len) = self.unpack_len(source)? else {
-            return self.collect_into_list(source, 0, self.stack.len());
+            return self.collect_into_list(source, 0, Value::INT_MAX as usize);
         };
         let Some(middle) = len.checked_sub(left + right) else {
             let len = u32::try_from(len).unwrap_or(u32::MAX);
