@@ -264,12 +264,13 @@ s = open(p).read()
 old = """        self.start_saved(sel["worker"], sel["foreground"])
         self.start_network()
         return True"""
-new = """        self.start_saved(sel["worker"], sel["foreground"])
-        self.start_network()
+# The extra start comes before the worker: shutdown() refuses beside one.
+new = """        self.start_network()
         if self.svc is not None:
             self.svc.shutdown()
             self.svc = None
-            self.start_network()
+        self.start_saved(sel["worker"], sel["foreground"])
+        self.start_network()
         return True"""
 if s.count(old) != 1:
     raise SystemExit("staged shell mutant pattern found %d times" % s.count(old))

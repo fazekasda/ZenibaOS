@@ -18,8 +18,9 @@
 #
 # With a mutant name as the mode, the first build is reused: the caller has
 # already changed a production source in <repository root>, make rebuilds
-# the port incrementally and test_shutdown_join.py runs again, with its exit
-# status returned to the caller (the mutant is expected to fail).
+# the port incrementally and test_shutdown_join.py runs again, or
+# test_service_host.py for a mutant whose name starts with "scan", with its
+# exit status returned to the caller (the mutant is expected to fail).
 set -euo pipefail
 
 root=$1
@@ -163,19 +164,25 @@ run_join() { # log file
     MICROPYPATH= timeout -k 5 120 "$exe" "$here/test_shutdown_join.py" > "$1" 2>&1
 }
 
+run_host() { # log file
+  ASAN_OPTIONS=detect_leaks=0:exitcode=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    MICROPYPATH= timeout -k 5 300 "$exe" "$here/test_service_host.py" "$work/fixtures" > "$1" 2>&1
+}
+
 if [ "$mode" != normal ]; then
   echo "ok   unix port rebuilt for mutant $mode"
   rc=0
-  run_join "$work/join-$mode.log" || rc=$?
+  case $mode in
+    scan*) run_host "$work/join-$mode.log" || rc=$? ;;
+    *) run_join "$work/join-$mode.log" || rc=$? ;;
+  esac
   cat "$work/join-$mode.log"
   exit "$rc"
 fi
 echo "ok   unix port built"
 
 rc=0
-ASAN_OPTIONS=detect_leaks=0:exitcode=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-  MICROPYPATH= timeout -k 5 300 "$exe" "$here/test_service_host.py" "$work/fixtures" \
-  > "$work/test-log" 2>&1 || rc=$?
+run_host "$work/test-log" || rc=$?
 cat "$work/test-log"
 if [ "$rc" -ne 0 ]; then
   echo "FAIL test run (exit $rc)"

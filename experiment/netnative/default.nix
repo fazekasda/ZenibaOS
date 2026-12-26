@@ -878,6 +878,17 @@ CMAKE
     mkdir -p "$out"
     cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
     chmod -R u+w "$out"
+    # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the fix for
+    # a scan or a soft reset while the network service does not run, so that it
+    # stays the image that was tested for 40C3. Here a saved app that scans in
+    # start() stops the badge at boot. After Sleep it can stop the badge as well,
+    # or leave every later scan busy (docs/network-native-reference.md). After
+    # 40C3, delete this block, the patch and its use in the run.sh of the
+    # ctf_radio and http_transport tests, and record the new digest of the CTF
+    # image.
+    patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$out" < ${./patches/scan-before-service.patch}
+    ! grep -q 'ready()' "$out/net/scan_service.c"
+    ! grep -q 'zn_scansvc_open\|ZENIBA_SLOT_WORKER' "$out/runtime/zeniba_net_service.c"
     cp ${./ctf/znet_http_lwip.c} "$out/runtime/znet_http_lwip.c"
     cp ${./ctf/znet_http_lwip.h} "$out/runtime/znet_http_lwip.h"
     for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
@@ -2751,8 +2762,8 @@ PYDUP
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # Needs no image and no unix port. 11 cases, 2 builds, the V1
-  # differential, the Arm compile and 12 mutants.
+  # Needs no image and no unix port. 13 cases, 2 builds, the V1
+  # differential, the Arm compile and 21 mutants.
   scanServiceTests =
     pkgs.runCommandCC "check-netnative-scan-service-tests"
       {
@@ -2780,14 +2791,14 @@ PYDUP
           "$TMPDIR/scan_service" > test-log 2>&1 || status=$?
         cat test-log
         [ "$status" -eq 0 ]
-        test "$(grep -c '^ok   ' test-log)" -eq 29
+        test "$(grep -c '^ok   ' test-log)" -eq 40
         grep -qx 'scan service host tests: ok' test-log
         grep -qx 'ok   build sanitized (status 0)' test-log
         grep -qx 'ok   build plain (status 0)' test-log
         test "$(grep -c '^note differential seed [0-9]: 250 scripts, 15000 events, 0 differences' test-log)" -eq 8
         grep -qx 'ok   build arm (cortex-m33, soft-float)' test-log
         grep -q '^ok   arm references: ' test-log
-        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+        test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 21
         grep -qx 'scan service harness: ok' test-log
         mkdir "$out"
         cp test-log "$out/"
@@ -3563,7 +3574,7 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
-      grep -qx 'service host workflow: ok (71 checks)' test-log
+      grep -qx 'service host workflow: ok (97 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
       grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
       test "$(grep -c 'hung at step' test-log)" -eq 1
@@ -3610,9 +3621,41 @@ PYDUP
       grep -qx 'FAIL the port lock is free after an interrupt in the power-up wait' mutant-oldhook.log
       ! grep -qE 'AddressSanitizer|runtime error:' mutant-oldhook.log
 
-      echo 'ok   mutants nocover and oldhook caught'
+      # Mutants 3 to 5: a stop leaves the scan service open, a start opens it
+      # before it has begun, and shutdown() does not look at the worker slot.
+      # Mutant 6: shutdown() takes a slot from before a soft reset for a worker.
+      for mutant in scanopen scanearly scanworker scanstale; do
+        cp "$work/zeniba_net_service.c.orig" "$service"
+        if [ "$mutant" = scanopen ]; then
+          substituteInPlace "$service" --replace-fail '    zn_scansvc_close();' '    (void)0;'
+          expect='FAIL Scanner refuses as busy after a stop'
+        elif [ "$mutant" = scanworker ]; then
+          substituteInPlace "$service" \
+            --replace-fail '    if (zeniba_sv_occupant(ZENIBA_SLOT_WORKER) != 0 && zr_worker_ready()) {' '    if (false) {'
+          expect='FAIL Service.shutdown raises EBUSY while the worker slot is occupied'
+        elif [ "$mutant" = scanstale ]; then
+          substituteInPlace "$service" \
+            --replace-fail '(ZENIBA_SLOT_WORKER) != 0 && zr_worker_ready()) {' '(ZENIBA_SLOT_WORKER) != 0) {'
+          expect='FAIL a slot left over from before a soft reset does not refuse shutdown'
+        else
+          substituteInPlace "$service" \
+            --replace-fail '    if (!start_service()) {' '    zn_scansvc_open();
+          if (!start_service()) {'
+          expect='FAIL Scanner refuses as busy while the service starts'
+        fi
+        status=0
+        JOBS=$NIX_BUILD_CORES bash "$repo/experiment/netnative/test/native/service_host/run.sh" \
+          "$repo" ${reference.sources.micropython} ${lwipSrc} ${cyw43Src} \
+          ${pinned.mbedtls} "$work" $mutant > mutant-$mutant.log 2>&1 || status=$?
+        cat mutant-$mutant.log
+        [ "$status" -ne 0 ]
+        grep -qx "ok   unix port rebuilt for mutant $mutant" mutant-$mutant.log
+        test "$(grep -m1 '^FAIL ' mutant-$mutant.log)" = "$expect"
+      done
+
+      echo 'ok   mutants nocover, oldhook, scanopen, scanearly, scanworker and scanstale caught'
       mkdir "$out"
-      cp test-log mutant-nocover.log mutant-oldhook.log "$out/"
+      cp test-log mutant-*.log "$out/"
     '';
   };
 
@@ -3752,6 +3795,7 @@ PYDUP
         ./patches/ctf12-network-cyw43.patch
         ./patches/n50-ap-dhcp-server.patch
         ./patches/lwip-dns-flush.patch
+        ./patches/scan-before-service.patch
         ./test/native/ctf_radio
         ./test/native/http_transport
         ./test/native/service_host
@@ -3802,6 +3846,7 @@ PYDUP
         ./ctf
         ./patches/ctf11-service-http.patch
         ./patches/lwip-dns-flush.patch
+        ./patches/scan-before-service.patch
         ./test/native/http_transport
         ./test/native/service_host
         ./test/native/service_workflow/usermod

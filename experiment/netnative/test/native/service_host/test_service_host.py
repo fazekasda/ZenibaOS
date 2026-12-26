@@ -20,6 +20,7 @@ import _zpvtest as zp
 FIXTURES = sys.argv[1]
 ROOT = "/system"
 SSID = "lab-net"
+EBUSY = 16
 KEY = "synthetic-key-1"
 WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
 
@@ -80,6 +81,22 @@ import zeniba_wifi as w  # noqa: E402
 
 # The production service binds its tables for the VM on boot.
 n.vm_start()
+
+# Before the first start of the service: a scan is refused as busy, the radio
+# stays alone, and a soft reset is safe. `early` scans again further down.
+import zeniba_wifiscan as ws  # noqa: E402
+
+for when in ("after a hardware reset", "after a soft reset"):
+    early = ws.Scanner()
+    check(early.start() is False and early.state == "failed" and early.reason == "busy"
+          and early.errno is None and early.poll() == "failed" and early.results() == [],
+          "Scanner refuses as busy before the service starts, " + when)
+    early.cancel()
+    check(n.driver()[0] == 0, "the refused scan leaves the radio alone, " + when)
+    n.vm_end()
+    n.vm_start()
+early = ws.Scanner()
+check(early.start() is False, "a boot app scans too early")
 zn.attach_volume(fs)
 check(zp.attached() is True, "attach_volume attached the production profile volume")
 check(n.trust_load() == (0, len(CA)), "production trust reader loads /system/ca.der")
@@ -225,10 +242,9 @@ check(rt[4] == 0, "no dropped wire frame")
 # Station scan through the production scan adapter (scan_read). The station
 # is connected with its DHCP address, so the link status is TCP/IP UP, not
 # the join-only status the driver keeps reporting. A scan is accepted here;
-# the old wiring refused it as joining.
-import zeniba_wifiscan as ws  # noqa: E402
-
-scanner = ws.Scanner()
+# the old wiring refused it as joining. It is the Scanner that was refused
+# before the service started.
+scanner = early
 check(scanner.start() is True, "Scanner.start is accepted with the station up on DHCP")
 check(scanner.poll() == "scanning", "the accepted scan is running in the station adapter")
 scanner.cancel()
@@ -261,6 +277,30 @@ svc.poll()
 restored = ws.Scanner()
 check(restored.start() is True, "Scanner.start is accepted again once the lease is bound")
 restored.cancel()
+# This one still runs when the service stops.
+n.advance(35000)
+svc.poll()
+running = ws.Scanner()
+check(running.start() is True and running.poll() == "scanning", "a scan runs beside a worker")
+
+# shutdown() refuses while the worker slot is occupied, and changes nothing.
+n.instance(1, 31)
+n.instance(-1, 0)
+try:
+    svc.shutdown()
+    refused = None
+except OSError as e:
+    refused = e.errno
+check(refused == EBUSY, "Service.shutdown raises EBUSY while the worker slot is occupied")
+check(n.running() is True and n.stats()[2] == 0 and svc.link == LINK_UP and not n.wdt()[0],
+      "the refused shutdown leaves the service, the link and the watchdog alone")
+n.scan_done("net-b")
+svc.poll()
+check(running.poll() == "done" and [r.ssid for r in running.results()] == [b"net-b"],
+      "the scan completes after the refused shutdown")
+n.instance(1, 0)
+n.instance(-1, 0)
+check(running.start() is True and running.poll() == "scanning", "a scan runs when the service stops")
 
 # Clean shutdown through the production service.
 svc.shutdown()
@@ -277,6 +317,78 @@ check(rt[0] > 0, "Mbed TLS entropy poll count retained after shutdown")
 check(rt[1] == 0, "no live Mbed TLS allocation after shutdown")
 check(rt[2] == 0 and rt[5] == 0, "no live TCP or transfer after shutdown")
 check(rt[3] == 0, "no lock violation after shutdown")
+
+# Sleep and wake: the shell starts the saved worker before the network, so its
+# start() asks for a scan while the service is stopped, and again while it
+# starts. Both are refused, the radio stays alone, and a retry completes.
+check(running.poll() == "failed" and running.reason == "cancelled", "the stop ended the running scan")
+# The scan that the stop ended drains first, as after any cancel. Until then a
+# scan is busy anyway, and the refusals below would show nothing.
+n.advance(35000)
+radio = n.scan_radio()
+
+
+def refused_while_stopped(when):
+    s = ws.Scanner()
+    check(s.start() is False and s.reason == "busy", "Scanner refuses as busy " + when)
+    s.cancel()
+    check(n.scan_radio() == radio, "the refused scan leaves the radio alone " + when)
+
+
+class Starting:
+    """The network module while the service starts: its WLAN() is the first
+    thing the start calls."""
+
+    fail = False
+
+    def WLAN(self, itf):
+        refused_while_stopped("while the service starts")
+        if self.fail:
+            raise OSError(5)
+        return real_network.WLAN(itf)
+
+
+import network as real_network  # noqa: E402
+
+refused_while_stopped("after a stop")
+sys.modules["network"] = starting = Starting()
+starting.fail = True
+try:
+    zn.start(object())
+    check(False, "a failed driver start reaches the caller")
+except OSError as e:
+    check(e.errno == 5 and n.running() is False, "a failed driver start reaches the caller")
+refused_while_stopped("after a start that failed")
+starting.fail = False
+svc = zn.start(object())
+sys.modules["network"] = real_network
+awake = ws.Scanner()
+check(awake.start() is True and awake.poll() == "scanning", "a retry after the restart is accepted")
+n.scan_done("net-a")
+svc.poll()
+check(awake.poll() == "done" and [r.ssid for r in awake.results()] == [b"net-a"],
+      "the retry completes with its network")
+awake.cancel()
+
+# A soft reset with a worker running: core 1 is retired without a Stop, so the
+# slot keeps its old occupant until the runtime's next init().
+n.instance(1, 32)
+n.instance(-1, 0)
+n.worker_ready(False)
+n.vm_end()
+radio = n.scan_radio()
+refused_while_stopped("after a soft reset")
+n.vm_start()
+svc = zn.start(object())
+check(n.running() is True, "the service starts after the soft reset")
+try:
+    svc.shutdown()
+except OSError:
+    pass
+check(n.running() is False, "a slot left over from before a soft reset does not refuse shutdown")
+n.instance(1, 0)
+n.instance(-1, 0)
+n.worker_ready(True)
 
 zn.detach_volume()
 check(zp.attached() is False, "detach_volume released the profile volume")

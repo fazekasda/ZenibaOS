@@ -1,0 +1,169 @@
+ZenibaOS: a scan or a soft reset while the network service does not run.
+
+This change is in firmware/net and firmware/runtime. The CTF image takes it back
+out with patch -R until 40C3 is over (ctfRuntime in default.nix). No other image
+uses this file.
+
+--- a/net/scan_service.c
++++ b/net/scan_service.c
+@@ -3,20 +3,41 @@
+ // Scan binding (N26). See scan_service.h.
+ #include "scan_service.h"
+
++#include <stdbool.h>
+ #include <string.h>
+
+ #include "scan.h"
+
+ static const zn_scan_rules_t *R;
+ static const zn_scan_station_port_t *P;
++// Diagnostics. Both cores add to them without a lock, so a count can be lost,
++// and a request refused during zn_scansvc_init() can carry an old count into the
++// new service. Nothing in the firmware reads them, only the host tests.
+ static zn_scansvc_stats_t stats;
++// Whether the network service runs. Core 0 writes it, core 1 reads it. Set
++// with release after everything above it, so a reader that sees it (acquire)
++// sees R, P and what they point to as well.
++static bool available;
+
+ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port) {
++    zn_scansvc_close();
+     R = rules;
+     P = port;
+     memset(&stats, 0, sizeof stats);
+ }
+
++void zn_scansvc_open(void) {
++    __atomic_store_n(&available, true, __ATOMIC_RELEASE);
++}
++
++void zn_scansvc_close(void) {
++    __atomic_store_n(&available, false, __ATOMIC_RELEASE);
++}
++
++static bool ready(void) {
++    return __atomic_load_n(&available, __ATOMIC_ACQUIRE);
++}
++
+ static zn_scan_station_t station(void) {
+     zn_scan_station_t st;
+     memset(&st, 0, sizeof st);
+@@ -51,6 +72,10 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
+         stats.refused++;
+         return ZN_SCANSVC_UNSUPPORTED;
+     }
++    if (!ready()) {
++        stats.refused++;
++        return ZN_SCANSVC_BUSY;
++    }
+     zn_scan_station_t st = station();
+     uint32_t r = 0;
+     int32_t rc = R->request(R->ctx, 0, &st, zn_scan_active(now_ms), &r);
+@@ -91,6 +116,9 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
+ }
+
+ void zn_scansvc_step(uint32_t now_ms) {
++    if (!ready()) {
++        return;
++    }
+     uint32_t t = R->running(R->ctx);
+     if (t == 0) {
+         return;
+@@ -110,10 +138,16 @@ void zn_scansvc_step(uint32_t now_ms) {
+ int32_t zn_scansvc_state(uint32_t reader, uint32_t *table, int32_t *err) {
+     *table = 0;
+     *err = 0;
++    if (!ready()) {
++        return ZN_SCANSVC_STALE;
++    }
+     return R->state(R->ctx, reader, table, err);
+ }
+
+ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
++    if (!ready()) {
++        return;
++    }
+     zn_scan_station_t st = station();
+     zn_scan_effects_t fx;
+     memset(&fx, 0, sizeof fx);
+@@ -122,6 +156,11 @@ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
+ }
+
+ void zn_scansvc_reset(uint32_t now_ms) {
++    // Not ready(): a stop closes the service first, and this still has to end
++    // its scan. Before the first init there is nothing to end.
++    if (P == NULL) {
++        return;
++    }
+     zn_scan_station_t st = station();
+     zn_scan_effects_t fx;
+     memset(&fx, 0, sizeof fx);
+--- a/net/scan_service.h
++++ b/net/scan_service.h
+@@ -34,7 +34,8 @@
+ #include <stdint.h>
+
+ // Reasons. Refusals of a request, and why a reader ended without rows.
+-#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs or the table drains
++#define ZN_SCANSVC_BUSY        1  // a conflicting scan runs, the table drains or
++                                  // the service is closed, see zn_scansvc_open()
+ #define ZN_SCANSVC_JOINING     2  // the station is joining
+ #define ZN_SCANSVC_AP          3  // the access point is up
+ #define ZN_SCANSVC_FULL        4  // every reader slot is taken
+@@ -106,7 +107,21 @@ typedef struct {
+     uint32_t ends, notifies, cancels, resets;
+ } zn_scansvc_stats_t;
+
++// Binds the rules and the station and leaves the service closed.
+ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port);
++// The service is closed from a hardware reset until the network service has
++// started, and again from the beginning of its stop until the next start. An
++// app can call at any of these times. While closed a request is refused as BUSY,
++// a state is STALE, and step and cancel do nothing. zn_scansvc_reset() works
++// while closed: the stop closes first and then ends the running scan with it.
++// Before the first init it does nothing.
++//
++// Closing does not wait for a call that is already inside on core 1. No stop
++// can meet one: a soft reset retires core 1 first (zeniba_soft_reset_begin()),
++// and Service.shutdown() refuses while a worker holds its slot. On wake the
++// saved worker starts before the network does; it finds the service closed.
++void zn_scansvc_open(void);
++void zn_scansvc_close(void);
+ // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or
+ // UNSUPPORTED. A start that fails after acceptance still returns 0; the
+ // reader's state then gives -RADIO or -BUSY, and *err stays 0. A failed
+--- a/runtime/zeniba_net_service.c
++++ b/runtime/zeniba_net_service.c
+@@ -1064,6 +1064,8 @@ enum {
+ // Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
+ // recorded, so a hang reboots the badge and names the step it stopped in.
+ static void stop_service(void) {
++    // No new scan from here on, also when an earlier call raised.
++    zn_scansvc_close();
+     if (!S.running) {
+         return;
+     }
+@@ -1264,6 +1266,14 @@ static MP_DEFINE_CONST_FUN_OBJ_1(sv_poll_obj, sv_poll);
+ static mp_obj_t sv_shutdown(mp_obj_t self) {
+     (void)self;
+     require_system();
++    // A worker on core 1 may be inside a call into the service. It leaves its
++    // slot only when core 0 has taken its answer to the Stop, which core 1 sends
++    // after its last callback, and only core 0 fills the slot again. After a
++    // soft reset the slot keeps its old occupant until the next init(). The
++    // worker loop is gone then, and without it no callback runs on core 1.
++    if (zeniba_sv_occupant(ZENIBA_SLOT_WORKER) != 0 && zr_worker_ready()) {
++        mp_raise_OSError(MP_EBUSY);
++    }
+     znc_arm(ZNC_CALLER_SHUTDOWN);
+     nlr_buf_t nlr;
+     if (nlr_push(&nlr) != 0) {
+@@ -1348,6 +1358,8 @@ static mp_obj_t zns_start(mp_obj_t z) {
+     if (!start_service()) {
+         mp_raise_OSError(MP_EIO);
+     }
++    // Last: a worker on core 1 may already be asking for a scan.
++    zn_scansvc_open();
+     return MP_OBJ_FROM_PTR(&service_obj);
+ }
+ static MP_DEFINE_CONST_FUN_OBJ_1(zns_start_obj, zns_start);

@@ -51,5 +51,6 @@ void glue_init(void) {
     drv_reset();
     zr_scan_reinit();
     zn_scansvc_init(&rules, &port);
+    zn_scansvc_open();
     glue_ups = glue_downs = 0;
 }

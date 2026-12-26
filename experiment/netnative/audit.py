@@ -1377,11 +1377,14 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # SRAM is mostly the larger pool of receive buffers of K06.
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
+# The refusal of a scan while the network service does not run, and of a
+# shutdown beside a worker: firmware use +136
+# bytes, static SRAM +4 bytes, GC heap -4 bytes.
 FULL_PINS = {
-    "firmware_use": 1866416,
-    "free": 230736,
-    "static_sram": 440704,
-    "gc_heap": 56956,
+    "firmware_use": 1866552,
+    "free": 230600,
+    "static_sram": 440708,
+    "gc_heap": 56952,
     "ws_static": 35370,
     "http_static": 45409,
     "discovery_static": 46324,
