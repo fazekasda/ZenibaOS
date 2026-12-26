@@ -17,7 +17,7 @@ use crate::compile::Rule;
 use crate::compile::lexer::TokenKind;
 use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
-use crate::int::{self, Failure, Output, Start};
+use crate::int::{self, Budget, Failure, Output, Start};
 use crate::string::str_bytes;
 use crate::{Class, Constant, Fault, Value, dict, float};
 
@@ -476,7 +476,7 @@ fn finish(heap: &mut Heap<'_>, start: Result<Start, Failure>) -> Result<Option<V
     let output = match start {
         Ok(Start::Done(output)) => output,
         Ok(Start::Job(mut job)) => loop {
-            let mut budget = 1 << 16;
+            let mut budget = Budget::new(1 << 16);
             if let Some(output) = job.step(heap, &mut budget)? {
                 break output;
             }
