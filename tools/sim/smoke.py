@@ -61,9 +61,6 @@ ALL_RUNS = ("first", "reset", "second", "recovery")
 BOOTS = {"reset": 2}
 # The CTF image parses in PSRAM, so it waits longer.
 LIMITS = {"boot": "20s", "pair-boot": "20s"}
-# From the name card in pair-boot. The worker needs 2 s more at a PSRAM delay of
-# 20, the one that CI uses, and 5 s at 40.
-WORKER_LOADS = "6s"
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
@@ -288,13 +285,10 @@ def build_script(run, screens, keep, fault=None):
         # No console line says that a worker has loaded. The Processes page
         # does: it must show "running"; if it still shows "starting", the run
         # waits, and the page follows by itself.
-        # Not before the worker has loaded. HOME makes the shell read the
-        # packages on core 0 without the lock that the loader's reads on core 1
-        # take, and then the worker can fail to start. This wait steps around
-        # that fault, it does not test it: README.md, "HOME while a worker
-        # loads". It is a fixed time, since nothing shows the end of the loading
-        # until Processes is open.
-        s.add("wait", WORKER_LOADS)
+        # HOME comes while the worker still loads, so the shell reads the
+        # packages on core 0 and the loader reads on core 1: README.md, "HOME
+        # while a worker loads". At this PSRAM delay it passed without the file
+        # system lock as well.
         s.button("home")  # holds Citizen, so Ctrl-C cannot land in it
         s.screen("pair-launcher")
         s.button("down")

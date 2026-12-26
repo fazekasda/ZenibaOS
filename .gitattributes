@@ -4,3 +4,4 @@ experiment/netnative/patches/cyw43-event-hook.patch -whitespace
 experiment/netnative/patches/runtime-shutdown-cover.patch -whitespace
 experiment/netnative/patches/ctf11-runtime-http.patch -whitespace
 experiment/netnative/patches/ctf11-service-http.patch -whitespace
+experiment/netnative/patches/fs-shared-path.patch -whitespace

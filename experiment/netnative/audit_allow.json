@@ -208,6 +208,24 @@
     },
     {
       "attr": "postUnpack",
+      "reason": "File access of two cores: relative paths on littlefs, the current volume and the mount table, by the reviewed fs-shared-path.patch",
+      "lines": [
+        {
+          "line": "# What two cores share above the filesystem lock: relative paths on",
+          "count": 1
+        },
+        {
+          "line": "# littlefs, the current volume and the mount table (docs/file-access.md).",
+          "count": 1
+        },
+        {
+          "line": "patch -s -p1 --fuzz=0 -d micropython < /nix/store/HASH-fs-shared-path.patch",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "attr": "postUnpack",
       "reason": "K06: install the native lwIP receive pool, out-of-order bound and TCP PCB lifetime extension",
       "lines": [
         {
@@ -584,6 +602,13 @@
       "sha256": "098720ca85109fa6a1ef422e46b36b96a5fb1775b0d0b368d19f22fa74aab9ba",
       "repo_file": "experiment/netnative/patches/k03-port-stack.patch",
       "reason": "K03: MicroPython rp2 stack size, Python's limit and FAT format buffers; byte-identical copy of experiment/netnative/patches/k03-port-stack.patch"
+    },
+    {
+      "kind": "source",
+      "name": "fs-shared-path.patch",
+      "sha256": "65097b330176c65620d48dd784f715b7645a332aeea23826ec496799b6713b61",
+      "repo_file": "experiment/netnative/patches/fs-shared-path.patch",
+      "reason": "File access of two cores: MicroPython's littlefs paths, current volume and mount table; byte-identical copy of experiment/netnative/patches/fs-shared-path.patch"
     },
     {
       "kind": "source",

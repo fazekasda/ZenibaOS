@@ -117,9 +117,17 @@ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t 
 // Before the first init it does nothing.
 //
 // Closing does not wait for a call that is already inside on core 1. No stop
-// can meet one: a soft reset retires core 1 first (zeniba_soft_reset_begin()),
-// and Service.shutdown() refuses while a worker holds its slot. On wake the
-// saved worker starts before the network does; it finds the service closed.
+// can meet a call of a worker: a soft reset retires core 1 first
+// (zeniba_soft_reset_begin()), and Service.shutdown() refuses while a worker
+// holds its slot. On wake the saved worker starts before the network does; it
+// finds the service closed.
+//
+// Known limit, accepted on 26 December 2026: a plain _thread that a developer
+// starts on core 1 without the worker loop holds no worker slot, so
+// Service.shutdown() does not refuse. If that thread is inside a scan call
+// while the service stops and starts again, it can read the cleared station (a
+// null pointer) or leave a scan that nobody polls. While the launcher's worker
+// loop runs, _thread refuses a second thread on core 1 ("core1 in use").
 void zn_scansvc_open(void);
 void zn_scansvc_close(void);
 // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or

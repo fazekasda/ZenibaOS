@@ -58,6 +58,7 @@ Each V1 task has its own image. S03 builds on S02; S04, S05 and S06 each build o
 - [Paced HTTPS transfer fixture](docs/paced-transfer-fixture.md)
 - [Retail lifecycle gate](docs/lifecycle-gate.md)
 - [Flash layout and flash service](docs/storage.md)
+- [File access from two cores](docs/file-access.md)
 - [Public volume and private defaults](docs/volumes.md)
 - [App packages and assets](docs/packages.md)
 - [Exclusive USB disk mode](docs/usb-disk.md)
