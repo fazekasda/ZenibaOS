@@ -424,6 +424,7 @@ These are on purpose and stay.
 - UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
 - `strip` works on characters of a `str`, and `replace` of an empty `str` puts the new text between characters. MicroPython works on bytes in both, which can cut a character apart.
 - `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.
+- `bytes()` with more than three arguments raises with the text for a wrong number of them, which differs from MicroPython's.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 

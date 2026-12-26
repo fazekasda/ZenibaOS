@@ -167,8 +167,8 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<(), Fault> {
     let number = ops::as_number(item).as_int();
     let byte = match number {
         Some(n) => u8::try_from(n).ok(),
-        // A large integer is beyond the range too, if it is a word at all.
-        None if int::is_int(cx.heap, item)? => word(cx, item).ok().and(None),
+        // One that is no machine word is an overflow, as for `mp_obj_get_int`.
+        None if int::is_int(cx.heap, item)? => u8::try_from(word(cx, item)?).ok(),
         None => {
             let name = ops::type_name(cx, item)?;
             return Err(cx.raise(Error::CannotConvertInt(name)));

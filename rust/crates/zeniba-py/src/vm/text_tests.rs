@@ -676,4 +676,10 @@ fn splitlines_takes_keepends_by_name() {
         .op(POP_TOP);
     let image = image.build(Image::module(8, code.end()));
     prints(32 * 1024, &image, "2\n");
+#[test]
+fn an_item_of_bytes_beyond_a_word_overflows() {
+    let large = op(BinaryOp::Lshift, I(1), I(40));
+    fails(call("bytes", &[E::List([large].to_vec())]), |e| {
+        e == Error::IntOverflow
+    });
 }
