@@ -93,7 +93,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 
 ## One lock
 
-- `Ipc` holds requests, topics, streams, buffers, the pool, operations, timers and events. The board puts it behind one lock.
+- `Ipc` holds requests, topics, streams, buffers, the pool, operations, timers and events. The board puts it behind one lock. It takes 13,984 bytes of SRAM on the badge, of which buffers are 4,112 and topics 2,888, and 8 KB of request bytes, 16 KB of topic values and the pool in lent memory.
 - The longest copy under the lock is 512 bytes from or to lent memory. A read or write of a buffer also walks up to 255 page links, which lie in SRAM. `close_all` copies nothing from lent memory: it frees up to 32 streams and 64 buffers in a constant time each, and looks through the handle table once for each handle that it drops, some thousand steps.
 - A copy of 512 bytes between PSRAM and SRAM is 1024 clocks of data on four lines, about 14 microseconds at 75 MHz, plus the cache misses. So the other core waits some tens of microseconds at most, which is small against a frame of 16 ms. These are estimates, not measurements. If a badge shows more, the pool is the part to give its own lock.
 
