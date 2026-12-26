@@ -10,6 +10,7 @@ pub mod config;
 pub mod core1;
 pub mod fault;
 pub mod flash;
+pub mod i2c;
 mod irq;
 pub mod log;
 mod mpu;
