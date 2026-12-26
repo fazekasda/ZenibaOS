@@ -1454,15 +1454,19 @@ dependencies = [
 name = "zeniba-image"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "cortex-m",
  "cortex-m-rt",
  "embassy-executor",
  "embassy-futures",
  "embassy-rp",
+ "embassy-sync",
  "embassy-time",
  "static_cell",
  "zeniba-board",
+ "zeniba-core",
  "zeniba-store",
+ "zeniba-ui",
 ]
 
 [[package]]

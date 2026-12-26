@@ -7,7 +7,7 @@
 use zeniba_core::input::{Action, AppButton, Button, ButtonEvent, Focus, Micros, Routed, Router};
 use zeniba_core::{Error, ProcessId};
 use zeniba_draw::canvas::Canvas;
-use zeniba_draw::picture::{Picture, WIDTH};
+use zeniba_draw::picture::{HEIGHT, Picture, Row, WIDTH};
 
 use crate::frame::{Frame, STRIP, STRIPS, Strip};
 use crate::notices::{Notice, Notices, Source};
@@ -56,6 +56,11 @@ pub enum Input {
     /// HOME, where no page took it.
     Home(Action),
 }
+
+/// A row of the panel that cannot be told without reading the panel: the app
+/// draws, or has ended, or a send is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unavailable;
 
 /// What the caller has to do next.
 #[must_use]
@@ -313,6 +318,52 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             }
         }
         None
+    }
+
+    /// Row `y` of what the panel shows, made again from the frame, the notice or
+    /// the page. The panel is not read. The rows of an app are there while its
+    /// frame is lent and sent, and the top rows also from the saved ones. A
+    /// caller that needs every row has to ask while the process waits: all rows
+    /// between two orders, or they may not fit together.
+    pub fn screen_row(&self, y: usize, out: &mut Row) -> Result<(), Unavailable> {
+        if y >= HEIGHT {
+            return Err(Unavailable);
+        }
+        if y < STRIP && self.top.is_some() {
+            let current = self
+                .notices
+                .current()
+                .filter(|c| self.top == Some(c.serial));
+            let notice = &current.ok_or(Unavailable)?.notice;
+            out.fill(0);
+            notice.paint(&mut Canvas::at(core::slice::from_mut(out), 0, y as i32));
+            return Ok(());
+        }
+        match self.panel {
+            Panel::Nothing => Err(Unavailable),
+            Panel::System { surface, strips } => {
+                if y >= usize::from(strips) * STRIP {
+                    return Err(Unavailable);
+                }
+                out.fill(0);
+                if let Surface::Page(serial) = surface {
+                    let held = self.pages.iter().flatten().find(|held| held.1 == serial);
+                    let (page, _) = held.ok_or(Unavailable)?;
+                    page.paint(&mut Canvas::at(core::slice::from_mut(out), 0, y as i32));
+                }
+                Ok(())
+            }
+            Panel::App => {
+                let frame = self.fg.as_ref().filter(|fg| fg.sent);
+                if let Some(frame) = frame.and_then(|fg| fg.frame.as_ref()) {
+                    frame.copy_row(y, out);
+                    return Ok(());
+                }
+                let saved = self.saved.as_deref().and_then(|saved| saved.get(y));
+                *out = *saved.ok_or(Unavailable)?;
+                Ok(())
+            }
+        }
     }
 
     /// When [`Compositor::next`] has something to do without another event.

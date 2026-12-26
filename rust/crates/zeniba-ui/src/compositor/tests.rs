@@ -313,6 +313,52 @@ fn pages_by_rank_and_the_end_of_a_process() {
     assert!(ui.next(AT).is_none());
 }
 
+/// Every row of the screen that the compositor can tell is the panel's.
+fn told(ui: &Ui<'_>, screen: &Screen) -> usize {
+    let mut row = [0; WIDTH];
+    let mut rows = 0;
+    for y in 0..HEIGHT {
+        if ui.screen_row(y, &mut row).is_ok() {
+            assert_eq!(row, screen.0[y], "row {y}");
+            rows += 1;
+        }
+    }
+    assert_eq!(ui.screen_row(HEIGHT, &mut row), Err(Unavailable));
+    rows
+}
+
+#[test]
+fn the_screen_is_told_without_the_panel() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut saved = Box::new([[0; WIDTH]; STRIP]);
+    let mut low = Box::new([[0; LOW_WIDTH]; LOW_HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, Some(&mut saved));
+    assert_eq!(told(&ui, &screen), 0);
+    let id = id();
+    ui.start(id).unwrap();
+    paint_low(&mut low, 1);
+    ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
+    assert!(ui.lend(id, Frame::Low(&mut low)).is_ok());
+    send(&mut ui, &mut screen, AT);
+    assert_eq!(told(&ui, &screen), HEIGHT);
+    resume(&mut ui, AT);
+    // The app draws: only the notice can be told.
+    assert_eq!(told(&ui, &screen), STRIP);
+    let end = Micros(AT.0 + SHOW_US);
+    send(&mut ui, &mut screen, end);
+    assert_eq!(told(&ui, &screen), STRIP);
+    assert!(ui.show_page(page(Rank::Fault)).is_ok());
+    assert!(matches!(ui.next(end), Some(Order::Pause(_))));
+    ui.end(id);
+    send(&mut ui, &mut screen, end);
+    assert_eq!(told(&ui, &screen), STRIP);
+    for _ in 1..STRIPS {
+        send(&mut ui, &mut screen, end);
+    }
+    assert_eq!(told(&ui, &screen), HEIGHT);
+}
+
 #[test]
 fn stop_keeps_the_page_until_the_end() {
     let mut strip = Box::new([[0; WIDTH]; STRIP]);
@@ -597,6 +643,10 @@ impl<'m> World<'m> {
                 let notice = job.ui.notices.current().map(|current| current.notice.0);
                 match job.what {
                     What::Frame { notice: over } => {
+                        assert!(
+                            job.ui.pages.iter().all(Option::is_none),
+                            "a frame over a page"
+                        );
                         assert_eq!(over.is_some(), notice.is_some());
                         self.strips = [Part::App(self.lent); STRIPS as usize];
                         if let Some(colour) = notice {

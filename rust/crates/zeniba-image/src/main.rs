@@ -1,17 +1,20 @@
 //! The badge image. It protects memory, sets the clock, finds the PSRAM, starts the serial log
 //! and core 1, draws a test picture, logs the time of the clock chip and the power
-//! and then the button events.
+//! and then hands the panel and the buttons to the display. After a fault it
+//! shows the page of the fault and no test picture.
 
 #![no_std]
 #![no_main]
+
+mod display;
 
 use core::hint::black_box;
 use core::panic::PanicInfo;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_rp::binary_info::{self, EntryAddr};
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
 use zeniba_board::i2c::{self, Clock, ClockPort, SystemClock, Time};
@@ -19,8 +22,12 @@ use zeniba_board::panel::{self, Panel, Picture};
 use zeniba_board::power::{self, Battery, Power};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{clock, core1, fault, flash, log, psram, reset};
+use zeniba_core::{Generations, Slot};
 use zeniba_store::private::{Memory, Private};
 use zeniba_store::public::{self, Public};
+use zeniba_ui::{Frame, STRIP, Source, Strip, SystemNotice, SystemPage};
+
+use crate::display::{COMMANDS, Command, EVENTS, Event, INPUT};
 
 /// Fills the PSRAM with a pattern and reads it back. Off: turn it on for a
 /// bring-up run. It writes nothing to flash, see [`pattern`].
@@ -33,6 +40,8 @@ const PLANT: Option<Plant> = None;
 /// Plants it on core 1 instead of core 0.
 const PLANT_ON_CORE1: bool = false;
 const PLANT_AFTER_MS: u64 = 5_000;
+/// How long after the start the first notice comes.
+const NOTICE_AFTER_S: u64 = 5;
 /// How often each party beats: far inside its limit, see [`watchdog`].
 const BEAT_MS: u64 = 250;
 
@@ -94,15 +103,15 @@ async fn main(spawner: Spawner) {
     if let Some(crash) = crash {
         report(&crash);
     }
-    let memory = match memory {
+    let (saved, memory) = match memory {
         Ok(memory) => {
             log!("psram: {} bytes", memory.len());
-            Some(memory)
+            saved_rows(memory)
         }
         // The system goes on without it. A later task shows it on the screen.
         Err(psram::NotFound) => {
             log!("psram: not found");
-            None
+            (None, None)
         }
     };
 
@@ -135,7 +144,10 @@ async fn main(spawner: Spawner) {
     })
     .await;
     panel.set_backlight(230);
-    draw(&mut panel, FRAME.take()).await;
+    let frame = FRAME.take();
+    if crash.is_none() {
+        draw(&mut panel, frame).await;
+    }
 
     let (_, port) = i2c::start(
         i2c::Parts {
@@ -162,25 +174,96 @@ async fn main(spawner: Spawner) {
     let mut public = Public::new(PUBLIC_MEMORY.take(), flash.blocking(Some(Party::Shell)));
     log!("public volume: {}", public.mount());
 
-    let mut buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
-    loop {
-        let next = select(buttons.next(), Timer::after_millis(20)).await;
-        watchdog::beat(Party::Shell);
-        if !PLANT_ON_CORE1
-            && let Some(failure) = PLANT
-            && Instant::now().as_millis() >= PLANT_AFTER_MS
-        {
-            plant(failure);
+    let buttons = Buttons::new(p.PIN_6, p.PIN_11, p.PIN_10, p.PIN_9, p.PIN_7, p.PIN_22);
+
+    // Said before the display runs, so that it is what it sends first. The
+    // channel is empty and has room for both.
+    let ui = display::compositor(saved);
+    let said = match crash {
+        Some(crash) => COMMANDS
+            .try_send(Command::Show(SystemPage::Fault(crash)))
+            .is_ok(),
+        None => {
+            // The test picture is the frame of a process that never draws again.
+            paint(frame);
+            let id = Generations::new().issue(Slot::Foreground);
+            COMMANDS.try_send(Command::Start(id)).is_ok()
+                && COMMANDS
+                    .try_send(Command::Lend(id, Frame::High(frame)))
+                    .is_ok()
         }
-        if let Either::First(event) = next {
-            log!(
-                "button {:?} {:?} at {} us",
-                event.button,
-                event.edge,
-                event.at.0
-            );
+    };
+    if !said {
+        log!("display: the first commands did not fit");
+    }
+    if let Ok(task) = stand_in() {
+        spawner.spawn(task);
+    }
+    if !PLANT_ON_CORE1
+        && let Some(failure) = PLANT
+        && let Ok(task) = planted(failure)
+    {
+        spawner.spawn(task);
+    }
+    display::run(panel, buttons, ui).await
+}
+
+/// Parts the rows that the compositor saves from the start of the PSRAM.
+fn saved_rows(
+    memory: &'static mut [u8],
+) -> (Option<&'static mut Strip>, Option<&'static mut [u8]>) {
+    if memory.len() < size_of::<Strip>() {
+        return (None, Some(memory));
+    }
+    let (rows, rest) = memory.split_at_mut(size_of::<Strip>());
+    let rows = bytemuck::try_cast_slice_mut::<u8, u16>(rows)
+        .ok()
+        .and_then(|pixels| {
+            let (rows, _) = pixels.as_chunks_mut::<{ panel::WIDTH }>();
+            rows.first_chunk_mut::<STRIP>()
+        });
+    (rows, Some(rest))
+}
+
+/// Does what the supervisor will do, as far as there is something to do: it
+/// keeps the frame of the test picture, lends it when a page asks, and sends
+/// one notice.
+#[embassy_executor::task]
+async fn stand_in() {
+    let mut held = None;
+    let mut notice = Some(Instant::now() + Duration::from_secs(NOTICE_AFTER_S));
+    loop {
+        let due = async {
+            match notice {
+                Some(at) => Timer::at(at).await,
+                None => core::future::pending().await,
+            }
+        };
+        match select3(EVENTS.receive(), INPUT.receive(), due).await {
+            Either3::First(Event::Resume(_, frame) | Event::Returned(frame)) => held = Some(frame),
+            Either3::First(Event::Pause(id)) => {
+                if let Some(frame) = held.take() {
+                    COMMANDS.send(Command::Lend(id, frame)).await;
+                }
+            }
+            Either3::First(Event::Notified(source, result)) => {
+                log!("notice of {:?}: {:?}", source, result);
+            }
+            Either3::Second(input) => log!("input: {:?}", input),
+            Either3::Third(()) => {
+                notice = None;
+                let words = "This notice goes away in five seconds.";
+                let shown = SystemNotice::new("System", words);
+                COMMANDS.send(Command::Notify(Source::System, shown)).await;
+            }
         }
     }
+}
+
+#[embassy_executor::task]
+async fn planted(failure: Plant) {
+    Timer::after_millis(PLANT_AFTER_MS).await;
+    plant(failure);
 }
 
 /// Logs what the clock chip says.
