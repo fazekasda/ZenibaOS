@@ -1,0 +1,626 @@
+extern crate std;
+
+use std::boxed::Box;
+
+use zeniba_core::{Generations, Slot};
+use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, LOW_HEIGHT, LOW_WIDTH, Low, Row};
+
+use super::*;
+use crate::notices::{SHOW_US, WAIT_US};
+
+// An app's pixel is in 1..0x8000: which frame it is of, and its row. The
+// system's pixels are 0 or from 0x8000 on.
+
+struct TestPage {
+    rank: Rank,
+    colour: u16,
+}
+
+impl Page for TestPage {
+    fn paint(&self, canvas: &mut Canvas<'_, WIDTH>) {
+        canvas.clear(self.colour);
+    }
+
+    fn rank(&self) -> Rank {
+        self.rank
+    }
+
+    fn answer(&self, button: Button) -> Option<Answer> {
+        match (self.rank, button) {
+            (Rank::NotResponding, Button::C) => Some(Answer::Stop),
+            (Rank::NotResponding, Button::A | Button::Home) => Some(Answer::Wait),
+            (_, Button::A | Button::Home) => Some(Answer::Close),
+            _ => None,
+        }
+    }
+}
+
+struct TestNotice(u16);
+
+impl Notice for TestNotice {
+    fn paint(&self, canvas: &mut Canvas<'_, WIDTH>) {
+        canvas.clear(self.0);
+    }
+}
+
+type Ui<'m> = Compositor<'m, TestPage, TestNotice>;
+
+fn app_pixel(frame: u16, row: usize) -> u16 {
+    ((frame % 127 + 1) << 8) | row as u16
+}
+
+fn paint_high(frame: &mut High, n: u16) {
+    for (y, row) in frame.iter_mut().enumerate() {
+        row.fill(app_pixel(n, y));
+    }
+}
+
+fn paint_low(frame: &mut Low, n: u16) {
+    for (y, row) in frame.iter_mut().enumerate() {
+        row.fill(app_pixel(n, y));
+    }
+}
+
+/// What the panel shows in row `y` for the frame `(n, low)`.
+fn shown_row(frame: (u16, bool), y: usize) -> u16 {
+    app_pixel(frame.0, if frame.1 { y / 2 } else { y })
+}
+
+struct Screen(Box<High>);
+
+impl Screen {
+    fn new() -> Self {
+        Self(Box::new([[0xffff; WIDTH]; HEIGHT]))
+    }
+
+    fn take(&mut self, picture: &Picture<'_>) {
+        let mut wire = [0; 8 * COLUMN_BYTES];
+        let mut x = 0;
+        loop {
+            let bytes = picture.columns(x, &mut wire);
+            if bytes.is_empty() {
+                return;
+            }
+            for column in bytes.chunks_exact(picture.rows() * 2) {
+                for (i, pixel) in column.as_chunks::<2>().0.iter().enumerate() {
+                    self.0[picture.top() + i][x] = u16::from_be_bytes(*pixel);
+                }
+                x += 1;
+            }
+        }
+    }
+
+    /// The one colour of a row.
+    fn row(&self, y: usize) -> u16 {
+        let row: &Row = &self.0[y];
+        assert!(row.iter().all(|&pixel| pixel == row[0]), "row {y} is mixed");
+        row[0]
+    }
+
+    fn all(&self, rows: core::ops::Range<usize>, colour: u16) -> bool {
+        rows.into_iter().all(|y| self.row(y) == colour)
+    }
+}
+
+const AT: Micros = Micros(1_000_000);
+
+fn press(button: Button, at: Micros) -> ButtonEvent {
+    ButtonEvent {
+        button,
+        edge: zeniba_core::input::Edge::Press,
+        at,
+    }
+}
+
+fn release(button: Button, at: Micros) -> ButtonEvent {
+    ButtonEvent {
+        button,
+        edge: zeniba_core::input::Edge::Release,
+        at,
+    }
+}
+
+fn page(rank: Rank) -> TestPage {
+    TestPage {
+        rank,
+        colour: 0x9000 + rank as u16,
+    }
+}
+
+/// Sends the next order, which is a send. Returns its first row and rows.
+fn send(ui: &mut Ui<'_>, screen: &mut Screen, now: Micros) -> (usize, usize) {
+    let Some(Order::Send(job)) = ui.next(now) else {
+        panic!("no send");
+    };
+    let picture = job.picture().unwrap();
+    let part = (picture.top(), picture.rows());
+    screen.take(&picture);
+    job.done(now);
+    part
+}
+
+fn resume<'m>(ui: &mut Ui<'m>, now: Micros) -> Frame<'m> {
+    let Some(Order::Resume(_, frame)) = ui.next(now) else {
+        panic!("no resume");
+    };
+    frame
+}
+
+fn id() -> ProcessId {
+    Generations::new().issue(Slot::Foreground)
+}
+
+#[test]
+fn a_notice_over_an_app_that_draws_is_one_strip_and_goes_again() {
+    for low in [false, true] {
+        let mut strip = Box::new([[0; WIDTH]; STRIP]);
+        let mut saved = Box::new([[0; WIDTH]; STRIP]);
+        let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+        let mut small = Box::new([[0; LOW_WIDTH]; LOW_HEIGHT]);
+        let mut screen = Screen::new();
+        let mut ui = Ui::new(&mut strip, Some(&mut saved));
+        let id = id();
+        ui.start(id, AT).unwrap();
+        let frame = if low {
+            paint_low(&mut small, 1);
+            Frame::Low(&mut small)
+        } else {
+            paint_high(&mut high, 1);
+            Frame::High(&mut high)
+        };
+        assert!(ui.lend(id, frame).is_ok());
+        assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
+        // The app draws again: its frame is not the compositor's.
+        match resume(&mut ui, AT) {
+            Frame::High(frame) => paint_high(frame, 2),
+            Frame::Low(frame) => paint_low(frame, 2),
+        }
+        ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
+        assert_eq!(send(&mut ui, &mut screen, AT), (0, STRIP));
+        assert!(screen.all(0..STRIP, 0xa001));
+        assert!(ui.next(AT).is_none());
+        let end = Micros(AT.0 + SHOW_US);
+        assert_eq!(ui.deadline(), Some(end));
+        assert_eq!(send(&mut ui, &mut screen, end), (0, STRIP));
+        for y in 0..HEIGHT {
+            assert_eq!(screen.row(y), shown_row((1, low), y));
+        }
+        assert!(ui.next(end).is_none());
+    }
+}
+
+#[test]
+fn a_frame_under_a_notice_and_a_page() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let id = id();
+    ui.start(id, AT).unwrap();
+    paint_high(&mut high, 1);
+    ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
+    assert!(screen.all(0..STRIP, 0xa001));
+    assert_eq!(screen.row(STRIP), app_pixel(1, STRIP));
+    let frame = resume(&mut ui, AT);
+
+    assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
+    assert!(matches!(ui.next(AT), Some(Order::Pause(_))));
+    assert!(ui.next(AT).is_none());
+    assert!(ui.lend(id, frame).is_ok());
+    for n in 0..usize::from(STRIPS) {
+        assert_eq!(send(&mut ui, &mut screen, AT), (n * STRIP, STRIP));
+    }
+    assert!(screen.all(0..HEIGHT, 0x9002));
+    assert!(ui.next(AT).is_none());
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::Answer(Answer::Wait))
+    );
+    assert_eq!(ui.button(release(Button::A, AT)), None);
+    assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
+    assert!(screen.all(0..STRIP, 0xa001));
+    assert!(matches!(ui.next(AT), Some(Order::Resume(..))));
+}
+
+#[test]
+fn buttons_change_with_the_last_strip_and_go_by_their_time() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let id = id();
+    ui.start(id, AT).unwrap();
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    // Nothing of this process is on the panel yet.
+    assert_eq!(ui.button(press(Button::B, AT)), None);
+    assert_eq!(ui.button(release(Button::B, AT)), None);
+    send(&mut ui, &mut screen, AT);
+    assert!(ui.show_page(page(Rank::Error)).is_ok());
+    for n in 0..u64::from(STRIPS) {
+        assert_eq!(
+            ui.button(press(Button::A, Micros(AT.0 + n))),
+            Some(Input::App(AppButton::A, Action::Press))
+        );
+        assert_eq!(
+            ui.button(release(Button::A, Micros(AT.0 + n))),
+            Some(Input::App(AppButton::A, Action::Release))
+        );
+        send(&mut ui, &mut screen, Micros(AT.0 + n + 1));
+    }
+    let up = Micros(AT.0 + u64::from(STRIPS));
+    // Late: from before the page was whole.
+    assert_eq!(
+        ui.button(press(Button::A, Micros(up.0 - 1))),
+        Some(Input::App(AppButton::A, Action::Press))
+    );
+    // The app got the press, so it gets the release.
+    assert_eq!(
+        ui.button(release(Button::A, up)),
+        Some(Input::App(AppButton::A, Action::Release))
+    );
+    assert_eq!(ui.button(press(Button::B, up)), None);
+    assert_eq!(
+        ui.button(press(Button::Home, up)),
+        Some(Input::Answer(Answer::Close))
+    );
+    // The page is answered and its pixels are still there: nobody's.
+    assert_eq!(ui.button(press(Button::C, up)), None);
+    send(&mut ui, &mut screen, up);
+    assert_eq!(
+        ui.button(press(Button::Down, up)),
+        Some(Input::App(AppButton::Down, Action::Press))
+    );
+}
+
+#[test]
+fn pages_by_rank_and_the_end_of_a_process() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let id = id();
+    ui.start(id, AT).unwrap();
+    assert!(ui.start(id, AT).is_err());
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
+    assert!(ui.show_page(page(Rank::NotResponding)).is_err());
+    send(&mut ui, &mut screen, AT);
+    // A more urgent page starts again from the top.
+    assert!(ui.show_page(page(Rank::Fault)).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    assert!(screen.all(0..HEIGHT, 0x9000));
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::Answer(Answer::Close))
+    );
+    send(&mut ui, &mut screen, AT);
+    assert_eq!(screen.row(0), 0x9002);
+    // The process ends in the middle of its page: the screen goes blank, and
+    // the frame comes back.
+    assert!(ui.end(id, AT).is_some());
+    assert!(ui.end(id, AT).is_none());
+    for n in 0..usize::from(STRIPS) {
+        assert_eq!(send(&mut ui, &mut screen, AT), (n * STRIP, STRIP));
+    }
+    assert!(screen.all(0..HEIGHT, 0));
+    assert!(ui.next(AT).is_none());
+}
+
+#[test]
+fn stop_keeps_the_page_until_the_end() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    assert!(ui.show_page(page(Rank::NotResponding)).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            ui.button(press(Button::C, AT)),
+            Some(Input::Answer(Answer::Stop))
+        );
+    }
+    assert!(ui.next(AT).is_none());
+    ui.withdraw(Rank::NotResponding);
+    assert_eq!(send(&mut ui, &mut screen, AT), (0, STRIP));
+}
+
+#[test]
+fn an_ended_app_leaves_its_picture() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut saved = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, Some(&mut saved));
+    let id = id();
+    ui.start(id, AT).unwrap();
+    paint_high(&mut high, 1);
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    send(&mut ui, &mut screen, AT);
+    assert!(ui.end(id, AT).is_some());
+    assert!(ui.next(AT).is_none());
+    assert_eq!(ui.button(press(Button::A, AT)), None);
+    ui.notify(Source::System, TestNotice(0xa001), AT).unwrap();
+    send(&mut ui, &mut screen, AT);
+    send(&mut ui, &mut screen, Micros(AT.0 + SHOW_US));
+    for y in 0..HEIGHT {
+        assert_eq!(screen.row(y), app_pixel(1, y));
+    }
+}
+
+#[test]
+fn notices_have_limits_and_times() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    assert!(ui.show_page(page(Rank::Fault)).is_ok());
+    for n in 0..3 {
+        ui.notify(Source::System, TestNotice(0xa000 + n), AT)
+            .unwrap();
+    }
+    assert_eq!(
+        ui.notify(Source::System, TestNotice(0xa003), AT),
+        Err(Error::Busy)
+    );
+    ui.notify(Source::Background0, TestNotice(0xb000), AT)
+        .unwrap();
+    // One waits already.
+    assert_eq!(
+        ui.notify(Source::Background0, TestNotice(0xb001), AT),
+        Err(Error::Busy)
+    );
+    // Under a page they wait, and the wait ends.
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    assert!(ui.next(AT).is_none());
+    assert_eq!(ui.deadline(), Some(Micros(AT.0 + WAIT_US)));
+    ui.button(press(Button::A, AT));
+    let late = Micros(AT.0 + WAIT_US);
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, late);
+    }
+    assert!(ui.next(late).is_none());
+    assert_eq!(ui.deadline(), None);
+    // Too soon after the last one that was accepted, then not.
+    ui.notify(Source::Background1, TestNotice(0xb002), late)
+        .unwrap();
+    send(&mut ui, &mut screen, late);
+    assert_eq!(
+        ui.notify(Source::Background1, TestNotice(0xb003), late),
+        Err(Error::Busy)
+    );
+    let later = Micros(late.0 + crate::BACKGROUND_EVERY_US);
+    ui.notify(Source::Background1, TestNotice(0xb004), later)
+        .unwrap();
+}
+
+/// xorshift64.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// The model of the other side: the process, its memory and the panel.
+struct World<'m> {
+    screen: Screen,
+    now: Micros,
+    ids: Generations,
+    process: Option<ProcessId>,
+    /// The memory that is not lent.
+    high: Option<&'m mut High>,
+    low: Option<&'m mut Low>,
+    pause_asked: bool,
+    frames: u16,
+    /// The frame that was lent last.
+    lent: (u16, bool),
+    /// The frame that the panel took last.
+    on_panel: Option<(u16, bool)>,
+    /// A whole page or blank screen is on the panel.
+    page_whole: bool,
+    /// The process has had a frame on the panel.
+    seen: bool,
+}
+
+impl<'m> World<'m> {
+    fn put_back(&mut self, frame: Frame<'m>) {
+        match frame {
+            Frame::High(frame) => self.high = Some(frame),
+            Frame::Low(frame) => self.low = Some(frame),
+        }
+    }
+
+    fn lend(&mut self, ui: &mut Ui<'m>, random: &mut Random) {
+        let Some(id) = self.process else { return };
+        // Neither is taken out while the frame is lent.
+        if self.high.is_none() || self.low.is_none() {
+            return;
+        }
+        let low = random.below(2) == 0;
+        self.frames = self.frames.wrapping_add(1);
+        let frame = if low {
+            let Some(memory) = self.low.take() else {
+                return;
+            };
+            paint_low(memory, self.frames);
+            Frame::Low(memory)
+        } else {
+            let Some(memory) = self.high.take() else {
+                return;
+            };
+            paint_high(memory, self.frames);
+            Frame::High(memory)
+        };
+        self.lent = (self.frames, low);
+        self.pause_asked = false;
+        assert!(ui.lend(id, frame).is_ok());
+    }
+
+    /// Carries out one order. `false` if there was none.
+    fn step(&mut self, ui: &mut Ui<'m>) -> bool {
+        match ui.next(self.now) {
+            None => return false,
+            Some(Order::Pause(id)) => {
+                assert_eq!(Some(id), self.process);
+                assert!(!self.pause_asked);
+                self.pause_asked = true;
+            }
+            Some(Order::Resume(id, frame)) => {
+                assert_eq!(Some(id), self.process);
+                self.put_back(frame);
+            }
+            Some(Order::Send(job)) => {
+                let picture = job.picture().unwrap();
+                let (top, rows) = (picture.top(), picture.rows());
+                self.screen.take(&picture);
+                job.done(self.now);
+                self.check(top, rows);
+            }
+        }
+        true
+    }
+
+    fn check(&mut self, top: usize, rows: usize) {
+        if rows == HEIGHT {
+            self.on_panel = Some(self.lent);
+            self.page_whole = false;
+            self.seen = true;
+        }
+        for y in 0..HEIGHT {
+            // No row is part app and part system, and an app's pixel is one of
+            // the last frame that was sent whole.
+            let colour = self.screen.row(y);
+            if colour != 0 && colour < 0x8000 {
+                let frame = self.on_panel.unwrap();
+                assert_eq!(colour, shown_row(frame, y), "row {y}");
+            }
+        }
+        if rows == STRIP && top == HEIGHT - STRIP {
+            // The last strip of a page or of the blank screen.
+            self.page_whole = true;
+            assert!((0..HEIGHT).all(|y| {
+                let colour = self.screen.row(y);
+                colour == 0 || colour >= 0x8000
+            }));
+        }
+    }
+}
+
+#[test]
+fn any_order_of_events() {
+    for seed in 1..=32 {
+        let mut strip = Box::new([[0; WIDTH]; STRIP]);
+        let mut saved = Box::new([[0; WIDTH]; STRIP]);
+        let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+        let mut low = Box::new([[0; LOW_WIDTH]; LOW_HEIGHT]);
+        let mut random = Random(seed * 0x9e37_79b9);
+        let mut world = World {
+            screen: Screen::new(),
+            now: AT,
+            ids: Generations::new(),
+            process: None,
+            high: Some(&mut high),
+            low: Some(&mut low),
+            pause_asked: false,
+            frames: 0,
+            lent: (0, false),
+            on_panel: None,
+            page_whole: false,
+            seen: false,
+        };
+        let saved = (seed % 4 != 0).then_some(&mut *saved);
+        let mut ui = Ui::new(&mut strip, saved);
+        for _ in 0..600 {
+            world.now.0 += random.below(100_000);
+            let ranks = [Rank::Fault, Rank::Error, Rank::NotResponding];
+            let rank = ranks[random.below(3) as usize];
+            match random.below(12) {
+                0 => {
+                    if world.process.is_none() {
+                        let id = world.ids.issue(Slot::Foreground);
+                        ui.start(id, world.now).unwrap();
+                        world.process = Some(id);
+                        world.seen = false;
+                    }
+                }
+                1 => {
+                    if let Some(id) = world.process.take() {
+                        if let Some(frame) = ui.end(id, world.now) {
+                            world.put_back(frame);
+                        }
+                        world.pause_asked = false;
+                    }
+                }
+                2 => world.lend(&mut ui, &mut random),
+                3 => {
+                    let _ = ui.show_page(page(rank));
+                }
+                4 => ui.withdraw(rank),
+                5 => {
+                    let sources = [Source::System, Source::Background0, Source::Background1];
+                    let source = sources[random.below(3) as usize];
+                    let colour = 0xa000 + random.below(64) as u16;
+                    let _ = ui.notify(source, TestNotice(colour), world.now);
+                }
+                6 => {
+                    let button = Button::ALL[random.below(6) as usize];
+                    let event = if random.below(2) == 0 {
+                        press(button, world.now)
+                    } else {
+                        release(button, world.now)
+                    };
+                    if let Some(Input::App(_, Action::Press)) = ui.button(event) {
+                        assert!(world.process.is_some() && world.seen && !world.page_whole);
+                    }
+                }
+                7 => world.now.0 += SHOW_US,
+                _ => {
+                    world.step(&mut ui);
+                }
+            }
+        }
+        // Everything is answered and has its time: every wait ends, and the
+        // panel shows the app's frame and nothing else.
+        for rank in [Rank::Fault, Rank::Error, Rank::NotResponding] {
+            ui.withdraw(rank);
+        }
+        for _ in 0..16 {
+            let mut steps = 0;
+            while world.step(&mut ui) {
+                steps += 1;
+                assert!(steps < 64, "it does not come to rest");
+            }
+            if world.pause_asked {
+                world.lend(&mut ui, &mut random);
+            }
+            world.now.0 += WAIT_US;
+        }
+        assert!(!world.pause_asked);
+        assert!(
+            world.high.is_some() && world.low.is_some(),
+            "a frame is held"
+        );
+        assert_eq!(ui.deadline(), None);
+        if world.process.is_some() && world.seen && seed % 4 != 0 {
+            let frame = world.on_panel.unwrap();
+            assert_eq!(frame, world.lent);
+            for y in 0..HEIGHT {
+                assert_eq!(world.screen.row(y), shown_row(frame, y));
+            }
+        }
+    }
+}
