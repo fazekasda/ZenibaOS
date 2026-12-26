@@ -6,14 +6,17 @@
 #![forbid(unsafe_code)]
 
 mod buffers;
+pub mod calendar;
 pub mod codec;
 mod events;
 pub mod health;
+pub mod i2c;
 mod id;
 pub mod input;
 mod ipc;
 mod name;
 mod ops;
+pub mod pcf85063a;
 mod pool;
 mod requests;
 mod streams;

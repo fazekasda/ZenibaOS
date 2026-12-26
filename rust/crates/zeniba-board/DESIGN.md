@@ -88,7 +88,7 @@ A sector erase has interrupts off for up to 400 ms. The vector table is another 
 | Released, the press had not lasted 2 ms before | Dropped |
 | Pressed and released, or bounced | Dropped: both latches say nothing of how long |
 
-A whole tap inside one erase is lost. No way of reading the pins without interrupts could time it, and Embassy's wait would lose it too.
+A whole tap inside one erase is lost. A press during one erase and its release during the next one is lost too, when less than 2 ms lie between the two. No way of reading the pins without interrupts could time it, and Embassy's wait would lose it too.
 
 ### Latency
 
@@ -106,10 +106,52 @@ Each button holds 8 events. When they are full the oldest whole tap is dropped a
 
 RESET pulls the RUN pin and resets the chip. `reset::take_kind` says why the chip started: power on, button, double tap, watchdog or software. A crash resets through the watchdog and counts as software. Its record says more.
 
-The mark of a first tap is `POWMAN.CHIP_RESET.DOUBLE_TAP`. A RUN reset keeps it and a loss of power clears it (RP2350 data sheet). It is not in the memory that `fault.rs` and `watchdog.rs` use. V1's vendor driver uses the same bit. It is set only after a single RESET, and cleared at once after any other start. The watchdog's feeder clears it 1 s after the clock starts, within its 50 ms. It is an exception, so blocking work at the start does not make the window longer. A watchdog or software reset is therefore never a tap. A second tap before `main` sets the mark, a short time after the reset, is not seen.
+The mark of a first tap is `POWMAN.CHIP_RESET.DOUBLE_TAP`. A RUN reset keeps it and a loss of power clears it (RP2350 data sheet). It is not in the memory that `fault.rs` and `watchdog.rs` use. V1's vendor driver uses the same bit. It is set only after a single RESET, and cleared at once after any other start. The watchdog's feeder clears it 1 s after the clock starts, within its 50 ms. If a flash change has interrupts off at the 1 s mark, the mark of a first RESET is cleared up to about 400 ms later. The feeder is an exception, so blocking work at the start does not make the window longer. A watchdog or software reset is therefore never a tap. A second tap before `main` sets the mark, a short time after the reset, is not seen.
 
 The boot ROM treats a double tap of RUN itself only if `BOOT_FLAGS1.DOUBLE_TAP` is set in OTP (`varm_boot_path.c` of pico-bootrom-rp2350). Then it uses the same bit, so a second tap within our second would start the USB bootloader. Stock firmware and V1 reach their disk mode with a double tap on the tested badge, which shows that its OTP does not have the bit ([session 2](../../../docs/evidence/v1-hw-session-2-report.md), H4.04). Nothing here reads or writes OTP.
 
 To check on a badge: whether a plain power on also sets `HAD_RUN_LOW`. It would then be logged as a RESET, and one quick RESET after it would be a double tap. The other way round is not tried: whether `HAD_POR` is left set after a RESET is not known either, and a rule that reads both could stop every double tap.
 
 A debugger's reset (`SYSRESETREQ`) may show as a RESET or a double tap, because the bits of an earlier one stay.
+
+## Clock and I2C
+
+Code: `src/i2c.rs`, with the pure part in `zeniba-core`: `calendar.rs` (dates, offset, system time), `pcf85063a.rs` (the chip) and `i2c.rs` (addresses). Nothing here has run on a badge.
+
+### The bus
+
+I2C0 on GPIO4 and 5 at 400 kHz, with the pins' pull-ups on. One driver behind an async lock: `Bus` takes an `Address` for each transfer, and an `Address` can never be the clock chip's `0x51` or a reserved one. `ClockPort` talks to the clock chip only. `start` needs a `panel::Rail`, which only a started panel hands out, so the rail of GPIO41 is on and settled. `I2C0_IRQ` is enabled on the core that calls `start`, which has to be core 0.
+
+### Bounds and a stuck line
+
+From Embassy's source at the pinned revision:
+
+- The write part and the read part of a transfer each end after 5 ms. A clock stretched without end gives `Timeout`.
+- A dropped future, also by that limit, aborts the controller, which sends a STOP. The next transfer waits two byte times for the controller to disable, else it fails with `Timeout`, and then drops the old abort.
+- SCL low before a transfer gives `Stuck` at once if the controller is idle: without a clock nothing can free the bus. After a timeout with SCL still low the controller cannot end its abort, so the next transfer is a `Timeout` and not `Stuck`.
+- SDA low before a transfer: Embassy gives nine clocks and a STOP on the pins, then tries once more, else `Stuck`.
+
+### A success that is checked
+
+Embassy's `Ok` is not enough (`embassy-rp/src/i2c.rs` at the pinned revision):
+
+- `wait_stop_det` waits for `STOP_DET`, which is cleared only after such a wait. After a missing acknowledge it returns when it sees the abort, and clears the flag, most likely before the STOP has gone out. The flag then stays. A timeout or a dropped future can leave it too. The next write would return `Ok` with its bytes still in the FIFO, and the `setup` after it would disable the controller in the middle. The data sheet names no way to clear `STOP_DET` but its clear register and `IC_CLR_INTR`; it does not say that disabling clears it.
+- It reads the abort source and then `STOP_DET`. A missing acknowledge on the last byte can fall between the two reads, and the next `setup` throws it away.
+
+So every transfer of `Bus` and `ClockPort` goes through one helper, under the lock. Before: it waits until the controller is idle and reads `IC_CLR_STOP_DET`. The flag may still be set after that, for example by the STOP that frees SDA, which is why the second part is the one that counts. After `Ok`: it waits until the controller is idle and reads `IC_TX_ABRT_SOURCE`. Anything there is an error. Each wait ends after 5 ms with an abort and `Timeout`. A future that is dropped leaves nothing for the next transfer to trust: it starts with the first wait again. The helper can go when Embassy fixes both points.
+
+A transfer that fits the 16-byte FIFO goes on while interrupts are off in a flash change. All transfers of the clock fit.
+
+### The clock chip
+
+The chip keeps UTC, on its own cell supply or the rail. `pcf85063a.rs` lists the control bits. At the start of the badge a chip that is stopped, in test mode or in 12-hour mode is reset by software, which marks its time as not set, and `CAP_SEL` is written back. A reset also clears the offset register, which nothing here sets. If the write of `CAP_SEL` fails after the reset, nothing restores it: the next start sees a running clock. The bit then stays at 7 pF until something writes it. A `Control_1` with a bit that always reads as 0 is an error and resets nothing. A time with the oscillator-stop flag is not set. A set writes all seven time registers in one transfer and reads them back, at most 2 s later.
+
+### System time
+
+`SystemClock` learns only from a chip reading or a verified set and counts on with the monotonic timer. A time before 2025 is not set. The RP2350's always-on timer is not needed: the chip keeps the time through resets and power loss, and the monotonic timer counts while the badge runs. If RS27 uses a sleep that stops that timer, it reads the chip again on waking.
+
+The monotonic timer follows the 12 MHz crystal, the chip its own 32 kHz crystal. Neither was measured. With typical tolerances of some tens of ppm each they differ by about 5 s a day at worst (estimate). Reading the chip once an hour (`READ_AGAIN_MS`) keeps that within a quarter of a second, far below the chip's whole seconds. A new reading may set the system time back by up to about a second. Nothing reads again yet: the task that shows or checks the time does.
+
+### To check on a badge
+
+A read, a set and the read-back, the software reset, what the pins do with a device that holds a line, and whether the rail time of 50 ms is enough for the chip to answer.

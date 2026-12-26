@@ -1,5 +1,5 @@
 //! The badge image. It protects memory, sets the clock, finds the PSRAM, starts the serial log
-//! and core 1, draws a test picture and logs the button events.
+//! and core 1, draws a test picture, logs the time of the clock chip and the button events.
 
 #![no_std]
 #![no_main]
@@ -13,6 +13,7 @@ use embassy_rp::binary_info::{self, EntryAddr};
 use embassy_time::{Instant, Timer};
 use static_cell::ConstStaticCell;
 use zeniba_board::buttons::Buttons;
+use zeniba_board::i2c::{self, Clock, ClockPort, SystemClock, Time};
 use zeniba_board::panel::{self, Panel, Picture};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{clock, core1, fault, flash, log, psram, reset};
@@ -134,6 +135,16 @@ async fn main(spawner: Spawner) {
     panel.set_backlight(230);
     draw(&mut panel, FRAME.take()).await;
 
+    let (_, port) = i2c::start(
+        i2c::Parts {
+            i2c: p.I2C0,
+            sda: p.PIN_4,
+            scl: p.PIN_5,
+        },
+        panel.rail(),
+    );
+    log_time(port).await;
+
     // Mounts it, and formats it if the partition is blank. Later tasks use the
     // volume: preferences (RS81) and apps (RS82).
     let private = Private::open(PRIVATE_MEMORY.take(), flash.blocking(Some(Party::Shell)));
@@ -160,6 +171,29 @@ async fn main(spawner: Spawner) {
                 event.at.0
             );
         }
+    }
+}
+
+/// Logs what the clock chip says.
+async fn log_time(port: ClockPort) {
+    let start = match Clock::new(port).start().await {
+        Ok(start) => start,
+        Err(error) => {
+            log!("clock: {:?}", error);
+            return;
+        }
+    };
+    if start.reset {
+        log!("clock: the chip was stopped or in 12-hour mode and was reset");
+    }
+    let now = Time(Instant::now().as_millis());
+    let mut system = SystemClock::new();
+    if let Some(time) = start.time {
+        system.learn(now, time);
+    }
+    match system.utc(now) {
+        Some(utc) => log!("clock: {} UTC", utc.0),
+        None => log!("clock: not set"),
     }
 }
 
