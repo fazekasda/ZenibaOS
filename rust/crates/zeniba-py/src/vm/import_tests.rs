@@ -25,10 +25,12 @@ static GET: Builtin = Builtin {
     function: same,
 };
 
-const SUB_MEMBERS: &[(Value, Member)] = &[(required("value"), Member::Value(Value::TRUE))];
-static SUB: Module = Module::new(required("copy"), SUB_MEMBERS);
+const WIFI_MEMBERS: &[(Value, Member)] = &[(required("value"), Member::Value(Value::TRUE))];
+static WIFI: Module = Module::new(required("net.wifi"), WIFI_MEMBERS);
+const NET_MEMBERS: &[(Value, Member)] = &[(required("wifi"), Member::Module(&WIFI))];
+static NET: Module = Module::new(required("net"), NET_MEMBERS);
 
-const MEMBERS: [(Value, Member); 6] = ordered([
+const MEMBERS: [(Value, Member); 5] = ordered([
     (required("get"), Member::Function(&GET)),
     (required("pow"), Member::Float(1.5)),
     (
@@ -37,15 +39,10 @@ const MEMBERS: [(Value, Member); 6] = ordered([
     ),
     (required("count"), Member::Value(required("join"))),
     (required("_"), Member::Value(Value::NONE)),
-    (required("copy"), Member::Module(&SUB)),
 ]);
 static FIRST: Module = Module::new(required("micropython"), &MEMBERS);
 
-/// `main.copy` is the submodule.
-const MAIN_MEMBERS: &[(Value, Member)] = &[(required("copy"), Member::Module(&SUB))];
-static SECOND: Module = Module::new(required("main"), MAIN_MEMBERS);
-
-static MODULES: &[&Module] = &[&FIRST, &SECOND, &SUB];
+static MODULES: ModuleList = ModuleList::new(&[&FIRST, &NET, &WIFI]);
 
 /// `import name` or the start of `from name import ...`, which leaves the
 /// module on the stack. An empty `from` stands for `None`.
@@ -79,7 +76,7 @@ fn show(image: &mut Image, code: Asm, path: &str) -> Asm {
 
 /// Runs the image with the modules of the tests to its end.
 fn check<R>(image: &[u8], check: impl FnOnce(&mut Vm<'_>, Status) -> R) -> R {
-    let prepare = |vm: &mut Vm<'_>| vm.modules = Modules { given: MODULES };
+    let prepare = |vm: &mut Vm<'_>| vm.modules = Modules::new(&MODULES);
     run_with(Room::default(), image, prepare, check)
 }
 
@@ -90,7 +87,7 @@ fn shows(image: &[u8], expected: &str) {
             fuel,
             ..Room::default()
         };
-        let prepare = |vm: &mut Vm<'_>| vm.modules = Modules { given: MODULES };
+        let prepare = |vm: &mut Vm<'_>| vm.modules = Modules::new(&MODULES);
         run_with(room, image, prepare, |vm, status| {
             assert_eq!(status, Status::Finished, "{:?}", vm.error());
             assert_eq!(output(vm), expected.as_bytes(), "fuel {fuel}");
@@ -106,8 +103,6 @@ fn shows(image: &[u8], expected: &str) {
 /// print(micropython.count)
 /// print(micropython.key)
 /// print(micropython.pow)
-/// print(micropython.copy.value)
-/// print(micropython.copy)
 /// print(micropython.get(7))
 /// import micropython as m
 /// print(m is micropython)
@@ -128,7 +123,7 @@ fn a_module_has_its_members() {
         .with(CALL_FUNCTION, 1)
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP);
-    for path in ["__name__", "count", "key", "pow", "copy.value", "copy"] {
+    for path in ["__name__", "count", "key", "pow"] {
         let path = std::format!("micropython.{path}");
         code = show(&mut image, code, &path);
     }
@@ -160,14 +155,14 @@ fn a_module_has_its_members() {
     shows(
         &image,
         "<module 'micropython'>\n<module 'micropython'>\nmicropython\njoin\n\
-         a text that is no static name\n1.5\nTrue\n<module 'copy'>\n7\nTrue\nTrue\n",
+         a text that is no static name\n1.5\n7\nTrue\nTrue\n",
     );
 }
 
 /// ```python
-/// from micropython import count, copy
+/// from micropython import count, key
 /// print(count)
-/// print(copy.value)
+/// print(key)
 /// from micropython import *
 /// print(key)
 /// print(get(3))
@@ -177,7 +172,7 @@ fn a_module_has_its_members() {
 #[test]
 fn from_takes_names_and_a_star_takes_the_public_ones() {
     let mut image = Image::new();
-    let [count, copy, get, print] = ["count", "copy", "get", "print"].map(|n| image.name(n));
+    let [count, key, get, print] = ["count", "key", "get", "print"].map(|n| image.name(n));
     let code = import(
         &mut image,
         Asm::default(),
@@ -188,11 +183,11 @@ fn from_takes_names_and_a_star_takes_the_public_ones() {
     let mut code = code
         .with(IMPORT_FROM, count)
         .with(STORE_NAME, count)
-        .with(IMPORT_FROM, copy)
-        .with(STORE_NAME, copy)
+        .with(IMPORT_FROM, key)
+        .with(STORE_NAME, key)
         .op(POP_TOP);
     code = show(&mut image, code, "count");
-    code = show(&mut image, code, "copy.value");
+    code = show(&mut image, code, "key");
     code = import(&mut image, code, "micropython", 0, &["*"]).op(IMPORT_STAR);
     code = show(&mut image, code, "key");
     code = code
@@ -211,37 +206,39 @@ fn from_takes_names_and_a_star_takes_the_public_ones() {
         assert_eq!(vm.error(), Some(Error::NameNotDefined(required("_"))));
         assert_eq!(
             output(vm),
-            b"join\nTrue\na text that is no static name\n3\n__main__\n"
+            b"join\na text that is no static name\na text that is no static name\n3\n__main__\n"
         );
     });
 }
 
 /// ```python
-/// import main.copy
-/// print(main.copy.value)
-/// import main.copy as c
-/// print(c)
-/// from main.copy import value
+/// import net.wifi
+/// print(net.wifi.value)
+/// import net.wifi as w
+/// print(w)
+/// from net.wifi import value
 /// print(value)
+/// print(w.__name__)
 /// ```
 #[test]
 fn a_dotted_name_goes_through_submodules() {
     let mut image = Image::new();
-    let [main, copy, c, value] = ["main", "copy", "c", "value"].map(|name| image.name(name));
-    let code = import(&mut image, Asm::default(), "main.copy", 0, &[]);
-    let mut code = code.with(STORE_NAME, main);
-    code = show(&mut image, code, "main.copy.value");
-    code = import(&mut image, code, "main.copy", 0, &[])
-        .with(LOAD_ATTR, copy)
-        .with(STORE_NAME, c);
-    code = show(&mut image, code, "c");
-    code = import(&mut image, code, "main.copy", 0, &["value"])
+    let [net, wifi, w, value] = ["net", "wifi", "w", "value"].map(|name| image.name(name));
+    let code = import(&mut image, Asm::default(), "net.wifi", 0, &[]);
+    let mut code = code.with(STORE_NAME, net);
+    code = show(&mut image, code, "net.wifi.value");
+    code = import(&mut image, code, "net.wifi", 0, &[])
+        .with(LOAD_ATTR, wifi)
+        .with(STORE_NAME, w);
+    code = show(&mut image, code, "w");
+    code = import(&mut image, code, "net.wifi", 0, &["value"])
         .with(IMPORT_FROM, value)
         .with(STORE_NAME, value)
         .op(POP_TOP);
     code = show(&mut image, code, "value");
+    code = show(&mut image, code, "w.__name__");
     let image = image.build(Image::module(4, code.end()));
-    shows(&image, "True\n<module 'copy'>\nTrue\n");
+    shows(&image, "True\n<module 'net.wifi'>\nTrue\nnet.wifi\n");
 }
 
 /// The exception that ends the program, as `print_exception` writes its last
@@ -259,13 +256,13 @@ fn fails(image: &[u8], last_line: &str) {
 #[test]
 fn a_missing_name_or_submodule_is_an_import_error() {
     let mut image = Image::new();
-    let code = import(&mut image, Asm::default(), "main", 0, &["zip"]);
+    let code = import(&mut image, Asm::default(), "net", 0, &["zip"]);
     let zip = image.name("zip");
     let code = code.with(IMPORT_FROM, zip).op(POP_TOP).op(POP_TOP);
     let built = image.build(Image::module(3, code.end()));
     fails(&built, "ImportError: can't import name zip");
 
-    for (name, missing) in [("main.zip", "main.zip"), ("main.copy.a.b", "main.copy.a")] {
+    for (name, missing) in [("net.zip", "net.zip"), ("net.wifi.a.b", "net.wifi.a")] {
         let mut image = Image::new();
         let code = import(&mut image, Asm::default(), name, 0, &[]).op(POP_TOP);
         let built = image.build(Image::module(3, code.end()));
@@ -276,7 +273,13 @@ fn a_missing_name_or_submodule_is_an_import_error() {
 
 #[test]
 fn what_is_not_built_in_waits_for_rs32() {
-    for (name, level) in [("zip", 0), ("not_a_static_name", 0), ("micropython", 1)] {
+    for (name, level) in [
+        ("zip", 0),
+        ("not_a_static_name", 0),
+        ("micropython", 1),
+        // The last part of a submodule's name is no module.
+        ("wifi", 0),
+    ] {
         let mut image = Image::new();
         let code = import(&mut image, Asm::default(), name, level, &[]).op(POP_TOP);
         let image = image.build(Image::module(3, code.end()));

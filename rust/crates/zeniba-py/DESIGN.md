@@ -280,9 +280,10 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 
 - **Immediates.** A module object and a function of a module are values of a class of their own, so they cost no memory and are told apart from the static objects above by their class bits. The index holds the number of the module in the two lists (15 bits) and the member (12 bits, 0 for the module itself). A module therefore has at most 4094 members.
 - **Made when read.** A float, a `str` that is no static name and `bytes` are made at each read, so `math.pi is math.pi` is `False`. MicroPython keeps one object in its table.
-- **Names.** All names of modules and members are in the one list of static names. A table takes them with the `const fn` `names::required`, which does not compile for a name that is missing. `module::Module::new` does not compile for a table that is out of order or has a name twice; `module::ordered` puts it in order. A member is found by binary search, a module by a look through the short lists.
+- **Names.** All names of modules and members are in the one list of static names. A table takes them with the `const fn` `names::required`, which does not compile for a name that is missing. `module::Module::new` does not compile for a table that is out of order or has a name twice; `module::ordered` puts it in order. All three are for constants only, where their checks happen at compile time. A member is found by binary search, a module by a look through the short lists.
 - **Attributes.** `__name__` is there for every module. A store or a delete raises `AttributeError`, as for a built-in module of MicroPython. `__dict__` is missing.
 - **`import`.** A dotted name goes through the submodules of the first module, as `MICROPY_MODULE_BUILTIN_SUBPACKAGES` does. A name in a built-in module that has no such submodule is `ImportError`. A module that is not in the lists, and a relative import, raise `NotImplementedError` for RS32, from one function, `module::not_built_in`. `from a import *` stores all names without a leading `_` in one step, because a table is short and firmware.
+- **Submodules** have their full name, such as `net.wifi` for the member `wifi` of `net`, and `Module::new` checks it. So no search at the top level finds one by its last part. The owner's list is a `module::ModuleList`, which does not compile when a submodule is missing from it, a name is there twice or it is too long.
 - **`sys.modules`** and the contents of the modules are RS17.
 
 ## Integers
@@ -447,6 +448,7 @@ These are on purpose and stay.
 - `int` to `float` rounds to the nearest value. MicroPython adds the digits of a large integer one by one in `float`, which can differ in the last bit: it gives 2^40 for 2^40 + 2^16 + 1, and this gives 2^40 + 2^17.
 - Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: an integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both. Integers above 2^24 can do this, small and large ones: `16777217 == 16777216.0` is true. A NaN is not equal to itself under `==`, but a dictionary finds it by the object, as MicroPython does.
 - Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
+- A float, a long text or `bytes` of a built-in module is made at each read, so `math.pi is math.pi` is `False`.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
 - A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
