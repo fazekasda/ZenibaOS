@@ -28,9 +28,9 @@ A and C in the launcher read the drive, and so can a change to another page of i
 
 ### If your own app or worker uses files
 
-**Use full paths, such as `/notes.txt`, not plain names such as `notes.txt`.** This holds for `open()`, `os.stat`, `os.remove`, `os.rename` (both names), `os.mkdir` and `os.listdir` with a name. Names for `_zeniba.read()` stay as they are: they belong to the package.
-
-Both cores build a plain name's path in the same memory. If an app and a worker do so at the same moment, one can open, change or delete the wrong file, with no error ([what was seen](ctf-stability-performance.md#plain-file-names)).
+1. **Use files only in the app, not in a worker.** A worker may read its own package with `_zeniba.read()` until its `start()` has returned, and nothing after that. The app and the worker run on two cores, and the file systems have no lock. If both use files at the same moment, reads can be wrong and data can be lost, **also with full paths**.
+2. **Use full paths, such as `/notes.txt`, not plain names such as `notes.txt`.** This holds for every call that takes a file or folder name. It prevents one more fault: both cores build a plain name's path in the same memory, so a call can open, change or delete the wrong file, with no error ([what was seen](ctf-stability-performance.md#plain-file-names)). Do not use `os.chdir()`: it also moves the plain names of the other core. Names for `_zeniba.read()` stay as they are.
+3. **Leave the drive (`/system`) alone until your worker answers.** Workers load from there. `/notes.txt` is on the settings volume, which loading does not use.
 
 ## Checklist
 
