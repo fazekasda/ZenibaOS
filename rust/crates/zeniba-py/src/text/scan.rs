@@ -42,6 +42,9 @@ const GAP: u8 = 3;
 const NEW: u8 = 4;
 const TAIL: u8 = 5;
 
+/// What an item of a list costs, in bytes of work: its block and its place.
+const ITEM_COST: usize = 32;
+
 /// The white space of `split` and `strip`.
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -115,7 +118,10 @@ impl Job {
         Ok(())
     }
 
-    /// Adds the piece `from..to` to the list `v[2]`, and ends the step.
+    /// Adds the piece `from..to` to the list `v[2]`. A framed job ends the step
+    /// then, so that no item is added twice after `NoSpace`. One that its
+    /// instruction runs goes on: the instruction makes a new list when it runs
+    /// again.
     fn add(
         &mut self,
         cx: &mut Context<'_, '_>,
@@ -130,7 +136,8 @@ impl Job {
         if later {
             self.fill_later(value, from)?;
         }
-        *budget = 0;
+        spend(budget, ITEM_COST);
+        self.ended = self.framed;
         Ok(())
     }
 
@@ -845,7 +852,7 @@ impl Job {
                     self.fill_later(value, from)?;
                 }
                 self.phase += 1;
-                *budget = 0;
+                spend(budget, ITEM_COST);
             }
             PARTITION_DONE => return Ok(Some(tuple)),
             _ => return Err(Fault::Corrupt),

@@ -208,7 +208,7 @@ pub(crate) fn str_slice(
     job.start_walk(len, start)?;
     if stop != Value::NONE {
         let stop = str_index(cx, stop)?;
-        job.n[4] = stop.unsigned_abs().min(1 << 29);
+        job.n[4] = stop.unsigned_abs().min(methods::BEYOND);
         job.n[5] = 1 | u32::from(stop < 0) << 1;
     }
     job.begin(cx)

@@ -386,11 +386,11 @@ The digits of a float come from `core`, which gives the exact value. `repr` and 
 
 **The size limit.** Work on a text is linear in its data. One step does about `text::TEXT_STEP`, 16 KiB, of it: bytes copied, compared or scanned. At an estimated 5 MB/s for a loop over bytes in PSRAM, which nobody has measured, that is about 3 ms and leaves room in the 5 ms of a run. Fuel is charged as for any other work, 1 for 64 bytes.
 
-**Jobs.** A `text::Job` is one operation with its state: what it does, a phase, three values and six numbers. It fits `text::SLOTS` slots. The instruction, or the built-in that asks for it, runs steps of the job until `TEXT_STEP` is used up. A job that is done by then has its value at once. One that is not gets a frame, `TEXT_JOB`, which does one step at a time and takes an exception from outside between two steps, as `LONG_JOB` does. So a short operation and a long one are the same code, and no operation has to know its cost in advance.
+**Jobs.** A `text::Job` is one operation with its state: what it does, a phase, five values and eight numbers. It fits `text::SLOTS` slots. The instruction, or the built-in that asks for it, runs steps of the job until `TEXT_STEP` is used up. A job that is done by then has its value at once. One that is not gets a frame, `TEXT_JOB`, which does one step at a time and takes an exception from outside between two steps, as `LONG_JOB` does. So a short operation and a long one are the same code, and no operation has to know its cost in advance.
 
 - A step allocates before it changes anything that Python can see. After `NoSpace` it runs again from the state that was saved, so it may copy or scan a piece twice.
 - A result is allocated once, with a checked size, and then filled. A size that no arena holds is `NoSpace` and ends in `MemoryError`.
-- A step that appends to a list does one append and returns, so that no item is added twice.
+- A step of a job in a frame that appends to a list does one append and ends, so that no item is added twice after `NoSpace`. A job that its instruction runs appends on until `TEXT_STEP` is used up, an item counting as 32 bytes, because the instruction makes a new list when it runs again. So a short `split` needs no frame.
 - A search counts each byte that it compares and keeps how far it got in the needle. It is the plain search of MicroPython, so it can take the product of the two lengths, but never in one step.
 
 A position in a `str` is found by walking its bytes, as MicroPython does. So `s[i]` costs `i` characters, from the end for a negative `i`, and a loop over `s[i]` is quadratic. There is no index of characters.
@@ -399,7 +399,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 
 **Who is simple.** `b[i]`, `len` of `bytes`, `bool`, `chr` and `ord` of a short text are done in one step, because their cost does not grow with the data. Everything else that looks at a text is a job: `+`, `*`, `in`, the comparisons, `s[i]`, slices, `len` of a `str`, `hash`, `repr`, `encode` and `decode`. `str` and `bytes` as constructors keep a job in their own frames. `bytes()` of an iterable takes one item in a step. `len`, `hash`, `ord`, `str.encode` and `bytes.decode` are a `TextFn`: a simple function that may answer with a job. `print` gets a frame when it has `sep` or `end`, a large integer or more than `TEXT_STEP` of text.
 
-**Methods.** A method of `str` and `bytes` is a `TextFn`, one object for each of the two types, so that `str.upper(b"a")` is a `TypeError`. It checks its arguments and begins a job (`text/methods.rs`, `text/scan.rs`). `join` is a native frame: it collects the items of any iterable into a list, which may run Python code, then adds up their sizes and writes them into one block. `split`, `rsplit`, `splitlines` and `partition` add one item in a step, and an item that is longer than the step is copied by the next steps. `rsplit` with a limit collects from the end and then turns the list round. `splitlines` is the one method that takes a keyword.
+**Methods.** A method of `str` and `bytes` is a `TextFn`, one object for each of the two types, so that `str.upper(b"a")` is a `TypeError`. It checks its arguments and begins a job (`text/methods.rs`, `text/scan.rs`). `join` is a native frame: it collects the items of any iterable into a list, which may run Python code, then adds up their sizes and writes them into one block. `split`, `rsplit`, `splitlines` and `partition` make their items one after another, and one that is longer than the step is copied by the next steps. `rsplit` with a limit collects from the end and then turns the list round. `splitlines` is the one method that takes a keyword.
 
 **Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
 
@@ -425,6 +425,7 @@ These are on purpose and stay.
 - `strip` works on characters of a `str`, and `replace` of an empty `str` puts the new text between characters. MicroPython works on bytes in both, which can cut a character apart.
 - `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.
 - `bytes()` with more than three arguments raises with the text for a wrong number of them, which differs from MicroPython's.
+- `hex("")` raises `ValueError`. MicroPython writes a NUL byte between the digits.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 

@@ -10,15 +10,34 @@
 
 use super::walk::{Search, is_continuation};
 use super::{Job, Op, is_str, str_index};
-use crate::heap::Kind;
+use crate::heap::{Kind, MAX_WORDS};
 use crate::int::is_int;
 use crate::number_builtins::word;
 use crate::ops::{self, Reply};
 use crate::string::{self, Text, buffer};
 use crate::{Context, Error, Fault, Value, list, names};
 
-/// A bound or a limit beyond any text, which fits a slot.
-pub(super) const BEYOND: u32 = 1 << 28;
+/// A bound, a width or a limit beyond any text of the largest arena, small
+/// enough that the packed form of a bound fits a slot.
+pub(super) const BEYOND: u32 = 1 << 24;
+
+/// A `start` or `end` in one number: the magnitude, whether it is negative and
+/// that it is there.
+const fn packed(magnitude: u32, negative: bool) -> u32 {
+    magnitude << 2 | (negative as u32) << 1 | 1
+}
+
+/// The bytes of the largest arena, which no length or position reaches.
+const MAX_BYTES: usize = MAX_WORDS * 4;
+
+// Every number that a job saves fits a slot. The largest are: a packed bound;
+// a length or a position, below `MAX_BYTES`; the length that `repr` adds up,
+// 4 bytes for each byte; and `BEYOND` for a bound, a width or a limit.
+const _: () = {
+    assert!(MAX_BYTES < BEYOND as usize);
+    assert!(packed(BEYOND, true) <= Value::INT_MAX as u32);
+    assert!(4 * MAX_BYTES <= Value::INT_MAX as usize);
+};
 
 // Flags of the jobs that need them.
 /// A search or a split goes from the end.
@@ -63,7 +82,11 @@ fn check_kind(cx: &mut Context<'_, '_>, own: Value, arg: Value) -> Result<(), Fa
     match string::text(cx.heap, arg)? {
         Some(Text::Str(_)) if str => Ok(()),
         Some(Text::Bytes(_)) if !str => Ok(()),
-        _ => Err(raise_type(cx, arg)?),
+        _ if str => Err(raise_type(cx, arg)?),
+        _ => {
+            let given = ops::type_name(cx, arg)?;
+            Err(cx.raise(Error::NotBytes(given)))
+        }
     }
 }
 
@@ -75,21 +98,34 @@ fn bound(cx: &mut Context<'_, '_>, str: bool, arg: Option<Value>) -> Result<u32,
     };
     let n = if str {
         str_index(cx, arg)?
-    } else {
+    } else if ops::as_number(arg).as_int().is_some() || is_int(cx.heap, arg)? {
         word(cx, arg)?
+    } else {
+        // As `mp_get_index` has it.
+        let given = ops::type_of(cx, arg)?.name;
+        let class = names::BYTES;
+        return Err(cx.raise(Error::IndexType { class, given }));
     };
-    Ok(n.unsigned_abs().min(BEYOND) << 2 | u32::from(n < 0) << 1 | 1)
+    Ok(packed(n.unsigned_abs().min(BEYOND), n < 0))
 }
 
 /// A job over `text` between the arguments `start` and `end`, which are at
-/// `args[2..]`.
-fn bounded(cx: &mut Context<'_, '_>, op: Op, args: &[Value], needle: Value) -> Result<Job, Fault> {
+/// `args[2..]`. MicroPython converts `end` first for some methods.
+fn bounded(
+    cx: &mut Context<'_, '_>,
+    op: Op,
+    args: &[Value],
+    needle: Value,
+    end_first: bool,
+) -> Result<Job, Fault> {
     let text = argument(args, 0)?;
     let str = is_str(cx, text)?;
     let mut job = Job::new(op, text, needle);
     job.n[5] = if str { CHARS } else { 0 };
-    job.n[6] = bound(cx, str, args.get(2).copied())?;
-    job.n[7] = bound(cx, str, args.get(3).copied())?;
+    for at in if end_first { [3, 2] } else { [2, 3] } {
+        let packed = bound(cx, str, args.get(at).copied())?;
+        *job.n.get_mut(at + 4).ok_or(Fault::Corrupt)? = packed;
+    }
     Ok(job)
 }
 
@@ -104,14 +140,15 @@ pub(crate) fn find(
     let number = ops::as_number(needle).as_int();
     // `bytes` also looks for a number.
     if !is_str(cx, text)? && (number.is_some() || is_int(cx.heap, needle)?) {
-        let Some(byte) = number.and_then(|n| u8::try_from(n).ok()) else {
+        // One that is no machine word is an overflow.
+        let Ok(byte) = u8::try_from(word(cx, needle)?) else {
             return Err(cx.raise(Error::ByteRange));
         };
         needle = string::new_bytes(cx.heap, &[byte])?;
     } else {
         check_kind(cx, text, needle)?;
     }
-    let mut job = bounded(cx, Op::Find, args, needle)?;
+    let mut job = bounded(cx, Op::Find, args, needle, false)?;
     job.n[5] |= if back { BACK } else { 0 } | if raises { RAISES } else { 0 };
     job.begin(cx)
 }
@@ -120,13 +157,13 @@ pub(crate) fn find(
 pub(crate) fn occurrences(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let (text, needle) = (argument(args, 0)?, argument(args, 1)?);
     check_kind(cx, text, needle)?;
-    bounded(cx, Op::Occurrences, args, needle)?.begin(cx)
+    bounded(cx, Op::Occurrences, args, needle, false)?.begin(cx)
 }
 
 /// `startswith` and `endswith`. A prefix is checked when its turn comes.
 pub(crate) fn affix(cx: &mut Context<'_, '_>, args: &[Value], ends: bool) -> Result<Reply, Fault> {
     let prefix = argument(args, 1)?;
-    let mut job = bounded(cx, Op::Affix, args, prefix)?;
+    let mut job = bounded(cx, Op::Affix, args, prefix, true)?;
     job.n[5] |= if ends { BACK } else { 0 };
     job.begin(cx)
 }
@@ -167,7 +204,7 @@ pub(crate) fn center(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, 
     // A negative width is a huge one in MicroPython, which no arena holds.
     let width = u32::try_from(word(cx, width)?).map_err(|_| Fault::NoSpace)?;
     let mut job = Job::new(Op::Center, argument(args, 0)?, Value::NULL);
-    job.n[2] = width.min(1 << 29);
+    job.n[2] = width.min(BEYOND);
     job.begin(cx)
 }
 

@@ -9,7 +9,7 @@ use std::vec::Vec;
 use super::exception_tests::prints;
 use super::generator_tests::module;
 use super::stepped_tests::show;
-use super::testing::{Asm, Image, Room, run};
+use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
 use crate::BinaryOp;
 use crate::opcode::*;
@@ -365,6 +365,18 @@ fn the_errors_have_their_texts() {
             "only slices with step=1 (aka None) are supported",
         ),
         (call("bytes", &[s("a"), s("x")]), "unknown encoding: x"),
+        (
+            method(b("ab"), "find", &[s("a")]),
+            "can't convert 'str' object to bytes implicitly",
+        ),
+        (
+            method(
+                b("abc"),
+                "find",
+                &[b("a"), op(BinaryOp::TrueDivide, I(1), I(1))],
+            ),
+            "bytes indices must be integers, not float",
+        ),
         (call("chr", &[I(-1)]), "char not in range(0x110000)"),
         (
             call("ord", &[s("ab")]),
@@ -676,10 +688,77 @@ fn splitlines_takes_keepends_by_name() {
         .op(POP_TOP);
     let image = image.build(Image::module(8, code.end()));
     prints(32 * 1024, &image, "2\n");
+}
 #[test]
 fn an_item_of_bytes_beyond_a_word_overflows() {
     let large = op(BinaryOp::Lshift, I(1), I(40));
     fails(call("bytes", &[E::List([large].to_vec())]), |e| {
         e == Error::IntOverflow
     });
+}
+
+#[test]
+fn a_bound_far_beyond_a_long_text_is_cut_to_it() {
+    let (low, high) = (I(-1_000_000_000), I(1_000_000_000));
+    for long in [
+        op(BinaryOp::Multiply, s("a"), I(20_000)),
+        op(BinaryOp::Multiply, b("a"), I(20_000)),
+    ] {
+        let needle = slice(long.clone(), Some(0), Some(1));
+        let of = |name, args: [E; 2]| {
+            let [start, end] = args;
+            method(long.clone(), name, &[needle.clone(), start, end])
+        };
+        check(
+            200 * 1024,
+            &[
+                (of("find", [I(0), high.clone()]), "0"),
+                (of("rfind", [low.clone(), high.clone()]), "19999"),
+                (of("find", [high.clone(), high.clone()]), "-1"),
+                (of("count", [low.clone(), high.clone()]), "20000"),
+                (of("count", [low.clone(), low.clone()]), "0"),
+                (of("endswith", [low.clone(), high.clone()]), "True"),
+            ],
+        );
+    }
+}
+
+/// 6000 items with a separator of 200,000 bytes between them are more than
+/// 2^30 bytes, which no arena holds.
+#[test]
+fn a_join_that_no_arena_holds_is_a_memory_error() {
+    let many = op(BinaryOp::Multiply, s("a "), I(6_000));
+    let value = method(
+        op(BinaryOp::Multiply, s("-"), I(200_000)),
+        "join",
+        &[method(many, "split", &[])],
+    );
+    let mut image = Image::new();
+    let code = push(&mut image, Asm::default(), &value);
+    let image = image.build(Image::module(16, code.op(POP_TOP).end()));
+    let room = Room {
+        arena: 600 * 1024,
+        ..Room::default()
+    };
+    run(room, &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::MemoryError));
+    });
+}
+
+/// A short `split` costs what its five bytes and three items do, not a step
+/// for each item.
+#[test]
+fn a_short_split_uses_little_fuel() {
+    let value = call("len", &[method(s("a,b,c"), "split", &[s(",")])]);
+    let mut image = Image::new();
+    let print = image.name("print");
+    let code = show(Asm::default(), print, |code| push(&mut image, code, &value));
+    let image = image.build(Image::module(16, code.end()));
+    run_with(
+        Room::default(),
+        &image,
+        |vm| assert_eq!(vm.run(50), Status::Finished),
+        |_, status| assert_eq!(status, Status::Finished),
+    );
 }

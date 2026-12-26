@@ -2,6 +2,7 @@
 //! that it can stop after [`TEXT_STEP`] bytes of work and go on later. See
 //! "Text and bytes" in `DESIGN.md`.
 
+use super::methods::BEYOND;
 use super::walk::{Found, Place, Search, char_len, is_continuation, walk};
 use crate::exception::text::escape;
 use crate::heap::{Heap, Kind};
@@ -106,6 +107,11 @@ pub struct Job {
     /// `n[6]` on, with `n[7]` bytes written. `NULL` without one.
     pub(crate) v: [Value; 5],
     pub(crate) n: [u32; 8],
+    /// The job was saved in a frame, so a step that runs out of memory runs
+    /// again from the slots. Not saved itself.
+    pub(super) framed: bool,
+    /// Set by a step after which the job has to be saved.
+    pub(super) ended: bool,
 }
 
 /// The bytes of a value that has them.
@@ -248,6 +254,8 @@ impl Job {
             phase: 0,
             v: [a, b, Value::NULL, Value::NULL, Value::NULL],
             n: [0; 8],
+            framed: false,
+            ended: false,
         }
     }
 
@@ -288,6 +296,8 @@ impl Job {
             op: *OPS.get((tag / 8) as usize).ok_or(Fault::Corrupt)?,
             phase: (tag % 8) as u8,
             v: [a, b, c, d, e],
+            framed: true,
+            ended: false,
             n,
         })
     }
@@ -297,7 +307,7 @@ impl Job {
     pub(crate) fn run_step(&mut self, cx: &mut Context<'_, '_>) -> Result<Option<Value>, Fault> {
         let mut budget = TEXT_STEP;
         let mut done = None;
-        while done.is_none() && budget > 0 {
+        while done.is_none() && budget > 0 && !self.ended {
             if self.v[4].is_null() {
                 done = self.advance(cx, &mut budget)?;
             } else {
@@ -579,7 +589,7 @@ impl Job {
         let back = index < 0;
         self.n[0] = if back { number(len)? } else { 0 };
         // More than any text has, and small enough for a slot.
-        self.n[1] = index.unsigned_abs().min(1 << 29);
+        self.n[1] = index.unsigned_abs().min(BEYOND);
         self.n[2] = u32::from(back);
         Ok(())
     }

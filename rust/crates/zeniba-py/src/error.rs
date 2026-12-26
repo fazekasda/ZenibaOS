@@ -110,6 +110,9 @@ pub enum Error {
     /// `TypeError: can't convert 'int' object to str implicitly`, for the key
     /// of a keyword argument.
     KeywordNotStr(Value),
+    /// `TypeError: can't convert 'str' object to bytes implicitly`, for an
+    /// argument of a method of `bytes`.
+    NotBytes(Value),
     /// `TypeError: extra keyword arguments given`, of `print`.
     ExtraKeywords,
     /// `TypeError: argument has wrong type`, of a method called with the wrong
@@ -333,6 +336,7 @@ impl Error {
             | Self::MissingKeyword(_)
             | Self::MissingKeywordOnly
             | Self::KeywordNotStr(_)
+            | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::WrongArgumentType
             | Self::SendNonNone
@@ -434,6 +438,7 @@ impl Error {
             Self::NonHexDigit => none(77),
             Self::RsplitNone => none(78),
             Self::JoinItem => none(79),
+            Self::NotBytes(class) => one(80, class),
         }
     }
 
@@ -547,6 +552,7 @@ impl Error {
             77 => Self::NonHexDigit,
             78 => Self::RsplitNone,
             79 => Self::JoinItem,
+            80 => Self::NotBytes(first),
             _ => return None,
         })
     }

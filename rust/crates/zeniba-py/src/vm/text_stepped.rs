@@ -7,7 +7,7 @@
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
 use super::native::{Native, Step};
-use crate::heap::Kind;
+use crate::heap::{Kind, MAX_WORDS};
 use crate::number_builtins::word;
 use crate::object::{self, Stepped};
 use crate::ops;
@@ -226,6 +226,10 @@ const SIZE: usize = 8;
 /// The fuel, in bytes, that looking at one item costs.
 const ITEM_COST: usize = 16;
 
+// The largest numbers of `join`: the size, up to the check against the largest
+// arena, and the pieces, two for each item of a list that is in it.
+const _: () = assert!(MAX_WORDS * 4 <= Value::INT_MAX as usize);
+
 /// The length of an item, which has to be of the kind of the separator.
 fn part_len(cx: &mut Context<'_, '_>, separator: Value, part: Value) -> Result<usize, Fault> {
     let str = matches!(string::text(cx.heap, separator)?, Some(Text::Str(_)));
@@ -290,6 +294,10 @@ fn measure(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             len.checked_add(between).ok_or(Fault::NoSpace)?
         };
         size = size.checked_add(len).ok_or(Fault::NoSpace)?;
+        // No arena holds it, and the sum so far has to fit a slot.
+        if size > MAX_WORDS * 4 {
+            return Err(Fault::NoSpace);
+        }
         index += 1;
     }
     if index < count {

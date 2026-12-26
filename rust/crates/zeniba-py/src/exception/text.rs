@@ -474,6 +474,11 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
             Num(n),
             b" found",
         ),
+        Error::NotBytes(class) => around(
+            b"can't convert '",
+            Text(class),
+            b"' object to bytes implicitly",
+        ),
         Error::EmptySeparator => one(b"empty separator"),
         Error::SubstringNotFound => one(b"substring not found"),
         Error::NonHexDigit => one(b"non-hex digit"),
