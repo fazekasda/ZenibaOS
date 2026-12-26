@@ -352,3 +352,43 @@ fn errors_come_in_the_order_and_on_the_line_of_compile_c() {
         assert_eq!(compile(source).unwrap_err(), (error, line), "{source:?}");
     }
 }
+
+#[test]
+fn slices_with_a_step() {
+    let cases: &[(&str, &[u8])] = &[
+        (
+            "a[b::d]\n",
+            &[0x11, 2, 0x11, 3, 0x51, 0x11, 4, 0x2e, 3, 0x55, 0x59],
+        ),
+        (
+            "a[:c:d]\n",
+            &[0x11, 2, 0x51, 0x11, 3, 0x11, 4, 0x2e, 3, 0x55, 0x59],
+        ),
+        // A step that is left out is not an argument of the slice.
+        (
+            "a[b:c:]\n",
+            &[0x11, 2, 0x11, 3, 0x11, 4, 0x2e, 2, 0x55, 0x59],
+        ),
+    ];
+    for &(source, expected) in cases {
+        assert_eq!(code(source), expected, "{source:?}");
+    }
+}
+
+/// `*x` is one positional argument and `**x` one keyword argument.
+#[test]
+fn star_arguments_and_method_calls_count_to_255() {
+    let method = |n: usize| std::format!("a.f({})\n", "b, ".repeat(n));
+    let star = |n: usize| std::format!("f(*x, {})\n", "b, ".repeat(n - 1));
+    let double_star = |n: usize| std::format!("a.f({}**x)\n", "k=b, ".repeat(n - 1));
+    for n in [255, 256] {
+        for source in [method(n), star(n), double_star(n)] {
+            let result = compile(&source).map(|_| ());
+            let expected = match n {
+                255 => Ok(()),
+                _ => Err((CompileError::TooManyArguments, 1)),
+            };
+            assert_eq!(result, expected, "{source:?}");
+        }
+    }
+}
