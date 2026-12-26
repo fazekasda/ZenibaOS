@@ -129,11 +129,11 @@ A lock around the whole operation would also have closed the relative names. It 
 
 ### Files that a stopped app left open
 
-Stopping an app does not close its files. The garbage collector closes them, at some later moment. If a format came in between, that late close wrote the file's last data and its directory entry into the new volume, at places that belonged to the old one. Found in the source on 26 December 2026. The writes were then shown with the shell's own code on MicroPython's unix port.
+Stopping an app does not close its files. The garbage collector closes them at some later moment, or a soft reset does, such as the one before `mpremote exec`. If a format came in between, that late close wrote the file's last data and its directory entry into the new volume, at places that belonged to the old one. Found in the source on 26 December 2026, and then seen in the emulator on the image without the fix: a worker had a file open in `/system/apps`, the app volume was formatted, four new files were written there from the prompt, and a soft reset followed. One of the four then had the old file's length and another new file's data, and `fsck.fat` found a lost cluster.
 
 | Format in recovery | The fault | How to reach it |
 | --- | --- | --- |
-| **Format app volume** | It stopped the apps, but did not close their files | With the buttons: an app or worker has data in a file on `/system` that it has not saved, and runs or is held while the wearer formats |
+| **Format the app volume** | It stopped the apps, but did not close their files | With the buttons: an app or worker has data in a file on `/system` that it has not saved, and runs or is held while the wearer formats |
 | **Format settings volume** | It did not even stop the apps | Only with a developer's console. Recovery offers this format only while `/` counts as unmounted, and then an app has no file there. The exception is a format that Ctrl-C interrupted after its mount. |
 
 | Image | State |
@@ -145,7 +145,7 @@ Stopping an app does not close its files. The garbage collector closes them, at 
 Both formats now do the same: stop both apps, or refuse and erase nothing. Then close what they left open (`Shell.drop_files()`). Then format. The second step is two things:
 
 1. **A garbage collection, and one pass of the dispatcher.** The collection itself closes nothing. It puts up to 32 unreachable files in a queue, and the pass closes all of them. An error in one close is printed, and the others still run.
-2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. So a stopped worker's file can survive a collection, and more than 32 files need a second one. A late close of such a file now gets an error in place of a write.
+2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. **In the emulator the worker's file survived two collections in every run**, because an old word on that stack still pointed to its timer callback. So for a worker this second step is the one that protects the volume. More than 32 files also need a second collection. A late close of such a file now gets an error in place of a write.
 
 **What is left:** the read-only state stops writes, not erases. FatFs never erases by itself. littlefs does, so a late close on the old settings volume could still erase a sector of the new one. That needs the interrupted format of the table, a file with unsaved data on `/`, and a file that survives the collection. Nobody has seen it.
 
