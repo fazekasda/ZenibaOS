@@ -3,8 +3,9 @@
 
 use crate::builtins;
 use crate::exception::types as exceptions;
+use crate::number_builtins;
 use crate::ops::types;
-use crate::vm::{Native, Step, stepped};
+use crate::vm::{Native, Step, number_stepped, stepped};
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
 /// A unary operator, `bool` or `len` on a value of the type.
@@ -173,6 +174,20 @@ objects! {
     UNICODE_ERROR = Object::Type(&exceptions::UNICODE_ERROR),
     FLOAT_TYPE = Object::Type(&types::FLOAT),
     LONG_JOB = Object::Stepped(&stepped::LONG_JOB),
+    ABS = Object::Function(&number_builtins::ABS),
+    HASH = Object::Function(&number_builtins::HASH),
+    INT_FROM_BYTES = Object::Function(&number_builtins::FROM_BYTES),
+    INT_TO_BYTES = Object::Function(&number_builtins::TO_BYTES),
+    INT_NEW = Object::Stepped(&number_stepped::INT),
+    STR_NEW = Object::Stepped(&number_stepped::STR),
+    REPR = Object::Stepped(&number_stepped::REPR),
+    HEX = Object::Stepped(&number_stepped::HEX),
+    OCT = Object::Stepped(&number_stepped::OCT),
+    BIN = Object::Stepped(&number_stepped::BIN),
+    DIVMOD = Object::Stepped(&number_stepped::DIVMOD),
+    POW = Object::Stepped(&number_stepped::POW),
+    ROUND = Object::Stepped(&number_stepped::ROUND),
+    LONG_PRINT = Object::Stepped(&number_stepped::PRINT),
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),

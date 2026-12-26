@@ -10,7 +10,7 @@
 use super::call::{After, Site};
 use super::step::Flow;
 use super::{Frame, Vm};
-use crate::int::{Job, SLOTS};
+use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Operation, Outcome};
 use crate::vm::stepped::INTERRUPT;
@@ -184,15 +184,29 @@ impl<'m> Vm<'m> {
         after: After,
     ) -> Result<Flow, Fault> {
         let slots = job.save()?;
+        self.push_operation(object::LONG_JOB, &slots, operands, after)
+    }
+
+    /// Starts the operation that `object` stands for, with these values in its
+    /// slots, in place of the `operands` on top. None of the slots may reach
+    /// into the frame below.
+    pub(super) fn push_operation(
+        &mut self,
+        object: Value,
+        slots: &[Value],
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
         let base = self.frame()?.end();
-        if self.depth >= self.frames.len() || base + SLOTS > self.stack.len() {
+        let size = u16::try_from(slots.len()).map_err(|_| Fault::Corrupt)?;
+        if self.depth >= self.frames.len() || base + slots.len() > self.stack.len() {
             return Err(self.context().raise(Error::Recursion));
         }
-        self.context().charge(SLOTS);
+        self.context().charge(slots.len());
         self.stack
-            .get_mut(base..base + SLOTS)
+            .get_mut(base..base + slots.len())
             .ok_or(Fault::Corrupt)?
-            .copy_from_slice(&slots);
+            .copy_from_slice(slots);
         self.drop_operands(operands)?;
         let advance = match after {
             After::Next(length) => length,
@@ -201,9 +215,8 @@ impl<'m> Vm<'m> {
                 0
             }
         };
-        let size = u16::try_from(SLOTS).map_err(|_| Fault::Corrupt)?;
         self.push_frame(Frame {
-            function: object::LONG_JOB,
+            function: object,
             base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
             size: u32::from(size),
             n_state: size,

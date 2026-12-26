@@ -5,7 +5,8 @@ use super::{BinaryOp, Item, Reply, UnaryOp, check_key, not_yet, number, type_of}
 use crate::float;
 use crate::format;
 use crate::heap::Kind;
-use crate::int::{is_int, to_word};
+use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
+use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
 use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names};
@@ -28,8 +29,12 @@ pub(crate) const EMPTY_SLOTS: Type = Type {
     base: Value::NULL,
 };
 
+const INT_MEMBERS: &[(Value, Value)] = &[
+    (names::FROM_BYTES, object::INT_FROM_BYTES),
+    (names::TO_BYTES, object::INT_TO_BYTES),
+];
+
 // The methods of MicroPython that do not exist here yet.
-const INT_LATER: &[Value] = &[names::FROM_BYTES, names::TO_BYTES];
 const STR_LATER: &[Value] = &[
     names::CENTER,
     names::COUNT,
@@ -162,16 +167,18 @@ pub static BOOL: Type = Type {
     name: names::BOOL,
     object: object::BOOL_TYPE,
     print: Some(builtins::print_constant),
+    construct: Some(&number_builtins::BOOL),
     ..EMPTY_SLOTS
 };
 
 pub static INT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
-    later: Some((Later::Rs12, INT_LATER)),
+    members: INT_MEMBERS,
     unary: Some(number::int_unary),
     binary: Some(number::binary),
     print: Some(builtins::print_int),
+    construct_stepped: object::INT_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -182,6 +189,7 @@ pub static FLOAT: Type = Type {
     unary: Some(number::float_unary),
     binary: Some(number::binary),
     print: Some(float_print),
+    construct: Some(&number_builtins::FLOAT),
     ..EMPTY_SLOTS
 };
 
@@ -189,7 +197,7 @@ pub static FLOAT: Type = Type {
 pub static BIGINT: Type = Type {
     name: names::INT,
     object: object::INT_TYPE,
-    later: Some((Later::Rs12, INT_LATER)),
+    members: INT_MEMBERS,
     unary: Some(number::int_unary),
     binary: Some(number::binary),
     print: Some(bigint_print),
@@ -205,6 +213,7 @@ pub static STR: Type = Type {
     item: Some(text_item),
     iterate: Some(str_next),
     print: Some(builtins::print_str),
+    construct_stepped: object::STR_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -386,8 +395,13 @@ fn float_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
     Ok(())
 }
 
-fn bigint_print(cx: &mut Context<'_, '_>, _: Value) -> Result<(), Fault> {
-    not_yet(cx, Later::Rs12)
+fn bigint_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let mut buffer = [0; PRINT_TEXT];
+    // A longer one is printed by a frame, which does not come here.
+    let text = short_decimal(cx.heap, value, &mut buffer)?.unwrap_or(b"...");
+    cx.charge(text.len() / 4);
+    cx.host.write(text);
+    Ok(())
 }
 
 /// The bytes of a `str` or `bytes` value.

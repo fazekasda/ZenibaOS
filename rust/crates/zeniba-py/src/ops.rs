@@ -13,7 +13,7 @@ use crate::exception;
 use crate::heap::Kind;
 use crate::int::Job;
 use crate::object::{Builtin, Object, Stepped, Type, static_object};
-use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, string};
+use crate::{Class, Constant, Context, Error, Fault, Later, Value, dict, object, string};
 
 /// A unary operator. The first four have their numbers in the bytecode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,10 +119,8 @@ pub(crate) enum Operation {
     /// `left op right`.
     Binary(BinaryOp),
     /// `divmod(left, right)`.
-    #[expect(dead_code, reason = "`divmod` comes with the second half of RS12d")]
     DivMod,
     /// `pow(left, right, third)`.
-    #[expect(dead_code, reason = "`pow` comes with the second half of RS12d")]
     PowMod,
 }
 
@@ -171,7 +169,7 @@ fn exception_type(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, F
 }
 
 /// The name of the type of a value, for an error.
-fn type_name(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+pub(crate) fn type_name(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
     Ok(type_of(cx, value)?.name)
 }
 
@@ -228,7 +226,7 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
 }
 
 /// `False` and `True` as the integers that they are in arithmetic.
-fn as_number(value: Value) -> Value {
+pub(crate) fn as_number(value: Value) -> Value {
     let int = |n| Value::int(n).unwrap_or(value);
     match value {
         Value::FALSE => int(0),
@@ -516,6 +514,11 @@ pub fn attribute(
     let kind = type_of(cx, object)?;
     if name == crate::names::__CLASS__ {
         return Ok((kind.object, Value::NULL));
+    }
+    // A class method, which gets the class also from a value of it.
+    let is_int = kind.object == object::INT_TYPE || object == object::INT_TYPE;
+    if is_int && name == crate::names::FROM_BYTES {
+        return Ok((object::INT_FROM_BYTES, object::INT_TYPE));
     }
     let member = |kind: &Type| kind.members.iter().find(|m| m.0 == name).map(|m| m.1);
     // An attribute of a type itself: its methods, not bound.

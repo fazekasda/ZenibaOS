@@ -35,8 +35,8 @@ mod text;
 pub use convert::{from_bytes, from_f32, to_bytes, to_f32};
 pub use job::{Job, Output, SLOTS, Start, divmod, floor_div, modulo, mul, pow, pow_mod};
 pub use linear::{abs, add, and, invert, neg, or, shl, shr, sub, xor};
-pub(crate) use text::parse_constant;
 pub use text::{Begun, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr, parse, to_str};
+pub(crate) use text::{PRINT_TEXT, is_long, parse_constant, short_decimal};
 
 use core::cmp::Ordering;
 

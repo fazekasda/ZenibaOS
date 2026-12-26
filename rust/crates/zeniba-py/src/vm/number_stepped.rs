@@ -1,0 +1,507 @@
+//! The built-in functions of numbers that take steps, and `print` of a large
+//! integer.
+//!
+//! A conversion between a number and text takes a frame, because its job is as
+//! large as the number. `divmod`, `pow` and `round` take one because they ask
+//! for operators that can be jobs.
+
+// `round` of an integer follows `mp_builtin_round`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modbuiltins.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
+use core::cmp::Ordering;
+
+use super::native::{Native, Step};
+use crate::float;
+use crate::format;
+use crate::heap::Kind;
+use crate::int::{self, Begun, Budget, MAX_DIGITS, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr};
+use crate::number_builtins::word;
+use crate::object::Stepped;
+use crate::ops::number::{self, JOB_BUDGET};
+use crate::ops::{self, BinaryOp, Operation, types};
+use crate::string::{self, Text, alloc_text};
+use crate::{Context, Error, Fault, Later, Value, names};
+
+const fn stepped(
+    name: Value,
+    min: u16,
+    max: u16,
+    slots: u16,
+    step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>,
+) -> Stepped {
+    Stepped {
+        name,
+        owner: Value::NULL,
+        min,
+        max,
+        slots,
+        step,
+        catch: None,
+    }
+}
+
+/// The slots of `int`: the argument, the base and a [`Parse`].
+const INT_SLOTS: u16 = 2 + PARSE_SLOTS as u16;
+/// The slots of a function that writes a number: the argument and a [`ToStr`].
+const TEXT_SLOTS: u16 = 1 + TO_STR_SLOTS as u16;
+
+pub(crate) static INT: Stepped = stepped(names::INT, 0, 2, INT_SLOTS, int_new);
+// With more arguments `str` decodes, which RS12c adds.
+pub(crate) static STR: Stepped = stepped(names::STR, 0, 3, TEXT_SLOTS, str_new);
+pub(crate) static REPR: Stepped = stepped(names::REPR, 1, 1, TEXT_SLOTS, repr);
+pub(crate) static HEX: Stepped = stepped(names::HEX, 1, 1, TEXT_SLOTS, hex);
+pub(crate) static OCT: Stepped = stepped(names::OCT, 1, 1, TEXT_SLOTS, oct);
+pub(crate) static BIN: Stepped = stepped(names::BIN, 1, 1, TEXT_SLOTS, bin);
+pub(crate) static DIVMOD: Stepped = stepped(names::DIVMOD, 2, 2, 3, divmod);
+pub(crate) static POW: Stepped = stepped(names::POW, 2, 3, 4, pow);
+pub(crate) static ROUND: Stepped = stepped(names::ROUND, 1, 2, 7, round);
+
+/// The longest text of an argument of `int` that can give a number within
+/// [`MAX_DIGITS`], with room for a prefix and some zeros in front.
+fn longest_text(base: u32) -> usize {
+    // Each character stands for at least this many bits.
+    let bits = base.checked_ilog2().unwrap_or(1);
+    MAX_DIGITS * 32 / bits.max(1) as usize + 64
+}
+
+fn int_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    if frame.step()? != 0 {
+        return int_parse(frame);
+    }
+    let given = frame.len()?;
+    if given == 0 {
+        return Ok(Step::Done(Value::int(0).ok_or(Fault::Corrupt)?));
+    }
+    let value = frame.slot(0)?;
+    let base = match given {
+        1 => None,
+        _ => {
+            let base = frame.slot(1)?;
+            let base = word(&mut frame.context(), base)?;
+            match u32::try_from(base) {
+                Ok(base @ (0 | 2..=36)) => Some(base),
+                _ => return Err(frame.context().raise(Error::IntBase)),
+            }
+        }
+    };
+    let cx = &mut frame.context();
+    let is_text = string::text(cx.heap, value)?.is_some();
+    if !is_text {
+        if base.is_some() {
+            let name = ops::type_name(cx, value)?;
+            return Err(cx.raise(Error::KeywordNotStr(name)));
+        }
+        let value = ops::as_number(value);
+        if int::is_int(cx.heap, value)? {
+            return Ok(Step::Done(value));
+        }
+        if float::is_float(cx.heap, value)? {
+            let x = float::get(cx.heap, value)?;
+            return match int::from_f32(cx.heap, x) {
+                Ok(made) => Ok(Step::Done(made)),
+                Err(failure) => Err(number::int_fault(cx, failure)),
+            };
+        }
+        let name = ops::type_name(cx, value)?;
+        return Err(cx.raise(Error::CannotConvertInt(name)));
+    }
+    let base = base.unwrap_or(10);
+    if types::text_of(cx, value)?.len() > longest_text(base) {
+        return Err(cx.raise(Error::IntTooLarge));
+    }
+    match int::parse(cx.heap, value, base) {
+        Ok(Begun::Done(made)) => Ok(Step::Done(number::bounded(cx, made)?)),
+        Ok(Begun::Job(job)) => {
+            let state = job.save()?;
+            if given == 1 {
+                frame.push(Value::NULL)?;
+            }
+            for value in state {
+                frame.push(value)?;
+            }
+            Ok(Step::More(1))
+        }
+        Err(failure) => Err(number::int_fault(cx, failure)),
+    }
+}
+
+fn int_parse(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let mut slots = [Value::NULL; PARSE_SLOTS];
+    for (n, slot) in slots.iter_mut().enumerate() {
+        *slot = frame.slot(2 + n)?;
+    }
+    let mut job = Parse::load(&slots)?;
+    let mut budget = Budget::new(JOB_BUDGET);
+    let done = job.step(frame.context().heap, &mut budget);
+    frame.context().charge(budget.used());
+    let done = match done {
+        Ok(done) => done,
+        Err(failure) => return Err(number::int_fault(&mut frame.context(), failure)),
+    };
+    for (n, value) in job.save()?.into_iter().enumerate() {
+        frame.set_slot(2 + n, value)?;
+    }
+    Ok(match done {
+        Some(made) => Step::Done(number::bounded(&mut frame.context(), made)?),
+        None => Step::More(1),
+    })
+}
+
+fn new_str(cx: &mut Context<'_, '_>, text: &[u8]) -> Result<Step, Fault> {
+    Ok(Step::Done(alloc_text(cx.heap, Kind::Str, text)?))
+}
+
+/// Writes an integer in a `str`, in this step or in the ones of a job.
+fn integer_text(frame: &mut Native<'_, '_>, value: Value, style: Style) -> Result<Step, Fault> {
+    match int::to_str(frame.context().heap, value, style)? {
+        Begun::Done(text) => Ok(Step::Done(text)),
+        Begun::Job(job) => {
+            for value in job.save()? {
+                frame.push(value)?;
+            }
+            Ok(Step::More(1))
+        }
+    }
+}
+
+/// A step of the job of [`integer_text`].
+fn text_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match step_to_str(frame, 1)? {
+        Some(text) => Step::Done(text),
+        None => Step::More(1),
+    })
+}
+
+/// Does a piece of the [`ToStr`] in the slots from `at` on.
+fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Option<Value>, Fault> {
+    let mut slots = [Value::NULL; TO_STR_SLOTS];
+    for (n, slot) in slots.iter_mut().enumerate() {
+        *slot = frame.slot(at + n)?;
+    }
+    let mut job = ToStr::load(&slots)?;
+    let mut budget = Budget::new(JOB_BUDGET);
+    let done = job.step(frame.context().heap, &mut budget)?;
+    frame.context().charge(budget.used());
+    for (n, value) in job.save()?.into_iter().enumerate() {
+        frame.set_slot(at + n, value)?;
+    }
+    Ok(done)
+}
+
+/// `str(value)`, or `repr(value)`, of a value that is a number or `None`.
+fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    match value {
+        Value::NONE => return new_str(cx, b"None"),
+        Value::FALSE => return new_str(cx, b"False"),
+        Value::TRUE => return new_str(cx, b"True"),
+        _ => {}
+    }
+    if float::is_float(cx.heap, value)? {
+        let text = format::float_repr(float::get(cx.heap, value)?);
+        return new_str(cx, text.as_bytes());
+    }
+    if int::is_int(cx.heap, value)? {
+        return integer_text(frame, value, Style::DECIMAL);
+    }
+    match string::text(cx.heap, value)? {
+        Some(_) => ops::not_yet(cx, Later::Rs12),
+        None => ops::not_yet(cx, Later::Rs13),
+    }
+}
+
+fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    if frame.step()? != 0 {
+        return text_job(frame);
+    }
+    match frame.len()? {
+        0 => new_str(&mut frame.context(), b""),
+        1 => {
+            let value = frame.slot(0)?;
+            match string::text(frame.context().heap, value)? {
+                Some(Text::Str(_)) => Ok(Step::Done(value)),
+                _ => written(frame, value),
+            }
+        }
+        _ => ops::not_yet(&mut frame.context(), Later::Rs12),
+    }
+}
+
+fn repr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    if frame.step()? != 0 {
+        return text_job(frame);
+    }
+    let value = frame.slot(0)?;
+    written(frame, value)
+}
+
+/// `hex`, `oct` and `bin`: the integer with its prefix.
+fn prefixed(frame: &mut Native<'_, '_>, base: u8) -> Result<Step, Fault> {
+    if frame.step()? != 0 {
+        return text_job(frame);
+    }
+    let value = frame.slot(0)?;
+    let cx = &mut frame.context();
+    let number = ops::as_number(value);
+    if !int::is_int(cx.heap, number)? {
+        let name = ops::type_name(cx, value)?;
+        // `bin` is `'{:#b}'.format`, the others are `%`.
+        return Err(cx.raise(match base {
+            2 => Error::NotBinary(name),
+            _ => Error::CannotConvertInt(name),
+        }));
+    }
+    let style = Style {
+        base,
+        prefix: true,
+        ..Style::DECIMAL
+    };
+    integer_text(frame, number, style)
+}
+
+fn hex(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    prefixed(frame, 16)
+}
+
+fn oct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    prefixed(frame, 8)
+}
+
+fn bin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    prefixed(frame, 2)
+}
+
+fn divmod(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => Step::Operator {
+            operation: Operation::DivMod,
+            operands: [frame.slot(0)?, frame.slot(1)?, Value::NULL],
+            then: 1,
+        },
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+fn pow(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    if frame.step()? != 0 {
+        return Ok(Step::Done(frame.top()?));
+    }
+    let modulus = match frame.len()? {
+        2 => Value::NONE,
+        _ => frame.slot(2)?,
+    };
+    let operation = match modulus {
+        Value::NONE => Operation::Binary(BinaryOp::Power),
+        _ => Operation::PowMod,
+    };
+    Ok(Step::Operator {
+        operation,
+        operands: [frame.slot(0)?, frame.slot(1)?, modulus],
+        then: 1,
+    })
+}
+
+/// `round(value, digits)`. Slots: the value, the digits, and for an integer
+/// and digits below 0 then the power of 10, what `divmod` gives, half of the
+/// power, the value rounded down and the value rounded up.
+fn round(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let operator = |op, a, b, then| Step::Operator {
+        operation: op,
+        operands: [a, b, Value::NULL],
+        then,
+    };
+    let binary = Operation::Binary;
+    Ok(match frame.step()? {
+        0 => return round_begin(frame),
+        1 => operator(Operation::DivMod, frame.slot(0)?, frame.slot(2)?, 2),
+        2 => {
+            let two = Value::int(2).ok_or(Fault::Corrupt)?;
+            operator(binary(BinaryOp::FloorDivide), frame.slot(2)?, two, 3)
+        }
+        3 => {
+            let rest = item(frame, 1)?;
+            operator(binary(BinaryOp::Subtract), frame.slot(0)?, rest, 4)
+        }
+        4 => {
+            let (quotient, rest) = (item(frame, 0)?, item(frame, 1)?);
+            let half = frame.slot(4)?;
+            let cx = &mut frame.context();
+            cx.charge(number::size(cx, half)?.saturating_mul(2));
+            let up = match int::compare(cx.heap, rest, half)? {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                // A half goes to the even multiple.
+                Ordering::Equal => {
+                    let one = Value::int(1).ok_or(Fault::Corrupt)?;
+                    let odd = int::and(cx.heap, quotient, one)?;
+                    int::truth(cx.heap, odd)?
+                }
+            };
+            let down = frame.slot(5)?;
+            match up {
+                true => operator(binary(BinaryOp::Add), down, frame.slot(2)?, 5),
+                false => Step::Done(down),
+            }
+        }
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+/// Item `n` of what `divmod` gave, in slot 3.
+fn item(frame: &mut Native<'_, '_>, n: usize) -> Result<Value, Fault> {
+    let both = frame.slot(3)?;
+    frame
+        .context()
+        .heap
+        .values(both)?
+        .get(n)
+        .ok_or(Fault::Corrupt)
+}
+
+fn round_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let given = frame.len()?;
+    let value = frame.slot(0)?;
+    let digits = match given {
+        1 => None,
+        _ => Some(frame.slot(1)?),
+    };
+    if int::is_int(frame.context().heap, value)? {
+        let Some(digits) = digits else {
+            return Ok(Step::Done(value));
+        };
+        let digits = word(&mut frame.context(), digits)?;
+        if digits >= 0 {
+            return Ok(Step::Done(value));
+        }
+        let ten = Value::int(10).ok_or(Fault::Corrupt)?;
+        // A count with no positive form is beyond the cap anyway.
+        let Some(count) = digits.checked_neg().and_then(Value::int) else {
+            return Err(frame.context().raise(Error::IntTooLarge));
+        };
+        return Ok(Step::Operator {
+            operation: Operation::Binary(BinaryOp::Power),
+            operands: [ten, count, Value::NULL],
+            then: 1,
+        });
+    }
+    let cx = &mut frame.context();
+    // As MicroPython, the value first and then the digits.
+    let Some(x) = float::operand(cx.heap, value)? else {
+        let name = ops::type_name(cx, value)?;
+        return Err(cx.raise(Error::CannotConvertFloat(name)));
+    };
+    let digits = match digits {
+        Some(digits) => Some(word(cx, digits)?),
+        None => None,
+    };
+    Ok(Step::Done(match digits {
+        Some(digits) => float::new(cx.heap, float::round_to(x, digits))?,
+        None => match float::round(cx.heap, x) {
+            Ok(made) => made,
+            Err(failure) => return Err(number::int_fault(cx, failure)),
+        },
+    }))
+}
+
+/// The bytes that one step of [`PRINT`] writes.
+const PIECE: usize = 256;
+/// The slots of [`PRINT`]: the tuple of the arguments, the position, a
+/// [`ToStr`], the text of a large integer and how much of it is written.
+pub(crate) const PRINT_SLOTS: u16 = 4 + TO_STR_SLOTS as u16;
+const JOB: usize = 2;
+const TEXT: usize = JOB + TO_STR_SLOTS;
+const WRITTEN: usize = TEXT + 1;
+
+/// `print` when an argument is an integer that it cannot write at once.
+pub(crate) static PRINT: Stepped = stepped(names::PRINT, 0, 0, PRINT_SLOTS, print);
+
+fn small(n: usize) -> Result<Value, Fault> {
+    i32::try_from(n)
+        .ok()
+        .and_then(Value::int)
+        .ok_or(Fault::Corrupt)
+}
+
+fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let step = frame.step()?;
+    if step == 0 {
+        frame.set_slot(1, small(0)?)?;
+        frame.set_slot(WRITTEN, small(0)?)?;
+        return Ok(Step::More(1));
+    }
+    if step == 2 {
+        return Ok(match step_to_str(frame, JOB)? {
+            Some(text) => {
+                frame.set_slot(TEXT, text)?;
+                Step::More(3)
+            }
+            None => Step::More(2),
+        });
+    }
+    let args = frame.slot(0)?;
+    let at = frame
+        .slot(1)?
+        .as_int()
+        .and_then(|n| usize::try_from(n).ok());
+    let at = at.ok_or(Fault::Corrupt)?;
+    if step == 3 {
+        return write_text(frame, at);
+    }
+    let cx = &mut frame.context();
+    let items = cx.heap.values(args)?;
+    if at >= items.len() {
+        cx.host.write(b"\n");
+        return Ok(Step::Done(Value::NONE));
+    }
+    let value = items.get(at).ok_or(Fault::Corrupt)?;
+    if int::is_long(cx.heap, value)? {
+        return Ok(match int::to_str(cx.heap, value, Style::DECIMAL)? {
+            Begun::Done(text) => {
+                frame.set_slot(TEXT, text)?;
+                Step::More(3)
+            }
+            Begun::Job(job) => {
+                for (n, value) in job.save()?.into_iter().enumerate() {
+                    frame.set_slot(JOB + n, value)?;
+                }
+                Step::More(2)
+            }
+        });
+    }
+    if at != 0 {
+        cx.host.write(b" ");
+    }
+    match ops::type_of(cx, value)?.print {
+        Some(slot) => slot(cx, value)?,
+        None => return ops::not_yet(cx, Later::Rs13),
+    }
+    frame.set_slot(1, small(at + 1)?)?;
+    Ok(Step::More(1))
+}
+
+/// Writes the next piece of the text of argument `at`.
+fn write_text(frame: &mut Native<'_, '_>, at: usize) -> Result<Step, Fault> {
+    let text = frame.slot(TEXT)?;
+    let done = frame.slot(WRITTEN)?.as_int();
+    let done = done
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(Fault::Corrupt)?;
+    let cx = &mut frame.context();
+    cx.charge(PIECE / 64);
+    if done == 0 && at != 0 {
+        cx.host.write(b" ");
+    }
+    let bytes = string::str_bytes(cx.heap, text)?;
+    let len = bytes.len();
+    let end = len.min(done.saturating_add(PIECE));
+    cx.host.write(bytes.get(done..end).ok_or(Fault::Corrupt)?);
+    if end < len {
+        frame.set_slot(WRITTEN, small(end)?)?;
+        return Ok(Step::More(3));
+    }
+    frame.set_slot(WRITTEN, small(0)?)?;
+    frame.set_slot(TEXT, Value::NULL)?;
+    frame.set_slot(1, small(at + 1)?)?;
+    Ok(Step::More(1))
+}

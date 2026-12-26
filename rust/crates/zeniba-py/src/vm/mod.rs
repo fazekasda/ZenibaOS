@@ -20,8 +20,11 @@ mod generator_tests;
 mod handler_tests;
 mod names;
 mod native;
+pub(crate) mod number_stepped;
 #[cfg(test)]
 mod number_tests;
+#[cfg(test)]
+mod number_type_tests;
 mod outside;
 mod report;
 mod step;
@@ -233,14 +236,24 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// Whether an exception from outside can be raised between two steps
+    /// here.
+    fn may_take(&self) -> Result<bool, Fault> {
+        let frame = self.frame()?;
+        // A job has changed nothing that the program sees, so dropping it
+        // leaves its operator as one that never ran.
+        Ok(frame.waiting || frame.function == object::LONG_JOB || self.at_branch()?)
+    }
+
     /// One step of the program.
     fn advance(&mut self) -> Result<(), Fault> {
         if self.error.is_some() || !self.raised.is_null() {
             return self.propagate();
         }
         if self.state == State::Running {
-            // A wait ends at once, other code where it may take it.
-            if !self.interrupted.is_null() && (self.frame()?.waiting || self.at_branch()?) {
+            // A wait ends at once, and so does a job, which may else take
+            // practically without end. Other code takes it where it may.
+            if !self.interrupted.is_null() && self.may_take()? {
                 // From here on `deliver` finds no wait to end.
                 self.frame_mut()?.waiting = false;
                 self.take_interrupt()?;

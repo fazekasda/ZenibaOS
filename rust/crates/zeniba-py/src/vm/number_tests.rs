@@ -417,19 +417,33 @@ fn an_operator_in_place_stores_what_its_job_gives() {
     prints(32 * 1024, &image, "True\n");
 }
 
-/// `x = 3 ** 3000` and then a loop, with an exception from outside while the
-/// job runs.
+/// An exception from outside drops the job and is raised at its operator.
+///
+/// ```python
+/// try:
+///     x = 3 ** 3000
+///     print(2)
+/// except KeyboardInterrupt:
+///     print(1)
+/// ```
 #[test]
-fn an_exception_from_outside_during_a_job_ends_the_program() {
+fn an_exception_from_outside_during_a_job_is_raised_at_its_operator() {
     let mut image = Image::new();
-    let x = image.name("x");
-    let code = push(Asm::default().small(3), 3000)
-        .binary(Power)
-        .with(STORE_NAME, x)
-        .label(0)
-        .jump(JUMP, 0)
-        .end();
-    let image = image.build(Image::module(8, code));
+    let [x, print, stop] = ["x", "print", "KeyboardInterrupt"].map(|name| image.name(name));
+    let code = catching(
+        0,
+        Asm::default(),
+        LOAD_NAME,
+        stop,
+        |code| {
+            let code = push(code.small(3), 3000).binary(Power).with(STORE_NAME, x);
+            show(code, print, |code| code.small(2))
+        },
+        |code| show(code, print, |code| code.small(1)),
+    );
+    let mut module = Image::module(8, code.end());
+    module.n_exc_stack = 1;
+    let image = image.build(module);
     let raise = |vm: &mut Vm<'_>| {
         for _ in 0..1000 {
             vm.run(1);
@@ -441,11 +455,9 @@ fn an_exception_from_outside_during_a_job_ends_the_program() {
         vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
     };
     run_with(Room::default(), &image, raise, |vm, status| {
-        assert_eq!(status, Status::Failed);
-        let expected = Error::Raised(crate::object::KEYBOARD_INTERRUPT);
-        assert_eq!(vm.error(), Some(expected));
-        // The job went on to its end, and the loop took the exception.
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        assert_eq!(super::exception_tests::output(vm), b"1\n");
         let globals = vm.globals;
-        assert!(vm.global(globals, "x").is_some());
+        assert_eq!(vm.global(globals, "x"), None);
     });
 }
