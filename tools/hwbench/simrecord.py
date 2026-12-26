@@ -22,6 +22,7 @@ import base64
 import html
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -110,6 +111,29 @@ def closes(records):
     return [i for i, x in enumerate(records) if x["d"] == "ev" and x["s"].startswith("close")]
 
 
+def answers(records):
+    """The lines where a traceback begins that answers a Ctrl-C of the
+    recorder: at most one for each, and only before the prompt came back or the
+    port closed. repl.Badge.interrupt() writes a mark before it sends."""
+    found, out = repl.logparse.lines(records), []
+    lines = [x.text for x in found]
+    events = [(x["m"], x["s"]) for x in records if x["d"] == "ev"]
+    for at, (sent, name) in enumerate(events):
+        if name != "mark interrupt":
+            continue
+        end = next((m for m, s in events[at + 1:] if s.startswith("close")), float("inf"))
+        window = [i for i, x in enumerate(found) if sent <= x.m <= end]
+        for i in window:
+            if re.search(simsteps.CRASHES[0], lines[i]):
+                if simcompare.exception(lines, i).split(":")[0].strip() == simsteps.CTRL_C and i not in out:
+                    out.append(i)
+                break
+            # As in repl._fresh_prompt: a first line can be an old prompt.
+            if i != window[0] and lines[i].endswith(repl.logparse.PROMPT):
+                break
+    return out
+
+
 # What can go wrong at the bench. It is written into the record, and the
 # recording ends with a message in place of a traceback.
 TROUBLE = (SideError, repl.ReplError, repl.ReplTimeout, OSError, RuntimeError, ValueError, subprocess.SubprocessError,
@@ -132,8 +156,8 @@ class _Step:
     def __enter__(self):
         r = self.recorder
         r.record = {"console": {}, "state": {}, "facts": r.pending_facts, "screens": [], "notes": {},
-                    "console not compared": r.pending}
-        r.pending, r.pending_facts = {}, {}
+                    "console not compared": r.pending, "answers to Ctrl-C": r.pending_answers}
+        r.pending, r.pending_facts, r.pending_answers = {}, {}, {}
         r.current, r.began = self.id, time.time()
         r.late("between the steps")
         r.side.badge.mark("step " + self.id)
@@ -173,7 +197,7 @@ class Recorder:
         os.makedirs(self.shots, exist_ok=True)
         self.record = self.current = self.stopped_in = None
         # Lines and closes of the port between two steps, for the next one's record.
-        self.pending, self.pending_facts = {}, {}
+        self.pending, self.pending_facts, self.pending_answers = {}, {}, {}
         self.mark = 0
 
     def save(self):
@@ -209,9 +233,7 @@ class Recorder:
         records = self._advance()
         closed = closes(records)
         if restarted and closed:
-            before = texts(records[:closed[0]])
-            if any(x.strip() for x in before):
-                self._put(self.record["console not compared"], "at the prompt, before " + part, before)
+            self._keep("at the prompt, before " + part, records[:closed[0]])
             records = records[closed[0]:]
         self._closed(self._put(self.record["console"], part, texts(records)), len(closed), restarted)
 
@@ -227,14 +249,26 @@ class Recorder:
         if any(x.strip() for x in texts(records)) or closes(records):
             self.take(part)
 
+    def _keep(self, part, records, last=None):
+        """Keeps the lines, or the last of them, beside the comparison, and
+        which of them answer our own Ctrl-C. Returns the part's name."""
+        lines, begins = texts(records), answers(records)
+        if not any(x.strip() for x in lines):
+            return part
+        cut = max(0, len(lines) - last) if last else 0
+        now = self.current is not None
+        name = self._put(self.record["console not compared"] if now else self.pending, part, lines[cut:])
+        begins = [i - cut for i in begins if i >= cut]
+        if begins:
+            (self.record["answers to Ctrl-C"] if now else self.pending_answers)[name] = begins
+        return name
+
     def aside(self, part, restarted=False, count=True):
         """The lines since the mark, kept in the record and not compared. How
         often the port closed is compared, also when no line came with it.
         Without `count` it is only a note, because the sides differ there."""
         records = self._advance()
-        lines, closed = texts(records), len(closes(records))
-        if any(x.strip() for x in lines):
-            part = self._put(self.record["console not compared"] if self.current else self.pending, part, lines)
+        part, closed = self._keep(part, records), len(closes(records))
         if count:
             self._closed(part, closed, restarted)
         elif self.current:
@@ -368,10 +402,8 @@ class Recorder:
         stopped = side.badge.interrupt(timeout=20.0)
         side.quiet(0.3)
         records = self._advance()
-        lines = texts(records)
-        self._closed(self._put(self.record["console not compared"], "endless output, its last lines", lines[-20:]),
-                     len(closes(records)))
-        self.note("endless output, lines", len(lines))
+        self._closed(self._keep("endless output, its last lines", records, last=20), len(closes(records)))
+        self.note("endless output, lines", len(texts(records)))
         return stopped
 
     def soft_reset(self):

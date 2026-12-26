@@ -108,16 +108,24 @@ def packages(state):
     return sorted({x[len(prefix):].split("/")[0] for x in files if x.startswith(prefix) and x != prefix})
 
 
-def crashes(lines, allowed=()):
+def exception(lines, i):
+    """The exception of the traceback that begins in line i: the first line
+    below it that is not indented. The line itself if there is none."""
+    return next((x for x in lines[i + 1:] if x.strip() and not x[0].isspace()), lines[i])
+
+
+def crashes(lines, allowed=(), answers=()):
     """The lines that say that something crashed. A traceback counts by its
-    exception, the first line below it that is not indented."""
+    exception. `answers` are the lines where the tracebacks begin that answer
+    the recorder's own Ctrl-C."""
     out = []
     for i, line in enumerate(lines):
         if not any(re.search(x, line) for x in simsteps.CRASHES):
             continue
         if re.search(simsteps.CRASHES[0], line):
-            line = next((x for x in lines[i + 1:] if x.strip() and not x[0].isspace()), line)
-            if line.split(":")[0].strip() in allowed:
+            line = exception(lines, i)
+            name = line.split(":")[0].strip()
+            if name in allowed or (name == simsteps.CTRL_C and i in answers):
                 continue
         out.append(line)
     return out
@@ -129,9 +137,9 @@ def _unwanted(id, record):
     out, named = [], tuple(simsteps.EXPECT[id].get("crashes", ()))
     for kind in ("console", "console not compared"):
         for part, lines in record[kind].items():
-            typed = kind != "console" and part.startswith(simsteps.TYPED)
+            answers = record.get("answers to Ctrl-C", {}).get(part, ()) if kind != "console" else ()
             what = "%s, %s" % (kind, part)
-            found = crashes(lines, named + (simsteps.CTRL_C,) if typed else named)
+            found = crashes(lines, named, answers)
             if found:
                 out.append((what, "no crash", found))
             # Joined, so that a line break inside of it hides nothing.

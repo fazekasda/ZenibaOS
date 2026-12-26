@@ -27,7 +27,7 @@ The same steps run once on a badge and once in the emulator, both with the same 
 | `different` | At least one line or value differs or is on one side only, or one side stopped or has no record, or only one side has a crash in the lines that are not compared |
 | `not comparable` | Neither side has a record of the step |
 
-What each step must show is written in `EXPECT` in [`simsteps.py`](../tools/hwbench/simsteps.py). The report prints both sides of each difference, and what was missed. No step may show a crash: a traceback, a panic, a halt or a forced reboot, in any line that was kept. The list is `CRASHES` in the same file. The one exception is the `KeyboardInterrupt` of the recorder's own Ctrl-C at the prompt. `compare` ends with code 0 only if every step agreed and the person said no to no screen. **With the firmware of 26 December 2026 the step SOFT is `same failure` in two emulator recordings**, so the code is 1. See [below](#the-soft-reset-after-recovery).
+What each step must show is written in `EXPECT` in [`simsteps.py`](../tools/hwbench/simsteps.py). The report prints both sides of each difference, and what was missed. No step may show a crash: a traceback, a panic, a halt or a forced reboot, in any line that was kept. The list is `CRASHES` in the same file. The one exception is the `KeyboardInterrupt` that answers the recorder's own Ctrl-C: one for each, and only before the prompt came back. `compare` ends with code 0 only if every step agreed and the person said no to no screen. **With the firmware of 26 December 2026 the step SOFT is `same failure` in two emulator recordings**, so the code is 1. See [below](#the-soft-reset-after-recovery).
 
 An agreed step can still have a part that is not compared. The report names it beside the verdict. A person's "no" to a screen changes no verdict. The headline counts it, and the report says which screen it was and why.
 
@@ -254,6 +254,8 @@ If H01 has flashed the same file already, or the answer is no, do not flash. Pre
    | H8.1, three times, first sound | Pull the USB cable | Before: `CUT n` and `PULL USB NOW`. After: dark | `ready` before you act |
    | H8.1, three times, second sound | Plug the cable in | The badge starts | `ready` before you act |
 
+   A USB plug that bounces can close the port twice, and H8.1 then counts two restarts for one cut: if the report shows `2` for `saves, cut and boot`, go on as under [If something stops](#if-something-stops) with `--from H8.1`, and move the plug in one firm motion. If it is `2` again, treat it as a restart of the badge.
+
 4. The recorder ends with `recorded in ...`. Connect the battery again.
 
 ### 5. Restore
@@ -265,7 +267,7 @@ If H01 has flashed the same file already, or the answer is no, do not flash. Pre
    bak restore "$BACKUP" --serial "$SERIAL" --go
    ```
 
-   It checks the backup before it writes, writes both volumes, reads both back and compares both with the digests that it checked. If it does not end with `Both volumes are as before`, leave the badge in the boot ROM and run the same command again. Do not go on.
+   It checks the backup before it writes, writes both volumes, reads both back and compares both with the digests that it checked. If it does not end with `Both volumes are as before`, leave the badge in the boot ROM and do not go on. Run the same command again, but not if it says that the backup is no longer good. Then keep the whole folder and every other copy of it, and restore from a copy that `bak check` calls good.
 3. Only if the maintainer wants the earlier firmware back: this is flashing too and needs its own yes. The badge is still in the boot ROM. If the firmware stays, go to step 4:
 
    ```sh

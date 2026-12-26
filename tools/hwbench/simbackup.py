@@ -36,6 +36,10 @@ class BackupError(Exception):
     pass
 
 
+class Damaged(BackupError):
+    """A file of the backup is not what the manifest says."""
+
+
 def in_checkout(path):
     """Is this path inside of a Git checkout, also when it does not exist yet?"""
     real = os.path.realpath(path)
@@ -150,16 +154,30 @@ def check(folder, serial):
     for name, first, end in PARTS:
         path = os.path.join(folder, name + ".bin")
         if not os.path.isfile(path) or os.path.getsize(path) != end - first:
-            raise BackupError("%s.bin is missing or has the wrong size" % name)
+            raise Damaged("%s.bin is missing or has the wrong size" % name)
         if digest(path) != sums[name]:
-            raise BackupError("%s.bin does not match %s" % (name, MANIFEST))
+            raise Damaged("%s.bin does not match %s" % (name, MANIFEST))
     return sums
 
 
 def restore(folder, serial, tool, say=print):
     """Writes both volumes, reads both back and compares both with the digests
     that were checked before the first write."""
-    checked = check(folder, serial)
+    try:
+        try:
+            _restore(folder, check(folder, serial), tool, say)
+        except Damaged:
+            raise
+        except BackupError:
+            check(folder, serial)  # did it fail because of the backup itself?
+            raise
+    except Damaged as e:
+        raise Damaged("the backup is no longer good: %s. Do not restore from it again, and do not press RESET. Keep the"
+                      " whole folder with manifest.json and every other copy of it: a copy that passes check can still"
+                      " be restored" % e) from None
+
+
+def _restore(folder, checked, tool, say):
     for name in VOLUMES:
         say("writing the %s volume" % name)
         tool.write(name, os.path.join(folder, name + ".bin"))

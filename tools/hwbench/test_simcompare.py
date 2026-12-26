@@ -172,12 +172,15 @@ class CompareTest(unittest.TestCase):
             self.assertIn("console, boot: must be no crash", text)
 
     def test_only_the_recorders_own_ctrl_c_is_no_crash(self):
-        def verdict(part, lines):
-            return self.verdict("H5.08", step(**{"console not compared": {part: lines}}))[0]["verdict"]
-        for part in ("the start of the recording", "at the prompt", "at the prompt 3", "endless output, its last lines"):
-            self.assertEqual((part, verdict(part, CTRL_C)), (part, "agreed"))
-            self.assertEqual((part, verdict(part, CTRL_C[:2] + ["OSError: 5"])), (part, "same failure"))
-        self.assertEqual(verdict("boot after the drive", CTRL_C), "same failure")
+        def verdict(lines, answers):
+            return self.verdict("H5.08", step(**{"console not compared": {"at the prompt": lines},
+                                                 "answers to Ctrl-C": answers}))[0]["verdict"]
+        for lines, answers, wanted in (
+                (CTRL_C, {"at the prompt": [0]}, "agreed"), (CTRL_C, {}, "same failure"),
+                (CTRL_C, {"at the prompt 2": [0]}, "same failure"),
+                (CTRL_C + CTRL_C, {"at the prompt": [0]}, "same failure"),
+                (CTRL_C[:2] + ["OSError: 5"], {"at the prompt": [0]}, "same failure")):
+            self.assertEqual((lines, answers, verdict(lines, answers)), (lines, answers, wanted))
 
     def test_a_step_can_name_an_exception_that_it_expects(self):
         lines = BOOT + ("Traceback (most recent call last):", "  File", "AttributeError: x")

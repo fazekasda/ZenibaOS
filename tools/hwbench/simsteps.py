@@ -574,10 +574,8 @@ def restarts(id):
 # Lines that no step may show, also when both sides have them.
 CRASHES = (r"\bTraceback\b", r"(?i)\bpanic\b", r"(?i)\bguru meditation\b", r"(?i)\bhalt(ed)?\b", r"\bFATAL\b",
            r"; rebooting$", r"the watchdog rebooted")
-# The parts in which the recorder types at the prompt. Its Ctrl-C ends the
-# shell with a traceback of this exception.
-TYPED = ("the start of the recording", "at the prompt", "between the steps", "a file sent to the badge",
-         "endless output", "saves, cut and boot")
+# The recorder's own Ctrl-C ends the shell with a traceback of this exception.
+# Only the traceback that answers it is no crash: see answers() in simrecord.py.
 CTRL_C = "KeyboardInterrupt"
 
 

@@ -132,7 +132,9 @@ class BackupTest(unittest.TestCase):
             else:
                 with open(path, "wb") as f:
                     f.write(data)
-            self.assertEqual(self.main("restore", folder, "--serial", SERIAL, "--go")[0], 1)
+            code, text = self.main("restore", folder, "--serial", SERIAL, "--go")
+            self.assertEqual(code, 1)
+            self.assertIn("the backup is no longer good", text)
         self.assertEqual(self.badge.calls, [])
 
     def test_no_mix_of_two_backups_passes(self):
@@ -180,7 +182,9 @@ class BackupTest(unittest.TestCase):
         self.badge.fail = change
         code, text = self.main("restore", folder, "--serial", SERIAL, "--go")
         self.assertEqual(code, 1)
-        self.assertIn("public differs from the backup", text)
+        self.assertIn("the backup is no longer good: public.bin does not match", text)
+        self.assertIn("Keep the whole folder", text)
+        self.assertNotIn("Run restore again", text)
 
     def test_not_inside_a_checkout(self):
         os.makedirs(os.path.join(os.path.dirname(self.out), ".git"))
@@ -206,6 +210,7 @@ class BackupTest(unittest.TestCase):
                 code, text = self.main("restore", folder, "--serial", SERIAL, "--go")
                 self.assertEqual((name, verb, wrong, code), (name, verb, wrong, 1))
                 self.assertNotIn("Now press RESET", text)
+                self.assertNotIn("no longer good", text)
 
 
 if __name__ == "__main__":

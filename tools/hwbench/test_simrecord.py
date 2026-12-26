@@ -17,6 +17,7 @@ import devices
 import fakebadge
 import repl
 import simbackup
+import simcompare
 import simrecord
 import simsides
 import simsteps
@@ -245,6 +246,50 @@ class RecorderTest(unittest.TestCase):
                 self.r.cut_save(2, loop)
         self.assertEqual(self.saved("H8.1")["facts"], {
             "port closed: saves, cut and boot 1": 1, "port closed: saves, cut and boot 2": 2})
+
+    TRACE = 'Traceback (most recent call last):\r\n  File "x"\r\nKeyboardInterrupt: \r\n'
+
+    def cut_with(self, planted):
+        """H8.1's first cut, with text from the badge during the save loop.
+        Returns what the comparer calls a crash in the kept lines."""
+        def cut(number, total):
+            self.fake.emit(planted)
+            self.side.quiet()
+            self.crash()
+
+        loop = mock.Mock(loop_code=lambda *_: "print('CUTLOOP saved x')", check_code=lambda: "pass",
+                         parse_check=lambda _: {"private": "x"}, judge=lambda *_: {})
+        self.fake.app_running = True  # the shell runs, so our Ctrl-C has an answer
+        with mock.patch.object(self.side, "cut_power", cut):
+            with self.r.step("H8.1"):
+                self.r.cut_save(1, loop)
+        got = self.saved("H8.1")
+        self.assertIn("Traceback", "".join(got["console not compared"]["saves, cut and boot 1"]))
+        return [(what, found) for what, wanted, found in simcompare.missed("H8.1", got) if wanted == "no crash"]
+
+    def test_the_answer_to_our_own_ctrl_c_is_no_crash(self):
+        self.assertEqual(self.cut_with(""), [])
+
+    def test_a_later_interrupt_in_the_save_loop_is_a_crash(self):
+        self.assertEqual(self.cut_with(self.TRACE),
+                         [("console not compared, saves, cut and boot 1", ["KeyboardInterrupt: "])])
+
+    def test_which_traceback_answers_the_ctrl_c(self):
+        def log(*texts):
+            """Marks, closes and lines in their order."""
+            return [{"d": "ev" if x.startswith(("mark", "close")) else "rx", "s": x, "m": n, "t": n}
+                    for n, x in enumerate(texts)]
+        ctrl_c, trace = "mark interrupt", self.TRACE.split("\r\n")[:3]
+        for records, wanted in (
+                (log(ctrl_c, *trace, ">>> "), [0]),
+                (log(*trace, ctrl_c, "", ">>> "), []),  # before it was sent
+                (log(ctrl_c, "", ">>> ", *trace), []),  # after the prompt
+                (log(ctrl_c, *trace, *trace, ">>> "), [0]),  # a second one
+                (log(ctrl_c, "a worker's line", *trace, ">>> "), [1]),
+                (log(ctrl_c, "close eof", *trace, ">>> "), []),
+                (log(ctrl_c, *trace, ">>> ", ctrl_c, *trace, ">>> "), [0, 4]),
+                (log(ctrl_c, *trace[:2], "ValueError: x", *trace, ">>> "), [])):
+            self.assertEqual((records, simrecord.answers(records)), (records, wanted))
 
     def test_no_line_falls_between_two_reads(self):
         """A line that comes right after the reading of the log."""
