@@ -610,7 +610,8 @@ fn collecting(image: &[u8], expected: &str) {
 ///     s = str([1, 2]); t = str(ValueError([1])); u = "{}".format([1])
 /// print(s); print(t); print(u)
 /// ```
-/// A step of `str` that finds no room runs again as it was.
+/// A step of `str` that finds no room runs again as it was. The arena is so
+/// small that allocations fail on the way.
 #[test]
 fn str_of_a_container_waits_for_room() {
     let mut image = Image::new();
@@ -642,7 +643,24 @@ fn str_of_a_container_waits_for_room() {
         .into_iter()
         .fold(code, |c, name| show(c, print, |c| c.with(LOAD_NAME, name)));
     let image = image.build(Image::module(16, code.end()));
-    prints(8 * 1024, &image, "[1, 2]\n[1]\n[1]\n");
+    let expected = "[1, 2]\n[1]\n[1]\n";
+    prints(8 * 1024, &image, expected);
+    let room = Room {
+        arena: 8 * 1024,
+        ..Room::default()
+    };
+    let mut collected = false;
+    let watch = |vm: &mut Vm<'_>| {
+        while vm.run(1) == Status::Spent {
+            // A collection starts when an allocation has failed.
+            collected |= vm.collection != Collection::Off;
+        }
+    };
+    run_with(room, &image, watch, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), expected.as_bytes());
+    });
+    assert!(collected, "no allocation failed");
 }
 
 /// ```python
@@ -652,7 +670,9 @@ fn str_of_a_container_waits_for_room() {
 /// a.remove([3])
 /// ```
 /// `drop` is called from outside after every number of steps, also between the
-/// answer of `==` and the removal.
+/// answer of `==` and the removal. Then `[3]` is removed. A call that moves
+/// `[3]` back while another item is compared makes the search miss it: that is
+/// `ValueError`, and `remove` has taken nothing away.
 #[test]
 fn remove_finds_its_item_again_in_a_list_that_a_call_changed() {
     let mut image = Image::new();
@@ -694,17 +714,34 @@ fn remove_finds_its_item_again_in_a_list_that_a_call_changed() {
                     return;
                 }
             }
+            // Before the first step there is no module and no globals.
+            if vm.depth == 0 {
+                return;
+            }
             let globals = vm.globals;
             if let Some(drop) = vm.global(globals, "drop") {
                 vm.interrupt(drop, &[]);
             }
         };
         run_with(Room::default(), &image, ask, |vm, status| {
-            assert_eq!(status, Status::Finished, "{steps}: {:?}", vm.error());
-            let left = if output(vm) == b"d\n" { 1 } else { 2 };
+            let dropped = output(vm) == b"d\n";
             let globals = vm.globals;
             let v = vm.global(globals, "a").unwrap();
-            assert_eq!(crate::list::len(&vm.heap, v).unwrap(), left, "{steps}");
+            let at = |list, at| crate::list::get(&vm.heap, list, at).unwrap().unwrap();
+            let left: Vec<i32> = (0..crate::list::len(&vm.heap, v).unwrap())
+                .map(|n| at(at(v, n), 0).as_int().unwrap())
+                .collect();
+            let expected: &[i32] = match (status, dropped) {
+                (Status::Finished, true) => &[2],
+                (Status::Finished, false) => &[1, 2],
+                _ => {
+                    assert_eq!(status, Status::Failed, "{steps}");
+                    assert_eq!(vm.error(), Some(Error::NotInSequence), "{steps}");
+                    assert!(dropped, "{steps}");
+                    &[2, 3]
+                }
+            };
+            assert_eq!(left, expected, "{steps}");
         });
     }
 }

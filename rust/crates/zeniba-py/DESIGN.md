@@ -526,7 +526,7 @@ What a native frame does after a call reads lengths and items again: a function 
 
 ## Containers
 
-**Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. A `remove` whose list has moved the item while `==` ran looks for it again from the start, and `index` gives the position that it compared.
+**Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. After an `==` that took a frame, `remove` checks that the item is still at its place and looks again from the start if not, so it never takes away an unequal item. As in CPython and MicroPython, a search over a list that shrinks can pass over an item: `remove` then raises `ValueError` although an equal one is there. `index` gives the position that it compared.
 
 **Keys that are tuples.** Only a frame can hash and compare them. `KEYED` has the dictionary, the key, the value to store and what to do, then a `dict::Search` and the answer of `==`. It hashes the key, searches, asks for `==` for a candidate and, when the table has changed meanwhile, searches again. A set of such keys is filled by `SET_FILL`, which has the list, the set and a position.
 
@@ -543,7 +543,7 @@ These are on purpose and stay.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
 - A traceback keeps 32 entries. MicroPython keeps as many as it has memory for.
-- A class, a function, an iterator, a generator and other objects without a text of their own have no `repr` yet: `print` and `repr` raise `NotImplementedError` there, also inside a container or the arguments of an exception. A part of the line can have been written by then. `str` of an `OSError` with an error number raises it too when the second argument is a container or a long `int`.
+- A class, a function, an iterator, a generator and other objects without a text of their own have no `repr` yet: `print` and `repr` raise `NotImplementedError` there, also inside a container or the arguments of an exception. A part of the line can have been written by then.
 - `list.sort` and `sorted` keep equal items in their order, also with `reverse`, as CPython does. MicroPython's quicksort does not. It also calls `key` again for each comparison and sorts the list in place, so its `key` sees the list half sorted. Here a list that changes while it is sorted raises `ValueError: list modified during sort`.
 - A value in which tuples are nested deeper than the frame table, as a key or in a comparison, raises the recursion error.
 - `min` and `max` refuse a keyword other than `key` and `default`, which MicroPython ignores. `key=None` means no key function.
@@ -574,6 +574,10 @@ These are on purpose and stay.
 - `list.insert` with a place that is no `int` raises `TypeError`. MicroPython reads the value as a number anyway.
 - `l[1:1] = l` puts a copy of the list into itself. MicroPython can read items that it has moved already.
 - A `list` keeps more room after it shrank than MicroPython, or less: the block is halved only when three quarters are empty or more.
+
+Still open, for part e or f of RS13:
+
+- `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, as in `str(OSError(2, [1]))`.
 
 ## Exceptions
 
