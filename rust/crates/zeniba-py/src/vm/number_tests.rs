@@ -8,7 +8,7 @@ use std::format;
 use super::exception_tests::prints;
 use super::generator_tests::{for_loop, module};
 use super::stepped_tests::{catching, show};
-use super::testing::{Asm, Image, Room, run};
+use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
 use crate::BinaryOp::{self, *};
 use crate::UnaryOp;
@@ -245,6 +245,12 @@ fn operators_raise_the_errors_of_micropython() {
         (I(1 << 40), Power, I(1 << 40), Error::IntTooLarge),
         (I(1), Lshift, I(1 << 40), Error::IntOverflow),
         (I(-1), Power, Half(1, 2), Error::Complex),
+        // A count has to fit a machine word without its lowest number, as
+        // `mpz_as_int_checked` of MicroPython.
+        (I(1), Lshift, I(-(1 << 31)), Error::IntOverflow),
+        (I(1), Rshift, I(-(1 << 31)), Error::IntOverflow),
+        (I(1), Lshift, I(1 - (1 << 31)), Error::NegativeShift),
+        (I(1), Rshift, I(1 - (1 << 31)), Error::NegativeShift),
         // The operator in place keeps its name before a float only.
         (
             I(1),
@@ -332,5 +338,114 @@ fn a_native_frame_asks_for_an_operator() {
         let globals = vm.globals;
         let r = vm.global(globals, "r").unwrap();
         assert_eq!(crate::int::to_i64(&vm.heap, r), Ok(Some(3 * top)));
+    });
+}
+
+/// `sum` over twenty large numbers in an arena that their sums fill, so that
+/// an addition that a native frame asks for is repeated after a collection.
+///
+/// ```python
+/// a = 1 << 4000
+/// print(sum((a, a, ..., a)) == a * 20)
+/// ```
+#[test]
+fn an_operator_of_a_native_frame_is_repeated_after_a_collection() {
+    let mut image = Image::new();
+    let [a, sum, print] = ["a", "sum", "print"].map(|name| image.name(name));
+    let code = Asm::default()
+        .small(1)
+        .int(4000)
+        .binary(Lshift)
+        .with(STORE_NAME, a);
+    let code = show(code, print, |code| {
+        let code = code.with(LOAD_NAME, sum);
+        let code = (0..20).fold(code, |code, _| code.with(LOAD_NAME, a));
+        code.with(BUILD_TUPLE, 20)
+            .with(CALL_FUNCTION, 1)
+            .with(LOAD_NAME, a)
+            .small(20)
+            .binary(Multiply)
+            .binary(Equal)
+    });
+    let image = image.build(Image::module(32, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 2 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            assert_eq!(super::exception_tests::output(vm), b"True\n");
+            assert!(vm.heap.stats().collections > 0);
+        });
+    }
+}
+
+/// With a frame table that the module fills, a job gets no frame.
+#[test]
+fn a_job_without_room_for_its_frame_is_a_recursion_error() {
+    let code = push(Asm::default().small(3), 3000).binary(Power);
+    let image = Image::new().build(Image::module(8, code.op(POP_TOP).end()));
+    let room = Room {
+        frames: 1,
+        ..Room::default()
+    };
+    run(room, &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::Recursion));
+    });
+}
+
+/// `x = 3 ** 3000`, `x *= x`, which stores the result of a job.
+#[test]
+fn an_operator_in_place_stores_what_its_job_gives() {
+    let mut image = Image::new();
+    let [x, print] = ["x", "print"].map(|name| image.name(name));
+    let code = push(Asm::default().small(3), 3000)
+        .binary(Power)
+        .with(STORE_NAME, x)
+        .with(LOAD_NAME, x)
+        .with(LOAD_NAME, x)
+        .binary(InplaceMultiply)
+        .with(STORE_NAME, x);
+    let code = show(code, print, |code| {
+        let code = code.with(LOAD_NAME, x);
+        push(code.small(3), 6000).binary(Power).binary(Equal)
+    });
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, "True\n");
+}
+
+/// `x = 3 ** 3000` and then a loop, with an exception from outside while the
+/// job runs.
+#[test]
+fn an_exception_from_outside_during_a_job_ends_the_program() {
+    let mut image = Image::new();
+    let x = image.name("x");
+    let code = push(Asm::default().small(3), 3000)
+        .binary(Power)
+        .with(STORE_NAME, x)
+        .label(0)
+        .jump(JUMP, 0)
+        .end();
+    let image = image.build(Image::module(8, code));
+    let raise = |vm: &mut Vm<'_>| {
+        for _ in 0..1000 {
+            vm.run(1);
+            if vm.depth == 2 {
+                break;
+            }
+        }
+        assert_eq!(vm.frame().unwrap().function, crate::object::LONG_JOB);
+        vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
+    };
+    run_with(Room::default(), &image, raise, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        let expected = Error::Raised(crate::object::KEYBOARD_INTERRUPT);
+        assert_eq!(vm.error(), Some(expected));
+        // The job went on to its end, and the loop took the exception.
+        let globals = vm.globals;
+        assert!(vm.global(globals, "x").is_some());
     });
 }
