@@ -6,7 +6,9 @@ use super::block::{get, set, set_number};
 use super::driver::Task;
 use super::emit::{Pass, encode_uint};
 use super::scope::{self, IS_PARAM, IS_STAR_PARAM, Id, IdKind, ScopeKind};
-use super::{CompileError, Compiled, MAX_TASKS, State, Stop, compile_step, new_compiler};
+use super::{
+    CompileError, Compiled, MAX_TASKS, State, Stop, TASK_VALUES, compile_step, new_compiler,
+};
 use crate::compile::parser::{Input, Parsed, new_parser, parse_step};
 use crate::heap::{Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
@@ -14,7 +16,7 @@ use crate::names::Names;
 use crate::string::{new_bytes, new_str};
 use crate::{Fault, Value, code};
 
-const WORDS: usize = 1 << 16;
+pub(super) const WORDS: usize = 1 << 16;
 
 fn collect(heap: &mut Heap<'_>, names: &mut Names, roots: &[Value]) {
     heap.gc_start().unwrap();
@@ -92,7 +94,11 @@ fn loaded(heap: &mut Heap<'_>, names: &mut Names, image: Value) -> Vec<u8> {
     }
 }
 
-fn compile_in(words: usize, source: &str, fuel: u32) -> Result<Vec<u8>, (CompileError, u32)> {
+pub(super) fn compile_in(
+    words: usize,
+    source: &str,
+    fuel: u32,
+) -> Result<Vec<u8>, (CompileError, u32)> {
     let mut memory = std::vec![0; words];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
@@ -104,7 +110,7 @@ fn compile_in(words: usize, source: &str, fuel: u32) -> Result<Vec<u8>, (Compile
     }
 }
 
-fn compile(source: &str) -> Result<Vec<u8>, (CompileError, u32)> {
+pub(super) fn compile(source: &str) -> Result<Vec<u8>, (CompileError, u32)> {
     compile_in(WORDS, source, 1000)
 }
 
@@ -171,7 +177,7 @@ fn an_if_with_an_else_has_short_jumps() {
 }
 
 /// The bytecode of the module of an image: what follows its prelude.
-fn body(source: &str) -> Vec<u8> {
+pub(super) fn body(source: &str) -> Vec<u8> {
     let mut memory = std::vec![0; WORDS];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
@@ -383,7 +389,7 @@ fn a_tuple_and_a_large_integer_as_constants() {
 /// Runs a compiler that has a hole of `free` words left, so that one of its
 /// allocations fails, after which the collection takes the ballast away. It
 /// gives the image and whether an allocation failed.
-fn compile_short_of_memory(source: &str, free: usize) -> (Vec<u8>, bool) {
+pub(super) fn compile_short_of_memory(source: &str, free: usize) -> (Vec<u8>, bool) {
     let mut memory = std::vec![0; 1 << 14];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
@@ -470,6 +476,33 @@ fn the_work_stack_has_a_limit() {
     }
     let full = state.push(&mut heap, Task::Return, Value::NULL, 0, 0);
     assert!(matches!(full, Err(Stop::Error(CompileError::TooDeep))));
+}
+
+#[test]
+fn a_nonlocal_name_stays_as_it_was_until_all_its_tasks_are_there() {
+    let mut memory = std::vec![0; 1 << 20];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, "nonlocal a, b\n");
+    let mut state = State::load(&heap, compiler).unwrap();
+    let statement = state.root;
+    let [a, b, f] = ["a", "b", "f"].map(|n| name(&mut heap, &mut names, n));
+    let outer = add_scope(&mut heap, &mut state, 0, f);
+    let inner = add_scope(&mut heap, &mut state, 1, f);
+    put(&mut heap, outer, a, IdKind::Local, 0);
+    put(&mut heap, outer, b, IdKind::Local, 0);
+    state.scope_index = 2;
+    let full = heap.alloc(Kind::Values, MAX_TASKS * TASK_VALUES).unwrap();
+    set(&mut heap, state.tasks, 0, full).unwrap();
+    // Room for the two tasks of `a`, not for the task of `b`.
+    state.next = MAX_TASKS - 2;
+    let stopped = state.declare(&mut heap, statement, 0, false);
+    assert!(matches!(stopped, Err(Stop::Error(CompileError::TooDeep))));
+    let id = scope::find(&heap, inner, a).unwrap().unwrap();
+    assert_eq!(id.kind, IdKind::Undecided);
+    state.next = 0;
+    assert!(state.declare(&mut heap, statement, 0, false).is_ok());
+    assert_eq!(state.next, 3);
 }
 
 #[test]

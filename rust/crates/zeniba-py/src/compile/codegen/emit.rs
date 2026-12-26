@@ -560,9 +560,13 @@ impl Emit {
         heap: &mut Heap<'_>,
         label: usize,
         depth: u16,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), Stop> {
         let from_for = depth & BREAK_FROM_FOR != 0;
-        let depth = (depth & !BREAK_FROM_FOR) as u8;
+        // The byte of the instruction has 7 bits for the depth.
+        let depth = u8::try_from(depth & !BREAK_FROM_FOR)
+            .ok()
+            .filter(|&depth| depth < 0x80)
+            .ok_or(CompileError::TooDeep)?;
         if depth == 0 {
             if from_for {
                 for _ in 0..ITER_SLOTS {
@@ -899,9 +903,13 @@ impl Emit {
         heap: &mut Heap<'_>,
         left: usize,
         right: usize,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), Stop> {
+        // The argument has 8 bits for each side.
+        if left > 0xff || right > 0xff {
+            return Err(CompileError::TooManyTargets.into());
+        }
         let delta = i32::try_from(left + right).map_err(|_| Fault::Corrupt)?;
-        self.op_uint(heap, delta, opcode::UNPACK_EX, left | right << 8)
+        Ok(self.op_uint(heap, delta, opcode::UNPACK_EX, left | right << 8)?)
     }
 
     // Functions and calls.
@@ -958,7 +966,11 @@ impl Emit {
         positional: usize,
         keyword: usize,
         star: bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), Stop> {
+        // The argument has 8 bits for each count.
+        if positional > 0xff || keyword > 0xff {
+            return Err(CompileError::TooManyArguments.into());
+        }
         let taken = i32::try_from(positional + 2 * keyword + usize::from(star))
             .map_err(|_| Fault::Corrupt)?;
         let delta = -taken - i32::from(method);
@@ -968,7 +980,7 @@ impl Emit {
             opcode::CALL_FUNCTION
         };
         let n = keyword << 8 | positional;
-        self.op_uint(heap, delta, base + u8::from(star), n)
+        Ok(self.op_uint(heap, delta, base + u8::from(star), n)?)
     }
 
     pub fn return_value(&mut self, heap: &mut Heap<'_>) -> Result<(), Fault> {

@@ -17,16 +17,20 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c, MIT.
 // Copyright (c) 2013-2020 Damien P. George
 
+mod assign;
 mod block;
 mod driver;
 mod emit;
 mod error;
+mod expr;
 mod image;
 mod rules;
 mod scope;
 mod tables;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_expr;
 
 pub use error::CompileError;
 
