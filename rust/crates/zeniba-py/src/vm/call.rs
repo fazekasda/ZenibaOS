@@ -24,6 +24,7 @@ use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
 use crate::string::{buffer, str_bytes};
 use crate::text::TEXT_STEP;
+use crate::text_builtins;
 use crate::{Class, Context, Error, Fault, Later, Reply, Value, dict, exception, list, names};
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
@@ -221,8 +222,15 @@ impl Vm<'_> {
             Target::Text(function) => {
                 let start = self.frame()?.end();
                 let args = self.gather(&callee, site, start)?;
-                self.check_builtin_args(args, (function.owner, function.min, function.max))?;
-                let slice = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
+                let named;
+                let slice = if args.keywords == 1 && text_builtins::takes_keepends(function) {
+                    named = self.keepends_arguments(args, function.owner)?;
+                    &named[..]
+                } else {
+                    let checks = (function.owner, function.min, function.max);
+                    self.check_builtin_args(args, checks)?;
+                    self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?
+                };
                 let mut context = Context {
                     heap: &mut self.heap,
                     names: &mut self.names,
@@ -327,6 +335,20 @@ impl Vm<'_> {
             return Err(self.context().raise(error));
         }
         Ok(())
+    }
+
+    /// `splitlines(keepends=...)`, the one method that takes a keyword.
+    fn keepends_arguments(&mut self, args: Args, owner: Value) -> Result<[Value; 2], Fault> {
+        if args.positional == 0 {
+            return Err(self.context().raise(Error::ArgumentsMissing(1)));
+        }
+        let first = self.at(args.start)?;
+        ops::check_receiver(&mut self.context(), owner, Some(first))?;
+        let key = self.at(args.start + args.positional)?;
+        if args.positional != 1 || key != names::KEEPENDS {
+            return Err(self.context().raise(Error::ExtraKeywords));
+        }
+        Ok([first, self.at(args.start + args.positional + 1)?])
     }
 
     /// `int.to_bytes(self, length, byteorder, *, signed)`, with `NULL` for

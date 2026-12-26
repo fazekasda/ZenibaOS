@@ -23,9 +23,15 @@
 // Copyright (c) 2013, 2014 Damien P. George
 
 mod job;
+mod methods;
+mod scan;
 mod walk;
 
-pub(crate) use job::{ASCII, Job, Op, SLOTS, TEXT_STEP, UTF_8, intern, number};
+pub(crate) use job::{ASCII, Job, Op, SLOTS, TEXT_STEP, UTF_8, copy, intern, number, shared};
+pub(crate) use methods::{
+    ALPHA, DIGIT, LEFT, LOWER, RIGHT, SPACE, UPPER, affix, case, center, find, from_hex, hex,
+    is_all, lines, occurrences, partition, replace, split, strip,
+};
 pub(crate) use walk::{code_point, is_continuation};
 
 use crate::heap::Kind;
@@ -202,7 +208,7 @@ pub(crate) fn str_slice(
     job.start_walk(len, start)?;
     if stop != Value::NONE {
         let stop = str_index(cx, stop)?;
-        job.n[4] = stop.unsigned_abs().min(1 << 29);
+        job.n[4] = stop.unsigned_abs().min(methods::BEYOND);
         job.n[5] = 1 | u32::from(stop < 0) << 1;
     }
     job.begin(cx)

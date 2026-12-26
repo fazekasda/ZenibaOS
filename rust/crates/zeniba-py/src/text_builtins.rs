@@ -83,3 +83,65 @@ fn decode(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let errors = args.get(2).copied().unwrap_or(Value::NULL);
     text::decode(cx, source, name, errors)?.begin(cx)
 }
+
+/// A method of `str` and of `bytes`: one object for each type, which checks
+/// that the first argument is of it.
+macro_rules! methods {
+    ($($id:ident $name:ident ($min:literal, $max:literal) |$cx:ident, $args:ident| $body:expr;)*) => {
+        $(
+            pub(crate) static $id: [TextFn; 2] = {
+                fn $name($cx: &mut Context<'_, '_>, $args: &[Value]) -> Result<Reply, Fault> {
+                    $body
+                }
+                [
+                    function(names::$id, object::STR_TYPE, ($min, $max), $name),
+                    function(names::$id, object::BYTES_TYPE, ($min, $max), $name),
+                ]
+            };
+        )*
+    };
+}
+
+methods! {
+    FIND find (2, 4) |cx, args| text::find(cx, args, false, false);
+    RFIND rfind (2, 4) |cx, args| text::find(cx, args, true, false);
+    INDEX index (2, 4) |cx, args| text::find(cx, args, false, true);
+    RINDEX rindex (2, 4) |cx, args| text::find(cx, args, true, true);
+    COUNT count (2, 4) |cx, args| text::occurrences(cx, args);
+    STARTSWITH startswith (2, 4) |cx, args| text::affix(cx, args, false);
+    ENDSWITH endswith (2, 4) |cx, args| text::affix(cx, args, true);
+    STRIP strip (1, 2) |cx, args| text::strip(cx, args, text::LEFT | text::RIGHT);
+    LSTRIP lstrip (1, 2) |cx, args| text::strip(cx, args, text::LEFT);
+    RSTRIP rstrip (1, 2) |cx, args| text::strip(cx, args, text::RIGHT);
+    SPLIT split (1, 3) |cx, args| text::split(cx, args, false);
+    RSPLIT rsplit (1, 3) |cx, args| text::split(cx, args, true);
+    SPLITLINES splitlines (1, 2) |cx, args| text::lines(cx, args);
+    REPLACE replace (3, 4) |cx, args| text::replace(cx, args);
+    PARTITION partition (2, 2) |cx, args| text::partition(cx, args, false);
+    RPARTITION rpartition (2, 2) |cx, args| text::partition(cx, args, true);
+    CENTER center (2, 2) |cx, args| text::center(cx, args);
+    LOWER lower (1, 1) |cx, args| text::case(cx, args, false);
+    UPPER upper (1, 1) |cx, args| text::case(cx, args, true);
+    ISSPACE isspace (1, 1) |cx, args| text::is_all(cx, args, text::SPACE);
+    ISALPHA isalpha (1, 1) |cx, args| text::is_all(cx, args, text::ALPHA);
+    ISDIGIT isdigit (1, 1) |cx, args| text::is_all(cx, args, text::DIGIT);
+    ISUPPER isupper (1, 1) |cx, args| text::is_all(cx, args, text::UPPER);
+    ISLOWER islower (1, 1) |cx, args| text::is_all(cx, args, text::LOWER);
+}
+
+pub(crate) static HEX: TextFn = function(names::HEX, object::BYTES_TYPE, (1, 2), hex);
+/// A class method: the first argument is the class.
+pub(crate) static FROMHEX: TextFn = function(names::FROMHEX, Value::NULL, (2, 2), from_hex);
+
+fn hex(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
+    text::hex(cx, args)
+}
+
+fn from_hex(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
+    text::from_hex(cx, args)
+}
+
+/// Whether this is `splitlines`, which takes `keepends` by name.
+pub(crate) fn takes_keepends(function: &TextFn) -> bool {
+    SPLITLINES.iter().any(|f| core::ptr::eq(f, function))
+}

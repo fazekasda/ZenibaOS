@@ -562,6 +562,10 @@ pub fn attribute(
     if is_int && name == crate::names::FROM_BYTES {
         return Ok((object::INT_FROM_BYTES, object::INT_TYPE));
     }
+    let is_bytes = kind.object == object::BYTES_TYPE || object == object::BYTES_TYPE;
+    if is_bytes && name == crate::names::FROMHEX {
+        return Ok((object::BYTES_FROMHEX, object::BYTES_TYPE));
+    }
     let member = |kind: &Type| kind.members.iter().find(|m| m.0 == name).map(|m| m.1);
     // An attribute of a type itself: its methods, not bound.
     if let Some(Object::Type(class)) = static_object(object) {

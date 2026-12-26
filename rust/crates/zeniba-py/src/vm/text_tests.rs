@@ -9,7 +9,7 @@ use std::vec::Vec;
 use super::exception_tests::prints;
 use super::generator_tests::module;
 use super::stepped_tests::show;
-use super::testing::{Asm, Image, Room, run};
+use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
 use crate::BinaryOp;
 use crate::opcode::*;
@@ -26,6 +26,9 @@ enum E {
     Item(Box<E>, Box<E>),
     Slice(Option<i32>, Option<i32>, Option<i32>),
     Call(&'static str, Vec<E>),
+    Name(&'static str),
+    Nil,
+    Tuple(Vec<E>),
     Method(Box<E>, &'static str, Vec<E>),
 }
 
@@ -70,6 +73,15 @@ fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
             push(image, code, &value)
         }
         E::I(n) => code.int(*n),
+        E::Nil => code.op(LOAD_CONST_NONE),
+        E::Name(name) => {
+            let name = image.name(name);
+            code.with(LOAD_NAME, name)
+        }
+        E::Tuple(items) => {
+            let code = push_all(image, code, items);
+            code.with(BUILD_TUPLE, items.len() as u32)
+        }
         E::List(items) => {
             let code = push_all(image, code, items);
             code.with(BUILD_LIST, items.len() as u32)
@@ -353,6 +365,18 @@ fn the_errors_have_their_texts() {
             "only slices with step=1 (aka None) are supported",
         ),
         (call("bytes", &[s("a"), s("x")]), "unknown encoding: x"),
+        (
+            method(b("ab"), "find", &[s("a")]),
+            "can't convert 'str' object to bytes implicitly",
+        ),
+        (
+            method(
+                b("abc"),
+                "find",
+                &[b("a"), op(BinaryOp::TrueDivide, I(1), I(1))],
+            ),
+            "bytes indices must be integers, not float",
+        ),
         (call("chr", &[I(-1)]), "char not in range(0x110000)"),
         (
             call("ord", &[s("ab")]),
@@ -386,10 +410,355 @@ fn the_errors_have_their_texts() {
     }
 }
 
+/// `"|".join(value)`, which shows the items of a list or tuple.
+fn joined(value: E) -> E {
+    method(s("|"), "join", &[value])
+}
+
+fn list(items: &[E]) -> E {
+    E::List(items.to_vec())
+}
+
+fn tuple(items: &[E]) -> E {
+    E::Tuple(items.to_vec())
+}
+
+fn repr(value: E) -> E {
+    call("repr", &[value])
+}
+
+#[test]
+fn a_needle_is_found_and_counted() {
+    let hello = |name, args: &[E]| method(s("hello"), name, args);
+    // Characters of 1 and 3 bytes.
+    let euro = |name, args: &[E]| method(s("a\u{20ac}b\u{20ac}"), name, args);
+    check(
+        32 * 1024,
+        &[
+            (hello("find", &[s("l")]), "2"),
+            (hello("rfind", &[s("l")]), "3"),
+            (hello("index", &[s("lo")]), "3"),
+            (hello("rindex", &[s("h")]), "0"),
+            (hello("find", &[s("z")]), "-1"),
+            (hello("find", &[s("")]), "0"),
+            (hello("rfind", &[s("")]), "5"),
+            (hello("find", &[s(""), I(10)]), "5"),
+            (hello("find", &[s("l"), I(3)]), "3"),
+            (hello("find", &[s("l"), I(0), I(2)]), "-1"),
+            (hello("find", &[s("l"), I(-2), E::Nil]), "3"),
+            (hello("find", &[s("hello!")]), "-1"),
+            (euro("find", &[s("\u{20ac}")]), "1"),
+            (euro("rfind", &[s("\u{20ac}")]), "3"),
+            (euro("find", &[s("b"), I(2)]), "2"),
+            (method(b("hello"), "find", &[I(108)]), "2"),
+            (method(s("aaaa"), "count", &[s("aa")]), "2"),
+            (hello("count", &[s("")]), "6"),
+            (euro("count", &[s("")]), "5"),
+            (hello("count", &[s("l"), I(3)]), "1"),
+            (hello("count", &[s("l"), I(4), I(2)]), "0"),
+            (hello("count", &[s("hello!")]), "0"),
+            (hello("startswith", &[s("he")]), "True"),
+            (hello("endswith", &[s("lo")]), "True"),
+            (hello("startswith", &[tuple(&[s("x"), s("h")])]), "True"),
+            (hello("endswith", &[tuple(&[])]), "False"),
+            (hello("startswith", &[s("l"), I(2)]), "True"),
+            (hello("endswith", &[s("l"), I(0), I(4)]), "True"),
+            (hello("startswith", &[s("hello!")]), "False"),
+            (method(s("abc"), "startswith", &[s(""), I(2), I(1)]), "True"),
+        ],
+    );
+}
+
+#[test]
+fn ends_are_stripped_and_case_is_changed() {
+    let of = |text: &str, name, args: &[E]| repr(method(s(text), name, args));
+    check(
+        32 * 1024,
+        &[
+            (of("  a b \t\n", "strip", &[]), "'a b'"),
+            (of("  a b \t\n", "lstrip", &[]), "'a b \\t\\n'"),
+            (of("xxaxx", "rstrip", &[s("x")]), "'xxa'"),
+            (
+                of("\u{e9}\u{20ac}\u{e9}", "strip", &[s("\u{e9}")]),
+                "'\u{20ac}'",
+            ),
+            (of("aaa", "strip", &[s("a")]), "''"),
+            (of("abc", "strip", &[s("")]), "'abc'"),
+            (of("", "strip", &[]), "''"),
+            (repr(method(b("  a "), "strip", &[])), "b'a'"),
+            (of("Ab\u{c9}", "lower", &[]), "'ab\u{c9}'"),
+            (of("aB\u{e9}", "upper", &[]), "'AB\u{e9}'"),
+            (repr(method(E::Name("str"), "upper", &[s("a")])), "'A'"),
+            (repr(method(b("aB"), "upper", &[])), "b'AB'"),
+            (of("ab", "center", &[I(5)]), "' ab  '"),
+            (of("ab", "center", &[I(1)]), "'ab'"),
+            (of("\u{e9}", "center", &[I(3)]), "' \u{e9} '"),
+            (method(s("  \t"), "isspace", &[]), "True"),
+            (method(s(""), "isspace", &[]), "False"),
+            (method(s("ab"), "isalpha", &[]), "True"),
+            (method(s("a1"), "isalpha", &[]), "False"),
+            (method(s("12"), "isdigit", &[]), "True"),
+            (method(s("A1"), "isupper", &[]), "True"),
+            (method(s("1"), "isupper", &[]), "False"),
+            (method(s("aB"), "islower", &[]), "False"),
+            (method(s("a1"), "islower", &[]), "True"),
+        ],
+    );
+}
+
+#[test]
+fn texts_are_split_and_joined() {
+    let split = |text: &str, args: &[E]| joined(method(s(text), "split", args));
+    let rsplit = |text: &str, args: &[E]| joined(method(s(text), "rsplit", args));
+    let count = |text: &str, args: &[E]| call("len", &[method(s(text), "split", args)]);
+    check(
+        32 * 1024,
+        &[
+            (split("a b  c ", &[]), "a|b|c"),
+            (split("a b  c ", &[E::Nil, I(1)]), "a|b  c "),
+            (split(" a ", &[E::Nil, I(0)]), "a "),
+            (split("a,b,,c", &[s(",")]), "a|b||c"),
+            (split("a,b,,c", &[s(","), I(1)]), "a|b,,c"),
+            (split("abc", &[s(",")]), "abc"),
+            (split(",a,", &[s(",")]), "|a|"),
+            (split("aaa", &[s("aa")]), "|a"),
+            (split("abcdefgh ij", &[]), "abcdefgh|ij"),
+            (count("", &[]), "0"),
+            (count("   ", &[]), "0"),
+            (count("", &[s(",")]), "1"),
+            (rsplit("a,b,,c", &[s(","), I(1)]), "a,b,|c"),
+            (rsplit("a,b,c", &[s(","), I(-1)]), "a|b|c"),
+            (rsplit("a,b,c", &[s(","), I(9)]), "a|b|c"),
+            (rsplit("a,b", &[s(","), I(0)]), "a,b"),
+            (rsplit("aaa", &[s("aa"), I(1)]), "a|"),
+            (rsplit("", &[s(","), I(1)]), ""),
+            (rsplit("a b", &[]), "a|b"),
+            (
+                joined(method(s("a\nb\r\nc\rd"), "splitlines", &[])),
+                "a|b|c|d",
+            ),
+            (
+                repr(joined(method(s("a\nb\r\nc\rd"), "splitlines", &[I(1)]))),
+                "'a\\n|b\\r\\n|c\\r|d'",
+            ),
+            (call("len", &[method(s("\n\n"), "splitlines", &[])]), "2"),
+            (
+                joined(method(s("a=b=c"), "partition", &[s("=")])),
+                "a|=|b=c",
+            ),
+            (
+                joined(method(s("a=b=c"), "rpartition", &[s("=")])),
+                "a=b|=|c",
+            ),
+            (joined(method(s("abc"), "partition", &[s("x")])), "abc||"),
+            (joined(method(s("abc"), "rpartition", &[s("x")])), "||abc"),
+            (joined(list(&[s("a"), s("bb"), s("c")])), "a|bb|c"),
+            (joined(list(&[])), ""),
+            (method(s(", "), "join", &[s("abc")]), "a, b, c"),
+            (method(b("-"), "join", &[list(&[b("a"), b("b")])]), "b'a-b'"),
+        ],
+    );
+}
+
+#[test]
+fn texts_are_replaced_and_written_as_hex() {
+    let replace = |text: &str, args: &[E]| repr(method(s(text), "replace", args));
+    let raw = || call("bytes", &[list(&[I(0), I(255), I(16)])]);
+    check(
+        32 * 1024,
+        &[
+            (replace("aaa", &[s("a"), s("bb")]), "'bbbbbb'"),
+            (replace("aaa", &[s("a"), s("b"), I(2)]), "'bba'"),
+            (replace("aaa", &[s("a"), s("b"), I(0)]), "'aaa'"),
+            (replace("abc", &[s(""), s("-")]), "'-a-b-c-'"),
+            (
+                replace("\u{e9}\u{20ac}", &[s(""), s(".")]),
+                "'.\u{e9}.\u{20ac}.'",
+            ),
+            (replace("abc", &[s(""), s("-"), I(2)]), "'-a-bc'"),
+            (replace("", &[s(""), s("x")]), "'x'"),
+            (replace("abc", &[s("x"), s("y")]), "'abc'"),
+            (replace("abc", &[s("abcd"), s("")]), "'abc'"),
+            (replace("hello", &[s("l"), s("")]), "'heo'"),
+            (method(raw(), "hex", &[]), "00ff10"),
+            (method(raw(), "hex", &[s(":")]), "00:ff:10"),
+            (
+                method(E::Name("bytes"), "fromhex", &[s("00 FF10")]),
+                "b'\\x00\\xff\\x10'",
+            ),
+            (method(b(""), "fromhex", &[s("41")]), "b'A'"),
+            (method(E::Name("bytes"), "fromhex", &[s("")]), "b''"),
+        ],
+    );
+}
+
+#[test]
+fn methods_refuse_wrong_arguments() {
+    fails(method(E::Name("str"), "upper", &[b("a")]), |e| {
+        e == Error::WrongArgumentType
+    });
+    fails(method(s("a"), "find", &[I(1)]), |e| {
+        matches!(e, Error::KeywordNotStr(_))
+    });
+    fails(method(b("a"), "find", &[I(256)]), |e| e == Error::ByteRange);
+    fails(method(s("a"), "index", &[s("z")]), |e| {
+        e == Error::SubstringNotFound
+    });
+    fails(method(s("a"), "split", &[s("")]), |e| {
+        e == Error::EmptySeparator
+    });
+    fails(method(s("a"), "partition", &[s("")]), |e| {
+        e == Error::EmptySeparator
+    });
+    fails(method(s("a"), "rsplit", &[E::Nil, I(1)]), |e| {
+        e == Error::RsplitNone
+    });
+    fails(joined(list(&[I(1)])), |e| e == Error::JoinItem);
+    fails(method(E::Name("bytes"), "fromhex", &[s("0g")]), |e| {
+        e == Error::NonHexDigit
+    });
+}
+
+/// Methods on texts of tens of KB, whose pieces are longer than one step.
+#[test]
+fn long_texts_go_through_the_methods_in_steps() {
+    use BinaryOp::{Add, Multiply};
+    let many = |text, n| op(Multiply, s(text), I(n));
+    let words = || op(Add, op(Add, many("x", 20_000), s(" ")), many("y", 20_000));
+    let spaced = || op(Add, op(Add, many(" ", 20_000), s("a")), many(" ", 20_000));
+    let len = |value| call("len", &[value]);
+    check(
+        400 * 1024,
+        &[
+            (len(at(method(words(), "split", &[]), I(1))), "20000"),
+            (
+                len(at(method(words(), "rsplit", &[s(" "), I(1)]), I(0))),
+                "20000",
+            ),
+            (
+                len(at(method(words(), "partition", &[s(" ")]), I(2))),
+                "20000",
+            ),
+            (method(words(), "find", &[s("y")]), "20001"),
+            (method(words(), "rfind", &[s("x")]), "19999"),
+            (method(words(), "count", &[s("y")]), "20000"),
+            (len(method(words(), "upper", &[])), "40001"),
+            (len(method(spaced(), "strip", &[])), "1"),
+            (len(method(words(), "replace", &[s("x"), s("zz")])), "60001"),
+            (len(method(s("a"), "center", &[I(50_000)])), "50000"),
+            (
+                len(method(
+                    s(","),
+                    "join",
+                    &[method(many("a ", 3_000), "split", &[])],
+                )),
+                "5999",
+            ),
+            (
+                len(method(E::Name("bytes"), "fromhex", &[many("ab", 20_000)])),
+                "20000",
+            ),
+            (
+                len(method(call("bytes", &[I(20_000)]), "hex", &[])),
+                "40000",
+            ),
+            (method(words(), "startswith", &[many("x", 20_000)]), "True"),
+        ],
+    );
+}
+
+/// `"a\nb".splitlines(keepends=True)`.
+#[test]
+fn splitlines_takes_keepends_by_name() {
+    let mut image = Image::new();
+    let [print, len, name, keepends, text] =
+        ["print", "len", "splitlines", "keepends", "a\nb"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, len)
+        .with(LOAD_CONST_STRING, text)
+        .with(LOAD_METHOD, name)
+        .with(LOAD_CONST_STRING, keepends)
+        .op(LOAD_CONST_TRUE)
+        .with(CALL_METHOD, 1 << 8)
+        .small(0)
+        .op(LOAD_SUBSCR)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, "2\n");
+}
 #[test]
 fn an_item_of_bytes_beyond_a_word_overflows() {
     let large = op(BinaryOp::Lshift, I(1), I(40));
     fails(call("bytes", &[E::List([large].to_vec())]), |e| {
         e == Error::IntOverflow
     });
+}
+
+#[test]
+fn a_bound_far_beyond_a_long_text_is_cut_to_it() {
+    let (low, high) = (I(-1_000_000_000), I(1_000_000_000));
+    for long in [
+        op(BinaryOp::Multiply, s("a"), I(20_000)),
+        op(BinaryOp::Multiply, b("a"), I(20_000)),
+    ] {
+        let needle = slice(long.clone(), Some(0), Some(1));
+        let of = |name, args: [E; 2]| {
+            let [start, end] = args;
+            method(long.clone(), name, &[needle.clone(), start, end])
+        };
+        check(
+            200 * 1024,
+            &[
+                (of("find", [I(0), high.clone()]), "0"),
+                (of("rfind", [low.clone(), high.clone()]), "19999"),
+                (of("find", [high.clone(), high.clone()]), "-1"),
+                (of("count", [low.clone(), high.clone()]), "20000"),
+                (of("count", [low.clone(), low.clone()]), "0"),
+                (of("endswith", [low.clone(), high.clone()]), "True"),
+            ],
+        );
+    }
+}
+
+/// 6000 items with a separator of 200,000 bytes between them are more than
+/// 2^30 bytes, which no arena holds.
+#[test]
+fn a_join_that_no_arena_holds_is_a_memory_error() {
+    let many = op(BinaryOp::Multiply, s("a "), I(6_000));
+    let value = method(
+        op(BinaryOp::Multiply, s("-"), I(200_000)),
+        "join",
+        &[method(many, "split", &[])],
+    );
+    let mut image = Image::new();
+    let code = push(&mut image, Asm::default(), &value);
+    let image = image.build(Image::module(16, code.op(POP_TOP).end()));
+    let room = Room {
+        arena: 600 * 1024,
+        ..Room::default()
+    };
+    run(room, &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::MemoryError));
+    });
+}
+
+/// A short `split` costs what its five bytes and three items do, not a step
+/// for each item.
+#[test]
+fn a_short_split_uses_little_fuel() {
+    let value = call("len", &[method(s("a,b,c"), "split", &[s(",")])]);
+    let mut image = Image::new();
+    let print = image.name("print");
+    let code = show(Asm::default(), print, |code| push(&mut image, code, &value));
+    let image = image.build(Image::module(16, code.end()));
+    run_with(
+        Room::default(),
+        &image,
+        |vm| assert_eq!(vm.run(50), Status::Finished),
+        |_, status| assert_eq!(status, Status::Finished),
+    );
 }

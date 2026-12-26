@@ -105,7 +105,6 @@ pub(crate) enum Found {
 impl Search {
     /// The start of a search for a needle of `len` bytes between `low` and
     /// `high`. `None` if it does not fit there.
-    #[cfg(test)]
     pub(crate) fn new(low: usize, high: usize, len: usize, back: bool) -> Option<Self> {
         let last = high.checked_sub(len).filter(|&last| last >= low)?;
         Some(Self {
