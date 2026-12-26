@@ -10,7 +10,8 @@ use super::assign::Assign;
 use super::block::{get, number, set};
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
-use super::rules::declared_name;
+use super::expr::is_name;
+use super::rules::{INTERN_LEN, declared_name};
 use super::scope::{self, IdKind, ScopeKind};
 use super::{State, TASK_VALUES};
 use crate::compile::Rule;
@@ -171,12 +172,18 @@ tasks! {
     Finish,
 }
 
-/// The line of a value that is a node with one.
+/// The line of a value that is a node with one. A short `str` is a leaf in
+/// MicroPython, which has none.
 fn node_line(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
     if let Class::Ref(_) = value.class()
         && heap.kind(value)? == Kind::Values
         && let Node::Branch(branch) = node::node(heap, value)?
     {
+        if branch.rule == Rule::ConstObject
+            && is_name(heap, node::child(heap, value, 0)?, INTERN_LEN)?
+        {
+            return Ok(None);
+        }
         return Ok(Some(branch.line).filter(|&line| line > 0));
     }
     Ok(None)

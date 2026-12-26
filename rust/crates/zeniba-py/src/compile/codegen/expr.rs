@@ -359,8 +359,11 @@ impl State {
                 break;
             }
         }
+        self.cost += (scope::id_count(heap, scope)? / 8) as u32;
         let Some(first) = first else {
-            return self.fail_at(heap, value, CompileError::NoSelf);
+            // The error has the line of the `()`.
+            let paren = list_item(heap, list, Rule::AtomExprTrailers, 0)?;
+            return self.fail_at(heap, paren, CompileError::NoSelf);
         };
         self.push(heap, Task::LoadId, first, 0, 0)?;
         if len >= 3 {

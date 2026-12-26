@@ -23,6 +23,8 @@ pub enum CompileError {
     CantAssign,
     CantDelete,
     MultipleStar,
+    /// More than 255 targets before or after a `*x`.
+    TooManyTargets,
     /// `*x` where nothing is unpacked.
     StarOutside,
     StarAfterDoubleStar,
@@ -40,7 +42,7 @@ pub enum CompileError {
     NonlocalInModule,
 }
 
-const ERRORS: [CompileError; 24] = [
+const ERRORS: [CompileError; 25] = [
     CompileError::NotSupported,
     CompileError::TooDeep,
     CompileError::BytecodeOverflow,
@@ -51,6 +53,7 @@ const ERRORS: [CompileError; 24] = [
     CompileError::CantAssign,
     CompileError::CantDelete,
     CompileError::MultipleStar,
+    CompileError::TooManyTargets,
     CompileError::StarOutside,
     CompileError::StarAfterDoubleStar,
     CompileError::StarAfterKeyword,
@@ -105,6 +108,7 @@ impl fmt::Display for CompileError {
             Self::CantAssign => "can't assign to expression",
             Self::CantDelete => "can't delete expression",
             Self::MultipleStar => "multiple *x in assignment",
+            Self::TooManyTargets => "too many targets around *x",
             Self::StarOutside => "*x must be assignment target",
             Self::StarAfterDoubleStar => "* arg after **",
             Self::StarAfterKeyword => "* arg after kwarg",
