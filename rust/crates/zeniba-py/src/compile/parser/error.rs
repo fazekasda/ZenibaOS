@@ -24,13 +24,17 @@ pub enum ParseError {
     NotUtf8,
     /// `\N{...}`.
     UnicodeName,
-    /// A float or complex literal, which the reader of RS12b will make.
-    Float,
+    /// A literal with a `.` or an exponent that is no number.
+    Number,
+    /// A complex literal, such as `1j`. This VM has no `complex`.
+    Complex,
+    /// `const()` of something that is no constant.
+    NotConstant,
     /// An integer literal that is no number, with its base.
     Integer(u8),
 }
 
-const ERRORS: [ParseError; 12] = [
+const ERRORS: [ParseError; 14] = [
     ParseError::InvalidSyntax,
     ParseError::UnexpectedIndent,
     ParseError::Unindent,
@@ -42,7 +46,9 @@ const ERRORS: [ParseError; 12] = [
     ParseError::NameTooLong,
     ParseError::NotUtf8,
     ParseError::UnicodeName,
-    ParseError::Float,
+    ParseError::Number,
+    ParseError::Complex,
+    ParseError::NotConstant,
 ];
 
 impl ParseError {
@@ -53,7 +59,7 @@ impl ParseError {
                 object::INDENTATION_ERROR
             }
             Self::TooDeep | Self::NameTooLong => object::RUNTIME_ERROR,
-            Self::UnicodeName | Self::Float => object::NOT_IMPLEMENTED_ERROR,
+            Self::UnicodeName => object::NOT_IMPLEMENTED_ERROR,
             _ => object::SYNTAX_ERROR,
         }
     }
@@ -90,7 +96,9 @@ impl fmt::Display for ParseError {
             Self::TooDeep => "maximum recursion depth exceeded",
             Self::NameTooLong => "name too long",
             Self::UnicodeName => "unicode name escapes",
-            Self::Float => "float and complex literals are not supported yet (RS12)",
+            Self::Number => "invalid syntax for number",
+            Self::Complex => "complex values not supported",
+            Self::NotConstant => "not a constant",
             Self::Integer(base) => {
                 return write!(f, "invalid syntax for integer with base {base}");
             }

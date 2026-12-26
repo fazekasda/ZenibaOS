@@ -1,7 +1,7 @@
 //! A rule has matched and its results become a node: `push_result_rule`.
 //!
-//! [`State::reduce`] handles the rules that change the shape, and
-//! [`State::build_node`] makes the node, which is the only allocation.
+//! [`State::reduce`] handles the rules that change the shape, then `fold` may
+//! replace the results by a constant, and [`State::build_node`] makes the node.
 
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/parse.c, MIT.
 // Copyright (c) 2013-2017 Damien P. George
@@ -60,7 +60,20 @@ impl State {
             Rule::TestlistComp3c => self.reduce_count += 1,
             _ => {}
         }
-        self.phase = Phase::Node;
+        // The folding that the rule allows comes before the node.
+        self.phase = match self.reduce_rule {
+            Rule::OrTest | Rule::AndTest | Rule::NotTest2 => Phase::Logical,
+            Rule::Expr
+            | Rule::XorExpr
+            | Rule::AndExpr
+            | Rule::Power
+            | Rule::ShiftExpr
+            | Rule::ArithExpr
+            | Rule::Term
+            | Rule::Factor2 => Phase::Arithmetic,
+            Rule::ExprStmt => Phase::Define,
+            _ => Phase::Tuple,
+        };
         Ok(())
     }
 

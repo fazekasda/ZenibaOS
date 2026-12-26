@@ -102,6 +102,18 @@ pub fn child(heap: &Heap<'_>, value: Value, index: usize) -> Result<Value, Fault
     heap.values(value)?.get(at).ok_or(Fault::Corrupt)
 }
 
+/// A new node of the object of a literal.
+pub(super) fn object(heap: &mut Heap<'_>, object: Value, line: u32) -> Result<Value, Fault> {
+    let node = heap.alloc(Kind::Values, 2)?;
+    let head = head(Rule::ConstObject, line)?;
+    let mut values = heap.values_mut(node)?;
+    if values.set(0, head) && values.set(1, object) {
+        Ok(node)
+    } else {
+        Err(Fault::Corrupt)
+    }
+}
+
 /// The first value of a branch.
 pub(super) fn head(rule: Rule, line: u32) -> Result<Value, Fault> {
     let bits = line.min(MAX_LINE) << 8 | rule as u32;

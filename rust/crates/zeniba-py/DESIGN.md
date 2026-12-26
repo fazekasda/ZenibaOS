@@ -106,7 +106,7 @@ The compiler starts with `compile::lexer`, which gives MicroPython's tokens.
 
 **Interface.** `new_lexer(heap, source)` takes a `str` or `bytes` block and returns one `Value`, the lexer. `next_token(heap, lexer, fuel)` returns a token, or `None` when the fuel is used up. A token has a `TokenKind`, its line and column from 1, and a range of a block. `text` reads that range and `copy_text` copies it into a new block. The range is the source itself where the bytes are the same, and a buffer of the lexer else. It is valid until the next call. The kinds are in MicroPython's order, so the binary operators of one group follow each other.
 
-- Names, numbers, `str` and `bytes` have a text. A number has no underscores and is not checked: `int::parse` with base 0 reads an integer, the float reader of RS12b the rest.
+- Names, numbers, `str` and `bytes` have a text. A number has no underscores and is not checked: `int::parse` with base 0 reads an integer, `float::parse` the rest.
 - The bytes of a `str` are not checked for UTF-8. The parser refuses one that is not, also from a `\ud800` escape.
 - Names of more than 255 bytes are for the parser to refuse.
 - Errors are tokens: `Invalid`, `DedentMismatch`, `LonelyStringOpen`, `MalformedFString`, `IndentTooDeep`, `BracketsTooDeep` and `UnicodeName`. The parser stops at the first one.
@@ -150,13 +150,16 @@ A branch of the rule `ConstObject` has one child, which is the object of a liter
 
 **Memory.** A branch with `n` children takes `n + 3` words, so 12 bytes plus 4 for each child. A guess for ordinary code, not measured, is 3 to 4 branches of about 2 children for each line, which is about 80 bytes for each line and 80 KB for a module of 1,000 lines, plus names and literals. The source and the two stacks come on top. Nothing frees the tree but dropping the parser.
 
+**Folding** is MicroPython's: `and`, `or` and `not` of constants, integer and float arithmetic, tuples of constants, `name = const(value)` and statements that are only a constant, such as docstrings, which become `pass`. An integer result or operand of more than 4,096 bits is left for the program to compute, so `X = const(1 << 5000)` is `SyntaxError: not a constant`. An operation that raises, such as a division by zero, stays in the tree. The constants of modules, such as `errno.ENOENT`, are not folded.
+
 **`async` and `await`** are `SyntaxError: async and await are not supported`.
 
-**Not made yet.** Float and complex literals raise `NotImplementedError` (RS12b).
+**Numbers.** `float::parse` reads a float literal. A complex literal is `SyntaxError: complex values not supported`, because the VM has no `complex`.
 
 **Differences from MicroPython.**
 
 - The depth limit above. MicroPython's parser has none.
+- No complex literals.
 - A `str` or name that is not UTF-8, also from `\ud800`, is `SyntaxError: invalid syntax`.
 - After a broken expression in an f-string, such as `f'''{x))\n}'''`, the error can be an `IndentationError` where MicroPython says `invalid syntax`.
 

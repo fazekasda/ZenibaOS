@@ -5,10 +5,11 @@
 // Copyright (c) 2013-2017 Damien P. George
 
 use super::state::{Phase, State};
-use super::{MAX_DEPTH, ParseError, Stop};
+use super::{Input, MAX_DEPTH, ParseError, Stop};
 use crate::compile::Rule;
 use crate::compile::grammar::{Act, Arg, Def};
 use crate::compile::lexer::TokenKind;
+use crate::compile::node::{self, Node};
 use crate::heap::Heap;
 use crate::{Fault, Value};
 
@@ -118,6 +119,16 @@ impl State {
         def: &Def,
         line: u32,
     ) -> Result<(), Stop> {
+        // A statement that is only a constant, such as a docstring, is `pass`.
+        if rule == Rule::ExprStmt
+            && self.input != Input::Single
+            && self.result(heap, 0)?.is_null()
+            && is_constant_statement(heap, self.result(heap, 1)?)?
+        {
+            self.result_top -= 2;
+            self.reduce_later(Rule::PassStmt, 0, line);
+            return Ok(());
+        }
         // Only names are on the result stack, of all tokens.
         let mut count = 0;
         let mut filled = 0;
@@ -239,4 +250,13 @@ impl State {
         self.reduce_line = line;
         self.phase = Phase::Reduce;
     }
+}
+
+/// A literal, as MicroPython takes it in a statement: not a name, and not `()`.
+fn is_constant_statement(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(match node::node(heap, value)? {
+        Node::Int(_) | Node::Token(_) => true,
+        Node::Branch(branch) => branch.rule == Rule::ConstObject,
+        _ => false,
+    })
 }

@@ -15,6 +15,7 @@
 #[cfg(test)]
 mod dump;
 mod error;
+mod fold;
 mod leaf;
 mod reduce;
 mod rules;
@@ -23,12 +24,13 @@ mod state;
 mod tests;
 
 pub use error::ParseError;
+pub use fold::MAX_FOLD_BITS;
 
 use super::Rule;
 use super::lexer::{TokenKind, new_lexer, next_token};
 use crate::heap::{Heap, Kind};
 use crate::names::Names;
-use crate::{Fault, Value};
+use crate::{Fault, Value, dict};
 use state::{FIELDS, INITIAL_RESULTS, INITIAL_RULES, Phase, RULE_WORDS, State};
 
 /// The most rules that can be under way at once, which limits the nesting of the
@@ -67,7 +69,9 @@ pub enum Parsed {
 #[derive(Clone, Copy, Debug)]
 enum Stop {
     Fault(Fault),
+    /// At the line of the current token.
     Fail(ParseError),
+    FailAt(ParseError, u32),
 }
 
 impl From<Fault> for Stop {
@@ -87,8 +91,9 @@ pub fn new_parser(heap: &mut Heap<'_>, source: Value, input: Input) -> Result<Va
     let lexer = new_lexer(heap, source)?;
     let rules = heap.alloc_uninit(INITIAL_RULES * RULE_WORDS)?;
     let results = heap.alloc(Kind::Values, INITIAL_RESULTS)?;
+    let consts = dict::new_dict(heap)?;
     let parser = heap.alloc(Kind::Values, FIELDS)?;
-    State::new(lexer, rules, results, input).save(heap, parser)?;
+    State::new(lexer, rules, results, consts, input).save(heap, parser)?;
     Ok(parser)
 }
 
@@ -110,15 +115,9 @@ pub fn parse_step(
             Ok(None) => {}
             Err(Stop::Fail(error)) => {
                 let line = state.token.line;
-                state = before;
-                state.phase = Phase::Failed;
-                state.error = Some(error);
-                state.error_line = line;
-                break Parsed::Failed {
-                    error,
-                    line: state.error_line,
-                };
+                break state.fail(before, error, line);
             }
+            Err(Stop::FailAt(error, line)) => break state.fail(before, error, line),
             Err(Stop::Fault(fault)) => {
                 before.save(heap, parser)?;
                 return Err(fault);
@@ -130,6 +129,15 @@ pub fn parse_step(
 }
 
 impl State {
+    /// Ends the parse as failed, with the state before the piece that found it.
+    fn fail(&mut self, before: Self, error: ParseError, line: u32) -> Parsed {
+        *self = before;
+        self.phase = Phase::Failed;
+        self.error = Some(error);
+        self.error_line = line;
+        Parsed::Failed { error, line }
+    }
+
     /// One piece of work.
     fn piece(
         &mut self,
@@ -143,7 +151,12 @@ impl State {
         }
         if matches!(
             self.phase,
-            Phase::Grammar | Phase::Leaf | Phase::Wrap | Phase::Node
+            Phase::Grammar
+                | Phase::Leaf
+                | Phase::Wrap
+                | Phase::Arithmetic
+                | Phase::Tuple
+                | Phase::Node
         ) {
             let copied = self.reserve(heap)?;
             if copied > 0 {
@@ -182,6 +195,10 @@ impl State {
             Phase::Integer => self.integer(heap, fuel)?,
             Phase::Wrap => self.wrap(heap)?,
             Phase::Reduce => self.reduce(heap)?,
+            Phase::Logical => self.logical(heap, fuel)?,
+            Phase::Define => self.define_const(heap, fuel)?,
+            Phase::Arithmetic => self.arithmetic(heap, fuel)?,
+            Phase::Tuple => self.tuple(heap, fuel)?,
             Phase::Node => self.build_node(heap, fuel)?,
             Phase::Done => return Ok(Some(Parsed::Done(self.root))),
             Phase::Failed => {
