@@ -276,6 +276,11 @@ svc.poll()
 restored = ws.Scanner()
 check(restored.start() is True, "Scanner.start is accepted again once the lease is bound")
 restored.cancel()
+# This one still runs when the service stops.
+n.advance(35000)
+svc.poll()
+running = ws.Scanner()
+check(running.start() is True and running.poll() == "scanning", "a scan runs when the service stops")
 
 # Clean shutdown through the production service.
 svc.shutdown()
@@ -292,6 +297,62 @@ check(rt[0] > 0, "Mbed TLS entropy poll count retained after shutdown")
 check(rt[1] == 0, "no live Mbed TLS allocation after shutdown")
 check(rt[2] == 0 and rt[5] == 0, "no live TCP or transfer after shutdown")
 check(rt[3] == 0, "no lock violation after shutdown")
+
+# Sleep and wake: the shell starts the saved worker before the network, so its
+# start() asks for a scan while the service is stopped, and again while it
+# starts. Both are refused, the radio stays alone, and a retry completes.
+check(running.poll() == "failed" and running.reason == "cancelled", "the stop ended the running scan")
+# The scan that the stop ended drains first, as after any cancel. Until then a
+# scan is busy anyway, and the refusals below would show nothing.
+n.advance(35000)
+radio = n.scan_radio()
+
+
+def refused_while_stopped(when):
+    s = ws.Scanner()
+    check(s.start() is False and s.reason == "busy", "Scanner refuses as busy " + when)
+    s.cancel()
+    check(n.scan_radio() == radio, "the refused scan leaves the radio alone " + when)
+
+
+class Starting:
+    """The network module while the service starts: its WLAN() is the first
+    thing the start calls."""
+
+    fail = False
+
+    def WLAN(self, itf):
+        refused_while_stopped("while the service starts")
+        if self.fail:
+            raise OSError(5)
+        return real_network.WLAN(itf)
+
+
+import network as real_network  # noqa: E402
+
+refused_while_stopped("after a stop")
+sys.modules["network"] = starting = Starting()
+starting.fail = True
+try:
+    zn.start(object())
+    check(False, "a failed driver start reaches the caller")
+except OSError as e:
+    check(e.errno == 5 and n.running() is False, "a failed driver start reaches the caller")
+refused_while_stopped("after a start that failed")
+starting.fail = False
+svc = zn.start(object())
+sys.modules["network"] = real_network
+awake = ws.Scanner()
+check(awake.start() is True and awake.poll() == "scanning", "a retry after the restart is accepted")
+n.scan_done("net-a")
+svc.poll()
+check(awake.poll() == "done" and [r.ssid for r in awake.results()] == [b"net-a"],
+      "the retry completes with its network")
+awake.cancel()
+n.vm_end()
+radio = n.scan_radio()
+refused_while_stopped("after a soft reset")
+n.vm_start()
 
 zn.detach_volume()
 check(zp.attached() is False, "detach_volume released the profile volume")

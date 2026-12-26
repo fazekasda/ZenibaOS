@@ -82,6 +82,7 @@ static void fresh(const char *name) {
     drv_reset();
     zr_scan_reinit();
     zn_scansvc_init(&rules, &port);
+    zn_scansvc_open();
     ups = downs = fail_up = nnotified = 0;
     drv_st.epoch = 5;
     now += 100000;
@@ -343,12 +344,52 @@ static void case_before_init(void) {
     // The service starts: the same caller asks again and gets its networks.
     zr_scan_reinit();
     zn_scansvc_init(&rules, &port);
+    zn_scansvc_open();
     r = ask();
     CHECK(ups == 1 && drv_st.driver_calls == 1);
     drv_heard(1, "net-a", -40, 4, 6);
     finish();
     CHECK(st(r, &t) == ZN_SCANSVC_DONE && zn_scan_count(t) == 1);
     zn_scansvc_cancel(r, now);
+    CHECK(lock_violations == 0 && stub_lock_depth == 0);
+    printf("ok   %s\n", current);
+}
+
+// Sleep and wake, a soft reset, USB disk mode: the network service closes the
+// scan service, resets it, and later starts it again. Apps ask at every point.
+static void case_stop_restart(void) {
+    fresh("closed from a stop to the next start");
+    uint32_t a = ask(), r = 77, t = zr_scan_running(NULL);
+    int32_t e = 77;
+    int calls = drv_st.driver_calls;
+    zn_scansvc_close();
+    CHECK(zn_scansvc_request(0, now, &r, &e) == ZN_SCANSVC_BUSY && r == 0 && e == 0);
+    CHECK(st(a, NULL) == ZN_SCANSVC_STALE);
+    zn_scansvc_cancel(a, now);
+    zn_scansvc_step(now + ZN_SCANSVC_TIMEOUT_MS + 1);
+    CHECK(downs == 0 && nnotified == 0 && zr_scan_running(NULL) == t);
+    // The reset ends the scan that was running. A stop that raised comes again.
+    zn_scansvc_reset(now);
+    CHECK(zn_scan_poll(t, now) == ZN_SCAN_ECANCELLED && zr_scan_running(NULL) == 0);
+    CHECK(downs == 1 && !drv_st.active && nnotified == 1 && notified[0] == a);
+    zn_scansvc_close();
+    zn_scansvc_reset(now);
+    CHECK(downs == 1 && nnotified == 1);
+    drv_complete();
+    // Stopped, and then in the middle of the start: refused, the radio alone.
+    CHECK(zn_scansvc_request(0, now, &r, &e) == ZN_SCANSVC_BUSY);
+    zr_scan_reinit();
+    zn_scansvc_init(&rules, &port);
+    CHECK(zn_scansvc_request(0, now, &r, &e) == ZN_SCANSVC_BUSY);
+    CHECK(st(a, NULL) == ZN_SCANSVC_STALE);
+    CHECK(ups == 1 && drv_st.driver_calls == calls && !zn_scan_active(now));
+    // Started: the retry is accepted and completes.
+    zn_scansvc_open();
+    r = ask();
+    CHECK(ups == 2 && drv_st.driver_calls == calls + 1);
+    drv_heard(1, "net-a", -40, 4, 6);
+    finish();
+    CHECK(st(r, &t) == ZN_SCANSVC_DONE && zn_scan_count(t) == 1);
     CHECK(lock_violations == 0 && stub_lock_depth == 0);
     printf("ok   %s\n", current);
 }
@@ -367,6 +408,7 @@ int main(void) {
     case_reset();
     case_share_refused();
     case_failures_reclaimed();
+    case_stop_restart();
     printf("scan service host tests: ok\n");
     return 0;
 }

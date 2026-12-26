@@ -1064,6 +1064,8 @@ enum {
 // Every caller holds the watchdog cover (zeniba_net_cover.h); each step is
 // recorded, so a hang reboots the badge and names the step it stopped in.
 static void stop_service(void) {
+    // No new scan from here on, also when an earlier call raised.
+    zn_scansvc_close();
     if (!S.running) {
         return;
     }
@@ -1348,6 +1350,8 @@ static mp_obj_t zns_start(mp_obj_t z) {
     if (!start_service()) {
         mp_raise_OSError(MP_EIO);
     }
+    // Last: a worker on core 1 may already be asking for a scan.
+    zn_scansvc_open();
     return MP_OBJ_FROM_PTR(&service_obj);
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(zns_start_obj, zns_start);

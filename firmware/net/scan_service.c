@@ -10,18 +10,30 @@
 
 static const zn_scan_rules_t *R;
 static const zn_scan_station_port_t *P;
+// Diagnostics. Both cores add to them without a lock, so a count can be lost.
 static zn_scansvc_stats_t stats;
+// Whether the network service runs. Core 0 writes it, core 1 reads it. Set
+// with release after everything above it, so a reader that sees it (acquire)
+// sees R, P and what they point to as well.
+static bool available;
 
 void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t *port) {
+    zn_scansvc_close();
     R = rules;
     P = port;
     memset(&stats, 0, sizeof stats);
 }
 
-// False from a hardware reset until the network service first starts. An app
-// can ask for a scan before that, and a soft reset can come before it.
+void zn_scansvc_open(void) {
+    __atomic_store_n(&available, true, __ATOMIC_RELEASE);
+}
+
+void zn_scansvc_close(void) {
+    __atomic_store_n(&available, false, __ATOMIC_RELEASE);
+}
+
 static bool ready(void) {
-    return R != NULL && P != NULL;
+    return __atomic_load_n(&available, __ATOMIC_ACQUIRE);
 }
 
 static zn_scan_station_t station(void) {
@@ -142,7 +154,9 @@ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
 }
 
 void zn_scansvc_reset(uint32_t now_ms) {
-    if (!ready()) {
+    // Not ready(): a stop closes the service first, and this still has to end
+    // its scan. Before the first init there is nothing to end.
+    if (P == NULL) {
         return;
     }
     zn_scan_station_t st = station();

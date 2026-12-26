@@ -113,6 +113,7 @@ static mp_obj_t zw_reset(void) {
     drv_reset();
     zr_scan_reinit();
     zn_scansvc_init(&rules, &port);
+    zn_scansvc_open();
     znw_bind(&wsvc, NULL);
     znw_reset();
     clock_ms = 1000;

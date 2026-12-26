@@ -31,16 +31,16 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` | Default V1 image. Keeps 408,796 bytes free. Has HF16; no badge has run it. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `fd91b51e215a2263f1d61d9c4a2c1925564cbc15ca7429841747df68aed2518f` | Experimental native service image (N45). Hardware gate H01 open. Keeps 358,096 bytes free, 30,416 above the 320 KiB reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `3fbc3ec5dcc6e0a9df7e86cca7ea5a73b9e427c10f109632edc14160924112f0` | Experimental native service image (N45). Hardware gate H01 open. Keeps 358,072 bytes free, 30,392 above the 320 KiB reserve. |
 | Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `c3891ba29bf2aafb4f0ed25213cffc29545ae33495cfe6a06768ae295d22bdd4` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 230,648 bytes free, 97,032 bytes short of the reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `bf888d094a645a1eed6afee8d961d49dccc95139faeef23d1d6e9fe5e35da0a4` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 230,624 bytes free, 97,056 bytes short of the reserve. |
 
 The native and full digests above and their memory figures below were measured
 with the launcher icon grid of GH03, without the bench modules (K02), with the
 stack of core 0 of K03, with the HTTP server changes of K10, with the service
 fixes of K04, K05 and K07, and with K06, K08, K09, K11, K16 and the independent
 launches (23 December 2026), without the parser's shared arena (CTF30), and with the
-[scan refusal](#a-scan-before-the-service-has-started) of 26 December 2026. The V1 column of the figures below is that of GH01, before HF16.
+[scan refusal](#a-scan-while-the-service-does-not-run) of 26 December 2026. The V1 column of the figures below is that of GH01, before HF16.
 The current V1 figures are in [v1-qualification.md](v1-qualification.md).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
@@ -146,27 +146,38 @@ The bench run of this image on one retail badge is in the
 [H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
 Sleep and USB disk mode each rebooted after about 12 s and were reported once.
 
-## A scan before the service has started
+## A scan while the service does not run
 
 Fixed on 26 December 2026 in `tufty2350-netnative` and `tufty2350-netnative-full`.
 
-Until the network service first starts after a hardware reset, the scan service
-in `firmware/net/scan_service.c` has no rules and no radio port. Before the fix,
-two things called a null pointer there. In the emulator the core halts. No badge
-was tried.
+The scan service in `firmware/net/scan_service.c` works only while the network
+service runs. An app can ask at other times. Before the fix that went wrong in
+these cases. No badge was tried.
 
-- A soft reset, for example the one that `mpremote exec` does first, after a
-  boot with C held or early in an ordinary boot.
-- An app that scans in `start()`. As a saved foreground app or worker it stopped
-  the badge at every ordinary boot. C held at reset was the way out.
+- **A soft reset before the first start**, for example the one that
+  `mpremote exec` does first, after a boot with C held or early in an ordinary
+  boot. It called a null pointer. In the emulator core 0 halts.
+- **A saved app that scans in `start()`, at boot.** The same null pointer. In the
+  emulator the core that runs the app halts, at every ordinary boot. C held at
+  reset is the way out.
+- **A saved app that scans in `start()`, on wake from Sleep.** The shell starts the
+  saved apps before the network there as well. The stopped service accepted the
+  scan and could switch the radio on. The start that followed forgot the scan, so
+  every later scan was busy until the next stop of the network service. A scan
+  by the worker in the middle of the start could read a cleared station and call
+  a null pointer. In the emulator the stopped service accepts the scan. Its radio
+  does not work, so the busy state is shown only by the host test with the
+  production service. The null pointer on wake is read from the source.
 
-Now a soft reset leaves the scan service alone then, and a scan is
-[refused as busy](wifi-scan.md#before-the-network-service-has-started).
+Now the scan service is closed until the network service has started, and again
+from the beginning of its stop. A scan is [refused as
+busy](wifi-scan.md#while-the-network-service-does-not-run) then, and a soft reset
+before the first start leaves the scan service alone.
 
-**The CTF image does not have this fix.** It stays the image that was tested for
-40C3. `ctfRuntime` in `experiment/netnative/default.nix` takes the change back out
-with `patches/scan-before-service.patch`. After 40C3, delete that block and the
-patch, and record the new digest.
+**The CTF image does not have this fix**, in any of the three cases. It stays the
+image that was tested for 40C3. `ctfRuntime` in `experiment/netnative/default.nix`
+takes the change back out with `patches/scan-before-service.patch`. After 40C3,
+delete that block and the patch, and record the new digest.
 
 ## Signal and BSSID readings
 
@@ -461,27 +472,29 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,739,056 | 1,866,504 | 1,686,532 |
-| Firmware free | 358,096 | 230,648 | 410,620 |
-| Free against the 320 KiB native reserve (327,680) | +30,416 | -97,032 | n/a (V1 floor 384 KiB) |
-| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 311,676 | 440,704 | 232,744 |
-| SRAM GC heap (linker symbols) | 185,984 | 56,956 | 279,252 |
+| Firmware partition use (of 2,097,152) | 1,739,080 | 1,866,528 | 1,686,532 |
+| Firmware free | 358,072 | 230,624 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +30,392 | -97,056 | n/a (V1 floor 384 KiB) |
+| Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 311,680 | 440,708 | 232,744 |
+| SRAM GC heap (linker symbols) | 185,980 | 56,952 | 279,252 |
 | lwIP static total (pools, heap) | 45,539 | not in the full report (pool and heap checks pass) | 27,595 |
 | lwIP heap `ram_heap` | 8,019 (`MEM_SIZE` 8000) | 8,019 | 8,019 |
 | WebSocket static SRAM | not linked | 35,370 | not linked |
 | HTTP server static SRAM | not linked | 45,409 | not linked |
 | Discovery static SRAM (publish, browse, binding) | not linked | 46,324 | not linked |
 | Frozen Python modules | 70 | 70 | 83 |
-| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 56,956) | 40,960 |
+| TLS record content, two clients (16,384 in + 4,096 out each) | 40,960 | 40,960 (fits 56,952) | 40,960 |
 
 Full against the candidate: firmware use +127,448, static SRAM +129,028, GC heap
 -129,028, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1866504, `free` 230648, `static_sram` 440704, `gc_heap` 56956,
-`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 97,032 bytes, and the audit pins
-that verdict as `below` (`FULL_RESERVE_VERDICT`). The values are
-those that the N81 audit (`tufty2350-netnative-full`) measured in the CI build of commit `75de497`.
+`firmware_use` 1866528, `free` 230624, `static_sram` 440708, `gc_heap` 56952,
+`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 97,056 bytes, and the audit pins
+that verdict as `below` (`FULL_RESERVE_VERDICT`). The audit
+(`tufty2350-netnative-full`) measures them again on every build and stops when one differs.
+`firmware_use`, `free`, `static_sram` and `gc_heap` are those of the build with the [scan fix of 26 December
+2026](#a-scan-while-the-service-does-not-run).
 
 Constants: `MEM_SIZE` 8000, `TCP_MSS` 800, `TCP_WND` 6400,
 `MEMP_NUM_TCP_SEG` 32, `MEMP_NUM_UDP_PCB` 5, `TCP_LISTEN_BACKLOG` 1,
