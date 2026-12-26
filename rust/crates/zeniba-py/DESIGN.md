@@ -315,7 +315,7 @@ These are on purpose and stay.
 - Every `MemoryError` that the VM raises for lack of memory is the same object, the one that is made at the start. `raise MemoryError()` makes a new one as usual.
 - The class operand of `LOAD_SUPER_METHOD` that is not a class raises `TypeError` with `argument has wrong type`. MicroPython does not check it.
 - `int` to `float` rounds to the nearest value. MicroPython adds the digits of a large integer one by one in `float`, which can differ in the last bit: it gives 2^40 for 2^40 + 2^16 + 1, and this gives 2^40 + 2^17.
-- Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: a large integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both.
+- Numbers that are equal have equal hashes. A float without a fraction hashes as the `int` does, at every size, where MicroPython cuts off at 2^31. One case stays, as there: an integer that rounds to a float is equal to it under `==`, their hashes differ, and a dictionary keeps both. Integers above 2^24 can do this, small and large ones: `16777217 == 16777216.0` is true. A NaN is not equal to itself under `==`, but a dictionary finds it by the object, as MicroPython does.
 - Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
