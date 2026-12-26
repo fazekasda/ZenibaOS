@@ -55,7 +55,8 @@ cat "$work/log"
 [ "$rc" -eq 0 ] || { echo "FAIL test run (exit $rc)"; exit 1; }
 
 # <case that must fail>@<what the test does not look at>@<sed expression>[@<file in extmod>]
-# Without a file the defect is in the guard. "unpatched" takes the whole patch out.
+# Without a file the defect is in the guard. The one in rename() has a pause as well,
+# longer than a chdir(), so that the other core comes in between. "unpatched" takes the whole patch out.
 # Without the look at the scheduler in the block device, the callback and the abort have
 # to notice the missing lock on their own.
 nosched="s/^        mp_sched_lock();//;s/^        mp_sched_unlock();//"
@@ -68,13 +69,19 @@ mutants=(
   "callback_waits@sched@$nosched"
   "abort_waits@sched callback@$nosched"
   "core1_scheduler@@/get_core_num() == 0/{N;s/get_core_num() == 0\(.*mp_sched_\)/true\1/}"
+  "busy@@s/interrupts_disabled())/interrupts_disabled() \&\& false)/"
+  "busy@@/interrupts_disabled())/{n;N;N;d}"
+  "busy@@/^WRAP(FRESULT, f_close,/s/WAITS/RAISES/"
+  "busy@@/^WRAP(int, lfs2_file_close,/s/WAITS/RAISES/"
+  "busy@@/^WRAP(int, lfs2_file_opencfg,/s/-MP_EBUSY/RAISES/"
   "held@@/^WRAP(DRESULT, disk_ioctl,/d"
   "held@@/^WRAP(FRESULT, f_stat,/d"
   "held@@/^WRAP(int, lfs2_dir_read,/d"
   "held@@/^WRAP(lfs2_ssize_t, lfs2_file_write,/d"
   "paths@memory@@unpatched"
-  "cwd@memory paths@@unpatched"
-  "plain_names@memory paths cwd@@unpatched"
+  "cwd@memory paths rename@@unpatched"
+  "plain_names@memory paths rename cwd@@unpatched"
+  "rename@@s/^    const char \*path_new = MP_VFS_LFSx(join_path)(dir,/    mp_hal_delay_ms(5);\n    const char *path_new = MP_VFS_LFSx(join_path)(CUR_DIR(self),/@vfs_lfsx.c"
   "cwd_volume@@s/cur->/MP_STATE_VM(vfs_cur)->/g@vfs.c"
   "mounts@@/ATOMIC_SECTION/d@vfs.c"
   "memory@@/^    const char \*path = MP_VFS_LFSx(make_path)/d;s/^    int ret = LFSx_API(file_opencfg)/    const char *path = MP_VFS_LFSx(make_path)(self, path_in);\n&/@vfs_lfsx_file.c"

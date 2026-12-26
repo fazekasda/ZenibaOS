@@ -14,7 +14,9 @@ import _k16test as k
 import _thread
 import micropython
 
-# The collector of the unix port stops the other thread by a signal.
+# This port runs finalisers inside a collection, where one may wait for the lock of a
+# thread that the collection stopped. The badge runs them later (docs/threaded-vm.md).
+# So only the case "collect" collects by itself, and it leaves nothing open.
 gc.disable()
 WAIT_MS = 10000
 # For a mutant: what not to look at, so that a later case has to find it.
@@ -406,6 +408,170 @@ if "paths" not in SKIP:
     os.chdir(W)
     passed()
 
+# rename() takes the directory of both names at one moment. "x" is in one of the two
+# directories that core 1 sets by turns. A mix of them would move it to the other.
+if "rename" not in SKIP:
+    case("rename")
+    for name in ("r_a", "r_b"):
+        os.mkdir(W + "/" + name)
+    write(W + "/r_a/x", A)
+    state = {"stop": False, "end": None}
+
+    def core1():
+        try:
+            n = 0
+            while not state["stop"]:
+                os.chdir(W + ("/r_b" if n % 2 else "/r_a"))
+                # Pauses, because the lock of this port is not fair. Of different
+                # lengths, so that no fixed time brings it back to the same directory.
+                time.sleep_us(50 * (1 + n % 5))
+                n += 1
+            state["end"] = ""
+        except Exception as e:
+            state["end"] = repr(e)
+
+    _thread.start_new_thread(core1, ())
+    done = missing = 0
+    for i in range(300):
+        try:
+            os.rename("x", "x")
+            done += 1
+        except OSError as e:
+            check(e.errno == 2, repr(e))
+            missing += 1
+        # Every time: a second mix would move it back.
+        there = names(W + "/r_a") == ["x"]
+        if not there:
+            break
+    state["stop"] = True
+    check(wait(lambda: state["end"] is not None), "core 1 did not end")
+    check(state["end"] == "", str(state["end"]))
+    check(there, "moved to the other directory")
+    check(done and missing, "core 1 did not change the directory in time")
+    os.chdir(W)
+    passed()
+
+# With its interrupts disabled a core does not wait for the lock: the call raises
+# EBUSY and has done nothing. A call that gets the lock at once works.
+case("busy")
+os.chdir("/")
+MORE = bytes(range(256)) * 4
+for path, disk in DISKS:
+    write(path + "/mod_busy.py", b"x = 1")
+    os.mkdir(path + "/empty")
+state = {"in": False, "go": False, "end": None}
+
+
+def hook(_):
+    if g.core() == 1:
+        state["in"] = True
+        wait(lambda: state["go"])
+
+
+def core1():
+    try:
+        state["end"] = read("/fat/a long name.bin") == A
+    except Exception as e:
+        state["end"] = repr(e)
+
+
+files = [open(path + "/open.bin", "w+b") for path, disk in DISKS]
+for f in files:
+    f.write(MORE)
+    f.seek(700)
+lists = [os.ilistdir(path) for path, disk in DISKS]
+start = [names(path) for path, disk in DISKS]
+sys_path = sys.path[:]
+fat.hook = hook
+_thread.start_new_thread(core1, ())
+check(wait(lambda: state["in"]), "core 1 did not start")
+
+
+def busy(what, op):
+    g.irq(True)
+    try:
+        op()
+        got = None
+    except Exception as e:
+        got = e
+    g.irq(False)
+    check(isinstance(got, OSError) and got.errno == 16, what + ": " + repr(got))
+    check(g.sched() == 0 and g.span() == 0, what + ": the scheduler or the span")
+
+
+def imports(path):
+    sys.path[:] = [path]
+    __import__("mod_busy")
+
+
+for (path, disk), f, entries in zip(DISKS, files, lists):
+    p = path + "/a long name.bin"
+    for mode in ("rb", "wb", "ab", "r+b"):
+        busy(path + " open " + mode, lambda: open(p, mode))
+    busy(path + " read", lambda: f.read(10))
+    busy(path + " read all", lambda: f.read())
+    busy(path + " readinto", lambda: f.readinto(bytearray(4)))
+    busy(path + " write", lambda: f.write(b"lost"))
+    busy(path + " seek", lambda: f.seek(3))
+    busy(path + " tell", lambda: f.tell()) if disk is lfs else None
+    busy(path + " flush", lambda: f.flush())
+    busy(path + " stat", lambda: os.stat(p))
+    busy(path + " statvfs", lambda: os.statvfs(path))
+    busy(path + " ilistdir", lambda: os.ilistdir(path))
+    busy(path + " next", lambda: next(entries))
+    busy(path + " mkdir", lambda: os.mkdir(path + "/new"))
+    busy(path + " rmdir", lambda: os.rmdir(path + "/empty"))
+    busy(path + " remove", lambda: os.remove(p))
+    busy(path + " rename", lambda: os.rename(p, path + "/new"))
+    busy(path + " chdir", lambda: os.chdir(path + "/empty"))
+    busy(path + " import", lambda: imports(path))
+busy("sync", os.sync)
+busy("mkfs", lambda: vfs.VfsLfs2.mkfs(Disk(64)))
+busy("mount", lambda: vfs.VfsFat(Disk(64)))
+state["go"] = True
+check(wait(lambda: state["end"] is not None), "core 1 did not end")
+fat.hook = None
+check(state["end"] is True, str(state["end"]))
+sys.path[:] = sys_path
+# The file and listing objects that a busy open left behind have nothing to close.
+for i in range(3):
+    gc.collect()
+for (path, disk), f, entries, had in zip(DISKS, files, lists, start):
+    # With interrupts disabled, and nobody has the lock.
+    g.irq(True)
+    check(f.tell() == 700 and f.read() == MORE[700:], path + " position")
+    f.close()
+    check(read(path + "/a long name.bin") == A and names(path) == had, path)
+    check(sorted(e[0] for e in entries) == had, path + " listing")
+    g.irq(False)
+
+
+# These wait. Core 1 leaves the lock when it sees core 0 wait.
+def waits(op):
+    def off():
+        g.irq(True)
+        try:
+            return op()
+        finally:
+            g.irq(False)
+
+    against(lambda: None, off)
+
+
+for path, disk in DISKS:
+    f = open(path + "/open.bin", "wb")
+    f.write(B)
+    waits(f.close)
+    check(read(path + "/open.bin") == B, path + " close")
+    os.remove(path + "/open.bin")
+    os.rmdir(path + "/empty")
+disk = volume(vfs.VfsLfs2, "/more")
+waits(lambda: vfs.umount("/more"))
+waits(lambda: vfs.mount(disk, "/more"))
+check(any(at == "/more" and isinstance(fs, vfs.VfsLfs2) for fs, at in vfs.mount()), "mount")
+vfs.umount("/more")
+passed()
+
 # getcwd() gives one of the directories that the other core sets, never a mix.
 if "cwd" not in SKIP:
     case("cwd")
@@ -538,5 +704,36 @@ work("core zero", B)
 check(wait(lambda: len(ended) == 2), "core 1 did not end")
 check(ended == [None, None], str(ended))
 check(not fat.overlap and not lfs.overlap and not fat.unlocked and not lfs.unlocked, "a call without the lock")
+passed()
+
+# Both cores, with collections of both. Relative names on littlefs are garbage at once.
+case("collect")
+os.chdir(W)
+ended = []
+
+
+def collects(name, data):
+    try:
+        for i in range(50):
+            for p in (name, "/fat/" + name):
+                write(p, data[i:])
+                if read(p) != data[i:] or os.stat(p)[6] != len(data) - i:
+                    raise ValueError("wrong bytes in " + p)
+        ended.append(None)
+    except Exception as e:
+        ended.append(repr(e))
+
+
+gc.collect()
+gc.threshold(30000)
+gc.enable()
+free = gc.mem_free()
+_thread.start_new_thread(collects, ("core one", A))
+collects("core zero", B)
+check(wait(lambda: len(ended) == 2), "core 1 did not end")
+gc.disable()
+check(ended == [None, None], str(ended))
+check(free - gc.mem_free() < 1000000, "nothing was collected")
+os.chdir("/")
 passed()
 print("fs_guard: ok")

@@ -606,7 +606,7 @@
     {
       "kind": "source",
       "name": "fs-shared-path.patch",
-      "sha256": "ef4e51c120c993c1235ba9807421610540d62e29553706847f13341f18705fb2",
+      "sha256": "65097b330176c65620d48dd784f715b7645a332aeea23826ec496799b6713b61",
       "repo_file": "experiment/netnative/patches/fs-shared-path.patch",
       "reason": "File access of two cores: MicroPython's littlefs paths, current volume and mount table; byte-identical copy of experiment/netnative/patches/fs-shared-path.patch"
     },

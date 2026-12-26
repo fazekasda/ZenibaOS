@@ -153,6 +153,8 @@ def check(dis, blob, link_map):
                 target = value << 16 | moves[reg]
                 if target & 1 and target & ~1 in guarded:
                     refer(target & ~1, "points to")
+                if target & 1 and target & ~1 in device and base(here) not in DEVICE_CALLERS:
+                    problems.append(f"{here} points to {device[target & ~1]} past the libraries")
 
     instructions = set()
     for line in lines:

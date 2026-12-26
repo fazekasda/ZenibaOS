@@ -34,7 +34,7 @@ It was seen in the emulator: HOME while a worker loads makes the launcher read t
 - **One lock for all volumes.** A long call on `/` also delays `/system`.
 - **Core 0** also locks MicroPython's scheduler during a call. A Timer, pin or `micropython.schedule` callback runs after the call, and so does the VM abort of a [held HOME](launcher.md).
 - **Not for interrupt handlers.** A `hard=True` handler could use files before and can still do so, but it may now wait for the other core. While a handler on core 0 waits, core 0 cannot be parked, so a flash write of core 1 can fail with a busy error.
-- **Not with interrupts disabled.** `machine.disable_irq()` also takes the port's atomic mutex, which both cores use. If core 1 then waits for this lock while core 0 is in a file call, a USB or timer interrupt on core 0 can wait for that mutex in its handler. Neither core goes on, and only RESET helps. Without the lock such a read finished. The same holds with the cores exchanged, if core 1's call needs the mutex.
+- **Not with interrupts disabled.** Such a call does not wait. It raises `OSError(EBUSY)`, see [below](#with-interrupts-disabled).
 - **The USB console and Ctrl-C wait** for the end of a call on core 0, because TinyUSB's task is a scheduled callback. One large write is one call and can erase many sectors.
 
 ### When the holder does not come back
@@ -65,6 +65,35 @@ One call is atomic, a sequence of calls is not:
 - `os.rename()` onto an existing file on FAT is several calls. The other core can find the file missing in between.
 - Unmounting or formatting a volume that the other core uses is not made safe by the lock. The shell stops the apps before it unmounts or formats `/system`.
 
+### With interrupts disabled
+
+`machine.disable_irq()` also takes the port's atomic mutex, which both cores use. If core 1 waited for the lock like that while core 0 is in a file call, a USB or timer interrupt on core 0 could wait for that mutex in its handler. Neither core would go on, and only RESET would help. The same holds with the cores exchanged.
+
+So a call that would have to wait with interrupts disabled raises `OSError` 16 (`EBUSY`) and has done nothing. A call that gets the lock at once works. An operation of several calls can stop after its first ones:
+
+| Operation | After EBUSY |
+| --- | --- |
+| `open()`, `read()`, `write()`, `seek()`, `flush()`, `stat()`, `listdir()`, `mkdir()`, `chdir()`, `import` | Nothing has changed. `open(..., "a")` on FAT may have made an empty file. |
+| `read()` of a whole file, `print()` to a file | A part may be done, and the file position has moved. Seek before a second try. |
+| `rename()` onto an existing file on FAT | The old destination may be gone. The source is still there, and a second `rename()` works. |
+| `os.sync()`, `mkfs()` | A part may be done. Repeat it. |
+
+An exception, and not an error code, because much of the code above ignores a code: MicroPython's import takes a read error for the end of the file and would run half a module, a FAT listing would end early, a littlefs listing would show an entry that is not there, FAT's `seek()` would report success, and PicoVector would draw a part of an image. Only `lfs2_file_opencfg` returns a code (`-EBUSY`, the same `OSError` for the app). MicroPython then marks the new file object as closed. A new object of the other opens is still empty, and its finaliser does nothing.
+
+**Open: these calls wait also with interrupts disabled**, and can still hang as above:
+
+| Call | Why it cannot give up |
+| --- | --- |
+| `lfs2_file_close`, `lfs2_dir_close` | littlefs keeps a pointer to the object. The finaliser of a file or listing would lose its error, and the memory would be used again. |
+| `f_close` | MicroPython counts the file as closed after an error, so its last data would be lost. |
+| `lfs2_unmount` | The volume is out of the mount table already. |
+| `lfs2_mount` | `vfs.mount()` takes an error here for another file system and tries FAT. With `mkfs=True` it would format the volume. |
+| `lfs2_file_tell` | It is the second half of a `seek()` that has moved the position. |
+
+The loader's files lock, which an import from a package takes first, also waits. So do not use files with interrupts disabled: read before, or after.
+
+The check is only for disabled interrupts, not for a `hard=True` handler. A handler that waits today gets the lock in the end.
+
 ### Above the lock
 
 MicroPython's file system layer keeps state of its own above the calls that the lock covers. This is all of it, from `vfs.c`, `vfs_lfsx.c`, `vfs_lfsx_file.c`, `vfs_fat.c`, `vfs_fat_file.c` and `vfs_blockdev.c`.
@@ -72,15 +101,15 @@ MicroPython's file system layer keeps state of its own above the calls that the 
 | Shared | Answer |
 | --- | --- |
 | littlefs: the path of a relative name (`make_path()`) | **Closed.** Each operation gets its own copy. It is garbage afterwards, as long as the path. |
-| littlefs: the current directory (`cur_dir`), read by `getcwd()`, `ilistdir()` and every relative name | **Closed.** `chdir()` builds a new string and puts it in place with one store. A reader has the old directory or the new one, never a mix. |
+| littlefs: the current directory (`cur_dir`), read by `getcwd()`, `ilistdir()` and every relative name | **Closed.** `chdir()` builds a new string and puts it in place with one store. A reader has the old directory or the new one, never a mix. `rename()` reads it once for both names. |
 | littlefs: a file object whose open ran out of memory for the path | **Closed.** The collector closed a file that had never opened. The path now comes before the object. Not a matter of two cores, found on the way. |
-| FAT: relative names and the current directory | Closed by the lock. FatFs does both inside the call. |
+| FAT: relative names and the current directory | Closed by the lock. FatFs does both inside the call, and `f_rename` both names in one call. |
 | The current volume (`vfs_cur`) | **Closed** for memory: a name lookup and `getcwd()` load it once. |
 | The mount table | **Closed** for memory: `mount()` and `umount()` change it in an atomic section. A reader on the other core follows the old list or the new one. |
 | One current directory for the whole badge | **Open, by design of MicroPython.** An `os.chdir()` in the app also moves the worker's relative names. Use absolute paths. Of two `chdir()` at once the last one counts. |
 | Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`. |
 | One file or listing object used by both cores | **Open.** Each library call is locked. The checks around it are not: if one core closes a littlefs file while the other reads it, the read can go through a null pointer or a closed file. Give each core its own object. |
-| `stat()` on littlefs, `remove()`, `rename()` and `rmdir()` on FAT, `seek()` | **Open, no memory at risk.** Each is several library calls. The other core can change the file in between, so the time can be another file's, or the second step fails with an error. |
+| `stat()` on littlefs, `remove()`, `rename()` and `rmdir()` on FAT, `seek()` | **Open, no memory at risk.** Each is several library calls. The other core can change the file in between, so the time can be another file's, or the second step fails with an error. `remove()` on FAT can delete the wrong thing: it looks whether the name is a file, and if the other core then puts an empty directory in its place, that directory is removed. |
 | A block device's arguments (`vfs_blockdev.c`) | Closed by the lock, which every read, write and control call of a mounted volume holds. |
 | A block device that `vfs.mount()` probes for its file system | Closed for the arguments, which are on the caller's stack. The probe itself runs without the lock, so a device in Python that is also mounted can be called by both cores. |
 | Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Nothing in the image does this. |
@@ -93,8 +122,8 @@ A lock around the whole operation would also have closed the relative names. It 
 
 | Check | What it shows |
 | --- | --- |
-| `netnative-fs-guard-tests` | The lock itself on MicroPython's unix port with two real threads: every call that reaches the block device holds it, one core at a time, exceptions, callbacks and aborts. Then the closed rows of [the table above](#above-the-lock): core 1 makes another name while core 0 waits with its own, for every operation. 18 planted faults must be found, three of them the source without the patch. |
-| `tufty2350-netnative` | [`fs_guard.py`](../experiment/netnative/fs_guard.py) reads the linked image. No code and no pointer reaches a function of `ff.c`, `lfs2.c` or the disk layer past the lock. An instruction that has the bytes of such a pointer by chance is named in the result and does not fail. A planted call and two planted pointers must fail, and so must V1. |
+| `netnative-fs-guard-tests` | The lock itself on MicroPython's unix port with two real threads: every call that reaches the block device holds it, one core at a time, exceptions, callbacks and aborts. Then the closed rows of [the table above](#above-the-lock): core 1 makes another name while core 0 waits with its own, for every operation. Also calls with interrupts disabled. 24 planted faults must be found, three of them the source without the patch. Automatic collection is off except in one case, where both cores make garbage and collect. The unix port stops the other thread in another way than the badge does, so the badge's own collector is covered by reasoning only. |
+| `tufty2350-netnative` | [`fs_guard.py`](../experiment/netnative/fs_guard.py) reads the linked image. No code and no pointer reaches a function of `ff.c`, `lfs2.c` or the disk layer past the lock. An instruction that has the bytes of such a pointer by chance is named in the result and does not fail. A planted call and three planted pointers must fail, and so must V1. |
 | `tufty2350-sim-smoke-netnative` | HOME while the worker loads, in the emulator, at a PSRAM delay of 20. **The image without the lock passed at 20 as well**, so this run shows that the lock does no harm, not that it helps. |
 
 ## Before and after

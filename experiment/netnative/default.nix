@@ -1476,7 +1476,7 @@ CMAKE
   # The lock around FatFs and littlefs on the unix port with threads: every
   # call of both filesystems, two cores at once, an exception, a callback and
   # a VM abort in the middle of a call. Then what the cores share above the lock
-  # (patches/fs-shared-path.patch). 18 mutants.
+  # (patches/fs-shared-path.patch). 24 mutants.
   fsGuardTests = pkgs.stdenv.mkDerivation {
     name = "check-netnative-fs-guard-tests";
     src = fs.toSource {
@@ -1501,11 +1501,11 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      for c in held exclusive_fat exclusive_lfs nested exception interrupt callback_waits abort_waits core1_scheduler paths cwd cwd_volume mounts memory both_work plain_names; do
+      for c in held exclusive_fat exclusive_lfs nested exception interrupt callback_waits abort_waits core1_scheduler paths rename busy cwd cwd_volume mounts memory both_work collect plain_names; do
         grep -qx "case $c: ok" test-log
       done
       grep -qx 'fs_guard: ok' test-log
-      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 18
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 24
       test "$(tail -n 1 test-log)" = "filesystem lock tests: ok"
     '';
     installPhase = ''
@@ -1771,6 +1771,14 @@ CMAKE
         if fs_guard fs-planted.dis > fs-guard-planted.txt; then echo "fs_guard.py passed a call past the lock"; exit 1; fi
         [ "$(cat fs-guard-planted.txt)" = "FAIL  fat_vfs_import_stat calls f_stat past the lock" ] \
           || { cat fs-guard-planted.txt; exit 1; }
+        # And one call of the block device through a pointer built in code.
+        at="$(sed -n 's/^\([0-9a-f]*\) <mp_vfs_blockdev_read>:$/\1/p' ${image}/zenibaos-netnative.dis)"
+        awk -v lo="$((0x$at % 65536 + 1))" -v hi="$((0x$at / 65536))" '{ print }
+             /^[0-9a-f]+ <fat_vfs_import_stat>:$/ { print "0:\t0000 0000 \tmovw\tr3, #" lo; print "0:\t0000 0000 \tmovt\tr3, #" hi }' \
+          ${image}/zenibaos-netnative.dis > fs-planted.dis
+        if fs_guard fs-planted.dis > fs-guard-device.txt; then echo "fs_guard.py passed a pointer to the block device"; exit 1; fi
+        [ "$(cat fs-guard-device.txt)" = "FAIL  fat_vfs_import_stat points to mp_vfs_blockdev_read past the libraries" ] \
+          || { cat fs-guard-device.txt; exit 1; }
         # So must a pointer past it: the table entry of os.stat() for FAT, and a
         # word between the instructions of a function.
         python3 -I - ${image}/zenibaos-netnative.dis ${image}/zenibaos-netnative.elf <<'PYFS'

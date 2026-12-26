@@ -8,6 +8,23 @@ unsigned get_core_num(void) {
     return mp_thread_is_main_thread() ? 0 : 1;
 }
 
+static __thread uint32_t irqs_off;
+
+uint32_t save_and_disable_interrupts(void) {
+    return irqs_off;
+}
+
+void restore_interrupts(uint32_t state) {
+    (void)state;
+}
+
+// irq(off)
+static mp_obj_t fsg_irq(mp_obj_t off) {
+    irqs_off = mp_obj_is_true(off);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(fsg_irq_obj, fsg_irq);
+
 // The span of K16, which times a wait of core 0 for the lock.
 static volatile int span;
 
@@ -60,6 +77,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(fsg_sched_obj, fsg_sched);
 static const mp_rom_map_elem_t fsg_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__fsgtest) },
     { MP_ROM_QSTR(MP_QSTR_core), MP_ROM_PTR(&fsg_core_obj) },
+    { MP_ROM_QSTR(MP_QSTR_irq), MP_ROM_PTR(&fsg_irq_obj) },
     { MP_ROM_QSTR(MP_QSTR_free), MP_ROM_PTR(&fsg_free_obj) },
     { MP_ROM_QSTR(MP_QSTR_span), MP_ROM_PTR(&fsg_span_obj) },
     { MP_ROM_QSTR(MP_QSTR_sched), MP_ROM_PTR(&fsg_sched_obj) },
