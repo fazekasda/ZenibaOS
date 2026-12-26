@@ -1,0 +1,93 @@
+//! Everything that processes use to talk and to wait, as one structure.
+//!
+//! The board puts one [`Ipc`] behind one lock. The calls of the parts are
+//! reached through its fields. Only [`Ipc::start`] and [`Ipc::close_all`] can
+//! begin and end a process, so no part is ever left behind. The calls of
+//! streams and buffers take [`Ipc::pool`].
+
+use crate::Error;
+use crate::buffers::Buffers;
+use crate::events::Events;
+use crate::id::{ProcessId, WakeSet};
+use crate::ops::{Completion, OPERATIONS, Operations};
+use crate::pool::Pool;
+use crate::requests::{RequestValues, Requests};
+use crate::streams::Streams;
+use crate::timers::Timers;
+use crate::topics::{TopicValues, Topics};
+
+/// What the end of a process leaves for the caller to do.
+#[must_use = "wake the processes and release what the results refer to"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Closed {
+    /// The processes that may go on.
+    pub wake: WakeSet,
+    /// The results of its operations that nobody took.
+    pub results: [Option<Completion>; OPERATIONS],
+}
+
+pub struct Ipc<'m> {
+    pub requests: Requests<'m>,
+    pub topics: Topics<'m>,
+    pub streams: Streams,
+    pub buffers: Buffers,
+    pub operations: Operations,
+    pub timers: Timers,
+    pub events: Events,
+    /// The memory of streams and buffers.
+    pub pool: Pool<'m>,
+}
+
+impl<'m> Ipc<'m> {
+    /// The lent memory may hold anything and may be PSRAM. The pool takes what
+    /// it can of `pool`, up to [`crate::POOL`] bytes.
+    pub const fn new(
+        requests: &'m mut RequestValues,
+        topics: &'m mut TopicValues,
+        pool: &'m mut [u8],
+    ) -> Self {
+        Self {
+            requests: Requests::new(requests),
+            topics: Topics::new(topics),
+            streams: Streams::new(),
+            buffers: Buffers::new(),
+            operations: Operations::new(),
+            timers: Timers::new(),
+            events: Events::new(),
+            pool: Pool::new(pool),
+        }
+    }
+
+    /// `Busy` while the slot still holds a process that was not closed.
+    pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+        // The parts begin and end together, so only the first can refuse.
+        self.requests.start(process)?;
+        self.topics.start(process)?;
+        self.streams.start(process)?;
+        self.buffers.start(process)?;
+        self.operations.start(process)?;
+        self.timers.start(process)?;
+        self.events.start(process)
+    }
+
+    /// Ends everything of the process: its requests and name, its topics and
+    /// subscriptions, its ends of streams, its buffer handles and grants, its
+    /// operations, timers and events. `Stale` changes nothing.
+    ///
+    /// The ways to other processes go first, then what is its own. The caller
+    /// holds the lock throughout, so nobody sees a half closed process.
+    pub fn close_all(&mut self, process: ProcessId) -> Result<Closed, Error> {
+        // Only the first can refuse, as in `start`.
+        let mut wake = self.requests.close_all(process)?;
+        wake = wake.union(self.topics.close_all(process)?);
+        wake = wake.union(self.streams.close_all(&mut self.pool, process)?);
+        self.buffers.close_all(&mut self.pool, process)?;
+        let results = self.operations.close_all(process)?;
+        self.timers.close_all(process)?;
+        self.events.close_all(process)?;
+        Ok(Closed { wake, results })
+    }
+}
+
+#[cfg(test)]
+mod tests;

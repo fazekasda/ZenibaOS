@@ -131,7 +131,7 @@ impl<'m> Requests<'m> {
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
-    pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+    pub(crate) fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         let empty = Process {
             service: Table::new(),
             sent: Table::new(),
@@ -142,7 +142,7 @@ impl<'m> Requests<'m> {
     /// Drops the registration and the requests of the process. What it had not
     /// answered ends with `PeerGone`. A request holds only bytes, so nothing
     /// comes back.
-    pub fn close_all(&mut self, process: ProcessId) -> Result<WakeSet, Error> {
+    pub(crate) fn close_all(&mut self, process: ProcessId) -> Result<WakeSet, Error> {
         self.processes.close(process)?;
         Ok(self.fail_requests(process))
     }

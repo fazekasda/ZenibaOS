@@ -1684,3 +1684,615 @@ fn run_buffers(seed: u64, memory: &mut [u8], reached: &mut BuffersReached) {
     assert_eq!(pool.used_pages(), (0, 0, 0));
     whole_pool_works(&mut pool, BUFFER_PAGES, generations.issue(Slot::Repl));
 }
+
+/// What the facade test knows of one stream.
+struct Flow {
+    handle: [u8; codec::HANDLE],
+    creator: ProcessId,
+    peer: ProcessId,
+    creator_writes: bool,
+    /// The id of the creator, and that of the peer once it accepted.
+    made: StreamId,
+    accepted: Option<StreamId>,
+    /// How the writing side ended: `Ok` for closed, `Err` for died.
+    writer_ended: Option<Result<(), Error>>,
+    reader_gone: bool,
+    seed: usize,
+    written: usize,
+    read: usize,
+}
+
+impl Flow {
+    fn writer(&self) -> Option<StreamId> {
+        if self.creator_writes {
+            Some(self.made)
+        } else {
+            self.accepted
+        }
+    }
+
+    fn reader(&self) -> Option<StreamId> {
+        if self.creator_writes {
+            self.accepted
+        } else {
+            Some(self.made)
+        }
+    }
+}
+
+/// What must end exactly once, as the facade test saw it open.
+#[derive(Default)]
+struct Ledger {
+    live: Vec<ProcessId>,
+    requests: Vec<RequestId>,
+    operations: Vec<(OpId, Option<Completion>)>,
+    /// Ends of streams that are open.
+    ends: Vec<StreamId>,
+    flows: Vec<Flow>,
+    /// The seed of the bytes of each buffer handle and grant.
+    buffers: Vec<(BufferId, usize)>,
+    grants: Vec<([u8; codec::HANDLE], usize)>,
+}
+
+impl Ledger {
+    fn died(&mut self, process: ProcessId) {
+        self.live.retain(|p| *p != process);
+        self.requests.retain(|id| id.client() != process);
+        self.ends.retain(|id| id.process() != process);
+        for flow in &mut self.flows {
+            let writer = if flow.creator_writes {
+                flow.creator
+            } else {
+                flow.peer
+            };
+            let reader = if flow.creator_writes {
+                flow.peer
+            } else {
+                flow.creator
+            };
+            if writer == process {
+                flow.writer_ended.get_or_insert(Err(Error::PeerGone));
+            }
+            flow.reader_gone |= reader == process;
+        }
+        // An offer ends with its creator.
+        self.flows
+            .retain(|flow| flow.creator != process || flow.accepted.is_some());
+    }
+
+    fn flow_of(&mut self, id: StreamId) -> Option<&mut Flow> {
+        self.flows
+            .iter_mut()
+            .find(|flow| flow.made == id || flow.accepted == Some(id))
+    }
+}
+
+/// Room for every stream and buffer handle that four processes can have.
+const FACADE_PAGES: usize = 256;
+
+#[test]
+fn random_deaths_leave_nothing_behind_in_the_facade() {
+    let mut requests = [[0; MESSAGE]; PROCESSES * OPEN_REQUESTS];
+    let mut topics = [[0; TOPIC_VALUE]; TOPICS];
+    let mut memory = std::vec![0; FACADE_PAGES * PAGE];
+    for seed in 1..=64 {
+        run_facade(
+            seed * 0x9e37_79b9_7f4a_7c15,
+            &mut requests,
+            &mut topics,
+            &mut memory,
+        );
+    }
+}
+
+fn run_facade(
+    seed: u64,
+    request_values: &mut RequestValues,
+    topic_values: &mut TopicValues,
+    memory: &mut [u8],
+) {
+    let mut random = Random(seed);
+    let mut generations = Generations::new();
+    let mut ipc = Ipc::new(request_values, topic_values, memory);
+    let mut ledger = Ledger::default();
+    let mut processes = Vec::new();
+    let mut tokens = Vec::new();
+    let mut request_ids = Vec::new();
+    let mut stream_ids = Vec::new();
+    let mut handles = Vec::new();
+    let mut now = 0;
+
+    for step in 0..8000_u32 {
+        let slot = random.pick(&Slot::ALL).unwrap();
+        let current = ledger.live.iter().copied().find(|p| p.slot() == slot);
+        let process = match current {
+            Some(process) if random.below(8) != 0 => process,
+            _ => match random.pick(&processes) {
+                Some(process) => process,
+                None => {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    process
+                }
+            },
+        };
+        let other = mostly(&mut random, &processes, |p| ledger.live.contains(&p)).unwrap();
+        let alive = ledger.live.contains(&process);
+        // Real handles of streams and buffers, and made-up bytes.
+        let handle = match random.pick(&handles) {
+            Some(handle) if random.below(4) != 0 => handle,
+            _ => {
+                let mut made_up = [0; codec::HANDLE];
+                made_up[0] = random.below(4) as u8;
+                made_up[1] = random.below(70) as u8;
+                made_up[2] = random.below(8) as u8;
+                made_up
+            }
+        };
+        match random.below(24) {
+            0 => {
+                if current.is_none() {
+                    let process = generations.issue(slot);
+                    processes.push(process);
+                    assert_eq!(ipc.start(process), Ok(()));
+                    ledger.live.push(process);
+                }
+            }
+            1 => {
+                if random.below(8) != 0 {
+                    continue;
+                }
+                let got = ipc.close_all(process);
+                if !alive {
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let results = got.unwrap().results;
+                let mine: Vec<Completion> = ledger
+                    .operations
+                    .iter()
+                    .filter(|(id, _)| id.process() == process)
+                    .filter_map(|(_, result)| *result)
+                    .collect();
+                // Each result carries its own step number.
+                assert_eq!(results.iter().flatten().count(), mine.len());
+                assert!(mine.iter().all(|result| results.contains(&Some(*result))));
+                ledger.operations.retain(|(id, _)| id.process() != process);
+                ledger.died(process);
+            }
+            2 => {
+                let name = random.pick(&["a", "b", "c"]).unwrap();
+                if let Ok(token) = ipc.requests.register(process, name) {
+                    tokens.push(token);
+                }
+                if random.below(4) == 0 {
+                    let _ = ipc.requests.unregister(process);
+                }
+            }
+            3 => {
+                let Some(token) = random.pick(&tokens) else {
+                    continue;
+                };
+                let timeout = random.below(200);
+                let target = Target::Token(token);
+                let got = ipc
+                    .requests
+                    .request(process, target, &[1, 2], Time(now), timeout);
+                if let Ok((id, _)) = got {
+                    assert!(alive && !request_ids.contains(&id));
+                    request_ids.push(id);
+                    ledger.requests.push(id);
+                }
+            }
+            4 => {
+                let mut into = [0; MESSAGE];
+                if let Ok(Some((id, _))) = ipc.requests.take(process, Time(now), &mut into) {
+                    assert!(ledger.requests.contains(&id));
+                    // Mostly answered at once.
+                    if random.below(4) != 0 {
+                        assert!(ipc.requests.reply(process, id, Time(now), &[3]).is_ok());
+                    }
+                }
+            }
+            5 => {
+                let Some(id) = random.pick(&request_ids) else {
+                    continue;
+                };
+                // A reply or an end from somebody who may have no right to it.
+                if ipc.requests.reply(process, id, Time(now), &[4]).is_ok() {
+                    assert!(ledger.requests.contains(&id));
+                }
+                let open = ledger.requests.iter().position(|r| *r == id);
+                let caller = if random.below(4) != 0 {
+                    id.client()
+                } else {
+                    other
+                };
+                let ended = if random.below(2) == 0 {
+                    let mut into = [0; MESSAGE];
+                    let got = ipc.requests.take_reply(caller, id, &mut into);
+                    if open.is_some() && caller == id.client() {
+                        got.unwrap().is_some()
+                    } else {
+                        assert_eq!(got, Err(Error::Stale));
+                        false
+                    }
+                } else {
+                    let got = ipc.requests.cancel(caller, id);
+                    if open.is_some() && caller == id.client() {
+                        assert_eq!(got, Ok(()));
+                        true
+                    } else {
+                        assert_eq!(got, Err(Error::Stale));
+                        false
+                    }
+                };
+                if ended {
+                    ledger.requests.retain(|r| *r != id);
+                }
+            }
+            6 => {
+                now += random.below(50);
+                let _ = ipc.requests.expire(Time(now));
+                let _ = ipc.timers.expire(Time(now));
+            }
+            7 => {
+                let name = random.pick(&["x", "y", "z"]).unwrap();
+                let mut into = [0; TOPIC_VALUE];
+                match random.below(5) {
+                    0 => {
+                        let _ = ipc.topics.publish(process, name, &[step as u8; 9]);
+                    }
+                    1 => {
+                        let _ = ipc.topics.subscribe(process, name);
+                    }
+                    2 => {
+                        let _ = ipc.topics.withdraw(process, name);
+                    }
+                    _ => {
+                        let _ = ipc.topics.take(process, &mut into);
+                    }
+                }
+            }
+            8 => {
+                if let Ok(id) = ipc.operations.open(process) {
+                    assert!(alive);
+                    ledger.operations.push((id, None));
+                }
+            }
+            9 => {
+                let Some((id, known)) = random.pick(&ledger.operations) else {
+                    continue;
+                };
+                match random.below(3) {
+                    0 => {
+                        let result = Completion {
+                            status: Ok(()),
+                            words: [step, 0],
+                        };
+                        let got = ipc.operations.complete(id, result);
+                        assert_eq!(got.is_ok(), known.is_none());
+                        for entry in &mut ledger.operations {
+                            if entry.0 == id {
+                                entry.1.get_or_insert(result);
+                            }
+                        }
+                    }
+                    1 => {
+                        assert_eq!(ipc.operations.take(id), Ok(known));
+                        if known.is_some() {
+                            ledger.operations.retain(|(o, _)| *o != id);
+                            assert_eq!(ipc.operations.take(id), Err(Error::Stale));
+                        }
+                    }
+                    _ => {
+                        assert_eq!(ipc.operations.cancel(id), Ok(known));
+                        ledger.operations.retain(|(o, _)| *o != id);
+                        assert_eq!(ipc.operations.cancel(id), Err(Error::Stale));
+                    }
+                }
+            }
+            10 => {
+                let _ = ipc.timers.once(process, Time(now), random.below(100));
+                let _ = ipc.timers.take_fired(process);
+                let _ = ipc.events.post(process, Event { kind: 1, arg: step });
+                if random.below(2) == 0 {
+                    let _ = ipc.events.take(process);
+                }
+            }
+            11 | 12 => {
+                let creator_writes = random.below(2) == 0;
+                let own = if creator_writes {
+                    StreamEnd::Writer
+                } else {
+                    StreamEnd::Reader
+                };
+                let got = ipc
+                    .streams
+                    .create(&mut ipc.pool, process, own, STREAM_MIN, other);
+                if let Ok((made, handle)) = got {
+                    assert!(alive && !stream_ids.contains(&made));
+                    stream_ids.push(made);
+                    handles.push(handle);
+                    ledger.ends.push(made);
+                    ledger.flows.push(Flow {
+                        handle,
+                        creator: process,
+                        peer: other,
+                        creator_writes,
+                        made,
+                        accepted: None,
+                        writer_ended: None,
+                        reader_gone: false,
+                        seed: 37 * stream_ids.len(),
+                        written: 0,
+                        read: 0,
+                    });
+                }
+            }
+            13 => {
+                // Mostly the one that the handle names.
+                let named = ledger
+                    .flows
+                    .iter()
+                    .find(|f| f.handle == handle)
+                    .map(|f| f.peer);
+                let caller = named.filter(|_| random.below(4) != 0).unwrap_or(process);
+                if let Ok((id, _)) = ipc.streams.accept(caller, &handle) {
+                    assert!(ledger.live.contains(&caller) && !stream_ids.contains(&id));
+                    stream_ids.push(id);
+                    ledger.ends.push(id);
+                    let flow = ledger.flows.iter_mut().find(|f| f.handle == handle);
+                    let flow = flow.unwrap();
+                    assert_eq!(flow.peer, caller);
+                    assert_eq!(flow.accepted, None);
+                    flow.accepted = Some(id);
+                }
+            }
+            14 => {
+                let open = |id| ledger.ends.contains(&id);
+                let Some(id) = mostly(&mut random, &stream_ids, open) else {
+                    continue;
+                };
+                if !ledger.ends.contains(&id) {
+                    let got = ipc.streams.write(&mut ipc.pool, id, &[0]);
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let flow = ledger.flow_of(id).unwrap();
+                let (seed, start) = (flow.seed, flow.written);
+                let length = 1 + random.below(600) as usize;
+                let bytes: Vec<u8> = (start..start + length)
+                    .map(|at| pattern(seed, at))
+                    .collect();
+                match ipc.streams.write(&mut ipc.pool, id, &bytes) {
+                    Ok((count, _)) => {
+                        assert_eq!(flow.writer(), Some(id));
+                        assert!(!flow.reader_gone);
+                        flow.written += count;
+                    }
+                    Err(Error::PeerGone) => assert!(flow.reader_gone),
+                    Err(Error::Busy) => assert!(!flow.reader_gone),
+                    Err(Error::Invalid) => assert_eq!(flow.reader(), Some(id)),
+                    Err(error) => panic!("write: {error:?}"),
+                }
+            }
+            15 => {
+                let open = |id| ledger.ends.contains(&id);
+                let Some(id) = mostly(&mut random, &stream_ids, open) else {
+                    continue;
+                };
+                let mut into = [0; 600];
+                if !ledger.ends.contains(&id) {
+                    let got = ipc.streams.read(&ipc.pool, id, &mut into);
+                    assert_eq!(got, Err(Error::Stale));
+                    continue;
+                }
+                let flow = ledger.flow_of(id).unwrap();
+                match ipc.streams.read(&ipc.pool, id, &mut into) {
+                    Ok((count, _)) => {
+                        assert_eq!(flow.reader(), Some(id));
+                        if count == 0 {
+                            assert_eq!(flow.writer_ended, Some(Ok(())));
+                        }
+                        let expected =
+                            (flow.read..flow.read + count).map(|at| pattern(flow.seed, at));
+                        assert!(expected.eq(into[..count].iter().copied()));
+                        flow.read += count;
+                    }
+                    Err(Error::PeerGone) => {
+                        assert_eq!(flow.writer_ended, Some(Err(Error::PeerGone)));
+                    }
+                    Err(Error::Busy) => assert_eq!(flow.writer_ended, None),
+                    Err(Error::Invalid) => assert_eq!(flow.writer(), Some(id)),
+                    Err(error) => panic!("read: {error:?}"),
+                }
+            }
+            16 => {
+                if random.below(3) != 0 {
+                    continue;
+                }
+                let Some(id) = random.pick(&stream_ids) else {
+                    continue;
+                };
+                let open = ledger.ends.contains(&id);
+                if random.below(4) == 0 {
+                    if ipc.streams.withdraw(&mut ipc.pool, id).is_ok() {
+                        let at = ledger.flows.iter().position(|f| f.made == id);
+                        let flow = ledger.flows.remove(at.unwrap());
+                        assert_eq!(flow.accepted, None);
+                        ledger.ends.retain(|e| *e != id);
+                    }
+                    continue;
+                }
+                let got = ipc.streams.close(&mut ipc.pool, id);
+                assert_eq!(got.is_ok(), open);
+                if open {
+                    ledger.ends.retain(|e| *e != id);
+                    if let Some(flow) = ledger.flow_of(id) {
+                        if flow.writer() == Some(id) {
+                            flow.writer_ended = Some(Ok(()));
+                        } else {
+                            flow.reader_gone = true;
+                        }
+                    }
+                    // A creator that reads takes its offer with it.
+                    ledger
+                        .flows
+                        .retain(|f| !(f.reader_gone && f.accepted.is_none() && !f.creator_writes));
+                }
+            }
+            17 => {
+                if let Ok(id) = ipc.buffers.create(&mut ipc.pool, process, 700) {
+                    let seed = 41 * step as usize;
+                    let bytes: Vec<u8> = (0..700).map(|at| pattern(seed, at)).collect();
+                    assert_eq!(
+                        ipc.buffers.write(&mut ipc.pool, id, &bytes),
+                        Ok(BUFFER_COPY)
+                    );
+                    assert_eq!(ipc.buffers.seal(id), Ok(()));
+                    ledger.buffers.push((id, seed));
+                }
+            }
+            18 => {
+                let Some((id, seed)) = random.pick(&ledger.buffers) else {
+                    continue;
+                };
+                if let Ok(handle) = ipc.buffers.grant(id, other) {
+                    handles.push(handle);
+                    ledger.grants.push((handle, seed));
+                }
+            }
+            19 => {
+                let caller = if random.below(2) == 0 { process } else { other };
+                if let Ok(id) = ipc.buffers.accept(caller, &handle) {
+                    let grant = ledger.grants.iter().find(|(h, _)| *h == handle);
+                    ledger.buffers.push((id, grant.unwrap().1));
+                }
+            }
+            20 => {
+                let Some((id, seed)) = random.pick(&ledger.buffers) else {
+                    continue;
+                };
+                let mut into = [0; 64];
+                let offset = random.below(500) as usize;
+                if let Ok(count) = ipc.buffers.read(&ipc.pool, id, offset, &mut into) {
+                    assert_eq!(count, 64.min(BUFFER_COPY - offset.min(BUFFER_COPY)));
+                    let expected = (offset..offset + count).map(|at| pattern(seed, at));
+                    assert!(expected.eq(into[..count].iter().copied()));
+                }
+            }
+            21 => {
+                let Some((id, _)) = random.pick(&ledger.buffers) else {
+                    continue;
+                };
+                let _ = ipc.buffers.close(&mut ipc.pool, id);
+            }
+            _ => {
+                let _ = ipc.buffers.withdraw(&mut ipc.pool, process, &handle);
+                // Ids of the other kind give nothing.
+                if handle[0] == 1 {
+                    assert_eq!(ipc.buffers.accept(other, &handle).ok(), None);
+                } else if handle[0] == 2 {
+                    assert_eq!(ipc.streams.accept(other, &handle).ok(), None);
+                }
+            }
+        }
+    }
+
+    // Every request that is still open ends, and is reported once.
+    let _ = ipc.requests.expire(Time(u64::MAX));
+    for id in ledger.requests.clone() {
+        let mut into = [0; MESSAGE];
+        let got = ipc.requests.take_reply(id.client(), id, &mut into);
+        assert!(matches!(got, Ok(Some(_))));
+        let again = ipc.requests.take_reply(id.client(), id, &mut into);
+        assert_eq!(again, Err(Error::Stale));
+    }
+    // Every reader that is left gets the bytes and then how the writer ended.
+    for flow in &mut ledger.flows {
+        let Some(reader) = flow.reader().filter(|id| ledger.ends.contains(id)) else {
+            continue;
+        };
+        let mut into = [0; 512];
+        let ending = loop {
+            match ipc.streams.read(&ipc.pool, reader, &mut into) {
+                Ok((0, _)) => break Ok(()),
+                Ok((count, _)) => flow.read += count,
+                Err(error) => break Err(error),
+            }
+        };
+        assert_eq!(flow.read, flow.written);
+        assert_eq!(ending, flow.writer_ended.unwrap_or(Err(Error::Busy)));
+    }
+
+    for process in ledger.live.clone() {
+        let results = ipc.close_all(process).unwrap().results;
+        let completed = ledger
+            .operations
+            .iter()
+            .filter(|(id, result)| id.process() == process && result.is_some())
+            .count();
+        assert_eq!(results.iter().flatten().count(), completed);
+    }
+    assert_eq!(ipc.pool.used_pages(), (0, 0, 0));
+    whole_facade_works(&mut ipc, &mut generations);
+    assert_eq!(ipc.pool.used_pages(), (0, 0, 0));
+    whole_pool_works(&mut ipc.pool, FACADE_PAGES, generations.issue(Slot::Repl));
+}
+
+/// Four new processes reach every limit, which they cannot if a record, a name
+/// or a count of the old ones is left.
+fn whole_facade_works(ipc: &mut Ipc<'_>, generations: &mut Generations) {
+    let processes = Slot::ALL.map(|slot| generations.issue(slot));
+    for process in processes {
+        assert_eq!(ipc.start(process), Ok(()));
+    }
+    let mut into = [0; MESSAGE];
+    for (process, name) in processes.into_iter().zip(["a", "b", "c", "d"]) {
+        let token = ipc.requests.register(process, name).unwrap();
+        for _ in 0..OPEN_REQUESTS {
+            let target = Target::Token(token);
+            assert!(
+                ipc.requests
+                    .request(process, target, &[], Time(0), 1)
+                    .is_ok()
+            );
+        }
+        for name in ["a", "b", "c", "x", "y", "z", "s", "t"] {
+            assert!(ipc.topics.subscribe(process, name).is_ok());
+        }
+        assert_eq!(ipc.topics.take(process, &mut into), Ok(None));
+        for _ in 0..OPERATIONS {
+            assert!(ipc.operations.open(process).is_ok());
+        }
+        assert_eq!(ipc.timers.take_fired(process), Ok(None));
+        for _ in 0..TIMERS {
+            assert!(ipc.timers.once(process, Time(0), 1).is_ok());
+        }
+        assert_eq!(ipc.events.take(process), Ok(None));
+        assert_eq!(ipc.events.dropped(process), Ok(0));
+        for _ in 0..EVENTS {
+            assert!(ipc.events.post(process, Event { kind: 0, arg: 0 }).is_ok());
+        }
+        for _ in 0..BUFFER_HANDLES {
+            assert!(ipc.buffers.create(&mut ipc.pool, process, 1).is_ok());
+        }
+    }
+    for (at, process) in processes.into_iter().enumerate() {
+        for index in 0..TOPICS_PER_PUBLISHER {
+            let name = std::format!("n{at}{index}");
+            assert!(ipc.topics.publish(process, &name, &[1]).is_ok());
+        }
+        let peer = processes[(at + 1) % PROCESSES];
+        for _ in 0..STREAM_ENDS {
+            let got =
+                ipc.streams
+                    .create(&mut ipc.pool, process, StreamEnd::Writer, STREAM_MIN, peer);
+            assert!(got.is_ok());
+        }
+    }
+    for process in processes {
+        let _ = ipc.close_all(process).unwrap();
+    }
+}

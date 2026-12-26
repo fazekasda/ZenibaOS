@@ -100,7 +100,7 @@ impl<'m> Topics<'m> {
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
-    pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+    pub(crate) fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         let empty = Process {
             topics: [None; TOPICS_PER_PUBLISHER],
             subscriptions: Table::new(),
@@ -111,7 +111,7 @@ impl<'m> Topics<'m> {
 
     /// Drops the subscriptions and the topics of the process, and wakes those
     /// that subscribe to the topics.
-    pub fn close_all(&mut self, process: ProcessId) -> Result<WakeSet, Error> {
+    pub(crate) fn close_all(&mut self, process: ProcessId) -> Result<WakeSet, Error> {
         let closed = self.processes.close(process)?;
         let mut wake = WakeSet::EMPTY;
         for topic in closed.topics.iter().flatten() {
