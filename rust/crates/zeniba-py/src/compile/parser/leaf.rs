@@ -11,7 +11,7 @@ use crate::compile::node;
 use crate::heap::{Heap, Kind};
 use crate::int::{self, Begun, Failure, IntError, Parse};
 use crate::names::{Names, find_static};
-use crate::{Fault, Value, dict};
+use crate::{Fault, Value, dict, float};
 
 /// The longest name, as in MicroPython.
 const MAX_NAME_LEN: usize = 255;
@@ -59,7 +59,16 @@ impl State {
                     }
                 }
             }
-            TokenKind::FloatOrImag => return Err(ParseError::Float.into()),
+            TokenKind::FloatOrImag => {
+                let bytes = text(heap, &token)?;
+                charge(fuel, bytes.len() / 4);
+                if matches!(bytes.last(), Some(b'j' | b'J')) {
+                    return Err(ParseError::Complex.into());
+                }
+                let x = float::parse(bytes).map_err(|_| ParseError::Number)?;
+                self.pending = float::new(heap, x)?;
+                self.phase = Phase::Wrap;
+            }
             TokenKind::String => {
                 let bytes = text(heap, &token)?;
                 let len = bytes.len();

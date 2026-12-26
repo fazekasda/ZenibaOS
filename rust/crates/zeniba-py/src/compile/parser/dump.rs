@@ -64,6 +64,10 @@ fn repr(heap: &mut Heap<'_>, value: Value) -> String {
                     _ => format!("({})", parts.join(", ")),
                 }
             }
+            Kind::Float => {
+                let text = crate::format::float_repr(crate::float::get(heap, value).unwrap());
+                String::from_utf8_lossy(text.as_bytes()).into_owned()
+            }
             Kind::BigInt => {
                 let style = Style {
                     base: 10,

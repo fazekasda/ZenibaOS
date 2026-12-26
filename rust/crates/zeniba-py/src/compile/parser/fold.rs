@@ -1,12 +1,12 @@
 //! What MicroPython computes while it parses (`MICROPY_COMP_CONST_FOLDING`,
 //! `MICROPY_COMP_CONST_TUPLE` and `MICROPY_COMP_CONST`), after a rule has
-//! matched: `and`, `or` and `not` of constants, integer arithmetic, tuples of
-//! constants and `name = const(value)`.
+//! matched: `and`, `or` and `not` of constants, integer and float arithmetic,
+//! tuples of constants and `name = const(value)`.
 //!
-//! A result that would be larger than [`MAX_FOLD_BITS`] is not folded, so no
-//! step computes a huge number. The program computes it when it runs. Floats are
-//! not folded, and nor are the constants of modules such as `errno.ENOENT`,
-//! which no module of this VM has yet.
+//! An integer result that would be larger than [`MAX_FOLD_BITS`] is not folded,
+//! so no step computes a huge number. The program computes it when it runs. The
+//! constants of modules, such as `errno.ENOENT`, are not folded, because no
+//! module of this VM has them yet.
 
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/parse.c, MIT.
 // Copyright (c) 2013-2017 Damien P. George
@@ -19,7 +19,7 @@ use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
 use crate::int::{self, Failure, Output, Start};
 use crate::string::str_bytes;
-use crate::{Class, Constant, Fault, Value, dict};
+use crate::{Class, Constant, Fault, Value, dict, float};
 
 /// The most bits of an integer that is folded, and of its operands.
 pub const MAX_FOLD_BITS: u32 = 4096;
@@ -89,14 +89,9 @@ impl State {
             let Node::Token(op) = node::node(heap, self.result(heap, 1)?)? else {
                 return Err(Fault::Corrupt.into());
             };
-            if int::bit_length(heap, operand)? > MAX_FOLD_BITS {
-                return self.not_folded();
-            }
-            self.fold_acc = match op {
-                TokenKind::OpPlus => operand,
-                TokenKind::OpMinus => int::neg(heap, operand)?,
-                TokenKind::OpTilde => int::invert(heap, operand)?,
-                _ => return Err(Fault::Corrupt.into()),
+            self.fold_acc = match unary(heap, op, operand)? {
+                Some(value) => value,
+                None => return self.not_folded(),
             };
             return self.folded(heap, start);
         }
@@ -131,8 +126,12 @@ impl State {
             return self.not_folded();
         };
         // Multiplying costs the product of the lengths, in words.
-        let words =
-            |n| int::bit_length(heap, n).map(|bits| bits.min(MAX_FOLD_BITS) as usize / 32 + 1);
+        let words = |n| -> Result<usize, Fault> {
+            if float::is_float(heap, n)? {
+                return Ok(1);
+            }
+            Ok(int::bit_length(heap, n)?.min(MAX_FOLD_BITS) as usize / 32 + 1)
+        };
         charge(fuel, words(self.fold_acc)? * words(right)?);
         match binary(heap, op, self.fold_acc, right)? {
             Some(value) => {
@@ -289,10 +288,12 @@ fn object_of(heap: &Heap<'_>, value: Value) -> Result<Option<Value>, Fault> {
     })
 }
 
-/// The integer of a node that is one.
+/// The integer or float of a node that is one.
 fn number_of(heap: &Heap<'_>, value: Value) -> Result<Option<Value>, Fault> {
     match object_of(heap, value)? {
-        Some(object) if int::is_int(heap, object)? => Ok(Some(object)),
+        Some(object) if int::is_int(heap, object)? || float::is_float(heap, object)? => {
+            Ok(Some(object))
+        }
         _ => Ok(None),
     }
 }
@@ -311,19 +312,71 @@ pub(super) fn truth_of(heap: &Heap<'_>, value: Value) -> Result<Option<bool>, Fa
             Kind::Str | Kind::Bytes => !heap.bytes(object)?.is_empty(),
             Kind::Tuple => !heap.values(object)?.is_empty(),
             Kind::BigInt => true,
+            Kind::Float => float::truth(float::get(heap, object)?),
             _ => return Err(Fault::Corrupt),
         },
     }))
 }
 
-/// `left op right`, or `None` where MicroPython does not fold, or where the
-/// result could be larger than [`MAX_FOLD_BITS`].
+/// `+x`, `-x` or `~x`, or `None` where it is not folded.
+fn unary(heap: &mut Heap<'_>, op: TokenKind, operand: Value) -> Result<Option<Value>, Fault> {
+    if float::is_float(heap, operand)? {
+        let x = float::get(heap, operand)?;
+        return match op {
+            TokenKind::OpPlus => Ok(Some(operand)),
+            TokenKind::OpMinus => float::new(heap, float::neg(x)).map(Some),
+            // A float has no `~`.
+            _ => Ok(None),
+        };
+    }
+    if int::bit_length(heap, operand)? > MAX_FOLD_BITS {
+        return Ok(None);
+    }
+    match op {
+        TokenKind::OpPlus => Ok(Some(operand)),
+        TokenKind::OpMinus => int::neg(heap, operand).map(Some),
+        TokenKind::OpTilde => int::invert(heap, operand).map(Some),
+        _ => Err(Fault::Corrupt),
+    }
+}
+
+/// `left op right` as floats, or `None` for an operator that floats do not have
+/// and for a result that is an exception.
+fn float_binary(
+    heap: &mut Heap<'_>,
+    op: TokenKind,
+    left: Value,
+    right: Value,
+) -> Result<Option<Value>, Fault> {
+    let x = float::operand(heap, left)?.ok_or(Fault::Corrupt)?;
+    let y = float::operand(heap, right)?.ok_or(Fault::Corrupt)?;
+    let result = match op {
+        TokenKind::OpPlus => Ok(float::add(x, y)),
+        TokenKind::OpMinus => Ok(float::sub(x, y)),
+        TokenKind::OpStar => Ok(float::mul(x, y)),
+        TokenKind::OpSlash => float::true_div(x, y),
+        TokenKind::OpDblSlash => float::floor_div(x, y),
+        TokenKind::OpPercent => float::modulo(x, y),
+        TokenKind::OpDblStar => float::pow(x, y),
+        _ => return Ok(None),
+    };
+    match result {
+        Ok(x) => float::new(heap, x).map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `left op right`, or `None` where MicroPython does not fold, or where an
+/// integer result could be larger than [`MAX_FOLD_BITS`].
 fn binary(
     heap: &mut Heap<'_>,
     op: TokenKind,
     left: Value,
     right: Value,
 ) -> Result<Option<Value>, Fault> {
+    if float::is_float(heap, left)? || float::is_float(heap, right)? {
+        return float_binary(heap, op, left, right);
+    }
     let bits_left = int::bit_length(heap, left)?;
     let bits_right = int::bit_length(heap, right)?;
     if bits_left > MAX_FOLD_BITS || bits_right > MAX_FOLD_BITS {
@@ -331,6 +384,10 @@ fn binary(
     }
     let longest = bits_left.max(bits_right);
     let negative = int::compare(heap, right, Value::int(0).ok_or(Fault::Corrupt)?)?.is_lt();
+    // `/` and a negative power of integers give a float.
+    if op == TokenKind::OpSlash || (op == TokenKind::OpDblStar && negative) {
+        return float_binary(heap, op, left, right);
+    }
     let fits = |bits: u64| bits <= u64::from(MAX_FOLD_BITS);
     let result = match op {
         TokenKind::OpPipe => int::or(heap, left, right).map_err(Failure::from),
@@ -364,8 +421,7 @@ fn binary(
             let job = int::modulo(heap, left, right);
             return finish(heap, job);
         }
-        // A negative exponent gives a float.
-        TokenKind::OpDblStar if !negative => {
+        TokenKind::OpDblStar => {
             // Powers of 0, 1 and -1 stay that small.
             let small = bits_left <= 1;
             match int::to_u32(heap, right)? {
@@ -376,7 +432,7 @@ fn binary(
             let job = int::pow(heap, left, right);
             return finish(heap, job);
         }
-        // `/` gives a float and `@` has no integer meaning.
+        // `@` has no integer meaning.
         _ => return Ok(None),
     };
     match result {

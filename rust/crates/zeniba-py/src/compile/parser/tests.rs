@@ -786,7 +786,7 @@ fn errors() {
     }
     assert_eq!(error("'\\ud800'"), (NotUtf8, 1));
     assert_eq!(error("'\\N{DASH}'").0, UnicodeName);
-    assert_eq!(error("1.5"), (Float, 1));
+    assert_eq!(error("1j"), (Complex, 1));
     assert!(matches!(error("1a").0, Integer(_)));
     assert_eq!(error(&"a".repeat(256)).0, NameTooLong);
     assert_eq!(error(&"(".repeat(201)).0, BracketsTooDeep);
@@ -840,11 +840,37 @@ fn folded_integers() {
 }
 
 #[test]
+fn folded_floats() {
+    for (source, value) in [
+        ("x = 1.5", "1.5"),
+        ("x = 1 / 2", "0.5"),
+        ("x = 2 ** -1", "0.5"),
+        ("x = 1 + 2.5 * 2", "6.0"),
+        ("x = -1.5", "-1.5"),
+        ("x = 7.5 // 2 - 7.5 % 2", "1.5"),
+    ] {
+        let dump = parse(source).unwrap();
+        assert!(
+            dump.contains(&format!("literal const={value}\n")),
+            "{source}: {dump}"
+        );
+    }
+    // A float that is zero is false.
+    let dump = parse("x = 0.0 or y").unwrap();
+    assert!(!dump.contains("literal"), "{dump}");
+}
+
+#[test]
 fn what_is_not_folded() {
     // MicroPython gives a float or an error for these when it runs them.
     expr(
-        "1 / 2",
-        &["term(40) (n=3)", "  int(1)", "  tok(68)", "  int(2)"],
+        "1.0 / 0",
+        &[
+            "term(40) (n=3)",
+            "  literal const=1.0",
+            "  tok(68)",
+            "  int(0)",
+        ],
     );
     expr(
         "1 // 0",
@@ -854,7 +880,6 @@ fn what_is_not_folded() {
         "1 << -1",
         &["shift_expr(38) (n=3)", "  int(1)", "  tok(61)", "  int(-1)"],
     );
-    expr("2 ** -1", &["power(42) (n=2)", "  int(2)", "  int(-1)"]);
     expr(
         "1 + a",
         &["arith_expr(39) (n=3)", "  int(1)", "  tok(63)", "  id(a)"],
