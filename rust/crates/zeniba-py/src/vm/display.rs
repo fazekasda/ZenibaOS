@@ -1,0 +1,345 @@
+//! What `repr` writes for a value, to the host or into a `bytearray`.
+//!
+//! A frame writes one value and asks for another frame for each value in it
+//! that is not a scalar, so nothing recurses and the frame table bounds the
+//! depth. A step writes one piece, then moves on. So a step that finds no
+//! room for its piece runs again and writes nothing twice.
+
+// The brackets and separators are those of `objlist.c`, `objtuple.c`,
+// `objdict.c`, `objset.c`, `objrange.c`, `objslice.c` and `objexcept.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/obj.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
+use super::compare::{item, read, reserve, small};
+use super::native::{Native, Step};
+use super::number_stepped::step_to_str;
+use crate::exception::text::{self, Cursor, Part, Shown, write_part_to};
+use crate::heap::Kind;
+use crate::int::{self, Begun, Style, TO_STR_SLOTS};
+use crate::object::{Calls, Stepped};
+use crate::ops::{self, Operation};
+use crate::string::buffer;
+use crate::{Context, Fault, Later, Value, dict, exception, handle, module, range};
+
+/// The bytes of a long integer that one step writes.
+const PIECE: usize = 256;
+
+// The slots of [`WRITE`]. The arguments are the value and the `bytearray`,
+// `NULL` for the host.
+const SINK: usize = 1;
+/// What is next: 0 for the opening, then `2n + 1` for what stands before item
+/// `n` and `2n + 2` for the item.
+const AT: usize = 2;
+/// The position in a table after the entry in hand.
+const POSITION: usize = 3;
+const ITEM: usize = 4;
+/// The value that belongs to the key in hand.
+const PAIRED: usize = 5;
+const OFFSET: usize = 6;
+const QUOTE: usize = 7;
+const JOB: usize = 8;
+const TEXT: usize = JOB + TO_STR_SLOTS;
+const SLOTS: usize = TEXT + 1;
+
+pub(crate) static WRITE: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: SLOTS as u16 + 2,
+    step: write,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+/// Whether `value` is written by a frame only.
+pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if value == Value::EMPTY_TUPLE {
+        return Ok(true);
+    }
+    Ok(value.is_reference()
+        && matches!(
+            cx.heap.kind(value)?,
+            Kind::List
+                | Kind::Tuple
+                | Kind::Dict
+                | Kind::Set
+                | Kind::Range
+                | Kind::Slice
+                | Kind::Exception
+        ))
+}
+
+/// What a frame has to write for `str(value)`, `None` if `str` needs none.
+pub(crate) fn str_target(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Value>, Fault> {
+    if !needs(cx, value)? {
+        return Ok(None);
+    }
+    if !exception::is_instance(cx.heap, value)? {
+        return Ok(Some(value));
+    }
+    Ok(match text::shown(cx, value)? {
+        Shown::One(only) => needs(cx, only)?.then_some(only),
+        Shown::Tuple(args) => Some(args),
+        _ => None,
+    })
+}
+
+/// Writes bytes to the sink, all of them or nothing.
+pub(crate) fn emit(cx: &mut Context<'_, '_>, sink: Value, bytes: &[u8]) -> Result<(), Fault> {
+    if sink.is_null() {
+        cx.host.write(bytes);
+        return Ok(());
+    }
+    crate::bytearray::extend_bytes(cx, sink, bytes)
+}
+
+/// Writes a piece of a scalar. `true` when it is all written.
+fn scalar(frame: &mut Native<'_, '_>, value: Value) -> Result<bool, Fault> {
+    let sink = frame.slot(SINK)?;
+    let mut cursor = Cursor {
+        offset: u32::try_from(read(frame.slot(OFFSET)?)?).map_err(|_| Fault::Corrupt)?,
+        quote: u8::try_from(read(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?,
+    };
+    let cx = &mut frame.context();
+    // A module and a handle have a `str` to be made, as for `repr` of them.
+    // It is the same at every step, and the cursor says how far it is written.
+    let part = if module::is_module(value) {
+        Part::Text(module::repr(cx, value)?)
+    } else if handle::is(cx.heap, value)? {
+        Part::Text(handle::repr(cx, value)?)
+    } else {
+        text::repr(cx, value)?
+    };
+    if part == Part::Unprintable {
+        return ops::not_yet(cx, Later::Rs13);
+    }
+    let done = write_part_to(cx, part, &mut cursor, sink)?;
+    let (offset, quote) = match done {
+        true => (0, 0),
+        false => (cursor.offset as usize, usize::from(cursor.quote)),
+    };
+    frame.set_slot(OFFSET, small(offset)?)?;
+    frame.set_slot(QUOTE, small(quote)?)?;
+    Ok(done)
+}
+
+/// Whether a value in a container gets a frame of its own.
+fn nested(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(needs(cx, value)? || int::is_long(cx.heap, value)?)
+}
+
+fn literal(frame: &mut Native<'_, '_>, bytes: &[u8]) -> Result<(), Fault> {
+    let sink = frame.slot(SINK)?;
+    emit(&mut frame.context(), sink, bytes)
+}
+
+fn show(frame: &mut Native<'_, '_>, value: Value, then: u8) -> Result<Step, Fault> {
+    Ok(Step::Operator {
+        operation: Operation::Show,
+        operands: [value, frame.slot(SINK)?, Value::NULL],
+        then,
+    })
+}
+
+fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            reserve(frame, SLOTS)?;
+            for slot in [AT, POSITION, OFFSET, QUOTE] {
+                frame.set_slot(slot, small(0)?)?;
+            }
+            Step::More(1)
+        }
+        1 => {
+            reserve(frame, SLOTS)?;
+            piece(frame)?
+        }
+        // A frame has written a value in this one.
+        2 => {
+            let at = read(frame.slot(AT)?)?;
+            frame.set_slot(AT, small(at + 1)?)?;
+            Step::More(1)
+        }
+        3 => match step_to_str(frame, JOB)? {
+            Some(made) => {
+                frame.set_slot(TEXT, made)?;
+                Step::More(4)
+            }
+            None => Step::More(3),
+        },
+        4 => long_digits(frame)?,
+        _ => Step::Done(Value::NONE),
+    })
+}
+
+/// The digits of a long integer, in pieces.
+fn long_digits(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let done = read(frame.slot(OFFSET)?)?;
+    let (made, sink) = (frame.slot(TEXT)?, frame.slot(SINK)?);
+    let mut piece = [0; PIECE];
+    let cx = &mut frame.context();
+    cx.charge(PIECE / 4);
+    let digits = buffer(cx.heap, made)?.ok_or(Fault::Corrupt)?;
+    let rest = digits.get(done..).ok_or(Fault::Corrupt)?;
+    let len = rest.len().min(PIECE);
+    let target = piece.get_mut(..len).ok_or(Fault::Corrupt)?;
+    target.copy_from_slice(rest.get(..len).ok_or(Fault::Corrupt)?);
+    let last = len == rest.len();
+    emit(cx, sink, target)?;
+    if last {
+        return Ok(Step::Done(Value::NONE));
+    }
+    frame.set_slot(OFFSET, small(done + len)?)?;
+    Ok(Step::More(4))
+}
+
+/// Writes the next piece.
+fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let value = frame.slot(0)?;
+    let at = read(frame.slot(AT)?)?;
+    let kind = match value {
+        Value::EMPTY_TUPLE => Kind::Tuple,
+        _ if value.is_reference() => frame.context().heap.kind(value)?,
+        _ => Kind::Float,
+    };
+    let opening: &[u8] = match kind {
+        Kind::List => b"[",
+        Kind::Tuple => b"(",
+        Kind::Dict | Kind::Set => b"{",
+        Kind::Range => b"range(",
+        Kind::Slice => b"slice(",
+        Kind::Exception => return exception_piece(frame, value, at),
+        Kind::BigInt if int::is_long(frame.context().heap, value)? => {
+            return begin_long(frame, value);
+        }
+        _ => {
+            return Ok(match scalar(frame, value)? {
+                true => Step::Done(Value::NONE),
+                false => Step::More(1),
+            });
+        }
+    };
+    if at == 0 {
+        if kind == Kind::Set {
+            let cx = &frame.context();
+            if ops::types::set_keys(cx, value).and_then(|keys| dict::len(cx.heap, keys))? == 0 {
+                literal(frame, b"set()")?;
+                return Ok(Step::Done(Value::NONE));
+            }
+        }
+        literal(frame, opening)?;
+        frame.set_slot(AT, small(1)?)?;
+        return Ok(Step::More(1));
+    }
+    let n = (at - 1) / 2;
+    if at % 2 == 1 {
+        return before_item(frame, value, kind, n);
+    }
+    let next = frame.slot(ITEM)?;
+    if frame.slot(OFFSET)?.as_int() == Some(0) && nested(&frame.context(), next)? {
+        return show(frame, next, 2);
+    }
+    if scalar(frame, next)? {
+        frame.set_slot(AT, small(at + 1)?)?;
+    }
+    Ok(Step::More(1))
+}
+
+/// Fetches item `n` and writes what stands before it, or writes the closing
+/// if there is none.
+fn before_item(
+    frame: &mut Native<'_, '_>,
+    value: Value,
+    kind: Kind,
+    n: usize,
+) -> Result<Step, Fault> {
+    let comma: &[u8] = if n == 0 { b"" } else { b", " };
+    let mut position = read(frame.slot(POSITION)?)?;
+    let mut paired = frame.slot(PAIRED)?;
+    let mut separator = comma;
+    let next = match kind {
+        Kind::List | Kind::Tuple => item(frame, value, n)?,
+        Kind::Slice => frame.context().heap.values(value)?.get(n),
+        Kind::Range => {
+            let cx = &frame.context();
+            let [start, stop, step] = range::parts(cx.heap, value)?;
+            let shown = [Some(start), Some(stop), (step != 1).then_some(step)];
+            match shown.get(n).copied().flatten() {
+                Some(part) => Some(Value::int(part).ok_or(Fault::Corrupt)?),
+                None => None,
+            }
+        }
+        // The key and the value of an entry are two items.
+        Kind::Dict if n % 2 == 1 => {
+            separator = b": ";
+            Some(paired)
+        }
+        _ => {
+            let cx = &frame.context();
+            let keys = match kind {
+                Kind::Set => ops::types::set_keys(cx, value)?,
+                _ => value,
+            };
+            match dict::next_entry(cx.heap, keys, position)? {
+                Some((after, key, found)) => {
+                    (position, paired) = (after, found);
+                    Some(key)
+                }
+                None => None,
+            }
+        }
+    };
+    let Some(next) = next else {
+        let closing: &[u8] = match kind {
+            Kind::List => b"]",
+            Kind::Tuple if n == 1 => b",)",
+            Kind::Dict | Kind::Set => b"}",
+            _ => b")",
+        };
+        literal(frame, closing)?;
+        return Ok(Step::Done(Value::NONE));
+    };
+    literal(frame, separator)?;
+    frame.set_slot(ITEM, next)?;
+    frame.set_slot(PAIRED, paired)?;
+    frame.set_slot(POSITION, small(position)?)?;
+    frame.set_slot(AT, small(2 * n + 2)?)?;
+    Ok(Step::More(1))
+}
+
+/// The name of the class of an exception and the tuple of its arguments.
+fn exception_piece(frame: &mut Native<'_, '_>, value: Value, at: usize) -> Result<Step, Fault> {
+    if at == 0 {
+        let name = ops::type_name(&frame.context(), value)?;
+        let sink = frame.slot(SINK)?;
+        let cx = &mut frame.context();
+        let mut cursor = Cursor::default();
+        // A name is short.
+        while !write_part_to(cx, Part::Text(name), &mut cursor, sink)? {}
+        frame.set_slot(AT, small(1)?)?;
+        return Ok(Step::More(1));
+    }
+    if at > 1 {
+        return Ok(Step::Done(Value::NONE));
+    }
+    let args = exception::args(&mut frame.context(), value)?;
+    show(frame, args, 2)
+}
+
+fn begin_long(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    Ok(
+        match int::to_str(frame.context().heap, value, Style::DECIMAL)? {
+            Begun::Done(made) => {
+                frame.set_slot(TEXT, made)?;
+                Step::More(4)
+            }
+            Begun::Job(job) => {
+                for (n, value) in job.save()?.into_iter().enumerate() {
+                    frame.set_slot(JOB + n, value)?;
+                }
+                Step::More(3)
+            }
+        },
+    )
+}
