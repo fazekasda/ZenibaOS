@@ -254,6 +254,7 @@ impl<'m> Vm<'m> {
             object::MODULO,
             object::STR_FORMAT,
             object::BYTES_FORMAT,
+            object::BYTEARRAY_FORMAT,
         ]
         .contains(&frame.function);
         Ok(frame.waiting || job || self.at_branch()?)

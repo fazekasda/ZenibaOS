@@ -4,6 +4,7 @@ extern crate std;
 
 use std::boxed::Box;
 use std::string::String;
+use std::vec;
 use std::vec::Vec;
 
 use super::exception_tests::prints;
@@ -33,6 +34,12 @@ enum E {
     /// A method call with keyword arguments.
     Keywords(Box<E>, &'static str, Vec<E>, Vec<(&'static str, E)>),
     Dict(Vec<(E, E)>),
+    /// Binds the value to `x`, runs the statements and gives `x`.
+    Bind(Box<E>, Vec<E>),
+    /// The statement `x[index] = value`.
+    Put(Box<E>, Box<E>),
+    /// The statement `x += value`.
+    Augment(Box<E>),
 }
 
 use E::I;
@@ -128,6 +135,27 @@ fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
             }
             let count = args.len() + (keywords.len() << 8);
             code.with(CALL_METHOD, count as u32)
+        }
+        E::Bind(value, statements) => {
+            let x = image.name("x");
+            let mut code = push(image, code, value).with(STORE_NAME, x);
+            for statement in statements {
+                code = push(image, code, statement);
+                if !matches!(statement, E::Put(..) | E::Augment(_)) {
+                    code = code.op(POP_TOP);
+                }
+            }
+            code.with(LOAD_NAME, x)
+        }
+        E::Put(index, value) => {
+            let x = image.name("x");
+            let code = push(image, code, value).with(LOAD_NAME, x);
+            push(image, code, index).op(STORE_SUBSCR)
+        }
+        E::Augment(value) => {
+            let x = image.name("x");
+            let code = push(image, code.with(LOAD_NAME, x), value);
+            code.binary(BinaryOp::InplaceAdd).with(STORE_NAME, x)
         }
         E::Dict(pairs) => {
             let mut code = code.with(BUILD_MAP, pairs.len() as u32);
@@ -974,4 +1002,228 @@ fn wrong_conversions_of_modulo() {
     fails(text("%c", s("ab")), |e| e == Error::CharNeeded);
     fails(text("%c", E::Nil), |e| e == Error::IntegerNeeded);
     fails(text("%c", I(-1)), |e| e == Error::CharOverflow);
+}
+
+fn array(text: &'static str) -> E {
+    call("bytearray", &[b(text)])
+}
+
+fn bind(value: E, statements: &[E]) -> E {
+    E::Bind(Box::new(value), statements.to_vec())
+}
+
+fn put(index: E, value: E) -> E {
+    E::Put(Box::new(index), Box::new(value))
+}
+
+fn augment(value: E) -> E {
+    E::Augment(Box::new(value))
+}
+
+fn x() -> E {
+    E::Name("x")
+}
+
+/// The expected lines follow `py/objarray.c` and, for the methods,
+/// `py/objstr.c`.
+#[test]
+fn a_bytearray_is_made_and_read() {
+    let abc = || array("abc");
+    check(
+        64 * 1024,
+        &[
+            (call("bytearray", &[]), "bytearray(b'')"),
+            (call("bytearray", &[I(3)]), "bytearray(b'\\x00\\x00\\x00')"),
+            (abc(), "bytearray(b'abc')"),
+            (
+                call("bytearray", &[s("\u{e9}"), s("utf-8")]),
+                "bytearray(b'\\xc3\\xa9')",
+            ),
+            // Only the low 8 bits of an item are kept.
+            (
+                call("bytearray", &[E::List(vec![I(65), I(321), I(-1)])]),
+                "bytearray(b'AA\\xff')",
+            ),
+            (call("len", &[abc()]), "3"),
+            (at(abc(), I(1)), "98"),
+            (at(abc(), I(-1)), "99"),
+            (slice(abc(), Some(1), Option::None), "bytearray(b'bc')"),
+            (slice(abc(), Some(5), Option::None), "bytearray(b'')"),
+            (slice(abc(), Some(2), Some(1)), "bytearray(b'')"),
+            (call("str", &[abc()]), "bytearray(b'abc')"),
+            (call("str", &[abc(), s("utf-8")]), "abc"),
+            (call("bytes", &[abc()]), "b'abc'"),
+            (call("int", &[array("12")]), "12"),
+            (call("float", &[array("1.5")]), "1.5"),
+        ],
+    );
+}
+
+#[test]
+fn a_bytearray_is_compared_and_joined() {
+    let abc = || array("abc");
+    let is = |op_: BinaryOp, left: E, right: E| op(op_, left, right);
+    check(
+        64 * 1024,
+        &[
+            (is(BinaryOp::Equal, abc(), b("abc")), "True"),
+            (is(BinaryOp::Equal, b("abc"), abc()), "True"),
+            (is(BinaryOp::Equal, abc(), s("abc")), "True"),
+            (is(BinaryOp::Equal, s("abc"), abc()), "True"),
+            (is(BinaryOp::NotEqual, abc(), I(5)), "True"),
+            // What has no bytes is in no order either.
+            (is(BinaryOp::Less, abc(), I(5)), "False"),
+            (is(BinaryOp::Less, abc(), b("abd")), "True"),
+            (is(BinaryOp::Less, b("abb"), abc()), "True"),
+            (is(BinaryOp::In, s("b"), abc()), "True"),
+            (is(BinaryOp::In, E::Nil, abc()), "False"),
+            (is(BinaryOp::In, abc(), b("xabcx")), "True"),
+            (is(BinaryOp::Add, abc(), s("d")), "bytearray(b'abcd')"),
+            (is(BinaryOp::Add, b("d"), abc()), "b'dabc'"),
+            (is(BinaryOp::Add, b(""), abc()), "b'abc'"),
+            (
+                is(
+                    BinaryOp::Add,
+                    call("bytearray", &[]),
+                    call("bytearray", &[]),
+                ),
+                "bytearray(b'')",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn methods_of_a_bytearray() {
+    let abc = || array("abc");
+    check(
+        64 * 1024,
+        &[
+            (method(abc(), "upper", &[]), "bytearray(b'ABC')"),
+            (method(abc(), "find", &[b("b")]), "1"),
+            (method(abc(), "find", &[I(99)]), "2"),
+            (
+                method(abc(), "replace", &[b("a"), b("x")]),
+                "bytearray(b'xbc')",
+            ),
+            (method(abc(), "strip", &[]), "bytearray(b'abc')"),
+            (method(array("  "), "strip", &[]), "bytearray(b'')"),
+            (
+                at(method(abc(), "partition", &[b("b")]), I(1)),
+                "bytearray(b'b')",
+            ),
+            (
+                at(method(array("a b"), "split", &[]), I(1)),
+                "bytearray(b'b')",
+            ),
+            (
+                method(array(","), "join", &[E::List(vec![b("a"), array("b")])]),
+                "bytearray(b'a,b')",
+            ),
+            (method(b(","), "join", &[E::List(vec![abc()])]), "b'abc'"),
+            (
+                method(array("{}-{}"), "format", &[I(1), I(2)]),
+                "bytearray(b'1-2')",
+            ),
+            (modulo(b("%s"), abc()), "b\"bytearray(b'abc')\""),
+            (method(abc(), "hex", &[]), "616263"),
+            (method(abc(), "decode", &[]), "abc"),
+            (
+                method(E::Name("bytearray"), "fromhex", &[s("41 42")]),
+                "bytearray(b'AB')",
+            ),
+            (method(E::Name("bytes"), "fromhex", &[array("41")]), "b'A'"),
+        ],
+    );
+}
+
+#[test]
+fn a_bytearray_is_changed() {
+    let ab = || array("ab");
+    let append = |n| method(x(), "append", &[I(n)]);
+    let extend = |value: E| method(x(), "extend", &[value]);
+    let part = |start, stop| E::Slice(start, stop, Option::None);
+    check(
+        64 * 1024,
+        &[
+            (
+                bind(ab(), &[append(99), append(-1)]),
+                "bytearray(b'abc\\xff')",
+            ),
+            (bind(ab(), &[put(I(0), I(321))]), "bytearray(b'Ab')"),
+            (bind(ab(), &[extend(b("cd"))]), "bytearray(b'abcd')"),
+            (
+                bind(ab(), &[extend(E::List(vec![I(99), I(100)]))]),
+                "bytearray(b'abcd')",
+            ),
+            (bind(ab(), &[extend(x())]), "bytearray(b'abab')"),
+            (bind(ab(), &[augment(s("c"))]), "bytearray(b'abc')"),
+            (
+                bind(ab(), &[augment(x()), augment(x())]),
+                "bytearray(b'abababab')",
+            ),
+            (
+                bind(ab(), &[put(part(Some(1), Some(1)), b("XY"))]),
+                "bytearray(b'aXYb')",
+            ),
+            (
+                bind(ab(), &[put(part(Some(0), Some(1)), b(""))]),
+                "bytearray(b'b')",
+            ),
+            (
+                bind(ab(), &[put(part(Some(2), Option::None), x())]),
+                "bytearray(b'abab')",
+            ),
+            (
+                bind(ab(), &[put(part(Some(0), Some(0)), x()), append(33)]),
+                "bytearray(b'abab!')",
+            ),
+            // A slice is a copy.
+            (slice(bind(ab(), &[]), Some(0), Some(1)), "bytearray(b'a')"),
+        ],
+    );
+}
+
+#[test]
+fn a_long_bytearray_takes_steps() {
+    let long = || call("bytearray", &[I(40_000)]);
+    let part = E::Slice(Some(1), Some(2), Option::None);
+    check(
+        512 * 1024,
+        &[
+            (call("len", &[bind(long(), &[augment(x())])]), "80000"),
+            (call("len", &[bind(long(), &[put(part, x())])]), "79999"),
+        ],
+    );
+}
+
+#[test]
+fn what_a_bytearray_refuses() {
+    fails(method(array("a"), "__none__", &[]), |e| {
+        matches!(e, Error::NoAttribute { .. })
+    });
+    fails(call("hash", &[array("a")]), |e| {
+        matches!(e, Error::Unhashable(_))
+    });
+    fails(at(array("a"), I(1)), |e| matches!(e, Error::IndexRange(_)));
+    fails(bind(array("a"), &[put(I(0), s("a"))]), |e| {
+        matches!(e, Error::CannotConvertInt(_))
+    });
+    let all = E::Slice(Option::None, Option::None, Option::None);
+    fails(bind(array("a"), &[put(all, s("a"))]), |e| {
+        e == Error::ArrayRequired
+    });
+    fails(op(BinaryOp::In, I(97), array("a")), |e| {
+        matches!(e, Error::Raised(_))
+    });
+    fails(op(BinaryOp::Multiply, array("a"), I(2)), |e| {
+        matches!(e, Error::UnsupportedBinary { .. })
+    });
+    fails(call("bytearray", &[s("a")]), |e| e == Error::NoEncoding);
+    fails(op(BinaryOp::Add, array("a"), I(1)), |e| {
+        e == Error::BufferRequired
+    });
+    fails(method(s("a"), "find", &[array("a")]), |e| {
+        matches!(e, Error::KeywordNotStr(_))
+    });
 }

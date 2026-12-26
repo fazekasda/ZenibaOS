@@ -17,8 +17,8 @@ use super::methods::{
 };
 use super::walk::{Found, Place, Search, char_len, is_continuation};
 use crate::heap::Kind;
-use crate::string::{self, Text, buffer};
-use crate::{Context, Error, Fault, Value, list, names};
+use crate::string::{self, Text};
+use crate::{Context, Error, Fault, Value, bytearray, list, names};
 
 // Phases of `split` and `rsplit`.
 const SPLIT_LEAD: u8 = 0;
@@ -91,24 +91,43 @@ impl Job {
     }
 
     /// The bytes `from..to` of the text as a value. A long one still has to be
-    /// filled: then `true`.
+    /// filled: then the block to fill comes with it.
     fn piece(
         &self,
         cx: &mut Context<'_, '_>,
         from: usize,
         to: usize,
-    ) -> Result<(Value, bool), Fault> {
+    ) -> Result<(Value, Option<Value>), Fault> {
         let text = self.v[0];
         let kind = kind_of(cx, text)?;
         let len = to.saturating_sub(from);
         if len == 0 {
-            return Ok((empty(cx, kind)?, false));
+            return Ok((self.nothing(cx, kind)?, None));
         }
         let all = bytes(cx.heap, text)?;
         if kind == Kind::Str && len <= 4 && char_len(all, from) >= len {
-            return Ok((one_char(cx, text, from, len)?, false));
+            return Ok((one_char(cx, text, from, len)?, None));
         }
-        Ok((cx.heap.alloc_bytes_uninit(kind, len)?, true))
+        let block = cx.heap.alloc_bytes_uninit(kind, len)?;
+        let value = self.own(cx, block)?;
+        Ok((value, Some(block)))
+    }
+
+    /// A `bytes` block that the job made, as the value that it hands out.
+    fn own(&self, cx: &mut Context<'_, '_>, block: Value) -> Result<Value, Fault> {
+        match self.mutable {
+            true => bytearray::own(cx.heap, block),
+            false => Ok(block),
+        }
+    }
+
+    /// An empty result of the given kind.
+    fn nothing(&self, cx: &mut Context<'_, '_>, kind: Kind) -> Result<Value, Fault> {
+        let value = empty(cx, kind)?;
+        match kind {
+            Kind::Str => Ok(value),
+            _ => self.own(cx, value),
+        }
     }
 
     /// Fills `value`, the bytes of the text from `from` on, in the next steps.
@@ -134,8 +153,8 @@ impl Job {
         let cost = list::growth_cost(cx.heap, self.v[2])?;
         list::append(cx.heap, self.v[2], value)?;
         cx.charge(cost);
-        if later {
-            self.fill_later(value, from)?;
+        if let Some(block) = later {
+            self.fill_later(block, from)?;
         }
         spend(budget, ITEM_COST);
         self.ended = self.framed;
@@ -361,7 +380,12 @@ impl Job {
             true => cx.heap.values(prefixes)?.get(item).ok_or(Fault::Corrupt)?,
             false => prefixes,
         };
-        let Some(wanted) = buffer(cx.heap, prefix)?.map(<[u8]>::len) else {
+        // As `mp_obj_str_get_data`, which takes no `bytearray`.
+        let wanted = match string::text(cx.heap, prefix)? {
+            Some(Text::Str(text) | Text::Bytes(text)) => Some(text.len()),
+            None => None,
+        };
+        let Some(wanted) = wanted else {
             let given = crate::ops::type_name(cx, prefix)?;
             return Err(cx.raise(Error::KeywordNotStr(given)));
         };
@@ -821,6 +845,17 @@ impl Job {
                 Found::At(at) => {
                     let made = cx.heap.alloc(Kind::Tuple, 3)?;
                     set(cx, made, [Value::NONE, sep, Value::NONE])?;
+                    // A `bytearray` gives its separator as one too.
+                    if self.mutable && !bytearray::is(cx.heap, sep)? {
+                        let end = at + bytes(cx.heap, sep)?.len();
+                        let (value, later) = self.piece(cx, at, end)?;
+                        if !cx.heap.values_mut(made)?.set(1, value) {
+                            return Err(Fault::Corrupt);
+                        }
+                        if let Some(block) = later {
+                            self.fill_later(block, at)?;
+                        }
+                    }
                     self.v[2] = made;
                     self.n[2] = number(at)?;
                     self.phase = PARTITION_FIRST;
@@ -830,7 +865,7 @@ impl Job {
             },
             PARTITION_MISS => {
                 let kind = kind_of(cx, source)?;
-                let nothing = empty(cx, kind)?;
+                let nothing = self.nothing(cx, kind)?;
                 let items = match back {
                     0 => [source, nothing, nothing],
                     _ => [nothing, nothing, source],
@@ -849,8 +884,8 @@ impl Job {
                 if !kept {
                     return Err(Fault::Corrupt);
                 }
-                if later {
-                    self.fill_later(value, from)?;
+                if let Some(block) = later {
+                    self.fill_later(block, from)?;
                 }
                 self.phase += 1;
                 spend(budget, ITEM_COST);

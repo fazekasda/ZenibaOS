@@ -30,7 +30,7 @@ use crate::object::{self, Stepped};
 use crate::ops::{self, Callee, number};
 use crate::string::{self, Text, buffer};
 use crate::text::{self, TEXT_STEP};
-use crate::{Context, Error, Fault, Value, dict, float, names};
+use crate::{Context, Error, Fault, Value, bytearray, dict, float, names};
 
 // The values of the frame. A call takes its function and argument from the
 // first two.
@@ -95,6 +95,8 @@ const NEGATIVE: u32 = 8;
 const HAS_SPEC: u32 = 16;
 /// The kind of the piece in two bits from here on.
 const PIECE_AT: u32 = 5;
+/// The text is the `format` of a `bytearray`, and so is the result.
+const ARRAY: u32 = 128;
 
 /// The kinds of pieces.
 const RUN: u32 = 0;
@@ -141,11 +143,14 @@ const fn format_frame(name: Value, owner: Value) -> Stepped {
 
 pub(crate) static STR_FORMAT: Stepped = format_frame(names::FORMAT, object::STR_TYPE);
 pub(crate) static BYTES_FORMAT: Stepped = format_frame(names::FORMAT, object::BYTES_TYPE);
+pub(crate) static BYTEARRAY_FORMAT: Stepped = format_frame(names::FORMAT, object::BYTEARRAY_TYPE);
 pub(crate) static MODULO: Stepped = format_frame(Value::NULL, Value::NULL);
 
-/// Whether this is the `format` of `str` or `bytes`, which takes keywords.
+/// Whether this is a `format` method, which takes keywords.
 pub(super) fn is_format(operation: &'static Stepped) -> bool {
-    core::ptr::eq(operation, &STR_FORMAT) || core::ptr::eq(operation, &BYTES_FORMAT)
+    [&STR_FORMAT, &BYTES_FORMAT, &BYTEARRAY_FORMAT]
+        .into_iter()
+        .any(|format| core::ptr::eq(operation, format))
 }
 
 fn small(n: usize) -> Result<Value, Fault> {
@@ -393,8 +398,18 @@ fn format_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn set_up(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let mut state = State::load(frame)?;
     let cx = &mut frame.context();
-    let pattern = state.value(PATTERN);
+    let mut pattern = state.value(PATTERN);
     let len = bytes(cx.heap, pattern)?.len();
+    // A `bytearray` could change while a call of the frame runs, so the
+    // frame walks a copy, which it makes in one go.
+    if bytearray::is(cx.heap, pattern)? {
+        let copy = cx.heap.alloc_bytes_uninit(Kind::Bytes, len)?;
+        text::copy(cx.heap, pattern, 0, copy, 0, len)?;
+        cx.charge(len / 4);
+        pattern = copy;
+        state.set_value(PATTERN, copy);
+        state.set_flag(ARRAY, true);
+    }
     let str = matches!(string::text(cx.heap, pattern)?, Some(Text::Str(_)));
     let kind = if str { Kind::Str } else { Kind::Bytes };
     let room = len.saturating_add(FIRST_ROOM).min(MAX_BYTES);
@@ -1166,5 +1181,8 @@ fn finish(cx: &mut Context<'_, '_>, state: &mut State, budget: &mut usize) -> Re
         }
     }
     cx.heap.shrink_bytes(out, len)?;
+    if state.flag(ARRAY) {
+        return bytearray::wrap(cx.heap, out).map(Turn::Done);
+    }
     text::shared(cx, out).map(Turn::Done)
 }

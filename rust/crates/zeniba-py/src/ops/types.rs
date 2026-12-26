@@ -10,7 +10,9 @@ use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
 use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Later, Value, builtins, code, dict, list, names, text};
+use crate::{
+    Context, Error, Fault, Later, Value, builtins, bytearray, code, dict, list, names, text,
+};
 
 pub(crate) const EMPTY_SLOTS: Type = Type {
     name: names::EMPTY,
@@ -95,6 +97,40 @@ const BYTES_MEMBERS: &[(Value, Value)] = &[
     (names::ISDIGIT, object::BYTES_ISDIGIT),
     (names::ISUPPER, object::BYTES_ISUPPER),
     (names::ISLOWER, object::BYTES_ISLOWER),
+];
+
+const BYTEARRAY_MEMBERS: &[(Value, Value)] = &[
+    (names::APPEND, object::BYTEARRAY_APPEND),
+    (names::EXTEND, object::BYTEARRAY_EXTEND),
+    (names::DECODE, object::BYTEARRAY_DECODE),
+    (names::HEX, object::BYTEARRAY_HEX),
+    (names::FROMHEX, object::BYTES_FROMHEX),
+    (names::JOIN, object::BYTEARRAY_JOIN),
+    (names::FORMAT, object::BYTEARRAY_FORMAT),
+    (names::FIND, object::BYTEARRAY_FIND),
+    (names::RFIND, object::BYTEARRAY_RFIND),
+    (names::INDEX, object::BYTEARRAY_INDEX),
+    (names::RINDEX, object::BYTEARRAY_RINDEX),
+    (names::COUNT, object::BYTEARRAY_COUNT),
+    (names::STARTSWITH, object::BYTEARRAY_STARTSWITH),
+    (names::ENDSWITH, object::BYTEARRAY_ENDSWITH),
+    (names::STRIP, object::BYTEARRAY_STRIP),
+    (names::LSTRIP, object::BYTEARRAY_LSTRIP),
+    (names::RSTRIP, object::BYTEARRAY_RSTRIP),
+    (names::SPLIT, object::BYTEARRAY_SPLIT),
+    (names::RSPLIT, object::BYTEARRAY_RSPLIT),
+    (names::SPLITLINES, object::BYTEARRAY_SPLITLINES),
+    (names::REPLACE, object::BYTEARRAY_REPLACE),
+    (names::PARTITION, object::BYTEARRAY_PARTITION),
+    (names::RPARTITION, object::BYTEARRAY_RPARTITION),
+    (names::CENTER, object::BYTEARRAY_CENTER),
+    (names::LOWER, object::BYTEARRAY_LOWER),
+    (names::UPPER, object::BYTEARRAY_UPPER),
+    (names::ISSPACE, object::BYTEARRAY_ISSPACE),
+    (names::ISALPHA, object::BYTEARRAY_ISALPHA),
+    (names::ISDIGIT, object::BYTEARRAY_ISDIGIT),
+    (names::ISUPPER, object::BYTEARRAY_ISUPPER),
+    (names::ISLOWER, object::BYTEARRAY_ISLOWER),
 ];
 
 const LIST_LATER: &[Value] = &[
@@ -229,6 +265,19 @@ pub static BYTES: Type = Type {
     iterate: Some(bytes_next),
     print: Some(bytes_print),
     construct_stepped: object::BYTES_NEW,
+    ..EMPTY_SLOTS
+};
+
+pub static BYTEARRAY: Type = Type {
+    name: names::BYTEARRAY,
+    object: object::BYTEARRAY_TYPE,
+    members: BYTEARRAY_MEMBERS,
+    unary: Some(bytearray_unary),
+    binary: Some(bytearray_binary),
+    item: Some(bytearray_item),
+    iterate: Some(bytearray_next),
+    print: Some(bytearray_print),
+    construct_stepped: object::BYTEARRAY_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -457,7 +506,7 @@ fn text_binary(
     // `bytes` takes the bytes of a `str` on its right, `str` takes no `bytes`.
     let joins = same
         || type_of(cx, left)?.object == object::BYTES_TYPE
-            && type_of(cx, right)?.object == object::STR_TYPE;
+            && (type_of(cx, right)?.object == object::STR_TYPE || bytearray::is(cx.heap, right)?);
     match op.plain() {
         _ if op.is_ordering() && joins => text::compare(cx, op, left, right),
         BinaryOp::Add if joins => text::concat(cx, left, right),
@@ -466,6 +515,133 @@ fn text_binary(
         BinaryOp::Modulo => Ok(Reply::Format(left, right)),
         _ => Ok(Reply::Unsupported),
     }
+}
+
+fn bytearray_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
+    let len = bytearray::len(cx.heap, value)?;
+    match op {
+        UnaryOp::Bool => self::value(Value::bool(len != 0)),
+        UnaryOp::Len => int_value(len),
+        _ => Ok(Reply::Unsupported),
+    }
+}
+
+/// Order, `+`, `+=` and `in`, as `array_binary_op` of `py/objarray.c`. There
+/// is no `*` and no `%`.
+fn bytearray_binary(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    array: Value,
+    other: Value,
+) -> Result<Reply, Fault> {
+    let has_bytes = string::buffer(cx.heap, other)?.is_some();
+    match op {
+        // What has no bytes is neither equal nor in any order.
+        _ if op.is_ordering() || matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) => {
+            match has_bytes {
+                true => text::compare(cx, op, array, other),
+                false => value(Value::bool(op == BinaryOp::NotEqual)),
+            }
+        }
+        BinaryOp::InplaceAdd => Ok(Reply::Extend(array, other)),
+        BinaryOp::Add => match has_bytes {
+            true => text::concat_array(cx, array, other),
+            false => Err(cx.raise(Error::BufferRequired)),
+        },
+        BinaryOp::In => match has_bytes {
+            true => text::contains(cx, array, other),
+            false => {
+                let number = super::as_number(other);
+                if is_int(cx.heap, number)? || float::is_float(cx.heap, number)? {
+                    return Err(cx.raise(Error::Raised(object::NOT_IMPLEMENTED_ERROR)));
+                }
+                value(Value::FALSE)
+            }
+        },
+        _ => Ok(Reply::Unsupported),
+    }
+}
+
+/// Loads and stores a byte or a slice. Nothing is deleted.
+fn bytearray_item(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    at: Value,
+    action: Item,
+) -> Result<Reply, Fault> {
+    let len = bytearray::len(cx.heap, target)?;
+    if action == Item::Delete {
+        return Ok(Reply::Unsupported);
+    }
+    if is_slice(cx, at)? {
+        return match action {
+            Item::Load => Ok(match text::bytes_slice(cx, target, at)? {
+                Reply::Value(made) => Reply::Value(bytearray::own(cx.heap, made)?),
+                long => long,
+            }),
+            Item::Store(source) => {
+                let bounds = text::byte_bounds(cx, len, at)?;
+                // A `str` has a buffer and is refused all the same.
+                let bytes = bytearray::is(cx.heap, source)?
+                    || matches!(string::text(cx.heap, source)?, Some(Text::Bytes(_)));
+                if !bytes {
+                    return Err(cx.raise(Error::ArrayRequired));
+                }
+                let job = bytearray::splice(target, source, bounds)?;
+                bytearray::begin(cx, job)
+            }
+            Item::Delete => Ok(Reply::Unsupported),
+        };
+    }
+    let at = index(cx, &BYTEARRAY, len, at)?;
+    match action {
+        Item::Store(new) => {
+            let byte = bytearray::low_byte(cx, new)?;
+            bytearray::set(cx.heap, target, at, byte)?;
+            value(Value::NONE)
+        }
+        _ => {
+            let byte = bytearray::contents(cx.heap, target)?.get(at).copied();
+            let byte = byte.and_then(|byte| Value::int(i32::from(byte)));
+            value(byte.ok_or(Fault::Corrupt)?)
+        }
+    }
+}
+
+fn bytearray_next(
+    cx: &mut Context<'_, '_>,
+    array: Value,
+    at: u32,
+) -> Result<Option<(Value, u32)>, Fault> {
+    let byte = bytearray::contents(cx.heap, array)?
+        .get(at as usize)
+        .copied();
+    let item = byte.and_then(|byte| Value::int(i32::from(byte)));
+    Ok(item.map(|item| (item, at + 1)))
+}
+
+/// What `print` writes for a short `bytearray`; a frame writes long ones.
+fn bytearray_print(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let mut cursor = Cursor::default();
+    while !write_part(cx, Part::Quoted(value), &mut cursor)? {}
+    Ok(())
+}
+
+pub static BYTEARRAY_APPEND: Builtin = Builtin {
+    name: names::APPEND,
+    owner: object::BYTEARRAY_TYPE,
+    min: 2,
+    max: 2,
+    function: bytearray_append,
+};
+
+fn bytearray_append(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    let &[target, value] = args else {
+        return Err(Fault::Corrupt);
+    };
+    let byte = bytearray::low_byte(cx, value)?;
+    bytearray::append(cx, target, byte)?;
+    Ok(Value::NONE)
 }
 
 /// Tuples and lists. All of it is RS13's.
