@@ -6,7 +6,7 @@ uses this file.
 
 --- a/net/scan_service.c
 +++ b/net/scan_service.c
-@@ -3,20 +3,39 @@
+@@ -3,20 +3,41 @@
  // Scan binding (N26). See scan_service.h.
  #include "scan_service.h"
 
@@ -17,7 +17,9 @@ uses this file.
 
  static const zn_scan_rules_t *R;
  static const zn_scan_station_port_t *P;
-+// Diagnostics. Both cores add to them without a lock, so a count can be lost.
++// Diagnostics. Both cores add to them without a lock, so a count can be lost,
++// and a request refused during zn_scansvc_init() can carry an old count into the
++// new service. Nothing in the firmware reads them, only the host tests.
  static zn_scansvc_stats_t stats;
 +// Whether the network service runs. Core 0 writes it, core 1 reads it. Set
 +// with release after everything above it, so a reader that sees it (acquire)
@@ -46,7 +48,7 @@ uses this file.
  static zn_scan_station_t station(void) {
      zn_scan_station_t st;
      memset(&st, 0, sizeof st);
-@@ -51,6 +70,10 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
+@@ -51,6 +72,10 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
          stats.refused++;
          return ZN_SCANSVC_UNSUPPORTED;
      }
@@ -57,7 +59,7 @@ uses this file.
      zn_scan_station_t st = station();
      uint32_t r = 0;
      int32_t rc = R->request(R->ctx, 0, &st, zn_scan_active(now_ms), &r);
-@@ -91,6 +114,9 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
+@@ -91,6 +116,9 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
  }
 
  void zn_scansvc_step(uint32_t now_ms) {
@@ -67,7 +69,7 @@ uses this file.
      uint32_t t = R->running(R->ctx);
      if (t == 0) {
          return;
-@@ -110,10 +136,16 @@ void zn_scansvc_step(uint32_t now_ms) {
+@@ -110,10 +138,16 @@ void zn_scansvc_step(uint32_t now_ms) {
  int32_t zn_scansvc_state(uint32_t reader, uint32_t *table, int32_t *err) {
      *table = 0;
      *err = 0;
@@ -84,7 +86,7 @@ uses this file.
      zn_scan_station_t st = station();
      zn_scan_effects_t fx;
      memset(&fx, 0, sizeof fx);
-@@ -122,6 +154,11 @@ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
+@@ -122,6 +156,11 @@ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
  }
 
  void zn_scansvc_reset(uint32_t now_ms) {
@@ -108,7 +110,7 @@ uses this file.
  #define ZN_SCANSVC_JOINING     2  // the station is joining
  #define ZN_SCANSVC_AP          3  // the access point is up
  #define ZN_SCANSVC_FULL        4  // every reader slot is taken
-@@ -106,7 +107,22 @@ typedef struct {
+@@ -106,7 +107,27 @@ typedef struct {
      uint32_t ends, notifies, cancels, resets;
  } zn_scansvc_stats_t;
 
@@ -121,11 +123,16 @@ uses this file.
 +// while closed: the stop closes first and then ends the running scan with it.
 +// Before the first init it does nothing.
 +//
-+// Closing does not wait for a call that is already inside on core 1. No stop
-+// can meet one: a soft reset retires core 1 first (zeniba_soft_reset_begin()),
-+// and Sleep and USB disk mode stop the network only when both app slots are
-+// empty (stop_guests() of the shell). On wake the saved worker starts before the
-+// network does; it finds the service closed.
++// Closing does not wait for a call that is already inside on core 1. The stops
++// of the system cannot meet one: a soft reset retires core 1 first
++// (zeniba_soft_reset_begin()), and Sleep and USB disk mode stop the network only
++// when both app slots are empty (stop_guests() of the shell). On wake the saved
++// worker starts before the network does; it finds the service closed.
++//
++// Known limit: Service.shutdown() does not check the slots itself. A developer
++// who calls it on the console while a worker asks for a scan can meet one. A scan
++// can then be left that nobody polls, and scans stay busy until the next stop of
++// the service. Stop the worker first.
 +void zn_scansvc_open(void);
 +void zn_scansvc_close(void);
  // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or

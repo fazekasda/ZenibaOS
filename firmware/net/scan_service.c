@@ -10,7 +10,9 @@
 
 static const zn_scan_rules_t *R;
 static const zn_scan_station_port_t *P;
-// Diagnostics. Both cores add to them without a lock, so a count can be lost.
+// Diagnostics. Both cores add to them without a lock, so a count can be lost,
+// and a request refused during zn_scansvc_init() can carry an old count into the
+// new service. Nothing in the firmware reads them, only the host tests.
 static zn_scansvc_stats_t stats;
 // Whether the network service runs. Core 0 writes it, core 1 reads it. Set
 // with release after everything above it, so a reader that sees it (acquire)
