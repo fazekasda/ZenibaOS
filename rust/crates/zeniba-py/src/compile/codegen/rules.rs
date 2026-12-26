@@ -7,16 +7,17 @@ use super::State;
 use super::driver::Task;
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
+use super::expr::is_name;
 use super::scope::{self, ScopeKind};
 use crate::compile::Rule;
 use crate::compile::lexer::TokenKind;
 use crate::compile::node::{self, Branch, Node};
 use crate::compile::parser::truth_of;
-use crate::heap::{Heap, Kind};
-use crate::{Class, Fault, Value, opcode};
+use crate::heap::Heap;
+use crate::{Fault, UnaryOp, Value, opcode};
 
 /// A `str` up to this length is a name in the image, as in MicroPython.
-const INTERN_LEN: usize = 10;
+pub(super) const INTERN_LEN: usize = 10;
 
 impl State {
     /// `compile_node`.
@@ -49,7 +50,7 @@ impl State {
         if branch.rule == Rule::ConstObject {
             let object = node::child(heap, value, 0)?;
             // A short `str` is a leaf in MicroPython, which has no line.
-            if is_name(heap, object)? {
+            if is_name(heap, object, INTERN_LEN)? {
                 return self.emit.load_str(heap, object);
             }
             self.emit.set_source_line(heap, branch.line)?;
@@ -58,72 +59,51 @@ impl State {
         self.emit.set_source_line(heap, branch.line)?;
         match branch.rule {
             Rule::FileInput2 | Rule::SimpleStmt2 | Rule::SuiteBlockStmts | Rule::EvalInput => {
-                self.push(heap, Task::Children, value, 0, 0)?;
+                self.compile_all(heap, value)?;
             }
             Rule::PassStmt => {}
             Rule::ExprStmt => self.expr_stmt(heap, value)?,
+            Rule::DelStmt => self.del_stmt(heap, value)?,
+            Rule::TestlistStarExpr | Rule::Testlist | Rule::Subscriptlist => {
+                self.display(heap, value, opcode::BUILD_TUPLE)?;
+            }
+            Rule::OrTest | Rule::AndTest => self.or_and(heap, value)?,
+            Rule::NotTest2 => {
+                self.compile(heap, node::child(heap, value, 0)?)?;
+                self.then(heap, Task::Unary, UnaryOp::Not as usize)?;
+            }
+            Rule::Comparison => self.comparison(heap, value)?,
+            Rule::StarExpr => return Err(CompileError::StarOutside.into()),
+            Rule::Expr | Rule::XorExpr | Rule::AndExpr => self.chain(heap, value, 0)?,
+            Rule::ShiftExpr | Rule::ArithExpr | Rule::Term => self.term(heap, value, 0)?,
+            Rule::Factor2 => self.factor(heap, value)?,
+            Rule::Power => self.power(heap, value)?,
+            Rule::TestIfExpr => self.test_if(heap, value)?,
+            Rule::AtomExprNormal => self.atom_expr(heap, value)?,
+            Rule::AtomParen => self.atom_paren(heap, value)?,
+            Rule::AtomBracket => self.atom_bracket(heap, value)?,
+            Rule::AtomBrace => self.atom_brace(heap, value)?,
+            Rule::TrailerParen => {
+                let args = node::child(heap, value, 0)?;
+                self.push(heap, Task::Arguments, args, 0, 0)?;
+            }
+            Rule::TrailerBracket => {
+                self.compile(heap, node::child(heap, value, 0)?)?;
+                self.then(heap, Task::LoadSubscr, 0)?;
+            }
+            Rule::TrailerPeriod => {
+                let name = node::child(heap, value, 0)?;
+                self.emit.load_attr(heap, name)?;
+            }
+            Rule::Subscript2 | Rule::Subscript3 => self.slice(heap, value)?,
+            Rule::DictorsetmakerItem => self.pair(heap, value)?,
             Rule::IfStmt => self.if_stmt(heap, value)?,
             Rule::GlobalStmt | Rule::NonlocalStmt => {
                 self.global_stmt(heap, value, branch.rule == Rule::GlobalStmt)?;
             }
-            Rule::AtomParen if node::child(heap, value, 0)?.is_null() => {
-                self.emit.build(heap, opcode::BUILD_TUPLE, 0)?;
-            }
             _ => return Err(CompileError::NotSupported.into()),
         }
         Ok(())
-    }
-
-    /// `compile_expr_stmt`.
-    fn expr_stmt(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
-        let left = node::child(heap, value, 0)?;
-        let right = node::child(heap, value, 1)?;
-        match node::node(heap, right)? {
-            Node::Null => {
-                // Nothing is done with a lonely constant.
-                let constant = match node::node(heap, left)? {
-                    Node::Int(_) | Node::Token(_) => true,
-                    Node::Branch(branch) => branch.rule == Rule::ConstObject,
-                    Node::Null | Node::Name(_) => false,
-                };
-                if !constant {
-                    self.push(heap, Task::Node, left, 0, 0)?;
-                    self.push(heap, Task::PopTop, Value::NULL, 0, 0)?;
-                }
-            }
-            Node::Branch(branch)
-                if matches!(
-                    branch.rule,
-                    Rule::Annassign | Rule::ExprStmtAugassign | Rule::ExprStmtAssignList
-                ) =>
-            {
-                return Err(CompileError::NotSupported.into());
-            }
-            _ => {
-                // The assignments of two or three values without building a
-                // tuple are part of the tuple rules.
-                if node::rule_of(heap, left)? == Some(Rule::TestlistStarExpr)
-                    && node::rule_of(heap, right)? == Some(Rule::TestlistStarExpr)
-                {
-                    return Err(CompileError::NotSupported.into());
-                }
-                self.push(heap, Task::Node, right, 0, 0)?;
-                self.push(heap, Task::Assign, left, 0, 0)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// `c_assign` with a store.
-    pub(super) fn assign(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
-        match node::node(heap, value)? {
-            Node::Name(name) => self.emit.store_id(heap, name),
-            // Attributes, subscripts and tuples.
-            Node::Branch(branch) if branch.rule != Rule::ConstObject => {
-                Err(CompileError::NotSupported.into())
-            }
-            _ => Err(CompileError::CantAssign.into()),
-        }
     }
 
     /// `compile_if_stmt`.
@@ -274,23 +254,8 @@ impl State {
         at: usize,
         global: bool,
     ) -> Result<(), Stop> {
-        let (name, more) = declared_name(heap, statement, at)?;
-        self.declare(heap, statement, at, name, global)?;
-        if more {
-            let task = if global { Task::Global } else { Task::Nonlocal };
-            self.push(heap, task, statement, at + 1, 0)?;
-        }
-        Ok(())
+        self.declare(heap, statement, at, global)
     }
-}
-
-/// Whether the object of a constant is written as a name.
-fn is_name(heap: &Heap<'_>, object: Value) -> Result<bool, Fault> {
-    Ok(match object.class() {
-        Class::Name(_) => true,
-        Class::Ref(_) => heap.kind(object)? == Kind::Str && heap.bytes(object)?.len() <= INTERN_LEN,
-        _ => false,
-    })
 }
 
 /// The name at `at` of a `global` or `nonlocal` statement, and whether more
