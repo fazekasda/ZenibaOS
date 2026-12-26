@@ -241,6 +241,26 @@ class Runs(unittest.TestCase):
             for text, part in zip(found, wanted):
                 self.assertIn(part, text)
 
+    def test_no_handover_fails_only_for_the_missing_object(self):
+        self.args.fault = "no-handover"
+        log = "\n".join(smoke.expected("netnative", "pair-boot", "no-handover")).replace(
+            "worker CTF Controls spawned", "worker CTF Controls spawned as instance 1")
+        self.assertNotIn("procman: Home", log)
+        log += "\nworker phase 2 instance 1 starts 1 stops 0\nworker has zeniba_net "
+        self.assertEqual(self.pair(log + "True"), [])
+        self.assertEqual(self.pair(log + "False"), ["the worker did not get its network object, zeniba_net"])
+
+    def test_home_comes_after_the_worker_has_had_time(self):
+        screens = dict.fromkeys(("name", "pair-launcher", "pair-launcher-processes", "pair-processes",
+                                 "pair-processes-starting", "pair-processes-worker"), PICTURE)
+        steps = smoke.build_script("pair-boot", screens, self.dir).steps
+        home = steps.index({"button": {"id": "home", "hold": "200ms"}})
+        self.assertEqual(steps[home - 1], {"wait": smoke.WORKER_LOADS})
+        # The line can come before the card, and a wait sees only later text.
+        network = [i for i, step in enumerate(steps) if "Wi-Fi" in str(step.get("wait_console"))]
+        card = [i for i, step in enumerate(steps) if "screenshot" in step]
+        self.assertLess(network[0], card[0])
+
     def test_a_screen_is_told_from_the_one_before_it(self):
         # Between two pages that differ in little, the wait must look at that.
         size = smoke.WIDTH * smoke.HEIGHT

@@ -21,7 +21,7 @@ The emulator does not model the timing of the PSRAM exactly, so the delay is a g
 
 Task CTF30 removed the shared block from the native images, and HF16 moved that change into V1, on which they are built. Loading an app now takes its parse trees from the Python heap in PSRAM, which is slower. Nobody has measured by how much.
 
-The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1. This has not caused a fault that we know of, and no test covers it.
+The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1. On 26 December workers failed in the emulator when HOME was pressed while they loaded, which fits this gap ([record](../tools/sim/README.md#home-while-a-worker-loads)). It is not fixed, and no test covers it.
 
 ## Hotspot start
 

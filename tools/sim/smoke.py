@@ -61,6 +61,9 @@ ALL_RUNS = ("first", "reset", "second", "recovery")
 BOOTS = {"reset": 2}
 # The CTF image parses in PSRAM, so it waits longer.
 LIMITS = {"boot": "20s", "pair-boot": "20s"}
+# From the name card in pair-boot. The worker needs 2 s more at a PSRAM delay of
+# 20, the one that CI uses, and 5 s at 40.
+WORKER_LOADS = "6s"
 SETTLE = "300ms"  # after the first pixels of a new screen arrive
 DONE = "smoke-done"
 # Exit codes of rp2350sim.
@@ -269,8 +272,10 @@ def build_script(run, screens, keep, fault=None):
         # Both apps are compiled here, one on each core.
         s.console("worker CTF Controls spawned")
         s.console("foreground Model Citizens launched")
+        # The network service has started. Wait for this line before the card:
+        # it can come first, and a wait sees only what is printed after it.
+        s.console("Wi-Fi stays off")
         s.screen("name")
-        s.console("Wi-Fi stays off")  # the network service has started
         asked = ("print('worker phase', z.phase(1), 'instance', z.occupant(1), 'starts', z.stats()['launches'][1],"
                  " 'stops', z.stats()['stops'][1])",
                  "print('worker has zeniba_net', 'zeniba_net' in (z.modules(1) or ()))", "print('still here')")
@@ -282,6 +287,13 @@ def build_script(run, screens, keep, fault=None):
             return s
         # No console line says that a worker has loaded. The Processes page
         # does: "starting" becomes "running", and the page follows by itself.
+        # Not before the worker has loaded. HOME makes the shell read the
+        # packages on core 0 without the lock that the loader's reads on core 1
+        # take, and then the worker can fail to start. This wait steps around
+        # that fault, it does not test it: README.md, "HOME while a worker
+        # loads". It is a fixed time, since nothing shows the end of the loading
+        # until Processes is open.
+        s.add("wait", WORKER_LOADS)
         s.button("home")  # holds Citizen, so Ctrl-C cannot land in it
         s.screen("pair-launcher")
         s.button("down")
@@ -290,9 +302,10 @@ def build_script(run, screens, keep, fault=None):
         s.screen("pair-launcher-processes")
         s.button("a")
         s.screen("pair-processes", unlike="pair-processes-starting")
-        # The shell polls the network service every few milliseconds, and three
-        # polls with the worker running hand the object over. It has made many
-        # more when it has drawn its answer to another press.
+        # The shell polls the network service every few milliseconds. The first
+        # poll with the worker running opens the hand-over, and the worker's
+        # dispatcher on core 1 then installs the object. Both are long done when
+        # the shell has drawn its answer to another press.
         s.button("down")
         s.screen("pair-processes-worker")
         s.repl("import _zeniba as z", *asked)
@@ -343,7 +356,7 @@ _PAGES = ("procman", "prefs", "files", "power", "display", "wifi_page", "power_p
 EXTENSIONS = {"v1-candidate": _PAGES + ("netapi",), "netnative": _PAGES, "ctf": _PAGES + ("ctfstore", "mailbox")}
 
 
-def expected(image, run):
+def expected(image, run, fault=None):
     """What the firmware must have printed in this run."""
     attached = ["extension zeniba_%s attached" % n for n in EXTENSIONS[image]]
     if run == "save":
@@ -355,7 +368,7 @@ def expected(image, run):
     if run == "pair-boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched",
-                           "procman: Home gen=", "still here"]
+                           "still here"] + ([] if fault == "no-handover" else ["procman: Home gen="])
     if run == "boot":
         return attached + ["boot selection foreground='citizen' worker='ctf' (saved)",
                            "worker CTF Controls spawned", "foreground Model Citizens launched", "still here"]
@@ -527,7 +540,7 @@ def emulate(a, run, flash, screens, keep):
                                        busy=run in SAVES)
     exit_ok = not any(f.startswith("the emulator exited") for f in failures)
     if exit_ok:
-        failures += ["the console lacks %r" % t for t in expected(a.name, run) if t not in log]
+        failures += ["the console lacks %r" % t for t in expected(a.name, run, a.fault) if t not in log]
         if run == "pair-boot":
             failures += worker_running(log)
     listed = {"zeniba_%s" % n for n in EXTENSIONS[a.name]}

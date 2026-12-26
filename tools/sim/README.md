@@ -240,14 +240,17 @@ raising app.
 The native image prints no line when a worker has loaded or has its network
 object, so the run reads both elsewhere:
 
-1. After the name card it presses HOME, which holds Citizen, and opens
-   **Processes**. That page must change from `starting` to `running` for the
+1. After the name card it waits a fixed time, in which the worker loads. Then it
+   presses HOME, which holds Citizen, and opens **Processes**. That page must change from `starting` to `running` for the
    worker. The shell draws it again when the supervisor reports the start.
    The page also counts the events that wait for the held Citizen. That number
    depends on the moment, so each one from 0 to 8 has its own expected picture.
-2. The shell polls the network service in its loop. Three polls with the worker
-   running hand `zeniba_net` to the worker. The run presses DOWN and waits for
-   the new picture, by which time the shell has polled many more times.
+   The fixed time steps around a [fault](#home-while-a-worker-loads).
+2. The shell polls the network service in its loop. The first poll with the
+   worker running opens the hand-over, and the worker's dispatcher on core 1 then
+   puts `zeniba_net` into its modules. Later polls only send the worker an event
+   about it. The run presses DOWN and waits for the new picture, by which time
+   all of that is long done.
 3. Then it stops the shell with Ctrl-C and asks at the prompt. The worker must
    be the instance that the shell spawned, in phase 2 (running), started once
    and never stopped, and `zeniba_net` must be in its modules.
@@ -274,7 +277,44 @@ nix run .#sim-smoke -- netnative --uf2 "$(realpath arena)/zenibaos-netnative.uf2
 
 It has the name of the real image, so do not flash it. Until task E19a the V1
 candidate did these two runs, and its image without the fix (UF2 SHA-256
-`e14e78a3…`) failed them. The two runs take about 85 s on an i7-12700H.
+`e14e78a3…`) failed them. The two runs take about 110 s on an i7-12700H.
+
+### HOME while a worker loads
+
+The two-app run found a fault in the firmware on 26 December 2026. It is open,
+and the check steps around it with the wait before HOME.
+
+HOME opens the launcher, and the shell then reads the packages on core 0. A
+worker that is still loading reads its modules from the same FAT volume on core 1.
+The loader's reads take a lock, the shell's do not
+([Boot freeze](../../docs/ctf-stability-performance.md#boot-freeze) names this
+gap). That fits what follows, but the reads were not traced. The worker then
+fails with a random error:
+
+| Image | PSRAM delay | HOME after `worker CTF Controls spawned` | Console |
+| --- | --- | --- | --- |
+| CTF | 20 | 6.30 s | `failed to start: OSError at line 13` |
+| CTF | 20 | 4.725 s | `failed to start: an exception at line 336` |
+| CTF | 40 | 5.0 to 6.6 s | `failed to start: an exception at line 46` |
+| CTF | 40 | 9.8 s | The worker starts, then `raised: AttributeError at line 489` |
+
+Most other moments pass: 3 of 59 runs failed at a delay of 20, two of them
+at the same moment, none of 26 at 22, and 6 of 22 at 40. No run without HOME or with HOME after the
+worker ran failed. The native image passed 38 runs at 20 and 22; a reviewer saw
+it fail at 22 and 40. The public volume was unchanged after every run, and Citizen
+never failed. **B** on CTF Controls in the launcher starts the worker again, and so does a
+reset. All of this is from the emulator, whose timing is not a badge's.
+
+To see it, save `citizen` and `ctf` in the boot slots of `tufty2350-ctf` with the
+drive of `ctf-drive`. Start `rp2350sim` as `smoke.py` does, with the PSRAM delay
+in the board file and this scenario:
+
+```yaml
+- { wait_console: { text: "worker CTF Controls spawned", timeout: 60s } }
+- { wait: 6300ms }
+- { button: { id: home, hold: 200ms } }
+- { wait: 5s }
+```
 
 ### The CTF image
 
@@ -331,9 +371,10 @@ port, and `preview/replay.c` turns the draw calls into pictures, so a change to
 a screen changes both sides. The V1 candidate's screens come from its own shell
 sources. For the native image the same sources get the patches of its build
 (`patchNativeShell` in `smoke.nix` reads them from there) and a stand-in for its
-network service (`native_netsvc.py`). If the native image's build gets another
-line that names those modules and is not such a patch, the evaluation stops and
-shows the line. `smoke_pair_screens.py` draws the shell's pages of the two-app
+network service (`native_netsvc.py`). `smoke.nix` also has a digest of
+everything that the native image adds to V1's build. When that changes, the
+evaluation stops until somebody has looked whether the drawn shell needs the
+same change, and has set the new digest. `smoke_pair_screens.py` draws the shell's pages of the two-app
 run. Pictures are
 compared in RGB565 with no tolerance. The four screens have no changing parts:
 the emulated clock is unset.
