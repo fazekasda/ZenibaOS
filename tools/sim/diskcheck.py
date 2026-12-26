@@ -61,7 +61,7 @@ def wrong(got):
 
 def copy_app(disk):
     mount(disk)
-    guest.succeed(COPY, timeout=seconds(300))
+    guest.succeed(COPY, timeout=seconds(600))  # 68 s on a busy runner of CI
     if FAULT == "copy-byte":  # one byte of a copied file changes on the way
         guest.succeed("printf x | dd of=%s/assets/disktest.bin conv=notrunc bs=1 seek=70000 && sync" % DISK)
     unmount()
@@ -292,9 +292,9 @@ def disk_tests():
     with subtest("cable pulled during a copy, then RESET"):
         disk = enter_disk_mode(serial_port())
         pull_during_copy(disk)
-        ready = seen(READY)
+        before = counts()
         press("reset")
-        wait_console(READY, ready + 1)
+        restarted(before, attached=False)
         found, picture = boot_screen()
         say("RESET without the cable: the badge shows its %s screen" % found)
         end = time.monotonic() + 300
@@ -324,8 +324,11 @@ def disk_tests():
         # also holds what the boot after the cut, and all since, wrote.
         paint(tty)
         before = counts()
-        press("reset")
-        if FAULT == "reset-to-disk":  # a double tap, which does not end in the shell
+        if FAULT == "reset-to-disk":  # one reset, which does not end in the shell
+            request_disk_mode(tty)
+        else:
+            press("reset")
+        if FAULT == "double-reset":
             press("reset")
         restarted(before)
         assert private_volume(flash_layout) == private, "the private volume changed"

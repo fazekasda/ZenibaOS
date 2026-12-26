@@ -225,7 +225,7 @@ image and has the full set of checks; the V1 candidate has only these four runs.
 | Run | Steps | What it shows |
 | --- | --- | --- |
 | first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
-| reset | `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
+| reset | The screen is painted red, then `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
 
@@ -397,8 +397,8 @@ files it sees only `/nix/store`, read-only, and the kept folder. `/tmp` is
 private. If your system does not allow unprivileged user namespaces, the
 command stops with a message and does not run the emulator. The kept files
 contain the firmware: do not publish them. `--fault wrong-reference`,
-`--fault no-public` and `--fault fresh-second-boot` break one thing on purpose,
-to see the check fail.
+`--fault no-public`, `--fault fresh-second-boot` and `--fault no-reset` break
+one thing on purpose, to see the check fail.
 
 What it does not cover:
 
@@ -852,7 +852,8 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-forma
 | `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes | `differ on the drive: ['assets/disktest.bin']` |
 | | `reset-after-pull` | The badge restarts after the cable pull | `the badge restarted: N resets before the pull` |
 | | `private-file` | A file is written to the private volume | `the private volume changed` |
-| | `reset-to-disk` | A double tap of RESET, so that the last reset of the disk mode test does not end in the shell | `no launcher and no recovery screen after RESET` |
+| | `reset-to-disk` | The last reset of the disk mode test goes into disk mode, not to the shell | `no launcher and no recovery screen after RESET` |
+| | `double-reset` | A double tap of RESET, where the test asks for one reset | `N resets of the badge, the test asked for` |
 | | `no-reset-line` | The check looks for a reset line that never comes | `no 'msg=no-such-reset ' (number 1)` |
 | | `not-red` | The screen is painted blue before a reset | `the screen did not turn red` |
 | | `no-format` | The drive is not formatted | `the file system was not made again` |
@@ -861,12 +862,13 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-forma
 | | `clock-lower-case` | `Clock` in place of `CLOCK` | `the screen did not show the names-3` |
 | | `wifi-valid` | A good `wifi.json` in place of the first broken one | `the screen did not show the names-10` |
 | | `wifi-byte` | A byte is added to `wifi.json` | `Linux finds other files` |
+| | `no-reader` | No program reads the serial port at a soft restart | `no program reads the serial port` |
 
 \* On an image without the fix of the [soft reset
 fault](#soft-reset-before-the-network-has-started) these four end with `a core
 halted`, as the check itself does, and show nothing about the planted fault.
 
-The last six leave out the disk mode test, to save time. No other run leaves
+The last seven leave out the disk mode test, to save time. No other run leaves
 anything out.
 
 ## USB host socket
@@ -1003,7 +1005,7 @@ Limits:
 above, on the native image: the serial port, the drive without a medium, disk
 mode, eject, and detach and attach again. The first soft reset after the eject
 must not restart the badge ([why](../../docs/evidence/station-rc1-h01-report.md#spent-watchdog-fault)). It needs KVM. Its output is a text report. The check
-ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
+ends with a failure after 40 minutes, so that a hung guest cannot hold it. Then
 there is no report, and the log has the steps so far and the stacks of the
 stuck processes.
 

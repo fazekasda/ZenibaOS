@@ -30,7 +30,12 @@ def boot_lines(tty, last):
     line with `last`. A boot after a reset prints the same, but nothing has the
     port open then and the lines are lost."""
     guest.succeed("stty -F %s raw -echo && : > /tmp/boot.log" % tty, timeout=seconds(300))
-    reader = guest.succeed("cat %s > /tmp/boot.log 2>/dev/null < /dev/null & echo $!" % tty).strip()
+    reader = guest.succeed("cat %s > /tmp/boot.log 2>/dev/null < /dev/null & echo $!"
+                           % ("/dev/null" if FAULT == "no-reader" else tty)).strip()
+    # Until it has the port open, the badge's answer is lost.
+    status, _ = guest.execute(
+        "timeout 60 sh -c 'until find /proc/%s/fd -lname \"/dev/ttyACM*\" | grep -q .; do sleep 0.1; done'" % reader)
+    assert status == 0, "no program reads the serial port"
     try:
         # Ctrl-C leaves whatever runs, Ctrl-D is the soft reset of the prompt.
         guest.succeed("printf '\\r\\x03\\x03' > " + tty, timeout=seconds(300))

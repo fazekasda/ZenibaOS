@@ -155,20 +155,33 @@ def seen(pattern):
     return len(re.findall(pattern, console()))
 
 
+def only_known_resets():
+    """Fails if the badge was reset more often than the test asked for. An
+    extra one can come after restarted() has looked, so each later restart and
+    the end of the test look again."""
+    now = seen(RESETS)
+    assert now == known_resets, "%d resets of the badge, the test asked for %d" % (now, known_resets)
+
+
 def counts():
     """What restarted() starts from. Take it before the restart."""
-    return seen(RESETS), seen(GONE), seen(READY)
+    only_known_resets()
+    return seen(GONE), seen(READY)
 
 
-def restarted(before):
-    """Waits until the badge that the guest had attached has been reset and is
-    offered again. Python may still boot then: a program that goes on over the
-    serial port waits for a screen of the new boot first."""
-    resets, gone, ready = before
-    wait_console(RESETS, resets + 1)
-    wait_console(GONE, gone + 1)
-    unplugged()
+def restarted(before, attached=True):
+    """Waits until the badge has been reset, once, and is offered again. attached
+    says that the guest had the badge. Python may still boot then: a program
+    that goes on over the serial port waits for a screen of the new boot first."""
+    global known_resets
+    gone, ready = before
+    known_resets += 1
+    wait_console(RESETS, known_resets)
+    if attached:  # without a client the server does not say "gone"
+        wait_console(GONE, gone + 1)
+        unplugged()
     wait_console(READY, ready + 1)
+    only_known_resets()
 
 
 def paint(tty):
@@ -183,16 +196,20 @@ def paint(tty):
         time.sleep(0.5)
 
 
-def enter_disk_mode(tty):
-    """Asks for disk mode over the serial port and attaches again. Returns the
-    drive."""
-    before = counts()
-    # The badge resets while mpremote still waits for the answer, so its exit
-    # code says nothing. The unplug below shows that the request worked.
+def request_disk_mode(tty):
+    """The badge resets while mpremote still waits for the answer, so its exit
+    code says nothing. The reset, which restarted() waits for, does."""
     guest.execute(
         "timeout 240 mpremote connect %s exec --no-follow 'import zeniba_disk; zeniba_disk.request()'" % tty,
         timeout=seconds(300),
     )
+
+
+def enter_disk_mode(tty):
+    """Asks for disk mode over the serial port and attaches again. Returns the
+    drive."""
+    before = counts()
+    request_disk_mode(tty)
     restarted(before)
     attach()
     return disk_drive()
@@ -281,7 +298,8 @@ try:
     with subtest("the emulated badge boots and is offered"):
         wait_console(r"USB over IP: 127\.0\.0\.1:(\d+), bus id 1-1", limit=600)
         port = re.findall(r"USB over IP: 127\.0\.0\.1:(\d+),", console())[0]
-        wait_console(READY)
+        wait_console(READY, limit=600)  # 131 s on a busy runner of CI
+        known_resets = seen(RESETS)
         say("the badge is ready and offered")
         wait_screen("launcher")
         say("the screen shows the launcher")
@@ -326,14 +344,13 @@ try:
     with subtest("eject goes back to the launcher"):
         eject(disk)
         wait_screen("launcher")
-        resets = seen(RESETS)
         say("eject restarted the badge into the launcher")
         attach()
         tty = serial_port()
         # The first soft reset after an eject once restarted a badge ("Spent
         # watchdog fault" in docs/evidence/station-rc1-h01-report.md).
         assert python(tty, "print(6 * 7)").strip() == "42"
-        assert seen(RESETS) == resets, "the first soft reset after the eject restarted the badge"
+        assert seen(RESETS) == known_resets, "the first soft reset after the eject restarted the badge"
         assert sectors(drive()) == 0
         say("attached again; the serial port answers and the drive has no medium")
 
@@ -361,6 +378,7 @@ try:
     host_tests()
 
     with subtest("stop"):
+        only_known_resets()
         badge.send_signal(signal.SIGINT)
         assert badge.wait(300) == 0, "badgesim ended with code %d" % badge.returncode
         assert "sim: state saved in" in console()
