@@ -1266,6 +1266,14 @@ static MP_DEFINE_CONST_FUN_OBJ_1(sv_poll_obj, sv_poll);
 static mp_obj_t sv_shutdown(mp_obj_t self) {
     (void)self;
     require_system();
+    // A worker on core 1 may be inside a call into the service. It leaves its
+    // slot only when core 0 has taken its answer to the Stop, which core 1 sends
+    // after its last callback, and only core 0 fills the slot again. After a
+    // soft reset the slot keeps its old occupant until the next init(). The
+    // worker loop is gone then, and without it no callback runs on core 1.
+    if (zeniba_sv_occupant(ZENIBA_SLOT_WORKER) != 0 && zr_worker_ready()) {
+        mp_raise_OSError(MP_EBUSY);
+    }
     znc_arm(ZNC_CALLER_SHUTDOWN);
     nlr_buf_t nlr;
     if (nlr_push(&nlr) != 0) {

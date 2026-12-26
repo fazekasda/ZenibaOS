@@ -20,6 +20,7 @@ import _zpvtest as zp
 FIXTURES = sys.argv[1]
 ROOT = "/system"
 SSID = "lab-net"
+EBUSY = 16
 KEY = "synthetic-key-1"
 WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
 
@@ -280,6 +281,25 @@ restored.cancel()
 n.advance(35000)
 svc.poll()
 running = ws.Scanner()
+check(running.start() is True and running.poll() == "scanning", "a scan runs beside a worker")
+
+# shutdown() refuses while the worker slot is occupied, and changes nothing.
+n.instance(1, 31)
+n.instance(-1, 0)
+try:
+    svc.shutdown()
+    refused = None
+except OSError as e:
+    refused = e.errno
+check(refused == EBUSY, "Service.shutdown raises EBUSY while the worker slot is occupied")
+check(n.running() is True and n.stats()[2] == 0 and svc.link == LINK_UP and not n.wdt()[0],
+      "the refused shutdown leaves the service, the link and the watchdog alone")
+n.scan_done("net-b")
+svc.poll()
+check(running.poll() == "done" and [r.ssid for r in running.results()] == [b"net-b"],
+      "the scan completes after the refused shutdown")
+n.instance(1, 0)
+n.instance(-1, 0)
 check(running.start() is True and running.poll() == "scanning", "a scan runs when the service stops")
 
 # Clean shutdown through the production service.
@@ -349,10 +369,26 @@ svc.poll()
 check(awake.poll() == "done" and [r.ssid for r in awake.results()] == [b"net-a"],
       "the retry completes with its network")
 awake.cancel()
+
+# A soft reset with a worker running: core 1 is retired without a Stop, so the
+# slot keeps its old occupant until the runtime's next init().
+n.instance(1, 32)
+n.instance(-1, 0)
+n.worker_ready(False)
 n.vm_end()
 radio = n.scan_radio()
 refused_while_stopped("after a soft reset")
 n.vm_start()
+svc = zn.start(object())
+check(n.running() is True, "the service starts after the soft reset")
+try:
+    svc.shutdown()
+except OSError:
+    pass
+check(n.running() is False, "a slot left over from before a soft reset does not refuse shutdown")
+n.instance(1, 0)
+n.instance(-1, 0)
+n.worker_ready(True)
 
 zn.detach_volume()
 check(zp.attached() is False, "detach_volume released the profile volume")

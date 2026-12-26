@@ -883,11 +883,12 @@ CMAKE
     # stays the image that was tested for 40C3. Here a saved app that scans in
     # start() stops the badge at boot. After Sleep it can stop the badge as well,
     # or leave every later scan busy (docs/network-native-reference.md). After
-    # 40C3, delete this block and the patch, and record the new digest of the CTF
+    # 40C3, delete this block, the patch and its use in the run.sh of the
+    # ctf_radio and http_transport tests, and record the new digest of the CTF
     # image.
     patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$out" < ${./patches/scan-before-service.patch}
     ! grep -q 'ready()' "$out/net/scan_service.c"
-    ! grep -q 'zn_scansvc_open' "$out/runtime/zeniba_net_service.c"
+    ! grep -q 'zn_scansvc_open\|ZENIBA_SLOT_WORKER' "$out/runtime/zeniba_net_service.c"
     cp ${./ctf/znet_http_lwip.c} "$out/runtime/znet_http_lwip.c"
     cp ${./ctf/znet_http_lwip.h} "$out/runtime/znet_http_lwip.h"
     for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
@@ -3573,7 +3574,7 @@ PYDUP
       grep -qE '^ok   lwIP library built \([0-9]+ files\)$' test-log
       grep -qx 'ok   Mbed TLS library built' test-log
       grep -qx 'ok   unix port built' test-log
-      grep -qx 'service host workflow: ok (91 checks)' test-log
+      grep -qx 'service host workflow: ok (97 checks)' test-log
       grep -qx 'ok   test run (status 0)' test-log
       grep -qx 'ZenibaOS: network shutdown (shutdown) hung at step leave; the watchdog rebooted' test-log
       test "$(grep -c 'hung at step' test-log)" -eq 1
@@ -3620,13 +3621,22 @@ PYDUP
       grep -qx 'FAIL the port lock is free after an interrupt in the power-up wait' mutant-oldhook.log
       ! grep -qE 'AddressSanitizer|runtime error:' mutant-oldhook.log
 
-      # Mutants 3 and 4: a stop leaves the scan service open, and a start opens
-      # it before it has begun.
-      for mutant in scanopen scanearly; do
+      # Mutants 3 to 5: a stop leaves the scan service open, a start opens it
+      # before it has begun, and shutdown() does not look at the worker slot.
+      # Mutant 6: shutdown() takes a slot from before a soft reset for a worker.
+      for mutant in scanopen scanearly scanworker scanstale; do
         cp "$work/zeniba_net_service.c.orig" "$service"
         if [ "$mutant" = scanopen ]; then
           substituteInPlace "$service" --replace-fail '    zn_scansvc_close();' '    (void)0;'
           expect='FAIL Scanner refuses as busy after a stop'
+        elif [ "$mutant" = scanworker ]; then
+          substituteInPlace "$service" \
+            --replace-fail '    if (zeniba_sv_occupant(ZENIBA_SLOT_WORKER) != 0 && zr_worker_ready()) {' '    if (false) {'
+          expect='FAIL Service.shutdown raises EBUSY while the worker slot is occupied'
+        elif [ "$mutant" = scanstale ]; then
+          substituteInPlace "$service" \
+            --replace-fail '(ZENIBA_SLOT_WORKER) != 0 && zr_worker_ready()) {' '(ZENIBA_SLOT_WORKER) != 0) {'
+          expect='FAIL a slot left over from before a soft reset does not refuse shutdown'
         else
           substituteInPlace "$service" \
             --replace-fail '    if (!start_service()) {' '    zn_scansvc_open();
@@ -3643,7 +3653,7 @@ PYDUP
         test "$(grep -m1 '^FAIL ' mutant-$mutant.log)" = "$expect"
       done
 
-      echo 'ok   mutants nocover, oldhook, scanopen and scanearly caught'
+      echo 'ok   mutants nocover, oldhook, scanopen, scanearly, scanworker and scanstale caught'
       mkdir "$out"
       cp test-log mutant-*.log "$out/"
     '';
@@ -3785,6 +3795,7 @@ PYDUP
         ./patches/ctf12-network-cyw43.patch
         ./patches/n50-ap-dhcp-server.patch
         ./patches/lwip-dns-flush.patch
+        ./patches/scan-before-service.patch
         ./test/native/ctf_radio
         ./test/native/http_transport
         ./test/native/service_host
@@ -3835,6 +3846,7 @@ PYDUP
         ./ctf
         ./patches/ctf11-service-http.patch
         ./patches/lwip-dns-flush.patch
+        ./patches/scan-before-service.patch
         ./test/native/http_transport
         ./test/native/service_host
         ./test/native/service_workflow/usermod

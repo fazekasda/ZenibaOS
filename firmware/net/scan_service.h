@@ -116,16 +116,10 @@ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t 
 // while closed: the stop closes first and then ends the running scan with it.
 // Before the first init it does nothing.
 //
-// Closing does not wait for a call that is already inside on core 1. The stops
-// of the system cannot meet one: a soft reset retires core 1 first
-// (zeniba_soft_reset_begin()), and Sleep and USB disk mode stop the network only
-// when both app slots are empty (stop_guests() of the shell). On wake the saved
-// worker starts before the network does; it finds the service closed.
-//
-// Known limit: Service.shutdown() does not check the slots itself. A developer
-// who calls it on the console while a worker asks for a scan can meet one. A scan
-// can then be left that nobody polls, and scans stay busy until the next stop of
-// the service. Stop the worker first.
+// Closing does not wait for a call that is already inside on core 1. No stop
+// can meet one: a soft reset retires core 1 first (zeniba_soft_reset_begin()),
+// and Service.shutdown() refuses while a worker holds its slot. On wake the
+// saved worker starts before the network does; it finds the service closed.
 void zn_scansvc_open(void);
 void zn_scansvc_close(void);
 // 0 and *reader, or a refusal reason: BUSY, JOINING, AP, FULL or

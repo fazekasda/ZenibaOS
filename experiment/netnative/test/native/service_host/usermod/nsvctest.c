@@ -267,8 +267,11 @@ void zl_port_files_unlock(void) {
 }
 #endif
 
+// `_nsvctest.worker_ready`: false once a soft reset has retired core 1.
+static bool host_worker_ready = true;
+
 bool zr_worker_ready(void) {
-    return true;
+    return host_worker_ready;
 }
 
 #ifdef ZSVC_WORKFLOW
@@ -2209,6 +2212,12 @@ static mp_obj_t t_instance(mp_obj_t slot_in, mp_obj_t generation_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(t_instance_obj, t_instance);
 
+static mp_obj_t t_worker_ready(mp_obj_t ready) {
+    host_worker_ready = mp_obj_is_true(ready);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(t_worker_ready_obj, t_worker_ready);
+
 // The signal the fake radio reports from now on.
 static mp_obj_t t_set_rssi(mp_obj_t rssi) {
     drv.rssi = (int32_t)mp_obj_get_int(rssi);
@@ -2227,6 +2236,7 @@ static const mp_rom_map_elem_t t_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__nsvctest)},
 #if !defined(ZSVC_WORKFLOW) && !defined(ZNSVC_CHIP)
     {MP_ROM_QSTR(MP_QSTR_instance), MP_ROM_PTR(&t_instance_obj)},
+    {MP_ROM_QSTR(MP_QSTR_worker_ready), MP_ROM_PTR(&t_worker_ready_obj)},
     {MP_ROM_QSTR(MP_QSTR_facade), MP_ROM_PTR(&t_facade_obj)},
     {MP_ROM_QSTR(MP_QSTR_set_rssi), MP_ROM_PTR(&t_set_rssi_obj)},
 #endif

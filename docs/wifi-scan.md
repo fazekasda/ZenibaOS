@@ -132,7 +132,7 @@ It is the same `busy` as during a [drain](#draining), so the same answer fits: t
 
 The native images have this since 26 December 2026. The CTF image does not: there a scan in `start()` of a saved app can [halt a core or leave every later scan busy](network-native-reference.md#a-scan-while-the-service-does-not-run).
 
-Known limit: `Service.shutdown()` on the console does not check that the app slots are empty. If a worker asks for a scan at that moment, a scan can be left that nobody polls, and scans stay `busy` until the next stop of the service. Stop the worker first. Sleep, USB disk mode and a soft reset stop the apps themselves.
+`Service.shutdown()` [refuses](network-native-reference.md#shutdown-watchdog-cover) while a worker runs, so the network cannot stop in the middle of a worker's scan request.
 
 ### A start that takes long
 
