@@ -21,7 +21,24 @@ The emulator does not model the timing of the PSRAM exactly, so the delay is a g
 
 Task CTF30 removed the shared block from the native images, and HF16 moved that change into V1, on which they are built. Loading an app now takes its parse trees from the Python heap in PSRAM, which is slower. Nobody has measured by how much.
 
-The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1. This has not caused a fault that we know of, and no test covers it.
+The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1.
+
+This has caused a fault in the emulator, on the CTF image (UF2 `42460fca…`) with Citizen and the CTF worker in the boot slots. HOME was pressed while the worker loaded:
+
+| Run | Worker failed |
+| --- | --- |
+| HOME during the load, PSRAM delay 20 | 3 of 59 |
+| HOME during the load, PSRAM delay 22 | 0 of 26 |
+| HOME during the load, PSRAM delay 40 | 6 of 22, five of them probably the same case |
+| No HOME, or HOME once the worker runs | 0 of 6 |
+
+- The errors were an `OSError` at line 13 and an exception at line 336 or 46. Once an `AttributeError` came after the worker had reported itself as loaded, so a load can end with wrong contents.
+- Citizen never failed. The public volume was byte for byte the same after every run.
+- B on CTF Controls started the worker again after each kind of failure, one run each.
+- The missing lock fits as the cause, but the fault was not traced to it.
+- A deletion or a Wi-Fi save during the load was not tested. No badge was tried, and no automatic check covers any of this.
+
+The CTF image stays as it is for the event, so the wearer has to [wait after a RESET](ctf-event-hour.md#after-every-reset). The fix is planned for the native image.
 
 ## Hotspot start
 

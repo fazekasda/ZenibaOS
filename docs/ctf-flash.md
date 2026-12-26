@@ -271,7 +271,9 @@ Nothing limits repeated restarts. An app that starts at each boot and overflows
 restarts the badge again and again. Hold C while the badge starts. The recovery screen
 opens before the saved apps, their extensions and the Wi-Fi join. A double tap of RESET
 starts USB disk mode, also before them ([Recovery](author-guide.md#recovery)). Then
-remove the app or take it out of Boot apps. This is from the source: the frozen
+remove the app's folder over USB. Boot apps cannot be changed after a start with C
+held, because the launcher then has no Settings. With the app gone the badge starts
+again, and Settings, Boot apps is back. This is from the source: the frozen
 `boot.py` and `main.py` run, not those on a volume, and the shell reads button C before
 it starts an app. It was not tried on a badge with a real overflow. A path of the
 firmware that overflows before the shell reads the button would need new firmware:

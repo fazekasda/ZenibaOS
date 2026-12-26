@@ -15,6 +15,8 @@ For the hour before the event, use [the short checklist](ctf-event-hour.md).
 
 A restart, also by ejecting the USB drive, starts whatever is in **Settings**, **Boot apps**. A worker there starts by itself. The game's worker starts with the radio off, but [step 8](#8-radio-bench-run-permitted-place-only) puts a bench worker in the same folder that goes on the air as soon as it starts. So both slots are `none` at every step except during the boot test of step 6. The screen writes this as `FG: none` and `WK: none (slot free)`.
 
+**With the CTF worker in a boot slot, do not press HOME after a restart until the worker is ready.** Do not delete files or save Wi-Fi settings before that either. In Citizen press B, DOWN until **Capture the flag** shows, then B. `NO GAME YET` or `SETTINGS` means ready. At `NO CTF RUNS` wait and press B to ask again. If HOME was pressed too early, press RESET and wait, even if all looks fine. If the launcher shows `Worker: CTF Controls failed to start` or `raised`, select **CTF Controls** and press B. The fault behind this was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)).
+
 ## Equipment
 
 | Need | For |
@@ -103,11 +105,11 @@ Gate: worker load time and Controls on a badge ([CTF07, CTF08](ctf-interfaces.md
 
 This is the boot that froze on 23 December 2026. The [cause and fix](threaded-vm.md#the-parsers-arena) are in the image. The fix is not confirmed on a badge.
 
-Do: **Settings**, **Boot apps**: `FG: citizen`, `WK: ctf`, save. Press RESET. Repeat at least ten times, and once after the battery and cable were both off.
+Do: **Settings**, **Boot apps**: `FG: citizen`, `WK: ctf`, save. Press RESET. Wait for `NO GAME YET` under **Capture the flag** in Citizen before you press HOME ([why](#boot-apps-and-restarts)). Repeat at least ten times, and once after the battery and cable were both off.
 
 See: Citizen's name card each time, buttons react, and CTF Controls opens (launcher, A) with the worker answering. No freeze and no panic line in the log.
 
-Write: the number of boots and every freeze or restart with its log lines. If the badge restarted by itself, read the [panic record](panic-recovery.md) before anything else restarts it. With the hotspot off, press Ctrl-C and type:
+Write: the number of boots, every `failed to start` in the launcher, and every freeze or restart with its log lines. If the badge restarted by itself, read the [panic record](panic-recovery.md) before anything else restarts it. With the hotspot off, press Ctrl-C and type:
 
 ```python
 import _zeniba
@@ -118,7 +120,7 @@ Ctrl-D restarts the shell afterwards, which starts the boot slots. A freeze that
 
 Gate: [CTF30](ctf-interfaces.md#tasks). If the badge freezes, stop.
 
-**Afterwards, in every case:** set both boot slots to `none` and save (hold C at start to reach recovery if needed). From here on a restart starts the launcher only.
+**Afterwards, in every case:** set both boot slots to `none` in **Settings**, **Boot apps** and save. This works as long as the badge starts normally. If it freezes at every start, C held at start opens recovery, but the slots cannot be changed from there. Take the apps off the drive first, as in [the event list](ctf-event-hour.md#when-it-freezes-at-every-start). From here on a restart starts the launcher only.
 
 ### 7. Play the badge rounds, radio off
 
