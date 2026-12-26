@@ -1,0 +1,434 @@
+//! The tasks of the compiler, and the passes over the scopes
+//! (`mp_compile_to_raw_code`).
+
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c, MIT.
+// Copyright (c) 2013-2020 Damien P. George
+// The close-over tasks follow `py/scope.c`:
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c, MIT.
+
+use super::block::{get, number, set};
+use super::emit::Pass;
+use super::error::{CompileError, Stop};
+use super::rules::declared_name;
+use super::scope::{self, IdKind, ScopeKind};
+use super::{State, TASK_VALUES};
+use crate::compile::Rule;
+use crate::compile::node::{self, Node};
+use crate::heap::{Heap, Kind};
+use crate::loader::MAX_NAME_LEN;
+use crate::{Class, Fault, Value, dict, string};
+
+macro_rules! tasks {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// What a task does. Its value and numbers are given as `(value; b, c)`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Task {
+            $($(#[$doc])* $name,)*
+        }
+
+        const TASKS: &[Task] = &[$(Task::$name,)*];
+    };
+}
+
+tasks! {
+    /// `(; scope, pass)`: starts a pass and appends the body of the scope.
+    Begin,
+    /// `(; scope, pass)`: ends the pass and appends what comes next.
+    End,
+    /// `(; scope, at)`: looks at the names of a scope from `at` on, after its
+    /// scope pass, for those that an outer function has.
+    Analyse,
+    /// `(name; walk, scope)`: looks for the name of a scope in `walk` and out.
+    CloseSearch,
+    /// `(name; walk)`: makes the name free in `walk` and out, up to the scope
+    /// that has it.
+    CloseParents,
+    /// `(statement; scope, at)`: the name at `at` of a `nonlocal` statement
+    /// must have been found.
+    NonlocalCheck,
+    /// `(; scope)`: the numbers of the locals.
+    Compute,
+    /// `(;)`: the block of the labels, then the other passes.
+    Labels,
+
+    /// `(node)`: `compile_node`.
+    Node,
+    /// `(node; 0, rest)`: the children from `rest` on, one after the other.
+    Children,
+    /// `(node; jump_if, label)`: `c_if_cond`.
+    Cond,
+    /// `(node; at, jump_if + 2 * (skip_last + 2 * label))`: `c_if_cond` of each
+    /// child from `at` on.
+    CondEach,
+    /// `(if_stmt; at, end)`: the `elif` blocks from `at` on and the `else`.
+    Elif,
+    /// `(node)`: `c_assign` with a store.
+    Assign,
+    /// `(statement; at)`: the names of a `global` statement.
+    Global,
+    /// `(statement; at)`: the names of a `nonlocal` statement.
+    Nonlocal,
+    /// `(; label)`
+    PopJumpIfTrue,
+    /// `(; label)`
+    PopJumpIfFalse,
+    /// `(; label)`
+    Jump,
+    /// `(; label)`: `label_assign`.
+    Place,
+    PopTop,
+    LoadNone,
+    Return,
+
+    /// `(;)`: the head of the image.
+    WriteHead,
+    /// `(; at)`: the names from `at` on.
+    WriteNames,
+    /// `(; at)`: the constants from `at` on, then the functions.
+    WriteConstants,
+    /// `(value; depth)`: one constant.
+    WriteConstant,
+    /// `(tuple; at, depth)`
+    WriteItems,
+    /// `(source; from)`: bytes of a block or of a static name.
+    WriteBytes,
+    /// `(; byte)`
+    WriteByte,
+    /// `(; value)`: an unsigned number.
+    WriteNumber,
+    /// `(;)`: the digits of a large integer, which is in the state.
+    WriteInteger,
+    /// `(; scope, depth)`
+    WriteFunction,
+    /// `(; scope, at * 64 + depth)`: the functions inside, from `at` on.
+    WriteChildren,
+    Finish,
+}
+
+/// The line of a value that is a node with one.
+fn node_line(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
+    if let Class::Ref(_) = value.class()
+        && heap.kind(value)? == Kind::Values
+        && let Node::Branch(branch) = node::node(heap, value)?
+    {
+        return Ok(Some(branch.line).filter(|&line| line > 0));
+    }
+    Ok(None)
+}
+
+impl Task {
+    pub fn from_number(number: usize) -> Result<Self, Fault> {
+        TASKS.get(number).copied().ok_or(Fault::Corrupt)
+    }
+}
+
+const PASSES: [Pass; 4] = [Pass::Scope, Pass::StackSize, Pass::CodeSize, Pass::Emit];
+
+impl State {
+    /// The scope and the line of an error of the task on top. The line is that
+    /// of the node of the task, else of the nearest statement around it, else
+    /// of the tree of the scope (`compile_error_set_line`).
+    pub(super) fn error_place(&self, heap: &Heap<'_>) -> Result<(usize, u32), Fault> {
+        let top = self.top.checked_sub(1).ok_or(Fault::Corrupt)?;
+        let array = get(heap, self.tasks, 0)?;
+        let task = Task::from_number(number(heap, array, top * TASK_VALUES)?)?;
+        // A pass starts, or the numbers of the locals are computed, while the
+        // scope index is still that of the scope before.
+        let index = if matches!(task, Task::Begin | Task::Compute) {
+            number(heap, array, top * TASK_VALUES + 2)?
+        } else {
+            self.scope_index
+        };
+        if let Some(line) = node_line(heap, get(heap, array, top * TASK_VALUES + 1)?)? {
+            return Ok((index, line));
+        }
+        // The statement lists below are those around the task, the inner ones
+        // first. Each has the place of the statement after its current one.
+        for at in (0..top).rev() {
+            let from = at * TASK_VALUES;
+            if number(heap, array, from)? != Task::Children as usize {
+                continue;
+            }
+            let Some(item) = number(heap, array, from + 3)?.checked_sub(1) else {
+                continue;
+            };
+            let list = get(heap, array, from + 1)?;
+            if let Some(line) = node_line(heap, node::child(heap, list, item)?)? {
+                return Ok((index, line));
+            }
+        }
+        let tree = get(heap, self.scope(heap, index)?, scope::NODE)?;
+        Ok((index, node_line(heap, tree)?.unwrap_or(1)))
+    }
+
+    pub(super) fn run(
+        &mut self,
+        heap: &mut Heap<'_>,
+        task: Task,
+        value: Value,
+        b: usize,
+        c: usize,
+    ) -> Result<(), Stop> {
+        match task {
+            Task::Begin => self.begin(heap, b, c)?,
+            Task::End => self.end(heap, b, c)?,
+            Task::Analyse => self.analyse(heap, b, c)?,
+            Task::CloseSearch => self.close_search(heap, value, b, c)?,
+            Task::CloseParents => self.close_parents(heap, value, b)?,
+            Task::NonlocalCheck => {
+                let scope = self.scope(heap, b)?;
+                let (name, _) = declared_name(heap, value, c)?;
+                let id = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
+                if id.kind == IdKind::GlobalImplicit {
+                    return Err(CompileError::NoNonlocal.into());
+                }
+            }
+            Task::Compute => {
+                let scope = self.scope(heap, b)?;
+                let outer = match scope::parent(heap, scope)? {
+                    Some(parent) => Some(self.scope(heap, parent)?),
+                    None => None,
+                };
+                // The next task first: the numbers may be computed only once.
+                if b + 1 < self.scope_count {
+                    self.push(heap, Task::Compute, Value::NULL, b + 1, 0)?;
+                } else {
+                    self.push(heap, Task::Labels, Value::NULL, 0, 0)?;
+                }
+                if !scope::compute_things(heap, scope, outer)? {
+                    return Err(CompileError::TooManyLocals.into());
+                }
+                let mut names = scope::id_count(heap, scope)?;
+                if let Some(outer) = outer {
+                    names += scope::id_count(heap, outer)?;
+                }
+                self.cost += (names / 8) as u32;
+            }
+            Task::Labels => {
+                self.emit.labels = heap.alloc(Kind::Raw, self.max_labels.max(1))?;
+                self.push(heap, Task::Begin, Value::NULL, 0, Pass::StackSize as usize)?;
+            }
+            Task::Node => self.node(heap, value)?,
+            Task::Children => {
+                let branch = node::branch(heap, value)?;
+                if c < branch.len {
+                    let child = node::child(heap, value, c)?;
+                    self.push(heap, Task::Node, child, 0, 0)?;
+                    self.push(heap, Task::Children, value, 0, c + 1)?;
+                }
+            }
+            Task::Cond => self.cond(heap, value, b != 0, c)?,
+            Task::CondEach => self.cond_each(heap, value, b, c)?,
+            Task::Elif => self.elif(heap, value, b, c)?,
+            Task::Assign => self.assign(heap, value)?,
+            Task::Global => self.names(heap, value, b, true)?,
+            Task::Nonlocal => self.names(heap, value, b, false)?,
+            Task::PopJumpIfTrue => self.emit.pop_jump_if(heap, true, b)?,
+            Task::PopJumpIfFalse => self.emit.pop_jump_if(heap, false, b)?,
+            Task::Jump => self.emit.jump(heap, b)?,
+            Task::Place => self.emit.label_assign(heap, b)?,
+            Task::PopTop => self.emit.pop_top(heap)?,
+            Task::LoadNone => self.emit.load_none(heap)?,
+            Task::Return => self.emit.return_value(heap)?,
+            Task::WriteHead => self.write_head(heap)?,
+            Task::WriteNames => self.write_name(heap, b)?,
+            Task::WriteConstants => self.write_constants(heap, b)?,
+            Task::WriteConstant => self.write_constant(heap, value, b)?,
+            Task::WriteItems => self.write_items(heap, value, b, c)?,
+            Task::WriteBytes => self.write_bytes(heap, value, b)?,
+            Task::WriteByte => self.append(heap, &[b as u8])?,
+            Task::WriteNumber => self.append_number(heap, b)?,
+            Task::WriteInteger => self.write_integer(heap)?,
+            Task::WriteFunction => self.write_function(heap, b, c)?,
+            Task::WriteChildren => self.write_children(heap, b, c)?,
+            Task::Finish => self.finish(heap)?,
+        }
+        Ok(())
+    }
+
+    /// `compile_scope` up to the body.
+    fn begin(&mut self, heap: &mut Heap<'_>, index: usize, pass: usize) -> Result<(), Stop> {
+        let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
+        self.scope_index = index;
+        self.next_label = 0;
+        if index == 0 && pass == Pass::Scope {
+            // The first name is that of the file.
+            let (file, _) = dict::entry_at(heap, self.emit.tables.names, 0)?;
+            if string::str_bytes(heap, file)?.len() > MAX_NAME_LEN {
+                return Err(CompileError::NameTooLong.into());
+            }
+        }
+        let scope = self.scope(heap, index)?;
+        self.emit.start_pass(heap, pass, scope)?;
+        let root = get(heap, scope, scope::NODE)?;
+        if scope::kind(heap, scope)? != ScopeKind::Module {
+            return Err(CompileError::NotSupported.into());
+        }
+        let eval = node::rule_of(heap, root)? == Some(Rule::EvalInput);
+        self.push(heap, Task::Node, root, 0, 0)?;
+        if !eval {
+            self.push(heap, Task::LoadNone, Value::NULL, 0, 0)?;
+        }
+        self.push(heap, Task::Return, Value::NULL, 0, 0)?;
+        self.push(heap, Task::End, Value::NULL, index, pass as usize)?;
+        Ok(())
+    }
+
+    fn end(&mut self, heap: &mut Heap<'_>, index: usize, pass: usize) -> Result<(), Stop> {
+        let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
+        let complete = self.emit.end_pass(heap)?;
+        let next = |pass: Pass| pass as usize;
+        match pass {
+            Pass::Scope => self.push(heap, Task::Analyse, Value::NULL, index, 0)?,
+            Pass::StackSize => {
+                self.push(heap, Task::Begin, Value::NULL, index, next(Pass::CodeSize))?;
+            }
+            Pass::CodeSize => {
+                self.push(heap, Task::Begin, Value::NULL, index, next(Pass::Emit))?;
+            }
+            Pass::Emit if !complete => {
+                self.push(heap, Task::Begin, Value::NULL, index, next(Pass::Emit))?;
+            }
+            Pass::Emit if index + 1 < self.scope_count => {
+                let pass = next(Pass::StackSize);
+                self.push(heap, Task::Begin, Value::NULL, index + 1, pass)?;
+            }
+            Pass::Emit => {
+                self.drop_tree(heap)?;
+                self.push(heap, Task::WriteHead, Value::NULL, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The code is complete, so the writer needs neither the tree nor the
+    /// labels.
+    fn drop_tree(&mut self, heap: &mut Heap<'_>) -> Result<(), Fault> {
+        for index in 0..self.scope_count {
+            let scope = self.scope(heap, index)?;
+            set(heap, scope, scope::NODE, Value::NULL)?;
+        }
+        self.root = Value::NULL;
+        self.emit.labels = Value::NULL;
+        Ok(())
+    }
+
+    /// The close-over pass after the scope pass of a scope, one name a task.
+    fn analyse(&mut self, heap: &mut Heap<'_>, index: usize, at: usize) -> Result<(), Stop> {
+        let scope = self.scope(heap, index)?;
+        if at < scope::id_count(heap, scope)? {
+            let (name, id) = scope::id_at(heap, scope, at)?;
+            if id.kind == IdKind::GlobalImplicit
+                && let Some(parent) = scope::parent(heap, scope)?
+            {
+                self.push(heap, Task::CloseSearch, name, parent, index)?;
+            }
+            self.push(heap, Task::Analyse, Value::NULL, index, at + 1)?;
+        } else {
+            self.max_labels = self.max_labels.max(self.next_label);
+            if index + 1 < self.scope_count {
+                let pass = Pass::Scope as usize;
+                self.push(heap, Task::Begin, Value::NULL, index + 1, pass)?;
+            } else {
+                self.push(heap, Task::Compute, Value::NULL, 0, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `scope_check_to_close_over`, one scope a task. The module is not looked
+    /// at: its names are globals.
+    fn close_search(
+        &mut self,
+        heap: &mut Heap<'_>,
+        name: Value,
+        walk: usize,
+        index: usize,
+    ) -> Result<(), Stop> {
+        let outer = self.scope(heap, walk)?;
+        let Some(next) = scope::parent(heap, outer)? else {
+            return Ok(());
+        };
+        match scope::find(heap, outer, name)? {
+            Some(id) if matches!(id.kind, IdKind::Local | IdKind::Cell | IdKind::Free) => {
+                let scope = self.scope(heap, index)?;
+                let mut own = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
+                own.kind = IdKind::Free;
+                if !scope::put(heap, scope, name, own)? {
+                    return Err(Stop::Again);
+                }
+                let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
+                self.push(heap, Task::CloseParents, name, parent, 0)?;
+            }
+            Some(_) => {}
+            None => self.push(heap, Task::CloseSearch, name, next, index)?,
+        }
+        Ok(())
+    }
+
+    /// `scope_close_over_in_parents`, one scope a task.
+    fn close_parents(&mut self, heap: &mut Heap<'_>, name: Value, walk: usize) -> Result<(), Stop> {
+        let scope = self.scope(heap, walk)?;
+        let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
+        let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
+            return Err(Stop::Again);
+        };
+        // The task for the outer scope first: after `NoSpace` this one has to
+        // find the name as it was.
+        if id.kind == IdKind::Undecided {
+            self.push(heap, Task::CloseParents, name, parent, 0)?;
+            id.kind = IdKind::Free;
+        } else if id.kind == IdKind::Local {
+            id.kind = IdKind::Cell;
+        }
+        if !scope::put(heap, scope, name, id)? {
+            return Err(Stop::Again);
+        }
+        Ok(())
+    }
+
+    /// `compile_global_nonlocal_stmt` for one name.
+    pub(super) fn declare(
+        &mut self,
+        heap: &mut Heap<'_>,
+        statement: Value,
+        at: usize,
+        name: Value,
+        global: bool,
+    ) -> Result<(), Stop> {
+        let scope = self.scope(heap, self.scope_index)?;
+        let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
+            return Err(Stop::Again);
+        };
+        if global {
+            if !matches!(id.kind, IdKind::Undecided | IdKind::GlobalExplicit) {
+                return Err(CompileError::RedefinedGlobal.into());
+            }
+            id.kind = IdKind::GlobalExplicit;
+            if !scope::put(heap, scope, name, id)? {
+                return Err(Stop::Again);
+            }
+            // If the module has the name already, it is global there too.
+            let module = self.scope(heap, 0)?;
+            if let Some(mut outer) = scope::find(heap, module, name)? {
+                outer.kind = IdKind::GlobalExplicit;
+                if !scope::put(heap, module, name, outer)? {
+                    return Err(Stop::Again);
+                }
+            }
+        } else if id.kind == IdKind::Undecided {
+            // The tasks first: after `NoSpace` the name is still undecided.
+            let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
+            let index = self.scope_index;
+            self.push(heap, Task::CloseSearch, name, parent, index)?;
+            self.push(heap, Task::NonlocalCheck, statement, index, at)?;
+            id.kind = IdKind::GlobalImplicit;
+            if !scope::put(heap, scope, name, id)? {
+                return Err(Stop::Again);
+            }
+        } else if id.kind != IdKind::Free {
+            return Err(CompileError::RedefinedNonlocal.into());
+        }
+        Ok(())
+    }
+}
