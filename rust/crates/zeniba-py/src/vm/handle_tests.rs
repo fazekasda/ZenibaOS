@@ -4,6 +4,7 @@
 extern crate std;
 
 use core::any::Any;
+use core::cell::Cell;
 use core::num::NonZeroU64;
 use std::string::String;
 use std::vec::Vec;
@@ -22,12 +23,17 @@ struct Board {
     opened: u64,
     closed: Vec<(u16, u64)>,
     started: u32,
+    /// Added to the numbers that are given.
+    base: u64,
+    /// How often the parts of the large wait have run.
+    starts: Cell<u32>,
+    finishes: Cell<u32>,
 }
 
 impl Board {
     fn open(&mut self) -> Result<NonZeroU64, Error> {
         self.opened += 1;
-        NonZeroU64::new(self.opened).ok_or(Error::IntOverflow)
+        NonZeroU64::new(self.base + self.opened).ok_or(Error::IntOverflow)
     }
 }
 
@@ -54,7 +60,7 @@ mod sample {
     use super::Board;
     use crate::Fault;
     use crate::Value;
-    use crate::bind::{Py, Waits};
+    use crate::bind::{Count, NewBytes, Py, Str, Waits, Writable};
     use crate::handle::{Handle, NewHandle};
 
     #[py_class(kind = 1, name = "file")]
@@ -74,6 +80,56 @@ mod sample {
     pub fn start(mut py: Py) -> Result<NewHandle<Other>, Fault> {
         let handle = py.new_handle::<Other>()?;
         py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    /// Memory that nothing holds afterwards.
+    #[py_fn(name = "sum")]
+    pub fn garbage(mut py: Py) -> Result<Value, Fault> {
+        py.zeroed_bytes(24_000)?;
+        Ok(Value::NONE)
+    }
+
+    /// Both parts need a collection when [`garbage`] ran before.
+    #[py_fn(name = "stop", finish = large_done)]
+    pub fn large(mut py: Py) -> Result<Waits<(NewBytes,)>, Fault> {
+        let tries = &py.ask_as::<Board>()?.starts;
+        tries.set(tries.get() + 1);
+        let kept = py.zeroed_bytes(12_000)?;
+        py.zeroed_bytes(10_000)?;
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (kept,)))
+    }
+
+    #[py_finish]
+    pub fn large_done(mut py: Py, outcome: Value, _kept: NewBytes) -> Result<Value, Fault> {
+        let tries = &py.ask_as::<Board>()?.finishes;
+        tries.set(tries.get() + 1);
+        py.zeroed_bytes(12_000)?;
+        Ok(outcome)
+    }
+
+    /// Keeps a `str` and a `bytearray`, and fills the second with the first
+    /// byte of the first.
+    #[py_fn(name = "send", finish = fill_done)]
+    pub fn fill(py: Py, text: Str, into: Writable) -> Result<Waits<(Str, Writable)>, Fault> {
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (text, into)))
+    }
+
+    #[py_finish]
+    pub fn fill_done(
+        mut py: Py,
+        _outcome: Value,
+        text: Str,
+        into: Writable,
+    ) -> Result<Count, Fault> {
+        py.zeroed_bytes(12_000)?;
+        let byte = py.str(text)?.bytes().next().unwrap_or_default();
+        let (_, target) = py.commit_into::<Board>(into)?;
+        target.fill(byte);
+        Ok(Count(target.len()))
     }
 
     #[py_method(File, name = "read", finish = read_done)]
@@ -337,6 +393,124 @@ fn a_handle_closed_during_a_wait_raises_os_error() {
         assert_eq!(vm.error(), Some(Error::Raised(object::OS_ERROR)));
     });
     assert_eq!(board.closed, [(1, 1)]);
+}
+
+/// `print(micropython.open().read())`, as above.
+fn reading(image: &mut Image) -> Vec<u8> {
+    let [print, read] = ["print", "read"].map(|name| image.name(name));
+    let code = imported(image).with(LOAD_NAME, print);
+    let code = made(image, code, "open")
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    image.build(Image::module(8, code.end()))
+}
+
+#[test]
+fn a_raise_ends_a_wait() {
+    let image = reading(&mut Image::new());
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        // The host sees that it has to cancel.
+        assert!(!vm.waits_for(1));
+        assert!(!vm.deliver(1, Value::NONE));
+        assert_eq!(run(vm), Status::Failed);
+        let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
+        assert_eq!(vm.error(), Some(interrupt));
+    });
+    assert!(board.written.is_empty());
+}
+
+/// The result is there, so the second part runs. The program has no jump behind
+/// it, so it ends before the exception is taken.
+#[test]
+fn a_raise_after_the_result_leaves_it() {
+    let image = reading(&mut Image::new());
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, Value::int(5).unwrap()));
+        vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        assert!(!vm.waits_for(1));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(board.written, b"5\n");
+}
+
+/// ```python
+/// micropython.sum()
+/// micropython.stop()
+/// ```
+/// Each part runs out of memory once and runs again, and the host starts one
+/// operation.
+#[test]
+fn both_parts_of_a_wait_run_again_after_a_collection() {
+    let mut image = Image::new();
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "sum").op(POP_TOP);
+    let code = made(&mut image, code, "stop").op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, Value::NONE));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(board.starts.get(), 2);
+    assert_eq!(board.finishes.get(), 2);
+    assert_eq!(board.started, 1);
+}
+
+/// ```python
+/// b = bytearray(3)
+/// micropython.sum()
+/// micropython.send("a" + "b", b)
+/// print(b)
+/// ```
+/// Only the frame of the wait holds the new `str`, over a collection.
+#[test]
+fn a_str_and_a_bytearray_are_kept_over_a_wait() {
+    let mut image = Image::new();
+    let [b, a, second, bytearray, print, micropython, send] =
+        ["b", "a", "bc", "bytearray", "print", "micropython", "send"].map(|name| image.name(name));
+    let code = imported(&mut image)
+        .with(LOAD_NAME, bytearray)
+        .small(3)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, b);
+    let code = made(&mut image, code, "sum")
+        .op(POP_TOP)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, send)
+        .with(LOAD_CONST_STRING, a)
+        .with(LOAD_CONST_STRING, second)
+        .binary(BinaryOp::Add)
+        .with(LOAD_NAME, b)
+        .with(CALL_METHOD, 2)
+        .op(POP_TOP)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, b)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, Value::NONE));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(board.written, b"bytearray(b'aaa')\n");
+}
+
+#[test]
+fn a_number_above_32_bits_comes_back_whole() {
+    let mut image = Image::new();
+    let image_bytes = with_file(&mut image, |_, code| code);
+    let board = board(8 * 1024, &image_bytes, |vm, run| {
+        let host = vm.host.as_any().downcast_mut::<Board>().unwrap();
+        host.base = 1 << 40;
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(board.closed, [(1, (1 << 40) + 1)]);
 }
 
 #[test]

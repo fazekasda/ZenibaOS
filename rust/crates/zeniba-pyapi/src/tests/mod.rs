@@ -300,6 +300,25 @@ fn a_handle_has_methods_and_is_closed_once() {
 }
 
 #[test]
+fn a_second_module_opens_and_accepts_files() {
+    let mut output = Output::default();
+    with_context(&mut output, |cx| {
+        let net = &sample::net::MODULE;
+        let path = string::new_str(cx.heap, b"/a").unwrap().unwrap();
+        let server = call_of(cx, net, "open", &[path], &[]).unwrap();
+        let pair = call_of(cx, net, "start", &[server], &[]).unwrap();
+        let (file, name) = {
+            let items = cx.heap.values(pair).unwrap();
+            (items.get(0).unwrap(), items.get(1).unwrap())
+        };
+        assert_eq!(string::bytes_of(cx.heap, name), Ok(&b"peer"[..]));
+        assert_eq!(method(cx, file, "close", &[]), Ok(Value::NONE));
+    });
+    assert_eq!(output.written, b"/a");
+    assert_eq!(output.closed, [(1, 102)]);
+}
+
+#[test]
 fn writes_a_stub() {
     assert_eq!(STUBS.len(), 3);
     assert_eq!(STUBS[2].0, "net.wifi");
@@ -314,5 +333,9 @@ fn writes_a_stub() {
     assert!(stub.contains("def add(a: int, b: int = ..., /) -> int:\n    \"\"\"The sum.\"\"\"\n"));
     assert!(stub.contains("def set(value: int = ...) -> int:\n"));
     assert!(stub.contains("def sum(*rest: object) -> int:\n"));
-    assert!(sample::net::STUB.contains("from net import wifi as wifi\n"));
+    let stub = sample::net::STUB;
+    assert!(stub.contains("from net import wifi as wifi\n"));
+    assert!(stub.contains("from micropython import file\n"));
+    assert!(stub.contains("def open(path: str, /) -> file:\n"));
+    assert!(stub.contains("def start(server: file, /) -> object:\n"));
 }
