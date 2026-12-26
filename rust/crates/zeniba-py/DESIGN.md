@@ -163,6 +163,37 @@ A branch of the rule `ConstObject` has one child, which is the object of a liter
 - A `str` or name that is not UTF-8, also from `\ud800`, is `SyntaxError: invalid syntax`.
 - After a broken expression in an f-string, such as `f'''{x))\n}'''`, the error can be an `IndentationError` where MicroPython says `invalid syntax`.
 
+## The compiler
+
+`compile::codegen` turns the tree into an `.mpy` image with the bytecode that `mpy-cross` makes. It follows `py/compile.c`, `py/scope.c` and `py/emitbc.c` pass by pass: the same scopes, the same instructions, the same order of names and constants, the same line table and the same frame sizes. So far it does the module scope with statement lists, `pass`, `if`, `global`, `nonlocal`, bare expressions and assignment to a name, and names and constants as expressions. Anything else is `NotImplementedError: not supported yet (RS15)`.
+
+**The driver.** It does not recurse. The work is a stack of tasks in the arena, and a task is a call that is still to be made: its kind, one value (usually a node) and two numbers. A rule of the grammar is a function that appends tasks in the order in which `compile.c` makes the calls. The driver turns what a task appended around, so that the first runs next. `compile_if_stmt` reads
+
+```rust
+self.push(heap, Task::Cond, condition, 0, fail)?;   // c_if_cond(comp, pns->nodes[0], false, l_fail);
+self.push(heap, Task::Node, block, 0, 0)?;          // compile_node(comp, pns->nodes[1]);
+self.push(heap, Task::Jump, Value::NULL, end, 0)?;  // EMIT_ARG(jump, l_end);
+self.push(heap, Task::Place, Value::NULL, fail, 0)?; // EMIT_ARG(label_assign, l_fail);
+```
+
+What `compile.c` does in a loop over a list is a task that handles one item and appends itself for the rest (`Children`, `Elif`, `CondEach`). State that a rule changes halfway, such as the depth of the handlers, is changed by a task at that place. Labels are only numbers inside the compiler, so a rule takes them when it is expanded. The passes, the walks to outer scopes and the writing of the image are tasks too. There can be 65,536 tasks at once, beyond which it is `RuntimeError: maximum recursion depth exceeded`.
+
+**Steps.** `compile_step` takes fuel, one for each task and more for long copies and searches. All state is one block and what it refers to, so a collection may run between two calls and a program can be stopped between any two. A task only appends above itself and is taken off after nothing can fail any more. Its other changes to the arena come out the same when it runs again: names and constants are found before they are added, the rest is maximum, or the same bytes at the same place. So after `NoSpace`, or while a dictionary is being rebuilt, the same task runs again. Blocks that grow are behind a holder, so that the state that is taken back never names a freed block.
+
+**Scopes** (`scope.rs`) are blocks in a list, the module first. A scope keeps its names in a dictionary, which gives the order of the locals and a lookup that does not search all of them. Looking for a name in outer scopes takes one task for each scope. The `*x` parameter comes after the keyword-only ones, as in MicroPython, by exchanging two places when the names are read.
+
+**Memory.** Not measured. For a module of 1,000 lines the tree is about 80 KB. The tables of names and constants and the scopes are guessed at 10 to 30 KB, the labels at a few KB, the work stack at a few KB, and the code and the image at about 10 KB each. The image grows by doubling, so for a moment it takes up to three times its size. Once the code of all scopes is written, the compiler drops its references to the tree and the labels before it writes the image, so the tree goes if the parser is dropped too.
+
+**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is that of the node where it is found, else of the last statement that was begun.
+
+**Differences from MicroPython.**
+
+- A float constant is written with the shortest digits of the `f32`. `mpy-cross` computes in `f64` and writes more digits, and it can fold to another value.
+- A `str` of more than 10 bytes is a constant unless it is a static name. MicroPython also makes it a name when it is one already.
+- The constants of modules are not folded, see the parser.
+- A constant tuple that nests more than 31 deep, and functions that nest more than 32 deep, are refused, as the loader would refuse them.
+- The limit of the work stack above, and no native or viper code.
+
 ## Programs
 
 Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` block of the arena. The compiler writes the same format into such a block, so there is one loader, and stock MicroPython can check what our compiler makes. A file with native code is refused. The loader checks an image completely and once: every length and offset, every opcode, every table index and local number, that each jump and handler leads to the start of an instruction of the same function, and that no function can run off its end. It does not prove the depth of the operand stack or of the handler stack, so the VM checks both as it runs. It works in steps and does not recurse. After it, the dispatch loop still uses checked reads, but a failed one is `Corrupt`.
