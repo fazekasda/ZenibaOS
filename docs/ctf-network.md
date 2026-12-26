@@ -33,9 +33,9 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,672,872 B | 1,741,000 B | -68,128 B |
-| Free in the 2 MiB partition | 424,280 B | 356,152 B | +68,128 B |
-| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +28,472 B | +2,592 B |
+| Firmware use | 1,672,872 B | 1,741,328 B | -68,456 B |
+| Free in the 2 MiB partition | 424,280 B | 355,824 B | +68,456 B |
+| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +28,144 B | +2,920 B |
 | Static SRAM | 373,928 B | 311,688 B | +62,240 B |
 | SRAM GC heap range (linker symbols) | 123,732 B | 185,972 B | -62,240 B |
 | HTTP server static SRAM | 43,909 B | 0 | +43,909 B |
@@ -55,6 +55,8 @@ leave every later scan busy, or halt its core.
 
 It also does not have the [lock around FatFs and littlefs](file-access.md) of the same
 day. HOME while a worker loads can make the load fail here, and can damage memory.
+Nor does it have the [change to the two formats](file-access.md#files-that-a-stopped-app-left-open):
+a file that a stopped app left open can damage the volume after a format.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
