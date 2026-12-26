@@ -577,6 +577,14 @@
         {
           "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-launch-pending-shell.patch",
           "count": 1
+        },
+        {
+          "line": "# The settings format stops the apps first. ctfImage takes this one out.",
+          "count": 1
+        },
+        {
+          "line": "patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < /nix/store/HASH-format-stops-apps.patch",
+          "count": 1
         }
       ]
     }
@@ -683,6 +691,13 @@
       "sha256": "eda6ada863c9af5258bc041e52282fc43a336fd613fc560afd2d28ca172e2ec9",
       "repo_file": "experiment/netnative/patches/launch-pending-shell.patch",
       "reason": "A pending launch refuses only its own reference in the shell too; byte-identical copy of experiment/netnative/patches/launch-pending-shell.patch"
+    },
+    {
+      "kind": "source",
+      "name": "format-stops-apps.patch",
+      "sha256": "7b125c171f84202ce349849383e5af2f8743f963b233fe7b3f98e8a2e0ec6187",
+      "repo_file": "experiment/netnative/patches/format-stops-apps.patch",
+      "reason": "The settings format stops the apps and closes their files first; byte-identical copy of experiment/netnative/patches/format-stops-apps.patch"
     }
   ]
 }

@@ -1,0 +1,51 @@
+ZenibaOS: the settings format stops the apps and closes their files first.
+
+The native network images, after launch-pending-shell.patch. The V1 shell does
+not have it, and the CTF image takes it out again until after 40C3.
+
+--- a/zeniba_shell.py
++++ b/zeniba_shell.py
+@@ -69,6 +69,7 @@
+ #   * Backlight: recovery, its confirmation and USB disk mode always run
+ #     at BACKLIGHT_BOOT (230). Leaving them, and every wake, restores the
+ #     wearer's level: set_level(), or 230 until something sets one.
++import gc
+ import sys
+ import time
+ 
+@@ -1770,6 +1771,24 @@
+             self.log("apps did not stop within %d ms (foreground %d, worker %d)" % (STOP_MS, fg, wk))
+         return free and self.svc is None
+ 
++    def stop_apps(self):
++        """Stops both slots and closes the files the apps left open, for the
++        format of the settings volume. The network goes on, it keeps nothing
++        there. False when a slot is still occupied: the caller must then
++        leave the volume alone. A stopped app's files close when its objects
++        are collected, and a file closed after the format would write its
++        last data into the new volume, so they are collected here."""
++        if not self.runtime:
++            return True
++        for slot in (FG, WORKER):
++            if not self.stop_slot(slot, self.z.occupant(slot)):
++                return False
++        if self.z.occupant(FG) or self.z.occupant(WORKER):
++            return False
++        gc.collect()
++        self.pump(0)  # run() closes what the collection found
++        return True
++
+     def stop_all(self):
+         """The stop for zeniba_disk.request(): stop_guests(), raising
+         OSError(EBUSY) when shutdown is incomplete, so request() releases
+@@ -1911,6 +1930,10 @@
+                 self.say("Apps did not stop; refused")
+                 return self.open_recovery("An app did not stop, so nothing was erased.")
+             self.reason = why
++        elif not self.stop_apps():
++            self.note("format_refused")
++            self.say("Apps did not stop; refused")
++            return self.open_recovery("An app did not stop, so nothing was erased.")
+         phrase = zv.CONFIRM if self.confirm == "format_public" else zs.CONFIRM
+         fn = zr.format_public if self.confirm == "format_public" else zr.format_private
+         state = fn(read=lambda _p: phrase, log=print)

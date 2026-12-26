@@ -90,7 +90,9 @@ S03 formats the public volume and S05 releases it only after every guest has sto
 
 If a slot is still occupied after 3,000 ms, for example because a callback never returns, nothing touches the volume. The format is refused with "An app did not stop, so nothing was erased." on the recovery screen. Disk mode is refused before `zeniba_disk.request()` releases the volume, with "An app did not stop; USB disk mode was refused.", and the badge does not reset. The app that did not stop and the network keep running, and RESET clears them.
 
-Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. Formatting the settings volume needs no stop: guests do not open the private volume.
+Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. In V1 the settings format does not stop the apps.
+
+In the native network images, except the CTF image until after 40C3, the settings format stops both slots too (`Shell.stop_apps()`). If one does not stop, nothing is erased and recovery says "An app did not stop, so nothing was erased." It then runs a garbage collection. A stopped app's open file closes only when it is collected, and a late close would write its last data into the new volume. The apps are not started again, also when the format fails. The network stays on, because the saved networks are on the app volume. Recovery offers this format only while `/` counts as unmounted, and an app can have no file there then. The exception is a format that Ctrl-C at the console interrupted after its mount.
 
 The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
 
