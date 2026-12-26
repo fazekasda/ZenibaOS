@@ -1,8 +1,9 @@
 //! The steps of the jobs behind the methods (`methods.rs`).
 //!
-//! A step allocates before it changes anything that Python can see. A step
-//! that adds to a list adds one item and ends, and a long item is copied into
-//! its block by the steps after it.
+//! A step allocates before it changes anything that Python can see. In a job
+//! that has a frame, a step that adds to a list adds one item and ends. A job
+//! that its instruction runs goes on. A long item is copied into its block by
+//! the steps after it.
 
 // The methods follow `py/objstr.c`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c, MIT.

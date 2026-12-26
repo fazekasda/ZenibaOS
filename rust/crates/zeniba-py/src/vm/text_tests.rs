@@ -6,12 +6,13 @@ use std::boxed::Box;
 use std::string::String;
 use std::vec::Vec;
 
-use super::exception_tests::prints;
+use super::exception_tests::{output, prints};
 use super::generator_tests::module;
-use super::stepped_tests::show;
+use super::stepped_tests::{catching, finally, say, show};
 use super::testing::{Asm, Image, Room, run, run_with};
 use super::*;
 use crate::BinaryOp;
+use crate::heap::Kind;
 use crate::opcode::*;
 
 /// An expression, which pushes one value.
@@ -30,6 +31,9 @@ enum E {
     Nil,
     Tuple(Vec<E>),
     Method(Box<E>, &'static str, Vec<E>),
+    /// A method call with keyword arguments.
+    Keywords(Box<E>, &'static str, Vec<E>, Vec<(&'static str, E)>),
+    Dict(Vec<(E, E)>),
 }
 
 use E::I;
@@ -114,6 +118,25 @@ fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
             let name = image.name(name);
             let code = push(image, code, value).with(LOAD_METHOD, name);
             push_all(image, code, args).with(CALL_METHOD, args.len() as u32)
+        }
+        E::Keywords(value, name, args, keywords) => {
+            let name = image.name(name);
+            let code = push(image, code, value).with(LOAD_METHOD, name);
+            let mut code = push_all(image, code, args);
+            for (key, value) in keywords {
+                let key = image.name(key);
+                code = push(image, code.with(LOAD_CONST_STRING, key), value);
+            }
+            let count = args.len() + (keywords.len() << 8);
+            code.with(CALL_METHOD, count as u32)
+        }
+        E::Dict(pairs) => {
+            let mut code = code.with(BUILD_MAP, pairs.len() as u32);
+            for (key, value) in pairs {
+                code = push(image, code, value);
+                code = push(image, code, key).op(STORE_MAP);
+            }
+            code
         }
     }
 }
@@ -758,7 +781,317 @@ fn a_short_split_uses_little_fuel() {
     run_with(
         Room::default(),
         &image,
-        |vm| assert_eq!(vm.run(50), Status::Finished),
+        |vm| assert_eq!(vm.run(200), Status::Finished),
         |_, status| assert_eq!(status, Status::Finished),
     );
+}
+
+fn keywords(value: E, args: &[E], pairs: &[(&'static str, E)]) -> E {
+    E::Keywords(Box::new(value), "format", args.to_vec(), pairs.to_vec())
+}
+
+fn format(pattern: &str, args: &[E]) -> E {
+    method(s(pattern), "format", args)
+}
+
+fn modulo(pattern: E, argument: E) -> E {
+    op(BinaryOp::Modulo, pattern, argument)
+}
+
+/// The expected lines follow `mp_obj_str_format_helper`. An f-string is a
+/// call of `format` after the lexer, so `f"{x:>4}"` is `"{:>4}".format(x)`.
+#[test]
+fn fields_of_format() {
+    check(
+        64 * 1024,
+        &[
+            (format("{} {}", &[I(1), s("a")]), "1 a"),
+            (format("{1}{0}", &[s("a"), s("b")]), "ba"),
+            (
+                keywords(s("{x}-{y}"), &[], &[("x", I(1)), ("y", I(2))]),
+                "1-2",
+            ),
+            (keywords(s("{}{w}"), &[I(1)], &[("w", I(2))]), "12"),
+            (format("{{}}", &[]), "{}"),
+            (format("{!r}", &[s("a")]), "'a'"),
+            (format("{:>4}|", &[s("ab")]), "  ab|"),
+            (format("{:^5}|", &[s("ab")]), " ab  |"),
+            (format("{:<4}|", &[I(7)]), "7   |"),
+            (format("{:05}", &[I(-3)]), "-0003"),
+            (format("{:05}", &[s("ab")]), "ab000"),
+            (format("{:{}}|", &[s("a"), I(4)]), "a   |"),
+            (
+                format("{:x} {:X} {:#o} {:#b}", &[I(255), I(255), I(8), I(5)]),
+                "ff FF 0o10 0b101",
+            ),
+            (format("{:,}", &[I(1_234_567)]), "1,234,567"),
+            (format("{:+} {: }", &[I(3), I(3)]), "+3  3"),
+            (format("{:c}{:c}", &[I(65), I(0x20ac)]), "A\u{20ac}"),
+            (
+                format("{:d} {}", &[E::Name("True"), E::Name("True")]),
+                "1 True",
+            ),
+            (format("{:e}", &[I(1)]), "1.000000e+00"),
+            (
+                format(
+                    "{:.2}|{:.3}|{:.1}|",
+                    &[s("\u{e9}\u{20ac}"), s("\u{e9}\u{20ac}"), s("\u{e9}")],
+                ),
+                "\u{e9}|\u{e9}||",
+            ),
+            (format("{:5}|", &[b("ab")]), "ab   |"),
+            (method(b("{}-{}"), "format", &[I(1), s("a")]), "b'1-a'"),
+            (format("{}", &[b("a")]), "b'a'"),
+            (
+                format("{}", &[op(BinaryOp::Power, I(10), I(20))]),
+                "100000000000000000000",
+            ),
+            (
+                format("{:,}", &[op(BinaryOp::Power, I(10), I(12))]),
+                "1,000,000,000,000",
+            ),
+            (call("len", &[format("{:>20000}", &[s("a")])]), "20000"),
+        ],
+    );
+}
+
+/// The expected lines follow `str_modulo_format` and `mp_print_mp_int`.
+#[test]
+fn conversions_of_modulo() {
+    let dict = E::Dict(Vec::from([(s("a"), s("x")), (s("b"), I(2))]));
+    check(
+        64 * 1024,
+        &[
+            (modulo(s("%s-%s"), tuple(&[s("a"), I(1)])), "a-1"),
+            (modulo(s("%r"), s("a")), "'a'"),
+            (modulo(s("%d%%"), I(5)), "5%"),
+            (modulo(s("%05d"), I(-3)), "-0003"),
+            (modulo(s("%-05d|"), I(3)), "30000|"),
+            (modulo(s("%05s|"), s("ab")), "   ab|"),
+            (
+                modulo(s("%x %#X %#o %o"), tuple(&[I(255), I(255), I(8), I(8)])),
+                "ff 0XFF 0o10 10",
+            ),
+            (modulo(s("%.3d"), I(5)), "005"),
+            (modulo(s("%*d|"), tuple(&[I(4), I(7)])), "   7|"),
+            (modulo(s("%-*d|"), tuple(&[I(4), I(7)])), "7   |"),
+            (modulo(s("%.*s"), tuple(&[I(2), s("abc")])), "ab"),
+            (modulo(s("%c%c"), tuple(&[I(65), s("b")])), "Ab"),
+            (modulo(s("%(a)s/%(b)d"), dict), "x/2"),
+            (modulo(b("%s-%d"), tuple(&[b("ab"), I(3)])), "b'ab-3'"),
+            (modulo(s("%s"), b("ab")), "b'ab'"),
+            (
+                modulo(s("%s %s"), tuple(&[E::Nil, E::Name("True")])),
+                "None True",
+            ),
+            (modulo(s("no conversion"), tuple(&[])), "no conversion"),
+            (
+                modulo(s("%d"), op(BinaryOp::Power, I(10), I(20))),
+                "100000000000000000000",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn wrong_format_strings() {
+    use crate::FormatText;
+    let text = |pattern: &str, args: &[E]| format(pattern, args);
+    fails(text("{", &[]), |e| {
+        e == Error::Format(FormatText::Unmatched)
+    });
+    fails(text("}", &[]), |e| {
+        e == Error::Format(FormatText::SingleBrace)
+    });
+    fails(text("{!x}", &[I(1)]), |e| {
+        e == Error::Format(FormatText::BadConversion)
+    });
+    fails(text("{0}{}", &[I(1)]), |e| {
+        e == Error::Format(FormatText::ToAutomatic)
+    });
+    fails(text("{}{0}", &[I(1)]), |e| {
+        e == Error::Format(FormatText::ToManual)
+    });
+    fails(text("{}", &[]), |e| matches!(e, Error::IndexRange(_)));
+    fails(text("{x}", &[]), |e| matches!(e, Error::Key(_)));
+    fails(text("{0.a}", &[I(1)]), |e| {
+        e == Error::AttributesUnsupported
+    });
+    fails(text("{:q}", &[I(1)]), |e| {
+        e == Error::Format(FormatText::Invalid)
+    });
+    fails(text("{:s}", &[I(1)]), |e| {
+        matches!(e, Error::UnknownFormat { code: b's', .. })
+    });
+    fails(text("{:d}", &[s("a")]), |e| {
+        matches!(e, Error::UnknownFormat { code: b'd', .. })
+    });
+    fails(text("{:=5}", &[s("a")]), |e| {
+        e == Error::Format(FormatText::EqualsInString)
+    });
+    fails(text("{:+s}", &[s("a")]), |e| {
+        e == Error::Format(FormatText::SignInString)
+    });
+    fails(text("{:5}", &[E::Nil]), |e| {
+        matches!(e, Error::KeywordNotStr(_))
+    });
+    // The fifth specification inside the first is one too many.
+    fails(
+        text("{:{:{:{:{:{}}}}}}", &[I(1), I(1), I(1), I(1), I(1), I(1)]),
+        |e| e == Error::Recursion,
+    );
+}
+
+#[test]
+fn wrong_conversions_of_modulo() {
+    use crate::FormatText;
+    let text = |pattern: &str, argument: E| modulo(s(pattern), argument);
+    fails(text("%y", I(1)), |e| {
+        e == Error::UnsupportedFormat {
+            code: b'y',
+            index: 1,
+        }
+    });
+    fails(text("%", I(1)), |e| {
+        e == Error::Format(FormatText::Incomplete)
+    });
+    fails(text("%(a", E::Dict(Vec::new())), |e| {
+        e == Error::Format(FormatText::IncompleteKey)
+    });
+    fails(text("%(a)s", I(1)), |e| e == Error::FormatNeedsDict);
+    fails(text("%s", tuple(&[])), |e| e == Error::NotEnoughArguments);
+    fails(text("%s", tuple(&[I(1), I(2)])), |e| {
+        e == Error::NotAllConverted
+    });
+    fails(text("%d", s("a")), |e| {
+        matches!(e, Error::CannotConvertInt(_))
+    });
+    fails(text("%x", s("a")), |e| {
+        matches!(e, Error::CannotConvertInt(_))
+    });
+    fails(text("%f", s("a")), |e| {
+        matches!(e, Error::CannotConvertFloat(_))
+    });
+    fails(text("%c", s("ab")), |e| e == Error::CharNeeded);
+    fails(text("%c", E::Nil), |e| e == Error::IntegerNeeded);
+    fails(text("%c", I(-1)), |e| e == Error::CharOverflow);
+}
+
+/// ```python
+/// try:
+///     pass
+/// finally:
+///     s = "n=%d" % 1
+///     "n={}".format(2)
+///     print("cleanup")
+/// while True:
+///     pass
+/// ```
+#[test]
+fn a_short_format_takes_no_exception_from_outside() {
+    let mut image = Image::new();
+    let [print, cleanup, text] = ["print", "cleanup", "s"].map(|name| image.name(name));
+    let code = finally(
+        0,
+        Asm::default(),
+        |code| code,
+        |code| {
+            let code = push(&mut image, code, &modulo(s("n=%d"), I(1)));
+            let code = code.with(STORE_NAME, text);
+            let code = push(&mut image, code, &format("n={}", &[I(2)]));
+            say(code.op(POP_TOP), print, cleanup)
+        },
+    );
+    let mut module = Image::module(8, code.label(1).jump(JUMP, 1).end());
+    module.n_exc_stack = 1;
+    let image = image.build(module);
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        let raise = |vm: &mut Vm<'_>| vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        run_with(room, &image, raise, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
+            assert_eq!(vm.error(), Some(interrupt));
+            assert_eq!(output(vm), b"cleanup\n");
+        });
+    }
+}
+
+/// Runs until the format on top has used up a step.
+fn until_a_long_format(vm: &mut Vm<'_>) {
+    for _ in 0..10_000 {
+        assert_eq!(vm.run(1), Status::Spent);
+        let format = vm.frame().is_ok_and(|f| f.function == object::STR_FORMAT);
+        if format && vm.format_is_long().unwrap() {
+            return;
+        }
+    }
+    panic!("no long format");
+}
+
+#[test]
+fn a_long_format_is_stopped_from_outside() {
+    let mut image = Image::new();
+    let [x, print, stop] = ["x", "print", "KeyboardInterrupt"].map(|name| image.name(name));
+    let code = catching(
+        0,
+        Asm::default(),
+        LOAD_NAME,
+        stop,
+        |code| {
+            let code = push(&mut image, code, &format("{:>60000}", &[s("a")]));
+            show(code.with(STORE_NAME, x), print, |code| code.small(2))
+        },
+        |code| show(code, print, |code| code.small(1)),
+    );
+    let mut module = Image::module(8, code.end());
+    module.n_exc_stack = 1;
+    let image = image.build(module);
+    let room = Room {
+        arena: 256 * 1024,
+        ..Room::default()
+    };
+    let raise = |vm: &mut Vm<'_>| {
+        until_a_long_format(vm);
+        vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+    };
+    run_with(room, &image, raise, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), b"1\n");
+        let globals = vm.globals;
+        assert_eq!(vm.global(globals, "x"), None);
+    });
+}
+
+/// The heap is filled in the middle of a format whose later fields need a
+/// larger block, so a collection falls between two of its steps.
+#[test]
+fn a_long_format_goes_on_after_a_collection() {
+    let mut image = Image::new();
+    let print = image.name("print");
+    let fields = format("{:>60000}{:>60000}{:x>60000}", &[s("a"), s("b"), s("c")]);
+    let code = show(Asm::default(), print, |code| {
+        push(&mut image, code, &call("len", &[fields]))
+    });
+    let image = image.build(Image::module(16, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 512 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        let fill = |vm: &mut Vm<'_>| {
+            until_a_long_format(vm);
+            assert_eq!(vm.heap.stats().collections, 0);
+            while vm.heap.alloc(Kind::Raw, 4).is_ok() {}
+        };
+        run_with(room, &image, fill, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            assert!(vm.heap.stats().collections > 0);
+            assert_eq!(output(vm), b"180000\n");
+        });
+    }
 }

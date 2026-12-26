@@ -256,3 +256,76 @@ fn a_width_beyond_the_arena() {
         Err(Fault::NoSpace)
     );
 }
+
+#[test]
+fn pieces_of_a_format_string() {
+    use crate::error::FormatText;
+    let field = |name, conversion, spec, next| {
+        Ok(Item::Field {
+            name,
+            conversion,
+            spec,
+            next,
+        })
+    };
+    let range = |from, to| Some(Range { from, to });
+    let literal = |from, len, next| Ok(Item::Literal { from, len, next });
+    let at = |text: &[u8]| item(text, 0, text.len());
+    assert_eq!(at(b"ab{}"), literal(0, 2, 2));
+    assert_eq!(at(b"{{x"), literal(1, 1, 2));
+    assert_eq!(at(b"}}"), literal(1, 1, 2));
+    assert_eq!(at(b"}x"), Err(FormatText::SingleBrace));
+    assert_eq!(at(b"{}"), field(None, None, None, 2));
+    assert_eq!(
+        at(b"{a!r:>4}"),
+        field(range(1, 2), Some(b'r'), range(5, 7), 8)
+    );
+    assert_eq!(at(b"{:}"), field(None, None, None, 3));
+    assert_eq!(at(b"{:{}}x"), field(None, None, range(2, 4), 5));
+    assert_eq!(at(b"{"), Err(FormatText::Unmatched));
+    assert_eq!(at(b"{:{}"), Err(FormatText::Unmatched));
+    assert_eq!(at(b"{!q}"), Err(FormatText::BadConversion));
+    assert_eq!(at(b"{!r x}"), Err(FormatText::ExpectedColon));
+    // A nested specification ends where its field does.
+    assert_eq!(item(b"{:ab}", 2, 4), literal(2, 2, 4));
+}
+
+#[test]
+fn conversions_of_percent() {
+    let found = conversion(b"-05.2f", 0);
+    assert_eq!(found.width, Amount::Given(5));
+    assert_eq!(found.precision, Amount::Given(2));
+    assert_eq!((found.code, found.at), (Some(b'f'), 5));
+    let found = conversion(b"*.*s", 0);
+    assert_eq!((found.width, found.precision), (Amount::Star, Amount::Star));
+    assert_eq!(conversion(b".s", 0).precision, Amount::Given(0));
+    // A `.` at the end sets nothing, and the code is missing.
+    let found = conversion(b".", 0);
+    assert_eq!((found.precision, found.code), (Amount::None, None));
+    assert_eq!(
+        percent(b"%%", 0),
+        Ok(Percent::Literal {
+            from: 1,
+            len: 1,
+            next: 2
+        })
+    );
+    assert_eq!(
+        percent(b"%(ab)s", 0),
+        Ok(Percent::Key {
+            key: Some(Range { from: 2, to: 4 })
+        })
+    );
+    assert_eq!(percent(b"%(ab", 0), Ok(Percent::Key { key: None }));
+}
+
+#[test]
+fn a_specification_comes_back_from_its_three_numbers() {
+    for text in [&b"*^+#010,.3x"[..], b"=_f", b"<999999999999", b""] {
+        let mut spec = Spec::parse(text, true).unwrap();
+        // Widths and precisions beyond any text are cut.
+        spec.width = spec.width.map(|w| w.min(1 << 24));
+        assert_eq!(Spec::unpack(spec.pack()), spec);
+        assert!(spec.pack().iter().all(|&n| n <= Value::INT_MAX as u32));
+    }
+}
