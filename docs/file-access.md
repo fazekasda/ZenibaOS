@@ -147,20 +147,34 @@ Both formats now do the same: stop both apps, or refuse and erase nothing. Then 
 1. **A garbage collection, and one pass of the dispatcher.** The collection itself closes nothing. It puts up to 32 unreachable files in a queue, and the pass closes all of them. An error in one close is printed, and the others still run.
 2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. **In the emulator the worker's file survived two collections in every run**, because an old word on that stack still pointed to its timer callback. So for a worker this second step is the one that protects the volume. More than 32 files also need a second collection. A late close of such a file now gets an error in place of a write or an erase. The same holds for an app's own `machine.Timer` that still writes to its old file.
 
-MicroPython's read-only state stops writes only, and littlefs erases through another call. On the unix port that lost data: the settings format was interrupted after its mount, 14 small files were saved on `/`, and a file with unsaved data stayed open. After the second format, a new file was saved. The late close then failed with an error, but only after it had erased one sector, and the new file was gone. `readonly-erase.patch` makes a read-only volume refuse an erase as well. Only littlefs asks a block device to erase. FAT never does, and `mkfs()` and a mount make a new volume object, which can write. An ordinary read-only littlefs mount refused every write before, but could still lose a sector to an erase, and no longer does.
+MicroPython's read-only state stops writes only, and littlefs erases through another call. On the unix port that lost data: the settings format was interrupted after its mount, one small file on `/` was written 14 times, and a file with unsaved data stayed open. After the second format, a new file was saved. The late close then failed with an error, but only after it had erased one sector, and the new file was gone. `readonly-erase.patch` makes a read-only volume refuse an erase as well. Only littlefs asks a block device to erase. FAT never does, and `mkfs()` and a mount make a new volume object, which can write. An ordinary read-only littlefs mount refused every write before, but could still lose a sector to an erase, and no longer does.
 
-**What is left:** Ctrl-C at the console between the read-only step and the unmount ends the format before it erases anything. The old volume then stays mounted and read-only until a reset, and its state still says "mounted".
+**What is left:** Ctrl-C at the console between the read-only step and the unmount ends the format before it erases anything. The old volume then stays mounted and read-only. For the app volume that lasts until a reset, and its state still says "mounted". For the settings volume the state can say "unmounted" when an earlier format was interrupted too. Recovery then offers the settings format again, and a completed one makes `/` writable without a reset.
 
-### Open finding: deleting a package whose file is still open
+### Open finding: a stopped app's file, when the app starts again or its package is deleted
 
-**Open in every image, 26 December 2026.** Found by reading the source, not tried. It is a known limit of the release candidate, to be fixed after it.
+**Open in every image, 26 December 2026.** The fix above covers the two formats only. After any other stop the file of the old instance stays open on a volume that stays in use, and its late close writes the old data and the old directory entry over whatever is there by then. No error is raised. It needs a file that was written and neither closed nor flushed when the app was stopped.
+
+**The app starts again.** Seen in the emulator with `tufty2350-netnative`, using the buttons only:
+
+1. A worker has `/system/note.txt` open with 2,910 bytes that it has not saved.
+2. The wearer selects **Sleep** and wakes the badge, or stops the worker in **Processes** and starts it again.
+3. The new instance opens the same file, writes 9,000 bytes and closes it.
+4. The new instance calls `gc.collect()`. The file then has 2,910 bytes with the old content, and `fsck.fat` finds three lost clusters.
+
+It happened in all ten runs that got as far as the new save: with the file in a module global, in a local of the running function and in a reference cycle, and with and without a timer. The first collection after the save was enough each time. While nothing new runs, an old word on core 1's stack can keep the file open. The new instance uses that stack again, and the file is then found.
+
+**The package is deleted.** Found by reading the source, not tried:
 
 1. An app or worker opens a file in its own package folder on `/system` and writes data that it does not save.
 2. The wearer deletes that package in **Files**. The shell stops the app and removes the folder (`delete_package()` in `zeniba_files.py`). It does not close the file. FatFs keeps no list of open files, so nothing refuses the delete.
 3. Something else saves a new file, which can get the same clusters and the same place in a directory.
-4. The old file closes late, by a garbage collection or a soft reset. It writes its data and its directory entry to the old places.
+4. The old file closes late, by a garbage collection or a soft reset. The new file can then have a wrong length or another file's data, as after the format above.
 
-The new file can then have a wrong length or another file's data, as after the format above. The volume stays in use here, so it cannot become read-only, and a collection alone does not find a worker's file. Until it is fixed: reset the badge after such a delete, with RESET and not with a soft reset, before anything new is saved.
+The volume cannot become read-only here, and a collection right after the stop does not reliably find a worker's file. Until this is fixed:
+
+- In an app, close a file as soon as it is written, for example with `with open(...)`. A file that stays open is safe to stop once `flush()` has saved its last write.
+- After deleting the package of a running app that keeps a file open, press RESET before anything new is saved. A soft reset closes the old file and is not enough.
 
 ## Checks
 

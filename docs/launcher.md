@@ -97,7 +97,7 @@ The native network images, except the CTF image until after 40C3, add two things
 - The settings format stops both slots too (`Shell.stop_apps()`), and is refused with the same text if one does not stop. The apps are not started again, also when the format fails. The network stays on, because the saved networks are on the app volume.
 - Both formats close the files that the stopped apps left open before they erase (`Shell.drop_files()`). Without that, a late close writes into the new volume or erases a part of it, see [Files that a stopped app left open](file-access.md#files-that-a-stopped-app-left-open).
 
-Sleep and USB disk mode do not need the second step. Sleep formats nothing, so a late close writes to the volume it belongs to. USB disk mode resets the chip before the computer gets the volume, so no file object is left. In both, data that an app has not saved can be lost.
+USB disk mode does not need the second step: it resets the chip before the computer gets the volume, so no file object is left. Sleep does not have it either, and there it is missing. A file that a stopped app left open closes late, after the wake. If the restarted app has saved the same file by then, the old data replaces the new. This is an [open finding](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted). In both, data that an app has not saved can be lost.
 
 The stop covers only the wearer menus in the shell. After Ctrl-C at the console, `zeniba_recovery.menu()`, S03's developer path outside the shell, can still format the app volume while core-1 guests are resident.
 
