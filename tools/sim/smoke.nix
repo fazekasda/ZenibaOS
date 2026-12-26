@@ -26,67 +26,39 @@ let
   apps = pkgs.linkFarm "sim-smoke-apps" { clock = ../../apps/clock; };
 
   # The patches that the native image puts on the shell's frozen modules, as the
-  # commands of its own build, on the copies in $src. A patch added to the image
-  # is in the drawn screens too. Any other new line of the native image that
-  # names those modules stops the evaluation: it could change the image's shell
-  # and not the drawn one.
+  # commands of its own build, on the copies in $src. A changed patch file is in
+  # the drawn screens too.
+  #
+  # Anything else that the native image adds to V1's build could change the
+  # image's shell and not the drawn one, and no pattern finds every way to do
+  # that. So the evaluation stops when what it adds is not what a person last
+  # looked at: the end of postUnpack and every other attribute that differs.
+  # The hashes in store paths do not count.
+  nativeBuildDigest = "ed708c7dd17b23eac074219eae5ba3f7583d664650a1bebb730fc64601fb670b";
   patchNativeShell =
     let
-      native = images.netnative;
-      v1 = images.v1-candidate;
+      native = images.netnative.drvAttrs;
+      v1 = images.v1-candidate.drvAttrs;
       added =
         assert lib.hasPrefix v1.postUnpack native.postUnpack;
         lib.removePrefix v1.postUnpack native.postUnpack;
-      # What names the modules' folder or one of the modules.
-      names = text: lib.hasInfix "tufty2350/modules" text || builtins.match ".*zeniba_[a-z0-9_]+[.]py.*" text != null;
-      lines = lib.filter (line: names line && !lib.hasPrefix "#" line) (
-        map lib.trim (lib.splitString "\n" added)
+      differs = lib.filterAttrs (name: value: (v1.${name} or null) != value) (
+        lib.mapAttrs (_: _: null) v1 // native // { postUnpack = added; }
       );
-      modulePatch = builtins.match "patch -s( --fuzz=0)?( --no-backup-if-mismatch)? tufty2350/modules/zeniba/zeniba_[a-z0-9_]+[.]py < [^ ;&|]+[.]patch";
-      patches = lib.filter (line: modulePatch line != null) lines;
-      # The other lines that were there when this was written: they remove the
-      # modules of the V1 network service, which stageNative does too as far as
-      # the shell imports them, and look for leftovers.
-      known = [
-        "test ! -e tufty2350/modules/zeniba/zeniba_netnative.py"
-        ''for m in zeniba_net.py zeniba_net_device.py zeniba_netapi.py zeniba_wifi.py zeniba_wifiscan.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py zeniba_experiment.py zeniba_p05.py zeniba_p08_apps.py zeniba_p08_trace.py; do''
-        ''if [ "$m" = zeniba_net_device.py ]; then rm -f tufty2350/modules/zeniba/$m; continue; fi''
-        ''test -f tufty2350/modules/zeniba/$m''
-        ''rm tufty2350/modules/zeniba/$m''
-        ''for m in zeniba_net_device.py zeniba_netapi.py zeniba_p08.py zeniba_s02.py zeniba_net_cases.py zeniba_net_experiment.py zeniba_experiment.py zeniba_p05.py zeniba_p08_apps.py zeniba_p08_trace.py; do''
-        ''if grep -rqE "^[[:space:]]*(import|from) ''${m%.py}( |$)" tufty2350/modules; then''
-        ''echo "$m is still imported:"; grep -rnE "^[[:space:]]*(import|from) ''${m%.py}( |$)" tufty2350/modules; false''
-        ''grep -q 'import zeniba_netsvc as zn' tufty2350/modules/zeniba/zeniba_shell.py''
-        ''grep -q 'def _znet(' tufty2350/modules/zeniba/zeniba_volumes.py''
-        ''if grep -rn '_zeniba_net\|zeniba_net_device\|import zeniba_net as' tufty2350/modules/zeniba; then echo 'a frozen module still reaches the V1 service'; false; fi''
-      ];
-      unknown = lib.subtractLists known (lib.subtractLists patches lines);
-      # The same for the other attributes, which have no such line today.
-      elsewhere = lib.filter (
-        name:
-        let
-          value = native.drvAttrs.${name};
-        in
-        name != "postUnpack" && builtins.isString value && value != v1.drvAttrs.${name} or null && lib.hasInfix "tufty2350/modules" value
-      ) (lib.attrNames native.drvAttrs);
+      withoutHashes =
+        text: lib.concatStrings (lib.filter lib.isString (builtins.split "/nix/store/[0-9a-z]{32}-" text));
+      digest = builtins.hashString "sha256" (
+        withoutHashes (builtins.unsafeDiscardStringContext (builtins.toJSON differs))
+      );
+      isPatch = line: lib.hasPrefix "patch " line && lib.hasInfix " tufty2350/modules/zeniba/" line;
+      patches = lib.filter isPatch (lib.splitString "\n" added);
     in
-    assert lib.assertMsg (unknown == [ ] && elsewhere == [ ]) ''
-      tools/sim/smoke.nix: the native image does something to the shell's modules that the drawn screens would miss.
-      Do the same in stageNative, then add the line to `known`:
-      ${lib.concatStringsSep "\n" (unknown ++ elsewhere)}'';
-    # The patches that were there when this was written.
-    assert lib.all (p: lib.any (lib.hasInfix p) patches) [
-      "n45-shell-native-service.patch"
-      "n45-volumes-attach.patch"
-      "k09-shell-tick.patch"
-      "k09-power-message.patch"
-      "k16-shell-stuck.patch"
-      "launch-pending-shell.patch"
-    ];
-    # lib.trim drops the string context, which makes the patch files inputs.
-    lib.addContextFrom added (
-      lib.concatMapStringsSep "\n" (builtins.replaceStrings [ "tufty2350/modules/zeniba/" ] [ "$src/" ]) patches
-    );
+    assert lib.assertMsg (digest == nativeBuildDigest) ''
+      tools/sim/smoke.nix: what the native image adds to V1's build has changed (${lib.concatStringsSep ", " (lib.attrNames differs)}).
+      Look at the change in experiment/netnative/default.nix. The drawn screens have only the lines that begin with
+      `patch` and name a file in tufty2350/modules/zeniba/. If the change does anything else to the shell's modules, do
+      the same in stageNative. Then set nativeBuildDigest to ${digest}'';
+    lib.concatMapStringsSep "\n" (builtins.replaceStrings [ "tufty2350/modules/zeniba/" ] [ "$src/" ]) patches;
   # After candidate.stage: the modules that the native image freezes. Its
   # network service, C code on the badge, has a stand-in.
   stageNative = ''
