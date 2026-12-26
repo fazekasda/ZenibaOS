@@ -29,6 +29,11 @@ impl<'m> Bench<'m> {
         process
     }
 
+    /// Publishes where the wake-ups do not matter.
+    fn publish(&mut self, process: ProcessId, name: &str, bytes: &[u8]) {
+        let _ = self.topics.publish(process, name, bytes).unwrap();
+    }
+
     /// The next news, with the first byte of a value or 0.
     fn take(&mut self, process: ProcessId) -> Option<(SubscriptionId, News, u8)> {
         let mut into = [0; TOPIC_VALUE];
@@ -49,7 +54,7 @@ fn a_subscriber_gets_the_last_value_and_then_the_newest() {
     let subscriber = bench.launch(WK);
     let woken = bench.topics.publish(publisher, "temp", &[1, 2]).unwrap();
     assert!(woken.is_empty());
-    bench.topics.publish(publisher, "temp", &[3]).unwrap();
+    bench.publish(publisher, "temp", &[3]);
     let id = bench.topics.subscribe(subscriber, "temp").unwrap();
     assert_eq!(bench.take(subscriber), Some((id, value(1, 2), 3)));
     assert_eq!(bench.take(subscriber), None);
@@ -62,7 +67,7 @@ fn a_subscriber_gets_the_last_value_and_then_the_newest() {
     }
     assert_eq!(bench.take(subscriber), Some((id, value(3, 5), 6)));
     assert_eq!(bench.take(subscriber), None);
-    bench.topics.publish(publisher, "temp", &[]).unwrap();
+    bench.publish(publisher, "temp", &[]);
     assert_eq!(bench.take(subscriber), Some((id, value(0, 6), 0)));
 }
 
@@ -90,7 +95,7 @@ fn a_lost_publisher_is_told_once_and_takes_its_value() {
     let publisher = bench.launch(FG);
     let early = bench.launch(WK);
     let id = bench.topics.subscribe(early, "temp").unwrap();
-    bench.topics.publish(publisher, "temp", &[1]).unwrap();
+    bench.publish(publisher, "temp", &[1]);
     assert_eq!(bench.take(early), Some((id, value(1, 1), 1)));
 
     assert_eq!(bench.topics.close_all(publisher), Ok(WakeSet::of(WK)));
@@ -101,7 +106,7 @@ fn a_lost_publisher_is_told_once_and_takes_its_value() {
     assert_eq!(bench.take(early), None);
 
     let next = bench.launch(FG);
-    bench.topics.publish(next, "temp", &[2]).unwrap();
+    bench.publish(next, "temp", &[2]);
     assert_eq!(bench.take(early), Some((id, value(1, 1), 2)));
     assert_eq!(bench.take(late), Some((late_id, value(1, 1), 2)));
 }
@@ -113,7 +118,7 @@ fn a_withdrawn_topic_is_told_before_the_next_value() {
     let publisher = bench.launch(FG);
     let subscriber = bench.launch(WK);
     let id = bench.topics.subscribe(subscriber, "temp").unwrap();
-    bench.topics.publish(publisher, "temp", &[1]).unwrap();
+    bench.publish(publisher, "temp", &[1]);
     assert_eq!(bench.take(subscriber), Some((id, value(1, 1), 1)));
 
     // Two losses before the next look are told once.
@@ -126,7 +131,7 @@ fn a_withdrawn_topic_is_told_before_the_next_value() {
             bench.topics.withdraw(publisher, "temp"),
             Err(Error::Missing)
         );
-        bench.topics.publish(publisher, "temp", &[byte]).unwrap();
+        bench.publish(publisher, "temp", &[byte]);
     }
     assert_eq!(bench.take(subscriber), Some((id, News::PeerGone, 0)));
     assert_eq!(bench.take(subscriber), Some((id, value(1, 1), 3)));
@@ -176,12 +181,12 @@ fn a_busy_topic_does_not_hide_the_others() {
     let subscriber = bench.launch(WK);
     let busy = bench.topics.subscribe(subscriber, "busy").unwrap();
     let calm = bench.topics.subscribe(subscriber, "calm").unwrap();
-    bench.topics.publish(publisher, "calm", &[1]).unwrap();
-    bench.topics.publish(publisher, "busy", &[2]).unwrap();
+    bench.publish(publisher, "calm", &[1]);
+    bench.publish(publisher, "busy", &[2]);
     assert_eq!(bench.take(subscriber), Some((busy, value(1, 1), 2)));
-    bench.topics.publish(publisher, "busy", &[3]).unwrap();
+    bench.publish(publisher, "busy", &[3]);
     assert_eq!(bench.take(subscriber), Some((calm, value(1, 1), 1)));
-    bench.topics.publish(publisher, "calm", &[4]).unwrap();
+    bench.publish(publisher, "calm", &[4]);
     assert_eq!(bench.take(subscriber), Some((busy, value(1, 2), 3)));
     assert_eq!(bench.take(subscriber), Some((calm, value(1, 2), 4)));
 }
@@ -191,7 +196,7 @@ fn nothing_of_a_dead_process_reaches_its_replacement() {
     let mut values = empty();
     let mut bench = Bench::new(&mut values);
     let old = bench.launch(FG);
-    bench.topics.publish(old, "temp", &[1]).unwrap();
+    bench.publish(old, "temp", &[1]);
     let id = bench.topics.subscribe(old, "temp").unwrap();
     let new = bench.generations.issue(FG);
     assert_eq!(bench.topics.start(new), Err(Error::Busy));
