@@ -100,6 +100,29 @@ Python dictionaries, module globals, instances and keyword arguments share one s
 
 **Iteration** is by position in the entries. A change between two calls can make it skip or repeat keys, as in MicroPython, but it cannot fail. It ends, unless the program keeps adding keys until memory runs out.
 
+## The lexer
+
+The compiler starts with `compile::lexer`, which gives MicroPython's tokens.
+
+**Interface.** `new_lexer(heap, source)` takes a `str` or `bytes` block and returns one `Value`, the lexer. `next_token(heap, lexer, fuel)` returns a token, or `None` when the fuel is used up. A token has a `TokenKind`, its line and column from 1, and a range of a block. `text` reads that range and `copy_text` copies it into a new block. The range is the source itself where the bytes are the same, and a buffer of the lexer else. It is valid until the next call. The kinds are in MicroPython's order, so the binary operators of one group follow each other.
+
+- Names, numbers, `str` and `bytes` have a text. A number has no underscores and is not checked: `int::parse` with base 0 reads an integer, the float reader of RS12b the rest.
+- The bytes of a `str` are not checked for UTF-8. The parser refuses one that is not, also from a `\ud800` escape.
+- Names of more than 255 bytes are for the parser to refuse.
+- Errors are tokens: `Invalid`, `DedentMismatch`, `LonelyStringOpen`, `IndentTooDeep`, `BracketsTooDeep` and `UnicodeName`. The parser stops at the first one.
+
+**Steps.** A step takes one character or a few. 32 steps cost 1 fuel, and a call costs at least 1. All state is in the lexer block, so a collection may run between two calls. After `NoSpace` the same call can be repeated.
+
+**Limits.** At most 100 levels of indentation and 200 open brackets, as in CPython.
+
+**F-strings** are not read yet. The second part of RS14a adds them.
+
+**Differences from MicroPython.**
+
+- A backslash in front of a character that is not ASCII, in a raw string or as an unknown escape, keeps the bytes of the source. MicroPython encodes the first byte as a character of its own, which garbles the text.
+- The limits of indentation and brackets above. MicroPython has none.
+- `\N{...}` is a token. MicroPython raises `NotImplementedError` from the lexer, so the parser does that here.
+
 ## Programs
 
 Code always arrives as an image in the `.mpy` format, version 6, in one `bytes` block of the arena. The compiler writes the same format into such a block, so there is one loader, and stock MicroPython can check what our compiler makes. A file with native code is refused. The loader checks an image completely and once: every length and offset, every opcode, every table index and local number, that each jump and handler leads to the start of an instruction of the same function, and that no function can run off its end. It does not prove the depth of the operand stack or of the handler stack, so the VM checks both as it runs. It works in steps and does not recurse. After it, the dispatch loop still uses checked reads, but a failed one is `Corrupt`.
