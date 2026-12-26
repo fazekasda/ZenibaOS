@@ -353,8 +353,9 @@ impl Vm<'_> {
         if args.positional > taken + 1 {
             let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
             let error = Error::ArgumentsExcess {
-                max: number(taken + 1)?,
-                given: number(args.positional)?,
+                // The dictionary counts, also the one that `dict` makes.
+                max: 2,
+                given: number(args.positional + 1 - taken)?,
             };
             return Err(self.context().raise(error));
         }

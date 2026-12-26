@@ -270,6 +270,21 @@ pub fn store_cost(heap: &Heap<'_>, dict: Value, key: Value) -> Result<usize, Fau
     Ok(entries.saturating_mul(ENTRY_WORDS + 2).min(STEP_WORDS))
 }
 
+/// Words that [`set`] with this key writes at most: a new key that finds the
+/// block full, or a rebuild under way, takes the whole rebuild.
+pub fn set_cost(heap: &Heap<'_>, dict: Value, key: Value) -> Result<usize, Fault> {
+    let idle = field(heap, dict, PHASE)? == IDLE;
+    if idle && (field(heap, dict, USED)? as usize) < capacity(heap, block(heap, dict, ENTRIES)?)? {
+        return Ok(0);
+    }
+    // A value of a key that is there is replaced without a rebuild.
+    if idle && locate(heap, dict, key)?.is_some() {
+        return Ok(0);
+    }
+    let entries = capacity_for(len(heap, dict)?.saturating_add(1))?;
+    Ok(entries.saturating_mul(ENTRY_WORDS + 2))
+}
+
 /// Words that [`delete`] of this key writes at most to complete a rebuild.
 pub fn delete_cost(heap: &Heap<'_>, dict: Value, key: Value) -> Result<usize, Fault> {
     match locate(heap, dict, key)? {

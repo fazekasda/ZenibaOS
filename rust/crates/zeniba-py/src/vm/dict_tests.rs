@@ -273,7 +273,7 @@ fn dictionaries_refuse_what_micropython_refuses() {
         (made(|c| list(c, &[1]), 1), Error::NotIterable(names::INT),),
         (
             made(|c| c.small(1).small(2), 2),
-            Error::ArgumentsExcess { max: 1, given: 2 },
+            Error::ArgumentsExcess { max: 2, given: 3 },
         ),
         (
             empty()

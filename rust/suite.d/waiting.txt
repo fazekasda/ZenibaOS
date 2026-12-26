@@ -135,6 +135,7 @@ basics/dict_del.py  RS12c RS13: formatting, built-ins, list, dict or set
 basics/dict_fixed.py  RS13 RS83: container methods, list, dict or set, module errno
 basics/dict_fromkeys2.py  RS13: built-ins, container methods
 basics/dict_specialmeth.py  RS13: list, dict or set
+basics/dict_views.py  RS13: list, dict or set, container methods
 basics/equal_class.py  RS13: classes
 basics/errno1.py  RS13 RS83: list, dict or set, module errno
 basics/exception1.py  RS13: list, dict or set
