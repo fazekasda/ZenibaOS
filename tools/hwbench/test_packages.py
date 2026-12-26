@@ -24,7 +24,7 @@ IPCSRV_MAIN = os.path.join(PACKAGES, "ipcsrv", "worker.py")
 IPCSRV_MANIFEST = os.path.join(PACKAGES, "ipcsrv", "app.json")
 IPCFG_MAIN = os.path.join(PACKAGES, "ipcfg", "main.py")
 IPCFG_MANIFEST = os.path.join(PACKAGES, "ipcfg", "app.json")
-ALLOWED_IMPORTS = {"_zeniba", "_zeniba_board", "zeniba_ipc", "gc", "time"}
+ALLOWED_IMPORTS = {"_zeniba", "_zeniba_board", "zeniba_ipc", "zeniba_wifiscan", "gc", "time"}
 FSTRING_RE = re.compile(r"""(^|[^A-Za-z0-9_])f['"]""")
 
 
@@ -75,6 +75,7 @@ class TestPackagesCompile(unittest.TestCase):
         for path in py_files():
             with open(path, "r", encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), path)
+            siblings = {name[:-3] for name in os.listdir(os.path.dirname(path)) if name.endswith(".py")}
             for node in tree.body:
                 names = []
                 if isinstance(node, ast.Import):
@@ -84,7 +85,7 @@ class TestPackagesCompile(unittest.TestCase):
                 for name in names:
                     self.assertIn(
                         name,
-                        ALLOWED_IMPORTS,
+                        ALLOWED_IMPORTS | siblings,
                         "%s: top-level import %r is not allowed" % (path, name),
                     )
 
@@ -420,6 +421,214 @@ class TestIpcCfgBehaviour(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.app.on_event((1, 3), 0x4201, 0)
         self.assertEqual(self.drawn, [], "other events must not redraw")
+
+
+class FakeBadge:
+    """The modules that the apps of the extra bench parts use. Time passes only
+    in advance() and, one millisecond for each, in ticks_ms() and read()."""
+
+    MISSING, OK = -1, 0
+
+    def __init__(self, folder):
+        self.folder = os.path.join(PACKAGES, folder)
+        self.now, self.timers, self.drawn, self.requests = 0, [], [], []
+        self.services, self.scans, self.reads, self.replies = {}, [], 0, []
+        self.damage = {}  # which read of a package file goes wrong, and how
+
+    def ticks_ms(self):
+        self.now += 1
+        return self.now
+
+    def advance(self, ms):
+        end = self.now + ms
+        while self.timers and min(self.timers)[0] <= end:
+            at, n, fn, period = min(self.timers)
+            self.timers.remove((at, n, fn, period))
+            self.now = max(self.now, at)
+            self.timers.append((at + period, n, fn, period))
+            fn((0, 1), n)
+            while self.replies:  # after the request has returned, as on the badge
+                self.replies.pop(0)()
+        self.now = max(self.now, end)
+
+    def read(self, name):
+        self.reads += 1
+        with open(os.path.join(self.folder, name), "rb") as f:
+            return self.damage.get(self.reads, lambda x: x)(f.read())
+
+    def request(self, service, value, callback, timeout_ms=2000):
+        if service not in self.services:
+            return self.MISSING
+        self.requests.append(callback)
+        self.services[service]((1, 1), len(self.requests), value)
+        return len(self.requests)
+
+    def modules(self):
+        badge = self
+
+        class Scanner:
+            """Answers from badge.scans: ("busy",) refuses, ("ok", "done", 3)
+            accepts and ends with three networks."""
+
+            state, reason = "idle", None
+
+            def start(self):
+                self.plan = badge.scans.pop(0)
+                if self.plan[0] != "ok":
+                    self.state, self.reason = "failed", self.plan[0]
+                    return False
+                self.state, self.reason = "scanning", None
+                return True
+
+            def poll(self):
+                if self.state == "scanning":
+                    self.state = self.plan[1]
+                    self.reason = self.plan[2] if self.state == "failed" else None
+                return self.state
+
+            def results(self, limit=None):
+                return [None] * self.plan[2]
+
+        def after(ms, fn, period=None):
+            badge.timers.append((badge.now + ms, len(badge.timers) + 1, fn, period))
+
+        def reply(rid, value):
+            badge.replies.append(lambda: badge.requests[rid - 1]((0, 1), rid, badge.OK, value))
+            return True
+
+        def text(x, y, s, scale, color):
+            if x + 6 * scale * len(s) > 160 or y + 8 * scale > 120:
+                raise AssertionError("%r does not fit the screen" % s)
+            badge.drawn.append(s)
+
+        return {
+            "_zeniba": types.SimpleNamespace(after=after, read=self.read),
+            "_zeniba_board": types.SimpleNamespace(WIDTH=160, HEIGHT=120, text=text, present=lambda vsync=False: 0,
+                                                   fill=lambda *a: badge.drawn.clear()),
+            "zeniba_ipc": types.SimpleNamespace(OK=0, MISSING=-1, request=self.request, reply=reply,
+                                                register=lambda name, fn: self.services.update({name: fn})),
+            "zeniba_wifiscan": types.SimpleNamespace(Scanner=Scanner),
+            "time": types.SimpleNamespace(ticks_ms=self.ticks_ms, ticks_diff=lambda a, b: a - b),
+        }
+
+
+class ExtraPartsCase(unittest.TestCase):
+    """The apps of docs/emulator-badge-comparison.md, parts X1 to X3."""
+
+    package = None
+
+    def setUp(self):
+        self.badge = FakeBadge(self.package)
+        fakes = self.badge.modules()
+        before = dict(sys.modules)
+
+        def restore():
+            sys.modules.clear()
+            sys.modules.update(before)
+
+        self.addCleanup(restore)
+        sys.modules.update(fakes)
+        sys.path.insert(0, self.badge.folder)
+        self.addCleanup(sys.path.remove, self.badge.folder)
+        self.out = io.StringIO()
+
+    def load(self, name):
+        with redirect_stdout(self.out):
+            return load_module(os.path.join(self.badge.folder, name + ".py"), "%s_%s" % (self.package, name))
+
+    def go(self, fn, *args):
+        with redirect_stdout(self.out):
+            return fn(*args)
+
+
+class TestScanTest(ExtraPartsCase):
+    package = "scantest"
+
+    def test_the_first_try_is_made_in_start(self):
+        self.badge.scans = [("busy",), ("busy",), ("ok", "done", 3)]
+        app = self.load("main")
+        self.go(app.start, (0, 1))
+        self.assertEqual(len(self.badge.scans), 2)
+        self.assertIn("first try busy", self.badge.drawn)
+        self.go(self.badge.advance, 3000)
+        self.assertEqual(self.badge.drawn[1:5], ["first try busy", "tries 3", "busy 2", "other none"])
+        self.assertEqual(self.badge.drawn[-1], "FOUND 3")
+        self.assertRegex(self.out.getvalue(), r"^SCANTEST app: first try busy, tries 3, .*FOUND 3\n$")
+
+    def test_a_scan_that_was_accepted_too_early_shows(self):
+        self.badge.scans = [("ok", "failed", "cancelled"), ("ok", "failed", "radio"), ("ok", "failed", "radio"),
+                            ("ok", "done", 0)]
+        app = self.load("main")
+        self.go(app.start, (0, 1))
+        self.go(self.badge.advance, 9000)
+        self.assertEqual(self.badge.drawn[1:5], ["first try accepted", "tries 4", "busy 0",
+                                                 "other cancelled radio"])
+        self.assertEqual(self.badge.drawn[-1], "FOUND 0")
+
+    def test_busy_for_ever_ends(self):
+        self.badge.scans = [("busy",)] * 100
+        app = self.load("main")
+        self.go(app.start, (0, 1))
+        self.go(self.badge.advance, 60000)
+        self.assertEqual(self.badge.drawn[-1], "NO SCAN ENDED WELL")
+        self.assertEqual(len(self.badge.scans), 40)
+
+    def test_with_a_worker_only_the_worker_scans(self):
+        self.badge.scans = [("busy",), ("ok", "done", 5)]
+        worker, app = self.load("worker"), self.load("main")
+        self.go(worker.start, (1, 1))
+        self.assertEqual(len(self.badge.scans), 1, "the worker tries in start()")
+        self.go(app.start, (0, 1))
+        self.go(self.badge.advance, 3000)
+        self.assertEqual(self.badge.scans, [])
+        self.assertEqual((self.badge.drawn[0], self.badge.drawn[-1]), ("SCAN TEST worker", "FOUND 5"))
+        self.assertIn("SCANTEST worker: ", self.out.getvalue())
+        self.badge.services.clear()
+        self.go(self.badge.advance, 1000)
+        self.assertEqual(self.badge.drawn[-1], "the worker is gone")
+
+
+class TestLoadTest(ExtraPartsCase):
+    package = "loadtest"
+
+    def test_the_parts_are_what_the_worker_expects(self):
+        worker = self.load("worker")
+        self.assertGreater(worker.READS, 8 * worker.PARTS)
+        self.assertGreaterEqual(self.badge.now, worker.PARTS * worker.PART_MS)
+        self.assertEqual(sorted(x for x in os.listdir(self.badge.folder) if x.startswith("part")),
+                         ["part%d.py" % n for n in range(worker.PARTS)])
+
+    def test_a_wrong_byte_or_an_error_ends_the_load(self):
+        def fail(data):
+            raise OSError(5)
+
+        for damage in (lambda x: x[:-2] + b"\n\n", lambda x: x[:4096 // 8], fail):
+            self.badge.reads, self.badge.damage = 0, {20: damage}
+            with self.assertRaises((ValueError, OSError)):
+                self.load("worker")
+
+    def test_a_module_with_wrong_rows_ends_the_load(self):
+        sys.modules["part3"] = types.SimpleNamespace(ROWS=(1, 2))
+        with self.assertRaisesRegex(ValueError, "part3 has wrong rows"):
+            self.load("worker")
+
+    def test_the_screen_counts_until_the_worker_is_there(self):
+        app, worker = self.load("main"), None
+        self.go(app.start, (0, 1))
+        self.go(self.badge.advance, 5300)
+        self.assertIn("5", self.badge.drawn)
+        worker = self.load("worker")
+        self.go(worker.start, (1, 1))
+        self.go(self.badge.advance, 500)
+        self.assertEqual(self.badge.drawn, ["LOAD TEST", "LOADED", "reads %d" % worker.READS])
+
+    def test_a_worker_that_never_comes(self):
+        app = self.load("main")
+        self.go(app.start, (0, 1))
+        self.go(self.badge.advance, 29000)
+        self.assertNotIn("NOT LOADED", self.badge.drawn)
+        self.go(self.badge.advance, 2000)
+        self.assertEqual(self.badge.drawn, ["LOAD TEST", "NOT LOADED"])
 
 
 if __name__ == "__main__":
