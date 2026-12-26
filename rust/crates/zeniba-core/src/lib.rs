@@ -11,7 +11,9 @@ pub mod health;
 mod id;
 mod name;
 mod ops;
+mod pool;
 mod requests;
+mod streams;
 mod table;
 mod timers;
 mod topics;
@@ -23,10 +25,12 @@ pub use events::{EVENTS, Event, Events};
 pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
 pub use name::{NAME_MAX, valid_name};
 pub use ops::{Completion, OPERATIONS, OpId, Operations};
+pub use pool::{BUFFER_PER_PROCESS, BUFFER_TOTAL, PAGE, POOL, Pool, STREAM_TOTAL};
 pub use requests::{
     MESSAGE, OPEN_REQUESTS, QUEUE_DEPTH, RequestId, Requests, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS,
     Target, Token,
 };
+pub use streams::{STREAM_COPY, STREAM_ENDS, STREAM_MAX, STREAM_MIN, StreamEnd, StreamId, Streams};
 pub use timers::{TIMERS, TimerId, Timers};
 pub use topics::{
     News, SUBSCRIPTIONS, SubscriptionId, TOPIC_VALUE, TOPICS, TOPICS_PER_PUBLISHER, TopicValues,

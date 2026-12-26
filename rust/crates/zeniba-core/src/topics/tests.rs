@@ -214,3 +214,70 @@ fn nothing_of_a_dead_process_reaches_its_replacement() {
     assert_eq!(bench.topics.take(old, &mut into), Err(Error::Stale));
     assert_eq!(bench.topics.close_all(old), Err(Error::Stale));
 }
+
+#[test]
+fn two_publishers_keep_their_own_values() {
+    let mut values = empty();
+    let mut bench = Bench::new(&mut values);
+    let first = bench.launch(FG);
+    let second = bench.launch(WK);
+    let reader = bench.launch(Slot::Repl);
+    let temp = bench.topics.subscribe(reader, "temp").unwrap();
+    let wind = bench.topics.subscribe(reader, "wind").unwrap();
+    bench.publish(first, "temp", &[1]);
+    bench.publish(second, "wind", &[2, 2]);
+    assert_eq!(bench.take(reader), Some((temp, value(1, 1), 1)));
+    assert_eq!(bench.take(reader), Some((wind, value(2, 1), 2)));
+    bench.publish(second, "wind", &[3]);
+    assert_eq!(bench.take(reader), Some((wind, value(1, 2), 3)));
+    assert_eq!(bench.take(reader), None);
+}
+
+#[test]
+fn two_subscriptions_to_one_name_each_get_the_value() {
+    let mut values = empty();
+    let mut bench = Bench::new(&mut values);
+    let publisher = bench.launch(FG);
+    let subscriber = bench.launch(WK);
+    let first = bench.topics.subscribe(subscriber, "temp").unwrap();
+    let second = bench.topics.subscribe(subscriber, "temp").unwrap();
+    bench.publish(publisher, "temp", &[1]);
+    assert_eq!(bench.take(subscriber), Some((first, value(1, 1), 1)));
+    assert_eq!(bench.take(subscriber), Some((second, value(1, 1), 1)));
+    assert_eq!(bench.take(subscriber), None);
+    assert_eq!(bench.topics.unsubscribe(subscriber, first), Ok(()));
+    bench.publish(publisher, "temp", &[2]);
+    assert_eq!(bench.take(subscriber), Some((second, value(1, 2), 2)));
+    assert_eq!(bench.take(subscriber), None);
+}
+
+#[test]
+fn a_dead_subscriber_with_news_leaves_the_others_theirs() {
+    let mut values = empty();
+    let mut bench = Bench::new(&mut values);
+    let publisher = bench.launch(FG);
+    let dying = bench.launch(WK);
+    let staying = bench.launch(Slot::Repl);
+    let _ = bench.topics.subscribe(dying, "temp").unwrap();
+    let id = bench.topics.subscribe(staying, "temp").unwrap();
+    bench.publish(publisher, "temp", &[1]);
+    assert_eq!(bench.topics.close_all(dying), Ok(WakeSet::EMPTY));
+    assert_eq!(
+        bench.topics.publish(publisher, "temp", &[2]),
+        Ok(WakeSet::of(Slot::Repl))
+    );
+    assert_eq!(bench.take(staying), Some((id, value(1, 2), 2)));
+}
+
+#[test]
+fn a_loss_reaches_one_that_never_looked() {
+    let mut values = empty();
+    let mut bench = Bench::new(&mut values);
+    let publisher = bench.launch(FG);
+    let subscriber = bench.launch(WK);
+    let id = bench.topics.subscribe(subscriber, "temp").unwrap();
+    bench.publish(publisher, "temp", &[1]);
+    assert_eq!(bench.topics.close_all(publisher), Ok(WakeSet::of(WK)));
+    assert_eq!(bench.take(subscriber), Some((id, News::PeerGone, 0)));
+    assert_eq!(bench.take(subscriber), None);
+}
