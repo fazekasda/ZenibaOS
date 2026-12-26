@@ -273,6 +273,7 @@ static_names! {
         ERRNO = "errno",
         __TRACEBACK__ = "__traceback__",
         KEEPENDS = "keepends",
+        MODULE = "module",
     }
 }
 
@@ -336,6 +337,25 @@ pub fn static_text(id: u32) -> Option<&'static [u8]> {
         return None;
     }
     TEXTS.get(id as usize).map(|text| text.as_bytes())
+}
+
+/// The static name with this text, for a table that the compiler makes. A
+/// text that is not in the list above does not compile there.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "for constants, where the compiler rejects both"
+)]
+pub const fn required(text: &str) -> Value {
+    let mut id = 1;
+    while id < NAME_COUNT {
+        let known = TEXTS[id].as_bytes();
+        if !less(known, text.as_bytes()) && !less(text.as_bytes(), known) {
+            return name(id as u32);
+        }
+        id += 1;
+    }
+    panic!("a name of a module is missing in the list of static names")
 }
 
 /// The static name with this text, by binary search.

@@ -19,7 +19,7 @@ impl Vm<'_> {
 
     /// Where `STORE_NAME` stores: the namespace of a class body, else the
     /// globals.
-    fn locals(&self, code: &Code) -> Result<Value, Fault> {
+    pub(super) fn locals(&self, code: &Code) -> Result<Value, Fault> {
         match self.frame()?.locals {
             Value::NULL => self.globals(code),
             locals => Ok(locals),

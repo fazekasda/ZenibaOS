@@ -15,7 +15,7 @@ use crate::int::Job;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::text;
 use crate::{
-    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, object, string,
+    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, module, object, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -164,6 +164,8 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Object::Type(_) => &types::TYPE,
             Object::Function(_) | Object::Stepped(_) | Object::Text(_) => &types::FUNCTION,
         },
+        Class::Module(_) if module::is_module(value) => &module::MODULE,
+        Class::Module(_) => &module::MODULE_FUNCTION,
         Class::Ref(_) => match cx.heap.kind(value)? {
             Kind::Str => &types::STR,
             Kind::Bytes => &types::BYTES,
@@ -728,6 +730,10 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
                 None => return not_yet(cx, Later::Rs13),
             },
         },
+        Class::Module(_) if !module::is_module(value) => {
+            let function = module::function(cx.modules, value);
+            Target::Builtin(function.ok_or(Fault::Corrupt)?)
+        }
         Class::Ref(_) if cx.heap.kind(value)? == Kind::Function => Target::Function(value),
         _ => {
             let name = type_name(cx, value)?;

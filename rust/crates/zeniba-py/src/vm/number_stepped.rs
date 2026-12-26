@@ -19,6 +19,7 @@ use crate::float;
 use crate::format;
 use crate::heap::Kind;
 use crate::int::{self, Begun, Budget, MAX_DIGITS, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr};
+use crate::module;
 use crate::number_builtins::word;
 use crate::object::{Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
@@ -210,6 +211,9 @@ pub(super) fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Optio
 /// `str(value)`, or `repr(value)`, of a value that is a number or `None`.
 fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
+    if module::is_module(value) {
+        return Ok(Step::Done(module::repr(cx, value)?));
+    }
     match value {
         Value::NONE => return new_str(cx, b"None"),
         Value::FALSE => return new_str(cx, b"False"),

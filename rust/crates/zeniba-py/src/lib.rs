@@ -20,6 +20,7 @@ mod host;
 pub mod int;
 pub mod list;
 pub mod loader;
+pub mod module;
 pub mod names;
 mod number_builtins;
 pub mod object;

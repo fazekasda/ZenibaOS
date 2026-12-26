@@ -9,7 +9,7 @@ use crate::{BinaryOp, UnaryOp, Value, object};
 pub enum Later {
     /// Containers, classes and built-in functions.
     Rs13,
-    /// Modules.
+    /// Modules that are not built in: files, folders and packages.
     Rs32,
 }
 
@@ -238,6 +238,11 @@ pub enum Error {
     /// A slice of a `bytearray` is replaced by what is no `bytes`,
     /// `bytearray` or `memoryview`.
     ArrayRequired,
+    /// `ImportError: no module named 'x'`, of a name in a built-in module that
+    /// has no such submodule.
+    NoModule(Value),
+    /// `ImportError: can't import name x`.
+    CannotImportName(Value),
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -384,6 +389,7 @@ impl Error {
             Self::NoAttribute { .. } | Self::TypeNoAttribute { .. } => object::ATTRIBUTE_ERROR,
             Self::NotImplemented(_) => object::NOT_IMPLEMENTED_ERROR,
             Self::Raised(class) => class,
+            Self::NoModule(_) | Self::CannotImportName(_) => object::IMPORT_ERROR,
             Self::UnsupportedUnary { .. }
             | Self::UnsupportedBinary { .. }
             | Self::NotIterable(_)
@@ -519,6 +525,8 @@ impl Error {
             Self::CharOverflow => none(89),
             Self::AttributesUnsupported => none(90),
             Self::ArrayRequired => none(91),
+            Self::NoModule(name) => one(92, name),
+            Self::CannotImportName(name) => one(93, name),
         }
     }
 
@@ -650,6 +658,8 @@ impl Error {
             89 => Self::CharOverflow,
             90 => Self::AttributesUnsupported,
             91 => Self::ArrayRequired,
+            92 => Self::NoModule(first),
+            93 => Self::CannotImportName(first),
             _ => return None,
         })
     }
@@ -680,6 +690,8 @@ mod tests {
             },
             Error::ArgumentsExcess { max: 2, given: 3 },
             Error::NotImplemented(Later::Rs32),
+            Error::NoModule(Value::NONE),
+            Error::CannotImportName(Value::TRUE),
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

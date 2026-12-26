@@ -3,6 +3,7 @@
 
 use crate::builtins;
 use crate::exception::types as exceptions;
+use crate::module;
 use crate::number_builtins;
 use crate::ops::types;
 use crate::text_builtins;
@@ -329,6 +330,7 @@ objects! {
     BYTEARRAY_ISDIGIT = Object::Text(&text_builtins::ISDIGIT[2]),
     BYTEARRAY_ISUPPER = Object::Text(&text_builtins::ISUPPER[2]),
     BYTEARRAY_ISLOWER = Object::Text(&text_builtins::ISLOWER[2]),
+    MODULE_TYPE = Object::Type(&module::MODULE),
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),
