@@ -23,7 +23,7 @@ Task CTF30 removed the shared block from the native images, and HF16 moved that 
 
 The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1.
 
-This has caused a fault in the emulator, on the CTF image (UF2 `42460fca…`) with Citizen and the CTF worker in the boot slots. HOME was pressed while the worker loaded:
+In the emulator, HOME during the load made the worker fail in some runs. This was the CTF image (UF2 `42460fca…`) with Citizen and the CTF worker in the boot slots:
 
 | Run | Worker failed |
 | --- | --- |

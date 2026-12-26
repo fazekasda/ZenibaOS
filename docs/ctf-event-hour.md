@@ -8,11 +8,15 @@ This holds for every restart with the slots of [step 6](ctf-rehearsal.md#6-boot-
 
 1. **Do not press HOME yet.** Do not delete files or save Wi-Fi settings either. The CTF worker is still loading, and HOME at that moment can break it.
 2. In Citizen press B, then DOWN until **Capture the flag** shows, then B.
-3. `NO GAME YET` means that the worker is ready. So does `SETTINGS`, which reports a bad settings file. Now HOME is safe. `NO CTF RUNS` means that it is not: wait and press B to ask again.
-4. If HOME was pressed too early, press RESET and wait, even if all looks fine.
-5. If `NO CTF RUNS` stays, press HOME. If the launcher shows `Worker: CTF Controls failed to start` or `raised`, select **CTF Controls** and press B.
+3. Wait for `NO GAME YET`. Then the worker is ready and HOME is safe. `SETTINGS` also means ready, but the settings file is missing or bad.
+4. `NO CTF RUNS`, `NOT READY` or `NO REPLY`: wait, then press B to ask again. The worker may still be loading.
+5. Not ready after 1 minute: do not press HOME. Press RESET and wait again. If that does not help either, [take the apps away](#when-it-freezes-at-every-start) and copy them again.
+6. HOME pressed too early: press RESET and wait, even if all looks fine.
+7. The launcher already shows `Worker: CTF Controls failed to start` or `raised`: select **CTF Controls** and press B.
 
-The fault was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)). With both slots at `none` no worker loads at a restart, and you can press HOME at once.
+**After B on CTF Controls** the worker loads, too. Wait for `Worker CTF Controls running`. If it does not show, wait 1 minute. Then press A and wait until Controls shows its rows, such as **Start game**, before you press HOME. HOME during this load was not tested.
+
+The minute is a guess. Nobody has measured the load on a badge. The fault was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)). With both slots at `none` no worker loads at a restart, and you can press HOME at once.
 
 ## Checklist
 
@@ -47,15 +51,21 @@ The fault was seen in the emulator only ([what was seen](ctf-stability-performan
 
 ## When it freezes at every start
 
-Hold C while the badge starts, until the `RECOVERY` screen shows. No saved app starts. **You cannot change the boot slots from here**: after this start the launcher has no **Settings**, also not through **Open the launcher**. Take the app away instead. You need a computer:
+Hold C while the badge starts, until the `RECOVERY` screen shows. No saved app starts. **You cannot change the boot slots from here**: after this start the launcher has no **Settings**, also not through **Open the launcher**. Take the apps away instead. You need a computer:
 
 1. Select **USB disk mode** and press A.
-2. Copy the folder `apps/ctf` from the drive to the computer. It holds your `settings.json`. Then delete the folder on the drive and eject. The badge restarts without the worker.
-3. If Citizen opens, press HOME. In **Settings**, **Boot apps**, set both slots to `none` and save.
-4. If it still freezes, do the same with `apps/citizen`. A saved app that is missing opens the launcher, and **Settings** is there again.
-5. In **USB disk mode**, copy the folders back and eject. Start the worker with B on CTF Controls.
+2. Copy the folders `apps/ctf` and `apps/citizen` from the drive to the computer. They hold your settings. Check the copies, then delete both folders on the drive and eject.
+3. The badge restarts into the launcher. In **Settings**, **Boot apps**, set **both** slots to `none` and save. **Do this before you copy anything back**, or the badge starts the same apps again.
+4. In **USB disk mode**, copy the folders back and eject. Start the worker with B on CTF Controls.
 
-Without a computer only **Format the app volume** is left: A, then B three times. **It erases all apps and their settings files**, so there is no CTF until you copy them again. Scores and PIN stay. Press RESET afterwards to get **Settings** back.
+If you took only one folder away, step 3 differs:
+
+| Missing | What starts | Before Settings |
+| --- | --- | --- |
+| Only `ctf` | Citizen, no worker | Press HOME |
+| Only `citizen` | The launcher, and the worker still loads | Wait 1 minute and press nothing |
+
+Without a computer only **Format the app volume** is left: A, then B three times. **It erases every file on the drive**: all apps and their settings, assets, `wifi.json` and anything else you put there. There is no CTF until you copy the apps again. Scores and PIN stay. Afterwards press RESET and do step 3 before you copy.
 
 This way out was tried in the emulator only, on the native image and not the CTF image. USB disk mode was started there, but the folder was deleted in the flash file and not over USB.
 
