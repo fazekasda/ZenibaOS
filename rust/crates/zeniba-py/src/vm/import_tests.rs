@@ -3,9 +3,10 @@ extern crate std;
 use std::vec::Vec;
 
 use super::exception_tests::output;
+use super::stepped_tests::catching;
 use super::testing::{Asm, Image, Room, run_with};
 use super::*;
-use crate::bind::{Function, MAX_PARAMS, Param};
+use crate::bind::{Function, MAX_PARAMS, Param, Ret};
 use crate::module::{Member, Module, ordered};
 use crate::names::required;
 use crate::opcode::*;
@@ -27,8 +28,41 @@ const GET: Function = Function::new(
     same,
 );
 
-const WIFI_MEMBERS: &[(Value, Member)] = &[(required("value"), Member::Value(Value::TRUE))];
-static WIFI: Module = Module::new(required("net.wifi"), WIFI_MEMBERS);
+/// `set(value, key=None, *rest)`: what it got, and how many further ones.
+fn got(
+    cx: &mut Context<'_, '_>,
+    args: &[Value; MAX_PARAMS],
+    rest: &[Value],
+) -> Result<Value, Fault> {
+    let key = match args[1].is_null() {
+        true => Value::NONE,
+        false => args[1],
+    };
+    let count = u8::try_from(rest.len()).map_err(|_| Fault::Corrupt)?;
+    (args[0], key, count).into_value(cx)
+}
+
+const SET: Function = Function::new(
+    &[
+        Param {
+            name: "value",
+            required: true,
+        },
+        Param {
+            name: "key",
+            required: false,
+        },
+    ],
+    true,
+    true,
+    got,
+);
+
+const WIFI_MEMBERS: [(Value, Member); 2] = ordered([
+    (required("value"), Member::Value(Value::TRUE)),
+    (required("set"), Member::Function(&SET)),
+]);
+static WIFI: Module = Module::new(required("net.wifi"), &WIFI_MEMBERS);
 const NET_MEMBERS: &[(Value, Member)] = &[(required("wifi"), Member::Module(&WIFI))];
 static NET: Module = Module::new(required("net"), NET_MEMBERS);
 
@@ -241,6 +275,99 @@ fn a_dotted_name_goes_through_submodules() {
     code = show(&mut image, code, "w.__name__");
     let image = image.build(Image::module(4, code.end()));
     shows(&image, "True\n<module 'net.wifi'>\nTrue\nnet.wifi\n");
+}
+
+/// ```python
+/// from net.wifi import set
+/// print(set(1))
+/// print(set(key=2, value=1))
+/// print(set(*(1, 2, 3, 4)))
+/// print(set(**{"value": 5}))
+/// try:
+///     set(1, wrong=2)
+/// except TypeError:
+///     print("caught")
+/// print(set(6))
+/// ```
+/// The keywords, `*` and `**` reach a function of a module, and an error after
+/// the arguments were laid out leaves the stack right for the handler.
+#[test]
+fn a_function_of_a_module_takes_keywords_and_starred_arguments() {
+    let mut image = Image::new();
+    let [set, key, value, wrong, print, error, caught] = [
+        "set",
+        "key",
+        "value",
+        "wrong",
+        "print",
+        "TypeError",
+        "caught",
+    ]
+    .map(|name| image.name(name));
+    let code = import(&mut image, Asm::default(), "net.wifi", 0, &["set"])
+        .with(IMPORT_FROM, set)
+        .with(STORE_NAME, set)
+        .op(POP_TOP);
+    let shown = |code: Asm, args: &dyn Fn(Asm) -> Asm| {
+        args(code.with(LOAD_NAME, print).with(LOAD_NAME, set))
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+    };
+    let mut code = shown(code, &|c| c.small(1).with(CALL_FUNCTION, 1));
+    code = shown(code, &|c| {
+        c.with(LOAD_CONST_STRING, key)
+            .small(2)
+            .with(LOAD_CONST_STRING, value)
+            .small(1)
+            .with(CALL_FUNCTION, 2 << 8)
+    });
+    // The tuple is starred, so bit 0 of the bitmap is set.
+    code = shown(code, &|c| {
+        c.small(1)
+            .small(2)
+            .small(3)
+            .small(4)
+            .with(BUILD_TUPLE, 4)
+            .small(1)
+            .with(CALL_FUNCTION_VAR_KW, 1)
+    });
+    code = shown(code, &|c| {
+        c.op(LOAD_NULL)
+            .with(BUILD_MAP, 1)
+            .small(5)
+            .with(LOAD_CONST_STRING, value)
+            .op(STORE_MAP)
+            .small(0)
+            .with(CALL_FUNCTION_VAR_KW, 1 << 8)
+    });
+    code = catching(
+        0,
+        code,
+        LOAD_NAME,
+        error,
+        |code| {
+            code.with(LOAD_NAME, set)
+                .small(1)
+                .with(LOAD_CONST_STRING, wrong)
+                .small(2)
+                .with(CALL_FUNCTION, 1 | 1 << 8)
+                .op(POP_TOP)
+        },
+        |code| {
+            code.with(LOAD_NAME, print)
+                .with(LOAD_CONST_STRING, caught)
+                .with(CALL_FUNCTION, 1)
+                .op(POP_TOP)
+        },
+    );
+    code = shown(code, &|c| c.small(6).with(CALL_FUNCTION, 1));
+    let mut module = Image::module(12, code.end());
+    module.n_exc_stack = 1;
+    let image = image.build(module);
+    shows(
+        &image,
+        "(1, None, 0)\n(1, 2, 0)\n(1, 2, 2)\n(5, None, 0)\ncaught\n(6, None, 0)\n",
+    );
 }
 
 /// The exception that ends the program, as `print_exception` writes its last

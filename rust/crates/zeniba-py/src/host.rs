@@ -16,6 +16,8 @@ pub trait Host {
     fn write(&mut self, bytes: &[u8]);
     /// How other crates reach their own type.
     fn as_any(&mut self) -> &mut dyn Any;
+    /// The same to ask only, see `bind::Py::ask`.
+    fn as_any_ref(&self) -> &dyn Any;
 }
 
 /// What an operation of the VM may use.

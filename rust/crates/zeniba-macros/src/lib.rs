@@ -23,7 +23,9 @@
 //!
 //! The module gets `MODULE`, the table for the VM, and `STUB`, the text of its
 //! `.pyi` file. `#[py_submodule] use super::wifi;` makes another such module a
-//! member. Names of modules and members have to be static names of the VM.
+//! member. Names of modules and members have to be static names of the VM, see
+//! `zeniba-pyapi`. A name that is a keyword of Python does not compile, nor
+//! does a parameter with a default before one without.
 //!
 //! Arguments: `bool`, `i32`, `u32`, `i64`, `f32`, `&str`, `&[u8]`, `Value`,
 //! an `#[py_enum]` of the module, `Option` of these for `None`, and `&[Value]`
@@ -32,7 +34,8 @@
 //!
 //! A function that changes something outside the VM takes `py: Py` first. It
 //! takes `Str` and `Buffer` instead of `&str` and `&[u8]`, and reaches the
-//! host through `Py::commit`. See `zeniba_py::bind`.
+//! host to change something only through `Py::commit` and its like. See
+//! `zeniba_py::bind`.
 
 mod module;
 mod stub;

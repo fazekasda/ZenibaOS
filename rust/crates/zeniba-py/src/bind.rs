@@ -13,10 +13,13 @@
 //! - A function without [`Py`] has no way to the host. It may take `&str` and
 //!   `&[u8]` that lie in the arena, and returns a value of its own.
 //! - A function with [`Py`] may make values as it goes, but reaches the host
-//!   only through [`Py::commit`], which consumes the `Py`, so nothing is
-//!   allocated afterwards. Its result is one of the [`Done`] types.
+//!   to change something only through [`Py::commit`] and its like, which consume
+//!   the `Py`, so nothing is allocated afterwards. Its result is one of the
+//!   [`Done`] types. It may ask the host through [`Py::ask`] at any time.
 //!
 //! A function is short: at most 5 ms.
+
+use core::any::Any;
 
 use crate::heap::{Heap, Kind};
 use crate::int;
@@ -53,7 +56,7 @@ pub struct Param {
 
 impl Function {
     /// For constants only: more than [`MAX_PARAMS`] parameters do not compile,
-    /// nor does an optional one before a required one without keywords.
+    /// nor does an optional one before a required one, which no stub can say.
     #[allow(
         clippy::indexing_slicing,
         clippy::panic,
@@ -64,7 +67,7 @@ impl Function {
         let mut at = 1;
         while at < params.len() {
             assert!(
-                keywords || params[at - 1].required || !params[at].required,
+                params[at - 1].required || !params[at].required,
                 "a required parameter follows an optional one"
             );
             at += 1;
@@ -80,8 +83,9 @@ impl Function {
     /// Binds the arguments as the VM holds them, the keywords as pairs of a
     /// name and a value, and calls the function.
     ///
-    /// The errors are those of MicroPython's built-ins: they do not name the
-    /// function.
+    /// The errors are those of MicroPython's built-ins and do not name the
+    /// function: with `keywords` those of `mp_arg_parse_all` in
+    /// `py/argcheck.c`, else those of a function of fixed arguments.
     pub fn invoke(
         &self,
         cx: &mut Context<'_, '_>,
@@ -91,41 +95,60 @@ impl Function {
         let mut bound = [Value::NULL; MAX_PARAMS];
         let params = self.params.len();
         let rest = positional.get(params..).unwrap_or_default();
-        if !self.keywords && !keywords.is_empty() {
-            return Err(cx.raise(Error::NoKeywords));
-        }
-        if !self.rest && !rest.is_empty() {
-            return Err(self.wrong_count(cx, positional.len()));
-        }
         for (target, &value) in bound.iter_mut().take(params).zip(positional) {
             *target = value;
         }
-        for &[key, value] in keywords.as_chunks::<2>().0 {
-            let text = str_bytes(cx.heap, key)?;
-            let found = self.params.iter().position(|p| p.name.as_bytes() == text);
-            let Some(target) = found.and_then(|at| bound.get_mut(at)) else {
-                return Err(cx.raise(Error::UnexpectedKeyword(key)));
-            };
-            if !target.is_null() {
-                return Err(cx.raise(Error::MultipleValues(key)));
+        if self.keywords {
+            self.bind_keywords(cx, &mut bound, positional.len(), keywords)?;
+        } else {
+            let required = self.params.iter().filter(|p| p.required).count();
+            if !keywords.is_empty() {
+                return Err(cx.raise(Error::NoKeywords));
             }
-            *target = value;
-        }
-        let missing = self
-            .params
-            .iter()
-            .zip(&bound)
-            .position(|(param, value)| param.required && value.is_null());
-        if let Some(at) = missing {
-            return Err(match self.keywords {
-                true => {
-                    let at = u32::try_from(at).map_err(|_| Fault::Corrupt)?;
-                    cx.raise(Error::MissingPositional(at))
-                }
-                false => self.wrong_count(cx, positional.len()),
-            });
+            if positional.len() < required || (!self.rest && !rest.is_empty()) {
+                return Err(self.wrong_count(cx, positional.len()));
+            }
         }
         (self.call)(cx, &bound, rest)
+    }
+
+    /// Takes the keywords for the parameters behind the `given` positional
+    /// arguments, and checks in the order of `mp_arg_parse_all`.
+    fn bind_keywords(
+        &self,
+        cx: &mut Context<'_, '_>,
+        bound: &mut [Value; MAX_PARAMS],
+        given: usize,
+        keywords: &[Value],
+    ) -> Result<(), Fault> {
+        let mut found = 0;
+        for (param, target) in self.params.iter().zip(bound).skip(given) {
+            for &[key, value] in keywords.as_chunks::<2>().0 {
+                if str_bytes(cx.heap, key)? == param.name.as_bytes() {
+                    *target = value;
+                    found += 1;
+                    break;
+                }
+            }
+            if target.is_null() && param.required {
+                let name = match find_static(param.name.as_bytes()) {
+                    Some(name) => name,
+                    None => cx
+                        .names
+                        .intern(cx.heap, param.name.as_bytes())?
+                        .map_err(|_| Fault::Corrupt)?,
+                };
+                return Err(cx.raise(Error::ArgumentRequired(name)));
+            }
+        }
+        if !self.rest && given > self.params.len() {
+            return Err(cx.raise(Error::ExtraPositional));
+        }
+        // A name that is unknown, given twice or taken by position is left.
+        if found < keywords.len() / 2 {
+            return Err(cx.raise(Error::ExtraKeywords));
+        }
+        Ok(())
     }
 
     /// The error for a number of positional arguments that does not fit, in
@@ -134,7 +157,7 @@ impl Function {
         let max = self.params.len();
         let min = self.params.iter().filter(|p| p.required).count();
         let number = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        cx.raise(if min == max && !self.rest && !self.keywords {
+        cx.raise(if min == max && !self.rest {
             Error::ArgumentCount {
                 expected: number(min),
                 given: number(given),
@@ -245,21 +268,22 @@ impl<T: Arg> Arg for Option<T> {
 pub struct Str(Value);
 
 impl Arg for Str {
+    /// Pays for the whole text, which the function may go through.
     fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
-        match string::text(cx.heap, value)? {
-            Some(Text::Str(_)) => {}
+        let len = match string::text(cx.heap, value)? {
+            Some(Text::Str(bytes)) => bytes.len(),
             Some(Text::Bytes(bytes)) => {
-                let len = bytes.len();
                 if core::str::from_utf8(bytes).is_err() {
                     return Err(cx.raise(Error::Raised(object::UNICODE_ERROR)));
                 }
-                cx.charge(len / 4);
+                bytes.len()
             }
             None => {
                 let name = type_name(cx, value)?;
                 return Err(cx.raise(Error::KeywordNotStr(name)));
             }
-        }
+        };
+        cx.charge(len / 4);
         Ok(Self(value))
     }
 }
@@ -278,9 +302,13 @@ impl Str {
 pub struct Buffer(Value);
 
 impl Arg for Buffer {
+    /// Pays for the whole buffer, which the function may go through.
     fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
-        match string::buffer(cx.heap, value)? {
-            Some(_) => Ok(Self(value)),
+        match string::buffer(cx.heap, value)?.map(<[u8]>::len) {
+            Some(len) => {
+                cx.charge(len / 4);
+                Ok(Self(value))
+            }
             None => Err(cx.raise(Error::BufferRequired)),
         }
     }
@@ -517,17 +545,17 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         new_bytes(self.cx.heap, bytes)
     }
 
-    /// New `bytes` of length `len`, all zero, to be filled.
-    pub fn zeroed_bytes(&mut self, len: usize) -> Result<Value, Fault> {
+    /// New `bytes` of length `len`, all zero, to be filled. Only these can be
+    /// written to.
+    pub fn zeroed_bytes(&mut self, len: usize) -> Result<NewBytes, Fault> {
         self.cx.charge(len / 4);
         let bytes = self.cx.heap.alloc_bytes_uninit(Kind::Bytes, len)?;
         self.cx.heap.bytes_mut(bytes)?.fill(0);
-        Ok(bytes)
+        Ok(NewBytes(bytes))
     }
 
-    /// Copies a whole argument into `to`, `bytes` of this `Py`, from byte
-    /// `at` on.
-    pub fn copy(&mut self, to: Value, at: usize, from: Buffer) -> Result<(), Fault> {
+    /// Copies a whole argument into `to`, from byte `at` on.
+    pub fn copy(&mut self, to: &NewBytes, at: usize, from: Buffer) -> Result<(), Fault> {
         let len = self.bytes(from)?.len();
         self.cx.charge(len / 4);
         // Through a small piece: both lie in the arena.
@@ -542,7 +570,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
                 .copy_from_slice(source.ok_or(Fault::Corrupt)?);
             let start = at.checked_add(done).ok_or(Fault::Corrupt)?;
             let end = start.checked_add(now).ok_or(Fault::Corrupt)?;
-            let target = self.cx.heap.bytes_mut(to)?;
+            let target = self.cx.heap.bytes_mut(to.0)?;
             let target = target.get_mut(start..end).ok_or(Fault::Corrupt)?;
             target.copy_from_slice(piece.get(..now).ok_or(Fault::Corrupt)?);
             done += now;
@@ -550,29 +578,70 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Ok(())
     }
 
-    /// The host, to change something. No value can be made afterwards.
-    pub fn commit(self) -> &'p mut (dyn Host + 'a) {
-        &mut *self.cx.host
+    /// The host, to ask it something. A shared reference changes nothing, so
+    /// memory may be taken afterwards and the step may run again. What the
+    /// host offers through `&self` must not change anything.
+    #[must_use]
+    pub fn ask(&self) -> &dyn Host {
+        &*self.cx.host
+    }
+
+    /// As [`Py::ask`], with the owner's own type of host. `RuntimeError` for
+    /// another host.
+    pub fn ask_as<T: Any>(&mut self) -> Result<&T, Fault> {
+        if !self.cx.host.as_any_ref().is::<T>() {
+            return Err(self.cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+        }
+        let host = self.cx.host.as_any_ref().downcast_ref();
+        host.ok_or(Fault::Corrupt)
+    }
+
+    /// The owner's host, to change something. No value can be made
+    /// afterwards. `RuntimeError` for a host of another type.
+    pub fn commit<T: Any>(self) -> Result<&'p mut T, Fault> {
+        own::<T>(self.cx)?.downcast_mut().ok_or(Fault::Corrupt)
     }
 
     /// The host and the bytes of an argument, to hand them over.
-    pub fn commit_with(self, buffer: Buffer) -> Result<(&'p mut (dyn Host + 'a), &'p [u8]), Fault> {
+    pub fn commit_with<T: Any>(self, buffer: Buffer) -> Result<(&'p mut T, &'p [u8]), Fault> {
         let cx = self.cx;
+        own::<T>(cx)?;
         let bytes = buffer.get(cx.heap)?;
-        Ok((&mut *cx.host, bytes))
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, bytes))
     }
 
-    /// The host and new `bytes` of this `Py` for the host to write into: the
-    /// memory is taken first, so what is read is not lost.
-    pub fn commit_filling(
+    /// The host and new bytes for it to write into: the memory is taken first,
+    /// so what is read is not lost.
+    pub fn commit_filling<T: Any>(
         self,
-        bytes: Value,
-    ) -> Result<(&'p mut (dyn Host + 'a), &'p mut [u8]), Fault> {
+        bytes: &NewBytes,
+    ) -> Result<(&'p mut T, &'p mut [u8]), Fault> {
         let cx = self.cx;
-        let target = cx.heap.bytes_mut(bytes)?;
-        Ok((&mut *cx.host, target))
+        own::<T>(cx)?;
+        let target = cx.heap.bytes_mut(bytes.0)?;
+        let host = cx.host.as_any().downcast_mut();
+        Ok((host.ok_or(Fault::Corrupt)?, target))
     }
 }
+
+/// The host, if it is of type `T`.
+fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
+    if !cx.host.as_any_ref().is::<T>() {
+        return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+    }
+    Ok(cx.host.as_any())
+}
+
+/// `bytes` that a function has just made and may still write to.
+pub struct NewBytes(Value);
+
+impl Ret for NewBytes {
+    fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
+        Ok(self.0)
+    }
+}
+impl Done for NewBytes {}
 
 /// The static name of a module or member, for the code of `#[py_module]`. A
 /// name that is not in the list does not compile.

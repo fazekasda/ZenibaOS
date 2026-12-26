@@ -103,7 +103,7 @@ pub(crate) fn stub(ty: &Type, enums: &Enums) -> Option<String> {
         "u8" | "u16" | "i16" | "i32" | "u32" | "i64" => "int".into(),
         "f32" => "float".into(),
         "Str" => "str".into(),
-        "Buffer" => "bytes".into(),
+        "Buffer" | "NewBytes" => "bytes".into(),
         "Value" => "object".into(),
         "Option" => format!("{} | None", inner()?),
         "Result" | "PyResult" => inner()?,

@@ -5,8 +5,9 @@ use crate::py_module;
 /// A module with each type of argument.
 #[py_module(name = "micropython")]
 pub mod micropython {
+    use super::super::Output;
     use zeniba_py::Value;
-    use zeniba_py::bind::{Buffer, Py, PyResult, Str};
+    use zeniba_py::bind::{Buffer, NewBytes, Py, PyResult, Str};
     use zeniba_py::{Error, Fault};
 
     /// Whether numbers have a sign.
@@ -95,23 +96,47 @@ pub mod micropython {
         Ok(value)
     }
 
+    #[py_fn(keywords)]
+    pub fn update(value: i32, #[py(default = 0)] key: i32) -> PyResult<i64> {
+        Ok(i64::from(value) + i64::from(key))
+    }
+
     // Makes values as it goes: it reads the arguments through `py`.
     #[py_fn]
-    pub fn join(mut py: Py, first: Str, second: Buffer) -> Result<Value, Fault> {
+    pub fn join(mut py: Py, first: Str, second: Buffer) -> Result<NewBytes, Fault> {
         let start = py.str(first)?.len();
         let len = start + py.bytes(second)?.len();
         let joined = py.zeroed_bytes(len)?;
-        py.copy(joined, 0, first.into())?;
-        py.copy(joined, start, second)?;
+        py.copy(&joined, 0, first.into())?;
+        py.copy(&joined, start, second)?;
         Ok(joined)
     }
 
     // Changes something: the host comes last and nothing is made after it.
     #[py_fn]
     pub fn write(py: Py, data: Buffer) -> Result<(), Fault> {
-        let (host, bytes) = py.commit_with(data)?;
-        host.write(bytes);
+        let (host, bytes) = py.commit_with::<Output>(data)?;
+        host.written.extend_from_slice(bytes);
         Ok(())
+    }
+
+    // Asks for a length, takes the memory and only then lets the host write.
+    #[py_fn]
+    pub fn read(mut py: Py) -> Result<NewBytes, Fault> {
+        let len = py.ask_as::<Output>()?.pending.len();
+        let bytes = py.zeroed_bytes(len)?;
+        let (host, target) = py.commit_filling::<Output>(&bytes)?;
+        for (to, from) in target.iter_mut().zip(host.pending.drain(..)) {
+            *to = from;
+        }
+        Ok(bytes)
+    }
+
+    // Asks only, so it may make its result afterwards.
+    #[py_fn]
+    pub fn splitlines(mut py: Py) -> Result<Value, Fault> {
+        let now = py.ask_as::<Output>()?.clock;
+        py.value((now, true))
     }
 }
 

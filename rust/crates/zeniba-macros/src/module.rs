@@ -1,7 +1,7 @@
 //! `#[py_module]`.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, format_ident, quote};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{
@@ -113,6 +113,11 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let count = output.members.len();
     let members = &output.members;
     let name = &args.name;
+    let module_name = static_name(&full, name.span());
+    output.items.push(quote! {
+        /// The name under which Python imports this module.
+        pub const NAME: &str = #name;
+    });
     output.items.push(quote! {
         const __MEMBERS: [(::zeniba_py::Value, ::zeniba_py::module::Member); #count] =
             ::zeniba_py::module::ordered([#(#members),*]);
@@ -120,7 +125,7 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     output.items.push(quote! {
         /// The table of this module for the VM.
         pub static MODULE: ::zeniba_py::module::Module =
-            ::zeniba_py::module::Module::new(::zeniba_py::bind::name(#name), &__MEMBERS);
+            ::zeniba_py::module::Module::new(#module_name, &__MEMBERS);
     });
     output.items.push(quote! {
         /// The text of the `.pyi` stub of this module.
@@ -151,15 +156,42 @@ fn member_name(ident: &Ident) -> String {
     text.strip_prefix("r#").map_or(text.clone(), str::to_owned)
 }
 
+/// `SlowMode` is `slow_mode`, `WPA2` is `wpa2`.
 fn snake(text: &str) -> String {
     let mut out = String::new();
+    let mut before = None;
     for c in text.chars() {
-        if c.is_ascii_uppercase() && !out.is_empty() {
+        if c.is_ascii_uppercase()
+            && before.is_some_and(|b: char| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
             out.push('_');
         }
         out.push(c.to_ascii_lowercase());
+        before = Some(c);
     }
     out
+}
+
+/// The words that a stub cannot have as a name.
+const KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+fn python_name(name: &str, span: Span) -> Result<()> {
+    match KEYWORDS.contains(&name) {
+        true => Err(Error::new(span, "a keyword of Python cannot be a name")),
+        false => Ok(()),
+    }
+}
+
+/// The static name of a module or member. The VM's list not having it is
+/// reported at `span`.
+fn static_name(name: &str, span: Span) -> TokenStream {
+    let name = LitStr::new(name, span);
+    quote_spanned!(span=> ::zeniba_py::bind::name(#name))
 }
 
 fn choices(item: &ItemEnum, output: &mut Output) -> Result<()> {
@@ -215,6 +247,8 @@ fn constant(item: &ItemConst, marker: &Attribute, output: &mut Output) -> Result
         Meta::Path(_) => member_name(ident),
         _ => marker.parse_args::<Args>()?.name.value(),
     };
+    let span = ident.span();
+    python_name(&name, span)?;
     let Some((kind, stub)) = types::constant(&item.ty) else {
         return Err(Error::new(
             item.ty.span(),
@@ -229,8 +263,9 @@ fn constant(item: &ItemConst, marker: &Attribute, output: &mut Output) -> Result
             quote!(#kind(#ident))
         }
     };
+    let key = static_name(&name, span);
     output.members.push(quote! {
-        (::zeniba_py::bind::name(#name), ::zeniba_py::module::Member::#member)
+        (#key, ::zeniba_py::module::Member::#member)
     });
     output.constants.push_str(&format!("{name}: {stub}\n"));
     output.constants.push_str(&docstring(&doc(&item.attrs), ""));
@@ -248,8 +283,10 @@ fn submodule(item: &ItemUse, full: &str, output: &mut Output) -> Result<()> {
         }
     };
     let name = member_name(ident);
+    python_name(&name, ident.span())?;
+    let key = static_name(&name, ident.span());
     output.members.push(quote! {
-        (::zeniba_py::bind::name(#name), ::zeniba_py::module::Member::Module(&#ident::MODULE))
+        (#key, ::zeniba_py::module::Member::Module(&#ident::MODULE))
     });
     output
         .imports
@@ -321,6 +358,7 @@ fn function(item: &mut ItemFn, marker: &Attribute, output: &mut Output) -> Resul
         let Pat::Ident(pattern) = &*input.pat else {
             return Err(Error::new(input.pat.span(), "a parameter needs a name"));
         };
+        python_name(&member_name(&pattern.ident), pattern.ident.span())?;
         let kind = types::param(&input.ty);
         if py && matches!(kind, Param::Borrowed { .. }) {
             return Err(Error::new(
@@ -345,33 +383,41 @@ fn function(item: &mut ItemFn, marker: &Attribute, output: &mut Output) -> Resul
     {
         return Err(Error::new(params_span(&item.sig), "the rest comes last"));
     }
-    if rest {
-        params.pop();
-    }
+    let rest_name = match rest {
+        true => params.pop().map(|p| p.name),
+        false => None,
+    };
     if params.len() > MAX_PARAMS {
         return Err(Error::new(
             params_span(&item.sig),
             "a function has at most 12 parameters and a rest",
         ));
     }
-    if !keywords
-        && params
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a.default.is_some() && b.default.is_none()))
+    if params
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.default.is_some() && b.default.is_none()))
     {
         return Err(Error::new(
             params_span(&item.sig),
-            "without `keywords`, the parameters with a default come last",
+            "the parameters with a default come last",
         ));
     }
 
     let ident = item.sig.ident.clone();
     let name = member_name(&ident);
+    python_name(&name, ident.span())?;
     let result: Type = match &item.sig.output {
         ReturnType::Default => syn::parse_quote!(()),
         ReturnType::Type(_, ty) => (**ty).clone(),
     };
-    let line = def_line(&name, &params, rest, keywords, &result, output)?;
+    let line = def_line(
+        &name,
+        &params,
+        rest_name.as_deref(),
+        keywords,
+        &result,
+        output,
+    )?;
     output.functions.push_str(&line);
     let body = docstring(&doc(&item.attrs), "    ");
     match body.is_empty() {
@@ -404,8 +450,9 @@ fn function(item: &mut ItemFn, marker: &Attribute, output: &mut Output) -> Resul
             #body
         }
     });
+    let key = static_name(&name, ident.span());
     output.members.push(quote! {
-        (::zeniba_py::bind::name(#name), ::zeniba_py::module::Member::Function(&#table))
+        (#key, ::zeniba_py::module::Member::Function(&#table))
     });
     Ok(())
 }
@@ -418,7 +465,7 @@ fn params_span(signature: &syn::Signature) -> Span {
 fn def_line(
     name: &str,
     params: &[Parameter],
-    rest: bool,
+    rest: Option<&str>,
     keywords: bool,
     result: &Type,
     output: &Output,
@@ -442,8 +489,8 @@ fn def_line(
     if !keywords && !list.is_empty() {
         list.push("/".into());
     }
-    if rest {
-        list.push("*args: object".into());
+    if let Some(rest) = rest {
+        list.push(format!("*{rest}: object"));
     }
     let result = types::stub(result, &output.enums).ok_or_else(|| unknown(result))?;
     Ok(format!("def {name}({}) -> {result}:\n", list.join(", ")))

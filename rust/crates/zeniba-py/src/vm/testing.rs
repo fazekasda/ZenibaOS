@@ -282,6 +282,10 @@ impl Host for Output {
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// How much memory a test lends, and how much fuel each run gets.
