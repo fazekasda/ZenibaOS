@@ -17,7 +17,7 @@ Nothing here was measured on a badge.
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
-- **SRAM: 123,732 bytes are not taken by static data,** 62,256 fewer than in the
+- **SRAM: 123,732 bytes are not taken by static data,** 62,240 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -36,8 +36,8 @@ pins each value in `CTF_PINS`. A different value fails the check.
 | Firmware use | 1,672,872 B | 1,741,000 B | -68,128 B |
 | Free in the 2 MiB partition | 424,280 B | 356,152 B | +68,128 B |
 | Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +28,472 B | +2,592 B |
-| Static SRAM | 373,928 B | 311,688 B | +62,256 B |
-| SRAM GC heap range (linker symbols) | 123,732 B | 185,972 B | -62,256 B |
+| Static SRAM | 373,928 B | 311,688 B | +62,240 B |
+| SRAM GC heap range (linker symbols) | 123,732 B | 185,972 B | -62,240 B |
 | HTTP server static SRAM | 43,909 B | 0 | +43,909 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 

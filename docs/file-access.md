@@ -141,14 +141,16 @@ A lock around the whole operation would also have closed the relative names. It 
 
 26 December 2026, in the emulator, `tufty2350-netnative` with Citizen and the CTF worker in the boot slots. The times are the emulator's, not a badge's. **No badge has run this.**
 
-HOME at 31 moments between 3.0 and 9.7 s after `worker CTF Controls spawned`, and one run without HOME, at a PSRAM delay of 40:
+HOME at 31 moments between 3.0 and 9.7 s after `worker CTF Controls spawned`, and one run without HOME, at a PSRAM delay of 40. The list of moments had 7.0 s twice, so a full sweep started 33 runs for its 32 settings:
 
-| Image | Worker failed | Both cores in FatFs at once | Swapped block arguments |
-| --- | --- | --- | --- |
-| Without the lock | 2 of 32: `ImportError at line 20` at 7.0 s, an exception at line 132 at 7.9 s | not counted | not counted |
-| With the lock | 0 of 32 | not counted | not counted |
-| Build with counters, lock off | 2 of 32, at 7.0 and 7.75 s | in 13 runs | in 4 runs |
-| The same build, lock on | 0 of 25, both failing moments among them | in none | in none |
+| Image | Runs started | Runs completed | Worker failed | Both cores in FatFs at once | Swapped block arguments |
+| --- | --- | --- | --- | --- | --- |
+| Without the lock | 33 | 33 | 3: `ImportError at line 20` at 7.0 s in both runs, an exception at line 132 at 7.9 s | not counted | not counted |
+| With the lock | 33 | 32 | 0 | not counted | not counted |
+| Build with counters, lock off | 33 | 33 | 3: at 7.0 s in both runs, and at 7.75 s | in 14 runs | in 5 runs |
+| The same build, lock on | 25 | 25 | 0, both failing moments among them | in none | in none |
+
+The run with the lock that did not complete is one of the two at 7.0 s. They ran at the same time and shared a folder, and one ended with an emulator error, which says nothing about the lock. The other one completed and passed.
 
 The two images are laid out differently, so the same moment of HOME does not hit the same instruction. The build with counters is one image with a switch, and shows the effect of the lock alone. At a delay of 20 the image with the lock also passed HOME at 27 moments between 0 and 6.5 s.
 
