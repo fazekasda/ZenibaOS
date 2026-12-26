@@ -15,7 +15,7 @@ For the hour before the event, use [the short checklist](ctf-event-hour.md).
 
 A restart, also by ejecting the USB drive, starts whatever is in **Settings**, **Boot apps**. A worker there starts by itself. The game's worker starts with the radio off, but [step 8](#8-radio-bench-run-permitted-place-only) puts a bench worker in the same folder that goes on the air as soon as it starts. So both slots are `none` at every step except during the boot test of step 6. The screen writes this as `FG: none` and `WK: none (slot free)`.
 
-**With the CTF worker in a boot slot, do not press HOME after a restart until the worker is ready.** Do not delete files or save Wi-Fi settings before that either. In Citizen press B, DOWN until **Capture the flag** shows, then B. `NO GAME YET` means ready. For any other answer, for a start with B on CTF Controls and for what to do when it fails, follow [the event list](ctf-event-hour.md#after-every-reset). The fault behind this was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)).
+**With the CTF worker in a boot slot, do not press HOME after a restart until the worker is ready.** Do not delete files or save Wi-Fi settings before that either. In Citizen press B, DOWN until **Capture the flag** shows, then B. `NO GAME YET` means ready. For any other answer, and when it fails, follow [the event list](ctf-event-hour.md#after-every-reset). B on CTF Controls loads the worker, too: wherever a step says B and A, [wait until the worker runs](ctf-event-hour.md#after-b-on-ctf-controls) before you press A. The fault behind this was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)).
 
 ## Equipment
 
@@ -93,7 +93,7 @@ Gate: none.
 
 ### 5. First start, radio off
 
-Do: in the launcher press B on **CTF Controls**, which starts the worker. Press A. Do not choose **Start game**.
+Do: in the launcher press B on **CTF Controls**, which starts the worker. [Wait until it runs](ctf-event-hour.md#after-b-on-ctf-controls), then press A. Do not choose **Start game**.
 
 See: Controls opens. Rows that are not ready come first with a reason. With good settings, `Settings`, `Changes`, `Scores`, `Mode` and `Rounds` are fine, and in hotspot mode `Radio` says `off`. `Rounds` says `6 of 6 can be played`. A message such as `The worker does not answer` must not stay.
 
