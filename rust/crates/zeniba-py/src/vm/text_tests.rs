@@ -41,6 +41,12 @@ enum E {
     Put(Box<E>, Box<E>),
     /// The statement `x += value`.
     Augment(Box<E>),
+    /// The statement `target[index] = value`.
+    Store(Box<E>, Box<E>, Box<E>),
+    /// The statement `name = value`.
+    Let(&'static str, Box<E>),
+    /// `value.name`.
+    Attr(Box<E>, &'static str),
 }
 
 use E::I;
@@ -142,7 +148,10 @@ fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
             let mut code = push(image, code, value).with(STORE_NAME, x);
             for statement in statements {
                 code = push(image, code, statement);
-                if !matches!(statement, E::Put(..) | E::Augment(_)) {
+                if !matches!(
+                    statement,
+                    E::Put(..) | E::Augment(_) | E::Store(..) | E::Let(..)
+                ) {
                     code = code.op(POP_TOP);
                 }
             }
@@ -152,6 +161,19 @@ fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
             let x = image.name("x");
             let code = push(image, code, value).with(LOAD_NAME, x);
             push(image, code, index).op(STORE_SUBSCR)
+        }
+        E::Store(target, index, value) => {
+            let code = push(image, code, value);
+            let code = push(image, code, target);
+            push(image, code, index).op(STORE_SUBSCR)
+        }
+        E::Let(name, value) => {
+            let name = image.name(name);
+            push(image, code, value).with(STORE_NAME, name)
+        }
+        E::Attr(value, name) => {
+            let name = image.name(name);
+            push(image, code, value).with(LOAD_ATTR, name)
         }
         E::Augment(value) => {
             let x = image.name("x");
@@ -1229,6 +1251,246 @@ fn what_a_bytearray_refuses() {
     });
 }
 
+fn view(value: E) -> E {
+    call("memoryview", &[value])
+}
+
+fn store(target: E, index: E, value: E) -> E {
+    E::Store(Box::new(target), Box::new(index), Box::new(value))
+}
+
+fn let_(name: &'static str, value: E) -> E {
+    E::Let(name, Box::new(value))
+}
+
+#[test]
+fn a_memoryview_is_made_and_read() {
+    use BinaryOp::{Add, Equal, In, Less, NotEqual};
+    let abc = || view(b("abc"));
+    check(
+        64 * 1024,
+        &[
+            (abc(), "<memoryview>"),
+            (call("str", &[abc()]), "<memoryview>"),
+            (call("repr", &[abc()]), "<memoryview>"),
+            (E::List(vec![abc()]), "[<memoryview>]"),
+            (call("len", &[abc()]), "3"),
+            (call("len", &[view(s("\u{e9}"))]), "2"),
+            (E::Attr(Box::new(abc()), "itemsize"), "1"),
+            (at(abc(), I(1)), "98"),
+            (at(abc(), I(-1)), "99"),
+            (call("bytes", &[abc()]), "b'abc'"),
+            (
+                call("bytes", &[slice(abc(), Some(1), Option::None)]),
+                "b'bc'",
+            ),
+            (
+                call("bytes", &[view(slice(abc(), Some(1), Some(2)))]),
+                "b'b'",
+            ),
+            (call("bytearray", &[abc()]), "bytearray(b'abc')"),
+            (call("str", &[abc(), s("utf-8")]), "abc"),
+            (call("int", &[view(b("12"))]), "12"),
+            (method(abc(), "hex", &[]), "616263"),
+            (op(Equal, abc(), b("abc")), "True"),
+            (op(Equal, b("abc"), abc()), "True"),
+            (op(Equal, abc(), abc()), "True"),
+            (op(NotEqual, abc(), I(5)), "True"),
+            (op(Less, abc(), b("abd")), "True"),
+            (op(Less, b("abb"), abc()), "True"),
+            // Only a `bytearray` is searched.
+            (op(In, b("b"), abc()), "False"),
+            (op(In, abc(), b("xabcx")), "True"),
+            (op(Add, b("x"), abc()), "b'xabc'"),
+            (op(Add, array("x"), abc()), "bytearray(b'xabc')"),
+            (
+                method(b(","), "join", &[E::List(vec![b("a"), b("b")])]),
+                "b'a,b'",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_memoryview_shares_its_bytes() {
+    let x = || E::Name("x");
+    let part = |start, stop| E::Slice(Some(start), Some(stop), Option::None);
+    let abcd = || array("abcd");
+    check(
+        64 * 1024,
+        &[
+            (
+                bind(
+                    abcd(),
+                    &[store(slice(view(x()), Some(1), Some(3)), I(0), I(66))],
+                ),
+                "bytearray(b'aBcd')",
+            ),
+            (
+                bind(abcd(), &[store(view(x()), part(0, 2), b("XY"))]),
+                "bytearray(b'XYcd')",
+            ),
+            // The source and the target overlap.
+            (
+                bind(
+                    abcd(),
+                    &[store(
+                        view(x()),
+                        part(1, 4),
+                        slice(view(x()), Some(0), Some(3)),
+                    )],
+                ),
+                "bytearray(b'aabc')",
+            ),
+            (
+                bind(abcd(), &[augment(view(x()))]),
+                "bytearray(b'abcdabcd')",
+            ),
+        ],
+    );
+}
+
+/// A view of `abcd` in `v`, then the statements, then `x = value`.
+fn after(statements: &[E], value: E) -> E {
+    let mut all = vec![let_("v", view(E::Name("x")))];
+    all.extend_from_slice(statements);
+    all.push(let_("x", value));
+    bind(array("abcd"), &all)
+}
+
+fn all_of_v() -> E {
+    call("bytes", &[E::Name("v")])
+}
+
+/// Each way of changing the length of a `bytearray`, under a view of it.
+#[test]
+fn a_view_stays_inside_a_bytearray_that_grows() {
+    let part = |start, stop| E::Slice(Some(start), Some(stop), Option::None);
+    let append = method(x(), "append", &[I(101)]);
+    let extend = |value| method(x(), "extend", &[value]);
+    check(
+        64 * 1024,
+        &[
+            (after(&[append], all_of_v()), "b'abcd'"),
+            (after(&[extend(b("ef"))], all_of_v()), "b'abcd'"),
+            (
+                after(&[extend(E::List(vec![I(101)]))], all_of_v()),
+                "b'abcd'",
+            ),
+            (after(&[augment(b("ef"))], all_of_v()), "b'abcd'"),
+            // The data moved, and the view shows what is at its positions.
+            (after(&[put(part(0, 0), b("XY"))], all_of_v()), "b'XYab'"),
+        ],
+    );
+}
+
+#[test]
+fn a_view_stays_inside_a_bytearray_that_shrinks() {
+    let part = |start, stop| E::Slice(Some(start), Some(stop), Option::None);
+    let v = || E::Name("v");
+    let cut = || put(part(1, 3), b(""));
+    check(
+        64 * 1024,
+        &[
+            (after(&[cut()], call("len", &[v()])), "4"),
+            (after(&[cut()], at(v(), I(1))), "100"),
+            // Long enough again.
+            (after(&[cut(), augment(b("xyz"))], all_of_v()), "b'adxy'"),
+        ],
+    );
+    fails(after(&[cut()], at(v(), I(2))), |e| e == Error::ViewGone);
+    fails(after(&[cut()], all_of_v()), |e| e == Error::ViewGone);
+    fails(after(&[cut()], op(BinaryOp::Equal, v(), b("ad"))), |e| {
+        e == Error::ViewGone
+    });
+    fails(after(&[cut()], method(v(), "hex", &[])), |e| {
+        e == Error::ViewGone
+    });
+    fails(after(&[cut(), store(v(), I(3), I(1))], I(0)), |e| {
+        e == Error::ViewGone
+    });
+    fails(
+        after(&[cut(), store(v(), part(1, 3), b("XY"))], I(0)),
+        |e| e == Error::ViewGone,
+    );
+    // A view that starts beyond the new end.
+    let tail = slice(v(), Some(2), Some(4));
+    fails(after(&[cut()], at(tail, I(0))), |e| e == Error::ViewGone);
+}
+
+#[test]
+fn a_long_memoryview_takes_steps() {
+    let long = || call("bytearray", &[I(40_000)]);
+    check(
+        512 * 1024,
+        &[
+            (call("len", &[call("bytes", &[view(long())])]), "40000"),
+            (call("len", &[bind(long(), &[augment(view(x()))])]), "80000"),
+        ],
+    );
+}
+
+#[test]
+fn what_a_memoryview_refuses() {
+    let abc = || view(array("abc"));
+    let part = E::Slice(Some(0), Some(1), Option::None);
+    fails(call("memoryview", &[I(1)]), |e| e == Error::BufferRequired);
+    fails(call("hash", &[abc()]), |e| {
+        matches!(e, Error::Unhashable(_))
+    });
+    fails(at(abc(), I(3)), |e| matches!(e, Error::IndexRange(_)));
+    fails(bind(view(b("a")), &[put(I(0), I(1))]), |e| {
+        matches!(e, Error::NoItemAssignment(_))
+    });
+    fails(bind(abc(), &[put(part.clone(), b("xy"))]), |e| {
+        e == Error::Incompatible
+    });
+    fails(bind(abc(), &[put(part, s("x"))]), |e| {
+        e == Error::ArrayRequired
+    });
+    fails(op(BinaryOp::Add, abc(), b("a")), |e| {
+        matches!(e, Error::UnsupportedBinary { .. })
+    });
+    fails(op(BinaryOp::In, I(97), abc()), |e| {
+        matches!(e, Error::Raised(_))
+    });
+    fails(method(b("a"), "find", &[abc()]), |e| {
+        matches!(e, Error::NotBytes(_))
+    });
+}
+
+/// Runs the value with `shared` naming a view of the buffer 7 of the test host
+/// and `gone` one of a buffer that the host does not have, and gives the check
+/// the output and the error.
+fn with_shared(value: E, check: impl Fn(&[u8], Option<Error>)) {
+    let mut image = Image::new();
+    let print = image.name("print");
+    let code = show(Asm::default(), print, |code| push(&mut image, code, &value));
+    let image = image.build(Image::module(16, code.end()));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            arena: 64 * 1024,
+            fuel,
+            ..Room::default()
+        };
+        let prepare = |vm: &mut Vm<'_>| {
+            while vm.depth == 0 {
+                assert_eq!(vm.run(1), Status::Spent);
+            }
+            for (name, handle) in [("shared", 7), ("gone", 8)] {
+                let made = crate::new_shared_view(&mut vm.heap, handle, 5).unwrap();
+                let name = vm.names.intern(&mut vm.heap, name.as_bytes());
+                let name = name.unwrap().unwrap();
+                while !dict::set_step(&mut vm.heap, vm.globals, name, made).unwrap() {}
+            }
+        };
+        run_with(room, &image, prepare, |vm, _| {
+            let error = vm.error();
+            check(&output(vm), error);
+        });
+    }
+}
+
 /// ```python
 /// try:
 ///     pass
@@ -1270,6 +1532,37 @@ fn a_short_format_takes_no_exception_from_outside() {
             assert_eq!(output(vm), b"cleanup\n");
         });
     }
+}
+
+#[test]
+fn a_shared_buffer_is_read_from_the_host() {
+    let shared = || E::Name("shared");
+    let prints = |value: E, expected: &'static str| {
+        with_shared(value, |printed, error| {
+            assert_eq!(error, Option::None);
+            assert_eq!(printed, expected.as_bytes());
+        });
+    };
+    prints(call("len", &[shared()]), "5\n");
+    prints(at(shared(), I(1)), "101\n");
+    prints(call("bytes", &[shared()]), "b'hello'\n");
+    prints(
+        call("bytearray", &[slice(shared(), Some(1), Some(4))]),
+        "bytearray(b'ell')\n",
+    );
+    prints(
+        bind(array(">"), &[augment(shared())]),
+        "bytearray(b'>hello')\n",
+    );
+    with_shared(at(E::Name("gone"), I(0)), |_, error| {
+        assert_eq!(error, Some(Error::StaleShared));
+    });
+    with_shared(call("bytes", &[E::Name("gone")]), |_, error| {
+        assert_eq!(error, Some(Error::StaleShared));
+    });
+    with_shared(op(BinaryOp::Equal, shared(), b("hello")), |_, error| {
+        assert_eq!(error, Some(Error::SharedView));
+    });
 }
 
 /// Runs until the format on top has used up a step.

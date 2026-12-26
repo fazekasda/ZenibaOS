@@ -279,6 +279,14 @@ impl Host for Output {
         self.0.extend(bytes);
     }
 
+    /// One shared buffer, number 7, given in pieces of 2.
+    fn read_shared(&mut self, handle: u32, offset: usize, into: &mut [u8]) -> Option<usize> {
+        let rest = b"hello".get(offset..).filter(|_| handle == 7)?;
+        let count = rest.len().min(into.len()).min(2);
+        into.get_mut(..count)?.copy_from_slice(rest.get(..count)?);
+        Some(count)
+    }
+
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }

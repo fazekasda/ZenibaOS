@@ -23,7 +23,7 @@ use crate::object;
 use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
-use crate::string::{buffer, str_bytes};
+use crate::string::{self, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{Class, Context, Error, Fault, Later, Reply, Value, dict, exception, list, names};
@@ -470,7 +470,7 @@ impl Vm<'_> {
             return Err(self.context().raise(Error::NotImplemented(Later::Rs13)));
         }
         for value in [sep, end] {
-            if buffer(&self.heap, value)?.is_none() {
+            if string::text(&self.heap, value)?.is_none() {
                 let mut cx = self.context();
                 let given = ops::type_name(&cx, value)?;
                 return Err(cx.raise(Error::KeywordNotStr(given)));

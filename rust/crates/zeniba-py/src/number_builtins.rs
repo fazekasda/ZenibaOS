@@ -11,7 +11,7 @@ use crate::int::{self, MAX_DIGITS};
 use crate::object::{self, Builtin};
 use crate::ops::{self, UnaryOp, number};
 use crate::string;
-use crate::{Context, Error, Fault, Later, Value, names};
+use crate::{Context, Error, Fault, Later, Value, memoryview, names};
 
 /// The bytes of an integer of [`MAX_DIGITS`].
 const MAX_BYTES: usize = MAX_DIGITS * 4;
@@ -66,6 +66,7 @@ fn new_float(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
     if float::is_float(cx.heap, value)? {
         return Ok(value);
     }
+    memoryview::refuse_unreadable(cx, value)?;
     if let Some(text) = string::buffer(cx.heap, value)? {
         let len = text.len();
         let parsed = float::parse(text);
@@ -129,6 +130,7 @@ fn from_bytes(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> 
     let &[_, source, ..] = args else {
         return Err(Fault::Corrupt);
     };
+    memoryview::refuse_unreadable(cx, source)?;
     let Some(len) = string::buffer(cx.heap, source)?.map(<[u8]>::len) else {
         return Err(cx.raise(Error::BufferRequired));
     };

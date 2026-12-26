@@ -15,7 +15,8 @@ use crate::int::Job;
 use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::text;
 use crate::{
-    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, object, string,
+    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, memoryview, object,
+    string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -168,6 +169,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Str => &types::STR,
             Kind::Bytes => &types::BYTES,
             Kind::ByteArray => &types::BYTEARRAY,
+            Kind::MemoryView => &types::MEMORYVIEW,
             Kind::Tuple => &types::TUPLE,
             Kind::List => &types::LIST,
             Kind::Dict => &types::DICT,
@@ -285,11 +287,11 @@ pub fn binary(
     match op {
         BinaryOp::Is => return value(Value::bool(left == right)),
         BinaryOp::Equal | BinaryOp::NotEqual => {
-            // A `bytearray` is equal to anything with the same bytes, from
-            // either side.
-            let pair = match bytearray::is(cx.heap, left)? {
+            // A `bytearray` or a `memoryview` is equal to anything with the
+            // same bytes, from either side.
+            let pair = match is_window(cx, left)? {
                 true => Some((left, right)),
-                false => bytearray::is(cx.heap, right)?.then_some((right, left)),
+                false => is_window(cx, right)?.then_some((right, left)),
             };
             if let Some((array, other)) = pair {
                 let reply = binary_slot(cx, op, array, other)?;
@@ -453,7 +455,8 @@ pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool
     if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(true);
     }
-    if bytearray::is(cx.heap, left)? || bytearray::is(cx.heap, right)? {
+    if is_window(cx, left)? || is_window(cx, right)? {
+        memoryview::refuse_compare(cx, left, right)?;
         let (a, b) = (
             string::buffer(cx.heap, left)?,
             string::buffer(cx.heap, right)?,
@@ -547,7 +550,7 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<(), Faul
         }
         if matches!(
             kind,
-            Kind::List | Kind::Dict | Kind::Set | Kind::Slice | Kind::ByteArray
+            Kind::List | Kind::Dict | Kind::Set | Kind::Slice | Kind::ByteArray | Kind::MemoryView
         ) {
             let name = type_name(cx, key)?;
             return Err(cx.raise(Error::Unhashable(name)));
@@ -595,6 +598,10 @@ pub fn attribute(
     let kind = type_of(cx, object)?;
     if name == crate::names::__CLASS__ {
         return Ok((kind.object, Value::NULL));
+    }
+    if kind.object == object::MEMORYVIEW_TYPE && name == crate::names::ITEMSIZE {
+        // The only type of item is `B`.
+        return Ok((Value::int(1).ok_or(Fault::Corrupt)?, Value::NULL));
     }
     // A class method, which gets the class also from a value of it.
     let is_int = kind.object == object::INT_TYPE || object == object::INT_TYPE;
@@ -648,6 +655,11 @@ fn check_later(cx: &mut Context<'_, '_>, kind: &Type, name: Value) -> Result<(),
         Some((part, names)) if names.contains(&name) => not_yet(cx, part),
         _ => Ok(()),
     }
+}
+
+/// What compares by its bytes although it is no `str` or `bytes`.
+fn is_window(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)?)
 }
 
 /// `object.name = value`, or `del object.name` for a `NULL` value.

@@ -25,7 +25,7 @@ use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::string::{self, Text, alloc_text, buffer};
 use crate::text::{self, Job, Op};
-use crate::{Context, Error, Fault, Later, Value, names};
+use crate::{Context, Error, Fault, Later, Value, memoryview, names};
 
 const fn stepped(
     name: Value,
@@ -99,9 +99,10 @@ fn int_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
     };
     let cx = &mut frame.context();
+    memoryview::refuse_unreadable(cx, value)?;
     let is_text = buffer(cx.heap, value)?.is_some();
     // With a base MicroPython takes a `str` or `bytes` only.
-    if base.is_some() && bytearray::is(cx.heap, value)? {
+    if base.is_some() && (bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)?) {
         let name = ops::type_name(cx, value)?;
         return Err(cx.raise(Error::KeywordNotStr(name)));
     }
@@ -222,6 +223,9 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     }
     if int::is_int(cx.heap, value)? {
         return integer_text(frame, value, Style::DECIMAL);
+    }
+    if memoryview::is(cx.heap, value)? {
+        return new_str(cx, b"<memoryview>");
     }
     match buffer(cx.heap, value)? {
         Some(_) => push_job(frame, &Job::new(Op::Repr, value, Value::NULL), 1, 2),

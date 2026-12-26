@@ -13,7 +13,7 @@ use crate::object::{self, Calls, Stepped};
 use crate::ops;
 use crate::string::{self, Text, alloc_text, buffer};
 use crate::text::{self, Job, Op, SLOTS};
-use crate::{Context, Error, Fault, Value, bytearray, int, list, names};
+use crate::{Context, Error, Fault, Value, bytearray, int, list, memoryview, names};
 
 /// Finishes a [`Job`] that the instruction, or a built-in, has begun. The
 /// slots are what [`Job::save`] writes. An exception from outside is taken
@@ -184,7 +184,7 @@ fn bytes_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         };
         return new_block(frame, Value::NULL, len, false);
     }
-    if let Some(len) = buffer(frame.context().heap, value)?.map(<[u8]>::len) {
+    if let Some(len) = memoryview::source_len(frame.context().heap, value)? {
         return new_block(frame, value, len, false);
     }
     collect_from(frame, value)
@@ -207,7 +207,7 @@ fn bytearray_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     if given == 1 && matches!(string::text(cx.heap, value)?, Some(Text::Str(_))) {
         return Err(cx.raise(Error::NoEncoding));
     }
-    if let Some(len) = buffer(cx.heap, value)?.map(<[u8]>::len) {
+    if let Some(len) = memoryview::source_len(cx.heap, value)? {
         return new_block(frame, value, len, true);
     }
     collect_from(frame, value)
@@ -308,7 +308,7 @@ fn extending(frame: &mut Native<'_, '_>, gives: u32) -> Result<Step, Fault> {
         0 => {
             let (array, source) = (frame.slot(0)?, frame.slot(1)?);
             let cx = &mut frame.context();
-            if buffer(cx.heap, source)?.is_some() {
+            if memoryview::source_len(cx.heap, source)?.is_some() {
                 let job = bytearray::extending(cx, array, source, gives)?;
                 return push_job(frame, &job, EXTEND_JOB, 3);
             }

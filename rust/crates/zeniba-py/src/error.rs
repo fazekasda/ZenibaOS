@@ -238,6 +238,16 @@ pub enum Error {
     /// A slice of a `bytearray` is replaced by what is no `bytes`,
     /// `bytearray` or `memoryview`.
     ArrayRequired,
+    /// `ValueError: the shared buffer is gone`.
+    StaleShared,
+    /// `NotImplementedError: copy a shared buffer with bytes() first`.
+    SharedView,
+    /// `ValueError: lhs and rhs should be compatible`, of a slice of a
+    /// `memoryview` that is given another length.
+    Incompatible,
+    /// `ValueError: the bytes of the view are gone`: the owner of a
+    /// `memoryview` has become too short for what is asked of it.
+    ViewGone,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -335,7 +345,10 @@ impl Error {
             | Self::CharNeeded
             | Self::IntegerNeeded => object::TYPE_ERROR,
             Self::CharOverflow => object::OVERFLOW_ERROR,
-            Self::AttributesUnsupported | Self::ArrayRequired => object::NOT_IMPLEMENTED_ERROR,
+            Self::AttributesUnsupported | Self::ArrayRequired | Self::SharedView => {
+                object::NOT_IMPLEMENTED_ERROR
+            }
+            Self::StaleShared | Self::Incompatible | Self::ViewGone => object::VALUE_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
             Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
             Self::SliceStepZero
@@ -519,6 +532,10 @@ impl Error {
             Self::CharOverflow => none(89),
             Self::AttributesUnsupported => none(90),
             Self::ArrayRequired => none(91),
+            Self::StaleShared => none(92),
+            Self::SharedView => none(93),
+            Self::Incompatible => none(94),
+            Self::ViewGone => none(95),
         }
     }
 
@@ -650,6 +667,10 @@ impl Error {
             89 => Self::CharOverflow,
             90 => Self::AttributesUnsupported,
             91 => Self::ArrayRequired,
+            92 => Self::StaleShared,
+            93 => Self::SharedView,
+            94 => Self::Incompatible,
+            95 => Self::ViewGone,
             _ => return None,
         })
     }

@@ -107,7 +107,9 @@ pub struct Stepped {
 /// steps, such as a `bytearray`. So a step is named here only if the frame
 /// keeps no length, offset or block of such a value across it. A frame that
 /// waits takes a call at any step. A `TEXT_JOB` is the one frame that is not
-/// judged by this: its operands say whether a call may start.
+/// judged by this. A call starts between its steps when its operands cannot
+/// change (`text::operands_are_fixed`, where a tuple of prefixes counts as
+/// fixed) and the frame below it lets a call in as well.
 #[derive(Clone, Copy)]
 pub(crate) struct Calls(u32);
 
@@ -297,6 +299,8 @@ objects! {
     STR_FORMAT = Object::Stepped(&format_stepped::STR_FORMAT),
     BYTES_FORMAT = Object::Stepped(&format_stepped::BYTES_FORMAT),
     BYTEARRAY_FORMAT = Object::Stepped(&format_stepped::BYTEARRAY_FORMAT),
+    MEMORYVIEW_TYPE = Object::Type(&types::MEMORYVIEW),
+    MEMORYVIEW_HEX = Object::Text(&text_builtins::HEX_VIEW),
     BYTEARRAY_TYPE = Object::Type(&types::BYTEARRAY),
     BYTEARRAY_NEW = Object::Stepped(&text_stepped::BYTEARRAY),
     BYTEARRAY_APPEND = Object::Function(&types::BYTEARRAY_APPEND),

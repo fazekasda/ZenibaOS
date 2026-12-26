@@ -16,7 +16,7 @@ use crate::number_builtins::word;
 use crate::object;
 use crate::ops::{self, Reply};
 use crate::string::{self, Text, buffer};
-use crate::{Context, Error, Fault, Value, bytearray, list, names};
+use crate::{Context, Error, Fault, Value, bytearray, list, memoryview, names};
 
 /// A bound, a width or a limit beyond any text of the largest arena, small
 /// enough that the packed form of a bound fits a slot.
@@ -318,12 +318,17 @@ pub(crate) fn replace(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply,
 /// `hex(sep)` of `bytes`.
 pub(crate) fn hex(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let source = argument(args, 0)?;
+    memoryview::refuse_unreadable(cx, source)?;
     if length(cx, source)? == 0 {
         return Ok(Reply::Value(names::EMPTY));
     }
     let mut job = Job::new(Op::Hex, source, Value::NULL);
     if let Some(&sep) = args.get(1) {
-        let Some(first) = buffer(cx.heap, sep)?.map(|s| s.first().copied()) else {
+        let first = match string::text(cx.heap, sep)? {
+            Some(Text::Str(text) | Text::Bytes(text)) => Some(text.first().copied()),
+            None => None,
+        };
+        let Some(first) = first else {
             return Err(raise_type(cx, sep)?);
         };
         // A part of a character would make no `str`.
@@ -339,6 +344,7 @@ pub(crate) fn hex(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fau
 /// `bytes.fromhex(data)`, whose first argument is the class.
 pub(crate) fn from_hex(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let source = argument(args, 1)?;
+    memoryview::refuse_unreadable(cx, source)?;
     let Some(len) = buffer(cx.heap, source)?.map(<[u8]>::len) else {
         return Err(cx.raise(Error::BufferRequired));
     };
