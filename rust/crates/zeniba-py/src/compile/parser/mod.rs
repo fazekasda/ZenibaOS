@@ -32,8 +32,9 @@ use crate::{Fault, Value};
 use state::{FIELDS, INITIAL_RESULTS, INITIAL_RULES, Phase, RULE_WORDS, State};
 
 /// The most rules that can be under way at once, which limits the nesting of the
-/// source and the depth of the tree. A pair of brackets takes about 23, so the
-/// 200 brackets of the lexer fit.
+/// source and the depth of the tree. Each `(` or `[` leaves 16 rules on the
+/// stack, so the 200 brackets of the lexer fit. The stack starts with a power
+/// of two part of this and doubles, so it ends at exactly this size.
 pub const MAX_DEPTH: usize = 8192;
 
 /// What the source is.

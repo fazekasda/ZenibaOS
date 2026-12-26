@@ -6,7 +6,7 @@
 //! of values, the trees that are made and not yet taken into a node. Both are
 //! replaced by larger ones as they fill up.
 
-use super::{Input, ParseError};
+use super::{Input, MAX_DEPTH, ParseError};
 use crate::compile::Rule;
 use crate::compile::lexer::{Token, TokenKind};
 use crate::heap::{Heap, Kind};
@@ -294,9 +294,13 @@ impl State {
 
     /// Makes both stacks large enough for two more entries. It gives the number
     /// of words that it copied, and 0 if they were large enough.
+    ///
+    /// The rule stack stops at [`MAX_DEPTH`]: a step puts one rule at most on
+    /// it, and none when it holds that many. The result stack has no such
+    /// limit, because the items of a list stay on it until the list ends.
     pub fn reserve(&mut self, heap: &mut Heap<'_>) -> Result<usize, Fault> {
         let rules = heap.payload(self.rules)?.len() / RULE_WORDS;
-        if self.rule_top + 2 > rules {
+        if self.rule_top + 2 > rules && rules < MAX_DEPTH {
             let new = heap.alloc_uninit(rules * 2 * RULE_WORDS)?;
             let used = self.rule_top * RULE_WORDS;
             let mut piece = [0; COPY_WORDS];
