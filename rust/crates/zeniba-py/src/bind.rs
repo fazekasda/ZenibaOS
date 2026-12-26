@@ -869,18 +869,45 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Ok((host.ok_or(Fault::Corrupt)?, lent))
     }
 
-    /// Keeps a function for the host to call later, and lets the host know its
-    /// number, which [`Vm::callback`](crate::Vm::callback) takes. The VM holds
-    /// at most [`CALLBACKS`](crate::callback::CALLBACKS) of them:
-    /// `RuntimeError` beyond.
-    pub fn commit_callback<T: Any>(self, function: Callable) -> Result<(&'p mut T, u32), Fault> {
+    /// Keeps a function for the host to call later. `keep` gets the host, the
+    /// number of the function, which [`Vm::callback`](crate::Vm::callback)
+    /// takes, and arguments from the arena, as [`Py::commit_with`] gives them.
+    /// It returns the number of a function that the new one replaces, which is
+    /// then forgotten. An error of `keep` is raised, and the new function is
+    /// then not kept. The VM holds at most
+    /// [`CALLBACKS`](crate::callback::CALLBACKS) functions: `RuntimeError`
+    /// beyond, also for a replacement.
+    pub fn commit_callback<H: Any, L: Lend>(
+        self,
+        function: Callable,
+        args: L,
+        keep: impl FnOnce(&mut H, u32, L::Out<'_>) -> Result<Option<u32>, Error>,
+    ) -> Result<(), Fault> {
         let cx = self.cx;
-        own::<T>(cx)?;
+        own::<H>(cx)?;
         let Some(number) = cx.callbacks.keep(function.0) else {
             return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
         };
-        let host = cx.host.as_any().downcast_mut();
-        Ok((host.ok_or(Fault::Corrupt)?, number))
+        let lent = match args.lend(cx.heap) {
+            Ok(lent) => lent,
+            Err(fault) => {
+                cx.callbacks.release(number);
+                return Err(fault);
+            }
+        };
+        let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
+        match keep(host, number, lent) {
+            Ok(old) => {
+                if let Some(old) = old {
+                    cx.callbacks.release(old);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                cx.callbacks.release(number);
+                Err(cx.raise(error))
+            }
+        }
     }
 
     /// Forgets a kept function, if the number is still that of one.

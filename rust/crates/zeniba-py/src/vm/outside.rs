@@ -106,9 +106,11 @@ impl Vm<'_> {
         true
     }
 
-    /// Whether a call of [`Vm::interrupt`] has no frame yet. It stays so while
-    /// there is no room for one, also when the program waits: the owner then
-    /// ends the wait, or raises with [`Vm::raise`].
+    /// Whether a call of [`Vm::interrupt`] has no frame yet. That is normal
+    /// while an earlier call still runs or waits: this one starts after it.
+    /// It also stays so while there is no room for a frame, also when the
+    /// program waits: the owner then ends the wait, or raises with
+    /// [`Vm::raise`].
     pub fn call_pending(&self) -> bool {
         !self.call[0].is_null()
     }

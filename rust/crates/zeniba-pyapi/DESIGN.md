@@ -69,10 +69,19 @@ pub mod example {
 
     /// A function of Python that the host keeps and calls later.
     #[py_fn]
-    pub fn on_event(py: Py, function: Callable) -> Result<(), Fault> {
-        let (host, number) = py.commit_callback::<MyHost>(function)?;
-        host.on_event(number);
-        Ok(())
+    pub fn scan(py: Py, name: Str, found: Callable) -> Result<(), Fault> {
+        py.commit_callback(found, name, |host: &mut MyHost, number, name| {
+            host.scan(name, number)?;
+            Ok(None)
+        })
+    }
+
+    /// One handler, which a second call replaces.
+    #[py_fn]
+    pub fn on_exit(py: Py, function: Callable) -> Result<(), Fault> {
+        py.commit_callback(function, (), |host: &mut MyHost, number, ()| {
+            Ok(host.on_exit.replace(number))
+        })
     }
 }
 ```
@@ -85,6 +94,7 @@ pub mod example {
 - **A stale number is the host's to see.** A closed handle raises `OSError` by itself. The host answers `Err` for one whose object is gone.
 - **A closed handle ends its operations.** The host still delivers a result for an operation on it.
 - **A view of a shared buffer** comes from `py.shared_view(&handle, len)`, which keeps the handle alive. For a new handle, make it before the host opens the buffer.
+- **A kept function.** The closure of `commit_callback` returns `Ok(None)` to keep one more function, or `Ok(Some(old))` to forget the one that it replaces. After `Err` nothing is kept. When the host is done with a function, `py.commit_release(number)` forgets it. No planned module opens a handle and keeps a function in one call: give the handle a method that takes the function.
 - **A getter only reads.**
 - **A class of another module** is named with `#[py_class(module = "m", name = "x")] use super::m::X;`.
 - **Errors** are `Error` values: return `Err` or `Result`, and never panic.
