@@ -16,6 +16,7 @@ import evidence
 import fakebadge
 import hwbench
 import phases
+import repl
 
 
 def _quiet(argv):
@@ -186,6 +187,42 @@ class RunnerTest(unittest.TestCase):
                                                     "foreground clock failed to start: AttributeError"),
                                 fail_on=(phases._FG_FAILED,), settle=1.0, timeout=3.0))
         self.assertEqual(_quiet(["run", "T9"])[0], hwbench.EXIT_FAIL)
+
+    def _limits_of_a_reset(self, *flags):
+        """Runs H5.08, whose waits all end at once, and returns their limits."""
+        limits = []
+
+        def wait(name):
+            return lambda badge, timeout: limits.append((name, timeout)) or True
+
+        def checks(ctx, step, offset, deadline):
+            limits.append(("boot lines", round(deadline - time.monotonic())))
+            return []
+
+        with mock.patch.multiple(repl.Badge, wait_connected=wait("port"), interrupt=wait("prompt"),
+                                 reset=wait("raw prompt"), wait_disconnected=wait("unplug")), \
+                mock.patch.object(hwbench, "_checks", checks):
+            rc, out = _quiet(["run", "H5", "--only", "H5.08", *flags])
+        self.assertEqual(rc, 0, out)
+        return limits
+
+    def test_a_badge_keeps_its_limits(self):
+        self.assertEqual(self._limits_of_a_reset(), [
+            ("port", 20), ("prompt", 5), ("raw prompt", 30), ("unplug", 10), ("port", 30), ("boot lines", 30)])
+        self.assertNotIn("emulated", self._last("H5.08")["data"])
+
+    def test_the_emulator_gets_longer(self):
+        self.assertEqual(self._limits_of_a_reset("--emulated"), [
+            ("port", 80), ("prompt", 20), ("raw prompt", 120), ("unplug", 40), ("port", 120), ("boot lines", 120)])
+        self.assertIs(self._last("H5.08")["data"]["emulated"], True)
+
+    def test_a_badge_never_gets_the_emulators_limits(self):
+        for device in ("/dev/ttyACM0", "", None):
+            evidence.Session.open(self.session).update_info(mux_device=device)
+            with self.assertRaises(SystemExit) as e:
+                _quiet(["run", "T9", "--emulated"])
+            self.assertIn("only for the emulator's port", str(e.exception))
+        self.assertEqual(self._verdicts(), {})
 
     def test_expected_lines_out_of_order_fail(self):
         for first, second, want in (("one", "two", "pass"), ("two", "one", "fail")):

@@ -274,10 +274,10 @@ def badge_ready(ctx, timeout=20.0):
     if not ctx.mux_running():
         raise StepError("the serial mux is not running: hwbench.py mux start")
     b = ctx.badge()
-    if not b.wait_connected(timeout):
+    if not b.wait_connected(ctx.limit(timeout)):
         raise NeedOperator("Connect the badge with the USB data cable and make sure it is powered on.",
                            "Any screen; the host must see its serial port")
-    if not b.interrupt(timeout=5.0):
+    if not b.interrupt(timeout=ctx.limit(5.0)):
         raise StepError("no REPL prompt after Ctrl-C")
     return b
 
@@ -459,10 +459,10 @@ def reset_via_repl(ctx):
     an earlier one of the same step."""
     b = badge_ready(ctx)
     ctx.check_from = b.mark("reset")
-    b.reset()
-    if not b.wait_disconnected(10.0):
+    b.reset(ctx.limit(30.0))
+    if not b.wait_disconnected(ctx.limit(10.0)):
         raise StepError("the badge did not reset")
-    if not b.wait_connected(30.0):
+    if not b.wait_connected(ctx.limit(30.0)):
         raise StepError("the badge did not come back after the reset")
 
 

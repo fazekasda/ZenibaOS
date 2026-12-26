@@ -162,5 +162,19 @@ class Leftovers(unittest.TestCase):
         self.assertEqual(os.read(stdin, 65536), b"")
 
 
+class Hwbench(unittest.TestCase):
+    def test_the_step_runs_with_the_emulators_limits(self):
+        commands = []
+
+        def run(command, **options):
+            commands.append(command[2:])
+            return subprocess.CompletedProcess(command, 0, "PASS H5.08\n", "")
+
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(usbcheck, "mpremote"), \
+                mock.patch.object(usbcheck, "port_path"), mock.patch.object(usbcheck.subprocess, "run", run):
+            usbcheck.hwbench(mock.Mock(fault=None, hwbench="hwbench.py"), "link", work, lambda line: None)
+        self.assertIn(["run", "H5", "--only", "H5.08", "--emulated"], commands)
+
+
 if __name__ == "__main__":
     unittest.main()

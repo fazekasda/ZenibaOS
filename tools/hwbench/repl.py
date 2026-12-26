@@ -297,9 +297,9 @@ class Badge:
             time.sleep(0.01)
         self.write(b"\x04")
 
-    def reset(self):
+    def reset(self, timeout=30.0):
         """Hard reset the badge through ``machine.reset()``."""
-        self.exec_nowait("import machine\nmachine.reset()")
+        self.exec_nowait("import machine\nmachine.reset()", timeout)
 
     def bootloader(self):
         """Boot the badge's bootloader through ``machine.bootloader()``."""

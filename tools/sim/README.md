@@ -761,7 +761,7 @@ export HWBENCH_SESSION=/tmp/sim-bench/s BENCH=/tmp/sim-bench/b
 install -d -m 700 "$BENCH"
 python3 tools/hwbench/hwbench.py init --note emulator
 python3 tools/hwbench/hwbench.py mux start --device <state>.usb
-python3 tools/hwbench/hwbench.py run H5 --only H5.08
+python3 tools/hwbench/hwbench.py run H5 --only H5.08 --emulated
 python3 tools/hwbench/hwbench.py mux stop
 ```
 
@@ -769,7 +769,9 @@ python3 tools/hwbench/hwbench.py mux stop
 find a real badge. Wait for the launcher before the first command: the port
 appears as soon as USB is up, and a Ctrl-C during the boot is lost. `H5.08`
 expects the clock as the saved foreground app and no worker, which the first
-command saves. A fresh badge has nothing saved. Keep the hwbench
+command saves. A fresh badge has nothing saved. `--emulated` waits four times
+longer than for a badge, 120 s for the boot in place of 30 s. It refuses a port
+that is not a pseudo-terminal. Keep the hwbench
 session in a short path, because it holds a Unix socket. The other hwbench
 steps that flash or use the USB drive do not work here.
 

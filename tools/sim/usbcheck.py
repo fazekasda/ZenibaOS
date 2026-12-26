@@ -286,8 +286,10 @@ def hwbench(a, link, work, say):
     env = dict(os.environ, HWBENCH_SESSION=session, BENCH=bench, PYTHONDONTWRITEBYTECODE="1")
 
     def run(*command):
+        # Longer than all limits of the step together, so that hwbench says
+        # itself what did not come.
         p = subprocess.run([sys.executable, a.hwbench, *command], env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=200)
+                           capture_output=True, text=True, timeout=600)
         check(p.returncode == 0, "hwbench %s failed:\n%s" % (command[0], (p.stdout + p.stderr)[-3000:]))
         return p.stdout
 
@@ -300,7 +302,7 @@ def hwbench(a, link, work, say):
     port_path(link, console)
     run("mux", "start", "--device", link)
     try:
-        out = run("run", "H5", "--only", "H5.08")
+        out = run("run", "H5", "--only", "H5.08", "--emulated")
     finally:
         run("mux", "stop")
     check("PASS H5.08" in out, "hwbench did not pass H5.08:\n" + out)
