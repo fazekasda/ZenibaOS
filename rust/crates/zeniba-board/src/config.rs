@@ -16,6 +16,9 @@ pub type ButtonBPin = peripherals::PIN_9;
 pub type ButtonCPin = peripherals::PIN_10;
 pub type ButtonUpPin = peripherals::PIN_11;
 pub type ButtonHomePin = peripherals::PIN_22;
+/// The same pins as numbers, in the order of the buttons: down, up, C, B, A,
+/// Home.
+pub const BUTTON_PINS: [usize; 6] = [6, 11, 10, 9, 7, 22];
 
 // ST7789 on an 8-bit parallel bus.
 pub type BacklightPin = peripherals::PIN_26;

@@ -10,6 +10,7 @@ pub mod config;
 pub mod core1;
 pub mod fault;
 pub mod flash;
+mod irq;
 pub mod log;
 mod mpu;
 pub mod panel;
