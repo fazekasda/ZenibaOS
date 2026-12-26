@@ -51,6 +51,21 @@ pub type PowerEnPin = peripherals::PIN_41;
 pub type SdaPin = peripherals::PIN_4;
 pub type SclPin = peripherals::PIN_5;
 
+// Rear white LEDs CL0 to CL3, on PWM slices 0 and 1.
+pub type Light0Pin = peripherals::PIN_0;
+pub type Light1Pin = peripherals::PIN_1;
+pub type Light2Pin = peripherals::PIN_2;
+pub type Light3Pin = peripherals::PIN_3;
+
+/// VBUS detect, high while USB supplies power. It has no pull.
+pub type UsbPowerPin = peripherals::PIN_12;
+/// The cell through a divider by two, ADC channel 0.
+pub type BatteryPin = peripherals::PIN_40;
+/// A 1.1 V reference, ADC channel 2.
+pub type ReferencePin = peripherals::PIN_42;
+/// Phototransistor, ADC channel 3.
+pub type LightSensorPin = peripherals::PIN_43;
+
 /// Crystal of the RP2350 reference design.
 pub const XOSC_HZ: u32 = 12_000_000;
 

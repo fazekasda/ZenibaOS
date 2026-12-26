@@ -155,3 +155,31 @@ The monotonic timer follows the 12 MHz crystal, the chip its own 32 kHz crystal.
 ### To check on a badge
 
 A read, a set and the read-back, the software reset, what the pins do with a device that holds a line, and whether the rail time of 50 ms is enough for the chip to answer.
+
+## Power and lights
+
+Code: `src/power.rs` and `src/lights.rs`, with the pure part in `zeniba-core/src/power.rs`. Nothing here has run on a badge.
+
+### Readings
+
+`Power` owns the converter and uses it blocking: a conversion takes about 2 us, so a battery reading of two channels takes some 40 us (calculated). Each channel gets one conversion that is thrown away and then eight. The converter stays on, which costs about 150 uA by Embassy's note, until `Power` is dropped. RS27 decides whether sleep drops it.
+
+The voltage is 2 x 1.1 V x cell / reference. A reference outside 1000 to 1800 counts gives no voltage.
+
+### Battery
+
+The percentage is an estimate from a short curve of our own, rounded from commonly published one-cell LiPo figures at light load. It has not been compared with this cell. With USB present the voltage is the charger's, so there is no percentage: `Battery::OnUsb`. Charge status is a pin of the radio chip and is not read here.
+
+There is no filter. A reading is a mean of eight conversions. Load makes the voltage sag, and how long a filter would have to be depends on measurements on a badge. Whoever shows a gauge should read at its own pace and can add one then.
+
+### USB power
+
+GPIO12 without a pull. `usb_changed` waits for a level through `IO_IRQ_BANK0`, so nothing polls, and a change that still holds when the call starts is seen. One that goes and comes back between two calls is missed. It does not debounce.
+
+### Rear lights
+
+GPIO0 to 3 on PWM slices 0 and 1, 250 MHz / 65535 = 3.8 kHz. The compare value is the square of the level. With all four at 0 the slices are stopped and `Lights` holds the pins as outputs driven low, as V1 does. Dropping `Lights` leaves them so. Between the two states the pins change owner within some microseconds, in which they float or are held low by the pull-down. Nothing here drives them before `Lights::new`: until then they are held low by the pull-down of reset.
+
+### To check on a badge
+
+Both readings against a meter, the reference's counts, which way the light sensor counts, the pin of USB power with and without a cell, and the lights.
