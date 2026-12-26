@@ -80,11 +80,28 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         if let Item::Struct(item) = item
             && let Some(marker) = take_marker(&mut item.attrs, "py_class")
         {
-            match class::class(item, &marker) {
+            match class::class(item, &marker, &full) {
                 Ok(class) => {
                     let row = (class.ident.clone(), class.name.clone());
                     output.known.classes.push(row);
                     output.classes.push(class);
+                }
+                Err(error) => output.errors.push(error),
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        if let Item::Use(item) = item
+            && let Some(marker) = take_marker(&mut item.attrs, "py_class")
+        {
+            match class::imported(item, &marker) {
+                Ok((class, check)) => {
+                    output.items.push(check);
+                    let line = format!("from {} import {}", class.module, class.name);
+                    // The name in Rust may differ, the stub uses Python's.
+                    output.imports.push_str(&line);
+                    output.imports.push('\n');
+                    output.known.classes.push((class.ident, class.name));
                 }
                 Err(error) => output.errors.push(error),
             }
@@ -173,7 +190,7 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
 }
 
 /// Removes the attribute `name` and gives it.
-fn take_marker(attrs: &mut Vec<Attribute>, name: &str) -> Option<Attribute> {
+pub(crate) fn take_marker(attrs: &mut Vec<Attribute>, name: &str) -> Option<Attribute> {
     let at = attrs.iter().position(|a| a.path().is_ident(name))?;
     Some(attrs.remove(at))
 }

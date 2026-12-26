@@ -6,6 +6,7 @@ use crate::py_module;
 #[py_module(name = "micropython")]
 pub mod micropython {
     use super::super::Output;
+    use core::num::NonZeroU64;
     use zeniba_py::Value;
     use zeniba_py::bind::{Buffer, Count, NewBytes, Py, PyResult, Str, Writable};
     use zeniba_py::handle::{Handle, NewHandle};
@@ -41,9 +42,10 @@ pub mod micropython {
     #[py_fn]
     pub fn open(mut py: Py) -> Result<NewHandle<File>, Fault> {
         let handle = py.new_handle::<File>()?;
-        let (host, opening) = py.commit_opening::<Output, _>(handle)?;
-        host.opened += 1;
-        Ok(opening.opened(host.opened))
+        py.commit_open(handle, (), |host: &mut Output, ()| {
+            host.opened += 1;
+            NonZeroU64::new(host.opened).ok_or(Error::IntOverflow)
+        })
     }
 
     /// Fills the buffer with what the file has.
@@ -60,9 +62,9 @@ pub mod micropython {
 
     #[py_getter(File, name = "length")]
     pub fn file_length(mut py: Py, this: Handle<File>) -> Result<Value, Fault> {
-        let number = this.number();
-        let length = py.ask_as::<Output>()?.pending.len() as u32 + number;
-        py.value(length)
+        let number = this.number().get();
+        let length = py.ask_as::<Output>()?.pending.len() as u64 + number;
+        py.value(u32::try_from(length).unwrap_or(u32::MAX))
     }
 
     /// The sum.

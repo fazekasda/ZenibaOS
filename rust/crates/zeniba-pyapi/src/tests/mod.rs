@@ -6,6 +6,7 @@ extern crate std;
 mod sample;
 
 use core::any::Any;
+use core::num::NonZeroU64;
 use std::vec;
 use std::vec::Vec;
 
@@ -23,8 +24,8 @@ struct Output {
     written: Vec<u8>,
     pending: Vec<u8>,
     clock: u32,
-    opened: u32,
-    closed: Vec<(u16, u32)>,
+    opened: u64,
+    closed: Vec<(u16, u64)>,
 }
 
 impl Output {
@@ -39,8 +40,8 @@ impl Host for Output {
         self.written.extend_from_slice(bytes);
     }
 
-    fn close_handle(&mut self, kind: u16, number: u32) {
-        self.closed.push((kind, number));
+    fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
+        self.closed.push((kind, number.get()));
     }
 
     fn as_any(&mut self) -> &mut dyn Any {

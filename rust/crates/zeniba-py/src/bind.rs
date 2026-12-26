@@ -92,6 +92,17 @@ impl Function {
         positional: &[Value],
         keywords: &[Value],
     ) -> Result<Value, Fault> {
+        let (bound, rest) = self.bind(cx, positional, keywords)?;
+        (self.call)(cx, &bound, rest)
+    }
+
+    /// The arguments in the order of the parameters, and the further ones.
+    fn bind<'v>(
+        &self,
+        cx: &mut Context<'_, '_>,
+        positional: &'v [Value],
+        keywords: &[Value],
+    ) -> Result<([Value; MAX_PARAMS], &'v [Value]), Fault> {
         let mut bound = [Value::NULL; MAX_PARAMS];
         let params = self.params.len();
         let rest = positional.get(params..).unwrap_or_default();
@@ -109,7 +120,7 @@ impl Function {
                 return Err(self.wrong_count(cx, positional.len()));
             }
         }
-        (self.call)(cx, &bound, rest)
+        Ok((bound, rest))
     }
 
     /// Takes the keywords for the parameters behind the `given` positional
@@ -344,13 +355,17 @@ impl Arg for Writable {
     }
 }
 
-/// A length or a count of bytes as a result: it is never too large for a
-/// small integer, so a function with [`Py`] can return it.
+/// A length or a count of bytes as a result, which needs no memory, so a
+/// function with [`Py`] can return it.
 pub struct Count(pub usize);
 
+/// A count beyond the small integers, which only a host that is wrong can
+/// give, becomes the largest of them: an error after a commit would hide that
+/// something was done.
 impl Ret for Count {
     fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {
-        small(i32::try_from(self.0).map_err(|_| Fault::Corrupt)?)
+        let largest = Value::INT_MAX;
+        small(i32::try_from(self.0).map_or(largest, |n| n.min(largest)))
     }
 }
 impl Done for Count {}
@@ -688,6 +703,13 @@ pub trait Lend {
     fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<Self::Out<'h>, Fault>;
 }
 
+impl Lend for () {
+    type Out<'h> = ();
+    fn lend(self, _: &Heap<'_>) -> Result<(), Fault> {
+        Ok(())
+    }
+}
+
 impl Lend for Str {
     type Out<'h> = &'h str;
     fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<&'h str, Fault> {
@@ -724,7 +746,7 @@ pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn
 }
 
 /// `bytes` that a function has just made and may still write to.
-pub struct NewBytes(Value);
+pub struct NewBytes(pub(crate) Value);
 
 impl Ret for NewBytes {
     fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {

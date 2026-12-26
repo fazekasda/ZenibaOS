@@ -1,6 +1,7 @@
 //! What the VM and its built-ins reach outside the arena.
 
 use core::any::Any;
+use core::num::NonZeroU64;
 
 use crate::heap::Heap;
 use crate::module::Modules;
@@ -18,7 +19,7 @@ pub trait Host {
     /// handle died in a collection. `number` is what the host gave for it, and
     /// `kind` that of its type. It is called once. When the VM is dropped, the
     /// host closes all objects of the process by itself.
-    fn close_handle(&mut self, kind: u16, number: u32) {
+    fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
         let _ = (kind, number);
     }
     /// How other crates reach their own type.

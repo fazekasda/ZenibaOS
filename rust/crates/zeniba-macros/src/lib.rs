@@ -41,7 +41,8 @@
 //! handles, whose `kind` no other type of the VM has. Its functions are
 //! `#[py_method(X)]` and `#[py_getter(X)]`, which take `Handle<X>` first,
 //! after `py: Py` if they have that. A function that opens the object returns
-//! `NewHandle<X>`. See `zeniba_py::handle`.
+//! `NewHandle<X>`. See `zeniba_py::handle`. A class of another module is
+//! named with `#[py_class(module = "m", name = "x")] use super::m::X;`.
 
 mod class;
 mod module;

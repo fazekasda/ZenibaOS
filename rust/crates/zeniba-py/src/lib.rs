@@ -5,6 +5,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+// The macro names the crate, also in its own tests.
+#[cfg(test)]
+extern crate self as zeniba_py;
+
 pub mod bind;
 mod builtins;
 mod bytearray;

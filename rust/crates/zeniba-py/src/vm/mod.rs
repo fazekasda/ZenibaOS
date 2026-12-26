@@ -19,6 +19,8 @@ mod generator;
 #[cfg(test)]
 mod generator_tests;
 #[cfg(test)]
+mod handle_tests;
+#[cfg(test)]
 mod handler_tests;
 mod import;
 #[cfg(test)]
