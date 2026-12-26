@@ -46,7 +46,7 @@ fn text_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
 fn is_identity(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Function | Kind::Closure | Kind::Iterator | Kind::Exception
+        Kind::Function | Kind::Closure | Kind::Iterator | Kind::Exception | Kind::Handle
     )
 }
 

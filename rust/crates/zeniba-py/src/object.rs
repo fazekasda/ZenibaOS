@@ -3,6 +3,7 @@
 
 use crate::builtins;
 use crate::exception::types as exceptions;
+use crate::handle;
 use crate::module;
 use crate::number_builtins;
 use crate::ops::types;
@@ -334,6 +335,9 @@ objects! {
     // Last, so that it moves no other number.
     #[cfg(test)]
     WAIT = Object::Stepped(&stepped::WAIT),
+    HANDLE_CLOSE = Object::Function(&handle::CLOSE),
+    HANDLE_ENTER = Object::Function(&handle::ENTER),
+    HANDLE_EXIT = Object::Function(&handle::EXIT),
 }
 
 /// The static object that a value is.

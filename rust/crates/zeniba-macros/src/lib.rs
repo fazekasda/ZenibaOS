@@ -36,7 +36,14 @@
 //! takes `Str` and `Buffer` instead of `&str` and `&[u8]`, and reaches the
 //! host to change something only through `Py::commit` and its like. See
 //! `zeniba_py::bind`.
+//!
+//! `#[py_class(kind = 1, name = "x")]` on a unit struct makes a type of
+//! handles, whose `kind` no other type of the VM has. Its functions are
+//! `#[py_method(X)]` and `#[py_getter(X)]`, which take `Handle<X>` first,
+//! after `py: Py` if they have that. A function that opens the object returns
+//! `NewHandle<X>`. See `zeniba_py::handle`.
 
+mod class;
 mod module;
 mod stub;
 mod types;

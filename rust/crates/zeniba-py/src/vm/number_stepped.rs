@@ -17,6 +17,7 @@ use crate::bytearray;
 use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
 use crate::format;
+use crate::handle;
 use crate::heap::Kind;
 use crate::int::{self, Begun, Budget, MAX_DIGITS, PARSE_SLOTS, Parse, Style, TO_STR_SLOTS, ToStr};
 use crate::module;
@@ -213,6 +214,9 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
     if module::is_module(value) {
         return Ok(Step::Done(module::repr(cx, value)?));
+    }
+    if handle::is(cx.heap, value)? {
+        return Ok(Step::Done(handle::repr(cx, value)?));
     }
     match value {
         Value::NONE => return new_str(cx, b"None"),

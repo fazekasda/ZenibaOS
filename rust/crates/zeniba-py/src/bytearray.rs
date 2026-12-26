@@ -79,6 +79,18 @@ pub(crate) fn contents<'a>(heap: &'a Heap<'_>, array: Value) -> Result<&'a [u8],
     heap.bytes(block)?.get(..len).ok_or(Fault::Corrupt)
 }
 
+/// [`contents`], to change.
+pub(crate) fn contents_mut<'a>(
+    heap: &'a mut Heap<'_>,
+    array: Value,
+) -> Result<&'a mut [u8], Fault> {
+    let (block, len) = (data(heap, array)?, len(heap, array)?);
+    if block.is_null() {
+        return Ok(&mut []);
+    }
+    heap.bytes_mut(block)?.get_mut(..len).ok_or(Fault::Corrupt)
+}
+
 fn room(heap: &Heap<'_>, array: Value) -> Result<usize, Fault> {
     let block = data(heap, array)?;
     if block.is_null() {
