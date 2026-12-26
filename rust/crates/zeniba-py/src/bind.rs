@@ -602,13 +602,25 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         own::<T>(self.cx)?.downcast_mut().ok_or(Fault::Corrupt)
     }
 
-    /// The host and the bytes of an argument, to hand them over.
-    pub fn commit_with<T: Any>(self, buffer: Buffer) -> Result<(&'p mut T, &'p [u8]), Fault> {
+    /// The owner's host and arguments from the arena, to hand them over: a
+    /// [`Str`], a [`Buffer`] or a tuple of them.
+    pub fn commit_with<T: Any, L: Lend>(self, args: L) -> Result<(&'p mut T, L::Out<'p>), Fault> {
         let cx = self.cx;
         own::<T>(cx)?;
-        let bytes = buffer.get(cx.heap)?;
+        let lent = args.lend(cx.heap)?;
         let host = cx.host.as_any().downcast_mut();
-        Ok((host.ok_or(Fault::Corrupt)?, bytes))
+        Ok((host.ok_or(Fault::Corrupt)?, lent))
+    }
+
+    /// As [`Py::ask_as`] with arguments from the arena, such as a path to ask
+    /// about. Both are borrowed, so nothing can be made while they are held.
+    pub fn ask_with<T: Any, L: Lend>(&mut self, args: L) -> Result<(&T, L::Out<'_>), Fault> {
+        if !self.cx.host.as_any_ref().is::<T>() {
+            return Err(self.cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+        }
+        let lent = args.lend(self.cx.heap)?;
+        let host = self.cx.host.as_any_ref().downcast_ref();
+        Ok((host.ok_or(Fault::Corrupt)?, lent))
     }
 
     /// The host and new bytes for it to write into: the memory is taken first,
@@ -624,6 +636,39 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Ok((host.ok_or(Fault::Corrupt)?, target))
     }
 }
+
+/// Arguments that are borrowed from the arena together.
+pub trait Lend {
+    type Out<'h>;
+    fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<Self::Out<'h>, Fault>;
+}
+
+impl Lend for Str {
+    type Out<'h> = &'h str;
+    fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<&'h str, Fault> {
+        self.get(heap)
+    }
+}
+
+impl Lend for Buffer {
+    type Out<'h> = &'h [u8];
+    fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<&'h [u8], Fault> {
+        self.get(heap)
+    }
+}
+
+macro_rules! lend_tuples {
+    ($($type:ident $n:tt),*) => {
+        impl<$($type: Lend),*> Lend for ($($type,)*) {
+            type Out<'h> = ($($type::Out<'h>,)*);
+            fn lend<'h>(self, heap: &'h Heap<'_>) -> Result<Self::Out<'h>, Fault> {
+                Ok(($(self.$n.lend(heap)?,)*))
+            }
+        }
+    };
+}
+lend_tuples!(A 0, B 1);
+lend_tuples!(A 0, B 1, C 2);
 
 /// The host, if it is of type `T`.
 fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {

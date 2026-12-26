@@ -24,6 +24,13 @@ struct Output {
     clock: u32,
 }
 
+impl Output {
+    /// What `stat` would answer: a question that changes nothing.
+    fn size(&self, path: &str) -> u32 {
+        u32::try_from(path.len()).unwrap_or(u32::MAX)
+    }
+}
+
 impl Host for Output {
     fn write(&mut self, bytes: &[u8]) {
         self.written.extend_from_slice(bytes);
@@ -207,6 +214,18 @@ fn refuses_another_host() {
         cx.pending_error(),
         Some(Error::Raised(object::RUNTIME_ERROR))
     );
+}
+
+#[test]
+fn lends_arguments_with_the_host() {
+    let mut output = Output::default();
+    with_context(&mut output, |cx| {
+        let topic = string::new_str(cx.heap, b"a/b").unwrap().unwrap();
+        let data = string::new_bytes(cx.heap, b"c").unwrap();
+        assert_eq!(call(cx, "send", &[topic, data]), Ok(Value::NONE));
+        assert_eq!(call(cx, "rfind", &[topic]), Ok(int(3)));
+    });
+    assert_eq!(output.written, b"a/bc");
 }
 
 #[test]
