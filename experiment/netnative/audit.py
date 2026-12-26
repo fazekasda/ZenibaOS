@@ -1380,6 +1380,7 @@ FULL_DISCOVERY_OBJECTS = ("znet_discovery.c.o", "mdns_publish.c.o", "mdns_browse
 # The refusal of a scan while the network service does not run, and of a
 # shutdown beside a worker: firmware use +136
 # bytes, static SRAM +4 bytes, GC heap -4 bytes.
+# The lock around FatFs and littlefs: firmware use +1,520 bytes, static SRAM +8.
 FULL_PINS = {
     "firmware_use": 1866552,
     "free": 230600,

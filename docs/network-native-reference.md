@@ -278,7 +278,9 @@ Core 0 holds that lock with MicroPython's scheduler locked
 (`firmware/runtime/zeniba_files_guard.c`), so a Timer, pin or
 `micropython.schedule` callback waits until the file work under it is done.
 Other reads of `/system`, by the shell, the Settings pages and an app's own
-`open()`, do not take that lock.
+`open()`, do not take that lock. Below it, every call into FatFs and littlefs takes
+a lock of its own (`zeniba_fs_guard.c`,
+[file access from two cores](file-access.md)). The CTF image is without that one.
 
 ## Compatibility matrix
 

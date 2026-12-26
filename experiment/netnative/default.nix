@@ -646,6 +646,18 @@ target_link_options(usermod_zeniba INTERFACE
     "LINKER:--wrap=zl_port_files_unlock"
 )
 CMAKE
+        # One core at a time in FatFs and littlefs. The file names what it wraps.
+        # ctfRuntime takes this block out again, so it stays the last one.
+        wraps=$(sed -n 's/^WRAP([a-z0-9_A-Z]*, \([a-z0-9_]*\), (.*$/    "LINKER:--wrap=\1"/p' "$out/runtime/zeniba_fs_guard.c")
+        test "$(printf '%s\n' "$wraps" | grep -c wrap=)" -eq "$(grep -c '^WRAP(' "$out/runtime/zeniba_fs_guard.c")"
+        cat >> "$out/runtime/micropython.cmake" <<CMAKE
+
+# ZenibaOS filesystem lock (zeniba_fs_guard.c).
+target_sources(usermod_zeniba INTERFACE \''${CMAKE_CURRENT_LIST_DIR}/zeniba_fs_guard.c)
+target_link_options(usermod_zeniba INTERFACE
+$wraps
+)
+CMAKE
       '';
 
   # The frozen modules the native service replaces. The shell patch and the
@@ -889,6 +901,14 @@ CMAKE
     patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$out" < ${./patches/scan-before-service.patch}
     ! grep -q 'ready()' "$out/net/scan_service.c"
     ! grep -q 'zn_scansvc_open\|ZENIBA_SLOT_WORKER' "$out/runtime/zeniba_net_service.c"
+    # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the lock
+    # around FatFs and littlefs, so that it stays the image that was tested for
+    # 40C3. HOME while a worker loads can fail the load here and can damage memory
+    # (docs/file-access.md). After 40C3, delete this block and record the new
+    # digest of the CTF image.
+    sed -i '/^# ZenibaOS filesystem lock/,$d' "$out/runtime/micropython.cmake"
+    rm "$out/runtime/zeniba_fs_guard.c"
+    ! grep -q 'fs_guard\|wrap=f_open' "$out/runtime/micropython.cmake"
     cp ${./ctf/znet_http_lwip.c} "$out/runtime/znet_http_lwip.c"
     cp ${./ctf/znet_http_lwip.h} "$out/runtime/znet_http_lwip.h"
     for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
@@ -1329,6 +1349,8 @@ CMAKE
           --out full-out > full-out.txt 2>&1 \
           || { cat full-out.txt; exit 1; }
         cat full-out.txt
+        python3 -I ${./fs_guard.py} ${fullImage}/zenibaos-netnative.{dis,elf,elf.map} > fs-guard.txt \
+          || { cat fs-guard.txt; exit 1; }
         }
         feature_mutant() {
         if python3 -I ${./audit.py} --full --full-image ${image} --image ${image} \
@@ -1436,6 +1458,45 @@ CMAKE
       grep -qx 'vm_abort: ok' test-log
       test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 13
       test "$(tail -n 1 test-log)" = "stuck app tests: ok"
+    '';
+    installPhase = ''
+      mkdir "$out"
+      cp test-log "$out/"
+    '';
+  };
+
+  # The lock around FatFs and littlefs on the unix port with threads: every
+  # call of both filesystems, two cores at once, an exception, a callback and
+  # a VM abort in the middle of a call, and 12 mutants of the guard.
+  fsGuardTests = pkgs.stdenv.mkDerivation {
+    name = "check-netnative-fs-guard-tests";
+    src = fs.toSource {
+      root = ../..;
+      fileset = fs.unions [
+        ./test/native/fs_guard
+        ./test/native/stuck/usermod
+        ./stuck
+        ./test/native/unix-variant
+        ./patches/k16-vm-abort-gate.patch
+        ../../firmware/runtime/zeniba_fs_guard.c
+      ];
+    };
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    dontStrip = true;
+    buildPhase = ''
+      status=0
+      JOBS=$NIX_BUILD_CORES bash "$src/experiment/netnative/test/native/fs_guard/run.sh" \
+        "$src" ${reference.sources.micropython} "$TMPDIR/fs-guard" > test-log 2>&1 || status=$?
+      cat test-log
+      [ "$status" -eq 0 ]
+      ! grep -q '^FAIL ' test-log
+      for c in held exclusive_fat exclusive_lfs nested exception interrupt callback_waits abort_waits core1_scheduler both_work; do
+        grep -qx "case $c: ok" test-log
+      done
+      grep -qx 'fs_guard: ok' test-log
+      test "$(grep -c '^ok   mutant [0-9]* caught by: ' test-log)" -eq 12
+      test "$(tail -n 1 test-log)" = "filesystem lock tests: ok"
     '';
     installPhase = ''
       mkdir "$out"
@@ -1683,6 +1744,40 @@ CMAKE
           [ "$(callers $f)" = "<__wrap_$f>:" ] || { echo "$f is called past the guard: $(callers $f)"; exit 1; }
           [ -n "$(callers __wrap_$f)" ] || { echo "nothing calls __wrap_$f"; exit 1; }
         done
+
+        # Every call into FatFs and littlefs takes the lock of zeniba_fs_guard.c.
+        fs_guard() {
+          python3 -I ${./fs_guard.py} "$1" ${image}/zenibaos-netnative.elf ${image}/zenibaos-netnative.elf.map
+        }
+        fs_guard ${image}/zenibaos-netnative.dis > fs-guard.txt || { cat fs-guard.txt; exit 1; }
+        cat fs-guard.txt
+        # One call past it must fail, with this alone. The V1 image has no lock.
+        awk '/^[0-9a-f]+ <fat_vfs_import_stat>:$/ { on = 1 }
+             on && /\tbl\t[0-9a-f]+ <__wrap_f_stat>/ { sub(/[0-9a-f]+ <__wrap_f_stat>/, at " <f_stat>"); on = 0; done = 1 }
+             { print } END { exit !done }' \
+          at="$(sed -n 's/^\([0-9a-f]*\) <f_stat>:$/\1/p' ${image}/zenibaos-netnative.dis)" \
+          ${image}/zenibaos-netnative.dis > fs-planted.dis
+        if fs_guard fs-planted.dis > fs-guard-planted.txt; then echo "fs_guard.py passed a call past the lock"; exit 1; fi
+        [ "$(cat fs-guard-planted.txt)" = "FAIL  fat_vfs_import_stat calls f_stat past the lock" ] \
+          || { cat fs-guard-planted.txt; exit 1; }
+        # So must a pointer past it: the table entry of os.stat() for FAT.
+        python3 -I - ${image}/zenibaos-netnative.dis ${image}/zenibaos-netnative.elf <<'PYFS'
+import re, struct, sys
+dis = open(sys.argv[1]).read()
+word = lambda name: struct.pack("<I", int(re.search(r"^([0-9a-f]{8}) <%s>:$" % name, dis, re.M).group(1), 16) | 1)
+blob = open(sys.argv[2], "rb").read()
+assert blob.count(word("fat_vfs_stat")) >= 1
+open("fs-planted.elf", "wb").write(blob.replace(word("fat_vfs_stat"), word("f_stat")))
+PYFS
+        if python3 -I ${./fs_guard.py} ${image}/zenibaos-netnative.dis fs-planted.elf ${image}/zenibaos-netnative.elf.map > fs-guard-pointer.txt; then
+          echo "fs_guard.py passed a pointer past the lock"; exit 1
+        fi
+        if grep -v ' points to f_stat, past the lock$' fs-guard-pointer.txt; then exit 1; fi
+        if python3 -I ${./fs_guard.py} ${cand}/zenibaos-v1-candidate.{dis,elf,elf.map} > fs-guard-v1.txt; then
+          echo "fs_guard.py passed the V1 image, which has no lock"; exit 1
+        fi
+        grep -qx 'FAIL  mp_os_sync calls disk_ioctl past the lock' fs-guard-v1.txt
+        cp fs-guard.txt fs-guard-planted.txt "$out/"
 
         cp ${netnativeInputSet} "$out/netnative-input-set.txt"
         cp ${candidateInputSet} "$out/candidate-input-set.txt"
@@ -5817,6 +5912,7 @@ in
     profileTests
     stackGuardTests
     stuckAppTests
+    fsGuardTests
     queueTests
     resolverTests
     stationTests

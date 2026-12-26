@@ -615,6 +615,8 @@
           # Task K16. A held HOME interrupts a stuck app: timing, the reboot
           # record and a real VM abort.
           netnative-stuck-app-tests = netnative.stuckAppTests;
+          # The lock around FatFs and littlefs, with two threads on the unix port.
+          netnative-fs-guard-tests = netnative.fsGuardTests;
           # Task N14b. The znet base module and its event batch on an
           # isolated unix port.
           netnative-modznet-tests = netnative.modznetTests;
