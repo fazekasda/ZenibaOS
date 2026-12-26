@@ -322,7 +322,8 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
 /// Whether two values are equal, without calling Python. Containers of equal,
 /// non-zero length are compared by RS13.
 pub fn equal(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<bool, Fault> {
-    if left == right {
+    // A NaN is not equal to itself, so a float is compared by its number.
+    if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(true);
     }
     Ok(match (operand(cx, left)?, operand(cx, right)?) {

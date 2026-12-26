@@ -9,7 +9,7 @@ use core::fmt::Write;
 use super::FloatError;
 
 /// Significant digits that are kept. A decimal number halfway between two
-/// floats has at most 112, so with these and a mark for the rest the nearest
+/// floats has at most 113, so with these and a mark for the rest the nearest
 /// float is still known.
 const KEPT: usize = 128;
 /// The kept digits, the mark, and `e` with an exponent.
