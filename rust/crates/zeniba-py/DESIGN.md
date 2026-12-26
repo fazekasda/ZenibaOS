@@ -302,6 +302,15 @@ A handle is a block with the number that the host gave, the value of its type an
 - **Opening.** `Py::new_handle` takes the memory, and only then `Py::commit_open` lets the host open the object, with arguments from the arena, and takes its number. `commit_open_filling` also writes into new `bytes`, and `Py::new_pair` makes a tuple of the two before.
 - **Death.** A collection reports a dead handle block, and the VM closes one that still has its number. A `memoryview` of a shared buffer names the number only and does not keep the handle alive.
 
+### Functions that wait
+
+A function of `bind::Call::Waits` has two parts. The first gets the arguments, lets the host start an operation and returns `bind::Waits` with its number and up to three values to keep. The second gets the outcome that `Vm::deliver` gives (a small integer, `None` or a `bool`; anything larger is read from the host) and the kept values, and returns what the call gives.
+
+- **Frame.** The call gets a native frame (`vm/waiting.rs`) with the function and the kept values in its slots, so no collection frees or closes them. The room for the frame is checked before the first part runs, because the host must not start an operation that nothing can wait for.
+- **Checked again.** The kept values go through `bind::Kept` for the second part. A handle that was closed during the wait, by a call of `Vm::interrupt`, raises `OSError`, and the second part does not run. The host therefore delivers a result for an operation that the close of a handle ends.
+- **Exceptions.** An exception from outside drops the frame. The host sees that with `Vm::waits_for` and cancels the operation.
+- **Types.** The macro makes the two parts agree on the kept types.
+
 ### A rule for what comes next
 
 - **One resolver.** Code that meets a callable or a type as a value asks one function that takes the value and the list of modules and answers with an `Object`, for the classes `Object` and `Module`. `static_object` stays where only the VM's own are meant. Functions that wait change `vm/native.rs` and `vm/outside.rs`, which need it. A module object, a function and a type of handles are immediates, for which `static_object` answers nothing.

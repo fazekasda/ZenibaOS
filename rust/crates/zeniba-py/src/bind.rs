@@ -46,7 +46,23 @@ pub struct Function {
     /// It takes any number of further positional arguments.
     pub rest: bool,
     /// Takes the arguments and calls the function.
-    pub call: Wrapper,
+    pub call: Call,
+}
+
+/// The wrapper of the first part of a function that waits.
+pub type StartWrapper =
+    fn(&mut Context<'_, '_>, &[Value; MAX_PARAMS], &[Value]) -> Result<Started, Fault>;
+
+/// What a function does with its arguments.
+pub enum Call {
+    /// It gives its value at once.
+    Now(Wrapper),
+    /// It starts an operation of the host, the process waits, and `finish`
+    /// makes the value from the outcome and what was kept.
+    Waits {
+        start: StartWrapper,
+        finish: Wrapper,
+    },
 }
 
 pub struct Param {
@@ -57,12 +73,27 @@ pub struct Param {
 impl Function {
     /// For constants only: more than [`MAX_PARAMS`] parameters do not compile,
     /// nor does an optional one before a required one, which no stub can say.
+    pub const fn new(params: &'static [Param], keywords: bool, rest: bool, call: Wrapper) -> Self {
+        Self::of(params, keywords, rest, Call::Now(call))
+    }
+
+    /// A function that waits, as [`Function::new`].
+    pub const fn waiting(
+        params: &'static [Param],
+        keywords: bool,
+        rest: bool,
+        start: StartWrapper,
+        finish: Wrapper,
+    ) -> Self {
+        Self::of(params, keywords, rest, Call::Waits { start, finish })
+    }
+
     #[allow(
         clippy::indexing_slicing,
         clippy::panic,
         reason = "evaluated by the compiler for a static table, which rejects both"
     )]
-    pub const fn new(params: &'static [Param], keywords: bool, rest: bool, call: Wrapper) -> Self {
+    const fn of(params: &'static [Param], keywords: bool, rest: bool, call: Call) -> Self {
         assert!(params.len() <= MAX_PARAMS, "too many parameters");
         let mut at = 1;
         while at < params.len() {
@@ -81,7 +112,7 @@ impl Function {
     }
 
     /// Binds the arguments as the VM holds them, the keywords as pairs of a
-    /// name and a value, and calls the function.
+    /// name and a value, and calls the function. Not for one that waits.
     ///
     /// The errors are those of MicroPython's built-ins and do not name the
     /// function: with `keywords` those of `mp_arg_parse_all` in
@@ -92,8 +123,41 @@ impl Function {
         positional: &[Value],
         keywords: &[Value],
     ) -> Result<Value, Fault> {
+        let Call::Now(call) = self.call else {
+            return Err(Fault::Corrupt);
+        };
         let (bound, rest) = self.bind(cx, positional, keywords)?;
-        (self.call)(cx, &bound, rest)
+        call(cx, &bound, rest)
+    }
+
+    /// Whether this function waits, so that it needs [`Function::start`].
+    pub fn waits(&self) -> bool {
+        matches!(self.call, Call::Waits { .. })
+    }
+
+    /// Binds the arguments and runs the first part of a function that waits.
+    pub(crate) fn start(
+        &self,
+        cx: &mut Context<'_, '_>,
+        positional: &[Value],
+        keywords: &[Value],
+    ) -> Result<Started, Fault> {
+        let Call::Waits { start, .. } = self.call else {
+            return Err(Fault::Corrupt);
+        };
+        let (bound, rest) = self.bind(cx, positional, keywords)?;
+        start(cx, &bound, rest)
+    }
+
+    /// Runs the second part with the outcome and what was kept.
+    pub(crate) fn finish(&self, cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+        let Call::Waits { finish, .. } = self.call else {
+            return Err(Fault::Corrupt);
+        };
+        let mut bound = [Value::NULL; MAX_PARAMS];
+        let target = bound.get_mut(..args.len()).ok_or(Fault::Corrupt)?;
+        target.copy_from_slice(args);
+        finish(cx, &bound, &[])
     }
 
     /// The arguments in the order of the parameters, and the further ones.
@@ -387,6 +451,136 @@ pub fn take_choice(
     match found {
         Some(at) => Ok(at),
         None => Err(cx.raise(Error::Raised(object::VALUE_ERROR))),
+    }
+}
+
+/// The values that a function keeps while it waits, at most.
+pub const MAX_KEPT: usize = 3;
+
+/// What the first part of a function that waits gives: the number that the host
+/// gave to the operation, and what the second part gets. The kept values are in
+/// slots of the frame, so no collection takes their blocks.
+pub struct Waits<K> {
+    operation: u32,
+    kept: K,
+}
+
+impl<K: Keep> Waits<K> {
+    /// Waits for `operation`, which the host has started and whose result
+    /// `Vm::deliver` gives. `kept` is `()` or a tuple of up to three values.
+    /// The host delivers a result also for an operation that a closed handle
+    /// ends.
+    pub fn new(operation: u32, kept: K) -> Self {
+        Self { operation, kept }
+    }
+}
+
+/// [`Waits`] for the VM.
+pub struct Started {
+    pub(crate) operation: u32,
+    pub(crate) kept: [Value; MAX_KEPT],
+    pub(crate) count: usize,
+}
+
+/// A tuple of kept values.
+pub trait Keep {
+    fn values(self) -> ([Value; MAX_KEPT], usize);
+}
+
+impl Keep for () {
+    fn values(self) -> ([Value; MAX_KEPT], usize) {
+        ([Value::NULL; MAX_KEPT], 0)
+    }
+}
+
+impl<A: Kept> Keep for (A,) {
+    fn values(self) -> ([Value; MAX_KEPT], usize) {
+        ([self.0.value(), Value::NULL, Value::NULL], 1)
+    }
+}
+
+impl<A: Kept, B: Kept> Keep for (A, B) {
+    fn values(self) -> ([Value; MAX_KEPT], usize) {
+        ([self.0.value(), self.1.value(), Value::NULL], 2)
+    }
+}
+
+impl<A: Kept, B: Kept, C: Kept> Keep for (A, B, C) {
+    fn values(self) -> ([Value; MAX_KEPT], usize) {
+        ([self.0.value(), self.1.value(), self.2.value()], 3)
+    }
+}
+
+/// What a first part may return, with `K` the types that its second part
+/// takes.
+pub trait Start<K> {
+    fn started(self, cx: &mut Context<'_, '_>) -> Result<Started, Fault>;
+}
+
+impl<K: Keep> Start<K> for Waits<K> {
+    fn started(self, _: &mut Context<'_, '_>) -> Result<Started, Fault> {
+        let (kept, count) = self.kept.values();
+        Ok(Started {
+            operation: self.operation,
+            kept,
+            count,
+        })
+    }
+}
+
+impl<K: Keep> Start<K> for Result<Waits<K>, Fault> {
+    fn started(self, cx: &mut Context<'_, '_>) -> Result<Started, Fault> {
+        self?.started(cx)
+    }
+}
+
+impl<K: Keep> Start<K> for Result<Waits<K>, Error> {
+    fn started(self, cx: &mut Context<'_, '_>) -> Result<Started, Fault> {
+        match self {
+            Ok(waits) => waits.started(cx),
+            Err(error) => Err(cx.raise(error)),
+        }
+    }
+}
+
+/// A type whose values a function can keep while it waits: the value stays in
+/// a slot of the frame, so no collection takes its block.
+pub trait Kept: Sized {
+    fn value(&self) -> Value;
+    /// What the finish function gets, checked again: Python code may have run
+    /// meanwhile.
+    fn take_kept(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault>;
+}
+
+macro_rules! kept_arguments {
+    ($($type:ident),*) => {$(
+        impl Kept for $type {
+            fn value(&self) -> Value {
+                self.0
+            }
+            fn take_kept(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+                Self::take(cx, value)
+            }
+        }
+    )*};
+}
+kept_arguments!(Str, Buffer, Writable);
+
+impl Kept for Value {
+    fn value(&self) -> Value {
+        *self
+    }
+    fn take_kept(_: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        Ok(value)
+    }
+}
+
+impl Kept for NewBytes {
+    fn value(&self) -> Value {
+        self.0
+    }
+    fn take_kept(_: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        Ok(Self(value))
     }
 }
 
@@ -746,7 +940,7 @@ pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn
 }
 
 /// `bytes` that a function has just made and may still write to.
-pub struct NewBytes(pub(crate) Value);
+pub struct NewBytes(Value);
 
 impl Ret for NewBytes {
     fn into_value(self, _: &mut Context<'_, '_>) -> Result<Value, Fault> {

@@ -1,4 +1,4 @@
-//! Handles, run by Python code. The
+//! Handles and functions that wait, run by Python code. The
 //! module is written with the macro, as the modules of the badge are.
 
 extern crate std;
@@ -15,12 +15,13 @@ use crate::opcode::*;
 use crate::ops::BinaryOp;
 
 /// The owner's host: the numbers that it gave, the ones that were closed, the
-/// handles.
+/// operations that it started and the functions that it keeps.
 #[derive(Default)]
 struct Board {
     written: Vec<u8>,
     opened: u64,
     closed: Vec<(u16, u64)>,
+    started: u32,
 }
 
 impl Board {
@@ -52,8 +53,9 @@ impl Host for Board {
 mod sample {
     use super::Board;
     use crate::Fault;
-    use crate::bind::Py;
-    use crate::handle::NewHandle;
+    use crate::Value;
+    use crate::bind::{Py, Waits};
+    use crate::handle::{Handle, NewHandle};
 
     #[py_class(kind = 1, name = "file")]
     pub struct File;
@@ -72,6 +74,18 @@ mod sample {
     pub fn start(mut py: Py) -> Result<NewHandle<Other>, Fault> {
         let handle = py.new_handle::<Other>()?;
         py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    #[py_method(File, name = "read", finish = read_done)]
+    pub fn file_read(py: Py, this: Handle<File>) -> Result<Waits<(Handle<File>,)>, Fault> {
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (this,)))
+    }
+
+    #[py_finish]
+    pub fn read_done(_py: Py, outcome: Value, _this: Handle<File>) -> Value {
+        outcome
     }
 }
 
@@ -203,7 +217,7 @@ fn a_handle_has_a_repr_and_a_str() {
 /// The method taken from the type refuses a handle of another type.
 #[test]
 fn a_method_of_a_type_refuses_another_handle() {
-    for method in ["close", "__enter__", "__exit__"] {
+    for method in ["read", "close", "__enter__"] {
         let mut image = Image::new();
         let [micropython, file, method] =
             ["micropython", "file", method].map(|name| image.name(name));
@@ -251,6 +265,78 @@ fn collections_close_dead_handles() {
     numbers.sort_unstable();
     numbers.dedup();
     assert_eq!(numbers.len(), board.closed.len());
+}
+
+/// ```python
+/// print(micropython.open().read())
+/// ```
+/// Nothing but the frame of the wait holds the handle.
+#[test]
+fn a_function_that_waits_gives_the_outcome() {
+    let mut image = Image::new();
+    let [print, read] = ["print", "read"].map(|name| image.name(name));
+    let code = imported(&mut image).with(LOAD_NAME, print);
+    let code = made(&mut image, code, "open")
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.waits_for(1));
+        assert!(vm.deliver(1, Value::int(5).unwrap()));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(board.written, b"5\n");
+}
+
+/// ```python
+/// f = micropython.open()
+/// def g():
+///     f.close()
+/// f.read()
+/// ```
+/// A call from outside closes the handle while the program waits for it: the
+/// call raises `OSError`.
+#[test]
+fn a_handle_closed_during_a_wait_raises_os_error() {
+    let mut image = Image::new();
+    let [f, g, close, read] = ["f", "g", "close", "read"].map(|name| image.name(name));
+    let child = Func {
+        name: g,
+        n_state: 8,
+        code: Asm::default()
+            .with(LOAD_GLOBAL, f)
+            .with(LOAD_METHOD, close)
+            .with(CALL_METHOD, 0)
+            .op(POP_TOP)
+            .end(),
+        ..Func::default()
+    };
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "open")
+        .with(STORE_NAME, f)
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, g)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let mut module = Image::module(8, code.end());
+    module.children = std::vec![child];
+    let image = image.build(module);
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        let globals = vm.globals;
+        let function = vm.global(globals, "g").unwrap();
+        assert!(vm.interrupt(function, &[]));
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, Value::NONE));
+        assert_eq!(run(vm), Status::Failed);
+        assert_eq!(vm.error(), Some(Error::Raised(object::OS_ERROR)));
+    });
+    assert_eq!(board.closed, [(1, 1)]);
 }
 
 #[test]

@@ -17,7 +17,7 @@ use core::marker::PhantomData;
 use core::num::NonZeroU64;
 
 use crate::bind::MAX_PARAMS;
-use crate::bind::{Arg, Done, Function, Lend, NewBytes, Param, Py, Ret, own};
+use crate::bind::{Arg, Done, Function, Kept, Lend, NewBytes, Param, Py, Ret, own};
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Type};
 use crate::ops::types::EMPTY_SLOTS;
@@ -433,6 +433,7 @@ pub const fn same_text(a: &str, b: &str) -> bool {
 
 /// An argument that is a handle of the type `T`.
 pub struct Handle<T> {
+    value: Value,
     number: NonZeroU64,
     class: PhantomData<T>,
 }
@@ -462,9 +463,21 @@ impl<T: PyClass> Arg for Handle<T> {
             return Err(cx.raise(Error::Raised(object::OS_ERROR)));
         };
         Ok(Self {
+            value,
             number,
             class: PhantomData,
         })
+    }
+}
+
+/// Kept over a wait: the handle stays alive, and the finish function gets it
+/// only if it is still open.
+impl<T: PyClass> Kept for Handle<T> {
+    fn value(&self) -> Value {
+        self.value
+    }
+    fn take_kept(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        Self::take(cx, value)
     }
 }
 
@@ -481,6 +494,20 @@ impl<T> Ret for NewHandle<T> {
     }
 }
 impl<T> Done for NewHandle<T> {}
+
+/// Kept over a wait, for a function that opens its object when it is over.
+impl<T: PyClass> Kept for NewHandle<T> {
+    fn value(&self) -> Value {
+        self.value
+    }
+    fn take_kept(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        of_kind(cx, value, T::KIND)?;
+        Ok(Self {
+            value,
+            class: PhantomData,
+        })
+    }
+}
 
 impl<'p> Py<'p, '_, '_> {
     /// A handle for an object that the host is about to open. `RuntimeError`
@@ -504,7 +531,7 @@ impl<'p> Py<'p, '_, '_> {
     /// A tuple of a new handle and new `bytes`, such as for `accept`, made
     /// before the host opens the handle.
     pub fn new_pair<T>(&mut self, handle: &NewHandle<T>, bytes: &NewBytes) -> Result<Value, Fault> {
-        let items = [handle.value, bytes.0];
+        let items = [handle.value, bytes.value()];
         let tuple = self.cx.heap.alloc_filling(Kind::Tuple, items.len())?;
         self.cx.heap.fill(tuple, &items)?;
         Ok(tuple)
@@ -543,7 +570,7 @@ impl<'p> Py<'p, '_, '_> {
     ) -> Result<(), Fault> {
         let cx = self.cx;
         own::<H>(cx)?;
-        let target = cx.heap.bytes_mut(bytes.0)?;
+        let target = cx.heap.bytes_mut(bytes.value())?;
         let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
         match open(host, target) {
             Ok(number) => set_number(cx.heap, handle.value, number.get()),

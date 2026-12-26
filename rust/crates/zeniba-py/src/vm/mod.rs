@@ -50,6 +50,7 @@ mod traceback_tests;
 mod unwind;
 #[cfg(test)]
 mod wait_tests;
+pub(crate) mod waiting;
 mod with;
 
 pub use exit::SystemExit;
