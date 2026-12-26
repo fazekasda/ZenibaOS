@@ -4,4 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub mod backlight;
+pub mod canvas;
+mod font;
 pub mod picture;
+pub mod text;
+
+pub use font::{GLYPH_H, GLYPH_W};
