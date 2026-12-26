@@ -134,6 +134,8 @@ The native images have this since 26 December 2026. The CTF image does not: ther
 
 `Service.shutdown()` [refuses](network-native-reference.md#shutdown-watchdog-cover) while a worker runs, so the network cannot stop in the middle of a worker's scan request.
 
+**Known limit**, accepted on 26 December 2026: this does not hold for a plain `_thread` that a developer starts on core 1 without the worker loop. It holds no worker slot, so `Service.shutdown()` does not refuse. If the thread is inside a scan call while the service stops and starts again, it can read the cleared station, which is a null pointer, or leave a scan that nobody polls. While the launcher's worker loop runs, a second thread on core 1 is refused with `core1 in use`.
+
 ### A start that takes long
 
 This is also about the native images, and nothing here is fixed. `Scanner.start()` runs on the core of the app that calls it, so a worker's call holds core 1. Two waits can make it long, both under the lock that also guards the driver and lwIP:
