@@ -288,7 +288,17 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 
 **A `KeyboardInterrupt`** during a long operator waits for it. A job takes no exception, and as in MicroPython one from `Vm::raise` is taken at the next branch. So `3 ** 100000` is computed to the end first. The cap bounds the wait, to seconds by the same estimate. A call from `Vm::interrupt` can run between two steps of a job. The host can stop at any step by dropping the VM.
 
-**Still missing.** `print` of a large integer, also inside an exception, raises `NotImplementedError` with `RS12`, and the report of an uncaught one shows `...`. So do `int()` with arguments and the other built-in functions that take numbers, and `from_bytes` and `to_bytes`. They are the second half of RS12d. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+**Built-in functions.** `int`, `float` and `bool` are the types, and `abs`, `divmod`, `pow`, `round`, `hex`, `oct`, `bin`, `hash`, `str` and `repr` take numbers. `int.from_bytes` and `int.to_bytes` are the methods of `int`. `from_bytes` is a class method, so it gets the class also from a number. Which are simple and which take a frame:
+
+| Simple | A frame |
+| --- | --- |
+| `float`, `bool`, `abs`, `hash`, `from_bytes`, `to_bytes` | `int` (a `Parse`), `str`, `repr`, `hex`, `oct`, `bin` (a `ToStr`), `divmod`, `pow`, `round` (operators) |
+
+`int(text)` refuses a text that is longer than the digits of `MAX_DIGITS` need, with 64 characters of room, before it reads it. `to_bytes` and `from_bytes` take at most 32,768 bytes. `float(text)` reads its text in one step.
+
+**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
+
+**Still missing.** `str` and `repr` of a `str` or `bytes`, `str` with an encoding and `hash` of a text raise `NotImplementedError` with `RS12`; RS12c adds them. Other values raise it with `RS13`. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
 A large integer as an index, or as the count of a repeat, raises `OverflowError`. It is a key of a `dict` or `set`.
 
@@ -326,7 +336,7 @@ A float is a block of kind `Float` with the bits of one `f32`. `float` has the o
 
 `float::parse` reads text for `float()`, for constants, and later for the lexer and `json`. It takes what MicroPython takes, its quirks too: `.` is 0.0 and `1e ` is 1.0. It keeps 128 significant digits and a mark for the rest, and `core` rounds those to the nearest float. It is one pass over the text and is not sliced.
 
-**Connected so far.** A float constant of an image becomes a float, a float is a key, and `print` writes it. The operators work through `ops/number.rs`. The built-in functions that take numbers come with the second half of RS12d.
+**Connected.** A float constant of an image becomes a float, and a float is a key. The operators work through `ops/number.rs`, and the built-in functions of numbers take floats.
 
 | Python | Function |
 | --- | --- |
@@ -387,6 +397,7 @@ These are on purpose and stay.
 - Text to float gives the nearest value. MicroPython scales a shortened mantissa in `f32`, which can differ in the last digits.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
+- A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
 - There is no `complex`. A negative number to a power with a fraction raises `ValueError`, and a complex constant in an image is refused.
 - A float is written with correct digits. MicroPython computes them in `f32` and can be off in the last places, so its `repr` can be longer. A precision is rounded from the exact value with ties to even, where MicroPython often shows zeros from the seventh digit on, and rounds a tie either way. The zeros in front of a fraction do not count among the 9 digits.
 
@@ -422,4 +433,4 @@ The slots are all there now: operators, items, iteration, attributes to read, to
 
 An iterator is a container and a position. A `for` loop keeps them in its four slots as 0, the container, the position and `NULL`. `GET_ITER` makes an iterator object of the two, which keeps its own position.
 
-A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.
+The functions of numbers are in `number_builtins.rs` and `vm/number_stepped.rs`. A built-in function is either **simple** or **stepped**. A simple one is `fn(&mut Context, &[Value]) -> Result<Value, Fault>`. It must be short for any input, must not need Python, and gets its arguments as a slice of the value stack. A stepped one is a native frame. The `Context` has the heap, the names, the fuel counter and the host. The host is `&mut dyn Host`. It offers output, a clock and random numbers for the built-in modules, and other crates reach their own type through `Any`.

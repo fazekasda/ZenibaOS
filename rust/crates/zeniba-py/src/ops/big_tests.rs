@@ -1,5 +1,5 @@
 //! A large integer in the functions of `ops`, without a program: comparisons,
-//! simple operators, what is not an index, and what is not made yet.
+//! simple operators, what is not an index, and its attributes and `print`.
 
 extern crate std;
 
@@ -49,8 +49,6 @@ fn raised<T: core::fmt::Debug>(cx: &mut Context<'_, '_>, result: Result<T, Fault
     assert_eq!(result.unwrap_err(), Fault::Raise);
     cx.error.take().unwrap()
 }
-
-const LATER: Error = Error::NotImplemented(Later::Rs12);
 
 #[test]
 fn large_integers_in_two_blocks_compare_by_their_numbers() {
@@ -181,8 +179,8 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
             }
         ));
         // `x.to_bytes`.
-        let result = attribute(cx, x, crate::names::TO_BYTES);
-        assert_eq!(raised(cx, result), LATER);
+        let found = attribute(cx, x, crate::names::TO_BYTES);
+        assert_eq!(found, Ok((object::INT_TO_BYTES, x)));
         // `x()`.
         let result = callee(cx, x).map(|_| ());
         assert_eq!(raised(cx, result), Error::NotCallable(crate::names::INT));
@@ -194,7 +192,6 @@ fn other_uses_of_a_large_integer_fail_as_python_can_catch() {
         assert_eq!(raised(cx, result), Error::NoLen(crate::names::INT));
         // `print(x)`.
         let slot = type_of(cx, x).unwrap().print.unwrap();
-        let result = slot(cx, x);
-        assert_eq!(raised(cx, result), LATER);
+        assert_eq!(slot(cx, x), Ok(()));
     });
 }

@@ -20,8 +20,11 @@ mod generator_tests;
 mod handler_tests;
 mod names;
 mod native;
+pub(crate) mod number_stepped;
 #[cfg(test)]
 mod number_tests;
+#[cfg(test)]
+mod number_type_tests;
 mod outside;
 mod report;
 mod step;

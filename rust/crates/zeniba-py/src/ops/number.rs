@@ -83,7 +83,7 @@ pub(crate) fn int_fault(cx: &mut Context<'_, '_>, failure: Failure) -> Fault {
     })
 }
 
-fn float_fault(cx: &mut Context<'_, '_>, error: FloatError) -> Fault {
+pub(crate) fn float_fault(cx: &mut Context<'_, '_>, error: FloatError) -> Fault {
     cx.raise(match error {
         FloatError::ZeroDivision => Error::ZeroDivision,
         FloatError::Complex => Error::Complex,

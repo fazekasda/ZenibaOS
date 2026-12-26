@@ -10,11 +10,15 @@
 // Copyright (c) 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
+use super::number_stepped::PRINT_SLOTS;
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
 use crate::heap::Kind;
+use crate::int;
+use crate::number_builtins;
+use crate::object;
 use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
@@ -205,7 +209,14 @@ impl Vm<'_> {
         let called = self.operand(site.operands() - 1)?;
         let callee = ops::callee(&mut self.context(), called)?;
         let flow = match callee.target {
-            Target::Builtin(builtin) => self.call_builtin(builtin, &callee, site)?,
+            Target::Builtin(builtin) => {
+                if core::ptr::eq(builtin, &PRINT_FUNCTION)
+                    && let Some(flow) = self.call_long_print(&callee, site, after)?
+                {
+                    return Ok(flow);
+                }
+                self.call_builtin(builtin, &callee, site)?
+            }
             Target::Function(function) => {
                 match self.call_python(function, &callee, site, after)? {
                     Flow::Switched => return Ok(Flow::Switched),
@@ -240,8 +251,14 @@ impl Vm<'_> {
             let error = self.print_keywords(args)?;
             return Err(self.context().raise(error));
         }
-        self.check_builtin_args(args, (builtin.owner, builtin.min, builtin.max))?;
-        let slice = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
+        let named;
+        let slice = if core::ptr::eq(builtin, &number_builtins::TO_BYTES) {
+            named = self.bytes_arguments(args)?;
+            &named[..]
+        } else {
+            self.check_builtin_args(args, (builtin.owner, builtin.min, builtin.max))?;
+            self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?
+        };
         let mut context = Context {
             heap: &mut self.heap,
             names: &mut self.names,
@@ -290,6 +307,65 @@ impl Vm<'_> {
             return Err(self.context().raise(error));
         }
         Ok(())
+    }
+
+    /// `int.to_bytes(self, length, byteorder, *, signed)`, with `NULL` for
+    /// what is not given.
+    fn bytes_arguments(&mut self, args: Args) -> Result<[Value; 4], Fault> {
+        let mut named = [Value::NULL; 4];
+        let given = args.positional;
+        if given == 0 {
+            return Err(self.context().raise(Error::ArgumentsMissing(1)));
+        }
+        let first = self.at(args.start)?;
+        ops::check_receiver(&mut self.context(), object::INT_TYPE, Some(first))?;
+        if given > 3 {
+            return Err(self.context().raise(Error::ExtraPositional));
+        }
+        for (n, slot) in named.iter_mut().take(given).enumerate() {
+            *slot = self.at(args.start + n)?;
+        }
+        let known = [names::LENGTH, names::BYTEORDER, names::SIGNED];
+        for n in 0..args.keywords {
+            let key = self.at(args.start + given + 2 * n)?;
+            let value = self.at(args.start + given + 2 * n + 1)?;
+            let slot = known.iter().position(|&name| name == key);
+            match slot.and_then(|at| named.get_mut(at + 1)) {
+                Some(slot) if slot.is_null() => *slot = value,
+                _ => return Err(self.context().raise(Error::ExtraKeywords)),
+            }
+        }
+        Ok(named)
+    }
+
+    /// Starts the frame that prints, if an argument is an integer that `print`
+    /// cannot write at once. `None` if it can.
+    fn call_long_print(
+        &mut self,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Option<Flow>, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let mut long = false;
+        for n in 0..args.positional {
+            long |= int::is_long(&self.heap, self.at(args.start + n)?)?;
+        }
+        if !long || args.keywords != 0 {
+            self.clear(args)?;
+            return Ok(None);
+        }
+        let tuple = self.heap.alloc_filling(Kind::Tuple, args.positional)?;
+        let items = self.stack.get(start..args.end());
+        self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+        self.clear(args)?;
+        let mut slots = [Value::NULL; PRINT_SLOTS as usize];
+        if let Some(first) = slots.first_mut() {
+            *first = tuple;
+        }
+        self.push_operation(object::LONG_PRINT, &slots, site.operands(), after)
+            .map(Some)
     }
 
     /// Makes an exception with the positional arguments as its `args`.

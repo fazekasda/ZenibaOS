@@ -20,6 +20,7 @@ pub mod int;
 pub mod list;
 pub mod loader;
 pub mod names;
+mod number_builtins;
 pub mod object;
 pub mod opcode;
 pub mod ops;

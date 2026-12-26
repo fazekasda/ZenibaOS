@@ -28,6 +28,7 @@
 
 use super::{error_of, is_instance};
 use crate::heap::{Heap, Kind};
+use crate::int::{self, PRINT_TEXT, short_decimal};
 use crate::names::static_text;
 use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
@@ -74,6 +75,8 @@ pub(crate) enum Part {
     Int(i32),
     /// The bits of a float.
     Float(u32),
+    /// An integer in a block that is short enough to write without memory.
+    Big(Value),
     /// A `str` or `bytes` as `repr` writes it.
     Quoted(Value),
     /// A value whose `repr` comes with RS13.
@@ -224,6 +227,9 @@ fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
         Class::Ref(_) if float::is_float(cx.heap, value)? => {
             Part::Float(float::get(cx.heap, value)?.to_bits())
         }
+        // The report allocates nothing, so a long integer is left out.
+        Class::Ref(_) if int::is_long(cx.heap, value)? => Part::Lit(b"..."),
+        Class::Ref(_) if int::is_int(cx.heap, value)? => Part::Big(value),
         _ => Part::Unprintable,
     })
 }
@@ -511,7 +517,7 @@ fn plain<'a>(
             target
         }
         Part::Unprintable => b"...",
-        Part::Quoted(_) => return Err(Fault::Corrupt),
+        Part::Big(_) | Part::Quoted(_) => return Err(Fault::Corrupt),
     })
 }
 
@@ -541,6 +547,15 @@ pub(crate) fn write_part(
     cx.charge(CHUNK / 4);
     let mut scanned = 0;
     let done = cursor.offset as usize;
+    if let Part::Big(value) = part {
+        let mut buffer = [0; PRINT_TEXT];
+        let text = short_decimal(cx.heap, value, &mut buffer)?.ok_or(Fault::Corrupt)?;
+        let rest = text.get(done..).ok_or(Fault::Corrupt)?;
+        let piece = rest.get(..CHUNK).unwrap_or(rest);
+        cx.host.write(piece);
+        cursor.offset += piece.len() as u32;
+        return Ok(cursor.offset as usize == text.len());
+    }
     let Part::Quoted(value) = part else {
         let mut buffer = [0; PLAIN];
         let text = plain(cx.heap, part, &mut buffer)?;
