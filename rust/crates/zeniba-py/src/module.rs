@@ -244,28 +244,24 @@ pub(crate) fn member(
     }
 }
 
-/// The `n`-th name that `from module import *` stores, and its value. `None`
-/// behind the last one. Names that start with `_` are not public.
+/// The next name that `from module import *` stores, from position `from` of
+/// the table on: the position behind it, the name and its value. `None` behind
+/// the last one. Names that start with `_` are not public.
 pub(crate) fn public(
     cx: &mut Context<'_, '_>,
     value: Value,
-    n: usize,
-) -> Result<Option<(Value, Value)>, Fault> {
+    from: usize,
+) -> Result<Option<(usize, Value, Value)>, Fault> {
     let Some((number, module)) = module_of(cx.modules, value) else {
         return Err(cx.raise(Error::WrongArgumentType));
     };
-    let mut seen = 0;
-    for (at, &(name, member)) in module.members.iter().enumerate() {
+    for (at, &(name, member)) in module.members.iter().enumerate().skip(from) {
         let Class::Name(id) = name.class() else {
             return Err(Fault::Corrupt);
         };
-        if static_text(id).ok_or(Fault::Corrupt)?.starts_with(b"_") {
-            continue;
+        if !static_text(id).ok_or(Fault::Corrupt)?.starts_with(b"_") {
+            return Ok(Some((at + 1, name, value_of(cx, number, at, member)?)));
         }
-        if seen == n {
-            return Ok(Some((name, value_of(cx, number, at, member)?)));
-        }
-        seen += 1;
     }
     Ok(None)
 }

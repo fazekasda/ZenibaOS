@@ -38,10 +38,9 @@ impl Vm<'_> {
     pub(super) fn import_star(&mut self, code: &Code) -> Result<Flow, Fault> {
         let module = self.operand(0)?;
         let locals = self.locals(code)?;
-        for n in 0.. {
-            let Some((name, value)) = module::public(&mut self.context(), module, n)? else {
-                break;
-            };
+        let mut at = 0;
+        while let Some((next, name, value)) = module::public(&mut self.context(), module, at)? {
+            at = next;
             let cost = dict::store_cost(&self.heap, locals, name)?;
             self.context().charge(cost);
             dict::set(&mut self.heap, locals, name, value)?;
