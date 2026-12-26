@@ -36,6 +36,13 @@ impl Context<'_, '_> {
         *self.fuel = self.fuel.saturating_sub(fuel);
     }
 
+    /// The error that was raised and waits for the VM, for tests of built-ins.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_error(&self) -> Option<Error> {
+        *self.error
+    }
+
     /// Keeps the error for the VM, which gets the returned fault.
     #[must_use]
     pub fn raise(&mut self, error: Error) -> Fault {

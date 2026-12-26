@@ -276,15 +276,26 @@ Vm::print_exception(fuel)
 
 ## Modules
 
-A built-in module is a `static` table (`module::Module`) of static names and members: an immediate value, a float, a text, `bytes`, a function (`object::Builtin`, without keywords so far) or a submodule. The VM has a list of its own modules, and the owner adds its list with `Vm::with_modules` before the program starts.
+A built-in module is a `static` table (`module::Module`) of static names and members: an immediate value, a float, a text, `bytes`, a function (`bind::Function`) or a submodule. The VM has a list of its own modules, and the owner adds its list with `Vm::with_modules` before the program starts. `#[py_module]` of `zeniba-macros` writes the tables.
 
-- **Immediates.** A module object and a function of a module are values of a class of their own, so they cost no memory and are told apart from the static objects above by their class bits. The index holds the number of the module in the two lists (15 bits) and the member (12 bits, 0 for the module itself). A module therefore has at most 4094 members.
+- **Immediates.** A module object and a function of a module are values of a class of their own, so they cost no memory and are told apart from the static objects above by their class bits. The 27 bits of the index are the number of the module in the two lists (9 bits), the member (10 bits, 0 for the module itself) and a method (8 bits, 0 for now). So there are at most 512 modules of 1022 members.
 - **Made when read.** A float, a `str` that is no static name and `bytes` are made at each read, so `math.pi is math.pi` is `False`. MicroPython keeps one object in its table.
 - **Names.** All names of modules and members are in the one list of static names. A table takes them with the `const fn` `names::required`, which does not compile for a name that is missing. `module::Module::new` does not compile for a table that is out of order or has a name twice; `module::ordered` puts it in order. All three are for constants only, where their checks happen at compile time. A member is found by binary search, a module by a look through the short lists.
 - **Attributes.** `__name__` is there for every module. A store or a delete raises `AttributeError`, as for a built-in module of MicroPython. `__dict__` is missing.
 - **`import`.** A dotted name goes through the submodules of the first module, as `MICROPY_MODULE_BUILTIN_SUBPACKAGES` does. A name in a built-in module that has no such submodule is `ImportError`. A module that is not in the lists, and a relative import, raise `NotImplementedError` for RS32, from one function, `module::not_built_in`. `from a import *` stores all names without a leading `_` in one step, because a table is short and firmware.
 - **Submodules** have their full name, such as `net.wifi` for the member `wifi` of `net`, and `Module::new` checks it. So no search at the top level finds one by its last part. The owner's list is a `module::ModuleList`, which does not compile when a submodule is missing from it, a name is there twice or it is too long.
 - **`sys.modules`** and the contents of the modules are RS17.
+
+### Functions of modules
+
+`bind::Function` has the names of the parameters, which of them are required, whether they may be given by name and whether a rest follows, and one wrapper. `Function::invoke` binds the arguments in one place into an array of 12, and the wrapper converts them with `bind::Arg` and the result with `bind::Ret`. The errors are those of MicroPython's built-ins and do not name the function. Conversions: `int` takes a `bool` and not a `float`, a number out of range is `OverflowError`, `str` takes `bytes` with UTF-8 text, a buffer is `bytes`, `bytearray` or `str`.
+
+A step runs again after a collection, so a function must take its memory before it changes anything outside the VM. The types enforce it. A function without `bind::Py` cannot reach the host. It may borrow `&str` and `&[u8]` from the arena, because it cannot allocate. A function with `Py` makes values as it goes and reaches the host only through `Py::commit`, which consumes the `Py`. What it returns needs no memory or was made before (`bind::Done`). A function is short, at most 5 ms.
+
+### Two rules for what comes next
+
+- **One resolver.** Code that meets a callable or a type as a value asks one function that takes the value and the list of modules and answers with an `Object`, for the classes `Object` and `Module`. `static_object` stays where only the VM's own are meant. RS16 part c changes `vm/native.rs` and `vm/outside.rs`, which need it for functions that wait.
+- **Types of other crates.** A type is a member of a module, and its identity is the immediate of that member: class `Module`, the number of its module and the member, method 0. A block of a handle keeps this value next to its number. So a foreign `Type` needs no fixed `object`: `type(h)`, `h.__class__`, `isinstance` and the check of a receiver read the value from the block, without a search. The methods of the type are the values with the method bits set, and the receiver check gets the type from such a value by clearing them.
 
 ## Integers
 

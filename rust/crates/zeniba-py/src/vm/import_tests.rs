@@ -5,25 +5,27 @@ use std::vec::Vec;
 use super::exception_tests::output;
 use super::testing::{Asm, Image, Room, run_with};
 use super::*;
+use crate::bind::{Function, MAX_PARAMS, Param};
 use crate::module::{Member, Module, ordered};
 use crate::names::required;
-use crate::object::Builtin;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
 use crate::{Context, Error, Fault, Later};
 
 /// Gives back its argument.
-fn same(_: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    args.first().copied().ok_or(Fault::Corrupt)
+fn same(_: &mut Context<'_, '_>, args: &[Value; MAX_PARAMS], _: &[Value]) -> Result<Value, Fault> {
+    Ok(args[0])
 }
 
-static GET: Builtin = Builtin {
-    name: required("get"),
-    owner: Value::NULL,
-    min: 1,
-    max: 1,
-    function: same,
-};
+const GET: Function = Function::new(
+    &[Param {
+        name: "value",
+        required: true,
+    }],
+    false,
+    false,
+    same,
+);
 
 const WIFI_MEMBERS: &[(Value, Member)] = &[(required("value"), Member::Value(Value::TRUE))];
 static WIFI: Module = Module::new(required("net.wifi"), WIFI_MEMBERS);

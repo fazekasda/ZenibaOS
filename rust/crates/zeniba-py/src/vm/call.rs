@@ -14,6 +14,7 @@ use super::format_stepped;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
+use crate::bind::Function;
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
 use crate::heap::Kind;
@@ -224,6 +225,7 @@ impl Vm<'_> {
                 }
                 self.call_builtin(builtin, &callee, site)?
             }
+            Target::Module(function) => self.call_module(function, &callee, site)?,
             Target::Text(function) => {
                 let start = self.frame()?.end();
                 let args = self.gather(&callee, site, start)?;
@@ -305,6 +307,32 @@ impl Vm<'_> {
             error: &mut self.error,
         };
         let result = (builtin.function)(&mut context, slice)?;
+        self.clear(args)?;
+        self.drop_operands(site.operands())?;
+        self.load(result)
+    }
+
+    fn call_module(
+        &mut self,
+        function: &'static Function,
+        callee: &Callee,
+        site: Site,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let given = self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?;
+        let (positional, keywords) = given
+            .split_at_checked(args.positional)
+            .ok_or(Fault::Corrupt)?;
+        let mut context = Context {
+            heap: &mut self.heap,
+            names: &mut self.names,
+            host: &mut *self.host,
+            fuel: &mut self.fuel,
+            modules: self.modules,
+            error: &mut self.error,
+        };
+        let result = function.invoke(&mut context, positional, keywords)?;
         self.clear(args)?;
         self.drop_operands(site.operands())?;
         self.load(result)

@@ -18,18 +18,21 @@
 // Copyright (c) 2013-2019 Damien P. George
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
+use crate::bind::Function;
 use crate::heap::Kind;
 use crate::names::{self, find_static, static_text};
-use crate::object::{self, Builtin, Type};
+use crate::object::{self, Type};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::string::{alloc_text, str_bytes};
 use crate::{Class, Context, Error, Fault, Later, Value, float};
 
-/// Bits of an index that give the member: 0 is the module, `n` is member `n-1`.
-const MEMBER_BITS: u32 = 12;
+/// The 27 bits of an index are the number of the module, then the member (0 is
+/// the module, `n` is member `n-1`), then a method of a type that is a member
+/// (RS16 part c; 0 until then).
+const METHOD_BITS: u32 = 8;
+const MEMBER_BITS: u32 = 10;
 const MEMBER_MASK: u32 = (1 << MEMBER_BITS) - 1;
-/// The index of a value has room for this many modules.
-const MAX_MODULES: usize = 1 << (27 - MEMBER_BITS);
+const MAX_MODULES: usize = 1 << (27 - MEMBER_BITS - METHOD_BITS);
 /// A name has at most this many bytes, which the loader checks.
 const MAX_NAME: usize = 255;
 
@@ -45,8 +48,8 @@ pub enum Member {
     Str(&'static str),
     /// Made each time it is read.
     Bytes(&'static [u8]),
-    /// A function without keywords. It is short and needs no Python.
-    Function(&'static Builtin),
+    /// A function. It is short and needs no Python.
+    Function(&'static Function),
     /// A submodule. Its name is that of the module, a dot and the name of the
     /// member, and the [`ModuleList`] holds it too.
     Module(&'static Module),
@@ -102,6 +105,14 @@ impl Module {
     /// The static name of the module.
     pub const fn name(&self) -> Value {
         self.name
+    }
+
+    /// The function that is the member with this static name.
+    pub fn function(&self, name: Value) -> Option<&'static Function> {
+        match self.find(name)?.1 {
+            Member::Function(function) => Some(function),
+            _ => None,
+        }
     }
 
     fn find(&self, name: Value) -> Option<(usize, Member)> {
@@ -228,15 +239,15 @@ fn immediate(number: usize, slot: usize) -> Result<Value, Fault> {
     if number as usize >= MAX_MODULES || slot > MEMBER_MASK {
         return Err(Fault::Corrupt);
     }
-    Value::module(number << MEMBER_BITS | slot).ok_or(Fault::Corrupt)
+    Value::module((number << MEMBER_BITS | slot) << METHOD_BITS).ok_or(Fault::Corrupt)
 }
 
 /// The number of the module and the slot of an immediate.
 fn parts(value: Value) -> Option<(usize, usize)> {
     match value.class() {
-        Class::Module(index) => Some((
-            (index >> MEMBER_BITS) as usize,
-            (index & MEMBER_MASK) as usize,
+        Class::Module(index) if index & ((1 << METHOD_BITS) - 1) == 0 => Some((
+            (index >> (METHOD_BITS + MEMBER_BITS)) as usize,
+            (index >> METHOD_BITS & MEMBER_MASK) as usize,
         )),
         _ => None,
     }
@@ -255,7 +266,7 @@ fn module_of(modules: Modules, value: Value) -> Option<(usize, &'static Module)>
 }
 
 /// The function that a value of a member stands for.
-pub(crate) fn function(modules: Modules, value: Value) -> Option<&'static Builtin> {
+pub(crate) fn function(modules: Modules, value: Value) -> Option<&'static Function> {
     let (number, slot) = parts(value)?;
     match modules.get(number)?.members.get(slot.checked_sub(1)?)?.1 {
         Member::Function(function) => Some(function),

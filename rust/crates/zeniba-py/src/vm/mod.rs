@@ -200,6 +200,14 @@ impl<'m> Vm<'m> {
         self
     }
 
+    /// What a built-in gets to work with, so that the tests of a module can
+    /// call its functions without a program. Its values are not kept alive by
+    /// a collection.
+    #[doc(hidden)]
+    pub fn context_for_tests(&mut self) -> Context<'_, 'm> {
+        self.context()
+    }
+
     /// Takes a program in the `.mpy` format, which [`Vm::run`] then loads and
     /// runs. It is copied into the arena. A `Vm` runs one program.
     pub fn start(&mut self, image: &[u8]) -> Result<(), Fault> {
