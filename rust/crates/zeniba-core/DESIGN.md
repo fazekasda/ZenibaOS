@@ -76,6 +76,8 @@ These rules hold for every structure in this crate. New ways of communication fo
 - The writer is woken by a read from a full stream and by the end of the reader. The reader is woken by a write to an empty stream and by the end of the writer on an empty one.
 - A closed writer leaves its bytes and then the end. A dead writer leaves its bytes and then `PeerGone`. An ended reader frees the memory at once.
 - An offer that nobody accepted ends with its creator. An offer to a process that dies counts as a dead peer.
+- The creator withdraws an offer that nobody accepted, which frees the stream at once. A sender does so when the request that was to carry the handle fails.
+- A creator that writes, closes and exits before the peer accepted takes its bytes with it. So a sender has to live until the peer has its end.
 - A process holds 8 ends at most, its own offers included. So 32 records always suffice.
 
 ## Health

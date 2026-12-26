@@ -20,6 +20,12 @@
 //! The reader of a writer that died gets `PeerGone` instead of the end. When
 //! the reader closes or dies, the memory is freed at once and the writer gets
 //! `PeerGone`. An offer that nobody accepted ends with the process that made it.
+//! A sender that could not send the handle, because the request that was to
+//! carry it failed, gives the stream up with [`Streams::withdraw`].
+//!
+//! A writer that writes, closes and exits before the other process has accepted
+//! takes its bytes with it, because the offer ends with it. So a sender has to
+//! live until the peer has its end.
 //!
 //! The bytes lie in the [`Pool`]. Every call must be given the same one.
 
@@ -359,6 +365,27 @@ impl Streams {
             self.streams.remove(id.key);
         }
         Ok(wake)
+    }
+
+    /// The creator ends a stream whose offer nobody has accepted, and frees
+    /// everything at once. The handle gives nothing from then on. It also works
+    /// after the creator has closed its writing end.
+    ///
+    /// `Busy` if there is no offer that waits: the peer has accepted, or the
+    /// peer died first. Nothing changes then, and the caller closes its end as
+    /// usual. `Stale` unless the stream is one that the caller made.
+    pub fn withdraw(&mut self, pool: &mut Pool<'_>, id: StreamId) -> Result<(), Error> {
+        self.processes.get(id.process)?;
+        let stream = self.streams.get_mut(id.key).ok_or(Error::Stale)?;
+        if stream.creator != id.process {
+            return Err(Error::Stale);
+        }
+        if !(stream.writer.offered() || stream.reader.offered()) {
+            return Err(Error::Busy);
+        }
+        stream.release(pool);
+        self.streams.remove(id.key);
+        Ok(())
     }
 
     /// The stream of an end that is open, and which end it is.
