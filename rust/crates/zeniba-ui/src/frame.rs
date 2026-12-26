@@ -27,24 +27,28 @@ impl Frame<'_> {
         }
     }
 
-    /// The first rows as the panel shows them, doubled for the low resolution.
-    pub(crate) fn copy_top(&self, out: &mut Strip) {
+    /// Row `y` as the panel shows it, doubled for the low resolution.
+    pub(crate) fn copy_row(&self, y: usize, out: &mut Row) {
         match self {
             Self::High(rows) => {
-                for (to, from) in out.iter_mut().zip(rows.iter()) {
-                    *to = *from;
+                if let Some(from) = rows.get(y) {
+                    *out = *from;
                 }
             }
             Self::Low(rows) => {
-                for (y, to) in out.iter_mut().enumerate() {
-                    let Some(from) = rows.get(y / 2) else {
-                        continue;
-                    };
-                    for (pair, &pixel) in to.as_chunks_mut::<2>().0.iter_mut().zip(from) {
+                if let Some(from) = rows.get(y / 2) {
+                    for (pair, &pixel) in out.as_chunks_mut::<2>().0.iter_mut().zip(from) {
                         *pair = [pixel; 2];
                     }
                 }
             }
+        }
+    }
+
+    /// The first rows of the panel.
+    pub(crate) fn copy_top(&self, out: &mut Strip) {
+        for (y, to) in out.iter_mut().enumerate() {
+            self.copy_row(y, to);
         }
     }
 }

@@ -8,7 +8,7 @@ use super::Vm;
 use crate::code::{self, Code};
 use crate::heap::Kind;
 use crate::opcode::{self, Arg, Instruction};
-use crate::{Error, Fault, Later, Value, exception};
+use crate::{Error, Fault, Value, exception};
 
 /// Where the frame goes after an instruction.
 pub(super) enum Flow {
@@ -202,9 +202,9 @@ impl Vm<'_> {
 
             (opcode::YIELD_VALUE, _) => self.yield_value(instruction),
             (opcode::YIELD_FROM, _) => self.yield_from(),
-            (opcode::IMPORT_NAME | opcode::IMPORT_FROM | opcode::IMPORT_STAR, _) => {
-                self.later(Later::Rs32)
-            }
+            (opcode::IMPORT_NAME, Arg::Name(n)) => self.import_name(code, n),
+            (opcode::IMPORT_FROM, Arg::Name(n)) => self.import_from(code, n),
+            (opcode::IMPORT_STAR, _) => self.import_star(code),
             (
                 opcode::MAKE_FUNCTION
                 | opcode::MAKE_FUNCTION_DEFARGS
@@ -221,10 +221,6 @@ impl Vm<'_> {
             ) => self.call(instruction, n),
             _ => self.execute_data(code, instruction),
         }
-    }
-
-    fn later(&mut self, part: Later) -> Result<Flow, Fault> {
-        Err(self.context().raise(Error::NotImplemented(part)))
     }
 
     /// Pushes a value and goes on.

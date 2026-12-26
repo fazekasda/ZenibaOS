@@ -3,6 +3,7 @@
 use core::any::Any;
 
 use crate::heap::Heap;
+use crate::module::Modules;
 use crate::names::Names;
 use crate::{Error, Fault};
 
@@ -31,6 +32,7 @@ pub struct Context<'a, 'm> {
     pub host: &'a mut dyn Host,
     /// What is left of the fuel of this run.
     pub fuel: &'a mut u32,
+    pub(crate) modules: Modules,
     pub(crate) error: &'a mut Option<Error>,
 }
 

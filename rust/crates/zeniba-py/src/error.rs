@@ -9,7 +9,7 @@ use crate::{BinaryOp, UnaryOp, Value, object};
 pub enum Later {
     /// Containers, classes and built-in functions.
     Rs13,
-    /// Modules.
+    /// Modules that are not built in: files, folders and packages.
     Rs32,
 }
 
@@ -238,6 +238,11 @@ pub enum Error {
     /// A slice of a `bytearray` is replaced by what is no `bytes`,
     /// `bytearray` or `memoryview`.
     ArrayRequired,
+    /// `ImportError: no module named 'x'`, of a name in a built-in module that
+    /// has no such submodule.
+    NoModule(Value),
+    /// `ImportError: can't import name x`.
+    CannotImportName(Value),
     /// `ValueError: the shared buffer is gone`.
     StaleShared,
     /// `NotImplementedError: copy a shared buffer with bytes() first`.
@@ -397,6 +402,7 @@ impl Error {
             Self::NoAttribute { .. } | Self::TypeNoAttribute { .. } => object::ATTRIBUTE_ERROR,
             Self::NotImplemented(_) => object::NOT_IMPLEMENTED_ERROR,
             Self::Raised(class) => class,
+            Self::NoModule(_) | Self::CannotImportName(_) => object::IMPORT_ERROR,
             Self::UnsupportedUnary { .. }
             | Self::UnsupportedBinary { .. }
             | Self::NotIterable(_)
@@ -532,10 +538,12 @@ impl Error {
             Self::CharOverflow => none(89),
             Self::AttributesUnsupported => none(90),
             Self::ArrayRequired => none(91),
-            Self::StaleShared => none(92),
-            Self::SharedView => none(93),
-            Self::Incompatible => none(94),
-            Self::ViewGone => none(95),
+            Self::NoModule(name) => one(92, name),
+            Self::CannotImportName(name) => one(93, name),
+            Self::StaleShared => none(94),
+            Self::SharedView => none(95),
+            Self::Incompatible => none(96),
+            Self::ViewGone => none(97),
         }
     }
 
@@ -667,10 +675,12 @@ impl Error {
             89 => Self::CharOverflow,
             90 => Self::AttributesUnsupported,
             91 => Self::ArrayRequired,
-            92 => Self::StaleShared,
-            93 => Self::SharedView,
-            94 => Self::Incompatible,
-            95 => Self::ViewGone,
+            92 => Self::NoModule(first),
+            93 => Self::CannotImportName(first),
+            94 => Self::StaleShared,
+            95 => Self::SharedView,
+            96 => Self::Incompatible,
+            97 => Self::ViewGone,
             _ => return None,
         })
     }
@@ -701,6 +711,8 @@ mod tests {
             },
             Error::ArgumentsExcess { max: 2, given: 3 },
             Error::NotImplemented(Later::Rs32),
+            Error::NoModule(Value::NONE),
+            Error::CannotImportName(Value::TRUE),
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

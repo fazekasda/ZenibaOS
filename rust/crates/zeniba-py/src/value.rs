@@ -16,6 +16,7 @@ const INDEX_SHIFT: u32 = 5;
 const CLASS_CONSTANT: u32 = 0;
 const CLASS_NAME: u32 = 1;
 const CLASS_OBJECT: u32 = 2;
+const CLASS_MODULE: u32 = 3;
 
 /// A value: a small integer, a reference into the arena or an immediate.
 ///
@@ -49,8 +50,10 @@ pub enum Class {
     Constant(Constant),
     /// The number of a static name.
     Name(u32),
-    /// The number of a static object, such as a built-in type or module.
+    /// The number of a static object, such as a built-in type.
     Object(u32),
+    /// A module or a function of one: see `module`.
+    Module(u32),
     /// A word that no constructor makes.
     Invalid,
 }
@@ -113,6 +116,14 @@ impl Value {
         }
     }
 
+    pub const fn module(index: u32) -> Option<Self> {
+        if index > Self::INDEX_MAX {
+            None
+        } else {
+            Some(Self::immediate(CLASS_MODULE, index))
+        }
+    }
+
     /// A reference to the block at a word offset. `None` for offset 0, which is
     /// `NULL`, and for an offset that does not fit.
     pub const fn reference(offset: u32) -> Option<Self> {
@@ -164,6 +175,7 @@ impl Value {
             },
             CLASS_NAME => Class::Name(index),
             CLASS_OBJECT => Class::Object(index),
+            CLASS_MODULE => Class::Module(index),
             _ => Class::Invalid,
         }
     }
@@ -186,7 +198,7 @@ const _: () = {
         matches!(Value::int(Value::INT_MAX), Some(v) if matches!(v.as_int(), Some(Value::INT_MAX)))
     );
     assert!(matches!(Value::reference(1), Some(v) if v.bits() == 4));
-    assert!(CLASS_OBJECT <= CLASS_MASK);
+    assert!(CLASS_MODULE <= CLASS_MASK);
 };
 
 #[cfg(test)]

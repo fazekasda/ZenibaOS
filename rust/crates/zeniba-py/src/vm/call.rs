@@ -241,6 +241,7 @@ impl Vm<'_> {
                     names: &mut self.names,
                     host: &mut *self.host,
                     fuel: &mut self.fuel,
+                    modules: self.modules,
                     error: &mut self.error,
                 };
                 let reply = (function.function)(&mut context, slice)?;
@@ -300,6 +301,7 @@ impl Vm<'_> {
             names: &mut self.names,
             host: &mut *self.host,
             fuel: &mut self.fuel,
+            modules: self.modules,
             error: &mut self.error,
         };
         let result = (builtin.function)(&mut context, slice)?;
