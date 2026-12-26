@@ -14,6 +14,14 @@ const WORDS_PER_FUEL: usize = 16;
 pub trait Host {
     /// Output of the program, such as what `print` writes.
     fn write(&mut self, bytes: &[u8]);
+    /// Copies bytes of the shared buffer `handle` from `offset` on into
+    /// `into`, and says how many, which may be fewer than `into` holds. `None`
+    /// if the buffer is gone. A host without shared buffers has none.
+    fn read_shared(&mut self, handle: u32, offset: usize, into: &mut [u8]) -> Option<usize> {
+        let _ = (handle, offset, into);
+        None
+    }
+
     /// Closes the object of a handle: `close()`, the end of a `with`, or the
     /// handle died in a collection. `number` is what the host gave for it, and
     /// `kind` that of its type. It is called once. When the VM is dropped, the

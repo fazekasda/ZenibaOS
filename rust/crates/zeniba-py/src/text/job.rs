@@ -10,7 +10,7 @@ use crate::names::{self, static_text};
 use crate::object;
 use crate::ops;
 use crate::string::{self, Hasher, buffer};
-use crate::{Class, Context, Error, Fault, Reply, Value, bytearray};
+use crate::{Class, Context, Error, Fault, Reply, Value, bytearray, memoryview};
 
 // What `errors` does follows `str_from_invalid`, and the choice of the quote
 // follows `mp_str_print_quoted` and `uni_print_quoted`.
@@ -129,14 +129,22 @@ pub struct Job {
 /// `v[0]`, `v[1]` and the new text of `replace`. A block that the job builds
 /// has no other owner yet. A `str` and `bytes` cannot change. A tuple is the
 /// prefixes of `startswith`, which reads only a `str` or `bytes` in it and
-/// refuses anything else. Every other block counts as one that can change.
+/// refuses anything else. A `memoryview` counts as what it is a view of, and a
+/// shared buffer as one that can change. Every other block counts as one that
+/// can change.
 pub(crate) fn operands_are_fixed(heap: &Heap<'_>, slots: &[Value; SLOTS]) -> Result<bool, Fault> {
     let job = Job::load(slots)?;
     let new = match job.op {
         Op::Replace => job.v[2],
         _ => Value::NULL,
     };
-    for value in [job.v[0], job.v[1], new] {
+    for mut value in [job.v[0], job.v[1], new] {
+        if memoryview::is(heap, value)? {
+            let Some(owner) = memoryview::owner(heap, value)? else {
+                return Ok(false);
+            };
+            value = owner;
+        }
         if value.is_reference()
             && !matches!(heap.kind(value)?, Kind::Str | Kind::Bytes | Kind::Tuple)
         {
@@ -180,6 +188,12 @@ pub(crate) fn copy(
             // Without data there is nothing to copy.
             true if count == 0 => return Ok(()),
             true => bytearray::data(heap, from)?,
+            false if memoryview::is(heap, from)? => {
+                let start = memoryview::start(heap, from)?;
+                let owner = memoryview::owner(heap, from)?.ok_or(Fault::Corrupt)?;
+                // A view is of no view, so this goes one level deep.
+                return copy(heap, owner, start + at, to, to_at, count);
+            }
             false => from,
         };
         return heap.copy_bytes(from, at, to, to_at, count);
@@ -460,7 +474,7 @@ impl Job {
             let left = (repeated - done).min(*budget);
             if done < window {
                 count = left.min(window - offset);
-                copy(cx.heap, source, start + offset, out, done, count)?;
+                memoryview::copy(cx, source, start + offset, out, done, count)?;
             } else {
                 // What is written repeats already, so the pieces can grow.
                 count = left.min(done - offset);

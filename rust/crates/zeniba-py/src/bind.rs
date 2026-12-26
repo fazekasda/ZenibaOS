@@ -26,7 +26,7 @@ use crate::int;
 use crate::names::{self, find_static};
 use crate::object;
 use crate::string::{self, Text, alloc_text, new_bytes, str_bytes};
-use crate::{Context, Error, Fault, Host, Value, bytearray, float, ops};
+use crate::{Context, Error, Fault, Host, Value, bytearray, float, memoryview, ops};
 
 /// The most parameters of a function, without a rest.
 pub const MAX_PARAMS: usize = 12;
@@ -295,7 +295,9 @@ impl Str {
     }
 }
 
-/// An argument with a buffer: `bytes`, `bytearray` or `str`. The wrapper
+/// An argument with a buffer: `bytes`, `bytearray`, `str` or a `memoryview` of
+/// one of them. A view of a shared buffer, and one whose `bytearray` has become
+/// too short for it, raise as they do elsewhere. The wrapper
 /// borrows it from the arena for a parameter of type `&[u8]`; a function with
 /// [`Py`] asks [`Py::bytes`].
 #[derive(Clone, Copy)]
@@ -304,6 +306,7 @@ pub struct Buffer(Value);
 impl Arg for Buffer {
     /// Pays for the whole buffer, which the function may go through.
     fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        memoryview::refuse_unreadable(cx, value)?;
         match string::buffer(cx.heap, value)?.map(<[u8]>::len) {
             Some(len) => {
                 cx.charge(len / 4);
@@ -327,18 +330,23 @@ impl Buffer {
     }
 }
 
-/// An argument with a buffer that may be written: a `bytearray`, never `bytes`
-/// or `str`. A `memoryview` of one comes with views (RS12).
+/// An argument with a buffer that may be written: a `bytearray` or a
+/// `memoryview` of one, never `bytes` or `str`.
 #[derive(Clone, Copy)]
 pub struct Writable(Value);
 
 impl Arg for Writable {
     /// Pays for the whole buffer, which the function may write.
     fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
-        if !bytearray::is(cx.heap, value)? {
+        let len = if bytearray::is(cx.heap, value)? {
+            bytearray::len(cx.heap, value)?
+        } else if memoryview::is(cx.heap, value)? && memoryview::writable(cx.heap, value)?.is_some()
+        {
+            memoryview::refuse_unreadable(cx, value)?;
+            memoryview::len(cx.heap, value)?
+        } else {
             return Err(cx.raise(Error::BufferRequired));
-        }
-        let len = bytearray::len(cx.heap, value)?;
+        };
         cx.charge(len / 4);
         Ok(Self(value))
     }
@@ -645,7 +653,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     pub fn commit_into<T: Any>(self, buffer: Writable) -> Result<(&'p mut T, &'p mut [u8]), Fault> {
         let cx = self.cx;
         own::<T>(cx)?;
-        let target = bytearray::contents_mut(cx.heap, buffer.0)?;
+        let target = memoryview::writable_contents(cx.heap, buffer.0)?;
         let host = cx.host.as_any().downcast_mut();
         Ok((host.ok_or(Fault::Corrupt)?, target))
     }

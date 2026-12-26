@@ -42,7 +42,7 @@ use crate::int::{is_int, to_word};
 use crate::number_builtins::word;
 use crate::ops::{self, BinaryOp, Reply};
 use crate::string::{self, Text, buffer};
-use crate::{Context, Error, Fault, Value, bytearray, float, names};
+use crate::{Context, Error, Fault, Value, bytearray, float, memoryview, names};
 
 // `n[1]` of a comparison.
 pub(crate) const LESS: u32 = 0;
@@ -146,6 +146,10 @@ pub(crate) fn contains(
         Some(Text::Str(_)) => item,
         Some(Text::Bytes(_)) if !str => item,
         None if !str && bytearray::is(cx.heap, item)? => item,
+        None if !str && memoryview::is(cx.heap, item)? => {
+            memoryview::refuse_unreadable(cx, item)?;
+            item
+        }
         _ if str => {
             let given = ops::type_name(cx, item)?;
             return Err(cx.raise(Error::KeywordNotStr(given)));
@@ -308,6 +312,7 @@ pub(crate) fn decode(
     name: Value,
     errors: Value,
 ) -> Result<Job, Fault> {
+    memoryview::refuse_unreadable(cx, source)?;
     if buffer(cx.heap, source)?.is_none() {
         return Err(cx.raise(Error::BufferRequired));
     }
