@@ -51,7 +51,7 @@ pub(crate) fn word(cx: &mut Context<'_, '_>, value: Value) -> Result<i32, Fault>
         return Ok(n);
     }
     if int::is_int(cx.heap, value)? {
-        return match int::to_i32(cx.heap, value)? {
+        return match int::to_word(cx.heap, value)? {
             Some(n) => Ok(n),
             None => Err(cx.raise(Error::IntOverflow)),
         };

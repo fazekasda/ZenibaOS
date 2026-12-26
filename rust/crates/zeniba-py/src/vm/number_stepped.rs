@@ -385,14 +385,15 @@ fn round_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             then: 1,
         });
     }
-    let digits = match digits {
-        Some(digits) => Some(word(&mut frame.context(), digits)?),
-        None => None,
-    };
     let cx = &mut frame.context();
+    // As MicroPython, the value first and then the digits.
     let Some(x) = float::operand(cx.heap, value)? else {
         let name = ops::type_name(cx, value)?;
         return Err(cx.raise(Error::CannotConvertFloat(name)));
+    };
+    let digits = match digits {
+        Some(digits) => Some(word(cx, digits)?),
+        None => None,
     };
     Ok(Step::Done(match digits {
         Some(digits) => float::new(cx.heap, float::round_to(x, digits))?,

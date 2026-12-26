@@ -33,6 +33,7 @@ const INT_MEMBERS: &[(Value, Value)] = &[
     (names::FROM_BYTES, object::INT_FROM_BYTES),
     (names::TO_BYTES, object::INT_TO_BYTES),
 ];
+
 // The methods of MicroPython that do not exist here yet.
 const STR_LATER: &[Value] = &[
     names::CENTER,
