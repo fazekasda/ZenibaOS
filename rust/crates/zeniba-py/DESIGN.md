@@ -134,7 +134,7 @@ The compiler starts with `compile::lexer`, which gives MicroPython's tokens.
 
 **Steps.** A step matches one token or rule, makes one leaf or makes one node. All state is in the parser block and what it refers to. After `NoSpace` the same call can be repeated. The stacks double when they fill. A long list is copied into its node and into a larger stack in one step, like the growth of a list.
 
-**Depth.** The rule stack holds at most 8192 rules. A pair of brackets takes about 23, so the 200 brackets of the lexer fit. Beyond it the error is `RuntimeError: maximum recursion depth exceeded`. No branch of the tree is deeper than this.
+**Depth.** The rule stack holds at most 8192 rules. Each `(` or `[` leaves 16 rules on it, so the 200 brackets of the lexer fit. Beyond it the error is `RuntimeError: maximum recursion depth exceeded`. No branch of the tree is deeper than this.
 
 **The tree** has MicroPython's shape, with its rule numbers (`compile::Rule`). `compile::node` reads it. A child is one `Value`:
 

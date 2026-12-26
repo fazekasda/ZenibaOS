@@ -790,7 +790,14 @@ fn errors() {
     assert!(matches!(error("1a").0, Integer(_)));
     assert_eq!(error(&"a".repeat(256)).0, NameTooLong);
     assert_eq!(error(&"(".repeat(201)).0, BracketsTooDeep);
-    assert_eq!(error(&format!("{}a", "not ".repeat(MANY))).0, TooDeep);
+    // The source takes 8,200 words. The rule stack grows from 8,194 words to
+    // 16,386 while both are there, which is 32,780 words. The smaller stacks
+    // before them are 8,142 words, and the lexer, the parser and the arena's
+    // own tables are under 3,000. So 1 << 16 words are enough, even if nothing
+    // freed is used again.
+    let deep = format!("{}a", "not ".repeat(MANY));
+    let result = parse_in(1 << 16, Input::File, deep.as_bytes(), 1000);
+    assert_eq!(result.unwrap_err().0, TooDeep);
 }
 
 /// More than the depth of the rule stack.
