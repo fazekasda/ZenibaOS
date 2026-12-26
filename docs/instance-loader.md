@@ -202,6 +202,6 @@ Record for each run: board revision if visible, firmware commit and UF2 digest, 
 - Frozen Python modules, including `badgeware`, are not importable from a package. Libraries a package needs must be in the package or built in. S-series tasks decide which firmware libraries packages see.
 - An instance that starts its own `_thread` gets the default importer on that thread.
 - The whole module source is read into the heap before compiling, so a 64 KiB source needs 64 KiB plus the parse tree. Precompile large modules to `.mpy`.
-- The files mutex serializes both cores' file access. A long read on one core delays the other core's imports and reads. The bench run shows whether that matters for a worker's transfer.
+- The files mutex serializes the loader's file access on both cores. The shell's own reads and an app's `open()` do not take it. The native images have a second lock below it for these ([file access from two cores](file-access.md)); V1 has none. A long read on one core delays the other core's imports and reads. The bench run shows whether that matters for a worker's transfer.
 - Operations are posted only while `run()` services the dispatchers, so timer resolution is the system loop's step. Eight operations per slot.
 - A Stop runs the native cancel hook on the stopping slot's core, and a soft reset runs it on core 0 during teardown. P07 must keep that hook short and non-allocating. Registering P07's hook is P07's integration work.

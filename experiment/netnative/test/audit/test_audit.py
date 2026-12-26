@@ -709,6 +709,10 @@ def main():
     check(len(bad) == 1 and "netnative UF2 digest" in bad[0],
           "equal candidate and netnative UF2 digests fail (%r)" % bad)
 
+    check(not failing(m.ctf_digest_checks(m.CTF_UF2_SHA256)), "the CTF digest matches")
+    bad = failing(m.ctf_digest_checks("0" * 64))
+    check(len(bad) == 1 and "tested for 40C3" in bad[0], "another CTF digest fails (%r)" % bad)
+
     # N46: input sets and pins come from the image derivation's whole
     # input manifest plus the built ELF evidence; rule B diffs every
     # drvAttrs attribute and checks exact attr-line allow-list entries.

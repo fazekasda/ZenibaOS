@@ -241,13 +241,13 @@ raising app.
 The native image prints no line when a worker has loaded or has its network
 object, so the run reads both elsewhere:
 
-1. After the name card it waits a fixed time, in which the worker loads. Then it
-   presses HOME, which holds Citizen, and opens **Processes**. That page must
+1. After the name card it presses HOME, which holds Citizen, while the worker
+   still loads for about 2 s ([why](#home-while-a-worker-loads)). Then it opens
+   **Processes**. That page must
    show `running` for the worker; if it still shows `starting`, the run waits.
    The shell draws the page again when the supervisor reports the start.
    The page also counts the events that wait for the held Citizen. That number
    depends on the moment, so each one from 0 to 8 has its own expected picture.
-   The fixed time steps around a [fault](#home-while-a-worker-loads).
 2. The shell polls the network service in its loop. The first poll with the
    worker running opens the hand-over, and the worker's dispatcher on core 1 then
    puts `zeniba_net` into its modules. Later polls only send the worker an event
@@ -283,15 +283,14 @@ candidate did these two runs, and its image without the fix (UF2 SHA-256
 
 ### HOME while a worker loads
 
-The two-app run found a fault in the firmware on 26 December 2026. It is open,
-and the check steps around it with the wait before HOME.
+The two-app run found a fault in the firmware on 26 December 2026. **It is fixed
+in the native image and open in the CTF image**, which stays as it was tested for
+40C3. [File access from two cores](../../docs/file-access.md) has the cause, the
+lock and the runs before and after it.
 
 HOME opens the launcher, and the shell then reads the packages on core 0. A
 worker that is still loading reads its modules from the same FAT volume on core 1.
-The loader's reads take a lock, the shell's do not
-([Boot freeze](../../docs/ctf-stability-performance.md#boot-freeze) names this
-gap). That fits what follows, but the reads were not traced. The worker then
-fails with a random error:
+Without the lock, the worker then fails with a random error:
 
 | Image | PSRAM delay | HOME after `worker CTF Controls spawned` | Console |
 | --- | --- | --- | --- |
@@ -302,8 +301,8 @@ fails with a random error:
 
 Most other moments pass: 3 of 59 runs failed at a delay of 20, two of them
 at the same moment, none of 26 at 22, and 6 of 22 at 40. No run without HOME or with HOME after the
-worker ran failed. The native image passed 38 runs at 20 and 22; a reviewer saw
-it fail at 22 and 40. The public volume was unchanged after every run, and Citizen
+worker ran failed. The native image without the lock passed 38 runs at 20
+and 22 and failed at 22 and 40. The public volume was unchanged after every run, and Citizen
 never failed. **B** on CTF Controls in the launcher starts the worker again, and so does a
 reset. All of this is from the emulator, whose timing is not a badge's.
 

@@ -92,7 +92,7 @@ So the longest time either core, the display or the radio waits on the flash is 
 ### Calling rules for S03, S05 and later tasks
 
 - Call from thread mode with interrupts enabled, on either core. An interrupt handler gets `ZF_ECONTEXT` and nothing is written. Defer the write to thread mode instead.
-- Lock order: the loader's files mutex, then the service, then the statistics lock. The statistics lock is a leaf held only for a few stores; the service takes no other lock and never waits for the GC mutex.
+- Lock order: the loader's files mutex, then the [file system lock](file-access.md) of the native images, then the service, then the statistics lock. The statistics lock is a leaf held only for a few stores; the service takes no other lock and never waits for the GC mutex.
 - Each call waits at most 2 s for the service, and each unit at most 50 ms for clients and DMA and 500 ms for the other core to park. These are defaults in the header; the host tests shorten them.
 - A caller that retries a failed `zf_write` must rewrite whole sectors: `zf_write_ex` says how many were completed and whether the next one was already touched.
 - `zf_write` replaces sectors without a journal. Power loss between the erase and the program leaves that sector erased. littlefs survives this by design. A FAT volume does not, which is why S03 surfaces corrupt public media to recovery.
