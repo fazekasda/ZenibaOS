@@ -41,6 +41,13 @@ pub struct Token {
     key: Key,
 }
 
+impl Token {
+    /// The process that registered, to whom a stream can be offered.
+    pub const fn server(self) -> ProcessId {
+        self.server
+    }
+}
+
 /// Where a request goes.
 #[derive(Clone, Copy, Debug)]
 pub enum Target<'a> {

@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 
+use crate::codec::HANDLE;
 use crate::id::following;
 
 /// Names one use of one entry.
@@ -17,6 +18,24 @@ impl Key {
     /// first.
     pub(crate) fn index(self) -> usize {
         usize::from(self.index)
+    }
+
+    /// The bytes of the opaque handle of the codec. `kind` keeps the handles of
+    /// one table from being taken for those of another.
+    pub(crate) fn to_handle(self, kind: u8) -> [u8; HANDLE] {
+        let [a, b, c, d] = self.sequence.get().to_le_bytes();
+        [kind, self.index, a, b, c, d, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// `None` for bytes that `to_handle` of this kind cannot make. The key may
+    /// still name nothing.
+    pub(crate) fn from_handle(kind: u8, handle: &[u8; HANDLE]) -> Option<Self> {
+        let [made_by, index, a, b, c, d, rest @ ..] = *handle;
+        if made_by != kind || rest != [0; 6] {
+            return None;
+        }
+        let sequence = NonZeroU32::new(u32::from_le_bytes([a, b, c, d]))?;
+        Some(Self { index, sequence })
     }
 }
 
@@ -71,6 +90,17 @@ impl<T, const N: usize> Table<T, N> {
         self.entry_mut(key)?.value.take()
     }
 
+    /// Frees the entries for which `keep` says no.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        for entry in &mut self.entries {
+            if let Some(value) = entry.value.as_mut()
+                && !keep(value)
+            {
+                entry.value = None;
+            }
+        }
+    }
+
     /// What the entries held, by index.
     pub(crate) fn into_values(self) -> [Option<T>; N] {
         self.entries.map(|entry| entry.value)
@@ -111,6 +141,25 @@ mod tests {
         assert_eq!(table.get_mut(first), None);
         assert_eq!(table.get_mut(second), Some(&mut 2));
         assert_eq!(table.iter().count(), 2);
+    }
+
+    #[test]
+    fn a_handle_gives_back_its_key_and_nothing_else_does() {
+        let mut table: Table<u8, 2> = Table::new();
+        let key = table.insert(1).unwrap();
+        let handle = key.to_handle(1);
+        assert_eq!(Key::from_handle(1, &handle), Some(key));
+        assert_eq!(Key::from_handle(2, &handle), None);
+        let mut padded = handle;
+        padded[11] = 1;
+        assert_eq!(Key::from_handle(1, &padded), None);
+        assert_eq!(
+            Key::from_handle(1, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            None
+        );
+        table.retain(|value| *value != 1);
+        assert_eq!(table.iter().count(), 0);
+        assert_eq!(table.get_mut(key), None);
     }
 
     #[test]
