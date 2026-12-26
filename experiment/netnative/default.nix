@@ -1501,7 +1501,7 @@ CMAKE
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      for c in held exclusive_fat exclusive_lfs nested exception interrupt callback_waits abort_waits core1_scheduler paths rename busy cwd cwd_volume mounts memory both_work collect plain_names; do
+      for c in held exclusive_fat exclusive_lfs nested exception interrupt callback_waits abort_waits core1_scheduler paths rename busy cwd cwd_race cwd_volume mounts memory both_work collect plain_names; do
         grep -qx "case $c: ok" test-log
       done
       grep -qx 'fs_guard: ok' test-log

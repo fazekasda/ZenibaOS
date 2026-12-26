@@ -5,9 +5,14 @@
 # at the lock from inside every call.
 #
 # No result depends on the speed of the machine. Where the order of the two threads
-# matters, one of them waits until the other is at a certain place. The two cases in
-# which both just work, both_work and collect, do a fixed amount of work, and no planted
-# fault counts on them.
+# matters, one of them waits until the other is at a certain place. The cases in which
+# both just work, cwd_race, both_work and collect, do a fixed amount of work, and no
+# planted fault counts on them.
+#
+# Nothing protects an object that both threads change: a list can lose an entry, and a
+# table can move while the other thread looks into it. So each thread stores its result
+# in a place of its own that was there before the thread started, and core 0 defines no
+# new global name while core 1 runs.
 import gc
 import os
 import sys
@@ -52,13 +57,13 @@ class Disk:
         self.data = bytearray(512 * blocks)
         self.blocks = blocks
         self.inside = [0, 0]
-        self.calls = 0
+        self.calls = [0, 0]
         self.unlocked = self.overlap = False
         self.hook = None
 
     def _use(self, op):
         me = g.core()
-        self.calls += 1
+        self.calls[me] += 1
         self.inside[me] += 1
         if self.inside[1 - me]:
             self.overlap = True
@@ -124,20 +129,27 @@ def wait(what, limit=True):
     return True
 
 
+def tried(op):
+    try:
+        return op()
+    except Exception as e:
+        return repr(e)
+
+
 def on_core1(op):
     """Does all of op on core 1 while core 0 stands still here."""
-    end = []
+    end = ["pending"]
 
     def core1():
         try:
             op()
-            end.append("")
+            end[0] = ""
         except Exception as e:
-            end.append(repr(e))
+            end[0] = repr(e)
 
     _thread.start_new_thread(core1, ())
-    check(wait(lambda: end), "core 1 did not end")
-    check(end == [""], end[0])
+    check(wait(lambda: end[0] != "pending"), "core 1 did not end")
+    check(end[0] == "", end[0])
 
 
 case("setup")
@@ -193,7 +205,7 @@ for path, disk in DISKS:
     os.remove(path + "/dir/y")
     os.rmdir(path + "/dir")
     os.sync()
-    check(disk.calls > 20 and not disk.unlocked, path)
+    check(disk.calls[0] > 20 and not disk.unlocked, path)
 passed()
 
 # While core 1 is in a call, core 0 does not get to the block device.
@@ -209,18 +221,12 @@ for path, disk in DISKS:
             state["timed"] = g.span() == 1
 
     def core1():
-        try:
-            state["a"] = read(path + "/a long name.bin")
-        except Exception as e:
-            state["a"] = repr(e)
+        state["a"] = tried(lambda: read(path + "/a long name.bin"))
 
     disk.hook = hook
     _thread.start_new_thread(core1, ())
     check(wait(lambda: state["in"]), "core 1 did not start")
-    try:
-        state["b"] = read(path + "/another long name.bin")
-    except Exception as e:
-        state["b"] = repr(e)
+    state["b"] = tried(lambda: read(path + "/another long name.bin"))
     check(wait(lambda: state["a"] is not None), "core 1 did not end")
     disk.hook = None
     check(not disk.overlap, "both cores in one volume")
@@ -343,12 +349,11 @@ def core1():
     fat.hook = lambda op: log.append(g.sched())
     read("/fat/a long name.bin")
     fat.hook = None
-    log.append("end")
 
 
-_thread.start_new_thread(core1, ())
-check(wait(lambda: log and log[-1] == "end"))
-check(len(log) > 1 and set(log[:-1]) == {0}, str(log))
+# Only core 1 uses the log until it has ended.
+on_core1(core1)
+check(log and set(log) == {0}, str(log))
 passed()
 
 # A relative path on littlefs belongs to the core that made it. Core 0 waits for the
@@ -467,7 +472,7 @@ MORE = bytes(range(256)) * 4
 for path, disk in DISKS:
     write(path + "/mod_busy.py", b"x = 1")
     os.mkdir(path + "/empty")
-state = {"in": False, "go": False, "end": None}
+state = {"in": False, "go": False, "failed": None, "end": None}
 
 
 def hook(_):
@@ -491,9 +496,6 @@ for f in files:
 lists = [os.ilistdir(path) for path, disk in DISKS]
 start = [names(path) for path, disk in DISKS]
 sys_path = sys.path[:]
-fat.hook = hook
-_thread.start_new_thread(core1, ())
-check(wait(lambda: state["in"]), "core 1 did not start")
 
 
 def busy(what, op):
@@ -504,8 +506,10 @@ def busy(what, op):
     except Exception as e:
         got = e
     g.irq(False)
-    check(isinstance(got, OSError) and got.errno == 16, what + ": " + repr(got))
-    check(g.sched() == 0 and g.span() == 0, what + ": the scheduler or the span")
+    if not (isinstance(got, OSError) and got.errno == 16):
+        raise ValueError(what + ": " + repr(got))
+    if g.sched() or g.span():
+        raise ValueError(what + ": the scheduler or the span")
 
 
 def imports(path):
@@ -513,33 +517,42 @@ def imports(path):
     __import__("mod_busy")
 
 
-for (path, disk), f, entries in zip(DISKS, files, lists):
-    p = path + "/a long name.bin"
-    for mode in ("rb", "wb", "ab", "r+b"):
-        busy(path + " open " + mode, lambda: open(p, mode))
-    busy(path + " read", lambda: f.read(10))
-    busy(path + " read all", lambda: f.read())
-    busy(path + " readinto", lambda: f.readinto(bytearray(4)))
-    busy(path + " write", lambda: f.write(b"lost"))
-    busy(path + " seek", lambda: f.seek(3))
-    busy(path + " tell", lambda: f.tell()) if disk is lfs else None
-    busy(path + " flush", lambda: f.flush())
-    busy(path + " stat", lambda: os.stat(p))
-    busy(path + " statvfs", lambda: os.statvfs(path))
-    busy(path + " ilistdir", lambda: os.ilistdir(path))
-    busy(path + " next", lambda: next(entries))
-    busy(path + " mkdir", lambda: os.mkdir(path + "/new"))
-    busy(path + " rmdir", lambda: os.rmdir(path + "/empty"))
-    busy(path + " remove", lambda: os.remove(p))
-    busy(path + " rename", lambda: os.rename(p, path + "/new"))
-    busy(path + " chdir", lambda: os.chdir(path + "/empty"))
-    busy(path + " import", lambda: imports(path))
-busy("sync", os.sync)
-busy("mkfs", lambda: vfs.VfsLfs2.mkfs(Disk(64)))
-busy("mount", lambda: vfs.VfsFat(Disk(64)))
+def all_busy():
+    for (path, disk), f, entries in zip(DISKS, files, lists):
+        p = path + "/a long name.bin"
+        for mode in ("rb", "wb", "ab", "r+b"):
+            busy(path + " open " + mode, lambda: open(p, mode))
+        busy(path + " read", lambda: f.read(10))
+        busy(path + " read all", lambda: f.read())
+        busy(path + " readinto", lambda: f.readinto(bytearray(4)))
+        busy(path + " write", lambda: f.write(b"lost"))
+        busy(path + " seek", lambda: f.seek(3))
+        busy(path + " tell", lambda: f.tell()) if disk is lfs else None
+        busy(path + " flush", lambda: f.flush())
+        busy(path + " stat", lambda: os.stat(p))
+        busy(path + " statvfs", lambda: os.statvfs(path))
+        busy(path + " ilistdir", lambda: os.ilistdir(path))
+        busy(path + " next", lambda: next(entries))
+        busy(path + " mkdir", lambda: os.mkdir(path + "/new"))
+        busy(path + " rmdir", lambda: os.rmdir(path + "/empty"))
+        busy(path + " remove", lambda: os.remove(p))
+        busy(path + " rename", lambda: os.rename(p, path + "/new"))
+        busy(path + " chdir", lambda: os.chdir(path + "/empty"))
+        busy(path + " import", lambda: imports(path))
+    busy("sync", os.sync)
+    busy("mkfs", lambda: vfs.VfsLfs2.mkfs(Disk(64)))
+    busy("mount", lambda: vfs.VfsFat(Disk(64)))
+
+
+fat.hook = hook
+_thread.start_new_thread(core1, ())
+check(wait(lambda: state["in"]), "core 1 did not start")
+state["failed"] = tried(all_busy)
+# Core 1 ends first, whatever has happened here.
 state["go"] = True
 check(wait(lambda: state["end"] is not None), "core 1 did not end")
 fat.hook = None
+check(state["failed"] is None, str(state["failed"]))
 check(state["end"] is True, str(state["end"]))
 sys.path[:] = sys_path
 # The file and listing objects that a busy open left behind have nothing to close.
@@ -616,6 +629,35 @@ if "cwd" not in SKIP:
                     check(set(seen) <= {old, new}, op + ": " + str(seen)[:300])
                     check(seen[-1] == (new if hooked or op == "chdir" else old), op + " after it")
                 check(old == new or n > 1, "core 1 did not come in between")
+    os.chdir("/")
+    passed()
+
+    # Both at once, for what goes wrong between two instructions and not at an allocation.
+    # That is luck, but correct code passes at any speed.
+    case("cwd_race")
+    os.chdir(DIRS[0])
+    ended = ["pending", "pending"]
+    seen = set()
+
+    def getcwds():
+        for i in range(50000):
+            seen.add(os.getcwd())
+        return ""
+
+    def chdirs():
+        for i in range(300):
+            os.chdir(DIRS[i % 3])
+        return ""
+
+    def core1():
+        ended[1] = tried(chdirs)
+
+    _thread.start_new_thread(core1, ())
+    ended[0] = tried(getcwds)
+    wait(lambda: ended[1] != "pending", limit=False)
+    check(ended == ["", ""], str(ended))
+    # Only core 0 uses this set.
+    check(seen <= set(DIRS), str(seen - set(DIRS))[:300])
     os.chdir("/")
     passed()
 os.chdir("/")
@@ -709,7 +751,7 @@ passed()
 
 # Both cores at work on both volumes.
 case("both_work")
-ended = []
+ended = ["pending", "pending"]
 
 
 def work(name, data):
@@ -722,22 +764,22 @@ def work(name, data):
                     raise ValueError("wrong bytes in " + p)
                 if len(list(os.ilistdir(path))) < 3:
                     raise ValueError("wrong list of " + path)
-        ended.append(None)
+        ended[g.core()] = ""
     except Exception as e:
-        ended.append(repr(e))
+        ended[g.core()] = repr(e)
 
 
 _thread.start_new_thread(work, ("core one", A))
 work("core zero", B)
-wait(lambda: len(ended) == 2, limit=False)
-check(ended == [None, None], str(ended))
+wait(lambda: ended[1] != "pending", limit=False)
+check(ended == ["", ""], str(ended))
 check(not fat.overlap and not lfs.overlap and not fat.unlocked and not lfs.unlocked, "a call without the lock")
 passed()
 
 # Both cores, with collections of both. Relative names on littlefs are garbage at once.
 case("collect")
 os.chdir(W)
-ended = []
+ended = ["pending", "pending"]
 
 
 def collects(name, data):
@@ -747,9 +789,9 @@ def collects(name, data):
                 write(p, data[i:])
                 if read(p) != data[i:] or os.stat(p)[6] != len(data) - i:
                     raise ValueError("wrong bytes in " + p)
-        ended.append(None)
+        ended[g.core()] = ""
     except Exception as e:
-        ended.append(repr(e))
+        ended[g.core()] = repr(e)
 
 
 gc.collect()
@@ -758,9 +800,9 @@ gc.enable()
 free = gc.mem_free()
 _thread.start_new_thread(collects, ("core one", A))
 collects("core zero", B)
-wait(lambda: len(ended) == 2, limit=False)
+wait(lambda: ended[1] != "pending", limit=False)
 gc.disable()
-check(ended == [None, None], str(ended))
+check(ended == ["", ""], str(ended))
 check(free - gc.mem_free() < 1000000, "nothing was collected")
 os.chdir("/")
 passed()
