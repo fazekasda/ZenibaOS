@@ -124,6 +124,13 @@ static mp_obj_t zw_reset(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(zw_reset_obj, zw_reset);
 
+// scan_uninit(): the scan service as after a hardware reset, until reset().
+static mp_obj_t zw_scan_uninit(void) {
+    zn_scansvc_init(NULL, NULL);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(zw_scan_uninit_obj, zw_scan_uninit);
+
 // clock(ms) advances the clock; step() polls the scan service once.
 static mp_obj_t zw_clock(mp_obj_t ms) {
     clock_ms += u32(ms);
@@ -234,6 +241,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0(zw_station_active_obj, zw_station_active);
 static const mp_rom_map_elem_t zw_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__znwtest) },
     { MP_ROM_QSTR(MP_QSTR_reset), MP_ROM_PTR(&zw_reset_obj) },
+    { MP_ROM_QSTR(MP_QSTR_scan_uninit), MP_ROM_PTR(&zw_scan_uninit_obj) },
     { MP_ROM_QSTR(MP_QSTR_clock), MP_ROM_PTR(&zw_clock_obj) },
     { MP_ROM_QSTR(MP_QSTR_step), MP_ROM_PTR(&zw_step_obj) },
     { MP_ROM_QSTR(MP_QSTR_heard), MP_ROM_PTR(&zw_heard_obj) },

@@ -80,6 +80,22 @@ import zeniba_wifi as w  # noqa: E402
 
 # The production service binds its tables for the VM on boot.
 n.vm_start()
+
+# Before the first start of the service: a scan is refused as busy, the radio
+# stays alone, and a soft reset is safe. `early` scans again further down.
+import zeniba_wifiscan as ws  # noqa: E402
+
+for when in ("after a hardware reset", "after a soft reset"):
+    early = ws.Scanner()
+    check(early.start() is False and early.state == "failed" and early.reason == "busy"
+          and early.errno is None and early.poll() == "failed" and early.results() == [],
+          "Scanner refuses as busy before the service starts, " + when)
+    early.cancel()
+    check(n.driver()[0] == 0, "the refused scan leaves the radio alone, " + when)
+    n.vm_end()
+    n.vm_start()
+early = ws.Scanner()
+check(early.start() is False, "a boot app scans too early")
 zn.attach_volume(fs)
 check(zp.attached() is True, "attach_volume attached the production profile volume")
 check(n.trust_load() == (0, len(CA)), "production trust reader loads /system/ca.der")
@@ -225,10 +241,9 @@ check(rt[4] == 0, "no dropped wire frame")
 # Station scan through the production scan adapter (scan_read). The station
 # is connected with its DHCP address, so the link status is TCP/IP UP, not
 # the join-only status the driver keeps reporting. A scan is accepted here;
-# the old wiring refused it as joining.
-import zeniba_wifiscan as ws  # noqa: E402
-
-scanner = ws.Scanner()
+# the old wiring refused it as joining. It is the Scanner that was refused
+# before the service started.
+scanner = early
 check(scanner.start() is True, "Scanner.start is accepted with the station up on DHCP")
 check(scanner.poll() == "scanning", "the accepted scan is running in the station adapter")
 scanner.cancel()

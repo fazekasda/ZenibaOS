@@ -705,6 +705,14 @@ def case_scan_cancel_and_errors():
     eq(zw.stats()[2], 0, "no start counted")
     check(not zw.station_active(), "the station stayed down")
     eq(link(info()), (HOT, UP), "hotspot untouched")
+    # Before the network service has started: busy, and a VM reset is safe.
+    clean()
+    zw.scan_uninit()
+    zw.vm_reset()
+    oserr(EBUSY, o.w, sta, "scan")
+    oserr(EBUSY, o.w, sta, "scan_start")
+    eq(zw.stats()[2], 0, "no start counted")
+    check(not zw.station_active(), "the station stayed down")
     # Reset ends the reader and the next scan is a new one.
     clean()
     oserr(EAGAIN, o.w, sta, "scan")

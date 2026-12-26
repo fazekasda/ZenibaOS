@@ -3,6 +3,7 @@
 // Scan binding (N26). See scan_service.h.
 #include "scan_service.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 #include "scan.h"
@@ -15,6 +16,12 @@ void zn_scansvc_init(const zn_scan_rules_t *rules, const zn_scan_station_port_t 
     R = rules;
     P = port;
     memset(&stats, 0, sizeof stats);
+}
+
+// False from a hardware reset until the network service first starts. An app
+// can ask for a scan before that, and a soft reset can come before it.
+static bool ready(void) {
+    return R != NULL && P != NULL;
 }
 
 static zn_scan_station_t station(void) {
@@ -50,6 +57,10 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
     if (passive) {
         stats.refused++;
         return ZN_SCANSVC_UNSUPPORTED;
+    }
+    if (!ready()) {
+        stats.refused++;
+        return ZN_SCANSVC_BUSY;
     }
     zn_scan_station_t st = station();
     uint32_t r = 0;
@@ -91,6 +102,9 @@ int32_t zn_scansvc_request(int passive, uint32_t now_ms, uint32_t *reader, int32
 }
 
 void zn_scansvc_step(uint32_t now_ms) {
+    if (!ready()) {
+        return;
+    }
     uint32_t t = R->running(R->ctx);
     if (t == 0) {
         return;
@@ -110,10 +124,16 @@ void zn_scansvc_step(uint32_t now_ms) {
 int32_t zn_scansvc_state(uint32_t reader, uint32_t *table, int32_t *err) {
     *table = 0;
     *err = 0;
+    if (!ready()) {
+        return ZN_SCANSVC_STALE;
+    }
     return R->state(R->ctx, reader, table, err);
 }
 
 void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
+    if (!ready()) {
+        return;
+    }
     zn_scan_station_t st = station();
     zn_scan_effects_t fx;
     memset(&fx, 0, sizeof fx);
@@ -122,6 +142,9 @@ void zn_scansvc_cancel(uint32_t reader, uint32_t now_ms) {
 }
 
 void zn_scansvc_reset(uint32_t now_ms) {
+    if (!ready()) {
+        return;
+    }
     zn_scan_station_t st = station();
     zn_scan_effects_t fx;
     memset(&fx, 0, sizeof fx);

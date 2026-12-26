@@ -31,15 +31,16 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
 | V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` | Default V1 image. Keeps 408,796 bytes free. Has HF16; no badge has run it. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `6dfdeed9c99896098c8f3f5c3c4d490889b4ae254a5bc77f9664e45322404115` | Experimental native service image (N45). Hardware gate H01 open. Keeps 358,184 bytes free, 30,504 above the 320 KiB reserve. |
+| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `fd91b51e215a2263f1d61d9c4a2c1925564cbc15ca7429841747df68aed2518f` | Experimental native service image (N45). Hardware gate H01 open. Keeps 358,096 bytes free, 30,416 above the 320 KiB reserve. |
 | Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `9bb6ce48f78deb39f0c7b01ceb41af39804d1bff2d6ec7ccd85981e737685449` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 230,736 bytes free, 96,944 bytes short of the reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `c3891ba29bf2aafb4f0ed25213cffc29545ae33495cfe6a06768ae295d22bdd4` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 230,648 bytes free, 97,032 bytes short of the reserve. |
 
 The native and full digests above and their memory figures below were measured
 with the launcher icon grid of GH03, without the bench modules (K02), with the
 stack of core 0 of K03, with the HTTP server changes of K10, with the service
 fixes of K04, K05 and K07, and with K06, K08, K09, K11, K16 and the independent
-launches (23 December 2026), and without the parser's shared arena (CTF30). The V1 column of the figures below is that of GH01, before HF16.
+launches (23 December 2026), without the parser's shared arena (CTF30), and with the
+[scan refusal](#a-scan-before-the-service-has-started) of 26 December 2026. The V1 column of the figures below is that of GH01, before HF16.
 The current V1 figures are in [v1-qualification.md](v1-qualification.md).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
@@ -144,6 +145,28 @@ host opens the serial port.
 The bench run of this image on one retail badge is in the
 [H01 report](evidence/station-rc1-h01-report.md#watchdog-proof). Soft reset,
 Sleep and USB disk mode each rebooted after about 12 s and were reported once.
+
+## A scan before the service has started
+
+Fixed on 26 December 2026 in `tufty2350-netnative` and `tufty2350-netnative-full`.
+
+Until the network service first starts after a hardware reset, the scan service
+in `firmware/net/scan_service.c` has no rules and no radio port. Before the fix,
+two things called a null pointer there. In the emulator the core halts. No badge
+was tried.
+
+- A soft reset, for example the one that `mpremote exec` does first, after a
+  boot with C held or early in an ordinary boot.
+- An app that scans in `start()`. As a saved foreground app or worker it stopped
+  the badge at every ordinary boot. C held at reset was the way out.
+
+Now a soft reset leaves the scan service alone then, and a scan is
+[refused as busy](wifi-scan.md#before-the-network-service-has-started).
+
+**The CTF image does not have this fix.** It stays the image that was tested for
+40C3. `ctfRuntime` in `experiment/netnative/default.nix` takes the change back out
+with `patches/scan-before-service.patch`. After 40C3, delete that block and the
+patch, and record the new digest.
 
 ## Signal and BSSID readings
 
@@ -438,9 +461,9 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,738,968 | 1,866,416 | 1,686,532 |
-| Firmware free | 358,184 | 230,736 | 410,620 |
-| Free against the 320 KiB native reserve (327,680) | +30,504 | -96,944 | n/a (V1 floor 384 KiB) |
+| Firmware partition use (of 2,097,152) | 1,739,056 | 1,866,504 | 1,686,532 |
+| Firmware free | 358,096 | 230,648 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +30,416 | -97,032 | n/a (V1 floor 384 KiB) |
 | Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 311,676 | 440,704 | 232,744 |
 | SRAM GC heap (linker symbols) | 185,984 | 56,956 | 279,252 |
 | lwIP static total (pools, heap) | 45,539 | not in the full report (pool and heap checks pass) | 27,595 |
@@ -455,8 +478,8 @@ Full against the candidate: firmware use +127,448, static SRAM +129,028, GC heap
 -129,028, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1866416, `free` 230736, `static_sram` 440704, `gc_heap` 56956,
-`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 96,944 bytes, and the audit pins
+`firmware_use` 1866504, `free` 230648, `static_sram` 440704, `gc_heap` 56956,
+`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 97,032 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). The values are
 those that the N81 audit (`tufty2350-netnative-full`) measured in the CI build of commit `75de497`.
 
