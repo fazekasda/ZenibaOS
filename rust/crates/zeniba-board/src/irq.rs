@@ -6,6 +6,7 @@ use embassy_rp::{bind_interrupts, gpio};
 use crate::{buttons, config};
 
 bind_interrupts!(pub(crate) struct Bank0 {
-    // The tearing signal of the panel, and the six buttons.
-    IO_IRQ_BANK0 => gpio::InterruptHandler<config::LcdTePin>, buttons::Edges;
+    // The tearing signal of the panel, USB power and the six buttons.
+    IO_IRQ_BANK0 => gpio::InterruptHandler<config::LcdTePin>,
+        gpio::InterruptHandler<config::UsbPowerPin>, buttons::Edges;
 });
