@@ -164,6 +164,13 @@ fn try_expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     if output.functions.contains("Literal[") || classes.iter().any(|c| c.contains("Literal[")) {
         section("from typing import Literal\n");
     }
+    if [&output.functions]
+        .into_iter()
+        .chain(&classes)
+        .any(|t| t.contains("Callable["))
+    {
+        section("from typing import Callable\n");
+    }
     section(&output.imports);
     section(&output.constants);
     for class in &classes {
@@ -708,7 +715,7 @@ fn def_line(
         }
     }
     for param in params {
-        let ty = types::stub(&param.ty, known).ok_or_else(|| unknown(&param.ty))?;
+        let ty = types::stub_taken(&param.ty, known).ok_or_else(|| unknown(&param.ty))?;
         let default = if param.default.is_some() {
             " = ..."
         } else {

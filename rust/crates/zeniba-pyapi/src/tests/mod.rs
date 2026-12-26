@@ -327,7 +327,7 @@ fn writes_a_stub() {
     assert!(stub.contains("from typing import Literal\n"));
     assert!(stub.contains("signed: bool\n"));
     assert!(stub.contains("class file:\n    \"\"\"A file of the owner.\"\"\"\n"));
-    assert!(stub.contains("    def readinto(self, buffer: bytearray, /) -> int:\n"));
+    assert!(stub.contains("    def readinto(self, buffer: bytearray | memoryview, /) -> int:\n"));
     assert!(stub.contains("    @property\n    def length(self) -> object:\n"));
     assert!(stub.contains("def open() -> file:\n"));
     assert!(stub.contains("def add(a: int, b: int = ..., /) -> int:\n    \"\"\"The sum.\"\"\"\n"));

@@ -78,6 +78,7 @@ impl Vm<'_> {
             host: &mut *self.host,
             fuel: &mut self.fuel,
             modules: self.modules,
+            callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
         let started = function.start(&mut context, positional, keywords)?;

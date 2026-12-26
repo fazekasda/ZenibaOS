@@ -1,4 +1,4 @@
-//! Handles and functions that wait, run by Python code. The
+//! Handles, functions that wait and kept functions, run by Python code. The
 //! module is written with the macro, as the modules of the badge are.
 
 extern crate std;
@@ -23,6 +23,9 @@ struct Board {
     opened: u64,
     closed: Vec<(u16, u64)>,
     started: u32,
+    kept: Vec<u32>,
+    /// The number of the one handler.
+    handler: Option<u32>,
     /// Added to the numbers that are given.
     base: u64,
     /// How often the parts of the large wait have run.
@@ -46,6 +49,19 @@ impl Host for Board {
         self.closed.push((kind, number.get()));
     }
 
+    fn read_shared(
+        &mut self,
+        _: u16,
+        _: NonZeroU64,
+        offset: usize,
+        into: &mut [u8],
+    ) -> Option<usize> {
+        let rest = b"hello".get(offset..)?;
+        let count = rest.len().min(into.len());
+        into.get_mut(..count)?.copy_from_slice(rest.get(..count)?);
+        Some(count)
+    }
+
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
@@ -58,9 +74,10 @@ impl Host for Board {
 #[zeniba_macros::py_module(name = "micropython")]
 mod sample {
     use super::Board;
+    use crate::Error;
     use crate::Fault;
     use crate::Value;
-    use crate::bind::{Count, NewBytes, Py, Str, Waits, Writable};
+    use crate::bind::{Callable, Count, NewBytes, Py, Str, Waits, Writable};
     use crate::handle::{Handle, NewHandle};
 
     #[py_class(kind = 1, name = "file")]
@@ -80,6 +97,21 @@ mod sample {
     pub fn start(mut py: Py) -> Result<NewHandle<Other>, Fault> {
         let handle = py.new_handle::<Other>()?;
         py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    /// A view of the shared buffer of this handle.
+    #[py_method(File, name = "write")]
+    pub fn file_view(mut py: Py, this: Handle<File>) -> Result<Value, Fault> {
+        py.shared_view(&this, 5)
+    }
+
+    /// A view of the shared buffer of a new handle, which nothing else holds.
+    #[py_fn(name = "slice")]
+    pub fn share(mut py: Py) -> Result<Value, Fault> {
+        let handle = py.new_handle::<File>()?;
+        let view = py.shared_view(&handle, 5)?;
+        py.commit_open(handle, (), |host: &mut Board, ()| host.open())?;
+        Ok(view)
     }
 
     /// Memory that nothing holds afterwards.
@@ -142,6 +174,30 @@ mod sample {
     #[py_finish]
     pub fn read_done(_py: Py, outcome: Value, _this: Handle<File>) -> Value {
         outcome
+    }
+
+    /// Keeps a function for the host, which gets its number.
+    #[py_fn(name = "set")]
+    pub fn keep(
+        py: Py,
+        function: Callable,
+        #[py(default = false)] refuse: bool,
+    ) -> Result<(), Fault> {
+        py.commit_callback(function, (), |host: &mut Board, number, ()| {
+            if refuse {
+                return Err(Error::IntOverflow);
+            }
+            host.kept.push(number);
+            Ok(None)
+        })
+    }
+
+    /// Keeps the one handler of the host in place of the one before.
+    #[py_fn(name = "split")]
+    pub fn handler(py: Py, function: Callable) -> Result<(), Fault> {
+        py.commit_callback(function, (), |host: &mut Board, number, ()| {
+            Ok(host.handler.replace(number))
+        })
     }
 }
 
@@ -351,14 +407,16 @@ fn a_function_that_waits_gives_the_outcome() {
 /// f = micropython.open()
 /// def g():
 ///     f.close()
+/// micropython.set(g)
 /// f.read()
 /// ```
-/// A call from outside closes the handle while the program waits for it: the
+/// The kept function closes the handle while the program waits for it: the
 /// call raises `OSError`.
 #[test]
-fn a_handle_closed_during_a_wait_raises_os_error() {
+fn a_kept_function_can_close_a_handle_that_is_waited_for() {
     let mut image = Image::new();
-    let [f, g, close, read] = ["f", "g", "close", "read"].map(|name| image.name(name));
+    let [f, g, close, set, read, micropython] =
+        ["f", "g", "close", "set", "read", "micropython"].map(|name| image.name(name));
     let child = Func {
         name: g,
         n_state: 8,
@@ -375,6 +433,11 @@ fn a_handle_closed_during_a_wait_raises_os_error() {
         .with(STORE_NAME, f)
         .with(MAKE_FUNCTION, 0)
         .with(STORE_NAME, g)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, set)
+        .with(LOAD_NAME, g)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP)
         .with(LOAD_NAME, f)
         .with(LOAD_METHOD, read)
         .with(CALL_METHOD, 0)
@@ -384,14 +447,341 @@ fn a_handle_closed_during_a_wait_raises_os_error() {
     let image = image.build(module);
     let board = board(8 * 1024, &image, |vm, run| {
         assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
-        let globals = vm.globals;
-        let function = vm.global(globals, "g").unwrap();
+        // The first number of the first place.
+        let function = vm.callback(16).unwrap();
         assert!(vm.interrupt(function, &[]));
         assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(!vm.call_pending());
+        assert!(vm.release_callback(16));
+        assert!(vm.callback(16).is_none());
         assert!(vm.deliver(1, Value::NONE));
         assert_eq!(run(vm), Status::Failed);
         assert_eq!(vm.error(), Some(Error::Raised(object::OS_ERROR)));
     });
+    assert_eq!(board.kept, [16]);
+    assert_eq!(board.closed, [(1, 1)]);
+}
+
+/// ```python
+/// def g():
+///     pass
+/// micropython.set(g)
+/// micropython.open().read()
+/// ```
+/// Without a free frame the call stays pending, and the owner sees it.
+#[test]
+fn a_call_without_room_stays_pending() {
+    let mut image = Image::new();
+    let [g, set, read, micropython] =
+        ["g", "set", "read", "micropython"].map(|name| image.name(name));
+    let child = Func {
+        name: g,
+        n_state: 8,
+        code: Asm::default().end(),
+        ..Func::default()
+    };
+    let code = imported(&mut image)
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, g)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, set)
+        .with(LOAD_NAME, g)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP);
+    let code = made(&mut image, code, "open")
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let mut module = Image::module(8, code.end());
+    module.children = std::vec![child];
+    let image = image.build(module);
+    board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(!vm.call_pending());
+        // The frames of the module and of the wait are all that are left.
+        let frames = core::mem::take(&mut vm.frames);
+        vm.frames = &mut frames[..2];
+        let function = vm.callback(16).unwrap();
+        assert!(vm.interrupt(function, &[]));
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.call_pending());
+    });
+}
+
+/// What the program does with the view `v` before the collections.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Held,
+    /// `v = None`
+    Dropped,
+    /// `v = v[1:4]`
+    Sliced,
+    /// `v = memoryview(v)`
+    Viewed,
+}
+
+/// `v = micropython.slice()`, then `how`, then enough dead handles for
+/// collections, then `print(bytes(v))` when there is a view.
+fn shared_view(how: View) -> Board {
+    let mut image = Image::new();
+    let [v, n, slice, micropython, print, bytes, memoryview] = [
+        "v",
+        "n",
+        "slice",
+        "micropython",
+        "print",
+        "bytes",
+        "memoryview",
+    ]
+    .map(|name| image.name(name));
+    let code = imported(&mut image)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, slice)
+        .with(CALL_METHOD, 0)
+        .with(STORE_NAME, v);
+    let code = match how {
+        View::Held => code,
+        View::Dropped => code.op(LOAD_CONST_NONE).with(STORE_NAME, v),
+        View::Sliced => code
+            .with(LOAD_NAME, v)
+            .small(1)
+            .small(4)
+            .with(BUILD_SLICE, 2)
+            .op(LOAD_SUBSCR)
+            .with(STORE_NAME, v),
+        View::Viewed => code
+            .with(LOAD_NAME, memoryview)
+            .with(LOAD_NAME, v)
+            .with(CALL_FUNCTION, 1)
+            .with(STORE_NAME, v),
+    };
+    let code = code.int(3000).with(STORE_NAME, n).label(0);
+    let mut code = made(&mut image, code, "open")
+        .op(POP_TOP)
+        .with(LOAD_NAME, n)
+        .small(1)
+        .binary(BinaryOp::Subtract)
+        .with(STORE_NAME, n)
+        .with(LOAD_NAME, n)
+        .jump(POP_JUMP_IF_TRUE, 0);
+    if how != View::Dropped {
+        code = code
+            .with(LOAD_NAME, print)
+            .with(LOAD_NAME, bytes)
+            .with(LOAD_NAME, v)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP);
+    }
+    let image = image.build(Image::module(8, code.end()));
+    ran(8 * 1024, &image, Status::Finished).0
+}
+
+#[test]
+fn a_view_keeps_its_handle_alive() {
+    for (how, printed) in [
+        (View::Held, "b'hello'\n"),
+        (View::Sliced, "b'ell'\n"),
+        (View::Viewed, "b'hello'\n"),
+    ] {
+        let board = shared_view(how);
+        assert!(board.closed.iter().all(|closed| closed.1 != 1));
+        assert_eq!(board.written, printed.as_bytes());
+    }
+    let board = shared_view(View::Dropped);
+    assert!(board.closed.contains(&(1, 1)));
+}
+
+/// ```python
+/// micropython.set(<a function that prints 1>)
+/// n = 3000
+/// while n:
+///     micropython.open()
+///     n -= 1
+/// micropython.open().read()
+/// ```
+/// Only the table holds the function, over many collections.
+#[test]
+fn a_function_that_only_the_table_holds_stays() {
+    let mut image = Image::new();
+    let [g, n, set, read, micropython, print] =
+        ["g", "n", "set", "read", "micropython", "print"].map(|name| image.name(name));
+    let child = Func {
+        name: g,
+        n_state: 8,
+        code: Asm::default()
+            .with(LOAD_GLOBAL, print)
+            .small(1)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+            .end(),
+        ..Func::default()
+    };
+    let code = imported(&mut image)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, set)
+        .with(MAKE_FUNCTION, 0)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP)
+        .int(3000)
+        .with(STORE_NAME, n)
+        .label(0);
+    let code = made(&mut image, code, "open")
+        .op(POP_TOP)
+        .with(LOAD_NAME, n)
+        .small(1)
+        .binary(BinaryOp::Subtract)
+        .with(STORE_NAME, n)
+        .with(LOAD_NAME, n)
+        .jump(POP_JUMP_IF_TRUE, 0);
+    let code = made(&mut image, code, "open")
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let mut module = Image::module(8, code.end());
+    module.children = std::vec![child];
+    let image = image.build(module);
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        let function = vm.callback(16).unwrap();
+        assert!(vm.interrupt(function, &[]));
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, Value::NONE));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(board.written, b"1\n");
+}
+
+/// `micropython.set(1)`
+#[test]
+fn a_value_that_cannot_be_called_is_not_kept() {
+    let mut image = Image::new();
+    let [set, micropython] = ["set", "micropython"].map(|name| image.name(name));
+    let code = imported(&mut image)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, set)
+        .small(1)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let (board, error) = ran(8 * 1024, &image, Status::Failed);
+    assert!(matches!(error, Some(Error::NotCallable(_))), "{error:?}");
+    assert!(board.kept.is_empty());
+}
+
+/// ```python
+/// n = 17
+/// while n:
+///     micropython.set(print)
+///     n -= 1
+/// ```
+#[test]
+fn the_table_refuses_the_seventeenth_function() {
+    let mut image = Image::new();
+    let [n, set, micropython, print] =
+        ["n", "set", "micropython", "print"].map(|name| image.name(name));
+    let code = imported(&mut image)
+        .small(17)
+        .with(STORE_NAME, n)
+        .label(0)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, set)
+        .with(LOAD_NAME, print)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP)
+        .with(LOAD_NAME, n)
+        .small(1)
+        .binary(BinaryOp::Subtract)
+        .with(STORE_NAME, n)
+        .with(LOAD_NAME, n)
+        .jump(POP_JUMP_IF_TRUE, 0);
+    let image = image.build(Image::module(8, code.end()));
+    let (board, error) = ran(8 * 1024, &image, Status::Failed);
+    assert_eq!(error, Some(Error::Raised(object::RUNTIME_ERROR)));
+    assert_eq!(board.kept.len(), 16);
+}
+
+/// `micropython.set(print, True)`
+#[test]
+fn a_refused_function_leaves_its_place_free() {
+    let mut image = Image::new();
+    let [set, micropython, print] = ["set", "micropython", "print"].map(|name| image.name(name));
+    let code = imported(&mut image)
+        .with(LOAD_NAME, micropython)
+        .with(LOAD_METHOD, set)
+        .with(LOAD_NAME, print)
+        .op(LOAD_CONST_TRUE)
+        .with(CALL_METHOD, 2)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Failed);
+        assert_eq!(vm.error(), Some(Error::IntOverflow));
+        assert_eq!(vm.callbacks.roots().count(), 0);
+    });
+}
+
+/// ```python
+/// micropython.split(print)
+/// micropython.split(print)
+/// micropython.open().read()
+/// ```
+#[test]
+fn a_new_handler_takes_the_place_of_the_old_one() {
+    let mut image = Image::new();
+    let [split, read, micropython, print] =
+        ["split", "read", "micropython", "print"].map(|name| image.name(name));
+    let mut code = imported(&mut image);
+    for _ in 0..2 {
+        code = code
+            .with(LOAD_NAME, micropython)
+            .with(LOAD_METHOD, split)
+            .with(LOAD_NAME, print)
+            .with(CALL_METHOD, 1)
+            .op(POP_TOP);
+    }
+    let code = made(&mut image, code, "open")
+        .with(LOAD_METHOD, read)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.callback(16).is_none());
+        assert!(vm.callback(17).is_some());
+    });
+    assert_eq!(board.handler, Some(17));
+}
+
+/// ```python
+/// f = micropython.open()
+/// v = f.write()
+/// f.close()
+/// bytes(v)
+/// ```
+#[test]
+fn a_view_of_a_closed_handle_is_gone() {
+    let mut image = Image::new();
+    let [f, v, close, write, bytes] =
+        ["f", "v", "close", "write", "bytes"].map(|name| image.name(name));
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "open")
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, write)
+        .with(CALL_METHOD, 0)
+        .with(STORE_NAME, v)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, close)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP)
+        .with(LOAD_NAME, bytes)
+        .with(LOAD_NAME, v)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let (board, error) = ran(8 * 1024, &image, Status::Failed);
+    assert_eq!(error, Some(Error::StaleShared));
     assert_eq!(board.closed, [(1, 1)]);
 }
 
