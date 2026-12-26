@@ -401,7 +401,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 
 **Methods.** A method of `str` and `bytes` is a `TextFn`, one object for each of the two types, so that `str.upper(b"a")` is a `TypeError`. It checks its arguments and begins a job (`text/methods.rs`, `text/scan.rs`). `join` is a native frame: it collects the items of any iterable into a list, which may run Python code, then adds up their sizes and writes them into one block. `split`, `rsplit`, `splitlines` and `partition` make their items one after another, and one that is longer than the step is copied by the next steps. `rsplit` with a limit collects from the end and then turns the list round. `splitlines` is the one method that takes a keyword.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` collects an iterable in, and `float()` and `int()` of a text.
 
 ## Differences from MicroPython
 

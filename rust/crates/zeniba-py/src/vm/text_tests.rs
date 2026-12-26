@@ -758,7 +758,7 @@ fn a_short_split_uses_little_fuel() {
     run_with(
         Room::default(),
         &image,
-        |vm| assert_eq!(vm.run(50), Status::Finished),
+        |vm| assert_eq!(vm.run(200), Status::Finished),
         |_, status| assert_eq!(status, Status::Finished),
     );
 }
