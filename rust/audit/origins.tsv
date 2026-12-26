@@ -125,3 +125,4 @@ crates/zeniba-py/src/vm/format_stepped.rs	https://github.com/micropython/micropy
 crates/zeniba-py/src/module.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/builtinimport.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/module.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/runtime.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/module.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objmodule.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/bytearray.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objarray.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

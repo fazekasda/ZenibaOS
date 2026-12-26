@@ -14,7 +14,7 @@
 
 use super::native::{Native, Sent, Step};
 use crate::int::{Budget, Job, SLOTS};
-use crate::object::{self, Stepped};
+use crate::object::{self, Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::{Error, Fault, Value, exception, list, names};
@@ -33,6 +33,7 @@ pub(crate) static LIST_NEW: Stepped = Stepped {
     slots: 4,
     step: new_list,
     catch: None,
+    calls: Calls::at(&[1, 2]),
 };
 
 fn new_list(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -70,6 +71,7 @@ pub(crate) static SUM: Stepped = Stepped {
     slots: 5,
     step: sum,
     catch: None,
+    calls: Calls::at(&[1, 2, 3]),
 };
 
 fn sum(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -116,6 +118,7 @@ pub(crate) static LONG_JOB: Stepped = Stepped {
     slots: SLOTS as u16,
     step: long_job,
     catch: None,
+    calls: Calls::ALWAYS,
 };
 
 fn long_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -147,6 +150,7 @@ pub(crate) static ANY: Stepped = Stepped {
     slots: 3,
     step: any,
     catch: None,
+    calls: Calls::at(&[1, 2]),
 };
 
 pub(crate) static ALL: Stepped = Stepped {
@@ -195,6 +199,7 @@ pub(crate) static NEXT: Stepped = Stepped {
     slots: 4,
     step: next,
     catch: None,
+    calls: Calls::NEVER,
 };
 
 fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -243,6 +248,7 @@ pub(crate) static SEND: Stepped = Stepped {
     slots: 3,
     step: send,
     catch: None,
+    calls: Calls::NEVER,
 };
 
 fn send(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -265,6 +271,7 @@ pub(crate) static THROW: Stepped = Stepped {
     slots: 5,
     step: throw,
     catch: None,
+    calls: Calls::NEVER,
 };
 
 fn throw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -306,6 +313,7 @@ pub(crate) static CLOSE: Stepped = Stepped {
     slots: 3,
     step: close,
     catch: Some(closed),
+    calls: Calls::NEVER,
 };
 
 fn close(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -340,6 +348,7 @@ pub(crate) static INTERRUPT: Stepped = Stepped {
     slots: 10,
     step: interrupt,
     catch: None,
+    calls: Calls::NEVER,
 };
 
 fn interrupt(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -363,6 +372,7 @@ pub(crate) static WAIT: Stepped = Stepped {
     slots: 2,
     step: wait,
     catch: None,
+    calls: Calls::ALWAYS,
 };
 
 #[cfg(test)]

@@ -198,6 +198,18 @@ impl<'m> Vm<'m> {
         self.push_operation(object::TEXT_JOB, &slots, operands, after)
     }
 
+    /// `array += source`.
+    pub(super) fn start_extend(
+        &mut self,
+        array: Value,
+        source: Value,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let slots = [array, source];
+        self.push_operation(object::BYTEARRAY_IEXTEND, &slots, operands, after)
+    }
+
     /// Starts the operation that `object` stands for, with these values in its
     /// first slots, in place of the `operands` on top. None of the slots may reach
     /// into the frame below.
@@ -301,6 +313,9 @@ impl<'m> Vm<'m> {
                     }
                     Outcome::Format(pattern, argument) => {
                         self.start_modulo(pattern, argument, 0, After::Resume(then))?;
+                    }
+                    Outcome::Extend(array, source) => {
+                        self.start_extend(array, source, 0, After::Resume(then))?;
                     }
                 }
             }

@@ -4,7 +4,7 @@ use super::{
     CHUNK, Failure, IntError, Num, alloc, finish, from_i64, from_u64, magnitude_bits, write,
 };
 use crate::heap::{Heap, Kind};
-use crate::string::{self, Text};
+use crate::string;
 use crate::{Fault, Value};
 
 /// `value.to_bytes(len, byteorder, signed=signed)`, a new `bytes`. The errors
@@ -119,12 +119,9 @@ pub fn from_bytes(heap: &mut Heap<'_>, source: Value, little: bool) -> Result<Va
     finish(heap, out, len, false)
 }
 
-/// The bytes of a `str` or `bytes`.
+/// The bytes of a `str`, `bytes` or `bytearray`.
 pub(super) fn text<'a>(heap: &'a Heap<'_>, value: Value) -> Result<&'a [u8], Fault> {
-    match string::text(heap, value)? {
-        Some(Text::Str(bytes) | Text::Bytes(bytes)) => Ok(bytes),
-        None => Err(Fault::Corrupt),
-    }
+    string::buffer(heap, value)?.ok_or(Fault::Corrupt)
 }
 
 /// The nearest `f32`, ties to even, and infinity beyond the largest.

@@ -10,7 +10,7 @@ use crate::names::{self, static_text};
 use crate::object;
 use crate::ops;
 use crate::string::{self, Hasher, buffer};
-use crate::{Class, Context, Error, Fault, Reply, Value};
+use crate::{Class, Context, Error, Fault, Reply, Value, bytearray};
 
 // What `errors` does follows `str_from_invalid`, and the choice of the quote
 // follows `mp_str_print_quoted` and `uni_print_quoted`.
@@ -67,9 +67,12 @@ pub(crate) enum Op {
     Replace,
     Hex,
     Unhex,
+    /// Puts the bytes of `v[1]` in place of `n[0]..n[1]` of the `bytearray`
+    /// `v[0]` (`bytearray.rs`).
+    Splice,
 }
 
-const OPS: [Op; 23] = [
+const OPS: [Op; 24] = [
     Op::Fill,
     Op::Zero,
     Op::Decode,
@@ -93,7 +96,11 @@ const OPS: [Op; 23] = [
     Op::Replace,
     Op::Hex,
     Op::Unhex,
+    Op::Splice,
 ];
+
+/// Added to the tag of a job whose `bytes` become a `bytearray`.
+const MUTABLE: u32 = 256;
 
 /// `n[1]` of [`Op::Decode`].
 pub(crate) const UTF_8: u32 = 0;
@@ -110,8 +117,33 @@ pub struct Job {
     /// The job was saved in a frame, so a step that runs out of memory runs
     /// again from the slots. Not saved itself.
     pub(super) framed: bool,
+    /// The job works for a `bytearray`, so the `bytes` that it makes are
+    /// handed out as one.
+    pub(crate) mutable: bool,
     /// Set by a step after which the job has to be saved.
     pub(super) ended: bool,
+}
+
+/// Whether the job in `slots` reads and writes no value that a call could
+/// change, so one may start between two of its steps. It looks at the operands:
+/// `v[0]`, `v[1]` and the new text of `replace`. A block that the job builds
+/// has no other owner yet. A `str` and `bytes` cannot change. A tuple is the
+/// prefixes of `startswith`, which reads only a `str` or `bytes` in it and
+/// refuses anything else. Every other block counts as one that can change.
+pub(crate) fn operands_are_fixed(heap: &Heap<'_>, slots: &[Value; SLOTS]) -> Result<bool, Fault> {
+    let job = Job::load(slots)?;
+    let new = match job.op {
+        Op::Replace => job.v[2],
+        _ => Value::NULL,
+    };
+    for value in [job.v[0], job.v[1], new] {
+        if value.is_reference()
+            && !matches!(heap.kind(value)?, Kind::Str | Kind::Bytes | Kind::Tuple)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The bytes of a value that has them.
@@ -130,7 +162,7 @@ pub(crate) fn number(n: usize) -> Result<u32, Fault> {
 }
 
 /// Takes `n` bytes of work from a budget.
-pub(super) fn spend(budget: &mut usize, n: usize) {
+pub(crate) fn spend(budget: &mut usize, n: usize) {
     *budget = budget.saturating_sub(n);
 }
 
@@ -144,6 +176,12 @@ pub(crate) fn copy(
     count: usize,
 ) -> Result<(), Fault> {
     if from.is_reference() {
+        let from = match bytearray::is(heap, from)? {
+            // Without data there is nothing to copy.
+            true if count == 0 => return Ok(()),
+            true => bytearray::data(heap, from)?,
+            false => from,
+        };
         return heap.copy_bytes(from, at, to, to_at, count);
     }
     let Class::Name(id) = from.class() else {
@@ -255,6 +293,7 @@ impl Job {
             v: [a, b, Value::NULL, Value::NULL, Value::NULL],
             n: [0; 8],
             framed: false,
+            mutable: false,
             ended: false,
         }
     }
@@ -262,7 +301,8 @@ impl Job {
     pub(crate) fn save(&self) -> Result<[Value; SLOTS], Fault> {
         let [a, b, c, d, e] = self.v;
         let [n0, n1, n2, n3, n4, n5, n6, n7] = self.n;
-        let tag = self.op as u32 * 8 + u32::from(self.phase);
+        let mutable = if self.mutable { MUTABLE } else { 0 };
+        let tag = mutable + self.op as u32 * 8 + u32::from(self.phase);
         Ok([
             int(tag)?,
             a,
@@ -293,7 +333,10 @@ impl Job {
             *to = read(from)?;
         }
         Ok(Self {
-            op: *OPS.get((tag / 8) as usize).ok_or(Fault::Corrupt)?,
+            op: *OPS
+                .get((tag % MUTABLE / 8) as usize)
+                .ok_or(Fault::Corrupt)?,
+            mutable: tag >= MUTABLE,
             phase: (tag % 8) as u8,
             v: [a, b, c, d, e],
             framed: true,
@@ -315,11 +358,16 @@ impl Job {
             }
         }
         cx.charge((TEXT_STEP - budget) / 4);
-        Ok(done)
+        match done {
+            // A block that the job made: it has no other owner.
+            Some(value) if self.mutable => bytearray::own(cx.heap, value).map(Some),
+            done => Ok(done),
+        }
     }
 
     /// Runs the first step here. A job that is not done then needs a frame.
     pub(crate) fn begin(mut self, cx: &mut Context<'_, '_>) -> Result<Reply, Fault> {
+        self.mutable |= bytearray::is(cx.heap, self.v[0])?;
         Ok(match self.run_step(cx)? {
             Some(value) => Reply::Value(value),
             None => Reply::Text(self),
@@ -356,6 +404,7 @@ impl Job {
             Op::Replace => self.replace(cx, budget),
             Op::Hex => self.hex(cx, budget),
             Op::Unhex => self.unhex(cx, budget),
+            Op::Splice => self.splice(cx, budget),
         }
     }
 
@@ -716,8 +765,15 @@ impl Job {
     ) -> Result<Option<Value>, Fault> {
         let [source, _, out, ..] = self.v;
         let [at, len, written, quotes, ..] = self.n.map(|n| n as usize);
-        let is_bytes = matches!(string::text(cx.heap, source)?, Some(string::Text::Bytes(_)));
-        let prefix = usize::from(is_bytes);
+        let array = bytearray::is(cx.heap, source)?;
+        let is_bytes =
+            array || matches!(string::text(cx.heap, source)?, Some(string::Text::Bytes(_)));
+        let (before, after): (&[u8], &[u8]) = match (array, is_bytes) {
+            (true, _) => (b"bytearray(b", b")"),
+            (false, true) => (b"b", b""),
+            (false, false) => (b"", b""),
+        };
+        let prefix = before.len();
         // The other quote if the text has single quotes only.
         let quote = if quotes == 1 { b'"' } else { b'\'' };
         let text = bytes(cx.heap, source)?;
@@ -755,14 +811,17 @@ impl Job {
         match self.phase {
             0 => self.phase = 1,
             1 => {
-                let size = len.checked_add(prefix + 2).ok_or(Fault::NoSpace)?;
+                let around = prefix + 2 + after.len();
+                let size = len.checked_add(around).ok_or(Fault::NoSpace)?;
                 let out = cx.heap.alloc_bytes_uninit(Kind::Str, size)?;
                 let target = cx.heap.bytes_mut(out)?;
-                if is_bytes {
-                    *target.first_mut().ok_or(Fault::Corrupt)? = b'b';
-                }
+                let start = target.get_mut(..prefix).ok_or(Fault::Corrupt)?;
+                start.copy_from_slice(before);
                 *target.get_mut(prefix).ok_or(Fault::Corrupt)? = quote;
-                *target.last_mut().ok_or(Fault::Corrupt)? = quote;
+                let end = size - after.len();
+                *target.get_mut(end - 1).ok_or(Fault::Corrupt)? = quote;
+                let tail = target.get_mut(end..).ok_or(Fault::Corrupt)?;
+                tail.copy_from_slice(after);
                 self.v[2] = out;
                 self.phase = 2;
                 self.n[2] = number(prefix + 1)?;
