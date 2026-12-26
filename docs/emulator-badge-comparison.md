@@ -9,6 +9,7 @@ The same steps run once on a badge and once in the emulator, both with the same 
 - [What cannot be compared](#what-cannot-be-compared)
 - [Before the session](#before-the-session)
 - [At the bench](#at-the-bench)
+- [Extra parts for the badge only](#extra-parts-for-the-badge-only)
 - [After the session](#after-the-session)
 - [The buttons of each step](#the-buttons-of-each-step)
 
@@ -91,6 +92,8 @@ How each step is done, and what is compared besides the console lines:
 ### The soft reset after recovery
 
 SOFT is an extra comparison and no step of the hardware plan. A soft reset (Ctrl-D, also sent by `mpremote exec`) follows a recovery boot, in which the network service was never started. What was seen in each recording: no answer came within 60 s, and the emulator's port was gone, because the emulator ends itself when a core halts. It reported `core0 halted` with "execution from unmapped bootrom address 0x00000000". The likely cause is a call through a null pointer in `firmware/net/scan_service.c`. That is known from the source and the emulator's trace. No badge has done this step with this image.
+
+[#347](https://github.com/fazekasda/ZenibaOS/pull/347) is meant to fix this and was merged on 26 December 2026. No recording has been made with it yet, so all results here are those of the image before it.
 
 A badge with the same fault can behave in another way: its port can stay, or it can restart. So `different` in this step does not show by itself that the badge is free of the fault. Read both sides.
 
@@ -264,6 +267,7 @@ If H01 has flashed the same file already, or the answer is no, do not flash. Pre
    ```
 
    If a step has to be repeated, do it now as under [If something stops](#if-something-stops), and compare again. A repeat after the restore would erase both volumes again.
+6. If the [extra parts](#extra-parts-for-the-badge-only) are planned, do them now, before the restore.
 
 ### 5. Restore
 
@@ -294,11 +298,188 @@ The recorder saves after every step. If it stops, also by Ctrl-C, it prints the 
 
 If the badge does not answer after RESET, go to [Restore](#5-restore): the boot ROM does not need the firmware.
 
+## Extra parts for the badge only
+
+The maintainer decided on 26 December 2026 that the bench session with H01 and E21, planned for early January 2027 with the RC image, gets three more parts. **They are no steps of the comparison.** `simrecord.py` does not know them, no emulator recording stands beside them, and they are in none of its counts. Their results are badge evidence only and go into [a table of their own](evidence/emulator-comparison-template.md#extra-parts-for-the-badge-only). An emulator run fills no cell there.
+
+| Part | What | Needs in the image | Badge time |
+| --- | --- | --- | --- |
+| X1 | A real Wi-Fi scan at boot, after Sleep and from a worker | [#347](https://github.com/fazekasda/ZenibaOS/pull/347), merged | 10 min |
+| X2 | HOME while a worker loads | The file lock fix, [#364](https://github.com/fazekasda/ZenibaOS/pull/364). **Not merged on 26 December 2026** | 15 min |
+| X3 | Format settings volume while a worker runs. Always the last one | The fix that stops the apps first. **It has no pull request yet on 26 December 2026** | 10 min |
+
+The times are estimates. **Before the session, look whether the RC has the fix that a part needs. If not, leave the part out and write "not run: the fix is not in the image".**
+
+Do them after step 5 of [Record](#4-record) and before [Restore](#5-restore). They write to both volumes, and only the restore brings the badge's own apps, Wi-Fi networks and settings back. If they run in a session without the comparison, do [Prepare](#1-prepare), [Back up](#2-back-up) and [Flash](#3-flash-only-with-a-separate-yes) first, with the same separate yes, and [Restore](#5-restore) after them.
+
+The recorder does not guide you here, so there is no sound. The screen says when to press. If somebody reads the steps to you, that person waits for your "ready" before each step.
+
+Two small apps do the work. They are in [`tools/hwbench/packages`](../tools/hwbench/packages):
+
+- **Scan test** scans from `start()`, without a wait, and then tries again twice a second until a scan ends. It shows the first answer, the number of tries, how many were refused as `busy`, other reasons, the longest time that one call to start a scan took, and how many networks it found. It never shows or prints the name of a network. When its worker runs, the app shows the worker's scan and does not scan itself.
+- **Load test** has a worker that takes about 8 seconds to load. It imports eight modules, reads their files again and again, and compares every byte. An error or a wrong byte ends the load, and the worker does not start. The app counts the seconds and then shows `LOADED` or, after 30 s, `NOT LOADED`. It uses no radio.
+
+[`simextra.py`](../tools/hwbench/simextra.py) prepares the drive and judges the console log.
+
+### Three things that every part uses
+
+**Go to the launcher.** The launcher shows a grid of pictures and has `ZenibaOS` or `ZenibaOS Home` in its title. Look at the screen first:
+
+| What you see | What you do |
+| --- | --- |
+| The launcher | Nothing. **Do not press HOME here**: it opens the status panel |
+| `STATUS` at the top right: this is the status panel. UP, DOWN, A and B do nothing here | Press HOME once. It closes the panel |
+| An app, for example Load test, Scan test or a clock | Press HOME once |
+| A page such as SETTINGS, BOOT APPS, WI-FI or PROCESSES | Press HOME once |
+| RECOVERY. HOME does nothing here | Press DOWN until `Open the launcher` is selected, then A |
+| ERASE? | Press A. It cancels. You are then in RECOVERY |
+| A dark screen | Press C once. It only wakes the badge. Then look again |
+| Anything else, or no change | Press RESET once and wait for a screen. HOME must not be held during RESET: it starts the boot ROM |
+
+**Select** something: press DOWN until its name stands behind the `>`. The list goes round, so UP is the short way to the last entries.
+
+**Set the boot apps.** The part says which two names.
+
+1. Go to the launcher. Select `Settings` and press A.
+2. Select `Boot apps` and press A.
+3. The row `FG` is selected. Press A until it shows the first name. A goes round.
+4. Press DOWN. The row `WK` is selected. Press A until it shows the second name or `none`.
+5. Press DOWN. `Save` is selected. Press A. The screen says `Saved; applies at the next boot.`, or `Unchanged; nothing written.` if both were set already.
+
+### X0. Prepare the drive
+
+1. Press RESET once and wait for a screen. The recorder may have left the badge at its prompt, where no button works.
+2. Go to the launcher. Select `USB disk mode` and press A. The badge restarts and shows USB DISK MODE.
+3. Look at the drive. This changes nothing:
+
+   ```sh
+   extra() { python3 tools/hwbench/simextra.py "$@"; }
+   extra apps --serial "$SERIAL" --backup "$BACKUP"
+   ```
+
+   It must say that the backup is good, and which drive belongs to the badge with this serial number, with what is on it. If it does not, stop here.
+4. **Ask the maintainer: "The backup is good and this is the badge's own drive. Shall I delete everything on it now?" Go on only after a clear yes to this question.** Ask it also when the badge was not flashed in this session. A yes to the session, to the backup or to the flash is not enough. After a no, leave out all the X parts: eject the drive and go to [Restore](#5-restore).
+5. Delete everything and copy the two apps:
+
+   ```sh
+   extra apps --serial "$SERIAL" --backup "$BACKUP" --go
+   ```
+
+   The badge restarts. Go to the launcher. It has Load test and Scan test.
+6. Choose a new log file for this session. An old log must never stand in for today's run:
+
+   ```sh
+   export XLOG="$CMP/extra-$(date +%Y%m%d-%H%M%S).jsonl"
+   echo "export XLOG='$XLOG'"
+   ```
+
+7. Open a second terminal with the same settings as in [Prepare](#1-prepare), and also enter the line there that the last command printed. Keep a log of the console there. It goes on over a restart. Ctrl-C ends it, and the same command later in this session adds to the same file:
+
+   ```sh
+   python3 tools/hwbench/serialmux.py --device "/dev/serial/by-id/*$SERIAL*" --log "$XLOG" --sock "$CMP/extra.sock"
+   ```
+
+### X1. A real Wi-Fi scan
+
+Be where at least one 2.4 GHz network is in reach. The badge has no saved network here.
+
+1. Set the boot apps: `FG: scantest`, `WK: none`.
+2. **At boot.** Press RESET. The badge shows `SCAN TEST app`. Wait until the last line is green and says `FOUND`, or until it says `NO SCAN ENDED WELL`, at most 60 s.
+   - Expect: `first try busy`, `other none`, `FOUND` with 1 or more. The network service starts after the app, so the first try is too early.
+   - Write down all six lines.
+3. **After Sleep.** Go to the launcher. Select `Sleep` and press A. The screen goes dark. Wait 5 seconds. Press C once. The app starts again and scans again.
+   - Expect the same as in step 2. Write down all six lines.
+4. **From a worker at boot.** Set the boot apps: `FG: scantest`, `WK: scantest`. Press RESET and wait as in step 2. The title now says `SCAN TEST worker`.
+   - Expect the same as in step 2. Write down all six lines.
+5. **From a worker after Sleep.** Do step 3 again. The title must say `SCAN TEST worker`. Write down all six lines.
+6. **The Wi-Fi page.** Go to the launcher. Select `Settings` and press A. `Wi-Fi` is selected: press A. Select `Join a network` and press A.
+   - Expect: a list of networks within about 10 s. Press B: it scans again, and the list comes again.
+   - Write down whether both lists came, and how many networks. Write no names. Join none.
+7. Go to the launcher.
+
+**How to read it.** `other` with a word in it, `NO SCAN ENDED WELL`, a badge that stops or restarts, or a Wi-Fi page without a list is a failure. A first try that is `accepted` is no failure if the scan then ends with `FOUND`: the service was already up. But that run does not show that a scan that comes too early is refused. Write "early refusal not shown". The slowest call has never been measured on a badge, so any number is of use.
+
+### X2. HOME while a worker loads
+
+**Only with the file lock fix in the image.** The apps only read the drive.
+
+1. Set the boot apps: `FG: loadtest`, `WK: loadtest`.
+2. Do each run of this table. Each begins with RESET. The screen shows LOAD TEST and counts the seconds. At the moment of the table, press HOME once. The launcher opens and reads the drive. Load test is the first app and is selected: press A once, and the count is back.
+
+   | Run | When to press HOME, then A |
+   | --- | --- |
+   | 1 | Not at all |
+   | 2 | At once, when LOAD TEST appears |
+   | 3 | At 1 |
+   | 4 | At 3 |
+   | 5 | At 5 |
+   | 6 | HOME, A, HOME, A and so on. After each press wait until the screen has changed. Stop when the app shows `LOADED` or `NOT LOADED`, or after 30 seconds |
+
+   - Expect: `LOADED` in every run, after about 10 seconds.
+   - Write down for each run: `LOADED` or `NOT LOADED`, the number of reads, and in run 6 how often you pressed HOME.
+   - Press RESET for the next run only after `LOADED` or `NOT LOADED`. If you pressed it earlier by mistake, write that down.
+   - If the count stands still, or the screen does not change for 10 seconds after a press, the badge does not answer. **That is a failure of X2.** Write down the run, the press and what stands on the screen. Wait until 30 seconds have passed since the start of the run, so that the log shows it too. Then press RESET, do step 3 and end this part.
+3. Let the log say which runs count:
+
+   ```sh
+   extra log "$XLOG"
+   ```
+
+   It has one line for each start, in the order of your runs, with the date and time. Check that the date is today. A run with HOME counts only if the launcher read the drive before the worker was loaded.
+
+   | The line says | What it means | What you do |
+   | --- | --- | --- |
+   | `GOOD` | The worker loaded, and the launcher read the drive during the load | Write it down |
+   | `INCONCLUSIVE ... did not read the drive in that time` | **Run 1: right, because it has no HOME. Do not repeat it.** Any other run: HOME came too late | Repeat runs 2 to 6 with HOME 1 second earlier, runs 2 and 3 as fast as you can |
+   | `FAILED`, also `NOT LOADED` or a crash | X2 has failed | Write it down. Never repeat it to get another result |
+   | `INCONCLUSIVE ... NO END: the port closed`, or any line with `The screen decides` | The log does not show how the load ended | Repeat the run if the screen said `LOADED`, to get a whole log, or if you pressed RESET yourself before 30 seconds while the count was still moving. If the screen said `NOT LOADED`, the count stood still or the badge did not answer, X2 has failed: write it down and do not repeat it, whatever the log says |
+   | Any other `INCONCLUSIVE` | The log is cut or does not fit the run | Write it down. Repeat the run only if the screen said `LOADED` |
+
+   The screen and the log must agree. If the screen said `NOT LOADED`, X2 has failed, whatever the log says.
+4. Do runs 2 to 6 a second time, and step 3 again.
+
+One `NOT LOADED` is a failure of the part, on the screen or in the log. The log has the error.
+
+The app can show the fault. In the emulator, on the image of 26 December without the fix, the worker failed in two of four runs with HOME, once with an `OSError` and once with a wrong byte. With the fix it loaded in all four. This is no result for a badge.
+
+### X3. Format settings volume while a worker runs
+
+**Only with the fix that stops the apps before this format, and always last.** It erases the boot apps and preferences. It does not erase the Wi-Fi networks, which are on the app volume. The recovery screen offers this format only when the settings volume cannot be mounted, so step 2 breaks that volume first. A worker can then have no file open on it. These steps show that the badge stops the worker first and that the new volume is good.
+
+1. **Ask the maintainer: "Shall I erase the settings of this badge now? The backup is good."** Go on only after a yes. After a no, go to step 10.
+2. End the log in the second terminal with Ctrl-C. Break the settings volume in the first one:
+
+   ```sh
+   python3 -c "import sys; sys.path.insert(0, 'tools/hwbench'); import simsteps; print(simsteps.SPOIL_SETTINGS)" > "$CMP/spoil.py"
+   mpremote connect /dev/serial/by-id/*"$SERIAL"* resume run "$CMP/spoil.py"
+   ```
+
+   It prints `spoiled`. The badge is now at its prompt, and no button works. Start the log in the second terminal again.
+3. Press RESET. The launcher opens and says `No default app set.`
+4. Select `Load test` and press B. The worker loads. Wait 15 seconds. Press A.
+   - Expect: `LOADED`. So the worker runs.
+5. Go to the launcher. Select `Storage and recovery` and press A.
+   - Expect: RECOVERY, with `Settings: unmounted`.
+6. Select `Format settings volume` and press A. The screen says `ERASE?` and `SETTINGS`. Press B three times.
+   - Expect: the launcher with `Boot apps and preferences erased. Apps kept.`
+   - If it says that an app did not stop and nothing was erased, write that down. That is the refusal of the fix, and the format did not run. Go to step 10.
+7. Go to the launcher. Select `Processes` and press A.
+   - Expect: the worker's slot, `WK`, is free. Write down what stands there.
+8. Set the boot apps: `FG: loadtest`, `WK: none`. Press RESET.
+   - Expect: LOAD TEST counts the seconds, so the new volume kept the setting over a restart. No worker runs now, so `NOT LOADED` after 30 s is right. You need not wait for it.
+9. Run `extra log "$XLOG"` again. Look at the line of the format, with the time of today. Write down two separate things:
+   - **The worker stopped first.** Expect `GOOD ... the worker was stopped first`. `FAILED` is a failure, also when the screen looked right. `INCONCLUSIVE` proves nothing: write it down. You may then do steps 2 to 9 again in this session, before the restore. Ask the question of step 1 again first. Do not repeat a `FAILED`.
+   - **The format finished.** The log cannot show this, because the badge prints its line before it begins. It finished if the screen said `Boot apps and preferences erased` in step 6 and Load test started by itself after the RESET in step 8.
+10. End the log with Ctrl-C and go on with [Restore](#5-restore).
+
+`Format the app volume` is not tried here. Without its fix, a file that a stopped app left open is closed after that format and writes into the new volume. The author of the fix has shown this in the emulator: a worker had a file open, the volume was formatted, four new files were written from the prompt, and a soft reset followed. One of the new files was damaged, and there was a lost cluster. A shorter trial for this document, with a RESET in place of the new files and the soft reset, showed nothing on the image without the fix. So the short steps would prove nothing on a badge, and the steps that show the fault need the prompt and a check of the volume. The emulator run and the host test of the fix cover it.
+
 ## After the session
 
 1. The report of [Record](#4-record), step 5, is `$CMP/report.md`. If there is no report yet, run that command now.
 2. Copy [the template](evidence/emulator-comparison-template.md) to `docs/evidence/` under a new name and fill it in from the report. For each step that is not `agreed`, add the cause: a limit of the emulator that its [README](../tools/sim/README.md) names, a fault of its model that was fixed, or a fault of the firmware.
-3. Commit no picture, no log, no backup and no JSON record. Leave out the serial number.
+3. Fill in the table of the [extra parts](#extra-parts-for-the-badge-only) from what you wrote down. It stays apart from the results of the comparison.
+4. Commit no picture, no log, no backup and no JSON record. Leave out the serial number.
 
 ## The buttons of each step
 
