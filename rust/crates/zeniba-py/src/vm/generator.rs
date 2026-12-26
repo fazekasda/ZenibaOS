@@ -400,6 +400,11 @@ impl Vm<'_> {
         Ok(!self.frame()?.code.is_null() && self.resumer()?.op == opcode::FOR_ITER)
     }
 
+    /// Whether the frame on top is inside `yield from`.
+    pub(super) fn in_yield_from(&self) -> Result<bool, Fault> {
+        Ok(!self.frame()?.code.is_null() && self.resumer()?.op == opcode::YIELD_FROM)
+    }
+
     /// Takes off the frame that an exception leaves. A generator ends with it,
     /// and a `StopIteration` must not look like the end of its items, so it
     /// becomes a `RuntimeError` (PEP 479).

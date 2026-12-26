@@ -263,10 +263,10 @@ impl Job {
                 heap.free(old)?;
             }
         }
-        // A list that has lost most of its items gives half of its room back.
+        // A list that is three quarters empty gives half of its room back.
         if self.mode == MOVE && self.len < self.d {
             let room = heap.values(self.base)?.len();
-            if room > list::MIN_CAPACITY && room / 2 >= size(self.len)? {
+            if room > list::MIN_CAPACITY && room / 4 >= size(self.len)? {
                 heap.shrink(self.base, room / 2)?;
             }
         }

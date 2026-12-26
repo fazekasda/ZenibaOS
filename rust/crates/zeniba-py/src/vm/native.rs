@@ -474,9 +474,17 @@ impl<'m> Vm<'m> {
         self.pop_frame()?;
         if adapter {
             let class = exception::class_of(&self.heap, self.raised)?;
-            if exception::is_subclass(class, object::STOP_ITERATION) && self.in_for_loop()? {
-                self.raised = Value::NULL;
-                self.deliver_end(Value::NONE)?;
+            // As `vm.c`, which ends a `for` loop, and a `yield from` with the
+            // value.
+            if exception::is_subclass(class, object::STOP_ITERATION) {
+                if self.in_for_loop()? {
+                    self.raised = Value::NULL;
+                    self.deliver_end(Value::NONE)?;
+                } else if self.in_yield_from()? {
+                    let value = exception::stop_value(&self.heap, self.raised)?;
+                    self.raised = Value::NULL;
+                    self.deliver_end(value)?;
+                }
             }
         }
         Ok(())
