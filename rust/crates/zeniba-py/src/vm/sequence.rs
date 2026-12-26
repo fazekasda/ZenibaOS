@@ -1,0 +1,378 @@
+//! The frames of sequences and iterators.
+//!
+//! An iterator that a built-in makes, such as `map`, has no frame while it
+//! waits. To take its next item the VM pushes `ADAPTER_NEXT` with the block of
+//! the iterator in the place of the generator of the frame, so that the frame
+//! below gets the item as it gets one of a generator.
+
+// The steps of the iterators follow `objenumerate.c`, `objzip.c`, `objmap.c`,
+// `objfilter.c` and `objreversed.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objzip.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objmap.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objfilter.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+
+use super::native::{Native, Step};
+use crate::heap::Kind;
+use crate::object::{Calls, Stepped};
+use crate::ops::{self, Operation};
+use crate::seq_builtins::adapter;
+use crate::{Fault, Value, int, list, names, seq};
+
+fn zero() -> Result<Value, Fault> {
+    Value::int(0).ok_or(Fault::Corrupt)
+}
+
+const fn frame(slots: u16, step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>) -> Stepped {
+    Stepped {
+        name: Value::NULL,
+        owner: Value::NULL,
+        min: 0,
+        max: 0,
+        slots,
+        step,
+        catch: None,
+        calls: Calls::NEVER,
+    }
+}
+
+/// Finishes a [`seq::Job`]. The slots are what [`seq::Job::save`] writes. It
+/// takes no exception from outside, so no program sees a list half moved.
+pub(crate) static SEQ_JOB: Stepped = frame(seq::SLOTS as u16, seq_job);
+
+fn seq_job(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let mut slots = [Value::NULL; seq::SLOTS];
+    for (n, slot) in slots.iter_mut().enumerate() {
+        *slot = frame.slot(n)?;
+    }
+    let mut job = seq::Job::load(&slots)?;
+    let done = job.advance(&mut frame.context())?;
+    for (n, value) in job.save()?.into_iter().enumerate() {
+        frame.set_slot(n, value)?;
+    }
+    Ok(match done {
+        Some(result) => Step::Done(result),
+        None => Step::More(0),
+    })
+}
+
+/// Appends an item and pays for a list that has to move.
+fn append(frame: &mut Native<'_, '_>, target: Value, item: Value) -> Result<(), Fault> {
+    let mut context = frame.context();
+    let cost = list::growth_cost(context.heap, target)?;
+    context.charge(cost);
+    list::append(context.heap, target, item)
+}
+
+/// `item in container` for a container that is walked. Slots: the container,
+/// the position, what is looked for and an item. The arguments are the
+/// container and what is looked for.
+pub(crate) static CONTAINS: Stepped = Stepped {
+    calls: Calls::at(&[1]),
+    ..frame(4, contains)
+};
+
+fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let wanted = frame.slot(1)?;
+            frame.set_slot(1, zero()?)?;
+            frame.push(wanted)?;
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        _ if frame.exhausted()? => Step::Done(Value::FALSE),
+        _ => {
+            let (item, wanted) = (frame.top()?, frame.slot(2)?);
+            if ops::equal(&mut frame.context(), item, wanted)? {
+                return Ok(Step::Done(Value::TRUE));
+            }
+            frame.pop()?;
+            Step::More(1)
+        }
+    })
+}
+
+/// Makes a list of an iterable for an instruction that wants a sequence, and
+/// puts it where the iterable was. The arguments are the iterable, a position
+/// 0, `NULL`, the slot of the value stack and the most items to take. Slots:
+/// those five and an item.
+pub(crate) static COLLECT: Stepped = Stepped {
+    calls: Calls::at(&[1]),
+    ..frame(6, collect)
+};
+
+fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let made = list::new_list(frame.context().heap, &[])?;
+            frame.set_slot(2, made)?;
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        2 if frame.exhausted()? => Step::More(3),
+        2 => {
+            let (made, item) = (frame.slot(2)?, frame.top()?);
+            append(frame, made, item)?;
+            frame.pop()?;
+            let limit = frame.slot(4)?.as_int().ok_or(Fault::Corrupt)?;
+            let len = list::len(frame.context().heap, made)?;
+            match i32::try_from(len).is_ok_and(|len| len >= limit) {
+                true => Step::More(3),
+                false => Step::More(1),
+            }
+        }
+        _ => {
+            let at = frame.slot(3)?.as_int().and_then(|at| u32::try_from(at).ok());
+            Step::Store {
+                at: at.ok_or(Fault::Corrupt)? as usize,
+                value: frame.slot(2)?,
+            }
+        }
+    })
+}
+
+/// `list.extend(iterable)` and `list += iterable` for an iterable that is no
+/// tuple or list. The arguments are the list and the iterable. Slots: the
+/// iterable, the position, the list and an item.
+pub(crate) static EXTEND: Stepped = Stepped {
+    calls: Calls::at(&[1, 2]),
+    ..frame(4, extend)
+};
+
+/// As [`EXTEND`], which gives the list.
+pub(crate) static IADD: Stepped = Stepped {
+    step: add_in_place,
+    ..EXTEND
+};
+
+fn extend(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    extending(frame, false)
+}
+
+fn add_in_place(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    extending(frame, true)
+}
+
+fn extending(frame: &mut Native<'_, '_>, gives_list: bool) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let (target, source) = (frame.slot(0)?, frame.slot(1)?);
+            ops::check_iterable(&mut frame.context(), source)?;
+            frame.set_slot(0, source)?;
+            frame.set_slot(1, zero()?)?;
+            frame.push(target)?;
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        _ if frame.exhausted()? => Step::Done(match gives_list {
+            true => frame.slot(2)?,
+            false => Value::NONE,
+        }),
+        _ => {
+            let (target, item) = (frame.slot(2)?, frame.top()?);
+            append(frame, target, item)?;
+            frame.pop()?;
+            Step::More(1)
+        }
+    })
+}
+
+/// `tuple(iterable)`: a list of the items first. Slots: the iterable, the
+/// position, the list and an item or the tuple.
+pub(crate) static TUPLE_FROM: Stepped = Stepped {
+    name: names::TUPLE,
+    calls: Calls::at(&[1, 2]),
+    ..frame(4, tuple_from)
+};
+
+fn tuple_from(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let iterable = frame.slot(0)?;
+            ops::check_iterable(&mut frame.context(), iterable)?;
+            let made = list::new_list(frame.context().heap, &[])?;
+            frame.set_slot(1, zero()?)?;
+            frame.push(made)?;
+            Step::More(1)
+        }
+        1 => Step::Item { then: 2 },
+        2 if frame.exhausted()? => {
+            frame.pop()?;
+            Step::More(3)
+        }
+        2 => {
+            let (made, item) = (frame.slot(2)?, frame.top()?);
+            append(frame, made, item)?;
+            frame.pop()?;
+            Step::More(1)
+        }
+        3 => Step::Operator {
+            operation: Operation::Tuple,
+            operands: [frame.slot(2)?, Value::NULL, Value::NULL],
+            then: 4,
+        },
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+// The slots of `ADAPTER_NEXT`.
+/// What is called or asked for an item.
+const CURRENT: usize = 0;
+/// The position there, or the arguments of a call.
+const SECOND: usize = 1;
+const ADAPTER: usize = 2;
+/// Which iterator of `zip` and `map` is next.
+const WHICH: usize = 3;
+/// The items so far, or the item that `filter` judges.
+const HELD: usize = 4;
+
+/// The next item of an iterator that a built-in makes. It ends with the item,
+/// or says that the iterator is exhausted.
+pub(crate) static ADAPTER_NEXT: Stepped = Stepped {
+    calls: Calls::at(&[0]),
+    // The five above, what a call copies on top and its result.
+    ..frame(10, adapter_next)
+};
+
+fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let this = frame.slot(ADAPTER)?;
+    let which = adapter::which(frame.context().heap, this)?;
+    let [first, second] = adapter::values(frame.context().heap, this)?;
+    Ok(match (frame.step()?, which) {
+        (0, adapter::ENUMERATE) => ask(frame, first)?,
+        (0, adapter::FILTER) => ask(frame, second)?,
+        (0, adapter::REVERSED) => {
+            let left = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
+            if left <= 0 {
+                return Ok(Step::Exhausted(Value::NONE));
+            }
+            let index = int::from_i64(frame.context().heap, left - 1)?;
+            Step::Operator {
+                operation: Operation::Item,
+                operands: [first, index, Value::NULL],
+                then: 2,
+            }
+        }
+        (0, adapter::ZIP | adapter::MAP) => {
+            let iterators = match which {
+                adapter::ZIP => first,
+                _ => second,
+            };
+            let count = seq::items(frame.context().heap, iterators)?
+                .ok_or(Fault::Corrupt)?
+                .1;
+            if count == 0 {
+                return Ok(Step::Exhausted(Value::NONE));
+            }
+            if frame.slot(HELD)?.is_null() {
+                let made = list::new_list(frame.context().heap, &[])?;
+                frame.set_slot(HELD, made)?;
+                frame.set_slot(WHICH, zero()?)?;
+            }
+            let at = number(frame.slot(WHICH)?)?;
+            let iterator = frame.context().heap.values(iterators)?.get(at);
+            ask(frame, iterator.ok_or(Fault::Corrupt)?)?
+        }
+        (1, _) if frame.exhausted()? => Step::Exhausted(Value::NONE),
+        (1, adapter::ENUMERATE) => {
+            let item = frame.top()?;
+            let count = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
+            let count = count.checked_add(1).ok_or(Fault::Corrupt)?;
+            let mut context = frame.context();
+            let next = int::from_i64(context.heap, count)?;
+            let pair = context.heap.alloc_filling(Kind::Tuple, 2)?;
+            context.heap.fill(pair, &[second, item])?;
+            adapter::set(context.heap, this, 1, next)?;
+            Step::Done(pair)
+        }
+        (1, adapter::FILTER) => {
+            let item = frame.top()?;
+            if first == Value::NONE {
+                if ops::truth(&mut frame.context(), item)? {
+                    return Ok(Step::Done(item));
+                }
+                frame.pop()?;
+                return Ok(Step::More(0));
+            }
+            frame.set_slot(HELD, item)?;
+            frame.set_slot(CURRENT, first)?;
+            frame.set_slot(SECOND, item)?;
+            frame.pop()?;
+            Step::More(3)
+        }
+        (1, adapter::ZIP | adapter::MAP) => {
+            let (held, item) = (frame.slot(HELD)?, frame.top()?);
+            append(frame, held, item)?;
+            frame.pop()?;
+            let iterators = match which {
+                adapter::ZIP => first,
+                _ => second,
+            };
+            let count = seq::items(frame.context().heap, iterators)?
+                .ok_or(Fault::Corrupt)?
+                .1;
+            let at = number(frame.slot(WHICH)?)? + 1;
+            let slot = i32::try_from(at).ok().and_then(Value::int);
+            frame.set_slot(WHICH, slot.ok_or(Fault::Corrupt)?)?;
+            Step::More(if at < count { 0 } else { 3 })
+        }
+        (2, adapter::REVERSED) => {
+            let left = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
+            let left = int::from_i64(frame.context().heap, left - 1)?;
+            adapter::set(frame.context().heap, this, 1, left)?;
+            Step::Done(frame.top()?)
+        }
+        (3, adapter::FILTER) => Step::Call {
+            arguments: 1,
+            then: 4,
+        },
+        (3, adapter::ZIP) => Step::Done(tuple_of_held(frame)?),
+        (3, adapter::MAP) => {
+            let arguments = tuple_of_held(frame)?;
+            frame.set_slot(CURRENT, first)?;
+            frame.set_slot(SECOND, arguments)?;
+            Step::More(5)
+        }
+        (4, adapter::FILTER) => {
+            let verdict = frame.top()?;
+            if ops::truth(&mut frame.context(), verdict)? {
+                return Ok(Step::Done(frame.slot(HELD)?));
+            }
+            frame.set_slot(HELD, Value::NULL)?;
+            frame.pop()?;
+            Step::More(0)
+        }
+        (4, adapter::MAP) => Step::Done(frame.top()?),
+        (5, adapter::MAP) => Step::CallStar { then: 4 },
+        _ => return Err(Fault::Corrupt),
+    })
+}
+
+fn number(value: Value) -> Result<usize, Fault> {
+    let n = value.as_int().and_then(|n| usize::try_from(n).ok());
+    n.ok_or(Fault::Corrupt)
+}
+
+/// Asks an iterator for its next item, which step 1 takes.
+fn ask(frame: &mut Native<'_, '_>, iterator: Value) -> Result<Step, Fault> {
+    frame.set_slot(CURRENT, iterator)?;
+    frame.set_slot(SECOND, zero()?)?;
+    Ok(Step::Item { then: 1 })
+}
+
+/// The items that `zip` and `map` have collected, as a tuple.
+fn tuple_of_held(frame: &mut Native<'_, '_>) -> Result<Value, Fault> {
+    let held = frame.slot(HELD)?;
+    let mut context = frame.context();
+    let count = list::len(context.heap, held)?;
+    context.charge(count);
+    let tuple = context.heap.alloc_filling(Kind::Tuple, count)?;
+    for n in 0..count {
+        let item = list::get(context.heap, held, n)?.ok_or(Fault::Corrupt)?;
+        context.heap.fill(tuple, &[item])?;
+    }
+    Ok(tuple)
+}

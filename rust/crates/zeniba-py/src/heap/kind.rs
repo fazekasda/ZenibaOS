@@ -97,4 +97,9 @@ kinds! {
     /// Raw words: the start, the length and the number of a shared buffer.
     /// Value: the owner of the bytes. See `memoryview`.
     MemoryView = 24 => Layout::Values { prefix: crate::memoryview::RAW_WORDS as u32 },
+    /// Raw words: the start, the stop and the step.
+    Range = 25 => Layout::Raw,
+    /// Raw word: which built-in made it. Values: what it goes through and what
+    /// it keeps. See `vm::sequence`.
+    Adapter = 26 => Layout::Values { prefix: 1 },
 }

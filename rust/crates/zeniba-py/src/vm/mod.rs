@@ -33,6 +33,7 @@ mod number_type_tests;
 mod outside;
 mod report;
 mod step;
+pub(crate) mod sequence;
 pub(crate) mod stepped;
 #[cfg(test)]
 mod stepped_tests;

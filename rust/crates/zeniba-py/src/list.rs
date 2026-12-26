@@ -7,7 +7,7 @@ use crate::{Fault, Value};
 /// Raw word: the length. Value: the block of items, `NULL` without room.
 pub(crate) const RAW_WORDS: usize = 1;
 const ITEMS: usize = 0;
-const MIN_CAPACITY: usize = 4;
+pub(crate) const MIN_CAPACITY: usize = 4;
 
 /// A list of these values.
 pub fn new_list(heap: &mut Heap<'_>, items: &[Value]) -> Result<Value, Fault> {
@@ -108,15 +108,15 @@ pub fn remove(heap: &mut Heap<'_>, list: Value, at: usize) -> Result<(), Fault> 
     set_len(heap, list, len - 1)
 }
 
-fn items(heap: &Heap<'_>, list: Value) -> Result<Value, Fault> {
+pub(crate) fn items(heap: &Heap<'_>, list: Value) -> Result<Value, Fault> {
     heap.values(list)?.get(ITEMS).ok_or(Fault::Corrupt)
 }
 
-fn set_items(heap: &mut Heap<'_>, list: Value, block: Value) -> Result<(), Fault> {
+pub(crate) fn set_items(heap: &mut Heap<'_>, list: Value, block: Value) -> Result<(), Fault> {
     put(heap, list, ITEMS, block)
 }
 
-fn set_len(heap: &mut Heap<'_>, list: Value, len: usize) -> Result<(), Fault> {
+pub(crate) fn set_len(heap: &mut Heap<'_>, list: Value, len: usize) -> Result<(), Fault> {
     *heap.raw_mut(list)?.first_mut().ok_or(Fault::Corrupt)? = len as u32;
     Ok(())
 }
