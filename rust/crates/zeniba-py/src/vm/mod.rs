@@ -37,6 +37,8 @@ mod testing;
 mod tests;
 pub(crate) mod text_stepped;
 #[cfg(test)]
+mod text_tests;
+#[cfg(test)]
 mod traceback_tests;
 mod unwind;
 #[cfg(test)]

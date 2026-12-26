@@ -203,7 +203,6 @@ fn an_index_or_count_overflows_beyond_a_machine_word_only() {
     with(|cx, _, _| {
         let one = Value::int(1).unwrap();
         let list = new_list(cx.heap, &[one]).unwrap();
-        let text = new_str(cx.heap, b"a").unwrap().unwrap();
         for (n, fits) in [
             (1_i64 << 30, true),
             (-(1 << 30) - 1, true),
@@ -220,14 +219,12 @@ fn an_index_or_count_overflows_beyond_a_machine_word_only() {
                 let result = item(cx, list, big, action);
                 assert_eq!(raised(cx, result), expected, "{n}");
             }
-            for (sequence, later) in [(list, Later::Rs13), (text, Later::Rs12)] {
-                let expected = match fits {
-                    true => Error::NotImplemented(later),
-                    false => Error::IntOverflow,
-                };
-                let result = binary(cx, BinaryOp::Multiply, sequence, big);
-                assert_eq!(raised(cx, result), expected, "{n}");
-            }
+            let expected = match fits {
+                true => Error::NotImplemented(Later::Rs13),
+                false => Error::IntOverflow,
+            };
+            let result = binary(cx, BinaryOp::Multiply, list, big);
+            assert_eq!(raised(cx, result), expected, "{n}");
         }
     });
 }
