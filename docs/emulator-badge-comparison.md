@@ -254,9 +254,16 @@ If H01 has flashed the same file already, or the answer is no, do not flash. Pre
    | H8.1, three times, first sound | Pull the USB cable | Before: `CUT n` and `PULL USB NOW`. After: dark | `ready` before you act |
    | H8.1, three times, second sound | Plug the cable in | The badge starts | `ready` before you act |
 
-   A USB plug that bounces can close the port twice, and H8.1 then counts two restarts for one cut: if the report shows `2` for `saves, cut and boot`, go on as under [If something stops](#if-something-stops) with `--from H8.1`, and move the plug in one firm motion. If it is `2` again, treat it as a restart of the badge.
+   A USB plug that bounces can close the port twice, and H8.1 then counts two restarts for one cut. If the report of step 5 shows `2` for `saves, cut and boot`, repeat with `--from H8.1` and move the plug in one firm motion. If it is `2` again, treat it as a restart of the badge.
 
 4. The recorder ends with `recorded in ...`. Connect the battery again.
+5. Compare now, before the restore. The first file is the emulator's:
+
+   ```sh
+   rec compare "$CMP/emu1/emulator.json" "$CMP/badge/badge.json" --out "$CMP/report.md"
+   ```
+
+   If a step has to be repeated, do it now as under [If something stops](#if-something-stops), and compare again. A repeat after the restore would erase both volumes again.
 
 ### 5. Restore
 
@@ -289,12 +296,7 @@ If the badge does not answer after RESET, go to [Restore](#5-restore): the boot 
 
 ## After the session
 
-1. Compare. The first file is the emulator's:
-
-   ```sh
-   rec compare "$CMP/emu1/emulator.json" "$CMP/badge/badge.json" --out "$CMP/report.md"
-   ```
-
+1. The report of [Record](#4-record), step 5, is `$CMP/report.md`.
 2. Copy [the template](evidence/emulator-comparison-template.md) to `docs/evidence/` under a new name and fill it in from the report. For each step that is not `agreed`, add the cause: a limit of the emulator that its [README](../tools/sim/README.md) names, a fault of its model that was fixed, or a fault of the firmware.
 3. Commit no picture, no log, no backup and no JSON record. Leave out the serial number.
 

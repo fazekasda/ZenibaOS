@@ -274,16 +274,40 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(self.cut_with(self.TRACE),
                          [("console not compared, saves, cut and boot 1", ["KeyboardInterrupt: "])])
 
+    def test_a_traceback_between_the_mark_and_the_ctrl_c_is_a_crash(self):
+        write, planted = self.side.badge.write, [self.TRACE]
+
+        def late_write(data, log=None):
+            if b"\x03" in data and planted:
+                self.fake.emit(planted.pop())
+                self.side.badge.expect("KeyboardInterrupt", 3.0, self.r.mark)
+            write(data, log)
+
+        # The boot's prompt must be in the log, or the planted line joins it.
+        self.side.badge.expect("^>>> $", 3.0, 0)
+        with mock.patch.object(self.side.badge, "write", late_write):
+            with self.r.step("H8.1"):
+                self.r.run("pass")
+        got = self.saved("H8.1")
+        self.assertIn(("console not compared, at the prompt", "no crash", ["KeyboardInterrupt: "]),
+                      simcompare.missed("H8.1", got))
+
     def test_which_traceback_answers_the_ctrl_c(self):
         def log(*texts):
-            """Marks, closes and lines in their order."""
-            return [{"d": "ev" if x.startswith(("mark", "close")) else "rx", "s": x, "m": n, "t": n}
-                    for n, x in enumerate(texts)]
-        ctrl_c, trace = "mark interrupt", self.TRACE.split("\r\n")[:3]
+            """Marks, closes, writes and lines in their order. A line with ~ at
+            its end is not finished."""
+            return [{"d": "ev" if x.startswith(("mark", "close")) else "tx" if "\x03" in x else "rx",
+                     "s": x.rstrip("~"), "p": x.endswith("~")} for x in texts]
+        ctrl_c, trace = "\r\x03\x03", self.TRACE.split("\r\n")[:3]
         for records, wanted in (
                 (log(ctrl_c, *trace, ">>> "), [0]),
                 (log(*trace, ctrl_c, "", ">>> "), []),  # before it was sent
-                (log(ctrl_c, "", ">>> ", *trace), []),  # after the prompt
+                (log("mark interrupt", *trace, ctrl_c, "", ">>> ~"), []),  # after the mark, before it was sent
+                (log(ctrl_c, "", ">>> ~", *trace), []),  # after the prompt
+                (log(">~", ctrl_c, "", ">>> ~", *trace), []),  # the prompt ends no line of its own
+                (log(ctrl_c, ">>> ~", *trace, ">>> ~"), [1]),  # an old prompt that came late
+                (log(ctrl_c, ctrl_c, *trace, ">>> ~"), [0]),
+                (log(ctrl_c, "x", ctrl_c, *trace, *trace, ">>> ~"), [1]),
                 (log(ctrl_c, *trace, *trace, ">>> "), [0]),  # a second one
                 (log(ctrl_c, "a worker's line", *trace, ">>> "), [1]),
                 (log(ctrl_c, "close eof", *trace, ">>> "), []),

@@ -163,7 +163,7 @@ class CompareTest(unittest.TestCase):
 
     def test_a_crash_on_both_sides(self):
         trace = ["Traceback (most recent call last):", '  File "main.py", line 1, in <module>', "ValueError: x"]
-        for lines in (trace, ["*** PANIC ***"], ["Rust panic on core 0 (file 81234567, line 4321)"],
+        for lines in (trace, [">OK" + trace[0]] + trace[1:], ["*** PANIC ***"], ["Rust panic on core 0 (file 81234567, line 4321)"],
                       ["Guru meditation"], ["core0 halted"], ["FATAL: uncaught NLR 0x2000"], CTRL_C,
                       ["ZenibaOS: core 1 did not return to a safepoint; rebooting"],
                       ["ZenibaOS: network shutdown (x) hung at step y; the watchdog rebooted"]):

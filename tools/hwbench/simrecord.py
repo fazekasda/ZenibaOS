@@ -111,25 +111,30 @@ def closes(records):
     return [i for i, x in enumerate(records) if x["d"] == "ev" and x["s"].startswith("close")]
 
 
+def _unfinished(records):
+    """Does a line that is not a prompt still wait for its end here?"""
+    last = next((x for x in reversed(records) if x["d"] == "rx" or closes([x])), None)
+    return bool(last and last.get("p")) and not texts(records)[-1].endswith(repl.logparse.PROMPT)
+
+
 def answers(records):
     """The lines where a traceback begins that answers a Ctrl-C of the
-    recorder: at most one for each, and only before the prompt came back or the
-    port closed. repl.Badge.interrupt() writes a mark before it sends."""
-    found, out = repl.logparse.lines(records), []
-    lines = [x.text for x in found]
-    events = [(x["m"], x["s"]) for x in records if x["d"] == "ev"]
-    for at, (sent, name) in enumerate(events):
-        if name != "mark interrupt":
-            continue
-        end = next((m for m, s in events[at + 1:] if s.startswith("close")), float("inf"))
-        window = [i for i, x in enumerate(found) if sent <= x.m <= end]
-        for i in window:
+    recorder: at most one for each. It comes after the Ctrl-C was written, and
+    before a fresh prompt, a close of the port or the next Ctrl-C. The
+    multiplexer logs a write when it is done, before it reads again."""
+    lines, out = texts(records), []
+    sent = [i for i, x in enumerate(records) if x["d"] == "tx" and "\x03" in x["s"]]
+    for at in sent:
+        end = min([i for i in sent + closes(records) if i > at], default=len(records))
+        first = len(texts(records[:at]))
+        for i in range(first, len(texts(records[:end]))):
             if re.search(simsteps.CRASHES[0], lines[i]):
-                if simcompare.exception(lines, i).split(":")[0].strip() == simsteps.CTRL_C and i not in out:
+                if simcompare.exception(lines, i).split(":")[0].strip() == simsteps.CTRL_C:
                     out.append(i)
                 break
-            # As in repl._fresh_prompt: a first line can be an old prompt.
-            if i != window[0] and lines[i].endswith(repl.logparse.PROMPT):
+            # As in repl._fresh_prompt: a prompt is fresh if a line ended
+            # between the Ctrl-C and it.
+            if lines[i].endswith(repl.logparse.PROMPT) and (i > first or _unfinished(records[:at])):
                 break
     return out
 

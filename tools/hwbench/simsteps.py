@@ -572,7 +572,7 @@ def restarts(id):
 
 
 # Lines that no step may show, also when both sides have them.
-CRASHES = (r"\bTraceback\b", r"(?i)\bpanic\b", r"(?i)\bguru meditation\b", r"(?i)\bhalt(ed)?\b", r"\bFATAL\b",
+CRASHES = (r"Traceback\b", r"(?i)\bpanic\b", r"(?i)\bguru meditation\b", r"(?i)\bhalt(ed)?\b", r"\bFATAL\b",
            r"; rebooting$", r"the watchdog rebooted")
 # The recorder's own Ctrl-C ends the shell with a traceback of this exception.
 # Only the traceback that answers it is no crash: see answers() in simrecord.py.
