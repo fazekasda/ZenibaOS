@@ -19,7 +19,7 @@ use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, Operation};
 use crate::string::buffer;
-use crate::{Context, Fault, Later, Value, dict, exception, range};
+use crate::{Context, Fault, Later, Value, dict, exception, handle, module, range};
 
 /// The bytes of a long integer that one step writes.
 const PIECE: usize = 256;
@@ -102,7 +102,15 @@ fn scalar(frame: &mut Native<'_, '_>, value: Value) -> Result<bool, Fault> {
         quote: u8::try_from(read(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?,
     };
     let cx = &mut frame.context();
-    let part = text::repr(cx, value)?;
+    // A module and a handle have a `str` to be made, as for `repr` of them.
+    // It is the same at every step, and the cursor says how far it is written.
+    let part = if module::is_module(value) {
+        Part::Text(module::repr(cx, value)?)
+    } else if handle::is(cx.heap, value)? {
+        Part::Text(handle::repr(cx, value)?)
+    } else {
+        text::repr(cx, value)?
+    };
     if part == Part::Unprintable {
         return ops::not_yet(cx, Later::Rs13);
     }

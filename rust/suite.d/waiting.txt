@@ -44,7 +44,6 @@ basics/builtin_override.py  RS13 RS32: classes, built-ins, import
 basics/builtin_property.py  RS13: built-ins, classes
 basics/builtin_property_inherit.py  RS13: built-ins, classes
 basics/builtin_range.py  RS13: built-ins, list, dict or set
-basics/builtin_range_attrs.py  RS13: built-ins
 basics/builtin_range_binop.py  RS13: built-ins
 basics/builtin_range_maxsize.py  RS13 RS17: built-ins, list, dict or set, module sys
 basics/builtin_reversed.py  RS13: built-ins, list, dict or set, classes
@@ -248,7 +247,6 @@ basics/io_stringio_base.py  RS13 RS82: classes, module io
 basics/io_stringio_with.py  RS82: module io
 basics/io_write_ext.py  RS82: module io
 basics/is_isnot.py  RS13: list, dict or set
-basics/iter0.py  RS13: built-ins
 basics/iter1.py  RS13: classes
 basics/iter2.py  RS13: classes
 basics/iter_of_iter.py  RS13: built-ins, list, dict or set

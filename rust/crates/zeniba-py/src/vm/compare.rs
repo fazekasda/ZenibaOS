@@ -269,13 +269,15 @@ fn mismatch(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
 
 /// `item in container` and the methods that search, on a tuple or list. The
 /// arguments are the sequence, what is looked for and for `index` the two ends.
-/// Slots: the sequence, what is looked for, the position, the end and the
-/// number found.
-const SEARCH: usize = 5;
+/// Slots: the sequence, what is looked for, the position, the end, the number
+/// found and the item that `==` was asked about.
+const SEARCH: usize = 6;
 const WANTED: usize = 1;
 const AT: usize = 2;
 const END: usize = 3;
 const FOUND: usize = 4;
+/// The item that `==` was asked about.
+const ASKED: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sought {
@@ -356,15 +358,29 @@ fn search(frame: &mut Native<'_, '_>, sought: Sought) -> Result<Step, Fault> {
                         }
                     }
                     Some(false) => frame.set_slot(AT, small(at + 1)?)?,
-                    None => return Ok(equals(next, wanted, 2)),
+                    None => {
+                        frame.set_slot(ASKED, next)?;
+                        return Ok(equals(next, wanted, 2));
+                    }
                 }
             }
             Step::More(1)
         }
-        2 if frame.top()? == Value::TRUE => match matched(frame, sought)? {
-            Some(step) => step,
-            None => Step::More(1),
-        },
+        2 if frame.top()? == Value::TRUE => {
+            // What ran since the question may have moved the item. A removal
+            // then looks for it again from the start.
+            let at = read(frame.slot(AT)?)?;
+            let (sequence, asked) = (frame.slot(0)?, frame.slot(ASKED)?);
+            if sought == Sought::Remove && item(frame, sequence, at)? != Some(asked) {
+                reserve(frame, SEARCH)?;
+                frame.set_slot(AT, small(0)?)?;
+                return Ok(Step::More(1));
+            }
+            match matched(frame, sought)? {
+                Some(step) => step,
+                None => Step::More(1),
+            }
+        }
         2 => {
             let at = read(frame.slot(AT)?)?;
             frame.set_slot(AT, small(at + 1)?)?;

@@ -2,10 +2,10 @@ extern crate std;
 
 use std::vec::Vec;
 
-use super::exception_tests::prints;
-use super::generator_tests::{define, module};
+use super::exception_tests::{output, prints};
+use super::generator_tests::{define, for_loop, module};
 use super::stepped_tests::show;
-use super::testing::{Asm, Func, Image, Room, run};
+use super::testing::{Asm, Func, Image, Room, run, run_with};
 use super::*;
 use crate::BinaryOp;
 use crate::opcode::*;
@@ -581,4 +581,209 @@ fn a_key_function_may_change_the_list() {
         assert_eq!(status, Status::Failed);
         assert_eq!(vm.error(), Some(Error::SortChanged));
     });
+}
+
+/// Runs the image with a whole collection before every step.
+fn collecting(image: &[u8], expected: &str) {
+    let collect = |vm: &mut Vm<'_>| {
+        for _ in 0..100_000 {
+            vm.start_collection().unwrap();
+            while vm.collection != Collection::Off {
+                if vm.run(1) != Status::Spent {
+                    return;
+                }
+            }
+            if vm.run(1) != Status::Spent {
+                return;
+            }
+        }
+        panic!("the program does not end");
+    };
+    run_with(Room::default(), image, collect, |vm, status| {
+        assert_eq!(status, Status::Finished, "{:?}", vm.error());
+        assert_eq!(output(vm), expected.as_bytes());
+    });
+}
+
+/// ```python
+/// for x in range(200):
+///     s = str([1, 2]); t = str(ValueError([1])); u = "{}".format([1])
+/// print(s); print(t); print(u)
+/// ```
+/// A step of `str` that finds no room runs again as it was.
+#[test]
+fn str_of_a_container_waits_for_room() {
+    let mut image = Image::new();
+    let [print, str_, range, value_error] =
+        ["print", "str", "range", "ValueError"].map(|name| image.name(name));
+    let [x, s, t, u, braces, format] =
+        ["x", "s", "t", "u", "{}", "format"].map(|name| image.name(name));
+    let code = for_loop(
+        0,
+        a(),
+        |c| c.with(LOAD_NAME, range).int(200).with(CALL_FUNCTION, 1),
+        x,
+        |c| {
+            let c = list(c.with(LOAD_NAME, str_), &[1, 2])
+                .with(CALL_FUNCTION, 1)
+                .with(STORE_NAME, s)
+                .with(LOAD_NAME, str_)
+                .with(LOAD_NAME, value_error);
+            let c = list(c, &[1])
+                .with(CALL_FUNCTION, 1)
+                .with(CALL_FUNCTION, 1)
+                .with(STORE_NAME, t)
+                .with(LOAD_CONST_STRING, braces)
+                .with(LOAD_METHOD, format);
+            list(c, &[1]).with(CALL_METHOD, 1).with(STORE_NAME, u)
+        },
+    );
+    let code = [s, t, u]
+        .into_iter()
+        .fold(code, |c, name| show(c, print, |c| c.with(LOAD_NAME, name)));
+    let image = image.build(Image::module(16, code.end()));
+    prints(8 * 1024, &image, "[1, 2]\n[1]\n[1]\n");
+}
+
+/// ```python
+/// def drop():
+///     a.pop(0); print("d")
+/// a = [[1], [2], [3]]
+/// a.remove([3])
+/// ```
+/// `drop` is called from outside after every number of steps, also between the
+/// answer of `==` and the removal.
+#[test]
+fn remove_finds_its_item_again_in_a_list_that_a_call_changed() {
+    let mut image = Image::new();
+    let [drop, v, d] = ["drop", "a", "d"].map(|name| image.name(name));
+    let [print, pop, remove] = ["print", "pop", "remove"].map(|name| image.name(name));
+    let dropping = Func {
+        name: drop,
+        n_state: 8,
+        code: a()
+            .with(LOAD_GLOBAL, v)
+            .with(LOAD_METHOD, pop)
+            .small(0)
+            .with(CALL_METHOD, 1)
+            .op(POP_TOP)
+            .with(LOAD_GLOBAL, print)
+            .with(LOAD_CONST_STRING, d)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+            .op(LOAD_CONST_NONE)
+            .op(RETURN_VALUE),
+        ..Func::default()
+    };
+    let code = [1, 2, 3]
+        .into_iter()
+        .fold(a(), |c, n| list(c, &[n]))
+        .with(BUILD_LIST, 3)
+        .with(STORE_NAME, v);
+    let code = code
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, drop)
+        .with(LOAD_NAME, v)
+        .with(LOAD_METHOD, remove);
+    let code = list(code, &[3]).with(CALL_METHOD, 1).op(POP_TOP);
+    let image = image.build(module(0, std::vec![dropping], code.end()));
+    for steps in 0..300 {
+        let ask = |vm: &mut Vm<'_>| {
+            for _ in 0..steps {
+                if vm.run(1) != Status::Spent {
+                    return;
+                }
+            }
+            let globals = vm.globals;
+            if let Some(drop) = vm.global(globals, "drop") {
+                vm.interrupt(drop, &[]);
+            }
+        };
+        run_with(Room::default(), &image, ask, |vm, status| {
+            assert_eq!(status, Status::Finished, "{steps}: {:?}", vm.error());
+            let left = if output(vm) == b"d\n" { 1 } else { 2 };
+            let globals = vm.globals;
+            let v = vm.global(globals, "a").unwrap();
+            assert_eq!(crate::list::len(&vm.heap, v).unwrap(), left, "{steps}");
+        });
+    }
+}
+
+/// ```python
+/// def shrink(x):
+///     a.pop()
+///     return x
+/// a = [3, 1, 2]
+/// print(max(a, key=shrink)); print(a)
+/// b = [2, 1]
+/// print(sorted(b, key=shrink)); print(a)
+/// ```
+/// Then `max` and `sorted` with a key that raises:
+///
+/// ```python
+/// def missing(x):
+///     return {}[x]
+/// max([5], key=missing)
+/// sorted([5, 6], key=missing)
+/// ```
+#[test]
+fn a_key_function_of_max_may_change_the_list_or_raise() {
+    let mut image = Image::new();
+    let [shrink, missing, x, v, w] =
+        ["shrink", "missing", "x", "a", "b"].map(|name| image.name(name));
+    let [print, max, sorted, key, pop] =
+        ["print", "max", "sorted", "key", "pop"].map(|name| image.name(name));
+    let shrinking = a()
+        .with(LOAD_GLOBAL, v)
+        .with(LOAD_METHOD, pop)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP);
+    let keyed = |c: Asm, function: u32, argument: u32| {
+        c.with(LOAD_NAME, argument)
+            .with(LOAD_CONST_STRING, key)
+            .with(LOAD_NAME, function)
+            .with(CALL_FUNCTION, 1 | 1 << 8)
+    };
+    let code = list(define(&[shrink]), &[3, 1, 2]).with(STORE_NAME, v);
+    let code = show(code, print, |c| keyed(c.with(LOAD_NAME, max), shrink, v));
+    let code = show(code, print, |c| c.with(LOAD_NAME, v));
+    let code = list(code, &[3, 1, 2]).with(STORE_NAME, v);
+    let code = list(code, &[2, 1]).with(STORE_NAME, w);
+    let code = show(code, print, |c| keyed(c.with(LOAD_NAME, sorted), shrink, w));
+    let code = show(code, print, |c| c.with(LOAD_NAME, v));
+    let built = image.build(module(
+        0,
+        std::vec![taking(shrink, x, shrinking)],
+        code.end(),
+    ));
+    let expected = "3\n[3]\n[1, 2]\n[3]\n";
+    prints(16 * 1024, &built, expected);
+    collecting(&built, expected);
+    for (function, items) in [(max, &[5][..]), (sorted, &[5, 6][..])] {
+        let code = list(define(&[missing]).with(LOAD_NAME, function), items)
+            .with(LOAD_CONST_STRING, key)
+            .with(LOAD_NAME, missing)
+            .with(CALL_FUNCTION, 1 | 1 << 8)
+            .op(POP_TOP);
+        let raising = a().with(BUILD_MAP, 0).load(0).op(LOAD_SUBSCR).op(POP_TOP);
+        let built = image.build(module(
+            0,
+            std::vec![taking(missing, x, raising)],
+            code.end(),
+        ));
+        fails_built(&built, Error::Key(Value::int(5).unwrap()));
+    }
+}
+
+fn fails_built(image: &[u8], error: Error) {
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        run(room, image, |vm, status| {
+            assert_eq!(status, Status::Failed);
+            assert_eq!(vm.error(), Some(error));
+        });
+    }
 }

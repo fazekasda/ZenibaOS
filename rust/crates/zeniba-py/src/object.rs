@@ -103,7 +103,10 @@ pub struct Stepped {
     pub(crate) catch: Option<CatchFn>,
     /// Before which steps a call of [`Vm::interrupt`](crate::Vm::interrupt)
     /// may start. [`Calls::NEVER`] is right unless the frame can go on for
-    /// practically ever.
+    /// practically ever. The frames that walk containers (`vm::compare`,
+    /// `vm::display`, `vm::order`) take [`Calls::ALWAYS`]: containers that are
+    /// nested in each other with shared parts make a walk exponential in their
+    /// depth, and these frames read every length and item again after each step.
     pub(crate) calls: Calls,
 }
 

@@ -443,3 +443,23 @@ fn a_built_in_module_takes_no_store() {
 fn a_table_is_put_in_the_order_of_its_names() {
     assert!(MEMBERS.windows(2).all(|w| w[0].0.bits() < w[1].0.bits()));
 }
+
+/// ```python
+/// import micropython
+/// print([micropython])
+/// ```
+#[test]
+fn a_container_shows_a_module_as_repr_does() {
+    let mut image = Image::new();
+    let [micropython, print] = ["micropython", "print"].map(|name| image.name(name));
+    let code = import(&mut image, Asm::default(), "micropython", 0, &[]);
+    let code = code
+        .with(STORE_NAME, micropython)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, micropython)
+        .with(BUILD_LIST, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(6, code.end()));
+    shows(&image, "[<module 'micropython'>]\n");
+}

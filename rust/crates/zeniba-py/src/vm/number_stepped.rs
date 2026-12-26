@@ -250,8 +250,10 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
 /// Has a frame write `value` into a `bytearray` in slot 1, of which the step
 /// 5 makes the text.
 fn start_show(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
-    reserve(frame, 2)?;
+    // Made first: a step that finds no room runs again, and `str` decides by the
+    // number of slots.
     let sink = bytearray::empty(frame.context().heap)?;
+    reserve(frame, 2)?;
     frame.set_slot(0, value)?;
     frame.set_slot(1, sink)?;
     Ok(Step::More(4))

@@ -474,6 +474,10 @@ pub(crate) fn operate(
         Operation::Cut => {
             let at = right.as_int().and_then(|at| usize::try_from(at).ok());
             let at = at.ok_or(Fault::Corrupt)?;
+            // The program can change a list, so no position is taken on trust.
+            if at >= crate::list::len(cx.heap, left)? {
+                return Err(cx.raise(Error::NotInSequence));
+            }
             let none = seq::New::Items(Value::EMPTY_TUPLE);
             seq::splice(cx, left, at, at + 1, none, Value::NONE)?
         }
