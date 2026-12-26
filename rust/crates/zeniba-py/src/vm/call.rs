@@ -10,7 +10,7 @@
 // Copyright (c) 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
-use super::number_stepped::PRINT_SLOTS;
+use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
 use crate::builtins::PRINT_FUNCTION;
@@ -22,8 +22,10 @@ use crate::object;
 use crate::object::Builtin;
 use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
-use crate::string::str_bytes;
-use crate::{Class, Context, Error, Fault, Later, Value, dict, exception, list, names};
+use crate::string::{buffer, str_bytes};
+use crate::text::TEXT_STEP;
+use crate::text_builtins;
+use crate::{Class, Context, Error, Fault, Later, Reply, Value, dict, exception, list, names};
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
 const STAR_BITS: usize = 30;
@@ -217,6 +219,36 @@ impl Vm<'_> {
                 }
                 self.call_builtin(builtin, &callee, site)?
             }
+            Target::Text(function) => {
+                let start = self.frame()?.end();
+                let args = self.gather(&callee, site, start)?;
+                let named;
+                let slice = if args.keywords == 1 && text_builtins::takes_keepends(function) {
+                    named = self.keepends_arguments(args, function.owner)?;
+                    &named[..]
+                } else {
+                    let checks = (function.owner, function.min, function.max);
+                    self.check_builtin_args(args, checks)?;
+                    self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?
+                };
+                let mut context = Context {
+                    heap: &mut self.heap,
+                    names: &mut self.names,
+                    host: &mut *self.host,
+                    fuel: &mut self.fuel,
+                    error: &mut self.error,
+                };
+                let reply = (function.function)(&mut context, slice)?;
+                self.clear(args)?;
+                match reply {
+                    Reply::Value(value) => {
+                        self.drop_operands(site.operands())?;
+                        self.load(value)?
+                    }
+                    Reply::Text(job) => return self.start_text(&job, site.operands(), after),
+                    _ => return Err(Fault::Corrupt),
+                }
+            }
             Target::Function(function) => {
                 match self.call_python(function, &callee, site, after)? {
                     Flow::Switched => return Ok(Flow::Switched),
@@ -247,10 +279,6 @@ impl Vm<'_> {
     ) -> Result<Flow, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
-        if args.keywords != 0 && core::ptr::eq(builtin, &PRINT_FUNCTION) {
-            let error = self.print_keywords(args)?;
-            return Err(self.context().raise(error));
-        }
         let named;
         let slice = if core::ptr::eq(builtin, &number_builtins::TO_BYTES) {
             named = self.bytes_arguments(args)?;
@@ -309,6 +337,20 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// `splitlines(keepends=...)`, the one method that takes a keyword.
+    fn keepends_arguments(&mut self, args: Args, owner: Value) -> Result<[Value; 2], Fault> {
+        if args.positional == 0 {
+            return Err(self.context().raise(Error::ArgumentsMissing(1)));
+        }
+        let first = self.at(args.start)?;
+        ops::check_receiver(&mut self.context(), owner, Some(first))?;
+        let key = self.at(args.start + args.positional)?;
+        if args.positional != 1 || key != names::KEEPENDS {
+            return Err(self.context().raise(Error::ExtraKeywords));
+        }
+        Ok([first, self.at(args.start + args.positional + 1)?])
+    }
+
     /// `int.to_bytes(self, length, byteorder, *, signed)`, with `NULL` for
     /// what is not given.
     fn bytes_arguments(&mut self, args: Args) -> Result<[Value; 4], Fault> {
@@ -338,8 +380,9 @@ impl Vm<'_> {
         Ok(named)
     }
 
-    /// Starts the frame that prints, if an argument is an integer that `print`
-    /// cannot write at once. `None` if it can.
+    /// Starts the frame that prints, if there is a keyword, an integer that
+    /// `print` cannot write at once or more text than one step writes. `None`
+    /// if there is none of these.
     fn call_long_print(
         &mut self,
         callee: &Callee,
@@ -348,21 +391,31 @@ impl Vm<'_> {
     ) -> Result<Option<Flow>, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
-        let mut long = false;
+        let mut long = args.keywords != 0;
+        let mut text: usize = 0;
         for n in 0..args.positional {
-            long |= int::is_long(&self.heap, self.at(args.start + n)?)?;
+            let value = self.at(args.start + n)?;
+            long |= int::is_long(&self.heap, value)?;
+            text = text.saturating_add(buffer(&self.heap, value)?.map_or(0, <[u8]>::len));
         }
-        if !long || args.keywords != 0 {
+        if !long && text <= TEXT_STEP {
             self.clear(args)?;
             return Ok(None);
         }
-        let tuple = self.heap.alloc_filling(Kind::Tuple, args.positional)?;
-        let items = self.stack.get(start..args.end());
-        self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+        let (sep, end) = self.print_keywords(args)?;
+        let tuple = match args.positional {
+            0 => Value::EMPTY_TUPLE,
+            count => {
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                let items = self.stack.get(start..start + count);
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
         self.clear(args)?;
         let mut slots = [Value::NULL; PRINT_SLOTS as usize];
-        if let Some(first) = slots.first_mut() {
-            *first = tuple;
+        for (slot, value) in [(0, tuple), (PRINT_SEP, sep), (PRINT_END, end)] {
+            *slots.get_mut(slot).ok_or(Fault::Corrupt)? = value;
         }
         self.push_operation(object::LONG_PRINT, &slots, site.operands(), after)
             .map(Some)
@@ -390,17 +443,32 @@ impl Vm<'_> {
         self.load(made)
     }
 
-    /// What `print` says to keyword arguments: MicroPython takes `sep`, `end`
-    /// and `file`, which RS13 adds, and no others.
-    fn print_keywords(&self, args: Args) -> Result<Error, Fault> {
-        let known = [names::SEP, names::END, names::FILE];
+    /// The `sep` and `end` of `print`, which take a `str` or `bytes`. `file` is
+    /// RS13's, and there are no others.
+    fn print_keywords(&mut self, args: Args) -> Result<(Value, Value), Fault> {
+        let (mut sep, mut end) = (names::SPACE, names::NEWLINE);
+        let mut file = false;
         for n in 0..args.keywords {
             let key = self.at(args.start + args.positional + 2 * n)?;
-            if !known.contains(&key) {
-                return Ok(Error::ExtraKeywords);
+            let value = self.at(args.start + args.positional + 2 * n + 1)?;
+            match key {
+                names::SEP => sep = value,
+                names::END => end = value,
+                names::FILE => file = true,
+                _ => return Err(self.context().raise(Error::ExtraKeywords)),
             }
         }
-        Ok(Error::NotImplemented(Later::Rs13))
+        if file {
+            return Err(self.context().raise(Error::NotImplemented(Later::Rs13)));
+        }
+        for value in [sep, end] {
+            if buffer(&self.heap, value)?.is_none() {
+                let mut cx = self.context();
+                let given = ops::type_name(&cx, value)?;
+                return Err(cx.raise(Error::KeywordNotStr(given)));
+            }
+        }
+        Ok((sep, end))
     }
 
     fn call_python(

@@ -66,6 +66,7 @@ impl Vm<'_> {
                     // A frame finishes it and leaves the result here, as a
                     // call does.
                     Outcome::Long(job) => self.start_long(&job, 2, After::Next(instruction.len)),
+                    Outcome::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
                 }
             }
             (opcode::POP_JUMP_IF_TRUE, Arg::Jump(target)) => self.pop_jump(target, true),
@@ -115,6 +116,7 @@ impl Vm<'_> {
                         self.set_operand(0, value)?;
                         Ok(Flow::Next)
                     }
+                    Reply::Text(job) => self.start_text(&job, 2, After::Next(instruction.len)),
                     _ => Ok(Flow::Stay),
                 }
             }

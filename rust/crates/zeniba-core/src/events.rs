@@ -33,12 +33,12 @@ impl Events {
     }
 
     /// `Busy` while the slot still holds a process that was not closed.
-    pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+    pub(crate) fn start(&mut self, process: ProcessId) -> Result<(), Error> {
         self.processes.start(process, Queue::default())
     }
 
     /// Discards the queue with the events that the process did not take.
-    pub fn close_all(&mut self, process: ProcessId) -> Result<(), Error> {
+    pub(crate) fn close_all(&mut self, process: ProcessId) -> Result<(), Error> {
         self.processes.close(process).map(drop)
     }
 

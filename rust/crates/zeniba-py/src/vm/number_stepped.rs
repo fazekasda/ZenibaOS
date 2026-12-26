@@ -12,6 +12,8 @@
 use core::cmp::Ordering;
 
 use super::native::{Native, Step};
+use super::text_stepped::{push_job, step_job};
+use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
 use crate::format;
 use crate::heap::Kind;
@@ -20,7 +22,8 @@ use crate::number_builtins::word;
 use crate::object::Stepped;
 use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation, types};
-use crate::string::{self, Text, alloc_text};
+use crate::string::{self, Text, alloc_text, buffer};
+use crate::text::{self, Job, Op};
 use crate::{Context, Error, Fault, Later, Value, names};
 
 const fn stepped(
@@ -44,10 +47,18 @@ const fn stepped(
 /// The slots of `int`: the argument, the base and a [`Parse`].
 const INT_SLOTS: u16 = 2 + PARSE_SLOTS as u16;
 /// The slots of a function that writes a number: the argument and a [`ToStr`].
-const TEXT_SLOTS: u16 = 1 + TO_STR_SLOTS as u16;
+const TEXT_SLOTS: u16 = {
+    // A job on a text starts at slot 3 at the latest.
+    let (number, text) = (1 + TO_STR_SLOTS, 3 + text::SLOTS);
+    if number > text {
+        number as u16
+    } else {
+        text as u16
+    }
+};
 
 pub(crate) static INT: Stepped = stepped(names::INT, 0, 2, INT_SLOTS, int_new);
-// With more arguments `str` decodes, which RS12c adds.
+// With more arguments `str` decodes.
 pub(crate) static STR: Stepped = stepped(names::STR, 0, 3, TEXT_SLOTS, str_new);
 pub(crate) static REPR: Stepped = stepped(names::REPR, 1, 1, TEXT_SLOTS, repr);
 pub(crate) static HEX: Stepped = stepped(names::HEX, 1, 1, TEXT_SLOTS, hex);
@@ -206,17 +217,31 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
         return integer_text(frame, value, Style::DECIMAL);
     }
     match string::text(cx.heap, value)? {
-        Some(_) => ops::not_yet(cx, Later::Rs12),
+        Some(_) => push_job(frame, &Job::new(Op::Repr, value, Value::NULL), 1, 2),
         None => ops::not_yet(cx, Later::Rs13),
     }
 }
 
+/// The step of a job of text in the slots from `at` on, which the step `again`
+/// goes on with.
+fn text_step(frame: &mut Native<'_, '_>, at: usize, again: u8) -> Result<Step, Fault> {
+    Ok(match step_job(frame, at)? {
+        Some(value) => Step::Done(value),
+        None => Step::More(again),
+    })
+}
+
+/// Slots: the value and a job from slot 1, or the three arguments of a decode
+/// and a job from slot 3.
 fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    if frame.step()? != 0 {
-        return text_job(frame);
+    match frame.step()? {
+        0 => {}
+        2 => return text_step(frame, 1, 2),
+        3 => return text_step(frame, 3, 3),
+        _ => return text_job(frame),
     }
     match frame.len()? {
-        0 => new_str(&mut frame.context(), b""),
+        0 => Ok(Step::Done(names::EMPTY)),
         1 => {
             let value = frame.slot(0)?;
             match string::text(frame.context().heap, value)? {
@@ -224,16 +249,27 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 _ => written(frame, value),
             }
         }
-        _ => ops::not_yet(&mut frame.context(), Later::Rs12),
+        given => {
+            let (source, name) = (frame.slot(0)?, frame.slot(1)?);
+            let errors = match given {
+                2 => Value::NULL,
+                _ => frame.slot(2)?,
+            };
+            let job = text::decode(&mut frame.context(), source, name, errors)?;
+            push_job(frame, &job, 3, 3)
+        }
     }
 }
 
 fn repr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    if frame.step()? != 0 {
-        return text_job(frame);
+    match frame.step()? {
+        0 => {
+            let value = frame.slot(0)?;
+            written(frame, value)
+        }
+        2 => text_step(frame, 1, 2),
+        _ => text_job(frame),
     }
-    let value = frame.slot(0)?;
-    written(frame, value)
 }
 
 /// `hex`, `oct` and `bin`: the integer with its prefix.
@@ -407,13 +443,20 @@ fn round_begin(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 /// The bytes that one step of [`PRINT`] writes.
 const PIECE: usize = 256;
 /// The slots of [`PRINT`]: the tuple of the arguments, the position, a
-/// [`ToStr`], the text of a large integer and how much of it is written.
-pub(crate) const PRINT_SLOTS: u16 = 4 + TO_STR_SLOTS as u16;
+/// [`ToStr`], the text of a large integer, how much of the piece in hand is
+/// written, `sep`, `end` and the quote of `bytes`.
+pub(crate) const PRINT_SLOTS: u16 = 7 + TO_STR_SLOTS as u16;
 const JOB: usize = 2;
 const TEXT: usize = JOB + TO_STR_SLOTS;
 const WRITTEN: usize = TEXT + 1;
+pub(crate) const PRINT_SEP: usize = WRITTEN + 1;
+pub(crate) const PRINT_END: usize = PRINT_SEP + 1;
+const QUOTE: usize = PRINT_END + 1;
 
-/// `print` when an argument is an integer that it cannot write at once.
+/// `print` with keywords, or when what it writes does not fit one step.
+///
+/// Position `k` is what is written next: argument `k / 2` for an even `k`, and
+/// `sep` behind it for an odd one, `end` behind the last.
 pub(crate) static PRINT: Stepped = stepped(names::PRINT, 0, 0, PRINT_SLOTS, print);
 
 fn small(n: usize) -> Result<Value, Fault> {
@@ -426,8 +469,9 @@ fn small(n: usize) -> Result<Value, Fault> {
 fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let step = frame.step()?;
     if step == 0 {
-        frame.set_slot(1, small(0)?)?;
-        frame.set_slot(WRITTEN, small(0)?)?;
+        for slot in [1, WRITTEN, QUOTE] {
+            frame.set_slot(slot, small(0)?)?;
+        }
         return Ok(Step::More(1));
     }
     if step == 2 {
@@ -440,21 +484,29 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         });
     }
     let args = frame.slot(0)?;
-    let at = frame
-        .slot(1)?
-        .as_int()
-        .and_then(|n| usize::try_from(n).ok());
-    let at = at.ok_or(Fault::Corrupt)?;
+    let at = read(frame.slot(1)?)?;
     if step == 3 {
-        return write_text(frame, at);
+        let text = frame.slot(TEXT)?;
+        return write_raw(frame, at, text, 3);
     }
-    let cx = &mut frame.context();
-    let items = cx.heap.values(args)?;
-    if at >= items.len() {
-        cx.host.write(b"\n");
+    let count = match args {
+        Value::EMPTY_TUPLE => 0,
+        _ => frame.context().heap.values(args)?.len(),
+    };
+    if at >= (2 * count).max(1) {
         return Ok(Step::Done(Value::NONE));
     }
-    let value = items.get(at).ok_or(Fault::Corrupt)?;
+    if count == 0 || at % 2 == 1 {
+        let slot = if at / 2 + 1 < count {
+            PRINT_SEP
+        } else {
+            PRINT_END
+        };
+        let text = frame.slot(slot)?;
+        return write_raw(frame, at, text, 1);
+    }
+    let cx = &mut frame.context();
+    let value = cx.heap.values(args)?.get(at / 2).ok_or(Fault::Corrupt)?;
     if int::is_long(cx.heap, value)? {
         return Ok(match int::to_str(cx.heap, value, Style::DECIMAL)? {
             Begun::Done(text) => {
@@ -469,8 +521,10 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
         });
     }
-    if at != 0 {
-        cx.host.write(b" ");
+    match string::text(cx.heap, value)? {
+        Some(Text::Str(_)) => return write_raw(frame, at, value, 1),
+        Some(Text::Bytes(_)) => return write_quoted(frame, at, value),
+        None => {}
     }
     match ops::type_of(cx, value)?.print {
         Some(slot) => slot(cx, value)?,
@@ -480,26 +534,43 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(Step::More(1))
 }
 
-/// Writes the next piece of the text of argument `at`.
-fn write_text(frame: &mut Native<'_, '_>, at: usize) -> Result<Step, Fault> {
-    let text = frame.slot(TEXT)?;
-    let done = frame.slot(WRITTEN)?.as_int();
-    let done = done
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or(Fault::Corrupt)?;
+fn read(value: Value) -> Result<usize, Fault> {
+    let n = value.as_int().and_then(|n| usize::try_from(n).ok());
+    n.ok_or(Fault::Corrupt)
+}
+
+/// Writes the next piece of the bytes of `text`, which is what stands at
+/// position `at`. The step `again` goes on with it.
+fn write_raw(frame: &mut Native<'_, '_>, at: usize, text: Value, again: u8) -> Result<Step, Fault> {
+    let done = read(frame.slot(WRITTEN)?)?;
     let cx = &mut frame.context();
-    cx.charge(PIECE / 64);
-    if done == 0 && at != 0 {
-        cx.host.write(b" ");
-    }
-    let bytes = string::str_bytes(cx.heap, text)?;
+    cx.charge(PIECE / 4);
+    let bytes = buffer(cx.heap, text)?.ok_or(Fault::Corrupt)?;
     let len = bytes.len();
     let end = len.min(done.saturating_add(PIECE));
     cx.host.write(bytes.get(done..end).ok_or(Fault::Corrupt)?);
     if end < len {
         frame.set_slot(WRITTEN, small(end)?)?;
-        return Ok(Step::More(3));
+        return Ok(Step::More(again));
     }
+    next_piece(frame, at)
+}
+
+/// Writes the next piece of `bytes` as `repr` does.
+fn write_quoted(frame: &mut Native<'_, '_>, at: usize, value: Value) -> Result<Step, Fault> {
+    let mut cursor = Cursor {
+        offset: u32::try_from(read(frame.slot(WRITTEN)?)?).map_err(|_| Fault::Corrupt)?,
+        quote: u8::try_from(read(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?,
+    };
+    if write_part(&mut frame.context(), Part::Quoted(value), &mut cursor)? {
+        return next_piece(frame, at);
+    }
+    frame.set_slot(WRITTEN, small(cursor.offset as usize)?)?;
+    frame.set_slot(QUOTE, small(usize::from(cursor.quote))?)?;
+    Ok(Step::More(1))
+}
+
+fn next_piece(frame: &mut Native<'_, '_>, at: usize) -> Result<Step, Fault> {
     frame.set_slot(WRITTEN, small(0)?)?;
     frame.set_slot(TEXT, Value::NULL)?;
     frame.set_slot(1, small(at + 1)?)?;

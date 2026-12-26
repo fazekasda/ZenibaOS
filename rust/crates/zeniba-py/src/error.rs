@@ -110,6 +110,9 @@ pub enum Error {
     /// `TypeError: can't convert 'int' object to str implicitly`, for the key
     /// of a keyword argument.
     KeywordNotStr(Value),
+    /// `TypeError: can't convert 'str' object to bytes implicitly`, for an
+    /// argument of a method of `bytes`.
+    NotBytes(Value),
     /// `TypeError: extra keyword arguments given`, of `print`.
     ExtraKeywords,
     /// `TypeError: argument has wrong type`, of a method called with the wrong
@@ -177,6 +180,37 @@ pub enum Error {
     },
     /// `TypeError: extra positional arguments given`.
     ExtraPositional,
+    /// `TypeError: string indices must be integers, not float`.
+    StringIndex(Value),
+    /// `IndexError: string index out of range`.
+    StringIndexRange,
+    /// `NotImplementedError: only slices with step=1 (aka None) are supported`,
+    /// of `str` and `bytes`.
+    SliceStep,
+    /// `ValueError: slice step can't be zero`.
+    SliceStepZero,
+    /// `LookupError: unknown encoding: x`.
+    UnknownEncoding(Value),
+    /// `TypeError: string argument without an encoding`, of `bytes`.
+    NoEncoding,
+    /// `TypeError: wrong number of arguments`, of `bytes`.
+    WrongArguments,
+    /// `ValueError: bytes value out of range`.
+    ByteRange,
+    /// `ValueError: char not in range(0x110000)`.
+    CharRange,
+    /// `TypeError: ord() expected a character, but string of length 2 found`.
+    OrdLength(u32),
+    /// `str.split` and its like got an empty separator.
+    EmptySeparator,
+    /// `index` and `rindex` found nothing.
+    SubstringNotFound,
+    /// `bytes.fromhex` met what is no pair of hex digits.
+    NonHexDigit,
+    /// `rsplit(None, n)`, which MicroPython does not have.
+    RsplitNone,
+    /// `join` met a value that is not of the kind of the separator.
+    JoinItem,
 }
 
 /// The words that an exception block keeps of an error.
@@ -232,6 +266,20 @@ impl Error {
     pub(crate) fn class(self) -> Value {
         match self {
             Self::MemoryError => object::MEMORY_ERROR,
+            Self::StringIndexRange => object::INDEX_ERROR,
+            Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
+            Self::UnknownEncoding(_) => object::LOOKUP_ERROR,
+            Self::SliceStepZero
+            | Self::ByteRange
+            | Self::CharRange
+            | Self::EmptySeparator
+            | Self::SubstringNotFound
+            | Self::NonHexDigit => object::VALUE_ERROR,
+            Self::StringIndex(_)
+            | Self::NoEncoding
+            | Self::WrongArguments
+            | Self::OrdLength(_)
+            | Self::JoinItem => object::TYPE_ERROR,
             Self::Recursion
             | Self::NoActiveException
             | Self::GeneratorStopIteration
@@ -288,6 +336,7 @@ impl Error {
             | Self::MissingKeyword(_)
             | Self::MissingKeywordOnly
             | Self::KeywordNotStr(_)
+            | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::WrongArgumentType
             | Self::SendNonNone
@@ -374,6 +423,22 @@ impl Error {
             Self::PowIntegers => none(62),
             Self::UnsupportedDivmod { left, right } => two(63, left, right),
             Self::ExtraPositional => none(64),
+            Self::StringIndex(class) => one(65, class),
+            Self::StringIndexRange => none(66),
+            Self::SliceStep => none(67),
+            Self::SliceStepZero => none(68),
+            Self::UnknownEncoding(name) => one(69, name),
+            Self::NoEncoding => none(70),
+            Self::WrongArguments => none(71),
+            Self::ByteRange => none(72),
+            Self::CharRange => none(73),
+            Self::OrdLength(n) => count(74, n, 0),
+            Self::EmptySeparator => none(75),
+            Self::SubstringNotFound => none(76),
+            Self::NonHexDigit => none(77),
+            Self::RsplitNone => none(78),
+            Self::JoinItem => none(79),
+            Self::NotBytes(class) => one(80, class),
         }
     }
 
@@ -472,6 +537,22 @@ impl Error {
                 right: second,
             },
             64 => Self::ExtraPositional,
+            65 => Self::StringIndex(first),
+            66 => Self::StringIndexRange,
+            67 => Self::SliceStep,
+            68 => Self::SliceStepZero,
+            69 => Self::UnknownEncoding(first),
+            70 => Self::NoEncoding,
+            71 => Self::WrongArguments,
+            72 => Self::ByteRange,
+            73 => Self::CharRange,
+            74 => Self::OrdLength(a),
+            75 => Self::EmptySeparator,
+            76 => Self::SubstringNotFound,
+            77 => Self::NonHexDigit,
+            78 => Self::RsplitNone,
+            79 => Self::JoinItem,
+            80 => Self::NotBytes(first),
             _ => return None,
         })
     }

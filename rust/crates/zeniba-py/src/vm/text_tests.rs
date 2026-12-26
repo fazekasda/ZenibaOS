@@ -1,0 +1,764 @@
+//! `str` and `bytes` in programs.
+
+extern crate std;
+
+use std::boxed::Box;
+use std::string::String;
+use std::vec::Vec;
+
+use super::exception_tests::prints;
+use super::generator_tests::module;
+use super::stepped_tests::show;
+use super::testing::{Asm, Image, Room, run, run_with};
+use super::*;
+use crate::BinaryOp;
+use crate::opcode::*;
+
+/// An expression, which pushes one value.
+#[derive(Clone)]
+enum E {
+    S(String),
+    /// `bytes(text, "utf-8")`.
+    B(&'static str),
+    I(i32),
+    List(Vec<E>),
+    Op(BinaryOp, Box<E>, Box<E>),
+    Item(Box<E>, Box<E>),
+    Slice(Option<i32>, Option<i32>, Option<i32>),
+    Call(&'static str, Vec<E>),
+    Name(&'static str),
+    Nil,
+    Tuple(Vec<E>),
+    Method(Box<E>, &'static str, Vec<E>),
+}
+
+use E::I;
+
+fn s(text: &str) -> E {
+    E::S(text.into())
+}
+
+fn b(text: &'static str) -> E {
+    E::B(text)
+}
+
+fn op(operator: BinaryOp, left: E, right: E) -> E {
+    E::Op(operator, Box::new(left), Box::new(right))
+}
+
+fn at(value: E, index: E) -> E {
+    E::Item(Box::new(value), Box::new(index))
+}
+
+fn slice(value: E, start: Option<i32>, stop: Option<i32>) -> E {
+    at(value, E::Slice(start, stop, Option::None))
+}
+
+fn call(name: &'static str, args: &[E]) -> E {
+    E::Call(name, args.to_vec())
+}
+
+fn method(value: E, name: &'static str, args: &[E]) -> E {
+    E::Method(Box::new(value), name, args.to_vec())
+}
+
+fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
+    match value {
+        E::S(text) => {
+            let name = image.name(text);
+            code.with(LOAD_CONST_STRING, name)
+        }
+        E::B(text) => {
+            let value = call("bytes", &[s(text), s("utf-8")]);
+            push(image, code, &value)
+        }
+        E::I(n) => code.int(*n),
+        E::Nil => code.op(LOAD_CONST_NONE),
+        E::Name(name) => {
+            let name = image.name(name);
+            code.with(LOAD_NAME, name)
+        }
+        E::Tuple(items) => {
+            let code = push_all(image, code, items);
+            code.with(BUILD_TUPLE, items.len() as u32)
+        }
+        E::List(items) => {
+            let code = push_all(image, code, items);
+            code.with(BUILD_LIST, items.len() as u32)
+        }
+        E::Op(operator, left, right) => {
+            let code = push(image, code, left);
+            push(image, code, right).binary(*operator)
+        }
+        E::Item(value, index) => {
+            let code = push(image, code, value);
+            push(image, code, index).op(LOAD_SUBSCR)
+        }
+        E::Slice(start, stop, step) => {
+            let part = |code: Asm, n: &Option<i32>| match n {
+                Some(n) => code.int(*n),
+                Option::None => code.op(LOAD_CONST_NONE),
+            };
+            let code = part(part(code, start), stop);
+            match step {
+                Some(_) => part(code, step).with(BUILD_SLICE, 3),
+                Option::None => code.with(BUILD_SLICE, 2),
+            }
+        }
+        E::Call(name, args) => {
+            let name = image.name(name);
+            let code = push_all(image, code.with(LOAD_NAME, name), args);
+            code.with(CALL_FUNCTION, args.len() as u32)
+        }
+        E::Method(value, name, args) => {
+            let name = image.name(name);
+            let code = push(image, code, value).with(LOAD_METHOD, name);
+            push_all(image, code, args).with(CALL_METHOD, args.len() as u32)
+        }
+    }
+}
+
+fn push_all(image: &mut Image, code: Asm, values: &[E]) -> Asm {
+    values
+        .iter()
+        .fold(code, |code, value| push(image, code, value))
+}
+
+/// Prints each value and expects its line, with all the fuel at once and with
+/// 1 at a time.
+fn check(arena: usize, cases: &[(E, &str)]) {
+    let mut image = Image::new();
+    let print = image.name("print");
+    let mut code = Asm::default();
+    let mut expected = String::new();
+    for (value, line) in cases {
+        code = show(code, print, |code| push(&mut image, code, value));
+        expected.push_str(line);
+        expected.push('\n');
+    }
+    let image = image.build(Image::module(16, code.end()));
+    prints(arena, &image, &expected);
+}
+
+/// Runs the value and expects it to raise.
+fn fails(value: E, expected: fn(Error) -> bool) {
+    let mut image = Image::new();
+    let code = push(&mut image, Asm::default(), &value);
+    let image = image.build(Image::module(16, code.op(POP_TOP).end()));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        let error = vm.error().unwrap();
+        assert!(expected(error), "{error:?}");
+    });
+}
+
+#[test]
+fn texts_are_joined_and_repeated() {
+    use BinaryOp::{Add, Multiply};
+    check(
+        32 * 1024,
+        &[
+            (op(Add, s("a"), s("b")), "ab"),
+            (op(Add, s(""), s("b")), "b"),
+            (op(Add, b("a"), s("b")), "b'ab'"),
+            (op(Add, b("a"), b("")), "b'a'"),
+            (op(Multiply, s("ab"), I(3)), "ababab"),
+            (op(Multiply, I(3), s("ab")), "ababab"),
+            (op(Multiply, s("ab"), I(-1)), ""),
+            (op(Multiply, b("ab"), I(2)), "b'abab'"),
+            (op(Multiply, b("ab"), I(0)), "b''"),
+        ],
+    );
+}
+
+#[test]
+fn texts_are_searched_and_compared() {
+    use BinaryOp::{Equal, In, Less, More, MoreEqual, NotEqual};
+    check(
+        32 * 1024,
+        &[
+            (op(In, s("bc"), s("abcd")), "True"),
+            (op(In, s(""), s("")), "True"),
+            (op(In, s("abcd"), s("bc")), "False"),
+            (op(In, s("aab"), s("aaab")), "True"),
+            (op(In, I(97), b("abc")), "True"),
+            (op(In, I(256), b("a")), "False"),
+            (op(In, b("b"), b("abc")), "True"),
+            (op(In, s("b"), b("abc")), "True"),
+            (op(Less, s("a"), s("b")), "True"),
+            (op(Less, s("ab"), s("a")), "False"),
+            (op(More, s("\u{e9}"), s("z")), "True"),
+            (op(MoreEqual, b("abc"), b("abc")), "True"),
+            (op(Equal, s("a"), b("a")), "False"),
+            (op(NotEqual, s("a"), b("a")), "True"),
+            (op(Equal, b("ab"), b("ab")), "True"),
+        ],
+    );
+}
+
+#[test]
+fn a_str_is_indexed_by_characters_and_bytes_by_bytes() {
+    // Characters of 1, 2, 3 and 4 bytes.
+    let text = || s("a\u{e9}\u{20ac}\u{1f600}");
+    let bytes = || b("abcd");
+    check(
+        32 * 1024,
+        &[
+            (at(text(), I(1)), "\u{e9}"),
+            (at(text(), I(-1)), "\u{1f600}"),
+            (at(text(), I(-4)), "a"),
+            (slice(text(), Some(1), Some(3)), "\u{e9}\u{20ac}"),
+            (slice(text(), Some(-2), Option::None), "\u{20ac}\u{1f600}"),
+            (slice(text(), Option::None, Some(-3)), "a"),
+            (slice(text(), Some(3), Some(1)), ""),
+            (slice(text(), Some(10), Option::None), ""),
+            (slice(text(), Some(-10), Some(2)), "a\u{e9}"),
+            (at(text(), E::Slice(Option::None, Some(1), Some(1))), "a"),
+            (at(bytes(), I(1)), "98"),
+            (at(bytes(), I(-1)), "100"),
+            (slice(bytes(), Some(1), Some(3)), "b'bc'"),
+            (slice(bytes(), Some(-100), Some(100)), "b'abcd'"),
+            (slice(bytes(), Some(3), Some(1)), "b''"),
+        ],
+    );
+}
+
+#[test]
+fn texts_and_bytes_are_made_from_each_other() {
+    let bad = || call("bytes", &[E::List([I(97), I(255), I(98)].to_vec())]);
+    let decoded = |how| call("str", &[bad(), s("utf-8"), s(how)]);
+    check(
+        32 * 1024,
+        &[
+            (call("bytes", &[]), "b''"),
+            (call("bytes", &[I(3)]), "b'\\x00\\x00\\x00'"),
+            (call("bytes", &[s("\u{e9}"), s("utf-8")]), "b'\\xc3\\xa9'"),
+            (call("bytes", &[E::List([I(65), I(66)].to_vec())]), "b'AB'"),
+            (call("str", &[b("ab"), s("utf-8")]), "ab"),
+            (method(b("ab"), "decode", &[]), "ab"),
+            (method(s("\u{e9}"), "encode", &[]), "b'\\xc3\\xa9'"),
+            (method(s("a"), "encode", &[s("ascii")]), "b'a'"),
+            (decoded("ignore"), "ab"),
+            (decoded("replace"), "a\u{fffd}b"),
+            (call("str", &[b("a'")]), "b\"a'\""),
+            (call("repr", &[s("a'\n")]), "\"a'\\n\""),
+            (call("len", &[s("a\u{e9}")]), "2"),
+            (call("len", &[b("a\u{e9}")]), "3"),
+            (call("ord", &[s("\u{20ac}")]), "8364"),
+            (call("ord", &[b("a")]), "97"),
+            (call("chr", &[I(8364)]), "\u{20ac}"),
+            (
+                op(
+                    BinaryOp::Equal,
+                    call("hash", &[s("abc")]),
+                    call("hash", &[op(BinaryOp::Add, s("a"), s("bc"))]),
+                ),
+                "True",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn wrong_texts_and_indexes_raise() {
+    use BinaryOp::{Add, In};
+    fails(op(Add, s("a"), b("b")), |e| {
+        matches!(e, Error::UnsupportedBinary { .. })
+    });
+    fails(op(In, I(1), s("a")), |e| {
+        matches!(e, Error::KeywordNotStr(_))
+    });
+    fails(at(s("a"), I(1)), |e| e == Error::StringIndexRange);
+    fails(at(s("a"), I(-2)), |e| e == Error::StringIndexRange);
+    fails(at(s("a"), s("a")), |e| matches!(e, Error::StringIndex(_)));
+    fails(
+        at(s("a"), E::Slice(Option::None, Option::None, Some(2))),
+        |e| e == Error::SliceStep,
+    );
+    fails(
+        at(b("a"), E::Slice(Option::None, Option::None, Some(0))),
+        |e| e == Error::SliceStepZero,
+    );
+    fails(call("bytes", &[s("a")]), |e| e == Error::NoEncoding);
+    fails(call("bytes", &[I(1), s("utf-8")]), |e| {
+        e == Error::WrongArguments
+    });
+    fails(call("bytes", &[E::List([I(256)].to_vec())]), |e| {
+        e == Error::ByteRange
+    });
+    fails(call("bytes", &[s("a"), s("latin-1")]), |e| {
+        matches!(e, Error::UnknownEncoding(_))
+    });
+    fails(
+        call(
+            "str",
+            &[call("bytes", &[E::List([I(255)].to_vec())]), s("utf-8")],
+        ),
+        |e| e == Error::Raised(crate::object::UNICODE_ERROR),
+    );
+    fails(call("chr", &[I(0x11_0000)]), |e| e == Error::CharRange);
+    fails(call("chr", &[I(0xd800)]), |e| {
+        e == Error::Raised(crate::object::UNICODE_ERROR)
+    });
+    fails(call("ord", &[s("ab")]), |e| e == Error::OrdLength(2));
+    fails(call("ord", &[s("abcdef")]), |e| e == Error::OrdLength(6));
+}
+
+/// Texts of 40 and 48 KB, far above one step. The results that are dropped
+/// fill the arena, so it is collected while the jobs go on.
+#[test]
+fn long_texts_are_worked_on_in_steps() {
+    use BinaryOp::{Add, Equal, In, Less, Multiply};
+    let long = || op(Multiply, s("ab"), I(20_000));
+    let wide = || op(Multiply, s("a\u{e9}\u{20ac}"), I(8_000));
+    let twice = || op(Add, long(), long());
+    check(
+        320 * 1024,
+        &[
+            (call("len", &[twice()]), "80000"),
+            (call("len", &[twice()]), "80000"),
+            (op(Equal, twice(), op(Multiply, long(), I(2))), "True"),
+            (op(Less, long(), op(Add, long(), s("a"))), "True"),
+            (op(In, s("ba\u{e9}"), long()), "False"),
+            (op(In, s("bab"), long()), "True"),
+            (call("len", &[wide()]), "24000"),
+            (at(wide(), I(-1)), "\u{20ac}"),
+            (at(wide(), I(10_000)), "\u{e9}"),
+            (call("len", &[slice(wide(), Some(1), Some(-1))]), "23998"),
+            (
+                call(
+                    "len",
+                    &[method(method(wide(), "encode", &[]), "decode", &[])],
+                ),
+                "24000",
+            ),
+            (call("len", &[call("repr", &[long()])]), "40002"),
+            (
+                op(
+                    Equal,
+                    call("hash", &[twice()]),
+                    call("hash", &[op(Multiply, long(), I(2))]),
+                ),
+                "True",
+            ),
+            (call("len", &[call("bytes", &[I(50_000)])]), "50000"),
+        ],
+    );
+}
+
+/// ```python
+/// try:
+///     value
+/// except Exception as e:
+///     print(e)
+/// ```
+#[test]
+fn the_errors_have_their_texts() {
+    let cases = [
+        (at(s("a"), I(5)), "string index out of range"),
+        (
+            at(s("a"), s("a")),
+            "string indices must be integers, not str",
+        ),
+        (
+            at(s("a"), E::Slice(Option::None, Option::None, Some(2))),
+            "only slices with step=1 (aka None) are supported",
+        ),
+        (call("bytes", &[s("a"), s("x")]), "unknown encoding: x"),
+        (
+            method(b("ab"), "find", &[s("a")]),
+            "can't convert 'str' object to bytes implicitly",
+        ),
+        (
+            method(
+                b("abc"),
+                "find",
+                &[b("a"), op(BinaryOp::TrueDivide, I(1), I(1))],
+            ),
+            "bytes indices must be integers, not float",
+        ),
+        (call("chr", &[I(-1)]), "char not in range(0x110000)"),
+        (
+            call("ord", &[s("ab")]),
+            "ord() expected a character, but string of length 2 found",
+        ),
+    ];
+    for (value, text) in cases {
+        let mut image = Image::new();
+        let [print, class, error] = ["print", "Exception", "e"].map(|name| image.name(name));
+        let code = push(&mut image, Asm::default().forward(SETUP_EXCEPT, 0), &value)
+            .op(POP_TOP)
+            .forward(POP_EXCEPT_JUMP, 2)
+            .label(0)
+            .op(DUP_TOP)
+            .with(LOAD_NAME, class)
+            .binary(BinaryOp::ExceptionMatch)
+            .jump(POP_JUMP_IF_FALSE, 1)
+            .with(STORE_NAME, error)
+            .with(LOAD_NAME, print)
+            .with(LOAD_NAME, error)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+            .forward(POP_EXCEPT_JUMP, 2)
+            .label(1)
+            .op(END_FINALLY)
+            .label(2);
+        let image = image.build(module(1, Vec::new(), code.end()));
+        let mut expected = String::from(text);
+        expected.push('\n');
+        prints(32 * 1024, &image, &expected);
+    }
+}
+
+/// `"|".join(value)`, which shows the items of a list or tuple.
+fn joined(value: E) -> E {
+    method(s("|"), "join", &[value])
+}
+
+fn list(items: &[E]) -> E {
+    E::List(items.to_vec())
+}
+
+fn tuple(items: &[E]) -> E {
+    E::Tuple(items.to_vec())
+}
+
+fn repr(value: E) -> E {
+    call("repr", &[value])
+}
+
+#[test]
+fn a_needle_is_found_and_counted() {
+    let hello = |name, args: &[E]| method(s("hello"), name, args);
+    // Characters of 1 and 3 bytes.
+    let euro = |name, args: &[E]| method(s("a\u{20ac}b\u{20ac}"), name, args);
+    check(
+        32 * 1024,
+        &[
+            (hello("find", &[s("l")]), "2"),
+            (hello("rfind", &[s("l")]), "3"),
+            (hello("index", &[s("lo")]), "3"),
+            (hello("rindex", &[s("h")]), "0"),
+            (hello("find", &[s("z")]), "-1"),
+            (hello("find", &[s("")]), "0"),
+            (hello("rfind", &[s("")]), "5"),
+            (hello("find", &[s(""), I(10)]), "5"),
+            (hello("find", &[s("l"), I(3)]), "3"),
+            (hello("find", &[s("l"), I(0), I(2)]), "-1"),
+            (hello("find", &[s("l"), I(-2), E::Nil]), "3"),
+            (hello("find", &[s("hello!")]), "-1"),
+            (euro("find", &[s("\u{20ac}")]), "1"),
+            (euro("rfind", &[s("\u{20ac}")]), "3"),
+            (euro("find", &[s("b"), I(2)]), "2"),
+            (method(b("hello"), "find", &[I(108)]), "2"),
+            (method(s("aaaa"), "count", &[s("aa")]), "2"),
+            (hello("count", &[s("")]), "6"),
+            (euro("count", &[s("")]), "5"),
+            (hello("count", &[s("l"), I(3)]), "1"),
+            (hello("count", &[s("l"), I(4), I(2)]), "0"),
+            (hello("count", &[s("hello!")]), "0"),
+            (hello("startswith", &[s("he")]), "True"),
+            (hello("endswith", &[s("lo")]), "True"),
+            (hello("startswith", &[tuple(&[s("x"), s("h")])]), "True"),
+            (hello("endswith", &[tuple(&[])]), "False"),
+            (hello("startswith", &[s("l"), I(2)]), "True"),
+            (hello("endswith", &[s("l"), I(0), I(4)]), "True"),
+            (hello("startswith", &[s("hello!")]), "False"),
+            (method(s("abc"), "startswith", &[s(""), I(2), I(1)]), "True"),
+        ],
+    );
+}
+
+#[test]
+fn ends_are_stripped_and_case_is_changed() {
+    let of = |text: &str, name, args: &[E]| repr(method(s(text), name, args));
+    check(
+        32 * 1024,
+        &[
+            (of("  a b \t\n", "strip", &[]), "'a b'"),
+            (of("  a b \t\n", "lstrip", &[]), "'a b \\t\\n'"),
+            (of("xxaxx", "rstrip", &[s("x")]), "'xxa'"),
+            (
+                of("\u{e9}\u{20ac}\u{e9}", "strip", &[s("\u{e9}")]),
+                "'\u{20ac}'",
+            ),
+            (of("aaa", "strip", &[s("a")]), "''"),
+            (of("abc", "strip", &[s("")]), "'abc'"),
+            (of("", "strip", &[]), "''"),
+            (repr(method(b("  a "), "strip", &[])), "b'a'"),
+            (of("Ab\u{c9}", "lower", &[]), "'ab\u{c9}'"),
+            (of("aB\u{e9}", "upper", &[]), "'AB\u{e9}'"),
+            (repr(method(E::Name("str"), "upper", &[s("a")])), "'A'"),
+            (repr(method(b("aB"), "upper", &[])), "b'AB'"),
+            (of("ab", "center", &[I(5)]), "' ab  '"),
+            (of("ab", "center", &[I(1)]), "'ab'"),
+            (of("\u{e9}", "center", &[I(3)]), "' \u{e9} '"),
+            (method(s("  \t"), "isspace", &[]), "True"),
+            (method(s(""), "isspace", &[]), "False"),
+            (method(s("ab"), "isalpha", &[]), "True"),
+            (method(s("a1"), "isalpha", &[]), "False"),
+            (method(s("12"), "isdigit", &[]), "True"),
+            (method(s("A1"), "isupper", &[]), "True"),
+            (method(s("1"), "isupper", &[]), "False"),
+            (method(s("aB"), "islower", &[]), "False"),
+            (method(s("a1"), "islower", &[]), "True"),
+        ],
+    );
+}
+
+#[test]
+fn texts_are_split_and_joined() {
+    let split = |text: &str, args: &[E]| joined(method(s(text), "split", args));
+    let rsplit = |text: &str, args: &[E]| joined(method(s(text), "rsplit", args));
+    let count = |text: &str, args: &[E]| call("len", &[method(s(text), "split", args)]);
+    check(
+        32 * 1024,
+        &[
+            (split("a b  c ", &[]), "a|b|c"),
+            (split("a b  c ", &[E::Nil, I(1)]), "a|b  c "),
+            (split(" a ", &[E::Nil, I(0)]), "a "),
+            (split("a,b,,c", &[s(",")]), "a|b||c"),
+            (split("a,b,,c", &[s(","), I(1)]), "a|b,,c"),
+            (split("abc", &[s(",")]), "abc"),
+            (split(",a,", &[s(",")]), "|a|"),
+            (split("aaa", &[s("aa")]), "|a"),
+            (split("abcdefgh ij", &[]), "abcdefgh|ij"),
+            (count("", &[]), "0"),
+            (count("   ", &[]), "0"),
+            (count("", &[s(",")]), "1"),
+            (rsplit("a,b,,c", &[s(","), I(1)]), "a,b,|c"),
+            (rsplit("a,b,c", &[s(","), I(-1)]), "a|b|c"),
+            (rsplit("a,b,c", &[s(","), I(9)]), "a|b|c"),
+            (rsplit("a,b", &[s(","), I(0)]), "a,b"),
+            (rsplit("aaa", &[s("aa"), I(1)]), "a|"),
+            (rsplit("", &[s(","), I(1)]), ""),
+            (rsplit("a b", &[]), "a|b"),
+            (
+                joined(method(s("a\nb\r\nc\rd"), "splitlines", &[])),
+                "a|b|c|d",
+            ),
+            (
+                repr(joined(method(s("a\nb\r\nc\rd"), "splitlines", &[I(1)]))),
+                "'a\\n|b\\r\\n|c\\r|d'",
+            ),
+            (call("len", &[method(s("\n\n"), "splitlines", &[])]), "2"),
+            (
+                joined(method(s("a=b=c"), "partition", &[s("=")])),
+                "a|=|b=c",
+            ),
+            (
+                joined(method(s("a=b=c"), "rpartition", &[s("=")])),
+                "a=b|=|c",
+            ),
+            (joined(method(s("abc"), "partition", &[s("x")])), "abc||"),
+            (joined(method(s("abc"), "rpartition", &[s("x")])), "||abc"),
+            (joined(list(&[s("a"), s("bb"), s("c")])), "a|bb|c"),
+            (joined(list(&[])), ""),
+            (method(s(", "), "join", &[s("abc")]), "a, b, c"),
+            (method(b("-"), "join", &[list(&[b("a"), b("b")])]), "b'a-b'"),
+        ],
+    );
+}
+
+#[test]
+fn texts_are_replaced_and_written_as_hex() {
+    let replace = |text: &str, args: &[E]| repr(method(s(text), "replace", args));
+    let raw = || call("bytes", &[list(&[I(0), I(255), I(16)])]);
+    check(
+        32 * 1024,
+        &[
+            (replace("aaa", &[s("a"), s("bb")]), "'bbbbbb'"),
+            (replace("aaa", &[s("a"), s("b"), I(2)]), "'bba'"),
+            (replace("aaa", &[s("a"), s("b"), I(0)]), "'aaa'"),
+            (replace("abc", &[s(""), s("-")]), "'-a-b-c-'"),
+            (
+                replace("\u{e9}\u{20ac}", &[s(""), s(".")]),
+                "'.\u{e9}.\u{20ac}.'",
+            ),
+            (replace("abc", &[s(""), s("-"), I(2)]), "'-a-bc'"),
+            (replace("", &[s(""), s("x")]), "'x'"),
+            (replace("abc", &[s("x"), s("y")]), "'abc'"),
+            (replace("abc", &[s("abcd"), s("")]), "'abc'"),
+            (replace("hello", &[s("l"), s("")]), "'heo'"),
+            (method(raw(), "hex", &[]), "00ff10"),
+            (method(raw(), "hex", &[s(":")]), "00:ff:10"),
+            (
+                method(E::Name("bytes"), "fromhex", &[s("00 FF10")]),
+                "b'\\x00\\xff\\x10'",
+            ),
+            (method(b(""), "fromhex", &[s("41")]), "b'A'"),
+            (method(E::Name("bytes"), "fromhex", &[s("")]), "b''"),
+        ],
+    );
+}
+
+#[test]
+fn methods_refuse_wrong_arguments() {
+    fails(method(E::Name("str"), "upper", &[b("a")]), |e| {
+        e == Error::WrongArgumentType
+    });
+    fails(method(s("a"), "find", &[I(1)]), |e| {
+        matches!(e, Error::KeywordNotStr(_))
+    });
+    fails(method(b("a"), "find", &[I(256)]), |e| e == Error::ByteRange);
+    fails(method(s("a"), "index", &[s("z")]), |e| {
+        e == Error::SubstringNotFound
+    });
+    fails(method(s("a"), "split", &[s("")]), |e| {
+        e == Error::EmptySeparator
+    });
+    fails(method(s("a"), "partition", &[s("")]), |e| {
+        e == Error::EmptySeparator
+    });
+    fails(method(s("a"), "rsplit", &[E::Nil, I(1)]), |e| {
+        e == Error::RsplitNone
+    });
+    fails(joined(list(&[I(1)])), |e| e == Error::JoinItem);
+    fails(method(E::Name("bytes"), "fromhex", &[s("0g")]), |e| {
+        e == Error::NonHexDigit
+    });
+}
+
+/// Methods on texts of tens of KB, whose pieces are longer than one step.
+#[test]
+fn long_texts_go_through_the_methods_in_steps() {
+    use BinaryOp::{Add, Multiply};
+    let many = |text, n| op(Multiply, s(text), I(n));
+    let words = || op(Add, op(Add, many("x", 20_000), s(" ")), many("y", 20_000));
+    let spaced = || op(Add, op(Add, many(" ", 20_000), s("a")), many(" ", 20_000));
+    let len = |value| call("len", &[value]);
+    check(
+        400 * 1024,
+        &[
+            (len(at(method(words(), "split", &[]), I(1))), "20000"),
+            (
+                len(at(method(words(), "rsplit", &[s(" "), I(1)]), I(0))),
+                "20000",
+            ),
+            (
+                len(at(method(words(), "partition", &[s(" ")]), I(2))),
+                "20000",
+            ),
+            (method(words(), "find", &[s("y")]), "20001"),
+            (method(words(), "rfind", &[s("x")]), "19999"),
+            (method(words(), "count", &[s("y")]), "20000"),
+            (len(method(words(), "upper", &[])), "40001"),
+            (len(method(spaced(), "strip", &[])), "1"),
+            (len(method(words(), "replace", &[s("x"), s("zz")])), "60001"),
+            (len(method(s("a"), "center", &[I(50_000)])), "50000"),
+            (
+                len(method(
+                    s(","),
+                    "join",
+                    &[method(many("a ", 3_000), "split", &[])],
+                )),
+                "5999",
+            ),
+            (
+                len(method(E::Name("bytes"), "fromhex", &[many("ab", 20_000)])),
+                "20000",
+            ),
+            (
+                len(method(call("bytes", &[I(20_000)]), "hex", &[])),
+                "40000",
+            ),
+            (method(words(), "startswith", &[many("x", 20_000)]), "True"),
+        ],
+    );
+}
+
+/// `"a\nb".splitlines(keepends=True)`.
+#[test]
+fn splitlines_takes_keepends_by_name() {
+    let mut image = Image::new();
+    let [print, len, name, keepends, text] =
+        ["print", "len", "splitlines", "keepends", "a\nb"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, len)
+        .with(LOAD_CONST_STRING, text)
+        .with(LOAD_METHOD, name)
+        .with(LOAD_CONST_STRING, keepends)
+        .op(LOAD_CONST_TRUE)
+        .with(CALL_METHOD, 1 << 8)
+        .small(0)
+        .op(LOAD_SUBSCR)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, "2\n");
+}
+#[test]
+fn an_item_of_bytes_beyond_a_word_overflows() {
+    let large = op(BinaryOp::Lshift, I(1), I(40));
+    fails(call("bytes", &[E::List([large].to_vec())]), |e| {
+        e == Error::IntOverflow
+    });
+}
+
+#[test]
+fn a_bound_far_beyond_a_long_text_is_cut_to_it() {
+    let (low, high) = (I(-1_000_000_000), I(1_000_000_000));
+    for long in [
+        op(BinaryOp::Multiply, s("a"), I(20_000)),
+        op(BinaryOp::Multiply, b("a"), I(20_000)),
+    ] {
+        let needle = slice(long.clone(), Some(0), Some(1));
+        let of = |name, args: [E; 2]| {
+            let [start, end] = args;
+            method(long.clone(), name, &[needle.clone(), start, end])
+        };
+        check(
+            200 * 1024,
+            &[
+                (of("find", [I(0), high.clone()]), "0"),
+                (of("rfind", [low.clone(), high.clone()]), "19999"),
+                (of("find", [high.clone(), high.clone()]), "-1"),
+                (of("count", [low.clone(), high.clone()]), "20000"),
+                (of("count", [low.clone(), low.clone()]), "0"),
+                (of("endswith", [low.clone(), high.clone()]), "True"),
+            ],
+        );
+    }
+}
+
+/// 6000 items with a separator of 200,000 bytes between them are more than
+/// 2^30 bytes, which no arena holds.
+#[test]
+fn a_join_that_no_arena_holds_is_a_memory_error() {
+    let many = op(BinaryOp::Multiply, s("a "), I(6_000));
+    let value = method(
+        op(BinaryOp::Multiply, s("-"), I(200_000)),
+        "join",
+        &[method(many, "split", &[])],
+    );
+    let mut image = Image::new();
+    let code = push(&mut image, Asm::default(), &value);
+    let image = image.build(Image::module(16, code.op(POP_TOP).end()));
+    let room = Room {
+        arena: 600 * 1024,
+        ..Room::default()
+    };
+    run(room, &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        assert_eq!(vm.error(), Some(Error::MemoryError));
+    });
+}
+
+/// A short `split` costs what its five bytes and three items do, not a step
+/// for each item.
+#[test]
+fn a_short_split_uses_little_fuel() {
+    let value = call("len", &[method(s("a,b,c"), "split", &[s(",")])]);
+    let mut image = Image::new();
+    let print = image.name("print");
+    let code = show(Asm::default(), print, |code| push(&mut image, code, &value));
+    let image = image.build(Image::module(16, code.end()));
+    run_with(
+        Room::default(),
+        &image,
+        |vm| assert_eq!(vm.run(50), Status::Finished),
+        |_, status| assert_eq!(status, Status::Finished),
+    );
+}
