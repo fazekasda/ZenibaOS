@@ -14,21 +14,29 @@
 // them. The V1 image links its sources without this file.
 //
 //   * Order: the loader's files lock, then this lock, then the flash service.
-//     Nothing that runs under it takes a files lock or waits for the other core,
-//     except the flash service, which parks a core that waits here: the wait
-//     keeps interrupts enabled.
+//     The badge's own block devices take no files lock under it. They wait for
+//     the other core only in the flash service, which parks a core that waits
+//     here: the wait leaves interrupts as they are. An app's block device in
+//     Python that imports a module takes the files lock in the wrong order, and
+//     both cores can then wait for ever.
 //   * Recursive: FatFs calls disk_ioctl(), and a block device in Python may use
 //     another volume.
 //   * On core 0 the scheduler stays locked during the call, as in
 //     zeniba_files_guard.c. No callback runs in the middle of a call, and a VM
-//     abort (K16) waits for the end of it. Core 1 runs no scheduled work.
+//     abort (K16) waits for the end of it. TinyUSB's task is such a callback, so
+//     the USB console and Ctrl-C wait too. Core 1 runs no scheduled work.
 //   * Only an app's own block device in Python can keep the lock for long. Core 0
 //     waits inside a span of K16 (zeniba_stuck_rp2.h), so HOME held for 10 s and
 //     released reboots the badge from the shell too.
 //   * An exception from a block device in Python leaves through the jump
 //     callback, which releases the lock.
 //
-// One call is atomic, not a sequence of calls. Not for interrupt handlers.
+// One call is atomic, not a sequence of calls. What the cores share above the
+// calls has its own fix in MicroPython (patches/fs-shared-path.patch).
+//
+// Not for interrupt handlers, and not with interrupts disabled:
+// machine.disable_irq() holds the port's atomic mutex, which the core in the
+// call may need before it can end. docs/file-access.md has the cases.
 
 #include "py/mpthread.h"
 #include "py/nlr.h"

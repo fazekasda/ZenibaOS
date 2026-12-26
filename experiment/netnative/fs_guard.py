@@ -11,7 +11,9 @@ The link map says which functions come from ff.c and lfs2.c. Outside these two f
 only __wrap_X may refer to X:
 
   * no branch, call or linker veneer from anywhere else,
-  * no pointer to one of them in the image, as a word or as a movw and movt pair.
+  * no pointer to one of them in the image, as a word or as a movw and movt pair. An
+    instruction can have the bytes of such a word by chance. It is not a pointer, and
+    the result names it.
 
 The disk layer of FatFs (disk_read, disk_write, disk_ioctl) follows the same rule, and
 only known code calls the block device below both, because the argument arrays there
@@ -39,6 +41,7 @@ EXPECTED = ("f_open", "f_read", "f_write", "f_stat", "f_readdir", "f_mount", "di
 LABEL = re.compile(r"^([0-9a-f]{8}) <(.+)>:$")
 BRANCH = re.compile(r"\t(?:b[a-z.]*|cbn?z)\t(?:r\d+, )?([0-9a-f]{8}) <")
 MOVE = re.compile(r"\t(movw|movt)\t(\w+), #(\d+)")
+INSTRUCTION = re.compile(r"^([0-9a-f]{8}):\t([0-9a-f]{4})( [0-9a-f]{4})? *\t(?!\.)")
 SECTION = re.compile(r"^ (\.text\S*)?\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(\S+)$")
 
 
@@ -68,7 +71,9 @@ def library_ranges(text):
 
 
 def loaded_words(blob):
-    """(address, value) of every aligned word that the image loads."""
+    """(address, value, code) of every aligned word that the image loads. code: from a
+    section of code that nothing writes, where the disassembly tells words from
+    instructions."""
     shoff, = struct.unpack_from("<I", blob, 0x20)
     size, count = struct.unpack_from("<HH", blob, 0x2E)
     for i in range(count):
@@ -76,7 +81,7 @@ def loaded_words(blob):
         if kind in (1, 14, 15) and flags & 2:  # PROGBITS and the init arrays, SHF_ALLOC
             skip = -addr % 4
             for at in range(skip, length - 3, 4):
-                yield addr + at, struct.unpack_from("<I", blob, off + at)[0]
+                yield addr + at, struct.unpack_from("<I", blob, off + at)[0], flags & 5 == 4
 
 
 def check(dis, blob, link_map):
@@ -149,15 +154,24 @@ def check(dis, blob, link_map):
                 if target & 1 and target & ~1 in guarded:
                     refer(target & ~1, "points to")
 
+    instructions = set()
+    for line in lines:
+        m = INSTRUCTION.match(line)
+        if m:
+            instructions.update(range(int(m.group(1), 16), int(m.group(1), 16) + (4 if m.group(3) else 2), 2))
+    chance = []
     entries = {a | 1: n for a, n in list(guarded.items()) + list(device.items())}
-    for addr, value in loaded_words(blob):
+    for addr, value, code in loaded_words(blob):
         if value in entries and not in_library(addr):
+            if code and addr in instructions and addr + 2 in instructions:
+                chance.append(f"{addr:08x} is an instruction with the bytes of a pointer to {entries[value]}")
+                continue
             problems.append(f"a word at {addr:08x} points to {entries[value]}, past the lock")
     for name in EXPECTED:
         if name not in wrapped:
             problems.append(f"nothing takes the lock for {name}")
     notes = [f"{len(guarded)} functions of FatFs, littlefs and the disk layer, {len(wrapped)} entered, each through the lock:",
-             " ".join(sorted(wrapped))]
+             " ".join(sorted(wrapped))] + chance
     return sorted(set(problems)), notes
 
 

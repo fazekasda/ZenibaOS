@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The lock around FatFs and littlefs (firmware/runtime/zeniba_fs_guard.c).
+# The lock around FatFs and littlefs (firmware/runtime/zeniba_fs_guard.c), and what two
+# cores share in MicroPython's file system layer above it (patches/fs-shared-path.patch).
 #
 # usage: run.sh <repository root> <pinned MicroPython source tree> <work directory>
 #
@@ -24,6 +25,9 @@ cp -R --no-preserve=mode "$mpy" "$work/mp"
 mkdir -p "$port/variants/$variant"
 cp -R "$here/../unix-variant/." "$port/variants/$variant/"
 patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$work/mp" < "$root/experiment/netnative/patches/k16-vm-abort-gate.patch"
+shared=$root/experiment/netnative/patches/fs-shared-path.patch
+patch -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$work/mp" < "$shared"
+cp -R "$work/mp/extmod" "$work/extmod"
 cp -R "$here/usermod" "$work/mods/fsgtest"
 cp -R "$here/../stuck/usermod/k16test" "$work/mods/k16test"
 chmod -R u+w "$work/mods"
@@ -50,7 +54,8 @@ run "$work/log" 300 "" || rc=$?
 cat "$work/log"
 [ "$rc" -eq 0 ] || { echo "FAIL test run (exit $rc)"; exit 1; }
 
-# <case that must fail>@<what the test does not look at>@<sed expression>
+# <case that must fail>@<what the test does not look at>@<sed expression>[@<file in extmod>]
+# Without a file the defect is in the guard. "unpatched" takes the whole patch out.
 # Without the look at the scheduler in the block device, the callback and the abort have
 # to notice the missing lock on their own.
 nosched="s/^        mp_sched_lock();//;s/^        mp_sched_unlock();//"
@@ -67,20 +72,31 @@ mutants=(
   "held@@/^WRAP(FRESULT, f_stat,/d"
   "held@@/^WRAP(int, lfs2_dir_read,/d"
   "held@@/^WRAP(lfs2_ssize_t, lfs2_file_write,/d"
+  "paths@memory@@unpatched"
+  "cwd@memory paths@@unpatched"
+  "plain_names@memory paths cwd@@unpatched"
+  "cwd_volume@@s/cur->/MP_STATE_VM(vfs_cur)->/g@vfs.c"
+  "mounts@@/ATOMIC_SECTION/d@vfs.c"
+  "memory@@/^    const char \*path = MP_VFS_LFSx(make_path)/d;s/^    int ret = LFSx_API(file_opencfg)/    const char *path = MP_VFS_LFSx(make_path)(self, path_in);\n&/@vfs_lfsx_file.c"
 )
 for m in "${!mutants[@]}"; do
-  IFS=@ read -r expect skip edit <<<"${mutants[m]}"
+  IFS=@ read -r expect skip edit file <<<"${mutants[m]}"
   cp -f "$root/firmware/runtime/$guard" "$work/src/"
   chmod u+w "$work/src/$guard"
-  sed -i "$edit" "$work/src/$guard"
-  if cmp -s "$root/firmware/runtime/$guard" "$work/src/$guard"; then
+  cp "$work/extmod"/vfs*.c "$work/mp/extmod/"
+  case $file in
+    "") sed -i "$edit" "$work/src/$guard" ;;
+    unpatched) patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$work/mp" < "$shared" ;;
+    *) sed -i "$edit" "$work/mp/extmod/$file" ;;
+  esac
+  if cmp -s "$root/firmware/runtime/$guard" "$work/src/$guard" && diff -rq "$work/extmod" "$work/mp/extmod" > "$work/diff"; then
     echo "FAIL mutant $((m + 1)) did not apply"; status=1; continue
   fi
   build
   rc=0
   run "$work/mutant.log" 60 "$skip" || rc=$?
   if [ "$rc" -ne 0 ] && [ "$(grep '^run ' "$work/mutant.log" | tail -n 1)" = "run $expect" ] \
-    && { [ "$rc" -eq 124 ] || grep -q "^FAIL $expect" "$work/mutant.log"; }; then
+    && { [ "$rc" -eq 124 ] || grep -q "^FAIL $expect\|^SUMMARY: \|runtime error: \|Assertion .* failed" "$work/mutant.log"; }; then
     echo "ok   mutant $((m + 1)) caught by: $expect"
   else
     cat "$work/mutant.log"; echo "FAIL mutant $((m + 1)) (exit $rc)"; status=1
