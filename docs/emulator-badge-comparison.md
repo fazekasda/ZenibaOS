@@ -432,7 +432,7 @@ Be where at least one 2.4 GHz network is in reach. The badge has no saved networ
    | `GOOD` | The worker loaded, and the launcher read the drive during the load | Write it down |
    | `INCONCLUSIVE ... did not read the drive in that time` | **Run 1: right, because it has no HOME. Do not repeat it.** Any other run: HOME came too late | Repeat runs 2 to 6 with HOME 1 second earlier, runs 2 and 3 as fast as you can |
    | `FAILED`, also `NOT LOADED` or a crash | X2 has failed | Write it down. Never repeat it to get another result |
-   | `INCONCLUSIVE ... NO END: the port closed` | The log ends before the load did | Repeat the run only if you pressed RESET yourself before 30 seconds while the count was still moving. If the screen said `NOT LOADED`, the count stood still or the badge did not answer, X2 has failed: write it down and do not repeat it |
+   | `INCONCLUSIVE ... NO END: the port closed`, or any line with `The screen decides` | The log does not show how the load ended | Repeat the run if the screen said `LOADED`, to get a whole log, or if you pressed RESET yourself before 30 seconds while the count was still moving. If the screen said `NOT LOADED`, the count stood still or the badge did not answer, X2 has failed: write it down and do not repeat it, whatever the log says |
    | Any other `INCONCLUSIVE` | The log is cut or does not fit the run | Write it down. Repeat the run only if the screen said `LOADED` |
 
    The screen and the log must agree. If the screen said `NOT LOADED`, X2 has failed, whatever the log says.
@@ -468,7 +468,7 @@ The app can show the fault. In the emulator, on the image of 26 December without
 8. Set the boot apps: `FG: loadtest`, `WK: none`. Press RESET.
    - Expect: LOAD TEST counts the seconds, so the new volume kept the setting over a restart. No worker runs now, so `NOT LOADED` after 30 s is right. You need not wait for it.
 9. Run `extra log "$XLOG"` again. Look at the line of the format, with the time of today. Write down two separate things:
-   - **The worker stopped first.** Expect `GOOD ... the worker was stopped first`. `FAILED` is a failure, also when the screen looked right. `INCONCLUSIVE` proves nothing.
+   - **The worker stopped first.** Expect `GOOD ... the worker was stopped first`. `FAILED` is a failure, also when the screen looked right. `INCONCLUSIVE` proves nothing: write it down. You may then do steps 2 to 9 again in this session, before the restore. Ask the question of step 1 again first. Do not repeat a `FAILED`.
    - **The format finished.** The log cannot show this, because the badge prints its line before it begins. It finished if the screen said `Boot apps and preferences erased` in step 6 and Load test started by itself after the RESET in step 8.
 10. End the log with Ctrl-C and go on with [Restore](#5-restore).
 

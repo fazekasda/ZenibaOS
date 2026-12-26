@@ -4,6 +4,7 @@ import io
 import itertools
 import json
 import os
+import random
 import tempfile
 import time
 import unittest
@@ -109,7 +110,7 @@ class LogTest(unittest.TestCase):
 
     def test_a_cut_line_is_no_evidence(self):
         for end in ((), (CLOSE,), (OPEN, SCAN)):
-            self.one(RUN[:5] + ("LOADTEST worker loaded~",) + end, NOTHING, "the log was cut" if end != (CLOSE,) else "")
+            self.one(RUN[:5] + ("LOADTEST worker loaded~",) + end, NOTHING, "the log was cut")
             self.one(RUN[:5] + (LOADED + "~",) + end, NOTHING)
             self.assertEqual(self.verdicts(*FORMAT[:8], ERASE + "~", *end), [])
         self.one(RUN[:5] + ("LOADTEST worker loaded",), NOTHING, "not whole")
@@ -153,6 +154,57 @@ class LogTest(unittest.TestCase):
         self.one(RUN[:5] + (12, CLOSE), NOTHING, "If not, X2 has failed")
         self.one(RUN[:5], NOTHING, "the log was cut")
 
+    def test_a_cut_log_is_never_a_failure(self):
+        """Also after 30 s: the end of the load can be in the part that is lost."""
+        for end in ((("ev", "mark x"),), (("tx", "x"),), ("LOADTEST wor~",), ("LOADTEST wor~", CLOSE), (OPEN, SCAN),
+                    ("ZenibaOS: something else",)):
+            self.one(RUN[:5] + (31,) + end, NOTHING, "The screen decides")
+        self.one(RUN[:5] + ("abc" + FAILED, 31, CLOSE), NOTHING, "not whole")
+
+    def test_what_may_stand_between_the_launcher_and_the_format(self):
+        hook = "ZenibaOS: step hook of zeniba_power_page took 23 ms"
+        self.one(FORMAT[:6] + ("", hook, FRONT_STOPPED, "", STOPPED, 2.1, "", hook, ERASE), GOOD)
+        self.one(FORMAT[:6] + (STOPPED, 60, ERASE), GOOD)
+        self.one(FORMAT[:6] + ("ZenibaOS: step hook of zeniba_power_page raised ValueError()", STOPPED, ERASE), NOTHING,
+                 "something else")
+
+    def test_a_worker_whose_start_is_not_explained(self):
+        self.one((OPEN, SPAWN, FRONT, SCAN, LOADED), NOTHING, "how the worker was started")
+
+    def test_whole_sessions_with_harmless_lines(self):
+        """Logs whose verdicts are known, because they are made from them: none
+        may come out better or worse."""
+        noise = ("", "ZenibaOS: Wi-Fi stays off (absent)", "ZenibaOS: time: zeniba_time handed to foreground 1 (post 0)",
+                 "ZenibaOS: step hook of zeniba_power_page took 23 ms",
+                 "ZenibaOS: procman: Home gen=1 queued=0 free=680256 alloc=7578816")
+        run, form = RUN[1:], FORMAT[1:]
+        kinds = (
+            (run, [GOOD], False), (without(run, SCAN), [NOTHING], False), (run[:4] + (FAILED,), [BAD], False),
+            (run[:4] + (31,), [BAD], True), (run[:4] + (5,), [NOTHING], True), (run[:3] + (31,), [BAD], True),
+            (form, [GOOD], False), (without(form, STOPPED), [BAD], False), (form[:7] + (SCAN, ERASE), [NOTHING], False),
+            ((SCAN, "ZenibaOS: worker Scan test spawned as instance 1"), [], False))
+        for seed in range(int(os.environ.get("SIMEXTRA_LOGS", "300"))):
+            rng, items, wanted = random.Random(seed), [], []
+            for _ in range(rng.randint(1, 8)):
+                lines, verdict, needs_close = rng.choice(kinds)
+                items.append(OPEN)
+                window = False  # between the last launcher and the format
+                for n, x in enumerate(lines):
+                    window = ERASE in lines[n:] and SCAN not in lines[n:lines.index(ERASE)]
+                    while rng.random() < 0.3:
+                        items.append(rng.choice((noise[0], noise[3]) if window else noise))
+                    if rng.random() < 0.2:
+                        items.append(rng.choice((("ev", "mark x"), 0.5)))
+                    if isinstance(x, str) and rng.random() < 0.2:
+                        at = rng.randrange(1, len(x))
+                        items += [x[:at].rstrip() + "~", x[len(x[:at].rstrip()):]]  # one line in two records
+                    else:
+                        items.append(x)
+                if needs_close or rng.random() < 0.7:
+                    items.append(CLOSE)
+                wanted += verdict
+            self.assertEqual(self.verdicts(*items), wanted, (seed, items))
+
     def test_a_format_without_a_stop_before_it(self):
         self.one(FORMAT[:6] + (ERASE, STOPPED, SCAN), BAD, "NOT stopped before it")
         self.one(FORMAT[:6] + (ERASE, SCAN), BAD)
@@ -162,10 +214,11 @@ class LogTest(unittest.TestCase):
         for items, text in (
                 # In Processes, and back over the launcher.
                 (FORMAT[:6] + (STOPPED, SCAN, ERASE), "had ended before"),
-                (FORMAT[:6] + (STOPPED, 9, ERASE), "long before"),
                 # The other format, which failed or was refused.
                 (FORMAT[:6] + (STOPPED, ERASE_APPS, ERASE), "something else"),
                 (FORMAT[:6] + ("ZenibaOS: apps did not stop within 3000 ms (foreground 0, worker 1)", STOPPED, ERASE),
+                 "something else"),
+                (FORMAT[:6] + ("ZenibaOS: slot 1 instance 1 did not stop within 3000 ms", STOPPED, ERASE),
                  "something else"),
                 (FORMAT[:6] + (FAILED, SCAN, STOPPED, ERASE), "had ended before")):
             self.one(items, NOTHING, text)
