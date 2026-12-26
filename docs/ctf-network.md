@@ -17,7 +17,7 @@ Nothing here was measured on a badge.
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
-- **SRAM: 123,732 bytes are not taken by static data,** 62,248 fewer than in the
+- **SRAM: 123,732 bytes are not taken by static data,** 62,240 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -33,16 +33,18 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,672,872 B | 1,739,104 B | -66,232 B |
-| Free in the 2 MiB partition | 424,280 B | 358,048 B | +66,232 B |
-| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +30,368 B | +696 B |
-| Static SRAM | 373,928 B | 311,680 B | +62,248 B |
-| SRAM GC heap range (linker symbols) | 123,732 B | 185,980 B | -62,248 B |
+| Firmware use | 1,672,872 B | 1,741,000 B | -68,128 B |
+| Free in the 2 MiB partition | 424,280 B | 356,152 B | +68,128 B |
+| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +28,472 B | +2,592 B |
+| Static SRAM | 373,928 B | 311,688 B | +62,240 B |
+| SRAM GC heap range (linker symbols) | 123,732 B | 185,972 B | -62,240 B |
 | HTTP server static SRAM | 43,909 B | 0 | +43,909 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc`.
+`42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc`. The image audit
+stops at any other digest (`CTF_UF2_SHA256` in `experiment/netnative/audit.py`), as
+long as the image goes without the fixes below.
 
 This image does not have the native image's fix of 26 December 2026 for [a scan or a
 soft reset while the network service does not
@@ -50,6 +52,9 @@ run](network-native-reference.md#a-scan-while-the-service-does-not-run), so that
 bytes stay the same until 40C3 is over. With the old code a saved app that scans in
 `start()` halts its core at boot in the emulator. On wake from Sleep the same app can
 leave every later scan busy, or halt its core.
+
+It also does not have the [lock around FatFs and littlefs](file-access.md) of the same
+day. HOME while a worker loads can make the load fail here, and can damage memory.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,

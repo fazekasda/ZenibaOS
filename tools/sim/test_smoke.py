@@ -250,12 +250,13 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.pair(log + "True"), [])
         self.assertEqual(self.pair(log + "False"), ["the worker did not get its network object, zeniba_net"])
 
-    def test_home_comes_after_the_worker_has_had_time(self):
+    def test_home_comes_while_the_worker_loads(self):
         screens = dict.fromkeys(("name", "pair-launcher", "pair-launcher-processes", "pair-processes",
                                  "pair-processes-starting", "pair-processes-worker"), PICTURE)
         steps = smoke.build_script("pair-boot", screens, self.dir).steps
         home = steps.index({"button": {"id": "home", "hold": "200ms"}})
-        self.assertEqual(steps[home - 1], {"wait": smoke.WORKER_LOADS})
+        # Right after the picture of the card: a wait here would let the worker finish.
+        self.assertIn("screenshot", steps[home - 1])
         # The line can come before the card, and a wait sees only later text.
         network = [i for i, step in enumerate(steps) if "Wi-Fi" in str(step.get("wait_console"))]
         card = [i for i, step in enumerate(steps) if "screenshot" in step]
