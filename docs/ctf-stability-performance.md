@@ -35,7 +35,7 @@ In the emulator, HOME during the load made the worker fail in some runs. This wa
 - The errors were an `OSError` at line 13 and an exception at line 336 or 46. Once an `AttributeError` came after the worker had reported itself as loaded, so a load can end with wrong contents.
 - Citizen never failed. The public volume was byte for byte the same after every run.
 - B on CTF Controls started the worker again after each kind of failure, one run each.
-- The missing lock fits as the cause, but the fault was not traced to it.
+- The missing lock fits as the cause, but the fault was not traced to it. The steps to see it are in the [emulator README](../tools/sim/README.md#home-while-a-worker-loads).
 - A deletion or a Wi-Fi save during the load was not tested. No badge was tried, and no automatic check covers any of this.
 
 The CTF image stays as it is for the event, so the wearer has to [wait after a RESET](ctf-event-hour.md#after-every-reset). The fix is planned for the native image.
