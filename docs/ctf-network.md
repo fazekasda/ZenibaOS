@@ -33,9 +33,9 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,672,872 B | 1,738,968 B | -66,096 B |
-| Free in the 2 MiB partition | 424,280 B | 358,184 B | +66,096 B |
-| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +30,504 B | +560 B |
+| Firmware use | 1,672,872 B | 1,739,056 B | -66,184 B |
+| Free in the 2 MiB partition | 424,280 B | 358,096 B | +66,184 B |
+| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +30,416 B | +648 B |
 | Static SRAM | 373,928 B | 311,676 B | +62,252 B |
 | SRAM GC heap range (linker symbols) | 123,732 B | 185,984 B | -62,252 B |
 | HTTP server static SRAM | 43,909 B | 0 | +43,909 B |
@@ -43,6 +43,12 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 UF2 SHA-256:
 `42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc`.
+
+This image does not have the native image's fix of 26 December 2026 for [a scan or a
+soft reset before the network service has
+started](network-native-reference.md#a-scan-before-the-service-has-started), so that
+its bytes stay the same until 40C3 is over. An app that scans in `start()` at boot
+stops the badge.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
