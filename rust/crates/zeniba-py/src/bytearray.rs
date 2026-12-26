@@ -182,6 +182,14 @@ pub(crate) fn extending(
     Ok(job)
 }
 
+/// What a splice of `array` gives.
+fn gave(array: Value, gives: usize) -> Value {
+    match gives as u32 {
+        GIVES_TARGET => array,
+        _ => Value::NONE,
+    }
+}
+
 impl Job {
     /// Phase 0 decides where the result is built: behind the old bytes if they
     /// stay and there is room, else in a new block, `v[2]`. Phase 1 copies,
@@ -199,6 +207,16 @@ impl Job {
             let added = source_len(cx.heap, source)?;
             let kept = old.checked_sub(stop.saturating_sub(start));
             let new_len = kept.ok_or(Fault::Corrupt)?.saturating_add(added);
+            // A short replacement of the same length is written in place, in
+            // one step. It may overlap its source, as `memmove` may.
+            if new_len == old && added <= text::TEXT_STEP {
+                if added != 0 {
+                    let target = data(cx.heap, array)?;
+                    text::copy(cx.heap, source, 0, target, start, added)?;
+                }
+                text::spend(budget, added.max(1));
+                return Ok(Some(gave(array, gives)));
+            }
             if new_len > MAX_BYTES {
                 return Err(Fault::NoSpace);
             }
@@ -245,10 +263,7 @@ impl Job {
             set_data(cx.heap, array, block)?;
         }
         set_len(cx.heap, array, new_len)?;
-        Ok(Some(match gives as u32 {
-            GIVES_TARGET => array,
-            _ => Value::NONE,
-        }))
+        Ok(Some(gave(array, gives)))
     }
 }
 
