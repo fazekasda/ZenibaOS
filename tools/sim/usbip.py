@@ -142,7 +142,7 @@ class _Client(_Stream):
         self.late = set()  # seqnums of a gone badge's transfers that get no answer
         self.urbs = {}  # emulator transfer id -> _Urb
         self.seqs = {}  # seqnum -> emulator transfer id
-        self.highest = 0  # seqnum submitted; Linux submits in rising order
+        self.last = None  # seqnum submitted; Linux submits in rising order, modulo 2**32
         self.early = {}  # seqnum not submitted yet -> seqnum of its CMD_UNLINK
         self.bytes = 0
         self.longest = 0.0  # control transfer, seconds
@@ -624,7 +624,7 @@ class UsbIp:
     def _cmd_submit(self, c, seq, ep, direction_in, flags, length, setup, data, iso):
         if seq in c.seqs or seq in c.late:
             raise ProtocolError("seqnum %d twice" % seq)
-        c.highest = max(c.highest, seq)
+        c.last = seq
         unlink = c.early.pop(seq, None)
         if unlink is not None:  # cancelled before it came: nobody gets it
             self._ret_unlink(c, unlink, -errno.ECONNRESET)
@@ -668,7 +668,7 @@ class UsbIp:
             self._remove(c)
 
     def _unlink(self, c, seq, victim):
-        if victim > c.highest:
+        if c.last is None or 0 < (victim - c.last) % (1 << 32) < 1 << 31:
             # vhci_tx_loop() of Linux can send an unlink before the submit that
             # it cancels. The answer waits for the submit: until Linux sends
             # that, it can take the answer for one to a finished transfer, and

@@ -147,7 +147,7 @@ class Client:
 
     def submit_pdu(self, ep, direction_in, length, data=b"", setup=bytes(8), flags=0, packets=0, seq=None):
         if seq is None:
-            self.seq += 1
+            self.seq = (self.seq + 1) % (1 << 32)
             seq = self.seq
         return seq, self.pdu(1, seq, int(direction_in), ep,
                              struct.pack(">IIIII8s", flags, length, 0, packets, 0, setup), data)
@@ -162,7 +162,7 @@ class Client:
         return self.submit(0, bool(request_type & 0x80 and length), length, data, setup)
 
     def unlink(self, victim):
-        self.seq += 1
+        self.seq = (self.seq + 1) % (1 << 32)
         self.sock.sendall(self.pdu(2, self.seq, 0, 0, struct.pack(">I24x", victim)))
         return self.seq
 
@@ -438,7 +438,7 @@ class UsbIpTest(unittest.TestCase):
         unlink = c.unlink(seq)
         self.assertEqual(c.ret(), (4, unlink, 0, 0, b""))
         c.finished()
-        unknown = c.unlink(unlink)  # below the highest, and never a transfer
+        unknown = c.unlink(unlink)  # before the last one, and never a transfer
         self.assertEqual(c.ret(), (4, unknown, 0, 0, b""))
 
     def test_unlink_that_crosses_the_completion(self):
@@ -494,6 +494,27 @@ class UsbIpTest(unittest.TestCase):
         self.assertEqual(c.ret()[:3], (4, unlinks[1], -errno.ECONNRESET))
         again = c.unlink(first)  # answered, so it is over
         self.assertEqual(c.ret()[:3], (4, again, 0))
+
+    def test_unlink_before_its_submit_where_the_seqnums_wrap(self):
+        self.emu.enumerate()
+        # Linux goes on counting for a new client, so the first one can be high.
+        for n, start in enumerate((0xFFFFFFFA, 0x7FFFFFFA, 0x90000000), 1):
+            with self.subTest(start=start):
+                self.ready(n)
+                c = self.client()
+                self.assertEqual(c.import_()[0], 0)
+                c.seq = start
+                unlink = self.early(c, 3, True, 64)
+                self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+                done = c.finished()
+                for _ in range(4):
+                    unlink = self.early(c, 3, True, 64)
+                    self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+                again = c.unlink(done)  # from before the wrap, and over
+                self.assertEqual(c.ret()[:3], (4, again, 0))
+                c.close()
+                self.assertEqual(self.emu.receive()[0], "R")  # and no transfer before it
+                self.emu.enumerate(attach=False)
 
     def test_unlink_before_its_submit_does_not_open_a_transfer(self):
         c = self.imported()
