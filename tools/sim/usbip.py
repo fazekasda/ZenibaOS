@@ -668,7 +668,12 @@ class UsbIp:
             self._remove(c)
 
     def _unlink(self, c, seq, victim):
-        if c.last is None or 0 < (victim - c.last) % (1 << 32) < 1 << 31:
+        if victim in c.late:
+            c.late.remove(victim)
+            self._ret_unlink(c, seq, -errno.ECONNRESET)
+            return
+        transfer = c.seqs.get(victim)
+        if transfer is None and (c.last is None or 0 < (victim - c.last) % (1 << 32) < 1 << 31):
             # vhci_tx_loop() of Linux can send an unlink before the submit that
             # it cancels. The answer waits for the submit: until Linux sends
             # that, it can take the answer for one to a finished transfer, and
@@ -679,11 +684,6 @@ class UsbIp:
                 raise ProtocolError("too many unlinks before their submits")
             c.early[victim] = seq
             return
-        if victim in c.late:
-            c.late.remove(victim)
-            self._ret_unlink(c, seq, -errno.ECONNRESET)
-            return
-        transfer = c.seqs.get(victim)
         urb = c.urbs.get(transfer)
         if urb is None or urb.unlink is not None:
             # Over already, and its RET_SUBMIT is on the way or there.

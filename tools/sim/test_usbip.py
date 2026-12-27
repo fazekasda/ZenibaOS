@@ -516,6 +516,18 @@ class UsbIpTest(unittest.TestCase):
                 self.assertEqual(self.emu.receive()[0], "R")  # and no transfer before it
                 self.emu.enumerate(attach=False)
 
+    def test_unlink_of_a_transfer_that_is_open_for_2_to_the_31_seqnums(self):
+        c = self.imported()
+        c.seq = 0x90000000
+        seq = c.submit(3, True, 64)
+        s = self.emu.submit()
+        c.seq = 0x20000000  # more than 2**31 later
+        c.finished()
+        unlink = c.unlink(seq)
+        self.assertEqual(self.emu.receive(), ("K", self.emu.conn, {"id": s["id"]}))
+        self.emu.complete(s["id"], usbip._UNLINKED)
+        self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+
     def test_unlink_before_its_submit_does_not_open_a_transfer(self):
         c = self.imported()
         for _ in range(usbip.MAX_OPEN):
