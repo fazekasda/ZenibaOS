@@ -115,9 +115,12 @@ class Desktop:
         self.window = None
         read, write = os.pipe()
         with open(os.path.join(work, "xvfb.log"), "wb") as log:
+            # Without -noreset the server resets each time its last client leaves,
+            # as every xwininfo does while there is no window, and a window that
+            # connects during a reset is refused.
             self.server = subprocess.Popen(
                 [a.xvfb, "-displayfd", str(write), "-screen", "0", "1280x1024x24", "-fbdir", work,
-                 "-nolisten", "tcp"], pass_fds=(write,), stdin=subprocess.DEVNULL, stdout=log,
+                 "-nolisten", "tcp", "-noreset"], pass_fds=(write,), stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT)
         os.close(write)
         with os.fdopen(read) as f:
@@ -189,6 +192,7 @@ def emulate(a, work, desktop, screens, say):
         start, found = time.monotonic(), None
         while True:
             check(p.poll() is None, "badgesim ended with code %s while waiting for the screen %s" % (p.returncode, name))
+            check(not printed(b"the window failed"), "the window failed while waiting for the screen %s" % name)
             found = desktop.shown()
             if found is not None and any(smoke.difference(f, found) is None for f in smoke.variants(screens, name)):
                 break
@@ -233,7 +237,6 @@ def emulate(a, work, desktop, screens, say):
         desktop.do("keyup", "c")
         wait_printed(b"recovery gesture (C held)", "no recovery gesture in the console")
         wait_printed(b"reason=run", "the reset was not from the RESET button")
-        check(not printed(b"the window failed"), "the window failed")
         say("C held over R: recovery")
         flash = os.path.join(state, "flash.bin")
         # Something that only the save at the end can put into the flash file.
@@ -242,6 +245,7 @@ def emulate(a, work, desktop, screens, say):
                           % ("0000" if a.fault == "other-marker" else "7391"))
         with open(flash, "rb") as f:
             check(MARKER not in f.read(), "the marker was saved before the window closed")
+        check(not printed(b"the window failed"), "the window failed before it was closed")
         desktop.close_window()
         check(p.wait(120) == 0, "badgesim ended with code %d after the window closed" % p.returncode)
         check(printed(b"state saved in"), "no message that the state was saved")

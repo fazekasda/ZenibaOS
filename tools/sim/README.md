@@ -165,7 +165,8 @@ with `badgesim.py` under Xvfb and presses keys with `xdotool`: it opens the
 clock, goes home, holds C over a reset and compares what the window shows with
 the screens of the smoke check. It then closes the window and finds in the
 flash file what the badge saved last. It takes about half a minute on a desktop
-PC, most of it the first boot. [Planted faults](#planted-faults) show that it
+PC, most of it the first boot. If the window fails while the check waits for a
+screen, the check ends at once. [Planted faults](#planted-faults) show that it
 can fail.
 
 ## The emulator itself
