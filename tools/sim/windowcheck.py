@@ -245,6 +245,7 @@ def emulate(a, work, desktop, screens, say):
                           % ("0000" if a.fault == "other-marker" else "7391"))
         with open(flash, "rb") as f:
             check(MARKER not in f.read(), "the marker was saved before the window closed")
+        check(not printed(b"the window failed"), "the window failed before it was closed")
         desktop.close_window()
         check(p.wait(120) == 0, "badgesim ended with code %d after the window closed" % p.returncode)
         check(printed(b"state saved in"), "no message that the state was saved")
