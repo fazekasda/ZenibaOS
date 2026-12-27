@@ -142,6 +142,8 @@ class _Client(_Stream):
         self.late = set()  # seqnums of a gone badge's transfers that get no answer
         self.urbs = {}  # emulator transfer id -> _Urb
         self.seqs = {}  # seqnum -> emulator transfer id
+        self.highest = 0  # seqnum submitted; Linux submits in rising order
+        self.early = {}  # seqnum not submitted yet -> seqnum of its CMD_UNLINK
         self.bytes = 0
         self.longest = 0.0  # control transfer, seconds
 
@@ -622,6 +624,11 @@ class UsbIp:
     def _cmd_submit(self, c, seq, ep, direction_in, flags, length, setup, data, iso):
         if seq in c.seqs or seq in c.late:
             raise ProtocolError("seqnum %d twice" % seq)
+        c.highest = max(c.highest, seq)
+        unlink = c.early.pop(seq, None)
+        if unlink is not None:  # cancelled before it came: nobody gets it
+            self._ret_unlink(c, unlink, -errno.ECONNRESET)
+            return
         if len(c.urbs) >= MAX_OPEN or c.bytes + (length if length <= MAX_LENGTH else 0) > MAX_BYTES:
             raise ProtocolError("too many open transfers")
         code = 0
@@ -655,20 +662,32 @@ class UsbIp:
         c.seqs[seq] = transfer
         c.bytes += length
 
+    def _ret_unlink(self, c, seq, code):
+        c.out += _RET_UN.pack(_RET_UNLINK, seq, 0, 0, 0, code)
+        if not c.flush():
+            self._remove(c)
+
     def _unlink(self, c, seq, victim):
+        if victim > c.highest:
+            # vhci_tx_loop() of Linux can send an unlink before the submit that
+            # it cancels. The answer waits for the submit: until Linux sends
+            # that, it can take the answer for one to a finished transfer, and
+            # the transfer would never end.
+            if victim in c.early:  # Linux cancels a transfer once
+                raise ProtocolError("a second unlink of seqnum %d before its submit" % victim)
+            if len(c.early) >= MAX_OPEN:
+                raise ProtocolError("too many unlinks before their submits")
+            c.early[victim] = seq
+            return
         if victim in c.late:
             c.late.remove(victim)
-            c.out += _RET_UN.pack(_RET_UNLINK, seq, 0, 0, 0, -errno.ECONNRESET)
-            if not c.flush():
-                self._remove(c)
+            self._ret_unlink(c, seq, -errno.ECONNRESET)
             return
         transfer = c.seqs.get(victim)
         urb = c.urbs.get(transfer)
         if urb is None or urb.unlink is not None:
             # Over already, and its RET_SUBMIT is on the way or there.
-            c.out += _RET_UN.pack(_RET_UNLINK, seq, 0, 0, 0, 0)
-            if not c.flush():
-                self._remove(c)
+            self._ret_unlink(c, seq, 0)
             return
         urb.unlink = seq  # answered when the emulator ends the transfer
         self._to_emulator(struct.pack("<cBI", b"K", self._conn, transfer))

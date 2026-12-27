@@ -166,6 +166,12 @@ class Client:
         self.sock.sendall(self.pdu(2, self.seq, 0, 0, struct.pack(">I24x", victim)))
         return self.seq
 
+    def finished(self):
+        """The seqnum of a transfer that is over: the server refuses it."""
+        seq = self.submit(5, True, 64)
+        assert self.ret()[:3] == (3, seq, -errno.ENOENT)
+        return seq
+
     def ret(self, direction_in=False):
         """The next reply: (command, seq, status, actual, data)."""
         head = recv_exact(self.sock, 48)
@@ -431,7 +437,8 @@ class UsbIpTest(unittest.TestCase):
         self.assertEqual(c.ret(True)[:2], (3, seq))
         unlink = c.unlink(seq)
         self.assertEqual(c.ret(), (4, unlink, 0, 0, b""))
-        unknown = c.unlink(999)
+        c.finished()
+        unknown = c.unlink(unlink)  # below the highest, and never a transfer
         self.assertEqual(c.ret(), (4, unknown, 0, 0, b""))
 
     def test_unlink_that_crosses_the_completion(self):
@@ -443,6 +450,60 @@ class UsbIpTest(unittest.TestCase):
         self.emu.complete(s["id"], 0, b"ab")  # it was over before the cancel
         self.assertEqual(c.ret(True), (3, seq, 0, 2, b"ab"))
         self.assertEqual(c.ret(), (4, unlink, 0, 0, b""))
+
+    # The seqnums of the next tests are those of Linux: the submit takes one,
+    # then the unlink takes the next, and the unlink is sent first.
+
+    def early(self, c, *a, **k):
+        """Sends the unlink of a transfer, then the transfer. Returns the
+        unlink's seqnum. There must be no answer in between."""
+        victim, pdu = c.submit_pdu(*a, **k)
+        unlink = c.unlink(victim)
+        self.assertEqual(select.select([c.sock], [], [], 0.1)[0], [], "an answer before the submit")
+        c.sock.sendall(pdu)
+        return unlink
+
+    def test_unlink_before_its_submit(self):
+        c = self.imported()
+        for a, k in (
+                ((3, True, 64), {}),
+                ((2, False, 4, b"abcd"), {}),
+                ((0, True, 18), {"setup": struct.pack("<BBHHH", 0x80, 6, 0x100, 0, 18)}),
+                ((0, False, 7, b"1234567"), {"setup": struct.pack("<BBHHH", 0x21, 0x20, 0, 0, 7)}),
+                ((5, True, 64), {}),  # these two would be refused
+                ((3, True, 64, bytes(32)), {"packets": 2})):
+            with self.subTest(a=a):
+                unlink = self.early(c, *a, **k)
+                self.assertEqual(c.ret(), (4, unlink, -errno.ECONNRESET, 0, b""))
+                # The next message to the emulator and the next reply are those
+                # of the next transfer.
+                seq = c.submit(3, True, 33)
+                s = self.emu.submit()
+                self.assertEqual((s["ep"], s["length"]), (0x83, 33))
+                self.emu.complete(s["id"], 0, b"next")
+                self.assertEqual(c.ret(True), (3, seq, 0, 4, b"next"))
+
+    def test_unlinks_before_their_submits_with_others_between(self):
+        c = self.imported()
+        first, first_pdu = c.submit_pdu(3, True, 64)
+        second, second_pdu = c.submit_pdu(3, True, 64)
+        unlinks = [c.unlink(first), c.unlink(second)]
+        c.sock.sendall(first_pdu)
+        self.assertEqual(c.ret()[:3], (4, unlinks[0], -errno.ECONNRESET))
+        c.sock.sendall(second_pdu)
+        self.assertEqual(c.ret()[:3], (4, unlinks[1], -errno.ECONNRESET))
+        again = c.unlink(first)  # answered, so it is over
+        self.assertEqual(c.ret()[:3], (4, again, 0))
+
+    def test_unlink_before_its_submit_does_not_open_a_transfer(self):
+        c = self.imported()
+        for _ in range(usbip.MAX_OPEN):
+            c.submit(3, True, 1)
+            self.emu.submit()
+        victim, pdu = c.submit_pdu(3, True, 1)
+        unlink = c.unlink(victim)
+        c.sock.sendall(pdu)
+        self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
 
     # ---- the badge goes away, the client goes away ----
 
@@ -506,6 +567,27 @@ class UsbIpTest(unittest.TestCase):
             self.emu.sock.settimeout(0.2)
             with self.assertRaises(TimeoutError):
                 self.emu.receive()  # none of them reached the emulator
+
+    def test_unlink_before_its_submit_with_a_gone_badge(self):
+        c = self.imported()
+        done = c.finished()
+        victim, pdu = c.submit_pdu(3, True, 64)
+        unlink = c.unlink(victim)
+        other = c.unlink(done)  # its answer shows that the server has both
+        self.assertEqual(c.ret()[:3], (4, other, 0))
+        self.emu.detach()
+        self.wait("end of the badge", lambda: any("the badge is gone" in line for line in self.lines))
+        c.sock.sendall(pdu)
+        self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+        for a in ((3, True, 64), (2, False, 4, b"abcd"), (0, False, 0)):
+            unlink = self.early(c, *a)
+            self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+        again = c.unlink(victim)  # answered, so it is over
+        self.assertEqual(c.ret()[:3], (4, again, 0))
+        self.assertTrue(c.closed())
+        self.emu.sock.settimeout(0.2)
+        with self.assertRaises(TimeoutError):
+            self.emu.receive()  # none of them reached the emulator
 
     def test_a_client_of_a_gone_badge_that_goes_on_is_closed(self):
         with mock.patch.object(usbip, "_QUIET_S", 0.5), mock.patch.object(usbip, "_CLOSING_S", 1):
@@ -596,8 +678,9 @@ class UsbIpTest(unittest.TestCase):
         self.addCleanup(high.stop)
         c = self.imported(rcvbuf=4096)
         self.usb._active.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
+        victim = c.finished()
         n = 100_000
-        data = b"".join(c.pdu(2, seq, 0, 0, struct.pack(">I24x", n + seq)) for seq in range(1, n + 1))
+        data = b"".join(c.pdu(2, seq, 0, 0, struct.pack(">I24x", victim)) for seq in range(1, n + 1))
         sender = threading.Thread(target=c.sock.sendall, args=(data,))
         sender.start()
         time.sleep(1.5)
@@ -612,8 +695,9 @@ class UsbIpTest(unittest.TestCase):
         high.start()
         self.addCleanup(high.stop)
         c = self.imported()
+        victim = c.finished()
         for _ in range(100):
-            seqs = [c.unlink(10**6) for _ in range(200)]
+            seqs = [c.unlink(victim) for _ in range(200)]
             self.assertEqual([c.ret()[1] for _ in seqs], seqs)
 
     def test_finished_transfers_do_not_count(self):
@@ -695,6 +779,22 @@ class UsbIpTest(unittest.TestCase):
                 c.submit(3, True, 1)
                 self.emu.submit()
             c.submit(3, True, 1)
+        self.bad(send)
+
+    def test_too_many_unlinks_before_their_submits(self):
+        def send(c):
+            done = c.finished()
+            for i in range(usbip.MAX_OPEN):
+                c.unlink(1000 + i)
+            other = c.unlink(done)
+            self.assertEqual(c.ret()[:3], (4, other, 0))  # so many are allowed
+            c.unlink(1000 + usbip.MAX_OPEN)
+        self.bad(send)
+
+    def test_second_unlink_before_the_submit(self):
+        def send(c):
+            c.unlink(1000)
+            c.unlink(1000)
         self.bad(send)
 
     def test_bytes_of_open_transfers(self):

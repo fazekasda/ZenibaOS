@@ -970,6 +970,10 @@ has not been tried.
   command ends (Ctrl-C, or the emulator stops) while a client is attached, and
   `usbip detach` is Linux's own. Close the port and unmount the drive before
   those. This is one more reason not to attach the badge to your own desktop.
+- **A cancel that comes first.** `vhci_hcd` can also send the cancel of a
+  transfer before the transfer itself, for example when a program closes the
+  serial port. The server keeps such a cancel until the transfer comes. Then it
+  answers the cancel only, and the badge never sees the transfer.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
   the badge again. The badge does not restart. An attach is refused until `the
   badge is ready` shows again.
