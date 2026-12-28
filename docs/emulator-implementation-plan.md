@@ -372,7 +372,7 @@ The first series stopped after its two runs, because the USB/IP check failed in 
 **E23 result, 28 December 2026.** The [nightly job](../CONTRIBUTING.md#at-night) and the [path rule for USB/IP](../CONTRIBUTING.md#which-groups-a-run-has) are ready. The trial runs below used a temporary branch, because a schedule works only from `main`. The first planned run has not happened yet.
 
 - **At night.** `sim-usbip` runs every night without stored results. The full power cut sweep runs unless its latest run with the same image, script and emulator passed. The memory is a small text in the Actions cache. Only a report of the whole sweep counts as a pass, and a failure, a time limit or a lost runner after a pass makes it run again. The CTF check joins them when the switch in `ci/scope.py` is set, which is planned for 31 December.
-- **The sweep on a runner.** It took 11 min 52 s in one run, and the whole job 15 min 33 s. That is as fast as on the 14-core laptop. It gave the same counts as [before](../tools/sim/README.md#power-cuts).
+- **The sweep on a runner.** It took 11 min 52 s and 19 min 49 s in two runs, and the whole job 15 min 33 s and 24 min 16 s. Runners differ that much. The laptop with 14 cores needs about 11 minutes. The first run gave the same counts as [before](../tools/sim/README.md#power-cuts).
 - **The path rule.** A pull request leaves out `sim-usbip` only if no changed file can reach the check. The contents of all source files in the check's derivation were compared with the files of the repository. That gave 391 files. All files of the image among them run the check. The first version left out networking and settings pages. Two reviews showed that this was too wide: the check also reads the reason for a broken `wifi.json`, stops the network service and opens pages. What is left are an app that the check does not install and ten files of host tests. A test changes all files that are listed as not read and shows that the check's derivation stays the same.
 - **Pushes to `main`** run USB/IP, except for a change to only `rust/`. This finds a mistake in the lists right after the merge.
 - **Storage.** The sweep stores two entries for each of its runs, together about 3 KB. The other nightly jobs store nothing there.
@@ -384,12 +384,17 @@ The first series stopped after its two runs, because the USB/IP check failed in 
 | [3](https://github.com/fazekasda/ZenibaOS/actions/runs/52272987752) | Nothing. The CTF check at night | All passed: USB/IP, the CTF check and the full sweep. No issue and no comment. |
 | [4](https://github.com/fazekasda/ZenibaOS/actions/runs/52275695244) | A failure before the USB/IP check, `drop-op` in the sweep, the CTF job cancelled | #389 was closed, so [#393](https://github.com/fazekasda/ZenibaOS/issues/393) was opened. #390 got a comment with the log. [#394](https://github.com/fazekasda/ZenibaOS/issues/394) reports the cancelled job. The job also found the pass of run 3. |
 | [5](https://github.com/fazekasda/ZenibaOS/actions/runs/52276907804), `check.yml` | A change to one text, handled like a pull request, with the CTF switch set | `sim-usbip` and `sim-ctf` were left out, and `all-checks` passed. |
+| [6](https://github.com/fazekasda/ZenibaOS/actions/runs/52278982236) | Nothing, only the sweep | The full sweep passed, and its pass was noted. |
+| [7](https://github.com/fazekasda/ZenibaOS/actions/runs/52282921435) | A forced sweep with a limit of 2 minutes | It noted that it did not pass, and opened [#396](https://github.com/fazekasda/ZenibaOS/issues/396) with the log. |
+| [8](https://github.com/fazekasda/ZenibaOS/actions/runs/52283995964) | Only the scenario `select`, which ends with `result: ok` | It found the entry of run 7 and not the older pass, so it did not skip. The partial sweep was refused as a pass and added to #396. |
+
+Runs 6 to 8 came after the review and had no USB/IP check.
 
 What it does not show:
 
 - **A planned start.** GitHub can start it late or not at all, and then nobody is told.
 - **The rule on a real pull request** that leaves out USB/IP. Run 5 was a push that took the same path.
-- **A time limit in a job with a log.** Run 1 reached the limit, but its issue has no log. The fixed script was run by hand on the log of that job and gave its end.
+- **A sweep that is skipped with the final form of the memory.** Run 4 skipped with the first form. The test for a pass accepts the real report of run 3.
 
 **E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.8, 21.3 and 20.9 minutes in three runs. The limit was about 30. `images` took 39.4, 39.2 and 48.2 minutes in the same runs, so a pull request waited for that job until E22.
 

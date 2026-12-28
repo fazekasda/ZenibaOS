@@ -624,7 +624,7 @@ A cut in the FAT can leave the volume mounted with files gone or space marked as
 
 A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
 
-A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop and in one run on a GitHub runner with 4 CPUs. It is too slow for a pull request, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
+A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop, and 12 and 20 minutes in two runs on GitHub runners with 4 CPUs. It is too slow for a pull request, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
 
 | Scenario | Cuts in CI | What they give |
 | --- | --- | --- |
