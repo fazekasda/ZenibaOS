@@ -366,7 +366,7 @@ Measured on the maintainer's computer with 4 threads and low priority, 230 crate
 
 Our own code will add to this. If `rust/check quick` takes more than 10 seconds or `rust/check full` more than 2 minutes after a normal change, splitting the slow crate is the next task.
 
-**CI.** A workflow of its own runs `rust/check full` in one job, only when files in `rust/` change. It keeps the downloaded crates and the compiled dependencies between runs, with `Cargo.lock` as key. A new push cancels the older run. It uploads reports and sizes, never an image. The two long jobs of V1 are skipped for changes that touch only `rust/`.
+**CI.** A workflow of its own runs `rust/check full` in one job, only when files in `rust/` change. It keeps the downloaded crates and the compiled dependencies between runs, with `Cargo.lock` as key. A new push cancels the older run. It uploads reports and sizes, never an image. The long jobs of V1 are skipped for changes that touch only `rust/`.
 
 **Agents.** One author works on a task, at most two tasks at a time. Authors use the quick check and leave the full one to CI if they can. Reviewers read the change and the CI result and do not build.
 

@@ -42,15 +42,23 @@ def matrix(workflow):
     return lists[0].split()
 
 
-def with_objects(paths):
-    """The derivations among PATHS with an `objects` output, as every image that
-    passes its compiled objects on to the next one has."""
+def firmware_builds(derivations):
+    """Those of DERIVATIONS that have picotool as an input. The Pico SDK needs it
+    to make a UF2 file, so every image has it, whatever its name and outputs. The
+    Arm compiler would not tell: many host checks compile a file for the badge,
+    and one builds MicroPython for QEMU, without any image."""
     found = set()
-    for path in paths:
+    for path in derivations:
         with open(path, encoding="utf-8", errors="replace") as file:
-            if '("objects","/nix/store/' in file.read():
+            if re.search(r'"/nix/store/[0-9a-z]{32}-picotool-[^"/]*\.drv"', file.read()):
                 found.add(path)
     return found
+
+
+def derivations(path):
+    """Every derivation that building PATH may build."""
+    closure = run("nix-store", "--query", "--requisites", path).split()
+    return {path for path in closure if path.endswith(".drv")}
 
 
 class Rules(unittest.TestCase):
@@ -162,16 +170,13 @@ class Firmware(unittest.TestCase):
         for name in groups("names"):
             if f"ci-{name}" not in packages:
                 raise AssertionError(f"flake.nix has no package ci-{name}")
-            closure = run("nix-store", "--query", "--requisites", packages[f"ci-{name}"]).split()
-            derivations = {path for path in closure if path.endswith(".drv")}
-            cls.needs[name] = (derivations & cls.images) | with_objects(derivations)
+            cls.needs[name] = firmware_builds(derivations(packages[f"ci-{name}"]))
 
     def test_images_are_recognised(self):
         # The control: the same search finds every image where they are built.
         self.assertGreater(len(self.images), 20)
         needs = set().union(*(self.needs[name] for name in self.firmware))
         self.assertLessEqual(self.images, needs)
-        self.assertGreater(len(with_objects(needs)), 10)
         for name in self.firmware:
             self.assertTrue(self.needs[name], f"{name} builds no firmware")
 
@@ -184,14 +189,26 @@ class Firmware(unittest.TestCase):
         for name in self.firmware:
             self.assertEqual(sorted(self.needs[name] & self.images),
                              sorted({self.paths[image] for image in recorded[name]}), name)
-            # Only the port lock's link check has images that are no package.
-            others = with_objects(self.needs[name] - self.images)
-            self.assertEqual(len(others), 2 if name == "v1" else 0, name)
+            # What is left are the audits, which read an image with picotool, and
+            # the two images of the port lock's link check, which are no package.
+            others = [path for path in self.needs[name] - self.images
+                      if not re.search(r"/[0-9a-z]{32}-check-tufty2350[^/]*\.drv$", path)]
+            self.assertEqual(len(others), 2 if name == "v1" else 0, (name, others))
 
     def test_the_names_say_which_groups_build_firmware(self):
         # The last job of the workflow goes by the name.
         for name in self.needs:
             self.assertEqual(name.startswith("host-"), name not in self.firmware, name)
+
+    def test_a_changed_image_is_recognised(self):
+        # Images that are no package. The first has no `objects` output either.
+        for package, change in {
+            "tufty2350-reference": "p: p.uncached.drvPath",
+            "tufty2350-boardtest": 'p: (p.overrideAttrs { ZENIBA_PLANTED = "1"; }).drvPath',
+        }.items():
+            path = run("nix", "eval", "--raw", f".#{package}", "--apply", change)
+            self.assertNotIn(path, self.images)
+            self.assertIn(path, firmware_builds(derivations(path)), package)
 
     def test_no_other_group_builds_an_image(self):
         for name, needs in self.needs.items():

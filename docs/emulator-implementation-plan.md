@@ -333,6 +333,17 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 - **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built.
 - **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
 
+**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.7, 21.3 and 20.9 minutes in three runs. The limit was about 30.
+
+- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It is now called `tufty2350-netnative-abi` and ran in `images`, which built both anyway. Since E22 it runs in `native`.
+- **The split.** `host-tests` is now six jobs. The [contributor guide](../CONTRIBUTING.md#continuous-integration) has the rule and the time of each job. A test fails if a check is in no job or in two, or if a host job would build firmware.
+- **The Display page.** Its fixture took about half of `setup-host-tests`, so it is a check of its own. All mutants still run.
+- **Cost.** The six jobs used 77, 90 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
+
+**How it was measured.** Each run changed a comment in `zeniba_shell.py` in its own way, so none could reuse a rebuilt check of another. A run before them, on the unchanged commit, filled the cache with the checks that such a change leaves alone. No run was repeated.
+
+**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. The one in `sim-tests`, which failed once during this task, is.
+
 **E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
 
 | Entries | Number | Size |
@@ -356,7 +367,7 @@ Without a cache there is no old target directory, so none can make a wrong resul
 
 The 17 entries of merged pull requests were deleted, which left 4.26 GB. After the merge the 11 on `main` go too, which leaves about 0.05 GB.
 
-**Estimate for the week:** below 1 GB. GitHub removes an entry that was not read for 7 days. The logs of `check.yml` since 22 December show the most saves on 23 December: 224 entries from 132 runs. The largest entry in the cache is 0.58 MB, so a week of such days adds at most about 0.9 GB. New jobs count too. At 132 runs a day, 8 GB leaves room for about 8 MB per run in all jobs together. So each job that E22, E23 or E24 adds should save less than 1 MB. Today's `images` job, with the emulator reports, saves 0.14 MB.
+**Estimate for the week:** below 1 GB. GitHub removes an entry that was not read for 7 days. The logs of `check.yml` since 22 December show the most saves on 23 December: 224 entries from 132 runs. The largest entry in the cache is 0.58 MB, so a week of such days adds at most about 0.9 GB. New jobs count too. At 132 runs a day, 8 GB leaves room for about 8 MB per run in all jobs together. So each job that E22, E23 or E24 adds should save less than 1 MB. The `images` job, with the emulator reports, saved 0.14 MB before E22 replaced it.
 
 **How to measure:** once a day for 7 days after the entries on `main` are gone. Every total must be below 8,000 MB, and there must be no `rust-Linux` line. If the query fails, the command prints no total, and that day does not count. A daily sample does not show a peak between two samples:
 

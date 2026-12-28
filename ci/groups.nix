@@ -6,8 +6,9 @@
 # looks at the finished groups again: ci/default.nix refuses to evaluate if a
 # check is in no group or in two.
 #
-# The groups have about equal work. Before you move a check, compare the times
-# of the jobs in CONTRIBUTING.md, "Continuous integration".
+# The host groups are balanced for a change to the shell and for a run that
+# reuses nothing. The measured times are in CONTRIBUTING.md, "Continuous
+# integration". Compare them before you move a check, and correct them after.
 #
 # A new group needs its name in the list of .github/workflows/check.yml, in the
 # packages of flake.nix and in `stored_name` in ci/results.sh. ci/test_groups.py

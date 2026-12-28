@@ -138,7 +138,18 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 | `host-network` | The rest of `netnative-*` |
 | `host-apps` | Everything else: the Model Citizens app, the CTF's store, storage, the runtime and the tools |
 
-[`ci/groups.nix`](ci/groups.nix) has the rules. The longest prefix that a check's name starts with decides, and `host-apps` takes what no other rule names, so a new check needs no change to the workflow. Evaluation fails if a check is in no group or in two. The groups have about equal work. If one becomes much slower than the others, move a prefix there.
+[`ci/groups.nix`](ci/groups.nix) has the rules. The longest prefix that a check's name starts with decides, and `host-apps` takes what no other rule names, so a new check needs no change to the workflow. Evaluation fails if a check is in no group or in two. If one job becomes much slower than the others, move a prefix there.
+
+The host jobs took this long on 28 December 2026, in minutes. A job that reuses all its results takes under one.
+
+| Job | After a change to the shell, three runs | Nothing reused, one run |
+| --- | --- | --- |
+| `host-settings` | 13.4, 21.3, 13.3 | 18.6 |
+| `host-shell` | 15.6, 16.7, 18.4 | 15.5 |
+| `host-ctf` | 14.8, 20.8, 20.9 | 24.2 |
+| `host-apps` | 20.7, 17.4, 18.3 | 20.9 |
+| `host-network` | 12.4, 13.5, 15.4 | 33.9 |
+| `host-transport` | 0.4, 0.7, 0.4 | 22.2 |
 
 **No image passes between jobs**, because none may leave a runner. Each job builds the images that its checks read, and some are built in several jobs. An emulator check that no rule names runs in `sim-native`.
 
