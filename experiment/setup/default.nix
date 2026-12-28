@@ -167,7 +167,7 @@ let
   '';
 
   # Each of `fixtures` has its mutants in <fixture>_mutants.py. Display takes
-  # longer than the other seven together, so it is a check of its own that CI can
+  # about half of the time of all eight, so it is a check of its own that CI can
   # run in another job.
   suite =
     name: fixtures:

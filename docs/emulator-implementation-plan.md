@@ -333,16 +333,16 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 - **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built.
 - **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
 
-**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.7, 21.3 and 20.9 minutes in three runs. The limit was about 30.
+**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.8, 21.3 and 20.9 minutes in three runs. The limit was about 30. `images` took 39.4, 39.2 and 48.2 minutes in the same runs, so a pull request waited for that job until E22.
 
-- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It is now called `tufty2350-netnative-abi` and ran in `images`, which built both anyway. Since E22 it runs in `native`.
+- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It got the name `tufty2350-netnative-abi` and moved to `images`, which built both anyway. Since E22 it runs in `native`.
 - **The split.** `host-tests` is now six jobs. The [contributor guide](../CONTRIBUTING.md#continuous-integration) has the rule and the time of each job. A test fails if a check is in no job or in two, or if a host job would build firmware.
 - **The Display page.** Its fixture took about half of `setup-host-tests`, so it is a check of its own. All mutants still run.
-- **Cost.** The six jobs used 77, 90 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
+- **Cost.** The six jobs used 78, 91 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
 
 **How it was measured.** Each run changed a comment in `zeniba_shell.py` in its own way, so none could reuse a rebuilt check of another. A run before them, on the unchanged commit, filled the cache with the checks that such a change leaves alone. No run was repeated.
 
-**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. The one in `sim-tests`, which failed once during this task, is.
+**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. [Issue #386](https://github.com/fazekasda/ZenibaOS/issues/386) names a likely cause in the test's stand-in for the badge, which is not proven for that run. The test in `sim-tests` that failed once during this task is fixed.
 
 **E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
 

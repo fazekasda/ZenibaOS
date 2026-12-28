@@ -64,7 +64,7 @@ rec {
     "tufty2350-netnative-full" = "full-ctf";
 
     # The settings pages, alone and in the V1 candidate with every extension.
-    # Display takes longer than the other pages together.
+    # Display takes about half of the time of all pages.
     "candidate-" = "host-settings";
     "setup-" = "host-settings";
     "setup-display-" = "host-shell";

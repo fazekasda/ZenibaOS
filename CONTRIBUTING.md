@@ -144,12 +144,12 @@ The host jobs took this long on 28 December 2026, in minutes. A job that reuses 
 
 | Job | After a change to the shell, three runs | Nothing reused, one run |
 | --- | --- | --- |
-| `host-settings` | 13.4, 21.3, 13.3 | 18.6 |
-| `host-shell` | 15.6, 16.7, 18.4 | 15.5 |
+| `host-settings` | 13.5, 21.3, 13.4 | 18.6 |
+| `host-shell` | 15.7, 16.7, 18.4 | 15.5 |
 | `host-ctf` | 14.8, 20.8, 20.9 | 24.2 |
-| `host-apps` | 20.7, 17.4, 18.3 | 20.9 |
-| `host-network` | 12.4, 13.5, 15.4 | 33.9 |
-| `host-transport` | 0.4, 0.7, 0.4 | 22.2 |
+| `host-apps` | 20.8, 17.5, 18.3 | 20.9 |
+| `host-network` | 12.4, 13.6, 15.4 | 33.9 |
+| `host-transport` | 0.5, 0.8, 0.4 | 22.2 |
 
 **No image passes between jobs**, because none may leave a runner. Each job builds the images that its checks read, and some are built in several jobs. An emulator check that no rule names runs in `sim-native`.
 
