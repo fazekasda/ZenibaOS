@@ -970,10 +970,20 @@ has not been tried.
   command ends (Ctrl-C, or the emulator stops) while a client is attached, and
   `usbip detach` is Linux's own. Close the port and unmount the drive before
   those. This is one more reason not to attach the badge to your own desktop.
+- **An attach soon after a detach.** Linux keeps a transfer that was open when
+  the connection ended until something cancels it. If the port is attached again
+  by then, `vhci_hcd` sends the cancel to the new connection, which never had
+  the transfer. The server waited for that transfer and did not answer, so the
+  hub worker hung in state D and Linux did not see the badge. `usbip detach`
+  ended it. This happened when the detach hit the first request of
+  `usb-storage`, about 1 s after an attach. Now the server answers such a cancel
+  after 1 s. Linux itself cancels that request only after 10 s, so such an
+  attach still takes about 11 s until the serial port is there.
 - **A cancel that comes first.** `vhci_hcd` can also send the cancel of a
   transfer before the transfer itself, for example when a program closes the
   serial port. The server keeps such a cancel until the transfer comes. Then it
-  answers the cancel only, and the badge never sees the transfer.
+  answers the cancel only, and the badge never sees the transfer. Before the
+  first transfer of a connection it waits 1 s at most, see the point above.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
   the badge again. The badge does not restart. An attach is refused until `the
   badge is ready` shows again.
@@ -1014,7 +1024,10 @@ mode, eject, and detach and attach again. The first soft reset after the eject
 must not restart the badge ([why](../../docs/evidence/station-rc1-h01-report.md#spent-watchdog-fault)). It needs KVM. Its output is a text report. The check
 ends with a failure after 40 minutes, so that a hung guest cannot hold it. Then
 there is no report, and the log has the steps so far and the stacks of the
-stuck processes.
+stuck processes. If no serial port or drive appears within 120 s of an attach,
+the check fails too, and the log has the guest's blocked tasks with their
+stacks, the ports and the power state of the virtual hub and the last lines of
+the kernel.
 
 ### Disk mode test
 

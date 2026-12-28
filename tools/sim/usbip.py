@@ -22,6 +22,8 @@ Linux client imports the device with `usbip attach`:
     an error would make usb-storage reset the device. Linux ends those when
     the connection closes.
   - When the client leaves, the badge gets a bus reset and is enumerated again.
+    A client that comes back can cancel a transfer of its earlier connection.
+    That cancel is answered too, after a moment (_answer_old).
 
 The server listens on 127.0.0.1 only. It serves one device to one client at a
 time. It follows Documentation/usb/usbip_protocol.rst of Linux 6.18 and
@@ -79,6 +81,7 @@ _PENDING_CLIENTS = 8  # connections that have not imported yet
 _REQUEST_S = 10  # to send a request
 _CLOSING_S = 5  # to take the last bytes
 _QUIET_S = 1.0  # without a transfer, before the client of a gone badge is closed
+_OLD_S = 1.0  # for the transfer of a cancel that came before any transfer
 _RETRIES = 2  # of a failed enumeration, each after a bus reset
 
 
@@ -144,6 +147,7 @@ class _Client(_Stream):
         self.seqs = {}  # seqnum -> emulator transfer id
         self.last = None  # seqnum submitted; Linux submits in rising order, modulo 2**32
         self.early = {}  # seqnum not submitted yet -> seqnum of its CMD_UNLINK
+        self.old = {}  # those of them that can be of an earlier connection -> until when to wait for the transfer
         self.bytes = 0
         self.longest = 0.0  # control transfer, seconds
 
@@ -293,6 +297,7 @@ class UsbIp:
                 wanted = 0 if held else read
                 self._watch(c, wanted | (write if c.out else 0))
             deadlines = [c.deadline for c in self._clients if c.deadline is not None]
+            deadlines += [t for c in self._clients if not c.closing for t in c.old.values()]
             timeout = max(0, min(deadlines) - time.monotonic()) if deadlines else None
             for key, events in self._selector.select(timeout):
                 if key.data == "wake":
@@ -310,6 +315,8 @@ class UsbIp:
                     self._client_events(key.data, events)
             now = time.monotonic()
             for c in list(self._clients):
+                if c.old and not c.closing:
+                    self._answer_old(c, now)
                 if c.deadline is not None and now >= c.deadline:
                     if c.gone_until is not None and not c.closing:
                         self._close_soon(c)  # it is quiet, or it had its time
@@ -625,6 +632,7 @@ class UsbIp:
         if seq in c.seqs or seq in c.late:
             raise ProtocolError("seqnum %d twice" % seq)
         c.last = seq
+        c.old.pop(seq, None)
         unlink = c.early.pop(seq, None)
         if unlink is not None:  # cancelled before it came: nobody gets it
             self._ret_unlink(c, unlink, -errno.ECONNRESET)
@@ -667,6 +675,18 @@ class UsbIp:
         if not c.flush():
             self._remove(c)
 
+    def _answer_old(self, c, now):
+        """Answers the cancels whose transfer belongs to an earlier connection.
+        vhci_hcd keeps a transfer that was open when its connection ended until
+        something cancels it. If the port is attached again by then, the cancel
+        comes here, before any transfer. Without an answer the canceller waits
+        forever, and so does the hub worker if it waits for the canceller:
+        usb-storage's request for the number of units, which ends after 10 s,
+        does that."""
+        for victim in [v for v, until in c.old.items() if now >= until]:
+            del c.old[victim]
+            self._ret_unlink(c, c.early.pop(victim), -errno.ECONNRESET)
+
     def _unlink(self, c, seq, victim):
         if victim in c.late:
             c.late.remove(victim)
@@ -683,6 +703,8 @@ class UsbIp:
             if len(c.early) >= MAX_OPEN:
                 raise ProtocolError("too many unlinks before their submits")
             c.early[victim] = seq
+            if c.last is None:
+                c.old[victim] = time.monotonic() + _OLD_S
             return
         urb = c.urbs.get(transfer)
         if urb is None or urb.unlink is not None:

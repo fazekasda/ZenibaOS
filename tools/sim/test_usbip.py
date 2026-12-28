@@ -538,6 +538,42 @@ class UsbIpTest(unittest.TestCase):
         c.sock.sendall(pdu)
         self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
 
+    # vhci_hcd cancels a transfer of an earlier connection on the new one. The
+    # transfer never comes.
+
+    def test_unlink_of_an_earlier_connection(self):
+        c = self.imported()
+        first = c.control(0xA1, 0xFE, 0, 2, 1)
+        self.emu.submit()
+        second = c.submit(3, True, 64)
+        self.emu.submit()
+        c.close()
+        self.assertEqual(self.emu.receive()[0], "R")
+        self.emu.enumerate(attach=False)
+        self.ready(2)
+        new = self.client()
+        self.assertEqual(new.import_()[0], 0)
+        new.seq = c.seq
+        unlinks = [new.unlink(first), new.unlink(second)]
+        self.assertEqual(select.select([new.sock], [], [], usbip._OLD_S / 2)[0], [], "an answer without a wait")
+        # The status says that the transfer did not finish.
+        for unlink in unlinks:
+            self.assertEqual(new.ret()[:3], (4, unlink, -errno.ECONNRESET))
+        seq = new.submit(3, True, 33)  # the connection goes on
+        s = self.emu.submit()
+        self.assertEqual((s["ep"], s["length"]), (0x83, 33))
+        self.emu.complete(s["id"], 0, b"next")
+        self.assertEqual(new.ret(True), (3, seq, 0, 4, b"next"))
+
+    def test_unlink_after_a_transfer_waits_for_its_submit(self):
+        c = self.imported()
+        c.finished()
+        victim, pdu = c.submit_pdu(3, True, 64)
+        unlink = c.unlink(victim)
+        self.assertEqual(select.select([c.sock], [], [], usbip._OLD_S * 1.5)[0], [], "an answer before the submit")
+        c.sock.sendall(pdu)
+        self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+
     # ---- the badge goes away, the client goes away ----
 
     def test_badge_gone_with_open_transfers(self):
