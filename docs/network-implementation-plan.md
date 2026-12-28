@@ -181,7 +181,9 @@ the last point for its rollback image.
   during any of them.
 - **`zeniba_recovery.menu()` at the console does not stop the apps before it formats
   a volume**, and does not shut out their open files. Only the shell's menus do.
-  Stop both apps first ([details](launcher.md#stopping-before-format-and-disk-mode)).
+  Format in the shell's recovery screen instead. If you need the console menu, press
+  RESET with C held first, so that no saved app starts. Stopping the apps is not
+  enough, because their files stay open ([details](launcher.md#stopping-before-format-and-disk-mode)).
 - **Some file calls still wait with interrupts disabled, and can then hang both
   cores until RESET.** These are closing a file or a listing, mounting,
   unmounting, `tell()` on littlefs, also inside `seek()`, and the loader's files
