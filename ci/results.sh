@@ -124,14 +124,18 @@ expect_from() {
   echo "$want: ${*: -1}"
 }
 
-# same_images: read "NAME IMAGE DIGEST SUMS" lines, store paths, and compare each
+# same_images GROUP: read "NAME IMAGE DIGEST SUMS" lines, store paths, and compare each
 # image with the digests in the two files. A digest is a stored result, so the
 # image that a check used here may be another build than the one it came from.
 # An image that is not here was used by no check of this run.
 same_images() {
-  local name image digest sums line lines file bad=0 reports
+  local name image digest sums line lines file bad=0 reports error
   while read -r name image digest sums; do
-    nix-store --check-validity "$image" 2>/dev/null || { echo "not on this runner: $name"; continue; }
+    if ! error=$(nix-store --check-validity "$image" 2>&1); then
+      [ ! -e "$image" ] || die "$image is there, but Nix cannot say if it is valid: $error"
+      echo "not on this runner: $name"
+      continue
+    fi
     lines=$(cd "$image" && sha256sum -- *.uf2 | sed "s|  |  $name/|") || die "$name has no UF2 file"
     while read -r line; do
       # Its bytes depend on the machine, see docs/reference-build.md.
@@ -146,7 +150,9 @@ same_images() {
       echo "compared with $reports files: ${line#*  }"
     done <<<"$lines"
   done
-  [ "$bad" -eq 0 ] || die "a check used another image than the one in the report"
+  [ "$bad" -eq 0 ] || die "a check used another image than the one in the report.
+If the digest is a stored one, it comes back until its cache entries are gone:
+  gh cache list --key results-$1-    then for each: gh cache delete ID"
 }
 
 # digests DIR GROUP...: print every digest that the reports in DIR hold, once.
@@ -202,7 +208,7 @@ self_test_images() {
   sed "/a.uf2/s/^..../0000/" "$tmp/good" >"$tmp/bad"
   # shellcheck disable=SC2329 # expect_from calls it.
   images_case() {
-    same_images <<<"tufty2350-reference $1 $tmp/$2 $tmp/$3"
+    same_images early-images <<<"tufty2350-reference $1 $tmp/$2 $tmp/$3"
   }
   expect_from images_case ok "$image" good good
   expect_from images_case ok "$image" good missing
@@ -211,6 +217,13 @@ self_test_images() {
   expect_from images_case refused "$image" good bad
   expect_from images_case ok "/nix/store/00000000000000000000000000000000-absent" bad bad
   expect_from images_case refused "$(nix-store --add "$tmp/fake-empty")" good good
+  # On the disk, but not known to Nix.
+  expect_from images_case refused "$tmp/fake-image" good good
+  # `export` makes the comparison. This nix names an image with a wrong digest.
+  printf '#!/bin/sh\necho "tufty2350-reference %s %s %s"\n' "$image" "$tmp/bad" "$tmp/bad" >"$tmp/nix"
+  chmod +x "$tmp/nix"
+  [[ $(PATH=$tmp:$PATH "$0" export early-images "$tmp/results" 2>&1 || true) == *"used another image"* ]] ||
+    die "self-test: export does not compare the images"
 }
 
 # Each case adds one thing to a good result directory.
@@ -365,8 +378,9 @@ case "$command" in
     # shellcheck disable=SC2016 # Nix fills these in.
     images=$(nix eval --raw ".#ci-$group" --apply 'g: toString (builtins.attrValues (builtins.mapAttrs (name: image:
       "${name} ${image} ${g.stored."digests/${name}"} ${g.stored.SHA256SUMS}\n") g.images))')
-    # Before anything is stored, so that a wrong digest cannot come back.
-    if [ -n "$images" ]; then same_images <<<"$images"; fi
+    # Before anything is stored, so that this run saves no wrong digest. One that
+    # was restored comes back until its cache entry is deleted or the image changes.
+    if [ -n "$images" ]; then same_images "$group" <<<"$images"; fi
     allowed=$(stored_paths "$group")
     # After a failed check the group is incomplete. Keep the results that exist.
     paths=()
