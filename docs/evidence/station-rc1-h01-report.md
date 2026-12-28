@@ -11,6 +11,11 @@ machine's names and paths are left out.
 All results are from one badge. They do not establish behavior on other
 badges.
 
+**Note, 28 December 2026:** the proof-of-concept image `cd5d47c3` is replaced by
+a [new RC](../network-implementation-plan.md#rc1--verify-and-freeze-the-image),
+which no badge has run. Its limits are in [one list](../network-implementation-plan.md#known-limits-of-the-rc).
+Nothing below is a result of the new image, and nothing below was changed.
+
 ## Summary
 
 - On image `2a905dc8` every H01 case passed in one session on 21 December.
