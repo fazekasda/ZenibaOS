@@ -253,8 +253,9 @@ class Console:
             raise BadgeError("no raw prompt after the soft reset")
 
     def booted(self, since):
-        """Waits for the next boot of the firmware's shell."""
-        if not self.link.wait_disconnected(15):
+        """Waits for the next boot of the firmware's shell. The restart can be
+        over before this looks: an eject can return after it."""
+        if not self.link.wait_closed(since, 15):
             raise BadgeError("the badge did not reset")
         self.wait_boot(since)
 
@@ -268,14 +269,7 @@ class Console:
 
     def restarted(self, since, timeout=60):
         """True once the serial port has gone away and come back."""
-        deadline = time.monotonic() + timeout
-        while True:
-            events = [r["s"] for r in self.link._records(since) if r["d"] == "ev"]
-            if "close" in events and "open" in events[events.index("close"):]:
-                return True
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.1)
+        return self.link.wait_reopened(since, timeout)
 
     def fault(self):
         """At the prompt, after interrupt(): reads where nothing is."""
@@ -466,9 +460,10 @@ class Pad(Console):
 
     def disk(self):
         self.select(DISK)
+        since = self.link.mark("disk mode")
         at = self.clock()
         self.link.write(b"a")
-        if not self.link.wait_disconnected(20):
+        if not self.link.wait_closed(since, 20):
             raise BadgeError("the badge did not reset into USB disk mode")
         return at
 

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import pty
 import re
 import sys
 import tempfile
@@ -19,6 +20,7 @@ sys.path.insert(0, str(HERE))
 
 import ctfbadge  # noqa: E402
 import logparse  # noqa: E402
+import repl  # noqa: E402
 
 FILES = {"/zeniba/ctf/s-hamburg-1.json": b"12345678[1]", "/system/apps/ctf/settings.json": b"{}",
          "/config.txt": bytes(range(256)) * 5}
@@ -178,7 +180,7 @@ class PadTest(unittest.TestCase):
             pad.wait_state(5, 0)
 
 
-class Records:
+class Records(repl.Badge):
     def __init__(self, events=(), stream=""):
         self.events, self.stream = [{"d": "ev", "s": e} for e in events], stream
 
@@ -192,8 +194,56 @@ class Records:
 class ConsoleTest(unittest.TestCase):
     def test_a_restart_is_the_port_going_and_coming_back(self):
         for events, want in (((), False), (("close",), False), (("open",), False), (("open", "close"), False),
-                             (("close", "open"), True)):
+                             (("close", "open"), True), (("close", "open", "close"), False),
+                             (("close EIO", "open /dev/ttyACM0"), True)):
             self.assertIs(ctfbadge.Console(Records(events)).restarted(0, 0), want, events)
+
+    def test_a_restart_that_is_over_counts(self):
+        """The port goes and comes back before anything looks at it."""
+        with tempfile.TemporaryDirectory() as folder:
+            port, ends = Path(folder) / "port", []
+
+            def plug():
+                ends[:] = pty.openpty()
+                port.symlink_to(os.ttyname(ends[1]))
+
+            def unplug():
+                port.unlink(missing_ok=True)
+                while ends:
+                    os.close(ends.pop())
+
+            plug()
+            link = ctfbadge.Link(str(port))
+            try:
+                console = ctfbadge.Console(link)
+                self.assertTrue(link.wait_connected(20))
+
+                def restart():
+                    since = link.mark("restart")
+                    unplug()
+                    self.assertTrue(link.wait_closed(since, 20))
+                    plug()
+                    self.assertTrue(link.wait_reopened(since, 20))
+                    return since
+
+                since = restart()
+                self.assertTrue(console.restarted(since, 0))
+                with mock.patch.object(link, "expect"):
+                    console.booted(since)
+
+                pad = ctfbadge.Pad(link)
+                with mock.patch.object(pad, "select"), \
+                        mock.patch.object(link, "write", lambda data: restart()):
+                    pad.disk()
+
+                # One from before the mark does not count.
+                since, wait = link.mark("nothing"), link.wait_closed
+                with mock.patch.object(link, "wait_closed", lambda since, timeout: wait(since, 0)):
+                    with self.assertRaisesRegex(ctfbadge.BadgeError, "did not reset"):
+                        console.booted(since)
+            finally:
+                link.close()
+                unplug()
 
     def test_a_returned_prompt_means_no_fault(self):
         line = "machine.mem32[0x30000000]\n"

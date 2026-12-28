@@ -56,6 +56,9 @@ class Link:
     def mark(self, label):
         return 0
 
+    def wait_connected(self, timeout):
+        return "no-serial" not in self.world.broken
+
     def expect(self, pattern, timeout, since):
         if "no-line" in self.world.broken:
             raise repl.ReplTimeout("nothing")
@@ -403,8 +406,9 @@ class EndTest(unittest.TestCase):
         self.assertEqual(verdicts(results)["end.stop"], "skip")
 
     def test_one_broken_end_does_not_hide_the_others(self):
-        got, _ = self.ends("disk-row")
-        self.assertEqual((got["end.disk"], got["end.stall"], got["end.fault"]), ("fail", "pass", "pass"))
+        for broken in ("disk-row", "no-serial"):
+            got, _ = self.ends(broken)
+            self.assertEqual((got["end.disk"], got["end.stall"], got["end.fault"]), ("fail", "pass", "pass"), broken)
 
 
 class ResultsTest(unittest.TestCase):
