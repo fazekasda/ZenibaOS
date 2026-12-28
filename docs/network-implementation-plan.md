@@ -108,9 +108,13 @@ bytes free. No badge has run either image of the RC.
 `.#tufty2350-netnative` at the RC commit gave the same bytes as the first build.
 It took 7 minutes with the older images that it starts from. Both builds ran on
 the same machine, so this does not show that another machine gives the same
-bytes. The build also reuses compiled objects of the V1 candidate. The comparison
-with the [`uncached` variant](reference-build.md#shared-objects-between-images),
-which that document asks for before a release, has not been run for the RC.
+bytes.
+
+**Build without reused objects.** The normal builds reuse compiled objects of an
+older image. On 28 December 2026 both images were also built as the
+[`uncached` variant](reference-build.md#shared-objects-between-images), which that
+document asks for before a release. `diff -r` found no difference for the native
+image or for V1. This was the same machine too.
 
 The release will be the source tag `station-rc1`. It has not been pushed and
 needs its own yes from the maintainer. No UF2 is published, because PicoVector
