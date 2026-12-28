@@ -39,15 +39,23 @@ def matrix(workflow):
     return [name.strip() for names in lists for name in names.split(",") if name.strip()]
 
 
-def with_objects(paths):
-    """The derivations among PATHS with an `objects` output, as every image that
-    passes its compiled objects on to the next one has."""
+def firmware_builds(derivations):
+    """Those of DERIVATIONS that have picotool as an input. The Pico SDK needs it
+    to make a UF2 file, so every image has it, whatever its name and outputs. The
+    Arm compiler would not tell: many host checks compile a file for the badge,
+    and one builds MicroPython for QEMU, without any image."""
     found = set()
-    for path in paths:
+    for path in derivations:
         with open(path, encoding="utf-8", errors="replace") as file:
-            if '("objects","/nix/store/' in file.read():
+            if re.search(r'"/nix/store/[0-9a-z]{32}-picotool-[^"/]*\.drv"', file.read()):
                 found.add(path)
     return found
+
+
+def derivations(path):
+    """Every derivation that building PATH may build."""
+    closure = run("nix-store", "--query", "--requisites", path).split()
+    return {path for path in closure if path.endswith(".drv")}
 
 
 class Rules(unittest.TestCase):
@@ -101,7 +109,9 @@ class Jobs(unittest.TestCase):
         self.assertEqual(sorted(matrix(read(".github", "workflows", "check.yml"))), sorted(self.names))
 
     def test_a_missing_job_is_seen(self):
-        self.assertNotEqual(sorted(matrix("        group: [images, host-shell]\n")), sorted(self.names))
+        sample = "jobs:\n        group: [images, host-shell]\n    env:\n      GROUP: x\n"
+        self.assertEqual(matrix(sample), ["images", "host-shell"])
+        self.assertNotEqual(sorted(matrix(sample)), sorted(self.names))
 
     def test_results_can_be_stored(self):
         pattern = re.search(r"^stored_name='(.*)'$", read("ci", "results.sh"), re.M)[1]
@@ -133,15 +143,22 @@ class Firmware(unittest.TestCase):
         for name in groups("names"):
             if f"ci-{name}" not in packages:
                 raise AssertionError(f"flake.nix has no package ci-{name}")
-            closure = run("nix-store", "--query", "--requisites", packages[f"ci-{name}"]).split()
-            derivations = {path for path in closure if path.endswith(".drv")}
-            cls.needs[name] = (derivations & cls.images) | with_objects(derivations)
+            cls.needs[name] = firmware_builds(derivations(packages[f"ci-{name}"]))
 
     def test_images_are_recognised(self):
         # The control: the same search finds every image where they are built.
         self.assertGreater(len(self.images), 20)
         self.assertLessEqual(self.images, self.needs["images"])
-        self.assertGreater(len(with_objects(self.needs["images"])), 10)
+
+    def test_a_changed_image_is_recognised(self):
+        # Images that are no package. The first has no `objects` output either.
+        for package, change in {
+            "tufty2350-reference": "p: p.uncached.drvPath",
+            "tufty2350-boardtest": 'p: (p.overrideAttrs { ZENIBA_PLANTED = "1"; }).drvPath',
+        }.items():
+            path = run("nix", "eval", "--raw", f".#{package}", "--apply", change)
+            self.assertNotIn(path, self.images)
+            self.assertIn(path, firmware_builds(derivations(path)), package)
 
     def test_no_other_group_builds_an_image(self):
         for name, needs in self.needs.items():
