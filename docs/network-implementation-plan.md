@@ -75,6 +75,7 @@ nix build .#tufty2350-netnative --out-link result-native
 nix build --no-link \
   .#checks.x86_64-linux.tufty2350-netnative \
   .#checks.x86_64-linux.tufty2350-netnative-service-link \
+  .#checks.x86_64-linux.tufty2350-netnative-full-service-link \
   .#checks.x86_64-linux.netnative-service-workflow \
   .#checks.x86_64-linux.netnative-parity
 nix flake check

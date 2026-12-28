@@ -194,6 +194,16 @@ pkgs.stdenv.mkDerivation (finalAttrs: {
       python
       buildRoot
       ;
+    # The notices of every third-party source, as this image installs them. An
+    # image can take them from here without the image it extends.
+    licenses = pkgs.runCommand "tufty2350-licenses" { } ''
+      cd ${buildRoot}
+      ${lib.concatStrings (
+        lib.mapAttrsToList (name: path: ''
+          install -Dm444 ${path} $out/${name}/${baseNameOf path}
+        '') licenseFiles
+      )}
+    '';
     uncached = finalAttrs.finalPackage.overrideAttrs {
       shareBuilds = false;
       objectSeed = null;

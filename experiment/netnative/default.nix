@@ -444,13 +444,12 @@ let
       pinLine = name:
         let pin = pinSources.${name};
         in "pin ${name} ${pin.rev} ${pin.drvPath} ${pin.outPath}";
-      # Exact repo-built drvPaths for the three allow-listed netnative-only
+      # Exact repo-built drvPaths for the two allow-listed netnative-only
       # input derivations. audit.py matches a derivation entry by store name
       # and also requires its path to equal the reference recorded here.
       refLines = [
         "ref netnative-n45-runtime ${netRuntime.drvPath}"
         "ref zenibaos-runtime-net ${netRuntimeLib.drvPath}"
-        "ref v1-candidate ${cand.drvPath}"
       ];
     in
     builtins.unsafeDiscardStringContext (
@@ -683,6 +682,8 @@ CMAKE
   ];
 
   image = renamed.overrideAttrs (old: {
+    # No seed: a CI job that only runs this image need not build V1 for it.
+    objectSeed = null;
     passthru = old.passthru // {
       inherit netRuntime netRuntimeLib renamed;
     };
@@ -1228,7 +1229,7 @@ CMAKE
 
   # The bench image of panic recovery: the module _zeniba_panic_test and the
   # Rust function it calls exist in this runtime copy and library alone.
-  # serviceLink checks that the normal, full, CTF and stuck-shutdown images have neither.
+  # serviceLink and fullServiceLink check that the normal, full, CTF and stuck-shutdown images have neither.
   panicTestRuntime = pkgs.runCommand "netnative-test-panic-runtime" { } ''
     mkdir -p "$out"
     cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
@@ -5377,6 +5378,26 @@ CMAKE
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # noStuckShutdown ELF... and panicRecovery ELF... fail on the first bad image.
+  noStuckShutdown = pkgs.writeShellScript "no-stuck-shutdown" ''
+    for e in "$@"; do
+      if arm-none-eabi-nm "$e" | grep -qE " znc_test_stuck_shutdown\$"; then
+        echo "FAIL $e contains the test-only stuck shutdown"; exit 1
+      fi
+      if arm-none-eabi-strings -n 8 "$e" | grep -q 'TEST stuck shutdown'; then
+        echo "FAIL $e carries the test board name"; exit 1
+      fi
+    done
+  '';
+  panicRecovery = pkgs.writeShellScript "panic-recovery" ''
+    for e in "$@"; do
+      arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
+        || { echo "FAIL $e lacks panic recovery"; exit 1; }
+      if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
+        echo "FAIL $e contains the test-only panic injector"; exit 1
+      fi
+    done
+  '';
   # N43: test/wifi_native/test_wifi_native.py on the netwifi unix port, with
   # the real pages of experiment/setup. The source checks cover what a host
   # test cannot: no module of the binding writes a clock, and the binding
@@ -5481,15 +5502,8 @@ CMAKE
           || { say "FAIL zeniba_soft_reset_begin does not cover the network stop"; exit 1; }
         say "ok   zeniba_soft_reset_begin: znc_arm, zo_shutdown, znl_reset, zns_vm_end, znb_reset, znc_disarm"
         # The test-only stall.
-        for e in "$elf" ${fullImage}/zenibaos-netnative.elf ${ctfImage}/zenibaos-ctf.elf; do
-          if arm-none-eabi-nm "$e" | grep -qE " znc_test_stuck_shutdown\$"; then
-            say "FAIL $e contains the test-only stuck shutdown"; exit 1
-          fi
-          if arm-none-eabi-strings -n 8 "$e" | grep -q 'TEST stuck shutdown'; then
-            say "FAIL $e carries the test board name"; exit 1
-          fi
-        done
-        say "ok   the native, full and CTF images have no test-only stuck shutdown"
+        ${noStuckShutdown} "$elf"
+        say "ok   the native image has no test-only stuck shutdown"
         stuck=${stuckShutdownImage}/zenibaos-netnative-test-stuck-shutdown.elf
         arm-none-eabi-nm "$stuck" | grep -qE " [Tt] znc_test_stuck_shutdown\$" \
           || { say "FAIL the stuck-shutdown image lacks the stall"; exit 1; }
@@ -5498,14 +5512,8 @@ CMAKE
         say "ok   the stuck-shutdown image has the stall and its test board name"
         # K11: the images reboot on a Rust panic; only the test image can
         # raise one on demand.
-        for e in "$elf" ${fullImage}/zenibaos-netnative.elf "$stuck" ${ctfImage}/zenibaos-ctf.elf; do
-          arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
-            || { say "FAIL $e lacks panic recovery"; exit 1; }
-          if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
-            say "FAIL $e contains the test-only panic injector"; exit 1
-          fi
-        done
-        say "ok   the native, full, CTF and stuck-shutdown images recover from a panic and have no injector"
+        ${panicRecovery} "$elf" "$stuck"
+        say "ok   the native and stuck-shutdown images recover from a panic and have no injector"
         for s in zeniba_panic_test_inject zeniba_panic_test_module zeniba_panic_reboot; do
           arm-none-eabi-nm ${panicTestImage}/zenibaos-netnative-test-panic.elf | grep -qE " [TtRrDd] $s\$" \
             || { say "FAIL the panic test image lacks $s"; exit 1; }
@@ -5514,6 +5522,25 @@ CMAKE
         say "netnative service link: ok"
         mkdir "$out"
         cp test-log "$out/"
+      '';
+
+  # What serviceLink checks on the native image, on the full and the CTF image.
+  # A check of its own, so that no CI job has to build all the native images.
+  fullServiceLink =
+    pkgs.runCommand "check-netnative-full-service-link"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+      }
+      ''
+        for check in ${noStuckShutdown} ${panicRecovery}; do
+          $check ${fullImage}/zenibaos-netnative.elf ${ctfImage}/zenibaos-ctf.elf
+        done
+        mkdir "$out"
+        {
+          echo "ok   the full and CTF images have no test-only stuck shutdown"
+          echo "ok   the full and CTF images recover from a panic and have no injector"
+          echo "netnative full service link: ok"
+        } | tee "$out/test-log"
       '';
 
   # N45: the candidate's host fixtures run against the shell and the volume
@@ -5974,6 +6001,7 @@ in
     radioAdmissionTests
     renamed
     serviceLink
+    fullServiceLink
     workflowTests
     check
     abiCheck

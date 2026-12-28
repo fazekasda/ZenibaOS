@@ -69,7 +69,9 @@ let
     pname = "tufty2350-zeniba-s02-storage";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-s02";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-s02";
-    objectSeed = p08.objects;
+    # No seed: the CI job that builds S03 to U01 need not build the images
+    # before this one (task E22).
+    objectSeed = null;
 
     passthru = old.passthru // {
       inherit storageSrc servicePatch tinyusbPatch;
@@ -176,9 +178,10 @@ let
       install -Dm444 $b/firmware.uf2 $out/zenibaos-s02-storage.uf2
       install -Dm444 layout.txt $out/share/zenibaos/layout.txt
       install -Dm444 ${old.passthru.runtimeLib}/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-${old.passthru.rustTarget}.a
-      # The P08 image's notices. S02 adds no third-party code.
+      # The notices of the P08 image, which S02 adds none to, from their sources.
       mkdir -p $out/share/licenses
-      cp -R --no-preserve=mode ${p08}/share/licenses/. $out/share/licenses/
+      cp -R --no-preserve=mode ${reference.licenses}/. $out/share/licenses/
+      install -Dm444 ${../../LICENSE} $out/share/licenses/zenibaos/LICENSE
       runHook postInstall
     '';
 
@@ -302,5 +305,10 @@ let
       '';
 in
 {
-  inherit image hostTests bootTests check;
+  inherit
+    image
+    hostTests
+    bootTests
+    check
+    ;
 }

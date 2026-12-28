@@ -34,9 +34,12 @@ def read(*path):
 
 
 def matrix(workflow):
-    """The names in every `group: [...]` of the workflow."""
-    lists = re.findall(r"^\s*group: \[([^\]]*)\]", workflow, re.M)
-    return [name.strip() for names in lists for name in names.split(",") if name.strip()]
+    """The names of the jobs that the workflow makes: the list ALL of its scope
+    job, if the matrix takes its groups from there."""
+    lists = re.findall(r"^ +ALL: (.*)$", workflow, re.M)
+    if len(lists) != 1 or "group: ${{ fromJSON(needs.scope.outputs.groups) }}\n" not in workflow:
+        return []
+    return lists[0].split()
 
 
 def firmware_builds(derivations):
@@ -68,8 +71,25 @@ class Rules(unittest.TestCase):
 
     def test_longest_prefix_decides(self):
         for check, group in {
-            "tufty2350": "images",
-            "tufty2350-netnative-abi": "images",
+            "tufty2350": "storage-images",
+            "tufty2350-reference": "early-images",
+            "tufty2350-p05-experiment": "early-images",
+            "tufty2350-s02-storage": "early-images",
+            "tufty2350-s03-volumes": "storage-images",
+            "tufty2350-u01-launcher": "storage-images",
+            "tufty2350-u04-refapps": "v1",
+            "tufty2350-v1-candidate": "v1",
+            "tufty2350-netnative": "native",
+            "tufty2350-netnative-abi": "native",
+            "tufty2350-netnative-service-link": "native",
+            "tufty2350-netnative-port-lock-link": "native",
+            "tufty2350-netnative-full-service-link": "full-ctf",
+            "tufty2350-ctf": "full-ctf",
+            "tufty2350-sim-smoke-v1-candidate": "v1",
+            "tufty2350-sim-smoke-ctf": "sim-ctf",
+            "tufty2350-sim-usb-netnative": "sim-native",
+            "tufty2350-sim-usbip-netnative": "sim-usbip",
+            "tufty2350-sim-nobody-thought-of": "sim-native",
             "setup-host-tests": "host-settings",
             "setup-display-tests": "host-shell",
             "ctf-worker-tests": "host-ctf",
@@ -104,20 +124,26 @@ class Rules(unittest.TestCase):
 class Jobs(unittest.TestCase):
     def setUp(self):
         self.names = groups("names")
+        self.workflow = read(".github", "workflows", "check.yml")
 
     def test_every_group_has_one_job(self):
-        self.assertEqual(sorted(matrix(read(".github", "workflows", "check.yml"))), sorted(self.names))
+        self.assertEqual(sorted(matrix(self.workflow)), sorted(self.names))
 
     def test_a_missing_job_is_seen(self):
-        sample = "jobs:\n        group: [images, host-shell]\n    env:\n      GROUP: x\n"
-        self.assertEqual(matrix(sample), ["images", "host-shell"])
-        self.assertNotEqual(sorted(matrix(sample)), sorted(self.names))
+        for name in self.names:
+            changed = re.sub(rf"(ALL: .*?) ?\b{name}(?= |$)", r"\1", self.workflow, count=1, flags=re.M)
+            self.assertNotEqual(changed, self.workflow)
+            self.assertEqual(sorted(matrix(changed) + [name]), sorted(self.names))
+        # A matrix that does not use the list.
+        fixed = self.workflow.replace("${{ fromJSON(needs.scope.outputs.groups) }}", "[native]")
+        self.assertEqual(matrix(fixed), [])
 
     def test_results_can_be_stored(self):
         pattern = re.search(r"^stored_name='(.*)'$", read("ci", "results.sh"), re.M)[1]
         for name in self.names:
             self.assertRegex(f"/nix/store/{'0' * 32}-ci-{name}", pattern)
-        self.assertNotRegex(f"/nix/store/{'0' * 32}-ci-host-other", pattern)
+        for name in ("host-other", "images", "older-images", "sim", "native-3.1.1", "tufty2350-netnative"):
+            self.assertNotRegex(f"/nix/store/{'0' * 32}-ci-{name}", pattern)
 
     def test_no_group_restores_the_cache_of_another(self):
         # The workflow restores the newest key that starts with results-GROUP-.
@@ -137,7 +163,8 @@ class Firmware(unittest.TestCase):
                                   'p: builtins.mapAttrs (_: d: d.drvPath) (builtins.listToAttrs (builtins.filter '
                                   '(x: builtins.match "(tufty2350|ci-).*" x.name != null) (map (name: { inherit name; '
                                   'value = p.${name}; }) (builtins.attrNames p))))'))
-        cls.images = {path for name, path in packages.items() if not name.startswith("ci-")}
+        cls.paths = {name: path for name, path in packages.items() if not name.startswith("ci-")}
+        cls.images = set(cls.paths.values())
         cls.firmware = groups("firmware")
         cls.needs = {}
         for name in groups("names"):
@@ -148,7 +175,30 @@ class Firmware(unittest.TestCase):
     def test_images_are_recognised(self):
         # The control: the same search finds every image where they are built.
         self.assertGreater(len(self.images), 20)
-        self.assertLessEqual(self.images, self.needs["images"])
+        needs = set().union(*(self.needs[name] for name in self.firmware))
+        self.assertLessEqual(self.images, needs)
+        for name in self.firmware:
+            self.assertTrue(self.needs[name], f"{name} builds no firmware")
+
+    def test_a_job_builds_the_images_that_it_records(self):
+        # What keeps the jobs short (task E22). An image that starts from the
+        # objects of another needs that one too, and this finds it.
+        names = " ".join(json.dumps(name) for name in self.paths)
+        recorded = groups(f"recorded [ {names} ]")
+        self.assertEqual(sorted(recorded), sorted(self.firmware))
+        for name in self.firmware:
+            self.assertEqual(sorted(self.needs[name] & self.images),
+                             sorted({self.paths[image] for image in recorded[name]}), name)
+            # What is left are the audits, which read an image with picotool, and
+            # the two images of the port lock's link check, which are no package.
+            others = [path for path in self.needs[name] - self.images
+                      if not re.search(r"/[0-9a-z]{32}-check-tufty2350[^/]*\.drv$", path)]
+            self.assertEqual(len(others), 2 if name == "native" else 0, (name, others))
+
+    def test_the_names_say_which_groups_build_firmware(self):
+        # The last job of the workflow goes by the name.
+        for name in self.needs:
+            self.assertEqual(name.startswith("host-"), name not in self.firmware, name)
 
     def test_a_changed_image_is_recognised(self):
         # Images that are no package. The first has no `objects` output either.

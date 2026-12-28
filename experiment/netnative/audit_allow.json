@@ -419,20 +419,6 @@
       ]
     },
     {
-      "attr": "disallowedReferences",
-      "reason": "N45: object-seed reference follows the netnative candidate objects instead of the u01 launcher objects",
-      "lines": [
-        {
-          "line": "\"/nix/store/HASH-tufty2350-zeniba-v1-candidate-3.1.1-objects\"",
-          "count": 1
-        },
-        {
-          "line": "\"/nix/store/HASH-tufty2350-zeniba-u01-launcher-3.1.1-objects\"",
-          "count": 1
-        }
-      ]
-    },
-    {
       "attr": "name",
       "reason": "N03/N45: package name follows the netnative pname and version",
       "lines": [
@@ -442,20 +428,6 @@
         },
         {
           "line": "tufty2350-zeniba-v1-candidate-3.1.1",
-          "count": 1
-        }
-      ]
-    },
-    {
-      "attr": "objectSeed",
-      "reason": "N45: start from the V1 candidate objects instead of the u01 launcher objects",
-      "lines": [
-        {
-          "line": "/nix/store/HASH-tufty2350-zeniba-v1-candidate-3.1.1-objects",
-          "count": 1
-        },
-        {
-          "line": "/nix/store/HASH-tufty2350-zeniba-u01-launcher-3.1.1-objects",
           "count": 1
         }
       ]
@@ -682,12 +654,6 @@
       "name": "zenibaos-runtime-net-thumbv8m.main-none-eabi-0.1.0-dev.drv",
       "ref": "zenibaos-runtime-net",
       "reason": "N45: Rust network runtime archive built from the firmware crate (not patch-bearing); exact repo-built derivation ref zenibaos-runtime-net"
-    },
-    {
-      "kind": "derivation",
-      "name": "tufty2350-zeniba-v1-candidate-3.1.1.drv",
-      "ref": "v1-candidate",
-      "reason": "N03/N45: V1 candidate image derivation providing the objectSeed objects (patch-bearing candidate derivation pinned by exact repo-built drvPath ref v1-candidate)"
     },
     {
       "kind": "source",

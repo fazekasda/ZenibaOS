@@ -99,7 +99,9 @@ The CTF image `tufty2350-ctf` is the native networking image with an HTTP server
 
 ### Reusing objects between images
 
-Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
+Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: on a GitHub runner, a build without one took 1 min 24 s to 2 min 44 s alone, and up to 5 min 40 s beside another image build. S02, U01, the V1 candidate and `tufty2350-netnative` have none.
+
+The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
 
 ### Host test ports and runners
 
@@ -117,11 +119,18 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 
 ## Continuous integration
 
-`nix flake check` is the one command that runs everything locally. CI builds the same checks in seven parallel jobs, and each job is a package you can build yourself, such as `nix build .#ci-images`:
+`nix flake check` is the one command that runs everything locally. CI builds the same checks in 14 parallel jobs, and each job is a package you can build yourself, such as `nix build .#ci-native`:
 
 | Job | Checks |
 | --- | --- |
-| `images` | Every check named `tufty2350*`: the image audits, the emulator checks and whatever else needs a firmware image |
+| `v1` | The V1 candidate and U02 to U04: audits and the emulator's smoke check |
+| `native` | The audit, ABI check and link checks of the native image, its two test images and the port lock's test build |
+| `full-ctf` | The audits and link check of the full native image and the CTF image |
+| `sim-native` | The emulator checks of the native image, except USB/IP |
+| `sim-usbip` | The USB/IP check of the native image |
+| `sim-ctf` | The emulator's smoke check of the CTF image |
+| `early-images` | The reference build, the board test and P04 to S02, with their audits |
+| `storage-images` | S03 to S06, U01 and the LED image, with their audits, and every other new `tufty2350*` check |
 | `host-settings` | `setup-host-tests`, the settings pages without Display, and `candidate-host-tests` |
 | `host-shell` | The launcher and its other extensions: `launcher-*`, `procman-*`, `refapps-*` and `setup-display-tests` |
 | `host-ctf` | The CTF app: `ctf-*` without `ctf-store-tests` |
@@ -135,16 +144,25 @@ The host jobs took this long on 28 December 2026, in minutes. A job that reuses 
 
 | Job | After a change to the shell, three runs | Nothing reused, one run |
 | --- | --- | --- |
-| `host-settings` | 13.4, 21.3, 13.3 | 18.6 |
-| `host-shell` | 15.6, 16.7, 18.4 | 15.5 |
+| `host-settings` | 13.5, 21.3, 13.4 | 18.6 |
+| `host-shell` | 15.7, 16.7, 18.4 | 15.5 |
 | `host-ctf` | 14.8, 20.8, 20.9 | 24.2 |
-| `host-apps` | 20.7, 17.4, 18.3 | 20.9 |
-| `host-network` | 12.4, 13.5, 15.4 | 33.9 |
-| `host-transport` | 0.4, 0.7, 0.4 | 22.2 |
+| `host-apps` | 20.8, 17.5, 18.3 | 20.9 |
+| `host-network` | 12.4, 13.6, 15.4 | 33.9 |
+| `host-transport` | 0.5, 0.8, 0.4 | 22.2 |
 
-**A host check must not need a firmware image.** The older images pass their compiled objects on to the next one, so a check that reads one image makes its job build up to ten. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in `images`, where the image is built anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job.
+**No image passes between jobs**, because none may leave a runner. Each job builds the images that its checks read, and some are built in several jobs. An emulator check that no rule names runs in `sim-native`.
 
-One more job, `evaluate`, runs that test and evaluates all flake outputs for both systems without building them.
+**A host check must not need a firmware image.** One image takes minutes to build, and many of the older ones need the images before them. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in one of the first eight jobs. Give it a rule for the job that builds this image anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job, and that a job builds no image but those that `ci/groups.nix` lists for it.
+
+The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. It also fails if two jobs built different images under one name, or if a job that builds images reports no digests. A digest is a stored result, so each job also hashes the images that are on its runner and fails if one differs from its report. Only `tufty2350-reference-with-filesystem.uf2` is left out, because its bytes depend on the machine.
+
+To see what a run costs without stored results, start one by hand. It reuses and saves no results of our own checks. Nix still takes tools from its configured caches, and the text reports are still uploaded. `groups` limits it to some jobs, and its last job is then called `some-checks`:
+
+```sh
+gh workflow run check.yml --ref my-branch -f fresh=true
+gh workflow run check.yml --ref my-branch -f fresh=true -f groups='sim-native sim-usbip'
+```
 
 The workflow runs for pull requests, for pushes to `main` and on manual dispatch. A push to a branch without a pull request starts nothing. A new push to a pull request cancels the run it replaces.
 
@@ -152,7 +170,7 @@ A separate workflow, [`sim-repeat.yml`](.github/workflows/sim-repeat.yml), is st
 
 CI keeps the text output of each check between runs. Nix does not rebuild a check whose output it already has, so a change to the documentation builds no image, and a change to one host test repeats that test. After a failure, the checks that passed are kept too. A run on `main` takes over the results of the pull request it merged if the branch is in this repository. For a pull request from a fork it builds again, and the runs of such a pull request reuse nothing.
 
-A successful run has seven report artifacts for 14 days, one for each group. `report-images` holds the audit reports and `SHA256SUMS`, the digests of every UF2 file. `report-host-settings` and the other `report-host-*` artifacts hold the test logs. To compare your build with CI, build `.#ci-images` and compare `result/SHA256SUMS` with the file from the artifact. The line for `tufty2350-reference-with-filesystem.uf2` may differ between machines, see the [reference build notes](docs/reference-build.md#how-the-build-works). A job that fails uploads no report, so read its log. The `ci-results-*` artifacts of a pull request are the stored results that `main` takes over.
+A successful run has one report artifact per job for 14 days, such as `report-native`. It holds the audit reports or test logs. A job that builds images adds `SHA256SUMS` with the digests of their UF2 files, and the summary of the run lists the digests of all images. To compare your build with CI, build for example `.#ci-native` and compare `result/SHA256SUMS` with that list. The line for `tufty2350-reference-with-filesystem.uf2` may differ between machines, see the [reference build notes](docs/reference-build.md#how-the-build-works). A job that fails uploads no report, so read its log. The `ci-results-*` artifacts of a pull request are the stored results that `main` takes over.
 
 The repository is public, and so are its artifacts and caches. Images that contain PicoVector must not get into either of them, and neither may their ELF, map, disassembly or object files. [`ci/results.sh`](ci/results.sh) refuses to store a path that is not a report by name and by evaluation, a report that depends on any other path, a link to any other path, a binary file and a report over 2 MiB. `ci/results.sh self-test` checks those refusals. The script cannot recognise encoded content or a short excerpt, so a check must not write disassembly, object code or vendor source to its output. A report keeps only the file names listed in `ci/default.nix` and names the rest in `omitted.txt`. Give the output of a new check a `.txt` or `.log` name if CI should keep it. Keep it well under the 2 MiB: `run.py` saves caught mutants' logs in brief, and the settings and candidate host tests fail when their output passes 1 MiB ([launcher notes](docs/launcher.md)).
 

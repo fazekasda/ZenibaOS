@@ -34,7 +34,7 @@ let
   # that. So the evaluation stops when what it adds is not what a person last
   # looked at: the end of postUnpack and every other attribute that differs.
   # The hashes in store paths do not count.
-  nativeBuildDigest = "56cb9315468221550467aee75edfc36ed3c9437fff9f50e6342c51322590e7a4";
+  nativeBuildDigest = "d1aea32e204323adb6d204991ea45fb43aed05c8e24906d594f22b0fe2379e3a";
   patchNativeShell =
     let
       native = images.netnative.drvAttrs;

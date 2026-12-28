@@ -162,7 +162,7 @@ def run_set(repeats):
     """Runs one set, name -> derivation. Returns the outcome of each check."""
     already = {name for name, d in repeats.items() if is_valid(d["out"])}
     # The flags of `ci/results.sh build`, and Nix's own settings for the number
-    # of builds at a time, so a set loads the runner as the images job does.
+    # of builds at a time, so a set loads the runner as the job sim-native does.
     # Without substitutes, nothing but a run can make an output.
     command = ["nix", "build", "--no-link", "--keep-going", "--fallback", "--option", "substitute", "false",
                "--log-format", "internal-json"] + [d["drv"] + "^out" for d in repeats.values()]

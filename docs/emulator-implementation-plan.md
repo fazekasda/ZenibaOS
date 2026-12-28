@@ -325,16 +325,60 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
-**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.7, 21.3 and 20.9 minutes in three runs. The limit was about 30.
+**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed.
 
-- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It is now called `tufty2350-netnative-abi` and runs in `images`, which builds both anyway.
+- **No chain of older images.** S02, U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. S02 and U01 take the licence texts from their sources and not from the image before them. The jobs `sim-native` and `sim-usbip` build only the native image. `sim-ctf` builds the CTF image too, and `native` also builds V1 and the test images.
+- **Eight jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`. The older images are in `early-images` and `storage-images`, cut at S02, so that only S02 and U01 are built in a second job.
+- **Room for slow runners.** GitHub's runners differ a lot. In [run 52106850652](https://github.com/fazekasda/ZenibaOS/actions/runs/52106850652) of E20, 20 jobs did the same work in 7,070 to 12,076 s, with a median of 9,055 s. Five of them took about 12,050 s, which is 1.33 times the median and 1.7 times the fastest. In 10 runs every job will probably meet such a runner. To stay under 20 minutes there, a job may take about 15 minutes on a middle runner and 11 on a fast one. That is why the older images are in two jobs. It is also why the port lock's link check is in `native`: it reads two images that start from V1's objects, and `native` builds V1 anyway.
+- **What counts under the 20 minutes.** The time from the start of the run to the end of the last of the eight jobs. The two jobs with the older images hold nothing that anybody ships, but a merge that requires `all-checks` waits for them too. The time that a job waits for a runner is reported apart. The host test jobs have their own limit in E24.
+- **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built. Each job hashes the images on its runner, because a digest in its report can be a stored one.
+- **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
+- **For E25.** `all-checks` does not cover `rust.yml`. A change to only `rust/` passes it even if the Rust check is red. A full run by hand is also called `all-checks`, but it checks the head of the branch and not its merge with `main`. E25 must decide both.
+
+**The 10 runs.** All runs tested commit `2298755d` with `fresh=true` and the eight firmware groups, two runs at a time. None was repeated. The time goes from the start of the run to the end of the last of the eight jobs, and includes the queue. The queue is the wait for the first job, plus the longest wait of a firmware job after `scope`.
+
+| Run | Link | Result | Time | Queue | Slowest job | Runner minutes |
+| --- | --- | --- | --- | --- | --- | --- |
+| first, 1 | [52237182022](https://github.com/fazekasda/ZenibaOS/actions/runs/52237182022) | `sim-usbip` failed | 12:08 | 25 s | `early-images` 11:49 | 78 |
+| first, 2 | [52237190048](https://github.com/fazekasda/ZenibaOS/actions/runs/52237190048) | passed | 15:15 | 30 s | `early-images` 14:54 | 81 |
+| 1 | [52239673911](https://github.com/fazekasda/ZenibaOS/actions/runs/52239673911) | passed | 12:19 | 24 s | `storage-images` 11:57 | 80 |
+| 2 | [52239681463](https://github.com/fazekasda/ZenibaOS/actions/runs/52239681463) | passed | 13:15 | 15 s | `full-ctf` 12:53 | 78 |
+| 3 | [52241464323](https://github.com/fazekasda/ZenibaOS/actions/runs/52241464323) | passed | 15:22 | 18 s | `early-images` 15:01 | 81 |
+| 4 | [52241614874](https://github.com/fazekasda/ZenibaOS/actions/runs/52241614874) | passed | 13:29 | 24 s | `full-ctf` 12:54 | 75 |
+| 5 | [52243656705](https://github.com/fazekasda/ZenibaOS/actions/runs/52243656705) | passed | 12:13 | 13 s | `native` 11:54 | 78 |
+| 6 | [52243664133](https://github.com/fazekasda/ZenibaOS/actions/runs/52243664133) | passed | 15:44 | 22 s | `early-images` 15:22 | 84 |
+| 7 | [52245454691](https://github.com/fazekasda/ZenibaOS/actions/runs/52245454691) | passed | 15:22 | 17 s | `early-images` 14:50 | 82 |
+| 8 | [52246060647](https://github.com/fazekasda/ZenibaOS/actions/runs/52246060647) | passed | 13:06 | 30 s | `full-ctf` 12:46 | 76 |
+| 9 | [52247727171](https://github.com/fazekasda/ZenibaOS/actions/runs/52247727171) | passed | 14:44 | 25 s | `native` 14:24 | 81 |
+| 10 | [52248032451](https://github.com/fazekasda/ZenibaOS/actions/runs/52248032451) | passed | 12:21 | 22 s | `native` 12:02 | 73 |
+
+The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The likely cause is the [hang in Linux](../tools/sim/README.md) that the emulator notes describe. The log does not prove it. The check did not change in this task, and [#387](https://github.com/fazekasda/ZenibaOS/issues/387) follows it up. The failure did not come again in the 10 runs.
+
+| Job in the 10 runs | Fastest | Median | Slowest |
+| --- | --- | --- | --- |
+| `early-images` | 8:02 | 10:44 | 15:22 |
+| `native` | 7:47 | 11:29 | 14:24 |
+| `full-ctf` | 7:07 | 9:59 | 12:54 |
+| `storage-images` | 6:13 | 9:49 | 12:04 |
+| `sim-usbip` | 7:25 | 8:14 | 11:37 |
+| `v1` | 6:20 | 8:47 | 11:28 |
+| `sim-native` | 6:15 | 8:29 | 11:08 |
+| `sim-ctf` | 6:30 | 8:59 | 10:56 |
+
+- **Without the host jobs.** They build no firmware, E22 did not change them, and E24 has their limit and times. A full run starts 14 build jobs at once, so its queue can be longer than here.
+- **Digests.** In each of the 10 runs, every image was equal to `main` before this task, except `tufty2350-reference-with-filesystem.uf2`. Its bytes [depend on the machine](reference-build.md#how-the-build-works), and two versions of it came up. Each job also found its images equal to its report.
+- **What 10 runs do not show.** That a run never takes longer. A runner about 1.27 times slower than the slowest here would pass 20 minutes. `early-images` is then the first job to split.
+
+**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.8, 21.3 and 20.9 minutes in three runs. The limit was about 30. `images` took 39.4, 39.2 and 48.2 minutes in the same runs, so a pull request waited for that job until E22.
+
+- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It got the name `tufty2350-netnative-abi` and moved to `images`, which built both anyway. Since E22 it runs in `native`.
 - **The split.** `host-tests` is now six jobs. The [contributor guide](../CONTRIBUTING.md#continuous-integration) has the rule and the time of each job. A test fails if a check is in no job or in two, or if a host job would build firmware.
 - **The Display page.** Its fixture took about half of `setup-host-tests`, so it is a check of its own. All mutants still run.
-- **Cost.** The six jobs used 77, 90 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
+- **Cost.** The six jobs used 78, 91 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
 
 **How it was measured.** Each run changed a comment in `zeniba_shell.py` in its own way, so none could reuse a rebuilt check of another. A run before them, on the unchanged commit, filled the cache with the checks that such a change leaves alone. No run was repeated.
 
-**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. The one in `sim-tests`, which failed once during this task, is.
+**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. [Issue #386](https://github.com/fazekasda/ZenibaOS/issues/386) names a likely cause in the test's stand-in for the badge, which is not proven for that run. The test in `sim-tests` that failed once during this task is fixed.
 
 **E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
 
@@ -359,7 +403,7 @@ Without a cache there is no old target directory, so none can make a wrong resul
 
 The 17 entries of merged pull requests were deleted, which left 4.26 GB. After the merge the 11 on `main` go too, which leaves about 0.05 GB.
 
-**Estimate for the week:** below 1 GB. GitHub removes an entry that was not read for 7 days. The logs of `check.yml` since 22 December show the most saves on 23 December: 224 entries from 132 runs. The largest entry in the cache is 0.58 MB, so a week of such days adds at most about 0.9 GB. New jobs count too. At 132 runs a day, 8 GB leaves room for about 8 MB per run in all jobs together. So each job that E22, E23 or E24 adds should save less than 1 MB. Today's `images` job, with the emulator reports, saves 0.14 MB.
+**Estimate for the week:** below 1 GB. GitHub removes an entry that was not read for 7 days. The logs of `check.yml` since 22 December show the most saves on 23 December: 224 entries from 132 runs. The largest entry in the cache is 0.58 MB, so a week of such days adds at most about 0.9 GB. New jobs count too. At 132 runs a day, 8 GB leaves room for about 8 MB per run in all jobs together. So each job that E22, E23 or E24 adds should save less than 1 MB. The `images` job, with the emulator reports, saved 0.14 MB before E22 replaced it.
 
 **How to measure:** once a day for 7 days after the entries on `main` are gone. Every total must be below 8,000 MB, and there must be no `rust-Linux` line. If the query fails, the command prints no total, and that day does not count. A daily sample does not show a peak between two samples:
 

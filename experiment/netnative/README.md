@@ -80,6 +80,7 @@ and TLS transfers on the badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.netnative-ctf-radio-tests` | The access point of the CTF image (CTF12): the production network service, radio runtime, Rust rules, HTTP server, lwIP, DHCP server and CYW43 driver with the image's patches on a model of the radio chip: start, join, lease, pages, every end in every state, failed radio commands, a stuck power pin, a failed board start, Settings beside it, the wrong core, the radio profile, the guard that ends it when core 0 stops, the memory of the network and the bench worker. 347 scenarios and 24 mutants. |
 | `nix build .#checks.x86_64-linux.netnative-ctf-rust-tests` | The Rust library as the CTF image builds it, with its size settings: the crate's tests and the C host tests of the supervisor, relay, safepoint, heap sampling, operation table and IPC table. |
 | `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. The shutdown cover and cyw43 wait hook are linked and called in order, and the test stall is only in the stuck-shutdown image. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-full-service-link` | The full and CTF images: neither has the test stall or the panic injector, and both recover from a panic. |
 | `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is still a Python adapter backed by the V1 service, so this proves the shell side only; the production service runs in `netnative-service-workflow`. |
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
 | `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. Then the shutdown watchdog cover on fake registers, a Ctrl-C in the driver's waits inside `zeniba_wifi.start()`, shutdowns while joining, guest watchdog and scratch word restore, the one-time hang report and a stop with the radio driver down, with the `nocover` and `oldhook` mutants failing. |
@@ -152,8 +153,7 @@ derives from, without rewriting either image:
   from, and the audit hashes the actual store path. An allow-listed input
   derivation is matched by store name and must equal the repo-built
   reference drvPath recorded in the input manifest (the native runtime
-  source, the Rust net runtime archive, and the patch-bearing V1
-  candidate image used as object seed). Any other new input fails (a
+  source and the Rust net runtime archive). Any other new input fails (a
   second lwIP or mbedTLS source, a fetcher, or a patch file). V1-only
   inputs are reported and fail if they are a pinned dependency, and an
   empty `drvAttrs` manifest is a failure. Each pin revision, input
@@ -258,7 +258,7 @@ Cargo's dependency files. The archive stays in the build directory.
 The V1 runtime and `supervisor-tests` cover builds with the feature off.
 See `result/report.txt` after running either check.
 
-CI runs the image audit and the ABI check in the `images` job, where the
+CI runs the image audit and the ABI check in the `native` job, where the
 images are built anyway, and the crate and host test checks in
 `host-network` and `host-transport`; see
 [`ci/groups.nix`](../../ci/groups.nix).
@@ -553,8 +553,7 @@ allow-listed source files (`lwip-dns-flush.patch`,
 by the plain SHA-256 of their regular-file bytes, name the repo file
 under `experiment/netnative/patches/`, and the audit hashes the actual
 store path found in the input set. The allow-listed input derivations
-(the native runtime source directory, the Rust net runtime archive, and
-the patch-bearing V1 candidate image used as object seed) are matched by
+(the native runtime source directory and the Rust net runtime archive) are matched by
 store name and must equal the repo-built reference drvPath recorded in
 the input manifest; each is described in the allow-list reason. V1-only
 inputs are reported and fail only if one is a pinned dependency. An
