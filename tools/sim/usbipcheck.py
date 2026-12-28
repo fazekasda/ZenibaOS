@@ -118,9 +118,47 @@ def attach():
     guest.succeed("usbip --tcp-port %s attach -r %s -b %s" % (port, HOST, BUSID), timeout=seconds(300))
 
 
+def attach_state():
+    """Prints what the guest's kernel does when an attach leads to no device.
+    The first commands need no lock of the USB core, which a stuck hub worker
+    holds. Each command has its own limit."""
+    for title, command in (
+        # w: the blocked tasks with their stacks. The hub worker is one if it
+        # hangs, and it is not if the hub sleeps.
+        ("blocked tasks", "echo w > /proc/sysrq-trigger; sleep 1; dmesg | tail -n 300"),
+        ("ports of the virtual hub", "cat /sys/devices/platform/vhci_hcd.0/status"),
+        (
+            "power state of the virtual hub",
+            "cd /sys/bus/usb/devices; for d in $(basename -a /sys/devices/platform/vhci_hcd.0/usb[0-9]*); do"
+            " grep -H . $d/power/runtime_status $d/power/runtime_usage $d/power/control; done",
+        ),
+        ("USB devices", "ls /sys/bus/usb/devices"),
+        ("usbip port", "usbip port"),
+    ):
+        try:
+            _, out = guest.execute("timeout -k 5 20 sh -c '%s' 2>&1" % command, timeout=seconds(30))
+        except Exception as e:  # the check fails with the first error, not with this one
+            out = "no answer: %r" % e
+        print("---- %s\n%s" % (title, out), flush=True)
+
+
+def enumerated(command):
+    """Waits until the guest has made a device of the badge that it attached.
+    That took 3 s at most in the CI runs of 28 December 2026 that were looked
+    at. It takes about 11 s after a cancel that _answer_old() of usbip.py
+    answers. Linux ends a control transfer after 5 s and tries again a few
+    times, so 120 s have room for that too."""
+    try:
+        guest.wait_until_succeeds(command, timeout=seconds(120))
+    except Exception:
+        say("the guest has no device after the attach")
+        attach_state()
+        raise
+
+
 def serial_port():
     """Waits for the serial port and returns its stable name."""
-    guest.wait_until_succeeds("test -c " + BY_ID, timeout=seconds(300))
+    enumerated("test -c " + BY_ID)
     name = guest.succeed("ls " + BY_ID).strip()
     assert guest.succeed("readlink -f " + name).strip().startswith("/dev/ttyACM"), name
     return name
@@ -136,7 +174,7 @@ def python(name, code, options="", resume=False):
 def drive():
     """Waits for the badge's disk and returns it. It is the only USB disk."""
     found = "lsblk -dnpo NAME,TRAN | awk '$2 == \"usb\" { print $1 }'"
-    guest.wait_until_succeeds("test -n \"$(%s)\"" % found, timeout=seconds(300))
+    enumerated("test -n \"$(%s)\"" % found)
     return guest.succeed(found).strip()
 
 
