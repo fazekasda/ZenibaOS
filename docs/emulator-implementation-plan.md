@@ -352,7 +352,7 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | 9 | [52247727171](https://github.com/fazekasda/ZenibaOS/actions/runs/52247727171) | passed | 14:44 | 25 s | `native` 14:24 | 81 |
 | 10 | [52248032451](https://github.com/fazekasda/ZenibaOS/actions/runs/52248032451) | passed | 12:21 | 22 s | `native` 12:02 | 73 |
 
-The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The likely cause is the [hang in Linux](../tools/sim/README.md) that the emulator notes describe. The log does not prove it. The steps of the check and the bytes of its image did not change in this task, and [#387](https://github.com/fazekasda/ZenibaOS/issues/387) follows it up. The failure did not come again in the 10 runs.
+The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The cause was most likely the [hang after a quick detach and attach](../tools/sim/README.md#usb-over-ip): our server did not answer a cancel from the connection before. The log has no stacks, so this is not proven. The steps of the check and the bytes of its image did not change in this task, and [#391](https://github.com/fazekasda/ZenibaOS/pull/391) fixed the server for [#387](https://github.com/fazekasda/ZenibaOS/issues/387). The failure did not come again in the 10 runs.
 
 | Job in the 10 runs | Fastest | Median | Slowest |
 | --- | --- | --- | --- |
