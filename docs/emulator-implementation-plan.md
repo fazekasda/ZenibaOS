@@ -325,7 +325,7 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
-**E22, 28 December 2026.** The jobs are in place. The 10 runs are not done, so the limit is not shown yet.
+**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed.
 
 - **No chain of older images.** S02, U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. S02 and U01 take the licence texts from their sources and not from the image before them. The jobs `sim-native` and `sim-usbip` build only the native image. `sim-ctf` builds the CTF image too, and `native` also builds V1 and the test images.
 - **Eight jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`. The older images are in `early-images` and `storage-images`, cut at S02, so that only S02 and U01 are built in a second job.
@@ -334,6 +334,40 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 - **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built. Each job hashes the images on its runner, because a digest in its report can be a stored one.
 - **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
 - **For E25.** `all-checks` does not cover `rust.yml`. A change to only `rust/` passes it even if the Rust check is red. A full run by hand is also called `all-checks`, but it checks the head of the branch and not its merge with `main`. E25 must decide both.
+
+**The 10 runs.** All runs tested commit `2298755d` with `fresh=true` and the eight firmware groups, two runs at a time. None was repeated. The time goes from the start of the run to the end of the last of the eight jobs, and includes the queue. The queue is the wait for the first job, plus the longest wait of a firmware job after `scope`.
+
+| Run | Link | Result | Time | Queue | Slowest job | Runner minutes |
+| --- | --- | --- | --- | --- | --- | --- |
+| first, 1 | [52237182022](https://github.com/fazekasda/ZenibaOS/actions/runs/52237182022) | `sim-usbip` failed | 12:08 | 25 s | `early-images` 11:49 | 78 |
+| first, 2 | [52237190048](https://github.com/fazekasda/ZenibaOS/actions/runs/52237190048) | passed | 15:15 | 30 s | `early-images` 14:54 | 81 |
+| 1 | [52239673911](https://github.com/fazekasda/ZenibaOS/actions/runs/52239673911) | passed | 12:19 | 24 s | `storage-images` 11:57 | 80 |
+| 2 | [52239681463](https://github.com/fazekasda/ZenibaOS/actions/runs/52239681463) | passed | 13:15 | 15 s | `full-ctf` 12:53 | 78 |
+| 3 | [52241464323](https://github.com/fazekasda/ZenibaOS/actions/runs/52241464323) | passed | 15:22 | 18 s | `early-images` 15:01 | 81 |
+| 4 | [52241614874](https://github.com/fazekasda/ZenibaOS/actions/runs/52241614874) | passed | 13:29 | 24 s | `full-ctf` 12:54 | 75 |
+| 5 | [52243656705](https://github.com/fazekasda/ZenibaOS/actions/runs/52243656705) | passed | 12:13 | 13 s | `native` 11:54 | 78 |
+| 6 | [52243664133](https://github.com/fazekasda/ZenibaOS/actions/runs/52243664133) | passed | 15:44 | 22 s | `early-images` 15:22 | 84 |
+| 7 | [52245454691](https://github.com/fazekasda/ZenibaOS/actions/runs/52245454691) | passed | 15:22 | 17 s | `early-images` 14:50 | 82 |
+| 8 | [52246060647](https://github.com/fazekasda/ZenibaOS/actions/runs/52246060647) | passed | 13:06 | 30 s | `full-ctf` 12:46 | 76 |
+| 9 | [52247727171](https://github.com/fazekasda/ZenibaOS/actions/runs/52247727171) | passed | 14:44 | 25 s | `native` 14:24 | 81 |
+| 10 | [52248032451](https://github.com/fazekasda/ZenibaOS/actions/runs/52248032451) | passed | 12:21 | 22 s | `native` 12:02 | 73 |
+
+The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The likely cause is the [hang in Linux](../tools/sim/README.md) that the emulator notes describe. The log does not prove it. The check did not change in this task, and [#387](https://github.com/fazekasda/ZenibaOS/issues/387) follows it up. The failure did not come again in the 10 runs.
+
+| Job in the 10 runs | Fastest | Median | Slowest |
+| --- | --- | --- | --- |
+| `early-images` | 8:02 | 10:44 | 15:22 |
+| `native` | 7:47 | 11:29 | 14:24 |
+| `full-ctf` | 7:07 | 9:59 | 12:54 |
+| `storage-images` | 6:13 | 9:49 | 12:04 |
+| `sim-usbip` | 7:25 | 8:14 | 11:37 |
+| `v1` | 6:20 | 8:47 | 11:28 |
+| `sim-native` | 6:15 | 8:29 | 11:08 |
+| `sim-ctf` | 6:30 | 8:59 | 10:56 |
+
+- **Without the host jobs.** They build no firmware, E22 did not change them, and E24 has their limit and times. A full run starts 14 build jobs at once, so its queue can be longer than here.
+- **Digests.** In each of the 10 runs, every image was equal to `main` before this task, except `tufty2350-reference-with-filesystem.uf2`. Its bytes [depend on the machine](reference-build.md#how-the-build-works), and two versions of it came up. Each job also found its images equal to its report.
+- **What 10 runs do not show.** That a run never takes longer. A runner about 1.27 times slower than the slowest here would pass 20 minutes. `early-images` is then the first job to split.
 
 **E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.8, 21.3 and 20.9 minutes in three runs. The limit was about 30. `images` took 39.4, 39.2 and 48.2 minutes in the same runs, so a pull request waited for that job until E22.
 
