@@ -148,6 +148,7 @@ class _Client(_Stream):
         self.last = None  # seqnum submitted; Linux submits in rising order, modulo 2**32
         self.early = {}  # seqnum not submitted yet -> seqnum of its CMD_UNLINK
         self.old = {}  # those of them that can be of an earlier connection -> until when to wait for the transfer
+        self.answered = set()  # those of them that were answered without the transfer
         self.bytes = 0
         self.longest = 0.0  # control transfer, seconds
 
@@ -632,6 +633,15 @@ class UsbIp:
         if seq in c.seqs or seq in c.late:
             raise ProtocolError("seqnum %d twice" % seq)
         c.last = seq
+        cancelled = seq in c.answered
+        # Submits come in rising order, so those before this one never come.
+        c.answered = {v for v in c.answered if 0 < (v - seq) % (1 << 32) < 1 << 31}
+        if cancelled:
+            # Its cancel is answered, so only this ends it for Linux.
+            c.out += _RET.pack(_RET_SUBMIT, seq, 0, 0, 0, -errno.ECONNRESET, 0, 0, 0, 0)
+            if not c.flush():
+                self._remove(c)
+            return
         c.old.pop(seq, None)
         unlink = c.early.pop(seq, None)
         if unlink is not None:  # cancelled before it came: nobody gets it
@@ -680,12 +690,18 @@ class UsbIp:
         vhci_hcd keeps a transfer that was open when its connection ended until
         something cancels it. If the port is attached again by then, the cancel
         comes here, before any transfer. Without an answer the canceller waits
-        forever, and so does the hub worker if it waits for the canceller:
-        usb-storage's request for the number of units, which ends after 10 s,
-        does that."""
+        forever. The hub worker can wait for the canceller, and then it hangs
+        too. The request of usb-storage for the number of units does this. Linux
+        cancels it after 10 s. Such a cancel after the first transfer of the new
+        connection does not come here: _unlink answers it at once with status 0,
+        and Linux gives the transfer back.
+        If the transfer comes after all, _cmd_submit ends it without the badge."""
         for victim in [v for v, until in c.old.items() if now >= until]:
             del c.old[victim]
+            c.answered.add(victim)
             self._ret_unlink(c, c.early.pop(victim), -errno.ECONNRESET)
+            if c not in self._clients:
+                return
 
     def _unlink(self, c, seq, victim):
         if victim in c.late:
@@ -698,9 +714,9 @@ class UsbIp:
             # it cancels. The answer waits for the submit: until Linux sends
             # that, it can take the answer for one to a finished transfer, and
             # the transfer would never end.
-            if victim in c.early:  # Linux cancels a transfer once
+            if victim in c.early or victim in c.answered:  # Linux cancels a transfer once
                 raise ProtocolError("a second unlink of seqnum %d before its submit" % victim)
-            if len(c.early) >= MAX_OPEN:
+            if len(c.early) + len(c.answered) >= MAX_OPEN:
                 raise ProtocolError("too many unlinks before their submits")
             c.early[victim] = seq
             if c.last is None:

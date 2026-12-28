@@ -142,7 +142,7 @@ def attach_state():
         print("---- %s\n%s" % (title, out), flush=True)
 
 
-def enumerated(command):
+def enumerated(what, command):
     """Waits until the guest has made a device of the badge that it attached.
     That took 3 s at most in the CI runs of 28 December 2026 that were looked
     at. It takes about 11 s after a cancel that _answer_old() of usbip.py
@@ -151,14 +151,14 @@ def enumerated(command):
     try:
         guest.wait_until_succeeds(command, timeout=seconds(120))
     except Exception:
-        say("the guest has no device after the attach")
+        say("the guest has no %s after the attach" % what)
         attach_state()
         raise
 
 
 def serial_port():
     """Waits for the serial port and returns its stable name."""
-    enumerated("test -c " + BY_ID)
+    enumerated("serial port", "test -c " + BY_ID)
     name = guest.succeed("ls " + BY_ID).strip()
     assert guest.succeed("readlink -f " + name).strip().startswith("/dev/ttyACM"), name
     return name
@@ -174,7 +174,7 @@ def python(name, code, options="", resume=False):
 def drive():
     """Waits for the badge's disk and returns it. It is the only USB disk."""
     found = "lsblk -dnpo NAME,TRAN | awk '$2 == \"usb\" { print $1 }'"
-    enumerated("test -n \"$(%s)\"" % found)
+    enumerated("drive", "test -n \"$(%s)\"" % found)
     return guest.succeed(found).strip()
 
 

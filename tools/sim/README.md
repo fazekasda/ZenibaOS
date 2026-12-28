@@ -983,7 +983,9 @@ has not been tried.
   transfer before the transfer itself, for example when a program closes the
   serial port. The server keeps such a cancel until the transfer comes. Then it
   answers the cancel only, and the badge never sees the transfer. Before the
-  first transfer of a connection it waits 1 s at most, see the point above.
+  first transfer of a connection it waits 1 s at most, see the point above. If
+  the transfer comes later than that, the server ends it as cancelled, and the
+  badge does not see it either.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
   the badge again. The badge does not restart. An attach is refused until `the
   badge is ready` shows again.
