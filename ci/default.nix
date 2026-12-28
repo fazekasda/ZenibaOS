@@ -84,10 +84,6 @@ let
   };
 
   # What a group stores besides the reports of its checks.
-  named = lib.concatLists (lib.attrValues assignment.images);
-  recorded = assignment.images // {
-    older-images = assignment.images.older-images ++ lib.subtractLists named (lib.attrNames images);
-  };
   extra = lib.mapAttrs (
     _: names:
     let
@@ -99,7 +95,7 @@ let
         cat ${toString (lib.attrValues own)} > "$out"
       '';
     }
-  ) recorded;
+  ) (assignment.recorded (lib.attrNames images));
 in
 lib.listToAttrs (
   map (name: {

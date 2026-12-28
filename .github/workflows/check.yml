@@ -57,7 +57,7 @@ jobs:
       # ci/groups.nix.
       - id: groups
         env:
-          ALL: older-images v1 native full-ctf sim-native sim-usbip sim-ctf host-settings host-shell host-ctf host-apps host-network host-transport
+          ALL: early-images storage-images v1 native full-ctf sim-native sim-usbip sim-ctf host-settings host-shell host-ctf host-apps host-network host-transport
           WANTED: ${{ inputs.groups }}
         run: |
           groups=$(jq -cn --arg all "$ALL" --arg wanted "$WANTED" '
@@ -170,9 +170,9 @@ jobs:
           retention-days: 14
           overwrite: true
       - name: Summarize the Tufty 3.1.1 reference audit
-        if: matrix.group == 'older-images'
+        if: matrix.group == 'early-images'
         run: |
-          cd result-report-older-images
+          cd result-report-early-images
           {
             echo '## Tufty 3.1.1 reference audit'
             echo '```'

@@ -63,8 +63,12 @@ class Rules(unittest.TestCase):
 
     def test_longest_prefix_decides(self):
         for check, group in {
-            "tufty2350": "older-images",
-            "tufty2350-u01-launcher": "older-images",
+            "tufty2350": "storage-images",
+            "tufty2350-reference": "early-images",
+            "tufty2350-p05-experiment": "early-images",
+            "tufty2350-s02-storage": "early-images",
+            "tufty2350-s03-volumes": "storage-images",
+            "tufty2350-u01-launcher": "storage-images",
             "tufty2350-u04-refapps": "v1",
             "tufty2350-v1-candidate": "v1",
             "tufty2350-netnative": "native",
@@ -130,7 +134,7 @@ class Jobs(unittest.TestCase):
         pattern = re.search(r"^stored_name='(.*)'$", read("ci", "results.sh"), re.M)[1]
         for name in self.names:
             self.assertRegex(f"/nix/store/{'0' * 32}-ci-{name}", pattern)
-        for name in ("host-other", "images", "sim", "native-3.1.1", "tufty2350-netnative"):
+        for name in ("host-other", "images", "older-images", "sim", "native-3.1.1", "tufty2350-netnative"):
             self.assertNotRegex(f"/nix/store/{'0' * 32}-ci-{name}", pattern)
 
     def test_no_group_restores_the_cache_of_another(self):
@@ -151,7 +155,8 @@ class Firmware(unittest.TestCase):
                                   'p: builtins.mapAttrs (_: d: d.drvPath) (builtins.listToAttrs (builtins.filter '
                                   '(x: builtins.match "(tufty2350|ci-).*" x.name != null) (map (name: { inherit name; '
                                   'value = p.${name}; }) (builtins.attrNames p))))'))
-        cls.images = {path for name, path in packages.items() if not name.startswith("ci-")}
+        cls.paths = {name: path for name, path in packages.items() if not name.startswith("ci-")}
+        cls.images = set(cls.paths.values())
         cls.firmware = groups("firmware")
         cls.needs = {}
         for name in groups("names"):
@@ -170,16 +175,18 @@ class Firmware(unittest.TestCase):
         for name in self.firmware:
             self.assertTrue(self.needs[name], f"{name} builds no firmware")
 
-    def test_no_job_but_one_builds_the_older_images(self):
-        # What keeps the other jobs short (task E22): none of them builds the
-        # chain of images that starts with the reference build.
-        chain = {path for path in self.needs["older-images"] if "-u01-launcher-" not in path}
-        self.assertGreater(len(with_objects(chain)), 8)
+    def test_a_job_builds_the_images_that_it_records(self):
+        # What keeps the jobs short (task E22). An image that starts from the
+        # objects of another needs that one too, and this finds it.
+        names = " ".join(json.dumps(name) for name in self.paths)
+        recorded = groups(f"recorded [ {names} ]")
+        self.assertEqual(sorted(recorded), sorted(self.firmware))
         for name in self.firmware:
-            if name != "older-images":
-                self.assertEqual(sorted(self.needs[name] & chain), [], name)
-        for name, most in {"sim-native": 1, "sim-usbip": 1, "sim-ctf": 2}.items():
-            self.assertLessEqual(len(with_objects(self.needs[name])), most, name)
+            self.assertEqual(sorted(self.needs[name] & self.images),
+                             sorted({self.paths[image] for image in recorded[name]}), name)
+            # Only the port lock's link check has images that are no package.
+            others = with_objects(self.needs[name] - self.images)
+            self.assertEqual(len(others), 2 if name == "v1" else 0, name)
 
     def test_the_names_say_which_groups_build_firmware(self):
         # The last job of the workflow goes by the name.

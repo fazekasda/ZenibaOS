@@ -36,7 +36,15 @@ rec {
     # each job builds the images that its checks read. Checks that read the same
     # images belong together. An emulator check runs on the native image if no
     # other rule names it.
-    "tufty2350" = "older-images";
+    #
+    # The images that V1 grew from are in two jobs. Most of them start from the
+    # objects of the one before. S02 does not, so storage-images builds none of
+    # the images before it. S02's own audit reads P08.
+    "tufty2350" = "storage-images";
+    "tufty2350-boardtest" = "early-images";
+    "tufty2350-p0" = "early-images";
+    "tufty2350-reference" = "early-images";
+    "tufty2350-s02-" = "early-images";
     "tufty2350-sim-" = "sim-native";
     "tufty2350-sim-usbip-" = "sim-usbip";
     "tufty2350-sim-smoke-ctf" = "sim-ctf";
@@ -95,7 +103,8 @@ rec {
   # The only groups that may build a firmware image. The names of all others
   # begin with "host-". ci/test_groups.py checks both.
   firmware = [
-    "older-images"
+    "early-images"
+    "storage-images"
     "v1"
     "native"
     "full-ctf"
@@ -104,11 +113,37 @@ rec {
     "sim-ctf"
   ];
 
-  # The images whose digests a group records. An image that several jobs build
-  # is in each of them, and `ci/results.sh digests` compares. older-images also
-  # records every image that is in no other group.
+  # The images whose digests a group records: all that it builds. An image that
+  # several jobs build is in each of them, and `ci/results.sh digests` compares.
+  # storage-images also has every image that is in no other group.
+  recorded =
+    all:
+    images
+    // {
+      storage-images =
+        images.storage-images ++ filter (image: !(elem image (concatMap (i: i) (attrValues images)))) all;
+    };
   images = {
-    older-images = [ "tufty2350-u01-launcher" ];
+    early-images = [
+      "tufty2350"
+      "tufty2350-boardtest"
+      "tufty2350-p04-experiment"
+      "tufty2350-p05-experiment"
+      "tufty2350-p07-experiment"
+      "tufty2350-p08-lifecycle"
+      "tufty2350-reference"
+      "tufty2350-s02-storage"
+    ];
+    storage-images = [
+      "tufty2350"
+      "tufty2350-led"
+      "tufty2350-s02-storage"
+      "tufty2350-s03-volumes"
+      "tufty2350-s04-packages"
+      "tufty2350-s05-usbdisk"
+      "tufty2350-s06-netconfig"
+      "tufty2350-u01-launcher"
+    ];
     v1 = [
       "tufty2350-u01-launcher"
       "tufty2350-u02-procman"
@@ -130,7 +165,10 @@ rec {
     ];
     sim-native = [ "tufty2350-netnative" ];
     sim-usbip = [ "tufty2350-netnative" ];
-    sim-ctf = [ "tufty2350-ctf" ];
+    sim-ctf = [
+      "tufty2350-ctf"
+      "tufty2350-netnative"
+    ];
   };
 
   groupOf =

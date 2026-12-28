@@ -99,7 +99,7 @@ The CTF image `tufty2350-ctf` is the native networking image with an HTTP server
 
 ### Reusing objects between images
 
-Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: a build without one takes one to three minutes on a GitHub runner. The V1 candidate and `tufty2350-netnative` have none.
+Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: a build without one takes one to three minutes on a GitHub runner. S02, U01, the V1 candidate and `tufty2350-netnative` have none.
 
 The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
 
@@ -119,7 +119,7 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 
 ## Continuous integration
 
-`nix flake check` is the one command that runs everything locally. CI builds the same checks in 13 parallel jobs, and each job is a package you can build yourself, such as `nix build .#ci-native`:
+`nix flake check` is the one command that runs everything locally. CI builds the same checks in 14 parallel jobs, and each job is a package you can build yourself, such as `nix build .#ci-native`:
 
 | Job | Checks |
 | --- | --- |
@@ -129,7 +129,8 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 | `sim-native` | The emulator checks of the native image, except USB/IP |
 | `sim-usbip` | The USB/IP check of the native image |
 | `sim-ctf` | The emulator's smoke check of the CTF image |
-| `older-images` | The images that V1 grew from, up to U01, their audits, and every other new `tufty2350*` check |
+| `early-images` | The reference build, the board test and P04 to S02, with their audits |
+| `storage-images` | S03 to S06, U01 and the LED image, with their audits, and every other new `tufty2350*` check |
 | `host-settings` | `setup-host-tests`, the settings pages without Display, and `candidate-host-tests` |
 | `host-shell` | The launcher and its other extensions: `launcher-*`, `procman-*`, `refapps-*` and `setup-display-tests` |
 | `host-ctf` | The CTF app: `ctf-*` without `ctf-store-tests` |
@@ -141,7 +142,7 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 
 **No image passes between jobs**, because none may leave a runner. Each job builds the images that its checks read, and some are built in several jobs. An emulator check that no rule names runs in `sim-native`.
 
-**A host check must not need a firmware image.** One image takes minutes to build, and many of the older ones need the images before them. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in one of the first seven jobs. Give it a rule for the job that builds this image anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job, and that no job but `older-images` builds the older images.
+**A host check must not need a firmware image.** One image takes minutes to build, and many of the older ones need the images before them. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in one of the first eight jobs. Give it a rule for the job that builds this image anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job, and that a job builds no image but those that `ci/groups.nix` lists for it.
 
 The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. It also fails if two jobs built different images under one name.
 

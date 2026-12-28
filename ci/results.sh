@@ -33,7 +33,7 @@ stored_paths() {
 # The names ci/default.nix gives its outputs: only these groups, no other name. A firmware image, its `objects`
 # output and a vendor source tree all have other names. This holds even if the
 # allowlist is wrong, for example because an image was added to a group.
-stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|older-images|v1|native|full-ctf|sim-(native|usbip|ctf)|host-(apps|ctf|network|settings|shell|transport))$'
+stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|(early|storage)-images|v1|native|full-ctf|sim-(native|usbip|ctf)|host-(apps|ctf|network|settings|shell|transport))$'
 
 is_text() {
   [ "$(tr -d '\0' <"$1" | wc -c)" -eq "$(stat -c %s "$1")" ]
@@ -232,7 +232,7 @@ self_test() {
   expect refused "$large" "$large"
   # The farm of each group has an allowed name. An image has none, whatever it
   # is called after "ci-", and neither has a group that does not exist.
-  for name in older-images v1 sim-usbip host-shell; do
+  for name in early-images v1 sim-usbip host-shell; do
     path=$(nix-store --add "$(cp "$tmp/ci-report-fake" "$tmp/ci-$name" && echo "$tmp/ci-$name")")
     expect ok "$path" "$path"
   done

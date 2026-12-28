@@ -306,7 +306,8 @@
               name: _: nixpkgs.lib.hasPrefix "tufty2350" name
             ) self.packages.${system};
           })
-          ci-older-images
+          ci-early-images
+          ci-storage-images
           ci-v1
           ci-native
           ci-full-ctf

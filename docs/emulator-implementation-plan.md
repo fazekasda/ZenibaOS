@@ -327,9 +327,9 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 
 **E22, 28 December 2026.** The jobs are in place. The 10 runs are not done, so the limit is not shown yet.
 
-- **No chain of older images.** U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. U01 takes the licence texts from their sources and not from the S05 image. A job that needs the native image builds that one image.
-- **Seven jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`.
-- **What counts under the 20 minutes.** The time from the start of the run to the end of the last of the seven jobs. `older-images` holds only images that nobody ships, but a merge that requires `all-checks` waits for it too. The time that a job waits for a runner is reported apart. The host test jobs have their own limit in E24.
+- **No chain of older images.** S02, U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. S02 and U01 take the licence texts from their sources and not from the image before them. A job that needs the native image builds that one image.
+- **Eight jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`. The older images are in `early-images` and `storage-images`, cut at S02, so that only S02 and U01 are built in a second job.
+- **What counts under the 20 minutes.** The time from the start of the run to the end of the last of the eight jobs. The two jobs with the older images hold nothing that anybody ships, but a merge that requires `all-checks` waits for them too. The time that a job waits for a runner is reported apart. The host test jobs have their own limit in E24.
 - **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built.
 - **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
 
