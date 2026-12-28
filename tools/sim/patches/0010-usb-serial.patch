@@ -14,8 +14,8 @@ USB polling time only as fast as the endpoint takes it. A stop signal of
  internal/devices/usbserial_test.go  | 234 ++++++++++++++++++++++++++++
  internal/rp2350/chip.go             |   9 ++
  internal/rp2350/usb.go              |  26 ++++
- internal/rp2350/usb_console_test.go | 174 +++++++++++++++++++++
- 6 files changed, 656 insertions(+)
+ internal/rp2350/usb_console_test.go | 194 +++++++++++++++++++++
+ 6 files changed, 676 insertions(+)
  create mode 100644 internal/devices/usbserial.go
  create mode 100644 internal/devices/usbserial_test.go
  create mode 100644 internal/rp2350/usb_console_test.go
@@ -605,15 +605,16 @@ index 77e1a3b..5689fc1 100644
  	}
 diff --git a/internal/rp2350/usb_console_test.go b/internal/rp2350/usb_console_test.go
 new file mode 100644
-index 0000000..59d4e35
+index 0000000..24e9409
 --- /dev/null
 +++ b/internal/rp2350/usb_console_test.go
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,194 @@
 +package rp2350
 +
 +import (
 +	"bytes"
 +	"slices"
++	"sync"
 +	"sync/atomic"
 +	"testing"
 +	"time"
@@ -757,15 +758,34 @@ index 0000000..59d4e35
 +	want := pattern(8 << 10)
 +	f.in = want
 +	reads := make(chan []byte)
-+	f.c.SetUSBCDC(func(b []byte) { reads <- bytes.Clone(b) })
++	blocked := make(chan struct{})
++	var first sync.Once
++	f.c.SetUSBCDC(func(b []byte) {
++		first.Do(func() { close(blocked) })
++		reads <- bytes.Clone(b)
++	})
 +	done := make(chan struct{})
 +	go func() {
 +		defer close(done)
 +		f.c.Run(20_000_000)
 +	}()
-+	time.Sleep(100 * time.Millisecond)
++	// From the first output on, the chip can only wait for a read. A busy
++	// computer may take long to get there.
++	select {
++	case <-blocked:
++	case <-done:
++		t.Fatal("the run ended without output")
++	case <-time.After(30 * time.Second):
++		t.Fatal("no output after 30 s")
++	}
 +	stopped := f.ticks.Load()
++	// Long enough for a chip that is not held back to go on.
 +	time.Sleep(100 * time.Millisecond)
++	select {
++	case <-done:
++		t.Fatal("the run ended while nothing was read")
++	default:
++	}
 +	if now := f.ticks.Load(); now != stopped {
 +		t.Fatalf("the chip went on while nothing was read: %d, then %d", stopped, now)
 +	}
