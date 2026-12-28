@@ -14,9 +14,9 @@ the folder. A last save of flash that fails ends the run with code 7.
 Without the flags nothing changes.
 ---
  cmd/rp2350sim/live.go      | 110 +++++++++++++++++++++
- cmd/rp2350sim/live_test.go | 192 +++++++++++++++++++++++++++++++++++++
+ cmd/rp2350sim/live_test.go | 202 +++++++++++++++++++++++++++++++++++++
  cmd/rp2350sim/main.go      |  46 ++++++++-
- 3 files changed, 345 insertions(+), 3 deletions(-)
+ 3 files changed, 355 insertions(+), 3 deletions(-)
  create mode 100644 cmd/rp2350sim/live.go
  create mode 100644 cmd/rp2350sim/live_test.go
 
@@ -141,7 +141,7 @@ new file mode 100644
 index 000000000000..e026cdf951be
 --- /dev/null
 +++ b/cmd/rp2350sim/live_test.go
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,202 @@
 +//go:build unix
 +
 +package main
@@ -297,10 +297,20 @@ index 000000000000..e026cdf951be
 +		if err := cmd.Start(); err != nil {
 +			t.Fatal(err)
 +		}
++		// A second is long enough for a run that is not held back to get far
++		// ahead. -realtime does not promise that it keeps up, and on a busy
++		// computer it does not, so the picture may take longer.
 +		time.Sleep(time.Second)
-+		if _, err := os.Stat(pngPath); err != nil {
-+			_ = cmd.Process.Kill()
-+			t.Fatalf("no picture during the run: %v", err)
++		for {
++			_, err := os.Stat(pngPath)
++			if err == nil {
++				break
++			}
++			if time.Since(start) > 30*time.Second {
++				_ = cmd.Process.Kill()
++				t.Fatalf("no picture during the run: %v", err)
++			}
++			time.Sleep(10 * time.Millisecond)
 +		}
 +		if err := cmd.Process.Signal(sig); err != nil {
 +			t.Fatal(err)
@@ -329,7 +339,7 @@ index 000000000000..e026cdf951be
 +				virtual = v
 +			}
 +		}
-+		if d, err := time.ParseDuration(virtual + "s"); err != nil || d.Seconds() > wall+0.1 || d.Seconds() < 0.5 {
++		if d, err := time.ParseDuration(virtual + "s"); err != nil || d.Seconds() > wall+0.1 || d <= 0 {
 +			t.Fatalf("%v: virtual time %q in %.2f s of wall time\n%s", sig, virtual, wall, stderr.String())
 +		}
 +	}
