@@ -258,7 +258,7 @@ Networking is not part of it and stays a badge test.
 
 #### Before the station RC
 
-The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)) is not the one to release. The maintainer decided on 23 December 2026 to [freeze the RC again](kernel-stability-plan.md#decisions) with K03 to K07. That new freeze comes after E18, from `main`, and the network plan then records its commit and both digests. "The RC image" below means that one.
+The RC is frozen since 28 December 2026: commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`, native image `0162b3ff…` ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)). The maintainer decided on 23 December 2026 to [freeze the RC again](kernel-stability-plan.md#decisions) with K03 to K07, because the image frozen at `a7f2639` was not the one to release. On 26 December they decided that the commit on which E20's 300 repeats pass becomes the RC. "The RC image" below means the new one. No badge has run it.
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
@@ -271,13 +271,49 @@ The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1
 
 **E19b result, 26 December 2026.** The USB serial, USB/IP and window checks run on `tufty2350-netnative`, and the V1 candidate no longer has them. Each check has [planted faults](../tools/sim/README.md#planted-faults) that anyone can run again. The USB serial and window checks found a firmware fault: a [soft reset before the network has started](../tools/sim/README.md#soft-reset-before-the-network-has-started) stops core 0. So does an app that starts a Wi-Fi scan before then, on the native and on the CTF image. V1 does not have the soft reset fault. The native images have a [fix](network-native-reference.md#a-scan-while-the-service-does-not-run) since the same day. The CTF image does not. On the fixed image all three checks pass. The USB/IP check also passed without the fix. It does not reach the fault as long as the badge shows the launcher after the cut copy. In recovery the next soft reset would have stopped core 0. The broken `wifi.json` lines and the 33 expected screens of the disk and host tests are the same as V1's. On an i7-12700H, one run each on the fixed image `40950324…`: USB serial 66 s, window 36 s, and the USB/IP test script 281 s. It took 277 s on V1. E19b itself changes no image digest.
 
-E21 needs the maintainer at the bench and a separate request to flash.
+**E20 result, 28 December 2026.** 300 repeats of each of the eight checks passed on commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`, which is now the RC. No firmware fault was found. The [job](../tools/sim/README.md#repeat-the-checks) ran as 20 jobs with 15 sets each.
+
+| Run | Commit | Result |
+| --- | --- | --- |
+| [52029707084](https://github.com/fazekasda/ZenibaOS/actions/runs/52029707084), 27 December | `b9b3b7c8` | Did not count: 3 failures in 2,400 repeats. The window check passed 298 of 300, USB/IP 299, the other six 300. |
+| [52106850652](https://github.com/fazekasda/ZenibaOS/actions/runs/52106850652), 27 to 28 December | `2976126d` | **Counts:** 300 passes of each check, no failure, none unfinished and none missing |
+
+Both causes were faults of the test tools. After the fixes the count started again:
+
+- **Window check, twice** ([#375](https://github.com/fazekasda/ZenibaOS/issues/375)). Xvfb resets itself when its last client leaves. A window that connected at that moment was refused. [#376](https://github.com/fazekasda/ZenibaOS/pull/376) turns the reset off.
+- **USB/IP check, once** ([#377](https://github.com/fazekasda/ZenibaOS/issues/377)). Linux can send the cancel of a request before the request itself. Our server took it for a late one. [#378](https://github.com/fazekasda/ZenibaOS/pull/378) keeps an early cancel until its request comes.
+
+Times of the run that counts, with up to 4 checks at once on a GitHub runner with 4 CPUs:
+
+| Check, `tufty2350-sim-…` | Passes | Median | Slowest |
+| --- | --- | --- | --- |
+| `powercut-netnative` | 300 | 118 s | 167 s |
+| `smoke-ctf` | 300 | 276 s | 404 s |
+| `smoke-netnative` | 300 | 298 s | 435 s |
+| `smoke-v1-candidate` | 300 | 102 s | 146 s |
+| `usb-netnative` | 300 | 108 s | 153 s |
+| `usbip-netnative` | 300 | 408 s | 561 s |
+| `window-netnative` | 300 | 59 s | 88 s |
+| `workflow-netnative` | 300 | 217 s | 314 s |
+
+By the rule of three, 300 passes put the rate of chance failures of each check below 1 in 100 with 95% confidence. The slowest USB/IP pass, 9 min 21 s, is within the 10 minutes that [E13a](#e13a-disk-steps) allows. The power cut check is within the 5 minutes of [E14](#e14-power-cuts). The smoke check of the native image is not always within the 5 minutes that E05 set for the first smoke check. It has more runs now.
+
+What it does not show:
+
+- **Nothing about a badge.** It is a statement about the emulator checks on this commit, and passes no hardware step.
+- **Not that a pull request waits at most 20 minutes.** Preparing the images took 743 to 1,450 s in each job, over 20 minutes in 5 of 20, before the first check. E22 measures that limit.
+- **Not the load of the `images` job.** No image build, audit or report ran beside the checks.
+- **Not a later commit or other checks.** E28 repeats the measurement on the final set.
+
+**E21 now has its RC image.** It is open and planned for early January 2027, together with H01. It needs the maintainer at the bench and a separate request to flash.
 
 **E18 result, 25 December 2026.** Recovery now prints `picotool save -r 0x10300000 0x10F00000 public.bin`. `picotool` takes the file type from the name, and `picotool info public.img` stops with "does not have a recognized file type". `volumes-boot-tests` now checks the name and the range of the printed command, and fails on the old text. The digest of every image with this text changed: S03 to S06, U01 to U04, the V1 candidate, the native images and the CTF image. In each UF2 four bytes differ, three of them in the file name, and the size is the same. The documents and tools that pin the current images are updated: V1 `1c0fd4b2…`, native `6dfdeed9…`, full `9bb6ce48…` and CTF `42460fca…`. No badge has run these images, and `picotool save` was not run against a badge.
 
 **E21 preparation, 25 December 2026.** The steps, the bench instructions and what cannot be compared are in [Compare the badge with the emulator](emulator-badge-comparison.md). One program records both sides and compares them. Two recordings of the native image `6dfdeed9…` in the emulator agree in 22 of 23 steps. The other, a soft reset after a recovery boot, fails in the same way in both: a core halts at address 0. The comparer also finds two planted differences, and a restart that was planted on both sides. The soft reset, SOFT, is an extra step and no step of the hardware plan. No badge was used, so E21 is open and no result cell is filled. On 26 December 2026 the maintainer put the session in early January 2027 and added three [parts for the badge only](emulator-badge-comparison.md#extra-parts-for-the-badge-only): a real Wi-Fi scan, HOME while a worker loads, and the settings format with a running worker. They count in none of the comparison's results.
 
 #### After the station RC
+
+The maintainer decided on 26 December 2026 that E22, E23, E24 and E26 may start now, before the RC is released. E25, E27 and E28 wait for the RC. This replaces the older rule that all of these come after the RC. What they merge into `main` is not part of the RC.
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
@@ -291,7 +327,7 @@ E21 needs the maintainer at the bench and a separate request to flash.
 
 #### Later
 
-- **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and goes into its known limits. After the RC, a short design proposal with its costs goes to the maintainer.
+- **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and is in its [known limits](network-implementation-plan.md#known-limits-of-the-rc). After the RC, a short design proposal with its costs goes to the maintainer.
 - **E16.** After E28, a short try with a fixed limit: join a network and do one fetch. Continue only if that works.
 - **E17.** Only if E22 and E27 miss the 20 minutes. It cannot shorten the firmware builds.
 - **E15.** When someone needs to debug that way.
@@ -312,10 +348,11 @@ E21 needs the maintainer at the bench and a separate request to flash.
 | E18, E19 | Nothing. Both before the RC image is frozen |
 | E20 | E19 |
 | E21 | E18, E19 and the new freeze of the RC. The preparation can start with E19 |
-| E22, E24, E26 | The station RC |
-| E23, E25 | E22 |
+| E22, E24, E26 | E20. They need not wait for the release of the RC |
+| E23 | E22 |
+| E25 | The station RC and E22 |
 | E27 | The station RC and E22 |
-| E28 | E21, E22, E23, E24 and E27, and E17 if it runs |
+| E28 | The station RC, E21, E22, E23, E24 and E27, and E17 if it runs |
 | E16 | E28 |
 | E17 | E22 and E27, if they miss the 20 minutes |
 | E15 | When someone needs it |
@@ -339,7 +376,7 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 3. **Upstream.** Decided on 24 December 2026: no contact with the rp2350sim author yet, and no upstream patches for now.
 4. **USB disk.** Decided on 24 December 2026: phase 2 goes ahead. No step that needs root on a developer's computer is approved. If one turns out to be necessary, it waits for the maintainer.
 5. **Phase 3.** Decided on 25 December 2026: E13 and E14 only, with the disk steps first. E15 and E16 wait until someone needs them. E17 does not start now, and no fork is needed yet.
-6. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
+6. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. Changed on 26 December 2026: E22, E23, E24 and E26 [may start before](#after-the-station-rc). The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
 
 ## Not planned
 

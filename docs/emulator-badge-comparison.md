@@ -2,7 +2,7 @@
 
 **State on 25 December 2026: prepared and rehearsed on the emulator only. No step here has run on a badge.** No result in this document or in a rehearsal passes a hardware step.
 
-The same steps run once on a badge and once in the emulator, both with the same UF2 of `tufty2350-netnative`. [`simrecord.py`](../tools/hwbench/simrecord.py) records both sides with the same code and compares the two records. The maintainer judges the screens. The result goes into a copy of [the evidence template](evidence/emulator-comparison-template.md). The run is meant for the bench session of H01, with the station RC image, once that is frozen.
+The same steps run once on a badge and once in the emulator, both with the same UF2 of `tufty2350-netnative`. [`simrecord.py`](../tools/hwbench/simrecord.py) records both sides with the same code and compares the two records. The maintainer judges the screens. The result goes into a copy of [the evidence template](evidence/emulator-comparison-template.md). The run is meant for the bench session of H01, with the station RC image, [frozen on 28 December 2026](network-implementation-plan.md#rc1--verify-and-freeze-the-image).
 
 - [How it works](#how-it-works)
 - [The steps](#the-steps)
@@ -28,7 +28,7 @@ The same steps run once on a badge and once in the emulator, both with the same 
 | `different` | At least one line or value differs or is on one side only, or one side stopped or has no record, or only one side has a crash in the lines that are not compared |
 | `not comparable` | Neither side has a record of the step |
 
-What each step must show is written in `EXPECT` in [`simsteps.py`](../tools/hwbench/simsteps.py). The report prints both sides of each difference, and what was missed. No step may show a crash: a traceback, a panic, a halt or a forced reboot, in any line that was kept. The list is `CRASHES` in the same file. The one exception is the `KeyboardInterrupt` that answers the recorder's own Ctrl-C: one for each, and only before the prompt came back. `compare` ends with code 0 only if every step agreed and the person said no to no screen. **With the firmware of 26 December 2026 the step SOFT is `same failure` in two emulator recordings**, so the code is 1. See [below](#the-soft-reset-after-recovery).
+What each step must show is written in `EXPECT` in [`simsteps.py`](../tools/hwbench/simsteps.py). The report prints both sides of each difference, and what was missed. No step may show a crash: a traceback, a panic, a halt or a forced reboot, in any line that was kept. The list is `CRASHES` in the same file. The one exception is the `KeyboardInterrupt` that answers the recorder's own Ctrl-C: one for each, and only before the prompt came back. `compare` ends with code 0 only if every step agreed and the person said no to no screen. **In the two emulator recordings of the image `6dfdeed9…` the step SOFT is `same failure`**, so the code is 1. The RC has the fix and has not been recorded yet. See [below](#the-soft-reset-after-recovery).
 
 An agreed step can still have a part that is not compared. The report names it beside the verdict. A person's "no" to a screen changes no verdict. The headline counts it, and the report says which screen it was and why.
 
@@ -93,7 +93,7 @@ How each step is done, and what is compared besides the console lines:
 
 SOFT is an extra comparison and no step of the hardware plan. A soft reset (Ctrl-D, also sent by `mpremote exec`) follows a recovery boot, in which the network service was never started. What was seen in each recording: no answer came within 60 s, and the emulator's port was gone, because the emulator ends itself when a core halts. It reported `core0 halted` with "execution from unmapped bootrom address 0x00000000". The likely cause is a call through a null pointer in `firmware/net/scan_service.c`. That is known from the source and the emulator's trace. No badge has done this step with this image.
 
-[#347](https://github.com/fazekasda/ZenibaOS/pull/347) is meant to fix this and was merged on 26 December 2026. No recording has been made with it yet, so all results here are those of the image before it.
+[#347](https://github.com/fazekasda/ZenibaOS/pull/347) is meant to fix this. It was merged on 26 December 2026 and is in the RC. No recording has been made with it yet, so all results here are those of the image before it. The [window check](../tools/sim/README.md#soft-reset-before-the-network-has-started) makes a soft reset in recovery and passes on the RC, so SOFT should agree in the emulator.
 
 A badge with the same fault can behave in another way: its port can stay, or it can restart. So `different` in this step does not show by itself that the badge is free of the fault. Read both sides.
 
@@ -126,7 +126,7 @@ The recorder waits 60 s and writes down whether an answer came, whether the port
 
 At a desk, without a badge. Do this with the image that H01 will use.
 
-1. Take the commit of the RC and enter its shell. Keep all files of the comparison outside of every Git checkout, because the pictures and the logs come from the image and may not be published:
+1. Take the commit of the RC, `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`, and enter its shell. Read this document on `main`, because the RC's own copy is older. Keep all files of the comparison outside of every Git checkout, because the pictures and the logs come from the image and may not be published:
 
    ```sh
    nix develop .#bench
@@ -137,7 +137,7 @@ At a desk, without a badge. Do this with the image that H01 will use.
    nix build .#ctf-drive -o "$CMP/ctf-drive"
    ```
 
-2. Set `UF2` to the RC's file and `SHA` to the digest that the freeze recorded. The recorder refuses another file:
+2. Set `UF2` to the RC's file and `SHA` to the digest that [the freeze](network-implementation-plan.md#rc1--verify-and-freeze-the-image) recorded. The recorder refuses another file:
 
    ```sh
    export UF2=/path/to/zenibaos-netnative.uf2 SHA=...
@@ -152,7 +152,7 @@ At a desk, without a badge. Do this with the image that H01 will use.
    rec compare "$CMP/emu1/emulator.json" "$CMP/emu2/emulator.json"
    ```
 
-   All steps must be `agreed`, apart from SOFT as long as the firmware does not answer there. If another step is not, find out why before the session.
+   All steps must be `agreed`, SOFT too, because the RC has its fix. If a step is not, find out why before the session.
 
 4. Make the sheet and open it in a browser, on a screen that stands beside the badge:
 
@@ -259,6 +259,8 @@ If H01 has flashed the same file already, or the answer is no, do not flash. Pre
 
    A USB plug that bounces can close the port twice, and H8.1 then counts two restarts for one cut. If the report of step 5 shows `2` for `saves, cut and boot`, repeat with `--from H8.1` and move the plug in one firm motion. If it is `2` again, treat it as a restart of the badge.
 
+   **The badge must go dark at each pull of H8.1.** The recorder prints `registered` when the serial port closes. That does not show that the power went. If only the data contact opens and the screen stays lit, it was no cut. The recorder then waits for a start of the badge and stops after 2 minutes without one. But if the badge restarts later for another reason, for example RESET, the recorder counts a cut. So do not press RESET to help it. If the screen stayed lit, that cut does not count, whatever the report says: stop the recorder with Ctrl-C, go on as under [If something stops](#if-something-stops) and repeat the step with `--from H8.1`. That makes all three cuts again. Write down that you repeated it.
+
 4. The recorder ends with `recorded in ...`. Connect the battery again.
 5. Compare now, before the restore. The first file is the emulator's:
 
@@ -305,10 +307,10 @@ The maintainer decided on 26 December 2026 that the bench session with H01 and E
 | Part | What | Needs in the image | Badge time |
 | --- | --- | --- | --- |
 | X1 | A real Wi-Fi scan at boot, after Sleep and from a worker | [#347](https://github.com/fazekasda/ZenibaOS/pull/347), merged | 10 min |
-| X2 | HOME while a worker loads | The file lock fix, [#364](https://github.com/fazekasda/ZenibaOS/pull/364). **Not merged on 26 December 2026** | 15 min |
-| X3 | Format settings volume while a worker runs. Always the last one | The fix that stops the apps first. **It has no pull request yet on 26 December 2026** | 10 min |
+| X2 | HOME while a worker loads | The file lock fix, [#364](https://github.com/fazekasda/ZenibaOS/pull/364), merged | 15 min |
+| X3 | Format settings volume while a worker runs. Always the last one | The fix that stops the apps first, [#372](https://github.com/fazekasda/ZenibaOS/pull/372), merged | 10 min |
 
-The times are estimates. **Before the session, look whether the RC has the fix that a part needs. If not, leave the part out and write "not run: the fix is not in the image".**
+The times are estimates. **The RC has all three fixes.** With another image, look first whether it has the fix that a part needs. If not, leave the part out and write "not run: the fix is not in the image".
 
 Do them after step 5 of [Record](#4-record) and before [Restore](#5-restore). They write to both volumes, and only the restore brings the badge's own apps, Wi-Fi networks and settings back. If they run in a session without the comparison, do [Prepare](#1-prepare), [Back up](#2-back-up) and [Flash](#3-flash-only-with-a-separate-yes) first, with the same separate yes, and [Restore](#5-restore) after them.
 
@@ -401,7 +403,7 @@ Be where at least one 2.4 GHz network is in reach. The badge has no saved networ
 
 ### X2. HOME while a worker loads
 
-**Only with the file lock fix in the image.** The apps only read the drive.
+**Only with the file lock fix in the image. The RC has it.** The apps only read the drive.
 
 1. Set the boot apps: `FG: loadtest`, `WK: loadtest`.
 2. Do each run of this table. Each begins with RESET. The screen shows LOAD TEST and counts the seconds. At the moment of the table, press HOME once. The launcher opens and reads the drive. Load test is the first app and is selected: press A once, and the count is back.
@@ -444,7 +446,7 @@ The app can show the fault. In the emulator, on the image of 26 December without
 
 ### X3. Format settings volume while a worker runs
 
-**Only with the fix that stops the apps before this format, and always last.** It erases the boot apps and preferences. It does not erase the Wi-Fi networks, which are on the app volume. The recovery screen offers this format only when the settings volume cannot be mounted, so step 2 breaks that volume first. A worker can then have no file open on it. These steps show that the badge stops the worker first and that the new volume is good.
+**Only with the fix that stops the apps before this format, which the RC has, and always last.** It erases the boot apps and preferences. It does not erase the Wi-Fi networks, which are on the app volume. The recovery screen offers this format only when the settings volume cannot be mounted, so step 2 breaks that volume first. A worker can then have no file open on it. These steps show that the badge stops the worker first and that the new volume is good.
 
 1. **Ask the maintainer: "Shall I erase the settings of this badge now? The backup is good."** Go on only after a yes. After a no, go to step 10.
 2. End the log in the second terminal with Ctrl-C. Break the settings volume in the first one:
