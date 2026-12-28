@@ -7,7 +7,9 @@
 #   ci/results.sh export GROUP DIR     verify the finished results, write them to DIR
 #   ci/results.sh verify GROUP PATH... verify store paths only
 #   ci/results.sh verify-text DIR      verify what ci/sim-repeat.py wrote
-#   ci/results.sh self-test            prove that both refuse what they must
+#   ci/results.sh verify-sweep DIR     verify the report of the full power cut sweep
+#   ci/results.sh sweep-passed DIR     the same, and it must be a pass of the whole sweep
+#   ci/results.sh self-test            prove that all three refuse what they must
 #   ci/results.sh fetch GROUP DIR SHA  on GitHub: results of the merged pull request
 #   ci/results.sh digests DIR GROUP... merge the SHA256SUMS of all reports in DIR,
 #                                      and fail if one of the GROUPs has none
@@ -40,12 +42,19 @@ is_text() {
   [ "$(tr -d '\0' <"$1" | wc -c)" -eq "$(stat -c %s "$1")" ]
 }
 
+# find_all ARGUMENT...: what `find` lists, in the array `files` of the caller. A
+# guard must not pass because it could not read everything.
+find_all() {
+  mapfile -d '' -t files < <(find "$@" -print0)
+  wait "$!" || die "cannot list everything in $1"
+}
+
 # verify ALLOWLIST PATH...: the closure of the paths must stay inside the
 # allowlist, carry the names above, and hold nothing but small text files.
 verify() {
-  local allowed=$1 closure path file size target bad=0
+  local allowed=$1 closure path file size target bad=0 files
   shift
-  closure=$(nix-store --query --requisites "$@" | sort -u)
+  closure=$(nix-store --query --requisites "$@" | sort -u) || die "cannot list what the paths need"
   while read -r path; do
     if ! grep -qxF "$path" <<<"$allowed" || ! [[ $path =~ $stored_name ]]; then
       echo "forbidden: $path is not a CI report" >&2
@@ -53,46 +62,72 @@ verify() {
       continue
     fi
     size=0
-    while IFS= read -r -d '' file; do
+    find_all "$path" -type f
+    for file in "${files[@]}"; do
       size=$((size + $(stat -c %s "$file")))
       if ! is_text "$file"; then
         echo "forbidden: $file is not text" >&2
         bad=1
       fi
-    done < <(find "$path" -type f -print0)
+    done
     if [ "$size" -gt "$max_report_bytes" ]; then
       echo "forbidden: $path holds more than $max_report_bytes bytes" >&2
       bad=1
     fi
     # The workflow copies the reports with links followed, so a link may only
     # lead to another verified path.
-    while IFS= read -r -d '' file; do
+    find_all "$path" -type l
+    for file in "${files[@]}"; do
       target=$(readlink "$file")
       if ! grep -qxF "$target" <<<"$allowed"; then
         echo "forbidden: $file links to $target" >&2
         bad=1
       fi
-    done < <(find "$path" -type l -print0)
+    done
   done <<<"$closure"
   [ "$bad" -eq 0 ] || die "refusing to store these results"
 }
 
-# verify_text DIR: the results of ci/sim-repeat.py. They are no store paths, so
-# the rules are: its own file names only, no link, printable UTF-8 only, and the
-# size limit of a report for all files together.
+# verify_text DIR: the results of ci/sim-repeat.py.
 verify_text() {
-  local dir=$1 file name size=0 bad=0
+  verify_files "$1" results.json '^(results\.json|logs/set[0-9]{2}-tufty2350-sim-[a-z0-9-]+\.log)$' "$max_report_bytes"
+}
+
+# verify_sweep DIR: the report of tools/sim/powercut.py, for nightly.yml. It also
+# goes into the Actions cache, so the limit is far below 1 MB.
+verify_sweep() {
+  verify_files "$1" report.txt '^report\.txt$' $((256 * 1024))
+}
+
+# sweep_passed DIR: the report is good and says that the whole sweep passed. A
+# part of the sweep ends with "result: ok" too, but names its options.
+sweep_passed() {
+  local report=$1/report.txt name
+  verify_sweep "$1"
+  [ "$(tail -n 1 "$report")" = 'result: ok' ] || die "the sweep did not pass"
+  grep -qxF 'run again: nix run .#sim-powercut --' "$report" || die "this was not the whole sweep"
+  for name in first select erase wifi; do
+    grep -qE "^$name: ([1-9][0-9]*) units .*, \1 of them cut, " "$report" || die "the sweep did not cut every unit of $name"
+  done
+}
+
+# verify_files DIR REQUIRED PATTERN BYTES: text files that are no store paths. The
+# rules are: only names that match, REQUIRED among them, no link, printable UTF-8
+# only, and a size limit for all files together.
+verify_files() {
+  local dir=$1 required=$2 pattern=$3 limit=$4 file name size=0 bad=0 files
   [ -d "$dir" ] && [ ! -L "$dir" ] || die "$dir is not a directory"
-  [ -f "$dir/results.json" ] || die "$dir has no results.json"
-  while IFS= read -r -d '' file; do
+  [ -f "$dir/$required" ] || die "$dir has no $required"
+  find_all "$dir" -mindepth 1
+  for file in "${files[@]}"; do
     name=${file#"$dir"/}
-    if [ "$name" = logs ] && [ -d "$file" ] && [ ! -L "$file" ]; then continue; fi
+    if [ "$name" = logs ] && [[ $pattern == *logs/* ]] && [ -d "$file" ] && [ ! -L "$file" ]; then continue; fi
     if [ -L "$file" ] || [ ! -f "$file" ]; then
       echo "forbidden: $name is not a plain file" >&2
       bad=1
       continue
     fi
-    if ! [[ $name =~ ^(results\.json|logs/set[0-9]{2}-tufty2350-sim-[a-z0-9-]+\.log)$ ]]; then
+    if ! [[ $name =~ $pattern ]]; then
       echo "forbidden: $name is not a result" >&2
       bad=1
     fi
@@ -102,9 +137,9 @@ verify_text() {
       bad=1
     fi
     size=$((size + $(stat -c %s "$file")))
-  done < <(find "$dir" -mindepth 1 -print0)
-  if [ "$size" -gt "$max_report_bytes" ]; then
-    echo "forbidden: $dir holds more than $max_report_bytes bytes" >&2
+  done
+  if [ "$size" -gt "$limit" ]; then
+    echo "forbidden: $dir holds more than $limit bytes" >&2
     bad=1
   fi
   [ "$bad" -eq 0 ] || die "refusing to upload these results"
@@ -166,7 +201,7 @@ digests() {
     [ -s "$dir/report-$group/SHA256SUMS" ] || { [ $# -eq 1 ] && [ -s "$dir/SHA256SUMS" ]; } ||
       die "the report of $group has no digests"
   done
-  sums=$(find "$dir" -maxdepth 2 -name SHA256SUMS -exec cat {} + | sort -u | sort -k2)
+  sums=$(find "$dir" -maxdepth 2 -name SHA256SUMS -exec cat {} + | sort -u | sort -k2) || die "cannot read every report in $dir"
   [ -n "$sums" ] || die "$dir has no digests"
   twice=$(awk '{ print $2 }' <<<"$sums" | uniq -d)
   [ -z "$twice" ] || die "the jobs built different images: $twice"
@@ -259,6 +294,69 @@ self_test_text() {
   done
 }
 
+self_test_sweep() {
+  local tmp name
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  for name in good empty uf2 name log link large; do
+    mkdir "$tmp/$name"
+    printf 'tufty2350-sim-powercut\nresult: ok\n' >"$tmp/$name/report.txt"
+  done
+  expect_from verify_sweep ok "$tmp/good"
+  rm "$tmp/empty/report.txt"
+  printf 'UF2\n\x57\x51\x5d\x9e\0\0' >"$tmp/uf2/report.txt"
+  echo text >"$tmp/name/cut-wifi-2-torn.bin"
+  mkdir "$tmp/log/logs"
+  ln -sf /etc/hostname "$tmp/link/report.txt"
+  head -c $((256 * 1024 + 1)) /dev/zero | tr '\0' x >"$tmp/large/report.txt"
+  for name in empty uf2 name log link large; do
+    expect_from verify_sweep refused "$tmp/$name"
+  done
+  # Text, but no pass of the whole sweep.
+  expect_from sweep_passed refused "$tmp/good"
+  mkdir "$tmp/full"
+  printf '%s\n' 'first: 4 units (2 erases, 2 programs), 4 of them cut, 12 cuts, 5 boots' \
+    'select: 3 units (0 erases, 3 programs), 3 of them cut, 9 cuts, 7 boots' \
+    'erase: 5 units (2 erases, 3 programs), 5 of them cut, 15 cuts, 12 boots' \
+    'wifi: 119 units (7 erases, 112 programs), 119 of them cut, 357 cuts, 355 boots' \
+    'run again: nix run .#sim-powercut --' 'total 711 s wall, 4 jobs' 'result: ok' >"$tmp/full/report.txt"
+  expect_from sweep_passed ok "$tmp/full"
+  for name in 's/^result: ok/result: FAIL/' 's/ --$/ -- --ci/' 's/ --$/ -- --scenario select/' '/^wifi/d' \
+    's/ 119 of them/ 2 of them/' '$d'; do
+    sed "$name" "$tmp/full/report.txt" >"$tmp/good/report.txt"
+    expect_from sweep_passed refused "$tmp/good"
+  done
+  cp "$tmp/full/report.txt" "$tmp/name/"
+  expect_from sweep_passed refused "$tmp/name"
+}
+
+# A `find` that lists what is there and then fails, as for a folder that it may
+# not read. Each guard must then refuse what it accepts otherwise.
+self_test_find() {
+  local tmp real path
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  real=$(command -v find)
+  mkdir -p "$tmp/bin" "$tmp/report-v1" "$tmp/sweep" "$tmp/text"
+  printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$real" >"$tmp/bin/find"
+  chmod +x "$tmp/bin/find"
+  echo '11  x/x.uf2' >"$tmp/report-v1/SHA256SUMS"
+  echo text >"$tmp/sweep/report.txt"
+  echo text >"$tmp/text/results.json"
+  echo text >"$tmp/ci-report-find"
+  path=$(nix-store --add "$tmp/ci-report-find")
+  # shellcheck disable=SC2329 # expect_from calls it.
+  broken_find() { PATH=$tmp/bin:$PATH "$@"; }
+  expect_from verify ok "$path" "$path"
+  expect_from broken_find refused verify "$path" "$path"
+  expect_from verify_sweep ok "$tmp/sweep"
+  expect_from broken_find refused verify_sweep "$tmp/sweep"
+  expect_from verify_text ok "$tmp/text"
+  expect_from broken_find refused verify_text "$tmp/text"
+  expect_from digests ok "$tmp" v1
+  expect_from broken_find refused digests "$tmp" v1
+}
+
 self_test() {
   local tmp image objects text other linked symlink binary large name path
   tmp=$(mktemp -d)
@@ -341,6 +439,8 @@ fetch() {
 if [ "${1:-}" = self-test ]; then
   self_test
   self_test_text
+  self_test_sweep
+  self_test_find
   self_test_digests
   self_test_images
   exit
@@ -356,7 +456,19 @@ if [ "${1:-}" = verify-text ]; then
   echo "$2 may be uploaded"
   exit
 fi
-[ $# -ge 2 ] || die "usage: ci/results.sh key|build|export|verify|fetch GROUP [...], digests DIR, verify-text DIR, or self-test"
+if [ "${1:-}" = verify-sweep ]; then
+  [ $# -eq 2 ] || die "usage: ci/results.sh verify-sweep DIR"
+  verify_sweep "${2%/}"
+  echo "$2 may be stored"
+  exit
+fi
+if [ "${1:-}" = sweep-passed ]; then
+  [ $# -eq 2 ] || die "usage: ci/results.sh sweep-passed DIR"
+  sweep_passed "${2%/}"
+  echo "$2 is a pass of the whole sweep"
+  exit
+fi
+[ $# -ge 2 ] || die "usage: ci/results.sh key|build|export|verify|fetch GROUP [...], digests DIR, verify-text DIR, verify-sweep DIR, sweep-passed DIR, or self-test"
 command=$1 group=$2
 shift 2
 
@@ -404,7 +516,8 @@ case "$command" in
     written=$(sed -n 's/^StorePath: //p' "$dir"/*.narinfo | sort)
     [ "$written" = "$(printf '%s\n' "${paths[@]}" | sort)" ] ||
       die "$dir does not hold exactly the verified paths"
-    [ "$(find "$dir/nar" -type f | wc -l)" -le "$(wc -l <<<"$written")" ] ||
+    find_all "$dir/nar" -type f
+    [ ${#files[@]} -le "$(wc -l <<<"$written")" ] ||
       die "$dir holds data without a narinfo"
     nix path-info --size "${paths[@]}"
     echo "stored ${#paths[@]} of $(wc -l <<<"$allowed") results, $(du -sh "$dir" | cut -f1)"

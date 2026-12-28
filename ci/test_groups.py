@@ -4,13 +4,18 @@
 - `problems` finds a check in no group and one in two.
 - The workflow has a job for every group, and ci/results.sh can store it.
 - No group but those in `firmware` depends on a firmware image.
+- The USB/IP check does not read what ci/scope.py says that it does not read.
 """
 
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import unittest
+
+import scope
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -34,12 +39,12 @@ def read(*path):
 
 
 def matrix(workflow):
-    """The names of the jobs that the workflow makes: the list ALL of its scope
-    job, if the matrix takes its groups from there."""
-    lists = re.findall(r"^ +ALL: (.*)$", workflow, re.M)
-    if len(lists) != 1 or "group: ${{ fromJSON(needs.scope.outputs.groups) }}\n" not in workflow:
-        return []
-    return lists[0].split()
+    """The names of the jobs that the workflow makes: the list of ci/scope.py, if
+    the matrix takes its groups from there."""
+    parts = ("group: ${{ fromJSON(needs.scope.outputs.groups) }}\n",
+             "groups: ${{ steps.decide.outputs.groups }}\n",
+             "ci/scope.py decide")
+    return scope.GROUPS if all(part in workflow for part in parts) else []
 
 
 def firmware_builds(derivations):
@@ -129,12 +134,7 @@ class Jobs(unittest.TestCase):
     def test_every_group_has_one_job(self):
         self.assertEqual(sorted(matrix(self.workflow)), sorted(self.names))
 
-    def test_a_missing_job_is_seen(self):
-        for name in self.names:
-            changed = re.sub(rf"(ALL: .*?) ?\b{name}(?= |$)", r"\1", self.workflow, count=1, flags=re.M)
-            self.assertNotEqual(changed, self.workflow)
-            self.assertEqual(sorted(matrix(changed) + [name]), sorted(self.names))
-        # A matrix that does not use the list.
+    def test_a_matrix_that_does_not_use_the_list_is_seen(self):
         fixed = self.workflow.replace("${{ fromJSON(needs.scope.outputs.groups) }}", "[native]")
         self.assertEqual(matrix(fixed), [])
 
@@ -215,6 +215,37 @@ class Firmware(unittest.TestCase):
             if name not in self.firmware:
                 self.assertEqual(sorted(needs), [], f"{name} would build firmware. Name the check that needs it "
                                  "tufty2350-..., or take what it needs from the image's sources")
+
+
+class NotRead(unittest.TestCase):
+    """ci/scope.py leaves out the USB/IP check if a pull request changes only
+    files that the check does not read, or that somebody judged. This proves the
+    first half: change every such file, and the check stays the same."""
+
+    CHECK = "checks.x86_64-linux.tufty2350-sim-usbip-netnative.drvPath"
+
+    def check(self, changed):
+        """The check's derivation in a copy with a line more in the CHANGED files."""
+        with tempfile.TemporaryDirectory() as folder:
+            copy = os.path.join(folder, "source")
+            for path in self.files:
+                target = os.path.join(copy, path)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(os.path.join(ROOT, path), target, follow_symlinks=False)
+            for path in changed:
+                with open(os.path.join(copy, path), "ab") as file:
+                    file.write(b"\n")
+            return run("nix", "eval", "--raw", f"path:{copy}#{self.CHECK}")
+
+    def test_the_check_does_not_read_them(self):
+        self.files = [path for path in run("git", "ls-files", "-z").split("\0")[:-1]
+                      if os.path.isfile(os.path.join(ROOT, path))]
+        unread = [path for path in self.files if scope.needs_usbip(path) == (False, "a text")
+                  or scope.needs_usbip(path)[1].startswith("in NOT_READ")]
+        self.assertGreater(len(unread), 500)
+        self.assertEqual(self.check(unread), run("nix", "eval", "--raw", f".#{self.CHECK}"))
+        # The control: a file that the image is built from.
+        self.assertNotEqual(self.check(["firmware/runtime/znet_wlan.c"]), self.check([]))
 
 
 if __name__ == "__main__":

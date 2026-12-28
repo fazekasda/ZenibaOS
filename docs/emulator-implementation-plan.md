@@ -250,7 +250,7 @@ Networking is not part of it and stays a badge test.
 #### Rules
 
 - **Images.** The native image gets the full set. On pull requests, the run that loads an app on each core uses one PSRAM delay. The V1 candidate keeps only the smoke check, without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out while its own plan is compile-only.
-- **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass.
+- **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass. Pushes to `main` run USB/IP too.
 - **Merging.** GitHub blocks a merge while a check is red or missing. The maintainer can bypass this. An agent never does.
 - **A red run that looks like chance.** Save the log in an issue first. Then one rerun may unblock the merge. After its second false alarm a check stops blocking until it is fixed. Nothing repeats a failed check by itself.
 - **Emulator version.** The pin does not move before the RC.
@@ -325,7 +325,7 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
-**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed.
+**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed, except that of the reference image with a filesystem, whose bytes depend on the machine.
 
 - **No chain of older images.** S02, U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. S02 and U01 take the licence texts from their sources and not from the image before them. The jobs `sim-native` and `sim-usbip` build only the native image. `sim-ctf` builds the CTF image too, and `native` also builds V1 and the test images.
 - **Eight jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`. The older images are in `early-images` and `storage-images`, cut at S02, so that only S02 and U01 are built in a second job.
@@ -352,7 +352,7 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | 9 | [52247727171](https://github.com/fazekasda/ZenibaOS/actions/runs/52247727171) | passed | 14:44 | 25 s | `native` 14:24 | 81 |
 | 10 | [52248032451](https://github.com/fazekasda/ZenibaOS/actions/runs/52248032451) | passed | 12:21 | 22 s | `native` 12:02 | 73 |
 
-The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The likely cause is the [hang in Linux](../tools/sim/README.md) that the emulator notes describe. The log does not prove it. The check did not change in this task, and [#387](https://github.com/fazekasda/ZenibaOS/issues/387) follows it up. The failure did not come again in the 10 runs.
+The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The cause was most likely the [hang after a quick detach and attach](../tools/sim/README.md#usb-over-ip): our server did not answer a cancel from the connection before. The log has no stacks, so this is not proven. The steps of the check and the bytes of its image did not change in this task, and [#391](https://github.com/fazekasda/ZenibaOS/pull/391) fixed the server for [#387](https://github.com/fazekasda/ZenibaOS/issues/387). The failure did not come again in the 10 runs.
 
 | Job in the 10 runs | Fastest | Median | Slowest |
 | --- | --- | --- | --- |
@@ -368,6 +368,33 @@ The first series stopped after its two runs, because the USB/IP check failed in 
 - **Without the host jobs.** They build no firmware, E22 did not change them, and E24 has their limit and times. A full run starts 14 build jobs at once, so its queue can be longer than here.
 - **Digests.** In each of the 10 runs, every image was equal to `main` before this task, except `tufty2350-reference-with-filesystem.uf2`. Its bytes [depend on the machine](reference-build.md#how-the-build-works), and two versions of it came up. Each job also found its images equal to its report.
 - **What 10 runs do not show.** That a run never takes longer. A runner about 1.27 times slower than the slowest here would pass 20 minutes. `early-images` is then the first job to split.
+
+**E23 result, 28 December 2026.** The [nightly job](../CONTRIBUTING.md#at-night) and the [path rule for USB/IP](../CONTRIBUTING.md#which-groups-a-run-has) are ready. The trial runs below used a temporary branch, because a schedule works only from `main`. The first planned run has not happened yet.
+
+- **At night.** `sim-usbip` runs every night without stored results. The full power cut sweep runs unless its latest run with the same image, script and emulator passed. The memory is a small text in the Actions cache. Only a report of the whole sweep counts as a pass, and a failure, a time limit or a lost runner after a pass makes it run again. The CTF check joins them when the switch in `ci/scope.py` is set, which is planned for 31 December.
+- **The sweep on a runner.** It took 11 min 52 s and 19 min 49 s in two runs, and the whole job 15 min 33 s and 24 min 16 s. Runners differ that much. The laptop with 14 cores needs about 12 minutes. The first run gave the same counts as [before](../tools/sim/README.md#power-cuts).
+- **The path rule.** A pull request leaves out `sim-usbip` only if no changed file can reach the check. The contents of all source files in the check's derivation were compared with the files of the repository. That gave 391 files. All files of the image among them run the check. The first version left out networking and settings pages. Two reviews showed that this was too wide: the check also reads the reason for a broken `wifi.json`, stops the network service and opens pages. What is left are an app that the check does not install and ten files of host tests. A test changes all files that are listed as not read and shows that the check's derivation stays the same.
+- **Pushes to `main`** run USB/IP, except for a change to only `rust/`. This finds a mistake in the lists right after the merge.
+- **Storage.** The sweep stores two entries for each of its runs, together about 3 KB. The other nightly jobs store nothing there.
+
+| Trial run | What was planted | What happened |
+| --- | --- | --- |
+| [1](https://github.com/fazekasda/ZenibaOS/actions/runs/52253698878) | A fault in USB/IP, a time limit of 4 minutes for the sweep | It opened [#389](https://github.com/fazekasda/ZenibaOS/issues/389) and [#390](https://github.com/fazekasda/ZenibaOS/issues/390), both without the log. `gh` refuses a log with colours. That is fixed. |
+| [2](https://github.com/fazekasda/ZenibaOS/actions/runs/52255202231) | The same fault in USB/IP, `ignore-state` in the sweep | A comment with the log in #389. The sweep passed, so #390 got none: this fault does not show in the scenario `select` alone. |
+| [3](https://github.com/fazekasda/ZenibaOS/actions/runs/52272987752) | Nothing. The CTF check at night | All passed: USB/IP, the CTF check and the full sweep. No issue and no comment. |
+| [4](https://github.com/fazekasda/ZenibaOS/actions/runs/52275695244) | A failure before the USB/IP check, `drop-op` in the sweep, the CTF job cancelled | #389 was closed, so [#393](https://github.com/fazekasda/ZenibaOS/issues/393) was opened. #390 got a comment with the log. [#394](https://github.com/fazekasda/ZenibaOS/issues/394) reports the cancelled job. The job also found the pass of run 3. |
+| [5](https://github.com/fazekasda/ZenibaOS/actions/runs/52276907804), `check.yml` | A change to one text, handled like a pull request, with the CTF switch set | `sim-usbip` and `sim-ctf` were left out, and `all-checks` passed. |
+| [6](https://github.com/fazekasda/ZenibaOS/actions/runs/52278982236) | Nothing, only the sweep | The full sweep passed, and its pass was noted. |
+| [7](https://github.com/fazekasda/ZenibaOS/actions/runs/52282921435) | A forced sweep with a limit of 2 minutes | It noted that it did not pass, and opened [#396](https://github.com/fazekasda/ZenibaOS/issues/396) with the log. |
+| [8](https://github.com/fazekasda/ZenibaOS/actions/runs/52283995964) | Only the scenario `select`, which ends with `result: ok` | It found the entry of run 7 and not the older pass, so it did not skip. The partial sweep was refused as a pass and added to #396. |
+
+Runs 6 to 8 came after the review and had no USB/IP check.
+
+What it does not show:
+
+- **A planned start.** GitHub can start it late or not at all, and then nobody is told.
+- **The rule on a real pull request** that leaves out USB/IP. Run 5 was a push that took the same path.
+- **A sweep that is skipped with the final form of the memory.** Run 4 skipped with the first form. The test for a pass accepts the real report of run 3.
 
 **E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.8, 21.3 and 20.9 minutes in three runs. The limit was about 30. `images` took 39.4, 39.2 and 48.2 minutes in the same runs, so a pull request waited for that job until E22.
 

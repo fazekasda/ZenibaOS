@@ -99,7 +99,7 @@ The CTF image `tufty2350-ctf` is the native networking image with an HTTP server
 
 ### Reusing objects between images
 
-Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: on a GitHub runner, a build without one took 1 min 24 s to 2 min 44 s alone, and up to 5 min 40 s beside another image build. S02, U01, the V1 candidate and `tufty2350-netnative` have none.
+Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: on a GitHub runner, a build without one took 1 min 24 s to 2 min 51 s alone, and up to 5 min 40 s beside another image build. S02, U01, the V1 candidate and `tufty2350-netnative` have none.
 
 The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
 
@@ -155,7 +155,7 @@ The host jobs took this long on 28 December 2026, in minutes. A job that reuses 
 
 **A host check must not need a firmware image.** One image takes minutes to build, and many of the older ones need the images before them. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in one of the first eight jobs. Give it a rule for the job that builds this image anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job, and that a job builds no image but those that `ci/groups.nix` lists for it.
 
-The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. It also fails if two jobs built different images under one name, or if a job that builds images reports no digests. A digest is a stored result, so each job also hashes the images that are on its runner and fails if one differs from its report. Only `tufty2350-reference-with-filesystem.uf2` is left out, because its bytes depend on the machine.
+The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing. It passes if a change to only `rust/` skipped them, or if a [rule](#which-groups-a-run-has) left out a group. It also fails if two jobs built different images under one name, or if a job that builds images reports no digests. A digest is a stored result, so each job also hashes the images that are on its runner and fails if one differs from its report. Only `tufty2350-reference-with-filesystem.uf2` is left out, because its bytes depend on the machine.
 
 To see what a run costs without stored results, start one by hand. It reuses and saves no results of our own checks. Nix still takes tools from its configured caches, and the text reports are still uploaded. `groups` limits it to some jobs, and its last job is then called `some-checks`:
 
@@ -164,7 +164,51 @@ gh workflow run check.yml --ref my-branch -f fresh=true
 gh workflow run check.yml --ref my-branch -f fresh=true -f groups='sim-native sim-usbip'
 ```
 
-The workflow runs for pull requests, for pushes to `main` and on manual dispatch. A push to a branch without a pull request starts nothing. A new push to a pull request cancels the run it replaces.
+### Which groups a run has
+
+The job `scope` runs [`ci/scope.py`](ci/scope.py), which holds the list of the groups and these rules:
+
+| Event | `sim-usbip` | `sim-ctf` |
+| --- | --- | --- |
+| Pull request | Unless no changed file can reach the check | Yes. At night only after 40C3. |
+| Push to `main` | Yes | Yes. At night only after 40C3. |
+| By hand | Yes, or what `groups` names | Yes, or what `groups` names |
+| [At night](#at-night) | Yes, without stored results | After 40C3, without stored results |
+
+All other groups always run. A pull request or a push that changes only the all-Rust experiment builds nothing at all, also no `sim-usbip`.
+
+**A pull request runs `sim-usbip` unless every changed file is known not to matter.** The script has three lists. `USB` always runs the check. `NOT_READ` names files that the check does not read. `ci/test_groups.py` proves that: it changes all of them, and the derivation of the check stays the same. `OTHER` is short and was judged by a person: an app that the check does not install, and some host tests whose sources lie beside the firmware. No file of the image is in it, not even networking or a settings page, because the check boots the whole shell, opens pages and stops the network service. A file in no list runs the check, and so does a Nix file, a change in `ci/` and a diff that cannot be read. So mostly texts, host tests, bench tools and the CTF's apps leave it out. `ci/test_scope.py` fails if an entry of a list matches no file any more. It does not notice that one file of a listed folder is gone. To ask about a file:
+
+```sh
+ci/scope.py why tools/hwbench/hwbench.py experiment/launcher/zeniba_shell.py
+```
+
+**A push to `main` runs it**, unless only the all-Rust experiment changed. Nobody waits for that run, and a mistake in the lists then shows after the merge, with the commit that caused it. If the image and the check did not change, the stored result is used again.
+
+**`all-checks` decides for itself.** It works out the changed files and the rules again and compares that with what `scope` said and with the reports. It fails if a group is missing, has no report or was left out against the rules. If it cannot read the changes, nothing may be left out.
+
+**The switch after 40C3** is the line `CTF_AT_NIGHT = False` in `ci/scope.py`. `True` takes `sim-ctf` out of pull requests and pushes to `main` and puts it into the nightly run. Nothing else changes. The tests cover both positions.
+
+### At night
+
+[`nightly.yml`](.github/workflows/nightly.yml) runs every night on `main`, at 01:23 UTC or later. It has three parts:
+
+- **`sim-usbip`**, and `sim-ctf` after 40C3. No stored result is restored, so the check runs also when nothing changed.
+- **`sweep`**, the [full power cut sweep](tools/sim/README.md#power-cuts). It does not run if its latest run with the same image, script and emulator passed. The memory is a small text in the Actions cache, under the hash of the sweep's derivation. Each run that sweeps adds one entry before the build and one with the result, and the newest one counts. Only the report of the whole sweep is a pass. GitHub deletes an entry that nobody read for 7 days. Without an entry the sweep runs again.
+- **`report`**, which opens an issue for each part that did not pass. It has the commit, the links and the end of the log. While that issue is open, a later failure of the same part adds a comment. After you closed it, the next failure opens a new one. A time limit, a cancelled job and a failure before the check count too. You may change the title, but keep the first two lines of the text, which are not visible on the page. If GitHub's API fails three times, the job `report` is red, and a red run may have no issue.
+
+Nothing repeats a failed check. To start a run by hand, also to run the sweep again after a pass:
+
+```sh
+gh workflow run nightly.yml --ref main
+gh workflow run nightly.yml --ref main -f sweep=true
+```
+
+A run on another branch opens no issue. If GitHub starts no run at all, nobody is told. GitHub can leave out a planned run when it is busy, and it stops the schedule of a public repository after 60 days without activity.
+
+### When the workflow runs
+
+The workflow `check.yml` runs for pull requests, for pushes to `main` and on manual dispatch. A push to a branch without a pull request starts nothing. A new push to a pull request cancels the run it replaces.
 
 A separate workflow, [`sim-repeat.yml`](.github/workflows/sim-repeat.yml), is started only by hand and [repeats the emulator checks](tools/sim/README.md#repeat-the-checks) on one commit.
 

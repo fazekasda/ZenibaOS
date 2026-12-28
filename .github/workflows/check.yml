@@ -38,54 +38,37 @@ jobs:
         run: ci/test_sim_repeat.py
       - name: Test which job builds which check, and which of them build firmware
         run: ci/test_groups.py
+      - name: Test the rules for pull requests and for the night
+        run: ci/test_scope.py
+      - name: Test the script that reports a failure at night
+        run: ci/test_nightly.py
 
   # Which groups run, and is there anything for them to build? A change to
-  # nothing but the all-Rust experiment has its own workflow, rust.yml.
+  # nothing but the all-Rust experiment has its own workflow, rust.yml. A pull
+  # request leaves out sim-usbip if it changes nothing that can reach that check.
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      build: ${{ steps.changes.outputs.build }}
-      groups: ${{ steps.groups.outputs.groups }}
+      build: ${{ steps.decide.outputs.build }}
+      groups: ${{ steps.decide.outputs.groups }}
+      left_out: ${{ steps.decide.outputs.left_out }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request is checked out as a merge commit, whose first
           # parent is the base.
           fetch-depth: 2
-      # One job for each group. ci/test_groups.py compares this list with
-      # ci/groups.nix.
-      - id: groups
-        env:
-          ALL: early-images storage-images v1 native full-ctf sim-native sim-usbip sim-ctf host-settings host-shell host-ctf host-apps host-network host-transport
-          WANTED: ${{ inputs.groups }}
-        run: |
-          groups=$(jq -cn --arg all "$ALL" --arg wanted "$WANTED" '
-            def names: [splits(" +") | select(. != "")];
-            ($all | names) as $all | ($wanted | names | unique) as $wanted |
-            if $wanted == [] then $all
-            elif $wanted - $all == [] then $wanted
-            else error("no such group: \($wanted - $all)") end')
-          echo "groups=$groups" >> "$GITHUB_OUTPUT"
-      # Whatever goes wrong here, the output stays unset and the jobs run.
-      - id: changes
+      # The list of groups and the rules are in ci/scope.py. If it cannot tell
+      # what changed, everything runs.
+      - id: decide
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          WANTED: ${{ inputs.groups }}
         run: |
-          set -euo pipefail
-          case "$EVENT" in
-            pull_request) base=HEAD^1 ;;
-            push)
-              git fetch --quiet --depth=1 origin "$BEFORE"
-              base=$BEFORE
-              ;;
-            *) exit 0 ;;
-          esac
-          changed=$(git diff --name-only --no-renames "$base" HEAD)
-          if [ -n "$changed" ] && ! grep -qvE '^(rust/|\.github/workflows/rust\.yml$)' <<<"$changed"; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -o pipefail
+          ci/scope.py decide | tee -a "$GITHUB_STEP_SUMMARY"
 
   # ci/groups.nix puts every flake check into exactly one of these groups. No image may
   # leave a runner, so each job builds the images that its checks read.
@@ -211,12 +194,25 @@ jobs:
             [ "$BUILD" = success ]
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.build.result == 'success'
+        with:
+          # As in the job `scope`.
+          fetch-depth: 2
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.build.result == 'success'
         with:
           pattern: report-*
           path: result-reports
+      # Works out again what had to run, and compares it with what `scope` said
+      # and with the reports. Also if there was nothing to build.
+      - name: No group is missing
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          WANTED: ${{ inputs.groups }}
+          NEEDED: ${{ needs.scope.outputs.build }}
+          RAN: ${{ needs.scope.outputs.groups }}
+          LEFT_OUT: ${{ needs.scope.outputs.left_out }}
+        run: ci/scope.py verify result-reports
       # Also fails if two jobs built different images under one name, or if the
       # report of a job that builds images has no digests. Each job has compared
       # its images with its report. The host groups build no image.

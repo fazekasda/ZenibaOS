@@ -1,0 +1,195 @@
+# What is too slow or too rare for every pull request (task E23). It runs at
+# night on main, and by hand. See CONTRIBUTING.md, "At night". Which groups run
+# here, and the switch for the CTF check, are in ci/scope.py.
+#
+# Nothing here repeats a failed check. A failure becomes an issue instead.
+name: Nightly
+on:
+  schedule:
+    # In UTC, and away from the full hour, when GitHub is busy.
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+    inputs:
+      sweep:
+        description: Run the power cut sweep even if its latest run on this image passed.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# No `concurrency`: GitHub drops a waiting run without a word when a third one
+# comes, and nobody would hear of it.
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: List the groups
+        id: plan
+        run: ci/scope.py nightly
+
+  # The same groups as in check.yml, but nothing is restored and nothing is
+  # saved, so Nix has to run each check. No image may leave a runner.
+  check:
+    name: ${{ matrix.group }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
+    env:
+      GROUP: ${{ matrix.group }}
+      RESULTS: ${{ github.workspace }}/result-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build the checks
+        id: build
+        run: ci/results.sh build "$GROUP" "$RESULTS"
+      # The guard. It writes only verified reports to the folder, which stays here.
+      - name: Verify the results
+        run: ci/results.sh export "$GROUP" "$RESULTS"
+      - name: Copy the reports
+        run: cp -rL "result-$GROUP" "result-report-$GROUP"
+      - name: Upload the reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ matrix.group }}
+          path: result-report-${{ matrix.group }}
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  # The full power cut sweep, unless its latest run with the same image, script
+  # and emulator was a pass. The memory of that is a small text in the Actions
+  # cache, under the hash of the sweep's derivation. An entry cannot be changed,
+  # so each run adds two of its own, and the newest one counts: "started" before
+  # the build, which stays the last word if the build fails or the runner is
+  # lost, and the result after the sweep. Without an entry the sweep runs again.
+  sweep:
+    name: sweep
+    runs-on: ubuntu-latest
+    # It took 16 and 24 minutes on 28 December 2026, 12 and 20 of them for the
+    # sweep. The sweep has a limit of its own, so that the steps after it can
+    # still run.
+    timeout-minutes: 90
+    env:
+      REPORT: ${{ github.workspace }}/result-sweep
+      MEMORY: ${{ github.workspace }}/result-memory
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Name the image, the script and the emulator
+        id: key
+        run: |
+          path=$(nix eval --raw .#sim-powercut.drvPath)
+          name=${path#/nix/store/}
+          echo "sweep=nightly-sweep-${name%%-*}-" >> "$GITHUB_OUTPUT"
+          echo "run=nightly-sweep-${name%%-*}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      # No entry has this key yet, so the newest one with the prefix comes.
+      - name: Look for the latest result
+        if: ${{ !inputs.sweep }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MEMORY }}
+          key: ${{ steps.key.outputs.run }}-start
+          restore-keys: ${{ steps.key.outputs.sweep }}
+      # The guard comes first: nothing in the entry is believed before it.
+      - name: Decide
+        id: decide
+        run: |
+          if ci/results.sh sweep-passed "$MEMORY"; then
+            echo 'The latest full power cut sweep passed with this image, script and emulator:' |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            tail -n 4 "$MEMORY/report.txt"
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            rm -rf "$MEMORY"
+            mkdir "$MEMORY"
+            echo 'result: the sweep started, and nobody noted its end' > "$MEMORY/report.txt"
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+      # Before the build, so that an older pass does not count after a failed one.
+      - name: Note that the sweep starts
+        if: steps.decide.outputs.run == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MEMORY }}
+          key: ${{ steps.key.outputs.run }}-start
+      # The app shuts the emulator into bubblewrap. Ubuntu forbids the user
+      # namespaces for that. This changes the runner, which is thrown away.
+      - name: Allow bubblewrap
+        if: steps.decide.outputs.run == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build the image and the emulator
+        if: steps.decide.outputs.run == 'true'
+        run: nix build .#sim-powercut --no-link --print-build-logs
+      - name: Cut the power at every flash write
+        id: sweep
+        if: steps.decide.outputs.run == 'true'
+        timeout-minutes: 60
+        run: nix run .#sim-powercut -- --report "$REPORT"
+      - name: Accept only a pass of the whole sweep
+        id: accept
+        if: steps.sweep.outcome == 'success'
+        run: ci/results.sh sweep-passed "$REPORT"
+      # After a failure too. Only what the guard has accepted is stored.
+      - name: Write down the result
+        id: result
+        if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.sweep.outcome)
+        env:
+          ACCEPTED: ${{ steps.accept.outcome }}
+        run: |
+          if [ "$ACCEPTED" = success ]; then
+            cp "$REPORT/report.txt" "$MEMORY/report.txt"
+          else
+            echo 'result: the sweep did not pass' > "$MEMORY/report.txt"
+          fi
+          ci/results.sh verify-sweep "$MEMORY"
+      - name: Note the result
+        if: always() && steps.result.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MEMORY }}
+          key: ${{ steps.key.outputs.run }}-end
+      - name: Verify that the report is nothing but text
+        id: guard
+        if: always() && contains(fromJSON('["success", "failure"]'), steps.sweep.outcome)
+        run: ci/results.sh verify-sweep "$REPORT"
+      - name: Upload the report
+        if: always() && steps.guard.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-sweep
+          path: ${{ env.REPORT }}
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  # The only job that may write, and it may write nothing but issues. It runs the
+  # script of the commit on main, never one of a pull request.
+  report:
+    name: report
+    needs: [plan, check, sweep]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Open an issue for each failure, or add to it
+        run: ci/nightly.py report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
