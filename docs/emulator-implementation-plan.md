@@ -333,6 +333,43 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 - **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built.
 - **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
 
+**E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
+
+| Entries | Number | Size |
+| --- | --- | --- |
+| Rust, of 16 merged pull requests | 17 | 6.47 GB |
+| Rust, on `main` | 11 | 4.22 GB |
+| Results of `check.yml` | 127 | 0.04 GB |
+
+`rust.yml` saved the crates and `rust/target`, about 400 MB, for each new `rust/Cargo.lock` or `rust/flake.lock`: once for the pull request and once more on `main`. Only a run of the same pull request could read its entry, so after the merge nothing did. No run with a newer lock file could read the one on `main`.
+
+**The change:** `rust.yml` uses no cache any more. All 209 finished runs from 24 to 26 December show what that costs:
+
+| Runs | Number | Check step, median | Whole job, median | Whole job, slowest |
+| --- | --- | --- | --- | --- |
+| With a cache hit | 162 | 39 s | 55 s | 72 s |
+| Without, saving included | 47 | 85 s | 102 s | 137 s |
+
+The medians are about 45 s apart, so expect a Rust run to take about that much longer. The first run after a new lock file saves the upload. The first run without a cache, on the pull request of this change, took 133 s. Each run now downloads its crates, so it needs crates.io and GitHub. Saving on `main` only was the other choice. But `main` saved 17 entries of about 400 MB from the evening of 24 December to the afternoon of 26 December, so that would pass 8 GB in a week too.
+
+Without a cache there is no old target directory, so none can make a wrong result pass. There is also less to keep out of a public cache. The workflow removed our own image and crates by name before saving, but not the Git checkouts of the dependencies. Embassy's holds the firmware of the CYW43 radio chips, with its license, and hadris's holds disk images for tests. Both are public files of other projects. This follows from the saved folders and from checkouts of the same versions. Nobody opened an old entry. The compiled form of our changed copy of littlefs was probably in them too, because its name is not among those that were removed.
+
+The 17 entries of merged pull requests were deleted, which left 4.26 GB. After the merge the 11 on `main` go too, which leaves about 0.05 GB.
+
+**Estimate for the week:** below 1 GB. GitHub removes an entry that was not read for 7 days. The logs of `check.yml` since 22 December show the most saves on 23 December: 224 entries from 132 runs. The largest entry in the cache is 0.58 MB, so a week of such days adds at most about 0.9 GB. New jobs count too. At 132 runs a day, 8 GB leaves room for about 8 MB per run in all jobs together. So each job that E22, E23 or E24 adds should save less than 1 MB. Today's `images` job, with the emulator reports, saves 0.14 MB.
+
+**How to measure:** once a day for 7 days after the entries on `main` are gone. Every total must be below 8,000 MB, and there must be no `rust-Linux` line. If the query fails, the command prints no total, and that day does not count. A daily sample does not show a peak between two samples:
+
+```sh
+list=$(gh api --paginate 'repos/fazekasda/ZenibaOS/actions/caches?per_page=100' \
+  --jq '.actions_caches[] | [(.key | split("-")[0:2] | join("-")), .size_in_bytes] | @tsv') &&
+  awk '{ n[$1]++; s[$1] += $2; N++; T += $2 }
+    END { for (k in n) printf "%-15s %4d %8.1f MB\n", k, n[k], s[k] / 1e6
+          printf "%-15s %4d %8.1f MB\n", "all", N, T / 1e6 }' <<<"$list"
+```
+
+An old run that is run again, or a run by hand on an old branch, still uses the old workflow and can save a Rust entry of about 400 MB.
+
 #### Later
 
 - **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and is in its [known limits](network-implementation-plan.md#known-limits-of-the-rc). After the RC, a short design proposal with its costs goes to the maintainer.

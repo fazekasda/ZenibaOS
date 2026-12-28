@@ -1,4 +1,9 @@
 # The all-Rust experiment (rust/). It compiles and audits, and runs nothing.
+#
+# No Actions cache, on purpose. It saved about 45 seconds a run, and each new
+# lock file added about 800 MB of entries that no later lock file could use.
+# The entries also held firmware files from the source trees of our
+# dependencies. See task E26 in docs/emulator-implementation-plan.md.
 name: Rust
 on:
   push:
@@ -23,18 +28,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
-      # Downloaded crates and compiled dependencies, never the image: the last
-      # steps remove our own crates from target/ before it is saved.
-      - name: Restore crates and dependencies
-        id: restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            rust/target
-          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock', 'rust/flake.lock') }}
-
       - name: Check
         run: rust/check full
       - name: Show the report
@@ -52,16 +45,3 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
-
-      - name: Remove our own build output
-        if: steps.restore.outputs.cache-hit != 'true'
-        run: find rust/target -depth \( -name 'zeniba*' -o -name 'libzeniba*' -o -name 'zb' -o -name 'zb-*' -o -name report \) -exec rm -rf {} +
-      - name: Save crates and dependencies
-        if: steps.restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            rust/target
-          key: ${{ steps.restore.outputs.cache-primary-key }}
