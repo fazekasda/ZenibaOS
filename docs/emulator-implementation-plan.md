@@ -234,7 +234,7 @@ Decided on 25 December 2026. The emulator covers enough to be useful. This phase
 1. **No false alarms.** 300 repeats of every emulator check that can block a merge pass on one commit, without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
 2. **The release image is covered.** `tufty2350-netnative`, the image of the [station RC](network-implementation-plan.md), has the full set of checks.
 3. **Compared with a badge.** The same steps ran once on a badge and in the emulator, on the same image, and every difference is listed.
-4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for `host-tests`.
+4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for each of the host test jobs.
 
 Networking is not part of it and stays a badge test.
 

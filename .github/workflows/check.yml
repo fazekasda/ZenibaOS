@@ -27,8 +27,10 @@ jobs:
         run: ci/results.sh self-test
       - name: Test the script that repeats the emulator checks
         run: ci/test_sim_repeat.py
+      - name: Test which job builds which check, and that only images builds firmware
+        run: ci/test_groups.py
 
-  # Is there anything for the two long jobs to build? A change to nothing but
+  # Is there anything for the long jobs to build? A change to nothing but
   # the all-Rust experiment has its own workflow, rust.yml.
   scope:
     runs-on: ubuntu-latest
@@ -61,20 +63,19 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # ci/default.nix puts every flake check into one of these two groups.
+  # ci/groups.nix puts every flake check into exactly one of these groups.
   build:
     name: ${{ matrix.group }}
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.build != 'false' }}
     runs-on: ubuntu-latest
-    # A change to the shell repeats almost every check. That took up to 70
-    # minutes for host-tests in December 2026. A run that reuses results is
-    # much shorter.
+    # A change that many checks depend on takes longest, and one runner can be
+    # half as fast as another. A run that reuses results is much shorter.
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        group: [images, host-tests]
+        group: [images, host-settings, host-shell, host-ctf, host-apps, host-network, host-transport]
     env:
       GROUP: ${{ matrix.group }}
       RESULTS: ${{ github.workspace }}/result-cache

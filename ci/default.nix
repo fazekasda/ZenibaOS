@@ -9,7 +9,8 @@
 # the runner.
 #
 # checks: the flake's `checks` for one system. Each one lands in exactly one
-#         group: the image audits are named tufty2350*, the rest are host tests.
+#         group, by the rules in ci/groups.nix. The result has a package
+#         ci-<group> for each group, and a CI job of its own builds each.
 # images: the flake's tufty2350* packages, for the digest list.
 {
   pkgs,
@@ -75,17 +76,28 @@ let
       };
     };
 
-  isImageAudit = name: _: lib.hasPrefix "tufty2350" name;
+  # The checks of each group as reports. ci/groups.nix decides.
+  assignment = import ./groups.nix;
+  reports = lib.mapAttrs (_: names: lib.mapAttrs report (lib.getAttrs names checks)) (
+    assignment.assign (lib.attrNames checks)
+  );
+  problems = assignment.problems {
+    checks = lib.attrNames checks;
+    groups = lib.mapAttrs (_: lib.attrNames) reports;
+  };
+
+  # What a group stores besides the reports of its checks.
+  extra.images = lib.mapAttrs' (name: lib.nameValuePair "digests/${name}") digests // {
+    SHA256SUMS = sums;
+  };
 in
-{
-  ci-images = group "images" (
-    lib.mapAttrs report (lib.filterAttrs isImageAudit checks)
-    // lib.mapAttrs' (name: lib.nameValuePair "digests/${name}") digests
-    // {
-      SHA256SUMS = sums;
-    }
-  );
-  ci-host-tests = group "host-tests" (
-    lib.mapAttrs report (lib.filterAttrs (name: check: !isImageAudit name check) checks)
-  );
-}
+lib.listToAttrs (
+  map (name: {
+    name = "ci-${name}";
+    value =
+      if problems != [ ] then
+        throw "ci/groups.nix: ${lib.concatStringsSep "; " problems}"
+      else
+        group name (reports.${name} // extra.${name} or { });
+  }) assignment.names
+)
