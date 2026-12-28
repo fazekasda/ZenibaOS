@@ -59,17 +59,22 @@ let
 
   digests = lib.mapAttrs digest images;
 
+  # `images` are the images whose digests the group records. ci/results.sh hashes
+  # those that the runner has. Naming them here builds none.
   # `stored` lists every output CI may store for the group, for ci/results.sh.
   # All of them are links in the group, so restoring the group restores each
   # one, and a later change to one image needs only that image's digest again.
   group =
-    name: links:
+    name: images: links:
     let
       farm = pkgs.linkFarm "ci-${name}" links;
     in
     farm.overrideAttrs {
-      passthru.stored = links // {
-        group = farm;
+      passthru = {
+        inherit images;
+        stored = links // {
+          group = farm;
+        };
       };
     };
 
@@ -83,6 +88,8 @@ let
     groups = lib.mapAttrs (_: lib.attrNames) reports;
   };
 
+  recorded = assignment.recorded (lib.attrNames images);
+
   # What a group stores besides the reports of its checks.
   extra = lib.mapAttrs (
     _: names:
@@ -95,7 +102,7 @@ let
         cat ${toString (lib.attrValues own)} > "$out"
       '';
     }
-  ) (assignment.recorded (lib.attrNames images));
+  ) recorded;
 in
 lib.listToAttrs (
   map (name: {
@@ -104,6 +111,8 @@ lib.listToAttrs (
       if problems != [ ] then
         throw "ci/groups.nix: ${lib.concatStringsSep "; " problems}"
       else
-        group name (reports.${name} // extra.${name} or { });
+        group name (lib.getAttrs (recorded.${name} or [ ]) images) (
+          reports.${name} // extra.${name} or { }
+        );
   }) assignment.names
 )

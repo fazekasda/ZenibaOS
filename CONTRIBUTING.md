@@ -99,7 +99,7 @@ The CTF image `tufty2350-ctf` is the native networking image with an HTTP server
 
 ### Reusing objects between images
 
-Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: a build without one takes one to three minutes on a GitHub runner. S02, U01, the V1 candidate and `tufty2350-netnative` have none.
+Each Tufty image compiles only what differs from the image it extends. Its `objects` output holds the ccache results of its build, and the next image names them as `objectSeed`. A new image needs one line beside its version string, for example `objectSeed = u01.objects;`. Pick the image whose C sources and board header are closest: a new C name that MicroPython interns changes a generated header that half of the files include, and those are compiled again. An image that is built often in CI should have no seed if its parent is not needed there anyway: on a GitHub runner, a build without one took 1 min 24 s to 2 min 44 s alone, and up to 5 min 40 s beside another image build. S02, U01, the V1 candidate and `tufty2350-netnative` have none.
 
 The build log ends with ccache's hit rate and the CPU time. `nix build .#<image>.uncached` builds the same image without any cache. The [reference build notes](docs/reference-build.md#shared-objects-between-images) explain the mechanism and its limits.
 
@@ -155,9 +155,9 @@ The host jobs took this long on 28 December 2026, in minutes. A job that reuses 
 
 **A host check must not need a firmware image.** One image takes minutes to build, and many of the older ones need the images before them. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in one of the first eight jobs. Give it a rule for the job that builds this image anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job, and that a job builds no image but those that `ci/groups.nix` lists for it.
 
-The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. It also fails if two jobs built different images under one name.
+The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. It also fails if two jobs built different images under one name, or if a job that builds images reports no digests. A digest is a stored result, so each job also hashes the images that are on its runner and fails if one differs from its report. Only `tufty2350-reference-with-filesystem.uf2` is left out, because its bytes depend on the machine.
 
-To see what a run costs without stored results, start one by hand. It reuses nothing and stores no results. `groups` limits it to some jobs, and its last job is then called `some-checks`:
+To see what a run costs without stored results, start one by hand. It reuses and saves no results of our own checks. Nix still takes tools from its configured caches, and the text reports are still uploaded. `groups` limits it to some jobs, and its last job is then called `some-checks`:
 
 ```sh
 gh workflow run check.yml --ref my-branch -f fresh=true

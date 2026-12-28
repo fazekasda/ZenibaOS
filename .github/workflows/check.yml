@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       fresh:
-        description: Build everything. Reuse no stored result and store none.
+        description: Run every check again. Reuse and save no results of our own checks.
         type: boolean
         default: false
       groups:
@@ -134,7 +134,8 @@ jobs:
         run: ci/results.sh build "$GROUP" "$RESULTS"
 
       # Also after a failed or superseded build, so the next run only repeats
-      # what did not finish. Fails if anything but a report would be stored.
+      # what did not finish. Fails if anything but a report would be stored, or
+      # if an image on this runner has another digest than the one in the report.
       - name: Verify and collect the results
         id: export
         if: always() && steps.build.outcome != 'skipped'
@@ -216,16 +217,19 @@ jobs:
         with:
           pattern: report-*
           path: result-reports
-      # Also fails if two jobs built different images under one name. The host
-      # groups build no image.
+      # Also fails if two jobs built different images under one name, or if the
+      # report of a job that builds images has no digests. Each job has compared
+      # its images with its report. The host groups build no image.
       - name: Merge the image digests
         if: needs.build.result == 'success'
         env:
           BUILT: ${{ needs.scope.outputs.groups }}
         run: |
-          if jq -e 'all(startswith("host-"))' <<<"$BUILT"; then
+          names=$(jq -er 'map(select(startswith("host-") | not)) | join("\n")' <<<"$BUILT")
+          if [ -z "$names" ]; then
             echo "no job of this run built an image"
             exit
           fi
-          sums=$(ci/results.sh digests result-reports)
+          mapfile -t firmware <<<"$names"
+          sums=$(ci/results.sh digests result-reports "${firmware[@]}")
           printf '%s\n' '## Image digests' '```' "$sums" '```' | tee -a "$GITHUB_STEP_SUMMARY"

@@ -9,7 +9,8 @@
 #   ci/results.sh verify-text DIR      verify what ci/sim-repeat.py wrote
 #   ci/results.sh self-test            prove that both refuse what they must
 #   ci/results.sh fetch GROUP DIR SHA  on GitHub: results of the merged pull request
-#   ci/results.sh digests DIR          merge the SHA256SUMS of all reports in DIR
+#   ci/results.sh digests DIR GROUP... merge the SHA256SUMS of all reports in DIR,
+#                                      and fail if one of the GROUPs has none
 #
 # GROUP is a group of ci/groups.nix, such as native or host-shell. The directory
 # is a file:// Nix binary cache.
@@ -123,14 +124,44 @@ expect_from() {
   echo "$want: ${*: -1}"
 }
 
-# digests DIR: print every digest that the reports in DIR hold, once. Each job
-# builds its own images, so the same image must have the same digest in every
-# job. Otherwise a check ran on another image than the one that was audited.
+# same_images: read "NAME IMAGE DIGEST SUMS" lines, store paths, and compare each
+# image with the digests in the two files. A digest is a stored result, so the
+# image that a check used here may be another build than the one it came from.
+# An image that is not here was used by no check of this run.
+same_images() {
+  local name image digest sums line lines file bad=0 reports
+  while read -r name image digest sums; do
+    nix-store --check-validity "$image" 2>/dev/null || { echo "not on this runner: $name"; continue; }
+    lines=$(cd "$image" && sha256sum -- *.uf2 | sed "s|  |  $name/|") || die "$name has no UF2 file"
+    while read -r line; do
+      # Its bytes depend on the machine, see docs/reference-build.md.
+      [[ $line != *"  tufty2350-reference/tufty2350-reference-with-filesystem.uf2" ]] || continue
+      reports=0
+      for file in "$digest" "$sums"; do
+        # After a failed check one of them can be missing.
+        [ -e "$file" ] || continue
+        reports=$((reports + 1))
+        grep -qxF "$line" "$file" || { echo "not in $file: $line" >&2; bad=1; }
+      done
+      echo "compared with $reports files: ${line#*  }"
+    done <<<"$lines"
+  done
+  [ "$bad" -eq 0 ] || die "a check used another image than the one in the report"
+}
+
+# digests DIR GROUP...: print every digest that the reports in DIR hold, once.
+# Each job builds its own images, so the same image must have the same digest in
+# every job. Each GROUP must have a report with digests.
 digests() {
-  local sums twice
+  local dir=$1 sums twice group
+  shift
   # download-artifact makes a directory per report, but not for a single one.
-  sums=$(find "$1" -maxdepth 2 -name SHA256SUMS -exec cat {} + | sort -u | sort -k2)
-  [ -n "$sums" ] || die "$1 has no digests"
+  for group in "$@"; do
+    [ -s "$dir/report-$group/SHA256SUMS" ] || { [ $# -eq 1 ] && [ -s "$dir/SHA256SUMS" ]; } ||
+      die "the report of $group has no digests"
+  done
+  sums=$(find "$dir" -maxdepth 2 -name SHA256SUMS -exec cat {} + | sort -u | sort -k2)
+  [ -n "$sums" ] || die "$dir has no digests"
   twice=$(awk '{ print $2 }' <<<"$sums" | uniq -d)
   [ -z "$twice" ] || die "the jobs built different images: $twice"
   echo "$sums"
@@ -149,6 +180,37 @@ self_test_digests() {
   [ "$(digests "$tmp/same" | wc -l)" -eq 2 ] || die "self-test: a digest is missing or there twice"
   expect_from digests refused "$tmp/other"
   expect_from digests refused "$tmp/none"
+  # Every group that builds images needs a report with digests.
+  mkdir "$tmp/run" && cp -r "$tmp/same/a" "$tmp/run/report-v1" && cp -r "$tmp/same/b" "$tmp/run/report-native"
+  expect_from digests ok "$tmp/run" v1 native
+  expect_from digests ok "$tmp/same/a" v1
+  expect_from digests refused "$tmp/run" v1 native sim-ctf
+  : >"$tmp/run/report-native/SHA256SUMS"
+  expect_from digests refused "$tmp/run" v1 native
+}
+
+self_test_images() {
+  local tmp image fs=tufty2350-reference-with-filesystem.uf2
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  mkdir "$tmp/fake-image" "$tmp/fake-empty"
+  echo a >"$tmp/fake-image/a.uf2"
+  echo b >"$tmp/fake-image/$fs"
+  image=$(nix-store --add "$tmp/fake-image")
+  (cd "$image" && sha256sum -- *.uf2 | sed "s|  |  tufty2350-reference/|") >"$tmp/good"
+  sed "/$fs/s/^..../0000/" "$tmp/good" >"$tmp/other-fs"
+  sed "/a.uf2/s/^..../0000/" "$tmp/good" >"$tmp/bad"
+  # shellcheck disable=SC2329 # expect_from calls it.
+  images_case() {
+    same_images <<<"tufty2350-reference $1 $tmp/$2 $tmp/$3"
+  }
+  expect_from images_case ok "$image" good good
+  expect_from images_case ok "$image" good missing
+  expect_from images_case ok "$image" other-fs other-fs
+  expect_from images_case refused "$image" bad good
+  expect_from images_case refused "$image" good bad
+  expect_from images_case ok "/nix/store/00000000000000000000000000000000-absent" bad bad
+  expect_from images_case refused "$(nix-store --add "$tmp/fake-empty")" good good
 }
 
 # Each case adds one thing to a good result directory.
@@ -267,11 +329,12 @@ if [ "${1:-}" = self-test ]; then
   self_test
   self_test_text
   self_test_digests
+  self_test_images
   exit
 fi
 if [ "${1:-}" = digests ]; then
-  [ $# -eq 2 ] || die "usage: ci/results.sh digests DIR"
-  digests "${2%/}"
+  [ $# -ge 2 ] || die "usage: ci/results.sh digests DIR [GROUP...]"
+  digests "${2%/}" "${@:3}"
   exit
 fi
 if [ "${1:-}" = verify-text ]; then
@@ -299,6 +362,11 @@ case "$command" in
 
   export)
     dir=$1
+    # shellcheck disable=SC2016 # Nix fills these in.
+    images=$(nix eval --raw ".#ci-$group" --apply 'g: toString (builtins.attrValues (builtins.mapAttrs (name: image:
+      "${name} ${image} ${g.stored."digests/${name}"} ${g.stored.SHA256SUMS}\n") g.images))')
+    # Before anything is stored, so that a wrong digest cannot come back.
+    if [ -n "$images" ]; then same_images <<<"$images"; fi
     allowed=$(stored_paths "$group")
     # After a failed check the group is incomplete. Keep the results that exist.
     paths=()

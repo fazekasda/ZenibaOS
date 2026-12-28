@@ -5378,20 +5378,6 @@ CMAKE
         mkdir "$out"
         cp test-log "$out/"
       '';
-  # N43: test/wifi_native/test_wifi_native.py on the netwifi unix port, with
-  # the real pages of experiment/setup. The source checks cover what a host
-  # test cannot: no module of the binding writes a clock, and the binding
-  # holds no key reader.
-  # N45: the wired image links the real service. Every symbol below is a
-  # definition in the ELF, so the link resolved the production bindings and
-  # not a test double; no network symbol is undefined; what other rows own
-  # (the radio claim binding N52, the access point and listeners N50 and N57,
-  # the bounded step runner) is not in; and the V1 candidate, from which the
-  # image derives, has none of it.
-  # The shutdown watchdog cover and the cyw43 wait hook are linked, the
-  # driver's waits call the hook and not mp_event_handle_nowait, the soft
-  # reset arms the cover before the network stops and disarms it after, and
-  # the test-only stall is in the stuck-shutdown image alone.
   # noStuckShutdown ELF... and panicRecovery ELF... fail on the first bad image.
   noStuckShutdown = pkgs.writeShellScript "no-stuck-shutdown" ''
     for e in "$@"; do
@@ -5412,6 +5398,20 @@ CMAKE
       fi
     done
   '';
+  # N43: test/wifi_native/test_wifi_native.py on the netwifi unix port, with
+  # the real pages of experiment/setup. The source checks cover what a host
+  # test cannot: no module of the binding writes a clock, and the binding
+  # holds no key reader.
+  # N45: the wired image links the real service. Every symbol below is a
+  # definition in the ELF, so the link resolved the production bindings and
+  # not a test double; no network symbol is undefined; what other rows own
+  # (the radio claim binding N52, the access point and listeners N50 and N57,
+  # the bounded step runner) is not in; and the V1 candidate, from which the
+  # image derives, has none of it.
+  # The shutdown watchdog cover and the cyw43 wait hook are linked, the
+  # driver's waits call the hook and not mp_event_handle_nowait, the soft
+  # reset arms the cover before the network stops and disarms it after, and
+  # the test-only stall is in the stuck-shutdown image alone.
   serviceLink =
     pkgs.runCommand "check-netnative-service-link"
       {
@@ -6002,8 +6002,6 @@ in
     renamed
     serviceLink
     fullServiceLink
-    noStuckShutdown
-    panicRecovery
     workflowTests
     check
     abiCheck
