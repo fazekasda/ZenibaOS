@@ -74,7 +74,8 @@ jobs:
   sweep:
     name: sweep
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    # It took 16 minutes on 28 December 2026, 12 of them for the sweep.
+    timeout-minutes: 90
     env:
       REPORT: ${{ github.workspace }}/result-sweep
     steps:
