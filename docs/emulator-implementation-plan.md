@@ -281,7 +281,7 @@ The RC is frozen since 28 December 2026: commit `2976126d9197d874a406ed8e8ac0cdd
 Both causes were faults of the test tools. After the fixes the count started again:
 
 - **Window check, twice** ([#375](https://github.com/fazekasda/ZenibaOS/issues/375)). Xvfb resets itself when its last client leaves. A window that connected at that moment was refused. [#376](https://github.com/fazekasda/ZenibaOS/pull/376) turns the reset off.
-- **USB/IP check, once** ([#377](https://github.com/fazekasda/ZenibaOS/issues/377)). Linux can send the cancel of a request before the request itself. Our server took it for a late one. [#378](https://github.com/fazekasda/ZenibaOS/pull/378) keeps an early cancel until its request comes.
+- **USB/IP check, once** ([#377](https://github.com/fazekasda/ZenibaOS/issues/377)). Linux can send the cancel of a request before the request itself. Our server took it for a late one. The log of the failed run fits this, but it did not record the order. In a test in a virtual machine the old server lost the connection in all 21 cases of an early cancel. [#378](https://github.com/fazekasda/ZenibaOS/pull/378) keeps an early cancel until its request comes.
 
 Times of the run that counts, with up to 4 checks at once on a GitHub runner with 4 CPUs:
 
@@ -296,7 +296,7 @@ Times of the run that counts, with up to 4 checks at once on a GitHub runner wit
 | `window-netnative` | 300 | 59 s | 88 s |
 | `workflow-netnative` | 300 | 217 s | 314 s |
 
-By the rule of three, 300 passes put the rate of chance failures of each check below 1 in 100 with 95% confidence. The slowest USB/IP pass, 9 min 21 s, is within the 10 minutes that [E13a](#e13a-disk-steps) allows. The power cut check is within the 5 minutes of [E14](#e14-power-cuts). The smoke check of the native image is not always within the 5 minutes that E05 set for the first smoke check. It has more runs now.
+By the rule of three, 300 passes put the rate of chance failures of each check below 1 in 100 with 95% confidence. That holds if the repeats are independent and all have the same rate. Fifteen sets shared each of the 20 runners, so this is an assumption and was not measured. The slowest USB/IP pass, 9 min 21 s, is within the 10 minutes that [E13a](#e13a-disk-steps) allows. The power cut check is within the 5 minutes of [E14](#e14-power-cuts). The smoke check of the native image is not always within the 5 minutes that E05 set for the first smoke check. It has more runs now.
 
 What it does not show:
 
@@ -313,7 +313,7 @@ What it does not show:
 
 #### After the station RC
 
-The maintainer decided on 26 December 2026 that E22, E23, E24 and E26 may start now, before the RC is released. E25, E27 and E28 wait for the RC. This replaces the older rule that all of these come after the RC. What they merge into `main` is not part of the RC.
+The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, before the RC is released, and E23 as soon as E22 is done. E25, E27 and E28 wait for the release of the RC. This replaces the older rule that all of these come after the RC. What they merge into `main` is not part of the RC.
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
@@ -350,9 +350,9 @@ The maintainer decided on 26 December 2026 that E22, E23, E24 and E26 may start 
 | E21 | E18, E19 and the new freeze of the RC. The preparation can start with E19 |
 | E22, E24, E26 | E20. They need not wait for the release of the RC |
 | E23 | E22 |
-| E25 | The station RC and E22 |
-| E27 | The station RC and E22 |
-| E28 | The station RC, E21, E22, E23, E24 and E27, and E17 if it runs |
+| E25 | The release of the station RC, and E22 |
+| E27 | The release of the station RC, and E22 |
+| E28 | The release of the station RC, E21, E22, E23, E24 and E27, and E17 if it runs |
 | E16 | E28 |
 | E17 | E22 and E27, if they miss the 20 minutes |
 | E15 | When someone needs it |

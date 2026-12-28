@@ -36,7 +36,7 @@ that it lacks:
 | E18: recovery prints a rescue command that `picotool` accepts | #320 |
 | A scan is refused while the network service does not run | #347 |
 | One core at a time in FatFs and littlefs | #364 |
-| Both formats stop the apps first and shut out the files they left open | #372 |
+| Both formats in the shell's recovery menus stop the apps first and shut out the files they left open | #372 |
 
 The V1 rollback image changed too, with GH01, GH03, HF16 (#266, the same parser
 fix) and E18.
@@ -116,6 +116,12 @@ older image. On 28 December 2026 both images were also built as the
 document asks for before a release. `diff -r` found no difference for the native
 image or for V1. This was the same machine too.
 
+**Full power cut sweep.** The [README](../tools/sim/README.md#power-cuts) asks for it
+after a change of the volumes and before a release. It ran on the native image of
+the RC on 28 December 2026 and passed, with the same counts as on 25 December. So
+#364 and #372 did not change what a cut does to these four saves. It is an emulator
+result, and the damage it finds is in the [known limits](#known-limits-of-the-rc).
+
 The release will be the source tag `station-rc1`. It has not been pushed and
 needs its own yes from the maintainer. No UF2 is published, because PicoVector
 has no license. Build the image with the commands above and compare its digest.
@@ -166,10 +172,16 @@ the last point for its rollback image.
   length or another file's data. This was read in the source and not tried. After
   such a delete, press RESET before anything new is saved. A soft reset is not
   enough ([details](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted)).
-- **A power cut during a Wi-Fi save can damage the public volume.** The volume can
-  become unreadable, or files can be lost while the badge offers no recovery
+- **A power cut during a write to the public volume can damage it.** The volume can
+  become unreadable, or files can be lost while the badge offers no recovery. Only
+  a Wi-Fi save was tested, in the emulator
   ([E14](emulator-implementation-plan.md#e14-power-cuts), [what to do](network-config.md#what-a-successful-save-means)).
-  Do not remove the power or press RESET during a save.
+  An app that saves on `/system` and a copy in USB disk mode write the same kind of
+  sectors, so expect the same risk there. Do not remove the power or press RESET
+  during any of them.
+- **`zeniba_recovery.menu()` at the console does not stop the apps before it formats
+  a volume**, and does not shut out their open files. Only the shell's menus do.
+  Stop both apps first ([details](launcher.md#stopping-before-format-and-disk-mode)).
 - **Some file calls still wait with interrupts disabled, and can then hang both
   cores until RESET.** These are closing a file or a listing, mounting,
   unmounting, `tell()` on littlefs, also inside `seek()`, and the loader's files
@@ -184,10 +196,19 @@ the last point for its rollback image.
 - **The first Sleep press can be refused while a worker is busy in a loop.** Seen
   in the emulator, where the second press worked. Not known for a badge
   ([details](launcher.md#stopping-before-format-and-disk-mode)).
-- **Starting a scan can hold a core for more than a second**: at least 270 ms and a
-  firmware download if the radio is off, and up to 1 s for the scan command. In a
-  worker this is core 1. Read in the source, not measured on a badge
-  ([details](wifi-scan.md#a-start-that-takes-long)).
+- **Starting a scan can stall core 0 for about 2 s, also when a worker on core 1
+  starts it.** The scan command waits up to 1 s for the radio chip to take it and
+  up to 1 s for the reply, and holds the network lock meanwhile. If the radio is off, the start first takes at least
+  270 ms and a firmware download. Read in the source, not measured on a badge
+  ([the wait](wifi-scan.md#memory-and-threading), [the power-up](wifi-scan.md#a-start-that-takes-long)).
+- **A scan can fail while the badge tries to join a saved network that is out of
+  reach.** The join can abort it. The scan then ends as `timeout`, and new ones are
+  refused as `busy` for another 32 s ([details](wifi-scan.md#a-join-during-a-scan)).
+- **Every scan is refused as `busy` after a boot with C held, until the next reset**,
+  and for a short time after each boot and wake, until the network has started
+  ([details](wifi-scan.md#while-the-network-service-does-not-run)).
+- **One file or listing object used by both cores is not safe.** A read can go
+  through a null pointer. Give each core its own ([details](file-access.md#above-the-lock)).
 - **Ctrl-C at the console in the middle of a format can leave the old volume
   mounted and read-only**, before anything is erased. For the app volume that
   lasts until a reset ([details](file-access.md#files-that-a-stopped-app-left-open)).

@@ -648,7 +648,7 @@ The last form boots one cut, prints what the badge reports, leaves the cut flash
 
 `--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
 
-The full sweep passed on both images, with the same counts:
+The full sweep passed on both images, with the same counts. On 28 December 2026 it also passed on the native image of the [station RC](../../docs/network-implementation-plan.md#rc1--verify-and-freeze-the-image), after the file lock and the change of the two formats: the same counts as in the table, in 651 s.
 
 | Sweep | V1 candidate, 25 December 2026 | Native image, 25 December 2026 |
 | --- | --- | --- |

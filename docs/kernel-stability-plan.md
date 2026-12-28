@@ -163,7 +163,7 @@ K04, K05 and K07 touch the network service, so they share one pull request with 
 
 The maintainer decided on 23 December 2026:
 
-1. **Station release candidate.** K03 to K07 go into the candidate. The frozen image `cd5d47c3` has S1 to S5 and has not run on a badge, so the H01 run was still ahead. S5 stays open until K08, which is not in the candidate. When all five have merged, freeze the image again and run H01 once. This new freeze happened on 28 December 2026 at `2976126d`, with K08 in the image too, and H01 is still open ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)).
+1. **Station release candidate.** K03 to K07 go into the candidate. The frozen image `cd5d47c3` has S1 to S5 and has not run on a badge, so the H01 run was still ahead. S5 stays open until K08, which is not in the candidate. When all five have merged, freeze the image again and run H01 once. **Done on 28 December 2026:** the new freeze is `2976126d`. It has K03 to K07, and also K08, which had merged by then. What this point says about K08 was about the candidate as planned on 23 December. H01 is still open ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)).
 2. **40C3.** The CTF image gets K10 and K03 first. K05, K11 and K13 follow only if they are ready before its bench run. TLS work does not matter for a plain HTTP hotspot.
 3. **Frozen bench modules.** K02 removes them from the native image. Bench procedures that use them need V1 or a copy on the volume.
 
