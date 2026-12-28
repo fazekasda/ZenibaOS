@@ -7,7 +7,8 @@
 #   ci/results.sh export GROUP DIR     verify the finished results, write them to DIR
 #   ci/results.sh verify GROUP PATH... verify store paths only
 #   ci/results.sh verify-text DIR      verify what ci/sim-repeat.py wrote
-#   ci/results.sh self-test            prove that both refuse what they must
+#   ci/results.sh verify-sweep DIR     verify the report of the full power cut sweep
+#   ci/results.sh self-test            prove that all three refuse what they must
 #   ci/results.sh fetch GROUP DIR SHA  on GitHub: results of the merged pull request
 #   ci/results.sh digests DIR GROUP... merge the SHA256SUMS of all reports in DIR,
 #                                      and fail if one of the GROUPs has none
@@ -77,22 +78,33 @@ verify() {
   [ "$bad" -eq 0 ] || die "refusing to store these results"
 }
 
-# verify_text DIR: the results of ci/sim-repeat.py. They are no store paths, so
-# the rules are: its own file names only, no link, printable UTF-8 only, and the
-# size limit of a report for all files together.
+# verify_text DIR: the results of ci/sim-repeat.py.
 verify_text() {
-  local dir=$1 file name size=0 bad=0
+  verify_files "$1" results.json '^(results\.json|logs/set[0-9]{2}-tufty2350-sim-[a-z0-9-]+\.log)$' "$max_report_bytes"
+}
+
+# verify_sweep DIR: the report of tools/sim/powercut.py, for nightly.yml. It also
+# goes into the Actions cache, so the limit is far below 1 MB.
+verify_sweep() {
+  verify_files "$1" report.txt '^report\.txt$' $((256 * 1024))
+}
+
+# verify_files DIR REQUIRED PATTERN BYTES: text files that are no store paths. The
+# rules are: only names that match, REQUIRED among them, no link, printable UTF-8
+# only, and a size limit for all files together.
+verify_files() {
+  local dir=$1 required=$2 pattern=$3 limit=$4 file name size=0 bad=0
   [ -d "$dir" ] && [ ! -L "$dir" ] || die "$dir is not a directory"
-  [ -f "$dir/results.json" ] || die "$dir has no results.json"
+  [ -f "$dir/$required" ] || die "$dir has no $required"
   while IFS= read -r -d '' file; do
     name=${file#"$dir"/}
-    if [ "$name" = logs ] && [ -d "$file" ] && [ ! -L "$file" ]; then continue; fi
+    if [ "$name" = logs ] && [[ $pattern == *logs/* ]] && [ -d "$file" ] && [ ! -L "$file" ]; then continue; fi
     if [ -L "$file" ] || [ ! -f "$file" ]; then
       echo "forbidden: $name is not a plain file" >&2
       bad=1
       continue
     fi
-    if ! [[ $name =~ ^(results\.json|logs/set[0-9]{2}-tufty2350-sim-[a-z0-9-]+\.log)$ ]]; then
+    if ! [[ $name =~ $pattern ]]; then
       echo "forbidden: $name is not a result" >&2
       bad=1
     fi
@@ -103,8 +115,8 @@ verify_text() {
     fi
     size=$((size + $(stat -c %s "$file")))
   done < <(find "$dir" -mindepth 1 -print0)
-  if [ "$size" -gt "$max_report_bytes" ]; then
-    echo "forbidden: $dir holds more than $max_report_bytes bytes" >&2
+  if [ "$size" -gt "$limit" ]; then
+    echo "forbidden: $dir holds more than $limit bytes" >&2
     bad=1
   fi
   [ "$bad" -eq 0 ] || die "refusing to upload these results"
@@ -259,6 +271,26 @@ self_test_text() {
   done
 }
 
+self_test_sweep() {
+  local tmp name
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  for name in good empty uf2 name log link large; do
+    mkdir "$tmp/$name"
+    printf 'tufty2350-sim-powercut\nresult: ok\n' >"$tmp/$name/report.txt"
+  done
+  expect_from verify_sweep ok "$tmp/good"
+  rm "$tmp/empty/report.txt"
+  printf 'UF2\n\x57\x51\x5d\x9e\0\0' >"$tmp/uf2/report.txt"
+  echo text >"$tmp/name/cut-wifi-2-torn.bin"
+  mkdir "$tmp/log/logs"
+  ln -sf /etc/hostname "$tmp/link/report.txt"
+  head -c $((256 * 1024 + 1)) /dev/zero | tr '\0' x >"$tmp/large/report.txt"
+  for name in empty uf2 name log link large; do
+    expect_from verify_sweep refused "$tmp/$name"
+  done
+}
+
 self_test() {
   local tmp image objects text other linked symlink binary large name path
   tmp=$(mktemp -d)
@@ -341,6 +373,7 @@ fetch() {
 if [ "${1:-}" = self-test ]; then
   self_test
   self_test_text
+  self_test_sweep
   self_test_digests
   self_test_images
   exit
@@ -356,7 +389,13 @@ if [ "${1:-}" = verify-text ]; then
   echo "$2 may be uploaded"
   exit
 fi
-[ $# -ge 2 ] || die "usage: ci/results.sh key|build|export|verify|fetch GROUP [...], digests DIR, verify-text DIR, or self-test"
+if [ "${1:-}" = verify-sweep ]; then
+  [ $# -eq 2 ] || die "usage: ci/results.sh verify-sweep DIR"
+  verify_sweep "${2%/}"
+  echo "$2 may be stored"
+  exit
+fi
+[ $# -ge 2 ] || die "usage: ci/results.sh key|build|export|verify|fetch GROUP [...], digests DIR, verify-text DIR, verify-sweep DIR, or self-test"
 command=$1 group=$2
 shift 2
 

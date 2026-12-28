@@ -1,0 +1,159 @@
+# What is too slow or too rare for every pull request (task E23). It runs at
+# night on main, and by hand. See CONTRIBUTING.md, "At night". Which groups run
+# here, and the switch for the CTF check, are in ci/scope.py.
+#
+# Nothing here repeats a failed check. A failure becomes an issue instead.
+name: Nightly
+on:
+  schedule:
+    # In UTC, and away from the full hour, when GitHub is busy.
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+    inputs:
+      sweep:
+        description: Run the power cut sweep even if it has passed on this image.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# No `concurrency`: GitHub drops a waiting run without a word when a third one
+# comes, and nobody would hear of it.
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: List the groups
+        id: plan
+        run: ci/scope.py nightly
+
+  # The same groups as in check.yml, but nothing is restored and nothing is
+  # saved, so Nix has to run each check. No image may leave a runner.
+  check:
+    name: ${{ matrix.group }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
+    env:
+      GROUP: ${{ matrix.group }}
+      RESULTS: ${{ github.workspace }}/result-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build the checks
+        id: build
+        run: ci/results.sh build "$GROUP" "$RESULTS"
+      # The guard. It writes only verified reports to the folder, which stays here.
+      - name: Verify the results
+        run: ci/results.sh export "$GROUP" "$RESULTS"
+      - name: Copy the reports
+        run: cp -rL "result-$GROUP" "result-report-$GROUP"
+      - name: Upload the reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ matrix.group }}
+          path: result-report-${{ matrix.group }}
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  # The full power cut sweep, unless it has passed with the same image, script
+  # and emulator. The memory of a pass is its report in the Actions cache, under
+  # the hash of the sweep's derivation. Without it the sweep runs again.
+  sweep:
+    name: sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      REPORT: ${{ github.workspace }}/result-sweep
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Name the image, the script and the emulator
+        id: key
+        run: |
+          path=$(nix eval --raw .#sim-powercut.drvPath)
+          name=${path#/nix/store/}
+          echo "key=nightly-sweep-${name%%-*}" >> "$GITHUB_OUTPUT"
+      - name: Look for a pass
+        id: restore
+        if: ${{ !inputs.sweep }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.REPORT }}
+          key: ${{ steps.key.outputs.key }}
+      - name: Decide
+        id: decide
+        run: |
+          if grep -qsx 'result: ok' "$REPORT/report.txt"; then
+            echo 'The full power cut sweep has already passed with this image, script and emulator:' |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            tail -n 4 "$REPORT/report.txt"
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            rm -rf "$REPORT"
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+      # The app shuts the emulator into bubblewrap. Ubuntu forbids the user
+      # namespaces for that. This changes the runner, which is thrown away.
+      - name: Allow bubblewrap
+        if: steps.decide.outputs.run == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build the image and the emulator
+        if: steps.decide.outputs.run == 'true'
+        run: nix build .#sim-powercut --no-link --print-build-logs
+      - name: Cut the power at every flash write
+        id: sweep
+        if: steps.decide.outputs.run == 'true'
+        run: nix run .#sim-powercut -- --report "$REPORT"
+      # Also after a failure. Only what the guard has accepted is stored.
+      - name: Verify that the report is nothing but text
+        id: guard
+        if: always() && (steps.sweep.outcome == 'success' || steps.sweep.outcome == 'failure')
+        run: ci/results.sh verify-sweep "$REPORT"
+      - name: Upload the report
+        if: always() && steps.guard.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-sweep
+          path: ${{ env.REPORT }}
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+      - name: Remember the pass
+        if: steps.sweep.outcome == 'success' && steps.guard.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.REPORT }}
+          key: ${{ steps.key.outputs.key }}
+
+  # The only job that may write, and it may write nothing but issues. It runs the
+  # script of the commit on main, never one of a pull request.
+  report:
+    name: report
+    needs: [plan, check, sweep]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Open an issue for each failure, or add to it
+        run: ci/nightly.py report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}

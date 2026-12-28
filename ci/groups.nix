@@ -10,7 +10,7 @@
 # reuses nothing. The measured times are in CONTRIBUTING.md, "Continuous
 # integration". Compare them before you move a check, and correct them after.
 #
-# A new group needs its name in the list of .github/workflows/check.yml, in the
+# A new group needs its name in the list GROUPS of ci/scope.py, in the
 # packages of flake.nix and in `stored_name` in ci/results.sh. ci/test_groups.py
 # fails until all three have it.
 let
