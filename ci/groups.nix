@@ -35,12 +35,13 @@ rec {
     # The image audits, and every other check that needs a firmware image.
     "tufty2350" = "images";
 
-    # The settings pages. Display takes as long as the others together.
+    # The settings pages, alone and in the V1 candidate with every extension.
+    # Display takes longer than the other pages together.
+    "candidate-" = "host-settings";
     "setup-" = "host-settings";
     "setup-display-" = "host-shell";
 
-    # The launcher, its extensions and all of them together.
-    "candidate-" = "host-shell";
+    # The launcher and its other extensions.
     "launcher-" = "host-shell";
     "procman-" = "host-shell";
     "refapps-" = "host-shell";

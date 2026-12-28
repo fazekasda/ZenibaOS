@@ -122,8 +122,8 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 | Job | Checks |
 | --- | --- |
 | `images` | Every check named `tufty2350*`: the image audits, the emulator checks and whatever else needs a firmware image |
-| `host-settings` | `setup-host-tests`: the settings pages, without the Display page |
-| `host-shell` | The launcher and its extensions: `launcher-*`, `candidate-*`, `procman-*`, `refapps-*` and `setup-display-tests` |
+| `host-settings` | `setup-host-tests`, the settings pages without Display, and `candidate-host-tests` |
+| `host-shell` | The launcher and its other extensions: `launcher-*`, `procman-*`, `refapps-*` and `setup-display-tests` |
 | `host-ctf` | The CTF app: `ctf-*` without `ctf-store-tests` |
 | `host-transport` | Native networking: TCP, UDP, TLS, mDNS, and the HTTP, WebSocket, DNS and DHCP servers |
 | `host-network` | The rest of `netnative-*` |
