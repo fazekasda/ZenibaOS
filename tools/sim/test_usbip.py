@@ -189,12 +189,18 @@ class Client:
 
 class UsbIpTest(unittest.TestCase):
     def setUp(self):
+        self.old_wait(3600)  # no test depends on the speed of the computer
         self.lines = []
         self.usb = usbip.UsbIp(0, report=self.lines.append)
         self.emu = Emulator(self.usb._child.dup())
         self.usb.started()
         self.clients = []
         self.addCleanup(self.shut)
+
+    def old_wait(self, seconds):
+        patch = mock.patch.object(usbip, "_OLD_S", seconds)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def shut(self):
         for c in self.clients:
@@ -538,6 +544,94 @@ class UsbIpTest(unittest.TestCase):
         c.sock.sendall(pdu)
         self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
 
+    # vhci_hcd cancels a transfer of an earlier connection on the new one. The
+    # transfer never comes. setUp makes the server wait for an hour, and a test
+    # that needs its answer sets a short wait.
+
+    def new_connection(self):
+        """A client with two open transfers leaves and comes back. Returns the
+        new connection and the seqnums of the two."""
+        c = self.imported()
+        first = c.control(0xA1, 0xFE, 0, 2, 1)
+        self.emu.submit()
+        second = c.submit(3, True, 64)
+        self.emu.submit()
+        c.close()
+        self.assertEqual(self.emu.receive()[0], "R")
+        self.emu.enumerate(attach=False)
+        self.ready(2)
+        new = self.client()
+        self.assertEqual(new.import_()[0], 0)
+        new.seq = c.seq
+        return new, first, second
+
+    def goes_on(self, c):
+        """The next message to the emulator and the next reply are those of the
+        next transfer."""
+        seq = c.submit(3, True, 33)
+        s = self.emu.submit()
+        self.assertEqual((s["ep"], s["length"]), (0x83, 33))
+        self.emu.complete(s["id"], 0, b"next")
+        self.assertEqual(c.ret(True), (3, seq, 0, 4, b"next"))
+
+    def test_unlink_of_an_earlier_connection(self):
+        self.old_wait(0.2)
+        c, first, second = self.new_connection()
+        # The status says that the transfer did not finish.
+        for unlink in [c.unlink(first), c.unlink(second)]:
+            self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+        self.goes_on(c)
+
+    def test_unlink_before_any_submit_waits(self):
+        c, first, second = self.new_connection()
+        c.unlink(first)
+        c.unlink(second)
+        # A server that answers at once does not keep them.
+        self.wait("kept unlinks", lambda: set(self.usb._active.early) == {first, second})
+        self.assertEqual(select.select([c.sock], [], [], 0.1)[0], [], "an answer without a wait")
+
+    def test_submit_after_its_unlink_was_answered(self):
+        self.old_wait(0)
+        c = self.imported()
+        for a, k in (
+                ((3, True, 64), {}),
+                ((2, False, 4, b"abcd"), {}),
+                ((0, True, 18), {"setup": struct.pack("<BBHHH", 0x80, 6, 0x100, 0, 18)})):
+            with self.subTest(a=a):
+                victim, pdu = c.submit_pdu(*a, **k)
+                unlink = c.unlink(victim)
+                self.assertEqual(c.ret(), (4, unlink, -errno.ECONNRESET, 0, b""))
+                c.sock.sendall(pdu)
+                self.assertEqual(c.ret(), (3, victim, -errno.ECONNRESET, 0, b""))
+                self.goes_on(c)
+                c.close()  # only the first transfers of a connection can be so late
+                self.assertEqual(self.emu.receive()[0], "R")
+                self.emu.enumerate(attach=False)
+                self.wait("offer", lambda: self.usb._device is not None and self.usb._active is None)
+                c = self.client()
+                self.assertEqual(c.import_()[0], 0)
+
+    def test_unlink_and_submit_at_the_start_of_a_connection(self):
+        self.old_wait(0.2)
+        c = self.imported()
+        victim, pdu = c.submit_pdu(3, True, 64)
+        c.seq += 1
+        c.sock.sendall(c.pdu(2, c.seq, 0, 0, struct.pack(">I24x", victim)) + pdu)
+        self.assertEqual(c.ret()[:3], (4, c.seq, -errno.ECONNRESET))
+        time.sleep(0.3)  # the server set its limit before that answer
+        self.goes_on(c)
+        self.assertFalse(self.usb.failed)
+
+    def test_unlink_after_a_transfer_waits_for_its_submit(self):
+        self.old_wait(0)  # a server that does not wait for the submit answers at once
+        c = self.imported()
+        c.finished()
+        victim, pdu = c.submit_pdu(3, True, 64)
+        unlink = c.unlink(victim)
+        c.finished()  # its reply is the next one
+        c.sock.sendall(pdu)
+        self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+
     # ---- the badge goes away, the client goes away ----
 
     def test_badge_gone_with_open_transfers(self):
@@ -823,6 +917,27 @@ class UsbIpTest(unittest.TestCase):
             self.assertEqual(c.ret()[:3], (4, other, 0))  # so many are allowed
             c.unlink(1000 + usbip.MAX_OPEN)
         self.bad(send)
+
+    def test_too_many_answered_unlinks_without_their_submits(self):
+        self.old_wait(0)
+
+        def send(c):
+            for i in range(usbip.MAX_OPEN):
+                unlink = c.unlink(1000 + i)
+                self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+            c.unlink(1000 + usbip.MAX_OPEN)
+        self.bad(send)
+
+    def test_answered_unlinks_do_not_count_after_a_later_submit(self):
+        self.old_wait(0)
+        c = self.imported()
+        for i in range(usbip.MAX_OPEN):
+            unlink = c.unlink(1000 + i)
+            self.assertEqual(c.ret()[:3], (4, unlink, -errno.ECONNRESET))
+        c.seq = 2000
+        c.finished()
+        c.unlink(3000)  # one more is allowed
+        self.goes_on(c)
 
     def test_second_unlink_before_the_submit(self):
         def send(c):
