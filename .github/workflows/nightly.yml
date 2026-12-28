@@ -72,14 +72,14 @@ jobs:
   # and emulator was a pass. The memory of that is a small text in the Actions
   # cache, under the hash of the sweep's derivation. An entry cannot be changed,
   # so each run adds two of its own, and the newest one counts: "started" before
-  # the sweep, which stays the last word if the runner is lost, and the result
-  # after it. Without an entry the sweep runs again.
+  # the build, which stays the last word if the build fails or the runner is
+  # lost, and the result after the sweep. Without an entry the sweep runs again.
   sweep:
     name: sweep
     runs-on: ubuntu-latest
     # It took 16 and 24 minutes on 28 December 2026, 12 and 20 of them for the
-    # sweep. The sweep
-    # has a limit of its own, so that the steps after it can still run.
+    # sweep. The sweep has a limit of its own, so that the steps after it can
+    # still run.
     timeout-minutes: 90
     env:
       REPORT: ${{ github.workspace }}/result-sweep
@@ -117,6 +117,13 @@ jobs:
             echo 'result: the sweep started, and nobody noted its end' > "$MEMORY/report.txt"
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
+      # Before the build, so that an older pass does not count after a failed one.
+      - name: Note that the sweep starts
+        if: steps.decide.outputs.run == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.MEMORY }}
+          key: ${{ steps.key.outputs.run }}-start
       # The app shuts the emulator into bubblewrap. Ubuntu forbids the user
       # namespaces for that. This changes the runner, which is thrown away.
       - name: Allow bubblewrap
@@ -125,12 +132,6 @@ jobs:
       - name: Build the image and the emulator
         if: steps.decide.outputs.run == 'true'
         run: nix build .#sim-powercut --no-link --print-build-logs
-      - name: Note that the sweep starts
-        if: steps.decide.outputs.run == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.MEMORY }}
-          key: ${{ steps.key.outputs.run }}-start
       - name: Cut the power at every flash write
         id: sweep
         if: steps.decide.outputs.run == 'true'
@@ -142,6 +143,7 @@ jobs:
         run: ci/results.sh sweep-passed "$REPORT"
       # After a failure too. Only what the guard has accepted is stored.
       - name: Write down the result
+        id: result
         if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.sweep.outcome)
         env:
           ACCEPTED: ${{ steps.accept.outcome }}
@@ -153,7 +155,7 @@ jobs:
           fi
           ci/results.sh verify-sweep "$MEMORY"
       - name: Note the result
-        if: always() && contains(fromJSON('["success", "failure", "cancelled"]'), steps.sweep.outcome)
+        if: always() && steps.result.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.MEMORY }}

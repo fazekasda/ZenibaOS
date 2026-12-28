@@ -159,9 +159,11 @@ class Issues(unittest.TestCase):
         self.assertEqual([issue["title"] for issue in github.issues], ["Nightly failure: sweep"])
 
     def test_without_the_list_of_jobs(self):
-        self.assertTrue(report(Fake(None), needs()))
+        # Nobody knows whether each check ran, so the job ends red.
         github = Fake(None)
-        report(github, needs(check="failure"))
+        self.assertFalse(report(github, needs()))
+        self.assertEqual(github.issues, [])
+        self.assertFalse(report(github, needs(check="failure")))
         self.assertEqual(len(github.issues), 2)
 
     def test_a_late_result_is_not_a_failure(self):
@@ -316,6 +318,20 @@ class Workflow(unittest.TestCase):
                      "needs: [plan, check, sweep]\n    if: always()"):
             self.assertIn(part, workflow)
         self.assertEqual(workflow.count(": write"), 1)
+
+    def test_the_memory_of_the_sweep(self):
+        with open(nightly.__file__.replace("ci/nightly.py", ".github/workflows/nightly.yml"), encoding="utf-8") as file:
+            sweep = file.read().split("\n  sweep:\n")[1].split("\n  report:\n")[0]
+        steps = {step.split("\n")[0]: step for step in sweep.split("      - name: ")[1:]}
+        names = list(steps)
+        # An older pass does not count after a build that failed.
+        self.assertLess(names.index("Note that the sweep starts"), names.index("Build the image and the emulator"))
+        # Nothing is stored that the guard has not accepted.
+        self.assertIn("        id: result\n", steps["Write down the result"])
+        self.assertIn('ci/results.sh verify-sweep "$MEMORY"\n', steps["Write down the result"])
+        self.assertIn("        if: always() && steps.result.outcome == 'success'\n", steps["Note the result"])
+        self.assertIn("        if: always() && steps.guard.outcome == 'success'\n", steps["Upload the report"])
+        self.assertEqual(sweep.count("uses: actions/cache/save@"), 2)
 
 
 if __name__ == "__main__":

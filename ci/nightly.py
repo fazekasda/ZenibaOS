@@ -188,7 +188,7 @@ def text(name, what, note, where, job, log):
 
 
 def report(github, needs, groups, where, wait=None):
-    """True if every failure is in an issue."""
+    """True if every failure is in an issue, and GitHub said which jobs ran."""
     wait = wait or time.sleep
     jobs = None
     planned = needs.get("plan", {}).get("result") == "success"
@@ -202,10 +202,11 @@ def report(github, needs, groups, where, wait=None):
             break
         wait(pause)
     bad = failures(needs, jobs, groups)
-    if not bad:
+    done = jobs is not None
+    if not done:
+        print("::error::GitHub did not list the jobs, so nobody knows whether each check ran")
+    elif not bad:
         print("every check passed")
-        return True
-    done = True
     for name, job, what, note in bad:
         log = ""
         if job:
