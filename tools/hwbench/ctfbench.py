@@ -582,6 +582,10 @@ class Bench:
         return at
 
     def after_disk(self, since):
+        # The badge keeps its serial port in disk mode. booted() counts a port
+        # that goes away after the mark, so it must be there before it.
+        if not self.driver.link.wait_connected(30):
+            raise ctfbadge.BadgeError("no serial port in USB disk mode")
         since = self.driver.link.mark("eject")
         self.eject()
         self.driver.booted(since)
