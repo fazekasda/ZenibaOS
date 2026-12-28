@@ -325,6 +325,41 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
+**E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
+
+| Entries | Number | Size |
+| --- | --- | --- |
+| Rust, of 16 merged pull requests | 17 | 6.47 GB |
+| Rust, on `main` | 11 | 4.22 GB |
+| Results of `check.yml` | 127 | 0.04 GB |
+
+`rust.yml` saved the crates and `rust/target`, about 400 MB, for each new `rust/Cargo.lock` or `rust/flake.lock`: once for the pull request and once more on `main`. No later run could read the pull request's entry, and none with a newer lock file could read the one on `main`.
+
+**The change:** `rust.yml` uses no cache any more. All 209 finished runs from 24 to 26 December show what that costs:
+
+| Runs | Number | Check step, median | Whole job, median | Whole job, slowest |
+| --- | --- | --- | --- | --- |
+| With a cache hit | 162 | 39 s | 55 s | 72 s |
+| Without, saving included | 47 | 85 s | 102 s | 137 s |
+
+So a Rust run takes about 45 s longer, and the first run after a new lock file is a few seconds shorter. Each run now downloads its crates, so it needs crates.io and GitHub. Saving on `main` only was the other choice. It would still have added 11 entries, 4.2 GB, in these two days, and at that pace over 8 GB in a week.
+
+Without a cache there is no old target directory, so none can make a wrong result pass. There is also less to keep out of a public cache. The workflow removed our own image and crates before saving, but not the Git checkouts of the dependencies. Embassy's holds the firmware of the CYW43 radio chips, with its license, and hadris's holds small disk images for tests. They are public files of other projects, and no file of ours or from PicoVector.
+
+The 17 entries of merged pull requests were deleted, which left 4.26 GB. After the merge the 11 on `main` go too, which leaves about 0.05 GB.
+
+**Estimate for the week:** 0.2 to 0.5 GB. GitHub removes an entry that was not read for 7 days. The busiest day, 26 December, added 77 results entries, and the largest is 0.58 MB, so a week of such days adds at most 0.32 GB. That day had about 39 runs that saved results. At that pace 8 GB leaves room for about 28 MB per run in all jobs together. If E22 adds 8 jobs with 3 MB each, a week of such days comes to about 6.9 GB. The jobs of E22 should therefore stay below 3 MB each. Today's `images` job, with the emulator reports, saves 0.14 MB.
+
+**How to measure:** once a day for 7 days after the entries on `main` are gone. Every total must be below 8,000 MB, and there must be no `rust-Linux` line:
+
+```sh
+gh api --paginate 'repos/fazekasda/ZenibaOS/actions/caches?per_page=100' \
+  --jq '.actions_caches[] | [(.key | split("-")[0:2] | join("-")), .size_in_bytes] | @tsv' |
+  awk '{ n[$1]++; s[$1] += $2; N++; T += $2 }
+    END { for (k in n) printf "%-15s %4d %8.1f MB\n", k, n[k], s[k] / 1e6
+          printf "%-15s %4d %8.1f MB\n", "all", N, T / 1e6 }'
+```
+
 #### Later
 
 - **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and is in its [known limits](network-implementation-plan.md#known-limits-of-the-rc). After the RC, a short design proposal with its costs goes to the maintainer.
