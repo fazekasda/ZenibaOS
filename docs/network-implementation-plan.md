@@ -180,6 +180,13 @@ the last point for its rollback image.
 - **The first Sleep press can be refused while a worker is busy in a loop.** Seen
   in the emulator, where the second press worked. Not known for a badge
   ([details](launcher.md#stopping-before-format-and-disk-mode)).
+- **Starting a scan can hold a core for more than a second**: at least 270 ms and a
+  firmware download if the radio is off, and up to 1 s for the scan command. In a
+  worker this is core 1. Read in the source, not measured on a badge
+  ([details](wifi-scan.md#a-start-that-takes-long)).
+- **Ctrl-C at the console in the middle of a format can leave the old volume
+  mounted and read-only**, before anything is erased. For the app volume that
+  lasts until a reset ([details](file-access.md#files-that-a-stopped-app-left-open)).
 - **A report of a hung network shutdown can be false** if the stop runs in the
   250 ms between a USB disk eject and its reboot. That needs a serial Ctrl-D in
   that window, and costs one console line. A guest's `machine.WDT` that expires
@@ -187,12 +194,17 @@ the last point for its rollback image.
   ([details](network-native-reference.md#shutdown-watchdog-cover)).
 - **Not measured:** a long run or overnight soak, separate SRAM and PSRAM peaks,
   gaps in the radio service, and network selection with both access points in
-  range at once.
+  range at once. The recovery from a radio chip that stops answering (K08) has run
+  with a fake driver only.
 - **Out of scope:** hotspot, HTTP server, mDNS, portal, H02, H03, the full image's
   flash deficit, and making the native image the default (N83).
-- **The rollback image V1 has no file lock**, by the maintainer's decision to
-  leave V1 as it is. Both cores can be in its file systems at once
-  ([the fault](file-access.md#the-fault)).
+- **The rollback image V1 has no file lock and no fix for the two formats**, by the
+  maintainer's decision to leave V1 as it is. Both cores can be in its file systems
+  at once ([the fault](file-access.md#the-fault)), and a file that a stopped app
+  left open can damage a newly formatted volume
+  ([details](file-access.md#files-that-a-stopped-app-left-open)). On an older V1 image,
+  `4b10b217`, 5 of 6 soft resets that were sent 4 to 8 s after boot failed. The
+  cause is open ([V1 finding](evidence/station-rc1-h01-report.md#v1-finding)).
 
 ## Later work
 
