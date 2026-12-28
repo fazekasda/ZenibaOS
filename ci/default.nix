@@ -100,7 +100,8 @@ let
       images = [ "tufty2350-ctf" ];
     }
     {
-      # The V1 candidate's audit reads the images U01 to U04.
+      # The V1 candidate's audit reads the images U01 to U04. The port lock check
+      # reads a test build that starts from V1's objects.
       name = "v1";
       has =
         check:
@@ -108,6 +109,7 @@ let
         || lib.elem check [
           "tufty2350-v1-candidate"
           "tufty2350-sim-smoke-v1-candidate"
+          "tufty2350-netnative-port-lock-link"
         ];
       images = [
         "tufty2350-u01-launcher"
@@ -124,13 +126,22 @@ let
       images = [ "tufty2350-netnative" ];
     }
     {
-      # The audits of the native images. They compare all of these.
-      name = "native";
-      has = check: has "-netnative" check || check == "tufty2350-ctf";
+      # These audits also read the V1 candidate and the native image.
+      name = "full-ctf";
+      has = check: has "-netnative-full" check || check == "tufty2350-ctf";
       images = [
         "tufty2350-ctf"
         "tufty2350-netnative"
         "tufty2350-netnative-full"
+        "tufty2350-v1-candidate"
+      ];
+    }
+    {
+      # The native image and its two test images. They are compared with V1.
+      name = "native";
+      has = has "-netnative";
+      images = [
+        "tufty2350-netnative"
         "tufty2350-netnative-test-panic"
         "tufty2350-netnative-test-stuck-shutdown"
         "tufty2350-v1-candidate"

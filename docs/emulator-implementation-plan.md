@@ -325,6 +325,14 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
+**E22, 28 December 2026.** The jobs are in place. The 10 runs are not done, so the limit is not shown yet.
+
+- **No chain of older images.** U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. U01 takes the licence texts from their sources and not from the S05 image. A job that needs the native image builds that one image.
+- **Eight jobs.** [The list](../CONTRIBUTING.md#continuous-integration) replaces `images` and `host-tests`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`.
+- **What counts under the 20 minutes.** Those six jobs. `older-images` holds only images that nobody ships and is not counted. Nor is `host-tests`, which has its own limit in E24. A merge that waits for all jobs still waits for these two.
+- **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built.
+- **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
+
 #### Later
 
 - **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and is in its [known limits](network-implementation-plan.md#known-limits-of-the-rc). After the RC, a short design proposal with its costs goes to the maintainer.

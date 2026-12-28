@@ -309,6 +309,7 @@
           ci-older-images
           ci-v1
           ci-native
+          ci-full-ctf
           ci-sim-native
           ci-sim-usbip
           ci-sim-ctf
@@ -619,6 +620,7 @@
           tufty2350-netnative-port-lock-link = netnative.portLockLink;
           # Task N45. The wired image links the real service, no test double.
           tufty2350-netnative-service-link = netnative.serviceLink;
+          tufty2350-netnative-full-service-link = netnative.fullServiceLink;
           # Task N45. The candidate fixtures against the patched shell and volume owner.
           netnative-shell-workflow = netnative.workflowTests;
           # Task K16. A held HOME interrupts a stuck app: timing, the reboot

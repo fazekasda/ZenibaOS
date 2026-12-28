@@ -1127,10 +1127,9 @@ because no image may leave a runner.
   Nix's own record that it ran the builder in that set. The repeats are no flake
   output, so `nix flake check` and the CI groups do not see them.
 - **The checks of a set run at the same time**, in one `nix build` with the
-  flags and Nix settings of the `images` job. The summary names the settings.
-  The load is close to that of the `images` job but not the same: no image
-  build, audit or report runs beside the checks, and all checks are ready at
-  once.
+  flags and Nix settings of `check.yml`. The summary names the settings. The
+  load is not the same: `check.yml` spreads the checks over four jobs, so fewer
+  of them run beside each other there, but an image build or an audit may.
 - **A failure counts and is never repeated.** The other checks and sets go on,
   the log is kept, and the job ends red. GitHub's "re-run" of a job is refused.
   Start a new run instead.

@@ -17,7 +17,9 @@
 set -euo pipefail
 
 # One CI job each. The last job of check.yml waits for all of them.
-groups=(older-images v1 native sim-native sim-usbip sim-ctf host-tests)
+# The caches are found by the start of their name, so no name may begin with
+# another name and a hyphen.
+groups=(older-images v1 native full-ctf sim-native sim-usbip sim-ctf host-tests)
 
 # All files of one report together. The largest report is about 1 MB, a link
 # map or disassembly of an image is over 4 MiB.
@@ -153,6 +155,9 @@ self_test_groups() {
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' RETURN
   expect_from known_groups ok "${groups[@]}"
+  for name in "${groups[@]}"; do
+    [[ " ${groups[*]}" != *" $name-"* ]] || die "self-test: another group begins with $name-"
+  done
   for name in images sim tufty2350-netnative '' 'v1 native' '.*'; do
     expect_from known_groups refused "$name"
   done
