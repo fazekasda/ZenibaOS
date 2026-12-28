@@ -444,13 +444,12 @@ let
       pinLine = name:
         let pin = pinSources.${name};
         in "pin ${name} ${pin.rev} ${pin.drvPath} ${pin.outPath}";
-      # Exact repo-built drvPaths for the three allow-listed netnative-only
+      # Exact repo-built drvPaths for the two allow-listed netnative-only
       # input derivations. audit.py matches a derivation entry by store name
       # and also requires its path to equal the reference recorded here.
       refLines = [
         "ref netnative-n45-runtime ${netRuntime.drvPath}"
         "ref zenibaos-runtime-net ${netRuntimeLib.drvPath}"
-        "ref v1-candidate ${cand.drvPath}"
       ];
     in
     builtins.unsafeDiscardStringContext (
@@ -683,6 +682,8 @@ CMAKE
   ];
 
   image = renamed.overrideAttrs (old: {
+    # No seed: a CI job that only runs this image need not build V1 for it.
+    objectSeed = null;
     passthru = old.passthru // {
       inherit netRuntime netRuntimeLib renamed;
     };

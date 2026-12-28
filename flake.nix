@@ -297,7 +297,7 @@
           inherit (project.${system}) pkgs;
           flake = self.outPath;
         };
-        # Every check, in the two groups CI builds and stores. See ci/default.nix.
+        # Every check, in the groups CI builds and stores. See ci/default.nix.
         inherit
           (import ./ci {
             inherit (project.${system}) pkgs;
@@ -306,7 +306,12 @@
               name: _: nixpkgs.lib.hasPrefix "tufty2350" name
             ) self.packages.${system};
           })
-          ci-images
+          ci-older-images
+          ci-v1
+          ci-native
+          ci-sim-native
+          ci-sim-usbip
+          ci-sim-ctf
           ci-host-tests
           ;
       });

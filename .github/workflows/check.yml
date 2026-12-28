@@ -4,6 +4,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      fresh:
+        description: Build everything. Reuse no stored result and store none.
+        type: boolean
+        default: false
+      groups:
+        description: Groups to build, separated by spaces. Empty for all of them.
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -25,22 +34,33 @@ jobs:
         run: nix flake check --no-build --all-systems
       - name: Test the guard that keeps images out of caches and artifacts
         run: ci/results.sh self-test
+      - name: Check that every group of checks has a job
+        run: ci/results.sh check-groups
       - name: Test the script that repeats the emulator checks
         run: ci/test_sim_repeat.py
 
-  # Is there anything for the two long jobs to build? A change to nothing but
-  # the all-Rust experiment has its own workflow, rust.yml.
+  # Which groups run, and is there anything for them to build? A change to
+  # nothing but the all-Rust experiment has its own workflow, rust.yml.
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       build: ${{ steps.changes.outputs.build }}
+      groups: ${{ steps.groups.outputs.groups }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request is checked out as a merge commit, whose first
           # parent is the base.
           fetch-depth: 2
+      # ci/results.sh has the list.
+      - id: groups
+        env:
+          WANTED: ${{ inputs.groups }}
+        run: |
+          read -ra wanted <<<"$WANTED"
+          groups=$(ci/results.sh groups "${wanted[@]}")
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
       # Whatever goes wrong here, the output stays unset and the jobs run.
       - id: changes
         env:
@@ -61,7 +81,8 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # ci/default.nix puts every flake check into one of these two groups.
+  # ci/default.nix puts every flake check into one of these groups. No image may
+  # leave a runner, so each job builds the images that its checks read.
   build:
     name: ${{ matrix.group }}
     needs: scope
@@ -74,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [images, host-tests]
+        group: ${{ fromJSON(needs.scope.outputs.groups) }}
     env:
       GROUP: ${{ matrix.group }}
       RESULTS: ${{ github.workspace }}/result-cache
@@ -90,7 +111,7 @@ jobs:
       # changed this workflow and stored results that were never built.
       - name: Restore earlier results
         id: restore
-        if: ${{ !github.event.pull_request.head.repo.fork }}
+        if: ${{ !github.event.pull_request.head.repo.fork && !inputs.fresh }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.RESULTS }}
@@ -114,7 +135,7 @@ jobs:
         if: always() && steps.build.outcome != 'skipped'
         run: ci/results.sh export "$GROUP" "$RESULTS"
       - name: Save the results
-        if: always() && steps.export.outcome == 'success' && steps.restore.outputs.cache-hit != 'true'
+        if: always() && steps.export.outcome == 'success' && !inputs.fresh && steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.RESULTS }}
@@ -144,9 +165,9 @@ jobs:
           retention-days: 14
           overwrite: true
       - name: Summarize the Tufty 3.1.1 reference audit
-        if: matrix.group == 'images'
+        if: matrix.group == 'older-images'
         run: |
-          cd result-report-images
+          cd result-report-older-images
           {
             echo '## Tufty 3.1.1 reference audit'
             echo '```'
@@ -155,8 +176,44 @@ jobs:
             grep -E '^\[|^flash image|^static SRAM' tufty2350-reference/memory.txt
             grep -E '^\[|^Flags' tufty2350-reference/abi.txt
             echo '```'
-            echo '## Image digests'
-            echo '```'
-            cat SHA256SUMS
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The one job that says whether the run is good. Its name stays the same when
+  # the groups change, and it also runs if they were skipped on purpose.
+  # A run by hand of some groups only gets another name, so that it cannot pass
+  # for a full one.
+  all-checks:
+    name: ${{ inputs.groups && 'some-checks' || 'all-checks' }}
+    needs: [evaluate, scope, build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Every job passed, or had nothing to build
+        env:
+          EVALUATE: ${{ needs.evaluate.result }}
+          SCOPE: ${{ needs.scope.result }}
+          NEEDED: ${{ needs.scope.outputs.build }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "evaluate: $EVALUATE, scope: $SCOPE, build: $BUILD"
+          [ "$EVALUATE" = success ]
+          [ "$SCOPE" = success ]
+          if [ "$NEEDED" = false ]; then
+            [ "$BUILD" = skipped ]
+          else
+            [ "$BUILD" = success ]
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.build.result == 'success'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.build.result == 'success'
+        with:
+          pattern: report-*
+          path: result-reports
+      # Also fails if two jobs built different images under one name.
+      - name: Merge the image digests
+        if: needs.build.result == 'success' && needs.scope.outputs.groups != '["host-tests"]'
+        run: |
+          sums=$(ci/results.sh digests result-reports)
+          printf '%s\n' '## Image digests' '```' "$sums" '```' | tee -a "$GITHUB_STEP_SUMMARY"

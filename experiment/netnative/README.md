@@ -152,8 +152,7 @@ derives from, without rewriting either image:
   from, and the audit hashes the actual store path. An allow-listed input
   derivation is matched by store name and must equal the repo-built
   reference drvPath recorded in the input manifest (the native runtime
-  source, the Rust net runtime archive, and the patch-bearing V1
-  candidate image used as object seed). Any other new input fails (a
+  source and the Rust net runtime archive). Any other new input fails (a
   second lwIP or mbedTLS source, a fetcher, or a patch file). V1-only
   inputs are reported and fail if they are a pinned dependency, and an
   empty `drvAttrs` manifest is a failure. Each pin revision, input
@@ -552,8 +551,7 @@ allow-listed source files (`lwip-dns-flush.patch`,
 by the plain SHA-256 of their regular-file bytes, name the repo file
 under `experiment/netnative/patches/`, and the audit hashes the actual
 store path found in the input set. The allow-listed input derivations
-(the native runtime source directory, the Rust net runtime archive, and
-the patch-bearing V1 candidate image used as object seed) are matched by
+(the native runtime source directory and the Rust net runtime archive) are matched by
 store name and must equal the repo-built reference drvPath recorded in
 the input manifest; each is described in the allow-list reason. V1-only
 inputs are reported and fail only if one is a pinned dependency. An
