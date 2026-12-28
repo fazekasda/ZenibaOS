@@ -8,8 +8,8 @@ comment to it. After somebody closed it, the next failure opens a new one.
 Whatever is not a pass counts: a failure before the check, a time limit, a
 cancelled job and one that never started.
 
-The issue is found by a comment in its text that only this script writes, and
-only if github-actions[bot] opened it. So its title may be changed.
+The issue is found by the first line of its text, which is not visible on the
+page, and only if github-actions[bot] opened it. So its title may be changed.
 
 The log is data. It gets no terminal codes and no invisible characters, a limit
 on its size, and a code fence longer than any run of backticks in it, so that
@@ -111,6 +111,9 @@ class GitHub:
     def create(self, title, body):
         return json.loads(self.call("/issues", body={"title": title, "body": body}))["html_url"]
 
+    def comments(self, number):
+        return self.pages("/issues/%d/comments?per_page=100" % number)
+
     def comment(self, number, body):
         return json.loads(self.call("/issues/%d/comments" % number, body={"body": body}))["html_url"]
 
@@ -118,23 +121,26 @@ class GitHub:
 def failures(needs, jobs, groups):
     """(name, job or None, what happened, note) for each check that did not pass.
     NEEDS: the results of the jobs in the workflow file. JOBS: name -> what
-    GitHub's API says about it. That names the failed step, and a matrix has one
-    result for all of its jobs."""
+    GitHub's API says about it, or None if the API did not answer. That names the
+    failed step, and a matrix has one result for all of its jobs."""
     plan = needs.get("plan", {}).get("result")
     expected = [("plan", "plan")] + ([(name, "check") for name in groups] if plan == "success" else [])
     expected.append(("sweep", "sweep"))
     bad = []
     for name, key in expected:
-        job = jobs.get(name)
-        # The API can be a moment late, or fail.
+        job = (jobs or {}).get(name)
+        # The API can fail, or name a job but not yet its result.
         result = (job or {}).get("conclusion") or needs.get(key, {}).get("result") or "unknown"
-        if result == "success":
+        lost = jobs is not None and job is None
+        if result == "success" and not lost:
             continue
         what = {"failure": "It failed", "timed_out": "It reached its time limit", "skipped": "It never started",
                 "cancelled": "A person or a time limit stopped it",
                 }.get(result, "Its result is " + code(result))
         step = next((s["name"] for s in (job or {}).get("steps") or []
                      if s.get("conclusion") in ("failure", "cancelled", "timed_out")), None)
+        if lost and result in ("success", "unknown"):
+            what = "GitHub lists no job of it"
         what += " in the step %s." % code(step) if step else "."
         note = "So these did not run: %s." % ", ".join(code(group) for group in groups) if name == "plan" else ""
         bad.append((name, job, what, note))
@@ -145,8 +151,30 @@ def marker(name):
     return "<!-- nightly-check: %s -->" % name
 
 
+def mark_of_run(where):
+    return "<!-- nightly-run: %s/%s -->" % (where["run"], where["attempt"])
+
+
+def first_lines(body):
+    return (body or "").replace("\r", "").split("\n")[:2]
+
+
+def post(github, name, where, body):
+    """Open the issue or add to it, and return what was done. Looks first: after
+    an error the text of this run can be there all the same."""
+    mine = [entry for entry in github.open_issues()
+            if entry["user"]["login"] == BOT and first_lines(entry["body"])[0] == marker(name)]
+    if not mine:
+        return "opened " + github.create(TITLE % name, body)
+    issue = min(mine, key=lambda entry: entry["number"])
+    texts = [issue] + [entry for entry in github.comments(issue["number"]) if entry["user"]["login"] == BOT]
+    if any(first_lines(entry["body"]) == [marker(name), mark_of_run(where)] for entry in texts):
+        return "is already in issue %d" % issue["number"]
+    return "added to " + github.comment(issue["number"], body)
+
+
 def text(name, what, note, where, job, log):
-    lines = [marker(name), "The nightly check %s did not pass. %s %s" % (code(name), what, note), "",
+    lines = [marker(name), mark_of_run(where), "The nightly check %s did not pass. %s %s" % (code(name), what, note), "",
              "- Commit: [%s](%s/commit/%s)" % (where["sha"][:12], where["repository"], where["sha"]),
              "- Run: %s/actions/runs/%s, attempt %s" % (where["repository"], where["run"], where["attempt"])]
     if job:
@@ -159,9 +187,10 @@ def text(name, what, note, where, job, log):
     return "\n".join(line.rstrip() if "\n" not in line else line for line in lines)
 
 
-def report(github, needs, groups, where, wait=time.sleep):
+def report(github, needs, groups, where, wait=None):
     """True if every failure is in an issue."""
-    jobs = {}
+    wait = wait or time.sleep
+    jobs = None
     planned = needs.get("plan", {}).get("result") == "success"
     names = ["plan", "sweep"] + (groups if planned else [])
     for pause in (5, 15, 0):
@@ -169,7 +198,7 @@ def report(github, needs, groups, where, wait=time.sleep):
             jobs = {job["name"]: job for job in github.jobs(where["run"], where["attempt"])}
         except (OSError, ValueError, KeyError) as e:
             print("the list of jobs: %s" % e)
-        if all(jobs.get(name, {}).get("conclusion") for name in names):
+        if jobs is not None and all(jobs.get(name, {}).get("conclusion") for name in names):
             break
         wait(pause)
     bad = failures(needs, jobs, groups)
@@ -189,14 +218,17 @@ def report(github, needs, groups, where, wait=time.sleep):
                     print("the log of %s: %s" % (name, e))
                     wait(pause)
         body = text(name, what, note, where, job, log)
-        try:
-            known = [issue["number"] for issue in github.open_issues()
-                     if issue["user"]["login"] == BOT and marker(name) in (issue["body"] or "")]
-            url = github.comment(min(known), body) if known else github.create(TITLE % name, body)
-            print("%s: %s %s" % (name, "added to" if known else "opened", url))
-        except (OSError, ValueError, KeyError) as e:
-            print("::error::could not report %s: %s" % (name, ascii(str(e))))
-            done = False
+        for pause in (5, 15, None):
+            try:
+                print("%s: %s" % (name, post(github, name, where, body)))
+                break
+            except (OSError, ValueError, KeyError) as e:
+                print("could not report %s: %s" % (name, ascii(str(e))))
+                if pause is None:
+                    print("::error::no issue has the failure of %s" % name)
+                    done = False
+                else:
+                    wait(pause)
     return done
 
 

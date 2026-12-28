@@ -14,7 +14,7 @@ from unittest import mock
 import scope
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SHELL = "experiment/setup/zeniba_display.py"  # needs no USB/IP check
+BENCH = "tools/hwbench/hwbench.py"  # needs no USB/IP check
 DISK = "firmware/usbdisk/zeniba_disk.c"  # needs it
 
 
@@ -45,8 +45,17 @@ class Lists(unittest.TestCase):
             "ci/groups.nix": True,
             ".github/workflows/check.yml": True,
             # Named although its folder is in another list.
-            "firmware/net/profile_vfs.c": True,
             "experiment/netnative/test/shell/k16_fake.py": True,
+            # The check reads a reason, stops the network and opens pages.
+            "firmware/src/net/profile_codec.rs": True,
+            "firmware/net/trust.c": True,
+            "firmware/runtime/znet_radio_lifecycle.c": True,
+            "experiment/network-service/zeniba_net.py": True,
+            "experiment/refapps/zeniba_netapi.py": True,
+            "experiment/setup/zeniba_display.py": True,
+            "experiment/launcher/zeniba_icons.py": True,
+            "firmware/runtime/tests/unix/zops/zotest.c": True,
+            "firmware/runtime/tests/host_new.c": True,
             # In no list.
             "a-new-folder/file.c": True,
             "firmware/runtime/zeniba_new.c": True,
@@ -55,9 +64,8 @@ class Lists(unittest.TestCase):
             # A Nix file can change the check without being read by it.
             "experiment/ctf/default.nix": True,
             "rust/flake.nix": False,
-            SHELL: False,
-            "firmware/net/udp.c": False,
-            "firmware/runtime/znet_wlan.c": False,
+            BENCH: False,
+            "firmware/runtime/tests/host_ops.c": False,
             "docs/usb-disk.md": False,
             "tools/sim/README.md": False,
             "apps/ctf/web.py": False,
@@ -67,8 +75,8 @@ class Lists(unittest.TestCase):
 
 class Decide(unittest.TestCase):
     def test_a_pull_request(self):
-        self.assertEqual(decide("pull_request", [SHELL]), (without("sim-usbip"), ["sim-usbip"], True))
-        self.assertEqual(decide("pull_request", [SHELL, DISK]), (scope.GROUPS, [], True))
+        self.assertEqual(decide("pull_request", [BENCH]), (without("sim-usbip"), ["sim-usbip"], True))
+        self.assertEqual(decide("pull_request", [BENCH, DISK]), (scope.GROUPS, [], True))
         self.assertEqual(decide("pull_request", ["new"]), (scope.GROUPS, [], True))
 
     def test_in_doubt_everything_runs(self):
@@ -77,7 +85,7 @@ class Decide(unittest.TestCase):
             self.assertEqual(decide("push", changed), (scope.GROUPS, [], True))
 
     def test_main_runs_usbip_after_every_merge(self):
-        self.assertEqual(decide("push", [SHELL]), (scope.GROUPS, [], True))
+        self.assertEqual(decide("push", [BENCH]), (scope.GROUPS, [], True))
 
     def test_only_rust(self):
         rust = ["rust/a.rs", ".github/workflows/rust.yml"]
@@ -99,7 +107,7 @@ class Decide(unittest.TestCase):
         self.assertIn("sim-ctf", decide("push", [DISK], False)[0])
         self.assertEqual(scope.nightly(False), ["sim-usbip"])
         self.assertEqual(decide("pull_request", [DISK], True), (without("sim-ctf"), ["sim-ctf"], True))
-        self.assertEqual(decide("pull_request", [SHELL], True),
+        self.assertEqual(decide("pull_request", [BENCH], True),
                          (without("sim-usbip", "sim-ctf"), ["sim-usbip", "sim-ctf"], True))
         self.assertEqual(decide("push", None, True), (without("sim-ctf"), ["sim-ctf"], True))
         self.assertEqual(scope.nightly(True), ["sim-usbip", "sim-ctf"])
@@ -119,30 +127,47 @@ class Decide(unittest.TestCase):
 
 
 class Verify(unittest.TestCase):
-    def problems(self, event="pull_request", wanted=(), left=("sim-usbip",), ran=None, reports=None, night=False):
+    """What the last job says, if `scope` said RAN, LEFT and BUILD."""
+
+    def problems(self, changed=(BENCH,), left=("sim-usbip",), ran=None, reports=None, night=False, event="pull_request",
+                 wanted=(), build=True):
         ran = without(*left) if ran is None else ran
-        return scope.problems(event, list(wanted), ran, list(left), ran if reports is None else reports, night)
+        due = scope.decide(event, list(wanted), changed and list(changed), night)
+        return scope.problems(due, ran, list(left), build, ran if reports is None else reports)
 
     def test_good(self):
         self.assertEqual(self.problems(), [])
-        self.assertEqual(self.problems(left=()), [])
-        self.assertEqual(self.problems("push", left=()), [])
+        self.assertEqual(self.problems([DISK], ()), [])
+        self.assertEqual(self.problems(event="push", left=()), [])
         self.assertEqual(self.problems(left=["sim-usbip", "sim-ctf"], night=True), [])
-        self.assertEqual(self.problems("push", left=["sim-ctf"], night=True), [])
-        self.assertEqual(self.problems("workflow_dispatch", ["v1"], (), ["v1"]), [])
+        self.assertEqual(self.problems(event="push", left=["sim-ctf"], night=True), [])
+        self.assertEqual(self.problems(None, (), ["v1"], event="workflow_dispatch", wanted=["v1"]), [])
+        self.assertEqual(self.problems(["rust/a.rs"], build=False, reports=[]), [])
+
+    def test_more_than_is_due_is_no_fault(self):
+        # `scope` could not read the changes, and the last job can.
+        self.assertEqual(self.problems(left=()), [])
+        self.assertEqual(self.problems(["rust/a.rs"], left=()), [])
 
     def test_a_missing_group(self):
         self.assertEqual(self.problems(ran=without("sim-usbip", "v1")), ["v1 is missing"])
-        self.assertEqual(self.problems(left=(), ran=without("sim-usbip")), ["sim-usbip is missing"])
-        self.assertEqual(len(self.problems(left=(), ran=[])), len(scope.GROUPS))
-        self.assertEqual(self.problems("workflow_dispatch", ["v1", "native"], (), ["v1"]), ["native is missing"])
+        self.assertEqual(self.problems(left=(), ran=without("sim-usbip")), ["sim-usbip neither ran nor was left out"])
+        self.assertEqual(self.problems([DISK], (), without("sim-usbip")), ["sim-usbip is missing"])
+        self.assertEqual(len(self.problems([DISK], (), [])), len(scope.GROUPS))
+        self.assertEqual(self.problems(None, (), ["v1"], event="workflow_dispatch", wanted=["v1", "native"]),
+                         ["native is missing"])
 
     def test_a_group_that_may_not_be_left_out(self):
-        self.assertTrue(self.problems(left=["sim-ctf"]))
-        self.assertTrue(self.problems(left=["v1"], night=True))
-        for event in ("push", "workflow_dispatch"):
-            self.assertTrue(self.problems(event))
-        self.assertTrue(self.problems("workflow_dispatch", ["v1", "sim-usbip"], ["sim-usbip"], ["v1"]))
+        for case in (dict(left=["sim-ctf"]), dict(left=["v1"], night=True), dict(changed=[DISK]), dict(changed=None),
+                     dict(changed=[]), dict(event="push"), dict(event="workflow_dispatch"),
+                     dict(event="workflow_dispatch", wanted=["v1", "sim-usbip"], ran=["v1"])):
+            self.assertTrue(self.problems(**case), case)
+
+    def test_nothing_to_build(self):
+        for changed in ([BENCH], ["rust/a.rs", DISK], None, []):
+            self.assertIn("there was something to build",
+                          self.problems(changed, (), reports=[], build=False), changed)
+        self.assertTrue(self.problems(build=None))
 
     def test_a_missing_report(self):
         self.assertEqual(self.problems(reports=without("sim-usbip", "native")), ["native has no report"])
@@ -195,7 +220,7 @@ class Program(unittest.TestCase):
         return self.run_main("decide", **env)[0]["left_out"]
 
     def test_the_merge_of_a_pull_request(self):
-        self.merge(SHELL)
+        self.merge(BENCH)
         with mock.patch.object(scope, "CTF_AT_NIGHT", False):
             self.assertEqual(self.left_out(EVENT="pull_request"), ["sim-usbip"])
             self.assertEqual(self.left_out(EVENT="workflow_dispatch"), [])
@@ -218,25 +243,82 @@ class Program(unittest.TestCase):
 
     def test_an_unreadable_diff(self):
         # No merge commit, so nobody knows the base.
-        self.commit("change", SHELL)
+        self.commit("change", BENCH)
         self.assertNotIn("sim-usbip", self.left_out(EVENT="pull_request"))
         # A push whose old commit is not there.
         values, _ = self.run_main("decide", EVENT="push", BEFORE="0" * 40)
         self.assertEqual(values["build"], True)
         self.assertNotIn("sim-usbip", values["left_out"])
 
+    def report(self, name, text="ok"):
+        os.makedirs(name, exist_ok=True)
+        with open(name + "/log.txt", "w") as file:
+            file.write(text)
+
+    def refused(self, **env):
+        with self.assertRaises(SystemExit):
+            self.run_main("verify", "reports", **env)
+
     def test_verify(self):
+        self.merge(BENCH)
         ran = without("sim-usbip")
-        env = {"EVENT": "pull_request", "RAN": json.dumps(ran), "LEFT_OUT": '["sim-usbip"]'}
+        env = {"EVENT": "pull_request", "RAN": json.dumps(ran), "LEFT_OUT": '["sim-usbip"]', "NEEDED": "true"}
         for name in ran:
-            os.makedirs("reports/report-" + name)
+            self.report("reports/report-" + name)
         with mock.patch.object(scope, "CTF_AT_NIGHT", False):
             self.run_main("verify", "reports", **env)
-            with self.assertRaises(SystemExit):
-                self.run_main("verify", "reports", **dict(env, EVENT="push"))
-            os.rmdir("reports/report-v1")
-            with self.assertRaises(SystemExit):
-                self.run_main("verify", "reports", **env)
+            for name, value in (("EVENT", "push"), ("RAN", ""), ("RAN", "[]"), ("RAN", json.dumps(ran[1:])),
+                                ("LEFT_OUT", ""), ("NEEDED", ""), ("NEEDED", "false")):
+                self.refused(**dict(env, **{name: value}))
+            self.report("reports/report-v1", "")
+            self.refused(**env)
+            os.remove("reports/report-v1/log.txt")
+            self.refused(**env)
+            self.report("reports/report-v1")
+            # The changes are not known here, so nothing may be left out.
+            self.commit("no merge", BENCH)
+            self.refused(**env)
+
+    def test_verify_a_change_to_rust(self):
+        self.merge("rust/a.rs")
+        with mock.patch.object(scope, "CTF_AT_NIGHT", False):
+            values, _ = self.run_main("decide", EVENT="pull_request")
+            env = {"EVENT": "pull_request", "RAN": json.dumps(values["groups"]),
+                   "LEFT_OUT": json.dumps(values["left_out"]), "NEEDED": json.dumps(values["build"])}
+            self.assertEqual(env["NEEDED"], "false")
+            self.run_main("verify", "reports", **env)
+            self.commit("more", "a.c")
+            self.refused(**env)
+
+    def test_a_single_report_has_no_folder_of_its_own(self):
+        self.assertEqual(scope.found_reports("reports", ["v1"]), [])
+        self.report("reports")
+        self.assertEqual(scope.found_reports("reports", ["v1"]), ["v1"])
+        self.assertEqual(scope.found_reports("reports", ["v1", "native"]), [])
+        self.report("reports/report-native")
+        self.assertEqual(scope.found_reports("reports", ["v1"]), [])
+
+    def test_nightly(self):
+        for night, groups in ((False, ["sim-usbip"]), (True, ["sim-usbip", "sim-ctf"])):
+            with mock.patch.object(scope, "CTF_AT_NIGHT", night):
+                self.assertEqual(self.run_main("nightly")[0], {"groups": groups})
+
+
+class Workflow(unittest.TestCase):
+    def test_the_last_job_decides_for_itself(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "check.yml"), encoding="utf-8") as file:
+            job = file.read().split("\n  all-checks:\n")[1]
+        steps = job.split("\n      - ")
+        step = next(text for text in steps if "run: ci/scope.py verify result-reports" in text)
+        # On every run that is good so far, not only after a build.
+        self.assertNotRegex(step, r"(?m)^ *(if|continue-on-error):")
+        for line in ("EVENT: ${{ github.event_name }}", "BEFORE: ${{ github.event.before }}",
+                     "WANTED: ${{ inputs.groups }}", "NEEDED: ${{ needs.scope.outputs.build }}",
+                     "RAN: ${{ needs.scope.outputs.groups }}", "LEFT_OUT: ${{ needs.scope.outputs.left_out }}"):
+            self.assertIn("\n          %s\n" % line, step)
+        checkout = next(text for text in steps if "actions/checkout@" in text)
+        self.assertIn("fetch-depth: 2", checkout)
+        self.assertNotIn("if:", checkout)
 
 
 if __name__ == "__main__":

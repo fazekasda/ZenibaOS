@@ -170,22 +170,22 @@ The job `scope` runs [`ci/scope.py`](ci/scope.py), which holds the list of the g
 
 | Event | `sim-usbip` | `sim-ctf` |
 | --- | --- | --- |
-| Pull request | Only if a changed file may have to do with USB, the disk mode, the volumes or the emulator | Yes. At night only after 40C3. |
+| Pull request | Unless no changed file can reach the check | Yes. At night only after 40C3. |
 | Push to `main` | Yes | Yes. At night only after 40C3. |
 | By hand | Yes, or what `groups` names | Yes, or what `groups` names |
 | [At night](#at-night) | Yes, without stored results | After 40C3, without stored results |
 
-All other groups always run, except for a change to only `rust/`.
+All other groups always run. A pull request or a push that changes only the all-Rust experiment builds nothing at all, also no `sim-usbip`.
 
-**A pull request runs `sim-usbip` unless every changed file is known not to matter.** The script has three lists. `USB` always runs the check. `NOT_READ` names files that the check does not read. `ci/test_groups.py` proves that: it changes all of them, and the derivation of the check stays the same. `OTHER` names files that are in the image but were judged to have nothing to do with USB, such as networking and most settings pages. A file in no list runs the check, and so does a Nix file, a change in `ci/` and a diff that cannot be read. If you move or delete a listed file, `ci/test_scope.py` fails until the list is correct. To ask about a file:
+**A pull request runs `sim-usbip` unless every changed file is known not to matter.** The script has three lists. `USB` always runs the check. `NOT_READ` names files that the check does not read. `ci/test_groups.py` proves that: it changes all of them, and the derivation of the check stays the same. `OTHER` is short and was judged by a person: an app that the check does not install, and some host tests whose sources lie beside the firmware. No file of the image is in it, not even networking or a settings page, because the check boots the whole shell, opens pages and stops the network service. A file in no list runs the check, and so does a Nix file, a change in `ci/` and a diff that cannot be read. So mostly texts, host tests, bench tools and the CTF's apps leave it out. `ci/test_scope.py` fails if an entry of a list matches no file any more. It does not notice that one file of a listed folder is gone. To ask about a file:
 
 ```sh
-ci/scope.py why firmware/net/udp.c experiment/launcher/zeniba_shell.py
+ci/scope.py why tools/hwbench/hwbench.py experiment/launcher/zeniba_shell.py
 ```
 
-**`main` always runs it.** Nobody waits for that run, and a mistake in the lists then shows after the merge, with the commit that caused it. If the image and the check did not change, the stored result is used again.
+**A push to `main` runs it**, unless only the all-Rust experiment changed. Nobody waits for that run, and a mistake in the lists then shows after the merge, with the commit that caused it. If the image and the check did not change, the stored result is used again.
 
-**`all-checks` knows what was left out.** It fails if a group is neither in the run nor left out by a rule for this event, or if a group has no report.
+**`all-checks` decides for itself.** It works out the changed files and the rules again and compares that with what `scope` said and with the reports. It fails if a group is missing, has no report or was left out against the rules. If it cannot read the changes, nothing may be left out.
 
 **The switch after 40C3** is the line `CTF_AT_NIGHT = False` in `ci/scope.py`. `True` takes `sim-ctf` out of pull requests and pushes to `main` and puts it into the nightly run. Nothing else changes. The tests cover both positions.
 
@@ -194,8 +194,8 @@ ci/scope.py why firmware/net/udp.c experiment/launcher/zeniba_shell.py
 [`nightly.yml`](.github/workflows/nightly.yml) runs every night on `main`, at 01:23 UTC or later. It has three parts:
 
 - **`sim-usbip`**, and `sim-ctf` after 40C3. No stored result is restored, so the check runs also when nothing changed.
-- **`sweep`**, the [full power cut sweep](tools/sim/README.md#power-cuts). It runs only if the image, the script or the emulator changed since it last passed. The memory of a pass is the text report in the Actions cache, under the hash of the sweep's derivation. GitHub deletes an entry that nobody read for 7 days. If the entry is gone, the sweep runs again.
-- **`report`**, which opens an issue for each part that did not pass. It has the commit, the links and the end of the log. While that issue is open, a later failure of the same part adds a comment. After you closed it, the next failure opens a new one. A time limit, a cancelled job and a failure before the check count too. You may change the title, but keep the first line of the text, which is not visible on the page.
+- **`sweep`**, the [full power cut sweep](tools/sim/README.md#power-cuts). It does not run if its latest run with the same image, script and emulator passed. The memory is a small text in the Actions cache, under the hash of the sweep's derivation. Each sweep adds one entry when it starts and one with its result, and the newest one counts. Only the report of the whole sweep is a pass. GitHub deletes an entry that nobody read for 7 days. Without an entry the sweep runs again.
+- **`report`**, which opens an issue for each part that did not pass. It has the commit, the links and the end of the log. While that issue is open, a later failure of the same part adds a comment. After you closed it, the next failure opens a new one. A time limit, a cancelled job and a failure before the check count too. You may change the title, but keep the first two lines of the text, which are not visible on the page. If GitHub's API fails three times, a red run has no issue. The job `report` is then red too.
 
 Nothing repeats a failed check. To start a run by hand, also to run the sweep again after a pass:
 

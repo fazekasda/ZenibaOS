@@ -2,15 +2,15 @@
 """Which groups of ci/groups.nix run, and when (task E23).
 
   ci/scope.py decide         for the job `scope` of check.yml: the groups of this run
-  ci/scope.py verify DIR     for its last job: no group and no report in DIR is missing
+  ci/scope.py verify DIR     for its last job: decides again, and compares with what ran
   ci/scope.py nightly        for nightly.yml: the groups that run at night
 
 `decide` and `verify` take their input from the environment and `decide` and
 `nightly` write to $GITHUB_OUTPUT. They need nothing but Git and Python.
 
-A pull request leaves out sim-usbip if every file that it changes is known to
-have nothing to do with USB, the disk mode, the volumes or the emulator. Every
-other file runs it, also one that no list below names. `ci/scope.py why FILE...`
+A pull request leaves out sim-usbip only if no file that it changes can reach
+that check: texts, tests, tools and apps that it does not use. Every other file
+runs it, also one that no list below names. `ci/scope.py why FILE...`
 says what decides about a file.
 """
 
@@ -49,8 +49,6 @@ USB = [
     "firmware/usbdisk/",
     "firmware/runtime/zeniba_files_guard.c",
     "firmware/runtime/zeniba_fs_guard.c",
-    "firmware/net/profile_vfs.*",
-    "firmware/src/net/profile_store.rs",
     "experiment/storage/",
     "experiment/usbdisk/",
     "experiment/volumes/",
@@ -96,23 +94,28 @@ NOT_READ = [
     "experiment/setup/test/",
 ]
 
-# These are in the image, or in the tools that draw the expected screens. A
-# person looked at them: networking, and pages that the check does not open.
+# In the inputs of the check, but a person looked and nothing of them can reach
+# it. Not for files of the image: the check boots the whole shell, opens pages,
+# reads the reason for a broken wifi.json and stops the network service before
+# the disk mode, so it can find faults in all of that. In doubt a file goes in no
+# list. A folder only if no file that comes later can matter.
 OTHER = [
+    # An app that the check does not install. The sources of the drawn screens
+    # hold it for the candidate's host tests.
     "apps/minutely/",
-    "experiment/launcher/zeniba_icons.py",
-    "experiment/network-service/",
-    "experiment/procman/zeniba_procman.py",
-    "experiment/refapps/zeniba_netapi.py",
-    "experiment/setup/zeniba_display.py",
-    "experiment/setup/zeniba_keyboard.py",
-    "experiment/setup/zeniba_power_page.py",
-    "experiment/setup/zeniba_system.py",
-    "experiment/setup/zeniba_time_page.py",
-    "firmware/net/",
-    "firmware/runtime/tests/",
-    "firmware/runtime/znet_*",
-    "firmware/src/net/",
+    # Programs and scripts of host tests. The build of the image deletes them,
+    # and the MicroPython that draws the screens does not compile them. The C
+    # modules beside them are compiled into it, so they are not here.
+    "firmware/runtime/tests/host_heapsample.c",
+    "firmware/runtime/tests/host_ipc.c",
+    "firmware/runtime/tests/host_ops.c",
+    "firmware/runtime/tests/host_relay.c",
+    "firmware/runtime/tests/host_safepoint.c",
+    "firmware/runtime/tests/host_supervisor.c",
+    "firmware/runtime/tests/unix/test_ipc.py",
+    "firmware/runtime/tests/unix/test_loader.py",
+    "firmware/runtime/tests/unix/test_op_open.py",
+    "firmware/runtime/tests/unix/test_p05_fixture.py",
 ]
 
 
@@ -178,34 +181,62 @@ def decide(event, wanted, changed, ctf_at_night):
             left.remove("sim-usbip")
             reasons.append("sim-usbip runs: " + cause)
         else:
-            reasons.append("sim-usbip is left out: no changed file has to do with USB, the disk, the volumes"
-                           " or the emulator. It runs on main and at night")
+            reasons.append("sim-usbip is left out: no changed file can reach it. It runs on main and at night")
     build = not (changed and all(only_rust(path) for path in changed))
     if not build:
         reasons.append("nothing to build: only the all-Rust experiment changed")
     return [name for name in GROUPS if name not in left], left, build, reasons
 
 
-def problems(event, wanted, groups, left, reports, ctf_at_night):
-    """What is wrong with a run that has built GROUPS and left out LEFT.
-    REPORTS: the groups whose report is there."""
+def problems(due, ran, left, build, reports):
+    """What is wrong with a run. DUE is what decide() says here, in the last job.
+    RAN, LEFT and BUILD are what the job `scope` said, so what the other jobs
+    did. To run more than is due is no fault: `scope` may not have known the
+    changed files. REPORTS: the groups whose report is there."""
+    groups, may_go, due_build, _ = due
     bad = []
-    due = wanted or GROUPS
-    allowed = [] if wanted else may_leave_out(event, ctf_at_night)
-    for name in due:
-        if name not in groups and name not in left:
-            bad.append("%s is missing" % name)
-    for name in left:
-        if name not in allowed:
-            bad.append("%s may not be left out here" % name)
-        if name in groups:
-            bad.append("%s ran and was left out" % name)
+    if build not in (True, False):
+        bad.append("nobody said whether there is anything to build")
+    if build is False and due_build:
+        bad.append("there was something to build")
     for name in groups:
-        if name not in due:
+        if name not in ran:
+            bad.append("%s is missing" % name)
+    for name in may_go:
+        if name not in ran and name not in left:
+            bad.append("%s neither ran nor was left out" % name)
+    for name in left:
+        if name not in may_go:
+            bad.append("%s may not be left out" % name)
+        if name in ran:
+            bad.append("%s ran and was left out" % name)
+    for name in ran:
+        if name not in groups and name not in may_go:
             bad.append("%s was not asked for" % name)
-        if name not in reports:
+        if build is not False and name not in reports:
             bad.append("%s has no report" % name)
     return bad
+
+
+def found_reports(folder, groups):
+    """Those of GROUPS that have a report with something in it. The action
+    download-artifact makes a folder for each artifact, but puts the files of a
+    single one straight into FOLDER."""
+    def filled(path):
+        return any(os.path.getsize(os.path.join(base, name)) for base, _, names in os.walk(path) for name in names)
+
+    if len(groups) == 1:
+        there = os.listdir(folder) if os.path.isdir(folder) else []
+        return groups if filled(folder) and not any(name.startswith("report-") for name in there) else []
+    return [name for name in groups if filled(os.path.join(folder, "report-" + name))]
+
+
+def from_scope(name):
+    """An output of the job `scope`, or None if it got lost."""
+    try:
+        return json.loads(os.environ.get(name, ""))
+    except ValueError:
+        return None
 
 
 def nightly(ctf_at_night=None):
@@ -243,27 +274,31 @@ def output(**values):
             file.write("%s=%s\n" % (name, json.dumps(value)))
 
 
+def decide_here():
+    """decide() for this event and checkout. Two jobs ask, each by itself."""
+    env = os.environ
+    event, wanted = env["EVENT"], env.get("WANTED", "").split()
+    return decide(event, wanted, changed_files(event, env.get("BEFORE", "")), CTF_AT_NIGHT)
+
+
 def main(arguments):
     command, rest = (arguments or [""])[0], arguments[1:]
-    env = os.environ
     if command == "decide" and not rest:
-        event, wanted = env["EVENT"], env.get("WANTED", "").split()
-        groups, left, build, reasons = decide(event, wanted, changed_files(event, env.get("BEFORE", "")), CTF_AT_NIGHT)
+        groups, left, build, reasons = decide_here()
         # A file name in a reason is data. It must not start a workflow command.
         for line in reasons:
             print("- " + ascii(line)[1:-1])
         output(groups=groups, left_out=left, build=build)
     elif command == "verify" and len(rest) == 1:
-        groups = json.loads(env["RAN"])
-        reports = [name for name in groups if os.path.isdir(os.path.join(rest[0], "report-" + name))]
-        # download-artifact makes a folder per report, but not for a single one.
-        if len(groups) == 1 and os.path.isdir(rest[0]) and os.listdir(rest[0]):
-            reports = groups
-        bad = problems(env["EVENT"], env.get("WANTED", "").split(), groups, json.loads(env["LEFT_OUT"]),
-                       reports, CTF_AT_NIGHT)
+        ran, left, build = from_scope("RAN") or [], from_scope("LEFT_OUT") or [], from_scope("NEEDED")
+        due = decide_here()
+        bad = problems(due, ran, left, build, found_reports(rest[0], ran))
         if bad:
             raise SystemExit("ci/scope.py: " + "; ".join(bad))
-        print("ran: %s\nleft out: %s" % (" ".join(groups), " ".join(json.loads(env["LEFT_OUT"])) or "nothing"))
+        if build:
+            print("ran: %s\nleft out: %s" % (" ".join(ran), " ".join(left) or "nothing"))
+        else:
+            print("nothing to build: only the all-Rust experiment changed")
     elif command == "nightly" and not rest:
         output(groups=nightly())
         print("at night: " + " ".join(nightly()))
