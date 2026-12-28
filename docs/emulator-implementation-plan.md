@@ -234,7 +234,7 @@ Decided on 25 December 2026. The emulator covers enough to be useful. This phase
 1. **No false alarms.** 300 repeats of every emulator check that can block a merge pass on one commit, without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
 2. **The release image is covered.** `tufty2350-netnative`, the image of the [station RC](network-implementation-plan.md), has the full set of checks.
 3. **Compared with a badge.** The same steps ran once on a badge and in the emulator, on the same image, and every difference is listed.
-4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for `host-tests`.
+4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for each of the host test jobs.
 
 Networking is not part of it and stays a badge test.
 
@@ -328,8 +328,8 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 **E22, 28 December 2026.** The jobs are in place. The 10 runs are not done, so the limit is not shown yet.
 
 - **No chain of older images.** U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. U01 takes the licence texts from their sources and not from the S05 image. A job that needs the native image builds that one image.
-- **Eight jobs.** [The list](../CONTRIBUTING.md#continuous-integration) replaces `images` and `host-tests`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`.
-- **What counts under the 20 minutes.** Those six jobs. `older-images` holds only images that nobody ships and is not counted. Nor is `host-tests`, which has its own limit in E24. A merge that waits for all jobs still waits for these two.
+- **Seven jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`.
+- **What counts under the 20 minutes.** Those six jobs. `older-images` holds only images that nobody ships and is not counted. Nor are the host test jobs, which have their own limit in E24. A merge that waits for all jobs still waits for these.
 - **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built.
 - **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
 

@@ -34,10 +34,10 @@ jobs:
         run: nix flake check --no-build --all-systems
       - name: Test the guard that keeps images out of caches and artifacts
         run: ci/results.sh self-test
-      - name: Check that every group of checks has a job
-        run: ci/results.sh check-groups
       - name: Test the script that repeats the emulator checks
         run: ci/test_sim_repeat.py
+      - name: Test which job builds which check, and which of them build firmware
+        run: ci/test_groups.py
 
   # Which groups run, and is there anything for them to build? A change to
   # nothing but the all-Rust experiment has its own workflow, rust.yml.
@@ -53,13 +53,19 @@ jobs:
           # A pull request is checked out as a merge commit, whose first
           # parent is the base.
           fetch-depth: 2
-      # ci/results.sh has the list.
+      # One job for each group. ci/test_groups.py compares this list with
+      # ci/groups.nix.
       - id: groups
         env:
+          ALL: older-images v1 native full-ctf sim-native sim-usbip sim-ctf host-settings host-shell host-ctf host-apps host-network host-transport
           WANTED: ${{ inputs.groups }}
         run: |
-          read -ra wanted <<<"$WANTED"
-          groups=$(ci/results.sh groups "${wanted[@]}")
+          groups=$(jq -cn --arg all "$ALL" --arg wanted "$WANTED" '
+            def names: [splits(" +") | select(. != "")];
+            ($all | names) as $all | ($wanted | names | unique) as $wanted |
+            if $wanted == [] then $all
+            elif $wanted - $all == [] then $wanted
+            else error("no such group: \($wanted - $all)") end')
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
       # Whatever goes wrong here, the output stays unset and the jobs run.
       - id: changes
@@ -81,16 +87,15 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # ci/default.nix puts every flake check into one of these groups. No image may
+  # ci/groups.nix puts every flake check into exactly one of these groups. No image may
   # leave a runner, so each job builds the images that its checks read.
   build:
     name: ${{ matrix.group }}
     needs: scope
     if: ${{ !cancelled() && needs.scope.outputs.build != 'false' }}
     runs-on: ubuntu-latest
-    # A change to the shell repeats almost every check. That took up to 70
-    # minutes for host-tests in December 2026. A run that reuses results is
-    # much shorter.
+    # A change that many checks depend on takes longest, and one runner can be
+    # half as fast as another. A run that reuses results is much shorter.
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -211,9 +216,16 @@ jobs:
         with:
           pattern: report-*
           path: result-reports
-      # Also fails if two jobs built different images under one name.
+      # Also fails if two jobs built different images under one name. The host
+      # groups build no image.
       - name: Merge the image digests
-        if: needs.build.result == 'success' && needs.scope.outputs.groups != '["host-tests"]'
+        if: needs.build.result == 'success'
+        env:
+          BUILT: ${{ needs.scope.outputs.groups }}
         run: |
+          if jq -e 'all(startswith("host-"))' <<<"$BUILT"; then
+            echo "no job of this run built an image"
+            exit
+          fi
           sums=$(ci/results.sh digests result-reports)
           printf '%s\n' '## Image digests' '```' "$sums" '```' | tee -a "$GITHUB_STEP_SUMMARY"

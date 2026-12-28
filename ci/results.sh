@@ -9,17 +9,11 @@
 #   ci/results.sh verify-text DIR      verify what ci/sim-repeat.py wrote
 #   ci/results.sh self-test            prove that both refuse what they must
 #   ci/results.sh fetch GROUP DIR SHA  on GitHub: results of the merged pull request
-#   ci/results.sh groups [GROUP...]    the named groups, or all, as a JSON list
-#   ci/results.sh check-groups         compare the list below with ci/default.nix
 #   ci/results.sh digests DIR          merge the SHA256SUMS of all reports in DIR
 #
-# GROUP is one of the names below. The directory is a file:// Nix binary cache.
+# GROUP is a group of ci/groups.nix, such as native or host-shell. The directory
+# is a file:// Nix binary cache.
 set -euo pipefail
-
-# One CI job each. The last job of check.yml waits for all of them.
-# The caches are found by the start of their name, so no name may begin with
-# another name and a hyphen.
-groups=(older-images v1 native full-ctf sim-native sim-usbip sim-ctf host-tests)
 
 # All files of one report together. The largest report is about 1 MB, a link
 # map or disassembly of an image is over 4 MiB.
@@ -39,7 +33,7 @@ stored_paths() {
 # The names ci/default.nix gives its outputs: only these groups, no other name. A firmware image, its `objects`
 # output and a vendor source tree all have other names. This holds even if the
 # allowlist is wrong, for example because an image was added to a group.
-stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|'$(IFS='|' && echo "${groups[*]}")')$'
+stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|older-images|v1|native|full-ctf|sim-(native|usbip|ctf)|host-(apps|ctf|network|settings|shell|transport))$'
 
 is_text() {
   [ "$(tr -d '\0' <"$1" | wc -c)" -eq "$(stat -c %s "$1")" ]
@@ -129,14 +123,6 @@ expect_from() {
   echo "$want: ${*: -1}"
 }
 
-# known_groups GROUP...: every name is a group.
-known_groups() {
-  local name
-  for name in "$@"; do
-    printf '%s\n' "${groups[@]}" | grep -qxF -- "$name" || die "there is no group $name"
-  done
-}
-
 # digests DIR: print every digest that the reports in DIR hold, once. Each job
 # builds its own images, so the same image must have the same digest in every
 # job. Otherwise a check ran on another image than the one that was audited.
@@ -150,17 +136,10 @@ digests() {
   echo "$sums"
 }
 
-self_test_groups() {
-  local tmp name
+self_test_digests() {
+  local tmp
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' RETURN
-  expect_from known_groups ok "${groups[@]}"
-  for name in "${groups[@]}"; do
-    [[ " ${groups[*]}" != *" $name-"* ]] || die "self-test: another group begins with $name-"
-  done
-  for name in images sim tufty2350-netnative '' 'v1 native' '.*'; do
-    expect_from known_groups refused "$name"
-  done
   mkdir -p "$tmp"/{same,other,none}/{a,b}
   printf '%s\n' '11  x/x.uf2' '22  y/y.uf2' | tee "$tmp/same/a/SHA256SUMS" >"$tmp/other/a/SHA256SUMS"
   echo '22  y/y.uf2' >"$tmp/same/b/SHA256SUMS"
@@ -253,11 +232,11 @@ self_test() {
   expect refused "$large" "$large"
   # The farm of each group has an allowed name. An image has none, whatever it
   # is called after "ci-", and neither has a group that does not exist.
-  for name in "${groups[@]}"; do
+  for name in older-images v1 sim-usbip host-shell; do
     path=$(nix-store --add "$(cp "$tmp/ci-report-fake" "$tmp/ci-$name" && echo "$tmp/ci-$name")")
     expect ok "$path" "$path"
   done
-  for name in images sim tufty2350-netnative sim-native-objects native-3.1.1; do
+  for name in images sim host tufty2350-netnative sim-native-objects native-3.1.1; do
     path=$(nix-store --add "$(cp "$tmp/ci-report-fake" "$tmp/ci-$name" && echo "$tmp/ci-$name")")
     expect refused "$path" "$path"
   done
@@ -287,21 +266,7 @@ fetch() {
 if [ "${1:-}" = self-test ]; then
   self_test
   self_test_text
-  self_test_groups
-  exit
-fi
-if [ "${1:-}" = groups ]; then
-  shift
-  [ $# -gt 0 ] || set -- "${groups[@]}"
-  known_groups "$@"
-  jq -cn '$ARGS.positional | unique' --args "$@"
-  exit
-fi
-if [ "${1:-}" = check-groups ]; then
-  listed=$(printf '%s\n' "${groups[@]}" | sort)
-  built=$(nix eval --json .#ci-host-tests.groups | jq -r '.[]' | sort)
-  [ "$listed" = "$built" ] || die "ci/default.nix has other groups:"$'\n'"$built"
-  echo "every group of ci/default.nix has a job"
+  self_test_digests
   exit
 fi
 if [ "${1:-}" = digests ]; then
@@ -315,10 +280,9 @@ if [ "${1:-}" = verify-text ]; then
   echo "$2 may be uploaded"
   exit
 fi
-[ $# -ge 2 ] || die "usage: ci/results.sh key|build|export|verify|fetch GROUP [...], groups [GROUP...], check-groups, digests DIR, verify-text DIR, or self-test"
+[ $# -ge 2 ] || die "usage: ci/results.sh key|build|export|verify|fetch GROUP [...], digests DIR, verify-text DIR, or self-test"
 command=$1 group=$2
 shift 2
-known_groups "$group"
 
 case "$command" in
   key)

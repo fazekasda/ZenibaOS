@@ -79,7 +79,7 @@ Rust panic recovery (K11) is part of the native network images, with a host regi
 
 `nix build .#ui-preview` draws every firmware screen and the clock into PNG files, without a badge. The [console design notes](docs/console-design.md) describe the layout and how the preview is made. Build it after a change to a screen and look at the result.
 
-The Settings menu and its Display page (task SET01) belong to the U03 image. `setup-host-tests` runs their fixture and mutants after U03's. A new settings page registers itself in the menu; [settings notes, "Adding a settings page"](docs/settings-files.md#adding-a-settings-page) is the contract, and the [display settings notes](docs/display-settings.md) describe the preference file that pages share.
+The Settings menu and its Display page (task SET01) belong to the U03 image. `setup-display-tests` runs their fixture and mutants. A new settings page registers itself in the menu; [settings notes, "Adding a settings page"](docs/settings-files.md#adding-a-settings-page) is the contract, and the [display settings notes](docs/display-settings.md) describe the preference file that pages share.
 
 The on-screen keyboard (task SET02) is a library for later screens, in `experiment/setup/zeniba_keyboard.py`. `setup-host-tests` runs its fixture and mutants after U03's, and `nix build .#keyboard-preview` draws its frames. The [keyboard notes](docs/keyboard.md) describe the keys, the API for callers and the tests.
 
@@ -119,22 +119,31 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 
 ## Continuous integration
 
-`nix flake check` is the one command that runs everything locally. CI builds the same checks in eight parallel jobs. Each job is a package you can build yourself, for example `nix build .#ci-sim-native`:
+`nix flake check` is the one command that runs everything locally. CI builds the same checks in 13 parallel jobs, and each job is a package you can build yourself, such as `nix build .#ci-native`:
 
-| Package and job | What it holds |
+| Job | Checks |
 | --- | --- |
-| `ci-older-images` | The images that V1 grew from, up to U01, and their audits |
-| `ci-v1` | The V1 candidate and U02 to U04: audits, the emulator's smoke check and the port lock's link check |
-| `ci-native` | The audit and link check of the native image and its two test images |
-| `ci-full-ctf` | The audits and link check of the full native image and the CTF image |
-| `ci-sim-native` | The emulator checks of the native image, except USB/IP |
-| `ci-sim-usbip` | The USB/IP check of the native image |
-| `ci-sim-ctf` | The emulator's smoke check of the CTF image |
-| `ci-host-tests` | Every other check |
+| `v1` | The V1 candidate and U02 to U04: audits, the emulator's smoke check and the port lock's link check |
+| `native` | The audit, link check and ABI check of the native image, and its two test images |
+| `full-ctf` | The audits and link check of the full native image and the CTF image |
+| `sim-native` | The emulator checks of the native image, except USB/IP |
+| `sim-usbip` | The USB/IP check of the native image |
+| `sim-ctf` | The emulator's smoke check of the CTF image |
+| `older-images` | The images that V1 grew from, up to U01, their audits, and every other new `tufty2350*` check |
+| `host-settings` | `setup-host-tests`, the settings pages without Display, and `candidate-host-tests` |
+| `host-shell` | The launcher and its other extensions: `launcher-*`, `procman-*`, `refapps-*` and `setup-display-tests` |
+| `host-ctf` | The CTF app: `ctf-*` without `ctf-store-tests` |
+| `host-transport` | Native networking: TCP, UDP, TLS, mDNS, and the HTTP, WebSocket, DNS and DHCP servers |
+| `host-network` | The rest of `netnative-*` |
+| `host-apps` | Everything else: the Model Citizens app, the CTF's store, storage, the runtime and the tools |
 
-[`ci/default.nix`](ci/default.nix) derives the groups from the flake's `checks`. It goes by the name of a check, so a new check needs no change to the workflow. A new `tufty2350-sim-*` check lands in `ci-sim-native`, any other new `tufty2350*` check in `ci-older-images` unless its name says `netnative`, and the rest in `ci-host-tests`. A new group needs its name in `ci/default.nix`, `ci/results.sh` and `flake.nix`. `ci/results.sh check-groups` finds a group without a job.
+[`ci/groups.nix`](ci/groups.nix) has the rules. The longest prefix that a check's name starts with decides, and `host-apps` takes what no other rule names, so a new check needs no change to the workflow. Evaluation fails if a check is in no group or in two. The groups have about equal work. If one becomes much slower than the others, move a prefix there.
 
-No image may leave a runner, so no image passes between jobs. Each job builds the images that its checks read, and some are built in several jobs. The last job, `all-checks`, compares their digests and fails if they differ. It is also the one job that says whether the run is good: it fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. Two short jobs decide what to build and evaluate all flake outputs for both systems.
+**No image passes between jobs**, because none may leave a runner. Each job builds the images that its checks read, and some are built in several jobs. An emulator check that no rule names runs in `sim-native`.
+
+**A host check must not need a firmware image.** One image takes minutes to build, and many of the older ones need the images before them. Take what the check needs from the sources that the image is built from. If it must read the finished image, name it `tufty2350-…`. It then runs in one of the first seven jobs. Give it a rule for the job that builds this image anyway. `ci/test_groups.py` fails if a host group depends on an image. It also checks that every group has a job, and that no job but `older-images` builds the older images.
+
+The job `evaluate` runs that test and evaluates all flake outputs for both systems without building them. The last job, `all-checks`, says whether the run is good. It fails if any other job failed or is missing, and passes if a change to only `rust/` skipped them. It also fails if two jobs built different images under one name.
 
 To see what a run costs without stored results, start one by hand. It reuses nothing and stores no results. `groups` limits it to some jobs, and its last job is then called `some-checks`:
 
@@ -149,7 +158,7 @@ A separate workflow, [`sim-repeat.yml`](.github/workflows/sim-repeat.yml), is st
 
 CI keeps the text output of each check between runs. Nix does not rebuild a check whose output it already has, so a change to the documentation builds no image, and a change to one host test repeats that test. After a failure, the checks that passed are kept too. A run on `main` takes over the results of the pull request it merged if the branch is in this repository. For a pull request from a fork it builds again, and the runs of such a pull request reuse nothing.
 
-A successful run has one report artifact per job for 14 days, such as `report-native`. It holds the audit reports or test logs, and `SHA256SUMS` with the digests of the UF2 files that the job built. The summary of the run lists the digests of all images. To compare your build with CI, build for example `.#ci-native` and compare `result/SHA256SUMS` with that list. The line for `tufty2350-reference-with-filesystem.uf2` may differ between machines, see the [reference build notes](docs/reference-build.md#how-the-build-works). A job that fails uploads no report, so read its log. The `ci-results-*` artifacts of a pull request are the stored results that `main` takes over.
+A successful run has one report artifact per job for 14 days, such as `report-native`. It holds the audit reports or test logs. A job that builds images adds `SHA256SUMS` with the digests of their UF2 files, and the summary of the run lists the digests of all images. To compare your build with CI, build for example `.#ci-native` and compare `result/SHA256SUMS` with that list. The line for `tufty2350-reference-with-filesystem.uf2` may differ between machines, see the [reference build notes](docs/reference-build.md#how-the-build-works). A job that fails uploads no report, so read its log. The `ci-results-*` artifacts of a pull request are the stored results that `main` takes over.
 
 The repository is public, and so are its artifacts and caches. Images that contain PicoVector must not get into either of them, and neither may their ELF, map, disassembly or object files. [`ci/results.sh`](ci/results.sh) refuses to store a path that is not a report by name and by evaluation, a report that depends on any other path, a link to any other path, a binary file and a report over 2 MiB. `ci/results.sh self-test` checks those refusals. The script cannot recognise encoded content or a short excerpt, so a check must not write disassembly, object code or vendor source to its output. A report keeps only the file names listed in `ci/default.nix` and names the rest in `omitted.txt`. Give the output of a new check a `.txt` or `.log` name if CI should keep it. Keep it well under the 2 MiB: `run.py` saves caught mutants' logs in brief, and the settings and candidate host tests fail when their output passes 1 MiB ([launcher notes](docs/launcher.md)).
 

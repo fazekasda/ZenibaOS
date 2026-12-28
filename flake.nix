@@ -297,7 +297,7 @@
           inherit (project.${system}) pkgs;
           flake = self.outPath;
         };
-        # Every check, in the groups CI builds and stores. See ci/default.nix.
+        # Every check, in the groups CI builds and stores. See ci/groups.nix.
         inherit
           (import ./ci {
             inherit (project.${system}) pkgs;
@@ -313,7 +313,12 @@
           ci-sim-native
           ci-sim-usbip
           ci-sim-ctf
-          ci-host-tests
+          ci-host-settings
+          ci-host-apps
+          ci-host-ctf
+          ci-host-shell
+          ci-host-network
+          ci-host-transport
           ;
       });
       # `nix run` looks here first: `.#sim` runs a badge, and builds the emulator.
@@ -405,6 +410,7 @@
           procman-host-tests = procman.hostTests;
           tufty2350-u02-procman = procman.check;
           setup-host-tests = setup.hostTests;
+          setup-display-tests = setup.displayTests;
           tufty2350-u03-settings = setup.check;
           refapps-host-tests = refapps.hostTests;
           tufty2350-u04-refapps = refapps.check;
@@ -490,8 +496,8 @@
           # hotspot settings.
           ctf-drive = self.packages.${system}.ctf-drive;
           # Task N03. The renamed netnative image audit and the image ABI
-          # check. The image audit is named tufty2350* so CI routes it with
-          # the other image audits; the ABI check is a host check.
+          # check. Both read the finished images, so both are named
+          # tufty2350*: CI runs such checks where it builds the images.
           tufty2350-netnative = netnative.check;
           # Task N81. The full-feature image audit: its unit tests, the full checks
           # and two real-artifact mutants (N45 in its place, 1 KiB more WS SRAM).
@@ -502,7 +508,7 @@
           tufty2350-ctf = netnative.ctfCheck;
           # Task CTF20. The Rust tests of that image's size build.
           netnative-ctf-rust-tests = netnative.ctfRustTests;
-          netnative-abi = netnative.abiCheck;
+          tufty2350-netnative-abi = netnative.abiCheck;
           # Task N04c. The net_native crate and the C/Rust ABI layout.
           netnative-crate = netnative.crateCheck;
           # Task N05. The native networking fixtures on their own unix port.
