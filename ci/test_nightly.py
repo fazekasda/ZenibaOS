@@ -6,6 +6,7 @@ import io
 import json
 import re
 import unittest
+from unittest import mock
 
 import nightly
 
@@ -196,6 +197,20 @@ class Log(unittest.TestCase):
         nightly.GitHub("o/r").create("t", "$(id) `id`")
         self.assertEqual(calls[0][0], ("gh", "api", "repos/o/r/issues", "--input", "-"))
         self.assertEqual(json.loads(calls[0][1]), {"title": "t", "body": "$(id) `id`"})
+
+
+    def test_a_log_with_colours(self):
+        # `gh` of December 2026 refuses such a log without the flag, and an older one does not know it.
+        for known in (True, False):
+            def run(command, **_):
+                flag = "--allow-escape-sequences" in command
+
+                class Done:
+                    returncode = 0 if flag == known else 1
+                    stdout, stderr = b"\x1b[31mred", b"" if known else b"unknown flag: --allow-escape-sequences"
+                return Done
+            with mock.patch.object(nightly.subprocess, "run", run):
+                self.assertEqual(nightly.useful_end(nightly.GitHub("o/r").log(3)), "red")
 
 
 class Workflow(unittest.TestCase):

@@ -96,7 +96,14 @@ class GitHub:
         return self.pages("/actions/runs/%s/attempts/%s/jobs?per_page=100" % (run, attempt), "jobs")
 
     def log(self, job):
-        return self.call("/actions/jobs/%d/logs" % job)
+        path = "/actions/jobs/%d/logs" % job
+        try:
+            # Without this, `gh` refuses a log with colours. clean() removes them.
+            return self.call(path, "--allow-escape-sequences")
+        except OSError as e:
+            if "unknown flag" not in str(e):
+                raise
+            return self.call(path)  # an older `gh`, which does not refuse
 
     def open_issues(self):
         return [issue for issue in self.pages("/issues?state=open&per_page=100") if "pull_request" not in issue]
@@ -124,7 +131,7 @@ def failures(needs, jobs, groups):
         if result == "success":
             continue
         what = {"failure": "It failed", "timed_out": "It reached its time limit", "skipped": "It never started",
-                "cancelled": "It was cancelled, by a person or by a time limit",
+                "cancelled": "A person or a time limit stopped it",
                 }.get(result, "Its result is " + code(result))
         step = next((s["name"] for s in (job or {}).get("steps") or []
                      if s.get("conclusion") in ("failure", "cancelled", "timed_out")), None)
