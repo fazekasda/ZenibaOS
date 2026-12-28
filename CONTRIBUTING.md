@@ -123,8 +123,8 @@ Host-side test tools live under `tools/`. The [paced HTTPS transfer fixture](doc
 
 | Job | Checks |
 | --- | --- |
-| `v1` | The V1 candidate and U02 to U04: audits, the emulator's smoke check and the port lock's link check |
-| `native` | The audit, link check and ABI check of the native image, and its two test images |
+| `v1` | The V1 candidate and U02 to U04: audits and the emulator's smoke check |
+| `native` | The audit, ABI check and link checks of the native image, its two test images and the port lock's test build |
 | `full-ctf` | The audits and link check of the full native image and the CTF image |
 | `sim-native` | The emulator checks of the native image, except USB/IP |
 | `sim-usbip` | The USB/IP check of the native image |

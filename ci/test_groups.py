@@ -82,7 +82,7 @@ class Rules(unittest.TestCase):
             "tufty2350-netnative": "native",
             "tufty2350-netnative-abi": "native",
             "tufty2350-netnative-service-link": "native",
-            "tufty2350-netnative-port-lock-link": "v1",
+            "tufty2350-netnative-port-lock-link": "native",
             "tufty2350-netnative-full-service-link": "full-ctf",
             "tufty2350-ctf": "full-ctf",
             "tufty2350-sim-smoke-v1-candidate": "v1",
@@ -193,7 +193,7 @@ class Firmware(unittest.TestCase):
             # the two images of the port lock's link check, which are no package.
             others = [path for path in self.needs[name] - self.images
                       if not re.search(r"/[0-9a-z]{32}-check-tufty2350[^/]*\.drv$", path)]
-            self.assertEqual(len(others), 2 if name == "v1" else 0, (name, others))
+            self.assertEqual(len(others), 2 if name == "native" else 0, (name, others))
 
     def test_the_names_say_which_groups_build_firmware(self):
         # The last job of the workflow goes by the name.

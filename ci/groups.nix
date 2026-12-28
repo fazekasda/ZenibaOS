@@ -55,10 +55,9 @@ rec {
     "tufty2350-u03-" = "v1";
     "tufty2350-u04-" = "v1";
     "tufty2350-v1-candidate" = "v1";
-    # The native image and its two test images, compared with V1.
+    # The native image and its two test images, compared with V1. The port lock's
+    # link check reads two more images that start from V1's compiled objects.
     "tufty2350-netnative" = "native";
-    # This check reads a test build that starts from V1's compiled objects.
-    "tufty2350-netnative-port-lock-link" = "v1";
     # The audits of these two images also read V1 and the native image.
     "tufty2350-ctf" = "full-ctf";
     "tufty2350-netnative-full" = "full-ctf";
