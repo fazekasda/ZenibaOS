@@ -234,7 +234,7 @@ Decided on 25 December 2026. The emulator covers enough to be useful. This phase
 1. **No false alarms.** 300 repeats of every emulator check that can block a merge pass on one commit, without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
 2. **The release image is covered.** `tufty2350-netnative`, the image of the [station RC](network-implementation-plan.md), has the full set of checks.
 3. **Compared with a badge.** The same steps ran once on a badge and in the emulator, on the same image, and every difference is listed.
-4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for `host-tests`.
+4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for each of the host test jobs.
 
 Networking is not part of it and stays a badge test.
 
@@ -324,6 +324,17 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E26 | S | Find out what fills the Actions cache and remove what no run needs. | It stays below 8 GB for a week. |
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
+
+**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.7, 21.3 and 20.9 minutes in three runs. The limit was about 30.
+
+- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It is now called `tufty2350-netnative-abi` and runs in `images`, which builds both anyway.
+- **The split.** `host-tests` is now six jobs. The [contributor guide](../CONTRIBUTING.md#continuous-integration) has the rule and the time of each job. A test fails if a check is in no job or in two, or if a host job would build firmware.
+- **The Display page.** Its fixture took about half of `setup-host-tests`, so it is a check of its own. All mutants still run.
+- **Cost.** The six jobs used 77, 90 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
+
+**How it was measured.** Each run changed a comment in `zeniba_shell.py` in its own way, so none could reuse a rebuilt check of another. A run before them, on the unchanged commit, filled the cache with the checks that such a change leaves alone. No run was repeated.
+
+**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. The one in `sim-tests`, which failed once during this task, is.
 
 **E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
 

@@ -112,7 +112,7 @@ A save writes `/zeniba/device.new`, closes it and renames it over the file, as t
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.setup-host-tests` runs [`display.py`](../experiment/setup/test/display.py) and its mutants after U03's fixture. It covers the menu and pages that register themselves, the file with every bad content above, power lost at each operation of a save, the preview, the reset and the idle rules. [`candidate.py`](../experiment/candidate/test/candidate.py) checks the saved level with U04 attached, on every way back from a dark or bright screen. [`console.py`](../experiment/candidate/test/console.py) checks what each screen draws, and `nix build .#ui-preview` makes pictures of them.
+`nix build .#checks.x86_64-linux.setup-display-tests` runs [`display.py`](../experiment/setup/test/display.py) and its mutants. It covers the menu and pages that register themselves, the file with every bad content above, power lost at each operation of a save, the preview, the reset and the idle rules. [`candidate.py`](../experiment/candidate/test/candidate.py) checks the saved level with U04 attached, on every way back from a dark or bright screen. [`console.py`](../experiment/candidate/test/console.py) checks what each screen draws, and `nix build .#ui-preview` makes pictures of them.
 
 ## What still needs a badge
 

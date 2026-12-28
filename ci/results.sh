@@ -10,7 +10,7 @@
 #   ci/results.sh self-test            prove that both refuse what they must
 #   ci/results.sh fetch GROUP DIR SHA  on GitHub: results of the merged pull request
 #
-# GROUP is images or host-tests. The directory is a file:// Nix binary cache.
+# GROUP is a group of ci/groups.nix, such as images or host-shell. The directory is a file:// Nix binary cache.
 set -euo pipefail
 
 # All files of one report together. The largest report is about 1 MB, a link
@@ -31,7 +31,7 @@ stored_paths() {
 # The names ci/default.nix gives its outputs. A firmware image, its `objects`
 # output and a vendor source tree all have other names. This holds even if the
 # allowlist is wrong, for example because an image was added to a group.
-stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|images|host-tests)$'
+stored_name='^/nix/store/[0-9a-z]{32}-ci-(report-[a-z0-9-]+|digest-[a-z0-9-]+|image-digests|images|host-(apps|ctf|network|settings|shell|transport))$'
 
 is_text() {
   [ "$(tr -d '\0' <"$1" | wc -c)" -eq "$(stat -c %s "$1")" ]

@@ -86,7 +86,7 @@ and TLS transfers on the badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. Mutants disabling native transfer polling or worker handover in `step()` rebuild the port and must fail at the paced response/GET and handover `EV_NET` checks respectively. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-http-transport-tests` | The CTF image's network service, HTTP server binding, Rust rules and lwIP transport (CTF11) on the unix port with TCP clients over a fake netif: requests, bodies, slow, stalled, half-open, absent, waiting and refused clients, two servers that share the places, tiny segments, a late MSS option, how long each can hold a connection, the deadline for a request that the app never answers, lwIP's heap at the badge's size, listening from core 1, instance stop, link loss, shutdown and VM reset. 62 mutants must fail. Two real cores and the radio need a badge. |
 | `nix build .#checks.x86_64-linux.netnative-parity` | The same N45 production-service path and port, one build, through 20 parity scenarios compared field by field with V1 traces regenerated in the check by actually running V1: N01 good/chunked/refused/cancelled; N02 clock sync, owner stop, Home, Sleep, full handover queue, failed trial, USB release/remount, explicit reconnect under two live transfers and save during download; plus V1 runs for Settings mutants, wake, a time query beside a real 64 KiB transfer, two concurrent transfers and fail-closed TLS on unset clock, wrong name and untrusted certificate. Every difference fails unless it is in the expected-differences table below with those exact values. Five mutants must fail for their intended reason: an edited V1 trace value, duplicate `EV_END`, a handover that retries twice, a stale `EV_READABLE` after close and a double service start at wake. ASan and UBSan. |
-| `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
 | `nix build .#checks.x86_64-linux.netnative-resolver-tests` | The resolver `firmware/net/resolver.c` (N23) over the pinned lwIP DNS client with [`patches/lwip-dns-flush.patch`](patches/lwip-dns-flush.patch): numeric, cached, delayed, failed, cancelled, full and late lookups, and the old network's cache and in-flight query after an epoch change, plus a control build on the unpatched lwIP, an Arm compile and mutants. See [`test/resolver/README.md`](test/resolver/README.md). |
@@ -244,7 +244,7 @@ taken `#elif` that still names an undefined macro fails the audit; it
 never picks a branch. Conditions inside an inactive group or after a
 taken branch are not evaluated, as in C.
 
-The ABI check (`netnative-abi` in `default.nix`) verifies the image
+The ABI check (`tufty2350-netnative-abi` in `default.nix`) verifies the image
 carries the Rust runtime library for its recorded target, byte for byte
 and with every export defined, and that the ELF header and attributes
 match the candidate's: Arm, EABI v5 and the soft-float ABI like the
@@ -258,9 +258,10 @@ Cargo's dependency files. The archive stays in the build directory.
 The V1 runtime and `supervisor-tests` cover builds with the feature off.
 See `result/report.txt` after running either check.
 
-CI routes the image audit with the other `tufty2350*` image audits and the
-ABI, crate and host test checks with the host checks; see
-[`ci/default.nix`](../../ci/default.nix).
+CI runs the image audit and the ABI check in the `images` job, where the
+images are built anyway, and the crate and host test checks in
+`host-network` and `host-transport`; see
+[`ci/groups.nix`](../../ci/groups.nix).
 The audit stores only short text and digests, never the image.
 
 ## ABI layout probes
