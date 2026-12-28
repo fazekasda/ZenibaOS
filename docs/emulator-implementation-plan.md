@@ -325,7 +325,7 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
-**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed.
+**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed, except that of the reference image with a filesystem, whose bytes depend on the machine.
 
 - **No chain of older images.** S02, U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. S02 and U01 take the licence texts from their sources and not from the image before them. The jobs `sim-native` and `sim-usbip` build only the native image. `sim-ctf` builds the CTF image too, and `native` also builds V1 and the test images.
 - **Eight jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`. The older images are in `early-images` and `storage-images`, cut at S02, so that only S02 and U01 are built in a second job.
@@ -352,7 +352,7 @@ The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, 
 | 9 | [52247727171](https://github.com/fazekasda/ZenibaOS/actions/runs/52247727171) | passed | 14:44 | 25 s | `native` 14:24 | 81 |
 | 10 | [52248032451](https://github.com/fazekasda/ZenibaOS/actions/runs/52248032451) | passed | 12:21 | 22 s | `native` 12:02 | 73 |
 
-The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The likely cause is the [hang in Linux](../tools/sim/README.md) that the emulator notes describe. The log does not prove it. The check did not change in this task, and [#387](https://github.com/fazekasda/ZenibaOS/issues/387) follows it up. The failure did not come again in the 10 runs.
+The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The likely cause is the [hang in Linux](../tools/sim/README.md) that the emulator notes describe. The log does not prove it. The steps of the check and the bytes of its image did not change in this task, and [#387](https://github.com/fazekasda/ZenibaOS/issues/387) follows it up. The failure did not come again in the 10 runs.
 
 | Job in the 10 runs | Fastest | Median | Slowest |
 | --- | --- | --- | --- |

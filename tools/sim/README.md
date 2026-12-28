@@ -624,7 +624,7 @@ A cut in the FAT can leave the volume mounted with files gone or space marked as
 
 A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
 
-A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop. It is too slow for CI, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
+A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop. It is too slow for a pull request, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
 
 | Scenario | Cuts in CI | What they give |
 | --- | --- | --- |
@@ -636,7 +636,7 @@ A full sweep cuts every unit of all four scenarios in all three states, about tw
 
 Each sweep in the part also has the image after the last unit and keeps every check on every cut. For the first format, the recording run that boots the formatted badge stands for that boot: it must show the smoke check's launcher, the mounted volumes and the default selection. The part does not boot the flash from before a save. The recording run of the save takes that screen.
 
-Run the full sweep by hand after a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
+The [nightly job](../../CONTRIBUTING.md#at-night) runs the full sweep on `main` if the image, the script or the emulator changed since it last passed. Run it by hand before the merge of a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
 
 ```sh
 nix run .#sim-powercut -- --report /tmp/report          # the full sweep
