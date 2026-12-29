@@ -45,6 +45,8 @@ PANIC_TEXT = IMAGE_MAIN + ": planted"
 PLANT_AFTER_MS = 5_000
 # A press that the compositor hands on, to an app or as HOME.
 ROUTED = re.compile(r"^input: (?:App\((\w+), Press\)|(Home)\(Press\))", re.M)
+# The names of the files that a check leaves in the folder of --keep.
+KEPT = re.compile(r"flash\.bin|(first|second|planted)[-.].*")
 
 
 def panic_line():
@@ -199,10 +201,13 @@ def main():
     a.keep = smoke.keep_folder(a.keep, who="boot-check")
 
     with tempfile.TemporaryDirectory(prefix="boot-check-host-") as host:
-        # What the computer runs or trusts must not be in the emulator's reach.
-        for path in (host, ROOT, __file__, smoke.__file__, a.screens, a.uf2, a.planted_uf2, a.emulator, a.sandbox):
-            if os.path.commonpath([os.path.realpath(path), a.keep]) == a.keep:
-                sys.exit("boot-check: the folder of --keep holds %s, which the emulator must not change" % path)
+        # The emulator can change everything in this folder, so it must hold nothing
+        # that the computer runs or trusts: no build, no scripts, not the folder
+        # of the screens.
+        other = sorted(n for n in os.listdir(a.keep) if not KEPT.fullmatch(n))
+        if other:
+            sys.exit("boot-check: use a new folder for --keep, or that of an earlier check: %s has %s"
+                     % (a.keep, other[0]))
         return run(a, host)
 
 
