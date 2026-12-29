@@ -1,0 +1,44 @@
+# Boots the image of the all-Rust experiment in the emulator of tools/sim, see
+# rust/boot/check.py. A workflow of its own, so that rust.yml does not wait
+# for it. A change of tools/sim alone does not start it.
+name: Rust boot check
+on:
+  push:
+    branches: [main]
+    paths: [rust/**, .github/workflows/rust-boot.yml]
+  pull_request:
+    paths: [rust/**, .github/workflows/rust-boot.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-boot-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # The check shuts the emulator into bubblewrap. Ubuntu forbids the user
+      # namespaces that it needs.
+      - name: Allow bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Boot and check
+        run: rust/boot-check
+
+      # A wrong expected picture must be found, or the step above proves nothing.
+      - name: Check that a wrong picture fails
+        run: |
+          if rust/boot-check --fault wrong-reference > fault.log 2>&1; then
+            cat fault.log
+            exit 1
+          fi
+          cat fault.log
+          grep -q 'screen test differs from the reference in 16 pixels' fault.log

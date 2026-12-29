@@ -9,13 +9,26 @@ rust/check full                # before a push: everything, image link, audits
 
 The script needs Nix with flakes and a Git checkout. It enters the shell of `flake.nix` itself. It builds with 4 jobs at low priority and waits while another checkout builds.
 
-For now everything is compiled and nothing is run. Write unit tests in the pure crates; `clippy` compiles them.
+## Boot check
+
+```sh
+rust/boot-check                           # boot the image in the emulator and check it
+rust/boot-check --keep /tmp/boot          # keep the flash files, pictures and logs
+rust/boot-check --fault wrong-reference   # plant a wrong expected picture: must fail
+```
+
+It boots the image from a flash file in the emulator of [`tools/sim`](../tools/sim/README.md), in bubblewrap, on a computer that allows user namespaces. It checks the serial log, the test picture, a notice over it, the buttons and both volumes, and boots a second time from the same flash. A second image with a panic after 5 s shows the restart and the page of the fault; the Cargo feature `plant` of `zeniba-image` makes it. The expected screens are drawn by `zeniba-ui` on the computer. See [`boot/check.py`](boot/check.py).
+
+The check says nothing about timing, and the emulator is not the badge.
+
+The unit tests run on the computer. Write them in the pure crates. The image runs in the emulator, not on a badge.
 
 | Path | Holds |
 | --- | --- |
 | `crates/` | The workspace. The plan says what each crate is for |
 | `crates/zeniba-host/` | Runs one script in the VM with the arguments of the Unix program of MicroPython |
 | `suite`, `suite.d/` | The MicroPython test suite against `zeniba-host`, and the lists of tests that do not pass |
+| `boot-check`, `boot/` | The boot check |
 | `crates/zeniba-image/memory.x` | Memory map and the limits for flash and static SRAM |
 | `audit/` | The [audits](audit/README.md) |
 | `target/report/` | Report and link map of the last full check |
