@@ -18,12 +18,12 @@ use crate::opcode::*;
 use crate::ops::BinaryOp;
 use crate::{Context, Error, Fault, Value, dict, names};
 
-fn a() -> Asm {
+pub(super) fn a() -> Asm {
     Asm::default()
 }
 
 /// A function with these parameters, which are its locals from 0.
-fn method(image: &mut Image, name: &str, params: &[&str], code: Asm) -> Func {
+pub(super) fn method(image: &mut Image, name: &str, params: &[&str], code: Asm) -> Func {
     Func {
         name: image.name(name),
         n_state: 8,
@@ -34,7 +34,7 @@ fn method(image: &mut Image, name: &str, params: &[&str], code: Asm) -> Func {
 }
 
 /// The body of `class name:` with these methods and then `more`.
-fn body(image: &mut Image, name: &str, methods: Vec<Func>, more: Asm) -> Func {
+pub(super) fn body(image: &mut Image, name: &str, methods: Vec<Func>, more: Asm) -> Func {
     let [own, module_name, qualname] =
         ["__name__", "__module__", "__qualname__"].map(|n| image.name(n));
     let class = image.name(name);
@@ -58,7 +58,7 @@ fn body(image: &mut Image, name: &str, methods: Vec<Func>, more: Asm) -> Func {
 }
 
 /// `class name(bases):` with the body in child `child` of the module.
-fn class(image: &mut Image, code: Asm, name: &str, child: u32, bases: &[&str]) -> Asm {
+pub(super) fn class(image: &mut Image, code: Asm, name: &str, child: u32, bases: &[&str]) -> Asm {
     let class = image.name(name);
     let mut code = code
         .op(LOAD_BUILD_CLASS)
@@ -72,7 +72,7 @@ fn class(image: &mut Image, code: Asm, name: &str, child: u32, bases: &[&str]) -
 }
 
 /// `print(value)`.
-fn print(image: &mut Image, code: Asm, value: impl FnOnce(Asm) -> Asm) -> Asm {
+pub(super) fn print(image: &mut Image, code: Asm, value: impl FnOnce(Asm) -> Asm) -> Asm {
     let print = image.name("print");
     value(code.with(LOAD_NAME, print))
         .with(CALL_FUNCTION, 1)
@@ -222,7 +222,7 @@ fn bases_are_searched_depth_first() {
 }
 
 /// The last line of the report of a program that fails.
-fn last_line(image: &[u8]) -> String {
+pub(super) fn last_line(image: &[u8]) -> String {
     let mut line = String::new();
     run(Room::default(), image, |vm, status| {
         assert_eq!(status, Status::Failed, "{:?}", vm.error());
@@ -710,6 +710,28 @@ fn an_order_is_made_in_one_short_step() {
     });
 }
 
+/// An order that is refused counts all of the order it was copying.
+#[test]
+fn a_refused_order_counts_its_whole_copy() {
+    let room = Room {
+        arena: 256 * 1024,
+        ..Room::default()
+    };
+    with_room(room, |cx| {
+        let mut bases = chain(cx, 63);
+        let other = chain(cx, 64);
+        bases.push(other[63]);
+        let tuple = cx.heap.alloc_filling(Kind::Tuple, bases.len()).unwrap();
+        cx.heap.fill(tuple, &bases).unwrap();
+        let mut order = Order::new();
+        assert!(!order.merge(cx.heap, tuple).unwrap());
+        // The chain fills the order, and nothing of the last base fits.
+        assert_eq!((order.read, order.looked), (2016 + 64, 63 + 2016 + 2));
+        assert_eq!(class_with(cx, &bases), Err(Fault::Raise));
+        assert_eq!(cx.pending_error(), Some(Error::Recursion));
+    });
+}
+
 /// Where the classes lie makes no difference. Classes 646 words apart, and
 /// less with each one, all fell into one place of a table by their address.
 #[test]
@@ -727,5 +749,46 @@ fn an_order_is_as_short_for_classes_far_apart() {
         }
         assert_eq!(merged(cx, &classes), (classes.clone(), 2016, 63 + 2016));
         class_with(cx, &classes).unwrap();
+    });
+}
+
+/// Names that share their first place in a dictionary make a look-up read all
+/// of them, and it is charged by what it reads.
+#[test]
+fn names_that_collide_are_charged() {
+    with_context(|cx| {
+        let dict = dict::new_dict(cx.heap).unwrap();
+        let mut names: Vec<Value> = Vec::new();
+        for n in 0u32.. {
+            let text = std::format!("k{n}");
+            let hash = crate::string::hash_bytes(text.as_bytes());
+            if dict::home_slot(hash, 256) != 0 {
+                continue;
+            }
+            let name = cx.heap.alloc_bytes_uninit(Kind::Str, text.len()).unwrap();
+            cx.heap
+                .bytes_mut(name)
+                .unwrap()
+                .copy_from_slice(text.as_bytes());
+            dict::set(cx.heap, dict, name, Value::TRUE).unwrap();
+            names.push(name);
+            if names.len() == 64 {
+                break;
+            }
+        }
+        let class = class::new(cx, names::TYPE, Value::EMPTY_TUPLE, dict).unwrap();
+        let cost = |cx: &mut Context<'_, '_>, name| {
+            cx.heap.take_read(1);
+            *cx.fuel = 1_000;
+            assert_eq!(class::lookup(cx, class, name), Ok(Some(Value::TRUE)));
+            // What the VM takes after each step.
+            let read = cx.heap.take_read(16);
+            cx.charge(read);
+            1_000 - *cx.fuel
+        };
+        let (first, last) = (cost(cx, names[0]), cost(cx, names[63]));
+        // One unit for the class, and one for each four places past the
+        // first four.
+        assert_eq!((first, last), (1, 1 + 15));
     });
 }

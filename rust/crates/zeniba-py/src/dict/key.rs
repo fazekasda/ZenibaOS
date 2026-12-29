@@ -46,6 +46,24 @@ pub fn direct_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
     })
 }
 
+/// The words that a comparison of two keys of an equal hash reads at most. It
+/// goes by the shorter one, so a long key costs nothing where the stored ones
+/// are small.
+pub(super) fn compared_words(heap: &Heap<'_>, a: Value, b: Value) -> Result<usize, Fault> {
+    let size = |key: Value| -> Result<usize, Fault> {
+        if let Some(Text::Str(bytes) | Text::Bytes(bytes)) = string::text(heap, key)? {
+            return Ok(bytes.len() / 4);
+        }
+        Ok(
+            match key.is_reference() && heap.kind(key)? == Kind::BigInt {
+                true => heap.payload(key)?.len(),
+                false => 0,
+            },
+        )
+    };
+    Ok(size(a)?.min(size(b)?))
+}
+
 fn text_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
     Ok(string::text(heap, key)?.map(|text| match text {
         Text::Str(bytes) | Text::Bytes(bytes) => hash_bytes(bytes),
@@ -82,6 +100,10 @@ fn is_identity(kind: Kind) -> bool {
             | Kind::Handle
             | Kind::Class
             | Kind::Instance
+            | Kind::Property
+            | Kind::StaticMethod
+            | Kind::ClassMethod
+            | Kind::Super
     )
 }
 

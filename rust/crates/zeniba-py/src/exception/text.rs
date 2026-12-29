@@ -572,6 +572,9 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         }
         Error::TypeArguments => one(b"type takes 1 or 3 arguments"),
         Error::UserType => one(b"arg must be user-type"),
+        Error::Unreadable => one(b"unreadable attribute"),
+        Error::NoSuchAttribute => one(b"no such attribute"),
+        Error::NameTooLong => one(b"name too long"),
         Error::NotClass => one(b"issubclass() arg 1 must be a class"),
         Error::NotClassInfo => one(b"issubclass() arg 2 must be a class or a tuple of classes"),
         Error::PairLength => one(b"dict update sequence has wrong length"),

@@ -111,4 +111,12 @@ kinds! {
     Class = 29 => Layout::Values { prefix: 0 },
     /// Values: the class and the dictionary of its attributes. See `class`.
     Instance = 30 => Layout::Values { prefix: 0 },
+    /// Values: the getter, the setter and the deleter. See `attribute`.
+    Property = 31 => Layout::Values { prefix: 0 },
+    /// Value: the function.
+    StaticMethod = 32 => Layout::Values { prefix: 0 },
+    /// Value: the function.
+    ClassMethod = 33 => Layout::Values { prefix: 0 },
+    /// Values: the class and the object of `super`.
+    Super = 34 => Layout::Values { prefix: 0 },
 }
