@@ -35,6 +35,15 @@ fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> 
     result
 }
 
+/// The number after the first `line ` of a traceback.
+fn line_of(said: &str) -> Option<u32> {
+    let (_, rest) = said.split_once("line ")?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// Sources that compile. Each has to give the same bytes.
 const SOURCES: &[&str] = &[
     // Constants and names.
@@ -101,6 +110,12 @@ const SOURCES: &[&str] = &[
     "@d.e(f=lambda: 1)\ndef g(a, b=c, /, h: i = 1, *j, k, l=m, **n) -> o:\n    p = 1\n    def q(r=p):\n        nonlocal p\n        p = r if a else b\n        return lambda: p\n    return q if h else super()\n",
     "def f(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r):\n    r = q\n    del r\n",
     "if a:\n    def f():\n        return\nelse:\n    def f():\n        pass\nif 0:\n    def g(): pass\n",
+    // A `nonlocal` name that passes a function in between, and `del` of a
+    // closed-over name.
+    "def f():\n    x = 1\n    def g():\n        def h():\n            nonlocal x\n            x = 2\n        return h\n    return g\n",
+    "def f():\n    x = 1\n    def g():\n        return x\n    del x\n",
+    "def f(*, a=1): pass\ndef g(*b, c, d=e): pass\n",
+    "def f(*a): super().g()\ndef h(**k): return super()\n",
 ];
 
 /// Sources with an error, which both have to report on the same line and with
@@ -131,6 +146,14 @@ const ERRORS: &[&str] = &[
     "pass\ndef f(a):\n    global a\n",
     "pass\ndef f():\n    super()\n",
     "pass\ndef f():\n    x = 1\n    1 = x\n",
+    "pass\ndef f(a, /, b, /): pass\n",
+    "pass\ndef f(*, /): pass\n",
+    "pass\ndef f(a=1,\n      b): pass\n",
+    "pass\ndef f(a=1,\n      b: c): pass\n",
+    "pass\ndef f(a,\n      b,\n      a): pass\n",
+    "pass\ndef f(a,\n      *b,\n      *c): pass\n",
+    "pass\ndef f(**k,\n      a): pass\n",
+    "pass\ndef f(\n    a,\n    /,\n    b,\n    /,\n): pass\n",
 ];
 
 #[test]
@@ -156,7 +179,7 @@ fn the_images_are_those_of_mpy_cross() {
         let ours = compile(source);
         let same = match (&ours, &theirs) {
             (Err((error, line)), Err(said)) => {
-                said.contains(&format!("line {line}")) && said.contains(&format!("{error}"))
+                line_of(said) == Some(*line) && said.contains(&format!("{error}"))
             }
             _ => false,
         };

@@ -182,7 +182,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 
 **Functions.** `def` and `lambda` share the tasks for defaults and parameters, which differ only in the rules of the tree. Annotations are not compiled, as in MicroPython, so their names do not even get a number. A decorator of `micropython` is not a value: `@micropython.bytecode` is dropped.
 
-**Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the line and the text. It needs `MICROPY_MPYCROSS` and says that it skips without it. `mpy-cross` is not part of the CI run of the unit tests.
+**Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the line and the text. The comparison is skipped where `MICROPY_MPYCROSS` is not set.
 
 **Settings of `mpy-cross`.** It builds at MicroPython's default level with its own `mpconfigport.h`, and that decides what is optimised: two and three values are swapped without a tuple, and the special case for `OrderedDict` in a dictionary display is off, since its level is below the one that turns it on and it has no `collections`.
 
