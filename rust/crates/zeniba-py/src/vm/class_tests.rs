@@ -11,9 +11,12 @@ use super::Status;
 use super::container_tests::collecting;
 use super::exception_tests::{output, prints};
 use super::generator_tests::module;
-use super::testing::{Asm, Func, Image, Room, run};
+use super::testing::{Asm, Func, Image, Room, run, run_with};
+use crate::class::{self, Order};
+use crate::heap::Kind;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
+use crate::{Context, Error, Fault, Value, dict, names};
 
 fn a() -> Asm {
     Asm::default()
@@ -617,4 +620,80 @@ fn new_can_replace_init() {
     let image = image.build(module(0, children, code.end()));
     prints(16 * 1024, &image, "2\n");
     collecting(&image, "2\n");
+}
+
+/// A class of the program with these bases.
+fn class_with(cx: &mut Context<'_, '_>, bases: &[Value]) -> Result<Value, Fault> {
+    let tuple = match bases.len() {
+        0 => Value::EMPTY_TUPLE,
+        len => {
+            let tuple = cx.heap.alloc_filling(Kind::Tuple, len)?;
+            cx.heap.fill(tuple, bases)?;
+            tuple
+        }
+    };
+    let dict = dict::new_dict(cx.heap)?;
+    class::new(cx, names::TYPE, tuple, dict)
+}
+
+/// The order that a class with these bases gets, after itself, and the entries
+/// that were read to make it.
+fn merged(cx: &mut Context<'_, '_>, bases: &[Value]) -> (Vec<Value>, usize) {
+    let tuple = cx.heap.alloc_filling(Kind::Tuple, bases.len()).unwrap();
+    cx.heap.fill(tuple, bases).unwrap();
+    let mut order = Order::new();
+    assert!(order.merge(cx.heap, tuple).unwrap());
+    (order.entries[1..order.used].to_vec(), order.read)
+}
+
+/// Classes that each inherit from the one before, the first one first.
+fn chain(cx: &mut Context<'_, '_>, length: usize) -> Vec<Value> {
+    let mut classes: Vec<Value> = Vec::new();
+    for _ in 0..length {
+        let base = classes.last().map(|&class| std::vec![class]);
+        classes.push(class_with(cx, &base.unwrap_or_default()).unwrap());
+    }
+    classes
+}
+
+fn with_context(test: impl FnOnce(&mut Context<'_, '_>)) {
+    let image = Image::new().build(module(0, Vec::new(), a().end()));
+    let room = Room {
+        arena: 64 * 1024,
+        ..Room::default()
+    };
+    run_with(room, &image, |vm| test(&mut vm.context()), |_, _| {});
+}
+
+/// The bases of a class are merged with a small number of entries read,
+/// however they share their own bases, and the order is that of MicroPython's
+/// search.
+#[test]
+fn an_order_is_made_in_one_short_step() {
+    with_context(|cx| {
+        let classes = chain(cx, 63);
+        let reversed: Vec<Value> = classes.iter().rev().copied().collect();
+        // One base many times is read once.
+        let same = [classes[62]; 64];
+        assert_eq!(merged(cx, &same), (reversed.clone(), 63));
+        class_with(cx, &same).unwrap();
+        // Each base adds one class and repeats all the others, which is the
+        // most that is read.
+        assert_eq!(merged(cx, &classes), (classes.clone(), 2016));
+        // A base that is no class is found before any order is read.
+        let zero = Value::int(0).unwrap();
+        let bad = [classes[62], classes[62], classes[62], zero];
+        assert_eq!(class_with(cx, &bad), Err(Fault::Raise));
+        assert_eq!(cx.pending_error(), Some(Error::BadType));
+    });
+    with_context(|cx| {
+        let shared = chain(cx, 42);
+        let bases: Vec<Value> = (0..21)
+            .map(|_| class_with(cx, &[shared[41]]).unwrap())
+            .collect();
+        let mut expected = std::vec![bases[0]];
+        expected.extend(shared.iter().rev());
+        expected.extend(&bases[1..]);
+        assert_eq!(merged(cx, &bases), (expected, 21 * 43));
+    });
 }
