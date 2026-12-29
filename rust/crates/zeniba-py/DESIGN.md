@@ -381,7 +381,7 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 
 `int(text)` refuses a text that is longer than the digits of `MAX_DIGITS` need, with 64 characters of room, before it reads it. `to_bytes` and `from_bytes` take at most 32,768 bytes. `float(text)` reads its text in one step.
 
-**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
+**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. `print`, `str` and `repr` also write a longer one that is among the arguments of an exception in full. The report of an uncaught exception writes it as `...`.
 
 **Still missing.** `repr` and `str` of values other than numbers, `str`, `bytes` and exceptions raise `NotImplementedError` with `RS13`. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
@@ -565,7 +565,7 @@ These are on purpose and stay.
 - A function of a module converts its arguments after it has checked how many and which there are. `mp_arg_parse_all` converts an `int` inside that loop, so a call with two faults can report the other one.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
-- A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
+- In the report of an uncaught exception, an integer of more than about 308 decimal digits among its arguments is written as `...`.
 - UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
 - `strip` works on characters of a `str`, and `replace` of an empty `str` puts the new text between characters. MicroPython works on bytes in both, which can cut a character apart.
 - `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.

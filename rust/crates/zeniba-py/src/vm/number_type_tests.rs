@@ -2,6 +2,7 @@
 
 extern crate std;
 
+use std::format;
 use std::string::String;
 use std::vec::Vec;
 
@@ -337,15 +338,32 @@ fn a_long_text_is_parsed_in_a_frame() {
     prints(32 * 1024, &image, "True\n");
 }
 
-/// A large integer among the arguments of an exception is written, and one
-/// that is too long for that is `...`. 2^70 is 1180591620717411303424.
+/// The decimal text of `2^n`, doubled digit by digit.
+fn power_of_two(n: u32) -> String {
+    let mut digits = std::vec![1_u8];
+    for _ in 0..n {
+        let mut carry = 0;
+        for digit in &mut digits {
+            let twice = *digit * 2 + carry;
+            (*digit, carry) = (twice % 10, twice / 10);
+        }
+        if carry > 0 {
+            digits.push(carry);
+        }
+    }
+    digits.iter().rev().map(|&d| char::from(b'0' + d)).collect()
+}
+
+/// `print` writes a large integer among the arguments of an exception in full,
+/// also one that is too long to be written without a frame.
 #[test]
 fn a_large_integer_in_an_exception_is_written() {
     use Operand::Power;
-    let cases: [(&[Operand], &str); 3] = [
-        (&[Power(70)], "1180591620717411303424\n"),
-        (&[Power(2000)], "...\n"),
-        (&[Power(70), Power(2000)], "(1180591620717411303424, ...)\n"),
+    let [short, long] = [70, 2000].map(power_of_two);
+    let cases: [(&[Operand], String); 3] = [
+        (&[Power(70)], format!("{short}\n")),
+        (&[Power(2000)], format!("{long}\n")),
+        (&[Power(70), Power(2000)], format!("({short}, {long})\n")),
     ];
     for (args, expected) in cases {
         let mut image = Image::new();
@@ -355,7 +373,7 @@ fn a_large_integer_in_an_exception_is_written() {
             function(&mut image, code, "ValueError", count, args)
         });
         let image = image.build(Image::module(8, code.end()));
-        prints(16 * 1024, &image, expected);
+        prints(16 * 1024, &image, &expected);
     }
 }
 
@@ -395,7 +413,10 @@ fn a_long_print_after_a_collection_writes_once() {
             })
         },
     );
-    let image = image.build(module(0, std::vec![], code.end()));
+    let mut main = module(0, std::vec![], code.end());
+    // Room for the tuple.
+    main.n_state = 32;
+    let image = image.build(main);
     for fuel in [u32::MAX, 1] {
         let room = Room {
             arena: 2 * 1024,

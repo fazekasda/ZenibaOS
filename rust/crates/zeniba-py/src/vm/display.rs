@@ -81,7 +81,7 @@ pub(crate) fn str_target(cx: &mut Context<'_, '_>, value: Value) -> Result<Optio
         return Ok(Some(value));
     }
     Ok(match text::shown(cx, value)? {
-        Shown::One(only) => needs(cx, only)?.then_some(only),
+        Shown::One(only) => nested(cx, only)?.then_some(only),
         Shown::Tuple(args) => Some(args),
         _ => None,
     })
