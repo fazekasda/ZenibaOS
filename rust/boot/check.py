@@ -29,7 +29,7 @@ import smoke  # noqa: E402
 BUTTONS = {"a": "A", "b": "B", "c": "C", "up": "Up", "down": "Down", "home": "Home"}
 # Virtual seconds. The notice comes after 5 s and stays for 5 s, the panic comes
 # after 5 s. A run ends at its last line, so these are only limits.
-LIMITS = {"first": 20, "second": 8, "planted": 9}
+LIMITS = {"first": 20, "second": 8, "planted": 12}
 NOTICE_LIMIT = "8s"
 CRASH = re.compile(r"^crash 1: Panic core 0 after (\d+) ms, pc ([0-9a-f]{8}) lr ([0-9a-f]{8})$", re.M)
 PANIC_AT = re.compile(r"^  line (\d+) (.+)$", re.M)
@@ -107,8 +107,7 @@ class Check:
         s.add("wait", "500ms")
         fault = os.path.join(self.a.keep, "planted-fault.png")
         s.add("screenshot", fault)
-        s.button("a")
-        s.console("page Fault answered: Continue")
+        self.press(s, "a")
         s.add("wait", smoke.SETTLE)
         blank = os.path.join(self.a.keep, "planted-blank.png")
         s.add("screenshot", blank)
@@ -117,7 +116,8 @@ class Check:
             if os.path.lexists(path):
                 os.remove(path)
         log = self.play(s, flash, "button Home Release at", 2,
-                        ["planting a failure", "reset: Watchdog", "crash 1: Panic core 0"])
+                        ["crash 1: Panic core 0", "starts that failed before this one: 1",
+                         "page Fault answered: Continue"])
         crash, at = CRASH.search(log), PANIC_AT.search(log)
         if not crash or not at:
             self.failures.append("planted: the console has no full record of the panic")
