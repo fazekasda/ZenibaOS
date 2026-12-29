@@ -647,3 +647,40 @@ fn object_setattr_grows_the_dictionary_in_steps() {
     });
     check(image, std::vec![child], code, "39\n");
 }
+
+/// ```python
+/// class A:
+///     def f(self): return 42
+///     p = property(f, doc="d")
+/// print(A().p)
+/// property(fget=1)
+/// ```
+/// As in MicroPython, `doc` is the only keyword.
+#[test]
+fn property_takes_the_keyword_doc() {
+    let mut image = Image::new();
+    let [property, f, p, doc, fget, class_a] =
+        ["property", "f", "p", "doc", "fget", "A"].map(|n| image.name(n));
+    let get = method(&mut image, "f", &["self"], a().small(42).op(RETURN_VALUE));
+    let more = a().with(LOAD_NAME, property).with(LOAD_NAME, f);
+    let more = text(&mut image, more.with(LOAD_CONST_STRING, doc), "d")
+        .with(CALL_FUNCTION, 0x101)
+        .with(STORE_NAME, p);
+    let child = body(&mut image, "A", std::vec![get], more);
+    let code = class(&mut image, a(), "A", 0, &[]);
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, class_a)
+            .with(CALL_FUNCTION, 0)
+            .with(LOAD_ATTR, p)
+    });
+    let code = code
+        .with(LOAD_NAME, property)
+        .with(LOAD_CONST_STRING, fget)
+        .small(1)
+        .with(CALL_FUNCTION, 0x100);
+    let built = image.build(module(0, std::vec![child], code.end()));
+    assert_eq!(
+        last_line(&built),
+        "TypeError: extra keyword arguments given"
+    );
+}

@@ -18,6 +18,7 @@ use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::order;
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
+use crate::attribute;
 use crate::bind::Function;
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
@@ -427,6 +428,10 @@ impl Vm<'_> {
         } else if core::ptr::eq(builtin, &seq_builtins::ENUMERATE) {
             named_pair = self.enumerate_arguments(args)?;
             &named_pair[..]
+        } else if core::ptr::eq(builtin, &attribute::PROPERTY) {
+            self.property_arguments(args)?;
+            let given = start..start + args.positional;
+            self.stack.get(given).ok_or(Fault::Corrupt)?
         } else {
             self.check_builtin_args(args, (builtin.owner, builtin.min, builtin.max))?;
             self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?
@@ -700,6 +705,21 @@ impl Vm<'_> {
             }
         }
         Ok(named)
+    }
+
+    /// `property` takes one keyword, `doc`, whose value is not kept, as in
+    /// MicroPython.
+    fn property_arguments(&mut self, args: Args) -> Result<(), Fault> {
+        if args.positional > 4 {
+            return Err(self.context().raise(Error::ExtraPositional));
+        }
+        if args.keywords != 0 {
+            let key = self.at(args.start + args.positional)?;
+            if args.keywords > 1 || args.positional == 4 || key != names::DOC {
+                return Err(self.context().raise(Error::ExtraKeywords));
+            }
+        }
+        Ok(())
     }
 
     /// The names of `enumerate(iterable, start)`, with `NULL` for no start.
