@@ -19,7 +19,7 @@ use crate::heap::Kind;
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::object::{self, Calls, Object, Stepped, static_object};
 use crate::ops::{self, Operation};
-use crate::string::buffer;
+use crate::string::{self, buffer};
 use crate::{
     Context, Fault, Later, Value, class, code, dict, exception, handle, module, names, range,
 };
@@ -42,7 +42,9 @@ const OFFSET: usize = 6;
 const QUOTE: usize = 7;
 const JOB: usize = 8;
 const TEXT: usize = JOB + TO_STR_SLOTS;
-const SLOTS: usize = TEXT + 1;
+/// 1 when the value is written as `str` does, which is the outermost only.
+const STR: usize = TEXT + 1;
+const SLOTS: usize = STR + 1;
 
 pub(crate) static WRITE: Stepped = Stepped {
     name: Value::NULL,
@@ -54,6 +56,50 @@ pub(crate) static WRITE: Stepped = Stepped {
     catch: None,
     calls: Calls::ALWAYS,
 };
+
+/// [`WRITE`] as `str` writes an instance with a `__str__`.
+pub(crate) static WRITE_STR: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: SLOTS as u16 + 2,
+    step: write_str,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let first = frame.step()? == 0;
+    let step = write(frame)?;
+    if first {
+        frame.set_slot(STR, small(1)?)?;
+    }
+    Ok(step)
+}
+
+/// Calls a `__str__` or `__repr__`. Slots: the function, what it is bound to
+/// or `NULL`, and room for the call.
+pub(crate) static TEXT_CALL: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: 5,
+    step: text_call,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
+fn text_call(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => Step::Call {
+            arguments: usize::from(!frame.slot(1)?.is_null()),
+            then: 1,
+        },
+        _ => Step::Done(frame.top()?),
+    })
+}
 
 /// Whether `value` is written by a frame only.
 pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
@@ -199,17 +245,27 @@ fn describe(frame: &mut Native<'_, '_>, parts: Description, at: usize) -> Result
     Ok(Step::More(1))
 }
 
-/// What a frame has to write for `str(value)`, `None` if `str` needs none.
-pub(crate) fn str_target(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Value>, Fault> {
+/// What a frame has to write for `str(value)` and how, `None` if `str` needs
+/// none.
+pub(crate) fn str_target(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<(Value, Operation)>, Fault> {
     if !needs(cx, value)? {
         return Ok(None);
     }
+    if class::text_method(cx, value, true)?.is_some() {
+        return Ok(Some((value, Operation::ShowStr)));
+    }
     if !exception::is_instance(cx.heap, value)? {
-        return Ok(Some(value));
+        return Ok(Some((value, Operation::Show)));
     }
     Ok(match text::shown(cx, value)? {
-        Shown::One(only) => needs(cx, only)?.then_some(only),
-        Shown::Tuple(args) => Some(args),
+        Shown::One(only) if class::text_method(cx, only, true)?.is_some() => {
+            Some((only, Operation::ShowStr))
+        }
+        Shown::One(only) => needs(cx, only)?.then_some((only, Operation::Show)),
+        Shown::Tuple(args) => Some((args, Operation::Show)),
         _ => None,
     })
 }
@@ -281,7 +337,7 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
             reserve(frame, SLOTS)?;
-            for slot in [AT, POSITION, OFFSET, QUOTE] {
+            for slot in [AT, POSITION, OFFSET, QUOTE, STR] {
                 frame.set_slot(slot, small(0)?)?;
             }
             Step::More(1)
@@ -304,6 +360,27 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             None => Step::More(3),
         },
         4 => long_digits(frame)?,
+        // What `__str__` or `__repr__` gave.
+        5 => {
+            let made = frame.top()?;
+            frame.pop()?;
+            frame.set_slot(ITEM, made)?;
+            match string::text(frame.context().heap, made)? {
+                Some(string::Text::Str(_)) => Step::More(6),
+                _ => Step::Operator {
+                    operation: Operation::ShowStr,
+                    operands: [made, frame.slot(SINK)?, Value::NULL],
+                    then: 7,
+                },
+            }
+        }
+        6 => {
+            let made = frame.slot(ITEM)?;
+            match put(frame, Part::Text(made))? {
+                true => Step::Done(Value::NONE),
+                false => Step::More(6),
+            }
+        }
         _ => Step::Done(Value::NONE),
     })
 }
@@ -333,6 +410,17 @@ fn long_digits(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let value = frame.slot(0)?;
     let at = read(frame.slot(AT)?)?;
+    let str_mode = frame.slot(STR)?.as_int() == Some(1);
+    if at == 0
+        && let Some((function, receiver)) =
+            class::text_method(&mut frame.context(), value, str_mode)?
+    {
+        return Ok(Step::Operator {
+            operation: Operation::Invoke,
+            operands: [function, receiver, Value::NULL],
+            then: 5,
+        });
+    }
     if let Some(parts) = description(&mut frame.context(), value)? {
         return describe(frame, parts, at);
     }

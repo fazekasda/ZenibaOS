@@ -16,6 +16,7 @@ use super::display;
 use super::native::{Native, Step};
 use super::text_stepped::{push_job, step_job};
 use crate::bytearray;
+use crate::class;
 use crate::exception;
 use crate::exception::text::{Cursor, Part, Shown, write_part, write_part_to};
 use crate::float;
@@ -259,10 +260,20 @@ fn start_show(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     Ok(Step::More(4))
 }
 
+/// As [`start_show`], for a value whose `__str__` writes it.
+fn start_str(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    start_show(frame, value)?;
+    Ok(Step::More(6))
+}
+
 fn show(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    show_as(frame, Operation::Show)
+}
+
+fn show_as(frame: &mut Native<'_, '_>, operation: Operation) -> Result<Step, Fault> {
     reserve(frame, 2)?;
     Ok(Step::Operator {
-        operation: Operation::Show,
+        operation,
         operands: [frame.slot(0)?, frame.slot(1)?, Value::NULL],
         then: 5,
     })
@@ -296,7 +307,10 @@ fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault
                 return Ok(Step::Done(only));
             }
             frame.set_slot(0, only)?;
-            written(frame, only)
+            match class::text_method(&mut frame.context(), only, true)?.is_some() {
+                true => start_str(frame, only),
+                false => written(frame, only),
+            }
         }
         Shown::Tuple(args) => start_show(frame, args),
         message => {
@@ -334,6 +348,7 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         3 => return text_step(frame, 3, 3),
         4 => return show(frame),
         5 => return shown(frame),
+        6 => return show_as(frame, Operation::ShowStr),
         _ => return text_job(frame),
     }
     match frame.len()? {
@@ -345,6 +360,9 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 Some(Text::Str(_))
             ) {
                 return Ok(Step::Done(value));
+            }
+            if class::text_method(&mut frame.context(), value, true)?.is_some() {
+                return start_str(frame, value);
             }
             match exception::is_instance(frame.context().heap, value)? {
                 true => str_exception(frame, value),
@@ -617,9 +635,9 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let cx = &mut frame.context();
     let value = cx.heap.values(args)?.get(at / 2).ok_or(Fault::Corrupt)?;
-    if let Some(target) = display::str_target(cx, value)? {
+    if let Some((target, operation)) = display::str_target(cx, value)? {
         return Ok(Step::Operator {
-            operation: Operation::Show,
+            operation,
             operands: [target, Value::NULL, Value::NULL],
             then: 4,
         });

@@ -265,6 +265,8 @@ objects! {
     KEYED = Object::Stepped(&compare::KEYED),
     FILL = Object::Stepped(&fill::FILL),
     WRITE = Object::Stepped(&display::WRITE),
+    WRITE_STR = Object::Stepped(&display::WRITE_STR),
+    TEXT_CALL = Object::Stepped(&display::TEXT_CALL),
     SORT = Object::Stepped(&order::SORT),
     SORTED = Object::Stepped(&order::SORTED),
     MIN = Object::Stepped(&order::MIN),

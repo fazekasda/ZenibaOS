@@ -603,7 +603,18 @@ impl Vm<'_> {
         let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
         let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
         if new.is_none() && init.is_none() {
+            // A built-in exception takes the arguments, and no keywords.
+            let native = !class::native(&self.heap, class)?.is_null();
+            if native && args.keywords != 0 {
+                return Err(self.context().raise(Error::NoKeywords));
+            }
             let made = class::new_instance(&mut self.heap, class)?;
+            if native && args.positional > 0 {
+                let tuple = self.heap.alloc_filling(Kind::Tuple, args.positional)?;
+                let items = self.stack.get(start..start + args.positional);
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                exception::give_args(&mut self.heap, made, tuple)?;
+            }
             self.clear(args)?;
             self.drop_operands(site.operands())?;
             return self.load(made);

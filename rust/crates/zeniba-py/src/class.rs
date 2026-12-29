@@ -92,7 +92,6 @@ const NOT_YET: &[&[u8]] = &[
     b"__pow__",
     b"__radd__",
     b"__rand__",
-    b"__repr__",
     b"__reversed__",
     b"__rfloordiv__",
     b"__rlshift__",
@@ -107,7 +106,6 @@ const NOT_YET: &[&[u8]] = &[
     b"__rtruediv__",
     b"__rxor__",
     b"__setitem__",
-    b"__str__",
     b"__sub__",
     b"__truediv__",
     b"__xor__",
@@ -460,7 +458,7 @@ fn search(
             if from > 0 && name == names::__INIT__ {
                 return Ok(Some(object::EXCEPTION_INIT));
             }
-            if exception::has_attribute(name) {
+            if exception::has_attribute(name) || matches!(name, names::__STR__ | names::__REPR__) {
                 break;
             }
             continue;
@@ -470,6 +468,34 @@ fn search(
         }
     }
     Ok(None)
+}
+
+/// The function and receiver of the `__str__` or `__repr__` that writes an
+/// instance, as `instance_print`: of the classes only. `str` falls back to
+/// `__repr__`, but not past a built-in type, which writes itself.
+pub(crate) fn text_method(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    str_mode: bool,
+) -> Result<Option<(Value, Value)>, Fault> {
+    if !is_instance(cx.heap, value)? {
+        return Ok(None);
+    }
+    let class = of(cx.heap, value)?;
+    if class == object::OBJECT_TYPE {
+        return Ok(None);
+    }
+    let mut found = match str_mode {
+        true => lookup(cx, class, names::__STR__)?,
+        false => lookup(cx, class, names::__REPR__)?,
+    };
+    if found.is_none() && str_mode && native(cx.heap, class)?.is_null() {
+        found = lookup(cx, class, names::__REPR__)?;
+    }
+    match found {
+        Some(member) => attribute::convert(cx, member, value, class).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// As [`lookup`], but without `class` itself, which is where `super` searches.

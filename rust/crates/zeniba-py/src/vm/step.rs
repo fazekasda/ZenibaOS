@@ -5,10 +5,14 @@
 //! can run again.
 
 use super::Vm;
+use super::call::After;
 use crate::code::{self, Code};
 use crate::heap::Kind;
 use crate::opcode::{self, Arg, Instruction};
-use crate::{Error, Fault, Value, exception};
+use crate::{Error, Fault, Value, class, exception, names, object};
+
+/// The phase of a `raise` that waits for the call of its class.
+const RAISING: u8 = 1;
 
 /// Where the frame goes after an instruction.
 pub(super) enum Flow {
@@ -62,7 +66,29 @@ impl Vm<'_> {
             let made = exception::new(&mut self.heap, object, Value::EMPTY_TUPLE)?;
             return Err(self.throw(made));
         }
+        if exception::is_raisable_class(&self.heap, object)? {
+            return self.raise_class(object);
+        }
         Err(self.context().raise(Error::NotException))
+    }
+
+    /// `raise` of a class of the program. One with `__new__` or `__init__` is
+    /// called, and the instruction goes on with what that gives.
+    fn raise_class(&mut self, class: Value) -> Result<Flow, Fault> {
+        let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
+        let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
+        if new.is_none() && init.is_none() {
+            let made = class::new_instance(&mut self.heap, class)?;
+            return Err(self.throw(made));
+        }
+        let slots = [
+            Value::NULL,
+            Value::EMPTY_TUPLE,
+            Value::NULL,
+            class,
+            Value::NULL,
+        ];
+        self.push_operation(object::CONSTRUCT, &slots, 0, After::Resume(RAISING))
     }
 
     fn execute(&mut self, code: &Code, instruction: &Instruction) -> Result<Flow, Fault> {
@@ -189,6 +215,12 @@ impl Vm<'_> {
                 Some(exception) => Err(self.throw(exception)),
                 None => Err(self.context().raise(Error::NoActiveException)),
             },
+            // What the call of a class gave is on top.
+            (opcode::RAISE_OBJ | opcode::RAISE_FROM, _) if self.frame()?.phase == RAISING => {
+                self.frame_mut()?.phase = 0;
+                let object = self.operand(0)?;
+                self.raise_object(object)
+            }
             (opcode::RAISE_OBJ, _) => {
                 let object = self.operand(0)?;
                 self.raise_object(object)

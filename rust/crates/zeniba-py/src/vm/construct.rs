@@ -12,7 +12,7 @@
 use super::native::{Native, Step};
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
-use crate::{Error, Fault, Value, attribute, class, dict, list, names, object, ops};
+use crate::{Error, Fault, Value, attribute, class, dict, exception, list, names, object, ops};
 
 /// `__build_class__`. Slots: the function of the class body, the name, the
 /// tuple of bases and the namespace.
@@ -209,6 +209,8 @@ pub(crate) static CONSTRUCT: Stepped = Stepped {
 };
 
 const CALLED: usize = 0;
+const POSITIONAL: usize = 1;
+const KEYWORDS: usize = 2;
 const CLASS: usize = 3;
 const INSTANCE: usize = 4;
 
@@ -244,7 +246,13 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(2)
         }
         2 => {
-            let instance = frame.slot(INSTANCE)?;
+            let (instance, positional) = (frame.slot(INSTANCE)?, frame.slot(POSITIONAL)?);
+            let heap = frame.context().heap;
+            // A built-in exception has the arguments of the call unless
+            // `__init__` gives it others.
+            if exception::is_instance(heap, instance)? {
+                exception::give_args(heap, instance, positional)?;
+            }
             match class::lookup(&mut frame.context(), class, names::__INIT__)? {
                 Some(init) => {
                     // Only a function of Python takes the instance.
@@ -256,7 +264,7 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                         then: 3,
                     }
                 }
-                None => Step::Done(instance),
+                None => constructed(frame)?,
             }
         }
         _ => {
@@ -266,7 +274,21 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 let name = ops::type_name(&cx, returned)?;
                 return Err(cx.raise(Error::InitNotNone(name)));
             }
-            Step::Done(frame.slot(INSTANCE)?)
+            constructed(frame)?
         }
     })
+}
+
+/// The instance, when `__init__` is done. A built-in exception that was not
+/// given arguments there takes no keywords.
+fn constructed(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (instance, keywords) = (frame.slot(INSTANCE)?, frame.slot(KEYWORDS)?);
+    let mut cx = frame.context();
+    if !keywords.is_null()
+        && exception::is_instance(cx.heap, instance)?
+        && !exception::initialised(cx.heap, instance)?
+    {
+        return Err(cx.raise(Error::NoKeywords));
+    }
+    Ok(Step::Done(instance))
 }
