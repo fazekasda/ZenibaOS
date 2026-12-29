@@ -6,6 +6,7 @@ use super::call::After;
 use super::fill::{Fill, Filling};
 use super::native::Sent;
 use super::step::Flow;
+use crate::attribute::{self, Invoke, Loaded, Stored};
 use crate::code::Code;
 use crate::heap::Kind;
 use crate::object;
@@ -19,6 +20,8 @@ const ITER_SLOTS: usize = 4;
 const IN_SLOTS: i32 = 0;
 /// The phase of a store whose frame has done the work.
 const STORED: u8 = 1;
+/// The phase of a load of a method whose frame has left the value.
+const LOADED: u8 = 1;
 
 /// A number of operands, which the instruction gives.
 fn count(n: u32) -> Result<usize, Fault> {
@@ -83,35 +86,65 @@ impl Vm<'_> {
 
             (opcode::LOAD_ATTR, Arg::Name(n)) => {
                 let (name, object) = (self.name(code, n)?, self.operand(0)?);
-                let (mut value, receiver) = ops::attribute(&mut self.context(), object, name)?;
-                if !receiver.is_null() {
-                    value = self.bind(value, receiver)?;
+                match ops::load(&mut self.context(), object, name)? {
+                    Loaded::Found(mut value, receiver) => {
+                        if !receiver.is_null() {
+                            value = self.bind(value, receiver)?;
+                        }
+                        self.set_operand(0, value)?;
+                        Ok(Flow::Next)
+                    }
+                    Loaded::Call(invoke) => {
+                        self.start_access(&invoke, 1, After::Next(instruction.len))
+                    }
                 }
-                self.set_operand(0, value)?;
-                Ok(Flow::Next)
             }
             (opcode::LOAD_METHOD, Arg::Name(n)) => {
+                // What a call gave is no method of anything.
+                if self.frame()?.phase == LOADED {
+                    self.push(Value::NULL)?;
+                    self.frame_mut()?.phase = 0;
+                    return Ok(Flow::Next);
+                }
                 let (name, object) = (self.name(code, n)?, self.operand(0)?);
-                let (value, receiver) = ops::attribute(&mut self.context(), object, name)?;
-                // The second slot first: it is the one that can be missing.
-                self.push(receiver)?;
-                self.set_operand(1, value)?;
-                Ok(Flow::Next)
+                match ops::load(&mut self.context(), object, name)? {
+                    Loaded::Found(value, receiver) => {
+                        // The second slot first: it is the one that can be missing.
+                        self.push(receiver)?;
+                        self.set_operand(1, value)?;
+                        Ok(Flow::Next)
+                    }
+                    Loaded::Call(invoke) => self.start_access(&invoke, 1, After::Resume(LOADED)),
+                }
             }
-            (opcode::LOAD_SUPER_METHOD, Arg::Name(_)) => {
+            (opcode::LOAD_SUPER_METHOD, Arg::Name(n)) => {
                 let class = self.operand(1)?;
                 if ops::type_of(&self.context(), class)?.object != crate::object::TYPE_TYPE {
                     return Err(self.context().raise(Error::SuperNotClass));
                 }
-                Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
+                // The object that `super` would make is left out, as is its
+                // check of the two.
+                let (name, instance) = (self.name(code, n)?, self.operand(0)?);
+                let (value, receiver) =
+                    attribute::of_super(&mut self.context(), class, instance, name)?;
+                self.set_operand(2, value)?;
+                self.set_operand(1, receiver)?;
+                self.drop_operands(1)?;
+                Ok(Flow::Next)
             }
             (opcode::LOAD_BUILD_CLASS, _) => self.load(crate::object::BUILD_CLASS),
             (opcode::STORE_ATTR, Arg::Name(n)) => {
+                if self.stored()? {
+                    return Ok(Flow::Next);
+                }
                 // A `NULL` value deletes the attribute.
                 let (name, object) = (self.name(code, n)?, self.operand(0)?);
                 let value = self.peek_value(1)?;
-                let reply = ops::set_attribute(&mut self.context(), object, name, value)?;
-                self.after_store(reply, 2)
+                match ops::store(&mut self.context(), object, name, value)? {
+                    Stored::Done => self.after_store(Reply::Value(Value::NONE), 2),
+                    Stored::More => Ok(Flow::Stay),
+                    Stored::Call(invoke) => self.start_access(&invoke, 2, After::Resume(STORED)),
+                }
             }
             (opcode::LOAD_SUBSCR, _) => {
                 let (object, index) = (self.operand(1)?, self.operand(0)?);
@@ -270,6 +303,17 @@ impl Vm<'_> {
         }
         self.drop_operands(1)?;
         Ok(Flow::Next)
+    }
+
+    /// The frame of a call that a load or a store needs, in place of the
+    /// `operands` on top.
+    fn start_access(
+        &mut self,
+        invoke: &Invoke,
+        operands: usize,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        self.push_operation(object::ACCESS, &invoke.slots(), operands, after)
     }
 
     /// A method bound to the object that it was taken from.

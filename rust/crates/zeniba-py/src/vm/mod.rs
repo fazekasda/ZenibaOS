@@ -10,6 +10,7 @@ mod call_tests;
 #[cfg(test)]
 mod class_tests;
 pub(crate) mod compare;
+pub(crate) mod access;
 pub(crate) mod construct;
 #[cfg(test)]
 mod container_tests;

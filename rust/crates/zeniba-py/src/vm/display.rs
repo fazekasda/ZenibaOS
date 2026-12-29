@@ -69,7 +69,11 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         && matches!(
             cx.heap.kind(value)?,
             Kind::List
-                | Kind::Tuple
+                                | Kind::Property
+                | Kind::StaticMethod
+                | Kind::ClassMethod
+                | Kind::Super
+| Kind::Tuple
                 | Kind::Dict
                 | Kind::Set
                 | Kind::FrozenSet

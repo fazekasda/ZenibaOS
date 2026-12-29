@@ -11,6 +11,7 @@ extern crate self as zeniba_py;
 
 pub mod bind;
 mod builtins;
+mod attribute;
 mod bytearray;
 pub mod callback;
 mod class;

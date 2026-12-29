@@ -12,7 +12,7 @@
 use super::native::{Native, Step};
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
-use crate::{Error, Fault, Value, class, names, ops};
+use crate::{Error, Fault, Value, attribute, class, names, ops};
 
 /// `__build_class__`. Slots: the function of the class body, the name, the
 /// tuple of bases and the namespace.
@@ -79,6 +79,8 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => match class::lookup(&mut frame.context(), class, names::__NEW__)? {
             // `__new__` is a static method, which gets the class.
             Some(new) => {
+                let (new, _) =
+                    attribute::convert(&mut frame.context(), new, Value::NULL, class)?;
                 frame.set_slot(CALLED, new)?;
                 Step::CallPacked {
                     first: class,
@@ -108,7 +110,8 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             match class::lookup(&mut frame.context(), class, names::__INIT__)? {
                 Some(init) => {
                     // Only a function of Python takes the instance.
-                    let (_, bound) = class::bind(frame.context().heap, init, instance)?;
+                    let (init, bound) =
+                        attribute::convert(&mut frame.context(), init, instance, class)?;
                     frame.set_slot(CALLED, init)?;
                     Step::CallPacked {
                         first: bound,

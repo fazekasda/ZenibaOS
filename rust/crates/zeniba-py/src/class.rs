@@ -38,16 +38,12 @@ const NOT_YET: &[&[u8]] = &[
     b"__bytes__",
     b"__call__",
     b"__contains__",
-    b"__delattr__",
-    b"__delete__",
     b"__delitem__",
     b"__divmod__",
     b"__eq__",
     b"__float__",
     b"__floordiv__",
     b"__ge__",
-    b"__get__",
-    b"__getattr__",
     b"__getitem__",
     b"__gt__",
     b"__hash__",
@@ -96,9 +92,6 @@ const NOT_YET: &[&[u8]] = &[
     b"__rsub__",
     b"__rtruediv__",
     b"__rxor__",
-    b"__set__",
-    b"__set_name__",
-    b"__setattr__",
     b"__setitem__",
     b"__str__",
     b"__sub__",
@@ -267,11 +260,20 @@ pub(crate) fn lookup(
     class: Value,
     name: Value,
 ) -> Result<Option<Value>, Fault> {
+    search(cx, class, name, 0)
+}
+
+fn search(
+    cx: &mut Context<'_, '_>,
+    class: Value,
+    name: Value,
+    from: usize,
+) -> Result<Option<Value>, Fault> {
     if class == object::OBJECT_TYPE {
         return Ok(None);
     }
     let order = field(cx.heap, class, Kind::Class, ORDER)?;
-    for at in 0..count(cx.heap, order)? {
+    for at in from..count(cx.heap, order)? {
         cx.charge(1);
         let entry = item(cx.heap, order, at)?;
         if let Some(found) = dict::get(cx.heap, namespace(cx.heap, entry)?, name)? {
@@ -281,17 +283,13 @@ pub(crate) fn lookup(
     Ok(None)
 }
 
-/// A member of a class as an attribute of `instance`, `NULL` for the class
-/// itself: what it is and what it is bound to. A function of Python takes the
-/// instance, every other value is as it is (`mp_convert_member_lookup`).
-pub(crate) fn bind(
-    heap: &Heap<'_>,
-    member: Value,
-    instance: Value,
-) -> Result<(Value, Value), Fault> {
-    let function =
-        member.is_reference() && matches!(heap.kind(member)?, Kind::Function | Kind::Closure);
-    Ok((member, if function { instance } else { Value::NULL }))
+/// As [`lookup`], but without `class` itself, which is where `super` searches.
+pub(crate) fn lookup_after(
+    cx: &mut Context<'_, '_>,
+    class: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    search(cx, class, name, 1)
 }
 
 /// Whether the class `class` is `of` or inherits from it. An `of` that is no
@@ -433,7 +431,7 @@ pub(crate) static OBJECT_NEW: Builtin = function(names::__NEW__, 1, 1, object_ne
 /// A name as the program gives it to `getattr` and the like. A `str` with the
 /// text of a static name becomes that name, which the tables of the built-in
 /// types compare.
-fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Value, Fault> {
+pub(crate) fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Value, Fault> {
     let Some(Text::Str(bytes)) = string::text(cx.heap, name)? else {
         return Err(cx.raise(Error::WrongArguments));
     };
@@ -443,76 +441,3 @@ fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Value, Fault>
     };
     Ok(names::find_static(bytes).unwrap_or(name))
 }
-
-/// The attribute as a value, `None` if the object does not have it.
-fn find(cx: &mut Context<'_, '_>, object: Value, name: Value) -> Result<Option<Value>, Fault> {
-    let name = attribute_name(cx, name)?;
-    match ops::attribute(cx, object, name) {
-        Ok((value, receiver)) if receiver.is_null() => Ok(Some(value)),
-        Ok((method, receiver)) => ops::bind(cx.heap, method, receiver).map(Some),
-        Err(Fault::Raise)
-            if matches!(
-                cx.error,
-                Some(Error::NoAttribute { .. } | Error::TypeNoAttribute { .. })
-            ) =>
-        {
-            *cx.error = None;
-            Ok(None)
-        }
-        Err(fault) => Err(fault),
-    }
-}
-
-fn getattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let (&[object, name], default) = (args.get(..2).ok_or(Fault::Corrupt)?, args.get(2)) else {
-        return Err(Fault::Corrupt);
-    };
-    match (find(cx, object, name)?, default) {
-        (Some(value), _) => Ok(value),
-        (None, Some(&default)) => Ok(default),
-        (None, None) => {
-            let name = attribute_name(cx, name)?;
-            // Fails again, with the text of the load.
-            ops::attribute(cx, object, name).map(|found| found.0)
-        }
-    }
-}
-
-fn hasattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[object, name] = args else {
-        return Err(Fault::Corrupt);
-    };
-    Ok(Value::bool(find(cx, object, name)?.is_some()))
-}
-
-/// Stores, or deletes with a `NULL` value. A dictionary that grows does it in
-/// parts, which all happen here.
-fn store(
-    cx: &mut Context<'_, '_>,
-    object: Value,
-    name: Value,
-    value: Value,
-) -> Result<Value, Fault> {
-    let name = attribute_name(cx, name)?;
-    while ops::set_attribute(cx, object, name, value)? == Reply::More {}
-    Ok(Value::NONE)
-}
-
-fn setattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[object, name, value] = args else {
-        return Err(Fault::Corrupt);
-    };
-    store(cx, object, name, value)
-}
-
-fn delattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[object, name] = args else {
-        return Err(Fault::Corrupt);
-    };
-    store(cx, object, name, Value::NULL)
-}
-
-pub(crate) static GETATTR: Builtin = function(names::GETATTR, 2, 3, getattr);
-pub(crate) static HASATTR: Builtin = function(names::HASATTR, 2, 2, hasattr);
-pub(crate) static SETATTR: Builtin = function(names::SETATTR, 3, 3, setattr);
-pub(crate) static DELATTR: Builtin = function(names::DELATTR, 2, 2, delattr);
