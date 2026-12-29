@@ -557,6 +557,7 @@ These are on purpose and stay.
 - The address in the `repr` of an instance, a function or a generator is the value of the object in the arena, so it is a small number.
 - A class has at most 64 entries in its order and at most 64 bases. More raise `RuntimeError`.
 - A class name of more than 255 characters is accepted. MicroPython raises `RuntimeError`.
+- Until `__new__` is a static method (part d2): a `__new__` that is stored after the class was made, as in `C.__new__ = f`, is not bound on an instance. MicroPython binds it.
 - `c.__class__ = 7` stores the value, and reading `__class__` still gives the class. MicroPython gives 7 to `c.__class__` and the class to `getattr`.
 - `object.__dict__` and `int.__dict__` raise `AttributeError`.
 - A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.
