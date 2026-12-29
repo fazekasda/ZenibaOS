@@ -451,28 +451,15 @@ fn super_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> 
     alloc(cx.heap, Kind::Super, args)
 }
 
-/// `object.__setattr__(instance, name, value)`: into the dictionary of the
-/// instance, past its `__setattr__` and its properties.
-fn object_setattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[instance, name, value] = args else {
-        return Err(Fault::Corrupt);
-    };
-    object_store(cx, instance, name, value)
-}
-
-fn object_delattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[instance, name] = args else {
-        return Err(Fault::Corrupt);
-    };
-    object_store(cx, instance, name, Value::NULL)
-}
-
-fn object_store(
+/// One part of `object.__setattr__(instance, name, value)`, or of
+/// `__delattr__` with a `NULL` value: into the dictionary of the instance,
+/// past its `__setattr__` and its properties.
+pub(crate) fn object_store(
     cx: &mut Context<'_, '_>,
     instance: Value,
     name: Value,
     value: Value,
-) -> Result<Value, Fault> {
+) -> Result<Stored, Fault> {
     let members = match class::is_instance(cx.heap, instance)? {
         true => class::members(cx.heap, instance)?,
         false => Value::NULL,
@@ -481,12 +468,7 @@ fn object_store(
         return Err(cx.raise(Error::UserType));
     }
     let name = class::attribute_name(cx, name)?;
-    // A dictionary that grows does it in parts, which all happen here.
-    while matches!(
-        store_in(cx, instance, members, name, value)?,
-        Stored::More
-    ) {}
-    Ok(Value::NONE)
+    store_in(cx, instance, members, name, value)
 }
 
 const fn builtin(
@@ -517,7 +499,3 @@ pub(crate) static STATICMETHOD: Builtin =
 pub(crate) static CLASSMETHOD: Builtin =
     builtin(names::CLASSMETHOD, Value::NULL, 1, 1, classmethod);
 pub(crate) static SUPER: Builtin = builtin(names::SUPER, Value::NULL, 2, 2, super_call);
-pub(crate) static OBJECT_SETATTR: Builtin =
-    builtin(names::__SETATTR__, Value::NULL, 3, 3, object_setattr);
-pub(crate) static OBJECT_DELATTR: Builtin =
-    builtin(names::__DELATTR__, Value::NULL, 2, 2, object_delattr);

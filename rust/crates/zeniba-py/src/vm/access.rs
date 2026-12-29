@@ -7,7 +7,7 @@
 //! all that the look-up leaves behind, see `DESIGN.md`.
 
 use super::native::{Native, Step};
-use crate::attribute::{ARGUMENTS, Invoke, Loaded, Stored};
+use crate::attribute::{self, ARGUMENTS, Invoke, Loaded, Stored};
 use crate::object::{self, Calls, CatchFn, Stepped};
 use crate::{Fault, Value, class, exception, names, ops};
 
@@ -88,6 +88,31 @@ pub(crate) static GETATTR: Stepped =
 pub(crate) static HASATTR: Stepped = builtin(names::HASATTR, 2, 2, hasattr, Some(give_false));
 pub(crate) static SETATTR: Stepped = builtin(names::SETATTR, 3, 3, setattr, None);
 pub(crate) static DELATTR: Stepped = builtin(names::DELATTR, 2, 2, delattr, None);
+
+pub(crate) static OBJECT_SETATTR: Stepped =
+    builtin(names::__SETATTR__, 3, 3, object_setattr, None);
+pub(crate) static OBJECT_DELATTR: Stepped =
+    builtin(names::__DELATTR__, 2, 2, object_delattr, None);
+
+fn object_setattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let value = frame.slot(2)?;
+    object_store(frame, value)
+}
+
+fn object_delattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    object_store(frame, Value::NULL)
+}
+
+/// A dictionary that grows does it in parts, one for each step.
+fn object_store(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    let (instance, name) = (frame.slot(0)?, frame.slot(1)?);
+    let stored = attribute::object_store(&mut frame.context(), instance, name, value)?;
+    Ok(match stored {
+        Stored::Done => Step::Done(Value::NONE),
+        Stored::More => Step::More(0),
+        Stored::Call(_) => return Err(Fault::Corrupt),
+    })
+}
 
 fn getattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {

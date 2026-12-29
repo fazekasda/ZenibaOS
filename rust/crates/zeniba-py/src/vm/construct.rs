@@ -84,8 +84,11 @@ const SET_CLASS: usize = 4;
 const POSITION: usize = 5;
 const CALLS: usize = 6;
 const SET_SLOTS: usize = 7;
-/// The names of a namespace that one step looks at.
-const NAMES_PER_STEP: usize = 16;
+/// The names of a namespace that one step looks at. Each can take a look-up in
+/// 64 classes, which is 1,024 words.
+const NAMES_PER_STEP: usize = 4;
+/// The price of one name, apart from the look-up in the classes.
+const NAME_WORDS: usize = 16;
 
 fn set_names(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let zero = Value::int(0).ok_or(Fault::Corrupt)?;
@@ -159,7 +162,7 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             return Ok(Step::More(2));
         };
         from = next;
-        cx.charge(NAMES_PER_STEP);
+        cx.charge(NAME_WORDS);
         let Some((function, receiver)) = attribute::method(&mut cx, value, names::__SET_NAME__)?
         else {
             continue;
