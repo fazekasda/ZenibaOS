@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Tue, 29 Dec 2026 12:06:14 +0100
+Subject: [PATCH] rp2350: give a device 10 ms after a USB bus reset
+
+The built-in host sent its first request 100 cycles after the bus reset. A device has 10 ms (USB 2.0, TRSTRCY). Firmware that serves the reset in a task did not answer a request that came before it, and the host did not ask again. The Rust image lost its serial log that way after a watchdog reset.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ internal/rp2350/usb.go               | 10 +++++++---
+ internal/rp2350/usb_recovery_test.go | 27 +++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 3 deletions(-)
+ create mode 100644 internal/rp2350/usb_recovery_test.go
+
+diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
+index 9ba0f77..01774b0 100644
+--- a/internal/rp2350/usb.go
++++ b/internal/rp2350/usb.go
+@@ -611,6 +611,10 @@ func (u *usbBlock) detach() {
+ 	u.host.Detach()
+ }
+ 
++// usbResetRecoveryCycles is the 10 ms that a device has after a bus reset
++// before the next request (USB 2.0, TRSTRCY).
++const usbResetRecoveryCycles = 10_000 * cyclesPerMicrosecond
++
+ // usbBuiltin is the built-in host: it enumerates the device and serves the
+ // console, MSC, networking, HID and MIDI. Its state lives in usbBlock.
+ type usbBuiltin struct{ u *usbBlock }
+@@ -892,17 +896,17 @@ func (u *usbBlock) tick(c *Chip) {
+ 	u.host.Tick(c.Cycles)
+ }
+ 
+-func (h usbBuiltin) Tick(uint64) {
++func (h usbBuiltin) Tick(now uint64) {
+ 	u := h.u
+ 	switch u.state {
+ 	case usbHostResetWait:
+ 		if u.wait--; u.wait <= 0 {
+ 			u.setSIEStatus(usbSIEReset)
+ 			u.state = usbHostAfterReset
+-			u.wait = 100
++			u.wait = int(now) + usbResetRecoveryCycles
+ 		}
+ 	case usbHostAfterReset:
+-		if u.wait--; u.wait <= 0 {
++		if now >= uint64(u.wait) {
+ 			u.step = 0
+ 			u.beginStep()
+ 		}
+diff --git a/internal/rp2350/usb_recovery_test.go b/internal/rp2350/usb_recovery_test.go
+new file mode 100644
+index 0000000..b71f98b
+--- /dev/null
++++ b/internal/rp2350/usb_recovery_test.go
+@@ -0,0 +1,27 @@
++package rp2350
++
++import "testing"
++
++// A device has 10 ms after a bus reset before the host sends a request (USB
++// 2.0, TRSTRCY). Firmware that serves the reset in a task needs some of it.
++func TestUSBHostWaitsAfterTheBusReset(t *testing.T) {
++	c := New()
++	u := c.usb
++	u.host.Attach()
++	var now uint64
++	until := func(state usbHostState) uint64 {
++		for ; now < 100_000_000; now++ {
++			if u.state == state {
++				return now
++			}
++			u.host.Tick(now)
++		}
++		t.Fatalf("the host did not reach state %d", state)
++		return 0
++	}
++	reset := until(usbHostAfterReset)
++	want := 10_000 * uint64(cyclesPerMicrosecond)
++	if got := until(usbHostControl) - reset; got < want {
++		t.Fatalf("first request %d cycles after the bus reset, want %d or more", got, want)
++	}
++}
