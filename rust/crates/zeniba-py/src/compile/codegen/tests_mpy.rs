@@ -12,7 +12,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use super::CompileError;
-use super::tests::{WORDS, compile, compile_block};
+use super::tests::{WORDS, compile, compile_block, single_image};
 use crate::object;
 
 /// The image of `mpy-cross`, or what it says about an error.
@@ -221,6 +221,9 @@ const SOURCES: &[&str] = &[
     "assert 0\n",
     "assert 1, a\n",
     "def f():\n    assert x\n    return AssertionError\n",
+    "",
+    "# a comment\n",
+    "\n\n",
 ];
 
 /// Sources with an error, which both have to report with the same line, block,
@@ -366,4 +369,38 @@ fn the_images_are_those_of_mpy_cross() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// The `single` mode has no counterpart in `mpy-cross`, but what it prints a
+/// value with is a call that a file can make.
+#[test]
+fn a_single_statement_is_a_call_of_the_printer() {
+    let Ok(program) = std::env::var("MICROPY_MPYCROSS") else {
+        return;
+    };
+    let cases = [
+        ("x\n", "__repl_print__(x)\n"),
+        ("1\n", "__repl_print__(1)\n"),
+        ("'a longer text'\n", "__repl_print__('a longer text')\n"),
+        ("x = 1\n", "x = 1\n"),
+        (
+            "a; b.c; d += 1\n",
+            "__repl_print__(a); __repl_print__(b.c); d += 1\n",
+        ),
+        (
+            "if a:\n    b, c\n    d += 1\n",
+            "if a:\n    __repl_print__((b, c))\n    d += 1\n",
+        ),
+        (
+            "for h in i:\n    h()\n",
+            "for h in i:\n    __repl_print__(h())\n",
+        ),
+        ("class C:\n    x\n", "class C:\n    x\n"),
+        ("def f():\n    y\n", "def f():\n    y\n"),
+    ];
+    for (at, (single, file)) in cases.iter().enumerate() {
+        let theirs = mpy_cross(&program, 20_000 + at, file).unwrap();
+        let ours = single_image(single);
+        assert!(ours == theirs, "{single:?}\n{ours:02x?}\n{theirs:02x?}");
+    }
 }

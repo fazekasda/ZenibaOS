@@ -52,7 +52,11 @@ impl State {
         }
         self.emit.set_source_line(heap, branch.line)?;
         match branch.rule {
-            Rule::FileInput2 | Rule::SimpleStmt2 | Rule::SuiteBlockStmts | Rule::EvalInput => {
+            Rule::FileInput
+            | Rule::FileInput2
+            | Rule::SimpleStmt2
+            | Rule::SuiteBlockStmts
+            | Rule::EvalInput => {
                 self.compile_all(heap, value)?;
             }
             Rule::PassStmt => {}

@@ -13,7 +13,7 @@ use super::block::{get, number};
 use super::comp::NAMES_PIECE;
 use super::driver::Task;
 use super::scope::NAMES_READ;
-use super::tables::COMPARED;
+use super::tables::{COMPARED, COMPARED_PIECE};
 use super::tests::{
     WORDS, body, compile, compile_block, compile_in, compile_short_of_memory, compiler,
 };
@@ -261,7 +261,7 @@ pub(super) fn assert_bounded(steps: &Steps) {
         steps.tasks <= 16
             && steps.info <= 16
             && steps.names <= 2
-            && steps.compared <= 1
+            && steps.compared <= COMPARED_PIECE
             && steps.closing <= NAMES_PIECE,
         "{steps:?}"
     );
@@ -295,6 +295,19 @@ fn the_search_for_a_constant_is_bounded() {
     let steps = largest_steps(&source);
     assert_bounded(&steps);
     assert_eq!(steps.compared, 1);
+}
+
+/// Constants with one hash, which differ only where it does not look, are
+/// compared a few in a step, at a cost that grows with them.
+#[test]
+fn the_search_among_colliding_constants_is_done_in_steps() {
+    let end = "a".repeat(32);
+    let source: String = (0..300)
+        .map(|i| format!("a = '{end}{i:03}{end}'\n"))
+        .collect();
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert!(steps.compared > 16, "{steps:?}");
 }
 
 /// An error has the line of its node, or of the statement around it, also
