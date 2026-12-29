@@ -141,6 +141,9 @@ impl Vm<'_> {
                     1 => Part::Text(entry.file),
                     2 => Part::Lit(b"\", line "),
                     3 => Part::Num(entry.line),
+                    // A source that could not be parsed has no function.
+                    4 if entry.function.is_null() => Part::Lit(b""),
+                    5 if entry.function.is_null() => Part::Lit(b""),
                     4 => Part::Lit(b", in "),
                     5 => Part::Text(entry.function),
                     _ => Part::Lit(b"\n"),

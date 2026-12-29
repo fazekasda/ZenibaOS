@@ -79,6 +79,7 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
                 | Kind::View
                 | Kind::Class
                 | Kind::Instance
+                | Kind::CodeObject
                 | Kind::Function
                 | Kind::Closure
                 | Kind::BoundMethod

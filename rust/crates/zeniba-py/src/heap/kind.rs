@@ -111,4 +111,6 @@ kinds! {
     Class = 29 => Layout::Values { prefix: 0 },
     /// Values: the class and the dictionary of its attributes. See `class`.
     Instance = 30 => Layout::Values { prefix: 0 },
+    /// What `compile` gives. Value: the code block of the module.
+    CodeObject = 31 => Layout::Values { prefix: 0 },
 }
