@@ -36,7 +36,7 @@ fn collect(heap: &mut Heap<'_>, names: &mut Names, roots: &[Value]) {
     }
 }
 
-fn name(heap: &mut Heap<'_>, names: &mut Names, text: &str) -> Value {
+pub(super) fn name(heap: &mut Heap<'_>, names: &mut Names, text: &str) -> Value {
     names.intern(heap, text.as_bytes()).unwrap().unwrap()
 }
 
@@ -562,7 +562,7 @@ fn add_scope(heap: &mut Heap<'_>, state: &mut State, parent: usize, name: Value)
     new
 }
 
-fn put(heap: &mut Heap<'_>, scope: Value, name: Value, kind: IdKind, flags: u8) {
+pub(super) fn put(heap: &mut Heap<'_>, scope: Value, name: Value, kind: IdKind, flags: u8) {
     let id = Id {
         kind,
         flags,

@@ -15,7 +15,7 @@ use super::expr::{is_name, list_item, list_len, name_of};
 use super::rules::{INTERN_LEN, declared_name};
 use super::scope::{self, IdKind, ScopeKind};
 use super::stmt::Loop;
-use super::{State, TASK_VALUES};
+use super::{DROPPED_PIECE, State, TASK_VALUES};
 use crate::compile::Rule;
 use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
@@ -227,6 +227,8 @@ tasks! {
     Return,
 
     /// `(;)`: the head of the image.
+    /// `(; at)`
+    DropTree,
     WriteHead,
     /// `(; at)`: the names from `at` on.
     WriteNames,
@@ -344,6 +346,7 @@ impl State {
                 } else {
                     name_of(heap, value)?
                 };
+                self.cost += scope::lookup_fuel(heap, scope, name)?;
                 let id = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 if id.kind == IdKind::GlobalImplicit {
                     return Err(CompileError::NoNonlocal.into());
@@ -518,6 +521,7 @@ impl State {
             Task::PopTop => self.emit.pop_top(heap)?,
             Task::LoadNone => self.emit.load_none(heap)?,
             Task::Return => self.emit.return_value(heap)?,
+            Task::DropTree => self.drop_tree(heap, b)?,
             Task::WriteHead => self.write_head(heap)?,
             Task::WriteNames => self.write_name(heap, b)?,
             Task::WriteConstants => self.write_constants(heap, b)?,
@@ -613,25 +617,27 @@ impl State {
                 let pass = next(Pass::StackSize);
                 self.push(heap, Task::Begin, Value::NULL, index + 1, pass)?;
             }
-            Pass::Emit => {
-                self.drop_tree(heap)?;
-                self.push(heap, Task::WriteHead, Value::NULL, 0, 0)?;
-            }
+            Pass::Emit => self.push(heap, Task::DropTree, Value::NULL, 0, 0)?,
         }
         Ok(())
     }
 
     /// The code is complete, so the writer needs neither the tree nor the
-    /// labels.
-    fn drop_tree(&mut self, heap: &mut Heap<'_>) -> Result<(), Fault> {
-        for index in 0..self.scope_count {
+    /// labels. The scopes let go of their nodes from `at` on, a part of them
+    /// in a task.
+    fn drop_tree(&mut self, heap: &mut Heap<'_>, at: usize) -> Result<(), Stop> {
+        let end = self.scope_count.min(at + DROPPED_PIECE);
+        for index in at..end {
             let scope = self.scope(heap, index)?;
             set(heap, scope, scope::NODE, Value::NULL)?;
         }
-        self.cost += (self.scope_count / 16) as u32;
+        self.cost += ((end - at) / 8) as u32;
+        if end < self.scope_count {
+            return self.push(heap, Task::DropTree, Value::NULL, end, 0);
+        }
         self.root = Value::NULL;
         self.emit.labels = Value::NULL;
-        Ok(())
+        self.push(heap, Task::WriteHead, Value::NULL, 0, 0)
     }
 
     /// The close-over pass after the scope pass of a scope, one name a task.
@@ -670,9 +676,11 @@ impl State {
         let Some(next) = scope::parent(heap, outer)? else {
             return Ok(());
         };
+        self.cost += scope::lookup_fuel(heap, outer, name)?;
         match scope::find(heap, outer, name)? {
             Some(id) if matches!(id.kind, IdKind::Local | IdKind::Cell | IdKind::Free) => {
                 let scope = self.scope(heap, index)?;
+                self.cost += 2 * scope::lookup_fuel(heap, scope, name)?;
                 let mut own = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 own.kind = IdKind::Free;
                 if !scope::put(heap, scope, name, own)? {
@@ -691,6 +699,7 @@ impl State {
     fn close_parents(&mut self, heap: &mut Heap<'_>, name: Value, walk: usize) -> Result<(), Stop> {
         let scope = self.scope(heap, walk)?;
         let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
+        self.cost += 2 * scope::lookup_fuel(heap, scope, name)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);
         };

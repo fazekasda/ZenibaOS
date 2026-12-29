@@ -6,10 +6,16 @@ use std::format;
 use std::string::String;
 
 use super::CompileError;
+use super::scope::{self, IdKind, ScopeKind};
 use super::tests::{compile, compile_in};
+use super::tests::{name, put};
 use super::tests_func::{assert_bounded, has, largest_steps, steps_to_the_end};
 use super::tests_mpy::mpy_cross;
 use crate::compile::codegen::Compiled;
+use crate::heap::Heap;
+use crate::names::Names;
+use crate::{Value, dict};
+use std::vec::Vec;
 
 /// `count` names with a number each, after `prefix` and followed by `end`.
 fn list(prefix: &str, end: &str, count: usize) -> String {
@@ -144,4 +150,41 @@ fn the_images_are_those_of_mpy_cross() {
         let ours = compile_in(1 << 20, source, 1000).unwrap();
         assert!(ours == theirs, "{source}\n{ours:02x?}\n{theirs:02x?}");
     }
+}
+
+/// Names whose look-ups begin at the same slot make each other long to find,
+/// and are charged by the places that are read.
+#[test]
+fn names_that_collide_are_charged_by_the_places_read() {
+    let mut memory = std::vec![0; 1 << 18];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let file = name(&mut heap, &mut names, "f");
+    let scope = scope::new_scope(&mut heap, ScopeKind::Function, None, Value::NULL, file).unwrap();
+    // 80 names make 128 entries, with 256 slots.
+    let mut colliding = Vec::new();
+    for i in 0.. {
+        let n = name(&mut heap, &mut names, &format!("n{i}"));
+        let hash = dict::direct_hash(&heap, n).unwrap().unwrap();
+        if dict::home_slot(hash, 256) == 0 {
+            colliding.push(n);
+        }
+        if colliding.len() == 80 {
+            break;
+        }
+    }
+    for &n in &colliding {
+        put(&mut heap, scope, n, IdKind::Local, 0);
+    }
+    let last = *colliding.last().unwrap();
+    let fuel = scope::lookup_fuel(&heap, scope, last).unwrap();
+    assert!((21..=24).contains(&fuel), "{fuel}");
+}
+
+/// The writer lets go of the tree, a part of the scopes in a task.
+#[test]
+fn the_tree_of_many_scopes_is_dropped_in_tasks() {
+    let source = "lambda: 0\n".repeat(700);
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
 }
