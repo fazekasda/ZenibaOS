@@ -80,13 +80,14 @@ and TLS transfers on the badge still need hardware evidence.
 | `nix build .#checks.x86_64-linux.netnative-ctf-radio-tests` | The access point of the CTF image (CTF12): the production network service, radio runtime, Rust rules, HTTP server, lwIP, DHCP server and CYW43 driver with the image's patches on a model of the radio chip: start, join, lease, pages, every end in every state, failed radio commands, a stuck power pin, a failed board start, Settings beside it, the wrong core, the radio profile, the guard that ends it when core 0 stops, the memory of the network and the bench worker. 347 scenarios and 24 mutants. |
 | `nix build .#checks.x86_64-linux.netnative-ctf-rust-tests` | The Rust library as the CTF image builds it, with its size settings: the crate's tests and the C host tests of the supervisor, relay, safepoint, heap sampling, operation table and IPC table. |
 | `nix build .#checks.x86_64-linux.tufty2350-netnative-service-link` | The wired image ELF: the production service, facade, handover and `znx_*` symbols are defined, no network symbol is undefined, the gated N52, N59, N57 and N58 bindings stay out, and V1 `_zeniba_net` is absent. The shutdown cover and cyw43 wait hook are linked and called in order, and the test stall is only in the stuck-shutdown image. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-full-service-link` | The full and CTF images: neither has the test stall or the panic injector, and both recover from a panic. |
 | `nix build .#checks.x86_64-linux.netnative-shell-workflow` | The candidate and console fixtures against the patched shell and volume owner, with their mutants. The `zeniba_netsvc` there is still a Python adapter backed by the V1 service, so this proves the shell side only; the production service runs in `netnative-service-workflow`. |
 | `nix build .#checks.x86_64-linux.netnative-service-restart-tests` | The production service, modznet and Rust station machine on the host with stubbed leaves: a stop and start in one VM publishes a strictly newer interface epoch and sequence, and a mutant seeded at 1, 1 fails. |
 | `nix build .#checks.x86_64-linux.netnative-service-host-tests` | The production `zeniba_netsvc` service on the pinned unix port with the real station rules, Settings binding, resolver, lwIP core and Mbed TLS; only board I/O is faked. Attaches a RAM FAT test volume with `/system/wifi.json` and the test CA, joins the saved network, gets a DHCP lease, resolves `tls.test` through the production resolver, polls the published link to up and shuts down cleanly: one start, one shutdown, no live TLS/TCP, ASan and UBSan. Then the shutdown watchdog cover on fake registers, a Ctrl-C in the driver's waits inside `zeniba_wifi.start()`, shutdowns while joining, guest watchdog and scratch word restore, the one-time hang report and a stop with the radio driver down, with the `nocover` and `oldhook` mutants failing. |
 | `nix build .#checks.x86_64-linux.netnative-service-workflow` | The N45 patched shell drives the production `zeniba_netsvc` service end to end: real Clock and Minutely on a RAM FAT volume with `/system/wifi.json` and the test CA, Minutely started before networking, `EV_NET` delivered once via the production handover before any IP address, association, DHCP and DNS, a paced verified-TLS peer serving the 65,536-byte fixture body while the foreground changes through Home and the launcher, one GET with the exact request bytes, one status-0 terminal result with digest `f98e28a6`, no second GET within the 60 s period, unchanged worker generation, clean shutdown with no live TLS/TCP/transfer, and the V1 Python modules absent. Mutants disabling native transfer polling or worker handover in `step()` rebuild the port and must fail at the paced response/GET and handover `EV_NET` checks respectively. ASan and UBSan. |
 | `nix build .#checks.x86_64-linux.netnative-http-transport-tests` | The CTF image's network service, HTTP server binding, Rust rules and lwIP transport (CTF11) on the unix port with TCP clients over a fake netif: requests, bodies, slow, stalled, half-open, absent, waiting and refused clients, two servers that share the places, tiny segments, a late MSS option, how long each can hold a connection, the deadline for a request that the app never answers, lwIP's heap at the badge's size, listening from core 1, instance stop, link loss, shutdown and VM reset. 62 mutants must fail. Two real cores and the radio need a badge. |
 | `nix build .#checks.x86_64-linux.netnative-parity` | The same N45 production-service path and port, one build, through 20 parity scenarios compared field by field with V1 traces regenerated in the check by actually running V1: N01 good/chunked/refused/cancelled; N02 clock sync, owner stop, Home, Sleep, full handover queue, failed trial, USB release/remount, explicit reconnect under two live transfers and save during download; plus V1 runs for Settings mutants, wake, a time query beside a real 64 KiB transfer, two concurrent transfers and fail-closed TLS on unset clock, wrong name and untrusted certificate. Every difference fails unless it is in the expected-differences table below with those exact values. Five mutants must fail for their intended reason: an edited V1 trace value, duplicate `EV_END`, a handover that retries twice, a stale `EV_READABLE` after close and a double service start at wake. ASan and UBSan. |
-| `nix build .#checks.x86_64-linux.netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
+| `nix build .#checks.x86_64-linux.tufty2350-netnative-abi` | The image ABI: the image carries the runtime library for its recorded target, every runtime export is defined, and the ELF header and attributes prove Arm and the soft-float ABI. |
 | `nix build .#checks.x86_64-linux.netnative-crate` | The opt-in crate: the Rust host tests pass with native networking enabled, the crate builds for Arm, and the C and Rust ABI layouts match on the host and Arm. |
 | `nix build .#checks.x86_64-linux.netnative-host-tests` | The host runner: the fixtures in `test/native` pass on their own unix port, the N01 and N02 replays of V1 traces pass, and each mutant fails as expected. |
 | `nix build .#checks.x86_64-linux.netnative-resolver-tests` | The resolver `firmware/net/resolver.c` (N23) over the pinned lwIP DNS client with [`patches/lwip-dns-flush.patch`](patches/lwip-dns-flush.patch): numeric, cached, delayed, failed, cancelled, full and late lookups, and the old network's cache and in-flight query after an epoch change, plus a control build on the unpatched lwIP, an Arm compile and mutants. See [`test/resolver/README.md`](test/resolver/README.md). |
@@ -152,8 +153,7 @@ derives from, without rewriting either image:
   from, and the audit hashes the actual store path. An allow-listed input
   derivation is matched by store name and must equal the repo-built
   reference drvPath recorded in the input manifest (the native runtime
-  source, the Rust net runtime archive, and the patch-bearing V1
-  candidate image used as object seed). Any other new input fails (a
+  source and the Rust net runtime archive). Any other new input fails (a
   second lwIP or mbedTLS source, a fetcher, or a patch file). V1-only
   inputs are reported and fail if they are a pinned dependency, and an
   empty `drvAttrs` manifest is a failure. Each pin revision, input
@@ -244,7 +244,7 @@ taken `#elif` that still names an undefined macro fails the audit; it
 never picks a branch. Conditions inside an inactive group or after a
 taken branch are not evaluated, as in C.
 
-The ABI check (`netnative-abi` in `default.nix`) verifies the image
+The ABI check (`tufty2350-netnative-abi` in `default.nix`) verifies the image
 carries the Rust runtime library for its recorded target, byte for byte
 and with every export defined, and that the ELF header and attributes
 match the candidate's: Arm, EABI v5 and the soft-float ABI like the
@@ -258,9 +258,10 @@ Cargo's dependency files. The archive stays in the build directory.
 The V1 runtime and `supervisor-tests` cover builds with the feature off.
 See `result/report.txt` after running either check.
 
-CI routes the image audit with the other `tufty2350*` image audits and the
-ABI, crate and host test checks with the host checks; see
-[`ci/default.nix`](../../ci/default.nix).
+CI runs the image audit and the ABI check in the `native` job, where the
+images are built anyway, and the crate and host test checks in
+`host-network` and `host-transport`; see
+[`ci/groups.nix`](../../ci/groups.nix).
 The audit stores only short text and digests, never the image.
 
 ## ABI layout probes
@@ -486,6 +487,16 @@ refusal to "Shutdown incomplete". The netnative, full and CTF images take both
 patches. The V1 images keep their shell. `netnative-shell-workflow` runs the
 cases in `test/shell/k09_tick.py`.
 
+**Formats in recovery.** `patches/format-stops-apps.patch` applies after
+`launch-pending-shell.patch`. The format of the settings volume stops both
+slots first, and is refused if one does not stop. Both formats then close the
+[files that the stopped apps left open](../../docs/file-access.md#files-that-a-stopped-app-left-open),
+and make the old volume read-only. `patches/readonly-erase.patch` changes
+MicroPython so that a read-only volume refuses an erase too. The netnative
+and full images have both patches. `ctfImage` takes them out until after
+40C3, and V1 never had them. `netnative-shell-workflow` runs
+`test/shell/format_apps.py` and its seven mutants.
+
 **Settings serialization.** Every call into the Settings rules takes a
 recursive cross-core lock (`zwn_port_lock`). The order is the lock, then
 the transfer table, then CYW43. The test case `serialization` and the
@@ -542,8 +553,7 @@ allow-listed source files (`lwip-dns-flush.patch`,
 by the plain SHA-256 of their regular-file bytes, name the repo file
 under `experiment/netnative/patches/`, and the audit hashes the actual
 store path found in the input set. The allow-listed input derivations
-(the native runtime source directory, the Rust net runtime archive, and
-the patch-bearing V1 candidate image used as object seed) are matched by
+(the native runtime source directory and the Rust net runtime archive) are matched by
 store name and must equal the repo-built reference drvPath recorded in
 the input manifest; each is described in the allow-list reason. V1-only
 inputs are reported and fail only if one is a pinned dependency. An

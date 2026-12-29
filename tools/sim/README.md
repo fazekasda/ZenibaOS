@@ -165,7 +165,8 @@ with `badgesim.py` under Xvfb and presses keys with `xdotool`: it opens the
 clock, goes home, holds C over a reset and compares what the window shows with
 the screens of the smoke check. It then closes the window and finds in the
 flash file what the badge saved last. It takes about half a minute on a desktop
-PC, most of it the first boot. [Planted faults](#planted-faults) show that it
+PC, most of it the first boot. If the window fails while the check waits for a
+screen, the check ends at once. [Planted faults](#planted-faults) show that it
 can fail.
 
 ## The emulator itself
@@ -225,7 +226,7 @@ image and has the full set of checks; the V1 candidate has only these four runs.
 | Run | Steps | What it shows |
 | --- | --- | --- |
 | first | Fresh flash. Launcher, A opens the clock ("clock not set"), HOME. Ctrl-C, then save a boot selection and a marker file at the Python prompt. | The image boots, formats the blank private volume, shows the three screens and takes a save. |
-| reset | `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
+| reset | The screen is painted red, then `machine.reset()` at the Python prompt. | The badge boots twice. The script goes on over the restart and the launcher comes back. |
 | second | Boot again. Then save a named worker selection. | The boot reads `(saved)` instead of `(default, no saved selection)`, the marker file is there and the private volume is `mounted`, not `formatted`. |
 | recovery | C held at reset. | The recovery screen shows both volumes `mounted`. The named selection and `apps/clock` are still there. |
 
@@ -397,8 +398,8 @@ files it sees only `/nix/store`, read-only, and the kept folder. `/tmp` is
 private. If your system does not allow unprivileged user namespaces, the
 command stops with a message and does not run the emulator. The kept files
 contain the firmware: do not publish them. `--fault wrong-reference`,
-`--fault no-public` and `--fault fresh-second-boot` break one thing on purpose,
-to see the check fail.
+`--fault no-public`, `--fault fresh-second-boot` and `--fault no-reset` break
+one thing on purpose, to see the check fail.
 
 What it does not cover:
 
@@ -470,11 +471,15 @@ and **open for the CTF image**, which stays as it is until after 40C3. The [faul
 HOME while a worker loads](#home-while-a-worker-loads) is another one.
 
 On the fixed native image (UF2 `40950324…`) the USB serial and window checks pass.
-They do the first two cases of the table below. A saved app and a saved worker that
-scan in `start()` were run by hand for the fix (pull request 347): the scan is
-refused as busy, and the next try is accepted. No check does those, and the other
-cases with a scan were not repeated. No scan completes in the emulator, because its
-radio does not work: an accepted scan ends as `radio`.
+The window check does the first case of the table below: recovery is open, so the
+network has not started when `mpremote` does its soft reset. The USB serial check may
+miss the second case. It sends its first command after the console's
+`launcher: 1 packages`, and the network service can start before the soft reset arrives.
+
+A saved app and a saved worker that scan in `start()` were run by hand for the fix
+(pull request 347): the scan is refused as busy, and the next try is accepted. No check
+does those, and the other cases with a scan were not repeated. No scan completes in the
+emulator, because its radio does not work: an accepted scan ends as `radio`.
 
 The rest of this section describes images without the fix. The scan service
 (`firmware/net/scan_service.c`) uses a port that only the start of the network
@@ -619,7 +624,7 @@ A cut in the FAT can leave the volume mounted with files gone or space marked as
 
 A lost file is not erased by the cut. The FAT has one copy, at flash 0x301000 to 0x302fff, and the root directory starts at 0x303000. When one of them is cut, the files lose their names or their places, and their contents stay in the flash until a format or a later write. The review of this check ran `fsck.vfat -a` on a copy of such a volume and got the contents of all six files back, without their names. So a computer in USB disk mode can probably rescue them before a format. The disk mode part is not tried.
 
-A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop. It is too slow for CI, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
+A full sweep cuts every unit of all four scenarios in all three states, about twelve minutes on a 14-core laptop, and 12 and 20 minutes in two runs on GitHub runners with 4 CPUs. It is too slow for a pull request, where each boot costs GitHub's runner about 2.5 times the laptop's CPU time. The check runs a named part (`--ci`, `ci_cuts` in the script), a few cuts that give each outcome once:
 
 | Scenario | Cuts in CI | What they give |
 | --- | --- | --- |
@@ -631,7 +636,7 @@ A full sweep cuts every unit of all four scenarios in all three states, about tw
 
 Each sweep in the part also has the image after the last unit and keeps every check on every cut. For the first format, the recording run that boots the formatted badge stands for that boot: it must show the smoke check's launcher, the mounted volumes and the default selection. The part does not boot the flash from before a save. The recording run of the save takes that screen.
 
-Run the full sweep by hand after a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
+The [nightly job](../../CONTRIBUTING.md#at-night) runs the full sweep on `main` unless its latest run with the same image, script and emulator passed. Run it by hand before the merge of a change of the flash service, the volumes, the boot selection, the boot or recovery code, the Wi-Fi save, or the pinned MicroPython or pico-sdk, and before a release. Only the full sweep cuts torn and half-erased directory sectors. Both runs fail on a `wifi` cut that leaves neither file on a mounted volume, but not on one that leaves the volume unmounted. After a change of the save, compare the counts with those in the plan.
 
 ```sh
 nix run .#sim-powercut -- --report /tmp/report          # the full sweep
@@ -643,7 +648,7 @@ The last form boots one cut, prints what the badge reports, leaves the cut flash
 
 `--fault ignore-state`, `--fault drop-op` and `--fault in-place` break the cut, the log and the save on purpose, to see the check fail.
 
-The full sweep passed on both images, with the same counts:
+The full sweep passed on both images, with the same counts. On 28 December 2026 it also passed on the native image of the [station RC](../../docs/network-implementation-plan.md#rc1--verify-and-freeze-the-image), after the file lock and the change of the two formats: the same counts as in the table, in 651 s.
 
 | Sweep | V1 candidate, 25 December 2026 | Native image, 25 December 2026 |
 | --- | --- | --- |
@@ -757,7 +762,7 @@ export HWBENCH_SESSION=/tmp/sim-bench/s BENCH=/tmp/sim-bench/b
 install -d -m 700 "$BENCH"
 python3 tools/hwbench/hwbench.py init --note emulator
 python3 tools/hwbench/hwbench.py mux start --device <state>.usb
-python3 tools/hwbench/hwbench.py run H5 --only H5.08
+python3 tools/hwbench/hwbench.py run H5 --only H5.08 --emulated
 python3 tools/hwbench/hwbench.py mux stop
 ```
 
@@ -765,7 +770,9 @@ python3 tools/hwbench/hwbench.py mux stop
 find a real badge. Wait for the launcher before the first command: the port
 appears as soon as USB is up, and a Ctrl-C during the boot is lost. `H5.08`
 expects the clock as the saved foreground app and no worker, which the first
-command saves. A fresh badge has nothing saved. Keep the hwbench
+command saves. A fresh badge has nothing saved. `--emulated` waits four times
+longer than for a badge, 120 s for the boot in place of 30 s. It refuses a port
+that is not a pseudo-terminal. Keep the hwbench
 session in a short path, because it holds a Unix socket. The other hwbench
 steps that flash or use the USB drive do not work here.
 
@@ -836,27 +843,35 @@ nix build -L .#checks.x86_64-linux.tufty2350-sim-usbip-netnative.faults.no-forma
 
 | Check | Name | What is broken | Error text |
 | --- | --- | --- | --- |
-| `tufty2350-sim-usb-netnative` | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
+| `tufty2350-sim-usb-netnative` | `nothing-sent` | The badge sends nothing, so it never waits for the late reader | `no message that the badge is stopped` |
+| | `lost-input` * | The badge leaves out a byte that it got | `the data to the badge differs` |
 | | `no-ctrl-c` * | The badge does not stop for Ctrl-C | `no KeyboardInterrupt after Ctrl-C` |
 | | `no-selection` * | The clock is not saved before `H5.08` | `FAIL H5.08` |
 | `tufty2350-sim-window-netnative` | `wrong-key` | B in place of A | `the window does not show clock-unset` |
 | | `c-not-held` | R without C | `the window does not show recovery` |
+| | `no-line` | The console loses the line of the recovery gesture | `no recovery gesture in the console` |
+| | `other-reset` | The badge resets itself while C is held | `the reset was not from the RESET button` |
 | | `other-marker` * | The badge writes another marker | `the flash file does not hold what the badge saved last` |
 | `tufty2350-sim-usbip-netnative` | `copy-byte` | One byte of the copy changes | `differ on the drive: ['assets/disktest.bin']` |
 | | `reset-after-pull` | The badge restarts after the cable pull | `the badge restarted: N resets before the pull` |
 | | `private-file` | A file is written to the private volume | `the private volume changed` |
+| | `reset-to-disk` | The last reset of the disk mode test goes into disk mode, not to the shell | `no launcher and no recovery screen after RESET` |
+| | `double-reset` | A double tap of RESET, where the test asks for one reset | `N resets of the badge, the test asked for` |
+| | `no-reset-line` | The check looks for a reset line that never comes | `no 'msg=no-such-reset ' (number 1)` |
+| | `not-red` | The screen is painted blue before a reset | `the screen did not turn red` |
 | | `no-format` | The drive is not formatted | `the file system was not made again` |
 | | `private-after-format` | A file is written to the private volume after the format | `a boot after the format changed the private partition` |
 | | `cafe-without-accent` | `Cafe` in place of `Café` | `the screen did not show the names-1` |
 | | `clock-lower-case` | `Clock` in place of `CLOCK` | `the screen did not show the names-3` |
 | | `wifi-valid` | A good `wifi.json` in place of the first broken one | `the screen did not show the names-10` |
 | | `wifi-byte` | A byte is added to `wifi.json` | `Linux finds other files` |
+| | `no-reader` | No program reads the serial port at a soft restart | `no program reads the serial port` |
 
 \* On an image without the fix of the [soft reset
 fault](#soft-reset-before-the-network-has-started) these four end with `a core
 halted`, as the check itself does, and show nothing about the planted fault.
 
-The last six leave out the disk mode test, to save time. No other run leaves
+The last seven leave out the disk mode test, to save time. No other run leaves
 anything out.
 
 ## USB host socket
@@ -955,6 +970,22 @@ has not been tried.
   command ends (Ctrl-C, or the emulator stops) while a client is attached, and
   `usbip detach` is Linux's own. Close the port and unmount the drive before
   those. This is one more reason not to attach the badge to your own desktop.
+- **An attach soon after a detach.** Linux keeps a transfer that was open when
+  the connection ended until something cancels it. If the port is attached again
+  by then, `vhci_hcd` sends the cancel to the new connection, which never had
+  the transfer. The server waited for that transfer and did not answer, so the
+  hub worker hung in state D and Linux did not see the badge. `usbip detach`
+  ended it. This happened when the detach hit the first request of
+  `usb-storage`, about 1 s after an attach. Now the server answers such a cancel
+  after 1 s. Linux itself cancels that request only after 10 s, so such an
+  attach still takes about 11 s until the serial port is there.
+- **A cancel that comes first.** `vhci_hcd` can also send the cancel of a
+  transfer before the transfer itself, for example when a program closes the
+  serial port. The server keeps such a cancel until the transfer comes. Then it
+  answers the cancel only, and the badge never sees the transfer. Before the
+  first transfer of a connection it waits 1 s at most, see the point above. If
+  the transfer comes later than that, the server ends it as cancelled, and the
+  badge does not see it either.
 - **Detach.** After `usbip detach` the server resets the USB bus and enumerates
   the badge again. The badge does not restart. An attach is refused until `the
   badge is ready` shows again.
@@ -993,9 +1024,12 @@ Limits:
 above, on the native image: the serial port, the drive without a medium, disk
 mode, eject, and detach and attach again. The first soft reset after the eject
 must not restart the badge ([why](../../docs/evidence/station-rc1-h01-report.md#spent-watchdog-fault)). It needs KVM. Its output is a text report. The check
-ends with a failure after 20 minutes, so that a hung guest cannot hold it. Then
+ends with a failure after 40 minutes, so that a hung guest cannot hold it. Then
 there is no report, and the log has the steps so far and the stacks of the
-stuck processes.
+stuck processes. If no serial port or drive appears within 120 s of an attach,
+the check fails too, and the log has the guest's blocked tasks with their
+stacks, the ports and the power state of the virtual hub and the last lines of
+the kernel.
 
 ### Disk mode test
 
@@ -1108,15 +1142,14 @@ because no image may leave a runner.
   Nix's own record that it ran the builder in that set. The repeats are no flake
   output, so `nix flake check` and the CI groups do not see them.
 - **The checks of a set run at the same time**, in one `nix build` with the
-  flags and Nix settings of the `images` job. The summary names the settings.
-  The load is close to that of the `images` job but not the same: no image
-  build, audit or report runs beside the checks, and all checks are ready at
-  once.
+  flags and Nix settings of `check.yml`. The summary names the settings. The
+  load is not the same: `check.yml` spreads the checks over four jobs, so fewer
+  of them run beside each other there, but an image build or an audit may.
 - **A failure counts and is never repeated.** The other checks and sets go on,
   the log is kept, and the job ends red. GitHub's "re-run" of a job is refused.
   Start a new run instead.
 - **Time.** GitHub ends a job after 6 hours. The script starts no set that could
-  end later than 330 minutes after its own start. A set that takes over 45
+  end later than 330 minutes after its own start. A set that takes over 55
   minutes is stopped. The checks that still ran then count as unfinished.
 
 The summary of the run has passes, failures, the median and the slowest time of

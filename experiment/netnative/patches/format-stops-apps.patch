@@ -1,0 +1,62 @@
+ZenibaOS: a format stops the apps and leaves none of their files to close later.
+
+The native network images, after launch-pending-shell.patch. The V1 shell does
+not have it, and the CTF image takes it out again until after 40C3.
+
+--- a/zeniba_shell.py
++++ b/zeniba_shell.py
+@@ -69,8 +69,10 @@
+ #   * Backlight: recovery, its confirmation and USB disk mode always run
+ #     at BACKLIGHT_BOOT (230). Leaving them, and every wake, restores the
+ #     wearer's level: set_level(), or 230 until something sets one.
++import gc
+ import sys
+ import time
++import vfs
+ 
+ import zeniba_ui as ui
+ import zeniba_volumes as zv
+@@ -1770,6 +1772,31 @@
+             self.log("apps did not stop within %d ms (foreground %d, worker %d)" % (STOP_MS, fg, wk))
+         return free and self.svc is None
+ 
++    def stop_apps(self):
++        """Stops both slots for the format of the settings volume. The network
++        goes on, it keeps nothing there. False when a slot is still occupied:
++        the caller must then leave the volume alone."""
++        if not self.runtime:
++            return True
++        for slot in (FG, WORKER):
++            if not self.stop_slot(slot, self.z.occupant(slot)):
++                return False
++        return not self.z.occupant(FG) and not self.z.occupant(WORKER)
++
++    def drop_files(self, root):
++        """Before the volume at root is formatted: closes the files that the
++        stopped apps left open. Their late close would write old data into
++        the new volume. A collection finds them and run() closes them. One
++        that a stale word on a stack keeps alive is not found, so the old
++        volume also loses its write method. Only the format may follow."""
++        if not self.runtime:
++            return
++        gc.collect()
++        self.pump(0)
++        for fs, at in vfs.mount():
++            if at == root:
++                fs.mount(True, False)  # readonly
++
+     def stop_all(self):
+         """The stop for zeniba_disk.request(): stop_guests(), raising
+         OSError(EBUSY) when shutdown is incomplete, so request() releases
+@@ -1911,6 +1938,11 @@
+                 self.say("Apps did not stop; refused")
+                 return self.open_recovery("An app did not stop, so nothing was erased.")
+             self.reason = why
++        elif not self.stop_apps():
++            self.note("format_refused")
++            self.say("Apps did not stop; refused")
++            return self.open_recovery("An app did not stop, so nothing was erased.")
++        self.drop_files(zv.PUBLIC_ROOT if self.confirm == "format_public" else zv.PRIVATE_ROOT)
+         phrase = zv.CONFIRM if self.confirm == "format_public" else zs.CONFIRM
+         fn = zr.format_public if self.confirm == "format_public" else zr.format_private
+         state = fn(read=lambda _p: phrase, log=print)

@@ -117,6 +117,8 @@ def _whole(window, i, records):
     last = next((n for n in range(i + 1, len(window)) if not window[n][:1].isspace()), None)
     if last is None or window[last].strip() not in (simsteps.CTRL_C, simsteps.CTRL_C + ":"):
         return None
+    if any(repl.logparse.PROMPT.strip() in x for x in window[i:last]):
+        return None  # a prompt joined to one of its lines: the exception is a later one
     if last == len(window) - 1:
         rx = next(x for x in reversed(records) if x["d"] == "rx")
         if rx.get("p"):

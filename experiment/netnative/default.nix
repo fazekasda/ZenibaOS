@@ -444,13 +444,12 @@ let
       pinLine = name:
         let pin = pinSources.${name};
         in "pin ${name} ${pin.rev} ${pin.drvPath} ${pin.outPath}";
-      # Exact repo-built drvPaths for the three allow-listed netnative-only
+      # Exact repo-built drvPaths for the two allow-listed netnative-only
       # input derivations. audit.py matches a derivation entry by store name
       # and also requires its path to equal the reference recorded here.
       refLines = [
         "ref netnative-n45-runtime ${netRuntime.drvPath}"
         "ref zenibaos-runtime-net ${netRuntimeLib.drvPath}"
-        "ref v1-candidate ${cand.drvPath}"
       ];
     in
     builtins.unsafeDiscardStringContext (
@@ -683,6 +682,8 @@ CMAKE
   ];
 
   image = renamed.overrideAttrs (old: {
+    # No seed: a CI job that only runs this image need not build V1 for it.
+    objectSeed = null;
     passthru = old.passthru // {
       inherit netRuntime netRuntimeLib renamed;
     };
@@ -738,6 +739,9 @@ CMAKE
       # What two cores share above the filesystem lock: relative paths on
       # littlefs, the current volume and the mount table (docs/file-access.md).
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/fs-shared-path.patch}
+      # A read-only volume refuses an erase, so a late close cannot reach the volume
+      # that a format put in its place (docs/file-access.md). ctfImage takes it out.
+      patch -s -p1 --fuzz=0 -d micropython < ${./patches/readonly-erase.patch}
 
       # K06: the receive pool holds what the receive table may keep, and
       # segments out of order have a limit. The CTF image puts its own figures
@@ -765,6 +769,8 @@ CMAKE
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k16-shell-stuck.patch}
       # A pending launch refuses only its own reference (launch-pending-runtime.patch).
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/launch-pending-shell.patch}
+      # A format stops the apps and closes their files first. ctfImage takes this one out.
+      patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
       # the ones that reach the V1 service. zeniba_wifi and zeniba_wifiscan are
@@ -1109,6 +1115,17 @@ CMAKE
         test ! -e tufty2350/modules/zeniba/${baseNameOf m}
         install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
       '') ctf.modules}
+      # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the
+      # change to the two formats, in the shell and in MicroPython, so that it
+      # stays the image that was tested for 40C3. After 40C3, delete this block and
+      # record the new digest. These build the CTF shell from lists of patches of
+      # their own, and then need format-stops-apps.patch as well:
+      # tests/ctf/image.nix, tests/citizen/inbox.nix and tools/sim/smoke.nix
+      # (ctfScreens). Then correct experiment/netnative/README.md,
+      # docs/file-access.md and docs/launcher.md.
+      patch -R -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
+      patch -R -s -p1 --fuzz=0 -d micropython < ${./patches/readonly-erase.patch}
+      ! grep -q ZenibaOS micropython/extmod/vfs_blockdev.c
       ${ctf.patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
     '';
     # The sources and the built-in names go beside the image, so that the
@@ -1212,7 +1229,7 @@ CMAKE
 
   # The bench image of panic recovery: the module _zeniba_panic_test and the
   # Rust function it calls exist in this runtime copy and library alone.
-  # serviceLink checks that the normal, full, CTF and stuck-shutdown images have neither.
+  # serviceLink and fullServiceLink check that the normal, full, CTF and stuck-shutdown images have neither.
   panicTestRuntime = pkgs.runCommand "netnative-test-panic-runtime" { } ''
     mkdir -p "$out"
     cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
@@ -1709,11 +1726,13 @@ CMAKE
         test -f ${./patches/k09-power-message.patch}
         test -f ${./patches/k16-shell-stuck.patch}
         test -f ${./patches/launch-pending-shell.patch}
+        test -f ${./patches/format-stops-apps.patch}
         test -f ${./patches/k16-vm-abort-gate.patch}
         test -f ${./patches/k16-flash-events.patch}
         test -f ${./patches/cyw43-event-hook.patch}
         test -f ${./patches/k03-port-stack.patch}
         test -f ${./patches/fs-shared-path.patch}
+        test -f ${./patches/readonly-erase.patch}
         test -f ${lwipContentMutantPatch}
         python3 -I ${./audit.py} --extract-pins \
           --elf ${image}/zenibaos-netnative.elf --inputs ${netnativeInputSet} > netnative-pins.txt \
@@ -3810,6 +3829,7 @@ PYDUP
         ./patches/n45-volumes-attach.patch
         ./patches/k16-shell-stuck.patch
         ./patches/launch-pending-shell.patch
+        ./patches/format-stops-apps.patch
         ./test/shell/k16_fake.py
         ../netconfig/c/vfs-fat-close-invalidates.patch
         ../launcher/main.py
@@ -4055,6 +4075,7 @@ PYDUP
         ./patches/k09-shell-tick.patch
         ./patches/k16-shell-stuck.patch
         ./patches/launch-pending-shell.patch
+        ./patches/format-stops-apps.patch
         ./test/shell/k16_fake.py
         ./patches/n45-volumes-attach.patch
         ../netconfig/c/vfs-fat-close-invalidates.patch
@@ -5357,6 +5378,26 @@ CMAKE
         mkdir "$out"
         cp test-log "$out/"
       '';
+  # noStuckShutdown ELF... and panicRecovery ELF... fail on the first bad image.
+  noStuckShutdown = pkgs.writeShellScript "no-stuck-shutdown" ''
+    for e in "$@"; do
+      if arm-none-eabi-nm "$e" | grep -qE " znc_test_stuck_shutdown\$"; then
+        echo "FAIL $e contains the test-only stuck shutdown"; exit 1
+      fi
+      if arm-none-eabi-strings -n 8 "$e" | grep -q 'TEST stuck shutdown'; then
+        echo "FAIL $e carries the test board name"; exit 1
+      fi
+    done
+  '';
+  panicRecovery = pkgs.writeShellScript "panic-recovery" ''
+    for e in "$@"; do
+      arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
+        || { echo "FAIL $e lacks panic recovery"; exit 1; }
+      if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
+        echo "FAIL $e contains the test-only panic injector"; exit 1
+      fi
+    done
+  '';
   # N43: test/wifi_native/test_wifi_native.py on the netwifi unix port, with
   # the real pages of experiment/setup. The source checks cover what a host
   # test cannot: no module of the binding writes a clock, and the binding
@@ -5461,15 +5502,8 @@ CMAKE
           || { say "FAIL zeniba_soft_reset_begin does not cover the network stop"; exit 1; }
         say "ok   zeniba_soft_reset_begin: znc_arm, zo_shutdown, znl_reset, zns_vm_end, znb_reset, znc_disarm"
         # The test-only stall.
-        for e in "$elf" ${fullImage}/zenibaos-netnative.elf ${ctfImage}/zenibaos-ctf.elf; do
-          if arm-none-eabi-nm "$e" | grep -qE " znc_test_stuck_shutdown\$"; then
-            say "FAIL $e contains the test-only stuck shutdown"; exit 1
-          fi
-          if arm-none-eabi-strings -n 8 "$e" | grep -q 'TEST stuck shutdown'; then
-            say "FAIL $e carries the test board name"; exit 1
-          fi
-        done
-        say "ok   the native, full and CTF images have no test-only stuck shutdown"
+        ${noStuckShutdown} "$elf"
+        say "ok   the native image has no test-only stuck shutdown"
         stuck=${stuckShutdownImage}/zenibaos-netnative-test-stuck-shutdown.elf
         arm-none-eabi-nm "$stuck" | grep -qE " [Tt] znc_test_stuck_shutdown\$" \
           || { say "FAIL the stuck-shutdown image lacks the stall"; exit 1; }
@@ -5478,14 +5512,8 @@ CMAKE
         say "ok   the stuck-shutdown image has the stall and its test board name"
         # K11: the images reboot on a Rust panic; only the test image can
         # raise one on demand.
-        for e in "$elf" ${fullImage}/zenibaos-netnative.elf "$stuck" ${ctfImage}/zenibaos-ctf.elf; do
-          arm-none-eabi-nm "$e" | grep -qE " [Tt] zeniba_panic_reboot\$" \
-            || { say "FAIL $e lacks panic recovery"; exit 1; }
-          if arm-none-eabi-nm "$e" | grep -qE " (zeniba_panic_test_inject|zeniba_panic_test_module)\$"; then
-            say "FAIL $e contains the test-only panic injector"; exit 1
-          fi
-        done
-        say "ok   the native, full, CTF and stuck-shutdown images recover from a panic and have no injector"
+        ${panicRecovery} "$elf" "$stuck"
+        say "ok   the native and stuck-shutdown images recover from a panic and have no injector"
         for s in zeniba_panic_test_inject zeniba_panic_test_module zeniba_panic_reboot; do
           arm-none-eabi-nm ${panicTestImage}/zenibaos-netnative-test-panic.elf | grep -qE " [TtRrDd] $s\$" \
             || { say "FAIL the panic test image lacks $s"; exit 1; }
@@ -5494,6 +5522,25 @@ CMAKE
         say "netnative service link: ok"
         mkdir "$out"
         cp test-log "$out/"
+      '';
+
+  # What serviceLink checks on the native image, on the full and the CTF image.
+  # A check of its own, so that no CI job has to build all the native images.
+  fullServiceLink =
+    pkgs.runCommand "check-netnative-full-service-link"
+      {
+        nativeBuildInputs = [ pkgs.gcc-arm-embedded ];
+      }
+      ''
+        for check in ${noStuckShutdown} ${panicRecovery}; do
+          $check ${fullImage}/zenibaos-netnative.elf ${ctfImage}/zenibaos-ctf.elf
+        done
+        mkdir "$out"
+        {
+          echo "ok   the full and CTF images have no test-only stuck shutdown"
+          echo "ok   the full and CTF images recover from a panic and have no injector"
+          echo "netnative full service link: ok"
+        } | tee "$out/test-log"
       '';
 
   # N45: the candidate's host fixtures run against the shell and the volume
@@ -5521,6 +5568,7 @@ CMAKE
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < ${./patches/k09-power-message.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/k16-shell-stuck.patch}
             patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/launch-pending-shell.patch}
+            patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < ${./patches/format-stops-apps.patch}
             ! grep -q 'import _zeniba_net\|zeniba_net_device\|read_trust' "$src/zeniba_shell.py"
             # The fixtures re-import the shell's modules at each boot from the
             # frozen set, so the adapter is one of them.
@@ -5583,6 +5631,24 @@ CMAKE
               || { cat k16-log; exit 1; }
             cat k16-log | tee -a test-log
             grep -qx 'k16_stuck: ok' k16-log
+            # run.py takes the fixture's name from its file name.
+            cp ${./test/shell/format_apps.py} format_apps.py
+            cp ${./test/shell/format_apps_mutants.py} format_apps_mutants.py
+            python3 -I experiment/launcher/test/run.py --upy ${v1Ports.shellReadonlyErase}/bin/micropython \
+              --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+              --fixture ./format_apps.py --mutants ./format_apps_mutants.py \
+              --log logs/format_apps --jobs "$NIX_BUILD_CORES" > format-log 2>&1 \
+              || { cat format-log; exit 1; }
+            cat format-log | tee -a test-log
+            grep -qx 'format_apps host tests: ok' format-log
+            # The seventh mutant: MicroPython without readonly-erase.patch.
+            if MICROPYPATH=".frozen:$PWD/experiment/launcher/test" ${v1Ports.shell}/bin/micropython -X heapsize=96M \
+              ./format_apps.py "$src" "$fakes" experiment/volumes/test > erase-log 2>&1; then
+              echo "FAIL format_apps passes without readonly-erase.patch" | tee -a test-log; exit 1
+            fi
+            grep -q '^FAIL .*settings volume: a file that outlived the format changes nothing' erase-log \
+              || { cat erase-log; exit 1; }
+            echo "ok   mutant without readonly-erase.patch: fails" | tee -a test-log
             # CI stores this output''
         ]
         old.buildPhase;
@@ -5935,6 +6001,7 @@ in
     radioAdmissionTests
     renamed
     serviceLink
+    fullServiceLink
     workflowTests
     check
     abiCheck

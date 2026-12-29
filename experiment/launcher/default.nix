@@ -62,7 +62,9 @@ let
     pname = "tufty2350-zeniba-u01-launcher";
     MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-u01";
     MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-u01";
-    objectSeed = s05.objects;
+    # No seed: this image and those built on it must not need the older ones,
+    # which take much longer than compiling everything (task E22).
+    objectSeed = null;
 
     passthru = old.passthru // {
       s05 = s05;
@@ -114,9 +116,11 @@ let
       install -Dm444 layout.txt $out/share/zenibaos/layout.txt
       install -Dm444 ${closePatch} $out/share/zenibaos/vfs-fat-close-invalidates.patch
       install -Dm444 ${old.passthru.runtimeLib}/lib/libzenibaos.a $out/share/zenibaos/libzenibaos-${old.passthru.rustTarget}.a
-      # The S05 image's notices. U01 adds no third-party code.
+      # The notices of the S05 image, which U01 adds none to, from their sources.
+      # Taking them from the image would make Nix build all the older images first.
       mkdir -p $out/share/licenses
-      cp -R --no-preserve=mode ${s05}/share/licenses/. $out/share/licenses/
+      cp -R --no-preserve=mode ${reference.licenses}/. $out/share/licenses/
+      install -Dm444 ${../../LICENSE} $out/share/licenses/zenibaos/LICENSE
       runHook postInstall
     '';
 

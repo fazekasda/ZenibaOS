@@ -9,8 +9,9 @@
 # the runner.
 #
 # checks: the flake's `checks` for one system. Each one lands in exactly one
-#         group: the image audits are named tufty2350*, the rest are host tests.
-# images: the flake's tufty2350* packages, for the digest list.
+#         group, by the rules in ci/groups.nix. The result has a package
+#         ci-<group> for each group, and a CI job of its own builds each.
+# images: the flake's tufty2350* packages, for the digest lists.
 {
   pkgs,
   checks,
@@ -57,35 +58,61 @@ let
     '';
 
   digests = lib.mapAttrs digest images;
-  sums = pkgs.runCommand "ci-image-digests" { } ''
-    cat ${toString (lib.attrValues digests)} > "$out"
-  '';
 
+  # `images` are the images whose digests the group records. ci/results.sh hashes
+  # those that the runner has. Naming them here builds none.
   # `stored` lists every output CI may store for the group, for ci/results.sh.
   # All of them are links in the group, so restoring the group restores each
   # one, and a later change to one image needs only that image's digest again.
   group =
-    name: links:
+    name: images: links:
     let
       farm = pkgs.linkFarm "ci-${name}" links;
     in
     farm.overrideAttrs {
-      passthru.stored = links // {
-        group = farm;
+      passthru = {
+        inherit images;
+        stored = links // {
+          group = farm;
+        };
       };
     };
 
-  isImageAudit = name: _: lib.hasPrefix "tufty2350" name;
-in
-{
-  ci-images = group "images" (
-    lib.mapAttrs report (lib.filterAttrs isImageAudit checks)
-    // lib.mapAttrs' (name: lib.nameValuePair "digests/${name}") digests
+  # The checks of each group as reports. ci/groups.nix decides.
+  assignment = import ./groups.nix;
+  reports = lib.mapAttrs (_: names: lib.mapAttrs report (lib.getAttrs names checks)) (
+    assignment.assign (lib.attrNames checks)
+  );
+  problems = assignment.problems {
+    checks = lib.attrNames checks;
+    groups = lib.mapAttrs (_: lib.attrNames) reports;
+  };
+
+  recorded = assignment.recorded (lib.attrNames images);
+
+  # What a group stores besides the reports of its checks.
+  extra = lib.mapAttrs (
+    _: names:
+    let
+      own = lib.getAttrs names digests;
+    in
+    lib.mapAttrs' (name: lib.nameValuePair "digests/${name}") own
     // {
-      SHA256SUMS = sums;
+      SHA256SUMS = pkgs.runCommand "ci-image-digests" { } ''
+        cat ${toString (lib.attrValues own)} > "$out"
+      '';
     }
-  );
-  ci-host-tests = group "host-tests" (
-    lib.mapAttrs report (lib.filterAttrs (name: check: !isImageAudit name check) checks)
-  );
-}
+  ) recorded;
+in
+lib.listToAttrs (
+  map (name: {
+    name = "ci-${name}";
+    value =
+      if problems != [ ] then
+        throw "ci/groups.nix: ${lib.concatStringsSep "; " problems}"
+      else
+        group name (lib.getAttrs (recorded.${name} or [ ]) images) (
+          reports.${name} // extra.${name} or { }
+        );
+  }) assignment.names
+)

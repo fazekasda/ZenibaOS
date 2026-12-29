@@ -71,7 +71,7 @@ The page writes nothing itself. Saves are SET03's: `join_network(save=True)`, `e
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.setup-host-tests` runs [`wifi.py`](../experiment/setup/test/wifi.py) and [`wifi_mutants.py`](../experiment/setup/test/wifi_mutants.py) first, then the U03, display and keyboard fixtures. The Wi-Fi fixture runs the real shell, `zeniba_wifi`, `zeniba_net`, `zeniba_wifiscan`, the keyboard and the page on the U01 unix port. A radio stand-in brings links up after a delay, refuses wrong keys and can leave a network silent or without DHCP. A scan stand-in hears scrambled rows with a non-UTF-8 name, a control character and an open look-alike, and can be busy draining. Every frame is checked against the console rules: full clear, inside the panel, no overlap, contrast at least 4.5 and printable text.
+`nix build .#checks.x86_64-linux.setup-host-tests` runs [`wifi.py`](../experiment/setup/test/wifi.py) and [`wifi_mutants.py`](../experiment/setup/test/wifi_mutants.py) first, then the U03 and keyboard fixtures. The Wi-Fi fixture runs the real shell, `zeniba_wifi`, `zeniba_net`, `zeniba_wifiscan`, the keyboard and the page on the U01 unix port. A radio stand-in brings links up after a delay, refuses wrong keys and can leave a network silent or without DHCP. A scan stand-in hears scrambled rows with a non-UTF-8 name, a control character and an open look-alike, and can be busy draining. Every frame is checked against the console rules: full clear, inside the panel, no overlap, contrast at least 4.5 and printable text.
 
 | Case | What it covers |
 | --- | --- |

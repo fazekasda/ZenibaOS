@@ -59,6 +59,55 @@ For each: both values, the cause, and one of: a limit that the emulator's README
 | --- | --- | --- | --- | --- |
 | | | | | |
 
+## Extra parts for the badge only
+
+These are no steps of the comparison and count in none of its results. [The document](../emulator-badge-comparison.md#extra-parts-for-the-badge-only) says what to expect. Fill in only what a person saw on the badge. An emulator run fills no cell. Write no names of networks.
+
+| Part | Fix in the image | Result: as expected, not as expected or not run |
+| --- | --- | --- |
+| X1 | #347 | |
+| X2 | #364, the file lock: commit | |
+| X3 | The fix that stops the apps before the format: PR and commit | |
+
+| Before the parts | |
+| --- | --- |
+| Name of this session's log, which is not published | |
+| `simextra.py apps`: the backup is good and the drive is this badge's | |
+| Maintainer's separate yes to delete everything on the drive | |
+
+| X1, scan | First try | Tries | Busy | Other | Slowest call | Last line |
+| --- | --- | --- | --- | --- | --- | --- |
+| App at boot | | | | | | |
+| App after Sleep | | | | | | |
+| Worker at boot | | | | | | |
+| Worker after Sleep | | | | | | |
+
+| X1, Wi-Fi page | Seen |
+| --- | --- |
+| First list came, number of networks | |
+| Second list after B, number of networks | |
+
+Write "early refusal not shown" where the first try was accepted.
+
+| X2, HOME pressed | First time: loaded, reads, verdict of the log | Second time: the same |
+| --- | --- | --- |
+| Not at all | | Not planned |
+| At once | | |
+| At 1 | | |
+| At 3 | | |
+| At 5 | | |
+| Again and again, how often | | |
+| Runs repeated, and why | | |
+
+| X3 | Seen |
+| --- | --- |
+| Maintainer's separate yes to erase the settings | |
+| The worker ran before the format | |
+| Format finished, 1: what the screen said after the third B | |
+| The worker's slot in Processes after it | |
+| Format finished, 2: Load test started by itself after RESET | |
+| Worker stopped first: the line of `simextra.py log`, with its time | |
+
 ## Limits of this comparison
 
 One badge, one image, one run of each step. An agreed step says that the console and the saved data were the same in this run. It passes no step of the [hardware validation plan](../v1-hardware-validation.md) by itself.

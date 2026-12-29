@@ -234,7 +234,7 @@ Decided on 25 December 2026. The emulator covers enough to be useful. This phase
 1. **No false alarms.** 300 repeats of every emulator check that can block a merge pass on one commit, without a chance failure. By the rule of three, that puts the rate below 1 in 100 runs with 95% confidence.
 2. **The release image is covered.** `tufty2350-netnative`, the image of the [station RC](network-implementation-plan.md), has the full set of checks.
 3. **Compared with a badge.** The same steps ran once on a badge and in the emulator, on the same image, and every difference is listed.
-4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for `host-tests`.
+4. **Fast.** A pull request waits at most 20 minutes for the firmware and emulator checks on a slow GitHub runner, and about 30 minutes for each of the host test jobs.
 
 Networking is not part of it and stays a badge test.
 
@@ -250,7 +250,7 @@ Networking is not part of it and stays a badge test.
 #### Rules
 
 - **Images.** The native image gets the full set. On pull requests, the run that loads an app on each core uses one PSRAM delay. The V1 candidate keeps only the smoke check, without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out while its own plan is compile-only.
-- **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass.
+- **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass. Pushes to `main` run USB/IP too.
 - **Merging.** GitHub blocks a merge while a check is red or missing. The maintainer can bypass this. An agent never does.
 - **A red run that looks like chance.** Save the log in an issue first. Then one rerun may unblock the merge. After its second false alarm a check stops blocking until it is fixed. Nothing repeats a failed check by itself.
 - **Emulator version.** The pin does not move before the RC.
@@ -258,7 +258,7 @@ Networking is not part of it and stays a badge test.
 
 #### Before the station RC
 
-The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)) is not the one to release. The maintainer decided on 23 December 2026 to [freeze the RC again](kernel-stability-plan.md#decisions) with K03 to K07. That new freeze comes after E18, from `main`, and the network plan then records its commit and both digests. "The RC image" below means that one.
+The RC is frozen since 28 December 2026: commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`, native image `0162b3ff…` ([network plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)). The maintainer decided on 23 December 2026 to [freeze the RC again](kernel-stability-plan.md#decisions) with K03 to K07, because the image frozen at `a7f2639` was not the one to release. On 26 December they decided that the commit on which E20's 300 repeats pass becomes the RC. "The RC image" below means the new one. No badge has run it.
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
@@ -271,13 +271,49 @@ The image frozen at `a7f2639` ([network plan](network-implementation-plan.md#rc1
 
 **E19b result, 26 December 2026.** The USB serial, USB/IP and window checks run on `tufty2350-netnative`, and the V1 candidate no longer has them. Each check has [planted faults](../tools/sim/README.md#planted-faults) that anyone can run again. The USB serial and window checks found a firmware fault: a [soft reset before the network has started](../tools/sim/README.md#soft-reset-before-the-network-has-started) stops core 0. So does an app that starts a Wi-Fi scan before then, on the native and on the CTF image. V1 does not have the soft reset fault. The native images have a [fix](network-native-reference.md#a-scan-while-the-service-does-not-run) since the same day. The CTF image does not. On the fixed image all three checks pass. The USB/IP check also passed without the fix. It does not reach the fault as long as the badge shows the launcher after the cut copy. In recovery the next soft reset would have stopped core 0. The broken `wifi.json` lines and the 33 expected screens of the disk and host tests are the same as V1's. On an i7-12700H, one run each on the fixed image `40950324…`: USB serial 66 s, window 36 s, and the USB/IP test script 281 s. It took 277 s on V1. E19b itself changes no image digest.
 
-E21 needs the maintainer at the bench and a separate request to flash.
+**E20 result, 28 December 2026.** 300 repeats of each of the eight checks passed on commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`, which is now the RC. No firmware fault was found. The [job](../tools/sim/README.md#repeat-the-checks) ran as 20 jobs with 15 sets each.
+
+| Run | Commit | Result |
+| --- | --- | --- |
+| [52029707084](https://github.com/fazekasda/ZenibaOS/actions/runs/52029707084), 27 December | `b9b3b7c8` | Did not count: 3 failures in 2,400 repeats. The window check passed 298 of 300, USB/IP 299, the other six 300. |
+| [52106850652](https://github.com/fazekasda/ZenibaOS/actions/runs/52106850652), 27 to 28 December | `2976126d` | **Counts:** 300 passes of each check, no failure, none unfinished and none missing |
+
+Both causes were faults of the test tools. After the fixes the count started again:
+
+- **Window check, twice** ([#375](https://github.com/fazekasda/ZenibaOS/issues/375)). Xvfb resets itself when its last client leaves. A window that connected at that moment was refused. [#376](https://github.com/fazekasda/ZenibaOS/pull/376) turns the reset off.
+- **USB/IP check, once** ([#377](https://github.com/fazekasda/ZenibaOS/issues/377)). Linux can send the cancel of a request before the request itself. Our server took it for a late one. The log of the failed run fits this, but it did not record the order. In a test in a virtual machine the old server lost the connection in all 21 cases of an early cancel. [#378](https://github.com/fazekasda/ZenibaOS/pull/378) keeps an early cancel until its request comes.
+
+Times of the run that counts, with up to 4 checks at once on a GitHub runner with 4 CPUs:
+
+| Check, `tufty2350-sim-…` | Passes | Median | Slowest |
+| --- | --- | --- | --- |
+| `powercut-netnative` | 300 | 118 s | 167 s |
+| `smoke-ctf` | 300 | 276 s | 404 s |
+| `smoke-netnative` | 300 | 298 s | 435 s |
+| `smoke-v1-candidate` | 300 | 102 s | 146 s |
+| `usb-netnative` | 300 | 108 s | 153 s |
+| `usbip-netnative` | 300 | 408 s | 561 s |
+| `window-netnative` | 300 | 59 s | 88 s |
+| `workflow-netnative` | 300 | 217 s | 314 s |
+
+By the rule of three, 300 passes put the rate of chance failures of each check below 1 in 100 with 95% confidence. That holds if the repeats are independent and all have the same rate. Fifteen sets shared each of the 20 runners, so this is an assumption and was not measured. The slowest USB/IP pass, 9 min 21 s, is within the 10 minutes that [E13a](#e13a-disk-steps) allows. The power cut check is within the 5 minutes of [E14](#e14-power-cuts). The smoke check of the native image is not always within the 5 minutes that E05 set for the first smoke check. It has more runs now.
+
+What it does not show:
+
+- **Nothing about a badge.** It is a statement about the emulator checks on this commit, and passes no hardware step.
+- **Not that a pull request waits at most 20 minutes.** Preparing the images took 743 to 1,450 s in each job, over 20 minutes in 5 of 20, before the first check. E22 measures that limit.
+- **Not the load of the `images` job.** No image build, audit or report ran beside the checks.
+- **Not a later commit or other checks.** E28 repeats the measurement on the final set.
+
+**E21 now has its RC image.** It is open and planned for early January 2027, together with H01. It needs the maintainer at the bench and a separate request to flash.
 
 **E18 result, 25 December 2026.** Recovery now prints `picotool save -r 0x10300000 0x10F00000 public.bin`. `picotool` takes the file type from the name, and `picotool info public.img` stops with "does not have a recognized file type". `volumes-boot-tests` now checks the name and the range of the printed command, and fails on the old text. The digest of every image with this text changed: S03 to S06, U01 to U04, the V1 candidate, the native images and the CTF image. In each UF2 four bytes differ, three of them in the file name, and the size is the same. The documents and tools that pin the current images are updated: V1 `1c0fd4b2…`, native `6dfdeed9…`, full `9bb6ce48…` and CTF `42460fca…`. No badge has run these images, and `picotool save` was not run against a badge.
 
-**E21 preparation, 25 December 2026.** The steps, the bench instructions and what cannot be compared are in [Compare the badge with the emulator](emulator-badge-comparison.md). One program records both sides and compares them. Two recordings of the native image `6dfdeed9…` in the emulator agree in 22 of 23 steps. The other, a soft reset after a recovery boot, fails in the same way in both: a core halts at address 0. The comparer also finds two planted differences, and a restart that was planted on both sides. The soft reset, SOFT, is an extra step and no step of the hardware plan. No badge was used, so E21 is open and no result cell is filled.
+**E21 preparation, 25 December 2026.** The steps, the bench instructions and what cannot be compared are in [Compare the badge with the emulator](emulator-badge-comparison.md). One program records both sides and compares them. Two recordings of the native image `6dfdeed9…` in the emulator agree in 22 of 23 steps. The other, a soft reset after a recovery boot, fails in the same way in both: a core halts at address 0. The comparer also finds two planted differences, and a restart that was planted on both sides. The soft reset, SOFT, is an extra step and no step of the hardware plan. No badge was used, so E21 is open and no result cell is filled. On 26 December 2026 the maintainer put the session in early January 2027 and added three [parts for the badge only](emulator-badge-comparison.md#extra-parts-for-the-badge-only): a real Wi-Fi scan, HOME while a worker loads, and the settings format with a running worker. They count in none of the comparison's results.
 
 #### After the station RC
+
+The maintainer decided on 26 December 2026 that E22, E24 and E26 may start now, before the RC is released, and E23 as soon as E22 is done. E25, E27 and E28 wait for the release of the RC. This replaces the older rule that all of these come after the RC. What they merge into `main` is not part of the RC.
 
 | Task | Size | Work | Done when |
 | --- | --- | --- | --- |
@@ -289,9 +325,128 @@ E21 needs the maintainer at the bench and a separate request to flash.
 | E27 | M | Try a newer rp2350sim. On 25 December 2026 its `main` was 15 commits ahead of our pin, about ten of them for speed. Work to a fixed time limit. | It is kept only if all checks pass and the screens and saved data stay the same. The report says what the patches cost to move. The maintainer then decides about contact with the author. |
 | E28 | S | Repeat E20's measurement on the final set, because E22 and E27 change what was measured. | 300 repeats pass, and the four points above are true. The environment is then stable. |
 
+**E22 result, 28 December 2026.** The limit of 20 minutes held in 10 runs in a row that reused no results of our own checks. They took from 12 min 13 s to 15 min 44 s. The runs are in the table below. No image digest changed, except that of the reference image with a filesystem, whose bytes depend on the machine.
+
+- **No chain of older images.** S02, U01, the V1 candidate and the native image compile everything instead of starting from the objects of an older image. S02 and U01 take the licence texts from their sources and not from the image before them. The jobs `sim-native` and `sim-usbip` build only the native image. `sim-ctf` builds the CTF image too, and `native` also builds V1 and the test images.
+- **Eight jobs.** [They](../CONTRIBUTING.md#continuous-integration) replace `images`. The emulator checks are in `sim-native`, `sim-usbip`, `sim-ctf` and, for the V1 candidate, `v1`. The audits of the current images are in `v1`, `native` and `full-ctf`. The older images are in `early-images` and `storage-images`, cut at S02, so that only S02 and U01 are built in a second job.
+- **Room for slow runners.** GitHub's runners differ a lot. In [run 52106850652](https://github.com/fazekasda/ZenibaOS/actions/runs/52106850652) of E20, 20 jobs did the same work in 7,070 to 12,076 s, with a median of 9,055 s. Five of them took about 12,050 s, which is 1.33 times the median and 1.7 times the fastest. In 10 runs every job will probably meet such a runner. To stay under 20 minutes there, a job may take about 15 minutes on a middle runner and 11 on a fast one. That is why the older images are in two jobs. It is also why the port lock's link check is in `native`: it reads two images that start from V1's objects, and `native` builds V1 anyway.
+- **What counts under the 20 minutes.** The time from the start of the run to the end of the last of the eight jobs. The two jobs with the older images hold nothing that anybody ships, but a merge that requires `all-checks` waits for them too. The time that a job waits for a runner is reported apart. The host test jobs have their own limit in E24.
+- **One job for the verdict.** `all-checks` needs all others and passes when a change to `rust/` alone skipped them. E25 can require this one name. It also compares the digests of images that more than one job built. Each job hashes the images on its runner, because a digest in its report can be a stored one.
+- **For E23.** USB/IP and the CTF check have jobs of their own. The `scope` job hands the list of groups to the others, so a rule about paths belongs there. The nightly job can start the same groups.
+- **For E25.** `all-checks` does not cover `rust.yml`. A change to only `rust/` passes it even if the Rust check is red. A full run by hand is also called `all-checks`, but it checks the head of the branch and not its merge with `main`. E25 must decide both.
+
+**The 10 runs.** All runs tested commit `2298755d` with `fresh=true` and the eight firmware groups, two runs at a time. None was repeated. The time goes from the start of the run to the end of the last of the eight jobs, and includes the queue. The queue is the wait for the first job, plus the longest wait of a firmware job after `scope`.
+
+| Run | Link | Result | Time | Queue | Slowest job | Runner minutes |
+| --- | --- | --- | --- | --- | --- | --- |
+| first, 1 | [52237182022](https://github.com/fazekasda/ZenibaOS/actions/runs/52237182022) | `sim-usbip` failed | 12:08 | 25 s | `early-images` 11:49 | 78 |
+| first, 2 | [52237190048](https://github.com/fazekasda/ZenibaOS/actions/runs/52237190048) | passed | 15:15 | 30 s | `early-images` 14:54 | 81 |
+| 1 | [52239673911](https://github.com/fazekasda/ZenibaOS/actions/runs/52239673911) | passed | 12:19 | 24 s | `storage-images` 11:57 | 80 |
+| 2 | [52239681463](https://github.com/fazekasda/ZenibaOS/actions/runs/52239681463) | passed | 13:15 | 15 s | `full-ctf` 12:53 | 78 |
+| 3 | [52241464323](https://github.com/fazekasda/ZenibaOS/actions/runs/52241464323) | passed | 15:22 | 18 s | `early-images` 15:01 | 81 |
+| 4 | [52241614874](https://github.com/fazekasda/ZenibaOS/actions/runs/52241614874) | passed | 13:29 | 24 s | `full-ctf` 12:54 | 75 |
+| 5 | [52243656705](https://github.com/fazekasda/ZenibaOS/actions/runs/52243656705) | passed | 12:13 | 13 s | `native` 11:54 | 78 |
+| 6 | [52243664133](https://github.com/fazekasda/ZenibaOS/actions/runs/52243664133) | passed | 15:44 | 22 s | `early-images` 15:22 | 84 |
+| 7 | [52245454691](https://github.com/fazekasda/ZenibaOS/actions/runs/52245454691) | passed | 15:22 | 17 s | `early-images` 14:50 | 82 |
+| 8 | [52246060647](https://github.com/fazekasda/ZenibaOS/actions/runs/52246060647) | passed | 13:06 | 30 s | `full-ctf` 12:46 | 76 |
+| 9 | [52247727171](https://github.com/fazekasda/ZenibaOS/actions/runs/52247727171) | passed | 14:44 | 25 s | `native` 14:24 | 81 |
+| 10 | [52248032451](https://github.com/fazekasda/ZenibaOS/actions/runs/52248032451) | passed | 12:21 | 22 s | `native` 12:02 | 73 |
+
+The first series stopped after its two runs, because the USB/IP check failed in one of them. Its runs do not count. Linux in the virtual machine logged that the badge was attached, and then never enumerated it. The cause was most likely the [hang after a quick detach and attach](../tools/sim/README.md#usb-over-ip): our server did not answer a cancel from the connection before. The log has no stacks, so this is not proven. The steps of the check and the bytes of its image did not change in this task, and [#391](https://github.com/fazekasda/ZenibaOS/pull/391) fixed the server for [#387](https://github.com/fazekasda/ZenibaOS/issues/387). The failure did not come again in the 10 runs.
+
+| Job in the 10 runs | Fastest | Median | Slowest |
+| --- | --- | --- | --- |
+| `early-images` | 8:02 | 10:44 | 15:22 |
+| `native` | 7:47 | 11:29 | 14:24 |
+| `full-ctf` | 7:07 | 9:59 | 12:54 |
+| `storage-images` | 6:13 | 9:49 | 12:04 |
+| `sim-usbip` | 7:25 | 8:14 | 11:37 |
+| `v1` | 6:20 | 8:47 | 11:28 |
+| `sim-native` | 6:15 | 8:29 | 11:08 |
+| `sim-ctf` | 6:30 | 8:59 | 10:56 |
+
+- **Without the host jobs.** They build no firmware, E22 did not change them, and E24 has their limit and times. A full run starts 14 build jobs at once, so its queue can be longer than here.
+- **Digests.** In each of the 10 runs, every image was equal to `main` before this task, except `tufty2350-reference-with-filesystem.uf2`. Its bytes [depend on the machine](reference-build.md#how-the-build-works), and two versions of it came up. Each job also found its images equal to its report.
+- **What 10 runs do not show.** That a run never takes longer. A runner about 1.27 times slower than the slowest here would pass 20 minutes. `early-images` is then the first job to split.
+
+**E23 result, 28 December 2026.** The [nightly job](../CONTRIBUTING.md#at-night) and the [path rule for USB/IP](../CONTRIBUTING.md#which-groups-a-run-has) are ready. The trial runs below used a temporary branch, because a schedule works only from `main`. The first planned run has not happened yet.
+
+- **At night.** `sim-usbip` runs every night without stored results. The full power cut sweep runs unless its latest run with the same image, script and emulator passed. The memory is a small text in the Actions cache. Only a report of the whole sweep counts as a pass, and a failure, a time limit or a lost runner after a pass makes it run again. The CTF check joins them when the switch in `ci/scope.py` is set, which is planned for 31 December.
+- **The sweep on a runner.** It took 11 min 52 s and 19 min 49 s in two runs, and the whole job 15 min 33 s and 24 min 16 s. Runners differ that much. The laptop with 14 cores needs about 12 minutes. The first run gave the same counts as [before](../tools/sim/README.md#power-cuts).
+- **The path rule.** A pull request leaves out `sim-usbip` only if no changed file can reach the check. The contents of all source files in the check's derivation were compared with the files of the repository. That gave 391 files. All files of the image among them run the check. The first version left out networking and settings pages. Two reviews showed that this was too wide: the check also reads the reason for a broken `wifi.json`, stops the network service and opens pages. What is left are an app that the check does not install and ten files of host tests. A test changes all files that are listed as not read and shows that the check's derivation stays the same.
+- **Pushes to `main`** run USB/IP, except for a change to only `rust/`. This finds a mistake in the lists right after the merge.
+- **Storage.** The sweep stores two entries for each of its runs, together about 3 KB. The other nightly jobs store nothing there.
+
+| Trial run | What was planted | What happened |
+| --- | --- | --- |
+| [1](https://github.com/fazekasda/ZenibaOS/actions/runs/52253698878) | A fault in USB/IP, a time limit of 4 minutes for the sweep | It opened [#389](https://github.com/fazekasda/ZenibaOS/issues/389) and [#390](https://github.com/fazekasda/ZenibaOS/issues/390), both without the log. `gh` refuses a log with colours. That is fixed. |
+| [2](https://github.com/fazekasda/ZenibaOS/actions/runs/52255202231) | The same fault in USB/IP, `ignore-state` in the sweep | A comment with the log in #389. The sweep passed, so #390 got none: this fault does not show in the scenario `select` alone. |
+| [3](https://github.com/fazekasda/ZenibaOS/actions/runs/52272987752) | Nothing. The CTF check at night | All passed: USB/IP, the CTF check and the full sweep. No issue and no comment. |
+| [4](https://github.com/fazekasda/ZenibaOS/actions/runs/52275695244) | A failure before the USB/IP check, `drop-op` in the sweep, the CTF job cancelled | #389 was closed, so [#393](https://github.com/fazekasda/ZenibaOS/issues/393) was opened. #390 got a comment with the log. [#394](https://github.com/fazekasda/ZenibaOS/issues/394) reports the cancelled job. The job also found the pass of run 3. |
+| [5](https://github.com/fazekasda/ZenibaOS/actions/runs/52276907804), `check.yml` | A change to one text, handled like a pull request, with the CTF switch set | `sim-usbip` and `sim-ctf` were left out, and `all-checks` passed. |
+| [6](https://github.com/fazekasda/ZenibaOS/actions/runs/52278982236) | Nothing, only the sweep | The full sweep passed, and its pass was noted. |
+| [7](https://github.com/fazekasda/ZenibaOS/actions/runs/52282921435) | A forced sweep with a limit of 2 minutes | It noted that it did not pass, and opened [#396](https://github.com/fazekasda/ZenibaOS/issues/396) with the log. |
+| [8](https://github.com/fazekasda/ZenibaOS/actions/runs/52283995964) | Only the scenario `select`, which ends with `result: ok` | It found the entry of run 7 and not the older pass, so it did not skip. The partial sweep was refused as a pass and added to #396. |
+
+Runs 6 to 8 came after the review and had no USB/IP check.
+
+What it does not show:
+
+- **A planned start.** GitHub can start it late or not at all, and then nobody is told.
+- **The rule on a real pull request** that leaves out USB/IP. Run 5 was a push that took the same path.
+- **A sweep that is skipped with the final form of the memory.** Run 4 skipped with the first form. The test for a pass accepts the real report of run 3.
+
+**E24 result, 28 December 2026.** After a change to the shell, the slowest host job took 20.8, 21.3 and 20.9 minutes in three runs. The limit was about 30. `images` took 39.4, 39.2 and 48.2 minutes in the same runs, so a pull request waited for that job until E22.
+
+- **The chain.** One host check needed firmware: `netnative-abi` compares the finished ELF files of the native image and the V1 candidate. That made `host-tests` build ten images for a check of about one second. It got the name `tufty2350-netnative-abi` and moved to `images`, which built both anyway. Since E22 it runs in `native`.
+- **The split.** `host-tests` is now six jobs. The [contributor guide](../CONTRIBUTING.md#continuous-integration) has the rule and the time of each job. A test fails if a check is in no job or in two, or if a host job would build firmware.
+- **The Display page.** Its fixture took about half of `setup-host-tests`, so it is a check of its own. All mutants still run.
+- **Cost.** The six jobs used 78, 91 and 87 runner minutes after a change to the shell. The old job took 78 in the one passing run of that kind that was looked at. With nothing to rebuild, they use about 3 minutes where the old job used 1. Each stores less than 0.3 MB in the Actions cache.
+
+**How it was measured.** Each run changed a comment in `zeniba_shell.py` in its own way, so none could reuse a rebuilt check of another. A run before them, on the unchanged commit, filled the cache with the checks that such a change leaves alone. No run was repeated.
+
+**What stays open.** With nothing reused, `host-network` took 33.9 minutes. That happens after a change that all network checks depend on. In that first run `hwbench` failed: `test_reordered_echo_fails_order_check` found no `healthy_bytes_ordered` in its report. The same code passed in the next two runs, so this is a chance failure, and it is not fixed. [Issue #386](https://github.com/fazekasda/ZenibaOS/issues/386) names a likely cause in the test's stand-in for the badge, which is not proven for that run. The test in `sim-tests` that failed once during this task is fixed.
+
+**E26 result, 28 December 2026. The week is still open.** The Actions cache was full of Rust builds. It held 10.73 GB in 155 entries, over GitHub's usual limit of 10 GB:
+
+| Entries | Number | Size |
+| --- | --- | --- |
+| Rust, of 16 merged pull requests | 17 | 6.47 GB |
+| Rust, on `main` | 11 | 4.22 GB |
+| Results of `check.yml` | 127 | 0.04 GB |
+
+`rust.yml` saved the crates and `rust/target`, about 400 MB, for each new `rust/Cargo.lock` or `rust/flake.lock`: once for the pull request and once more on `main`. Only a run of the same pull request could read its entry, so after the merge nothing did. No run with a newer lock file could read the one on `main`.
+
+**The change:** `rust.yml` uses no cache any more. All 209 finished runs from 24 to 26 December show what that costs:
+
+| Runs | Number | Check step, median | Whole job, median | Whole job, slowest |
+| --- | --- | --- | --- | --- |
+| With a cache hit | 162 | 39 s | 55 s | 72 s |
+| Without, saving included | 47 | 85 s | 102 s | 137 s |
+
+The medians are about 45 s apart, so expect a Rust run to take about that much longer. The first run after a new lock file saves the upload. The first run without a cache, on the pull request of this change, took 133 s. Each run now downloads its crates, so it needs crates.io and GitHub. Saving on `main` only was the other choice. But `main` saved 17 entries of about 400 MB from the evening of 24 December to the afternoon of 26 December, so that would pass 8 GB in a week too.
+
+Without a cache there is no old target directory, so none can make a wrong result pass. There is also less to keep out of a public cache. The workflow removed our own image and crates by name before saving, but not the Git checkouts of the dependencies. Embassy's holds the firmware of the CYW43 radio chips, with its license, and hadris's holds disk images for tests. Both are public files of other projects. This follows from the saved folders and from checkouts of the same versions. Nobody opened an old entry. The compiled form of our changed copy of littlefs was probably in them too, because its name is not among those that were removed.
+
+The 17 entries of merged pull requests were deleted, which left 4.26 GB. After the merge the 11 on `main` go too, which leaves about 0.05 GB.
+
+**Estimate for the week:** below 1 GB. GitHub removes an entry that was not read for 7 days. The logs of `check.yml` since 22 December show the most saves on 23 December: 224 entries from 132 runs. The largest entry in the cache is 0.58 MB, so a week of such days adds at most about 0.9 GB. New jobs count too. At 132 runs a day, 8 GB leaves room for about 8 MB per run in all jobs together. So each job that E22, E23 or E24 adds should save less than 1 MB. The `images` job, with the emulator reports, saved 0.14 MB before E22 replaced it.
+
+**How to measure:** once a day for 7 days after the entries on `main` are gone. Every total must be below 8,000 MB, and there must be no `rust-Linux` line. If the query fails, the command prints no total, and that day does not count. A daily sample does not show a peak between two samples:
+
+```sh
+list=$(gh api --paginate 'repos/fazekasda/ZenibaOS/actions/caches?per_page=100' \
+  --jq '.actions_caches[] | [(.key | split("-")[0:2] | join("-")), .size_in_bytes] | @tsv') &&
+  awk '{ n[$1]++; s[$1] += $2; N++; T += $2 }
+    END { for (k in n) printf "%-15s %4d %8.1f MB\n", k, n[k], s[k] / 1e6
+          printf "%-15s %4d %8.1f MB\n", "all", N, T / 1e6 }' <<<"$list"
+```
+
+An old run that is run again, or a run by hand on an old branch, still uses the old workflow and can save a Rust entry of about 400 MB.
+
 #### Later
 
-- **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and goes into its known limits. After the RC, a short design proposal with its costs goes to the maintainer.
+- **Wi-Fi save.** The [damage that a power cut can do](#e14-power-cuts) is accepted for the RC and is in its [known limits](network-implementation-plan.md#known-limits-of-the-rc). After the RC, a short design proposal with its costs goes to the maintainer.
 - **E16.** After E28, a short try with a fixed limit: join a network and do one fetch. Continue only if that works.
 - **E17.** Only if E22 and E27 miss the 20 minutes. It cannot shorten the firmware builds.
 - **E15.** When someone needs to debug that way.
@@ -312,10 +467,11 @@ E21 needs the maintainer at the bench and a separate request to flash.
 | E18, E19 | Nothing. Both before the RC image is frozen |
 | E20 | E19 |
 | E21 | E18, E19 and the new freeze of the RC. The preparation can start with E19 |
-| E22, E24, E26 | The station RC |
-| E23, E25 | E22 |
-| E27 | The station RC and E22 |
-| E28 | E21, E22, E23, E24 and E27, and E17 if it runs |
+| E22, E24, E26 | E20. They need not wait for the release of the RC |
+| E23 | E22 |
+| E25 | The release of the station RC, and E22 |
+| E27 | The release of the station RC, and E22 |
+| E28 | The release of the station RC, E21, E22, E23, E24 and E27, and E17 if it runs |
 | E16 | E28 |
 | E17 | E22 and E27, if they miss the 20 minutes |
 | E15 | When someone needs it |
@@ -339,7 +495,7 @@ E01 and E04 can run in parallel, and so can E02 and E03. E01, E04, E05 and E06 c
 3. **Upstream.** Decided on 24 December 2026: no contact with the rp2350sim author yet, and no upstream patches for now.
 4. **USB disk.** Decided on 24 December 2026: phase 2 goes ahead. No step that needs root on a developer's computer is approved. If one turns out to be necessary, it waits for the maintainer.
 5. **Phase 3.** Decided on 25 December 2026: E13 and E14 only, with the disk steps first. E15 and E16 wait until someone needs them. E17 does not start now, and no fork is needed yet.
-6. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
+6. **Phase 4.** Decided on 25 December 2026: what [stable](#phase-4-a-stable-test-environment) means, the rules and the tasks E18 to E28. E18 to E21 come before the station RC and the rest after it. Changed on 26 December 2026: E22, E23, E24 and E26 [may start before](#after-the-station-rc). The size of the patches is accepted. There is still no fork, and contact with the author is decided after E27. The tasks start when the maintainer says so.
 
 ## Not planned
 

@@ -429,19 +429,27 @@ impl State {
             }
             Some(Rule::Argument) => {
                 let value = node::child(heap, arg, 1)?;
-                // A walrus or a generator expression.
-                if matches!(
-                    node::rule_of(heap, value)?,
-                    Some(Rule::Argument3 | Rule::CompFor)
-                ) {
-                    return Err(CompileError::NotSupported.into());
+                // A walrus and a generator expression are positional, and
+                // unlike others may follow a keyword argument.
+                match node::rule_of(heap, value)? {
+                    Some(Rule::Argument3) => {
+                        let target = node::child(heap, arg, 0)?;
+                        let expression = node::child(heap, value, 0)?;
+                        self.named(heap, target, expression)?;
+                    }
+                    Some(Rule::CompFor) => {
+                        self.comprehension(heap, arg, ScopeKind::GenExpr)?;
+                    }
+                    _ => {
+                        let target = node::child(heap, arg, 0)?;
+                        let Node::Name(name) = node::node(heap, target)? else {
+                            return self.fail_at(heap, arg, CompileError::KeywordNotName);
+                        };
+                        seen_now |= KEYWORD;
+                        self.push(heap, Task::LoadStr, name, 0, 0)?;
+                        self.compile(heap, value)?;
+                    }
                 }
-                let Node::Name(name) = node::node(heap, node::child(heap, arg, 0)?)? else {
-                    return self.fail_at(heap, arg, CompileError::KeywordNotName);
-                };
-                seen_now |= KEYWORD;
-                self.push(heap, Task::LoadStr, name, 0, 0)?;
-                self.compile(heap, value)?;
             }
             _ => {
                 if seen & DOUBLE_STAR != 0 {
@@ -467,7 +475,8 @@ impl State {
         let len = list_len(heap, args, Rule::Arglist)?;
         let (mut positional, mut keyword, mut star, mut map) = (0, 0, false, 0_i32);
         for at in 0..len {
-            match node::rule_of(heap, list_item(heap, args, Rule::Arglist, at)?)? {
+            let arg = list_item(heap, args, Rule::Arglist, at)?;
+            match node::rule_of(heap, arg)? {
                 Some(Rule::ArglistStar) => {
                     star = true;
                     map |= 1_i32.checked_shl(at as u32).ok_or(Fault::Corrupt)?;
@@ -477,7 +486,14 @@ impl State {
                     star = true;
                     keyword += 1;
                 }
-                Some(Rule::Argument) => keyword += 1,
+                Some(Rule::Argument)
+                    if !matches!(
+                        node::rule_of(heap, node::child(heap, arg, 1)?)?,
+                        Some(Rule::Argument3 | Rule::CompFor)
+                    ) =>
+                {
+                    keyword += 1;
+                }
                 _ => positional += 1,
             }
         }
@@ -497,7 +513,7 @@ impl State {
             return Ok(self.emit.build(heap, opcode::BUILD_TUPLE, 0)?);
         }
         if has_comprehension(heap, list)? {
-            return Err(CompileError::NotSupported.into());
+            return self.comprehension(heap, list, ScopeKind::GenExpr);
         }
         self.display(heap, list, opcode::BUILD_TUPLE)
     }
@@ -519,7 +535,7 @@ impl State {
             );
         }
         if has_comprehension(heap, list)? {
-            return Err(CompileError::NotSupported.into());
+            return self.comprehension(heap, list, ScopeKind::ListComp);
         }
         self.display(heap, list, opcode::BUILD_LIST)
     }
@@ -539,13 +555,18 @@ impl State {
             Some(Rule::Dictorsetmaker) => {
                 let first = node::child(heap, inside, 0)?;
                 let tail = node::child(heap, inside, 1)?;
-                if node::rule_of(heap, tail)? != Some(Rule::DictorsetmakerList) {
-                    return Err(CompileError::NotSupported.into());
+                // The first element says whether it is a dictionary or a set.
+                let dict = node::rule_of(heap, first)? == Some(Rule::DictorsetmakerItem);
+                if node::rule_of(heap, tail)? == Some(Rule::CompFor) {
+                    let kind = if dict {
+                        ScopeKind::DictComp
+                    } else {
+                        ScopeKind::SetComp
+                    };
+                    return self.comprehension(heap, inside, kind);
                 }
                 let rest = node::child(heap, tail, 0)?;
                 let len = 1 + list_len(heap, rest, Rule::DictorsetmakerList2)?;
-                // The first element says whether it is a dictionary or a set.
-                let dict = node::rule_of(heap, first)? == Some(Rule::DictorsetmakerItem);
                 if dict {
                     self.emit.build(heap, opcode::BUILD_MAP, len)?;
                 }

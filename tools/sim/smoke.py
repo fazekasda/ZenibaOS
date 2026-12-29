@@ -6,8 +6,8 @@ screen (emulator task E05). See README.md, "Smoke check".
 Emulator runs on one flash file. For v1-candidate and netnative:
 
   first     fresh flash: launcher, open the clock, HOME, save a setting
-  reset     machine.reset() at the prompt: the launcher comes back, and the
-            script goes on across the restart
+  reset     the screen is painted red, then machine.reset() at the prompt: the
+            launcher comes back, and the script goes on across the restart
   second    the setting is read back and nothing is formatted
   recovery  C held at reset: the recovery screen, the setting is still there
 
@@ -248,7 +248,17 @@ def build_script(run, screens, keep, fault=None):
         s.console("launcher: 1 packages")
         s.add("console", "\x03")
         s.console(">>> ")
-        s.add("console", "import machine; machine.reset()\r")
+        # The panel keeps its picture over the reset, and the console line comes
+        # before the drawing. So the old picture must not be the launcher.
+        s.add("console", "import _zeniba_board as b; b.fill(0, 0, 160, 120, 0xF800); b.present()\r")
+        s.screen("red")
+        if fault == "no-reset":  # the line of the launcher, and nothing drawn
+            s.add("console", "print('launcher: ' + '1 packages')\r")
+        else:
+            s.add("console", "import machine; machine.reset()\r")
+        # As at a boot, wait for pixels that are not black: the panel is black
+        # before the shell draws.
+        s.last = [0] * (WIDTH * HEIGHT)
         s.console("launcher: 1 packages")
         s.screen("launcher")
         s.repl("print('after reset')")
@@ -588,7 +598,8 @@ def main(argv=None):
     p.add_argument("--report", help="folder for report.txt and the console logs")
     p.add_argument("--keep", help="keep the flash file and every screenshot in this folder")
     p.add_argument("--sandbox", metavar="BWRAP", help="run the emulator in this bubblewrap")
-    p.add_argument("--fault", choices=("wrong-reference", "no-public", "fresh-second-boot", "no-handover"),
+    p.add_argument("--fault", choices=("wrong-reference", "no-public", "fresh-second-boot", "no-handover",
+                                       "no-reset"),
                    help="break something on purpose, to see the check fail")
     a = p.parse_args(argv)
 
@@ -598,6 +609,7 @@ def main(argv=None):
         # The CTF image's folder has other screens too. Only Citizen's name card counts here.
         screens.update({f[:-4]: read_ppm(os.path.join(d, f)) for d in a.pair_screens for f in os.listdir(d)
                         if re.fullmatch(r"(name(\.\d+)?|pair-.*)\.ppm", f)})
+    screens["red"] = [0xF800] * (WIDTH * HEIGHT)  # drawn by the reset run itself
     if a.fault == "wrong-reference":
         # A few pixels of one screen, away from the points waited for.
         wrong = "clock-unset" if "clock-unset" in screens else "controls"

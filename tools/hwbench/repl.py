@@ -117,6 +117,28 @@ class Badge:
                 return False
             time.sleep(_POLL_CONNECTION)
 
+    def wait_closed(self, since, timeout):
+        """Wait until the port closed after the mark ``since``; return
+        whether it happened. A restart can be over between two looks at the
+        port's state, so this reads the mux's records, which keep it."""
+        return self._wait_port(since, lambda seen: "close" in seen, timeout)
+
+    def wait_reopened(self, since, timeout):
+        """Wait until the port closed after ``since`` and is open again."""
+        return self._wait_port(
+            since, lambda seen: "close" in seen and seen[-1] == "open", timeout)
+
+    def _wait_port(self, since, done, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            seen = [r.get("s", "").split(" ")[0] for r in self._records(since)
+                    if r.get("d") == "ev"]
+            if done([word for word in seen if word in ("open", "close")]):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_POLL_CONNECTION)
+
     # -- mux control ---------------------------------------------------------
 
     def mark(self, label):
@@ -297,9 +319,9 @@ class Badge:
             time.sleep(0.01)
         self.write(b"\x04")
 
-    def reset(self):
+    def reset(self, timeout=30.0):
         """Hard reset the badge through ``machine.reset()``."""
-        self.exec_nowait("import machine\nmachine.reset()")
+        self.exec_nowait("import machine\nmachine.reset()", timeout)
 
     def bootloader(self):
         """Boot the badge's bootloader through ``machine.bootloader()``."""

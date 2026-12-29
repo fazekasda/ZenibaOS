@@ -42,7 +42,7 @@ It was seen in the emulator: HOME while a worker loads makes the launcher read t
 | Case | What happens |
 | --- | --- |
 | A call raises, because a block device in Python raised | The exception unwinds the C stack and releases the lock on its way |
-| A worker is stopped, on the Processes page or by Sleep, USB disk mode or a format of the app volume | The stop is asked for and the callback ends by itself. `KeyboardInterrupt` for a worker that ignores it arrives at a bytecode, never inside FatFs or littlefs. |
+| A worker is stopped, on the Processes page or by Sleep, USB disk mode or a format of the app volume, in the native image also of the settings volume | The stop is asked for and the callback ends by itself. `KeyboardInterrupt` for a worker that ignores it arrives at a bytecode, never inside FatFs or littlefs. |
 | HOME is held in an app that is inside a call | The interrupt and the abort wait for the end of the call |
 | Soft reset | Core 1 is asked to leave first. If it does not within 2 s, the whole chip reboots. Core 1 is never reset alone, so the lock cannot stay with a dead core. |
 | Rust panic, watchdog reboot | The chip starts again and the lock is new. The panic handler uses no files. |
@@ -63,7 +63,7 @@ One call is atomic, a sequence of calls is not:
 - The long name buffer is set at the start of each call and not used after it.
 - A listing (`os.ilistdir`) shows changes that the other core makes while it runs.
 - `os.rename()` onto an existing file on FAT is several calls. The other core can find the file missing in between.
-- Unmounting or formatting a volume that the other core uses is not made safe by the lock. The shell stops the apps before it unmounts or formats `/system`.
+- Unmounting or formatting a volume that the other core uses is not made safe by the lock. The shell stops the apps first, see [below](#files-that-a-stopped-app-left-open).
 
 ### With interrupts disabled
 
@@ -118,16 +118,71 @@ MicroPython's file system layer keeps state of its own above the calls that the 
 | The current volume (`vfs_cur`) | **Closed** for memory: a name lookup and `getcwd()` load it once. |
 | The mount table | **Closed** for memory: `mount()` and `umount()` change it in an atomic section. A reader on the other core follows the old list or the new one. |
 | One current directory for the whole badge | **Open, by design of MicroPython.** An `os.chdir()` in the app also moves the worker's relative names. Use absolute paths. Of two `chdir()` at once the last one counts. |
-| Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`. |
+| Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`, and in the native image before it formats `/` too. |
 | One file or listing object used by both cores | **Open.** Each library call is locked. The checks around it are not: if one core closes a littlefs file while the other reads it, the read can go through a null pointer or a closed file. Give each core its own object. |
 | `stat()` on littlefs, `remove()`, `rename()` and `rmdir()` on FAT, `seek()` | **Open, no memory at risk.** Each is several library calls. The other core can change the file in between, so the time can be another file's, or the second step fails with an error. `remove()` on FAT can delete the wrong thing: it looks whether the name is a file, and if the other core then puts an empty directory in its place, that directory is removed. |
 | A block device's arguments (`vfs_blockdev.c`) | Closed by the lock, which every read, write and control call of a mounted volume holds. |
 | A block device that `vfs.mount()` probes for its file system | Closed for the arguments, which are on the caller's stack. The probe itself runs without the lock, so a device in Python that is also mounted can be called by both cores. |
-| Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Nothing in the image does this. |
+| Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Only a [format](#files-that-a-stopped-app-left-open) in the native image does this, after both apps have stopped. |
 
 A lock around the whole operation would also have closed the relative names. It would have needed a change in each of the ten operations and a new entry into the lock from MicroPython's sources, and `getcwd()` would wait for a flash write. The copy needs neither.
 
-**Open finding, 26 December 2026:** the settings format (**Format settings volume** in recovery) does not stop a running worker first, the app volume's format does (`confirm_key()` in `zeniba_shell.py`). A worker that has a file open on `/` at that moment keeps an object of the old volume. It is not fixed here.
+### Files that a stopped app left open
+
+Stopping an app does not close its files. The garbage collector closes them at some later moment, or a soft reset does, such as the one before `mpremote exec`. If a format came in between, that late close wrote the file's last data and its directory entry into the new volume, at places that belonged to the old one. Found in the source on 26 December 2026, and then seen in the emulator on the image without the fix: a worker had a file open in `/system/apps`, the app volume was formatted, four new files were written there from the prompt, and a soft reset followed. One of the four then had the old file's length and another new file's data, and `fsck.fat` found a lost cluster. With the fix the same steps end with an `OSError` on the console, and the volume is byte for byte that of a run whose worker opened no file. No badge has run this.
+
+| Format in recovery | The fault | How to reach it |
+| --- | --- | --- |
+| **Format the app volume** | It stopped the apps, but did not close their files | With the buttons: an app or worker has data in a file on `/system` that it has not saved, and runs or is held while the wearer formats |
+| **Format settings volume** | It did not even stop the apps | Only with a developer's console. Recovery offers this format only while `/` counts as unmounted, and then an app has no file there. The exception is a format that Ctrl-C interrupted after its mount. |
+
+| Image | State |
+| --- | --- |
+| `tufty2350-netnative`, `-netnative-full` and their two test images | **Both closed** by [`format-stops-apps.patch`](../experiment/netnative/patches/format-stops-apps.patch) and [`readonly-erase.patch`](../experiment/netnative/patches/readonly-erase.patch) |
+| `tufty2350-ctf` | **Both open** until after 40C3. `ctfImage` takes the patches out. |
+| `tufty2350-v1-candidate` | **Both open.** |
+
+Both formats now do the same: stop both apps, or refuse and erase nothing. Then close what they left open (`Shell.drop_files()`). Then format. The second step is two things:
+
+1. **A garbage collection, and one pass of the dispatcher.** The collection itself closes nothing. It puts up to 32 unreachable files in a queue, and the pass closes all of them. An error in one close is printed, and the others still run.
+2. **The old volume object becomes read-only.** The collector takes everything that looks like a pointer for one, also in the unused part of core 1's stack. **In the emulator the worker's file survived two collections in every run**, because an old word on that stack still pointed to its timer callback. So for a worker this second step is the one that protects the volume. More than 32 files also need a second collection. A late close of such a file now gets an error in place of a write or an erase. The same holds for an app's own `machine.Timer` that still writes to its old file.
+
+MicroPython's read-only state stops writes only, and littlefs erases through another call. On the unix port that lost data: the settings format was interrupted after its mount, one small file on `/` was written 14 times, and a file with unsaved data stayed open. After the second format, a new file was saved. The late close then failed with an error, but only after it had erased one sector, and the new file was gone. `readonly-erase.patch` makes a read-only volume refuse an erase as well. Only littlefs asks a block device to erase. FAT never does, and `mkfs()` and a mount make a new volume object, which can write. An ordinary read-only littlefs mount refused every write before, but could still lose a sector to an erase, and no longer does.
+
+**What is left:** Ctrl-C at the console between the read-only step and the unmount ends the format before it erases anything. The old volume then stays mounted and read-only. For the app volume that lasts until a reset, and its state still says "mounted". For the settings volume the state can say "unmounted" when an earlier format was interrupted too. Recovery then offers the settings format again, and a completed one makes `/` writable without a reset.
+
+### Open finding: a stopped app's file, when the app starts again or its package is deleted
+
+**Open in every image. Accepted on 26 December 2026 as a known limit of the release candidate; the fix comes after it.** The fix above covers the two formats only. After any other stop the file of the old instance stays open on a volume that stays in use, and its late close writes the old data and the old directory entry over whatever is there by then. No error is raised. It needs a file with any change that is not flushed when the app is stopped. **Opening a file for writing already counts as one:** in host tests on FAT and littlefs, the late close after `open(path, "w")` without a write emptied the newly saved file. `"a"` without a write brought the old content back on littlefs. `open()` followed by `flush()` was safe.
+
+A normal stop and Sleep let the running callback finish, so `with` has closed the file by then. `KeyboardInterrupt` and `SystemExit` close it too. The forced stop by holding HOME for 4 s runs no Python, but the soft reset after it closes the file before the app starts again, so it cannot overwrite a later save.
+
+**The app starts again.** Seen in the emulator with `tufty2350-netnative`, using the buttons only:
+
+1. A worker has `/system/note.txt` open with 2,910 bytes that it has not saved.
+2. The wearer selects **Sleep** and wakes the badge, or stops the worker in **Processes** and starts it again.
+3. The new instance opens the same file, writes 9,000 bytes and closes it.
+4. The new instance calls `gc.collect()`. The file then has 2,910 bytes with the old content, and `fsck.fat` finds three lost clusters.
+
+It happened in all ten runs that got as far as the new save: with the file in a module global, in a local of the running function and in a reference cycle, and with and without a timer. The first collection after the save was enough each time. While nothing new runs, an old word on core 1's stack can keep the file open. The new instance uses that stack again, and the file is then found.
+
+**The package is deleted.** Found by reading the source, not tried:
+
+1. An app or worker opens a file in its own package folder on `/system` and writes data that it does not save.
+2. The wearer deletes that package in **Files**. The shell stops the app and removes the folder (`delete_package()` in `zeniba_files.py`). It does not close the file. FatFs keeps no list of open files, so nothing refuses the delete.
+3. Something else saves a new file, which can get the same clusters and the same place in a directory.
+4. The old file closes late, by a garbage collection or a soft reset. The new file can then have a wrong length or another file's data, as after the format above.
+
+The volume cannot become read-only here, and a collection right after the stop does not reliably find a worker's file. Until this is fixed:
+
+- In an app, follow the [rule for saving files](author-guide.md#saving-files).
+- After deleting the package of a running app that keeps a file open, press RESET before anything new is saved. A soft reset closes the old file and is not enough.
+
+**Planned fix, not designed in detail or tried:** each file object remembers the instance that opened it, and a close, flush or write by a file whose instance is gone writes nothing. That covers stop and start, Sleep, the package delete and both formats, by a first estimate in about 40 lines of C across FAT, littlefs and the runtime. Risks:
+
+- Today a late close can also save data, as after `open(p, "w").write(x)` without a close. With the fix that data is lost if the app stops first.
+- Files that system code or an app's own `machine.Timer` opens carry no instance, so they need a rule of their own.
+- A soft reset closes every file while the instances end, so the order there decides what is still saved.
 
 ## Checks
 
@@ -149,6 +204,8 @@ HOME at 31 moments between 3.0 and 9.7 s after `worker CTF Controls spawned`, an
 | With the lock | 33 | 32 | 0 | not counted | not counted |
 | Build with counters, lock off | 33 | 33 | 3: at 7.0 s in both runs, and at 7.75 s | in 14 runs | in 5 runs |
 | The same build, lock on | 25 | 25 | 0, both failing moments among them | in none | in none |
+
+The two runs at 7.0 s in a row of the table are repeats of one moment, not two findings. A sweep of 21 completed runs is not in the table: it was meant to have the lock on, but the lock was off by mistake. It failed at the same moments as the row with the lock off, 7.0 and 7.75 s.
 
 The run with the lock that did not complete is one of the two at 7.0 s. They ran at the same time and shared a folder, and one ended with an emulator error, which says nothing about the lock. The other one completed and passed.
 

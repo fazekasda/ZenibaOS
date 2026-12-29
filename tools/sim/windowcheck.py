@@ -40,10 +40,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MARKER = b"window-check-7391"
 # A first boot takes up to about 100 s on a CI runner.
 LIMIT = 400
+# For a console line of something that the window shows already.
+LINE_LIMIT = 60
 # What --fault breaks.
 FAULTS = {
     "wrong-key": "B is pressed in place of A in the launcher",
     "c-not-held": "R is pressed without C",
+    "no-line": "the console loses the line of the recovery gesture",
+    "other-reset": "the badge resets itself while C is held, in place of the RESET button",
     "other-marker": "the badge writes another marker before the window closes",
 }
 
@@ -111,9 +115,12 @@ class Desktop:
         self.window = None
         read, write = os.pipe()
         with open(os.path.join(work, "xvfb.log"), "wb") as log:
+            # Without -noreset the server resets each time its last client leaves,
+            # as every xwininfo does while there is no window, and a window that
+            # connects during a reset is refused.
             self.server = subprocess.Popen(
                 [a.xvfb, "-displayfd", str(write), "-screen", "0", "1280x1024x24", "-fbdir", work,
-                 "-nolisten", "tcp"], pass_fds=(write,), stdin=subprocess.DEVNULL, stdout=log,
+                 "-nolisten", "tcp", "-noreset"], pass_fds=(write,), stdin=subprocess.DEVNULL, stdout=log,
                 stderr=subprocess.STDOUT)
         os.close(write)
         with os.fdopen(read) as f:
@@ -185,6 +192,7 @@ def emulate(a, work, desktop, screens, say):
         start, found = time.monotonic(), None
         while True:
             check(p.poll() is None, "badgesim ended with code %s while waiting for the screen %s" % (p.returncode, name))
+            check(not printed(b"the window failed"), "the window failed while waiting for the screen %s" % name)
             found = desktop.shown()
             if found is not None and any(smoke.difference(f, found) is None for f in smoke.variants(screens, name)):
                 break
@@ -198,7 +206,19 @@ def emulate(a, work, desktop, screens, say):
 
     def printed(text):
         with open(console, "rb") as f:
-            return text in f.read()
+            data = f.read()
+        if a.fault == "no-line":
+            data = data.replace(b"recovery gesture", b"")
+        return text in data
+
+    def wait_printed(text, failure):
+        """The console and the window are two ways out of the emulator: a line
+        can come after the picture that belongs to it."""
+        end = time.monotonic() + LINE_LIMIT
+        while not printed(text):
+            check(p.poll() is None, "badgesim ended with code %s while waiting for %r" % (p.returncode, text))
+            check(time.monotonic() < end, failure)
+            time.sleep(0.1)
 
     try:
         wait_for("launcher")
@@ -208,12 +228,15 @@ def emulate(a, work, desktop, screens, say):
         wait_for("launcher-home")
         if a.fault != "c-not-held":
             desktop.do("keydown", "c")
-        desktop.do("key", "r")
+        if a.fault == "other-reset":
+            usbcheck.mpremote(a, usbcheck.port_path(state + ".usb", console), "exec", "--no-follow",
+                              "import machine; machine.reset()")
+        else:
+            desktop.do("key", "r")
         wait_for("recovery")
         desktop.do("keyup", "c")
-        check(printed(b"recovery gesture (C held)"), "no recovery gesture in the console")
-        check(printed(b"reason=run"), "the reset was not from the RESET button")
-        check(not printed(b"the window failed"), "the window failed")
+        wait_printed(b"recovery gesture (C held)", "no recovery gesture in the console")
+        wait_printed(b"reason=run", "the reset was not from the RESET button")
         say("C held over R: recovery")
         flash = os.path.join(state, "flash.bin")
         # Something that only the save at the end can put into the flash file.
@@ -222,6 +245,7 @@ def emulate(a, work, desktop, screens, say):
                           % ("0000" if a.fault == "other-marker" else "7391"))
         with open(flash, "rb") as f:
             check(MARKER not in f.read(), "the marker was saved before the window closed")
+        check(not printed(b"the window failed"), "the window failed before it was closed")
         desktop.close_window()
         check(p.wait(120) == 0, "badgesim ended with code %d after the window closed" % p.returncode)
         check(printed(b"state saved in"), "no message that the state was saved")

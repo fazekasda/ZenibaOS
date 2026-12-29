@@ -33,7 +33,7 @@ BY_ID = "/dev/serial/by-id/usb-*_" + SERIAL + "-if00"
 READY = r"usbip: the badge is ready: "
 GONE = r"usbip: the badge is gone"
 # The emulator's line for every reset of the badge, with or without a client.
-RESETS = r"msg=reset "
+RESETS = r"msg=reset " if FAULT != "no-reset-line" else r"msg=no-such-reset "
 BLOCKS, BLOCK = 3072, 4096  # docs/usb-disk.md
 
 sys.path.insert(0, os.path.dirname(BADGE[0]))
@@ -106,15 +106,11 @@ def shows(name):
     return any(smoke.difference(f, found) is None for f in smoke.variants(screens, name))
 
 
-def wait_screen(name, shown=True, limit=300):
+def wait_screen(name, limit=300):
     end = time.monotonic() + limit
-    while shows(name) != shown:
+    while not shows(name):
         assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
-        assert time.monotonic() < end, "the screen %s the %s in %d s" % (
-            "did not show" if shown else "still showed",
-            name,
-            limit,
-        )
+        assert time.monotonic() < end, "the screen did not show the %s in %d s" % (name, limit)
         time.sleep(0.5)
 
 
@@ -122,9 +118,47 @@ def attach():
     guest.succeed("usbip --tcp-port %s attach -r %s -b %s" % (port, HOST, BUSID), timeout=seconds(300))
 
 
+def attach_state():
+    """Prints what the guest's kernel does when an attach leads to no device.
+    The first commands need no lock of the USB core, which a stuck hub worker
+    holds. Each command has its own limit."""
+    for title, command in (
+        # w: the blocked tasks with their stacks. The hub worker is one if it
+        # hangs, and it is not if the hub sleeps.
+        ("blocked tasks", "echo w > /proc/sysrq-trigger; sleep 1; dmesg | tail -n 300"),
+        ("ports of the virtual hub", "cat /sys/devices/platform/vhci_hcd.0/status"),
+        (
+            "power state of the virtual hub",
+            "cd /sys/bus/usb/devices; for d in $(basename -a /sys/devices/platform/vhci_hcd.0/usb[0-9]*); do"
+            " grep -H . $d/power/runtime_status $d/power/runtime_usage $d/power/control; done",
+        ),
+        ("USB devices", "ls /sys/bus/usb/devices"),
+        ("usbip port", "usbip port"),
+    ):
+        try:
+            _, out = guest.execute("timeout -k 5 20 sh -c '%s' 2>&1" % command, timeout=seconds(30))
+        except Exception as e:  # the check fails with the first error, not with this one
+            out = "no answer: %r" % e
+        print("---- %s\n%s" % (title, out), flush=True)
+
+
+def enumerated(what, command):
+    """Waits until the guest has made a device of the badge that it attached.
+    That took 3 s at most in the CI runs of 28 December 2026 that were looked
+    at. It takes about 11 s after a cancel that _answer_old() of usbip.py
+    answers. Linux ends a control transfer after 5 s and tries again a few
+    times, so 120 s have room for that too."""
+    try:
+        guest.wait_until_succeeds(command, timeout=seconds(120))
+    except Exception:
+        say("the guest has no %s after the attach" % what)
+        attach_state()
+        raise
+
+
 def serial_port():
     """Waits for the serial port and returns its stable name."""
-    guest.wait_until_succeeds("test -c " + BY_ID, timeout=seconds(300))
+    enumerated("serial port", "test -c " + BY_ID)
     name = guest.succeed("ls " + BY_ID).strip()
     assert guest.succeed("readlink -f " + name).strip().startswith("/dev/ttyACM"), name
     return name
@@ -140,7 +174,7 @@ def python(name, code, options="", resume=False):
 def drive():
     """Waits for the badge's disk and returns it. It is the only USB disk."""
     found = "lsblk -dnpo NAME,TRAN | awk '$2 == \"usb\" { print $1 }'"
-    guest.wait_until_succeeds("test -n \"$(%s)\"" % found, timeout=seconds(300))
+    enumerated("drive", "test -n \"$(%s)\"" % found)
     return guest.succeed(found).strip()
 
 
@@ -159,21 +193,62 @@ def seen(pattern):
     return len(re.findall(pattern, console()))
 
 
-def enter_disk_mode(tty):
-    """Asks for disk mode over the serial port and attaches again. Returns the
-    drive."""
-    gone, ready, resets = seen(GONE), seen(READY), seen(RESETS)
-    # The badge resets while mpremote still waits for the answer, so its exit
-    # code says nothing. The unplug below shows that the request worked.
+def only_known_resets():
+    """Fails if the badge was reset more often than the test asked for. An
+    extra one can come after restarted() has looked, so each later restart and
+    the end of the test look again."""
+    now = seen(RESETS)
+    assert now == known_resets, "%d resets of the badge, the test asked for %d" % (now, known_resets)
+
+
+def counts():
+    """What restarted() starts from. Take it before the restart."""
+    only_known_resets()
+    return seen(GONE), seen(READY)
+
+
+def restarted(before, attached=True):
+    """Waits until the badge has been reset, once, and is offered again. attached
+    says that the guest had the badge. Python may still boot then: a program
+    that goes on over the serial port waits for a screen of the new boot first."""
+    global known_resets
+    gone, ready = before
+    known_resets += 1
+    wait_console(RESETS, known_resets)
+    if attached:  # without a client the server does not say "gone"
+        wait_console(GONE, gone + 1)
+        unplugged()
+    wait_console(READY, ready + 1)
+    only_known_resets()
+
+
+def paint(tty):
+    """Makes the whole screen red. The panel keeps its picture over a reset, so
+    only then is a screen of the shell known to be of the next boot."""
+    colour = "0x001F" if FAULT == "not-red" else "0xF800"
+    python(tty, "import _zeniba_board as b; b.fill(0, 0, 160, 120, %s); b.present()" % colour)
+    end = time.monotonic() + 300
+    while set(smoke.read_png(os.path.join(work, "state", "screen.png"))) != {0xF800}:
+        assert badge.poll() is None, "badgesim ended with code %s" % badge.returncode
+        assert time.monotonic() < end, "the screen did not turn red"
+        time.sleep(0.5)
+
+
+def request_disk_mode(tty):
+    """The badge resets while mpremote still waits for the answer, so its exit
+    code says nothing. The reset, which restarted() waits for, does."""
     guest.execute(
         "timeout 240 mpremote connect %s exec --no-follow 'import zeniba_disk; zeniba_disk.request()'" % tty,
         timeout=seconds(300),
     )
-    wait_console(GONE, gone + 1)
-    unplugged()
-    wait_console(READY, ready + 1)
-    # So the pattern does match a reset, which the disk tests count on.
-    assert seen(RESETS) > resets, "no line of the reset into disk mode"
+
+
+def enter_disk_mode(tty):
+    """Asks for disk mode over the serial port and attaches again. Returns the
+    drive."""
+    before = counts()
+    request_disk_mode(tty)
+    restarted(before)
     attach()
     return disk_drive()
 
@@ -188,12 +263,11 @@ def disk_drive():
 
 
 def eject(disk):
-    """Ejects the drive and waits for the badge's launcher."""
-    gone, ready = seen(GONE), seen(READY)
+    """Ejects the drive and waits until the badge is offered again. The caller
+    waits for the screen."""
+    before = counts()
     guest.succeed("eject " + disk, timeout=seconds(300))
-    wait_console(GONE, gone + 1)
-    unplugged()
-    wait_console(READY, ready + 1)
+    restarted(before)
 
 
 def pulled():
@@ -262,7 +336,8 @@ try:
     with subtest("the emulated badge boots and is offered"):
         wait_console(r"USB over IP: 127\.0\.0\.1:(\d+), bus id 1-1", limit=600)
         port = re.findall(r"USB over IP: 127\.0\.0\.1:(\d+),", console())[0]
-        wait_console(READY)
+        wait_console(READY, limit=600)  # 131 s on a busy runner of CI
+        known_resets = seen(RESETS)
         say("the badge is ready and offered")
         wait_screen("launcher")
         say("the screen shows the launcher")
@@ -290,9 +365,7 @@ try:
         say("the drive %s has no medium" % disk)
 
     with subtest("disk mode: the drive holds the files of the flash image"):
-        # A red screen, so that the launcher's screen after the eject is new.
-        python(tty, "import _zeniba_board as b; b.fill(0, 0, 160, 120, 0xF800); b.present()")
-        wait_screen("launcher", shown=False)
+        paint(tty)  # so that the launcher's screen after the eject is new
         disk = enter_disk_mode(tty)
         say("the badge restarted into disk mode, which is an unplug for Linux")
         assert int(guest.succeed("blockdev --getss " + disk)) == BLOCK
@@ -309,14 +382,13 @@ try:
     with subtest("eject goes back to the launcher"):
         eject(disk)
         wait_screen("launcher")
-        resets = seen(RESETS)
         say("eject restarted the badge into the launcher")
         attach()
         tty = serial_port()
         # The first soft reset after an eject once restarted a badge ("Spent
         # watchdog fault" in docs/evidence/station-rc1-h01-report.md).
         assert python(tty, "print(6 * 7)").strip() == "42"
-        assert seen(RESETS) == resets, "the first soft reset after the eject restarted the badge"
+        assert seen(RESETS) == known_resets, "the first soft reset after the eject restarted the badge"
         assert sectors(drive()) == 0
         say("attached again; the serial port answers and the drive has no medium")
 
@@ -344,6 +416,7 @@ try:
     host_tests()
 
     with subtest("stop"):
+        only_known_resets()
         badge.send_signal(signal.SIGINT)
         assert badge.wait(300) == 0, "badgesim ended with code %d" % badge.returncode
         assert "sim: state saved in" in console()

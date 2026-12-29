@@ -40,7 +40,8 @@ import usbserial
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The shell has started. A Ctrl-C before this is lost in the boot.
 BOOTED = b"ZenibaOS: launcher: 1 packages"
-STALL = 5  # seconds without a read, longer than the emulator's warning takes
+# What the emulator says once a write of the badge has waited 3 s for a reader.
+STOPPED = b"the client does not read, so the badge is stopped"
 
 # The programs on the badge. Each prints "ready" and then moves bytes.
 SEND = """import sys, random
@@ -62,22 +63,34 @@ while n:
 micropython.kbd_intr(3)
 print(h.digest().hex())
 """
-LEFT = """print('ready')
+# Ends once it has read the input that the program before left. The byte END
+# from the next program says where that input ends: the port keeps the order.
+END = b"e"
+LEFT = """import sys
+print('ready')
 for i in range(6000):
     print('y' * 60)
 print('usbcheck-' + 'printed')
-while True:
-    print('x' * 60)
+while sys.stdin.buffer.read(1) != b'e':
+    pass
+print('usbcheck-' + 'drained')
 """
 ENDLESS = """print('ready')
 while True:
     print('x' * 60)
+"""
+# Goes in front of a program whose output is to stop the badge. The badge says
+# the mark, and then waits quietly for one byte.
+QUIET = """import sys
+print('usbcheck-' + 'quiet %d')
+sys.stdin.read(1)
 """
 
 
 # What --fault breaks.
 FAULTS = {
     "lost-input": "the badge leaves a byte of the input out",
+    "nothing-sent": "the badge sends nothing, so it never waits for the reader",
     "no-ctrl-c": "the badge does not stop for Ctrl-C",
     "no-selection": "the clock is not saved before hwbench looks for it",
 }
@@ -147,21 +160,56 @@ class Port:
         del self.got[:at]
         return head
 
-    def start(self, code):
-        """Runs code in the raw REPL, up to its "ready"."""
+    def start(self, code, mark=b"ready\r\n"):
+        """Runs code in the raw REPL, up to its "ready" or another mark."""
         self.write(b"\r\x03\x03\x01")
         self.until(b"raw REPL; CTRL-B to exit\r\n>", "raw REPL")
         self.write(code.encode() + b"\x04")
-        self.until(b"ready\r\n", "start of the program")
+        self.until(mark, "start of the program")
 
 
-def from_badge(path, size):
+def said(console, text):
+    """How often the console has text."""
+    with open(console, "rb") as f:
+        return f.read().count(text)
+
+
+def stop_badge(port, code, console, limit=60):
+    """Runs code and reads nothing of its output, until the emulator says that
+    the badge is stopped. The next read gives the output from its "ready".
+
+    The emulator says it once for each write that waits, and a write from before
+    can still wait when a program opens the port. So the badge first says a mark
+    and gets quiet, and all its output up to there is read here. Only then does
+    code run. The console has the emulator's messages and the badge's output in
+    one order, so a message behind the "ready" is about output of code."""
+    number = said(console, b"usbcheck-quiet ")
+    mark = b"usbcheck-quiet %d" % number
+    port.start(QUIET % number + code, mark + b"\r\n")
+    port.write(b"g")
+    end = time.monotonic() + limit
+    while True:
+        with open(console, "rb") as f:
+            if STOPPED in f.read().partition(mark)[2].partition(b"ready")[2]:
+                return
+        check(time.monotonic() < end, "no message that the badge is stopped, in %d s without a read" % limit)
+        time.sleep(0.1)
+
+
+def take_leftovers(port):
+    """Lets the program LEFT read what waits in front of us and end, so that
+    none of it reaches the prompt."""
+    port.write(END)
+    port.until(b"usbcheck-drained", "answer to the end of the input that was left")
+
+
+def from_badge(path, size, console, fault=None):
     """Returns the seconds of a transfer from the badge, without the stall."""
     port = Port(path)
     try:
-        port.start(SEND % (size // 4096))
-        time.sleep(STALL)
+        stop_badge(port, SEND % (0 if fault == "nothing-sent" else size // 4096), console)
         start = time.monotonic()
+        port.until(b"ready\r\n", "start of the program")
         port.read(lambda got: len(got) >= size, "data", 600)
         seconds = time.monotonic() - start
         data = bytes(port.got[:size])
@@ -238,8 +286,10 @@ def hwbench(a, link, work, say):
     env = dict(os.environ, HWBENCH_SESSION=session, BENCH=bench, PYTHONDONTWRITEBYTECODE="1")
 
     def run(*command):
+        # Longer than all limits of the step together, so that hwbench says
+        # itself what did not come.
         p = subprocess.run([sys.executable, a.hwbench, *command], env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=200)
+                           capture_output=True, text=True, timeout=600)
         check(p.returncode == 0, "hwbench %s failed:\n%s" % (command[0], (p.stdout + p.stderr)[-3000:]))
         return p.stdout
 
@@ -252,7 +302,7 @@ def hwbench(a, link, work, say):
     port_path(link, console)
     run("mux", "start", "--device", link)
     try:
-        out = run("run", "H5", "--only", "H5.08")
+        out = run("run", "H5", "--only", "H5.08", "--emulated")
     finally:
         run("mux", "stop")
     check("PASS H5.08" in out, "hwbench did not pass H5.08:\n" + out)
@@ -287,9 +337,9 @@ def emulate(a, work, say):
         check("Tufty 2350" in out, "mpremote exec printed %r" % out)
         say("mpremote exec: " + out.strip())
         copy(a, link, work, say)
-        seconds = from_badge(port_path(link, console), a.size)
-        say("transfer from the badge: %d bytes in %.1f s, %.0f kB/s, after %d s without a read"
-            % (a.size, seconds, a.size / seconds / 1000, STALL))
+        seconds = from_badge(port_path(link, console), a.size, console, a.fault)
+        say("transfer from the badge: %d bytes in %.1f s, %.0f kB/s, after the badge stopped for the late reader"
+            % (a.size, seconds, a.size / seconds / 1000))
         data = random.Random(13).randbytes(a.size)
         seconds = to_badge(port_path(link, console), data, a.fault)
         say("transfer to the badge: %d bytes in %.1f s, %.0f kB/s" % (a.size, seconds, a.size / seconds / 1000))
@@ -307,10 +357,6 @@ def emulate(a, work, say):
             p.kill()
         p.wait()
     check(not os.path.lexists(link), "the port is still there")
-    with open(console, "rb") as f:
-        text = f.read().decode(errors="replace")
-    check("the badge is stopped" in text, "no message about the reader that does not read")
-    say("the emulator said that the badge was stopped")
 
 
 def leave_then_stop(p, link, console, say):
@@ -319,8 +365,9 @@ def leave_then_stop(p, link, console, say):
     waits for the next one."""
     port = Port(port_path(link, console))
     try:
-        port.start(LEFT)
-        time.sleep(2)
+        stop_badge(port, LEFT, console)
+        # LEFT reads nothing before its output is out, so all of this waits.
+        # The limit of 1 s only ends the filling.
         sent = 0
         while sent < 1 << 20 and select.select([], [port.fd], [], 1)[1]:
             sent += os.write(port.fd, b"z" * 4096)
@@ -329,16 +376,14 @@ def leave_then_stop(p, link, console, say):
         port.close()
     # The console has all output, whether or not a program reads the port.
     end = time.monotonic() + 60
-    while True:
-        with open(console, "rb") as f:
-            if b"usbcheck-printed" in f.read():
-                break
+    while not said(console, b"usbcheck-printed"):
         check(time.monotonic() < end, "the badge is still stopped after the program closed the port")
         time.sleep(0.2)
     say("a program that left with input waiting did not stop the badge")
     port = Port(port_path(link, console))
     try:
-        time.sleep(STALL)
+        take_leftovers(port)
+        stop_badge(port, ENDLESS, console)
         start = time.monotonic()
         p.send_signal(signal.SIGINT)
         code = p.wait(60)

@@ -14,8 +14,11 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
   2026. On image `2a905dc8` (commit `8c0f497`) every H01 case passed in one
   session on 21 December. On image `7ad1a19f` (commit `0813df3`) every case
   passed on 22 December, but the session found a watchdog fault. The
-  proof-of-concept image `cd5d47c3` (commit `a7f2639`) fixes it and has not
-  run on a badge. The [H01 report](evidence/station-rc1-h01-report.md)
+  proof-of-concept image `cd5d47c3` (commit `a7f2639`) fixes it and never ran
+  on a badge. It is replaced by the station RC, frozen on 28 December 2026: image
+  `0162b3ff` at commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`
+  ([plan](network-implementation-plan.md#rc1--verify-and-freeze-the-image)). **No
+  badge has run the RC, and H01 is open on it.** The [H01 report](evidence/station-rc1-h01-report.md)
   lists the cases, the shutdown hang found on 22 December and its fix, and
   what was not measured. H02 (retail AP) and H03 (retail capacity and
   interoperability) are open. Every other "works" statement below is host
@@ -30,18 +33,19 @@ per-directory notes in [`experiment/netnative/README.md`](../experiment/netnativ
 
 | Image | Build | UF2 sha256 | Status |
 | --- | --- | --- | --- |
-| V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` | Default V1 image. Keeps 408,796 bytes free. Has HF16; no badge has run it. |
-| Netnative candidate image (`tufty2350-netnative`) | `nix build .#tufty2350-netnative` | `a8a1a4421801c59cc7c9e40f7776f0fe1b542c3d843310a7b00a5442a4b3b904` | Experimental native service image (N45). Hardware gate H01 open. Keeps 356,152 bytes free, 28,472 above the 320 KiB reserve. |
-| Station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the later changes on `main`. Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
-| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `b92e35b61b2d6543755a1ad0cc40ec3c37346c823cffe4c17d9cd8d4a01296ab` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 228,704 bytes free, 98,976 bytes short of the reserve. |
+| V1 candidate (rollback) | `nix build .#tufty2350-v1-candidate` | `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` | Default V1 image, and the rollback image of the station RC. Keeps 408,796 bytes free. Has HF16; no badge has run it. |
+| **Station RC**, frozen on 28 December 2026 (`tufty2350-netnative` at commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `0162b3ff4a443a94832326e79a9e2dd3a9bb536a9e2ef040245f2a8d9a470d1d` | Experimental native service image (N45). Not run on a badge. Hardware gate H01 open. [Known limits](network-implementation-plan.md#known-limits-of-the-rc). Keeps 355,824 bytes free, 28,144 above the 320 KiB reserve. |
+| **Replaced by the RC:** station proof of concept (`tufty2350-netnative` at commit `a7f2639`) | `nix build .#tufty2350-netnative` in a checkout of that commit | `cd5d47c3e2d81605049fc6c4c1d2f723be6670e3cbe85ad213430454f018536b` | Experimental native service image (N45), without the [later changes](network-implementation-plan.md#starting-point). Its rollback image is the V1 candidate of the same commit, `4b10b217`. Not run on a badge ([report](evidence/station-rc1-h01-report.md)). Keeps 336,932 bytes free, 9,252 above the 320 KiB reserve. |
+| Full feature (`tufty2350-netnative-full`), which excludes the radio binding, the HTTP client (`znet.request`), the WLAN aliases and the managed socket and select seam | `nix build .#tufty2350-netnative-full` | `7ceab89c924a0ec19671bc4ac665c816f2da4ee0bdb9a062d2e8a016345e7f31` | Non-promotable (N81). Links HTTP server, WebSocket, mDNS publish and browse, and the portal binding. Keeps 228,376 bytes free, 99,304 bytes short of the reserve. |
 
 The native and full digests above and their memory figures below were measured
 with the launcher icon grid of GH03, without the bench modules (K02), with the
 stack of core 0 of K03, with the HTTP server changes of K10, with the service
 fixes of K04, K05 and K07, and with K06, K08, K09, K11, K16 and the independent
 launches (23 December 2026), without the parser's shared arena (CTF30), and with the
-[scan refusal](#a-scan-while-the-service-does-not-run) and the [lock around FatFs and
-littlefs](file-access.md) of 26 December 2026. The V1 column of the figures below is that of GH01, before HF16.
+[scan refusal](#a-scan-while-the-service-does-not-run), the [lock around FatFs and
+littlefs](file-access.md) and the [change to the two
+formats](file-access.md#files-that-a-stopped-app-left-open) of 26 December 2026. The V1 column of the figures below is that of GH01, before HF16.
 The current V1 figures are in [v1-qualification.md](v1-qualification.md).
 
 The netnative candidate image does not contain the HTTP server, WebSocket, mDNS, portal or
@@ -482,9 +486,9 @@ map and the layout tool. They are static. They are not runtime measurements.
 
 | Figure | Candidate | Full | V1 candidate |
 | --- | --- | --- | --- |
-| Firmware partition use (of 2,097,152) | 1,741,000 | 1,868,448 | 1,686,532 |
-| Firmware free | 356,152 | 228,704 | 410,620 |
-| Free against the 320 KiB native reserve (327,680) | +28,472 | -98,976 | n/a (V1 floor 384 KiB) |
+| Firmware partition use (of 2,097,152) | 1,741,328 | 1,868,776 | 1,686,532 |
+| Firmware free | 355,824 | 228,376 | 410,620 |
+| Free against the 320 KiB native reserve (327,680) | +28,144 | -99,304 | n/a (V1 floor 384 KiB) |
 | Static SRAM (`.data` + `.bss` + vector table + uninitialized) | 311,688 | 440,716 | 232,744 |
 | SRAM GC heap (linker symbols) | 185,972 | 56,944 | 279,252 |
 | lwIP static total (pools, heap) | 45,539 | not in the full report (pool and heap checks pass) | 27,595 |
@@ -499,12 +503,13 @@ Full against the candidate: firmware use +127,448, static SRAM +129,028, GC heap
 -129,028, frozen modules unchanged.
 
 The full image's pins in `experiment/netnative/audit.py` are `FULL_PINS`:
-`firmware_use` 1868448, `free` 228704, `static_sram` 440716, `gc_heap` 56944,
-`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 98,976 bytes, and the audit pins
+`firmware_use` 1868776, `free` 228376, `static_sram` 440716, `gc_heap` 56944,
+`ws_static` 35370, `http_static` 45409 and `discovery_static` 46324. The reserve is `FREE_MIN_NETNATIVE = 320 * 1024`. The full image is below it by 99,304 bytes, and the audit pins
 that verdict as `below` (`FULL_RESERVE_VERDICT`). The audit
 (`tufty2350-netnative-full`) measures them again on every build and stops when one differs.
-`firmware_use`, `free`, `static_sram` and `gc_heap` are those of the build with the [scan fix](#a-scan-while-the-service-does-not-run)
-and the [lock around FatFs and littlefs](file-access.md) of 26 December 2026.
+`firmware_use`, `free`, `static_sram` and `gc_heap` are those of the build with the [scan fix](#a-scan-while-the-service-does-not-run),
+the [lock around FatFs and littlefs](file-access.md) and the [change to the two
+formats](file-access.md#files-that-a-stopped-app-left-open) of 26 December 2026.
 
 Constants: `MEM_SIZE` 8000, `TCP_MSS` 800, `TCP_WND` 6400,
 `MEMP_NUM_TCP_SEG` 32, `MEMP_NUM_UDP_PCB` 5, `TCP_LISTEN_BACKLOG` 1,
@@ -537,8 +542,9 @@ or a measured host run says otherwise:
 - Association limits, DHCP behavior and the station and client counts on a
   radio (H02, H03).
 
-The [known limits](evidence/station-rc1-h01-report.md#known-limits) of the
-station RC list what H01 did not cover.
+The [known limits](network-implementation-plan.md#known-limits-of-the-rc) of the
+station RC are in the network plan. The H01 report lists what H01
+[did not measure](evidence/station-rc1-h01-report.md#not-measured).
 
 ## Rollback procedure
 
@@ -554,7 +560,7 @@ at the end of this section.
    sha256sum "$(nix build --no-link --print-out-paths .#tufty2350-v1-candidate)/zenibaos-v1-candidate.uf2"
    ```
 
-   The digest must be `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` on `main`, and `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb` at the proof-of-concept commit `a7f2639`.
+   The digest must be `1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695` at the RC commit `2976126d9197d874a406ed8e8ac0cdd7fdd80cd4`. At the replaced proof-of-concept commit `a7f2639` it is `4b10b217c03ac8934a3f2bb691ad135f87fbf753d521f879d62803f2a8f1deeb`.
    Check the UF2 address ranges before you flash. `docs/board-services.md` (section 3, step 2) states the rule for its board-test image: "The audit fails unless the file holds exactly one RP2350 ARM Secure range starting at `0x10000000` and ending at or below the ROMFS partition at `0x10200000`, plus the 256-byte RP2350-E10 block at `0x10ffff00` that the stock image also carries." The E10 block is the one exception. It lies outside that window and is expected. Its end is read as `binary end` from `nix develop -c picotool info -a` on the file. That rule is for the board-test image, not this one. The netnative audit runs `layout.py` on the V1 and netnative UF2s against the V1 table, and this page does not restate that rule. The address-range check of the rebuilt V1 UF2 was not run. The build and the digest check ran for N82. The flash ran later, on a badge, with image `4b10b217` (see below).
 2. Keep the user files. The native image uses the V1 partition table and the
    V1 volume offsets (the layout check), and it writes the saved network
@@ -586,7 +592,7 @@ The [H01 report](evidence/station-rc1-h01-report.md#rollback) has the details.
 - H01: retail V1 parity (same board and peers, paced foreground swap, two TLS
   transfers, retry, trial, time, scan, flash save, Sleep, USB and GC). Run on
   one retail badge. Every case passed on images `2a905dc8` and
-  `7ad1a19f`. Open on the proof-of-concept image. See the
+  `7ad1a19f`. Open on the RC. See the
   [H01 report](evidence/station-rc1-h01-report.md).
 - H02: retail AP evidence (four physical clients, negotiated protected mode
   and open mode, DHCP renewal, unsupported-channel behavior, deliberate takeover

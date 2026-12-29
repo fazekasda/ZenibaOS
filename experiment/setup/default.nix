@@ -166,44 +166,59 @@ let
     done
   '';
 
-  hostTests = pkgs.stdenv.mkDerivation {
-    name = "setup-host-tests";
-    src = hostSource;
-    PYTHONDONTWRITEBYTECODE = 1;
-    nativeBuildInputs = [ pkgs.python3 ];
-    dontConfigure = true;
-    buildPhase = ''
-      runHook preBuild
-      ${stage}
-      : > test-log
-      for pair in wifi:wifi_mutants setup:setup_mutants display:display_mutants keyboard:keyboard_mutants power:power_mutants timepage:timepage_mutants profile:profile_mutants system:system_mutants; do
-        fixture=''${pair%%:*}
-        status=0
-        python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
-          --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
-          --fixture "experiment/setup/test/$fixture.py" --mutants "experiment/setup/test/''${pair#*:}.py" \
-          --log "logs/$fixture" --jobs "$NIX_BUILD_CORES" > "$fixture-log" 2>&1 || status=$?
-        cat "$fixture-log"
-        cat "$fixture-log" >> test-log
-        [ "$status" -eq 0 ]
-        grep -qx "ok   fixture $fixture" "$fixture-log"
-        grep -qx "$fixture: ok" "$fixture-log"
-        grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' "$fixture-log"
-        grep -qx "$fixture host tests: ok" "$fixture-log"
-      done
-      # CI stores this output as one report of at most 2 MiB (ci/results.sh).
-      # Keep it within 1 MiB, so pages and mutants still to come have room.
-      python3 -I experiment/launcher/test/report_size.py $((1024 * 1024)) test-log logs/* > report-size \
-        || { cat report-size; exit 1; }
-      cat report-size
-      cat report-size >> test-log
-      runHook postBuild
-    '';
-    installPhase = ''
-      mkdir "$out"
-      cp -R test-log logs "$out/"
-    '';
-  };
+  # Each of `fixtures` has its mutants in <fixture>_mutants.py. Display takes
+  # about half of the time of all eight, so it is a check of its own that CI can
+  # run in another job.
+  suite =
+    name: fixtures:
+    pkgs.stdenv.mkDerivation {
+      inherit name;
+      src = hostSource;
+      PYTHONDONTWRITEBYTECODE = 1;
+      nativeBuildInputs = [ pkgs.python3 ];
+      dontConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        ${stage}
+        : > test-log
+        for fixture in ${toString fixtures}; do
+          status=0
+          python3 -I experiment/launcher/test/run.py --upy ${ports.shell}/bin/micropython \
+            --src "$src" --fakes "$fakes" --harness experiment/volumes/test \
+            --fixture "experiment/setup/test/$fixture.py" --mutants "experiment/setup/test/''${fixture}_mutants.py" \
+            --log "logs/$fixture" --jobs "$NIX_BUILD_CORES" > "$fixture-log" 2>&1 || status=$?
+          cat "$fixture-log"
+          cat "$fixture-log" >> test-log
+          [ "$status" -eq 0 ]
+          grep -qx "ok   fixture $fixture" "$fixture-log"
+          grep -qx "$fixture: ok" "$fixture-log"
+          grep -Eqx 'mutants: ([1-9][0-9]*) passed of \1' "$fixture-log"
+          grep -qx "$fixture host tests: ok" "$fixture-log"
+        done
+        # CI stores this output as one report of at most 2 MiB (ci/results.sh).
+        # Keep it within 1 MiB, so pages and mutants still to come have room.
+        python3 -I experiment/launcher/test/report_size.py $((1024 * 1024)) test-log logs/* > report-size \
+          || { cat report-size; exit 1; }
+        cat report-size
+        cat report-size >> test-log
+        runHook postBuild
+      '';
+      installPhase = ''
+        mkdir "$out"
+        cp -R test-log logs "$out/"
+      '';
+    };
+
+  hostTests = suite "setup-host-tests" [
+    "wifi"
+    "setup"
+    "keyboard"
+    "power"
+    "timepage"
+    "profile"
+    "system"
+  ];
+  displayTests = suite "setup-display-tests" [ "display" ];
 
   # The Wi-Fi and keyboard frames on the contact sheet, in reading order.
   sheet = [
@@ -318,6 +333,7 @@ in
   inherit
     image
     hostTests
+    displayTests
     preview
     check
     ;

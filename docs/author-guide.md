@@ -89,6 +89,20 @@ The built-ins an app uses are `_zeniba` (timers, operations, package files), `_z
 
 `zeniba_wearer` is not a built-in module either. While the wearer shares the profile, the system puts a read-only snapshot into each running app's module cache and posts `EV_WEARER` (`0x4220`). Without sharing, importing it raises `ImportError` ([The wearer's profile](#the-wearers-profile-zeniba_wearer)).
 
+### Saving files
+
+Your app can be stopped at any time, also by Sleep, and the system does not close its files. **Save with `with open(...)`. If you keep a file open, call `flush()` right after `open()` and after each write, in the same callback.** Otherwise the old file can close later and overwrite what your app saved after its restart, with no error ([what was seen](file-access.md#open-finding-a-stopped-apps-file-when-the-app-starts-again-or-its-package-is-deleted)).
+
+```python
+def save(text):
+    with open("/system/notes.txt", "w") as f:
+        f.write(text)
+```
+
+`with` prevents the late overwrite, not a half-written file after a forced stop.
+
+On the CTF image, [more rules apply](ctf-event-hour.md#if-your-own-app-or-worker-uses-files): there a worker must not use files.
+
 ### Local time (`zeniba_time`)
 
 `zeniba_time` is not a built-in module either. In an image with the Date & time page, the system puts a `LocalTime` object into the foreground's module cache as `zeniba_time` and then posts `EV_LOCALTIME` (`0x4210`). It may arrive after `start()` has run, so import it each time you draw and fall back to UTC while the import raises `ImportError`:

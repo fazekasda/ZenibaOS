@@ -102,7 +102,7 @@ The app has at most one `_zeniba.after()` timer, and none on a break or on a sti
 
 ## Tests
 
-`nix flake check` and the host-tests job of CI run six checks of the app. They need no badge. Each builds on its own, for example:
+`nix flake check` and the `host-apps` job of CI run six checks of the app. They need no badge. Each builds on its own, for example:
 
 ```sh
 nix build -L .#checks.x86_64-linux.citizen-smoke-tests

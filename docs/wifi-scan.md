@@ -141,7 +141,7 @@ The native images have this since 26 December 2026. The CTF image does not: ther
 This is also about the native images, and nothing here is fixed. `Scanner.start()` runs on the core of the app that calls it, so a worker's call holds core 1. Two waits can make it long, both under the lock that also guards the driver and lwIP:
 
 - **The power-up.** With the radio off, `start()` first brings the chip up: 20 ms and then 250 ms of waiting in `cyw43_spi_reset()` of the Pico SDK, and then the firmware download.
-- **The scan command.** `zn_scan_start()` in `firmware/net/scan.c` sends it with a driver call that waits for the reply, up to 1 s (`CYW43_IOCTL_TIMEOUT_US`).
+- **The scan command.** `zn_scan_start()` in `firmware/net/scan.c` sends it with a driver call that waits up to 1 s for a free bus credit and then up to 1 s for the reply (`CYW43_IOCTL_TIMEOUT_US`).
 
 This is read from the source. Nobody has measured either wait on a badge. In the emulator, whose detector stops a core that spins for 200 ms, a worker's first scan was stopped in the 250 ms wait: the return address in the detector's message lies in `cyw43_spi_reset()`, right behind it. The emulator then has no working radio, so the scan ends as `radio` with `errno` -1 there.
 

@@ -11,6 +11,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -200,6 +201,25 @@ class RecorderTest(unittest.TestCase):
         self.assertIn("Guru meditation", " ".join(got["console"]["boot"]))
         self.assertEqual(got["facts"]["port closed: boot"], 2)
 
+    def test_a_restart_that_is_over_before_the_first_look_counts(self):
+        def port(event, count):
+            end = time.monotonic() + 30
+            while open(self.side.log).read().count('"%s ' % event) < count:
+                self.assertLess(time.monotonic(), end, event)
+                time.sleep(0.01)
+
+        badge = self.side.badge
+        badge.wait_connected(3.0)
+        early = badge.mark("restart")
+        self.fake.disconnect()
+        port("close", 1)
+        self.fake.connect()
+        port("open", 2)
+        self.fake.emit("ZenibaOS: Wi-Fi stays off\r\n")
+        self.side.wait_restart(simsides.BOOTED, early, 3.0)
+        with self.assertRaisesRegex(simsides.Stopped, "no restart"):
+            self.side.wait_restart(simsides.BOOTED, badge.mark("later"), 0.5)
+
     def crash(self):
         """A restart that the recorder did not ask for."""
         self.fake.reboot()
@@ -301,12 +321,13 @@ class RecorderTest(unittest.TestCase):
                       simcompare.missed("H8.1", got))
 
     # What can stand in the log: a write of Ctrl-C, a close, a prompt, and the
-    # header, a frame and the last line of a traceback, of ours or another one.
+    # header, a frame and the last line of a traceback, of ours or another one,
+    # and a frame with a prompt behind it.
     # A small letter is the same line, whose first byte came before the last
     # write although it stands behind it.
     LOG = {"W": ("tx", "\r\x03\x03"), "C": ("ev", "close eof"), "P": ("rx", ">>> "), "F": ("rx", '  File "x"'),
            "H": ("rx", "Traceback (most recent call last):"), "E": ("rx", "KeyboardInterrupt: "),
-           "V": ("rx", "ValueError: x")}
+           "V": ("rx", "ValueError: x"), "Q": ("rx", '  File "x">>> ')}
 
     def log(self, order):
         out, written = [], 0.0
@@ -314,7 +335,7 @@ class RecorderTest(unittest.TestCase):
             d, s = self.LOG[x.upper()]
             out.append({"d": d, "s": s, "m": written - 0.5 if x.islower() else float(n)})
             if d == "rx":
-                out[-1]["p"] = x in "Pp"
+                out[-1]["p"] = x in "PpQ"
             if x == "W":
                 written = float(n)
         return out
@@ -325,7 +346,7 @@ class RecorderTest(unittest.TestCase):
         frames and the exception, none of which came early."""
         rule, excused = re.compile("W[FfEeV]*(H)F*E"), 0
         for size in range(1, 7):
-            for order in itertools.product("WCPHhFEeV" if size < 6 else "WPHhEe", repeat=size):
+            for order in itertools.product("WCPQHhFEeV" if size < 6 else "WPHhEe", repeat=size):
                 order = "".join(order)
                 wanted = [len(re.sub("[WC]", "", order[:x.start(1)])) for x in rule.finditer(order)]
                 excused += len(wanted)
@@ -345,6 +366,8 @@ class RecorderTest(unittest.TestCase):
                 ((">>> ~", ctrl_c, header, end), [1]),
                 ((ctrl_c, ">>> " + header, end), []),
                 ((ctrl_c, header, end + ">>> ~"), []),
+                ((ctrl_c, header, '  File "x">>> ~', end), []),
+                ((ctrl_c, header, '  File "x"', '  >>> File "y"', end), []),
                 ((ctrl_c, header, "", end), [])):
             records = [{"d": "tx", "s": "\r\x03\x03", "m": n} if x is None else
                        {"d": "rx", "s": x.rstrip("~"), "p": x.endswith("~"), "m": n} for n, x in enumerate(texts)]

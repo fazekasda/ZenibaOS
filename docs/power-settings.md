@@ -117,7 +117,7 @@ Both raise `OSError` or `ValueError` like `zeniba_device.Section.reset()`, with 
 
 ## Host tests
 
-`nix build .#checks.x86_64-linux.setup-host-tests` runs [`power.py`](../experiment/setup/test/power.py) and its mutants after the U03, Display and keyboard fixtures, on the U03 image's modules. The board stand-in sets `usb()`, `battery()` and `light()` and records `lights()`.
+`nix build .#checks.x86_64-linux.setup-host-tests` runs [`power.py`](../experiment/setup/test/power.py) and its mutants after the U03 and keyboard fixtures, on the U03 image's modules. The board stand-in sets `usb()`, `battery()` and `light()` and records `lights()`.
 
 - page: the order in Settings, readings without a write, USB and the battery read again, nothing says charging, readings every 5 s only while it shows, Busy and Error
 - page: a bad `power` section reads as the defaults

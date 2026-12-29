@@ -719,7 +719,7 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
             }
         }
         (Access::Store, _) | (Access::SetDefault, None) => {
-            let cost = dict::store_cost(cx.heap, dict, key)?;
+            let cost = dict::set_cost(cx.heap, dict, key)?;
             cx.charge(cost);
             dict::set(cx.heap, dict, key, value)?;
             match access {

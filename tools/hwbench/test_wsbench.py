@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import wsbench
 
@@ -34,6 +35,7 @@ class FakeBadge:
         self.active = 0
         self.refused = 0
         self.lock = threading.Lock()
+        self.freed = threading.Condition(self.lock)
         self.lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.lsock.bind(("127.0.0.1", 0))
@@ -46,6 +48,17 @@ class FakeBadge:
 
     def close(self):
         self.lsock.close()
+
+    def wait_until_free(self, limit_s=30.0):
+        """Wait until every connection that has ended has given its place back.
+
+        A connection keeps its place until its own thread sees that the client
+        is gone. On a busy computer that can be after the client's next connect.
+        """
+        with self.lock:
+            if not self.freed.wait_for(lambda: self.active == 0, limit_s):
+                raise AssertionError("%d connections still active after %g s"
+                                     % (self.active, limit_s))
 
     def _accept(self):
         while True:
@@ -100,6 +113,7 @@ class FakeBadge:
             finally:
                 with self.lock:
                     self.active -= 1
+                    self.freed.notify_all()
         except OSError:
             return
         finally:
@@ -173,7 +187,15 @@ def cfg_for(**overrides):
 def run_against(fake, **overrides):
     cfg = cfg_for(**overrides)
     ep = wsbench.parse_endpoint(fake.url())
-    return wsbench.run_bench(ep, cfg), cfg
+    run_soak = wsbench.run_soak
+
+    def soak_when_free(*args):
+        # The soak needs all four places, also that of the last connect cycle.
+        fake.wait_until_free()
+        return run_soak(*args)
+
+    with mock.patch.object(wsbench, "run_soak", soak_when_free):
+        return wsbench.run_bench(ep, cfg), cfg
 
 
 def check_map(report):

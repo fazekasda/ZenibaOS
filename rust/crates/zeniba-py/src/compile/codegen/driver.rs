@@ -10,7 +10,7 @@ use super::assign::Assign;
 use super::block::{get, number, set};
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
-use super::expr::is_name;
+use super::expr::{is_name, name_of};
 use super::rules::{INTERN_LEN, declared_name};
 use super::scope::{self, IdKind, ScopeKind};
 use super::{State, TASK_VALUES};
@@ -45,8 +45,8 @@ tasks! {
     /// `(name; walk)`: makes the name free in `walk` and out, up to the scope
     /// that has it.
     CloseParents,
-    /// `(statement; scope, at)`: the name at `at` of a `nonlocal` statement
-    /// must have been found.
+    /// `(node; scope, at)`: a `nonlocal` name must have been found. The node
+    /// is the statement with the name at `at`, or the target of a walrus.
     NonlocalCheck,
     /// `(; scope)`: the numbers of the locals.
     Compute,
@@ -131,6 +131,27 @@ tasks! {
     Grow,
     /// The depth of the stack goes down by one.
     Shrink,
+    /// `(lambdef; at, seen)`: the defaults from `at` on, then the function.
+    Defaults,
+    /// `(lambdef; at, star)`: the parameters, in the scope pass.
+    LambdaParam,
+    LambdaEnd,
+    /// `(comp_for; depth)`: one `for` of a comprehension.
+    CompLoop,
+    /// `(comp_iter; top, depth)`: what follows the targets of a `for`.
+    CompIter,
+    /// `(; depth)`: `STORE_COMP`.
+    StoreComp,
+    /// `GET_ITER`, with `Stack` the form that a `for` keeps on the stack.
+    GetIter,
+    GetIterStack,
+    /// `(; label)`
+    ForIter,
+    ForIterEnd,
+    Yield,
+    YieldFrom,
+    /// `(name)`: the scope rules and the store of `:=`.
+    Walrus,
     /// `(statement; at)`: the names of a `global` statement.
     Global,
     /// `(statement; at)`: the names of a `nonlocal` statement.
@@ -250,7 +271,11 @@ impl State {
             Task::CloseParents => self.close_parents(heap, value, b)?,
             Task::NonlocalCheck => {
                 let scope = self.scope(heap, b)?;
-                let (name, _) = declared_name(heap, value, c)?;
+                let name = if node::rule_of(heap, value)? == Some(Rule::NonlocalStmt) {
+                    declared_name(heap, value, c)?.0
+                } else {
+                    name_of(heap, value)?
+                };
                 let id = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 if id.kind == IdKind::GlobalImplicit {
                     return Err(CompileError::NoNonlocal.into());
@@ -345,6 +370,19 @@ impl State {
             Task::LoadNull => self.emit.load_null(heap)?,
             Task::Grow => self.emit.adjust(heap, 1)?,
             Task::Shrink => self.emit.adjust(heap, -1)?,
+            Task::Defaults => self.defaults(heap, value, b, c)?,
+            Task::LambdaParam => self.lambda_param(heap, value, b, c != 0)?,
+            Task::LambdaEnd => self.lambda_end(heap)?,
+            Task::CompLoop => self.comprehension_loop(heap, value, b)?,
+            Task::CompIter => self.comprehension_iter(heap, value, b, c)?,
+            Task::StoreComp => self.store_element(heap, b)?,
+            Task::GetIter => self.emit.get_iter(heap, false)?,
+            Task::GetIterStack => self.emit.get_iter(heap, true)?,
+            Task::ForIter => self.emit.for_iter(heap, b)?,
+            Task::ForIterEnd => self.emit.for_iter_end(heap)?,
+            Task::Yield => self.emit.yield_value(heap, false)?,
+            Task::YieldFrom => self.yield_from(heap)?,
+            Task::Walrus => self.walrus(heap, value)?,
             Task::Global => self.names(heap, value, b, true)?,
             Task::Nonlocal => self.names(heap, value, b, false)?,
             Task::PopJumpIfTrue => self.emit.pop_jump_if(heap, true, b)?,
@@ -385,13 +423,21 @@ impl State {
         let scope = self.scope(heap, index)?;
         self.emit.start_pass(heap, pass, scope)?;
         let root = get(heap, scope, scope::NODE)?;
-        if scope::kind(heap, scope)? != ScopeKind::Module {
-            return Err(CompileError::NotSupported.into());
-        }
-        let eval = node::rule_of(heap, root)? == Some(Rule::EvalInput);
-        self.push(heap, Task::Node, root, 0, 0)?;
-        if !eval {
-            self.push(heap, Task::LoadNone, Value::NULL, 0, 0)?;
+        match scope::kind(heap, scope)? {
+            ScopeKind::Module => {
+                self.push(heap, Task::Node, root, 0, 0)?;
+                if node::rule_of(heap, root)? != Some(Rule::EvalInput) {
+                    self.push(heap, Task::LoadNone, Value::NULL, 0, 0)?;
+                }
+            }
+            ScopeKind::Lambda => self.lambda_body(heap, root)?,
+            kind @ (ScopeKind::ListComp
+            | ScopeKind::DictComp
+            | ScopeKind::SetComp
+            | ScopeKind::GenExpr) => self.comprehension_body(heap, root, kind)?,
+            ScopeKind::Class | ScopeKind::Function => {
+                return Err(CompileError::NotSupported.into());
+            }
         }
         self.push(heap, Task::Return, Value::NULL, 0, 0)?;
         self.push(heap, Task::End, Value::NULL, index, pass as usize)?;
@@ -523,6 +569,22 @@ impl State {
         global: bool,
     ) -> Result<(), Stop> {
         let (name, more) = declared_name(heap, statement, at)?;
+        let next = more.then_some(if global { Task::Global } else { Task::Nonlocal });
+        self.declare_name(heap, name, statement, at, next, global)
+    }
+
+    /// `compile_declare_global` or `compile_declare_nonlocal`. `node` is the
+    /// statement or the name whose line an error has, `next` a task for the
+    /// name after this one.
+    pub(super) fn declare_name(
+        &mut self,
+        heap: &mut Heap<'_>,
+        name: Value,
+        node: Value,
+        at: usize,
+        next: Option<Task>,
+        global: bool,
+    ) -> Result<(), Stop> {
         let scope = self.scope(heap, self.scope_index)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);
@@ -532,8 +594,8 @@ impl State {
                 return Err(CompileError::RedefinedGlobal.into());
             }
             id.kind = IdKind::GlobalExplicit;
-            if more {
-                self.push(heap, Task::Global, statement, at + 1, 0)?;
+            if let Some(task) = next {
+                self.push(heap, task, node, at + 1, 0)?;
             }
             if !scope::put(heap, scope, name, id)? {
                 return Err(Stop::Again);
@@ -550,9 +612,9 @@ impl State {
             let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
             let index = self.scope_index;
             self.push(heap, Task::CloseSearch, name, parent, index)?;
-            self.push(heap, Task::NonlocalCheck, statement, index, at)?;
-            if more {
-                self.push(heap, Task::Nonlocal, statement, at + 1, 0)?;
+            self.push(heap, Task::NonlocalCheck, node, index, at)?;
+            if let Some(task) = next {
+                self.push(heap, task, node, at + 1, 0)?;
             }
             id.kind = IdKind::GlobalImplicit;
             if !scope::put(heap, scope, name, id)? {
@@ -560,8 +622,8 @@ impl State {
             }
         } else if id.kind != IdKind::Free {
             return Err(CompileError::RedefinedNonlocal.into());
-        } else if more {
-            self.push(heap, Task::Nonlocal, statement, at + 1, 0)?;
+        } else if let Some(task) = next {
+            self.push(heap, task, node, at + 1, 0)?;
         }
         Ok(())
     }

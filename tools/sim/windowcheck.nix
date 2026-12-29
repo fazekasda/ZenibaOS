@@ -79,7 +79,13 @@ in
     lib.nameValuePair "tufty2350-sim-window-${name}" (
       check name image null
       // {
-        faults = lib.genAttrs [ "wrong-key" "c-not-held" "other-marker" ] (check name image);
+        faults = lib.genAttrs [
+          "wrong-key"
+          "c-not-held"
+          "no-line"
+          "other-reset"
+          "other-marker"
+        ] (check name image);
       }
     )
   ) images;

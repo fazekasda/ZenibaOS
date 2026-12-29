@@ -69,6 +69,8 @@ Like the vendor CI, the Python environment has no `mpy_cross` module. ROMFS ther
 
 The ZenibaOS images override this derivation, so each one starts from the same sources and recompiles mostly the same files. To avoid that, every image has a second output, `objects`, with the ccache results its build used. An image sets `objectSeed` to the `objects` of the image it extends, copies them into its own ccache directory and compiles what differs. The directory is an input like any other. It needs no sandbox exception and no ccache on the host, and Nix rebuilds it when its inputs change. [`object-cache/`](../reference/tufty2350/object-cache/default.nix) holds the settings.
 
+Four images have no seed since 28 December 2026: S02, U01, the V1 candidate and the native image `tufty2350-netnative`. They compile everything, because that takes less time than building the images before them first. So nobody has to build an older image to get one of these four. Their audits still read other images. The audit of the native image reads V1.
+
 Every store file has the same modification time, so ccache identifies the compiler by the toolchain's store path. [`collect.py`](../reference/tufty2350/object-cache/collect.py) keeps only the entries the build used and replaces their creation times with `SOURCE_DATE_EPOCH`, so `--rebuild` accepts `objects` too. The derivation fails if an image's `out` refers to a cache.
 
 [`host-tools.nix`](../reference/tufty2350/host-tools.nix) builds mpy-cross, ffsmake and pioasm once for all images. An image whose patches touch the sources of one of these tools builds that tool itself.
@@ -81,7 +83,7 @@ nix build .#tufty2350-v1-candidate.uncached -o cold
 diff -r cached cold
 ```
 
-`cold` still copies its licence texts from the image it extends, so Nix builds that image as well.
+For an image without a seed, the only difference is that `cold` also builds its own host tools and does not use ccache. P04 to P08 and S03 to S06 still copy their licence texts from the image they extend, so for those Nix builds that image as well. The others take the texts from the sources.
 
 The manifests in `objects` record `/build/root/...` paths, and with `-g` ccache also hashes the working directory. Without the sandbox the build directory differs every time, so `objects` changes between builds and a seed gives no hits. The images are still correct, only slower.
 

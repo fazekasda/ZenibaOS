@@ -148,7 +148,7 @@ class Runs(unittest.TestCase):
             f.write("boards:\n  - id: tufty\n")
         self.args = argparse.Namespace(name="v1-candidate", emulator=fake, board=board, sandbox=None, psram_latency=0,
                                        fault=None)
-        self.screens = {name: PICTURE for name in ("launcher", "clock-unset", "launcher-home", "recovery")}
+        self.screens = {name: PICTURE for name in ("launcher", "red", "clock-unset", "launcher-home", "recovery")}
 
     def failures(self, **plan):
         plan = dict({"pictures": True, "boots": 1, "exit": 0, "log": "\n".join(smoke.expected("v1-candidate", "first"))}, **plan)

@@ -67,6 +67,10 @@ let
       "copy-byte"
       "reset-after-pull"
       "private-file"
+      "reset-to-disk"
+      "double-reset"
+      "no-reset-line"
+      "not-red"
     ];
     # These leave the disk tests out, to save time.
     host = [
@@ -76,6 +80,7 @@ let
       "clock-lower-case"
       "wifi-valid"
       "wifi-byte"
+      "no-reader"
     ];
   };
 
@@ -85,8 +90,10 @@ let
       name = "tufty2350-sim-usbip-${name}${lib.optionalString (fault != "") "-fault-${fault}"}";
       # A process stuck in the guest's kernel (state D) ignores `timeout`, and
       # the driver's own limits wait for the guest's shell. This limit ends
-      # the whole check with a failure. It takes a few minutes when it passes.
-      globalTimeout = 20 * 60;
+      # the whole check with a failure. It takes 5 minutes when it passes, and
+      # took 16 on a runner of CI that built other checks beside it. A set of
+      # ci/sim-repeat.py must have room for it (SET_MINUTES).
+      globalTimeout = 40 * 60;
       nodes.guest =
         { config, pkgs, ... }:
         {
