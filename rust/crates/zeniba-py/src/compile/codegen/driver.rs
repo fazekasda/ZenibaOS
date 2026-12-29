@@ -131,11 +131,19 @@ tasks! {
     Grow,
     /// The depth of the stack goes down by one.
     Shrink,
-    /// `(lambdef; at, seen)`: the defaults from `at` on, then the function.
+    /// `(funcdef or lambdef; at, seen)`: the defaults from `at` on, then the
+    /// function.
     Defaults,
-    /// `(lambdef; at, star)`: the parameters, in the scope pass.
-    LambdaParam,
+    /// `(funcdef or lambdef; at, star)`: the parameters, in the scope pass.
+    Param,
     LambdaEnd,
+    /// `(funcdef)`: makes the function.
+    Function,
+    /// `(decorated; at, calls)`: the decorators from `at` on, then what they
+    /// decorate.
+    Decorators,
+    /// `(; calls)`: the calls of the decorators.
+    DecoratorCalls,
     /// `(comp_for; depth)`: one `for` of a comprehension.
     CompLoop,
     /// `(comp_iter; top, depth)`: what follows the targets of a `for`.
@@ -371,8 +379,11 @@ impl State {
             Task::Grow => self.emit.adjust(heap, 1)?,
             Task::Shrink => self.emit.adjust(heap, -1)?,
             Task::Defaults => self.defaults(heap, value, b, c)?,
-            Task::LambdaParam => self.lambda_param(heap, value, b, c != 0)?,
+            Task::Param => self.param(heap, value, b, c != 0)?,
             Task::LambdaEnd => self.lambda_end(heap)?,
+            Task::Function => self.function(heap, value)?,
+            Task::Decorators => self.decorators(heap, value, b, c)?,
+            Task::DecoratorCalls => self.decorator_calls(heap, b)?,
             Task::CompLoop => self.comprehension_loop(heap, value, b)?,
             Task::CompIter => self.comprehension_iter(heap, value, b, c)?,
             Task::StoreComp => self.store_element(heap, b)?,
@@ -435,9 +446,8 @@ impl State {
             | ScopeKind::DictComp
             | ScopeKind::SetComp
             | ScopeKind::GenExpr) => self.comprehension_body(heap, root, kind)?,
-            ScopeKind::Class | ScopeKind::Function => {
-                return Err(CompileError::NotSupported.into());
-            }
+            ScopeKind::Function => self.function_body(heap, root)?,
+            ScopeKind::Class => return Err(CompileError::NotSupported.into()),
         }
         self.push(heap, Task::Return, Value::NULL, 0, 0)?;
         self.push(heap, Task::End, Value::NULL, index, pass as usize)?;

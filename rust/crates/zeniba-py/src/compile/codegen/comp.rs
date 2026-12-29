@@ -1,5 +1,5 @@
-//! The scopes that an expression makes (`lambda`, comprehensions and generator
-//! expressions), `yield` and the walrus.
+//! The scopes inside a scope and their parameters (`def`, `lambda`,
+//! comprehensions and generator expressions), `yield` and the walrus.
 
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c, MIT.
 // Copyright (c) 2013-2020 Damien P. George
@@ -18,10 +18,52 @@ use crate::compile::node::{self, Node};
 use crate::heap::Heap;
 use crate::{Fault, Value, code, names, opcode};
 
-/// The child of a `lambdef` and of a `comp_for` that the parser left blank, for
-/// the scope that the node makes.
-const LAMBDA_BLANK: usize = 2;
+/// The child of a `comp_for` that the parser left blank, for the scope that the
+/// node makes.
 const COMP_BLANK: usize = 3;
+
+/// How the parameters of a `def` and of a `lambda` are written in the tree.
+pub(super) struct Params {
+    list: Rule,
+    name: Rule,
+    star: Rule,
+    double_star: Rule,
+    /// The child of the node with the list, that of a parameter with its
+    /// default, and the child of the node that the parser left blank.
+    at: usize,
+    default: usize,
+    blank: usize,
+}
+
+/// `funcdef`: name, parameters, return annotation, body, blank.
+const DEF: Params = Params {
+    list: Rule::Typedargslist,
+    name: Rule::TypedargslistName,
+    star: Rule::TypedargslistStar,
+    double_star: Rule::TypedargslistDblStar,
+    at: 1,
+    default: 2,
+    blank: 4,
+};
+
+/// `lambdef`: parameters, body, blank.
+const LAMBDA: Params = Params {
+    list: Rule::Varargslist,
+    name: Rule::VarargslistName,
+    star: Rule::VarargslistStar,
+    double_star: Rule::VarargslistDblStar,
+    at: 0,
+    default: 1,
+    blank: 2,
+};
+
+fn params_of(heap: &Heap<'_>, node: Value) -> Result<&'static Params, Fault> {
+    Ok(if node::rule_of(heap, node)? == Some(Rule::Funcdef) {
+        &DEF
+    } else {
+        &LAMBDA
+    })
+}
 
 // What `compile_funcdef_lambdef_param` has seen.
 const STAR: usize = 1;
@@ -48,7 +90,11 @@ impl State {
             return Ok(());
         }
         let parent = Some(self.scope_index);
-        let new = scope::new_scope(heap, kind, parent, node, kind.simple_name())?;
+        let name = match kind {
+            ScopeKind::Function | ScopeKind::Class => node::child(heap, node, 0)?,
+            _ => kind.simple_name(),
+        };
+        let new = scope::new_scope(heap, kind, parent, node, name)?;
         let count = self.scope_count;
         let mut array = get(heap, self.scopes, 0)?;
         let copied = block::grow(heap, &mut array, count, count + 1)?;
@@ -107,12 +153,19 @@ impl State {
 
     /// `compile_lambdef`.
     pub(super) fn lambda(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
-        self.link_scope(heap, ScopeKind::Lambda, value, value, LAMBDA_BLANK)?;
+        self.link_scope(heap, ScopeKind::Lambda, value, value, LAMBDA.blank)?;
         self.push(heap, Task::Defaults, value, 0, 0)
     }
 
-    /// The defaults of the parameters of a `lambda` from `at` on, then the
-    /// function: `compile_funcdef_lambdef`.
+    /// `compile_funcdef_helper`: makes the function of a `funcdef` and leaves
+    /// it on the stack. The annotations are not compiled.
+    pub(super) fn function(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
+        self.link_scope(heap, ScopeKind::Function, value, value, DEF.blank)?;
+        self.push(heap, Task::Defaults, value, 0, 0)
+    }
+
+    /// The defaults of the parameters of a `def` or `lambda` from `at` on, then
+    /// the function: `compile_funcdef_lambdef`.
     pub(super) fn defaults(
         &mut self,
         heap: &mut Heap<'_>,
@@ -120,34 +173,37 @@ impl State {
         at: usize,
         seen: usize,
     ) -> Result<(), Stop> {
-        let params = node::child(heap, value, 0)?;
-        if at >= list_len(heap, params, Rule::Varargslist)? {
-            let (positional, keyword) = self.count_defaults(heap, params, at)?;
+        let shape = params_of(heap, value)?;
+        let params = node::child(heap, value, shape.at)?;
+        if at >= list_len(heap, params, shape.list)? {
+            let (positional, keyword) = self.count_defaults(heap, shape, params, at)?;
             if positional > 0 && keyword == 0 {
                 self.emit.build(heap, opcode::BUILD_TUPLE, positional)?;
                 self.emit.load_null(heap)?;
             }
-            let index = self.linked_scope(heap, value, LAMBDA_BLANK)?;
+            let index = self.linked_scope(heap, value, shape.blank)?;
             return self.close_over(heap, index, positional, keyword);
         }
-        let param = list_item(heap, params, Rule::Varargslist, at)?;
+        let param = list_item(heap, params, shape.list, at)?;
         let mut seen_now = seen;
+        // A parameter without a default, with or without an annotation.
+        let mut plain = false;
         match node::node(heap, param)? {
-            Node::Name(_) if seen & (STAR | DEFAULT) == DEFAULT => {
-                return self.fail_at(heap, param, CompileError::NonDefaultAfterDefault);
-            }
-            Node::Branch(branch) if branch.rule == Rule::VarargslistStar => seen_now |= STAR,
-            Node::Branch(branch) if branch.rule == Rule::VarargslistName => {
+            Node::Name(_) => plain = true,
+            Node::Branch(branch) if branch.rule == shape.star => seen_now |= STAR,
+            Node::Branch(branch) if branch.rule == shape.name => {
                 let name = name_of(heap, node::child(heap, param, 0)?)?;
-                let default = node::child(heap, param, 1)?;
-                if seen & STAR == 0 {
+                let default = node::child(heap, param, shape.default)?;
+                if default.is_null() {
+                    plain = true;
+                } else if seen & STAR == 0 {
                     seen_now |= DEFAULT;
                     self.compile(heap, default)?;
                 } else {
                     // The first default after a star makes the tuple of the
                     // positional ones and the map.
                     if seen & DICT == 0 {
-                        let (positional, _) = self.count_defaults(heap, params, at)?;
+                        let (positional, _) = self.count_defaults(heap, shape, params, at)?;
                         if positional > 0 {
                             self.emit.build(heap, opcode::BUILD_TUPLE, positional)?;
                         } else {
@@ -163,6 +219,9 @@ impl State {
             }
             _ => {}
         }
+        if plain && seen & (STAR | DEFAULT) == DEFAULT {
+            return self.fail_at(heap, param, CompileError::NonDefaultAfterDefault);
+        }
         self.push(heap, Task::Defaults, value, at + 1, seen_now)
     }
 
@@ -171,16 +230,25 @@ impl State {
     fn count_defaults(
         &mut self,
         heap: &Heap<'_>,
+        shape: &Params,
         params: Value,
         end: usize,
     ) -> Result<(usize, usize), Fault> {
         let (mut positional, mut keyword, mut star) = (0, 0, false);
         for at in 0..end {
-            let param = list_item(heap, params, Rule::Varargslist, at)?;
+            let param = list_item(heap, params, shape.list, at)?;
             match node::rule_of(heap, param)? {
-                Some(Rule::VarargslistStar) => star = true,
-                Some(Rule::VarargslistName) if star => keyword += 1,
-                Some(Rule::VarargslistName) => positional += 1,
+                Some(rule) if rule == shape.star => star = true,
+                Some(rule)
+                    if rule == shape.name
+                        && !node::child(heap, param, shape.default)?.is_null() =>
+                {
+                    if star {
+                        keyword += 1;
+                    } else {
+                        positional += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -189,19 +257,20 @@ impl State {
     }
 
     /// `compile_scope_func_lambda_param` of the parameters from `at` on, in the
-    /// scope pass of the `lambda`.
-    pub(super) fn lambda_param(
+    /// scope pass of the function.
+    pub(super) fn param(
         &mut self,
         heap: &mut Heap<'_>,
         value: Value,
         at: usize,
         star: bool,
     ) -> Result<(), Stop> {
-        let params = node::child(heap, value, 0)?;
-        if at >= list_len(heap, params, Rule::Varargslist)? {
+        let shape = params_of(heap, value)?;
+        let params = node::child(heap, value, shape.at)?;
+        if at >= list_len(heap, params, shape.list)? {
             return Ok(());
         }
-        let param = list_item(heap, params, Rule::Varargslist, at)?;
+        let param = list_item(heap, params, shape.list, at)?;
         let scope = self.scope(heap, self.scope_index)?;
         let flags = number(heap, scope, scope::FLAGS)?;
         // `**` is the last one.
@@ -225,11 +294,11 @@ impl State {
                 }
                 slash = true;
             }
-            Node::Branch(branch) if branch.rule == Rule::VarargslistName => {
+            Node::Branch(branch) if branch.rule == shape.name => {
                 name = Some(name_of(heap, node::child(heap, param, 0)?)?);
                 count = Some(counted);
             }
-            Node::Branch(branch) if branch.rule == Rule::VarargslistStar => {
+            Node::Branch(branch) if branch.rule == shape.star => {
                 if star {
                     return self.fail_at(heap, param, CompileError::InvalidSyntax);
                 }
@@ -237,11 +306,17 @@ impl State {
                 id_flags |= IS_STAR_PARAM;
                 let child = node::child(heap, param, 0)?;
                 if !child.is_null() {
+                    // `def` has a `tfpdef` around the name, for the annotation.
+                    let child = if node::rule_of(heap, child)? == Some(Rule::Tfpdef) {
+                        node::child(heap, child, 0)?
+                    } else {
+                        child
+                    };
                     name = Some(name_of(heap, child)?);
                     new_flags = code::VARARGS;
                 }
             }
-            Node::Branch(branch) if branch.rule == Rule::VarargslistDblStar => {
+            Node::Branch(branch) if branch.rule == shape.double_star => {
                 name = Some(name_of(heap, node::child(heap, param, 0)?)?);
                 id_flags |= IS_DBL_STAR_PARAM;
                 new_flags = code::VARKEYWORDS;
@@ -259,13 +334,7 @@ impl State {
             }
         }
         // The counts may change only once: they come after every allocation.
-        self.push(
-            heap,
-            Task::LambdaParam,
-            value,
-            at + 1,
-            usize::from(star_now),
-        )?;
+        self.push(heap, Task::Param, value, at + 1, usize::from(star_now))?;
         if let Some(name) = name {
             let id = Id {
                 kind: IdKind::Local,
@@ -293,10 +362,19 @@ impl State {
         let line = node::branch(heap, value)?.line;
         self.emit.set_source_line(heap, line)?;
         if self.emit.pass == Pass::Scope {
-            self.push(heap, Task::LambdaParam, value, 0, 0)?;
+            self.push(heap, Task::Param, value, 0, 0)?;
         }
         self.compile(heap, node::child(heap, value, 1)?)?;
         self.then(heap, Task::LambdaEnd, 0)
+    }
+
+    /// The body of a `def`, which returns `None` at its end.
+    pub(super) fn function_body(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
+        if self.emit.pass == Pass::Scope {
+            self.push(heap, Task::Param, value, 0, 0)?;
+        }
+        self.compile(heap, node::child(heap, value, 3)?)?;
+        self.then(heap, Task::LoadNone, 0)
     }
 
     /// A `lambda` that yields returns `None`, not its expression.

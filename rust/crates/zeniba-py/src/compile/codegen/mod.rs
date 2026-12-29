@@ -24,6 +24,7 @@ mod driver;
 mod emit;
 mod error;
 mod expr;
+mod func;
 mod image;
 mod rules;
 mod scope;
