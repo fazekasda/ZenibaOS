@@ -167,7 +167,7 @@ A branch of the rule `ConstObject` has one child, which is the object of a liter
 
 ## The compiler
 
-`compile::codegen` turns the tree into an `.mpy` image with the bytecode that `mpy-cross` makes. It follows `py/compile.c`, `py/scope.c` and `py/emitbc.c` pass by pass: the same scopes, the same instructions, the same order of names and constants, the same line table and the same frame sizes. So far it does the module scope with statement lists, `pass`, `if`, `while`, `for`, `break`, `continue`, `global`, `nonlocal`, `del`, expression statements and every form of assignment and of `import`, all expressions, `yield` as a statement, the scopes of `def`, `class`, `lambda`, comprehensions and generator expressions, decorators and `return`. `try`, `with`, `raise` and `assert` are missing. Anything else is `NotImplementedError: not supported yet (RS15)`.
+`compile::codegen` turns the tree into an `.mpy` image with the bytecode that `mpy-cross` makes. It follows `py/compile.c`, `py/scope.c` and `py/emitbc.c` pass by pass: the same scopes, the same instructions, the same order of names and constants, the same line table and the same frame sizes. So far it does the module scope with statement lists, `pass`, `if`, `while`, `for`, `break`, `continue`, `global`, `nonlocal`, `del`, expression statements, `try`, `with`, `raise`, `assert`, every form of assignment and of `import`, all expressions, `yield` as a statement, the scopes of `def`, `class`, `lambda`, comprehensions and generator expressions, decorators and `return`: all statements but those with `async` and `await`, which the parser refuses.
 
 **The driver.** It does not recurse. The work is a stack of tasks in the arena, and a task is a call that is still to be made: its kind, one value (usually a node) and two numbers. A rule of the grammar is a function that appends tasks in the order in which `compile.c` makes the calls. The driver turns what a task appended around, so that the first runs next. `compile_if_stmt` reads
 
@@ -187,6 +187,17 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 **Loops.** `break` and `continue` need the labels of the loop around them and whether it has an iterator to drop. That is state of the compiler, which a task changes before and after the body, so `else` has the loop outside. A `for` over `range()` with one to three plain arguments and a small integer as step counts on the stack, as in `compile.c`.
 
 **Class and import.** A class is a scope like a function, built by a call of `__build_class__`. The name of `import a.b.c` is one string that the compiler puts together, so it is limited to 255 bytes, like other names. The dots of a `from` import are counted a part in each task.
+
+**Blocks.** `try` and `with` count how deep they are nested, for the frame size and for `break` and `continue`, which leave as many blocks as are between them and their loop. An `except` block and an item of `with` take a task each. A program that `Input::Single` reads prints the values of the expression statements of its module scope through `__repl_print__`. `mpy-cross` has no such mode, so no test compares it.
+
+**Known walks over the limit.** Six walks still run in one step and can pass `STEP_FUEL` when one scope has very many names. The numbers are estimates that count 3 words for a name that is read and 3 more for one that is searched and written.
+
+- `compute_things`, the numbers of the locals: from about 350 names.
+- The loop in `end_pass` that writes the cells: from about 1,300 names.
+- `swap_star`, which looks for `*x` and the parameter after it: from about 1,300 names.
+- `super_call`, which looks for the first parameter, in a function without one: from about 1,300 names.
+- `count_defaults`: from about 1,000 parameters.
+- The search for the starred target of an unpacking: from about 1,300 targets.
 
 **Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the whole line of the traceback with the block, the class and the text. The comparison is skipped where `MICROPY_MPYCROSS` is not set.
 

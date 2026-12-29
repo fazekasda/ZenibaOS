@@ -200,7 +200,7 @@ fn functions_stop_and_start_anywhere() {
 #[derive(Default, Debug)]
 pub(super) struct Steps {
     /// Tasks added to the waiting ones.
-    tasks: usize,
+    pub(super) tasks: usize,
     /// Bytes added to the prelude of the pass that it is in.
     info: usize,
     /// Names of the scope that the prelude of the arguments reads.

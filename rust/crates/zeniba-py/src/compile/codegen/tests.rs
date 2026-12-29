@@ -41,8 +41,12 @@ fn name(heap: &mut Heap<'_>, names: &mut Names, text: &str) -> Value {
 
 /// A compiler of the tree of `source`, from a file with the name `t.py`.
 pub(super) fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> Value {
+    compiler_of(heap, names, source, Input::File)
+}
+
+fn compiler_of(heap: &mut Heap<'_>, names: &mut Names, source: &str, input: Input) -> Value {
     let source = new_bytes(heap, source.as_bytes()).unwrap();
-    let parser = new_parser(heap, source, Input::File).unwrap();
+    let parser = new_parser(heap, source, input).unwrap();
     let root = loop {
         let mut fuel = 1000;
         match parse_step(heap, names, parser, &mut fuel).unwrap() {
@@ -52,7 +56,7 @@ pub(super) fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> 
         }
     };
     let file = name(heap, names, "t.py");
-    new_compiler(heap, root, file, Input::File).unwrap()
+    new_compiler(heap, root, file, input).unwrap()
 }
 
 /// Runs a compiler with `fuel` for each step, collecting when memory runs out,
@@ -192,10 +196,15 @@ fn an_if_with_an_else_has_short_jumps() {
 
 /// The bytecode of the module of an image: what follows its prelude.
 pub(super) fn body(source: &str) -> Vec<u8> {
+    body_of(source, Input::File)
+}
+
+/// The bytecode of the module.
+pub(super) fn body_of(source: &str, input: Input) -> Vec<u8> {
     let mut memory = std::vec![0; WORDS];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
-    let compiler = compiler(&mut heap, &mut names, source);
+    let compiler = compiler_of(&mut heap, &mut names, source, input);
     let Compiled::Done(image) = run(&mut heap, &mut names, compiler, 1000) else {
         panic!("{source:?}");
     };

@@ -31,18 +31,12 @@ impl State {
                 TokenKind::KwNone => self.emit.load_none(heap)?,
                 TokenKind::KwTrue => self.emit.load_bool(heap, true)?,
                 TokenKind::KwFalse => self.emit.load_bool(heap, false)?,
-                TokenKind::Ellipsis => self.load_object(heap, Value::ELLIPSIS)?,
+                TokenKind::Ellipsis => self.emit.load_object(heap, Value::ELLIPSIS)?,
                 _ => return Err(Fault::Corrupt.into()),
             },
             Node::Branch(branch) => self.branch(heap, branch)?,
         }
         Ok(())
-    }
-
-    /// A constant of the table, which is searched one by one.
-    fn load_object(&mut self, heap: &mut Heap<'_>, object: Value) -> Result<(), Stop> {
-        self.cost += (self.emit.tables.const_count / 8) as u32;
-        self.emit.load_object(heap, object)
     }
 
     fn branch(&mut self, heap: &mut Heap<'_>, branch: Branch) -> Result<(), Stop> {
@@ -54,7 +48,7 @@ impl State {
                 return self.emit.load_str(heap, object);
             }
             self.emit.set_source_line(heap, branch.line)?;
-            return self.load_object(heap, object);
+            return self.emit.load_object(heap, object);
         }
         self.emit.set_source_line(heap, branch.line)?;
         match branch.rule {

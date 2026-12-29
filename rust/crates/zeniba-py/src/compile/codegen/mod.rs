@@ -36,6 +36,8 @@ mod tests;
 #[cfg(test)]
 mod tests_comp;
 #[cfg(test)]
+mod tests_except;
+#[cfg(test)]
 mod tests_expr;
 #[cfg(test)]
 mod tests_func;

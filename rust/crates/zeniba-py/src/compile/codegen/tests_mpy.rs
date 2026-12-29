@@ -199,6 +199,28 @@ const SOURCES: &[&str] = &[
     "def f():\n    import a.b as c\n    from d import e\n    return c, e\n",
     "class C:\n    import a\n    from b import c\n",
     "def f():\n    global a\n    import a.b\n    def g():\n        return a\n",
+    // Blocks.
+    "try:\n    a\nexcept:\n    b\n",
+    "try:\n    a\nexcept A:\n    b\nexcept (B, C) as e:\n    e\nexcept:\n    c\nelse:\n    d\n",
+    "try:\n    a\nfinally:\n    b\n",
+    "try:\n    a\nexcept A as e:\n    b\nelse:\n    c\nfinally:\n    d\n",
+    "def f():\n    try:\n        return a\n    except A as e:\n        return e\n    finally:\n        b\n",
+    "def f():\n    for x in a:\n        try:\n            continue\n        finally:\n            break\n",
+    "for i in range(a):\n    with b:\n        try:\n            break\n        except:\n            continue\n",
+    "while a:\n    try:\n        for x in b:\n            with c:\n                break\n    finally:\n        continue\n",
+    "with a:\n    b\n",
+    "with a as b, c, d() as (e, f.g):\n    h\n",
+    "def f(a):\n    with a as b:\n        return b\n",
+    "raise\n",
+    "raise a\n",
+    "raise a from b\n",
+    "def f():\n    raise ValueError('no') from None\n",
+    "assert a\n",
+    "assert a, 'a message'\n",
+    "assert not a or b, (a,\n    b)\n",
+    "assert 0\n",
+    "assert 1, a\n",
+    "def f():\n    assert x\n    return AssertionError\n",
 ];
 
 /// Sources with an error, which both have to report with the same line, block,
@@ -255,6 +277,9 @@ const ERRORS: &[&str] = &[
     "pass\nfor f() in range(3):\n    pass\n",
     "pass\nclass C(a=1, b): pass\n",
     "pass\nclass C(**a, *b): pass\n",
+    "try:\n    pass\nexcept:\n    pass\nexcept A:\n    pass\n",
+    "try:\n    a\nexcept:\n    break\n",
+    "def f():\n    with a as 1:\n        pass\n",
 ];
 
 /// Sources where `compile.c` goes on after the error and ends up with the line
