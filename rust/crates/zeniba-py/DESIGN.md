@@ -568,6 +568,11 @@ These are on purpose and stay.
 - `__set_name__` calls run in the order in which the names were stored. MicroPython walks its table of the namespace.
 - A property, a descriptor, `__setattr__` or `__delattr__` can be stored to a class that others already inherit from. MicroPython raises `AttributeError`.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
+- Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
+- A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
+- A class that is a class attribute and defines `__get__` in its own body is given as it is.
+- `staticmethod(property(f))` gives the property.
+- A `__getattr__` that is itself a property raises `TypeError`.
 - `c.__class__ = 7` stores the value, and reading `__class__` still gives the class. MicroPython gives 7 to `c.__class__` and the class to `getattr`.
 - `object.__dict__` and `int.__dict__` raise `AttributeError`.
 - A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.

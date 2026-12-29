@@ -684,3 +684,86 @@ fn property_takes_the_keyword_doc() {
         "TypeError: extra keyword arguments given"
     );
 }
+
+/// ```python
+/// class A:
+///     pass
+/// a = A(); a.__setattr__ = 1; a.__delattr__ = 1
+/// a.x = 2; print(a.x); del a.x
+/// ```
+/// An attribute of the instance takes over no store and no delete.
+#[test]
+fn an_instance_does_not_take_over_its_stores() {
+    let mut image = Image::new();
+    let [a_name, set, delete, x] = ["a", "__setattr__", "__delattr__", "x"].map(|n| image.name(n));
+    let child = body(&mut image, "A", Vec::new(), a());
+    let code = class(&mut image, a(), "A", 0, &[]);
+    let mut code = instance(&mut image, code, "a", "A");
+    for name in [set, delete] {
+        code = code.small(1).with(LOAD_NAME, a_name).with(STORE_ATTR, name);
+    }
+    let code = code.small(2).with(LOAD_NAME, a_name).with(STORE_ATTR, x);
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, a_name).with(LOAD_ATTR, x)
+    });
+    let code = code
+        .op(LOAD_NULL)
+        .with(LOAD_NAME, a_name)
+        .with(STORE_ATTR, x);
+    check(image, std::vec![child], code, "2\n");
+}
+
+/// ```python
+/// class D:
+///     def __set_name__(self, owner, name): print(name)
+/// class S:
+///     def __set_name__(a, b): print(a)
+///     __set_name__ = staticmethod(__set_name__)
+/// n = S(); n.__set_name__ = 1; s = S(); d = D()
+/// class H:
+///     n = n
+///     s = s
+///     d = d  # after 200 names that are stored and deleted
+/// ```
+/// Only a call that is bound is made, and the names are gone through in parts.
+#[test]
+fn only_a_bound_set_name_is_called() {
+    let mut image = Image::new();
+    let [n, s, d, set_name] = ["n", "s", "d", "__set_name__"].map(|n| image.name(n));
+    let code = shows(&mut image, a(), |code| code.load(2))
+        .op(LOAD_CONST_NONE)
+        .op(RETURN_VALUE);
+    let bound = method(&mut image, "__set_name__", &["self", "owner", "name"], code);
+    let code = shows(&mut image, a(), |code| code.load(0))
+        .op(LOAD_CONST_NONE)
+        .op(RETURN_VALUE);
+    let free = method(&mut image, "__set_name__", &["a", "b"], code);
+    let first = body(&mut image, "D", std::vec![bound], a());
+    let more = wrap(
+        &mut image,
+        a(),
+        "__set_name__",
+        "staticmethod",
+        &["__set_name__"],
+    );
+    let second = body(&mut image, "S", std::vec![free], more);
+    let mut more = a()
+        .with(LOAD_NAME, n)
+        .with(STORE_NAME, n)
+        .with(LOAD_NAME, s)
+        .with(STORE_NAME, s);
+    for at in 0..200 {
+        let gone = image.name(&format!("g{at}"));
+        more = more.small(0).with(STORE_NAME, gone).with(DELETE_NAME, gone);
+    }
+    let more = more.with(LOAD_NAME, d).with(STORE_NAME, d);
+    let third = body(&mut image, "H", Vec::new(), more);
+    let code = class(&mut image, a(), "D", 0, &[]);
+    let code = class(&mut image, code, "S", 1, &[]);
+    let code = instance(&mut image, code, "n", "S");
+    let code = code.small(1).with(LOAD_NAME, n).with(STORE_ATTR, set_name);
+    let code = instance(&mut image, code, "s", "S");
+    let code = instance(&mut image, code, "d", "D");
+    let code = class(&mut image, code, "H", 2, &[]);
+    check(image, std::vec![first, second, third], code, "d\n");
+}

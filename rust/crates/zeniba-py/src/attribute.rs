@@ -358,12 +358,15 @@ pub(crate) fn store_instance(
             return Ok(Stored::Call(Invoke::new(function, receiver, rest)?));
         }
     }
+    // Of the classes only: an attribute of the instance does not take over its
+    // stores, as in CPython.
     let special = if deleting {
         names::__DELATTR__
     } else {
         names::__SETATTR__
     };
-    if let Some((function, receiver)) = method(cx, instance, special)? {
+    if let Some(member) = class::lookup(cx, class, special)? {
+        let (function, receiver) = convert(cx, member, instance, class)?;
         let both = [name, value];
         let rest = both.get(..if deleting { 1 } else { 2 });
         let rest = rest.ok_or(Fault::Corrupt)?;
@@ -449,7 +452,7 @@ fn super_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> 
         false => ops::type_value(cx, instance)?,
     };
     if !class::is_subclass(cx, class, of)? {
-        return Err(cx.raise(Error::WrongArguments));
+        return Err(cx.raise(Error::BadType));
     }
     alloc(cx.heap, Kind::Super, args)
 }
@@ -471,6 +474,9 @@ pub(crate) fn object_store(
         return Err(cx.raise(Error::UserType));
     }
     let name = class::attribute_name(cx, name)?;
+    if value.is_null() && dict::get(cx.heap, members, name)?.is_none() {
+        return Err(cx.raise(Error::NoSuchAttribute));
+    }
     store_in(cx, instance, members, name, value)
 }
 

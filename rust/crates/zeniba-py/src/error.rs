@@ -292,6 +292,8 @@ pub enum Error {
     BadType,
     /// A property without a getter.
     Unreadable,
+    /// `AttributeError: no such attribute`, of `object.__delattr__`.
+    NoSuchAttribute,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -454,9 +456,10 @@ impl Error {
             | Self::TooFewValues(_)
             | Self::TooManyValues(_) => object::VALUE_ERROR,
             Self::IndexRange(_) => object::INDEX_ERROR,
-            Self::NoAttribute { .. } | Self::TypeNoAttribute { .. } | Self::Unreadable => {
-                object::ATTRIBUTE_ERROR
-            }
+            Self::NoAttribute { .. }
+            | Self::TypeNoAttribute { .. }
+            | Self::Unreadable
+            | Self::NoSuchAttribute => object::ATTRIBUTE_ERROR,
             Self::NotImplemented(_) => object::NOT_IMPLEMENTED_ERROR,
             Self::Raised(class) => class,
             Self::NoModule(_) | Self::CannotImportName(_) => object::IMPORT_ERROR,
@@ -623,6 +626,7 @@ impl Error {
             Self::NotClassInfo => none(115),
             Self::BadType => none(116),
             Self::Unreadable => none(117),
+            Self::NoSuchAttribute => none(118),
         }
     }
 
@@ -780,6 +784,7 @@ impl Error {
             115 => Self::NotClassInfo,
             116 => Self::BadType,
             117 => Self::Unreadable,
+            118 => Self::NoSuchAttribute,
             _ => return None,
         })
     }
@@ -824,6 +829,7 @@ mod tests {
             Error::NotClassInfo,
             Error::BadType,
             Error::Unreadable,
+            Error::NoSuchAttribute,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,
