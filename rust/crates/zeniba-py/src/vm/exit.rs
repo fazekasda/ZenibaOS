@@ -23,7 +23,7 @@ impl Vm<'_> {
         let Some(raised) = self.exception() else {
             return Ok(None);
         };
-        let class = exception::class_of(&self.heap, raised)?;
+        let class = exception::base_class_of(&self.heap, raised)?;
         if !exception::is_subclass(class, object::SYSTEM_EXIT) {
             return Ok(None);
         }

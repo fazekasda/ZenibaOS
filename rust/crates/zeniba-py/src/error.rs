@@ -292,6 +292,8 @@ pub enum Error {
     BadType,
     /// A property without a getter.
     Unreadable,
+    /// `TypeError: multiple bases have instance lay-out conflict`.
+    LayoutConflict,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -405,7 +407,8 @@ impl Error {
             | Self::UserType
             | Self::NotClass
             | Self::NotClassInfo
-            | Self::BadType => object::TYPE_ERROR,
+            | Self::BadType
+            | Self::LayoutConflict => object::TYPE_ERROR,
             Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -623,6 +626,7 @@ impl Error {
             Self::NotClassInfo => none(115),
             Self::BadType => none(116),
             Self::Unreadable => none(117),
+            Self::LayoutConflict => none(118),
         }
     }
 
@@ -780,6 +784,7 @@ impl Error {
             115 => Self::NotClassInfo,
             116 => Self::BadType,
             117 => Self::Unreadable,
+            118 => Self::LayoutConflict,
             _ => return None,
         })
     }
@@ -824,6 +829,7 @@ mod tests {
             Error::NotClassInfo,
             Error::BadType,
             Error::Unreadable,
+            Error::LayoutConflict,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

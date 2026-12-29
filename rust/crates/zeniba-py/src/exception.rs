@@ -23,6 +23,7 @@ use crate::error::Encoded;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Object, Type, static_object};
 use crate::ops::types::EMPTY_SLOTS;
+use crate::class;
 use crate::{Context, Error, Fault, Reply, Value, names};
 
 // Values of an exception block.
@@ -33,13 +34,18 @@ const P1: usize = 2;
 const P2: usize = 3;
 /// The entries of the traceback: see `trace`.
 const TRACE: usize = 4;
-const VALUES: usize = 5;
+/// The attributes of an instance of a class of the program, else `NULL`.
+const MEMBERS: usize = 5;
+const VALUES: usize = 6;
 // Raw words.
 /// The number of the error, 0 for an exception that got its arguments.
 const CODE: usize = 0;
 const A: usize = 1;
 const B: usize = 2;
 const TRACE_LEN: usize = 3;
+/// Whether the arguments of an instance of a class of the program came from
+/// `__init__` of the built-in type, `A` as it has no error.
+const INITIALISED: usize = A;
 pub(crate) const RAW_WORDS: usize = 4;
 
 /// The most bases between a class and `BaseException`.
@@ -167,6 +173,62 @@ pub(crate) fn new(heap: &mut Heap<'_>, class: Value, args: Value) -> Result<Valu
     Ok(exception)
 }
 
+/// An instance of a class of the program that has a built-in exception as a
+/// base, with no arguments yet.
+pub(crate) fn new_of_class(
+    heap: &mut Heap<'_>,
+    class: Value,
+    members: Value,
+) -> Result<Value, Fault> {
+    let exception = new(heap, class, Value::EMPTY_TUPLE)?;
+    set(heap, exception, MEMBERS, members)?;
+    Ok(exception)
+}
+
+pub(crate) fn members(heap: &Heap<'_>, exception: Value) -> Result<Value, Fault> {
+    get(heap, exception, MEMBERS)
+}
+
+/// Gives an instance of a class of the program the arguments of its call, as
+/// the built-in constructor does when `__init__` has not called it.
+pub(crate) fn give_args(heap: &mut Heap<'_>, exception: Value, args: Value) -> Result<(), Fault> {
+    match raw(heap, exception, INITIALISED)? {
+        0 => set(heap, exception, ARGS, args),
+        _ => Ok(()),
+    }
+}
+
+/// `__init__` of the built-in type.
+pub(crate) fn init(heap: &mut Heap<'_>, exception: Value, args: Value) -> Result<(), Fault> {
+    set(heap, exception, ARGS, args)?;
+    set_raw(heap, exception, INITIALISED, 1)
+}
+
+pub(crate) fn initialised(heap: &Heap<'_>, exception: Value) -> Result<bool, Fault> {
+    Ok(raw(heap, exception, INITIALISED)? != 0)
+}
+
+/// The built-in type of a class: itself, or the built-in base of a class of the
+/// program, `NULL` if it has none.
+pub(crate) fn base_of(heap: &Heap<'_>, class: Value) -> Result<Value, Fault> {
+    match class::is_class(heap, class)? {
+        true => class::native(heap, class),
+        false => Ok(class),
+    }
+}
+
+/// The built-in type of an exception, which says how the VM treats it.
+pub(crate) fn base_class_of(heap: &Heap<'_>, exception: Value) -> Result<Value, Fault> {
+    let class = class_of(heap, exception)?;
+    base_of(heap, class)
+}
+
+/// Whether a value is a class that `raise` makes an exception of.
+pub(crate) fn is_raisable_class(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(is_exception_type(value)
+        || (class::is_class(heap, value)? && !class::native(heap, value)?.is_null()))
+}
+
 /// The exception of an error of the VM.
 pub(crate) fn new_error(heap: &mut Heap<'_>, error: Error) -> Result<Value, Fault> {
     let exception = alloc(heap, error.class())?;
@@ -242,13 +304,18 @@ pub(crate) fn args(cx: &mut Context<'_, '_>, exception: Value) -> Result<Value, 
     Ok(args)
 }
 
+/// Whether exceptions have this attribute.
+pub(crate) fn has_attribute(name: Value) -> bool {
+    matches!(name, names::ARGS | names::VALUE | names::ERRNO)
+}
+
 /// `args`, and `value` and `errno`, which are the first of them.
-fn attribute(
+pub(crate) fn attribute(
     cx: &mut Context<'_, '_>,
     exception: Value,
     name: Value,
 ) -> Result<Option<Value>, Fault> {
-    if name != names::ARGS && name != names::VALUE && name != names::ERRNO {
+    if !has_attribute(name) {
         return Ok(None);
     }
     let args = args(cx, exception)?;
@@ -287,8 +354,8 @@ pub(crate) fn matches(
         true => class_of(cx.heap, value)?,
         false => value,
     };
-    if is_exception_type(classes) {
-        return Ok(Ok(is_subclass(class, classes)));
+    if is_raisable_class(cx.heap, classes)? {
+        return Ok(Ok(catches(cx, class, classes)?));
     }
     let count = match classes {
         Value::EMPTY_TUPLE => 0,
@@ -299,13 +366,22 @@ pub(crate) fn matches(
     };
     for at in 0..count {
         let of = cx.heap.values(classes)?.get(at).ok_or(Fault::Corrupt)?;
-        if !is_exception_type(of) {
+        if !is_raisable_class(cx.heap, of)? {
             return Ok(Err(of));
         }
-        cx.charge(1);
-        if is_subclass(class, of) {
+        cx.charge(16);
+        if catches(cx, class, of)? {
             return Ok(Ok(true));
         }
     }
     Ok(Ok(false))
+}
+
+/// Whether `except of:` takes an exception of `class`. Both are classes, built
+/// in or of the program.
+fn catches(cx: &mut Context<'_, '_>, class: Value, of: Value) -> Result<bool, Fault> {
+    if class::is_class(cx.heap, of)? {
+        return Ok(class::is_class(cx.heap, class)? && class::is_subclass(cx, class, of)?);
+    }
+    Ok(is_subclass(base_of(cx.heap, class)?, of))
 }

@@ -299,6 +299,7 @@ objects! {
     DELATTR = Object::Stepped(&access::DELATTR),
     OBJECT_INIT = Object::Function(&class::OBJECT_INIT),
     OBJECT_NEW = Object::Function(&class::OBJECT_NEW),
+    EXCEPTION_INIT = Object::Function(&class::EXCEPTION_INIT),
     ISINSTANCE = Object::Text(&class::ISINSTANCE),
     ISSUBCLASS = Object::Text(&class::ISSUBCLASS),
     ANY_CLASS = Object::Stepped(&class::ANY_CLASS),

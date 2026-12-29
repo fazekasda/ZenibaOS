@@ -10,6 +10,7 @@
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
 use crate::attribute;
+use crate::exception;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Builtin, Calls, Object, Stepped, TextFn, static_object};
 use crate::string::{self, Text};
@@ -25,7 +26,9 @@ const ORDER: usize = 3;
 /// number or `NULL`. It may be old: it counts only if the class is there, see
 /// [`Order`].
 const PLACE: usize = 4;
-const CLASS_VALUES: usize = 5;
+/// The built-in type that an instance is also one of, else `NULL`.
+const NATIVE: usize = 5;
+const CLASS_VALUES: usize = 6;
 // Values of an instance block.
 const CLASS: usize = 0;
 const MEMBERS: usize = 1;
@@ -126,8 +129,17 @@ pub(crate) fn is_class(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference() && heap.kind(value)? == Kind::Class)
 }
 
+/// Whether a value is an instance of a class of the program, or of `object`.
+/// One of a class with a built-in exception as a base is an exception block.
 pub(crate) fn is_instance(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
-    Ok(value.is_reference() && heap.kind(value)? == Kind::Instance)
+    if !value.is_reference() {
+        return Ok(false);
+    }
+    Ok(match heap.kind(value)? {
+        Kind::Instance => true,
+        Kind::Exception => is_class(heap, exception::class_of(heap, value)?)?,
+        _ => false,
+    })
 }
 
 fn field(heap: &Heap<'_>, block: Value, kind: Kind, at: usize) -> Result<Value, Fault> {
@@ -152,13 +164,24 @@ pub(crate) fn namespace(heap: &Heap<'_>, class: Value) -> Result<Value, Fault> {
 
 /// The class of an instance.
 pub(crate) fn of(heap: &Heap<'_>, instance: Value) -> Result<Value, Fault> {
-    field(heap, instance, Kind::Instance, CLASS)
+    match exception::is_instance(heap, instance)? {
+        true => exception::class_of(heap, instance),
+        false => field(heap, instance, Kind::Instance, CLASS),
+    }
+}
+
+/// The built-in type that the instances of a class are also one of.
+pub(crate) fn native(heap: &Heap<'_>, class: Value) -> Result<Value, Fault> {
+    field(heap, class, Kind::Class, NATIVE)
 }
 
 /// The dictionary of the attributes of an instance, `NULL` for an `object()`,
 /// which takes none.
 pub(crate) fn members(heap: &Heap<'_>, instance: Value) -> Result<Value, Fault> {
-    field(heap, instance, Kind::Instance, MEMBERS)
+    match exception::is_instance(heap, instance)? {
+        true => exception::members(heap, instance),
+        false => field(heap, instance, Kind::Instance, MEMBERS),
+    }
 }
 
 fn set(heap: &mut Heap<'_>, block: Value, at: usize, value: Value) -> Result<(), Fault> {
@@ -175,6 +198,9 @@ pub(crate) fn new_instance(heap: &mut Heap<'_>, class: Value) -> Result<Value, F
         true => Value::NULL,
         false => dict::new_dict(heap)?,
     };
+    if class != object::OBJECT_TYPE && !native(heap, class)?.is_null() {
+        return exception::new_of_class(heap, class, members);
+    }
     let instance = heap.alloc(Kind::Instance, INSTANCE_VALUES)?;
     set(heap, instance, CLASS, class)?;
     set(heap, instance, MEMBERS, members)?;
@@ -193,16 +219,18 @@ fn item(heap: &Heap<'_>, tuple: Value, at: usize) -> Result<Value, Fault> {
     heap.values(tuple)?.get(at).ok_or(Fault::Corrupt)
 }
 
-/// A base that is not `object` has to be a class of the program.
+/// A base that is not `object` has to be a class of the program or a type of
+/// exceptions.
 fn check_base(cx: &mut Context<'_, '_>, base: Value) -> Result<(), Fault> {
-    if base == object::OBJECT_TYPE || is_class(cx.heap, base)? {
+    if base == object::OBJECT_TYPE
+        || is_class(cx.heap, base)?
+        || exception::is_exception_type(base)
+    {
         return Ok(());
     }
     if let Some(Object::Type(kind)) = static_object(base) {
         // A built-in base comes with a later part.
-        let callable = kind.construct.is_some()
-            || !kind.construct_stepped.is_null()
-            || crate::exception::is_exception_type(base);
+        let callable = kind.construct.is_some() || !kind.construct_stepped.is_null();
         return match callable {
             true => ops::not_yet(cx, Later::Rs13),
             false => Err(cx.raise(Error::BaseType(kind.name))),
@@ -221,6 +249,8 @@ fn check_base(cx: &mut Context<'_, '_>, base: Value) -> Result<(), Fault> {
 pub(crate) struct Order {
     pub(crate) entries: [Value; MAX_ORDER],
     pub(crate) used: usize,
+    /// The built-in type among the entries, else `NULL`. There is at most one.
+    pub(crate) native: Value,
     /// The entries of the orders of the bases that were read.
     pub(crate) read: usize,
     /// The positions that were read from classes.
@@ -232,6 +262,7 @@ impl Order {
         Self {
             entries: [Value::NULL; MAX_ORDER],
             used: 1,
+            native: Value::NULL,
             read: 0,
             looked: 0,
         }
@@ -247,16 +278,31 @@ impl Order {
         Ok(entry == Some(&class))
     }
 
-    /// Adds the orders of the bases one after another, each class once, `false`
-    /// if they do not fit. A base that is there already is skipped, as all of
-    /// its order is there too. So each base whose order is read adds itself,
-    /// and the entries and positions that are read come to at most 4,096
-    /// together for an order that fits. One that is refused copies at most
-    /// one order more.
-    pub(crate) fn merge(&mut self, heap: &mut Heap<'_>, bases: Value) -> Result<bool, Fault> {
+    /// Adds the orders of the bases one after another, each class once. A base
+    /// that is there already is skipped, as all of its order is there too. So
+    /// each base whose order is read adds itself, and the entries and positions
+    /// that are read come to at most 4,096 together for an order that fits. One
+    /// that is refused copies at most one order more.
+    ///
+    /// A built-in type that comes twice makes a conflict, as MicroPython counts
+    /// each time.
+    pub(crate) fn merge(&mut self, heap: &mut Heap<'_>, bases: Value) -> Result<Merged, Fault> {
         for at in 0..count(heap, bases)? {
             let base = item(heap, bases, at)?;
-            if base == object::OBJECT_TYPE || self.has(heap, base)? {
+            if base == object::OBJECT_TYPE {
+                continue;
+            }
+            if !base.is_reference() {
+                let merged = self.add_native(base)?;
+                if merged != Merged::Done {
+                    return Ok(merged);
+                }
+                continue;
+            }
+            if self.has(heap, base)? {
+                if !native(heap, base)?.is_null() {
+                    return Ok(Merged::Conflict);
+                }
                 continue;
             }
             // A copy, as the positions are written while it is gone through.
@@ -269,11 +315,18 @@ impl Order {
             // All of them, also when the order is refused part of the way.
             self.read += length;
             for &entry in inherited.get(..length).ok_or(Fault::Corrupt)? {
+                if !entry.is_reference() {
+                    let merged = self.add_native(entry)?;
+                    if merged != Merged::Done {
+                        return Ok(merged);
+                    }
+                    continue;
+                }
                 if self.has(heap, entry)? {
                     continue;
                 }
                 let Some(next) = self.entries.get_mut(self.used) else {
-                    return Ok(false);
+                    return Ok(Merged::Full);
                 };
                 *next = entry;
                 let place = i32::try_from(self.used).ok().and_then(Value::int);
@@ -281,8 +334,31 @@ impl Order {
                 self.used += 1;
             }
         }
-        Ok(true)
+        Ok(Merged::Done)
     }
+
+    fn add_native(&mut self, kind: Value) -> Result<Merged, Fault> {
+        if !self.native.is_null() {
+            return Ok(Merged::Conflict);
+        }
+        let Some(next) = self.entries.get_mut(self.used) else {
+            return Ok(Merged::Full);
+        };
+        *next = kind;
+        self.native = kind;
+        self.used += 1;
+        Ok(Merged::Done)
+    }
+}
+
+/// How an order is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Merged {
+    Done,
+    /// It has more than [`MAX_ORDER`] entries.
+    Full,
+    /// Two built-in types.
+    Conflict,
 }
 
 /// The class of `class name(bases)` with this namespace. `bases` is a tuple,
@@ -306,10 +382,12 @@ pub(crate) fn new(
         check_base(cx, base)?;
     }
     let mut order = Order::new();
-    let fits = order.merge(cx.heap, bases);
+    let merged = order.merge(cx.heap, bases);
     cx.charge(order.read + order.looked);
-    if !fits? {
-        return Err(cx.raise(Error::Recursion));
+    match merged? {
+        Merged::Done => {}
+        Merged::Full => return Err(cx.raise(Error::Recursion)),
+        Merged::Conflict => return Err(cx.raise(Error::LayoutConflict)),
     }
     let names = dict::used(cx.heap, dict)?;
     cx.charge(names.saturating_mul(LOOK_WORDS));
@@ -329,6 +407,7 @@ pub(crate) fn new(
     set(cx.heap, class, BASES, bases)?;
     set(cx.heap, class, DICT, dict)?;
     set(cx.heap, class, ORDER, entries)?;
+    set(cx.heap, class, NATIVE, order.native)?;
     Ok(class)
 }
 
@@ -375,6 +454,17 @@ fn search(
     let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
     for at in from..entries {
         let entry = item(cx.heap, order, at)?;
+        // The built-in type. Its `__init__` is found by `super` only, and its
+        // attributes hide those of later classes.
+        if !entry.is_reference() {
+            if from > 0 && name == names::__INIT__ {
+                return Ok(Some(object::EXCEPTION_INIT));
+            }
+            if exception::has_attribute(name) {
+                break;
+            }
+            continue;
+        }
         if let Some(found) = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)? {
             return Ok(Some(found));
         }
@@ -410,10 +500,11 @@ pub(crate) fn is_subclass(
                 return Ok(true);
             }
         }
-        return Ok(false);
+        // A base of the built-in type, such as `Exception` of `ValueError`.
+        return Ok(exception::is_subclass(native(cx.heap, class)?, of));
     }
     // The types of the VM: only those of exceptions have a base.
-    Ok(crate::exception::is_subclass(class, of))
+    Ok(exception::is_subclass(class, of))
 }
 
 /// Whether a value is a class: of the program, or a type of the VM.
@@ -601,6 +692,27 @@ pub(crate) static ISSUBCLASS: TextFn = TextFn {
 pub(crate) static OBJECT: Builtin = function(names::OBJECT, 0, 0, object_call);
 pub(crate) static OBJECT_INIT: Builtin = function(names::__INIT__, 1, 1, object_init);
 pub(crate) static OBJECT_NEW: Builtin = function(names::__NEW__, 1, 1, object_new);
+
+/// `__init__` of a built-in exception type, which `super` leads to.
+pub(crate) static EXCEPTION_INIT: Builtin = function(names::__INIT__, 1, u16::MAX, exception_init);
+
+fn exception_init(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    let (&instance, rest) = args.split_first().ok_or(Fault::Corrupt)?;
+    if !exception::is_instance(cx.heap, instance)? {
+        return Err(cx.raise(Error::WrongArgumentType));
+    }
+    let tuple = match rest.len() {
+        0 => Value::EMPTY_TUPLE,
+        len => {
+            cx.charge(len);
+            let tuple = cx.heap.alloc_filling(Kind::Tuple, len)?;
+            cx.heap.fill(tuple, rest)?;
+            tuple
+        }
+    };
+    exception::init(cx.heap, instance, tuple)?;
+    Ok(Value::NONE)
+}
 
 /// A name as the program gives it to `getattr` and the like. A `str` with the
 /// text of a static name becomes that name, which the tables of the built-in

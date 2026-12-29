@@ -321,8 +321,10 @@ pub(crate) fn type_value(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fa
 
 /// The type of an exception is that of its class.
 fn exception_type(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Fault> {
-    match static_object(exception::class_of(cx.heap, value)?) {
+    let class = exception::class_of(cx.heap, value)?;
+    match static_object(class) {
         Some(Object::Type(class)) => Ok(class),
+        _ if class::is_class(cx.heap, class)? => Ok(&types::INSTANCE),
         _ => Err(Fault::Corrupt),
     }
 }

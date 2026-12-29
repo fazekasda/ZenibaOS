@@ -14,6 +14,7 @@
 
 use super::{State, Vm};
 use crate::exception::text::{self, Cursor, Part, Shown};
+use crate::class;
 use crate::exception::{self, trace};
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};
@@ -149,11 +150,13 @@ impl Vm<'_> {
             n = at - entries * PIECES;
         }
         let class = exception::class_of(&self.heap, raised)?;
-        let Some(Object::Type(kind)) = static_object(class) else {
-            return Err(Fault::Corrupt);
+        let name = match static_object(class) {
+            Some(Object::Type(kind)) => kind.name,
+            _ if class::is_class(&self.heap, class)? => class::name(&self.heap, class)?,
+            _ => return Err(Fault::Corrupt),
         };
         Ok(match n {
-            0 => Some(Part::Text(kind.name)),
+            0 => Some(Part::Text(name)),
             1 => Some(Part::Lit(b": ")),
             _ => {
                 let context = self.context();
