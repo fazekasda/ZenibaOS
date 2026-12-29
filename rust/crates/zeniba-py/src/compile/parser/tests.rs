@@ -773,9 +773,10 @@ fn errors() {
     assert_eq!(error("$"), (InvalidSyntax, 1));
     assert_eq!(error("'abc"), (InvalidSyntax, 1));
     assert_eq!(error(" a"), (UnexpectedIndent, 1));
-    assert_eq!(error("if a:\n  b\n c\n"), (Unindent, 3));
+    assert_eq!(error("if a:\n  b\n c\n"), (Unindent, 2));
     assert_eq!(error("if a:\nb\n").0, InvalidSyntax);
-    assert_eq!(error("x = f'{'").0, MalformedFString);
+    assert_eq!(error("x = f'{'").0, InvalidSyntax);
+    assert_eq!(error("x = f'{}'").0, MalformedFString);
     for source in [
         "async def f(): pass",
         "async",

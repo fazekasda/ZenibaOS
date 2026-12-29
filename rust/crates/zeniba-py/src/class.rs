@@ -29,8 +29,9 @@ const INSTANCE_VALUES: usize = 2;
 
 /// The most entries of an order. A look-up searches them all in one step.
 pub(crate) const MAX_ORDER: usize = 64;
-/// The price of one look into a dictionary or one name, in words.
-const LOOK_WORDS: usize = 8;
+/// The price of one look into a dictionary or one name, in words: one unit of
+/// fuel, so that also a single one costs.
+const LOOK_WORDS: usize = 16;
 /// The classes of a tuple that `isinstance` looks at in one step.
 const MATCHES_PER_STEP: usize = 16;
 
@@ -240,6 +241,7 @@ pub(crate) fn new(
                 continue;
             }
             let Some(free) = order.get_mut(used) else {
+                cx.charge(compared);
                 return Err(cx.raise(Error::Recursion));
             };
             *free = entry;

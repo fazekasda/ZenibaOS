@@ -165,7 +165,7 @@ A branch of the rule `ConstObject` has one child, which is the object of a liter
 
 ## The compiler
 
-`compile::codegen` turns the tree into an `.mpy` image with the bytecode that `mpy-cross` makes. It follows `py/compile.c`, `py/scope.c` and `py/emitbc.c` pass by pass: the same scopes, the same instructions, the same order of names and constants, the same line table and the same frame sizes. So far it does the module scope with statement lists, `pass`, `if`, `global`, `nonlocal`, `del`, expression statements and every form of assignment, all expressions, `yield` as a statement, and the scopes of `lambda`, comprehensions and generator expressions. The other statements are missing. Anything else is `NotImplementedError: not supported yet (RS15)`.
+`compile::codegen` turns the tree into an `.mpy` image with the bytecode that `mpy-cross` makes. It follows `py/compile.c`, `py/scope.c` and `py/emitbc.c` pass by pass: the same scopes, the same instructions, the same order of names and constants, the same line table and the same frame sizes. So far it does the module scope with statement lists, `pass`, `if`, `global`, `nonlocal`, `del`, expression statements and every form of assignment, all expressions, `yield` as a statement, the scopes of `def`, `lambda`, comprehensions and generator expressions, decorators and `return`. The other statements are missing, `class` among them. Anything else is `NotImplementedError: not supported yet (RS15)`.
 
 **The driver.** It does not recurse. The work is a stack of tasks in the arena, and a task is a call that is still to be made: its kind, one value (usually a node) and two numbers. A rule of the grammar is a function that appends tasks in the order in which `compile.c` makes the calls. The driver turns what a task appended around, so that the first runs next. `compile_if_stmt` reads
 
@@ -180,13 +180,17 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 
 **Steps.** `compile_step` takes fuel, one for each task and more for long copies and searches. All state is one block and what it refers to, so a collection may run between two calls and a program can be stopped between any two. A task only appends above itself and is taken off after nothing can fail any more. Its other changes to the arena come out the same when it runs again: names and constants are found before they are added, the rest is maximum, or the same bytes at the same place. So after `NoSpace`, or while a dictionary is being rebuilt, the same task runs again. Blocks that grow are behind a holder, so that the state that is taken back never names a freed block.
 
+**Functions.** `def` and `lambda` share the tasks for defaults and parameters, which differ only in the rules of the tree. Annotations are not compiled, as in MicroPython, so their names do not even get a number. A decorator of `micropython` is not a value: `@micropython.bytecode` is dropped.
+
+**Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the whole line of the traceback with the block, the class and the text. The comparison is skipped where `MICROPY_MPYCROSS` is not set.
+
 **Settings of `mpy-cross`.** It builds at MicroPython's default level with its own `mpconfigport.h`, and that decides what is optimised: two and three values are swapped without a tuple, and the special case for `OrderedDict` in a dictionary display is off, since its level is below the one that turns it on and it has no `collections`.
 
 **Scopes** (`scope.rs`) are blocks in a list, the module first. An expression that makes a scope adds it to the list in its scope pass and writes its index into a child of its node that the parser left blank, as `compile.c` does. A scope keeps its names in a dictionary, which gives the order of the locals and a lookup that does not search all of them. Looking for a name in outer scopes takes one task for each scope. The `*x` parameter comes after the keyword-only ones, as in MicroPython, by exchanging two places when the names are read.
 
 **Memory.** Not measured. For a module of 1,000 lines the tree is about 80 KB. The tables of names and constants and the scopes are guessed at 10 to 30 KB, the labels at a few KB, the work stack at a few KB, and the code and the image at about 10 KB each. The image grows by doubling, so for a moment it takes up to three times its size. Once the code of all scopes is written, the compiler drops its references to the tree and the labels before it writes the image, so the tree goes if the parser is dropped too.
 
-**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is found as `compile_error_set_line` finds it: that of the node where the error is, else of the nearest statement of a list around it, else of the tree of the scope.
+**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is that of the node where the error is, else of the nearest statement of a list around it, else of the tree of the scope.
 
 **Differences from MicroPython.**
 
@@ -196,7 +200,9 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 - A `str` that `const()` named and that the image holds as a name (up to 10 bytes, or a static name of any length) is loaded like one written in place, not as a constant object. The tree does not tell the two apart. An error at such a use has another line too, since `mpy-cross` gives a constant object the line of the use (`parse.c:609`) and a short `str` none.
 - A constant tuple that nests more than 31 deep, and functions that nest more than 32 deep, are refused, as the loader would refuse them.
 - A function with more than 65,535 locals and stack slots is `RuntimeError: function too large`, and a file name of more than 255 bytes `RuntimeError: name too long`. Neither would load.
-- The limit of the work stack above, and no native or viper code.
+- The limit of the work stack above.
+- An error names the line of the faulty node, or where that has none, of the nearest statement of a list around it, or of the tree of the scope. That can be the line of the `def`, of the first decorator, or of the `if` before an `elif`. MicroPython starts from the same place, but `compile_error_set_line` writes only while the line is still 0, so where the faulty node has none and `compile.c` goes on, a later list sets it. `mpy-cross` then names a line further down.
+- There is no native code. `@micropython.native`, `viper`, `asm_thumb` and the other assemblers are `SyntaxError: invalid micropython decorator`, as in a MicroPython without them. `mpy-cross` without `-march` says `invalid arch`, and the badge's MicroPython compiles them.
 - A call with more than 255 positional or 255 keyword arguments is `SyntaxError: too many args`, and more than 255 targets before or after a `*x` are `SyntaxError: too many targets around *x`. The instructions have 8 bits for each count, and `mpy-cross` writes bytes that mean something else.
 - More than 255 variables closed over by one function, or a cell whose local number is above 255, is `RuntimeError: too many closed-over variables`. `mpy-cross` asserts or cuts the byte.
 - A jump that would leave more than 127 handlers is `RuntimeError: maximum recursion depth exceeded`, for the same reason.
@@ -557,6 +563,7 @@ These are on purpose and stay.
 - The address in the `repr` of an instance, a function or a generator is the value of the object in the arena, so it is a small number.
 - A class has at most 64 entries in its order and at most 64 bases. More raise `RuntimeError`.
 - A class name of more than 255 characters is accepted. MicroPython raises `RuntimeError`.
+- Until `__new__` is a static method (part d2): a `__new__` that is stored after the class was made, as in `C.__new__ = f`, is not bound on an instance. MicroPython binds it.
 - `c.__class__ = 7` stores the value, and reading `__class__` still gives the class. MicroPython gives 7 to `c.__class__` and the class to `getattr`.
 - `object.__dict__` and `int.__dict__` raise `AttributeError`.
 - A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.
