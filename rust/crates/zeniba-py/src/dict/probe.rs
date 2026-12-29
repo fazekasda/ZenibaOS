@@ -1,6 +1,10 @@
 //! Looking a key up, in steps, also when Python has to compare.
 
-use super::{DELETED, ENTRIES, INDEX, USED, VERSION, block, direct_equal, field, finish, triple};
+use super::key::compared_words;
+use super::{
+    DELETED, ENTRIES, INDEX, PLACE_WORDS, USED, VERSION, block, direct_equal, field, finish,
+    note_read, triple,
+};
 use crate::heap::Heap;
 use crate::string::HASH_MASK;
 use crate::{Fault, Value};
@@ -76,17 +80,27 @@ impl Search {
             self.version = version;
             self.visited = 0;
         }
-        Ok(
-            match scan(heap, dict, key, self.hash, &mut self.visited, STEP_PLACES)? {
-                Look::Same(entry) => Probe::Found(entry),
-                Look::Ask(entry) => {
-                    self.pending = entry as i32;
-                    Probe::Compare(entry)
-                }
-                Look::Absent => Probe::Absent,
-                Look::More => Probe::More,
-            },
-        )
+        let (mut visited, mut read) = (self.visited, 0);
+        let look = scan(
+            heap,
+            dict,
+            key,
+            self.hash,
+            &mut visited,
+            STEP_PLACES,
+            &mut read,
+        )?;
+        self.visited = visited;
+        note_read(heap, read);
+        Ok(match look {
+            Look::Same(entry) => Probe::Found(entry),
+            Look::Ask(entry) => {
+                self.pending = entry as i32;
+                Probe::Compare(entry)
+            }
+            Look::Absent => Probe::Absent,
+            Look::More => Probe::More,
+        })
     }
 
     /// Goes on after [`Probe::Compare`], with what `__eq__` said. If the
@@ -161,6 +175,7 @@ pub(super) fn scan(
     hash: u32,
     visited: &mut u32,
     limit: u32,
+    read: &mut usize,
 ) -> Result<Look, Fault> {
     let entries = block(heap, dict, ENTRIES)?;
     let index = block(heap, dict, INDEX)?;
@@ -180,6 +195,7 @@ pub(super) fn scan(
             return Ok(Look::More);
         }
         left -= 1;
+        *read += PLACE_WORDS;
         let n = *visited as usize;
         *visited += 1;
         let entry = match slots {
@@ -197,6 +213,7 @@ pub(super) fn scan(
         if stored.is_null() || stored_hash.as_int() != Some(hash.cast_signed()) {
             continue;
         }
+        *read += compared_words(heap, key)?;
         match direct_equal(heap, stored, key)? {
             Some(true) => return Ok(Look::Same(entry)),
             Some(false) => {}
