@@ -637,13 +637,14 @@ fn class_with(cx: &mut Context<'_, '_>, bases: &[Value]) -> Result<Value, Fault>
 }
 
 /// The order that a class with these bases gets, after itself, and the entries
-/// that were read to make it.
-fn merged(cx: &mut Context<'_, '_>, bases: &[Value]) -> (Vec<Value>, usize) {
+/// and positions that were read to make it.
+fn merged(cx: &mut Context<'_, '_>, bases: &[Value]) -> (Vec<Value>, usize, usize) {
     let tuple = cx.heap.alloc_filling(Kind::Tuple, bases.len()).unwrap();
     cx.heap.fill(tuple, bases).unwrap();
     let mut order = Order::new();
     assert!(order.merge(cx.heap, tuple).unwrap());
-    (order.entries[1..order.used].to_vec(), order.read)
+    let entries = order.entries[1..order.used].to_vec();
+    (entries, order.read, order.looked)
 }
 
 /// Classes that each inherit from the one before, the first one first.
@@ -657,11 +658,15 @@ fn chain(cx: &mut Context<'_, '_>, length: usize) -> Vec<Value> {
 }
 
 fn with_context(test: impl FnOnce(&mut Context<'_, '_>)) {
-    let image = Image::new().build(module(0, Vec::new(), a().end()));
     let room = Room {
         arena: 64 * 1024,
         ..Room::default()
     };
+    with_room(room, test);
+}
+
+fn with_room(room: Room, test: impl FnOnce(&mut Context<'_, '_>)) {
+    let image = Image::new().build(module(0, Vec::new(), a().end()));
     run_with(room, &image, |vm| test(&mut vm.context()), |_, _| {});
 }
 
@@ -675,11 +680,18 @@ fn an_order_is_made_in_one_short_step() {
         let reversed: Vec<Value> = classes.iter().rev().copied().collect();
         // One base many times is read once.
         let same = [classes[62]; 64];
-        assert_eq!(merged(cx, &same), (reversed.clone(), 63));
+        assert_eq!(merged(cx, &same), (reversed.clone(), 63, 127));
+        // The positions that are left in the classes mislead nothing.
+        assert_eq!(merged(cx, &same), (reversed.clone(), 63, 127));
         class_with(cx, &same).unwrap();
         // Each base adds one class and repeats all the others, which is the
         // most that is read.
-        assert_eq!(merged(cx, &classes), (classes.clone(), 2016));
+        assert_eq!(merged(cx, &classes), (classes.clone(), 2016, 63 + 2016));
+        // The most bases there can be, so the most that one step reads is
+        // 4,096 words.
+        let mut most = classes.clone();
+        most.push(classes[0]);
+        assert_eq!(merged(cx, &most), (classes.clone(), 2016, 64 + 2016));
         // A base that is no class is found before any order is read.
         let zero = Value::int(0).unwrap();
         let bad = [classes[62], classes[62], classes[62], zero];
@@ -694,6 +706,26 @@ fn an_order_is_made_in_one_short_step() {
         let mut expected = std::vec![bases[0]];
         expected.extend(shared.iter().rev());
         expected.extend(&bases[1..]);
-        assert_eq!(merged(cx, &bases), (expected, 21 * 43));
+        assert_eq!(merged(cx, &bases), (expected, 21 * 43, 21 + 21 * 43));
+    });
+}
+
+/// Where the classes lie makes no difference. Classes 646 words apart, and
+/// less with each one, all fell into one place of a table by their address.
+#[test]
+fn an_order_is_as_short_for_classes_far_apart() {
+    let room = Room {
+        arena: 256 * 1024,
+        ..Room::default()
+    };
+    with_room(room, |cx| {
+        let mut classes: Vec<Value> = Vec::new();
+        for n in 0..63 {
+            cx.heap.alloc(Kind::Tuple, 608 - n).unwrap();
+            let base = classes.last().map(|&class| std::vec![class]);
+            classes.push(class_with(cx, &base.unwrap_or_default()).unwrap());
+        }
+        assert_eq!(merged(cx, &classes), (classes.clone(), 2016, 63 + 2016));
+        class_with(cx, &classes).unwrap();
     });
 }

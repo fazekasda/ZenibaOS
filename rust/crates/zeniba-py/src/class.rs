@@ -21,7 +21,11 @@ const NAME: usize = 0;
 const BASES: usize = 1;
 const DICT: usize = 2;
 const ORDER: usize = 3;
-const CLASS_VALUES: usize = 4;
+/// Where the class was last put into an order that was being made, a small
+/// number or `NULL`. It may be old: it counts only if the class is there, see
+/// [`Order`].
+const PLACE: usize = 4;
+const CLASS_VALUES: usize = 5;
 // Values of an instance block.
 const CLASS: usize = 0;
 const MEMBERS: usize = 1;
@@ -210,19 +214,17 @@ fn check_base(cx: &mut Context<'_, '_>, base: Value) -> Result<(), Fault> {
     Err(cx.raise(Error::BadType))
 }
 
-/// The places of the table that says which classes an order has already: twice
-/// the most that go into it, so a search of it is short.
-const PLACES: usize = 2 * MAX_ORDER;
-
 /// The order of a class that is being made. The first entry is left for the
-/// class itself.
+/// class itself. A class is in it exactly if the position in its block is one
+/// of the used entries and that entry is the class, so it takes one look to
+/// know, wherever the classes lie in the arena.
 pub(crate) struct Order {
     pub(crate) entries: [Value; MAX_ORDER],
     pub(crate) used: usize,
-    /// The entries again, by their value, `NULL` in a free place.
-    table: [Value; PLACES],
     /// The entries of the orders of the bases that were read.
     pub(crate) read: usize,
+    /// The positions that were read from classes.
+    pub(crate) looked: usize,
 }
 
 impl Order {
@@ -230,54 +232,50 @@ impl Order {
         Self {
             entries: [Value::NULL; MAX_ORDER],
             used: 1,
-            table: [Value::NULL; PLACES],
             read: 0,
+            looked: 0,
         }
     }
 
-    /// Where `class` is in the table, or the free place where it goes.
-    fn place(&self, class: Value) -> Result<usize, Fault> {
-        // The high bits of the product depend on all bits of the value.
-        let hash = class.bits().wrapping_mul(0x9E37_79B9) >> (32 - PLACES.trailing_zeros());
-        let mut at = usize::try_from(hash).map_err(|_| Fault::Corrupt)?;
-        // At most `MAX_ORDER` places are taken, so a free one comes.
-        for _ in 0..PLACES {
-            let entry = *self.table.get(at % PLACES).ok_or(Fault::Corrupt)?;
-            if entry.is_null() || entry == class {
-                return Ok(at % PLACES);
-            }
-            at = at.wrapping_add(1);
-        }
-        Err(Fault::Corrupt)
+    fn has(&mut self, heap: &Heap<'_>, class: Value) -> Result<bool, Fault> {
+        self.looked += 1;
+        let place = field(heap, class, Kind::Class, PLACE)?.as_int();
+        let entry = place
+            .and_then(|place| usize::try_from(place).ok())
+            .filter(|&place| place < self.used)
+            .and_then(|place| self.entries.get(place));
+        Ok(entry == Some(&class))
     }
 
     /// Adds the orders of the bases one after another, each class once, `false`
     /// if they do not fit. A base that is there already is skipped, as all of
-    /// its order is there too. So the orders that are read hold less than
-    /// `MAX_ORDER * MAX_ORDER / 2` entries together.
-    pub(crate) fn merge(&mut self, heap: &Heap<'_>, bases: Value) -> Result<bool, Fault> {
+    /// its order is there too. So each base whose order is read adds itself,
+    /// and the entries and positions that are read come to at most 4,096
+    /// together.
+    pub(crate) fn merge(&mut self, heap: &mut Heap<'_>, bases: Value) -> Result<bool, Fault> {
         for at in 0..count(heap, bases)? {
             let base = item(heap, bases, at)?;
-            if base == object::OBJECT_TYPE {
+            if base == object::OBJECT_TYPE || self.has(heap, base)? {
                 continue;
             }
-            let place = self.place(base)?;
-            if *self.table.get(place).ok_or(Fault::Corrupt)? == base {
-                continue;
+            // A copy, as the positions are written while it is gone through.
+            let mut inherited = [Value::NULL; MAX_ORDER];
+            let order = heap.values(field(heap, base, Kind::Class, ORDER)?)?;
+            let length = order.len();
+            for (copy, entry) in inherited.iter_mut().zip(order.iter()) {
+                *copy = entry;
             }
-            let inherited = field(heap, base, Kind::Class, ORDER)?;
-            for entry in heap.values(inherited)?.iter() {
+            for &entry in inherited.get(..length).ok_or(Fault::Corrupt)? {
                 self.read += 1;
-                let place = self.place(entry)?;
-                let free = self.table.get_mut(place).ok_or(Fault::Corrupt)?;
-                if *free == entry {
+                if self.has(heap, entry)? {
                     continue;
                 }
                 let Some(next) = self.entries.get_mut(self.used) else {
                     return Ok(false);
                 };
-                *free = entry;
                 *next = entry;
+                let place = i32::try_from(self.used).ok().and_then(Value::int);
+                set(heap, entry, PLACE, place.ok_or(Fault::Corrupt)?)?;
                 self.used += 1;
             }
         }
@@ -307,7 +305,7 @@ pub(crate) fn new(
     }
     let mut order = Order::new();
     let fits = order.merge(cx.heap, bases);
-    cx.charge(order.read);
+    cx.charge(order.read + order.looked);
     if !fits? {
         return Err(cx.raise(Error::Recursion));
     }
