@@ -407,3 +407,21 @@ fn the_bytes_of_a_compared_name_are_counted() {
     assert_eq!(get(heap, dict, sought), Ok(Some(Value::TRUE)));
     assert_eq!(heap.take_read(1), PLACE_WORDS + 255 / 4 - FREE_WORDS);
 }
+
+/// A long name that is sought among integers of its hash reads none of its
+/// bytes, so they are not counted for each of them.
+#[test]
+fn a_long_name_among_integers_of_its_hash_is_not_counted() {
+    let mut words = std::vec![0; 1 << 14];
+    let heap = &mut Heap::new(&mut words).unwrap();
+    let dict = new_dict(heap).unwrap();
+    let text = std::vec![b'x'; 4096];
+    let hash = crate::string::hash_bytes(&text);
+    let sought = new_str(heap, &text).unwrap().unwrap();
+    let same = Value::int(hash.cast_signed()).unwrap();
+    assert_eq!(direct_hash(heap, same), Ok(Some(hash)));
+    set(heap, dict, same, Value::TRUE).unwrap();
+    heap.take_read(1);
+    assert_eq!(get(heap, dict, sought), Ok(None));
+    assert_eq!(heap.take_read(1), 0);
+}
