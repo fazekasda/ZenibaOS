@@ -294,6 +294,8 @@ pub enum Error {
     Unreadable,
     /// `AttributeError: no such attribute`, of `object.__delattr__`.
     NoSuchAttribute,
+    /// `RuntimeError: name too long`, for an attribute name.
+    NameTooLong,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -408,7 +410,7 @@ impl Error {
             | Self::NotClass
             | Self::NotClassInfo
             | Self::BadType => object::TYPE_ERROR,
-            Self::DictChanged => object::RUNTIME_ERROR,
+            Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
@@ -627,6 +629,7 @@ impl Error {
             Self::BadType => none(116),
             Self::Unreadable => none(117),
             Self::NoSuchAttribute => none(118),
+            Self::NameTooLong => none(119),
         }
     }
 
@@ -785,6 +788,7 @@ impl Error {
             116 => Self::BadType,
             117 => Self::Unreadable,
             118 => Self::NoSuchAttribute,
+            119 => Self::NameTooLong,
             _ => return None,
         })
     }
@@ -830,6 +834,7 @@ mod tests {
             Error::BadType,
             Error::Unreadable,
             Error::NoSuchAttribute,
+            Error::NameTooLong,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

@@ -36,6 +36,10 @@ pub(crate) const MAX_ORDER: usize = 64;
 /// The price of one look into a dictionary or one name, in words: one unit of
 /// fuel, so that also a single one costs.
 const LOOK_WORDS: usize = 16;
+/// The price of one place of a dictionary that a look-up reads.
+pub(crate) const PLACE_WORDS: usize = 4;
+/// The longest name of an attribute, in bytes.
+const MAX_NAME: usize = 255;
 /// The classes of a tuple that `isinstance` looks at in one step.
 const MATCHES_PER_STEP: usize = 16;
 
@@ -347,6 +351,18 @@ fn make_new_static(cx: &mut Context<'_, '_>, dict: Value) -> Result<(), Fault> {
     dict::set(cx.heap, dict, names::__NEW__, wrapper)
 }
 
+/// [`dict::get`] of a name in one dictionary, charged by the places it reads.
+pub(crate) fn get_charged(
+    cx: &mut Context<'_, '_>,
+    dict: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
+    let (found, places) = dict::get_hashed(cx.heap, dict, name, hash)?;
+    cx.charge(places.saturating_mul(PLACE_WORDS).max(LOOK_WORDS));
+    Ok(found)
+}
+
 /// What the classes of the order of `class` have under `name`, the first one
 /// that has it. `object` is not among them, as in MicroPython. It calls no
 /// Python and takes at most [`MAX_ORDER`] look-ups.
@@ -373,13 +389,19 @@ fn search(
     cx.charge(entries.saturating_mul(LOOK_WORDS));
     // Once, for a name from `getattr` can be long.
     let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
+    let mut places = 0;
+    let mut result = None;
     for at in from..entries {
         let entry = item(cx.heap, order, at)?;
-        if let Some(found) = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)? {
-            return Ok(Some(found));
+        let (found, read) = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)?;
+        places += read;
+        if found.is_some() {
+            result = found;
+            break;
         }
     }
-    Ok(None)
+    cx.charge(places.saturating_mul(PLACE_WORDS));
+    Ok(result)
 }
 
 /// As [`lookup`], but without `class` itself, which is where `super` searches.
@@ -610,6 +632,10 @@ pub(crate) fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Va
         let given = ops::type_name(cx, name)?;
         return Err(cx.raise(Error::NotStr(given)));
     };
+    // As `qstr_from_strn` of MicroPython, so a name is always short.
+    if bytes.len() > MAX_NAME {
+        return Err(cx.raise(Error::NameTooLong));
+    }
     cx.charge(bytes.len() / 4);
     let Some(Text::Str(bytes)) = string::text(cx.heap, name)? else {
         return Err(Fault::Corrupt);

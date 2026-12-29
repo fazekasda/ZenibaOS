@@ -751,3 +751,39 @@ fn an_order_is_as_short_for_classes_far_apart() {
         class_with(cx, &classes).unwrap();
     });
 }
+
+/// Names that share their first place in a dictionary make a look-up read all
+/// of them, and it is charged by what it reads.
+#[test]
+fn names_that_collide_are_charged() {
+    with_context(|cx| {
+        let dict = dict::new_dict(cx.heap).unwrap();
+        let mut names: Vec<Value> = Vec::new();
+        for n in 0u32.. {
+            let text = std::format!("k{n}");
+            let hash = crate::string::hash_bytes(text.as_bytes());
+            if dict::home_slot(hash, 256) != 0 {
+                continue;
+            }
+            let name = cx.heap.alloc_bytes_uninit(Kind::Str, text.len()).unwrap();
+            cx.heap
+                .bytes_mut(name)
+                .unwrap()
+                .copy_from_slice(text.as_bytes());
+            dict::set(cx.heap, dict, name, Value::TRUE).unwrap();
+            names.push(name);
+            if names.len() == 64 {
+                break;
+            }
+        }
+        let class = class::new(cx, names::TYPE, Value::EMPTY_TUPLE, dict).unwrap();
+        let cost = |cx: &mut Context<'_, '_>, name| {
+            *cx.fuel = 1_000;
+            assert_eq!(class::lookup(cx, class, name), Ok(Some(Value::TRUE)));
+            1_000 - *cx.fuel
+        };
+        let (first, last) = (cost(cx, names[0]), cost(cx, names[63]));
+        // One unit for the class, and one for each four places.
+        assert_eq!((first, last), (1, 1 + 16));
+    });
+}
