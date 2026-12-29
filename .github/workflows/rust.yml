@@ -1,4 +1,5 @@
-# The all-Rust experiment (rust/). It compiles and audits, and runs nothing.
+# The all-Rust experiment (rust/). It compiles and audits, and runs the unit tests
+# and MicroPython's test suite on the runner. It runs no image.
 #
 # No Actions cache, on purpose. It saved about 45 seconds a run, and each new
 # lock file added about 800 MB of entries that no later lock file could use.
@@ -30,6 +31,8 @@ jobs:
 
       - name: Check
         run: rust/check full
+      - name: MicroPython's test suite
+        run: rust/suite basics float micropython unicode import misc cmdline
       - name: Show the report
         run: |
           {
