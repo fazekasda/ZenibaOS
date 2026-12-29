@@ -44,9 +44,12 @@ pub enum CompileError {
     RedefinedNonlocal,
     NoNonlocal,
     NonlocalInModule,
+    ReturnOutside,
+    /// `@micropython.native`, `viper` and the assemblers are not there.
+    InvalidDecorator,
 }
 
-const ERRORS: [CompileError; 29] = [
+const ERRORS: [CompileError; 31] = [
     CompileError::NotSupported,
     CompileError::TooDeep,
     CompileError::BytecodeOverflow,
@@ -76,6 +79,8 @@ const ERRORS: [CompileError; 29] = [
     CompileError::RedefinedNonlocal,
     CompileError::NoNonlocal,
     CompileError::NonlocalInModule,
+    CompileError::ReturnOutside,
+    CompileError::InvalidDecorator,
 ];
 
 impl CompileError {
@@ -135,6 +140,8 @@ impl fmt::Display for CompileError {
             Self::RedefinedNonlocal => "identifier redefined as nonlocal",
             Self::NoNonlocal => "no binding for nonlocal found",
             Self::NonlocalInModule => "can't declare nonlocal in outer code",
+            Self::ReturnOutside => "'return' outside function",
+            Self::InvalidDecorator => "invalid micropython decorator",
         })
     }
 }
