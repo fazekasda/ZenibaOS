@@ -22,11 +22,7 @@ pub fn direct_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
         Class::Constant(Constant::False) => Some(0),
         Class::Constant(Constant::True) => Some(1),
         Class::Constant(_) | Class::Object(_) | Class::Module(_) => {
-                        | Kind::Property
-            | Kind::StaticMethod
-            | Kind::ClassMethod
-            | Kind::Super
-Some(fold_hash(key.bits().cast_signed()))
+            Some(fold_hash(key.bits().cast_signed()))
         }
         Class::Ref(_) => match heap.kind(key)? {
             // And so are `1.0` and 1.
@@ -86,6 +82,10 @@ fn is_identity(kind: Kind) -> bool {
             | Kind::Handle
             | Kind::Class
             | Kind::Instance
+            | Kind::Property
+            | Kind::StaticMethod
+            | Kind::ClassMethod
+            | Kind::Super
     )
 }
 

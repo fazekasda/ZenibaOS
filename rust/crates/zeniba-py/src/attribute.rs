@@ -24,9 +24,8 @@ pub(crate) const ARGUMENTS: usize = 3;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Invoke {
     pub(crate) function: Value,
-    /// The first `count` are the arguments.
+    /// The arguments, then `NULL` for the rest.
     pub(crate) args: [Value; ARGUMENTS],
-    pub(crate) count: usize,
 }
 
 impl Invoke {
@@ -39,11 +38,7 @@ impl Invoke {
             *args.get_mut(count).ok_or(Fault::Corrupt)? = value;
             count += 1;
         }
-        Ok(Self {
-            function,
-            args,
-            count,
-        })
+        Ok(Self { function, args })
     }
 
     /// The function and the arguments, as a native frame takes them.
@@ -200,10 +195,6 @@ pub(crate) fn of_instance(
                 return Err(cx.raise(Error::Unreadable));
             }
             return Ok(Loaded::Call(Invoke::new(getter, instance, &[])?));
-        }
-        // MicroPython makes `__new__` a static method.
-        if name == names::__NEW__ {
-            return Ok(Loaded::Found(member, Value::NULL));
         }
         let (value, bound) = convert(cx, member, instance, class)?;
         // A descriptor is asked for its value.
@@ -390,7 +381,7 @@ pub(crate) fn super_parts(heap: &Heap<'_>, value: Value) -> Result<(Value, Value
 }
 
 /// A block of one of the kinds of this module.
-fn alloc(heap: &mut Heap<'_>, kind: Kind, items: &[Value]) -> Result<Value, Fault> {
+pub(crate) fn alloc(heap: &mut Heap<'_>, kind: Kind, items: &[Value]) -> Result<Value, Fault> {
     let block = heap.alloc(kind, items.len())?;
     let mut values = heap.values_mut(block)?;
     for (at, &item) in items.iter().enumerate() {

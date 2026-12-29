@@ -235,7 +235,7 @@ pub static ELLIPSIS: Type = Type {
 pub static TYPE: Type = Type {
     name: names::TYPE,
     object: object::TYPE_TYPE,
-    construct: Some(&class::TYPE_CALL),
+    construct_stepped: object::TYPE_CALL,
     ..EMPTY_SLOTS
 };
 

@@ -195,10 +195,17 @@ fn bytecode_that_breaks_the_stack_is_corrupt() {
 fn a_part_that_does_not_exist_yet_says_which() {
     let image = Image::new();
     let mut image = image;
-    let int = image.name("int");
-    let load = Asm::default().op(LOAD_NULL).with(LOAD_NAME, int);
-    let code = load.op(LOAD_NULL).with(LOAD_SUPER_METHOD, int);
-    let code = code.op(POP_TOP).op(POP_TOP).end();
+    // `type("int", (int,), {})`: a built-in base is not there yet.
+    let [kind, int] = ["type", "int"].map(|n| image.name(n));
+    let code = Asm::default()
+        .with(LOAD_NAME, kind)
+        .with(LOAD_CONST_STRING, int)
+        .with(LOAD_NAME, int)
+        .with(BUILD_TUPLE, 1)
+        .with(BUILD_MAP, 0)
+        .with(CALL_FUNCTION, 3)
+        .op(POP_TOP)
+        .end();
     let image = image.build(Image::module(4, code));
     run(Room::default(), &image, |vm, status| {
         assert_eq!(status, Status::Failed);

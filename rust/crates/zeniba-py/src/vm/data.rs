@@ -12,7 +12,7 @@ use crate::heap::Kind;
 use crate::object;
 use crate::opcode::{self, Arg, Instruction};
 use crate::ops::{self, Access, BinaryOp, Item, Keyed, Outcome, Reply, UnaryOp, types};
-use crate::{Error, Fault, Later, Value, dict, list, seq};
+use crate::{Error, Fault, Value, dict, list, seq};
 
 /// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
 const ITER_SLOTS: usize = 4;

@@ -14,11 +14,11 @@ use crate::{Fault, Value, class, exception, names, ops};
 /// The function, its arguments, the copies of both for the call and the
 /// result.
 const SLOTS: u16 = 2 * (ARGUMENTS as u16 + 1) + 1;
-/// The default of `getattr`, `NULL` without one: the slot after those of a
-/// call, which are kept free of it.
-const DEFAULT: usize = SLOTS as usize;
 /// The slots of the function and its arguments.
 const KEPT: usize = ARGUMENTS + 1;
+/// The default of `getattr`, `NULL` without one: behind the call, and in use
+/// while it runs.
+const DEFAULT: usize = KEPT;
 
 /// Calls what a look-up asked for. What it gives is the value.
 pub(crate) static ACCESS: Stepped = Stepped {

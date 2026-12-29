@@ -705,11 +705,7 @@ pub fn item(
         None => Reply::Unsupported,
     };
     if reply != Reply::Unsupported {
-        return Ok(match reply {
-            Reply::More => Stored::More,
-            Reply::Value(_) => Stored::Done,
-            _ => return Err(Fault::Corrupt),
-        });
+        return Ok(reply);
     }
     let name = type_name(cx, object)?;
     Err(cx.raise(match action {
@@ -972,16 +968,6 @@ fn plain_attribute(
     Err(cx.raise(Error::NoAttribute { class, name }))
 }
 
-/// A tuple of one value, or the empty one for `NULL`.
-fn one_or_none(cx: &mut Context<'_, '_>, item: Value) -> Result<Value, Fault> {
-    if item.is_null() {
-        return Ok(Value::EMPTY_TUPLE);
-    }
-    let tuple = cx.heap.alloc_filling(Kind::Tuple, 1)?;
-    cx.heap.fill(tuple, &[item])?;
-    Ok(tuple)
-}
-
 /// Fails for an attribute of a type that a later task adds.
 fn check_later(cx: &mut Context<'_, '_>, kind: &Type, name: Value) -> Result<(), Fault> {
     match kind.later {
@@ -1033,7 +1019,11 @@ pub(crate) fn store(
         None => Reply::Unsupported,
     };
     if reply != Reply::Unsupported {
-        return Ok(reply);
+        return Ok(match reply {
+            Reply::More => Stored::More,
+            Reply::Value(_) => Stored::Done,
+            _ => return Err(Fault::Corrupt),
+        });
     }
     let class = type_name(cx, object)?;
     Err(cx.raise(Error::NoAttribute { class, name }))

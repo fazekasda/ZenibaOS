@@ -13,6 +13,7 @@ use crate::heap::{Heap, Kind};
 use crate::object::{self, Builtin, Calls, Object, Stepped, TextFn, static_object};
 use crate::string::{self, Text};
 use crate::vm::{Native, Step};
+use crate::attribute;
 use crate::{Context, Error, Fault, Later, Reply, Value, dict, module, names, ops};
 
 // Values of a class block.
@@ -253,6 +254,7 @@ pub(crate) fn new(
         check_name(cx, key)?;
         from = next;
     }
+    make_new_static(cx, dict)?;
     let class = cx.heap.alloc(Kind::Class, CLASS_VALUES)?;
     let entries = cx.heap.alloc_filling(Kind::Tuple, used)?;
     *order.first_mut().ok_or(Fault::Corrupt)? = class;
@@ -263,6 +265,21 @@ pub(crate) fn new(
     set(cx.heap, class, DICT, dict)?;
     set(cx.heap, class, ORDER, entries)?;
     Ok(class)
+}
+
+/// `__new__` in a new namespace is a static method, as MicroPython makes it.
+/// One that is stored later is not.
+fn make_new_static(cx: &mut Context<'_, '_>, dict: Value) -> Result<(), Fault> {
+    let Some(new) = dict::get(cx.heap, dict, names::__NEW__)? else {
+        return Ok(());
+    };
+    if !new.is_reference() || !matches!(cx.heap.kind(new)?, Kind::Function | Kind::Closure) {
+        return Ok(());
+    }
+    let wrapper = attribute::alloc(cx.heap, Kind::StaticMethod, &[new])?;
+    let cost = dict::set_cost(cx.heap, dict, names::__NEW__)?;
+    cx.charge(cost);
+    dict::set(cx.heap, dict, names::__NEW__, wrapper)
 }
 
 /// What the classes of the order of `class` have under `name`, the first one
@@ -341,7 +358,7 @@ fn is_type(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 
 /// `type(name, bases, dict)`. The dictionary is copied, so a later change of it
 /// does not reach the class.
-fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Value, Fault> {
+fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Reply, Fault> {
     let [name, bases, dict] = parts;
     if !matches!(string::text(cx.heap, name)?, Some(Text::Str(_))) {
         let given = ops::type_name(cx, name)?;
@@ -356,12 +373,13 @@ fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Value, Faul
     let cost = dict::used(cx.heap, dict)?;
     cx.charge(cost);
     let copy = dict::copy(cx.heap, dict)?;
-    new(cx, name, bases, copy)
+    let made = new(cx, name, bases, copy)?;
+    Ok(Reply::Frame(object::SET_NAMES, made, Value::NULL))
 }
 
-fn type_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+fn type_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     match *args {
-        [value] => ops::type_value(cx, value),
+        [value] => ops::type_value(cx, value).map(Reply::Value),
         [name, bases, dict] => from_parts(cx, [name, bases, dict]),
         _ => Err(cx.raise(Error::TypeArguments)),
     }
@@ -492,7 +510,13 @@ const fn function(
     }
 }
 
-pub(crate) static TYPE_CALL: Builtin = function(names::TYPE, 1, 3, type_call);
+pub(crate) static TYPE_CALL: TextFn = TextFn {
+    name: names::TYPE,
+    owner: Value::NULL,
+    min: 1,
+    max: 3,
+    function: type_call,
+};
 pub(crate) static ISINSTANCE: TextFn = TextFn {
     name: names::ISINSTANCE,
     owner: Value::NULL,

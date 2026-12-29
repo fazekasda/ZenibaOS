@@ -290,6 +290,8 @@ pub enum Error {
     NotClassInfo,
     /// A `TypeError` without a message, as for a base that is no type.
     BadType,
+    /// A property without a getter.
+    Unreadable,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -452,7 +454,9 @@ impl Error {
             | Self::TooFewValues(_)
             | Self::TooManyValues(_) => object::VALUE_ERROR,
             Self::IndexRange(_) => object::INDEX_ERROR,
-            Self::NoAttribute { .. } | Self::TypeNoAttribute { .. } => object::ATTRIBUTE_ERROR,
+            Self::NoAttribute { .. } | Self::TypeNoAttribute { .. } | Self::Unreadable => {
+                object::ATTRIBUTE_ERROR
+            }
             Self::NotImplemented(_) => object::NOT_IMPLEMENTED_ERROR,
             Self::Raised(class) => class,
             Self::NoModule(_) | Self::CannotImportName(_) => object::IMPORT_ERROR,
@@ -618,6 +622,7 @@ impl Error {
             Self::NotClass => none(114),
             Self::NotClassInfo => none(115),
             Self::BadType => none(116),
+            Self::Unreadable => none(117),
         }
     }
 
@@ -774,6 +779,7 @@ impl Error {
             114 => Self::NotClass,
             115 => Self::NotClassInfo,
             116 => Self::BadType,
+            117 => Self::Unreadable,
             _ => return None,
         })
     }
@@ -817,6 +823,7 @@ mod tests {
             Error::NotClass,
             Error::NotClassInfo,
             Error::BadType,
+            Error::Unreadable,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,
