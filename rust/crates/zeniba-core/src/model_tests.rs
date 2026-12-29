@@ -978,7 +978,11 @@ fn random_streams_agree_with_the_model() {
     let mut memory = std::vec![0; STREAM_PAGES * PAGE];
     let mut reached = Reached::default();
     for seed in 1..=64_u64 {
-        run_streams(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), &mut memory, &mut reached);
+        run_streams(
+            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            &mut memory,
+            &mut reached,
+        );
     }
     assert!(reached.full > 0 && reached.empty > 0 && reached.wrapped > 0);
     assert!(reached.writer_woken > 0 && reached.withdrawn > 0);
@@ -1373,7 +1377,11 @@ fn random_buffers_agree_with_the_model() {
     let mut memory = std::vec![0; BUFFER_PAGES * PAGE];
     let mut reached = BuffersReached::default();
     for seed in 1..=64_u64 {
-        run_buffers(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), &mut memory, &mut reached);
+        run_buffers(
+            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            &mut memory,
+            &mut reached,
+        );
     }
     assert!(reached.full > 0 && reached.limit > 0 && reached.freed > 0);
     assert!(reached.outlived_creator > 0 && reached.withdrawn > 0);
