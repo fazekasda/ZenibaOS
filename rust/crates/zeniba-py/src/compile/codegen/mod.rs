@@ -28,6 +28,7 @@ mod func;
 mod image;
 mod rules;
 mod scope;
+mod stmt;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -104,9 +105,11 @@ enum Field {
     ErrorLine,
     ErrorBlock,
     Result,
+    BreakLabel,
+    ContinueLabel,
 }
 
-const OWN_FIELDS: usize = Field::Result as usize + 1;
+const OWN_FIELDS: usize = Field::ContinueLabel as usize + 1;
 const FIELDS: usize = OWN_FIELDS + EMIT_FIELDS + TO_STR_SLOTS;
 
 /// The state of a compiler as a plain value. A step changes a copy, which is
@@ -123,6 +126,8 @@ struct State {
     scope_index: usize,
     next_label: usize,
     max_labels: usize,
+    /// The loop around the statement that is being compiled.
+    inner: stmt::Loop,
     out: Value,
     out_len: usize,
     error: usize,
@@ -157,6 +162,8 @@ impl State {
             (F::ErrorLine, int(self.error_line as usize)?),
             (F::ErrorBlock, self.error_block),
             (F::Result, self.result),
+            (F::BreakLabel, int(self.inner.brk)?),
+            (F::ContinueLabel, int(self.inner.cont)?),
         ];
         for (field, value) in values {
             set(heap, compiler, field as usize, value)?;
@@ -191,6 +198,10 @@ impl State {
             scope_index: count(F::ScopeIndex)?,
             next_label: count(F::NextLabel)?,
             max_labels: count(F::MaxLabels)?,
+            inner: stmt::Loop {
+                brk: count(F::BreakLabel)?,
+                cont: count(F::ContinueLabel)?,
+            },
             out: value(F::Out)?,
             out_len: count(F::OutLen)?,
             error: count(F::Error)?,
@@ -345,6 +356,7 @@ pub fn new_compiler(heap: &mut Heap<'_>, root: Value, file: Value) -> Result<Val
         scope_index: 0,
         next_label: 0,
         max_labels: 0,
+        inner: stmt::Loop { brk: 0, cont: 0 },
         out,
         out_len: 0,
         error: 0,

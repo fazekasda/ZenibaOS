@@ -111,6 +111,17 @@ impl State {
             Rule::Funcdef => self.funcdef(heap, value)?,
             Rule::Decorated => self.push(heap, Task::Decorators, value, 0, 0)?,
             Rule::ReturnStmt => self.return_stmt(heap, value)?,
+            Rule::WhileStmt => self.while_stmt(heap, value)?,
+            Rule::ForStmt => self.for_stmt(heap, value)?,
+            Rule::BreakStmt | Rule::ContinueStmt => {
+                self.leave_loop(heap, branch.rule == Rule::BreakStmt)?;
+            }
+            Rule::Classdef => self.classdef(heap, value)?,
+            Rule::ImportName => {
+                let list = node::child(heap, value, 0)?;
+                self.push(heap, Task::ImportEach, list, 0, 0)?;
+            }
+            Rule::ImportFrom => self.import_from(heap, value)?,
             Rule::GlobalStmt | Rule::NonlocalStmt => {
                 self.global_stmt(heap, value, branch.rule == Rule::GlobalStmt)?;
             }

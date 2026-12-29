@@ -17,11 +17,12 @@ use crate::{BinaryOp, Class, Fault, UnaryOp, Value, names, opcode};
 /// arguments takes all but the sign.
 const SMALL_INT_BITS: usize = 31;
 
-// What `compile_trailer_paren_helper` has seen, and whether the call is one of
-// a method.
+// What `compile_trailer_paren_helper` has seen, and what kind of call it is.
 const METHOD: usize = 1;
 const KEYWORD: usize = 2;
 const DOUBLE_STAR: usize = 4;
+/// The call of a class statement, which has two arguments before these.
+pub(super) const BASES: usize = 8;
 
 /// The children of the branch `value` if its rule is `list`, else `value`
 /// itself unless it is no node: `mp_parse_node_extract_list`.
@@ -405,7 +406,7 @@ impl State {
         seen: usize,
     ) -> Result<(), Stop> {
         if at >= list_len(heap, args, Rule::Arglist)? {
-            return self.push(heap, Task::CallEnd, args, seen & METHOD, 0);
+            return self.push(heap, Task::CallEnd, args, seen & (METHOD | BASES), 0);
         }
         let arg = list_item(heap, args, Rule::Arglist, at)?;
         let mut seen_now = seen;
@@ -470,10 +471,13 @@ impl State {
         &mut self,
         heap: &mut Heap<'_>,
         args: Value,
-        method: usize,
+        kind: usize,
     ) -> Result<(), Stop> {
         let len = list_len(heap, args, Rule::Arglist)?;
         let (mut positional, mut keyword, mut star, mut map) = (0, 0, false, 0_i32);
+        if kind & BASES != 0 {
+            positional = 2;
+        }
         for at in 0..len {
             let arg = list_item(heap, args, Rule::Arglist, at)?;
             match node::rule_of(heap, arg)? {
@@ -502,7 +506,7 @@ impl State {
             self.emit.load_small_int(heap, map)?;
         }
         self.emit
-            .call(heap, method != 0, positional, keyword, star)?;
+            .call(heap, kind & METHOD != 0, positional, keyword, star)?;
         Ok(())
     }
 

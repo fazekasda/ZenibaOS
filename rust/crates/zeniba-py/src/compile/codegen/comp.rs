@@ -78,7 +78,7 @@ impl State {
     /// `scope_new_and_link`: a scope inside the current one, after all others.
     /// Its index goes into the blank child of `holder`, where the later passes
     /// find it.
-    fn link_scope(
+    pub(super) fn link_scope(
         &mut self,
         heap: &mut Heap<'_>,
         kind: ScopeKind,
@@ -107,7 +107,12 @@ impl State {
         Ok(set_child(heap, holder, blank, block::int(count)?)?)
     }
 
-    fn linked_scope(&self, heap: &Heap<'_>, holder: Value, blank: usize) -> Result<usize, Fault> {
+    pub(super) fn linked_scope(
+        &self,
+        heap: &Heap<'_>,
+        holder: Value,
+        blank: usize,
+    ) -> Result<usize, Fault> {
         let child = node::child(heap, holder, blank)?;
         match node::node(heap, child)? {
             Node::Int(index) => usize::try_from(index).map_err(|_| Fault::Corrupt),
@@ -117,7 +122,7 @@ impl State {
 
     /// `close_over_variables_etc`: loads what the scope `index` takes from this
     /// one, and makes the function.
-    fn close_over(
+    pub(super) fn close_over(
         &mut self,
         heap: &mut Heap<'_>,
         index: usize,

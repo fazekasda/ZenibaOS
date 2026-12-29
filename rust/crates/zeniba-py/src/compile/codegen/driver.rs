@@ -13,6 +13,7 @@ use super::error::{CompileError, Stop};
 use super::expr::{is_name, name_of};
 use super::rules::{INTERN_LEN, declared_name};
 use super::scope::{self, IdKind, ScopeKind};
+use super::stmt::Loop;
 use super::{State, TASK_VALUES};
 use crate::compile::Rule;
 use crate::compile::node::{self, Node};
@@ -144,6 +145,21 @@ tasks! {
     Decorators,
     /// `(; calls)`: the calls of the decorators.
     DecoratorCalls,
+    /// `(; break, continue)`: the loop around what follows, as in `Loop`.
+    Loop,
+    /// `(classdef)`: makes the class.
+    Class,
+    /// `(;)`: what a class returns.
+    ClassEnd,
+    /// `(list; at)`: the modules of an `import`.
+    ImportEach,
+    /// `(module; as)`: `IMPORT_NAME`.
+    ImportModule,
+    ImportStar,
+    /// `(list; at)`: the names of a `from` import.
+    FromNames,
+    /// `(list; at)`: their stores.
+    FromStores,
     /// `(comp_for; depth)`: one `for` of a comprehension.
     CompLoop,
     /// `(comp_iter; top, depth)`: what follows the targets of a `for`.
@@ -384,6 +400,14 @@ impl State {
             Task::Function => self.function(heap, value)?,
             Task::Decorators => self.decorators(heap, value, b, c)?,
             Task::DecoratorCalls => self.decorator_calls(heap, b)?,
+            Task::Loop => self.inner = Loop { brk: b, cont: c },
+            Task::Class => self.class(heap, value)?,
+            Task::ClassEnd => self.class_end(heap)?,
+            Task::ImportEach => self.import_each(heap, value, b)?,
+            Task::ImportModule => self.import_module(heap, value, b != 0)?,
+            Task::ImportStar => self.emit.import_star(heap)?,
+            Task::FromNames => self.imported_names(heap, value, b)?,
+            Task::FromStores => self.imported_stores(heap, value, b)?,
             Task::CompLoop => self.comprehension_loop(heap, value, b)?,
             Task::CompIter => self.comprehension_iter(heap, value, b, c)?,
             Task::StoreComp => self.store_element(heap, b)?,
@@ -447,7 +471,7 @@ impl State {
             | ScopeKind::SetComp
             | ScopeKind::GenExpr) => self.comprehension_body(heap, root, kind)?,
             ScopeKind::Function => self.function_body(heap, root)?,
-            ScopeKind::Class => return Err(CompileError::NotSupported.into()),
+            ScopeKind::Class => self.class_body(heap, root)?,
         }
         self.push(heap, Task::Return, Value::NULL, 0, 0)?;
         self.push(heap, Task::End, Value::NULL, index, pass as usize)?;

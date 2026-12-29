@@ -47,9 +47,11 @@ pub enum CompileError {
     ReturnOutside,
     /// `@micropython.native`, `viper` and the assemblers are not there.
     InvalidDecorator,
+    OutsideLoop,
+    ImportStarInside,
 }
 
-const ERRORS: [CompileError; 31] = [
+const ERRORS: [CompileError; 33] = [
     CompileError::NotSupported,
     CompileError::TooDeep,
     CompileError::BytecodeOverflow,
@@ -81,6 +83,8 @@ const ERRORS: [CompileError; 31] = [
     CompileError::NonlocalInModule,
     CompileError::ReturnOutside,
     CompileError::InvalidDecorator,
+    CompileError::OutsideLoop,
+    CompileError::ImportStarInside,
 ];
 
 impl CompileError {
@@ -142,6 +146,8 @@ impl fmt::Display for CompileError {
             Self::NonlocalInModule => "can't declare nonlocal in outer code",
             Self::ReturnOutside => "'return' outside function",
             Self::InvalidDecorator => "invalid micropython decorator",
+            Self::OutsideLoop => "'break'/'continue' outside loop",
+            Self::ImportStarInside => "import * not at module level",
         })
     }
 }
