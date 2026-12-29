@@ -23,6 +23,8 @@ use crate::{Fault, Value, code, names, opcode};
 const COMP_BLANK: usize = 3;
 /// The names that one task looks at for a function to close over.
 pub(super) const NAMES_PIECE: usize = 64;
+/// What the index of a scope is times in [`Task::CloseOver`].
+const INDEX: usize = 1024;
 
 /// How the parameters of a `def` and of a `lambda` are written in the tree.
 pub(super) struct Params {
@@ -67,10 +69,12 @@ fn params_of(heap: &Heap<'_>, node: Value) -> Result<&'static Params, Fault> {
     })
 }
 
-// What `compile_funcdef_lambdef_param` has seen.
+// What `compile_funcdef_lambdef_param` has seen. `DICT` is set by a default
+// after the star. Above the flags is the number of defaults before it.
 const STAR: usize = 1;
 const DEFAULT: usize = 2;
 const DICT: usize = 4;
+const POSITIONAL: usize = 8;
 
 fn set_child(heap: &mut Heap<'_>, node: Value, at: usize, child: Value) -> Result<(), Fault> {
     set(heap, node, at + 1, child)
@@ -137,6 +141,7 @@ impl State {
     pub(super) fn close_over(
         &mut self,
         heap: &mut Heap<'_>,
+        node: Value,
         index: usize,
         positional: usize,
         keyword: usize,
@@ -155,27 +160,27 @@ impl State {
         if scope::id_count(heap, child)? == 0 || scope::kind(heap, own)? == ScopeKind::Module {
             return self.emit.make_function(heap, index, 0, defaults);
         }
-        let index = block::int(index)?;
-        self.push(heap, Task::CloseOver, index, 0, usize::from(defaults))
+        let made = index * INDEX + usize::from(defaults);
+        self.push(heap, Task::CloseOver, node, 0, made)
     }
 
     /// The cells of this scope that the scope `index` takes, from the name `at`
-    /// on and in the order of the names, then the function. `made` is twice the
-    /// number of cells loaded so far, with 1 added for defaults.
+    /// on and in the order of the names, then the function. `made` is
+    /// [`INDEX`] times that index, plus twice the number of cells loaded so
+    /// far, plus 1 for defaults.
     pub(super) fn close_over_names(
         &mut self,
         heap: &mut Heap<'_>,
-        index: Value,
+        node: Value,
         at: usize,
         made: usize,
     ) -> Result<(), Stop> {
-        let scope_index = index.as_int().and_then(|n| usize::try_from(n).ok());
-        let scope_index = scope_index.ok_or(Fault::Corrupt)?;
+        let scope_index = made / INDEX;
         let child = self.scope(heap, scope_index)?;
         let own = self.scope(heap, self.scope_index)?;
         let count = scope::id_count(heap, own)?;
         let end = count.min(at + NAMES_PIECE);
-        let mut made = made;
+        let mut made = made % INDEX;
         for at in at..end {
             let (name, id) = scope::id_at(heap, own, at)?;
             if matches!(id.kind, IdKind::Cell | IdKind::Free)
@@ -183,11 +188,14 @@ impl State {
             {
                 self.emit.load_fast(heap, id.local)?;
                 made += 2;
+                if made / 2 > usize::from(u8::MAX) {
+                    return Err(CompileError::TooManyClosedOver.into());
+                }
             }
         }
         self.cost += ((end - at) / 8) as u32;
         if end < count {
-            self.push(heap, Task::CloseOver, index, end, made)
+            self.push(heap, Task::CloseOver, node, end, scope_index * INDEX + made)
         } else {
             self.emit
                 .make_function(heap, scope_index, made / 2, made % 2 == 1)
@@ -219,13 +227,14 @@ impl State {
         let shape = params_of(heap, value)?;
         let params = node::child(heap, value, shape.at)?;
         if at >= list_len(heap, params, shape.list)? {
-            let (positional, keyword) = self.count_defaults(heap, shape, params, at)?;
+            let positional = seen / POSITIONAL;
+            let keyword = usize::from(seen & DICT != 0);
             if positional > 0 && keyword == 0 {
                 self.emit.build(heap, opcode::BUILD_TUPLE, positional)?;
                 self.emit.load_null(heap)?;
             }
             let index = self.linked_scope(heap, value, shape.blank)?;
-            return self.close_over(heap, index, positional, keyword);
+            return self.close_over(heap, value, index, positional, keyword);
         }
         let param = list_item(heap, params, shape.list, at)?;
         let mut seen_now = seen;
@@ -240,13 +249,13 @@ impl State {
                 if default.is_null() {
                     plain = true;
                 } else if seen & STAR == 0 {
-                    seen_now |= DEFAULT;
+                    seen_now = (seen_now | DEFAULT) + POSITIONAL;
                     self.compile(heap, default)?;
                 } else {
                     // The first default after a star makes the tuple of the
                     // positional ones and the map.
                     if seen & DICT == 0 {
-                        let (positional, _) = self.count_defaults(heap, shape, params, at)?;
+                        let positional = seen / POSITIONAL;
                         if positional > 0 {
                             self.emit.build(heap, opcode::BUILD_TUPLE, positional)?;
                         } else {
@@ -266,37 +275,6 @@ impl State {
             return self.fail_at(heap, param, CompileError::NonDefaultAfterDefault);
         }
         self.push(heap, Task::Defaults, value, at + 1, seen_now)
-    }
-
-    /// The defaults before and after the star among the first `end`
-    /// parameters.
-    fn count_defaults(
-        &mut self,
-        heap: &Heap<'_>,
-        shape: &Params,
-        params: Value,
-        end: usize,
-    ) -> Result<(usize, usize), Fault> {
-        let (mut positional, mut keyword, mut star) = (0, 0, false);
-        for at in 0..end {
-            let param = list_item(heap, params, shape.list, at)?;
-            match node::rule_of(heap, param)? {
-                Some(rule) if rule == shape.star => star = true,
-                Some(rule)
-                    if rule == shape.name
-                        && !node::child(heap, param, shape.default)?.is_null() =>
-                {
-                    if star {
-                        keyword += 1;
-                    } else {
-                        positional += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.cost += (end / 16) as u32;
-        Ok((positional, keyword))
     }
 
     /// `compile_scope_func_lambda_param` of the parameters from `at` on, in the
@@ -441,7 +419,7 @@ impl State {
         let comp_for = node::child(heap, value, 1)?;
         self.link_scope(heap, kind, value, comp_for, COMP_BLANK)?;
         let index = self.linked_scope(heap, comp_for, COMP_BLANK)?;
-        self.close_over(heap, index, 0, 0)?;
+        self.close_over(heap, value, index, 0, 0)?;
         self.compile(heap, node::child(heap, comp_for, 1)?)?;
         if kind == ScopeKind::GenExpr {
             self.then(heap, Task::GetIter, 0)?;

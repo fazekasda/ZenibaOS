@@ -4,6 +4,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use super::block::{get, set, set_number};
+use super::comp::NAMES_PIECE;
 use super::driver::Task;
 use super::emit::{Pass, encode_uint};
 use super::scope::{self, IS_PARAM, IS_STAR_PARAM, Id, IdKind, ScopeKind};
@@ -602,8 +603,8 @@ fn a_function_put_together_by_hand() {
         assert!(state.emit.end_pass(&mut heap).unwrap());
     }
     set_number(&mut heap, function, scope::POS, 1).unwrap();
-    assert!(scope::compute_things(&mut heap, module, None).unwrap());
-    assert!(scope::compute_things(&mut heap, function, Some(module)).unwrap());
+    assert!(numbered(&mut heap, module, None));
+    assert!(numbered(&mut heap, function, Some(module)));
     state.emit.labels = heap.alloc(Kind::Raw, 1).unwrap();
     for (scope, body) in [
         (module, &module_body as &dyn Fn(&mut Heap<'_>, &mut State)),
@@ -615,6 +616,7 @@ fn a_function_put_together_by_hand() {
                 state.emit.argument_name(&mut heap, i).unwrap();
             }
             body(&mut heap, &mut state);
+            state.emit.cells(&mut heap, 0, NAMES_PIECE).unwrap();
             assert!(state.emit.end_pass(&mut heap).unwrap());
         }
     }
@@ -676,7 +678,7 @@ fn a_name_of_an_outer_function_is_closed_over() {
         (middle, Some(outer), IdKind::Free),
         (inner, Some(middle), IdKind::Free),
     ] {
-        assert!(scope::compute_things(&mut heap, scope, parent).unwrap());
+        assert!(numbered(&mut heap, scope, parent));
         let id = scope::find(&heap, scope, x).unwrap().unwrap();
         assert_eq!((id.kind, id.local), (kind, 0));
     }
@@ -697,10 +699,13 @@ fn locals_are_numbered_with_the_star_parameter_after_the_keyword_ones() {
         IdKind::Local,
         IS_PARAM | IS_STAR_PARAM,
     );
-    put(&mut heap, scope, local, IdKind::Cell, 0);
     put(&mut heap, scope, k, IdKind::Local, IS_PARAM);
+    put(&mut heap, scope, local, IdKind::Cell, 0);
+    // As the parameter pass leaves it: the parameters first, and their counts.
+    set_number(&mut heap, scope, scope::POS, 1).unwrap();
+    set_number(&mut heap, scope, scope::KWONLY, 1).unwrap();
     set_number(&mut heap, scope, scope::FLAGS, usize::from(code::VARARGS)).unwrap();
-    assert!(scope::compute_things(&mut heap, scope, None).unwrap());
+    assert!(numbered(&mut heap, scope, None));
     let numbers = [a, k, rest, local].map(|n| scope::find(&heap, scope, n).unwrap().unwrap().local);
     assert_eq!(numbers, [0, 1, 2, 3]);
 }
@@ -790,4 +795,20 @@ fn a_scope_that_a_failed_step_made_is_used_again() {
         }
     }
     assert!(taken_again > 0);
+}
+
+/// All pieces of the numbers of the locals.
+fn numbered(heap: &mut Heap<'_>, scope: Value, outer: Option<Value>) -> bool {
+    let mut done = scope::Numbering {
+        walk: 0,
+        at: 0,
+        free: 0,
+        locals: 0,
+    };
+    while done.walk < scope::NUMBERED {
+        done = scope::compute_things(heap, scope, outer, done)
+            .unwrap()
+            .unwrap();
+    }
+    scope::set_numbers(heap, scope, done).unwrap()
 }

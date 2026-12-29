@@ -7,7 +7,8 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c, MIT.
 
 use super::assign::Assign;
-use super::block::{get, number, set};
+use super::block::{self, get, number, set, set_number};
+use super::comp::NAMES_PIECE;
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
 use super::expr::{is_name, list_item, list_len, name_of};
@@ -40,7 +41,8 @@ tasks! {
     ArgumentNames,
     /// `(;)`: appends the body of the scope.
     Body,
-    /// `(; scope, pass)`: ends the pass and appends what comes next.
+    /// `(at; scope, pass)`: ends the pass, the cells from the name `at` on
+    /// first, and appends what comes next.
     End,
     /// `(; scope, at)`: looks at the names of a scope from `at` on, after its
     /// scope pass, for those that an outer function has.
@@ -53,7 +55,7 @@ tasks! {
     /// `(node; scope, at)`: a `nonlocal` name must have been found. The node
     /// is the statement with the name at `at`, or the target of a walrus.
     NonlocalCheck,
-    /// `(; scope)`: the numbers of the locals.
+    /// `(free; scope, at * 4 + walk)`: the numbers of the locals, a piece.
     Compute,
     /// `(;)`: the block of the labels, then the other passes.
     Labels,
@@ -77,6 +79,9 @@ tasks! {
     Assign,
     /// `(list; at, last)`: the targets of a chain of assignments.
     AssignEach,
+    /// `(list; at, star + 1)`: the search for the starred target from `at` on,
+    /// then the unpacking.
+    FindStar,
     /// `(list; at)`: the stores of an unpacking.
     UnpackEach,
     /// `(node)`: `c_del_stmt`.
@@ -164,8 +169,8 @@ tasks! {
     LambdaEnd,
     /// `(funcdef)`: makes the function.
     Function,
-    /// `(index; at, made)`: what the scope `index` closes over, then it is
-    /// made a function.
+    /// `(node; at, index * 1024 + made)`: what the scope `index` closes over,
+    /// then it is made a function. The node gives an error its line.
     CloseOver,
     /// `(decorated; at, calls)`: the decorators from `at` on, then what they
     /// decorate.
@@ -328,7 +333,7 @@ impl State {
                 }
             }
             Task::Body => self.body(heap)?,
-            Task::End => self.end(heap, b, c)?,
+            Task::End => self.end(heap, value, b, c)?,
             Task::Analyse => self.analyse(heap, b, c)?,
             Task::CloseSearch => self.close_search(heap, value, b, c)?,
             Task::CloseParents => self.close_parents(heap, value, b)?,
@@ -350,20 +355,35 @@ impl State {
                     Some(parent) => Some(self.scope(heap, parent)?),
                     None => None,
                 };
-                // The next task first: the numbers may be computed only once.
-                if b + 1 < self.scope_count {
-                    self.push(heap, Task::Compute, Value::NULL, b + 1, 0)?;
+                let free = match value.as_int() {
+                    Some(free) => usize::try_from(free).map_err(|_| Fault::Corrupt)?,
+                    None => 0,
+                };
+                let done = scope::Numbering {
+                    walk: c % 4,
+                    at: c / 4,
+                    free,
+                    locals: number(heap, scope, scope::LOCALS)?,
+                };
+                let done = scope::compute_things(heap, scope, outer, done)?
+                    .ok_or(CompileError::TooManyLocals)?;
+                self.cost += (NAMES_PIECE / 8) as u32;
+                // The next task first, as it allocates: the piece can be done
+                // again, the counts of the scope cannot.
+                if done.walk < scope::NUMBERED {
+                    let free = block::int(done.free)?;
+                    self.push(heap, Task::Compute, free, b, done.at * 4 + done.walk)?;
+                    set_number(heap, scope, scope::LOCALS, done.locals)?;
                 } else {
-                    self.push(heap, Task::Labels, Value::NULL, 0, 0)?;
+                    if b + 1 < self.scope_count {
+                        self.push(heap, Task::Compute, Value::NULL, b + 1, 0)?;
+                    } else {
+                        self.push(heap, Task::Labels, Value::NULL, 0, 0)?;
+                    }
+                    if !scope::set_numbers(heap, scope, done)? {
+                        return Err(CompileError::TooManyLocals.into());
+                    }
                 }
-                if !scope::compute_things(heap, scope, outer)? {
-                    return Err(CompileError::TooManyLocals.into());
-                }
-                let mut names = scope::id_count(heap, scope)?;
-                if let Some(outer) = outer {
-                    names += scope::id_count(heap, outer)?;
-                }
-                self.cost += (names / 8) as u32;
             }
             Task::Labels => {
                 self.emit.labels = heap.alloc(Kind::Raw, self.max_labels.max(1))?;
@@ -390,6 +410,7 @@ impl State {
             Task::Elif => self.elif(heap, value, b, c)?,
             Task::Assign => self.assign(heap, value, Assign::from_number(b)?)?,
             Task::AssignEach => self.assign_each(heap, value, b, c)?,
+            Task::FindStar => self.find_star(heap, value, b, c)?,
             Task::UnpackEach => self.unpack_each(heap, value, b)?,
             Task::Delete => self.delete(heap, value)?,
             Task::DeleteEach => self.delete_each(heap, value, b)?,
@@ -555,11 +576,26 @@ impl State {
         Ok(())
     }
 
-    fn end(&mut self, heap: &mut Heap<'_>, index: usize, pass: usize) -> Result<(), Stop> {
+    fn end(
+        &mut self,
+        heap: &mut Heap<'_>,
+        value: Value,
+        index: usize,
+        pass: usize,
+    ) -> Result<(), Stop> {
         let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
-        // The pass ends with a look at every name.
-        let scope = self.scope(heap, index)?;
-        self.cost += (scope::id_count(heap, scope)? / 8) as u32;
+        // All passes but the first write the cells, a piece in a task.
+        if pass != Pass::Scope {
+            let at = value.as_int().and_then(|at| usize::try_from(at).ok());
+            let at = at.unwrap_or(0);
+            let next = self.emit.cells(heap, at, NAMES_PIECE)?;
+            self.cost += (NAMES_PIECE / 8) as u32;
+            let scope = self.scope(heap, index)?;
+            if next < scope::id_count(heap, scope)? {
+                let next = block::int(next)?;
+                return self.push(heap, Task::End, next, index, pass as usize);
+            }
+        }
         let complete = self.emit.end_pass(heap)?;
         let next = |pass: Pass| pass as usize;
         match pass {

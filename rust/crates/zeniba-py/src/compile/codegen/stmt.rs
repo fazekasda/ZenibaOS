@@ -205,7 +205,7 @@ impl State {
         self.link_scope(heap, ScopeKind::Class, value, value, 3)?;
         self.emit.load_build_class(heap)?;
         let index = self.linked_scope(heap, value, 3)?;
-        self.close_over(heap, index, 0, 0)?;
+        self.close_over(heap, value, index, 0, 0)?;
         let name = node::child(heap, value, 0)?;
         self.push(heap, Task::LoadStr, name, 0, 0)?;
         let mut bases = node::child(heap, value, 1)?;

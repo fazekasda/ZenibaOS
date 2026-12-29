@@ -388,24 +388,33 @@ impl Emit {
         self.info_name(heap, name)
     }
 
-    /// `mp_emit_bc_end_pass`. `false` if the code has to be written again,
-    /// since it came out shorter than the pass before said.
-    pub fn end_pass(&mut self, heap: &mut Heap<'_>) -> Result<bool, Stop> {
-        if self.pass == Pass::Scope {
-            return Ok(true);
+    /// The cells among `len` names from `at` on, which end the prelude. The
+    /// first piece, at 0, also ends the names and lines. Gives the next name.
+    pub fn cells(&mut self, heap: &mut Heap<'_>, at: usize, len: usize) -> Result<usize, Stop> {
+        if at == 0 {
+            self.info = self.info_offset - self.info;
+            self.cells = 0;
         }
-        if self.stack != 0 {
-            return Err(Fault::Corrupt.into());
-        }
-        self.info = self.info_offset - self.info;
-        self.cells = 0;
-        for at in 0..scope::id_count(heap, self.scope)? {
+        let end = scope::id_count(heap, self.scope)?.min(at + len);
+        for at in at..end {
             let (_, id) = scope::id_at(heap, self.scope, at)?;
             if id.kind == IdKind::Cell {
                 let local = u8::try_from(id.local).map_err(|_| CompileError::TooManyClosedOver)?;
                 self.info_bytes(heap, &[local])?;
                 self.cells += 1;
             }
+        }
+        Ok(end)
+    }
+
+    /// `mp_emit_bc_end_pass`, after [`Self::cells`]. `false` if the code has
+    /// to be written again, since it came out shorter than the pass before said.
+    pub fn end_pass(&mut self, heap: &mut Heap<'_>) -> Result<bool, Stop> {
+        if self.pass == Pass::Scope {
+            return Ok(true);
+        }
+        if self.stack != 0 {
+            return Err(Fault::Corrupt.into());
         }
         match self.pass {
             Pass::CodeSize => {

@@ -352,15 +352,12 @@ impl State {
     ) -> Result<(), Stop> {
         self.push(heap, Task::LoadId, names::__CLASS__, 0, 0)?;
         let scope = self.scope(heap, self.scope_index)?;
+        // The parameters are the first names, so only the first one can be it.
         let mut first = None;
-        for at in 0..scope::id_count(heap, scope)? {
-            let (name, id) = scope::id_at(heap, scope, at)?;
-            if id.flags & IS_PARAM != 0 {
-                first = Some(name);
-                break;
-            }
+        if scope::id_count(heap, scope)? > 0 {
+            let (name, id) = scope::id_at(heap, scope, 0)?;
+            first = (id.flags & IS_PARAM != 0).then_some(name);
         }
-        self.cost += (scope::id_count(heap, scope)? / 8) as u32;
         let Some(first) = first else {
             // The error has the line of the `()`.
             let paren = list_item(heap, list, Rule::AtomExprTrailers, 0)?;

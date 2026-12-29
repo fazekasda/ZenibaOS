@@ -45,6 +45,8 @@ mod tests_func;
 mod tests_mpy;
 #[cfg(test)]
 mod tests_stmt;
+#[cfg(test)]
+mod tests_walks;
 
 pub use error::CompileError;
 

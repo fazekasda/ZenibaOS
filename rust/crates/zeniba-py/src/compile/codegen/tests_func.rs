@@ -9,6 +9,7 @@ use std::string::String;
 /// With so many names in the module, the table grows at the name `x` below.
 const NAMES_BEFORE: usize = 1020;
 
+use super::assign::{ITEMS_PIECE, ITEMS_READ};
 use super::block::{get, number};
 use super::comp::NAMES_PIECE;
 use super::driver::Task;
@@ -210,11 +211,20 @@ pub(super) struct Steps {
     repeated: usize,
     /// Constants that the search of one compares with.
     compared: usize,
-    /// Names that a task which closes over reads.
-    closing: usize,
+    /// Names of a scope that are read at their place in the order.
+    walked: usize,
+    /// Targets that the search for the starred one looks at.
+    items: usize,
 }
 
 pub(super) fn largest_steps(source: &str) -> Steps {
+    let (steps, end) = steps_to_the_end(source);
+    assert!(matches!(end, Compiled::Done(_)), "{end:?}");
+    steps
+}
+
+/// [`largest_steps`] and how the compiler ended.
+pub(super) fn steps_to_the_end(source: &str) -> (Steps, Compiled) {
     let mut memory = std::vec![0; 1 << 20];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
@@ -228,11 +238,16 @@ pub(super) fn largest_steps(source: &str) -> Steps {
         let naming = position[0] == Task::ArgumentNames as usize;
         NAMES_READ.with(|read| read.set(0));
         COMPARED.with(|compared| compared.set(0));
+        ITEMS_READ.with(|read| read.set(0));
         let mut fuel = 1;
-        match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
-            Compiled::More => {}
-            Compiled::Done(_) => return largest,
-            failed @ Compiled::Failed { .. } => panic!("{failed:?}"),
+        let end = match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
+            Compiled::More => None,
+            end => Some(end),
+        };
+        largest.walked = largest.walked.max(NAMES_READ.with(core::cell::Cell::get));
+        largest.items = largest.items.max(ITEMS_READ.with(core::cell::Cell::get));
+        if let Some(end) = end {
+            return (largest, end);
         }
         let after = State::load(&heap, compiler).unwrap();
         largest.tasks = largest.tasks.max(after.top.saturating_sub(before.top));
@@ -242,9 +257,6 @@ pub(super) fn largest_steps(source: &str) -> Steps {
             .saturating_sub(before.emit.info_offset);
         largest.info = largest.info.max(info);
         largest.compared = largest.compared.max(COMPARED.with(core::cell::Cell::get));
-        if position[0] == Task::CloseOver as usize {
-            largest.closing = largest.closing.max(NAMES_READ.with(core::cell::Cell::get));
-        }
         if naming {
             largest.names = largest.names.max(NAMES_READ.with(core::cell::Cell::get));
             let tasks = get(&heap, after.tasks, 0).unwrap();
@@ -262,7 +274,8 @@ pub(super) fn assert_bounded(steps: &Steps) {
             && steps.info <= 16
             && steps.names <= 2
             && steps.compared <= 1
-            && steps.closing <= NAMES_PIECE,
+            && steps.walked <= NAMES_PIECE
+            && steps.items <= ITEMS_PIECE,
         "{steps:?}"
     );
 }

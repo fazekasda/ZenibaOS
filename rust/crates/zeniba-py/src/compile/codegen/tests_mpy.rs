@@ -16,7 +16,7 @@ use super::tests::{WORDS, compile, compile_block};
 use crate::object;
 
 /// The image of `mpy-cross`, or what it says about an error.
-fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> {
+pub(super) fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> {
     let directory = std::env::temp_dir().join(format!("zeniba-mpy-{}-{at}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let input = directory.join("t.py");
