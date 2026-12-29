@@ -251,7 +251,8 @@ impl Order {
     /// if they do not fit. A base that is there already is skipped, as all of
     /// its order is there too. So each base whose order is read adds itself,
     /// and the entries and positions that are read come to at most 4,096
-    /// together.
+    /// together for an order that fits. One that is refused copies at most
+    /// one order more.
     pub(crate) fn merge(&mut self, heap: &mut Heap<'_>, bases: Value) -> Result<bool, Fault> {
         for at in 0..count(heap, bases)? {
             let base = item(heap, bases, at)?;
@@ -265,8 +266,9 @@ impl Order {
             for (copy, entry) in inherited.iter_mut().zip(order.iter()) {
                 *copy = entry;
             }
+            // All of them, also when the order is refused part of the way.
+            self.read += length;
             for &entry in inherited.get(..length).ok_or(Fault::Corrupt)? {
-                self.read += 1;
                 if self.has(heap, entry)? {
                     continue;
                 }
@@ -369,9 +371,11 @@ fn search(
     let entries = count(cx.heap, order)?;
     // The price of all of them, which is at most `MAX_ORDER`.
     cx.charge(entries.saturating_mul(LOOK_WORDS));
+    // Once, for a name from `getattr` can be long.
+    let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
     for at in from..entries {
         let entry = item(cx.heap, order, at)?;
-        if let Some(found) = dict::get(cx.heap, namespace(cx.heap, entry)?, name)? {
+        if let Some(found) = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)? {
             return Ok(Some(found));
         }
     }
@@ -434,7 +438,7 @@ fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Reply, Faul
         return Err(cx.raise(Error::BadType));
     }
     let cost = dict::used(cx.heap, dict)?;
-    cx.charge(cost);
+    cx.charge(cost.saturating_mul(4));
     let copy = dict::copy(cx.heap, dict)?;
     let made = new(cx, name, bases, copy)?;
     Ok(Reply::Frame(object::SET_NAMES, made, Value::NULL))

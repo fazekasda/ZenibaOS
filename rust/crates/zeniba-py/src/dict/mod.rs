@@ -67,7 +67,19 @@ pub fn len(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
 /// The value of a key that needs no Python code. Stored keys that would need
 /// `__eq__` count as different, which suits lookups by name.
 pub fn get(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<Value>, Fault> {
-    match locate(heap, dict, key)? {
+    let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
+    get_hashed(heap, dict, key, hash)
+}
+
+/// [`get`] with the [`direct_hash`] of the key, for a caller that looks in many
+/// dictionaries: a long `str` is read once to hash it, not once for each.
+pub(crate) fn get_hashed(
+    heap: &Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+) -> Result<Option<Value>, Fault> {
+    match locate_hashed(heap, dict, key, hash)? {
         Some(entry) => Ok(Some(entry_at(heap, dict, entry)?.1)),
         None => Ok(None),
     }
@@ -491,6 +503,15 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
 /// The entry of a key that needs no Python code.
 fn locate(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<usize>, Fault> {
     let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
+    locate_hashed(heap, dict, key, hash)
+}
+
+fn locate_hashed(
+    heap: &Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+) -> Result<Option<usize>, Fault> {
     let mut visited = 0;
     loop {
         match scan(heap, dict, key, hash, &mut visited, u32::MAX)? {

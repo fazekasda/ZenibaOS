@@ -710,6 +710,28 @@ fn an_order_is_made_in_one_short_step() {
     });
 }
 
+/// An order that is refused counts all of the order it was copying.
+#[test]
+fn a_refused_order_counts_its_whole_copy() {
+    let room = Room {
+        arena: 256 * 1024,
+        ..Room::default()
+    };
+    with_room(room, |cx| {
+        let mut bases = chain(cx, 63);
+        let other = chain(cx, 64);
+        bases.push(other[63]);
+        let tuple = cx.heap.alloc_filling(Kind::Tuple, bases.len()).unwrap();
+        cx.heap.fill(tuple, &bases).unwrap();
+        let mut order = Order::new();
+        assert!(!order.merge(cx.heap, tuple).unwrap());
+        // The chain fills the order, and nothing of the last base fits.
+        assert_eq!((order.read, order.looked), (2016 + 64, 63 + 2016 + 2));
+        assert_eq!(class_with(cx, &bases), Err(Fault::Raise));
+        assert_eq!(cx.pending_error(), Some(Error::Recursion));
+    });
+}
+
 /// Where the classes lie makes no difference. Classes 646 words apart, and
 /// less with each one, all fell into one place of a table by their address.
 #[test]

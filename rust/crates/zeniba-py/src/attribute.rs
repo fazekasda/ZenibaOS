@@ -140,8 +140,9 @@ pub(crate) fn one_or_none(cx: &mut Context<'_, '_>, item: Value) -> Result<Value
 /// A copy of a dictionary of attributes, so that a change of it reaches
 /// nothing.
 fn dict_copy(cx: &mut Context<'_, '_>, dict: Value) -> Result<Value, Fault> {
+    // A copy writes about four words for each entry.
     let cost = dict::used(cx.heap, dict)?;
-    cx.charge(cost);
+    cx.charge(cost.saturating_mul(4));
     dict::copy(cx.heap, dict)
 }
 
