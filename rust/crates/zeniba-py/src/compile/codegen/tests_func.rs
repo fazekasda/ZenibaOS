@@ -1,0 +1,183 @@
+//! `def`, decorators and `return`. The bytes are traced by hand from
+//! `py/compile.c` and `py/emitbc.c`.
+
+extern crate std;
+
+use std::format;
+
+use super::CompileError;
+use super::tests::{WORDS, body, compile, compile_in, compile_short_of_memory};
+
+/// Whether the image of `source` has these bytes, such as the whole data of a
+/// function inside: its prelude, then its bytecode.
+fn has(source: &str, data: &[u8]) -> bool {
+    let image = compile(source).unwrap();
+    image.windows(data.len()).any(|at| at == data)
+}
+
+#[test]
+fn a_function_with_a_parameter() {
+    let source = "def f(a): return a\n";
+    assert_eq!(body(source), [0x32, 0, 0x16, 2, 0x51, 0x63]);
+    // Two slots and one positional parameter, two bytes of names, `f` and `a`.
+    // Nothing is left of the `return None` at the end.
+    assert!(has(source, &[0x09, 0x04, 2, 3, 0xb0, 0x63]));
+}
+
+#[test]
+fn defaults_before_and_after_a_star() {
+    let source = "def f(a, b=c, *, d, e=g): pass\n";
+    // The tuple of the positional defaults, then the map of the others.
+    assert_eq!(
+        body(source),
+        [
+            0x11, 4, 0x2a, 1, 0x2c, 0, 0x11, 5, 0x10, 2, 0x62, 0x33, 0, 0x16, 3, 0x51, 0x63
+        ]
+    );
+    // Five slots, the flag of the map, two positional and two keyword-only
+    // parameters and one positional default.
+    assert!(has(
+        source,
+        &[
+            0xa2, 0x81, 0x88, 0x80, 0x40, 0x0a, 3, 6, 7, 8, 2, 0x51, 0x63
+        ]
+    ));
+}
+
+#[test]
+fn annotations_are_not_compiled() {
+    let source = "def f(a: int, *b: x, c: y = 1, **d: z) -> r: pass\n";
+    assert_eq!(
+        body(source),
+        [
+            0x53, 0x2c, 0, 0x81, 0x10, 2, 0x62, 0x33, 0, 0x16, 3, 0x51, 0x63
+        ]
+    );
+    // `*b` comes after the keyword-only `c`.
+    assert!(has(
+        source,
+        &[0xa1, 0x88, 0xc0, 0xc0, 0x40, 0x06, 3, 4, 2, 0x51, 0x63]
+    ));
+}
+
+#[test]
+fn a_nonlocal_name_makes_a_closure() {
+    let source = "def f():\n    x = 1\n    def g():\n        nonlocal x\n        x = 2\n    \
+                  return g\n";
+    assert_eq!(body(source), [0x32, 0, 0x16, 2, 0x51, 0x63]);
+    // `x` is the cell 1, behind `g`. The lines 2, 3 and 6 start at 0, 3 and 8.
+    assert!(has(
+        source,
+        &[
+            0x10, 0x09, 2, 0x20, 0x23, 0x65, 1, 0x81, 0x27, 1, 0xb1, 0x20, 0, 1, 0xc0, 0xb0, 0x63
+        ]
+    ));
+    // The cell comes in as a parameter without a name.
+    assert!(has(
+        source,
+        &[0x09, 0x08, 3, 4, 0x60, 0x20, 0x82, 0x27, 0, 0x51, 0x63]
+    ));
+}
+
+#[test]
+fn decorators_are_called_from_the_last_to_the_first() {
+    assert_eq!(
+        body("@a\n@b.c(1)\ndef f(): pass\n"),
+        [
+            0x11, 4, 0x11, 5, 0x13, 2, 0x81, 0x34, 1, 0x32, 0, 0x34, 1, 0x34, 1, 0x16, 3, 0x51,
+            0x63
+        ]
+    );
+    // The built-in one leaves nothing and is not called.
+    assert_eq!(
+        body("@micropython.bytecode\n@a\ndef f(): pass\n"),
+        [0x11, 3, 0x32, 0, 0x34, 1, 0x16, 2, 0x51, 0x63]
+    );
+}
+
+#[test]
+fn return_with_and_without_a_value() {
+    assert!(has("def f(): return\n", &[0x51, 0x63]));
+    // Both branches return, so there is no jump over the second one.
+    assert!(has(
+        "def f(a, b, c): return a if b else c\n",
+        &[0xb1, 0x44, 0x42, 0xb0, 0x63, 0xb2, 0x63]
+    ));
+}
+
+#[test]
+fn names_of_a_function() {
+    // `__class__` and the first parameter, then the method of the base.
+    assert!(has(
+        "def f(self): super().g()\n",
+        &[0x12, 5, 0x12, 6, 0xb0, 0x15, 3, 0x36, 0, 0x59, 0x51, 0x63]
+    ));
+    assert!(has(
+        "def f():\n    global y\n    (y := 1)\n",
+        &[0x81, 0x57, 0x17, 3, 0x59, 0x51, 0x63]
+    ));
+}
+
+#[test]
+fn a_function_that_yields() {
+    // The flag of a generator is in the signature.
+    assert!(has(
+        "def f():\n    yield 1\n",
+        &[0x80, 0x40, 0x04, 2, 0x20, 0x81, 0x67, 0x59, 0x51, 0x63]
+    ));
+}
+
+#[test]
+fn errors_of_functions() {
+    use CompileError as E;
+    // Each has the line of the statement after `pass`.
+    let cases = [
+        ("return\n", E::ReturnOutside),
+        ("def f(a=1, b): pass\n", E::NonDefaultAfterDefault),
+        ("def f(a=1, b: c): pass\n", E::NonDefaultAfterDefault),
+        ("def f(a, a): pass\n", E::ArgumentReused),
+        ("def f(a, *a): pass\n", E::ArgumentReused),
+        ("def f(**k, a): pass\n", E::InvalidSyntax),
+        ("def f(*a, *b): pass\n", E::InvalidSyntax),
+        ("def f(/): pass\n", E::InvalidSyntax),
+        ("@micropython.native\ndef f(): pass\n", E::InvalidDecorator),
+        ("@micropython.viper\ndef f(): pass\n", E::InvalidDecorator),
+        (
+            "@micropython.asm_thumb\ndef f(): pass\n",
+            E::InvalidDecorator,
+        ),
+        ("@micropython\ndef f(): pass\n", E::InvalidDecorator),
+    ];
+    for (source, error) in cases {
+        let failed = compile(&format!("pass\n{source}"));
+        assert_eq!(failed.unwrap_err(), (error, 2), "{source:?}");
+    }
+    let inside = [
+        ("def f():\n    nonlocal x\n", E::NoNonlocal),
+        ("def f(a):\n    global a\n", E::RedefinedGlobal),
+        ("def f():\n    super()\n", E::NoSelf),
+    ];
+    for (source, error) in inside {
+        let failed = compile(&format!("pass\n{source}"));
+        assert_eq!(failed.unwrap_err(), (error, 3), "{source:?}");
+    }
+}
+
+#[test]
+fn functions_stop_and_start_anywhere() {
+    let source = "@d.e(f=1)\ndef g(a, b=c, /, h: i = 1, *j, k, l=m, **n) -> o:\n    \
+                  p = 1\n    def q(r=p):\n        nonlocal p\n        p = r if a else b\n        \
+                  return lambda: p\n    return q if h else super()\n";
+    let expected = compile(source).unwrap();
+    assert_eq!(compile_in(WORDS, source, 1).unwrap(), expected);
+    let mut enough = false;
+    for free in 1..8000 {
+        let (image, failed) = compile_short_of_memory(source, free);
+        assert_eq!(image, expected, "{free}");
+        if !failed {
+            enough = true;
+            break;
+        }
+    }
+    assert!(enough);
+}

@@ -249,7 +249,7 @@ fn errors() {
     assert_eq!(failed("nonlocal x\n"), (CompileError::NonlocalInModule, 1));
     assert_eq!(failed("pass\n1 = x\n"), (CompileError::CantAssign, 2));
     assert_eq!(
-        failed("x = 1\ndef f():\n    pass\n"),
+        failed("x = 1\nwhile x:\n    pass\n"),
         (CompileError::NotSupported, 2)
     );
     assert!(compile("x = 1\nglobal x\n").is_err());
