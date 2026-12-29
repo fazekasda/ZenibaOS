@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Tue, 29 Dec 2026 11:45:38 +0100
+Subject: [PATCH 2/2] rp2350: keep the FLASH_DEVINFO copy where the chip has it
+
+The ROM's pointer led to 0x400e0c00, past the 1 KiB of boot RAM and among the addresses of its registers. Firmware that checks the pointer before it changes the word refused it.
+
+The word is now at 0x400e033c, BOOTRAM_ALWAYS_FLASH_DEVINFO_OFFSET in src/main/native/bootram.h of raspberrypi/pico-bootrom-rp2350 at c6cdb171, with BOOTRAM_ALWAYS_SIZE 0xd8 from src/CMakeLists.txt.
+
+Snapshots get version 7. An older one holds the word at the old place, so the firmware would read a size of zero.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ internal/rp2350/devinfo_test.go | 56 +++++++++++++++++++++++++++++++++
+ internal/rp2350/psram.go        |  5 ++-
+ internal/rp2350/snapshot.go     |  2 +-
+ 3 files changed, 61 insertions(+), 2 deletions(-)
+ create mode 100644 internal/rp2350/devinfo_test.go
+
+diff --git a/internal/rp2350/devinfo_test.go b/internal/rp2350/devinfo_test.go
+new file mode 100644
+index 0000000..9a3f11a
+--- /dev/null
++++ b/internal/rp2350/devinfo_test.go
+@@ -0,0 +1,56 @@
++package rp2350
++
++import (
++	"strings"
++	"testing"
++)
++
++// lookupROMData asks the emulated boot ROM for a data entry, as firmware does.
++func lookupROMData(t *testing.T, c *Chip, code string) uint32 {
++	t.Helper()
++	c.Boot()
++	const at = 0x20000000
++	// ldr r3, [pc, #8] / bx r3 / four nops / .word lookup
++	prog := []byte{0x02, 0x4b, 0x18, 0x47, 0x00, 0xbf, 0x00, 0xbf, 0x00, 0xbf, 0x00, 0xbf}
++	lookup := c.Read16(bootromLookupPtr) &^ 1
++	c.LoadSegment(at, append(prog, byte(lookup), byte(lookup>>8), 0, 0))
++	cpu := c.CPU0
++	cpu.R[15] = at
++	cpu.R[0] = romCode(code)
++	cpu.R[14] = at + 0x100
++	for i := 0; i < 4 && !cpu.Halted; i++ {
++		c.Step()
++	}
++	if cpu.Halted || cpu.R[0] == 0 {
++		t.Fatalf("lookup of %s: %#x %q", code, cpu.R[0], cpu.HaltReason)
++	}
++	return cpu.R[0]
++}
++
++// The ROM's entry leads to the chip's own word in boot RAM, and firmware can
++// change that word.
++func TestFlashDevinfoPointer(t *testing.T) {
++	c := New()
++	addr := c.Read32(lookupROMData(t, c, "FD"))
++	if addr != 0x400e033c {
++		t.Fatalf("FLASH_DEVINFO pointer = %#x, want 0x400e033c", addr)
++	}
++	const xorAlias = 0x1000
++	before := c.Read16(addr)
++	if before&0x0f00 == 0 {
++		t.Fatalf("FLASH_DEVINFO = %#x, no CS0 size", before)
++	}
++	c.Write16(addr+xorAlias, before&0x0f00)
++	if got := c.Read16(addr); got != before&^0x0f00 {
++		t.Fatalf("FLASH_DEVINFO after XOR = %#x, want %#x", got, before&^0x0f00)
++	}
++}
++
++// A snapshot from before the word moved would leave it zero at its new address.
++func TestSnapshotWithTheOldDevinfoIsRefused(t *testing.T) {
++	s := bootSleeper(t).Snapshot()
++	s.Version = 6
++	if err := New().Validate(s); err == nil || !strings.Contains(err.Error(), "version 6") {
++		t.Fatalf("validate = %v, want a refusal of version 6", err)
++	}
++}
+diff --git a/internal/rp2350/psram.go b/internal/rp2350/psram.go
+index f0f373a..e7f1164 100644
+--- a/internal/rp2350/psram.go
++++ b/internal/rp2350/psram.go
+@@ -38,7 +38,10 @@ const (
+ 	psramIDKGD = 0x5d
+ 	psramIDEID = 0x26
+ 
+-	bootramFlashDevinfo = 0xc00
++	// The word's place on the chip: BOOTRAM_ALWAYS_FLASH_DEVINFO_OFFSET in
++	// src/main/native/bootram.h of raspberrypi/pico-bootrom-rp2350. Firmware
++	// may refuse a pointer that leads out of the 1 KiB of boot RAM.
++	bootramFlashDevinfo = 0x33c
+ 	bootromDevinfoPtr   = 0x7700
+ )
+ 
+diff --git a/internal/rp2350/snapshot.go b/internal/rp2350/snapshot.go
+index ff6bb80..6809f29 100644
+--- a/internal/rp2350/snapshot.go
++++ b/internal/rp2350/snapshot.go
+@@ -11,7 +11,7 @@ import (
+ 
+ // snapshotVersion is stored in the file so a binary refuses a layout it does
+ // not understand instead of silently decoding partial state.
+-const snapshotVersion = 6
++const snapshotVersion = 7
+ 
+ // ChipSnapshot is a serializable snapshot of the machine state.
+ type ChipSnapshot struct {

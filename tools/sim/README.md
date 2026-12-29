@@ -12,6 +12,16 @@ gave wrong results. A chip reset restarts the cycle counter, as on the badge.
 Scripts, the summary, `-snapshot-at`, `-touch-at` and the RTC count from the
 start of the run, so a wait or a held button goes on over a restart.
 
+The Rust image in `rust/` needs two more things. Patch 0020 models the salts and
+the canary status of the redundancy coprocessor, which the start-up code of
+embassy-rp uses. Every other instruction of that coprocessor still halts the
+core. On the badge the boot ROM has already written the salts, so embassy-rp
+skips its own writes. Here it always writes them, and the badge's branch is not
+run. Patch 0021 puts the boot ROM's copy of `FLASH_DEVINFO` at `0x400e033c`, its
+place in boot RAM on the chip, where the Rust flash driver accepts it. The
+emulator does not check CPACR for any coprocessor, so an image that does not
+enable one passes here.
+
 ## Clock and speed
 
 The emulated clk_sys is 250 MHz, as on the badge. It is a constant: the
@@ -29,7 +39,7 @@ Memory delays are fixed numbers of cycles, so they are shorter in time than at
 
 Instruction timing is still not cycle exact. Do not take timing measurements
 from the emulator. A snapshot saved by an emulator that ran at 150 MHz is
-refused.
+refused, and so is one from before patch 0021.
 
 Computer time of the V1 candidate, measured when the clock changed, on an
 i7-12700H that also did other work:
