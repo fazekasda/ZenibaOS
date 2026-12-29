@@ -10,7 +10,7 @@ use crate::opcode::*;
 
 /// `body`, then `except classes as e: handler`, as `compile.c` lays it out
 /// without the `finally` that deletes `e`. Labels 100 to 102 are taken.
-fn try_except(
+pub(super) fn try_except(
     code: Asm,
     body: impl FnOnce(Asm) -> Asm,
     class: u32,

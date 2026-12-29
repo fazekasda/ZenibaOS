@@ -20,6 +20,9 @@ use crate::{Error, Fault, Value, opcode};
 
 /// The pieces of the line of one traceback entry.
 const PIECES: usize = 7;
+/// The parts of the message of an `OSError` with an error number before its
+/// second argument.
+const ERRNO_PARTS: usize = 5;
 
 /// How far the report of the uncaught exception has been written.
 #[derive(Clone, Copy)]
@@ -28,6 +31,9 @@ pub(super) struct Report {
     shown: Shown,
     part: usize,
     cursor: Cursor,
+    /// The parts of the message that stood before an exception behind an error
+    /// number, whose own message `shown` then is.
+    before: usize,
 }
 
 impl Vm<'_> {
@@ -102,6 +108,7 @@ impl Vm<'_> {
                 shown: text::shown(&mut self.context(), raised)?,
                 part: 0,
                 cursor: Cursor::default(),
+                before: 0,
             },
         };
         let done = loop {
@@ -112,7 +119,12 @@ impl Vm<'_> {
                 report.shown = text::shown(&mut self.context(), next)?;
                 continue;
             }
-            let Some(part) = self.report_part(raised, report.shown, report.part)? else {
+            if let Some(second) = self.behind_errno(raised, &report)? {
+                report.shown = Shown::Further(second);
+                report.before += ERRNO_PARTS;
+                continue;
+            }
+            let Some(part) = self.report_part(raised, &report)? else {
                 break true;
             };
             if self.fuel == 0 {
@@ -127,15 +139,32 @@ impl Vm<'_> {
         Ok(done)
     }
 
-    /// Piece `n` of the report.
-    fn report_part(
-        &mut self,
-        raised: Value,
-        shown: Shown,
-        n: usize,
-    ) -> Result<Option<Part>, Fault> {
+    /// The exception that is the second argument of an `OSError` with an error
+    /// number, when the report has got there.
+    fn behind_errno(&self, raised: Value, report: &Report) -> Result<Option<Value>, Fault> {
+        let Shown::Errno(args, _) = report.shown else {
+            return Ok(None);
+        };
         let entries = trace::len(&self.heap, raised)?;
-        let mut n = n;
+        // The traceback with its first line, then the class and `: `.
+        let traceback = match entries {
+            0 => 0,
+            _ => 1 + entries * PIECES,
+        };
+        if report.part != traceback + 2 + report.before + ERRNO_PARTS {
+            return Ok(None);
+        }
+        match self.heap.values(args)?.get(1) {
+            Some(second) if exception::is_instance(&self.heap, second)? => Ok(Some(second)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The piece of the report that is next.
+    fn report_part(&mut self, raised: Value, report: &Report) -> Result<Option<Part>, Fault> {
+        let (shown, before) = (report.shown, report.before);
+        let entries = trace::len(&self.heap, raised)?;
+        let mut n = report.part;
         if entries != 0 {
             let Some(at) = n.checked_sub(1) else {
                 return Ok(Some(Part::Lit(b"Traceback (most recent call last):\n")));
@@ -164,10 +193,11 @@ impl Vm<'_> {
             1 => Some(Part::Lit(b": ")),
             _ => {
                 let context = self.context();
-                match text::part(&context, shown, n - 2)? {
+                let at = (n - 2).checked_sub(before).ok_or(Fault::Corrupt)?;
+                match text::part(&context, shown, at)? {
                     Some(part) => Some(part),
                     // One line end behind the last part of the message.
-                    None if n == 2 || text::part(&context, shown, n - 3)?.is_some() => {
+                    None if at == 0 || text::part(&context, shown, at - 1)?.is_some() => {
                         Some(Part::Lit(b"\n"))
                     }
                     None => None,

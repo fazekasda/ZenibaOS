@@ -311,7 +311,8 @@ fn sink_text(cx: &mut Context<'_, '_>, sink: Value) -> Result<Value, Fault> {
     if len == 0 {
         return Ok(names::EMPTY);
     }
-    cx.charge(len / 4);
+    // Read and written.
+    cx.charge(len / 2);
     let made = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
     let data = bytearray::data(cx.heap, sink)?;
     cx.heap.copy_bytes(data, 0, made, 0, len)?;
@@ -341,7 +342,7 @@ fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault
             frame.set_slot(0, only)?;
             written(frame, only)
         }
-        // A message of the VM, or an error number with little behind it.
+        // A message with short names, or an error number with little behind it.
         message => {
             let sink = bytearray::empty(cx.heap)?;
             let mut n = 0;

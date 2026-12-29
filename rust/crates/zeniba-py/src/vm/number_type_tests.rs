@@ -684,3 +684,164 @@ fn a_long_text_after_an_error_number_is_written() {
         &format!("[Errno 2] ENOENT: {}", "s".repeat(20_000)),
     );
 }
+
+/// Runs `message = ...; e = OSError(2, message)` and then prints `str(e)` and
+/// `str(message)` again and again, in arenas of many sizes, so that the
+/// collections come at many places of the writing.
+///
+/// ```python
+/// try:
+///     ...                  # raises
+/// except class as x:
+///     e = OSError(2, x)
+/// for i in (0, 1, ..., 19):
+///     print(str(e))
+///     print(str(x))
+/// ```
+fn written_once_after_collections(
+    class: &str,
+    raises: impl FnOnce(&mut Image, Asm) -> Asm,
+    message: &str,
+) {
+    let mut image = Image::new();
+    let names = ["x", "e", "i", "print", "str", "OSError", class];
+    let [x, e, i, print, str, os_error, class] = names.map(|name| image.name(name));
+    let code = super::handler_tests::try_except(
+        Asm::default(),
+        |code| raises(&mut image, code),
+        class,
+        x,
+        |code| {
+            code.with(LOAD_NAME, os_error)
+                .int(2)
+                .with(LOAD_NAME, x)
+                .with(CALL_FUNCTION, 2)
+                .with(STORE_NAME, e)
+        },
+    );
+    let code = for_loop(
+        0,
+        code,
+        |code| {
+            (0..20)
+                .fold(code, |code, n| code.small(n))
+                .with(BUILD_TUPLE, 20)
+        },
+        i,
+        |code| {
+            [e, x].into_iter().fold(code, |code, name| {
+                show(code, print, |code| {
+                    code.with(LOAD_NAME, str)
+                        .with(LOAD_NAME, name)
+                        .with(CALL_FUNCTION, 1)
+                })
+            })
+        },
+    );
+    let mut main = module(1, std::vec![], code.end());
+    main.n_state = 32;
+    let image = image.build(main);
+    let expected = format!("[Errno 2] ENOENT: {message}\n{message}\n").repeat(20);
+    for arena in (6 * 1024..16 * 1024).step_by(52) {
+        let room = Room {
+            arena,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{arena}: {:?}", vm.error());
+            assert_eq!(output(vm), expected.as_bytes(), "arena {arena}");
+        });
+    }
+}
+
+#[test]
+fn a_message_with_a_long_name_is_written_once() {
+    let name = "n".repeat(200);
+    let name: &'static str = name.leak();
+    written_once_after_collections(
+        "NameError",
+        |image, code| {
+            let name = image.name(name);
+            code.with(LOAD_NAME, name).op(POP_TOP)
+        },
+        &format!("name '{name}' isn't defined"),
+    );
+}
+
+/// A class name has no limit.
+///
+/// ```python
+/// type("b" * 700, (), {})()()
+/// ```
+#[test]
+fn a_message_with_a_long_class_name_is_written_once() {
+    written_once_after_collections(
+        "TypeError",
+        |image, code| {
+            let [kind, b] = ["type", "b"].map(|name| image.name(name));
+            code.with(LOAD_NAME, kind)
+                .with(LOAD_CONST_STRING, b)
+                .int(700)
+                .binary(BinaryOp::Multiply)
+                .with(BUILD_TUPLE, 0)
+                .with(BUILD_MAP, 0)
+                .with(CALL_FUNCTION, 3)
+                .with(CALL_FUNCTION, 0)
+                .with(CALL_FUNCTION, 0)
+                .op(POP_TOP)
+        },
+        &format!("'{}' object isn't callable", "b".repeat(700)),
+    );
+}
+
+/// The quote of long `bytes` is chosen in pieces, by what stands at their end
+/// also.
+///
+/// ```python
+/// print(ValueError(b"x" * 40000 + last))
+/// ```
+#[test]
+fn the_quote_of_long_bytes_is_chosen_at_their_end() {
+    for (last, quote) in [("'", '"'), ("\"", '\''), ("y", '\'')] {
+        let mut image = Image::new();
+        let names = ["x", "print", "ValueError", last];
+        let [x, print, value_error, last_name] = names.map(|name| image.name(name));
+        let code = show(Asm::default(), print, |code| {
+            code.with(LOAD_NAME, value_error)
+                .with(LOAD_CONST_STRING, x)
+                .int(40_000)
+                .binary(BinaryOp::Multiply)
+                .with(LOAD_CONST_STRING, last_name)
+                .binary(BinaryOp::Add)
+                .with(LOAD_METHOD, image.name("encode"))
+                .with(CALL_METHOD, 0)
+                .with(CALL_FUNCTION, 1)
+        });
+        let image = image.build(Image::module(8, code.end()));
+        let expected = format!("b{quote}{}{last}{quote}\n", "x".repeat(40_000));
+        prints(256 * 1024, &image, &expected);
+    }
+}
+
+/// The digits of a very large integer move to their place in pieces.
+///
+/// ```python
+/// print(str(1 << 20000))
+/// print(hex(-(1 << 40000)))
+/// ```
+#[test]
+fn the_text_of_a_very_large_integer_is_whole() {
+    let mut image = Image::new();
+    let [print, str, hex] = ["print", "str", "hex"].map(|name| image.name(name));
+    let code = show(Asm::default(), print, |code| {
+        let code = code.with(LOAD_NAME, str);
+        load(&mut image, code, Operand::Power(20_000)).with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| {
+        let code = code.with(LOAD_NAME, hex).int(-1).int(40_000);
+        code.binary(BinaryOp::Lshift).with(CALL_FUNCTION, 1)
+    });
+    let image = image.build(Image::module(8, code.end()));
+    let expected = format!("{}\n-0x1{}\n", power_of_two(20_000), "0".repeat(10_000));
+    prints(64 * 1024, &image, &expected);
+}

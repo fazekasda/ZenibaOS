@@ -122,10 +122,37 @@ const LINK_WORDS: usize = 12;
 /// What `str(exception)` shows. An only argument that is itself an exception
 /// shows its own text, so this follows the chain, [`LINKS`] of it at most.
 pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
-    let mut links = 0;
-    let shown = follow(cx, exception, &mut links);
+    Ok(shown_at(cx, exception)?.0)
+}
+
+/// [`shown`], and the last exception of the chain that it got to.
+pub(crate) fn shown_at(
+    cx: &mut Context<'_, '_>,
+    exception: Value,
+) -> Result<(Shown, Value), Fault> {
+    let (mut at, mut links) = (exception, 0);
+    let shown = follow(cx, &mut at, &mut links);
     cx.charge(links * LINK_WORDS);
-    shown
+    Ok((shown?, at))
+}
+
+/// A message with a name of more bytes than this is written in pieces.
+const LONG_NAME: usize = 128;
+
+/// Whether a message has a long name in it, which only a name of the program
+/// can be.
+pub(crate) fn is_long_message(cx: &Context<'_, '_>, error: Error) -> Result<bool, Fault> {
+    let mut n = 0;
+    while let Some(part) = error_part(error, n) {
+        if let Part::Text(name) = part
+            && name.is_reference()
+            && string::str_bytes(cx.heap, name)?.len() > LONG_NAME
+        {
+            return Ok(true);
+        }
+        n += 1;
+    }
+    Ok(false)
 }
 
 /// [`shown`] to the end of the chain, however long, for what runs to the end
@@ -140,9 +167,9 @@ pub(crate) fn shown_to_end(cx: &mut Context<'_, '_>, exception: Value) -> Result
     }
 }
 
-fn follow(cx: &mut Context<'_, '_>, exception: Value, links: &mut usize) -> Result<Shown, Fault> {
-    let mut exception = exception;
+fn follow(cx: &mut Context<'_, '_>, at: &mut Value, links: &mut usize) -> Result<Shown, Fault> {
     while *links < LINKS {
+        let exception = *at;
         let args = super::get(cx.heap, exception, super::ARGS)?;
         let value = if args.is_null() {
             match error_of(cx.heap, exception)? {
@@ -176,9 +203,9 @@ fn follow(cx: &mut Context<'_, '_>, exception: Value, links: &mut usize) -> Resu
         }
         // A chain ends: an exception holds only values that are older.
         *links += 1;
-        exception = value;
+        *at = value;
     }
-    Ok(Shown::Further(exception))
+    Ok(Shown::Further(*at))
 }
 
 /// The name of the error number, for an `OSError` itself with one or two
@@ -744,7 +771,6 @@ pub(crate) fn write_part_to(
     sink: Value,
 ) -> Result<bool, Fault> {
     cx.charge(CHUNK / 4);
-    let mut scanned = 0;
     let done = cursor.offset as usize;
     if let Part::Big(value) = part {
         let mut buffer = [0; PRINT_TEXT];
@@ -770,6 +796,10 @@ pub(crate) fn write_part_to(
         cursor.offset += len as u32;
         return Ok(last);
     };
+    if !matches!(cursor.quote, b'\'' | b'"') && !choose_quote(cx, value, cursor)? {
+        return Ok(false);
+    }
+    let done = cursor.offset as usize;
     let array = bytearray::is(cx.heap, value)?;
     let (text, is_bytes) = match string::text(cx.heap, value)? {
         Some(Text::Str(text)) => (text, false),
@@ -787,14 +817,6 @@ pub(crate) fn write_part_to(
     };
     // Offset 0 is the opening quote, offset `n + 1` is byte `n`.
     if done == 0 {
-        // The choice reads the whole string once.
-        let has = |quote| text.contains(&quote);
-        cursor.quote = if has(b'\'') && !has(b'"') {
-            b'"'
-        } else {
-            b'\''
-        };
-        scanned = text.len();
         if array {
             put(b"bytearray(b", &mut len)?;
         } else if is_bytes {
@@ -820,8 +842,38 @@ pub(crate) fn write_part_to(
     }
     cursor.offset = at as u32 + 1;
     emit(cx, sink, buffer.get(..len).ok_or(Fault::Corrupt)?)?;
-    cx.charge(scanned / 4);
     Ok(closed)
+}
+
+/// The bytes that one call of [`choose_quote`] looks at.
+const SCAN: usize = 16 * 1024;
+
+/// Chooses the quote of a `str` or `bytes`, `"` for one that has a `'` and no
+/// `"`. `false` while a long one is not read to its end: the cursor then has
+/// the position, and 1 for a quote if a `'` was seen.
+fn choose_quote(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    cursor: &mut Cursor,
+) -> Result<bool, Fault> {
+    let text = match string::text(cx.heap, value)? {
+        Some(Text::Str(text) | Text::Bytes(text)) => text,
+        None => bytearray::contents(cx.heap, value)?,
+    };
+    let rest = text.get(cursor.offset as usize..).ok_or(Fault::Corrupt)?;
+    let piece = rest.get(..SCAN).unwrap_or(rest);
+    let (double, single) = (piece.contains(&b'"'), piece.contains(&b'\''));
+    let (read, last) = (piece.len(), piece.len() == rest.len());
+    cx.charge(read / 4);
+    let single = single || cursor.quote == 1;
+    if !double && !last {
+        cursor.offset += read as u32;
+        cursor.quote = u8::from(single);
+        return Ok(false);
+    }
+    cursor.offset = 0;
+    cursor.quote = if single && !double { b'"' } else { b'\'' };
+    Ok(true)
 }
 
 /// `print` of an exception, all at once, as for a `str`. It allocates

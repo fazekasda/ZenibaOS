@@ -586,3 +586,38 @@ fn a_report_follows_a_long_chain_of_exceptions() {
         "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\nValueError: deep\n",
     );
 }
+
+/// The report writes an exception behind an error number, as `str` does.
+///
+/// ```python
+/// raise ValueError(OSError(2, ValueError(...)))
+/// ```
+#[test]
+fn a_report_shows_an_exception_behind_an_error_number() {
+    for (inner, line) in [
+        (Some("x"), "ValueError: [Errno 2] ENOENT: x\n"),
+        (None, "ValueError: [Errno 2] ENOENT: \n"),
+    ] {
+        let mut image = Image::new();
+        let names = ["ValueError", "OSError", inner.unwrap_or("x")];
+        let [value_error, os_error, text] = names.map(|name| image.name(name));
+        let code = Asm::default()
+            .with(LOAD_NAME, value_error)
+            .with(LOAD_NAME, os_error)
+            .int(2)
+            .with(LOAD_NAME, value_error);
+        let code = match inner {
+            Some(_) => code.with(LOAD_CONST_STRING, text).with(CALL_FUNCTION, 1),
+            None => code.with(CALL_FUNCTION, 0),
+        };
+        let code = code
+            .with(CALL_FUNCTION, 2)
+            .with(CALL_FUNCTION, 1)
+            .op(RAISE_OBJ);
+        let image = image.build(Image::module(8, code.end()));
+        let expected = std::format!(
+            "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\n{line}"
+        );
+        reports(Room::default(), &image, &expected);
+    }
+}

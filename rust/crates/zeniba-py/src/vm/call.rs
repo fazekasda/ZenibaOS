@@ -766,8 +766,10 @@ impl Vm<'_> {
         let mut text: usize = 0;
         for n in 0..args.positional {
             let value = self.at(args.start + n)?;
-            long |= int::is_long(&self.heap, value)?;
-            long |= display::str_target(&mut self.context(), value)?.is_some();
+            // One that needs a frame is enough. The frame looks at each again.
+            long = long
+                || int::is_long(&self.heap, value)?
+                || display::str_target(&mut self.context(), value)?.is_some();
             text = text.saturating_add(buffer(&self.heap, value)?.map_or(0, <[u8]>::len));
         }
         if !long && text <= TEXT_STEP {

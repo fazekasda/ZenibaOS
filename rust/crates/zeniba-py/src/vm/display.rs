@@ -209,6 +209,9 @@ pub(crate) fn str_target(
         Shown::One(only) if nested(cx, only)? => Some((Operation::Show, only)),
         Shown::One(only) if long_text(cx, only)? => Some((Operation::ShowStr, value)),
         Shown::Tuple(args) => Some((Operation::Show, args)),
+        Shown::Message(error) if text::is_long_message(cx, error)? => {
+            Some((Operation::ShowStr, value))
+        }
         Shown::Errno(args, _) => match cx.heap.values(args)?.get(1) {
             Some(second) if nested(cx, second)? || long_text(cx, second)? => {
                 Some((Operation::ShowStr, value))
@@ -244,11 +247,13 @@ pub(crate) static WRITE_STR: Stepped = Stepped {
 
 // What [`AT`] says for [`WRITE_STR`]: a value to look at, then `n + 1` for part
 // `n` of an `OSError` with an error number, whose arguments are in slot 0, then
-// a value to write in pieces.
+// a value to write in pieces, then `IN_MESSAGE + n` for part `n` of the message
+// of the exception in slot 0.
 const LOOK: usize = 0;
 /// The parts of [`text::part`] before the second argument.
 const ERRNO_PARTS: usize = 5;
 const IN_PIECES: usize = ERRNO_PARTS + 1;
+const IN_MESSAGE: usize = IN_PIECES + 1;
 
 fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
@@ -292,15 +297,15 @@ fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 false => Step::More(1),
             })
         }
-        at => errno_part(frame, value, at - 1),
+        at if at < IN_PIECES => errno_part(frame, value, at - 1),
+        at => message_part(frame, value, at - IN_MESSAGE),
     }
 }
 
 /// Takes the next link of an exception.
 fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
-    let sink = frame.slot(SINK)?;
-    let cx = &mut frame.context();
-    Ok(match text::shown(cx, value)? {
+    let (shown, last) = text::shown_at(&mut frame.context(), value)?;
+    Ok(match shown {
         Shown::Nothing => Step::Done(Value::NONE),
         Shown::Further(next) | Shown::One(next) => {
             frame.set_slot(0, next)?;
@@ -312,17 +317,26 @@ fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
             frame.set_slot(AT, small(1)?)?;
             Step::More(1)
         }
-        // A message of the VM is short.
-        message => {
-            let mut n = 0;
-            while let Some(part) = text::part(cx, message, n)? {
-                let mut cursor = Cursor::default();
-                while !write_part_to(cx, part, &mut cursor, sink)? {}
-                n += 1;
-            }
-            Step::Done(Value::NONE)
+        // A name in a message can be as long as the program likes.
+        Shown::Message(_) => {
+            frame.set_slot(0, last)?;
+            frame.set_slot(AT, small(IN_MESSAGE)?)?;
+            Step::More(1)
         }
     })
+}
+
+/// Writes a piece of part `n` of the message of an exception.
+fn message_part(frame: &mut Native<'_, '_>, exception: Value, n: usize) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    let shown = text::shown(cx, exception)?;
+    let Some(part) = text::part(cx, shown, n)? else {
+        return Ok(Step::Done(Value::NONE));
+    };
+    if put(frame, part)? {
+        frame.set_slot(AT, small(IN_MESSAGE + n + 1)?)?;
+    }
+    Ok(Step::More(1))
 }
 
 /// Writes part `n` of `[Errno 2] ENOENT: `, after which comes the second
