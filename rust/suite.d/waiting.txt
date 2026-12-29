@@ -61,7 +61,6 @@ basics/class_reverse_op.py  RS12c RS13: formatting, classes, built-ins
 basics/class_setname_hazard_rand.py  RS13 RS17 RS83: classes, built-ins, list, dict or set, container methods, module random, module re
 basics/class_staticclassmethod.py  RS13: classes, built-ins, list, dict or set
 basics/class_store_class.py  RS13 RS83: list, dict or set, classes, built-ins, module collections
-basics/class_str.py  RS12c RS13: formatting, classes
 basics/class_super.py  RS13: the text of a `super` object
 basics/deque1.py  RS13 RS83: container methods, module collections
 basics/deque2.py  RS13 RS83: list, dict or set, container methods, built-ins, module collections
