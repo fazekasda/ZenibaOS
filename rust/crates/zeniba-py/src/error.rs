@@ -106,8 +106,8 @@ pub enum Error {
     /// `TypeError: function missing keyword-only argument`.
     MissingKeywordOnly,
     /// `TypeError: can't convert 'int' object to str implicitly`, for the key
-    /// of a keyword argument.
-    KeywordNotStr(Value),
+    /// of a keyword argument or another name that has to be a `str`.
+    NotStr(Value),
     /// `TypeError: can't convert 'str' object to bytes implicitly`, for an
     /// argument of a method of `bytes`.
     NotBytes(Value),
@@ -277,6 +277,19 @@ pub enum Error {
     PairLength,
     /// `KeyError: pop from an empty set`.
     SetEmpty,
+    /// A type that no class can inherit from.
+    BaseType(Value),
+    /// What `__init__` returned, by its class.
+    InitNotNone(Value),
+    TypeArguments,
+    /// `object.__new__` of what is no class of the program.
+    UserType,
+    /// The first argument of `issubclass` is no class.
+    NotClass,
+    /// The second argument of `isinstance` or `issubclass`.
+    NotClassInfo,
+    /// A `TypeError` without a message, as for a base that is no type.
+    BadType,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -384,6 +397,13 @@ impl Error {
                 object::VALUE_ERROR
             }
             Self::DictEmpty | Self::SetEmpty => object::KEY_ERROR,
+            Self::BaseType(_)
+            | Self::InitNotNone(_)
+            | Self::TypeArguments
+            | Self::UserType
+            | Self::NotClass
+            | Self::NotClassInfo
+            | Self::BadType => object::TYPE_ERROR,
             Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -456,7 +476,7 @@ impl Error {
             | Self::MissingPositional(_)
             | Self::MissingKeyword(_)
             | Self::MissingKeywordOnly
-            | Self::KeywordNotStr(_)
+            | Self::NotStr(_)
             | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::ArgumentRequired(_)
@@ -515,7 +535,7 @@ impl Error {
             Self::MissingPositional(n) => count(31, n, 0),
             Self::MissingKeyword(name) => one(32, name),
             Self::MissingKeywordOnly => none(33),
-            Self::KeywordNotStr(class) => one(34, class),
+            Self::NotStr(class) => one(34, class),
             Self::ExtraKeywords => none(35),
             Self::WrongArgumentType => none(36),
             Self::NotException => none(37),
@@ -591,6 +611,13 @@ impl Error {
             Self::DictEmpty => none(107),
             Self::PairLength => none(108),
             Self::SetEmpty => none(109),
+            Self::BaseType(name) => one(110, name),
+            Self::InitNotNone(class) => one(111, class),
+            Self::TypeArguments => none(112),
+            Self::UserType => none(113),
+            Self::NotClass => none(114),
+            Self::NotClassInfo => none(115),
+            Self::BadType => none(116),
         }
     }
 
@@ -655,7 +682,7 @@ impl Error {
             31 => Self::MissingPositional(a),
             32 => Self::MissingKeyword(first),
             33 => Self::MissingKeywordOnly,
-            34 => Self::KeywordNotStr(first),
+            34 => Self::NotStr(first),
             35 => Self::ExtraKeywords,
             36 => Self::WrongArgumentType,
             37 => Self::NotException,
@@ -740,6 +767,13 @@ impl Error {
             107 => Self::DictEmpty,
             108 => Self::PairLength,
             109 => Self::SetEmpty,
+            110 => Self::BaseType(first),
+            111 => Self::InitNotNone(first),
+            112 => Self::TypeArguments,
+            113 => Self::UserType,
+            114 => Self::NotClass,
+            115 => Self::NotClassInfo,
+            116 => Self::BadType,
             _ => return None,
         })
     }
@@ -776,6 +810,13 @@ mod tests {
             Error::CannotCreate(Value::NONE),
             Error::ZeroStep,
             Error::NotTupleOrList(Value::TRUE),
+            Error::BaseType(Value::NONE),
+            Error::InitNotNone(Value::TRUE),
+            Error::TypeArguments,
+            Error::UserType,
+            Error::NotClass,
+            Error::NotClassInfo,
+            Error::BadType,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

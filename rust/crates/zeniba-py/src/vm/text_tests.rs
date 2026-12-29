@@ -340,9 +340,7 @@ fn wrong_texts_and_indexes_raise() {
     fails(op(Add, s("a"), b("b")), |e| {
         matches!(e, Error::UnsupportedBinary { .. })
     });
-    fails(op(In, I(1), s("a")), |e| {
-        matches!(e, Error::KeywordNotStr(_))
-    });
+    fails(op(In, I(1), s("a")), |e| matches!(e, Error::NotStr(_)));
     fails(at(s("a"), I(1)), |e| e == Error::StringIndexRange);
     fails(at(s("a"), I(-2)), |e| e == Error::StringIndexRange);
     fails(at(s("a"), s("a")), |e| matches!(e, Error::StringIndex(_)));
@@ -673,7 +671,7 @@ fn methods_refuse_wrong_arguments() {
         e == Error::WrongArgumentType
     });
     fails(method(s("a"), "find", &[I(1)]), |e| {
-        matches!(e, Error::KeywordNotStr(_))
+        matches!(e, Error::NotStr(_))
     });
     fails(method(b("a"), "find", &[I(256)]), |e| e == Error::ByteRange);
     fails(method(s("a"), "index", &[s("z")]), |e| {
@@ -984,9 +982,7 @@ fn wrong_format_strings() {
     fails(text("{:+s}", &[s("a")]), |e| {
         e == Error::Format(FormatText::SignInString)
     });
-    fails(text("{:5}", &[E::Nil]), |e| {
-        matches!(e, Error::KeywordNotStr(_))
-    });
+    fails(text("{:5}", &[E::Nil]), |e| matches!(e, Error::NotStr(_)));
     // The fifth specification inside the first is one too many.
     fails(
         text("{:{:{:{:{:{}}}}}}", &[I(1), I(1), I(1), I(1), I(1), I(1)]),
@@ -1249,7 +1245,7 @@ fn what_a_bytearray_refuses() {
         e == Error::BufferRequired
     });
     fails(method(s("a"), "find", &[array("a")]), |e| {
-        matches!(e, Error::KeywordNotStr(_))
+        matches!(e, Error::NotStr(_))
     });
 }
 

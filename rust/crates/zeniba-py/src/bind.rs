@@ -254,7 +254,7 @@ pub trait Arg: Sized {
 }
 
 fn type_name(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
-    Ok(ops::type_of(cx, value)?.name)
+    ops::type_name(cx, value)
 }
 
 /// An `int` or a `bool`, as `mp_obj_get_int`. A `float` is not one.
@@ -355,7 +355,7 @@ impl Arg for Str {
             }
             None => {
                 let name = type_name(cx, value)?;
-                return Err(cx.raise(Error::KeywordNotStr(name)));
+                return Err(cx.raise(Error::NotStr(name)));
             }
         };
         cx.charge(len / 4);

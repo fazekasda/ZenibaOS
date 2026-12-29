@@ -66,6 +66,13 @@ pub(crate) enum Step {
         operands: [Value; 3],
         then: u8,
     },
+    /// Call what is in slot 0 with `first`, unless it is `NULL`, then the
+    /// items of the tuple in slot 1 and the keywords of the dictionary in
+    /// slot 2, which is `NULL` without any.
+    CallPacked { first: Value, then: u8 },
+    /// Call the body of a class, the function in slot 0, without arguments.
+    /// Its names are stored in the dictionary in slot 3.
+    Body { then: u8 },
     /// As [`Self::Call`] of the function in slot 0, with the items of the
     /// tuple in slot 1 as its arguments.
     CallStar { then: u8 },
@@ -341,6 +348,8 @@ impl<'m> Vm<'m> {
             }
             Step::Call { arguments, then } => self.call_from_native(arguments, then)?,
             Step::CallStar { then } => self.call_star_from_native(then)?,
+            Step::CallPacked { first, then } => self.call_packed_from_native(first, then)?,
+            Step::Body { then } => self.call_body_from_native(then)?,
             Step::Store { at, value } => {
                 *self.stack.get_mut(at).ok_or(Fault::Corrupt)? = value;
                 self.pop_frame()?;
@@ -417,6 +426,48 @@ impl<'m> Vm<'m> {
             self.drop_operands(arguments + 1)?;
             return Err(fault);
         }
+        Ok(())
+    }
+
+    fn call_packed_from_native(&mut self, first: Value, then: u8) -> Result<(), Fault> {
+        let native = Native { vm: self };
+        let (called, tuple, keywords) = (native.slot(0)?, native.slot(1)?, native.slot(2)?);
+        let site = Site::unpacked(!first.is_null(), !keywords.is_null());
+        self.push(called)?;
+        if !first.is_null() {
+            self.push(first)?;
+        }
+        self.push(tuple)?;
+        if !keywords.is_null() {
+            // A `**` argument: no name, and the dictionary.
+            self.push(Value::NULL)?;
+            self.push(keywords)?;
+        }
+        // The tuple is taken apart.
+        let stars = Value::int(1 << u8::from(!first.is_null()));
+        self.push(stars.ok_or(Fault::Corrupt)?)?;
+        if let Err(fault) = self.call_from(site, After::Resume(then)) {
+            // The step runs again as it was.
+            self.drop_operands(site.operands())?;
+            return Err(fault);
+        }
+        Ok(())
+    }
+
+    fn call_body_from_native(&mut self, then: u8) -> Result<(), Fault> {
+        let native = Native { vm: self };
+        let (body, namespace) = (native.slot(0)?, native.slot(3)?);
+        // Only a function of Python has names to store, and a generator would
+        // run later.
+        if !ops::is_class_body(&mut self.context(), body)? {
+            return Err(self.context().raise(Error::WrongArguments));
+        }
+        let depth = self.depth;
+        self.call_from_native(0, then)?;
+        if self.depth != depth + 1 {
+            return Err(Fault::Corrupt);
+        }
+        self.frame_mut()?.locals = namespace;
         Ok(())
     }
 

@@ -16,10 +16,8 @@ basics/assign_expr_scope.py  RS13: built-ins, container methods, list, dict or s
 basics/assign_expr_syntaxerror.py  RS15: compiles at run time
 basics/attrtuple1.py  RS13 RS17: built-ins, module sys
 basics/attrtuple2.py  RS13 RS82: built-ins, module os
-basics/boundmeth1.py  RS13: list, dict or set, classes
 basics/builtin_callable.py  RS13 RS17: built-ins, list, dict or set, classes, module sys
 basics/builtin_compile.py  RS13 RS15: list, dict or set, compiles at run time
-basics/builtin_delattr.py  RS13: built-ins, classes
 basics/builtin_dir.py  RS13 RS17: built-ins, classes, module sys
 basics/builtin_eval.py  RS15: compiles at run time
 basics/builtin_eval_buffer.py  RS12c RS15: bytearray or memoryview, compiles at run time
@@ -31,7 +29,6 @@ basics/builtin_hasattr.py  RS13: classes, built-ins
 basics/builtin_hash.py  RS13: list, dict or set, built-ins, classes
 basics/builtin_hash_intbig.py  RS13: list, dict or set, classes
 basics/builtin_id.py  RS13: built-ins, list, dict or set
-basics/builtin_issubclass.py  RS13: classes, built-ins
 basics/builtin_len_user.py  RS13: classes
 basics/builtin_locals.py  RS13: built-ins, list, dict or set, classes
 basics/builtin_next_arg2.py  RS13: built-ins, list, dict or set, classes
@@ -41,14 +38,8 @@ basics/builtin_property_inherit.py  RS13: built-ins, classes
 basics/builtin_range_binop.py  RS13: built-ins
 basics/builtin_range_maxsize.py  RS13 RS17: built-ins, list, dict or set, module sys
 basics/builtin_reversed.py  RS13: built-ins, list, dict or set, classes
-basics/builtin_setattr.py  RS13: classes, built-ins
 basics/builtin_slice.py  RS13: classes, list, dict or set
-basics/builtin_str_hex.py  RS12c RS13: bytearray or memoryview, built-ins
 basics/builtin_super.py  RS13: built-ins
-basics/builtin_type.py  RS13: list, dict or set
-basics/bytearray1.py  RS12c RS13: bytearray or memoryview, list, dict or set
-basics/bytearray_byte_operations.py  RS12c RS13: bytearray or memoryview, built-ins
-basics/bytearray_center.py  RS13: printing a type
 basics/bytearray_construct.py  RS12c RS13: bytearray or memoryview, list, dict or set, classes
 basics/bytearray_construct_array.py  RS12c RS13 RS83: bytearray or memoryview, list, dict or set, module array
 basics/bytearray_construct_endian.py  RS12c RS13 RS83: bytearray or memoryview, list, dict or set, module array
@@ -59,10 +50,6 @@ basics/bytes_construct.py  RS13: list, dict or set, classes
 basics/bytes_construct_array.py  RS13 RS83: list, dict or set, module array
 basics/bytes_construct_endian.py  RS13 RS83: list, dict or set, module array
 basics/bytes_strip.py  RS13: built-ins
-basics/class1.py  RS13: classes
-basics/class2.py  RS13: classes
-basics/class3.py  RS13: classes, built-ins
-basics/class_bases.py  RS13: built-ins, classes, list, dict or set
 basics/class_bind_self.py  RS13: classes
 basics/class_binop.py  RS13: classes, built-ins
 basics/class_call.py  RS13: classes
@@ -70,15 +57,10 @@ basics/class_contains.py  RS13: classes, writing tuples, list, dict or set
 basics/class_delattr_setattr.py  RS13: classes, built-ins, list, dict or set
 basics/class_descriptor.py  RS13: classes, built-ins
 basics/class_dict.py  RS13: built-ins, classes, list, dict or set
-basics/class_emptybases.py  RS13: classes
 basics/class_getattr.py  RS13: classes
-basics/class_inherit1.py  RS13: classes
-basics/class_inherit_mul.py  RS13: classes, built-ins
 basics/class_inplace_op.py  RS12c RS13: formatting, classes, list, dict or set
 basics/class_inplace_op2.py  RS13: classes
-basics/class_instance_override.py  RS13: classes
 basics/class_item.py  RS13: classes, list, dict or set
-basics/class_misc.py  RS13: classes
 basics/class_new.py  RS13: built-ins, classes
 basics/class_notimpl.py  RS12c RS13: formatting, classes
 basics/class_number.py  RS13: classes
@@ -87,57 +69,37 @@ basics/class_reverse_op.py  RS12c RS13: formatting, classes, built-ins
 basics/class_setname_hazard.py  RS13: classes, built-ins
 basics/class_setname_hazard_rand.py  RS13 RS17 RS83: classes, built-ins, list, dict or set, container methods, module random, module re
 basics/class_staticclassmethod.py  RS13: classes, built-ins, list, dict or set
-basics/class_store.py  RS13: classes
 basics/class_store_class.py  RS13 RS83: list, dict or set, classes, built-ins, module collections
 basics/class_str.py  RS12c RS13: formatting, classes
 basics/class_super.py  RS13: classes, built-ins, list, dict or set
-basics/class_super_aslocal.py  RS13: classes, built-ins, list, dict or set, container methods
 basics/class_super_closure.py  RS13: classes, built-ins, list, dict or set
 basics/class_super_multinherit.py  RS13: classes, built-ins
 basics/class_super_object.py  RS13: built-ins, classes
-basics/class_use_other.py  RS13: classes
-basics/decorator.py  RS13: classes
-basics/del_attr.py  RS13: classes
-basics/del_name.py  RS13: classes
 basics/deque1.py  RS13 RS83: container methods, module collections
 basics/deque2.py  RS13 RS83: list, dict or set, container methods, built-ins, module collections
 basics/deque_micropython.py  RS13 RS83: container methods, list, dict or set, module collections
 basics/deque_slice.py  RS13 RS83: list, dict or set, module collections
 basics/dict2.py  RS13: list, dict or set, built-ins
 basics/dict_fixed.py  RS13 RS83: container methods, list, dict or set, module errno
-basics/dict_views.py  RS13: list, dict or set, container methods
-basics/equal_class.py  RS13: classes
 basics/errno1.py  RS13 RS83: list, dict or set, module errno
 basics/exception_chain.py  RS13 RS17: built-ins, module sys
 basics/exception_rom_str.py  RS13 RS17: list, dict or set, module sys
-basics/frozenset_copy.py  RS13: classes
-basics/frozenset_difference.py  RS13: classes
-basics/fun_calldblstar.py  RS13: list, dict or set, built-ins, classes
 basics/fun_calldblstar2.py  RS13 RS15: list, dict or set, compiles at run time
 basics/fun_calldblstar3.py  RS13: built-ins, container methods, classes, list, dict or set
-basics/fun_calldblstar4.py  RS13: list, dict or set, classes
-basics/fun_callstar.py  RS13: list, dict or set, built-ins, classes
 basics/fun_callstar_kwarg.py  RS15: compiles at run time
 basics/fun_callstardblstar.py  RS13 RS15: list, dict or set, built-ins, classes, compiles at run time
 basics/fun_code.py  RS13: list, dict or set
 basics/fun_code_colines.py  RS12c: formatting
 basics/fun_code_full.py  RS13: list, dict or set, built-ins
 basics/fun_globals.py  RS13: built-ins, list, dict or set
-basics/fun_name.py  RS13: classes
 basics/fun_posonly_syntaxerror.py  RS15: compiles at run time
-basics/fun_str.py  RS13: list, dict or set
 basics/gc1.py  RS13 RS17: built-ins, list, dict or set, module gc
 basics/gen_yield_from_close.py  RS13: writing tuples, built-ins, classes
 basics/gen_yield_from_ducktype.py  RS13: classes
 basics/gen_yield_from_throw3.py  RS13: classes
-basics/generator1.py  RS13: list, dict or set
-basics/generator_closure.py  RS13: built-ins
-basics/generator_name.py  RS13: classes
 basics/generator_pend_throw.py  RS12c RS13: formatting, classes, built-ins
-basics/generator_return.py  RS13: writing tuples
 basics/getattr.py  RS13: classes, list, dict or set
 basics/getitem.py  RS13: classes, list, dict or set, built-ins
-basics/globals_del.py  RS13: classes, list, dict or set
 basics/import_instance_method.py  RS13 RS17 RS32: built-ins, classes, list, dict or set, module sys, import
 basics/import_star_nonmodule.py  RS13 RS17 RS32: built-ins, list, dict or set, classes, module sys, import
 basics/int_64_basics.py  RS12c RS13 RS17: formatting, built-ins, writing tuples, module sys
@@ -169,19 +131,13 @@ basics/module2.py  RS17: module sys
 basics/module_dict.py  RS13 RS17: built-ins, list, dict or set, module sys
 basics/namedtuple1.py  RS12c RS13 RS83: formatting, list, dict or set, built-ins, module collections
 basics/namedtuple_asdict.py  RS13 RS83: list, dict or set, container methods, module collections
-basics/object1.py  RS13: built-ins, list, dict or set
-basics/object_dict.py  RS13: classes, built-ins, list, dict or set
-basics/object_new.py  RS13: built-ins, classes
 basics/op_error.py  RS13 RS17: list, dict or set, module sys
-basics/op_error_intbig.py  RS15: compiles at run time
 basics/ordereddict1.py  RS13 RS83: list, dict or set, container methods, module collections
 basics/ordereddict_eq.py  RS13 RS83: list, dict or set, module collections
 basics/ordereddict_fromkeys.py  RS13 RS83: container methods, list, dict or set, module collections
 basics/parser.py  RS15: compiles at run time
 basics/python34.py  RS13 RS15 RS17: list, dict or set, compiles at run time, module sys
-basics/scope_class.py  RS13: classes, built-ins
 basics/self_type_check.py  RS13 RS17: built-ins, list, dict or set, module sys
-basics/set_type.py  RS13: classes
 basics/slice_attrs.py  RS13: classes, list, dict or set
 basics/slice_indices.py  RS13: classes, list, dict or set
 basics/slice_optimise.py  RS13 RS83: list, dict or set, container methods, module collections
@@ -209,7 +165,6 @@ basics/subclass_native2_list.py  RS13: classes
 basics/subclass_native2_tuple.py  RS13: classes, list, dict or set
 basics/subclass_native3.py  RS13: classes, writing tuples
 basics/subclass_native4.py  RS13: classes, list, dict or set
-basics/subclass_native5.py  RS13: classes, built-ins
 basics/subclass_native_buffer.py  RS13: classes, list, dict or set
 basics/subclass_native_cmp.py  RS13: classes, writing tuples
 basics/subclass_native_containment.py  RS13: classes, list, dict or set
@@ -227,48 +182,32 @@ basics/sys_path.py  RS13 RS17 RS32 RS82: built-ins, list, dict or set, module sy
 basics/sys_stdio.py  RS17: module sys
 basics/sys_stdio_buffer.py  RS17: module sys
 basics/sys_tracebacklimit.py  RS13 RS17 RS32 RS82: built-ins, list, dict or set, module sys, import, module io
-basics/try_as_var.py  RS13: writing tuples
 basics/tuple_subclass.py  RS13 RS83: classes, module collections
-basics/types1.py  RS13: list, dict or set
-basics/types2.py  RS13: classes, list, dict or set
 basics/unary_op.py  RS13: list, dict or set, classes
-basics/with1.py  RS13: classes, built-ins
-basics/with_break.py  RS13: classes, built-ins
-basics/with_continue.py  RS13: classes, built-ins
-basics/with_raise.py  RS13: classes, built-ins
-basics/with_return.py  RS13: classes, built-ins, list, dict or set
 cmdline/cmd_file_variable.py  RS32: __file__
 cmdline/cmd_module_atexit.py  RS13 RS17: built-ins, module sys
 cmdline/cmd_module_atexit_exc.py  RS13 RS17: built-ins, module sys
 cmdline/cmd_sys_exit_0.py  RS17: module sys
 cmdline/cmd_sys_exit_none.py  RS17: module sys
 float/array_construct.py  RS13 RS83: list, dict or set, module array
-float/builtin_float_minmax.py  RS13: built-ins, list, dict or set
-float/builtin_float_round.py  RS13: list, dict or set, built-ins
 float/bytearray_construct_endian.py  RS12c RS13 RS83: bytearray or memoryview, list, dict or set, module array
 float/bytes_construct_endian.py  RS13 RS83: list, dict or set, module array
-float/float1.py  RS12c RS13: bytearray or memoryview, formatting, list, dict or set
 float/float2int_doubleprec_intbig.py  RS12c RS13 RS17: formatting, list, dict or set, built-ins, module struct, module sys
 float/float2int_fp30_intbig.py  RS12c RS13 RS17: formatting, list, dict or set, built-ins, module struct, module sys
 float/float2int_intbig.py  RS12c RS13 RS17: formatting, list, dict or set, built-ins, module struct, module sys
 float/float_array.py  RS12c RS13 RS83: formatting, list, dict or set, module array
-float/float_compare.py  RS13: classes, list, dict or set
 float/float_divmod.py  RS12c RS13: formatting, writing tuples, built-ins
-float/float_divmod_relaxed.py  RS13: writing tuples, built-ins
 float/float_dunder.py  RS12c RS13: formatting, classes
 float/float_format.py  RS12c RS13: formatting, built-ins, writing tuples, list, dict or set
 float/float_format_accuracy.py  RS12c RS13 RS17 RS83: bytearray or memoryview, formatting, built-ins, list, dict or set, module math, module random, module array
-float/float_format_ints.py  RS12c RS13: formatting, list, dict or set, built-ins
 float/float_format_ints_doubleprec.py  RS12c RS13 RS17 RS83: formatting, list, dict or set, built-ins, module sys, module array
 float/float_format_ints_power10.py  RS12c RS13: formatting, built-ins
-float/float_parse.py  RS12c RS13: formatting, built-ins
 float/float_parse_doubleprec.py  RS12c: formatting
 float/float_struct.py  RS12c RS13 RS17: formatting, list, dict or set, module struct
 float/float_struct_e.py  RS12c RS13 RS17: formatting, list, dict or set, module struct
 float/float_struct_e_doubleprec.py  RS12c RS13 RS17: formatting, list, dict or set, module struct
 float/float_struct_e_fp30.py  RS12c RS13 RS17: formatting, list, dict or set, module struct
 float/float_struct_nan.py  RS13 RS17: list, dict or set, module struct
-float/list_index.py  RS13: list, dict or set
 float/math_constants.py  RS13 RS17 RS83: list, dict or set, module sys, module math, module array
 float/math_constants_extra.py  RS17: module math
 float/math_domain.py  RS12c RS13 RS17: formatting, list, dict or set, module math
@@ -282,11 +221,32 @@ float/math_fun_int.py  RS17: module math
 float/math_fun_intbig.py  RS12c RS17: formatting, module math
 float/math_fun_special.py  RS12c RS13 RS17: formatting, list, dict or set, module math
 float/math_isclose.py  RS17: module math
-float/string_format_modulo.py  RS12c RS13: formatting, writing tuples, list, dict or set
-float/string_format_modulo2.py  RS12c RS13: formatting, built-ins
-float/string_format_modulo2_intbig.py  RS12c RS13: formatting, built-ins
-float/string_fstring.py  RS12c RS13: f-strings, list, dict or set
-import/*  RS32: import of files
+import/builtin_ext.py  RS32: import of files
+import/builtin_import.py  RS32: import of files
+import/gen_context.py  RS32: import of files
+import/import1a.py  RS32: import of files
+import/import2a.py  RS32: import of files
+import/import3a.py  RS32: import of files
+import/import_broken.py  RS32: import of files
+import/import_circular.py  RS32: import of files
+import/import_long_dyn.py  RS32: import of files
+import/import_long_dyn2.py  RS32: import of files
+import/import_override.py  RS32: import of files
+import/import_override2.py  RS32: import of files
+import/import_pkg1.py  RS32: import of files
+import/import_pkg2.py  RS32: import of files
+import/import_pkg3.py  RS32: import of files
+import/import_pkg4.py  RS32: import of files
+import/import_pkg5.py  RS32: import of files
+import/import_pkg6.py  RS32: import of files
+import/import_pkg7.py  RS32: import of files
+import/import_pkg8.py  RS32: import of files
+import/import_pkg9.py  RS32: import of files
+import/import_star.py  RS32: import of files
+import/import_star_error.py  RS32: import of files
+import/module_dict.py  RS32: import of files
+import/module_getattr.py  RS32: import of files
+import/try_module.py  RS32: import of files
 micropython/builtin_execfile.py  RS12c RS13 RS82: bytearray or memoryview, classes, list, dict or set, module io, module os, module vfs, files
 micropython/decorator_error.py  RS15: compiles at run time
 micropython/gc_ptr_typecodes.py  RS12c RS13 RS17 RS83: bytearray or memoryview, list, dict or set, built-ins, module struct, module gc, module array
@@ -312,12 +272,5 @@ unicode/file2.py  RS82: files
 unicode/file_invalid.py  RS82: files
 unicode/str_from_buffer_errors.py  RS12c RS83: bytearray or memoryview, module array
 unicode/str_from_buffer_snapshot.py  RS12c RS13 RS83: bytearray or memoryview, list, dict or set, built-ins, module array
-unicode/str_from_bytearray.py  RS12c RS13: bytearray or memoryview, list, dict or set, built-ins
 unicode/unicode.py  RS12c RS13 RS15: formatting, bytearray or memoryview, built-ins, list, dict or set, compiles at run time
-unicode/unicode_char_format_fstring.py  RS12c RS13: f-strings, list, dict or set
-unicode/unicode_chr.py  RS13: built-ins
-unicode/unicode_id.py  RS13: classes, built-ins
-unicode/unicode_ord.py  RS13: built-ins
-unicode/unicode_slice.py  RS13: list, dict or set
-unicode/unicode_subscr.py  RS13: list, dict or set
 unicode/unicode_ure.py  RS83: module re

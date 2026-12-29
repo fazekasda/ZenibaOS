@@ -219,8 +219,12 @@ static_names! {
     own {
         __ABS__ = "__abs__",
         __ADD__ = "__add__",
+        DELATTR = "delattr",
+        __BASES__ = "__bases__",
+        __BUILD_CLASS__ = "__build_class__",
         __BOOL__ = "__bool__",
         __CONTAINS__ = "__contains__",
+        __DICT__ = "__dict__",
         __EQ__ = "__eq__",
         __GE__ = "__ge__",
         __GT__ = "__gt__",
