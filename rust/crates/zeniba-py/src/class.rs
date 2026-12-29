@@ -10,8 +10,9 @@
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
 use crate::heap::{Heap, Kind};
-use crate::object::{self, Builtin, Object, static_object};
+use crate::object::{self, Builtin, Calls, Object, Stepped, TextFn, static_object};
 use crate::string::{self, Text};
+use crate::vm::{Native, Step};
 use crate::{Context, Error, Fault, Later, Reply, Value, dict, module, names, ops};
 
 // Values of a class block.
@@ -27,6 +28,10 @@ const INSTANCE_VALUES: usize = 2;
 
 /// The most entries of an order. A look-up searches them all in one step.
 pub(crate) const MAX_ORDER: usize = 64;
+/// The price of one look into a dictionary or one name, in words.
+const LOOK_WORDS: usize = 8;
+/// The classes of a tuple that `isinstance` looks at in one step.
+const MATCHES_PER_STEP: usize = 16;
 
 /// The special methods that no operation calls yet. A class that defines one
 /// is refused, so no program runs on with the default.
@@ -200,7 +205,7 @@ fn check_base(cx: &mut Context<'_, '_>, base: Value) -> Result<(), Fault> {
     if let Some(class) = module::class(cx.modules, base) {
         return Err(cx.raise(Error::BaseType(class.name())));
     }
-    Err(cx.raise(Error::WrongArguments))
+    Err(cx.raise(Error::BadType))
 }
 
 /// The class of `class name(bases)` with this namespace. `bases` is a tuple,
@@ -213,9 +218,15 @@ pub(crate) fn new(
 ) -> Result<Value, Fault> {
     let mut order = [Value::NULL; MAX_ORDER];
     let mut used = 1;
-    for at in 0..count(cx.heap, bases)? {
+    let count_of_bases = count(cx.heap, bases)?;
+    // More could only fit with a base named twice, and would make one step
+    // long.
+    if count_of_bases > MAX_ORDER {
+        return Err(cx.raise(Error::Recursion));
+    }
+    let mut compared = 0;
+    for at in 0..count_of_bases {
         let base = item(cx.heap, bases, at)?;
-        cx.charge(1);
         check_base(cx, base)?;
         if base == object::OBJECT_TYPE {
             continue;
@@ -223,7 +234,7 @@ pub(crate) fn new(
         let inherited = field(cx.heap, base, Kind::Class, ORDER)?;
         for at in 0..count(cx.heap, inherited)? {
             let entry = item(cx.heap, inherited, at)?;
-            cx.charge(used);
+            compared += used;
             if order.get(..used).ok_or(Fault::Corrupt)?.contains(&entry) {
                 continue;
             }
@@ -234,9 +245,11 @@ pub(crate) fn new(
             used += 1;
         }
     }
+    cx.charge(compared);
+    let names = dict::used(cx.heap, dict)?;
+    cx.charge(names.saturating_mul(LOOK_WORDS));
     let mut from = 0;
     while let Some((next, key, _)) = dict::next_entry(cx.heap, dict, from)? {
-        cx.charge(1);
         check_name(cx, key)?;
         from = next;
     }
@@ -273,8 +286,10 @@ fn search(
         return Ok(None);
     }
     let order = field(cx.heap, class, Kind::Class, ORDER)?;
-    for at in from..count(cx.heap, order)? {
-        cx.charge(1);
+    let entries = count(cx.heap, order)?;
+    // The price of all of them, which is at most `MAX_ORDER`.
+    cx.charge(entries.saturating_mul(LOOK_WORDS));
+    for at in from..entries {
         let entry = item(cx.heap, order, at)?;
         if let Some(found) = dict::get(cx.heap, namespace(cx.heap, entry)?, name)? {
             return Ok(Some(found));
@@ -328,12 +343,15 @@ fn is_type(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 /// does not reach the class.
 fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Value, Fault> {
     let [name, bases, dict] = parts;
-    let text = matches!(string::text(cx.heap, name)?, Some(Text::Str(_)));
+    if !matches!(string::text(cx.heap, name)?, Some(Text::Str(_))) {
+        let given = ops::type_name(cx, name)?;
+        return Err(cx.raise(Error::NotStr(given)));
+    }
     let tuple = bases == Value::EMPTY_TUPLE
         || (bases.is_reference() && cx.heap.kind(bases)? == Kind::Tuple);
     let mapping = dict.is_reference() && cx.heap.kind(dict)? == Kind::Dict;
-    if !(text && tuple && mapping) {
-        return Err(cx.raise(Error::WrongArguments));
+    if !(tuple && mapping) {
+        return Err(cx.raise(Error::BadType));
     }
     let cost = dict::used(cx.heap, dict)?;
     cx.charge(cost);
@@ -351,26 +369,79 @@ fn type_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
 
 /// `classinfo` of `isinstance` and `issubclass`: a class or a tuple of them.
 /// What a tuple has that is no class matches nothing.
-fn is_any_of(cx: &mut Context<'_, '_>, class: Value, classes: Value) -> Result<Value, Fault> {
+fn is_any_of(cx: &mut Context<'_, '_>, class: Value, classes: Value) -> Result<Reply, Fault> {
     if is_type(cx, classes)? {
-        return Ok(Value::bool(is_subclass(cx, class, classes)?));
+        return Ok(Reply::Value(Value::bool(is_subclass(cx, class, classes)?)));
     }
     let tuple = classes == Value::EMPTY_TUPLE
         || (classes.is_reference() && cx.heap.kind(classes)? == Kind::Tuple);
     if !tuple {
         return Err(cx.raise(Error::NotClassInfo));
     }
-    for at in 0..count(cx.heap, classes)? {
-        let of = item(cx.heap, classes, at)?;
-        cx.charge(1);
-        if is_subclass(cx, class, of)? {
-            return Ok(Value::TRUE);
-        }
+    if count(cx.heap, classes)? > MATCHES_PER_STEP {
+        return Ok(Reply::Frame(object::ANY_CLASS, class, classes));
     }
-    Ok(Value::FALSE)
+    let found = any_from(cx, class, classes, 0)?;
+    Ok(Reply::Value(Value::bool(found)))
 }
 
-fn isinstance(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+/// Whether `class` is a subclass of one of the classes of the tuple in the
+/// `MATCHES_PER_STEP` places from `from`.
+fn any_from(
+    cx: &mut Context<'_, '_>,
+    class: Value,
+    classes: Value,
+    from: usize,
+) -> Result<bool, Fault> {
+    let end = count(cx.heap, classes)?.min(from.saturating_add(MATCHES_PER_STEP));
+    cx.charge(end.saturating_sub(from).saturating_mul(LOOK_WORDS));
+    for at in from..end {
+        let of = item(cx.heap, classes, at)?;
+        if is_subclass(cx, class, of)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `isinstance` and `issubclass` with a long tuple. Slots: the class, the
+/// tuple and the position.
+pub(crate) static ANY_CLASS: Stepped = Stepped {
+    name: names::ISINSTANCE,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: 3,
+    step: any_class,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
+fn any_class(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    if frame.step()? == 0 {
+        frame.push(Value::int(0).ok_or(Fault::Corrupt)?)?;
+        return Ok(Step::More(1));
+    }
+    let (class, classes) = (frame.slot(0)?, frame.slot(1)?);
+    let from = frame
+        .slot(2)?
+        .as_int()
+        .and_then(|n| usize::try_from(n).ok());
+    let from = from.ok_or(Fault::Corrupt)?;
+    let mut cx = frame.context();
+    if any_from(&mut cx, class, classes, from)? {
+        return Ok(Step::Done(Value::TRUE));
+    }
+    let next = from.saturating_add(MATCHES_PER_STEP);
+    if next >= count(cx.heap, classes)? {
+        return Ok(Step::Done(Value::FALSE));
+    }
+    let next = i32::try_from(next).ok().and_then(Value::int);
+    frame.set_slot(2, next.ok_or(Fault::Corrupt)?)?;
+    Ok(Step::More(1))
+}
+
+fn isinstance(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let &[value, classes] = args else {
         return Err(Fault::Corrupt);
     };
@@ -378,7 +449,7 @@ fn isinstance(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> 
     is_any_of(cx, class, classes)
 }
 
-fn issubclass(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+fn issubclass(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let &[class, classes] = args else {
         return Err(Fault::Corrupt);
     };
@@ -422,8 +493,20 @@ const fn function(
 }
 
 pub(crate) static TYPE_CALL: Builtin = function(names::TYPE, 1, 3, type_call);
-pub(crate) static ISINSTANCE: Builtin = function(names::ISINSTANCE, 2, 2, isinstance);
-pub(crate) static ISSUBCLASS: Builtin = function(names::ISSUBCLASS, 2, 2, issubclass);
+pub(crate) static ISINSTANCE: TextFn = TextFn {
+    name: names::ISINSTANCE,
+    owner: Value::NULL,
+    min: 2,
+    max: 2,
+    function: isinstance,
+};
+pub(crate) static ISSUBCLASS: TextFn = TextFn {
+    name: names::ISSUBCLASS,
+    owner: Value::NULL,
+    min: 2,
+    max: 2,
+    function: issubclass,
+};
 pub(crate) static OBJECT: Builtin = function(names::OBJECT, 0, 0, object_call);
 pub(crate) static OBJECT_INIT: Builtin = function(names::__INIT__, 1, 1, object_init);
 pub(crate) static OBJECT_NEW: Builtin = function(names::__NEW__, 1, 1, object_new);
@@ -433,7 +516,8 @@ pub(crate) static OBJECT_NEW: Builtin = function(names::__NEW__, 1, 1, object_ne
 /// types compare.
 pub(crate) fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Value, Fault> {
     let Some(Text::Str(bytes)) = string::text(cx.heap, name)? else {
-        return Err(cx.raise(Error::WrongArguments));
+        let given = ops::type_name(cx, name)?;
+        return Err(cx.raise(Error::NotStr(given)));
     };
     cx.charge(bytes.len() / 4);
     let Some(Text::Str(bytes)) = string::text(cx.heap, name)? else {

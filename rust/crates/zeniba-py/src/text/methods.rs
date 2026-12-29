@@ -73,7 +73,7 @@ fn slot(n: usize) -> Result<u32, Fault> {
 
 fn raise_type(cx: &mut Context<'_, '_>, value: Value) -> Result<Fault, Fault> {
     let given = ops::type_name(cx, value)?;
-    Ok(cx.raise(Error::KeywordNotStr(given)))
+    Ok(cx.raise(Error::NotStr(given)))
 }
 
 /// An argument has to be a `str` for a `str`, and `bytes` for `bytes`, as

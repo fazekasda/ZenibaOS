@@ -828,7 +828,7 @@ fn apply_spec(
     }
     if string::text(cx.heap, value)?.is_none() {
         let given = ops::type_name(cx, value)?;
-        return Err(cx.raise(Error::KeywordNotStr(given)));
+        return Err(cx.raise(Error::NotStr(given)));
     }
     write_text(cx, state, spec)
 }

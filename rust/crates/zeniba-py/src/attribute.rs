@@ -201,6 +201,10 @@ pub(crate) fn of_instance(
             }
             return Ok(Loaded::Call(Invoke::new(getter, instance, &[])?));
         }
+        // MicroPython makes `__new__` a static method.
+        if name == names::__NEW__ {
+            return Ok(Loaded::Found(member, Value::NULL));
+        }
         let (value, bound) = convert(cx, member, instance, class)?;
         // A descriptor is asked for its value.
         if let Some((get, receiver)) = method(cx, value, names::__GET__)? {

@@ -1088,7 +1088,7 @@ fn index_word(cx: &mut Context<'_, '_>, class: &Type, index: Value) -> Result<i3
                 if given.object == object::SLICE_TYPE {
                     return not_yet(cx, Later::Rs13);
                 }
-                let (class, given) = (class.name, given.name);
+                let (class, given) = (class.name, super::type_name(cx, index)?);
                 return Err(cx.raise(Error::IndexType { class, given }));
             }
         },

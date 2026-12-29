@@ -106,8 +106,8 @@ pub enum Error {
     /// `TypeError: function missing keyword-only argument`.
     MissingKeywordOnly,
     /// `TypeError: can't convert 'int' object to str implicitly`, for the key
-    /// of a keyword argument.
-    KeywordNotStr(Value),
+    /// of a keyword argument or another name that has to be a `str`.
+    NotStr(Value),
     /// `TypeError: can't convert 'str' object to bytes implicitly`, for an
     /// argument of a method of `bytes`.
     NotBytes(Value),
@@ -288,6 +288,8 @@ pub enum Error {
     NotClass,
     /// The second argument of `isinstance` or `issubclass`.
     NotClassInfo,
+    /// A `TypeError` without a message, as for a base that is no type.
+    BadType,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -400,7 +402,8 @@ impl Error {
             | Self::TypeArguments
             | Self::UserType
             | Self::NotClass
-            | Self::NotClassInfo => object::TYPE_ERROR,
+            | Self::NotClassInfo
+            | Self::BadType => object::TYPE_ERROR,
             Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -473,7 +476,7 @@ impl Error {
             | Self::MissingPositional(_)
             | Self::MissingKeyword(_)
             | Self::MissingKeywordOnly
-            | Self::KeywordNotStr(_)
+            | Self::NotStr(_)
             | Self::NotBytes(_)
             | Self::ExtraKeywords
             | Self::ArgumentRequired(_)
@@ -532,7 +535,7 @@ impl Error {
             Self::MissingPositional(n) => count(31, n, 0),
             Self::MissingKeyword(name) => one(32, name),
             Self::MissingKeywordOnly => none(33),
-            Self::KeywordNotStr(class) => one(34, class),
+            Self::NotStr(class) => one(34, class),
             Self::ExtraKeywords => none(35),
             Self::WrongArgumentType => none(36),
             Self::NotException => none(37),
@@ -614,6 +617,7 @@ impl Error {
             Self::UserType => none(113),
             Self::NotClass => none(114),
             Self::NotClassInfo => none(115),
+            Self::BadType => none(116),
         }
     }
 
@@ -678,7 +682,7 @@ impl Error {
             31 => Self::MissingPositional(a),
             32 => Self::MissingKeyword(first),
             33 => Self::MissingKeywordOnly,
-            34 => Self::KeywordNotStr(first),
+            34 => Self::NotStr(first),
             35 => Self::ExtraKeywords,
             36 => Self::WrongArgumentType,
             37 => Self::NotException,
@@ -769,6 +773,7 @@ impl Error {
             113 => Self::UserType,
             114 => Self::NotClass,
             115 => Self::NotClassInfo,
+            116 => Self::BadType,
             _ => return None,
         })
     }
@@ -811,6 +816,7 @@ mod tests {
             Error::UserType,
             Error::NotClass,
             Error::NotClassInfo,
+            Error::BadType,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

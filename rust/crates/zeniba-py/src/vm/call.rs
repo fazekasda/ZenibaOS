@@ -248,11 +248,27 @@ impl Vm<'_> {
         self.call_from(site, After::Next(instruction.len))
     }
 
-    /// Calls what `site` describes at the top of the operand stack.
+    /// Calls what `site` describes at the top of the operand stack. Where that
+    /// starts no frame, the value is on the stack and `after` is applied here.
+    /// So no way through [`Self::start_call`] can forget it.
     pub(super) fn call_from(&mut self, site: Site, after: After) -> Result<Flow, Fault> {
+        let depth = self.depth;
+        let flow = self.start_call(site, after)?;
+        match after {
+            After::Resume(phase) if self.depth == depth => {
+                self.frame_mut()?.phase = phase;
+                Ok(Flow::Stay)
+            }
+            _ => Ok(flow),
+        }
+    }
+
+    /// Starts the call: it gives a frame, which takes `after` with it, or
+    /// leaves the value on the operand stack.
+    fn start_call(&mut self, site: Site, after: After) -> Result<Flow, Fault> {
         let called = self.operand(site.operands() - 1)?;
         let callee = ops::callee(&mut self.context(), called)?;
-        let flow = match callee.target {
+        Ok(match callee.target {
             Target::Builtin(builtin) => {
                 if core::ptr::eq(builtin, &PRINT_FUNCTION)
                     && let Some(flow) = self.call_long_print(&callee, site, after)?
@@ -310,13 +326,7 @@ impl Vm<'_> {
                     _ => return Err(Fault::Corrupt),
                 }
             }
-            Target::Function(function) => {
-                match self.call_python(function, &callee, site, after)? {
-                    Flow::Switched => return Ok(Flow::Switched),
-                    // The call of a generator function, which is over.
-                    flow => flow,
-                }
-            }
+            Target::Function(function) => self.call_python(function, &callee, site, after)?,
             Target::Exception(class) => self.call_exception(class, &callee, site)?,
             Target::Class(class) => return self.call_class(class, &callee, site, after),
             Target::Stepped(object, operation) => {
@@ -336,15 +346,7 @@ impl Vm<'_> {
                 }
                 return self.call_stepped(object, operation, &callee, site, after);
             }
-        };
-        // The value is on the operand stack already.
-        match after {
-            After::Next(_) => Ok(flow),
-            After::Resume(phase) => {
-                self.frame_mut()?.phase = phase;
-                Ok(Flow::Stay)
-            }
-        }
+        })
     }
 
     /// `dict(...)` and `dict.update(self, ...)`, which take one source and any
@@ -835,7 +837,7 @@ impl Vm<'_> {
             if string::text(&self.heap, value)?.is_none() {
                 let mut cx = self.context();
                 let given = ops::type_name(&cx, value)?;
-                return Err(cx.raise(Error::KeywordNotStr(given)));
+                return Err(cx.raise(Error::NotStr(given)));
             }
         }
         Ok((sep, end))
@@ -1057,7 +1059,7 @@ impl Vm<'_> {
             }
             _ => {
                 let name = ops::type_name(&self.context(), key)?;
-                Err(self.context().raise(Error::KeywordNotStr(name)))
+                Err(self.context().raise(Error::NotStr(name)))
             }
         }
     }

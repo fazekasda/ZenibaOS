@@ -355,7 +355,7 @@ impl Arg for Str {
             }
             None => {
                 let name = type_name(cx, value)?;
-                return Err(cx.raise(Error::KeywordNotStr(name)));
+                return Err(cx.raise(Error::NotStr(name)));
             }
         };
         cx.charge(len / 4);

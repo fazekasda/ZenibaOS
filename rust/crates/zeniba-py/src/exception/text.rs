@@ -121,9 +121,12 @@ pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown,
         let value = if args.is_null() {
             match error_of(cx.heap, exception)? {
                 Some(Error::Key(key)) => key,
-                Some(Error::MemoryError | Error::Raised(_) | Error::StopIteration(Value::NONE)) => {
-                    return Ok(Shown::Nothing);
-                }
+                Some(
+                    Error::MemoryError
+                    | Error::BadType
+                    | Error::Raised(_)
+                    | Error::StopIteration(Value::NONE),
+                ) => return Ok(Shown::Nothing),
                 Some(Error::StopIteration(value)) => value,
                 Some(error) => return Ok(Shown::Message(error)),
                 None => return Err(Fault::Corrupt),
@@ -346,9 +349,11 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         ]
     };
     let parts = match error {
-        Error::MemoryError | Error::Raised(_) | Error::Key(_) | Error::StopIteration(_) => {
-            [None; 7]
-        }
+        Error::MemoryError
+        | Error::BadType
+        | Error::Raised(_)
+        | Error::Key(_)
+        | Error::StopIteration(_) => [None; 7],
         Error::Load(_) => one(b"incompatible .mpy file"),
         Error::Recursion => one(b"maximum recursion depth exceeded"),
         Error::NameNotDefined(name) => around(b"name '", Text(name), b"' isn't defined"),
@@ -450,7 +455,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
             b"'",
         ),
         Error::MissingKeywordOnly => one(b"function missing keyword-only argument"),
-        Error::KeywordNotStr(class) => around(
+        Error::NotStr(class) => around(
             b"can't convert '",
             Text(class),
             b"' object to str implicitly",
