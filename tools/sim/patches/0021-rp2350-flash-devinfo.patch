@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Tue, 29 Dec 2026 11:45:38 +0100
+Subject: [PATCH 2/2] rp2350: keep the FLASH_DEVINFO copy inside boot RAM
+
+The ROM's pointer led to 0x400e0c00, past the 1 KiB of boot RAM and among the addresses of its registers. Firmware that checks the pointer before it changes the word refused it.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ internal/rp2350/devinfo_test.go | 22 ++++++++++++++++++++++
+ internal/rp2350/psram.go        |  5 ++++-
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+ create mode 100644 internal/rp2350/devinfo_test.go
+
+diff --git a/internal/rp2350/devinfo_test.go b/internal/rp2350/devinfo_test.go
+new file mode 100644
+index 0000000..6c5c0de
+--- /dev/null
++++ b/internal/rp2350/devinfo_test.go
+@@ -0,0 +1,22 @@
++package rp2350
++
++import "testing"
++
++// The pointer in the ROM table must lead into the 1 KiB of boot RAM, past the
++// XIP setup code, and firmware can change the word behind it.
++func TestFlashDevinfoPointer(t *testing.T) {
++	c := New()
++	addr := c.Read32(bootromDevinfoPtr)
++	if addr < bootramBase+0x100 || addr+2 > bootramBase+0x400 {
++		t.Fatalf("FLASH_DEVINFO pointer = %#x, outside boot RAM", addr)
++	}
++	const xorAlias = 0x1000
++	before := c.Read16(addr)
++	if before&0x0f00 == 0 {
++		t.Fatalf("FLASH_DEVINFO = %#x, no CS0 size", before)
++	}
++	c.Write16(addr+xorAlias, before&0x0f00)
++	if got := c.Read16(addr); got != before&^0x0f00 {
++		t.Fatalf("FLASH_DEVINFO after XOR = %#x, want %#x", got, before&^0x0f00)
++	}
++}
+diff --git a/internal/rp2350/psram.go b/internal/rp2350/psram.go
+index f0f373a..298f955 100644
+--- a/internal/rp2350/psram.go
++++ b/internal/rp2350/psram.go
+@@ -38,7 +38,10 @@ const (
+ 	psramIDKGD = 0x5d
+ 	psramIDEID = 0x26
+ 
+-	bootramFlashDevinfo = 0xc00
++	// Boot RAM is 1 KiB and the registers start at 0x800. The ROM's pointer
++	// leads into the RAM, and firmware may refuse any other target. The first
++	// 256 bytes hold the XIP setup code.
++	bootramFlashDevinfo = 0x300
+ 	bootromDevinfoPtr   = 0x7700
+ )
+ 
