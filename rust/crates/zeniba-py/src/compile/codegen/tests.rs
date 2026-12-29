@@ -845,7 +845,7 @@ fn numbered(heap: &mut Heap<'_>, scope: Value, outer: Option<Value>) -> bool {
         locals: 0,
     };
     while done.walk < scope::NUMBERED {
-        done = scope::compute_things(heap, scope, outer, done)
+        done = scope::compute_things(heap, scope, outer, done, &mut 0)
             .unwrap()
             .unwrap();
     }

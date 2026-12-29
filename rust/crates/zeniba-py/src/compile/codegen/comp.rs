@@ -183,11 +183,17 @@ impl State {
         // Before the walk, which may end in an error.
         self.cost += ((end - at) / 8) as u32;
         let mut made = made % INDEX;
-        for at in at..end {
+        let (mut at, mut spent) = (at, 0);
+        while at < end && spent < scope::NAMES_FUEL {
             let (name, id) = scope::id_at(heap, own, at)?;
-            if matches!(id.kind, IdKind::Cell | IdKind::Free)
-                && scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free)
-            {
+            at += 1;
+            if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
+                continue;
+            }
+            let fuel = scope::lookup_fuel(heap, name)?;
+            spent += fuel;
+            self.cost += fuel;
+            if scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free) {
                 self.emit.load_fast(heap, id.local)?;
                 made += 2;
                 if made / 2 > usize::from(u8::MAX) {
@@ -195,8 +201,8 @@ impl State {
                 }
             }
         }
-        if end < count {
-            self.push(heap, Task::CloseOver, node, end, scope_index * INDEX + made)
+        if at < count {
+            self.push(heap, Task::CloseOver, node, at, scope_index * INDEX + made)
         } else {
             self.emit
                 .make_function(heap, scope_index, made / 2, made % 2 == 1)

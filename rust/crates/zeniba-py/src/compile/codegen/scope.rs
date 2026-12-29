@@ -14,6 +14,7 @@ extern crate std;
 use super::block::{get, number, set, set_number};
 use super::comp::NAMES_PIECE;
 use crate::heap::{Heap, Kind};
+use crate::string::str_bytes;
 use crate::{Fault, Value, dict};
 
 // The values of the block of a scope.
@@ -207,10 +208,25 @@ pub(super) fn id_count(heap: &Heap<'_>, scope: Value) -> Result<usize, Fault> {
     dict::len(heap, get(heap, scope, IDS)?)
 }
 
+/// The fuel at which a walk over names ends its task. A name has up to 255
+/// bytes, so their number alone does not bound the work.
+pub(super) const NAMES_FUEL: u32 = 128;
+
+/// The fuel for looking a name up in a dictionary, which hashes its bytes and
+/// compares them with those that are there.
+pub(super) fn lookup_fuel(heap: &Heap<'_>, name: Value) -> Result<u32, Fault> {
+    let len = str_bytes(heap, name)?.len();
+    #[cfg(test)]
+    BYTES_LOOKED_UP.with(|bytes| bytes.set(bytes.get() + len));
+    Ok(1 + u32::try_from(len / 32).map_err(|_| Fault::Corrupt)?)
+}
+
 // For the tests of the work of one step.
 #[cfg(test)]
 std::thread_local! {
     pub(super) static NAMES_READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(super) static BYTES_LOOKED_UP: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
 }
 
 /// The name and what is known of it at a place in the order of the names,
@@ -293,14 +309,16 @@ pub(super) struct Numbering {
     pub locals: usize,
 }
 
-/// The numbers of the locals: `scope_compute_things`, [`NAMES_PIECE`] names of
-/// one walk in a call. It allocates nothing, and doing a piece again gives the
-/// same. `None` means that the numbers do not fit the prelude.
+/// The numbers of the locals: `scope_compute_things`, part of one walk in a
+/// call, at most [`NAMES_PIECE`] names and about [`NAMES_FUEL`] for their
+/// lookups, which is added to `cost`. It allocates nothing, and doing a piece
+/// again gives the same. `None` means that the numbers do not fit the prelude.
 pub(super) fn compute_things(
     heap: &mut Heap<'_>,
     scope: Value,
     outer: Option<Value>,
     mut done: Numbering,
+    cost: &mut u32,
 ) -> Result<Option<Numbering>, Fault> {
     let kind = kind(heap, scope)?;
     let flags = number(heap, scope, FLAGS)?;
@@ -318,14 +336,19 @@ pub(super) fn compute_things(
         None => 0,
     };
     let end = count.min(done.at + NAMES_PIECE);
-    for at in done.at..end {
+    let (mut at, mut spent) = (done.at, 0);
+    while at < end && spent < NAMES_FUEL {
         let walked = walked.ok_or(Fault::Corrupt)?;
         let (name, mut id) = id_at(heap, walked, at)?;
+        at += 1;
         match done.walk {
             FREE => {
                 if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
                     continue;
                 }
+                let fuel = lookup_fuel(heap, name)?;
+                spent += fuel;
+                *cost += fuel;
                 match find(heap, scope, name)? {
                     Some(own) if own.kind == IdKind::Free => id = own,
                     _ => continue,
@@ -360,12 +383,15 @@ pub(super) fn compute_things(
                 done.locals += 1;
             }
         }
+        let fuel = lookup_fuel(heap, name)?;
+        spent += fuel;
+        *cost += fuel;
         if !replace(heap, scope, name, id)? {
             return Ok(None);
         }
     }
-    done.at = end;
-    if end >= count {
+    done.at = at;
+    if at >= count {
         if done.walk == FREE {
             done.locals = done.free;
         }

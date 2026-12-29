@@ -13,7 +13,7 @@ use super::assign::{ITEMS_PIECE, ITEMS_READ};
 use super::block::{get, number};
 use super::comp::NAMES_PIECE;
 use super::driver::Task;
-use super::scope::NAMES_READ;
+use super::scope::{BYTES_LOOKED_UP, NAMES_FUEL, NAMES_READ};
 use super::tables::{COMPARED, COMPARED_PIECE};
 use super::tests::{
     WORDS, body, compile, compile_block, compile_in, compile_short_of_memory, compiler,
@@ -215,6 +215,8 @@ pub(super) struct Steps {
     walked: usize,
     /// Targets that the search for the starred one looks at.
     items: usize,
+    /// Bytes of the names that a walk looks up.
+    looked_up: usize,
 }
 
 pub(super) fn largest_steps(source: &str) -> Steps {
@@ -239,6 +241,7 @@ pub(super) fn steps_to_the_end(source: &str) -> (Steps, Compiled) {
         NAMES_READ.with(|read| read.set(0));
         COMPARED.with(|compared| compared.set(0));
         ITEMS_READ.with(|read| read.set(0));
+        BYTES_LOOKED_UP.with(|bytes| bytes.set(0));
         let mut fuel = 1;
         let end = match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
             Compiled::More => None,
@@ -246,6 +249,8 @@ pub(super) fn steps_to_the_end(source: &str) -> (Steps, Compiled) {
         };
         largest.walked = largest.walked.max(NAMES_READ.with(core::cell::Cell::get));
         largest.items = largest.items.max(ITEMS_READ.with(core::cell::Cell::get));
+        let looked_up = BYTES_LOOKED_UP.with(core::cell::Cell::get);
+        largest.looked_up = largest.looked_up.max(looked_up);
         if let Some(end) = end {
             return (largest, end);
         }
@@ -297,6 +302,23 @@ fn the_work_of_a_step_is_bounded() {
     // Closed-over names and no parameter of its own.
     let source = "def f():\n    a = 1\n    def g():\n        b = a\n        c = a\n    return g\n";
     assert_bounded(&largest_steps(source));
+}
+
+/// Names have up to 255 bytes, so a walk that looks them up ends its task by
+/// their bytes and not only by their number.
+#[test]
+fn a_walk_over_long_names_is_done_in_steps() {
+    let long = "n".repeat(250);
+    let assigned: String = (0..200)
+        .map(|i| format!("    {long}{i:03} = 0\n"))
+        .collect();
+    let used: String = (0..200)
+        .map(|i| format!("        {long}{i:03}\n"))
+        .collect();
+    let source = format!("def f():\n{assigned}    def g():\n{used}    return g\n");
+    let steps = largest_steps(&source);
+    let most = NAMES_FUEL as usize * 32 + 2 * 255;
+    assert!((1000..=most).contains(&steps.looked_up), "{steps:?}");
 }
 
 /// A constant is not compared with all those before it.

@@ -366,7 +366,7 @@ impl State {
                     locals: number(heap, scope, scope::LOCALS)?,
                 };
                 self.cost += (NAMES_PIECE / 8) as u32;
-                let done = scope::compute_things(heap, scope, outer, done)?
+                let done = scope::compute_things(heap, scope, outer, done, &mut self.cost)?
                     .ok_or(CompileError::TooManyLocals)?;
                 // The next task first, as it allocates: the piece can be done
                 // again, the counts of the scope cannot.
