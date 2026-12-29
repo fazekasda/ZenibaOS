@@ -21,8 +21,8 @@ use crate::seq_builtins::{self, adapter};
 use crate::text;
 use crate::vm::fill::Fill;
 use crate::{
-    Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview, module,
-    number_builtins, object, seq, set_methods, string,
+    Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview,
+    module, number_builtins, object, seq, set_methods, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.

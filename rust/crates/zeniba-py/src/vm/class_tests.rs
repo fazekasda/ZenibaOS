@@ -7,11 +7,11 @@ extern crate std;
 use std::string::String;
 use std::vec::Vec;
 
+use super::Status;
 use super::container_tests::collecting;
 use super::exception_tests::{output, prints};
 use super::generator_tests::module;
 use super::testing::{Asm, Func, Image, Room, run};
-use super::Status;
 use crate::opcode::*;
 
 fn a() -> Asm {
@@ -237,7 +237,12 @@ fn last_line(image: &[u8]) -> String {
 fn errors_name_the_class() {
     let mut image = Image::new();
     let [c_class, x, int, object] = ["C", "x", "int", "object"].map(|n| image.name(n));
-    let init = method(&mut image, "__init__", &["self"], a().small(1).op(RETURN_VALUE));
+    let init = method(
+        &mut image,
+        "__init__",
+        &["self"],
+        a().small(1).op(RETURN_VALUE),
+    );
     let repr = method(&mut image, "__repr__", &["self"], a().end());
     let children = std::vec![
         body(&mut image, "C", Vec::new(), a()),
@@ -301,7 +306,12 @@ fn a_call_of_a_class_runs_new_and_init() {
     let [c, d, v, w, x, y] = ["C", "D", "v", "w", "x", "y"].map(|n| image.name(n));
     let [hasattr, setattr, getattr] = ["hasattr", "setattr", "getattr"].map(|n| image.name(n));
     let error = image.name("ValueError");
-    let new = method(&mut image, "__new__", &["cls", "a_"], a().load(1).op(RETURN_VALUE));
+    let new = method(
+        &mut image,
+        "__new__",
+        &["cls", "a_"],
+        a().load(1).op(RETURN_VALUE),
+    );
     let raises = a().with(LOAD_GLOBAL, error).op(RAISE_OBJ).end();
     let refuses = method(&mut image, "__init__", &["self", "a_"], raises);
     let stores = a().load(2).load(0).with(STORE_ATTR, v).end();

@@ -17,8 +17,8 @@ use crate::set_methods;
 use crate::string::{self, Text};
 use crate::vm::fill::Fill;
 use crate::{
-    Context, Error, Fault, Later, Value, builtins, bytearray, class, code, dict, list, memoryview, names,
-    range, seq, text, text_builtins,
+    Context, Error, Fault, Later, Value, builtins, bytearray, class, code, dict, list, memoryview,
+    names, range, seq, text, text_builtins,
 };
 
 pub(crate) const EMPTY_SLOTS: Type = Type {

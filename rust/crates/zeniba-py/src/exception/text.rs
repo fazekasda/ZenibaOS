@@ -561,20 +561,14 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::DictChanged => one(b"dictionary changed during lookup"),
         Error::DictEmpty => one(b"popitem(): dictionary is empty"),
         Error::SetEmpty => one(b"pop from an empty set"),
-        Error::BaseType(name) => {
-            around(b"type '", Text(name), b"' isn't an acceptable base type")
+        Error::BaseType(name) => around(b"type '", Text(name), b"' isn't an acceptable base type"),
+        Error::InitNotNone(class) => {
+            around(b"__init__() should return None, not '", Text(class), b"'")
         }
-        Error::InitNotNone(class) => around(
-            b"__init__() should return None, not '",
-            Text(class),
-            b"'",
-        ),
         Error::TypeArguments => one(b"type takes 1 or 3 arguments"),
         Error::UserType => one(b"arg must be user-type"),
         Error::NotClass => one(b"issubclass() arg 1 must be a class"),
-        Error::NotClassInfo => {
-            one(b"issubclass() arg 2 must be a class or a tuple of classes")
-        }
+        Error::NotClassInfo => one(b"issubclass() arg 2 must be a class or a tuple of classes"),
         Error::PairLength => one(b"dict update sequence has wrong length"),
         Error::NotTupleOrList(class) => {
             around(b"object '", Text(class), b"' isn't a tuple or list")

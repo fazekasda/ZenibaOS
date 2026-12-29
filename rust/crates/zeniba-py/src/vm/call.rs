@@ -34,7 +34,9 @@ use crate::seq_builtins;
 use crate::string::{self, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
-use crate::{Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, list, names};
+use crate::{
+    Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, list, names,
+};
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
 const STAR_BITS: usize = 30;
@@ -642,7 +644,12 @@ impl Vm<'_> {
             }
         };
         self.clear(args)?;
-        self.push_operation(object, &[body, name, bases, Value::NULL], site.operands(), after)
+        self.push_operation(
+            object,
+            &[body, name, bases, Value::NULL],
+            site.operands(),
+            after,
+        )
     }
 
     /// `min` and `max`, of an iterable or of the arguments.

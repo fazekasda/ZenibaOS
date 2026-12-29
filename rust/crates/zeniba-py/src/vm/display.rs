@@ -20,7 +20,9 @@ use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::object::{self, Calls, Object, Stepped, static_object};
 use crate::ops::{self, Operation};
 use crate::string::buffer;
-use crate::{Context, Fault, Later, Value, class, code, dict, exception, handle, module, names, range};
+use crate::{
+    Context, Fault, Later, Value, class, code, dict, exception, handle, module, names, range,
+};
 
 /// The bytes of a long integer that one step writes.
 const PIECE: usize = 256;
@@ -105,7 +107,13 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
     let parts = match kind {
         Some(Kind::Class) => {
             let name = Part::Text(class::name(cx.heap, value)?);
-            [Some(Part::Lit(b"<class '")), Some(name), Some(Part::Lit(b"'>")), None, None]
+            [
+                Some(Part::Lit(b"<class '")),
+                Some(name),
+                Some(Part::Lit(b"'>")),
+                None,
+                None,
+            ]
         }
         // A plain `object()` shows no address.
         Some(Kind::Instance) if class::of(cx.heap, value)? == object::OBJECT_TYPE => {
@@ -113,25 +121,47 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
         }
         Some(Kind::Instance) => {
             let name = Part::Text(ops::type_name(cx, value)?);
-            [Some(Part::Lit(b"<")), Some(name), Some(Part::Lit(b" object at ")), Some(address), Some(Part::Lit(b">"))]
+            [
+                Some(Part::Lit(b"<")),
+                Some(name),
+                Some(Part::Lit(b" object at ")),
+                Some(address),
+                Some(Part::Lit(b">")),
+            ]
         }
         Some(Kind::Function) => {
             let code = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
             let name = Part::Text(code::read(cx.heap, code)?.name(cx.heap)?);
-            [Some(Part::Lit(b"<function ")), Some(name), Some(Part::Lit(b" at 0x")), Some(address), Some(Part::Lit(b">"))]
+            [
+                Some(Part::Lit(b"<function ")),
+                Some(name),
+                Some(Part::Lit(b" at 0x")),
+                Some(address),
+                Some(Part::Lit(b">")),
+            ]
         }
         Some(Kind::Generator) => {
             let code = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
             let name = Part::Text(code::read(cx.heap, code)?.name(cx.heap)?);
-            [Some(Part::Lit(b"<generator object '")), Some(name), Some(Part::Lit(b"' at ")), Some(address), Some(Part::Lit(b">"))]
+            [
+                Some(Part::Lit(b"<generator object '")),
+                Some(name),
+                Some(Part::Lit(b"' at ")),
+                Some(address),
+                Some(Part::Lit(b">")),
+            ]
         }
         Some(Kind::Closure | Kind::BoundMethod | Kind::Iterator | Kind::Adapter) => {
             named(ops::type_name(cx, value)?)
         }
         _ => match static_object(value) {
-            Some(Object::Type(class)) => {
-                [Some(Part::Lit(b"<class '")), Some(Part::Text(class.name)), Some(Part::Lit(b"'>")), None, None]
-            }
+            Some(Object::Type(class)) => [
+                Some(Part::Lit(b"<class '")),
+                Some(Part::Text(class.name)),
+                Some(Part::Lit(b"'>")),
+                None,
+                None,
+            ],
             Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_)) => {
                 named(names::FUNCTION)
             }
@@ -142,15 +172,17 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
 }
 
 fn named(name: Value) -> Description {
-    [Some(Part::Lit(b"<")), Some(Part::Text(name)), Some(Part::Lit(b">")), None, None]
+    [
+        Some(Part::Lit(b"<")),
+        Some(Part::Text(name)),
+        Some(Part::Lit(b">")),
+        None,
+        None,
+    ]
 }
 
 /// Writes the next piece of a description. `at` counts the pieces.
-fn describe(
-    frame: &mut Native<'_, '_>,
-    parts: Description,
-    at: usize,
-) -> Result<Step, Fault> {
+fn describe(frame: &mut Native<'_, '_>, parts: Description, at: usize) -> Result<Step, Fault> {
     let Some(part) = parts.get(at).copied().flatten() else {
         return Ok(Step::Done(Value::NONE));
     };

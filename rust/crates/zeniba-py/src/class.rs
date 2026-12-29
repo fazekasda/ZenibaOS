@@ -487,7 +487,12 @@ fn hasattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
 
 /// Stores, or deletes with a `NULL` value. A dictionary that grows does it in
 /// parts, which all happen here.
-fn store(cx: &mut Context<'_, '_>, object: Value, name: Value, value: Value) -> Result<Value, Fault> {
+fn store(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    name: Value,
+    value: Value,
+) -> Result<Value, Fault> {
     let name = attribute_name(cx, name)?;
     while ops::set_attribute(cx, object, name, value)? == Reply::More {}
     Ok(Value::NONE)

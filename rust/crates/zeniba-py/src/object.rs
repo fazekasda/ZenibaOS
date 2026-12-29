@@ -12,8 +12,8 @@ use crate::seq_builtins;
 use crate::set_methods;
 use crate::text_builtins;
 use crate::vm::{
-    Native, Step, compare, construct, display, fill, format_stepped, number_stepped, order, sequence, stepped,
-    text_stepped, waiting,
+    Native, Step, compare, construct, display, fill, format_stepped, number_stepped, order,
+    sequence, stepped, text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
