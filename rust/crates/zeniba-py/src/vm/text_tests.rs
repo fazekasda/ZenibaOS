@@ -93,6 +93,8 @@ fn push(image: &mut Image, code: Asm, value: &E) -> Asm {
         }
         E::I(n) => code.int(*n),
         E::Nil => code.op(LOAD_CONST_NONE),
+        // A constant, which the compiler never loads by its name.
+        E::Name("True") => code.op(LOAD_CONST_TRUE),
         E::Name(name) => {
             let name = image.name(name);
             code.with(LOAD_NAME, name)
