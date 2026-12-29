@@ -594,6 +594,22 @@ Still open, for part e or f of RS13:
 
 - `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, as in `str(OSError(2, [1]))`.
 
+## Classes
+
+A type value is a static object of the VM, a type of handles, or a class of the program (`class`). `class` and `type(name, bases, dict)` end in one function that makes the class.
+
+**Blocks.** A class holds its name, the tuple of its bases, the dictionary of its namespace and its **order**. An instance holds its class, the dictionary of its attributes and, for a class with a built-in base, the value of that base.
+
+**The order** is the list of classes that a look-up searches: the class, then the orders of its bases one after another, each class once, without `object`. This gives what MicroPython's search (depth first, left to right, not Python's MRO) gives, without recursion and without the repeated visits of a tree with shared bases. It is made with the class, because bases never change. It has at most 64 entries, and more is `RuntimeError`.
+
+**Look-up.** `class::lookup` searches the dictionaries of the order. That is at most 64 look-ups by name in one step, paid with fuel, and it calls no Python. Nothing is cached and no position is kept after it, so a class may change at any time, also while a call that followed a look-up runs.
+
+**One door.** `ops::attribute` loads and `ops::set_attribute` stores and deletes, for instructions and built-ins alike. A load answers with a value and, for a method, what it is bound to, so calling a method makes no bound method. A load or store that needs Python (a property, a descriptor, `__getattr__` and the like) will answer with what to call, and whoever asked starts a frame for it.
+
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until part e of RS13, an instance whose classes define the method that an operation needs raises `NotImplementedError`, so that no program runs on with the default.
+
+**A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`.
+
 ## Exceptions
 
 The built-in exception types are static types with MicroPython's hierarchy. A type has a `base`, and `exception::is_subclass` walks the bases for `except`. RS13 adds classes of Python there.
