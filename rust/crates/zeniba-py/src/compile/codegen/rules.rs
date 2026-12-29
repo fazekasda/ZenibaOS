@@ -121,7 +121,7 @@ impl State {
                 let list = node::child(heap, value, 0)?;
                 self.push(heap, Task::ImportEach, list, 0, 0)?;
             }
-            Rule::ImportFrom => self.import_from(heap, value)?,
+            Rule::ImportFrom => self.push(heap, Task::ImportFrom, value, 0, 0)?,
             Rule::GlobalStmt | Rule::NonlocalStmt => {
                 self.global_stmt(heap, value, branch.rule == Rule::GlobalStmt)?;
             }

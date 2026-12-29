@@ -261,10 +261,7 @@ fn errors() {
     let failed = |source| compile(source).unwrap_err();
     assert_eq!(failed("nonlocal x\n"), (CompileError::NonlocalInModule, 1));
     assert_eq!(failed("pass\n1 = x\n"), (CompileError::CantAssign, 2));
-    assert_eq!(
-        failed("x = 1\nraise x\n"),
-        (CompileError::NotSupported, 2)
-    );
+    assert_eq!(failed("x = 1\nraise x\n"), (CompileError::NotSupported, 2));
     assert!(compile("x = 1\nglobal x\n").is_err());
     assert!(compile("global x\nx = 1\n").is_ok());
     // The `1` has no line, so it is that of the statement of the module.

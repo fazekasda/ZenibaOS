@@ -16,7 +16,7 @@ use crate::names::Names;
 
 /// Whether the image of `source` has these bytes, such as the whole data of a
 /// function inside: its prelude, then its bytecode.
-fn has(source: &str, data: &[u8]) -> bool {
+pub(super) fn has(source: &str, data: &[u8]) -> bool {
     let image = compile(source).unwrap();
     image.windows(data.len()).any(|at| at == data)
 }
@@ -190,7 +190,7 @@ fn functions_stop_and_start_anywhere() {
 
 /// The most that one step with a fuel of 1 adds to the waiting tasks, and to
 /// the prelude of the pass that it is in.
-fn largest_steps(source: &str) -> (usize, usize) {
+pub(super) fn largest_steps(source: &str) -> (usize, usize) {
     let mut memory = std::vec![0; 1 << 20];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();

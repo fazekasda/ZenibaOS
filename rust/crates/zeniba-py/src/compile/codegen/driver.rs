@@ -162,6 +162,8 @@ tasks! {
     /// `(module; as)`: `IMPORT_NAME`.
     ImportModule,
     ImportStar,
+    /// `(import_from; at, level)`: a `from` import, the dots from `at` on.
+    ImportFrom,
     /// `(list; at)`: the names of a `from` import.
     FromNames,
     /// `(list; at)`: their stores.
@@ -429,6 +431,7 @@ impl State {
             Task::ImportEach => self.import_each(heap, value, b)?,
             Task::ImportModule => self.import_module(heap, value, b != 0)?,
             Task::ImportStar => self.emit.import_star(heap)?,
+            Task::ImportFrom => self.import_from(heap, value, b, c)?,
             Task::FromNames => self.imported_names(heap, value, b)?,
             Task::FromStores => self.imported_stores(heap, value, b)?,
             Task::CompLoop => self.comprehension_loop(heap, value, b)?,

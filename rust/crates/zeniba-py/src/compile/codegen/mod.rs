@@ -40,6 +40,8 @@ mod tests_expr;
 mod tests_func;
 #[cfg(test)]
 mod tests_mpy;
+#[cfg(test)]
+mod tests_stmt;
 
 pub use error::CompileError;
 

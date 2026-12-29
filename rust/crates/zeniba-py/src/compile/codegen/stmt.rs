@@ -27,6 +27,9 @@ pub(super) struct Loop {
     pub cont: usize,
 }
 
+/// The dots of a `from` import that one task counts.
+const DOTS: usize = 64;
+
 impl State {
     /// Appends the task that makes `inner` the loop of what follows.
     fn enter(&mut self, heap: &mut Heap<'_>, inner: Loop) -> Result<(), Stop> {
@@ -300,16 +303,21 @@ impl State {
         let name = string::new_str(heap, text)?.ok_or(Fault::Corrupt)?;
         self.emit.import_name(heap, name)?;
         if asked {
-            for at in 1..parts {
-                let part = node::child(heap, module, at)?;
-                self.push(heap, Task::LoadAttr, part, 0, 0)?;
-            }
+            self.push(heap, Task::LoadAttrs, module, 1, 0)?;
         }
         Ok(())
     }
 
-    /// `compile_import_from`.
-    pub(super) fn import_from(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
+    /// `compile_import_from`. The source may start with any number of dots, so
+    /// they are counted from `at` on, a part of them in one task, with the
+    /// `level` of those before.
+    pub(super) fn import_from(
+        &mut self,
+        heap: &mut Heap<'_>,
+        value: Value,
+        at: usize,
+        level: usize,
+    ) -> Result<(), Stop> {
         let mut source = node::child(heap, value, 0)?;
         let mut dots = Value::NULL;
         match node::node(heap, source)? {
@@ -324,13 +332,17 @@ impl State {
             _ => {}
         }
         let count = list_len(heap, dots, Rule::OneOrMorePeriodOrEllipsis)?;
-        let mut level: i32 = 0;
-        for at in 0..count {
+        let end = count.min(at.saturating_add(DOTS));
+        let mut level = level;
+        for at in at..end {
             let dot = list_item(heap, dots, Rule::OneOrMorePeriodOrEllipsis, at)?;
             let one = node::node(heap, dot)? == Node::Token(TokenKind::DelPeriod);
-            level = level.saturating_add(if one { 1 } else { 3 });
+            level += if one { 1 } else { 3 };
         }
-        self.cost += (count / 16) as u32;
+        if end < count {
+            return self.push(heap, Task::ImportFrom, value, end, level);
+        }
+        let level = i32::try_from(level).map_err(|_| Fault::Corrupt)?;
 
         let what = node::child(heap, value, 1)?;
         if node::node(heap, what)? == Node::Token(TokenKind::OpStar) {
