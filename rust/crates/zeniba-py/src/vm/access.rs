@@ -83,16 +83,13 @@ const fn builtin(
     }
 }
 
-pub(crate) static GETATTR: Stepped =
-    builtin(names::GETATTR, 2, 3, getattr, Some(give_default));
+pub(crate) static GETATTR: Stepped = builtin(names::GETATTR, 2, 3, getattr, Some(give_default));
 pub(crate) static HASATTR: Stepped = builtin(names::HASATTR, 2, 2, hasattr, Some(give_false));
 pub(crate) static SETATTR: Stepped = builtin(names::SETATTR, 3, 3, setattr, None);
 pub(crate) static DELATTR: Stepped = builtin(names::DELATTR, 2, 2, delattr, None);
 
-pub(crate) static OBJECT_SETATTR: Stepped =
-    builtin(names::__SETATTR__, 3, 3, object_setattr, None);
-pub(crate) static OBJECT_DELATTR: Stepped =
-    builtin(names::__DELATTR__, 2, 2, object_delattr, None);
+pub(crate) static OBJECT_SETATTR: Stepped = builtin(names::__SETATTR__, 3, 3, object_setattr, None);
+pub(crate) static OBJECT_DELATTR: Stepped = builtin(names::__DELATTR__, 2, 2, object_delattr, None);
 
 fn object_setattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let value = frame.slot(2)?;

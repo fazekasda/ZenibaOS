@@ -4,15 +4,15 @@
 //! instruction after the other and collects garbage, each in small pieces that
 //! cost fuel. Between two calls all state is in the `Vm` and its memory.
 
+pub(crate) mod access;
+#[cfg(test)]
+mod attribute_tests;
 mod call;
 #[cfg(test)]
 mod call_tests;
 #[cfg(test)]
-mod attribute_tests;
-#[cfg(test)]
 mod class_tests;
 pub(crate) mod compare;
-pub(crate) mod access;
 pub(crate) mod construct;
 #[cfg(test)]
 mod container_tests;

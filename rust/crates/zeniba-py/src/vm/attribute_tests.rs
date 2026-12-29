@@ -15,8 +15,8 @@ use super::container_tests::collecting;
 use super::exception_tests::prints;
 use super::generator_tests::module;
 use super::testing::{Asm, Func, Image};
-use crate::ops::BinaryOp;
 use crate::opcode::*;
+use crate::ops::BinaryOp;
 
 /// Runs a module with these children, with all the fuel, with one unit at a
 /// time, and with a collection between all steps.
@@ -61,11 +61,17 @@ fn instance(image: &mut Image, code: Asm, name: &str, class: &str) -> Asm {
 
 /// `name = wrapper(arguments)` in a class body, with names as arguments.
 fn wrap(image: &mut Image, code: Asm, name: &str, wrapper: &str, arguments: &[&str]) -> Asm {
-    let code = call(image, code, wrapper, arguments.len() as u32, |image, code| {
-        arguments
-            .iter()
-            .fold(code, |code, name| load(image, code, name))
-    });
+    let code = call(
+        image,
+        code,
+        wrapper,
+        arguments.len() as u32,
+        |image, code| {
+            arguments
+                .iter()
+                .fold(code, |code, name| load(image, code, name))
+        },
+    );
     code.with(STORE_NAME, image.name(name))
 }
 
@@ -119,7 +125,12 @@ fn properties_methods_of_classes_and_super() {
     let more = wrap(&mut image, a(), "x", "property", &["x", "setx"]);
     let more = wrap(&mut image, more, "s", "staticmethod", &["s"]);
     let more = wrap(&mut image, more, "c", "classmethod", &["c"]);
-    let first = body(&mut image, "A", std::vec![getter, setter, same, of, one], more);
+    let first = body(
+        &mut image,
+        "A",
+        std::vec![getter, setter, same, of, one],
+        more,
+    );
 
     let ten = method(
         &mut image,
@@ -244,7 +255,10 @@ fn the_attribute_methods_of_a_class_run() {
     let code = shown(&mut image, code, foo);
     let code = code.small(1).with(LOAD_NAME, g).with(STORE_ATTR, name_a);
     let code = shown(&mut image, code, name_a);
-    let code = code.op(LOAD_NULL).with(LOAD_NAME, g).with(STORE_ATTR, name_a);
+    let code = code
+        .op(LOAD_NULL)
+        .with(LOAD_NAME, g)
+        .with(STORE_ATTR, name_a);
     let code = shown(&mut image, code, name_a);
     let with_b = |image: &mut Image, code: Asm| {
         let code = load(image, code, "g");
@@ -255,17 +269,35 @@ fn the_attribute_methods_of_a_class_run() {
     })
     .op(POP_TOP);
     let print_name = image.name("print");
-    let code = call(&mut image, code.with(LOAD_NAME, print_name), "getattr", 2, with_b)
-        .with(CALL_FUNCTION, 1)
-        .op(POP_TOP);
+    let code = call(
+        &mut image,
+        code.with(LOAD_NAME, print_name),
+        "getattr",
+        2,
+        with_b,
+    )
+    .with(CALL_FUNCTION, 1)
+    .op(POP_TOP);
     let code = call(&mut image, code, "delattr", 2, with_b).op(POP_TOP);
-    let code = call(&mut image, code.with(LOAD_NAME, print_name), "hasattr", 2, with_b)
-        .with(CALL_FUNCTION, 1)
-        .op(POP_TOP);
-    let code = call(&mut image, code.with(LOAD_NAME, print_name), "getattr", 3, |image, code| {
-        let code = load(image, code, "g");
-        text(image, code, "c").small(3)
-    })
+    let code = call(
+        &mut image,
+        code.with(LOAD_NAME, print_name),
+        "hasattr",
+        2,
+        with_b,
+    )
+    .with(CALL_FUNCTION, 1)
+    .op(POP_TOP);
+    let code = call(
+        &mut image,
+        code.with(LOAD_NAME, print_name),
+        "getattr",
+        3,
+        |image, code| {
+            let code = load(image, code, "g");
+            text(image, code, "c").small(3)
+        },
+    )
     .with(CALL_FUNCTION, 1)
     .op(POP_TOP);
     check(
@@ -328,10 +360,16 @@ fn a_call_may_change_what_the_look_up_went_through() {
     let code = instance(&mut image, code, "o", "A");
     let has = |image: &mut Image, code: Asm, object: &str, name: &str| {
         let print = image.name("print");
-        call(image, code.with(LOAD_NAME, print), "hasattr", 2, |image, code| {
-            let code = load(image, code, object);
-            text(image, code, name)
-        })
+        call(
+            image,
+            code.with(LOAD_NAME, print),
+            "hasattr",
+            2,
+            |image, code| {
+                let code = load(image, code, object);
+                text(image, code, name)
+            },
+        )
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP)
     };
@@ -409,12 +447,7 @@ fn a_descriptor_takes_loads_stores_and_deletes() {
     });
     let code = code.small(9).with(LOAD_NAME, x).with(STORE_ATTR, h);
     let code = code.op(LOAD_NULL).with(LOAD_NAME, x).with(STORE_ATTR, h);
-    check(
-        image,
-        std::vec![first, second],
-        code,
-        "h\n4\n9\n0\n",
-    );
+    check(image, std::vec![first, second], code, "h\n4\n9\n0\n");
 }
 
 /// A class whose getters raise, and a property without one.
@@ -468,12 +501,7 @@ fn hasattr_and_getattr_catch_attribute_errors() {
             .op(POP_TOP);
         }
     }
-    check(
-        image,
-        children,
-        code,
-        "False\n3\nTrue\n<property>\n",
-    );
+    check(image, children, code, "False\n3\nTrue\n<property>\n");
 }
 
 #[test]

@@ -197,7 +197,11 @@ pub(crate) fn of_instance(
         let (value, bound) = convert(cx, member, instance, class)?;
         // A descriptor is asked for its value.
         if let Some((get, receiver)) = method(cx, value, names::__GET__)? {
-            return Ok(Loaded::Call(Invoke::new(get, receiver, &[instance, class])?));
+            return Ok(Loaded::Call(Invoke::new(
+                get,
+                receiver,
+                &[instance, class],
+            )?));
         }
         return Ok(Loaded::Found(value, bound));
     }
@@ -486,12 +490,9 @@ const fn builtin(
 }
 
 pub(crate) static PROPERTY: Builtin = builtin(names::PROPERTY, Value::NULL, 0, 4, property);
-pub(crate) static GETTER: Builtin =
-    builtin(names::GETTER, object::PROPERTY_TYPE, 2, 2, getter);
-pub(crate) static SETTER: Builtin =
-    builtin(names::SETTER, object::PROPERTY_TYPE, 2, 2, setter);
-pub(crate) static DELETER: Builtin =
-    builtin(names::DELETER, object::PROPERTY_TYPE, 2, 2, deleter);
+pub(crate) static GETTER: Builtin = builtin(names::GETTER, object::PROPERTY_TYPE, 2, 2, getter);
+pub(crate) static SETTER: Builtin = builtin(names::SETTER, object::PROPERTY_TYPE, 2, 2, setter);
+pub(crate) static DELETER: Builtin = builtin(names::DELETER, object::PROPERTY_TYPE, 2, 2, deleter);
 pub(crate) static STATICMETHOD: Builtin =
     builtin(names::STATICMETHOD, Value::NULL, 1, 1, staticmethod);
 pub(crate) static CLASSMETHOD: Builtin =

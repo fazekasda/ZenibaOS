@@ -9,11 +9,11 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
+use crate::attribute;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Builtin, Calls, Object, Stepped, TextFn, static_object};
 use crate::string::{self, Text};
 use crate::vm::{Native, Step};
-use crate::attribute;
 use crate::{Context, Error, Fault, Later, Reply, Value, dict, module, names, ops};
 
 // Values of a class block.

@@ -142,11 +142,15 @@ fn set_names(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 
 fn position(frame: &Native<'_, '_>) -> Result<usize, Fault> {
     let at = frame.slot(POSITION)?.as_int();
-    at.and_then(|n| usize::try_from(n).ok()).ok_or(Fault::Corrupt)
+    at.and_then(|n| usize::try_from(n).ok())
+        .ok_or(Fault::Corrupt)
 }
 
 fn small(n: usize) -> Result<Value, Fault> {
-    i32::try_from(n).ok().and_then(Value::int).ok_or(Fault::Corrupt)
+    i32::try_from(n)
+        .ok()
+        .and_then(Value::int)
+        .ok_or(Fault::Corrupt)
 }
 
 /// Looks at some names of the namespace, up to the first that has a
@@ -205,8 +209,7 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => match class::lookup(&mut frame.context(), class, names::__NEW__)? {
             // `__new__` is a static method, which gets the class.
             Some(new) => {
-                let (new, _) =
-                    attribute::convert(&mut frame.context(), new, Value::NULL, class)?;
+                let (new, _) = attribute::convert(&mut frame.context(), new, Value::NULL, class)?;
                 frame.set_slot(CALLED, new)?;
                 Step::CallPacked {
                     first: class,

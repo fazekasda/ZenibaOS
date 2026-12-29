@@ -9,6 +9,7 @@ mod int;
 pub(crate) mod number;
 pub(crate) mod types;
 
+use crate::attribute::{self, Loaded, Stored, one_or_none};
 use crate::bind::Function;
 use crate::dict_methods::view;
 use crate::exception;
@@ -20,7 +21,6 @@ use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::seq_builtins::{self, adapter};
 use crate::text;
 use crate::vm::fill::Fill;
-use crate::attribute::{self, Loaded, Stored, one_or_none};
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview,
     module, number_builtins, object, seq, set_methods, string,
@@ -868,11 +868,7 @@ pub fn attribute(
 
 /// As [`attribute`], and also the call that gives an attribute, which the
 /// caller has to make.
-pub(crate) fn load(
-    cx: &mut Context<'_, '_>,
-    object: Value,
-    name: Value,
-) -> Result<Loaded, Fault> {
+pub(crate) fn load(cx: &mut Context<'_, '_>, object: Value, name: Value) -> Result<Loaded, Fault> {
     if class::is_instance(cx.heap, object)? && name != crate::names::__CLASS__ {
         return attribute::of_instance(cx, object, name);
     }
