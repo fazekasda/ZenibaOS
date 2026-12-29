@@ -46,8 +46,8 @@ struct Model {
 
 #[test]
 fn random_calls_agree_with_the_model() {
-    for seed in 1..=64 {
-        run(seed * 0x9e37_79b9_7f4a_7c15);
+    for seed in 1..=64_u64 {
+        run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     }
 }
 
@@ -340,8 +340,8 @@ impl RequestModel {
 
 #[test]
 fn random_requests_agree_with_the_model() {
-    for seed in 1..=64 {
-        run_requests(seed * 0x9e37_79b9_7f4a_7c15);
+    for seed in 1..=64_u64 {
+        run_requests(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     }
 }
 
@@ -631,8 +631,8 @@ impl TopicModel {
 
 #[test]
 fn random_topics_agree_with_the_model() {
-    for seed in 1..=64 {
-        run_topics(seed * 0x9e37_79b9_7f4a_7c15);
+    for seed in 1..=64_u64 {
+        run_topics(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     }
 }
 
@@ -977,8 +977,8 @@ fn open_end(streams: &[ModelStream], id: StreamId) -> Option<(usize, bool)> {
 fn random_streams_agree_with_the_model() {
     let mut memory = std::vec![0; STREAM_PAGES * PAGE];
     let mut reached = Reached::default();
-    for seed in 1..=64 {
-        run_streams(seed * 0x9e37_79b9_7f4a_7c15, &mut memory, &mut reached);
+    for seed in 1..=64_u64 {
+        run_streams(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), &mut memory, &mut reached);
     }
     assert!(reached.full > 0 && reached.empty > 0 && reached.wrapped > 0);
     assert!(reached.writer_woken > 0 && reached.withdrawn > 0);
@@ -1372,8 +1372,8 @@ const BUFFER_PAGES: usize = 96;
 fn random_buffers_agree_with_the_model() {
     let mut memory = std::vec![0; BUFFER_PAGES * PAGE];
     let mut reached = BuffersReached::default();
-    for seed in 1..=64 {
-        run_buffers(seed * 0x9e37_79b9_7f4a_7c15, &mut memory, &mut reached);
+    for seed in 1..=64_u64 {
+        run_buffers(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), &mut memory, &mut reached);
     }
     assert!(reached.full > 0 && reached.limit > 0 && reached.freed > 0);
     assert!(reached.outlived_creator > 0 && reached.withdrawn > 0);
@@ -1775,9 +1775,9 @@ fn random_deaths_leave_nothing_behind_in_the_facade() {
     let mut requests = [[0; MESSAGE]; PROCESSES * OPEN_REQUESTS];
     let mut topics = [[0; TOPIC_VALUE]; TOPICS];
     let mut memory = std::vec![0; FACADE_PAGES * PAGE];
-    for seed in 1..=64 {
+    for seed in 1..=64_u64 {
         run_facade(
-            seed * 0x9e37_79b9_7f4a_7c15,
+            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
             &mut requests,
             &mut topics,
             &mut memory,
