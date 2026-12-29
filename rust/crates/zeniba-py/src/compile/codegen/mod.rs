@@ -23,6 +23,7 @@ mod comp;
 mod driver;
 mod emit;
 mod error;
+mod except;
 mod expr;
 mod func;
 mod image;
@@ -45,6 +46,7 @@ mod tests_stmt;
 
 pub use error::CompileError;
 
+use crate::compile::parser::Input;
 use crate::heap::{Heap, Kind};
 use crate::int::TO_STR_SLOTS;
 use crate::{Fault, Value};
@@ -109,9 +111,12 @@ enum Field {
     Result,
     BreakLabel,
     ContinueLabel,
+    LoopLevel,
+    ExceptLevel,
+    Repl,
 }
 
-const OWN_FIELDS: usize = Field::ContinueLabel as usize + 1;
+const OWN_FIELDS: usize = Field::Repl as usize + 1;
 const FIELDS: usize = OWN_FIELDS + EMIT_FIELDS + TO_STR_SLOTS;
 
 /// The state of a compiler as a plain value. A step changes a copy, which is
@@ -130,6 +135,10 @@ struct State {
     max_labels: usize,
     /// The loop around the statement that is being compiled.
     inner: stmt::Loop,
+    /// The blocks of `try` and `with` around it, `cur_except_level`.
+    except_level: usize,
+    /// Whether expression statements of the module print their value.
+    repl: bool,
     out: Value,
     out_len: usize,
     error: usize,
@@ -166,6 +175,9 @@ impl State {
             (F::Result, self.result),
             (F::BreakLabel, int(self.inner.brk)?),
             (F::ContinueLabel, int(self.inner.cont)?),
+            (F::LoopLevel, int(self.inner.level)?),
+            (F::ExceptLevel, int(self.except_level)?),
+            (F::Repl, int(self.repl.into())?),
         ];
         for (field, value) in values {
             set(heap, compiler, field as usize, value)?;
@@ -203,7 +215,10 @@ impl State {
             inner: stmt::Loop {
                 brk: count(F::BreakLabel)?,
                 cont: count(F::ContinueLabel)?,
+                level: count(F::LoopLevel)?,
             },
+            except_level: count(F::ExceptLevel)?,
+            repl: count(F::Repl)? != 0,
             out: value(F::Out)?,
             out_len: count(F::OutLen)?,
             error: count(F::Error)?,
@@ -327,7 +342,14 @@ impl State {
 }
 
 /// A compiler of the tree at `root`, from the source file with the name `file`.
-pub fn new_compiler(heap: &mut Heap<'_>, root: Value, file: Value) -> Result<Value, Fault> {
+/// `input` is what the parser was asked for: with [`Input::Single`] an
+/// expression statement of the module prints its value.
+pub fn new_compiler(
+    heap: &mut Heap<'_>,
+    root: Value,
+    file: Value,
+    input: Input,
+) -> Result<Value, Fault> {
     let tables = Tables::new(heap, file)?;
     let tasks = heap.alloc(Kind::Values, 1)?;
     let array = heap.alloc(Kind::Values, 64 * TASK_VALUES)?;
@@ -358,7 +380,13 @@ pub fn new_compiler(heap: &mut Heap<'_>, root: Value, file: Value) -> Result<Val
         scope_index: 0,
         next_label: 0,
         max_labels: 0,
-        inner: stmt::Loop { brk: 0, cont: 0 },
+        inner: stmt::Loop {
+            brk: 0,
+            cont: 0,
+            level: 0,
+        },
+        except_level: 0,
+        repl: input == Input::Single,
         out,
         out_len: 0,
         error: 0,

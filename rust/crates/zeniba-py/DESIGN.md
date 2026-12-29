@@ -199,7 +199,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 **Differences from MicroPython.**
 
 - A float constant is written with the shortest digits of the `f32`. `mpy-cross` computes in `f64` and writes more digits, and it can fold to another value.
-- A `str` of more than 10 bytes is a constant unless it is a static name. MicroPython also makes it a name when it is one already.
+- A `str` of more than 10 bytes is a constant unless it is a static name of the VM, which includes the names of built-ins such as `UnicodeError` and `__globals__`. MicroPython makes it a name when it has seen it as one already. So a long `str` can be a name in one image and a constant in the other, in both directions.
 - The constants of modules are not folded, see the parser.
 - A `str` that `const()` named and that the image holds as a name (up to 10 bytes, or a static name of any length) is loaded like one written in place, not as a constant object. The tree does not tell the two apart. An error at such a use has another line too, since `mpy-cross` gives a constant object the line of the use (`parse.c:609`) and a short `str` none.
 - A constant tuple that nests more than 31 deep, and functions that nest more than 32 deep, are refused, as the loader would refuse them.

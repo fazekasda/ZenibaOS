@@ -710,6 +710,10 @@ impl Emit {
 
     // Names, attributes and subscripts.
 
+    pub fn load_global(&mut self, heap: &mut Heap<'_>, name: Value) -> Result<(), Stop> {
+        self.op_name(heap, 1, opcode::LOAD_GLOBAL, name)
+    }
+
     pub fn load_id(&mut self, heap: &mut Heap<'_>, name: Value) -> Result<(), Stop> {
         self.id(heap, name, Access::Load)
     }

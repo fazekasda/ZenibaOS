@@ -52,7 +52,7 @@ pub(super) fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> 
         }
     };
     let file = name(heap, names, "t.py");
-    new_compiler(heap, root, file).unwrap()
+    new_compiler(heap, root, file, Input::File).unwrap()
 }
 
 /// Runs a compiler with `fuel` for each step, collecting when memory runs out,
@@ -262,7 +262,10 @@ fn errors() {
     let failed = |source| compile(source).unwrap_err();
     assert_eq!(failed("nonlocal x\n"), (CompileError::NonlocalInModule, 1));
     assert_eq!(failed("pass\n1 = x\n"), (CompileError::CantAssign, 2));
-    assert_eq!(failed("x = 1\nraise x\n"), (CompileError::NotSupported, 2));
+    assert_eq!(
+        failed("x = 1\nraise x from y\ndel 1\n"),
+        (CompileError::CantDelete, 3)
+    );
     assert!(compile("x = 1\nglobal x\n").is_err());
     assert!(compile("global x\nx = 1\n").is_ok());
     // The `1` has no line, so it is that of the statement of the module.
@@ -321,7 +324,7 @@ fn a_file_name_that_no_image_can_hold() {
         panic!("not parsed");
     };
     let file = new_str(&mut heap, &[b'a'; 256]).unwrap().unwrap();
-    let compiler = new_compiler(&mut heap, root, file).unwrap();
+    let compiler = new_compiler(&mut heap, root, file, Input::File).unwrap();
     let got = run(&mut heap, &mut names, compiler, 1000);
     assert!(matches!(
         got,

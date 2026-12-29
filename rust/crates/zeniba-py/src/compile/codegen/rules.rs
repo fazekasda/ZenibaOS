@@ -111,6 +111,10 @@ impl State {
             Rule::Funcdef => self.funcdef(heap, value)?,
             Rule::Decorated => self.push(heap, Task::Decorators, value, 0, 0)?,
             Rule::ReturnStmt => self.return_stmt(heap, value)?,
+            Rule::TryStmt => self.try_stmt(heap, value)?,
+            Rule::WithStmt => self.push(heap, Task::WithItems, value, 0, 0)?,
+            Rule::RaiseStmt => self.raise_stmt(heap, value)?,
+            Rule::AssertStmt => self.assert_stmt(heap, value)?,
             Rule::WhileStmt => self.while_stmt(heap, value)?,
             Rule::ForStmt => self.for_stmt(heap, value)?,
             Rule::BreakStmt | Rule::ContinueStmt => {

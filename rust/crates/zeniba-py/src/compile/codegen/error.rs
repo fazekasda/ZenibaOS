@@ -49,9 +49,10 @@ pub enum CompileError {
     InvalidDecorator,
     OutsideLoop,
     ImportStarInside,
+    DefaultExceptNotLast,
 }
 
-const ERRORS: [CompileError; 33] = [
+const ERRORS: [CompileError; 34] = [
     CompileError::NotSupported,
     CompileError::TooDeep,
     CompileError::BytecodeOverflow,
@@ -85,6 +86,7 @@ const ERRORS: [CompileError; 33] = [
     CompileError::InvalidDecorator,
     CompileError::OutsideLoop,
     CompileError::ImportStarInside,
+    CompileError::DefaultExceptNotLast,
 ];
 
 impl CompileError {
@@ -148,6 +150,7 @@ impl fmt::Display for CompileError {
             Self::InvalidDecorator => "invalid micropython decorator",
             Self::OutsideLoop => "'break'/'continue' outside loop",
             Self::ImportStarInside => "import * not at module level",
+            Self::DefaultExceptNotLast => "default 'except' must be last",
         })
     }
 }

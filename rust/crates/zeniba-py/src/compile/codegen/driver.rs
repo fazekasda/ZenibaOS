@@ -134,6 +134,24 @@ tasks! {
     /// `(name)`: a keyword.
     LoadStr,
     LoadNull,
+    /// `(name)`: the global of the name, whatever the scope knows of it.
+    LoadGlobal,
+    /// `(; n, down)`: the depth of the stack changes by `n`.
+    Adjust,
+    /// `(; kind, label)`: the block of a `try` or `with`.
+    Enter,
+    /// `(;)`: its end.
+    Leave,
+    /// `(excepts; at, end)`: the `except` blocks from `at` on.
+    Excepts,
+    /// `(with_stmt; at)`: the items from `at` on, then the body.
+    WithItems,
+    /// `(; label)`
+    WithCleanup,
+    /// `(; label)`
+    PopExceptJump,
+    /// `(; n)`: `RAISE_VARARGS`.
+    Raise,
     /// The depth of the stack goes up by one.
     Grow,
     /// The depth of the stack goes down by one.
@@ -417,6 +435,21 @@ impl State {
             Task::LoadId => self.emit.load_id(heap, value)?,
             Task::LoadStr => self.emit.load_str(heap, value)?,
             Task::LoadNull => self.emit.load_null(heap)?,
+            Task::LoadGlobal => self.emit.load_global(heap, value)?,
+            Task::Adjust => {
+                let by = i32::try_from(b).map_err(|_| Fault::Corrupt)?;
+                self.emit.adjust(heap, if c == 0 { by } else { -by })?;
+            }
+            Task::Enter => self.enter_block(heap, b, c)?,
+            Task::Leave => self.leave_block(heap)?,
+            Task::Excepts => self.excepts(heap, value, b, c)?,
+            Task::WithItems => self.with_items(heap, value, b)?,
+            Task::WithCleanup => self.emit.with_cleanup(heap, b)?,
+            Task::PopExceptJump => self.emit.pop_except_jump(heap, b)?,
+            Task::Raise => {
+                let n = u8::try_from(b).map_err(|_| Fault::Corrupt)?;
+                self.emit.raise(heap, n)?;
+            }
             Task::Grow => self.emit.adjust(heap, 1)?,
             Task::Shrink => self.emit.adjust(heap, -1)?,
             Task::Defaults => self.defaults(heap, value, b, c)?,
@@ -425,7 +458,14 @@ impl State {
             Task::Function => self.function(heap, value)?,
             Task::Decorators => self.decorators(heap, value, b, c)?,
             Task::DecoratorCalls => self.decorator_calls(heap, b)?,
-            Task::Loop => self.inner = Loop { brk: b, cont: c },
+            Task::Loop => {
+                let level = value.as_int().and_then(|n| usize::try_from(n).ok());
+                self.inner = Loop {
+                    brk: b,
+                    cont: c,
+                    level: level.ok_or(Fault::Corrupt)?,
+                };
+            }
             Task::Class => self.class(heap, value)?,
             Task::ClassEnd => self.class_end(heap)?,
             Task::ImportEach => self.import_each(heap, value, b)?,

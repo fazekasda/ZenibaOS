@@ -12,7 +12,7 @@ use crate::compile::Rule;
 use crate::compile::lexer::TokenKind;
 use crate::compile::node::{self, Node};
 use crate::heap::Heap;
-use crate::{BinaryOp, Fault, Value, opcode};
+use crate::{BinaryOp, Fault, Value, opcode, string};
 
 /// `assign_kind_t`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl State {
         let left = node::child(heap, value, 0)?;
         let mut right = node::child(heap, value, 1)?;
         match node::rule_of(heap, right)? {
-            None if right.is_null() => return self.lonely(heap, left),
+            None if right.is_null() => return self.expression(heap, left),
             Some(Rule::Annassign) => {
                 let assigned = node::child(heap, right, 1)?;
                 if assigned.is_null() {
@@ -90,8 +90,21 @@ impl State {
         Ok(())
     }
 
-    /// An expression that is a statement: its value is dropped, and nothing is
-    /// done with a lonely constant.
+    /// An expression that is a statement. An interactive one of the module
+    /// prints its value.
+    fn expression(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
+        if !self.repl || self.scope_index != 0 {
+            return self.lonely(heap, value);
+        }
+        let name = string::new_str(heap, b"__repl_print__")?.ok_or(Fault::Corrupt)?;
+        self.emit.load_id(heap, name)?;
+        self.compile(heap, value)?;
+        self.then(heap, Task::Call, 1)?;
+        self.then(heap, Task::PopTop, 0)
+    }
+
+    /// The value of an expression is dropped, and nothing is done with a lonely
+    /// constant.
     fn lonely(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
         let constant = match node::node(heap, value)? {
             Node::Int(_) | Node::Token(_) => true,

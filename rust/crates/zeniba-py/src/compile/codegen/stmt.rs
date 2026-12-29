@@ -5,6 +5,7 @@
 
 use super::State;
 use super::assign::Assign;
+use super::block;
 use super::driver::Task;
 use super::emit::{BREAK_FROM_FOR, Pass};
 use super::error::{CompileError, Stop};
@@ -25,6 +26,8 @@ pub(super) struct Loop {
     /// Twice that, with 1 added if `break` has an iterator to drop.
     pub brk: usize,
     pub cont: usize,
+    /// The blocks of `try` and `with` around the loop itself.
+    pub level: usize,
 }
 
 /// The dots of a `from` import that one task counts.
@@ -33,7 +36,8 @@ const DOTS: usize = 64;
 impl State {
     /// Appends the task that makes `inner` the loop of what follows.
     fn enter(&mut self, heap: &mut Heap<'_>, inner: Loop) -> Result<(), Stop> {
-        self.push(heap, Task::Loop, Value::NULL, inner.brk, inner.cont)
+        let level = block::int(inner.level)?;
+        self.push(heap, Task::Loop, level, inner.brk, inner.cont)
     }
 
     /// `compile_while_stmt`. `else` is outside the loop for `break`.
@@ -48,6 +52,7 @@ impl State {
             let inner = Loop {
                 brk: 2 * (brk + 1),
                 cont: cont + 1,
+                level: self.except_level,
             };
             self.enter(heap, inner)?;
             // `while True` does not jump to its condition first.
@@ -74,6 +79,7 @@ impl State {
         let inner = Loop {
             brk: 2 * (brk + 1) + 1,
             cont: cont + 1,
+            level: self.except_level,
         };
         self.enter(heap, inner)?;
         self.compile(heap, node::child(heap, value, 1)?)?;
@@ -107,6 +113,7 @@ impl State {
         let inner = Loop {
             brk: 2 * (brk + 1),
             cont: cont + 1,
+            level: self.except_level,
         };
         self.enter(heap, inner)?;
         let end_on_stack = !matches!(node::node(heap, end)?, Node::Int(_));
@@ -179,7 +186,16 @@ impl State {
             (self.inner.cont, false)
         };
         let label = label.checked_sub(1).ok_or(CompileError::OutsideLoop)?;
-        let depth = if from_for { BREAK_FROM_FOR } else { 0 };
+        let left = self.except_level.checked_sub(self.inner.level);
+        let depth = u16::try_from(left.ok_or(Fault::Corrupt)?)
+            .ok()
+            .filter(|&depth| depth < BREAK_FROM_FOR)
+            .ok_or(CompileError::TooDeep)?;
+        let depth = if from_for {
+            depth | BREAK_FROM_FOR
+        } else {
+            depth
+        };
         self.emit.unwind_jump(heap, label, depth)
     }
 
