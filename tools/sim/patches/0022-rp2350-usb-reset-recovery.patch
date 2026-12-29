@@ -3,7 +3,9 @@ From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Tue, 29 Dec 2026 12:06:14 +0100
 Subject: [PATCH] rp2350: give a device 10 ms after a USB bus reset
 
-The built-in host sent its first request 100 cycles after the bus reset. A device has 10 ms (USB 2.0, TRSTRCY). Firmware that serves the reset in a task did not answer a request that came before it, and the host did not ask again. The Rust image lost its serial log that way after a watchdog reset.
+A USB host gives a device 10 ms after a bus reset before it expects an answer to a transfer: USB 2.0, section 9.2.6.2, "Reset/Resume Recovery Time" (TRSTRCY in section 7.1.7.5). The RP2350's controller reports the reset in SIE_STATUS, and firmware has that time to serve it.
+
+The built-in host sent its first request 100 cycles after the reset. After a watchdog reset the Rust image did not answer that request, the host did not ask again, and the console stayed silent.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
