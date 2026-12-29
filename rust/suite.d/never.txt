@@ -9,10 +9,7 @@ basics/async_await2.py  async is after the experiment
 basics/async_for.py  async is after the experiment
 basics/async_for2.py  async is after the experiment
 basics/async_syntaxerror.py  async is after the experiment
-basics/async_with.py  async is after the experiment
 basics/async_with2.py  async is after the experiment
-basics/async_with_break.py  async is after the experiment
-basics/async_with_return.py  async is after the experiment
 basics/builtin_help.py  the module micropython is in no step of the plan
 basics/fun_code_lnotab.py  unittest of micropython-lib is not fetched
 basics/int_big_to_small.py  the module micropython is in no step of the plan

@@ -17,10 +17,12 @@ use crate::dict_methods::view;
 use crate::exception::text::{self, Cursor, Part, Shown, write_part_to};
 use crate::heap::Kind;
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
-use crate::object::{Calls, Stepped};
+use crate::object::{self, Calls, Object, Stepped, static_object};
 use crate::ops::{self, Operation};
 use crate::string::{self, buffer};
-use crate::{Context, Fault, Later, Value, dict, exception, handle, module, range};
+use crate::{
+    Context, Fault, Later, Value, class, code, dict, exception, handle, module, names, range,
+};
 
 /// The bytes of a long integer that one step writes.
 const PIECE: usize = 256;
@@ -58,6 +60,11 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
     if value == Value::EMPTY_TUPLE {
         return Ok(true);
     }
+    if let Some(Object::Type(_) | Object::Function(_) | Object::Stepped(_) | Object::Text(_)) =
+        static_object(value)
+    {
+        return Ok(true);
+    }
     Ok(value.is_reference()
         && matches!(
             cx.heap.kind(value)?,
@@ -70,7 +77,119 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
                 | Kind::Slice
                 | Kind::Exception
                 | Kind::View
+                | Kind::Class
+                | Kind::Instance
+                | Kind::Function
+                | Kind::Closure
+                | Kind::BoundMethod
+                | Kind::Iterator
+                | Kind::Adapter
+                | Kind::Generator
         ))
+}
+
+/// The most pieces of an [`Description`].
+const PIECES: usize = 5;
+
+/// What `repr` writes of a value without content of its own, in pieces.
+type Description = [Option<Part>; PIECES];
+
+/// The text of a class, an instance, a function or an iterator
+/// (`instance_print`, `type_print`, `fun_bc_print` of MicroPython), `None` for
+/// other values. The address is the value itself, which no other live object
+/// has.
+fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Description>, Fault> {
+    let address = Part::Address(value.bits());
+    let kind = match value.is_reference() {
+        true => Some(cx.heap.kind(value)?),
+        false => None,
+    };
+    let parts = match kind {
+        Some(Kind::Class) => {
+            let name = Part::Text(class::name(cx.heap, value)?);
+            [
+                Some(Part::Lit(b"<class '")),
+                Some(name),
+                Some(Part::Lit(b"'>")),
+                None,
+                None,
+            ]
+        }
+        // A plain `object()` shows no address.
+        Some(Kind::Instance) if class::of(cx.heap, value)? == object::OBJECT_TYPE => {
+            named(names::OBJECT)
+        }
+        Some(Kind::Instance) => {
+            let name = Part::Text(ops::type_name(cx, value)?);
+            [
+                Some(Part::Lit(b"<")),
+                Some(name),
+                Some(Part::Lit(b" object at ")),
+                Some(address),
+                Some(Part::Lit(b">")),
+            ]
+        }
+        Some(Kind::Function) => {
+            let code = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+            let name = Part::Text(code::read(cx.heap, code)?.name(cx.heap)?);
+            [
+                Some(Part::Lit(b"<function ")),
+                Some(name),
+                Some(Part::Lit(b" at 0x")),
+                Some(address),
+                Some(Part::Lit(b">")),
+            ]
+        }
+        Some(Kind::Generator) => {
+            let code = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+            let name = Part::Text(code::read(cx.heap, code)?.name(cx.heap)?);
+            [
+                Some(Part::Lit(b"<generator object '")),
+                Some(name),
+                Some(Part::Lit(b"' at ")),
+                Some(address),
+                Some(Part::Lit(b">")),
+            ]
+        }
+        Some(Kind::Closure | Kind::BoundMethod | Kind::Iterator | Kind::Adapter) => {
+            named(ops::type_name(cx, value)?)
+        }
+        _ => match static_object(value) {
+            Some(Object::Type(class)) => [
+                Some(Part::Lit(b"<class '")),
+                Some(Part::Text(class.name)),
+                Some(Part::Lit(b"'>")),
+                None,
+                None,
+            ],
+            Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_)) => {
+                named(names::FUNCTION)
+            }
+            _ => return Ok(None),
+        },
+    };
+    Ok(Some(parts))
+}
+
+fn named(name: Value) -> Description {
+    [
+        Some(Part::Lit(b"<")),
+        Some(Part::Text(name)),
+        Some(Part::Lit(b">")),
+        None,
+        None,
+    ]
+}
+
+/// Writes the next piece of a description. `at` counts the pieces.
+fn describe(frame: &mut Native<'_, '_>, parts: Description, at: usize) -> Result<Step, Fault> {
+    let Some(part) = parts.get(at).copied().flatten() else {
+        return Ok(Step::Done(Value::NONE));
+    };
+    if put(frame, part)? {
+        frame.set_slot(AT, small(at + 1)?)?;
+    }
+    Ok(Step::More(1))
 }
 
 /// What a frame has to write for `str(value)`, and with which operation,
@@ -129,7 +248,7 @@ pub(crate) static WRITE_STR: Stepped = Stepped {
 const LOOK: usize = 0;
 /// The parts of [`text::part`] before the second argument.
 const ERRNO_PARTS: usize = 5;
-const PIECES: usize = ERRNO_PARTS + 1;
+const IN_PIECES: usize = ERRNO_PARTS + 1;
 
 fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
@@ -158,14 +277,14 @@ fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             if nested(&frame.context(), value)? {
                 return show(frame, value, 2);
             }
-            frame.set_slot(AT, small(PIECES)?)?;
+            frame.set_slot(AT, small(IN_PIECES)?)?;
             Ok(Step::More(1))
         }
-        PIECES => {
+        IN_PIECES => {
             // A `str` is written as it is.
             let cx = &frame.context();
             let done = match string::text(cx.heap, value)? {
-                Some(string::Text::Str(_)) => part_piece(frame, Part::Text(value))?,
+                Some(string::Text::Str(_)) => put(frame, Part::Text(value))?,
                 _ => scalar(frame, value)?,
             };
             Ok(match done {
@@ -237,6 +356,24 @@ pub(crate) fn emit(cx: &mut Context<'_, '_>, sink: Value, bytes: &[u8]) -> Resul
     crate::bytearray::extend_bytes(cx, sink, bytes)
 }
 
+/// Writes the next piece of a part, with the cursor in the slots. `true`
+/// when it is all written.
+fn put(frame: &mut Native<'_, '_>, part: Part) -> Result<bool, Fault> {
+    let sink = frame.slot(SINK)?;
+    let mut cursor = Cursor {
+        offset: u32::try_from(read(frame.slot(OFFSET)?)?).map_err(|_| Fault::Corrupt)?,
+        quote: u8::try_from(read(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?,
+    };
+    let done = write_part_to(&mut frame.context(), part, &mut cursor, sink)?;
+    let (offset, quote) = match done {
+        true => (0, 0),
+        false => (cursor.offset as usize, usize::from(cursor.quote)),
+    };
+    frame.set_slot(OFFSET, small(offset)?)?;
+    frame.set_slot(QUOTE, small(quote)?)?;
+    Ok(done)
+}
+
 /// Writes a piece of a scalar. `true` when it is all written.
 fn scalar(frame: &mut Native<'_, '_>, value: Value) -> Result<bool, Fault> {
     let cx = &mut frame.context();
@@ -249,28 +386,10 @@ fn scalar(frame: &mut Native<'_, '_>, value: Value) -> Result<bool, Fault> {
     } else {
         text::repr(cx, value)?
     };
-    part_piece(frame, part)
-}
-
-/// Writes a piece of a part. `true` when it is all written.
-fn part_piece(frame: &mut Native<'_, '_>, part: Part) -> Result<bool, Fault> {
-    let sink = frame.slot(SINK)?;
-    let mut cursor = Cursor {
-        offset: u32::try_from(read(frame.slot(OFFSET)?)?).map_err(|_| Fault::Corrupt)?,
-        quote: u8::try_from(read(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?,
-    };
-    let cx = &mut frame.context();
     if part == Part::Unprintable {
         return ops::not_yet(cx, Later::Rs13);
     }
-    let done = write_part_to(cx, part, &mut cursor, sink)?;
-    let (offset, quote) = match done {
-        true => (0, 0),
-        false => (cursor.offset as usize, usize::from(cursor.quote)),
-    };
-    frame.set_slot(OFFSET, small(offset)?)?;
-    frame.set_slot(QUOTE, small(quote)?)?;
-    Ok(done)
+    put(frame, part)
 }
 
 /// Whether a value in a container gets a frame of its own.
@@ -347,6 +466,9 @@ fn long_digits(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let value = frame.slot(0)?;
     let at = read(frame.slot(AT)?)?;
+    if let Some(parts) = description(&mut frame.context(), value)? {
+        return describe(frame, parts, at);
+    }
     let kind = match value {
         Value::EMPTY_TUPLE => Kind::Tuple,
         _ if value.is_reference() => frame.context().heap.kind(value)?,

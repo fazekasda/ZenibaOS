@@ -603,6 +603,30 @@ fn an_exception_after_an_error_number_shows_its_text() {
     }
 }
 
+/// A class and a function after an error number are written as `repr` does.
+///
+/// ```python
+/// e = OSError(2, ValueError)
+/// ```
+#[test]
+fn a_class_after_an_error_number_is_written() {
+    for (name, text) in [
+        ("ValueError", "<class 'ValueError'>"),
+        ("len", "<function>"),
+    ] {
+        written_three_ways(
+            |image, code| {
+                let [os_error, name] = ["OSError", name].map(|name| image.name(name));
+                code.with(LOAD_NAME, os_error)
+                    .int(2)
+                    .with(LOAD_NAME, name)
+                    .with(CALL_FUNCTION, 2)
+            },
+            &format!("[Errno 2] ENOENT: {text}"),
+        );
+    }
+}
+
 /// A chain of exceptions that is longer than one step follows.
 ///
 /// ```python

@@ -536,7 +536,7 @@ fn keywords_and_receivers_that_do_not_fit_fail() {
                     .small(0)
                     .with(CALL_FUNCTION_VAR_KW, 1 << 8)
             },
-            |vm, e| matches!(e, Error::KeywordNotStr(n) if vm.text(n) == b"int"),
+            |vm, e| matches!(e, Error::NotStr(n) if vm.text(n) == b"int"),
         ),
         (
             |c, [_, _, _, _, _, list, append, _, _]| {

@@ -17,8 +17,8 @@ use crate::set_methods;
 use crate::string::{self, Text};
 use crate::vm::fill::Fill;
 use crate::{
-    Context, Error, Fault, Later, Value, builtins, bytearray, code, dict, list, memoryview, names,
-    range, seq, text, text_builtins,
+    Context, Error, Fault, Later, Value, builtins, bytearray, class, code, dict, list, memoryview,
+    names, range, seq, text, text_builtins,
 };
 
 pub(crate) const EMPTY_SLOTS: Type = Type {
@@ -234,6 +234,26 @@ pub static ELLIPSIS: Type = Type {
 pub static TYPE: Type = Type {
     name: names::TYPE,
     object: object::TYPE_TYPE,
+    construct: Some(&class::TYPE_CALL),
+    ..EMPTY_SLOTS
+};
+
+/// `object`. A look-up in a class of the program does not reach its members.
+pub static OBJECT: Type = Type {
+    name: names::OBJECT,
+    object: object::OBJECT_TYPE,
+    members: &[
+        (names::__INIT__, object::OBJECT_INIT),
+        (names::__NEW__, object::OBJECT_NEW),
+    ],
+    construct: Some(&class::OBJECT),
+    ..EMPTY_SLOTS
+};
+
+/// The instances of classes of the program. `type` of one is its class, which
+/// `ops::type_value` reads from it.
+pub static INSTANCE: Type = Type {
+    name: names::OBJECT,
     ..EMPTY_SLOTS
 };
 
@@ -514,6 +534,7 @@ pub static CLOSURE: Type = Type {
 pub static BOUND_METHOD: Type = Type {
     name: names::BOUND_METHOD,
     object: object::BOUND_METHOD_TYPE,
+    attribute: Some(bound_attribute),
     ..EMPTY_SLOTS
 };
 
@@ -556,6 +577,22 @@ fn closure_attribute(
 ) -> Result<Option<Value>, Fault> {
     let function = cx.heap.values(closure)?.get(0).ok_or(Fault::Corrupt)?;
     function_attribute(cx, function, name)
+}
+
+/// A bound method has the attributes of its function (`objboundmeth.c`).
+fn bound_attribute(
+    cx: &mut Context<'_, '_>,
+    bound: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let method = cx.heap.values(bound)?.get(0).ok_or(Fault::Corrupt)?;
+    if method.is_reference() && cx.heap.kind(method)? == Kind::Closure {
+        return closure_attribute(cx, method, name);
+    }
+    if method.is_reference() && cx.heap.kind(method)? == Kind::Function {
+        return function_attribute(cx, method, name);
+    }
+    Ok(None)
 }
 
 fn function_attribute(
@@ -1015,7 +1052,7 @@ fn index_word(cx: &mut Context<'_, '_>, class: &Type, index: Value) -> Result<i3
                 if given.object == object::SLICE_TYPE {
                     return not_yet(cx, Later::Rs13);
                 }
-                let (class, given) = (class.name, given.name);
+                let (class, given) = (class.name, super::type_name(cx, index)?);
                 return Err(cx.raise(Error::IndexType { class, given }));
             }
         },
@@ -1161,7 +1198,7 @@ fn list_slice(
         return Err(cx.raise(Error::SliceStep));
     }
     if seq::items(cx.heap, new)?.is_none() {
-        let name = type_of(cx, new)?.name;
+        let name = super::type_name(cx, new)?;
         return Err(cx.raise(Error::NotTupleOrList(name)));
     }
     let (lo, hi) = (bounds.start, bounds.start + bounds.count);

@@ -105,9 +105,7 @@ impl Vm<'_> {
                 }
                 Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
             }
-            (opcode::LOAD_BUILD_CLASS, _) => {
-                Err(self.context().raise(Error::NotImplemented(Later::Rs13)))
-            }
+            (opcode::LOAD_BUILD_CLASS, _) => self.load(crate::object::BUILD_CLASS),
             (opcode::STORE_ATTR, Arg::Name(n)) => {
                 // A `NULL` value deletes the attribute.
                 let (name, object) = (self.name(code, n)?, self.operand(0)?);
@@ -276,13 +274,7 @@ impl Vm<'_> {
 
     /// A method bound to the object that it was taken from.
     fn bind(&mut self, method: Value, object: Value) -> Result<Value, Fault> {
-        let bound = self.heap.alloc(Kind::BoundMethod, 2)?;
-        let mut values = self.heap.values_mut(bound)?;
-        if values.set(0, method) && values.set(1, object) {
-            Ok(bound)
-        } else {
-            Err(Fault::Corrupt)
-        }
+        ops::bind(&mut self.heap, method, object)
     }
 
     /// Whether a frame has done the store of this instruction, and left its

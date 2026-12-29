@@ -285,7 +285,7 @@ fn error_handler(cx: &mut Context<'_, '_>, errors: Value) -> Result<bool, Fault>
     if !errors.is_null() && errors != Value::NONE {
         let Some(string::Text::Str(name)) = string::text(cx.heap, errors)? else {
             let given = ops::type_name(cx, errors)?;
-            return Err(cx.raise(Error::KeywordNotStr(given)));
+            return Err(cx.raise(Error::NotStr(given)));
         };
         match name {
             b"replace" => return Ok(true),

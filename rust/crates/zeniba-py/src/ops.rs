@@ -21,8 +21,8 @@ use crate::seq_builtins::{self, adapter};
 use crate::text;
 use crate::vm::fill::Fill;
 use crate::{
-    Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, memoryview, module,
-    number_builtins, object, seq, set_methods, string,
+    Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview,
+    module, number_builtins, object, seq, set_methods, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -297,6 +297,8 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::BigInt => &types::BIGINT,
             Kind::Float => &types::FLOAT,
             Kind::Handle => handle::type_of(cx, value)?,
+            Kind::Class => &types::TYPE,
+            Kind::Instance => &types::INSTANCE,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -306,6 +308,9 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
 /// The value that stands for the type of a value, which `type` and
 /// `isinstance` give and take.
 pub(crate) fn type_value(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    if class::is_instance(cx.heap, value)? {
+        return class::of(cx.heap, value);
+    }
     match handle::class_value(cx.heap, value)? {
         Some(class) => Ok(class),
         None => Ok(type_of(cx, value)?.object),
@@ -322,6 +327,12 @@ fn exception_type(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, F
 
 /// The name of the type of a value, for an error.
 pub(crate) fn type_name(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    if class::is_instance(cx.heap, value)? {
+        let class = class::of(cx.heap, value)?;
+        if class != object::OBJECT_TYPE {
+            return class::name(cx.heap, class);
+        }
+    }
     Ok(type_of(cx, value)?.name)
 }
 
@@ -556,12 +567,13 @@ fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<O
     if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
     }
-    let subject = container;
-    let container = type_of(cx, container)?;
-    match container.iterate {
+    match type_of(cx, container)?.iterate {
         // As MicroPython, which walks the iterator.
-        Some(_) => Ok(Outcome::Frame(object::CONTAINS, subject, item)),
-        None => Err(cx.raise(Error::NotIterable(container.name))),
+        Some(_) => Ok(Outcome::Frame(object::CONTAINS, container, item)),
+        None => {
+            let name = type_name(cx, container)?;
+            Err(cx.raise(Error::NotIterable(name)))
+        }
     }
 }
 
@@ -819,10 +831,12 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
 
 /// Fails for a value that cannot be iterated.
 pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
-    let kind = type_of(cx, value)?;
-    match kind.iterate {
+    match type_of(cx, value)?.iterate {
         Some(_) => Ok(()),
-        None => Err(cx.raise(Error::NotIterable(kind.name))),
+        None => {
+            let name = type_name(cx, value)?;
+            Err(cx.raise(Error::NotIterable(name)))
+        }
     }
 }
 
@@ -853,6 +867,12 @@ pub fn attribute(
     if name == crate::names::__CLASS__ {
         return Ok((type_value(cx, object)?, Value::NULL));
     }
+    if class::is_instance(cx.heap, object)? {
+        return instance_attribute(cx, object, name);
+    }
+    if class::is_class(cx.heap, object)? {
+        return class_attribute(cx, object, name);
+    }
     let kind = type_of(cx, object)?;
     if kind.object == object::MEMORYVIEW_TYPE && name == crate::names::ITEMSIZE {
         // The only type of item is `B`.
@@ -879,6 +899,14 @@ pub fn attribute(
     if let Some(Object::Type(class)) = static_object(object) {
         if name == crate::names::__NAME__ {
             return Ok((class.name, Value::NULL));
+        }
+        if name == crate::names::__BASES__ {
+            let base = match class.base {
+                Value::NULL if object == object::OBJECT_TYPE => Value::NULL,
+                Value::NULL => object::OBJECT_TYPE,
+                base => base,
+            };
+            return Ok((one_or_none(cx, base)?, Value::NULL));
         }
         return match member(class) {
             Some(function) => Ok((function, Value::NULL)),
@@ -909,6 +937,110 @@ pub fn attribute(
     Err(cx.raise(Error::NoAttribute { class, name }))
 }
 
+/// A tuple of one value, or the empty one for `NULL`.
+fn one_or_none(cx: &mut Context<'_, '_>, item: Value) -> Result<Value, Fault> {
+    if item.is_null() {
+        return Ok(Value::EMPTY_TUPLE);
+    }
+    let tuple = cx.heap.alloc_filling(Kind::Tuple, 1)?;
+    cx.heap.fill(tuple, &[item])?;
+    Ok(tuple)
+}
+
+/// A copy of a dictionary of attributes, so that a change of it reaches
+/// nothing.
+fn dict_copy(cx: &mut Context<'_, '_>, dict: Value) -> Result<Value, Fault> {
+    let cost = dict::used(cx.heap, dict)?;
+    cx.charge(cost);
+    dict::copy(cx.heap, dict)
+}
+
+/// An attribute of an instance of a class of the program or of `object`, as
+/// `mp_obj_instance_load_attr` of `py/objtype.c`: its own attributes first,
+/// then those of the classes.
+fn instance_attribute(
+    cx: &mut Context<'_, '_>,
+    instance: Value,
+    name: Value,
+) -> Result<(Value, Value), Fault> {
+    let class = class::of(cx.heap, instance)?;
+    let members = class::members(cx.heap, instance)?;
+    if !members.is_null() {
+        if let Some(value) = dict::get(cx.heap, members, name)? {
+            return Ok((value, Value::NULL));
+        }
+        if name == crate::names::__DICT__ {
+            return Ok((dict_copy(cx, members)?, Value::NULL));
+        }
+        if let Some(member) = class::lookup(cx, class, name)? {
+            // MicroPython makes `__new__` a static method.
+            if name == crate::names::__NEW__ {
+                return Ok((member, Value::NULL));
+            }
+            return class::bind(cx.heap, member, instance);
+        }
+    } else if name == crate::names::__INIT__ {
+        return Ok((object::OBJECT_INIT, instance));
+    } else if name == crate::names::__NEW__ {
+        return Ok((object::OBJECT_NEW, Value::NULL));
+    }
+    let class = type_name(cx, instance)?;
+    Err(cx.raise(Error::NoAttribute { class, name }))
+}
+
+/// An attribute of a class of the program, as `type_attr` of `py/objtype.c`.
+fn class_attribute(
+    cx: &mut Context<'_, '_>,
+    class: Value,
+    name: Value,
+) -> Result<(Value, Value), Fault> {
+    if name == crate::names::__NAME__ {
+        return Ok((class::name(cx.heap, class)?, Value::NULL));
+    }
+    if name == crate::names::__DICT__ {
+        let namespace = class::namespace(cx.heap, class)?;
+        return Ok((dict_copy(cx, namespace)?, Value::NULL));
+    }
+    if name == crate::names::__BASES__ {
+        let bases = class::bases(cx.heap, class)?;
+        return Ok(match bases {
+            Value::EMPTY_TUPLE => (one_or_none(cx, object::OBJECT_TYPE)?, Value::NULL),
+            bases => (bases, Value::NULL),
+        });
+    }
+    if let Some(member) = class::lookup(cx, class, name)? {
+        return class::bind(cx.heap, member, Value::NULL);
+    }
+    let class = class::name(cx.heap, class)?;
+    Err(cx.raise(Error::TypeNoAttribute { class, name }))
+}
+
+/// Stores or deletes an attribute of a class or of an instance. Both have a
+/// dictionary.
+fn store_in(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    dict: Value,
+    name: Value,
+    value: Value,
+) -> Result<Reply, Fault> {
+    if value.is_null() {
+        let cost = dict::delete_cost(cx.heap, dict, name)?;
+        cx.charge(cost);
+        if !dict::delete(cx.heap, dict, name)? {
+            let class = type_name(cx, object)?;
+            return Err(cx.raise(Error::NoAttribute { class, name }));
+        }
+        return Ok(Reply::Value(Value::NONE));
+    }
+    let cost = dict::store_cost(cx.heap, dict, name)?;
+    cx.charge(cost);
+    Ok(match dict::set_step(cx.heap, dict, name, value)? {
+        true => Reply::Value(Value::NONE),
+        false => Reply::More,
+    })
+}
+
 /// Fails for an attribute of a type that a later task adds.
 fn check_later(cx: &mut Context<'_, '_>, kind: &Type, name: Value) -> Result<(), Fault> {
     match kind.later {
@@ -929,6 +1061,19 @@ pub fn set_attribute(
     name: Value,
     value: Value,
 ) -> Result<Reply, Fault> {
+    if class::is_class(cx.heap, object)? {
+        if !value.is_null() {
+            class::check_name(cx, name)?;
+        }
+        let namespace = class::namespace(cx.heap, object)?;
+        return store_in(cx, object, namespace, name, value);
+    }
+    if class::is_instance(cx.heap, object)? {
+        let members = class::members(cx.heap, object)?;
+        if !members.is_null() {
+            return store_in(cx, object, members, name, value);
+        }
+    }
     let kind = type_of(cx, object)?;
     let reply = match kind.set_attribute {
         Some(slot) => slot(cx, object, name, value)?,
@@ -937,7 +1082,7 @@ pub fn set_attribute(
     if reply != Reply::Unsupported {
         return Ok(reply);
     }
-    let class = kind.name;
+    let class = type_name(cx, object)?;
     Err(cx.raise(Error::NoAttribute { class, name }))
 }
 
@@ -955,6 +1100,8 @@ pub enum Target {
     Text(&'static TextFn),
     /// A class of exceptions, which the call makes an exception of.
     Exception(Value),
+    /// A class of the program, which the call makes an instance of.
+    Class(Value),
 }
 
 /// A value that is called, taken apart.
@@ -1013,6 +1160,7 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
             }
         }
         Class::Ref(_) if cx.heap.kind(value)? == Kind::Function => Target::Function(value),
+        Class::Ref(_) if cx.heap.kind(value)? == Kind::Class => Target::Class(value),
         _ => {
             let name = type_name(cx, value)?;
             return Err(cx.raise(Error::NotCallable(name)));
@@ -1023,6 +1171,32 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
         closure,
         bound,
     })
+}
+
+/// Whether a value is a function of Python that runs when it is called, as the
+/// body of a class is.
+pub(crate) fn is_class_body(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    let mut value = value;
+    if value.is_reference() && cx.heap.kind(value)? == Kind::Closure {
+        value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+    }
+    if !value.is_reference() || cx.heap.kind(value)? != Kind::Function {
+        return Ok(false);
+    }
+    let block = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+    let code = crate::code::read(cx.heap, block)?;
+    Ok(code.prelude.scope_flags & crate::code::GENERATOR == 0)
+}
+
+/// A method bound to an object, as a value of its own.
+pub(crate) fn bind(heap: &mut Heap<'_>, method: Value, object: Value) -> Result<Value, Fault> {
+    let bound = heap.alloc(Kind::BoundMethod, 2)?;
+    let mut values = heap.values_mut(bound)?;
+    if values.set(0, method) && values.set(1, object) {
+        Ok(bound)
+    } else {
+        Err(Fault::Corrupt)
+    }
 }
 
 /// A method that was taken from its type, not from an object, checks what it

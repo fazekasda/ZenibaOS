@@ -109,12 +109,12 @@ fn int_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     // With a base MicroPython takes a `str` or `bytes` only.
     if base.is_some() && (bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)?) {
         let name = ops::type_name(cx, value)?;
-        return Err(cx.raise(Error::KeywordNotStr(name)));
+        return Err(cx.raise(Error::NotStr(name)));
     }
     if !is_text {
         if base.is_some() {
             let name = ops::type_name(cx, value)?;
-            return Err(cx.raise(Error::KeywordNotStr(name)));
+            return Err(cx.raise(Error::NotStr(name)));
         }
         let value = ops::as_number(value);
         if int::is_int(cx.heap, value)? {

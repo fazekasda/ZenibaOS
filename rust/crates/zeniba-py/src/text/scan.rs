@@ -387,7 +387,7 @@ impl Job {
         };
         let Some(wanted) = wanted else {
             let given = crate::ops::type_name(cx, prefix)?;
-            return Err(cx.raise(Error::KeywordNotStr(given)));
+            return Err(cx.raise(Error::NotStr(given)));
         };
         let room = end.saturating_sub(start);
         let mut differs = wanted > room;
