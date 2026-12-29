@@ -249,6 +249,8 @@ impl State {
         let len = node::branch(heap, list)?.len;
         let end = len.min(at + ITEMS_PIECE);
         let mut found = found;
+        // Before the walk, which may end in an error.
+        self.cost += ((end - at) / 16) as u32;
         for at in at..end {
             #[cfg(test)]
             ITEMS_READ.with(|read| read.set(read.get() + 1));
@@ -260,7 +262,6 @@ impl State {
                 found = at + 1;
             }
         }
-        self.cost += ((end - at) / 16) as u32;
         if end < len {
             return self.push(heap, Task::FindStar, list, end, found);
         }

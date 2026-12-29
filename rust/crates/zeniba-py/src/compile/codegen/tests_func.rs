@@ -345,6 +345,24 @@ fn the_search_among_colliding_constants_is_done_in_steps() {
     assert!(steps.compared > 16, "{steps:?}");
 }
 
+/// The hash of a constant with many large integers costs as much as a whole
+/// piece of the search, which compares something in each step all the same.
+#[test]
+fn a_constant_that_is_costly_to_hash_is_found() {
+    let digits = "9f".repeat(31);
+    let items: String = (10..41).map(|i| format!("0x{digits}{i}, ")).collect();
+    let source = format!("a = ({items})\nb = ({items})\nc = ({items}0)\n");
+    let mut memory = std::vec![0; 1 << 20];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, &source);
+    let ended = (0..4000).any(|_| {
+        let end = compile_step(&mut heap, compiler, &mut 1).unwrap();
+        matches!(end, Compiled::Done(_))
+    });
+    assert!(ended);
+}
+
 /// An error has the line of its node, or of the statement around it, also
 /// where `mpy-cross` has a later one.
 #[test]

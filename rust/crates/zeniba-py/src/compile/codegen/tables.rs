@@ -105,7 +105,12 @@ impl Tables {
         if !dict::reserve_step(heap, hashes)? {
             return Err(Stop::Again);
         }
-        let (hash, mut work) = hash_of(heap, value)?;
+        let (hash, hashed) = hash_of(heap, value)?;
+        // The hash is charged and not counted against the piece of the
+        // search: it is taken again in every step, and may be a whole piece
+        // by itself. So each step compares something.
+        charge(cost, hashed);
+        let mut work = 0;
         let key = block::int(hash as usize)?;
         let search = get(heap, self.consts, SEARCH)?;
         // A new search, unless this one is for the same constant.
