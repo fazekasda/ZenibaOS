@@ -41,7 +41,8 @@
               enableParallelBuilding = true;
               # Keeps a make argument with spaces whole.
               __structuredAttrs = true;
-              makeFlags = arguments;
+              # The plugin only checks the C source, and needs the headers of GMP.
+              makeFlags = [ "MICROPY_USE_COMPILER_PLUGIN=none" ] ++ arguments;
               installPhase = ''
                 runHook preInstall
                 install -Dm755 ${program} "$out/bin/${name}"
