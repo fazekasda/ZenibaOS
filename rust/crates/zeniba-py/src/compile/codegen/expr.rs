@@ -478,7 +478,9 @@ impl State {
         if kind & BASES != 0 {
             positional = 2;
         }
-        for at in 0..len {
+        let mut at = 0;
+        // Beyond 255 the call is refused, so there is nothing more to count.
+        while at < len && positional <= 0xff && keyword <= 0xff {
             let arg = list_item(heap, args, Rule::Arglist, at)?;
             match node::rule_of(heap, arg)? {
                 Some(Rule::ArglistStar) => {
@@ -500,8 +502,9 @@ impl State {
                 }
                 _ => positional += 1,
             }
+            at += 1;
         }
-        self.cost += (len / 16) as u32;
+        self.cost += (at / 16) as u32;
         if star {
             self.emit.load_small_int(heap, map)?;
         }

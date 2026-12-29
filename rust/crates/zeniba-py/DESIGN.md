@@ -63,6 +63,8 @@ Two things are weak. The table of interned names drops names that nothing refers
 
 There is no clock in this crate. The caller gives the VM **fuel**. Each instruction costs 1, and work inside an operation costs 1 for about every 16 words or 64 bytes it touches. `Vm::run(fuel)` returns when the fuel is used up, when the process waits for a result from Rust, or when the program ends. The board chooses the amount so that a run takes at most 5 ms.
 
+`STEP_FUEL` is 256 fuel, which is 4,096 words or 16 KiB touched, the same as `text::TEXT_STEP`. A pass inside one step that stays below it for the largest input that the limits allow only needs its charge.
+
 - An operation whose size depends on data and may cost more than `STEP_FUEL` does not loop to the end. It gets a frame of its own, keeps its position there, and does one piece per step.
 - No Rust function of the crate calls the dispatch loop. A built-in that has to call Python returns "call this" from its step and gets the result in its next step.
 - No recursion in Rust over data that Python can nest. Printing, comparing, hashing, parsing and freeing nested objects keep an explicit stack in a frame, or have a fixed depth limit that raises an error.

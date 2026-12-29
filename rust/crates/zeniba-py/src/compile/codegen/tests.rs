@@ -691,3 +691,61 @@ fn locals_are_numbered_with_the_star_parameter_after_the_keyword_ones() {
     let numbers = [a, k, rest, local].map(|n| scope::find(&heap, scope, n).unwrap().unwrap().local);
     assert_eq!(numbers, [0, 1, 2, 3]);
 }
+
+/// A step that fails after it has made a scope leaves it in its place, where
+/// the next try takes it. A new one beside it would need room while the
+/// collector still finds the old one.
+#[test]
+fn a_scope_that_a_failed_step_made_is_used_again() {
+    let source = "class C: pass\ndef f(): pass\ng = lambda: [a for a in b]\n";
+    let expected = compile(source).unwrap();
+    let mut taken_again = 0;
+    for free in 1..3000 {
+        let mut memory = std::vec![0; 1 << 14];
+        let mut heap = Heap::new(&mut memory).unwrap();
+        let mut names = Names::new();
+        let compiler = compiler(&mut heap, &mut names, source);
+        collect(&mut heap, &mut names, &[compiler]);
+        let hole = heap.alloc(Kind::Raw, free).unwrap();
+        for words in [1024, 256, 64, 16, 4, 1, 0] {
+            while heap.alloc(Kind::Raw, words).is_ok() {}
+        }
+        heap.free(hole).unwrap();
+        // The place and the value of a scope that a failed step left.
+        let mut left = None;
+        let mut failed = false;
+        let image = loop {
+            let mut fuel = 1;
+            match compile_step(&mut heap, compiler, &mut fuel) {
+                Ok(Compiled::More) => {}
+                Ok(Compiled::Done(image)) => break image,
+                Err(Fault::NoSpace) => {
+                    assert!(!failed, "the arena is full");
+                    failed = true;
+                    let state = State::load(&heap, compiler).unwrap();
+                    let scopes = get(&heap, state.scopes, 0).unwrap();
+                    if state.scope_count < heap.values(scopes).unwrap().len() {
+                        let scope = get(&heap, scopes, state.scope_count).unwrap();
+                        left = (!scope.is_null()).then_some((state.scope_count, scope));
+                    }
+                    collect(&mut heap, &mut names, &[compiler]);
+                }
+                other => panic!("{other:?}"),
+            }
+            if let Some((at, scope)) = left {
+                let state = State::load(&heap, compiler).unwrap();
+                if state.scope_count > at {
+                    assert_eq!(state.scope(&heap, at).unwrap(), scope, "{free}");
+                    taken_again += 1;
+                    left = None;
+                }
+            }
+        };
+        collect(&mut heap, &mut names, &[compiler]);
+        assert_eq!(loaded(&mut heap, &mut names, image), expected, "{free}");
+        if !failed {
+            break;
+        }
+    }
+    assert!(taken_again > 0);
+}

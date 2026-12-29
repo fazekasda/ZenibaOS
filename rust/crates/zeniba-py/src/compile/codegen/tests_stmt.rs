@@ -141,3 +141,31 @@ fn statements_survive_one_step_at_a_time_and_a_full_arena() {
     }
     assert!(enough);
 }
+
+/// Many names in one `from` import and many modules in one `import`.
+#[test]
+fn long_lists_of_imports_are_done_in_steps() {
+    let names: String = (0..3000).map(|i| format!("n{i},")).collect();
+    assert_bounded(&largest_steps(&format!("from a import ({names})\n")));
+    assert_bounded(&largest_steps(&format!("import {names}b\n")));
+}
+
+/// A function and a class that close over names of a scope with many. The
+/// names are parameters, because other cells come after all the locals.
+#[test]
+fn closing_over_is_done_in_steps() {
+    let locals: String = (0..2000).map(|i| format!("    a{i} = 0\n")).collect();
+    let source = format!(
+        "def f(c, d, e):\n{locals}    def g(b=1):\n        return c, d, x\n    \
+         class C:\n        x = e\n        y = [d for i in x]\n"
+    );
+    assert_bounded(&largest_steps(&source));
+}
+
+/// The bases of a class beyond those that a call takes are not counted.
+#[test]
+fn too_many_bases_are_refused() {
+    let source = format!("class C({}): pass\n", "a,".repeat(3000));
+    let error = compile(&source).unwrap_err().0;
+    assert_eq!(error, CompileError::TooManyArguments);
+}

@@ -78,6 +78,8 @@ const SOURCES: &[&str] = &[
     "if a and (b or not c):\n    pass\n",
     "global x\nx = 1\nx\n",
     // Longer chains.
+    // Cells on both sides of the pieces of a search for them.
+    "def f():\n    a = b = 0\n    c = d = e = 0\n    def g(h=a):\n        return e, c, a\n    class C:\n        x = d\n        y = [b for i in x]\n    return g, lambda: (b, d)\n",
     "x = a < b not in c is not d\n*(a, *b), c = d\na.b.c += 1\na().b = c\na[b] += c\n",
     // `lambda`, comprehensions, `yield` and the walrus.
     "f = lambda: 0\ng = lambda a, b=c, *d, e, f=g, **h: a\n",

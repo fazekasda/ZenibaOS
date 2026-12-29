@@ -21,6 +21,8 @@ use crate::{Fault, Value, code, names, opcode};
 /// The child of a `comp_for` that the parser left blank, for the scope that the
 /// node makes.
 const COMP_BLANK: usize = 3;
+/// The names that one task looks at for a function to close over.
+pub(super) const NAMES_PIECE: usize = 64;
 
 /// How the parameters of a `def` and of a `lambda` are written in the tree.
 pub(super) struct Params {
@@ -89,13 +91,23 @@ impl State {
         if self.emit.pass != Pass::Scope {
             return Ok(());
         }
+        let count = self.scope_count;
+        let array = get(heap, self.scopes, 0)?;
+        // A step that was taken back may have left its scope here. It is used
+        // again: a new one would have to find room while this one is held.
+        if count < heap.values(array)?.len() {
+            let left = get(heap, array, count)?;
+            if !left.is_null() && get(heap, left, scope::NODE)? == node {
+                self.scope_count += 1;
+                return Ok(set_child(heap, holder, blank, block::int(count)?)?);
+            }
+        }
         let parent = Some(self.scope_index);
         let name = match kind {
             ScopeKind::Function | ScopeKind::Class => node::child(heap, node, 0)?,
             _ => kind.simple_name(),
         };
         let new = scope::new_scope(heap, kind, parent, node, name)?;
-        let count = self.scope_count;
         let mut array = get(heap, self.scopes, 0)?;
         let copied = block::grow(heap, &mut array, count, count + 1)?;
         if copied > 0 {
@@ -136,24 +148,50 @@ impl State {
         }
         set_number(heap, child, scope::DEF_POS, positional)?;
 
-        // In the order of the names of this scope.
-        let mut closed = 0;
+        let defaults = positional > 0 || keyword > 0;
+        // There is nothing to pass to a scope without names, such as any in
+        // the scope pass of this one, and the module passes nothing on.
         let own = self.scope(heap, self.scope_index)?;
-        if scope::kind(heap, own)? != ScopeKind::Module {
-            let count = scope::id_count(heap, own)?;
-            self.cost += (count / 8) as u32;
-            for at in 0..count {
-                let (name, id) = scope::id_at(heap, own, at)?;
-                if matches!(id.kind, IdKind::Cell | IdKind::Free)
-                    && scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free)
-                {
-                    self.emit.load_fast(heap, id.local)?;
-                    closed += 1;
-                }
+        if scope::id_count(heap, child)? == 0 || scope::kind(heap, own)? == ScopeKind::Module {
+            return self.emit.make_function(heap, index, 0, defaults);
+        }
+        let index = block::int(index)?;
+        self.push(heap, Task::CloseOver, index, 0, usize::from(defaults))
+    }
+
+    /// The cells of this scope that the scope `index` takes, from the name `at`
+    /// on and in the order of the names, then the function. `made` is twice the
+    /// number of cells loaded so far, with 1 added for defaults.
+    pub(super) fn close_over_names(
+        &mut self,
+        heap: &mut Heap<'_>,
+        index: Value,
+        at: usize,
+        made: usize,
+    ) -> Result<(), Stop> {
+        let scope_index = index.as_int().and_then(|n| usize::try_from(n).ok());
+        let scope_index = scope_index.ok_or(Fault::Corrupt)?;
+        let child = self.scope(heap, scope_index)?;
+        let own = self.scope(heap, self.scope_index)?;
+        let count = scope::id_count(heap, own)?;
+        let end = count.min(at + NAMES_PIECE);
+        let mut made = made;
+        for at in at..end {
+            let (name, id) = scope::id_at(heap, own, at)?;
+            if matches!(id.kind, IdKind::Cell | IdKind::Free)
+                && scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free)
+            {
+                self.emit.load_fast(heap, id.local)?;
+                made += 2;
             }
         }
-        let defaults = positional > 0 || keyword > 0;
-        self.emit.make_function(heap, index, closed, defaults)
+        self.cost += ((end - at) / 8) as u32;
+        if end < count {
+            self.push(heap, Task::CloseOver, index, end, made)
+        } else {
+            self.emit
+                .make_function(heap, scope_index, made / 2, made % 2 == 1)
+        }
     }
 
     /// `compile_lambdef`.

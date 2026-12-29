@@ -10,6 +10,7 @@ use std::string::String;
 const NAMES_BEFORE: usize = 1020;
 
 use super::block::{get, number};
+use super::comp::NAMES_PIECE;
 use super::driver::Task;
 use super::scope::NAMES_READ;
 use super::tests::{
@@ -206,6 +207,8 @@ pub(super) struct Steps {
     /// How often the name of a parameter is done again, while the table of
     /// names grows.
     repeated: usize,
+    /// Names that a task which closes over reads.
+    closing: usize,
 }
 
 pub(super) fn largest_steps(source: &str) -> Steps {
@@ -234,6 +237,9 @@ pub(super) fn largest_steps(source: &str) -> Steps {
             .info_offset
             .saturating_sub(before.emit.info_offset);
         largest.info = largest.info.max(info);
+        if position[0] == Task::CloseOver as usize {
+            largest.closing = largest.closing.max(NAMES_READ.with(core::cell::Cell::get));
+        }
         if naming {
             largest.names = largest.names.max(NAMES_READ.with(core::cell::Cell::get));
             let tasks = get(&heap, after.tasks, 0).unwrap();
@@ -247,7 +253,7 @@ pub(super) fn largest_steps(source: &str) -> Steps {
 
 pub(super) fn assert_bounded(steps: &Steps) {
     assert!(
-        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2,
+        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2 && steps.closing <= NAMES_PIECE,
         "{steps:?}"
     );
 }
