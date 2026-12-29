@@ -198,8 +198,6 @@ basics/string_format_modulo.py  RS12c RS13: formatting, list, dict or set, class
 basics/string_fstring.py  RS12c RS13 RS15: f-strings, list, dict or set, compiles at run time
 basics/string_fstring_invalid.py  RS12c RS15: f-strings, compiles at run time
 basics/string_strip.py  RS13: built-ins
-basics/string_tstring_constructor1.py  RS12c RS13 RS32: f-strings, list, dict or set, import
-basics/string_tstring_whitespace.py  RS15: compiles at run time
 basics/struct1.py  RS12c RS17 RS32: bytearray or memoryview, module struct, import
 basics/struct1_intbig.py  RS17 RS32: module struct, import
 basics/struct2.py  RS12c RS17 RS32: bytearray or memoryview, module struct, import

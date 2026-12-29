@@ -19,15 +19,17 @@ basics/int_big_to_small.py  the module micropython is in no step of the plan
 basics/int_big_to_small_int29.py  the module micropython is in no step of the plan
 basics/memoryview_slice_size.py  the module uctypes is in no step of the plan
 basics/nanbox_smallint.py  the module micropython is in no step of the plan
-basics/string_module_tstring.py  t-strings are not in the plan
-basics/string_tstring_basic.py  t-strings are not in the plan
-basics/string_tstring_basic1.py  t-strings are not in the plan
-basics/string_tstring_constructor.py  t-strings are not in the plan
-basics/string_tstring_errors1.py  t-strings are not in the plan
-basics/string_tstring_format1.py  t-strings are not in the plan
-basics/string_tstring_interpolation1.py  t-strings are not in the plan
-basics/string_tstring_operations.py  t-strings are not in the plan
-basics/string_tstring_parser1.py  t-strings are not in the plan
+basics/string_module_tstring.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_basic.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_basic1.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_constructor.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_constructor1.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_errors1.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_format1.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_interpolation1.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_operations.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_parser1.py  no t-strings: docs/rust-port-plan.md
+basics/string_tstring_whitespace.py  no t-strings: docs/rust-port-plan.md
 basics/struct_micropython.py  the module uctypes is in no step of the plan
 basics/subclass_native_call.py  the module machine is in no step of the plan
 basics/weakref_callback_exception.py  the module weakref is in no step of the plan
@@ -92,7 +94,7 @@ micropython/heapalloc_fail_dict.py  the module micropython is in no step of the 
 micropython/heapalloc_fail_list.py  the module micropython is in no step of the plan
 micropython/heapalloc_fail_memoryview.py  the module micropython is in no step of the plan
 micropython/heapalloc_fail_set.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_tstring.py  the module micropython is in no step of the plan; t-strings are not in the plan
+micropython/heapalloc_fail_tstring.py  the module micropython is in no step of the plan; no t-strings: docs/rust-port-plan.md
 micropython/heapalloc_fail_tuple.py  the module micropython is in no step of the plan
 micropython/heapalloc_inst_call.py  the module micropython is in no step of the plan
 micropython/heapalloc_int_from_bytes.py  the module micropython is in no step of the plan

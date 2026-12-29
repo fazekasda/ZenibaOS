@@ -154,6 +154,8 @@ The language is MicroPython's, checked with MicroPython's own test suite:
 | 2, for the end of the experiment | `open`, `io`, `os`, `binascii`, `hashlib`, `re`, `collections`, `array`, `errno`, and `.mpy` files without native code on the drive |
 | Later | `async` and `await`, `asyncio`, `sys.settrace` |
 
+There are no t-strings. MicroPython has them from a feature level above the badge's (`MICROPY_PY_TSTRINGS`), and our VM does not add them.
+
 ### Screen
 
 The system owns the panel. An app never sees the driver.
@@ -351,7 +353,8 @@ The present set-up builds each check as a Nix derivation. That is safe for V1, b
 | Command | Runs | When |
 | --- | --- | --- |
 | `rust/check quick CRATE` | Format, `clippy` of one crate for the badge | While writing |
-| `rust/check full` | Format, `clippy` of everything for the badge and for the computer, link of the image, audits | Once before a push, and in CI |
+| `rust/check test [CRATE] [FILTER]` | Unit tests of one crate or of all, on the computer | While writing |
+| `rust/check full` | Format, `clippy` of everything for the badge and for the computer, unit tests, link of the image, audits | Once before a push, and in CI |
 
 - **The script protects the computer.** It uses 4 of the 20 threads with low priority. A lock lets only one build run at a time, also between several checkouts and agents.
 - **Little to compile.** One profile for the image and one set of features, no matrix. `clippy` replaces `cargo check`, so the same work is not done twice. No debug information except line numbers. Procedural macros only for the bindings and Embassy's own.
@@ -367,7 +370,7 @@ Measured on the maintainer's computer with 4 threads and low priority, 230 crate
 
 Our own code will add to this. If `rust/check quick` takes more than 10 seconds or `rust/check full` more than 2 minutes after a normal change, splitting the slow crate is the next task.
 
-**CI.** A workflow of its own runs `rust/check full` and MicroPython's suite in one job, only when files in `rust/` change. It uses no Actions cache. A new push cancels the older run. It uploads reports and sizes, never an image. The long jobs of V1 are skipped for changes that touch only `rust/`.
+**CI.** A workflow of its own runs `rust/check full` and MicroPython's suite in one job, only when files in `rust/` or the workflow itself change. It uses no Actions cache. A new push cancels the older run. It uploads reports and sizes, never an image. The long jobs of V1 are skipped for changes that touch only `rust/`.
 
 **Agents.** One author works on a task, at most two tasks at a time. Authors use the quick check and leave the full one to CI if they can. Reviewers read the change and the CI result and do not build.
 
