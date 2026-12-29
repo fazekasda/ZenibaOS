@@ -555,3 +555,108 @@ fn to_bytes_refuses_wrong_arguments() {
         });
     }
 }
+
+/// Runs `print(e)`, `print(str(e))` and `print("%s" % e)`, where `make` pushes
+/// `e`, and expects `line` each time.
+fn written_three_ways(make: impl FnOnce(&mut Image, Asm) -> Asm, line: &str) {
+    let mut image = Image::new();
+    let [e, print, str, format] = ["e", "print", "str", "%s"].map(|name| image.name(name));
+    let code = make(&mut image, Asm::default()).with(STORE_NAME, e);
+    let code = show(code, print, |code| code.with(LOAD_NAME, e));
+    let code = show(code, print, |code| {
+        code.with(LOAD_NAME, str)
+            .with(LOAD_NAME, e)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| {
+        code.with(LOAD_CONST_STRING, format)
+            .with(LOAD_NAME, e)
+            .binary(BinaryOp::Modulo)
+    });
+    let mut main = module(0, std::vec![], code.end());
+    main.n_state = 16;
+    let image = image.build(main);
+    prints(256 * 1024, &image, &format!("{line}\n").repeat(3));
+}
+
+/// ```python
+/// e = OSError(2, ValueError("x"))  # and others as the second argument
+/// ```
+#[test]
+fn an_exception_after_an_error_number_shows_its_text() {
+    use Operand::{Int, Text};
+    let inner: [(&str, &[Operand], &str); 4] = [
+        ("ValueError", &[Text("x")], "x"),
+        ("ValueError", &[], ""),
+        ("OSError", &[Int(5)], "[Errno 5] EIO"),
+        ("ValueError", &[Int(1), Int(2)], "(1, 2)"),
+    ];
+    for (class, args, text) in inner {
+        written_three_ways(
+            |image, code| {
+                let os_error = image.name("OSError");
+                let code = code.with(LOAD_NAME, os_error).int(2);
+                function(image, code, class, args.len() as u32, args).with(CALL_FUNCTION, 2)
+            },
+            &format!("[Errno 2] ENOENT: {text}"),
+        );
+    }
+}
+
+/// A chain of exceptions that is longer than one step follows.
+///
+/// ```python
+/// a = 1 << 2000
+/// for x in range(600):
+///     a = ValueError(a)
+/// e = OSError(2, a)
+/// ```
+#[test]
+fn a_long_chain_of_exceptions_is_written() {
+    written_three_ways(
+        |image, code| {
+            let [a, x, value_error, os_error] =
+                ["a", "x", "ValueError", "OSError"].map(|name| image.name(name));
+            let code = load(image, code, Operand::Power(2000)).with(STORE_NAME, a);
+            let range = image.name("range");
+            let code = for_loop(
+                0,
+                code,
+                |code| code.with(LOAD_NAME, range).int(600).with(CALL_FUNCTION, 1),
+                x,
+                |code| {
+                    code.with(LOAD_NAME, value_error)
+                        .with(LOAD_NAME, a)
+                        .with(CALL_FUNCTION, 1)
+                        .with(STORE_NAME, a)
+                },
+            );
+            code.with(LOAD_NAME, os_error)
+                .int(2)
+                .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 2)
+        },
+        &format!("[Errno 2] ENOENT: {}", power_of_two(2000)),
+    );
+}
+
+/// A text that is written and copied in pieces.
+///
+/// ```python
+/// e = OSError(2, "s" * 20000)
+/// ```
+#[test]
+fn a_long_text_after_an_error_number_is_written() {
+    written_three_ways(
+        |image, code| {
+            let [s, os_error] = ["s", "OSError"].map(|name| image.name(name));
+            code.with(LOAD_NAME, os_error)
+                .int(2)
+                .with(LOAD_CONST_STRING, s)
+                .int(20_000)
+                .binary(BinaryOp::Multiply)
+                .with(CALL_FUNCTION, 2)
+        },
+        &format!("[Errno 2] ENOENT: {}", "s".repeat(20_000)),
+    );
+}

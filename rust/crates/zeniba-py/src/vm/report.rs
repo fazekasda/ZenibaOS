@@ -105,6 +105,13 @@ impl Vm<'_> {
             },
         };
         let done = loop {
+            if let Shown::Further(next) = report.shown {
+                if self.fuel == 0 {
+                    break false;
+                }
+                report.shown = text::shown(&mut self.context(), next)?;
+                continue;
+            }
             let Some(part) = self.report_part(raised, report.shown, report.part)? else {
                 break true;
             };

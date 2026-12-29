@@ -523,7 +523,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 - A function of a module that takes a buffer (`bind::Buffer`) takes a view and raises for one that it cannot read, as above. One that writes (`bind::Writable`) takes a view of a `bytearray` and writes its bytes.
 - A view is not hashable and prints as `<memoryview>`. It has the method `hex` and the attribute `itemsize`.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone.
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append` and of the one that `str` and `repr` write a container or an exception into, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone.
 
 ## Sequences and iterators
 
@@ -596,17 +596,13 @@ These are on purpose and stay.
 - `l[1:1] = l` puts a copy of the list into itself. MicroPython can read items that it has moved already.
 - A `list` keeps more room after it shrank than MicroPython, or less: the block is halved only when three quarters are empty or more.
 
-Still open, for part e or f of RS13:
-
-- `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, as in `str(OSError(2, [1]))`.
-
 ## Exceptions
 
 The built-in exception types are static types with MicroPython's hierarchy. A type has a `base`, and `exception::is_subclass` walks the bases for `except`. RS13 adds classes of Python there.
 
 An exception is a block with its class, the tuple of its arguments and the numbers of an `Error`. Rust raises an `Error`, which is data: `Context::raise` keeps it in the VM and returns `Fault::Raise`. The next step makes the exception block, which can end in `NoSpace` and run again like any other. The block has no arguments yet. They are made from the numbers when a program reads `args`, so a message costs nothing while nobody looks at it. Text is MicroPython's at its normal level of detail.
 
-`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion.
+`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion. One step follows 128 links of such a chain. A longer chain, a text of more than 1,024 bytes and a value that only a frame can write go to the frame `WRITE_STR`, which writes `str` in pieces.
 
 **`NotImplementedError`** is what a part of the plan that does not exist yet raises, with the text `not supported yet (RS13)` and the task that adds it. It is not an `AttributeError` or a `TypeError`, so `except` for those and `hasattr` do not take a missing method for a value that cannot do something. It is a `RuntimeError` and an `Exception`, so a program that catches everything does catch it.
 

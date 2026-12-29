@@ -45,17 +45,7 @@ cmdline/cmd_showbc.py  prints MicroPython's bytecode listing
 cmdline/cmd_showbc_const.py  prints MicroPython's bytecode listing
 cmdline/cmd_showbc_opt.py  prints MicroPython's bytecode listing
 cmdline/cmd_verbose.py  prints MicroPython's verbose compiler output
-cmdline/repl_autocomplete.py  there is no REPL in zeniba-host
-cmdline/repl_autocomplete_underscore.py  there is no REPL in zeniba-host
-cmdline/repl_autoindent.py  there is no REPL in zeniba-host
-cmdline/repl_basic.py  there is no REPL in zeniba-host
-cmdline/repl_cont.py  there is no REPL in zeniba-host
-cmdline/repl_ctrl_c_interrupt_execution.py  there is no REPL in zeniba-host
-cmdline/repl_emacs_keys.py  there is no REPL in zeniba-host
-cmdline/repl_inspect.py  there is no REPL in zeniba-host
-cmdline/repl_micropyinspect.py  there is no REPL in zeniba-host
-cmdline/repl_paste.py  there is no REPL in zeniba-host
-cmdline/repl_words_move.py  there is no REPL in zeniba-host
+cmdline/repl_*.py  not run at all (runner.py): there is no REPL in zeniba-host
 float/cmath_dunder.py  there is no complex
 float/cmath_fun.py  there is no complex
 float/cmath_fun_special.py  there is no complex

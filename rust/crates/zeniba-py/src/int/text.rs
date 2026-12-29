@@ -13,8 +13,8 @@
 
 use super::convert::text;
 use super::{
-    Budget, CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits,
-    trimmed, write,
+    Budget, CHUNK, Failure, IntError, Num, alloc, finish, from_parts, magnitude_bits, trimmed,
+    write,
 };
 use crate::heap::{Heap, Kind};
 use crate::string::alloc_text;
@@ -482,6 +482,8 @@ impl Style {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
+    /// Copy the magnitude, which the divisions then use up.
+    Copy,
     /// Take the digits of a base 2, 8 or 16 from the bits.
     Bits,
     /// Divide by 10^9, which gives the next nine digits.
@@ -489,7 +491,7 @@ enum Way {
     Done,
 }
 
-const WAYS: [Way; 3] = [Way::Bits, Way::Divide, Way::Done];
+const WAYS: [Way; 4] = [Way::Copy, Way::Bits, Way::Divide, Way::Done];
 
 /// A number under way to text.
 #[derive(Clone, Copy, Debug)]
@@ -501,7 +503,8 @@ pub struct ToStr {
     out: Value,
     way: Way,
     style: Style,
-    /// Digits of `work`, and how many of them are still to divide.
+    /// Digits of `work`, and how many of them are still to divide, during the
+    /// copy how many are there.
     len: usize,
     left: usize,
     rest: u32,
@@ -519,6 +522,7 @@ impl ToStr {
     ) -> Result<Option<Value>, Fault> {
         loop {
             let work = match self.way {
+                Way::Copy => self.copy_piece(heap)?,
                 Way::Bits => self.bits(heap)?,
                 Way::Divide => self.divide(heap)?,
                 Way::Done => return Ok(Some(self.out)),
@@ -528,6 +532,21 @@ impl ToStr {
                 return Ok(None);
             }
         }
+    }
+
+    /// Copies the next digits of the magnitude. Returns the words touched.
+    fn copy_piece(&mut self, heap: &mut Heap<'_>) -> Result<usize, Fault> {
+        let n = Num::of(heap, self.value)?;
+        let count = CHUNK.min(self.len.saturating_sub(self.left));
+        let mut digits = [0; CHUNK];
+        let part = digits.get_mut(..count).ok_or(Fault::Corrupt)?;
+        n.read(heap, self.left, part)?;
+        write(heap, self.work, self.left, part)?;
+        self.left += count;
+        if self.left == self.len {
+            self.way = Way::Divide;
+        }
+        Ok(2 * count)
     }
 
     fn bits(&mut self, heap: &mut Heap<'_>) -> Result<usize, Fault> {
@@ -679,15 +698,11 @@ pub fn to_str(heap: &mut Heap<'_>, value: Value, style: Style) -> Result<Begun<T
     let (way, count) = match style.digit_bits() {
         Some(width) => (Way::Bits, bits.div_ceil(width) as usize),
         // log10 2 is a little below 0.30103.
-        None => (
-            Way::Divide,
-            (u64::from(bits) * 30103 / 100_000) as usize + 2,
-        ),
+        None => (Way::Copy, (u64::from(bits) * 30103 / 100_000) as usize + 2),
     };
-    let work = if way == Way::Divide {
-        let work = alloc(heap, n.len)?;
-        copy(heap, &n, work)?;
-        work
+    // The job fills it, in pieces.
+    let work = if way == Way::Copy {
+        alloc(heap, n.len)?
     } else {
         Value::NULL
     };
@@ -699,7 +714,7 @@ pub fn to_str(heap: &mut Heap<'_>, value: Value, style: Style) -> Result<Begun<T
         way,
         style,
         len: n.len,
-        left: n.len,
+        left: 0,
         rest: 0,
         count: 0,
     }))

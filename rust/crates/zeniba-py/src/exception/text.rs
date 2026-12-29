@@ -108,13 +108,39 @@ pub(crate) enum Shown {
     Tuple(Value),
     /// `OSError` with a number that has a name, and the arguments.
     Errno(Value, &'static [u8]),
+    /// The chain of exceptions goes on at this one.
+    Further(Value),
 }
 
+/// The links of a chain of exceptions that one call of [`shown`] follows.
+const LINKS: usize = 128;
+/// The words that a link costs.
+const LINK_WORDS: usize = 12;
+
 /// What `str(exception)` shows. An only argument that is itself an exception
-/// shows its own text, so this follows the chain.
+/// shows its own text, so this follows the chain, [`LINKS`] of it at most.
 pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
+    let mut links = 0;
+    let shown = follow(cx, exception, &mut links);
+    cx.charge(links * LINK_WORDS);
+    shown
+}
+
+/// [`shown`] to the end of the chain, however long, for what runs to the end
+/// anyway.
+pub(crate) fn shown_to_end(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
     let mut exception = exception;
     loop {
+        match shown(cx, exception)? {
+            Shown::Further(next) => exception = next,
+            shown => return Ok(shown),
+        }
+    }
+}
+
+fn follow(cx: &mut Context<'_, '_>, exception: Value, links: &mut usize) -> Result<Shown, Fault> {
+    let mut exception = exception;
+    while *links < LINKS {
         let args = super::get(cx.heap, exception, super::ARGS)?;
         let value = if args.is_null() {
             match error_of(cx.heap, exception)? {
@@ -144,9 +170,10 @@ pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown,
             return Ok(Shown::One(value));
         }
         // A chain ends: an exception holds only values that are older.
-        cx.charge(4);
+        *links += 1;
         exception = value;
     }
+    Ok(Shown::Further(exception))
 }
 
 /// The name of the error number, for an `OSError` itself with one or two
@@ -179,6 +206,7 @@ pub(crate) fn errno_name(
 pub(crate) fn part(cx: &Context<'_, '_>, shown: Shown, n: usize) -> Result<Option<Part>, Fault> {
     Ok(match shown {
         Shown::Nothing => None,
+        Shown::Further(_) => return Err(Fault::Corrupt),
         Shown::Message(error) => error_part(error, n),
         Shown::One(value) => match n {
             0 => Some(display(cx, value)?),
@@ -764,7 +792,7 @@ pub(crate) fn write_part_to(
 /// `print` of an exception, all at once, as for a `str`. It allocates
 /// nothing.
 pub(crate) fn print(cx: &mut Context<'_, '_>, exception: Value) -> Result<(), Fault> {
-    let shown = shown(cx, exception)?;
+    let shown = shown_to_end(cx, exception)?;
     let mut n = 0;
     while let Some(part) = part(cx, shown, n)? {
         if part == Part::Unprintable {
