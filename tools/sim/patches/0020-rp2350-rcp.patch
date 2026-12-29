@@ -136,7 +136,7 @@ index 0000000..3f3ac0b
 +}
 diff --git a/internal/rp2350/rcp_test.go b/internal/rp2350/rcp_test.go
 new file mode 100644
-index 0000000..a3f4591
+index 0000000..8f60bac
 --- /dev/null
 +++ b/internal/rp2350/rcp_test.go
 @@ -0,0 +1,96 @@
@@ -184,7 +184,7 @@ index 0000000..a3f4591
 +	if !valid(cpu) || valid(c.CPU1) {
 +		t.Fatal("rcp_salt_core0 did not salt core 0 alone")
 +	}
-+	runRCP(c, cpu, 0xEC40, 0x0781) // mcrr p7,#8,r0,r0,c1
++	runRCP(c, cpu, 0xFC40, 0x0781) // mcrr2 p7,#8,r0,r0,c1
 +	if !valid(c.CPU1) || cpu.Halted || c.CPU1.Halted {
 +		t.Fatalf("rcp_salt_core1 from core 0: %q %q", cpu.HaltReason, c.CPU1.HaltReason)
 +	}
@@ -193,7 +193,7 @@ index 0000000..a3f4591
 +		t.Fatalf("canary status in a register = %#x", cpu.R[0])
 +	}
 +
-+	// A reset of one core keeps the salts, a reset of the chip clears them.
++	// A reset of core 1 keeps its salt, a reset of the chip clears both.
 +	c.resetCore(1)
 +	if !valid(c.CPU1) {
 +		t.Fatal("the reset of core 1 cleared its salt")
