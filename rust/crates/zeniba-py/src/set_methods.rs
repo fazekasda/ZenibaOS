@@ -13,16 +13,8 @@ use crate::ops::{self, Access, BinaryOp, Keyed, Reply};
 use crate::vm::fill::{Fill, Filling};
 use crate::{Context, Error, Fault, Value, dict, names, object};
 
-/// Gives a set another dictionary of keys.
-pub(crate) fn set_keys_to(heap: &mut Heap<'_>, set: Value, keys: Value) -> Result<(), Fault> {
-    match heap.values_mut(set)?.set(0, keys) {
-        true => Ok(()),
-        false => Err(Fault::Corrupt),
-    }
-}
-
 /// A set or frozenset with these keys.
-pub(crate) fn new(heap: &mut Heap<'_>, kind: Kind, keys: Value) -> Result<Value, Fault> {
+fn new(heap: &mut Heap<'_>, kind: Kind, keys: Value) -> Result<Value, Fault> {
     let set = heap.alloc(kind, 1)?;
     match heap.values_mut(set)?.set(0, keys) {
         true => Ok(set),
@@ -39,7 +31,7 @@ fn empty(heap: &mut Heap<'_>, kind: Kind) -> Result<Value, Fault> {
 fn copy_of(cx: &mut Context<'_, '_>, set: Value) -> Result<Value, Fault> {
     let kind = cx.heap.kind(set)?;
     let keys = set_keys(cx, set)?;
-    cx.charge(dict::len(cx.heap, keys)?.saturating_mul(8));
+    cx.charge(dict::used(cx.heap, keys)?.saturating_mul(8));
     let made = dict::copy(cx.heap, keys)?;
     new(cx.heap, kind, made)
 }
@@ -47,6 +39,14 @@ fn copy_of(cx: &mut Context<'_, '_>, set: Value) -> Result<Value, Fault> {
 /// Whether a value is a set or a frozenset.
 pub(crate) fn is_set(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference() && matches!(heap.kind(value)?, Kind::Set | Kind::FrozenSet))
+}
+
+/// The hash of a `frozenset`: the sum of the hashes that it stores for its
+/// keys, so no key is hashed again.
+pub(crate) fn hash(cx: &mut Context<'_, '_>, set: Value) -> Result<i32, Fault> {
+    let keys = set_keys(cx, set)?;
+    cx.charge(dict::used(cx.heap, keys)?);
+    Ok(dict::hash_sum(cx.heap, keys)?.cast_signed())
 }
 
 fn len(cx: &Context<'_, '_>, set: Value) -> Result<usize, Fault> {
@@ -62,7 +62,8 @@ fn walk(filling: Filling, source: Value, table: Value, result: Value) -> Fill {
     }
 }
 
-/// `left & right` into `result`, whose keys are replaced after each source.
+/// The items of `source` that are in `left` become the keys of `result`, and
+/// further sources are checked against `result`.
 fn keep(
     cx: &mut Context<'_, '_>,
     filling: Filling,
@@ -123,14 +124,14 @@ pub(crate) fn binary(
         BinaryOp::More => return within(cx, other, set, true),
         BinaryOp::MoreEqual => return within(cx, other, set, false),
         BinaryOp::And => {
-            let (filling, result) = match in_place {
-                true => (Filling::IntersectUpdate, set),
-                false => {
-                    let kind = cx.heap.kind(set)?;
-                    (Filling::Intersect, empty(cx.heap, kind)?)
-                }
+            // A new result is a `set`, also from a `frozenset`, as in
+            // MicroPython.
+            let result = match in_place {
+                true => set,
+                false => empty(cx.heap, Kind::Set)?,
             };
-            return Ok(Reply::Fill(keep(cx, filling, set, other, result)?));
+            let fill = keep(cx, Filling::Intersect, set, other, result)?;
+            return Ok(Reply::Fill(fill));
         }
         BinaryOp::Or => Filling::Add,
         BinaryOp::Xor => Filling::Toggle,
@@ -366,14 +367,10 @@ fn symmetric_difference(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Repl
     Ok(Reply::Fill(walk(Filling::Toggle, other, made, made)))
 }
 
-fn symmetric_difference_update(
-    cx: &mut Context<'_, '_>,
-    args: &[Value],
-) -> Result<Reply, Fault> {
+fn symmetric_difference_update(_: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let &[set, other] = args else {
         return Err(Fault::Corrupt);
     };
-    ops::check_iterable(cx, other)?;
     Ok(Reply::Fill(walk(Filling::Toggle, other, set, Value::NONE)))
 }
 
@@ -384,8 +381,7 @@ fn intersection(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault
     if others.is_empty() {
         return Ok(Reply::Value(copy_of(cx, set)?));
     }
-    let kind = cx.heap.kind(set)?;
-    let result = empty(cx.heap, kind)?;
+    let result = empty(cx.heap, Kind::Set)?;
     let (source, rest) = sources(cx, args)?;
     let fill = keep(cx, Filling::Intersect, set, source, result)?;
     Ok(Reply::Fill(Fill { rest, ..fill }))
@@ -403,31 +399,49 @@ fn intersection_update(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply
     Ok(Reply::Fill(Fill { rest, ..fill }))
 }
 
-fn isdisjoint(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
+fn isdisjoint(_: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let &[set, other] = args else {
         return Err(Fault::Corrupt);
     };
-    Ok(Reply::Fill(walk(Filling::Disjoint, other, set, Value::TRUE)))
+    Ok(Reply::Fill(walk(
+        Filling::Disjoint,
+        other,
+        set,
+        Value::TRUE,
+    )))
+}
+
+/// Another iterable than a set is made one first, as in MicroPython, so all of
+/// its items are taken and hashed.
+fn gather(
+    cx: &mut Context<'_, '_>,
+    filling: Filling,
+    set: Value,
+    other: Value,
+) -> Result<Reply, Fault> {
+    let table = dict::new_dict(cx.heap)?;
+    Ok(Reply::Fill(Fill {
+        extra: set,
+        ..walk(filling, other, table, Value::TRUE)
+    }))
+}
+
+fn issubset(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
+    let &[set, other] = args else {
+        return Err(Fault::Corrupt);
+    };
+    match is_set(cx.heap, other)? {
+        true => within(cx, set, other, false),
+        false => gather(cx, Filling::GatherSmall, set, other),
+    }
 }
 
 fn issuperset(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let &[set, other] = args else {
         return Err(Fault::Corrupt);
     };
-    Ok(Reply::Fill(walk(Filling::Subset, other, set, Value::TRUE)))
-}
-
-/// Another iterable than a set is made one first, as in MicroPython.
-fn issubset(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
-    let &[set, other] = args else {
-        return Err(Fault::Corrupt);
-    };
-    if is_set(cx.heap, other)? {
-        return within(cx, set, other, false);
+    match is_set(cx.heap, other)? {
+        true => within(cx, other, set, false),
+        false => gather(cx, Filling::GatherLarge, set, other),
     }
-    let table = dict::new_dict(cx.heap)?;
-    Ok(Reply::Fill(Fill {
-        extra: set,
-        ..walk(Filling::Gather, other, table, Value::TRUE)
-    }))
 }

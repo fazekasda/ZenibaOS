@@ -4,8 +4,13 @@
 //!
 //! Every access goes through `ops::table`, the one door to a table, so a key
 //! that only a frame can hash or compare gets its frame. The frame keeps a
-//! position, never a block of a source.
+//! position, never a block of a source, and the dictionary of a set is looked
+//! up again at each access.
 
+// What the set operations walk and look up follows `objset.c`.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objset.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+//
 // What `dict` takes and refuses follows `dict_update`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objdict.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
@@ -25,10 +30,42 @@ pub enum Filling {
     Pairs,
     /// The items are keys, which all get the value of `extra`.
     Keys,
+    /// The items are added to a set.
+    Add,
+    /// The items are added to a set if they are not there, else removed.
+    Toggle,
+    /// The items are removed from a set.
+    Discard,
+    /// The items that are in the set `extra` are gathered, and then become the
+    /// keys of the set `result`, which the operation gives.
+    Intersect,
+    /// As [`Self::Intersect`] for `intersection_update`, which gives `None`.
+    IntersectUpdate,
+    /// Gives whether every item is in `table`.
+    Subset,
+    /// Gives whether no item is in `table`.
+    Disjoint,
+    /// Gathers the items, then asks whether the set `extra` is a subset of them.
+    GatherSmall,
+    /// Gathers the items, then asks whether they are a subset of the set
+    /// `extra`.
+    GatherLarge,
 }
 
 impl Filling {
-    const ALL: [Self; 2] = [Self::Pairs, Self::Keys];
+    const ALL: [Self; 11] = [
+        Self::Pairs,
+        Self::Keys,
+        Self::Add,
+        Self::Toggle,
+        Self::Discard,
+        Self::Intersect,
+        Self::IntersectUpdate,
+        Self::Subset,
+        Self::Disjoint,
+        Self::GatherSmall,
+        Self::GatherLarge,
+    ];
 }
 
 /// A call of the frame.
@@ -39,7 +76,7 @@ pub struct Fill {
     pub source: Value,
     /// A tuple of the sources after it, or `NULL`.
     pub rest: Value,
-    /// The dictionary that is filled.
+    /// The dictionary or set that is filled or looked in.
     pub table: Value,
     /// What the operation gives.
     pub result: Value,
@@ -120,6 +157,20 @@ fn fill(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         1 => {
             let next = frame.top()?;
             match filling(frame)? {
+                Filling::Intersect | Filling::IntersectUpdate => {
+                    frame.set_slot(KEY, next)?;
+                    Step::More(5)
+                }
+                Filling::Add
+                | Filling::Toggle
+                | Filling::Discard
+                | Filling::Subset
+                | Filling::Disjoint
+                | Filling::GatherSmall
+                | Filling::GatherLarge => {
+                    frame.set_slot(KEY, next)?;
+                    Step::More(3)
+                }
                 Filling::Keys => {
                     frame.set_slot(KEY, next)?;
                     let value = frame.slot(EXTRA)?;
@@ -146,16 +197,67 @@ fn fill(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let made = frame.top()?;
             pair(frame, made)?
         }
+        // The access for a key that the items give.
         3 => {
             reserve(frame, SLOTS)?;
-            Step::Operator {
-                operation: Operation::Table(Access::Store),
-                operands: [frame.slot(TABLE)?, frame.slot(KEY)?, frame.slot(VALUE)?],
-                then: 4,
+            let (what, value, then) = match filling(frame)? {
+                Filling::Pairs | Filling::Keys => (Access::Store, frame.slot(VALUE)?, 4),
+                Filling::Toggle => (Access::Toggle, Value::NONE, 4),
+                // With a value to give, a key that is not there is no error.
+                Filling::Discard => (Access::Pop, Value::NONE, 4),
+                Filling::Subset | Filling::Disjoint => (Access::Contains, Value::NULL, 6),
+                _ => (Access::Store, Value::NONE, 4),
+            };
+            let table = frame.slot(TABLE)?;
+            access(frame, what, table, value, then)?
+        }
+        // Whether the item is in the set of `extra`.
+        5 => {
+            reserve(frame, SLOTS)?;
+            let set = frame.slot(EXTRA)?;
+            access(frame, Access::Contains, set, Value::NULL, 7)?
+        }
+        6 => {
+            let found = frame.top()? == Value::TRUE;
+            match filling(frame)? {
+                Filling::Subset if !found => Step::Done(Value::FALSE),
+                Filling::Disjoint if found => Step::Done(Value::FALSE),
+                _ => Step::More(0),
             }
         }
+        // What is in both is gathered.
+        7 => match frame.top()? == Value::TRUE {
+            true => Step::More(3),
+            false => Step::More(0),
+        },
         _ => Step::More(0),
     })
+}
+
+/// Asks for an access to `target`, a dictionary or a set, with the key in hand.
+fn access(
+    frame: &mut Native<'_, '_>,
+    what: Access,
+    target: Value,
+    value: Value,
+    then: u8,
+) -> Result<Step, Fault> {
+    let key = frame.slot(KEY)?;
+    let keys = keys(frame, target)?;
+    Ok(Step::Operator {
+        operation: Operation::Table(what),
+        operands: [keys, key, value],
+        then,
+    })
+}
+
+/// The dictionary that a set keeps its keys in now, or the dictionary itself.
+fn keys(frame: &mut Native<'_, '_>, target: Value) -> Result<Value, Fault> {
+    let cx = &mut frame.context();
+    match set_methods::is_set(cx.heap, target)? {
+        true => ops::types::set_keys(cx, target),
+        false => Ok(target),
+    }
 }
 
 /// Takes the key and the value out of a tuple or list of two.
@@ -176,18 +278,7 @@ fn pair(frame: &mut Native<'_, '_>, sequence: Value) -> Result<Step, Fault> {
 fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let source = frame.slot(SOURCE)?;
     if source.is_null() {
-        let (rest, at) = (frame.slot(REST)?, read(frame.slot(INDEX)?)?);
-        let after = match rest.is_null() {
-            true => None,
-            false => item(frame, rest, at)?,
-        };
-        let Some(after) = after else {
-            return Ok(Step::Done(frame.slot(RESULT)?));
-        };
-        frame.set_slot(SOURCE, after)?;
-        frame.set_slot(POSITION, small(0)?)?;
-        frame.set_slot(INDEX, small(at + 1)?)?;
-        return Ok(Step::More(0));
+        return further(frame);
     }
     let what = filling(frame)?;
     let table = frame.slot(TABLE)?;
@@ -215,23 +306,30 @@ fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(Step::Item { then: 1 })
 }
 
-/// The source in hand has ended.
+/// The source in hand has ended. Nothing here allocates, so it does not run a
+/// second time.
 fn further(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let what = filling(frame)?;
     let result = frame.slot(RESULT)?;
-    if what == Filling::Gather {
-        // What has been gathered is what the set is checked against.
-        let set = frame.slot(EXTRA)?;
-        frame.set_slot(SOURCE, set)?;
+    if matches!(what, Filling::GatherSmall | Filling::GatherLarge) {
+        // What has been gathered is one side, the set the other.
+        let (set, gathered) = (frame.slot(EXTRA)?, frame.slot(TABLE)?);
+        let (source, table) = match what {
+            Filling::GatherSmall => (set, gathered),
+            _ => (gathered, set),
+        };
+        frame.set_slot(SOURCE, source)?;
+        frame.set_slot(TABLE, table)?;
         frame.set_slot(POSITION, small(0)?)?;
         frame.set_slot(WHAT, small(Filling::Subset as usize)?)?;
         return Ok(Step::More(0));
     }
-    let intersects = matches!(what, Filling::Intersect | Filling::IntersectUpdate);
-    if intersects {
-        let table = frame.slot(TABLE)?;
-        let cx = &mut frame.context();
-        set_methods::set_keys_to(cx.heap, result, table)?;
+    if matches!(what, Filling::Intersect | Filling::IntersectUpdate) {
+        // The set keeps its dictionary, and the one that gathered is empty for
+        // the next source.
+        let (into, gathered) = (keys(frame, result)?, frame.slot(TABLE)?);
+        dict::take(frame.context().heap, into, gathered)?;
+        frame.set_slot(EXTRA, result)?;
     }
     let (rest, at) = (frame.slot(REST)?, read(frame.slot(INDEX)?)?);
     let after = match rest.is_null() {
@@ -244,13 +342,6 @@ fn further(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             _ => result,
         }));
     };
-    if intersects {
-        // Made first, so that a step that finds no room has changed nothing.
-        let empty = dict::new_dict(frame.context().heap)?;
-        let found = frame.slot(TABLE)?;
-        frame.set_slot(EXTRA, found)?;
-        frame.set_slot(TABLE, empty)?;
-    }
     frame.set_slot(SOURCE, after)?;
     frame.set_slot(POSITION, small(0)?)?;
     frame.set_slot(INDEX, small(at + 1)?)?;
