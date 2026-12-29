@@ -1,6 +1,7 @@
 //! Expressions, calls and targets. The bytes are traced by hand from
 //! `py/emitbc.c`. The first name after those of the file and the module has
-//! number 2.
+//! number 2. Attributes, methods and keywords get their numbers in the scope
+//! pass, so before the names that are loaded or stored.
 
 extern crate std;
 
@@ -71,15 +72,15 @@ fn calls_attributes_and_subscripts() {
         ("f(a, b)\n", &[0x11, 2, 0x11, 3, 0x11, 4, 0x34, 2, 0x59]),
         (
             "f(k=a)\n",
-            &[0x11, 2, 0x10, 3, 0x11, 4, 0x34, 0x82, 0, 0x59],
+            &[0x11, 3, 0x10, 2, 0x11, 4, 0x34, 0x82, 0, 0x59],
         ),
         // The map says that the first argument is a `*` one.
         (
             "f(*a, **b)\n",
             &[0x11, 2, 0x11, 3, 0x53, 0x11, 4, 0x81, 0x35, 0x82, 1, 0x59],
         ),
-        ("a.f(b)\n", &[0x11, 2, 0x14, 3, 0x11, 4, 0x36, 1, 0x59]),
-        ("a.b.c\n", &[0x11, 2, 0x13, 3, 0x13, 4, 0x59]),
+        ("a.f(b)\n", &[0x11, 3, 0x14, 2, 0x11, 4, 0x36, 1, 0x59]),
+        ("a.b.c\n", &[0x11, 4, 0x13, 2, 0x13, 3, 0x59]),
         ("a[0]\n", &[0x11, 2, 0x80, 0x55, 0x59]),
         (
             "a[b:c]\n",
@@ -126,7 +127,7 @@ fn displays() {
 #[test]
 fn targets() {
     let cases: &[(&str, &[u8])] = &[
-        ("a.b = c\n", &[0x11, 2, 0x11, 3, 0x18, 4]),
+        ("a.b = c\n", &[0x11, 3, 0x11, 4, 0x18, 2]),
         ("a[b] = c\n", &[0x11, 2, 0x11, 3, 0x11, 4, 0x56]),
         ("a, b = c\n", &[0x11, 2, 0x30, 2, 0x16, 3, 0x16, 4]),
         ("[a] = c\n", &[0x11, 2, 0x30, 1, 0x16, 3]),
@@ -144,7 +145,7 @@ fn targets() {
         ("a += b\n", &[0x11, 2, 0x11, 3, 0xe5, 0x16, 2]),
         (
             "a.b -= c\n",
-            &[0x11, 2, 0x57, 0x13, 3, 0x11, 4, 0xe6, 0x5a, 0x18, 3],
+            &[0x11, 3, 0x57, 0x13, 2, 0x11, 4, 0xe6, 0x5a, 0x18, 2],
         ),
         (
             "a[b] += c\n",
@@ -155,7 +156,7 @@ fn targets() {
         ("del a\n", &[0x19, 2]),
         ("del a, b\n", &[0x19, 2, 0x19, 3]),
         ("del (a, b)\n", &[0x19, 2, 0x19, 3]),
-        ("del a.b\n", &[0x11, 2, 0x53, 0x5a, 0x18, 3]),
+        ("del a.b\n", &[0x11, 3, 0x53, 0x5a, 0x18, 2]),
         ("del a[b]\n", &[0x11, 2, 0x11, 3, 0x53, 0x5b, 0x56]),
     ];
     for &(source, expected) in cases {
@@ -273,7 +274,7 @@ fn more_calls_subscripts_and_targets() {
     let cases: &[(&str, &[u8])] = &[
         (
             "a.f(*b)\n",
-            &[0x11, 2, 0x14, 3, 0x11, 4, 0x81, 0x37, 1, 0x59],
+            &[0x11, 3, 0x14, 2, 0x11, 4, 0x81, 0x37, 1, 0x59],
         ),
         (
             "a[b, c]\n",
@@ -296,9 +297,9 @@ fn more_calls_subscripts_and_targets() {
         ),
         (
             "a.b.c += 1\n",
-            &[0x11, 2, 0x13, 3, 0x57, 0x13, 4, 0x81, 0xe5, 0x5a, 0x18, 4],
+            &[0x11, 4, 0x13, 2, 0x57, 0x13, 3, 0x81, 0xe5, 0x5a, 0x18, 3],
         ),
-        ("a().b = c\n", &[0x11, 2, 0x11, 3, 0x34, 0, 0x18, 4]),
+        ("a().b = c\n", &[0x11, 3, 0x11, 4, 0x34, 0, 0x18, 2]),
         // Each comparison but the last keeps its right side, and a false one
         // jumps to where that copy is taken off.
         (

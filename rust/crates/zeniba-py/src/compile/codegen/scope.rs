@@ -8,6 +8,9 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 
+#[cfg(test)]
+extern crate std;
+
 use super::block::{get, number, set, set_number};
 use crate::heap::{Heap, Kind};
 use crate::{Fault, Value, dict};
@@ -203,9 +206,17 @@ pub(super) fn id_count(heap: &Heap<'_>, scope: Value) -> Result<usize, Fault> {
     dict::len(heap, get(heap, scope, IDS)?)
 }
 
+// For the tests of the work of one step.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static NAMES_READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// The name and what is known of it at a place in the order of the names,
 /// which [`compute_things`] may have changed.
 pub(super) fn id_at(heap: &Heap<'_>, scope: Value, at: usize) -> Result<(Value, Id), Fault> {
+    #[cfg(test)]
+    NAMES_READ.with(|read| read.set(read.get() + 1));
     let a = number(heap, scope, SWAP_A)?;
     let b = number(heap, scope, SWAP_B)?;
     let entry = if at == a {

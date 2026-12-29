@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZenibaOS <noreply@zenibaos.invalid>
+Date: Tue, 29 Dec 2026 11:40:07 +0100
+Subject: [PATCH 1/2] rp2350: model the RCP salt and canary status
+
+The start-up of embassy-rp, like pico-sdk's, reads rcp_canary_status and writes the salts when the boot ROM did not. The core halted on the first of these instructions. Every other RCP instruction still does.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ internal/m33/coprocessor.go | 12 ++++-
+ internal/rp2350/chip.go     |  5 +-
+ internal/rp2350/rcp.go      | 56 ++++++++++++++++++++++
+ internal/rp2350/rcp_test.go | 96 +++++++++++++++++++++++++++++++++++++
+ internal/rp2350/snapshot.go |  3 ++
+ 5 files changed, 169 insertions(+), 3 deletions(-)
+ create mode 100644 internal/rp2350/rcp.go
+ create mode 100644 internal/rp2350/rcp_test.go
+
+diff --git a/internal/m33/coprocessor.go b/internal/m33/coprocessor.go
+index 571ce76..4cb5aa1 100644
+--- a/internal/m33/coprocessor.go
++++ b/internal/m33/coprocessor.go
+@@ -5,11 +5,12 @@ import "fmt"
+ // Coprocessor space: the Cortex-M33 in the RP2350 has an FPU
+ // (coprocessors 10 and 11), the double-precision coprocessor (DCP) on CP4
+ // (CP5 is its non-secure instance), and the GPIO coprocessor on CP0.
+-// Coprocessor 14 carries the debug registers. The redundancy coprocessor is
+-// CP7 and is not modelled.
++// Coprocessor 14 carries the debug registers. The redundancy coprocessor (RCP)
++// is CP7, whose state the chip holds.
+ 
+ const (
+ 	coprocDCP = 4
++	coprocRCP = 7
+ )
+ 
+ // exec32Coproc decodes MCR/MCRR/MRC/MRRC and the VFP data-processing encodings.
+@@ -28,6 +29,13 @@ func (c *CPU) exec32Coproc(hw1, hw2 uint16) {
+ 	case coprocDCP:
+ 		c.execDCP(hw1, hw2)
+ 		return
++	case coprocRCP:
++		if h, ok := c.Bus.(interface {
++			ExecRCP(*CPU, uint16, uint16)
++		}); ok {
++			h.ExecRCP(c, hw1, hw2)
++			return
++		}
+ 	case 10, 11:
+ 		c.execVFP(hw1, hw2)
+ 		return
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 5b517fb..89069c8 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -332,7 +332,9 @@ type Chip struct {
+ 	rom      *bootROM
+ 	booted   bool
+ 	// PSM FRCE_OFF and boot RAM lock state live outside the register files.
+-	psmForced        bool
++	psmForced bool
++	// rcpSalted says that the RCP salt register of a core is valid (rcp.go).
++	rcpSalted        [2]bool
+ 	bootramUnclaimed uint8
+ 	bootramWriteOnce [2]uint32
+ 
+@@ -1856,6 +1858,7 @@ func codeMapping(addr uint32) bool {
+ }
+ 
+ func (c *Chip) Reset() {
++	c.rcpSalted = [2]bool{}
+ 	old := c.Cycles
+ 	c.runCycles += old
+ 	c.Cycles = 0
+diff --git a/internal/rp2350/rcp.go b/internal/rp2350/rcp.go
+new file mode 100644
+index 0000000..3f3ac0b
+--- /dev/null
++++ b/internal/rp2350/rcp.go
+@@ -0,0 +1,56 @@
++package rp2350
++
++import (
++	"fmt"
++
++	"github.com/akhenakh/rp2350sim/internal/m33"
++)
++
++// The redundancy coprocessor (RCP, coprocessor 7), datasheet section 3.6.3.
++// Only what a firmware's start-up needs is modelled: rcp_canary_status and the
++// writes of the two salt registers. Every other encoding halts, so a firmware
++// that comes to use more is noticed. Not modelled either: the NMI of an RCP
++// fault (the core halts instead), the random delays, the Non-secure view and
++// CPACR.
++const (
++	rcpTrue  = 0xA500A500
++	rcpFalse = 0x00C300C3
++)
++
++// ExecRCP executes an instruction addressed to coprocessor 7.
++func (c *Chip) ExecRCP(cpu *m33.CPU, hw1, hw2 uint16) {
++	core := 0
++	if cpu == c.CPU1 {
++		core = 1
++	}
++	// Bit 12 only takes the random delay away (the MCR2 forms).
++	op := hw1 &^ 0x1000
++	switch {
++	case op == 0xEE30 && hw2&0x0FFF == 0x0710:
++		// rcp_canary_status: MRC p7, #1, Rt, c0, c0, #0.
++		value := uint32(rcpFalse)
++		if c.rcpSalted[core] {
++			value = rcpTrue
++		}
++		if rt := hw2 >> 12; rt == 15 {
++			// APSR_nzcv takes the top four bits.
++			cpu.APSR = cpu.APSR&0x0FFFFFFF | value&0xF0000000
++		} else {
++			cpu.R[rt] = value
++		}
++	case op&0xFFF0 == 0xEC40 && hw2&0x0FFE == 0x0780:
++		// rcp_salt_core0 and rcp_salt_core1: MCRR p7, #8, Rt, Rt2, c0 or c1.
++		// Core 0 writes both salts. No modelled instruction reads the value.
++		salt := int(hw2 & 1)
++		switch {
++		case core != 0:
++			cpu.Halt("unimplemented RCP salt write from core 1")
++		case c.rcpSalted[salt]:
++			cpu.Halt(fmt.Sprintf("RCP fault: the salt of core %d is written already", salt))
++		default:
++			c.rcpSalted[salt] = true
++		}
++	default:
++		cpu.Halt(fmt.Sprintf("unimplemented RCP instruction (%04x %04x)", hw1, hw2))
++	}
++}
+diff --git a/internal/rp2350/rcp_test.go b/internal/rp2350/rcp_test.go
+new file mode 100644
+index 0000000..8f60bac
+--- /dev/null
++++ b/internal/rp2350/rcp_test.go
+@@ -0,0 +1,96 @@
++package rp2350
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/akhenakh/rp2350sim/internal/m33"
++)
++
++// runRCP executes one 32-bit instruction from SRAM on the core.
++func runRCP(c *Chip, cpu *m33.CPU, hw1, hw2 uint16) {
++	const at = SRAMBase + 0x100
++	c.Write16(at, hw1)
++	c.Write16(at+2, hw2)
++	cpu.R[15] = at
++	cpu.Parked = false
++	cpu.Step()
++}
++
++// The instructions that the start-up of embassy-rp and pico-sdk runs.
++func TestRCPSalt(t *testing.T) {
++	const status, flags = 0xF710, 0xF0000000
++	c := New()
++	cpu := c.CPU0
++	valid := func(cpu *m33.CPU) bool {
++		t.Helper()
++		cpu.APSR = flags
++		runRCP(c, cpu, 0xEE30, status) // mrc p7,#1,apsr_nzcv,c0,c0,#0
++		switch cpu.APSR & flags {
++		case 0xA0000000: // N and C
++			return true
++		case 0:
++			return false
++		}
++		t.Fatalf("canary status gave the flags %#x", cpu.APSR&flags)
++		return false
++	}
++	if valid(cpu) || valid(c.CPU1) {
++		t.Fatal("a salt is valid after reset")
++	}
++	runRCP(c, cpu, 0xEC40, 0x0780) // mcrr p7,#8,r0,r0,c0
++	if !valid(cpu) || valid(c.CPU1) {
++		t.Fatal("rcp_salt_core0 did not salt core 0 alone")
++	}
++	runRCP(c, cpu, 0xFC40, 0x0781) // mcrr2 p7,#8,r0,r0,c1
++	if !valid(c.CPU1) || cpu.Halted || c.CPU1.Halted {
++		t.Fatalf("rcp_salt_core1 from core 0: %q %q", cpu.HaltReason, c.CPU1.HaltReason)
++	}
++	runRCP(c, cpu, 0xFE30, 0x0710) // mrc2 p7,#1,r0,c0,c0,#0
++	if cpu.R[0] != 0xA500A500 {
++		t.Fatalf("canary status in a register = %#x", cpu.R[0])
++	}
++
++	// A reset of core 1 keeps its salt, a reset of the chip clears both.
++	c.resetCore(1)
++	if !valid(c.CPU1) {
++		t.Fatal("the reset of core 1 cleared its salt")
++	}
++	s := c.Snapshot()
++	c.Reset()
++	if valid(cpu) || valid(c.CPU1) {
++		t.Fatal("a salt outlived the chip reset")
++	}
++	c.Restore(s)
++	if !valid(cpu) || !valid(c.CPU1) {
++		t.Fatal("the snapshot lost the salts")
++	}
++}
++
++func TestRCPHalts(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		core     int
++		hw1, hw2 uint16
++		want     string
++	}{
++		{"second salt", 0, 0xEC40, 0x0780, "RCP fault"},
++		{"salt from core 1", 1, 0xEC40, 0x0781, "from core 1"},
++		{"canary get", 0, 0xEE14, 0x0730, "unimplemented RCP"},
++		{"other salt opcode", 0, 0xEC40, 0x0782, "unimplemented RCP"},
++		{"mrrc", 0, 0xEC50, 0x0780, "unimplemented RCP"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c := New()
++			runRCP(c, c.CPU0, 0xEC40, 0x0780)
++			cpu := c.CPU0
++			if tc.core == 1 {
++				cpu = c.CPU1
++			}
++			runRCP(c, cpu, tc.hw1, tc.hw2)
++			if !cpu.Halted || !strings.Contains(cpu.HaltReason, tc.want) {
++				t.Fatalf("halted=%v reason=%q, want %q", cpu.Halted, cpu.HaltReason, tc.want)
++			}
++		})
++	}
++}
+diff --git a/internal/rp2350/snapshot.go b/internal/rp2350/snapshot.go
+index 9434615..ff6bb80 100644
+--- a/internal/rp2350/snapshot.go
++++ b/internal/rp2350/snapshot.go
+@@ -73,6 +73,7 @@ type ChipSnapshot struct {
+ 	Trace TraceState
+ 	// PSM and boot-RAM state outside the register files.
+ 	PSMForced        bool
++	RCPSalted        [2]bool
+ 	BootRAMUnclaimed uint8
+ 	BootRAMWriteOnce [2]uint32
+ 
+@@ -197,6 +198,7 @@ func (c *Chip) Snapshot() ChipSnapshot {
+ 			DwtCYCRun:  c.dwtCYCRun,
+ 		},
+ 		PSMForced:        c.psmForced,
++		RCPSalted:        c.rcpSalted,
+ 		BootRAMUnclaimed: c.bootramUnclaimed,
+ 		BootRAMWriteOnce: c.bootramWriteOnce,
+ 
+@@ -329,6 +331,7 @@ func (c *Chip) Restore(s ChipSnapshot) {
+ 	c.dwtCYCVal = s.Trace.DwtCYCVal
+ 	c.dwtCYCRun = s.Trace.DwtCYCRun
+ 	c.psmForced = s.PSMForced
++	c.rcpSalted = s.RCPSalted
+ 	c.bootramUnclaimed = s.BootRAMUnclaimed
+ 	c.bootramWriteOnce = s.BootRAMWriteOnce
+ 
