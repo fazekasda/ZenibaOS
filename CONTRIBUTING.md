@@ -224,10 +224,11 @@ The repository is public, and so are its artifacts and caches. Images that conta
 
 ```sh
 rust/check quick zeniba-core   # format and clippy of one crate
-rust/check full                # everything, the image link and the audits
+rust/check test                # unit tests on this computer
+rust/check full                # everything: tests, the image link and the audits
 ```
 
-It compiles and audits and runs nothing. It uses 4 jobs at low priority and takes the lock `~/.cache/zeniba-heavy.lock`, or the file named by `ZENIBA_HEAVY_LOCK`. A full check writes flash use, static SRAM use and build times to `rust/target/report/report.txt`. CI runs it in [`rust.yml`](.github/workflows/rust.yml), and skips the long jobs of `check.yml` for a change to nothing but `rust/` and that workflow. It uses no Actions cache: one entry was about 400 MB and saved 45 seconds a run ([E26](docs/emulator-implementation-plan.md#after-the-station-rc)). See [rust/README.md](rust/README.md).
+It runs no image. `rust/suite` runs MicroPython's test suite. The check uses 4 jobs at low priority and takes the lock `~/.cache/zeniba-heavy.lock`, or the file named by `ZENIBA_HEAVY_LOCK`. A full check writes flash use, static SRAM use and build times to `rust/target/report/report.txt`. CI runs it and the suite in [`rust.yml`](.github/workflows/rust.yml), and skips the long jobs of `check.yml` for a change to nothing but `rust/` and that workflow. It uses no Actions cache: one entry was about 400 MB and saved 45 seconds a run ([E26](docs/emulator-implementation-plan.md#after-the-station-rc)). See [rust/README.md](rust/README.md).
 
 ## Sending a change
 

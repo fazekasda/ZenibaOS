@@ -30,7 +30,7 @@ Made by the maintainer on 24 December 2026.
 | How are HTTPS certificates checked? | By our own client, always. There is no switch to turn it off |
 | USB development on after installation? | Yes, with a switch in Settings |
 | What if the Rust interpreter is slow? | It stays in Rust. We measure from the start and optimise at the end. There is no version with C MicroPython inside |
-| What is tested now? | Only that everything compiles and links. No badge, no emulator, no test runs. See [testing](#testing) |
+| What is tested now? | Everything compiles and links, and tests run on the computer. The emulator for tasks that name it. No badge. See [testing](#testing) |
 | How much computer time? | Little. See [building](#building) |
 | Today's apps and the CTF? | They move later. The experiment uses new test apps only |
 
@@ -312,16 +312,16 @@ The flash layout does not change, and the rules of the [flash service](storage.m
 
 ## Testing
 
-For now a task is checked by the compiler and by nothing else. The emulator is still being developed, and hardware tests are not wanted yet. So each task has two states:
+A task is checked by the compiler and by tests on the computer. The maintainer opened those and the emulator on 29 December 2026. Hardware tests are not wanted yet. So each task has two states:
 
-- **Built.** It compiles, links and passes the audits, and a reviewer has read it. This is enough to merge it and to start the tasks that depend on it.
+- **Built.** It compiles, links, passes the audits and the tests that run, and a reviewer has read it. This is enough to merge it and to start the tasks that depend on it.
 - **Proven.** The condition in the column "Proven when" has been shown. This comes later, stage by stage, when the maintainer opens a stage.
 
 | Stage | What runs | State |
 | --- | --- | --- |
-| 1 Compile | The checks below | **Now** |
-| 2 Host tests | `cargo test` for one crate at a time. Later MicroPython's suite and fuzzing | Closed |
-| 3 Emulator | The image in the [emulator](../tools/sim/README.md) | Closed until the emulator is ready for it |
+| 1 Compile | The checks below | Open |
+| 2 Host tests | The unit tests and MicroPython's suite. Later fuzzing | Open. Fuzzing for hours and mutant suites are closed |
+| 3 Emulator | The image in the [emulator](../tools/sim/README.md) | Open for tasks that name it |
 | 4 Badge | Milestones M1 to M4 | Closed. Each flash needs a request of its own |
 
 What the compiler can show, if we let it:
@@ -331,13 +331,14 @@ What the compiler can show, if we let it:
 | `clippy` for the badge, warnings are errors | Type errors, use of `std`, and the forbidden `unwrap`, `panic!` and unchecked indexing |
 | `forbid(unsafe_code)` in the pure crates | `unsafe` outside the board crate |
 | `clippy` for the computer, tests included | Tests and host tools that no longer fit the code |
+| Unit tests and MicroPython's suite | Wrong behaviour of the pure crates and of the VM |
 | Link of the image | Missing parts, and too much flash or static SRAM. The linker script holds the limits of the memory table |
 | Checks at compile time (`const` assertions) | Sizes of queues, messages, buffers and tables |
 | The audits of RS02 | C objects, licences, copied files |
 
-Authors still write unit tests for the pure crates with the code, because they say what the code should do. They are compiled and not run.
+Authors write unit tests for the pure crates with the code, because they say what the code should do. `rust/check test` runs them.
 
-**What this does not show:** whether anything works. A compiler does not notice a wrong opcode, a wrong pin or a lost wake-up. Many faults will appear together when stage 2 opens. It costs little computer time, needs no emulator and no badge, and is most useful for the VM. So the recommended moment to open it is after RS13.
+**What this does not show:** whether the image works. Tests on the computer reach no driver, no pin and no timing of the chip, and nothing has run on a badge. The image has been compiled, not run.
 
 ## Building
 
@@ -366,7 +367,7 @@ Measured on the maintainer's computer with 4 threads and low priority, 230 crate
 
 Our own code will add to this. If `rust/check quick` takes more than 10 seconds or `rust/check full` more than 2 minutes after a normal change, splitting the slow crate is the next task.
 
-**CI.** A workflow of its own runs `rust/check full` in one job, only when files in `rust/` change. It keeps the downloaded crates and the compiled dependencies between runs, with `Cargo.lock` as key. A new push cancels the older run. It uploads reports and sizes, never an image. The long jobs of V1 are skipped for changes that touch only `rust/`.
+**CI.** A workflow of its own runs `rust/check full` and MicroPython's suite in one job, only when files in `rust/` change. It uses no Actions cache. A new push cancels the older run. It uploads reports and sizes, never an image. The long jobs of V1 are skipped for changes that touch only `rust/`.
 
 **Agents.** One author works on a task, at most two tasks at a time. Authors use the quick check and leave the full one to CI if they can. Reviewers read the change and the CI result and do not build.
 
@@ -519,7 +520,7 @@ RS71 can be done now. The others wait for stage 4.
 
 ## Test apps
 
-New and small. They lie in `rust/apps`. Until stage 2 opens they are written but not run.
+New and small. They lie in `rust/apps`. Until an image runs they are written but not run.
 
 | App | Shows |
 | --- | --- |
@@ -540,7 +541,7 @@ New and small. They lie in `rust/apps`. Until stage 2 opens they are written but
 4. Phase 3 up to C1 and C2. RS40 can start beside it.
 5. Phases 4, 5 and 6 up to C3.
 6. RS71, which is C4.
-7. The later stages of testing, when the maintainer opens them.
+7. The later stage of testing, on a badge, when the maintainer opens it.
 
 At most two tasks run at a time, so the list shows what may start, not what has to run together. Two chains decide how long C1 takes. One is the VM: RS10, RS11, RS18, RS13, then RS15 and RS31. The other is the board: RS03, RS20, RS24, RS25. They meet in RS32, RS33 and RS34. More people do not shorten them much, so neither should wait for anything else.
 
@@ -550,7 +551,7 @@ I expect 35,000 to 45,000 lines of new production Rust, about 15,000 to 20,000 o
 
 | Risk | Seen in | Answer |
 | --- | --- | --- |
-| Code is merged that nobody has ever run, and faults pile up | Stage 2 | Small tasks, a reviewer who compares with MicroPython's source, unit tests that are ready to run, and stage 2 early |
+| Code is merged that nobody has ever run on the chip, and faults pile up | Stage 3 | Small tasks, a reviewer who compares with MicroPython's source, tests on the computer, and the emulator early |
 | A choice made without measurements is wrong | RS05 to RS07 | Our own traits around TLS, radio and stack |
 | Python is slow | RS04, RS73 | Accepted for the experiment. The design keeps the ways open: hot code in SRAM, frames in SRAM, more work in Rust functions |
 | A bug in the VM looks like a bug in an app | RS18, RS19 | MicroPython's test suite and random programs, before the first real app |

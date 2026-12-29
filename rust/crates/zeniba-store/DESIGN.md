@@ -32,7 +32,7 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 
 | V1 | Here |
 | --- | --- |
-| Count of runs over chain graphs, and the fuzz of its register model | Chains are refused. The span of one run has table tests, compiled and not run |
+| Count of runs over chain graphs, and the fuzz of its register model | Chains are refused. The span of one run has table tests |
 | Statistics lock and its two-core tests | One owner changes the counters, on one core |
 | Service lock with a timeout | The board puts the service behind a lock that a task awaits |
 | Writes from core 1 and from the MicroPython heap | Tasks on core 0 write. Sources in PSRAM are staged as before |
