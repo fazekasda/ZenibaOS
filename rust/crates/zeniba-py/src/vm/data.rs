@@ -3,6 +3,7 @@
 
 use super::Vm;
 use super::call::After;
+use super::fill::{Fill, Filling};
 use super::native::Sent;
 use super::step::Flow;
 use crate::code::Code;
@@ -175,18 +176,18 @@ impl Vm<'_> {
                 let n = count(n)?;
                 let range = self.operands(n)?;
                 let keys = dict::new_dict(&mut self.heap)?;
-                let mut tuples = false;
+                let mut framed = false;
                 for at in range.clone() {
                     let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
-                    tuples |= ops::is_tuple(&self.heap, item)?;
+                    framed |= ops::needs_frame(&self.heap, item)?;
                 }
                 let mut walked = Value::NULL;
-                if tuples {
+                if framed {
                     // A frame adds them one by one.
                     let items = self.stack.get(range.clone()).ok_or(Fault::Corrupt)?;
                     walked = list::new_list(&mut self.heap, items)?;
                 }
-                for at in range.filter(|_| !tuples) {
+                for at in range.filter(|_| !framed) {
                     let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
                     ops::check_key(&mut self.context(), item)?;
                     dict::set(&mut self.heap, keys, item, Value::NONE)?;
@@ -195,10 +196,12 @@ impl Vm<'_> {
                 if !self.heap.values_mut(set)?.set(0, keys) {
                     return Err(Fault::Corrupt);
                 }
-                if tuples {
-                    let slots = [walked, set];
-                    let after = After::Next(instruction.len);
-                    return self.push_operation(object::SET_FILL, &slots, n, after);
+                if framed {
+                    let fill = Fill {
+                        filling: Filling::Add,
+                        ..Fill::pairs(walked, set, set)
+                    };
+                    return self.start_fill(fill, n, After::Next(instruction.len));
                 }
                 self.replace(n, set)
             }

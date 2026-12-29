@@ -105,4 +105,6 @@ kinds! {
     /// A view of a dictionary. Raw word: keys, values or items. Value: the
     /// dictionary. See `dict_methods::view`.
     View = 27 => Layout::Values { prefix: 1 },
+    /// As `Set`, for a set that does not change.
+    FrozenSet = 28 => Layout::Values { prefix: 0 },
 }

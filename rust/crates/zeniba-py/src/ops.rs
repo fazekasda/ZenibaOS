@@ -22,7 +22,7 @@ use crate::text;
 use crate::vm::fill::Fill;
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, dict, memoryview, module,
-    object, seq, string,
+    number_builtins, object, seq, set_methods, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -108,10 +108,12 @@ pub enum Access {
     Pop,
     /// The value, after storing the one given if there was none.
     SetDefault,
+    /// Removes the key if it is there, else stores it with the value given.
+    Toggle,
 }
 
 impl Access {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Load,
         Self::Contains,
         Self::Find,
@@ -119,6 +121,7 @@ impl Access {
         Self::Delete,
         Self::Pop,
         Self::SetDefault,
+        Self::Toggle,
     ];
 
     pub(crate) fn from_value(value: Value) -> Result<Self, Fault> {
@@ -278,6 +281,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Dict => &types::DICT,
             Kind::View => &types::DICT_VIEW,
             Kind::Set => &types::SET,
+            Kind::FrozenSet => &types::FROZENSET,
             Kind::Slice => &types::SLICE,
             Kind::Iterator => &types::ITERATOR,
             Kind::Range => &types::RANGE,
@@ -482,6 +486,10 @@ pub(crate) fn operate(
         Operation::Item => item(cx, left, right, Item::Load)?,
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
+        // The hash of a `frozenset` is made of the hashes that it stores.
+        Operation::Hash if set_methods::is_set(cx.heap, left)? => {
+            Reply::Value(number_builtins::hash(cx, left)?)
+        }
         Operation::Hash => Reply::Frame(object::TUPLE_HASH, left, Value::NULL),
         Operation::Table(access) => table(cx, Keyed::new(access, left, right, third))?,
         Operation::Collect => Reply::Frame(object::TUPLE_FROM, left, Value::NULL),
@@ -583,7 +591,10 @@ fn operand(cx: &Context<'_, '_>, value: Value) -> Result<Operand, Fault> {
             Kind::Tuple => Operand::Container(Kind::Tuple, cx.heap.values(value)?.len()),
             Kind::List => Operand::Container(Kind::List, crate::list::len(cx.heap, value)?),
             Kind::Dict => Operand::Container(Kind::Dict, dict::len(cx.heap, value)?),
-            Kind::Set => Operand::Container(Kind::Set, types::set_len(cx, value)?),
+            // A `set` and a `frozenset` compare as one type.
+            Kind::Set | Kind::FrozenSet => {
+                Operand::Container(Kind::Set, types::set_len(cx, value)?)
+            }
             Kind::BoundMethod => Operand::BoundMethod,
             _ => Operand::Identity,
         },
@@ -687,8 +698,8 @@ pub fn item(
     }))
 }
 
-/// The one way into a dictionary for a key that a program gives: a subscript,
-/// `in`, a method or a frame. A key that only a frame can hash and compare
+/// The one way into a dictionary or set for a key that a program gives: a
+/// subscript, `in`, a method or a frame. A key that only a frame can hash and compare
 /// gets [`Reply::Keyed`]; any other is dealt with at once.
 pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fault> {
     let Keyed {
@@ -709,7 +720,7 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
         (Access::Load | Access::Delete | Access::Pop, None) => {
             return Err(cx.raise(Error::Key(key)));
         }
-        (Access::Delete | Access::Pop, Some(found)) => {
+        (Access::Delete | Access::Pop | Access::Toggle, Some(found)) => {
             let cost = dict::delete_cost(cx.heap, dict, key)?;
             cx.charge(cost);
             dict::delete(cx.heap, dict, key)?;
@@ -718,7 +729,7 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
                 _ => Value::NONE,
             }
         }
-        (Access::Store, _) | (Access::SetDefault, None) => {
+        (Access::Store, _) | (Access::SetDefault | Access::Toggle, None) => {
             let cost = dict::set_cost(cx.heap, dict, key)?;
             cx.charge(cost);
             dict::set(cx.heap, dict, key, value)?;
@@ -730,14 +741,14 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
     }))
 }
 
-/// Fails for a value that no dictionary or set can hold. `true` for a tuple,
-/// which only a frame can look up.
+/// Fails for a value that no dictionary or set can hold. `true` for a key that
+/// [`needs_frame`].
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
     if key.is_reference() {
-        let kind = cx.heap.kind(key)?;
-        if kind == Kind::Tuple {
+        if needs_frame(cx.heap, key)? {
             return Ok(true);
         }
+        let kind = cx.heap.kind(key)?;
         // A search compares the digits of large integers.
         if kind == Kind::BigInt {
             let size = cx.heap.payload(key)?.len();
@@ -787,9 +798,10 @@ pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, 
     }
 }
 
-/// Whether a value is a tuple with items.
-pub(crate) fn is_tuple(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
-    Ok(value.is_reference() && heap.kind(value)? == Kind::Tuple)
+/// Whether only a frame can look this key up: a tuple with items or a
+/// `frozenset`, which compare what they hold.
+pub(crate) fn needs_frame(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference() && matches!(heap.kind(value)?, Kind::Tuple | Kind::FrozenSet))
 }
 
 /// Whether a value is an iterator already.

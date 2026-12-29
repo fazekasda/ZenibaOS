@@ -657,6 +657,8 @@ fn a_dictionary_that_grows_in_a_loop_keeps_its_entries() {
 }
 
 /// ```python
+/// n = float("nan")
+/// x = float("1.5")
 /// a = n == n
 /// b = n != n
 /// c = x == x
@@ -666,14 +668,20 @@ fn a_dictionary_that_grows_in_a_loop_keeps_its_entries() {
 /// f = n in d
 /// g = d[n]
 /// ```
-///
-/// `n` is a NaN and `x` is 1.5.
 #[test]
 fn a_nan_is_not_equal_to_itself_and_is_found_as_a_key() {
     let mut image = Image::new();
     let [n, x, a, b, c, d, e, f, g] =
         ["n", "x", "a", "b", "c", "d", "e", "f", "g"].map(|name| image.name(name));
+    let [float, nan, half] = ["float", "nan", "1.5"].map(|name| image.name(name));
     let mut code = Asm::default();
+    for (name, text) in [(n, nan), (x, half)] {
+        code = code
+            .with(LOAD_NAME, float)
+            .with(LOAD_CONST_STRING, text)
+            .with(CALL_FUNCTION, 1)
+            .with(STORE_NAME, name);
+    }
     for (operand, op, target) in [
         (n, BinaryOp::Equal, a),
         (n, BinaryOp::NotEqual, b),
@@ -703,15 +711,7 @@ fn a_nan_is_not_equal_to_itself_and_is_found_as_a_key() {
         .with(STORE_NAME, g)
         .end();
     let image = image.build(Image::module(3, code));
-    let floats = |vm: &mut Vm<'_>| {
-        for (name, number) in [("n", f32::NAN), ("x", 1.5)] {
-            let number = crate::float::new(&mut vm.heap, number).unwrap();
-            let name = vm.names.intern(&mut vm.heap, name.as_bytes());
-            let name = name.unwrap().unwrap();
-            crate::dict::set(&mut vm.heap, vm.globals, name, number).unwrap();
-        }
-    };
-    run_with(Room::default(), &image, floats, |vm, status| {
+    run(Room::default(), &image, |vm, status| {
         assert_eq!(status, Status::Finished);
         expect(vm, "a", Value::FALSE);
         expect(vm, "b", Value::TRUE);

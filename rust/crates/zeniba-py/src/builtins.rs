@@ -45,6 +45,7 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::REVERSED, object::REVERSED_TYPE),
     (names::ITER, object::ITER),
     (names::SET, object::SET_TYPE),
+    (names::FROZENSET, object::FROZENSET_TYPE),
     (names::SLICE, object::SLICE_TYPE),
     (names::STR, object::STR_TYPE),
     (names::TUPLE, object::TUPLE_TYPE),

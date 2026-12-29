@@ -13,6 +13,7 @@ use crate::int::{PRINT_TEXT, is_int, short_decimal, to_word};
 use crate::number_builtins;
 use crate::object::{self, Builtin, Object, Type, static_object};
 use crate::seq_builtins;
+use crate::set_methods;
 use crate::string::{self, Text};
 use crate::vm::fill::Fill;
 use crate::{
@@ -175,25 +176,46 @@ const DICT_MEMBERS: &[(Value, Value)] = &[
     (names::__GETITEM__, object::DICT_GETITEM),
     (names::__SETITEM__, object::DICT_SETITEM),
 ];
-const SET_LATER: &[Value] = &[
-    names::ADD,
-    names::CLEAR,
-    names::COPY,
-    names::DIFFERENCE,
-    names::DIFFERENCE_UPDATE,
-    names::DISCARD,
-    names::INTERSECTION,
-    names::INTERSECTION_UPDATE,
-    names::ISDISJOINT,
-    names::ISSUBSET,
-    names::ISSUPERSET,
-    names::POP,
-    names::REMOVE,
-    names::SYMMETRIC_DIFFERENCE,
-    names::SYMMETRIC_DIFFERENCE_UPDATE,
-    names::UNION,
-    names::UPDATE,
-    names::__CONTAINS__,
+const SET_MEMBERS: &[(Value, Value)] = &[
+    (names::ADD, object::SET_ADD),
+    (names::CLEAR, object::SET_CLEAR),
+    (names::COPY, object::SET_COPY),
+    (names::DIFFERENCE, object::SET_DIFFERENCE),
+    (names::DIFFERENCE_UPDATE, object::SET_DIFFERENCE_UPDATE),
+    (names::DISCARD, object::SET_DISCARD),
+    (names::INTERSECTION, object::SET_INTERSECTION),
+    (names::INTERSECTION_UPDATE, object::SET_INTERSECTION_UPDATE),
+    (names::ISDISJOINT, object::SET_ISDISJOINT),
+    (names::ISSUBSET, object::SET_ISSUBSET),
+    (names::ISSUPERSET, object::SET_ISSUPERSET),
+    (names::POP, object::SET_POP),
+    (names::REMOVE, object::SET_REMOVE),
+    (
+        names::SYMMETRIC_DIFFERENCE,
+        object::SET_SYMMETRIC_DIFFERENCE,
+    ),
+    (
+        names::SYMMETRIC_DIFFERENCE_UPDATE,
+        object::SET_SYMMETRIC_DIFFERENCE_UPDATE,
+    ),
+    (names::UNION, object::SET_UNION),
+    (names::UPDATE, object::SET_UPDATE),
+    (names::__CONTAINS__, object::SET_CONTAINS),
+];
+
+const FROZENSET_MEMBERS: &[(Value, Value)] = &[
+    (names::COPY, object::FROZENSET_COPY),
+    (names::DIFFERENCE, object::FROZENSET_DIFFERENCE),
+    (names::INTERSECTION, object::FROZENSET_INTERSECTION),
+    (names::ISDISJOINT, object::FROZENSET_ISDISJOINT),
+    (names::ISSUBSET, object::FROZENSET_ISSUBSET),
+    (names::ISSUPERSET, object::FROZENSET_ISSUPERSET),
+    (
+        names::SYMMETRIC_DIFFERENCE,
+        object::FROZENSET_SYMMETRIC_DIFFERENCE,
+    ),
+    (names::UNION, object::FROZENSET_UNION),
+    (names::__CONTAINS__, object::FROZENSET_CONTAINS),
 ];
 
 pub static NONE: Type = Type {
@@ -356,10 +378,22 @@ pub static DICT_VIEW: Type = Type {
 pub static SET: Type = Type {
     name: names::SET,
     object: object::SET_TYPE,
-    later: Some((Later::Rs13, SET_LATER)),
+    members: SET_MEMBERS,
     unary: Some(set_unary),
-    binary: Some(set_binary),
+    binary: Some(set_methods::binary),
     iterate: Some(set_next),
+    construct_stepped: object::SET_NEW,
+    ..EMPTY_SLOTS
+};
+
+pub static FROZENSET: Type = Type {
+    name: names::FROZENSET,
+    object: object::FROZENSET_TYPE,
+    members: FROZENSET_MEMBERS,
+    unary: Some(set_unary),
+    binary: Some(set_methods::binary),
+    iterate: Some(set_next),
+    construct_stepped: object::FROZENSET_NEW,
     ..EMPTY_SLOTS
 };
 
@@ -1151,8 +1185,8 @@ fn dict_binary(
         BinaryOp::In => table(cx, Keyed::new(Access::Contains, target, other, Value::NULL)),
         // As MicroPython, which takes on the right what `update` takes.
         BinaryOp::Or => {
+            cx.charge(dict::used(cx.heap, target)?.saturating_mul(8));
             let made = dict::copy(cx.heap, target)?;
-            cx.charge(dict::len(cx.heap, target)?.saturating_mul(8));
             Ok(Reply::Fill(Fill::pairs(other, made, made)))
         }
         BinaryOp::InplaceOr => Ok(Reply::Fill(Fill::pairs(other, target, target))),
@@ -1235,9 +1269,9 @@ fn dict_item(
     }
 }
 
-/// The dictionary that holds the keys of a set.
+/// The dictionary that holds the keys of a set or frozenset.
 pub(crate) fn set_keys(cx: &Context<'_, '_>, set: Value) -> Result<Value, Fault> {
-    if cx.heap.kind(set)? != Kind::Set {
+    if !set_methods::is_set(cx.heap, set)? {
         return Err(Fault::Corrupt);
     }
     cx.heap.values(set)?.get(0).ok_or(Fault::Corrupt)
@@ -1250,26 +1284,6 @@ pub(super) fn set_len(cx: &Context<'_, '_>, set: Value) -> Result<usize, Fault> 
 fn set_unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
     match op {
         UnaryOp::Len => int_value(set_len(cx, value)?),
-        _ => Ok(Reply::Unsupported),
-    }
-}
-
-fn set_binary(
-    cx: &mut Context<'_, '_>,
-    op: BinaryOp,
-    set: Value,
-    other: Value,
-) -> Result<Reply, Fault> {
-    let same = type_of(cx, other)?.object == object::SET_TYPE;
-    match op.plain() {
-        BinaryOp::In => {
-            let keys = set_keys(cx, set)?;
-            table(cx, Keyed::new(Access::Contains, keys, other, Value::NULL))
-        }
-        BinaryOp::Or | BinaryOp::And | BinaryOp::Xor | BinaryOp::Subtract if same => {
-            not_yet(cx, Later::Rs13)
-        }
-        _ if op.is_ordering() && same => not_yet(cx, Later::Rs13),
         _ => Ok(Reply::Unsupported),
     }
 }

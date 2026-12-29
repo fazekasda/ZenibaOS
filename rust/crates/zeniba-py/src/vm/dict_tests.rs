@@ -397,3 +397,155 @@ fn a_dictionary_is_made_in_a_heap_that_is_often_full() {
     let image = image.build(Image::module(16, code.end()));
     prints(8 * 1024, &image, "dict_items([(1, 2), ('a', 3)])\n");
 }
+
+/// ```python
+/// d = {1: 2, 3: 4}
+/// for x in d.keys():
+///     print(x); d.pop(x)
+/// print(d)
+/// d = {1: 2, 3: 4}
+/// for x in d.keys():
+///     print(x); d[5] = 6
+/// ```
+/// A walk of a view goes by position, so it sees a key that was added and
+/// goes on past one that was removed.
+#[test]
+fn a_dictionary_may_change_while_a_view_of_it_is_walked() {
+    let mut image = Image::new();
+    let [print, d, x, keys, pop] = ["print", "d", "x", "keys", "pop"].map(|n| image.name(n));
+    let view = |c: Asm| method(c, d, keys, 0, |c| c);
+    let code = dict(a(), &[(1, 2), (3, 4)]).with(STORE_NAME, d);
+    let code = for_loop(0, code, view, x, |c| {
+        method(said(c, print, x), d, pop, 1, |c| c.with(LOAD_NAME, x)).op(POP_TOP)
+    });
+    let code = said(code, print, d);
+    let code = dict(code, &[(1, 2), (3, 4)]).with(STORE_NAME, d);
+    let code = for_loop(2, code, view, x, |c| {
+        said(c, print, x)
+            .small(6)
+            .with(LOAD_NAME, d)
+            .small(5)
+            .op(STORE_SUBSCR)
+    });
+    let image = image.build(Image::module(16, code.end()));
+    let expected = "1\n3\n{}\n1\n3\n5\n";
+    prints(16 * 1024, &image, expected);
+    collecting(&image, expected);
+}
+
+/// ```python
+/// d = {1: 2, 3: 4, 5: 6}
+/// print(d.__getitem__(1)); print(d.__setitem__(7, 8)); print(d.__delitem__(1))
+/// print(d)
+/// del d[7]
+/// print(d.popitem()); print(d)
+/// ```
+#[test]
+fn the_item_methods_and_popitem_after_deletions() {
+    let mut image = Image::new();
+    let [print, d, popitem] = ["print", "d", "popitem"].map(|n| image.name(n));
+    let [getitem, setitem, delitem] =
+        ["__getitem__", "__setitem__", "__delitem__"].map(|n| image.name(n));
+    let code = dict(a(), &[(1, 2), (3, 4), (5, 6)]).with(STORE_NAME, d);
+    let code = show(code, print, |c| method(c, d, getitem, 1, |c| c.small(1)));
+    let code = show(code, print, |c| {
+        method(c, d, setitem, 2, |c| c.small(7).small(8))
+    });
+    let code = show(code, print, |c| method(c, d, delitem, 1, |c| c.small(1)));
+    let code = said(code, print, d)
+        .op(LOAD_NULL)
+        .with(LOAD_NAME, d)
+        .small(7)
+        .op(STORE_SUBSCR);
+    let code = show(code, print, |c| method(c, d, popitem, 0, |c| c));
+    let code = said(code, print, d);
+    let image = image.build(Image::module(16, code.end()));
+    let expected = "2\nNone\nNone\n{3: 4, 5: 6, 7: 8}\n(5, 6)\n{3: 4}\n";
+    prints(16 * 1024, &image, expected);
+    collecting(&image, expected);
+}
+
+/// `{}.pop((1,))` and `del {}[(1,)]` go through the frame for such a key,
+/// which raises `KeyError` with it.
+#[test]
+fn a_missing_key_that_is_a_tuple_is_a_key_error() {
+    let mut image = Image::new();
+    let pop = image.name("pop");
+    let cases = [
+        tuple(a().with(BUILD_MAP, 0).with(LOAD_METHOD, pop), &[1]).with(CALL_METHOD, 1),
+        tuple(a().op(LOAD_NULL).with(BUILD_MAP, 0), &[1])
+            .op(STORE_SUBSCR)
+            .op(LOAD_CONST_NONE),
+    ];
+    for code in cases {
+        let image = image.build(Image::module(16, code.op(POP_TOP).end()));
+        for fuel in [u32::MAX, 1] {
+            let room = Room {
+                fuel,
+                ..Room::default()
+            };
+            run(room, &image, |vm, status| {
+                assert_eq!(status, Status::Failed);
+                assert!(
+                    matches!(vm.error(), Some(Error::Key(_))),
+                    "{:?}",
+                    vm.error()
+                );
+            });
+        }
+    }
+}
+
+/// ```python
+/// def g():
+///     yield 1
+///     yield 2
+///
+/// print(dict.fromkeys(g(), 0))
+/// d = dict.fromkeys(range(12))
+/// c = d.copy()
+/// d.clear()
+/// print(len(c)); print(11 in c); print(c[7])
+/// ```
+/// Twelve keys are more than a dictionary searches without an index.
+#[test]
+fn keys_from_a_generator_and_a_copy_with_an_index() {
+    let mut image = Image::new();
+    let [print, dict_, len, range] = ["print", "dict", "len", "range"].map(|n| image.name(n));
+    let [g, d, c] = ["g", "d", "c"].map(|n| image.name(n));
+    let [fromkeys, copy, clear] = ["fromkeys", "copy", "clear"].map(|n| image.name(n));
+    let yielding = |code: Asm, n: i32| code.small(n).op(YIELD_VALUE).op(POP_TOP);
+    let items = yielding(yielding(a(), 1), 2).end();
+    let made = |c: Asm| c.with(LOAD_NAME, dict_).with(LOAD_METHOD, fromkeys);
+    let code = show(define(&[g]), print, |c| {
+        made(c)
+            .with(LOAD_NAME, g)
+            .with(CALL_FUNCTION, 0)
+            .small(0)
+            .with(CALL_METHOD, 2)
+    });
+    let code = made(code)
+        .with(LOAD_NAME, range)
+        .small(12)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_METHOD, 1)
+        .with(STORE_NAME, d);
+    let code = method(code, d, copy, 0, |c| c).with(STORE_NAME, c);
+    let code = method(code, d, clear, 0, |c| c).op(POP_TOP);
+    let code = show(code, print, |x| {
+        x.with(LOAD_NAME, len)
+            .with(LOAD_NAME, c)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |x| {
+        x.small(11).with(LOAD_NAME, c).binary(BinaryOp::In)
+    });
+    let code = show(code, print, |x| {
+        x.with(LOAD_NAME, c).small(7).op(LOAD_SUBSCR)
+    });
+    let children = std::vec![generator(g, Vec::new(), 8, items)];
+    let image = image.build(module(0, children, code.end()));
+    let expected = "{1: 0, 2: 0}\n12\nTrue\nNone\n";
+    prints(16 * 1024, &image, expected);
+    collecting(&image, expected);
+}
