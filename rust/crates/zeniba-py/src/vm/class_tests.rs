@@ -778,12 +778,17 @@ fn names_that_collide_are_charged() {
         }
         let class = class::new(cx, names::TYPE, Value::EMPTY_TUPLE, dict).unwrap();
         let cost = |cx: &mut Context<'_, '_>, name| {
+            cx.heap.take_read(1);
             *cx.fuel = 1_000;
             assert_eq!(class::lookup(cx, class, name), Ok(Some(Value::TRUE)));
+            // What the VM takes after each step.
+            let read = cx.heap.take_read(16);
+            cx.charge(read);
             1_000 - *cx.fuel
         };
         let (first, last) = (cost(cx, names[0]), cost(cx, names[63]));
-        // One unit for the class, and one for each four places.
-        assert_eq!((first, last), (1, 1 + 16));
+        // One unit for the class, and one for each four places past the
+        // first four.
+        assert_eq!((first, last), (1, 1 + 15));
     });
 }

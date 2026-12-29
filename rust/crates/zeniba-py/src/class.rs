@@ -36,8 +36,6 @@ pub(crate) const MAX_ORDER: usize = 64;
 /// The price of one look into a dictionary or one name, in words: one unit of
 /// fuel, so that also a single one costs.
 const LOOK_WORDS: usize = 16;
-/// The price of one place of a dictionary that a look-up reads.
-pub(crate) const PLACE_WORDS: usize = 4;
 /// The longest name of an attribute, in bytes.
 const MAX_NAME: usize = 255;
 /// The classes of a tuple that `isinstance` looks at in one step.
@@ -351,16 +349,16 @@ fn make_new_static(cx: &mut Context<'_, '_>, dict: Value) -> Result<(), Fault> {
     dict::set(cx.heap, dict, names::__NEW__, wrapper)
 }
 
-/// [`dict::get`] of a name in one dictionary, charged by the places it reads.
+/// [`dict::get`] of a name in one dictionary, charged. What it reads in a run
+/// of names with one hash, the dictionary counts.
 pub(crate) fn get_charged(
     cx: &mut Context<'_, '_>,
     dict: Value,
     name: Value,
 ) -> Result<Option<Value>, Fault> {
     let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
-    let (found, places) = dict::get_hashed(cx.heap, dict, name, hash)?;
-    cx.charge(places.saturating_mul(PLACE_WORDS).max(LOOK_WORDS));
-    Ok(found)
+    cx.charge(LOOK_WORDS);
+    dict::get_hashed(cx.heap, dict, name, hash)
 }
 
 /// What the classes of the order of `class` have under `name`, the first one
@@ -389,18 +387,15 @@ fn search(
     cx.charge(entries.saturating_mul(LOOK_WORDS));
     // Once, for a name from `getattr` can be long.
     let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
-    let mut places = 0;
     let mut result = None;
     for at in from..entries {
         let entry = item(cx.heap, order, at)?;
-        let (found, read) = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)?;
-        places += read;
+        let found = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)?;
         if found.is_some() {
             result = found;
             break;
         }
     }
-    cx.charge(places.saturating_mul(PLACE_WORDS));
     Ok(result)
 }
 
