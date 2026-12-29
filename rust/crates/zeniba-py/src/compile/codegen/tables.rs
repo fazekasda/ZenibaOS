@@ -27,9 +27,9 @@ const ITEM_WORK: usize = 64;
 pub(super) const COMPARED_PIECE: usize = SEARCH_PIECE / ITEM_WORK;
 
 /// What the hash of a constant takes: this many bytes at each end of a text,
-/// and items at each end of a tuple.
+/// and this many values in all, the constant and items of tuples.
 const HASHED_BYTES: usize = 32;
-const HASHED_ITEMS: usize = 4;
+const HASHED_VALUES: usize = 32;
 
 /// The tables. A name and a constant are found or added by a piece of work that
 /// may run again, so an index never depends on anything but the blocks here.
@@ -105,7 +105,8 @@ impl Tables {
         if !dict::reserve_step(heap, hashes)? {
             return Err(Stop::Again);
         }
-        let key = block::int(hash_of(heap, value)? as usize)?;
+        let (hash, mut work) = hash_of(heap, value)?;
+        let key = block::int(hash as usize)?;
         let search = get(heap, self.consts, SEARCH)?;
         // A new search, unless this one is for the same constant.
         if get(heap, search, VALUE)? != value {
@@ -119,7 +120,6 @@ impl Tables {
             set(heap, search, DEPTH, signed(0)?)?;
             set(heap, search, OFFSET, signed(0)?)?;
         }
-        let mut work = 0;
         while let Ok(index) = usize::try_from(number(heap, search, NEXT)?) {
             if work >= SEARCH_PIECE {
                 charge(cost, work);
@@ -136,7 +136,8 @@ impl Tables {
                     COMPARED.with(|compared| compared.set(compared.get() + 1));
                 }
                 let other = self.constant_at(heap, index)?;
-                match compare(heap, other, value, search, &mut work)? {
+                let same = compare(heap, other, value, search, &mut work);
+                match same.inspect_err(|_| charge(cost, work))? {
                     Some(true) => {
                         set(heap, search, VALUE, Value::NULL)?;
                         charge(cost, work);
@@ -218,23 +219,44 @@ fn index_at(heap: &Heap<'_>, block: Value, at: usize) -> Result<usize, Fault> {
 }
 
 /// A hash that constants which are strictly equal share, in the range of a
-/// small integer. It looks at a bounded part of the constant.
-fn hash_of(heap: &Heap<'_>, value: Value) -> Result<u32, Fault> {
+/// small integer, and the work for it. It looks at a bounded part of the
+/// constant: tuples are taken level by level, from both ends, until there are
+/// [`HASHED_VALUES`] values.
+fn hash_of(heap: &Heap<'_>, value: Value) -> Result<(u32, usize), Fault> {
     let mut hash = 0x811c_9dc5_u32;
-    mix(heap, value, &mut hash)?;
-    if matches!(value.class(), Class::Ref(_)) && heap.kind(value)? == Kind::Tuple {
-        let len = heap.values(value)?.len();
-        let first = 0..len.min(HASHED_ITEMS);
-        for at in first.chain(len.saturating_sub(HASHED_ITEMS)..len) {
-            mix(heap, get(heap, value, at)?, &mut hash)?;
+    let mut work = 0;
+    let mut values = [value; HASHED_VALUES];
+    let (mut at, mut len) = (0, 1);
+    while at < len {
+        let value = *values.get(at).ok_or(Fault::Corrupt)?;
+        work += mix(heap, value, &mut hash)?;
+        at += 1;
+        if !matches!(value.class(), Class::Ref(_)) || heap.kind(value)? != Kind::Tuple {
+            continue;
+        }
+        let items = heap.values(value)?.len();
+        for taken in 0..items {
+            let Some(free) = values.get_mut(len) else {
+                break;
+            };
+            let from_end = taken / 2;
+            let item = if taken % 2 == 0 {
+                from_end
+            } else {
+                items - 1 - from_end
+            };
+            *free = get(heap, value, item)?;
+            len += 1;
         }
     }
-    Ok(hash >> 2)
+    Ok((hash >> 2, work))
 }
 
-/// Adds a value to a hash, of a tuple only its length.
-fn mix(heap: &Heap<'_>, value: Value, hash: &mut u32) -> Result<(), Fault> {
+/// Adds a value to a hash, of a tuple only its length. Gives the bytes taken.
+fn mix(heap: &Heap<'_>, value: Value, hash: &mut u32) -> Result<usize, Fault> {
+    let mut taken = 0;
     let mut add = |bytes: &[u8]| {
+        taken += bytes.len();
         for &byte in bytes {
             *hash = (*hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
         }
@@ -269,7 +291,7 @@ fn mix(heap: &Heap<'_>, value: Value, hash: &mut u32) -> Result<(), Fault> {
             _ => return Err(Fault::Corrupt),
         }
     }
-    Ok(())
+    Ok(taken)
 }
 
 /// The text of a `str`, which in a tree is also a name.

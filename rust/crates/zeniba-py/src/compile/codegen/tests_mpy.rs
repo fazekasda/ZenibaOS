@@ -221,6 +221,7 @@ const SOURCES: &[&str] = &[
     "assert 0\n",
     "assert 1, a\n",
     "def f():\n    assert x\n    return AssertionError\n",
+    "def j(*a):\n    class C:\n        a\n        import b as __class__\n",
     "",
     "# a comment\n",
     "\n\n",

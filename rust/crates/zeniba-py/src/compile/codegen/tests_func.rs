@@ -344,3 +344,14 @@ fn a_function_too_deep_has_its_name() {
     assert_eq!(error, CompileError::TooDeep);
     assert_eq!(block, "f31");
 }
+
+/// Tuples that differ only in tuples inside them have their own hashes.
+#[test]
+fn nested_tuples_are_not_compared_with_each_other() {
+    let source: String = (0..250)
+        .map(|i| format!("a = ((1, {i}), (2, {i}))\n"))
+        .collect();
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert_eq!(steps.compared, 1);
+}

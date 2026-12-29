@@ -900,3 +900,46 @@ fn an_empty_file() {
     // The module returns `None`.
     assert_eq!(body(""), [0x51, 0x63]);
 }
+
+/// `__class__` takes no local of a class, but its number follows the free
+/// variables, for what stores to it all the same.
+#[test]
+fn class_in_a_class_is_numbered_after_the_free_variables() {
+    let mut memory = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let [f, a] = ["f", "a"].map(|n| name(&mut heap, &mut names, n));
+    let outer = scope::new_scope(&mut heap, ScopeKind::Function, None, Value::NULL, f).unwrap();
+    put(&mut heap, outer, a, IdKind::Cell, 0);
+    let class = scope::new_scope(&mut heap, ScopeKind::Class, None, Value::NULL, f).unwrap();
+    put(&mut heap, class, crate::names::__CLASS__, IdKind::Local, 0);
+    put(&mut heap, class, a, IdKind::Free, 0);
+    assert!(numbered(&mut heap, class, Some(outer)));
+    let found = scope::find(&heap, class, crate::names::__CLASS__);
+    assert_eq!(found.unwrap().unwrap().local, 1);
+}
+
+/// What a comparison did before it was too deep is charged.
+#[test]
+fn a_comparison_that_is_too_deep_is_charged() {
+    let mut memory = std::vec![0; 1 << 16];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let file = name(&mut heap, &mut names, "t.py");
+    let mut tables = Tables::new(&mut heap, file).unwrap();
+    let [first, second] = [(); 2].map(|()| {
+        let mut tuple = Value::TRUE;
+        for _ in 0..40 {
+            let outer = heap.alloc(Kind::Tuple, 1).unwrap();
+            set(&mut heap, outer, 0, tuple).unwrap();
+            tuple = outer;
+        }
+        tuple
+    });
+    let mut cost = 0;
+    assert!(tables.constant(&mut heap, first, &mut cost).is_ok());
+    cost = 0;
+    let found = tables.constant(&mut heap, second, &mut cost);
+    assert!(matches!(found, Err(Stop::Error(CompileError::TooDeep))));
+    assert!(cost >= 32, "{cost}");
+}

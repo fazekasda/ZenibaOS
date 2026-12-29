@@ -335,16 +335,19 @@ pub(super) fn compute_things(
             }
             FAST => {
                 if kind == ScopeKind::Class && name == crate::names::__CLASS__ {
-                    // It is no local; if it is used it becomes a cell.
-                    continue;
-                }
-                if kind.is_function_like() && id.kind == IdKind::GlobalImplicit {
-                    id.kind = IdKind::GlobalExplicit;
-                }
-                // Parameters always count for a local, also as cells.
-                if id.kind == IdKind::Local || id.flags & IS_PARAM != 0 {
-                    id.local = done.locals;
-                    done.locals += 1;
+                    // It takes no local of its own; if it is used it becomes a
+                    // cell. What stores to it all the same uses the first one
+                    // after the free variables.
+                    id.local = done.free;
+                } else {
+                    if kind.is_function_like() && id.kind == IdKind::GlobalImplicit {
+                        id.kind = IdKind::GlobalExplicit;
+                    }
+                    // Parameters always count for a local, also as cells.
+                    if id.kind == IdKind::Local || id.flags & IS_PARAM != 0 {
+                        id.local = done.locals;
+                        done.locals += 1;
+                    }
                 }
             }
             // The cells come after the fast locals. Parameters stay at the
