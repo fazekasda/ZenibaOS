@@ -314,7 +314,7 @@ The flash layout does not change, and the rules of the [flash service](storage.m
 
 A task is checked by the compiler and by tests on the computer. The maintainer opened those and the emulator on 29 December 2026. Hardware tests are not wanted yet. So each task has two states:
 
-- **Built.** It compiles, links, passes the audits and the tests that run, and a reviewer has read it. This is enough to merge it and to start the tasks that depend on it.
+- **Built.** It compiles, links, passes the audits and the tests that run, and both reviewers have approved it as [Pull request reviews](../AGENTS.md#pull-request-reviews) says. This is enough to merge it and to start the tasks that depend on it.
 - **Proven.** The condition in the column "Proven when" has been shown. This comes later, stage by stage, when the maintainer opens a stage.
 
 | Stage | What runs | State |
