@@ -10,6 +10,10 @@ logs and shows. `rust/boot-check` builds what this needs and calls it.
 
 The expected screens come from `boot_screens`, which runs our compositor on the
 computer. The runner and the picture comparison are those of tools/sim.
+
+The emulator can write to the folder of --keep and may leave symlinks there.
+The expected screens are drawn in a folder of the host that it never sees, and a
+file that is written into --keep is created anew.
 """
 
 import argparse
@@ -17,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -48,16 +53,34 @@ def panic_line():
     return lines[0]
 
 
+def record_faults(crash, at):
+    """What the logged record of the planted panic gets wrong."""
+    uptime, pc, lr = crash
+    wrong = []
+    line = str(panic_line())
+    if at != (line, PANIC_TEXT):
+        wrong.append("the record says line %s %s, expected line %s %s" % (*at, line, PANIC_TEXT))
+    latest = LIMITS["planted"] * 1000
+    if not PLANT_AFTER_MS <= int(uptime) <= latest:
+        wrong.append("the record has an uptime of %s ms, expected %d to %d ms" % (uptime, PLANT_AFTER_MS, latest))
+    # A panic has no exception frame to take these from.
+    if int(pc, 16) or int(lr, 16):
+        wrong.append("the record of a panic has pc %s and lr %s, expected zero" % (pc, lr))
+    return wrong
+
+
 class Check:
-    def __init__(self, a):
+    def __init__(self, a, host):
         self.a = a
+        # A folder that is not in the sandbox.
+        self.host = host
         self.failures = []
 
     def draw(self, *fault):
         """Draws the expected screens with our own code."""
-        subprocess.run([self.a.screens, self.a.keep, *fault], check=True)
+        subprocess.run([self.a.screens, self.host, *fault], check=True)
         names = ("fault",) if fault else ("test", "notice", "blank")
-        return {n: smoke.read_ppm(os.path.join(self.a.keep, n + ".ppm")) for n in names}
+        return {n: smoke.read_ppm(os.path.join(self.host, n + ".ppm")) for n in names}
 
     def script(self, run, screens):
         return smoke.Script(run, screens, self.a.keep, console_limit="4s", pixel_limit="4s")
@@ -75,7 +98,10 @@ class Check:
         start = time.monotonic()
         failures, log, _, virtual = smoke.play(self.a, s, flash, 0, LIMITS[s.run], boots)
         print("boot-check: %s: %.1f virtual s, %.1f s" % (s.run, virtual or 0, time.monotonic() - start))
-        with open(os.path.join(self.a.keep, s.run + ".log"), "w") as f:
+        path = os.path.join(self.a.keep, s.run + ".log")
+        if os.path.lexists(path):
+            os.remove(path)
+        with open(path, "x") as f:
             f.write(log)
         failures += ["the console lacks %r" % line for line in lines if line not in log]
         if failures:
@@ -97,8 +123,9 @@ class Check:
         self.press(s, "a")
         lines = ["private volume: was blank, formatted and mounted", "public volume: mounted",
                  "core 1: started", "panel: ", "power: USB", "clock: not set",
-                 "psram: 8388608 bytes", "input: App(A, Press)", "input: Home(Press)"]
+                 "psram: 8388608 bytes", "input: Home(Press)"]
         lines += ["button %s Press at" % n for n in BUTTONS.values()]
+        lines += ["input: App(%s, Press)" % n for n in BUTTONS.values() if n != "Home"]
         log = self.play(s, flash, "input: App(A, Release)", 1, lines)
         for bad in ("crash ", "starts that failed", "no change is possible"):
             if bad in log:
@@ -137,13 +164,11 @@ class Check:
         if not crash or not at:
             self.failures.append("planted: the console has no full record of the panic")
             return
-        line = str(panic_line())
-        if at.groups() != (line, PANIC_TEXT):
-            self.failures.append("planted: the record says line %s %s, expected line %s %s"
-                                 % (*at.groups(), line, PANIC_TEXT))
-        if int(crash.group(1)) < PLANT_AFTER_MS:
-            self.failures.append("planted: the record has an uptime of %s ms, the panic comes after %d ms"
-                                 % (crash.group(1), PLANT_AFTER_MS))
+        # A record that is wrong is not drawn: its page would match it.
+        wrong = record_faults(crash.groups(), at.groups())
+        if wrong:
+            self.failures += ["planted: " + w for w in wrong]
+            return
         screens.update(self.draw(*crash.groups(), *at.groups()))
         for name, path in (("fault", fault), ("blank", blank)):
             failure = smoke.compare(name, screens, path)
@@ -164,7 +189,14 @@ def main():
     a.board = os.path.join(ROOT, "tools", "sim", "tufty.yaml")
     a.keep = smoke.keep_folder(a.keep, who="boot-check")
 
-    check = Check(a)
+    with tempfile.TemporaryDirectory(prefix="boot-check-host-") as host:
+        if os.path.commonpath([os.path.realpath(host), a.keep]) == a.keep:
+            sys.exit("boot-check: the folder of --keep holds the temporary folder, where the screens are drawn")
+        return run(a, host)
+
+
+def run(a, host):
+    check = Check(a, host)
     screens = check.draw()
     if a.fault == "wrong-reference":
         # 16 pixels in a corner, away from the points that the script waits for.
