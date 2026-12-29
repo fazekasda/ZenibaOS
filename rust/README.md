@@ -21,7 +21,7 @@ It boots the image from a flash file in the emulator of [`tools/sim`](../tools/s
 
 The check says nothing about timing, and the emulator is not the badge.
 
-For now everything is compiled and nothing is run. Write unit tests in the pure crates; `clippy` compiles them.
+The unit tests run on the computer. Write them in the pure crates. The image runs in the emulator, not on a badge.
 
 | Path | Holds |
 | --- | --- |

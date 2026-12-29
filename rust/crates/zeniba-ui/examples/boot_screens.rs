@@ -49,11 +49,7 @@ fn write(ui: &mut SystemUi<'_>, sends: u8, path: &Path) -> Result<(), Box<dyn Er
         for pixel in row {
             // RGB565 scaled to 8 bits, as `smoke.py` reads it back.
             let scale = |value: u16, max: u32| (u32::from(value) * 255 + max / 2) / max;
-            for (value, max) in [
-                (pixel >> 11, 31),
-                (pixel >> 5 & 63, 63),
-                (pixel & 31, 31),
-            ] {
+            for (value, max) in [(pixel >> 11, 31), (pixel >> 5 & 63, 63), (pixel & 31, 31)] {
                 out.push(u8::try_from(scale(value, max))?);
             }
         }

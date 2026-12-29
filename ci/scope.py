@@ -147,8 +147,9 @@ def needs_usbip(path):
 
 
 def only_rust(path):
-    """The all-Rust experiment has a workflow of its own, rust.yml."""
-    return path.startswith("rust/") or path == ".github/workflows/rust.yml"
+    """The all-Rust experiment has workflows of its own, rust.yml and
+    rust-boot.yml."""
+    return path.startswith("rust/") or path in (".github/workflows/rust.yml", ".github/workflows/rust-boot.yml")
 
 
 def may_leave_out(event, ctf_at_night):

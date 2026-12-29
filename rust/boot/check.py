@@ -33,6 +33,19 @@ LIMITS = {"first": 20, "second": 8, "planted": 12}
 NOTICE_LIMIT = "8s"
 CRASH = re.compile(r"^crash 1: Panic core 0 after (\d+) ms, pc ([0-9a-f]{8}) lr ([0-9a-f]{8})$", re.M)
 PANIC_AT = re.compile(r"^  line (\d+) (.+)$", re.M)
+# What the record of the planted panic must say. The page is drawn from the
+# logged values, so they are checked here first.
+IMAGE_MAIN = "crates/zeniba-image/src/main.rs"
+PANIC_TEXT = IMAGE_MAIN + ": planted"
+PLANT_AFTER_MS = 5_000
+
+
+def panic_line():
+    with open(os.path.join(ROOT, "rust", IMAGE_MAIN)) as f:
+        lines = [n for n, text in enumerate(f, 1) if 'panic!("planted")' in text]
+    if len(lines) != 1:
+        sys.exit("boot-check: %s has no one line that plants the panic" % IMAGE_MAIN)
+    return lines[0]
 
 
 class Check:
@@ -77,14 +90,16 @@ class Check:
         s.pixel_limit = NOTICE_LIMIT
         s.screen("notice")
         s.screen("test")
-        for button in ("a", "b", "c", "up", "down"):
+        for button in ("home", "b", "c", "up", "down"):
             self.press(s, button)
         s.screen("test")
-        self.press(s, "home")
+        # Last, because the run ends at the line of its release.
+        self.press(s, "a")
         lines = ["private volume: was blank, formatted and mounted", "public volume: mounted",
                  "core 1: started", "panel: ", "power: USB", "clock: not set",
-                 "psram: 8388608 bytes"] + ["button %s Press at" % n for n in BUTTONS.values()]
-        log = self.play(s, flash, "button Home Release at", 1, lines)
+                 "psram: 8388608 bytes", "input: App(A, Press)", "input: Home(Press)"]
+        lines += ["button %s Press at" % n for n in BUTTONS.values()]
+        log = self.play(s, flash, "input: App(A, Release)", 1, lines)
         for bad in ("crash ", "starts that failed", "no change is possible"):
             if bad in log:
                 self.failures.append("first: the console shows %r" % bad)
@@ -122,6 +137,13 @@ class Check:
         if not crash or not at:
             self.failures.append("planted: the console has no full record of the panic")
             return
+        line = str(panic_line())
+        if at.groups() != (line, PANIC_TEXT):
+            self.failures.append("planted: the record says line %s %s, expected line %s %s"
+                                 % (*at.groups(), line, PANIC_TEXT))
+        if int(crash.group(1)) < PLANT_AFTER_MS:
+            self.failures.append("planted: the record has an uptime of %s ms, the panic comes after %d ms"
+                                 % (crash.group(1), PLANT_AFTER_MS))
         screens.update(self.draw(*crash.groups(), *at.groups()))
         for name, path in (("fault", fault), ("blank", blank)):
             failure = smoke.compare(name, screens, path)
