@@ -155,6 +155,7 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
         Some(Kind::Closure | Kind::BoundMethod | Kind::Iterator | Kind::Adapter) => {
             named(ops::type_name(cx, value)?)
         }
+        Some(Kind::CodeObject) => named(names::CODE),
         _ => match static_object(value) {
             Some(Object::Type(class)) => [
                 Some(Part::Lit(b"<class '")),

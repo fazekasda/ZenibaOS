@@ -19,12 +19,25 @@ pub enum Source {
     Command(OsString),
 }
 
+/// What compiles a source file or the text of `-c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compiler {
+    /// Ours, in the VM.
+    Zeniba,
+    /// The stock `mpy-cross`, `-X compiler=mpy-cross`.
+    MpyCross,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
     pub source: Source,
     pub heap_bytes: usize,
     /// The level of `-O`, which only the compiler uses.
     pub optimise: u8,
+    pub compiler: Compiler,
+    /// `-X write-mpy=FILE`: where the image of our compiler goes before it is
+    /// run.
+    pub write_mpy: Option<PathBuf>,
     pub fuel: u32,
 }
 
@@ -55,6 +68,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
     let mut heap_bytes = DEFAULT_HEAP_BYTES;
     let mut optimise = 0;
     let mut fuel = DEFAULT_FUEL;
+    let mut compiler = Compiler::Zeniba;
+    let mut write_mpy = None;
     let source = loop {
         let Some(arg) = args.next() else {
             return Err(ArgsError::NoScript);
@@ -81,6 +96,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
                 match value.split_once('=') {
                     None if value == "realtime" => {}
                     Some(("emit", "bytecode")) => {}
+                    Some(("compiler", "mpy-cross")) => compiler = Compiler::MpyCross,
+                    Some(("compiler", "zeniba")) => compiler = Compiler::Zeniba,
+                    Some(("write-mpy", file)) if !file.is_empty() => {
+                        write_mpy = Some(PathBuf::from(file));
+                    }
                     Some(("emit", "native" | "viper")) => {
                         return Err(ArgsError::Unsupported("only -X emit=bytecode is supported"));
                     }
@@ -114,10 +134,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
             _ => return Err(ArgsError::Invalid),
         }
     };
+    // Our compiler has no levels yet.
+    if optimise != 0 {
+        compiler = Compiler::MpyCross;
+    }
     Ok(Options {
         source,
         heap_bytes,
         optimise,
+        compiler,
+        write_mpy,
         fuel,
     })
 }
@@ -169,6 +195,24 @@ mod tests {
         assert_eq!(heap_size("2m"), Some(2 * 1024 * 1024));
         assert_eq!(heap_size("2g"), None);
         assert_eq!(heap_size(""), None);
+    }
+
+    #[test]
+    fn the_compiler_and_its_image() {
+        let ours = parsed(&["a.py"]).unwrap();
+        assert_eq!((ours.compiler, ours.write_mpy), (Compiler::Zeniba, None));
+        let theirs = parsed(&["-X", "compiler=mpy-cross", "a.py"]).unwrap();
+        assert_eq!(theirs.compiler, Compiler::MpyCross);
+        assert_eq!(
+            parsed(&["-O", "a.py"]).unwrap().compiler,
+            Compiler::MpyCross
+        );
+        let written = parsed(&["-X", "write-mpy=a.mpy", "a.py"]).unwrap();
+        assert_eq!(written.write_mpy, Some(PathBuf::from("a.mpy")));
+        assert_eq!(
+            parsed(&["-X", "write-mpy=", "a.py"]),
+            Err(ArgsError::Invalid)
+        );
     }
 
     #[test]

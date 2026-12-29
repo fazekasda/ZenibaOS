@@ -164,6 +164,9 @@ pub struct Vm<'m> {
     module: Value,
     /// The globals of the main module, which live as long as the process.
     globals: Value,
+    /// What `__repl_print__` printed last, which the name `_` gives where no
+    /// namespace of the program has it, as a built-in name. Else `NULL`.
+    underscore: Value,
     /// An error that a step has raised and that has no exception yet.
     error: Option<Error>,
     /// The exception that is on its way, or that ended the program.
@@ -216,6 +219,7 @@ impl<'m> Vm<'m> {
             loader: Value::NULL,
             module: Value::NULL,
             globals: Value::NULL,
+            underscore: Value::NULL,
             error: None,
             raised: Value::NULL,
             memory_error: Value::NULL,
@@ -550,6 +554,7 @@ impl<'m> Vm<'m> {
             self.module,
             self.globals,
             self.keyboard_interrupt,
+            self.underscore,
         ] {
             self.heap.mark_root(value)?;
         }

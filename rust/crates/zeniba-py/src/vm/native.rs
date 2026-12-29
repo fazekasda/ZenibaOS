@@ -141,6 +141,11 @@ impl<'m> Native<'_, 'm> {
         self.vm.context()
     }
 
+    /// The value that `_` stands for from now on, see [`Vm::underscore`].
+    pub(super) fn keep_underscore(&mut self, value: Value) {
+        self.vm.underscore = value;
+    }
+
     /// The globals and locals of the code below this frame.
     pub(super) fn namespaces(&mut self) -> Result<(Value, Value), Fault> {
         self.vm.namespaces()

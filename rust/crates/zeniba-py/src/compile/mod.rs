@@ -6,5 +6,7 @@ mod grammar;
 pub mod lexer;
 pub mod node;
 pub mod parser;
+mod repl;
+pub use repl::continue_with_input;
 
 pub use grammar::Rule;

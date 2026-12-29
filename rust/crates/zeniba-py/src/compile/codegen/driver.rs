@@ -562,8 +562,12 @@ impl State {
         let root = get(heap, scope, scope::NODE)?;
         match scope::kind(heap, scope)? {
             ScopeKind::Module => {
-                self.push(heap, Task::Node, root, 0, 0)?;
-                if node::rule_of(heap, root)? != Some(Rule::EvalInput) {
+                if node::rule_of(heap, root)? == Some(Rule::EvalInput) {
+                    // Only the expression: its value is what the code returns.
+                    let expression = node::child(heap, root, 0)?;
+                    self.push(heap, Task::Node, expression, 0, 0)?;
+                } else {
+                    self.push(heap, Task::Node, root, 0, 0)?;
                     self.push(heap, Task::LoadNone, Value::NULL, 0, 0)?;
                 }
             }

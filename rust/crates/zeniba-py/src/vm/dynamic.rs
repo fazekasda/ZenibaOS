@@ -20,7 +20,7 @@ use crate::heap::{Heap, Kind};
 use crate::loader::{Load, load_step, new_loader};
 use crate::object::{self, Calls, Stepped};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Later, Value, names};
+use crate::{Context, Error, Fault, Later, Value, names, ops};
 
 // The values of a build: how far it is, the parser, compiler or loader that
 // is at work, the name of the source file and what the source is.
@@ -312,7 +312,8 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
         let mut context = frame.context();
         for value in [source, file] {
             if string::text(context.heap, value)?.is_none() {
-                return Err(context.raise(Error::NotStr(value)));
+                let given = ops::type_name(&mut context, value)?;
+                return Err(context.raise(Error::NotStr(given)));
             }
         }
         name = match string::text(context.heap, file)? {
@@ -341,7 +342,10 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
                     return Err(frame.throw(exception));
                 }
             },
-            None => return Err(context.raise(Error::NotStr(mode))),
+            None => {
+                let given = ops::type_name(&mut context, mode)?;
+                return Err(context.raise(Error::NotStr(given)));
+            }
         };
     } else {
         (globals, locals) = frame.namespaces()?;
@@ -472,7 +476,7 @@ pub(crate) static REPL_PRINT: Stepped = Stepped {
     owner: Value::NULL,
     min: 1,
     max: 1,
-    slots: 3,
+    slots: 6,
     step: repl_print,
     catch: None,
     calls: Calls::NEVER,
@@ -485,6 +489,8 @@ fn repl_print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             if value == Value::NONE {
                 return Ok(Step::Done(Value::NONE));
             }
+            // The argument of `repr`, and the value again to be kept in `_`.
+            frame.push(value)?;
             frame.push(value)?;
             frame.set_slot(0, object::REPR)?;
             Step::Call {
@@ -494,14 +500,13 @@ fn repl_print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         1 => {
             let text = frame.top()?;
-            let context = frame.context();
+            let mut context = frame.context();
             let text = string::str_bytes(context.heap, text)?;
             context.host.write(text);
             context.host.write(b"\n");
-            let cost = text.len() / 64;
-            *context.fuel = context
-                .fuel
-                .saturating_sub(u32::try_from(cost).unwrap_or(u32::MAX));
+            context.charge(text.len() / 4);
+            let value = frame.slot(2)?;
+            frame.keep_underscore(value);
             Step::Done(Value::NONE)
         }
         _ => return Err(Fault::Corrupt),
