@@ -35,7 +35,7 @@ macro_rules! tasks {
 tasks! {
     /// `(; scope, pass)`: starts a pass.
     Begin,
-    /// `(; i, at)`: the names of the parameters from `i` on, one a task.
+    /// `(; i)`: the names of the parameters from `i` on, one a task.
     ArgumentNames,
     /// `(;)`: appends the body of the scope.
     Body,
@@ -282,8 +282,8 @@ impl State {
             Task::Begin => self.begin(heap, b, c)?,
             Task::ArgumentNames => {
                 if b < self.emit.argument_count(heap)? {
-                    let at = self.emit.argument_name(heap, b, c)?;
-                    self.push(heap, Task::ArgumentNames, Value::NULL, b + 1, at)?;
+                    self.emit.argument_name(heap, b)?;
+                    self.push(heap, Task::ArgumentNames, Value::NULL, b + 1, 0)?;
                 } else {
                     self.push(heap, Task::Body, Value::NULL, 0, 0)?;
                 }
@@ -521,6 +521,7 @@ impl State {
             let scope = self.scope(heap, index)?;
             set(heap, scope, scope::NODE, Value::NULL)?;
         }
+        self.cost += (self.scope_count / 16) as u32;
         self.root = Value::NULL;
         self.emit.labels = Value::NULL;
         Ok(())

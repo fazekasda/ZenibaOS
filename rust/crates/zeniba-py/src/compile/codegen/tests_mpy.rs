@@ -160,7 +160,8 @@ const ERRORS: &[&str] = &[
 ];
 
 /// Sources where `compile.c` goes on after the error and ends up with the line
-/// of a later statement. We keep the line of the fault, which is given here.
+/// of a later statement. We keep the line of the faulty node or of the
+/// statement around it, which is given here.
 pub(super) const OTHER_LINES: &[(&str, u32)] = &[
     ("pass\ndef f(a, a):\n    x = 1\n    y = 2\n", 2),
     ("pass\ndef f(/):\n    x = 1\n    y = 2\n", 2),

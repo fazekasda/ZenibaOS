@@ -6,11 +6,17 @@ extern crate std;
 use std::format;
 use std::string::String;
 
+/// With so many names in the module, the table grows at the name `x` below.
+const NAMES_BEFORE: usize = 1020;
+
+use super::block::{get, number};
+use super::driver::Task;
+use super::scope::NAMES_READ;
 use super::tests::{
     WORDS, body, compile, compile_block, compile_in, compile_short_of_memory, compiler,
 };
 use super::tests_mpy::OTHER_LINES;
-use super::{CompileError, Compiled, State, compile_step};
+use super::{CompileError, Compiled, State, TASK_VALUES, compile_step};
 use crate::heap::Heap;
 use crate::names::Names;
 
@@ -188,48 +194,87 @@ fn functions_stop_and_start_anywhere() {
     assert!(enough);
 }
 
-/// The most that one step with a fuel of 1 adds to the waiting tasks, and to
-/// the prelude of the pass that it is in.
-fn largest_steps(source: &str) -> (usize, usize) {
+/// The most that one step with a fuel of 1 does.
+#[derive(Default, Debug)]
+struct Steps {
+    /// Tasks added to the waiting ones.
+    tasks: usize,
+    /// Bytes added to the prelude of the pass that it is in.
+    info: usize,
+    /// Names of the scope that the prelude of the arguments reads.
+    names: usize,
+    /// How often the name of a parameter is done again, while the table of
+    /// names grows.
+    repeated: usize,
+}
+
+fn largest_steps(source: &str) -> Steps {
     let mut memory = std::vec![0; 1 << 20];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
     let compiler = compiler(&mut heap, &mut names, source);
-    let (mut tasks, mut info) = (0, 0);
+    let mut largest = Steps::default();
     let mut before = State::load(&heap, compiler).unwrap();
     loop {
+        let tasks = get(&heap, before.tasks, 0).unwrap();
+        let top = (before.top - 1) * TASK_VALUES;
+        let position = [0, 2].map(|at| number(&heap, tasks, top + at).unwrap());
+        let naming = position[0] == Task::ArgumentNames as usize;
+        NAMES_READ.with(|read| read.set(0));
         let mut fuel = 1;
         match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
             Compiled::More => {}
-            Compiled::Done(_) => return (tasks, info),
+            Compiled::Done(_) => return largest,
             failed @ Compiled::Failed { .. } => panic!("{failed:?}"),
         }
         let after = State::load(&heap, compiler).unwrap();
-        tasks = tasks.max(after.top.saturating_sub(before.top));
-        info = info.max(
-            after
-                .emit
-                .info_offset
-                .saturating_sub(before.emit.info_offset),
-        );
+        largest.tasks = largest.tasks.max(after.top.saturating_sub(before.top));
+        let info = after
+            .emit
+            .info_offset
+            .saturating_sub(before.emit.info_offset);
+        largest.info = largest.info.max(info);
+        if naming {
+            largest.names = largest.names.max(NAMES_READ.with(core::cell::Cell::get));
+            let tasks = get(&heap, after.tasks, 0).unwrap();
+            let again = (after.top - 1) * TASK_VALUES;
+            let same = [0, 2].map(|at| number(&heap, tasks, again + at).unwrap()) == position;
+            largest.repeated += usize::from(same);
+        }
         before = after;
     }
+}
+
+fn assert_bounded(steps: &Steps) {
+    assert!(
+        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2,
+        "{steps:?}"
+    );
 }
 
 /// A step does not do more for a longer dotted name or parameter list.
 #[test]
 fn the_work_of_a_step_is_bounded() {
     let decorator = format!("@d{}\ndef f(): pass\n", ".a".repeat(3000));
-    let (tasks, info) = largest_steps(&decorator);
-    assert!(tasks <= 16 && info <= 16, "{tasks} {info}");
+    assert_bounded(&largest_steps(&decorator));
     let parameters: String = (0..3000).map(|i| format!("p{i},")).collect();
-    let (tasks, info) = largest_steps(&format!("def f({parameters}): pass\n"));
-    assert!(tasks <= 16 && info <= 16, "{tasks} {info}");
+    assert_bounded(&largest_steps(&format!("def f({parameters}): pass\n")));
+    // Positional-only parameters have no name in the image, and the table of
+    // names grows at the name of the parameter after them.
+    let globals: String = (0..NAMES_BEFORE).map(|i| format!("n{i}\n")).collect();
+    let source = format!("{globals}def f({parameters}/, x): pass\n");
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert!(steps.repeated > 0, "{steps:?}");
+    // Closed-over names and no parameter of its own.
+    let source = "def f():\n    a = 1\n    def g():\n        b = a\n        c = a\n    return g\n";
+    assert_bounded(&largest_steps(source));
 }
 
-/// The line is that of the fault, also where `mpy-cross` has a later one.
+/// An error has the line of its node, or of the statement around it, also
+/// where `mpy-cross` has a later one.
 #[test]
-fn an_error_has_the_line_of_the_fault() {
+fn an_error_keeps_the_line_near_it() {
     for &(source, line) in OTHER_LINES {
         assert_eq!(compile(source).unwrap_err().1, line, "{source:?}");
     }
