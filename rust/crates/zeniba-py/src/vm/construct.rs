@@ -54,11 +54,14 @@ fn build_class(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
             frame.set_slot(0, object::SET_NAMES)?;
             frame.set_slot(1, made)?;
-            Step::Call {
-                arguments: 1,
-                then: 3,
-            }
+            // The call is a step of its own, so one that finds no room does
+            // not make the class again.
+            Step::More(3)
         }
+        3 => Step::Call {
+            arguments: 1,
+            then: 4,
+        },
         // What `__set_name__` calls leave behind them is the class.
         _ => Step::Done(frame.top()?),
     })
@@ -89,6 +92,10 @@ const SET_SLOTS: usize = 7;
 const NAMES_PER_STEP: usize = 3;
 /// The price of one name, apart from the look-up in the classes.
 const NAME_WORDS: usize = 16;
+/// The entries of a namespace that one step goes over, deleted ones included.
+const SCAN_PER_STEP: usize = 128;
+/// The price of one entry that is gone over, in words.
+const ENTRY_WORDS: usize = 3;
 
 fn set_names(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let zero = Value::int(0).ok_or(Fault::Corrupt)?;
@@ -115,20 +122,13 @@ fn set_names(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let part = |n| heap.values(call)?.get(n).ok_or(Fault::Corrupt);
             let (function, receiver, name) = (part(0)?, part(1)?, part(2)?);
             let class = frame.slot(SET_CLASS)?;
-            let arguments = match receiver {
-                Value::NONE => [class, name, Value::NULL],
-                receiver => [receiver, class, name],
-            };
-            for (n, value) in [function].into_iter().chain(arguments).enumerate() {
+            for (n, value) in [function, receiver, class, name].into_iter().enumerate() {
                 frame.set_slot(n, value)?;
             }
             Step::More(3)
         }
         3 => Step::Call {
-            arguments: match frame.slot(3)? {
-                Value::NULL => 2,
-                _ => 3,
-            },
+            arguments: 3,
             then: 4,
         },
         _ => {
@@ -158,23 +158,32 @@ fn small(n: usize) -> Result<Value, Fault> {
 fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let (class, calls) = (frame.slot(SET_CLASS)?, frame.slot(CALLS)?);
     let mut from = position(frame)?;
+    let end = from.saturating_add(SCAN_PER_STEP);
     let mut cx = frame.context();
     let namespace = class::namespace(cx.heap, class)?;
     for _ in 0..NAMES_PER_STEP {
-        let Some((next, name, value)) = dict::next_entry(cx.heap, namespace, from)? else {
-            frame.set_slot(POSITION, small(0)?)?;
-            return Ok(Step::More(2));
-        };
+        let found = dict::next_entry_before(cx.heap, namespace, from, end)?;
+        let used = dict::used(cx.heap, namespace)?;
+        let next = found.map_or(end.min(used), |(next, ..)| next);
+        cx.charge(next.saturating_sub(from).saturating_mul(ENTRY_WORDS));
         from = next;
+        let Some((_, name, value)) = found else {
+            if end >= used {
+                frame.set_slot(POSITION, small(0)?)?;
+                return Ok(Step::More(2));
+            }
+            break;
+        };
         cx.charge(NAME_WORDS);
+        // Only a call that is bound, as `setname_maybe_bind_append`: an
+        // attribute of the value itself or a static method is none.
         let Some((function, receiver)) = attribute::method(&mut cx, value, names::__SET_NAME__)?
         else {
             continue;
         };
-        let receiver = match receiver {
-            Value::NULL => Value::NONE,
-            receiver => receiver,
-        };
+        if receiver.is_null() {
+            continue;
+        }
         let call = attribute::alloc(cx.heap, Kind::Tuple, &[function, receiver, name])?;
         let cost = list::growth_cost(cx.heap, calls)?;
         cx.charge(cost);

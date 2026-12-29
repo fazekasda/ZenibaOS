@@ -353,7 +353,18 @@ pub fn next_entry(
     dict: Value,
     position: usize,
 ) -> Result<Option<(usize, Value, Value)>, Fault> {
-    let used = field(heap, dict, USED)? as usize;
+    next_entry_before(heap, dict, position, usize::MAX)
+}
+
+/// [`next_entry`] that goes over no entry at or after `end`, for a caller that
+/// bounds its step: deleted entries count too.
+pub(crate) fn next_entry_before(
+    heap: &Heap<'_>,
+    dict: Value,
+    position: usize,
+    end: usize,
+) -> Result<Option<(usize, Value, Value)>, Fault> {
+    let used = (field(heap, dict, USED)? as usize).min(end);
     let entries = block(heap, dict, ENTRIES)?;
     for entry in position..used {
         let [key, value, _] = triple(heap, entries, entry)?;
