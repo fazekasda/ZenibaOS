@@ -180,6 +180,8 @@ impl State {
         let own = self.scope(heap, self.scope_index)?;
         let count = scope::id_count(heap, own)?;
         let end = count.min(at + NAMES_PIECE);
+        // Before the walk, which may end in an error.
+        self.cost += ((end - at) / 8) as u32;
         let mut made = made % INDEX;
         for at in at..end {
             let (name, id) = scope::id_at(heap, own, at)?;
@@ -193,7 +195,6 @@ impl State {
                 }
             }
         }
-        self.cost += ((end - at) / 8) as u32;
         if end < count {
             self.push(heap, Task::CloseOver, node, end, scope_index * INDEX + made)
         } else {

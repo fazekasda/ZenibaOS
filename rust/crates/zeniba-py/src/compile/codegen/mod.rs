@@ -437,13 +437,17 @@ pub fn compile_step(
                 state = before;
                 (state.cost, state.emit.cost) = cost;
             }
+            // A step that ends in an error has done its work too.
             Err(Stop::Error(error)) => {
                 let (index, line) = before.error_place(heap)?;
+                let cost = (state.cost, state.emit.cost);
                 state = before;
-                state.cost = 0;
+                (state.cost, state.emit.cost) = cost;
                 state.fail(heap, error, index, line)?;
             }
             Err(Stop::Fault(fault)) => {
+                let cost = state.cost.saturating_add(state.emit.cost);
+                *fuel = fuel.saturating_sub(cost.saturating_add(1));
                 before.save(heap, compiler)?;
                 return Err(fault);
             }

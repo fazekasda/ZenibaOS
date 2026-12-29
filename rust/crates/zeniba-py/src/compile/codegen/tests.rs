@@ -101,6 +101,18 @@ fn loaded(heap: &mut Heap<'_>, names: &mut Names, image: Value) -> Vec<u8> {
     }
 }
 
+/// The image of an interactive statement.
+pub(super) fn single_image(source: &str) -> Vec<u8> {
+    let mut memory = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler_of(&mut heap, &mut names, source, Input::Single);
+    let Compiled::Done(image) = run(&mut heap, &mut names, compiler, 1000) else {
+        panic!("{source:?}");
+    };
+    loaded(&mut heap, &mut names, image)
+}
+
 pub(super) fn compile_in(
     words: usize,
     source: &str,
@@ -710,32 +722,59 @@ fn locals_are_numbered_with_the_star_parameter_after_the_keyword_ones() {
     assert_eq!(numbers, [0, 1, 2, 3]);
 }
 
+/// The index of a constant, with the calls and the fuel that it takes. No call
+/// does more than a piece.
+fn constant(heap: &mut Heap<'_>, tables: &mut Tables, value: Value) -> (usize, u32, u32) {
+    let (mut calls, mut total) = (0, 0);
+    loop {
+        let mut cost = 0;
+        let found = tables.constant(heap, value, &mut cost);
+        calls += 1;
+        total += cost;
+        assert!(cost <= 4096 / 64 + 2, "{cost}");
+        match found {
+            Ok(index) => return (index, calls, total),
+            Err(Stop::Again) => {}
+            Err(_) => panic!("no index"),
+        }
+    }
+}
+
 #[test]
-fn equal_constants_are_one_and_their_size_is_charged() {
-    let mut memory = std::vec![0; 1 << 16];
+fn long_constants_are_compared_in_pieces_and_charged() {
+    let mut memory = std::vec![0; 1 << 18];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
     let file = name(&mut heap, &mut names, "t.py");
     let mut tables = Tables::new(&mut heap, file).unwrap();
-    let tuple = heap.alloc(Kind::Tuple, 3200).unwrap();
-    for at in 0..3200 {
-        set(&mut heap, tuple, at, Value::int(at as i32).unwrap()).unwrap();
-    }
-    let text = new_str(&mut heap, b"a constant text").unwrap().unwrap();
-    let same = new_str(&mut heap, b"a constant text").unwrap().unwrap();
-    let mut cost = 0;
-    for (value, index) in [
-        (tuple, 0),
-        (text, 1),
-        (same, 1),
-        (tuple, 0),
-        (Value::TRUE, 2),
-    ] {
-        let found = tables.constant(&mut heap, value, &mut cost).unwrap();
-        assert_eq!(found, index);
-    }
-    // Twice the tuple of 3,200 items, hashed and once compared.
-    assert!(cost >= 3 * 3200 / 16, "{cost}");
+    let mut long = std::vec![b'a'; 100_000];
+    let text = new_str(&mut heap, &long).unwrap().unwrap();
+    let same = new_str(&mut heap, &long).unwrap().unwrap();
+    // It differs from the others in the middle, which the hash does not see.
+    long[50_000] = b'b';
+    let other = new_str(&mut heap, &long).unwrap().unwrap();
+    // Two equal tuples with a long text far inside, and many items.
+    let [tuple, twin] = [(); 2].map(|()| {
+        let inner = heap.alloc(Kind::Tuple, 2).unwrap();
+        set(&mut heap, inner, 0, Value::TRUE).unwrap();
+        let copy = new_str(&mut heap, &long).unwrap().unwrap();
+        set(&mut heap, inner, 1, copy).unwrap();
+        let tuple = heap.alloc(Kind::Tuple, 3200).unwrap();
+        for at in 0..3200 {
+            set(&mut heap, tuple, at, Value::int(at as i32).unwrap()).unwrap();
+        }
+        set(&mut heap, tuple, 1600, inner).unwrap();
+        tuple
+    });
+    assert_eq!(constant(&mut heap, &mut tables, text).0, 0);
+    let (index, calls, cost) = constant(&mut heap, &mut tables, same);
+    assert_eq!(index, 0);
+    assert!(calls >= 24 && cost >= 100_000 / 64, "{calls} {cost}");
+    assert_eq!(constant(&mut heap, &mut tables, other).0, 1);
+    assert_eq!(constant(&mut heap, &mut tables, tuple).0, 2);
+    let (index, calls, cost) = constant(&mut heap, &mut tables, twin);
+    assert_eq!(index, 2);
+    assert!(calls >= 60 && cost >= 3200 + 100_000 / 64, "{calls} {cost}");
     assert_eq!(tables.const_count, 3);
 }
 
@@ -811,4 +850,53 @@ fn numbered(heap: &mut Heap<'_>, scope: Value, outer: Option<Value>) -> bool {
             .unwrap();
     }
     scope::set_numbers(heap, scope, done).unwrap()
+}
+
+/// The fuel of the step that ends a program in an error.
+fn fuel_of_the_last_step(source: &str) -> u32 {
+    let count = |last: Option<usize>| {
+        let mut memory = std::vec![0; 1 << 18];
+        let mut heap = Heap::new(&mut memory).unwrap();
+        let mut names = Names::new();
+        let compiler = compiler(&mut heap, &mut names, source);
+        let mut steps = 0;
+        loop {
+            let given = if last == Some(steps) { 1000 } else { 1 };
+            let mut fuel = given;
+            let end = compile_step(&mut heap, compiler, &mut fuel).unwrap();
+            if !matches!(end, Compiled::More) {
+                return (steps, given - fuel);
+            }
+            steps += 1;
+        }
+    };
+    let (steps, _) = count(None);
+    count(Some(steps)).1
+}
+
+/// The work of a step is charged also when it ends in an error or for want of
+/// memory.
+#[test]
+fn a_step_that_fails_is_charged() {
+    let parameters: String = (0..300).map(|i| std::format!("p{i},")).collect();
+    let uses: String = (0..300).map(|i| std::format!("        p{i}\n")).collect();
+    // The step that finds the 256th name has read a piece of them.
+    let source = std::format!("def f({parameters}):\n    def g():\n{uses}");
+    assert!(fuel_of_the_last_step(&source) > 1);
+
+    let mut memory = std::vec![0; 1 << 14];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, "x = 'a longer text'\n");
+    while heap.alloc(Kind::Raw, 1).is_ok() {}
+    let mut fuel = 1000;
+    let failed = compile_step(&mut heap, compiler, &mut fuel);
+    assert_eq!(failed, Err(Fault::NoSpace));
+    assert!(fuel < 1000);
+}
+
+#[test]
+fn an_empty_file() {
+    // The module returns `None`.
+    assert_eq!(body(""), [0x51, 0x63]);
 }

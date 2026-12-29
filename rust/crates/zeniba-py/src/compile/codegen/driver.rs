@@ -365,9 +365,9 @@ impl State {
                     free,
                     locals: number(heap, scope, scope::LOCALS)?,
                 };
+                self.cost += (NAMES_PIECE / 8) as u32;
                 let done = scope::compute_things(heap, scope, outer, done)?
                     .ok_or(CompileError::TooManyLocals)?;
-                self.cost += (NAMES_PIECE / 8) as u32;
                 // The next task first, as it allocates: the piece can be done
                 // again, the counts of the scope cannot.
                 if done.walk < scope::NUMBERED {
@@ -588,8 +588,8 @@ impl State {
         if pass != Pass::Scope {
             let at = value.as_int().and_then(|at| usize::try_from(at).ok());
             let at = at.unwrap_or(0);
-            let next = self.emit.cells(heap, at, NAMES_PIECE)?;
             self.cost += (NAMES_PIECE / 8) as u32;
+            let next = self.emit.cells(heap, at, NAMES_PIECE)?;
             let scope = self.scope(heap, index)?;
             if next < scope::id_count(heap, scope)? {
                 let next = block::int(next)?;
