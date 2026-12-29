@@ -563,7 +563,8 @@ These are on purpose and stay.
 - The address in the `repr` of an instance, a function or a generator is the value of the object in the arena, so it is a small number.
 - A class has at most 64 entries in its order and at most 64 bases. More raise `RuntimeError`.
 - A class name of more than 255 characters is accepted. MicroPython raises `RuntimeError`.
-- `hasattr` and `getattr` with a default take the `AttributeError` of a property, of a property without a getter and of a `__get__` as a missing attribute. MicroPython then answers that there is one, and gives the property or descriptor itself.
+- `hasattr` and `getattr` with a default take an `AttributeError` that a getter or a `__get__` raises as a missing attribute. MicroPython then answers that there is one, and gives the property or descriptor itself. For a property without a getter both do as MicroPython.
+- `with` on an object whose `__enter__` or `__exit__` comes from a property or `__getattr__` raises `NotImplementedError`. Part d3 closes this.
 - `__set_name__` calls run in the order in which the names were stored. MicroPython walks its table of the namespace.
 - A property, a descriptor, `__setattr__` or `__delattr__` can be stored to a class that others already inherit from. MicroPython raises `AttributeError`.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
@@ -626,7 +627,7 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **`super`.** `super(C, x)` makes an object that keeps `C` and `x`. A look-up through it searches the order of `C` without `C`, then what every object has from `object`, and calls no Python: a property that it finds is not run, as in MicroPython. `super().f()` compiles to one instruction that looks up without making the object.
 
-**Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, four names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
+**Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, three names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
 
 **Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it.
 

@@ -33,10 +33,8 @@ impl Invoke {
     fn new(function: Value, receiver: Value, rest: &[Value]) -> Result<Self, Fault> {
         let mut args = [Value::NULL; ARGUMENTS];
         let first = Some(receiver).filter(|value| !value.is_null());
-        let mut count = 0;
-        for value in first.into_iter().chain(rest.iter().copied()) {
-            *args.get_mut(count).ok_or(Fault::Corrupt)? = value;
-            count += 1;
+        for (at, value) in first.into_iter().chain(rest.iter().copied()).enumerate() {
+            *args.get_mut(at).ok_or(Fault::Corrupt)? = value;
         }
         Ok(Self { function, args })
     }

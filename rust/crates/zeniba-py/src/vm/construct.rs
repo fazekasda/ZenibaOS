@@ -86,7 +86,7 @@ const CALLS: usize = 6;
 const SET_SLOTS: usize = 7;
 /// The names of a namespace that one step looks at. Each can take a look-up in
 /// 64 classes, which is 1,024 words.
-const NAMES_PER_STEP: usize = 4;
+const NAMES_PER_STEP: usize = 3;
 /// The price of one name, apart from the look-up in the classes.
 const NAME_WORDS: usize = 16;
 

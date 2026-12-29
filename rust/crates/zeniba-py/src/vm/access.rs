@@ -9,7 +9,7 @@
 use super::native::{Native, Step};
 use crate::attribute::{self, ARGUMENTS, Invoke, Loaded, Stored};
 use crate::object::{self, Calls, CatchFn, Stepped};
-use crate::{Fault, Value, class, exception, names, ops};
+use crate::{Context, Error, Fault, Value, class, exception, names, ops};
 
 /// The function, its arguments, the copies of both for the call and the
 /// result.
@@ -129,14 +129,26 @@ fn getattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let (object, name) = (frame.slot(0)?, frame.slot(1)?);
             let mut cx = frame.context();
             let name = class::attribute_name(&mut cx, name)?;
-            match ops::load(&mut cx, object, name)? {
-                Loaded::Found(value, receiver) if receiver.is_null() => Step::Done(value),
-                Loaded::Found(method, receiver) => {
+            let found = ops::load(&mut cx, object, name);
+            match found {
+                Ok(Loaded::Found(value, receiver)) if receiver.is_null() => Step::Done(value),
+                Ok(Loaded::Found(method, receiver)) => {
                     Step::Done(ops::bind(cx.heap, method, receiver)?)
                 }
-                Loaded::Call(invoke) => {
+                Ok(Loaded::Call(invoke)) => {
                     set_call(frame, &invoke)?;
                     Step::More(2)
+                }
+                Err(fault) => {
+                    let property = unreadable(&mut cx, object, name, fault)?;
+                    match frame.slot(DEFAULT)? {
+                        // As without a default, and as MicroPython raises.
+                        Value::NULL => {
+                            let mut cx = frame.context();
+                            return Err(cx.raise(Error::Unreadable));
+                        }
+                        _ => Step::Done(property),
+                    }
                 }
             }
         }
@@ -152,6 +164,23 @@ fn give_default(frame: &mut Native<'_, '_>, class: Value) -> Result<Option<Value
     Ok(Some(frame.slot(DEFAULT)?).filter(|default| !default.is_null()))
 }
 
+/// For a load that failed as a property without a getter does: the property.
+/// MicroPython gives it to `hasattr` and to `getattr` with a default, as the
+/// look-up there keeps what it had found. Every other failure goes on.
+fn unreadable(
+    cx: &mut Context<'_, '_>,
+    instance: Value,
+    name: Value,
+    fault: Fault,
+) -> Result<Value, Fault> {
+    if fault != Fault::Raise || !matches!(cx.error, Some(Error::Unreadable)) {
+        return Err(fault);
+    }
+    *cx.error = None;
+    let class = class::of(cx.heap, instance)?;
+    class::lookup(cx, class, name)?.ok_or(Fault::Corrupt)
+}
+
 fn hasattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
@@ -162,11 +191,15 @@ fn hasattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let (object, name) = (frame.slot(0)?, frame.slot(1)?);
             let mut cx = frame.context();
             let name = class::attribute_name(&mut cx, name)?;
-            match ops::load(&mut cx, object, name)? {
-                Loaded::Found(..) => Step::Done(Value::TRUE),
-                Loaded::Call(invoke) => {
+            match ops::load(&mut cx, object, name) {
+                Ok(Loaded::Found(..)) => Step::Done(Value::TRUE),
+                Ok(Loaded::Call(invoke)) => {
                     set_call(frame, &invoke)?;
                     Step::More(2)
+                }
+                Err(fault) => {
+                    unreadable(&mut cx, object, name, fault)?;
+                    Step::Done(Value::TRUE)
                 }
             }
         }

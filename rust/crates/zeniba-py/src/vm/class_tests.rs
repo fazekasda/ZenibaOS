@@ -18,12 +18,12 @@ use crate::opcode::*;
 use crate::ops::BinaryOp;
 use crate::{Context, Error, Fault, Value, dict, names};
 
-fn a() -> Asm {
+pub(super) fn a() -> Asm {
     Asm::default()
 }
 
 /// A function with these parameters, which are its locals from 0.
-fn method(image: &mut Image, name: &str, params: &[&str], code: Asm) -> Func {
+pub(super) fn method(image: &mut Image, name: &str, params: &[&str], code: Asm) -> Func {
     Func {
         name: image.name(name),
         n_state: 8,
@@ -34,7 +34,7 @@ fn method(image: &mut Image, name: &str, params: &[&str], code: Asm) -> Func {
 }
 
 /// The body of `class name:` with these methods and then `more`.
-fn body(image: &mut Image, name: &str, methods: Vec<Func>, more: Asm) -> Func {
+pub(super) fn body(image: &mut Image, name: &str, methods: Vec<Func>, more: Asm) -> Func {
     let [own, module_name, qualname] =
         ["__name__", "__module__", "__qualname__"].map(|n| image.name(n));
     let class = image.name(name);
@@ -58,7 +58,7 @@ fn body(image: &mut Image, name: &str, methods: Vec<Func>, more: Asm) -> Func {
 }
 
 /// `class name(bases):` with the body in child `child` of the module.
-fn class(image: &mut Image, code: Asm, name: &str, child: u32, bases: &[&str]) -> Asm {
+pub(super) fn class(image: &mut Image, code: Asm, name: &str, child: u32, bases: &[&str]) -> Asm {
     let class = image.name(name);
     let mut code = code
         .op(LOAD_BUILD_CLASS)
@@ -72,7 +72,7 @@ fn class(image: &mut Image, code: Asm, name: &str, child: u32, bases: &[&str]) -
 }
 
 /// `print(value)`.
-fn print(image: &mut Image, code: Asm, value: impl FnOnce(Asm) -> Asm) -> Asm {
+pub(super) fn print(image: &mut Image, code: Asm, value: impl FnOnce(Asm) -> Asm) -> Asm {
     let print = image.name("print");
     value(code.with(LOAD_NAME, print))
         .with(CALL_FUNCTION, 1)
@@ -222,7 +222,7 @@ fn bases_are_searched_depth_first() {
 }
 
 /// The last line of the report of a program that fails.
-fn last_line(image: &[u8]) -> String {
+pub(super) fn last_line(image: &[u8]) -> String {
     let mut line = String::new();
     run(Room::default(), image, |vm, status| {
         assert_eq!(status, Status::Failed, "{:?}", vm.error());
