@@ -13,8 +13,8 @@
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
 use super::{State, Vm};
-use crate::exception::text::{self, Cursor, Part, Shown};
 use crate::class;
+use crate::exception::text::{self, Cursor, Part, Shown};
 use crate::exception::{self, trace};
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};

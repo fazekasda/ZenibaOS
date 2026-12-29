@@ -137,6 +137,11 @@ fn getattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     Step::More(2)
                 }
                 Err(fault) => {
+                    let default = frame.slot(DEFAULT)?;
+                    let mut cx = frame.context();
+                    if !default.is_null() && missed(&mut cx, fault).is_ok() {
+                        return Ok(Step::Done(default));
+                    }
                     let property = unreadable(&mut cx, object, name, fault)?;
                     match frame.slot(DEFAULT)? {
                         // As without a default, and as MicroPython raises.
@@ -159,6 +164,21 @@ fn give_default(frame: &mut Native<'_, '_>, class: Value) -> Result<Option<Value
         return Ok(None);
     }
     Ok(Some(frame.slot(DEFAULT)?).filter(|default| !default.is_null()))
+}
+
+/// Takes the `AttributeError` of a name that is not there, before anything is
+/// made of it, so a full arena does not turn it into a `MemoryError`. Every
+/// other failure goes on, a property without a getter too.
+fn missed(cx: &mut Context<'_, '_>, fault: Fault) -> Result<(), Fault> {
+    let plain = matches!(
+        cx.error,
+        Some(Error::NoAttribute { .. } | Error::TypeNoAttribute { .. })
+    );
+    if fault != Fault::Raise || !plain {
+        return Err(fault);
+    }
+    *cx.error = None;
+    Ok(())
 }
 
 /// For a load that failed as a property without a getter does: the property.
@@ -194,10 +214,13 @@ fn hasattr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     set_call(frame, &invoke)?;
                     Step::More(2)
                 }
-                Err(fault) => {
-                    unreadable(&mut cx, object, name, fault)?;
-                    Step::Done(Value::TRUE)
-                }
+                Err(fault) => match missed(&mut cx, fault) {
+                    Ok(()) => Step::Done(Value::FALSE),
+                    Err(fault) => {
+                        unreadable(&mut cx, object, name, fault)?;
+                        Step::Done(Value::TRUE)
+                    }
+                },
             }
         }
         2 => call(frame, 3)?,

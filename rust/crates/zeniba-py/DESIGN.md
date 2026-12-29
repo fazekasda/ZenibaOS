@@ -523,7 +523,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 - A function of a module that takes a buffer (`bind::Buffer`) takes a view and raises for one that it cannot read, as above. One that writes (`bind::Writable`) takes a view of a `bytearray` and writes its bytes.
 - A view is not hashable and prints as `<memoryview>`. It has the method `hex` and the attribute `itemsize`.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone.
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone, and the look-up of a name in a dictionary whose names a program chose to have one hash.
 
 ## Sequences and iterators
 
@@ -566,13 +566,18 @@ These are on purpose and stay.
 - `hasattr` and `getattr` with a default take an `AttributeError` that a getter or a `__get__` raises as a missing attribute. MicroPython then answers that there is one, and gives the property or descriptor itself. For a property without a getter both do as MicroPython.
 - `with` on an object whose `__enter__` or `__exit__` comes from a property or `__getattr__` raises `NotImplementedError`. Part d3 closes this.
 - `__set_name__` calls run in the order in which the names were stored. MicroPython walks its table of the namespace.
-- A property, a descriptor, `__setattr__` or `__delattr__` can be stored to a class that others already inherit from. MicroPython raises `AttributeError`.
+- A property, a descriptor, `__setattr__` or `__delattr__` can be stored to a class that others already inherit from, and so can `__set__` and `__delete__`. MicroPython raises `AttributeError` for the first of them that such a class gets.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
 - Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
 - A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
 - A class that is a class attribute and defines `__get__` in its own body is given as it is.
 - `staticmethod(property(f))` gives the property.
 - A `__getattr__` that is itself a property raises `TypeError`.
+- A special method of a descriptor or of attribute access (`__get__`, `__set__`, `__delete__`, `__setattr__`, `__delattr__`, `__getattr__`) that is itself a property or descriptor is called as it is.
+- A `staticmethod` of a property as a class attribute is not unwrapped for a store or delete, and a `classmethod` of a descriptor is not resolved against the class.
+- `__set_name__` of a class that is used as a value is not called, and the `__class__` cell is filled before the `__set_name__` calls, both as in CPython.
+- A method bound more than 16 times over raises `RuntimeError`.
+- `object.__setattr__` and `object.__delattr__` refuse a name of more than 255 bytes, as `setattr` and `delattr` do. MicroPython accepts it there.
 - `c.__class__ = 7` stores the value, and reading `__class__` still gives the class. MicroPython gives 7 to `c.__class__` and the class to `getattr`.
 - `object.__dict__` and `int.__dict__` raise `AttributeError`.
 - A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.

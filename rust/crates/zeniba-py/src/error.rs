@@ -294,6 +294,8 @@ pub enum Error {
     Unreadable,
     /// `AttributeError: no such attribute`, of `object.__delattr__`.
     NoSuchAttribute,
+    /// `RuntimeError: name too long`, for an attribute name.
+    NameTooLong,
     /// `TypeError: multiple bases have instance lay-out conflict`.
     LayoutConflict,
 }
@@ -411,7 +413,7 @@ impl Error {
             | Self::NotClassInfo
             | Self::BadType
             | Self::LayoutConflict => object::TYPE_ERROR,
-            Self::DictChanged => object::RUNTIME_ERROR,
+            Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
             Self::SliceStep | Self::RsplitNone => object::NOT_IMPLEMENTED_ERROR,
@@ -630,7 +632,8 @@ impl Error {
             Self::BadType => none(116),
             Self::Unreadable => none(117),
             Self::NoSuchAttribute => none(118),
-            Self::LayoutConflict => none(119),
+            Self::NameTooLong => none(119),
+            Self::LayoutConflict => none(120),
         }
     }
 
@@ -789,7 +792,8 @@ impl Error {
             116 => Self::BadType,
             117 => Self::Unreadable,
             118 => Self::NoSuchAttribute,
-            119 => Self::LayoutConflict,
+            119 => Self::NameTooLong,
+            120 => Self::LayoutConflict,
             _ => return None,
         })
     }
@@ -835,6 +839,7 @@ mod tests {
             Error::BadType,
             Error::Unreadable,
             Error::NoSuchAttribute,
+            Error::NameTooLong,
             Error::LayoutConflict,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {

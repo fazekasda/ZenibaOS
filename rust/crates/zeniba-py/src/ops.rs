@@ -1057,9 +1057,13 @@ pub struct Callee {
     pub target: Target,
     /// The closure that is being called, `NULL` without one.
     pub closure: Value,
-    /// The object of a bound method, `NULL` without one.
+    /// The bound method that is called, `NULL` for another value. It and the
+    /// methods it binds give the receivers.
     pub bound: Value,
 }
+
+/// The most times that a method is bound over another one.
+const MAX_BOUND: usize = 16;
 
 /// What calling this value reaches: a built-in function, a function of Python
 /// or the constructor of a type, through a bound method and a closure.
@@ -1067,12 +1071,15 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
     let mut value = called;
     let mut bound = Value::NULL;
     let mut closure = Value::NULL;
-    if value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
-        let parts = cx.heap.values(value)?;
-        let (Some(method), Some(object)) = (parts.get(0), parts.get(1)) else {
-            return Err(Fault::Corrupt);
-        };
-        (value, bound) = (method, object);
+    // A method can be bound again, as a `classmethod` of a bound method is.
+    let mut depth = 0;
+    while value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+        if depth == MAX_BOUND {
+            return Err(cx.raise(Error::Recursion));
+        }
+        depth += 1;
+        bound = called;
+        value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
     }
     if value.is_reference() && cx.heap.kind(value)? == Kind::Closure {
         closure = value;

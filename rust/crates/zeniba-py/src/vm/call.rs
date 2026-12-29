@@ -985,7 +985,18 @@ impl Vm<'_> {
             }
         }
         if !callee.bound.is_null() {
-            self.put(&mut at, callee.bound)?;
+            // The receiver of the innermost binding comes first.
+            let (first, mut method) = (at, callee.bound);
+            while method.is_reference() && self.heap.kind(method)? == Kind::BoundMethod {
+                let parts = self.heap.values(method)?;
+                let (Some(next), Some(object)) = (parts.get(0), parts.get(1)) else {
+                    return Err(Fault::Corrupt);
+                };
+                self.put(&mut at, object)?;
+                method = next;
+            }
+            let receivers = self.stack.get_mut(first..at).ok_or(Fault::Corrupt)?;
+            receivers.reverse();
         }
         if site.method {
             let object = self.peek_value(from_top(1))?;

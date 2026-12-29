@@ -19,11 +19,11 @@
 pub(crate) mod text;
 pub(crate) mod trace;
 
+use crate::class;
 use crate::error::Encoded;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Object, Type, static_object};
 use crate::ops::types::EMPTY_SLOTS;
-use crate::class;
 use crate::{Context, Error, Fault, Reply, Value, names};
 
 // Values of an exception block.

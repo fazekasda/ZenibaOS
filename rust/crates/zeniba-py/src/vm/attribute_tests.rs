@@ -10,11 +10,12 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
+use super::Status;
 use super::class_tests::{a, body, class, last_line, method, print};
 use super::container_tests::collecting;
 use super::exception_tests::prints;
 use super::generator_tests::module;
-use super::testing::{Asm, Func, Image};
+use super::testing::{Asm, Func, Image, Room, run};
 use crate::opcode::*;
 use crate::ops::BinaryOp;
 
@@ -766,4 +767,95 @@ fn only_a_bound_set_name_is_called() {
     let code = instance(&mut image, code, "d", "D");
     let code = class(&mut image, code, "H", 2, &[]);
     check(image, std::vec![first, second, third], code, "d\n");
+}
+
+/// ```python
+/// class A:
+///     def f(self, c): return 5
+/// a = A()
+/// class C:
+///     f = classmethod(a.f)
+/// f = C.f; print(f())
+/// ```
+/// A method that is bound over a bound method gets both receivers.
+#[test]
+fn a_class_method_of_a_bound_method_is_called() {
+    let mut image = Image::new();
+    let [f, a_name, c_name] = ["f", "a", "C"].map(|n| image.name(n));
+    let get = method(
+        &mut image,
+        "f",
+        &["self", "c"],
+        a().small(5).op(RETURN_VALUE),
+    );
+    let first = body(&mut image, "A", std::vec![get], a());
+    let more = a()
+        .with(LOAD_NAME, image.name("classmethod"))
+        .with(LOAD_NAME, a_name)
+        .with(LOAD_ATTR, f)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, f);
+    let second = body(&mut image, "C", Vec::new(), more);
+    let code = class(&mut image, a(), "A", 0, &[]);
+    let code = instance(&mut image, code, "a", "A");
+    let code = class(&mut image, code, "C", 1, &[])
+        .with(LOAD_NAME, c_name)
+        .with(LOAD_ATTR, f)
+        .with(STORE_NAME, f);
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, f).with(CALL_FUNCTION, 0)
+    });
+    check(image, std::vec![first, second], code, "5\n");
+}
+
+/// A name of 255 bytes is a name, one byte more is refused.
+#[test]
+fn an_attribute_name_has_at_most_255_bytes() {
+    let mut image = Image::new();
+    let child = body(&mut image, "A", Vec::new(), a());
+    let code = class(&mut image, a(), "A", 0, &[]);
+    let code = instance(&mut image, code, "o", "A");
+    // An image holds no name of more than 255 bytes, so this one is made.
+    let long = "x".repeat(255);
+    let code = call(&mut image, code, "hasattr", 2, |image, code| {
+        let code = load(image, code, "o");
+        text(image, code, &long)
+    });
+    let code = code.op(POP_TOP);
+    let code = call(&mut image, code, "hasattr", 2, |image, code| {
+        let code = load(image, code, "o");
+        let code = text(image, code, &long);
+        text(image, code, "x").binary(BinaryOp::Add)
+    });
+    let built = image.build(module(0, std::vec![child], code.end()));
+    assert_eq!(last_line(&built), "RuntimeError: name too long");
+}
+
+/// `hasattr` and `getattr` with a default make no `AttributeError` for a name
+/// that is not there: they take no more memory than for one that is.
+#[test]
+fn a_missing_name_allocates_nothing() {
+    let used = |name: &str| {
+        let mut image = Image::new();
+        let child = body(&mut image, "A", Vec::new(), a());
+        image.name("__class__");
+        image.name("gone");
+        let code = class(&mut image, a(), "A", 0, &[]);
+        let code = instance(&mut image, code, "o", "A");
+        let code = call(&mut image, code, "hasattr", 2, |image, code| {
+            let code = load(image, code, "o");
+            text(image, code, name)
+        });
+        let code = code.op(POP_TOP);
+        let code = call(&mut image, code, "getattr", 3, |image, code| {
+            let code = load(image, code, "o");
+            text(image, code, name).small(0)
+        });
+        let built = image.build(module(0, std::vec![child], code.op(POP_TOP).end()));
+        run(Room::default(), &built, |vm, status| {
+            assert_eq!(status, Status::Finished);
+            vm.heap.stats().used
+        })
+    };
+    assert_eq!(used("gone"), used("__class__"));
 }

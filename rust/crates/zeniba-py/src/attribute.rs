@@ -117,7 +117,7 @@ pub(crate) fn method(
     if members.is_null() {
         return Ok(None);
     }
-    if let Some(own) = dict::get(cx.heap, members, name)? {
+    if let Some(own) = class::get_charged(cx, members, name)? {
         return Ok(Some((own, Value::NULL)));
     }
     let class = class::of(cx.heap, value)?;
@@ -181,7 +181,7 @@ pub(crate) fn of_instance(
             None => missing(cx, instance, name),
         };
     }
-    if let Some(value) = dict::get(cx.heap, members, name)? {
+    if let Some(value) = class::get_charged(cx, members, name)? {
         return Ok(Loaded::Found(value, Value::NULL));
     }
     if name == names::__DICT__ {
@@ -302,6 +302,10 @@ fn store_in(
     name: Value,
     value: Value,
 ) -> Result<Stored, Fault> {
+    // The store or delete looks the name up twice, and the look-up is charged
+    // by what it reads, also for a part of a rebuild and a missing name.
+    class::get_charged(cx, dict, name)?;
+    class::get_charged(cx, dict, name)?;
     if value.is_null() {
         let cost = dict::delete_cost(cx.heap, dict, name)?;
         cx.charge(cost);
@@ -482,7 +486,7 @@ pub(crate) fn object_store(
         return Err(cx.raise(Error::UserType));
     }
     let name = class::attribute_name(cx, name)?;
-    if value.is_null() && dict::get(cx.heap, members, name)?.is_none() {
+    if value.is_null() && class::get_charged(cx, members, name)?.is_none() {
         return Err(cx.raise(Error::NoSuchAttribute));
     }
     store_in(cx, instance, members, name, value)
