@@ -12,7 +12,7 @@
 use super::native::{Native, Step};
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
-use crate::{Error, Fault, Value, class, names, ops};
+use crate::{Error, Fault, Value, attribute, class, dict, list, names, object, ops};
 
 /// `__build_class__`. Slots: the function of the class body, the name, the
 /// tuple of bases and the namespace.
@@ -21,7 +21,9 @@ pub(crate) static BUILD_CLASS: Stepped = Stepped {
     owner: Value::NULL,
     min: 2,
     max: u16::MAX,
-    slots: 5,
+    // The body, the name, the bases and the namespace, a call of
+    // `__set_name__` and its result.
+    slots: 7,
     step: build_class,
     catch: None,
     calls: Calls::NEVER,
@@ -36,7 +38,7 @@ fn build_class(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         // The body stores its names in the namespace.
         1 => Step::Body { then: 2 },
-        _ => {
+        2 => {
             let cell = frame.top()?;
             let (name, bases, namespace) = (frame.slot(1)?, frame.slot(2)?, frame.slot(3)?);
             let mut cx = frame.context();
@@ -50,9 +52,146 @@ fn build_class(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     return Err(Fault::Corrupt);
                 }
             }
-            Step::Done(made)
+            frame.set_slot(0, object::SET_NAMES)?;
+            frame.set_slot(1, made)?;
+            // The call is a step of its own, so one that finds no room does
+            // not make the class again.
+            Step::More(3)
+        }
+        3 => Step::Call {
+            arguments: 1,
+            then: 4,
+        },
+        // What `__set_name__` calls leave behind them is the class.
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+/// The calls of `__set_name__` of a class that was just made. All are
+/// collected first, so that a call that changes the namespace changes no call.
+/// Slots: a function and its arguments for a call, the class, the position in
+/// the namespace and then in the list, and the list of calls.
+pub(crate) static SET_NAMES: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    // With room for a copy of the function and its arguments and the result.
+    slots: SET_SLOTS as u16 + 5,
+    step: set_names,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
+const SET_CLASS: usize = 4;
+const POSITION: usize = 5;
+const CALLS: usize = 6;
+const SET_SLOTS: usize = 7;
+/// The names of a namespace that one step looks at. Each can take a look-up in
+/// 64 classes, which is 1,024 words.
+const NAMES_PER_STEP: usize = 3;
+/// The price of one name, apart from the look-up in the classes.
+const NAME_WORDS: usize = 16;
+/// The entries of a namespace that one step goes over, deleted ones included.
+const SCAN_PER_STEP: usize = 128;
+/// The price of one entry that is gone over, in words.
+const ENTRY_WORDS: usize = 3;
+
+fn set_names(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let zero = Value::int(0).ok_or(Fault::Corrupt)?;
+    Ok(match frame.step()? {
+        0 => {
+            let class = frame.slot(0)?;
+            while frame.len()? < SET_SLOTS {
+                frame.push(Value::NULL)?;
+            }
+            let calls = list::new_list(frame.context().heap, &[])?;
+            frame.set_slot(SET_CLASS, class)?;
+            frame.set_slot(POSITION, zero)?;
+            frame.set_slot(CALLS, calls)?;
+            Step::More(1)
+        }
+        1 => collect(frame)?,
+        2 => {
+            let (calls, at) = (frame.slot(CALLS)?, position(frame)?);
+            let heap = frame.context().heap;
+            if at >= list::len(heap, calls)? {
+                return Ok(Step::Done(frame.slot(SET_CLASS)?));
+            }
+            let call = list::get(heap, calls, at)?.ok_or(Fault::Corrupt)?;
+            let part = |n| heap.values(call)?.get(n).ok_or(Fault::Corrupt);
+            let (function, receiver, name) = (part(0)?, part(1)?, part(2)?);
+            let class = frame.slot(SET_CLASS)?;
+            for (n, value) in [function, receiver, class, name].into_iter().enumerate() {
+                frame.set_slot(n, value)?;
+            }
+            Step::More(3)
+        }
+        3 => Step::Call {
+            arguments: 3,
+            then: 4,
+        },
+        _ => {
+            let next = small(position(frame)? + 1)?;
+            frame.set_slot(POSITION, next)?;
+            frame.pop()?;
+            Step::More(2)
         }
     })
+}
+
+fn position(frame: &Native<'_, '_>) -> Result<usize, Fault> {
+    let at = frame.slot(POSITION)?.as_int();
+    at.and_then(|n| usize::try_from(n).ok())
+        .ok_or(Fault::Corrupt)
+}
+
+fn small(n: usize) -> Result<Value, Fault> {
+    i32::try_from(n)
+        .ok()
+        .and_then(Value::int)
+        .ok_or(Fault::Corrupt)
+}
+
+/// Looks at some names of the namespace, up to the first that has a
+/// `__set_name__`, whose call goes into the list.
+fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (class, calls) = (frame.slot(SET_CLASS)?, frame.slot(CALLS)?);
+    let mut from = position(frame)?;
+    let end = from.saturating_add(SCAN_PER_STEP);
+    let mut cx = frame.context();
+    let namespace = class::namespace(cx.heap, class)?;
+    for _ in 0..NAMES_PER_STEP {
+        let found = dict::next_entry_before(cx.heap, namespace, from, end)?;
+        let used = dict::used(cx.heap, namespace)?;
+        let next = found.map_or(end.min(used), |(next, ..)| next);
+        cx.charge(next.saturating_sub(from).saturating_mul(ENTRY_WORDS));
+        from = next;
+        let Some((_, name, value)) = found else {
+            if end >= used {
+                frame.set_slot(POSITION, small(0)?)?;
+                return Ok(Step::More(2));
+            }
+            break;
+        };
+        cx.charge(NAME_WORDS);
+        // Only a call that is bound, as `setname_maybe_bind_append`: an
+        // attribute of the value itself or a static method is none.
+        let Some((function, receiver)) = attribute::method(&mut cx, value, names::__SET_NAME__)?
+        else {
+            continue;
+        };
+        if receiver.is_null() {
+            continue;
+        }
+        let call = attribute::alloc(cx.heap, Kind::Tuple, &[function, receiver, name])?;
+        let cost = list::growth_cost(cx.heap, calls)?;
+        cx.charge(cost);
+        list::append(cx.heap, calls, call)?;
+        break;
+    }
+    frame.set_slot(POSITION, small(from)?)?;
+    Ok(Step::More(1))
 }
 
 /// A call of a class. Slots: what is called, the tuple of positional
@@ -79,6 +218,7 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => match class::lookup(&mut frame.context(), class, names::__NEW__)? {
             // `__new__` is a static method, which gets the class.
             Some(new) => {
+                let (new, _) = attribute::convert(&mut frame.context(), new, Value::NULL, class)?;
                 frame.set_slot(CALLED, new)?;
                 Step::CallPacked {
                     first: class,
@@ -108,7 +248,8 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             match class::lookup(&mut frame.context(), class, names::__INIT__)? {
                 Some(init) => {
                     // Only a function of Python takes the instance.
-                    let (_, bound) = class::bind(frame.context().heap, init, instance)?;
+                    let (init, bound) =
+                        attribute::convert(&mut frame.context(), init, instance, class)?;
                     frame.set_slot(CALLED, init)?;
                     Step::CallPacked {
                         first: bound,

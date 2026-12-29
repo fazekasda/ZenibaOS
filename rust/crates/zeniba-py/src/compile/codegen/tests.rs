@@ -735,7 +735,7 @@ fn constant(heap: &mut Heap<'_>, tables: &mut Tables, value: Value) -> (usize, u
         assert!(cost <= 4096 / 64 + 8, "{cost}");
         match found {
             Ok(index) => return (index, calls, total),
-            Err(Stop::Again) => {}
+            Err(Stop::More | Stop::Again) => {}
             Err(_) => panic!("no index"),
         }
     }

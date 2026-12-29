@@ -14,6 +14,7 @@ extern crate std;
 use super::block::{get, number, set, set_number};
 use super::comp::NAMES_PIECE;
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
 use crate::string::str_bytes;
 use crate::{Fault, Value, dict};
 
@@ -212,18 +213,19 @@ pub(super) fn id_count(heap: &Heap<'_>, scope: Value) -> Result<usize, Fault> {
 /// bytes, so their number alone does not bound the work.
 pub(super) const NAMES_FUEL: u32 = 128;
 
-/// The price of a place of a dictionary that a look-up reads, in words.
-const PLACE_WORDS: usize = 4;
+/// The fuel of what the dictionaries have read since `from` words were counted.
+pub(super) fn names_read(heap: &Heap<'_>, from: usize) -> u32 {
+    let words = heap.read_pending().saturating_sub(from);
+    u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX / 2)
+}
 
-/// The fuel for looking a name up among those of a scope: its bytes are hashed
-/// and compared, and names with the same hash make many places to read.
-pub(super) fn lookup_fuel(heap: &Heap<'_>, scope: Value, name: Value) -> Result<u32, Fault> {
+/// The fuel for looking a name up among those of a scope, for the hash of its
+/// bytes. What the dictionary then reads it counts itself.
+pub(super) fn lookup_fuel(heap: &Heap<'_>, name: Value) -> Result<u32, Fault> {
     let len = str_bytes(heap, name)?.len();
     #[cfg(test)]
     BYTES_LOOKED_UP.with(|bytes| bytes.set(bytes.get() + len));
-    let hash = dict::direct_hash(heap, name)?.ok_or(Fault::Corrupt)?;
-    let (_, places) = dict::get_hashed(heap, get(heap, scope, IDS)?, name, hash)?;
-    let fuel = len / 32 + places.saturating_mul(PLACE_WORDS) / 16;
+    let fuel = len / 32;
     Ok(1 + u32::try_from(fuel).map_err(|_| Fault::Corrupt)?)
 }
 
@@ -343,7 +345,8 @@ pub(super) fn compute_things(
     };
     let end = count.min(done.at + NAMES_PIECE);
     let (mut at, mut spent) = (done.at, 0);
-    while at < end && spent < NAMES_FUEL {
+    let read = heap.read_pending();
+    while at < end && spent + names_read(heap, read) < NAMES_FUEL {
         let walked = walked.ok_or(Fault::Corrupt)?;
         let (name, mut id) = id_at(heap, walked, at)?;
         at += 1;
@@ -353,7 +356,7 @@ pub(super) fn compute_things(
                     continue;
                 }
                 // It is looked up here and again where it is replaced.
-                let fuel = lookup_fuel(heap, scope, name)?;
+                let fuel = lookup_fuel(heap, name)?;
                 spent += fuel;
                 *cost += fuel;
                 match find(heap, scope, name)? {
@@ -390,7 +393,7 @@ pub(super) fn compute_things(
                 done.locals += 1;
             }
         }
-        let fuel = lookup_fuel(heap, scope, name)?;
+        let fuel = lookup_fuel(heap, name)?;
         spent += fuel;
         *cost += fuel;
         if !replace(heap, scope, name, id)? {

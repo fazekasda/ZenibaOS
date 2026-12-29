@@ -160,6 +160,8 @@ pub struct Heap<'m> {
     free_words: u32,
     lists: free::Lists,
     gc: gc::Gc,
+    /// Words that dictionaries have read and no step has paid for yet.
+    read: core::cell::Cell<usize>,
 }
 
 impl<'m> Heap<'m> {
@@ -179,6 +181,7 @@ impl<'m> Heap<'m> {
             free_words: len - first,
             lists: free::Lists::default(),
             gc: gc::Gc::default(),
+            read: core::cell::Cell::new(0),
         };
         if let Some(tables) = heap.words.get_mut(..first as usize) {
             tables.fill(0);
@@ -187,6 +190,24 @@ impl<'m> Heap<'m> {
         heap.make_free(first, len - first)
             .map_err(|_| ArenaError::TooSmall)?;
         Ok(heap)
+    }
+
+    /// Counts words that a dictionary has read, past what every look-up has.
+    pub(crate) fn note_read(&self, words: usize) {
+        self.read.set(self.read.get().saturating_add(words));
+    }
+
+    /// The words counted and not taken yet, for a task that ends by the work
+    /// it has done.
+    pub(crate) fn read_pending(&self) -> usize {
+        self.read.get()
+    }
+
+    /// The words counted and not taken, in multiples of `unit`. The rest
+    /// stays for later.
+    pub(crate) fn take_read(&self, unit: usize) -> usize {
+        let rest = self.read.get() % unit.max(1);
+        self.read.replace(rest) - rest
     }
 
     /// A block with a zeroed payload, so values start as `NULL`. Zeroing takes
