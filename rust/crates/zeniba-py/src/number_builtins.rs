@@ -7,11 +7,12 @@
 // Copyright (c) 2013, 2014 Damien P. George
 
 use crate::float;
+use crate::heap::Kind;
 use crate::int::{self, MAX_DIGITS};
 use crate::object::{self, Builtin};
 use crate::ops::{self, UnaryOp, number};
 use crate::string;
-use crate::{Context, Error, Fault, Later, Value, memoryview, names};
+use crate::{Context, Error, Fault, Later, Value, memoryview, names, set_methods};
 
 /// The bytes of an integer of [`MAX_DIGITS`].
 const MAX_BYTES: usize = MAX_DIGITS * 4;
@@ -111,6 +112,14 @@ pub(crate) fn hash(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Faul
     } else if int::is_int(cx.heap, value)? {
         cx.charge(1);
         int::hash(cx.heap, value)?
+    } else if set_methods::is_set(cx.heap, value)? {
+        match cx.heap.kind(value)? {
+            Kind::FrozenSet => set_methods::hash(cx, value)?,
+            _ => {
+                let name = ops::type_name(cx, value)?;
+                return Err(cx.raise(Error::Unhashable(name)));
+            }
+        }
     } else {
         return ops::not_yet(cx, Later::Rs13);
     };

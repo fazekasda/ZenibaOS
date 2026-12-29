@@ -291,6 +291,7 @@ static_names! {
         NET = "net",
         WIFI = "wifi",
         NET_WIFI = "net.wifi",
+        FROZENSET = "frozenset",
     }
 }
 

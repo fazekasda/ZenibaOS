@@ -45,6 +45,8 @@ mod report;
 pub(crate) mod sequence;
 #[cfg(test)]
 mod sequence_tests;
+#[cfg(test)]
+mod set_tests;
 mod step;
 pub(crate) mod stepped;
 #[cfg(test)]

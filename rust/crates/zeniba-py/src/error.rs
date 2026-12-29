@@ -275,6 +275,8 @@ pub enum Error {
     DictEmpty,
     /// `ValueError: dict update sequence has wrong length`.
     PairLength,
+    /// `KeyError: pop from an empty set`.
+    SetEmpty,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -381,7 +383,7 @@ impl Error {
             Self::NotInSequence | Self::EmptySequence | Self::SortChanged | Self::PairLength => {
                 object::VALUE_ERROR
             }
-            Self::DictEmpty => object::KEY_ERROR,
+            Self::DictEmpty | Self::SetEmpty => object::KEY_ERROR,
             Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -588,6 +590,7 @@ impl Error {
             Self::DictChanged => none(106),
             Self::DictEmpty => none(107),
             Self::PairLength => none(108),
+            Self::SetEmpty => none(109),
         }
     }
 
@@ -736,6 +739,7 @@ impl Error {
             106 => Self::DictChanged,
             107 => Self::DictEmpty,
             108 => Self::PairLength,
+            109 => Self::SetEmpty,
             _ => return None,
         })
     }
