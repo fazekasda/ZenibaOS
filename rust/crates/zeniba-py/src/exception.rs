@@ -11,6 +11,12 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
+// An instance of a class with a built-in exception base follows the handling of
+// a native base.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objtype.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2016 Paul Sokolovsky
+
 // The match of `except` follows `mp_binary_op`.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/runtime.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George

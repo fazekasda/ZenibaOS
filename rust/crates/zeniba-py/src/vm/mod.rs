@@ -7,6 +7,8 @@
 pub(crate) mod access;
 #[cfg(test)]
 mod attribute_tests;
+#[cfg(test)]
+mod base_tests;
 mod call;
 #[cfg(test)]
 mod call_tests;

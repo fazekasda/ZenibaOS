@@ -564,7 +564,7 @@ These are on purpose and stay.
 - A class has at most 64 entries in its order and at most 64 bases. More raise `RuntimeError`.
 - A class name of more than 255 characters is accepted. MicroPython raises `RuntimeError`.
 - `hasattr` and `getattr` with a default take an `AttributeError` that a getter or a `__get__` raises as a missing attribute. MicroPython then answers that there is one, and gives the property or descriptor itself. For a property without a getter both do as MicroPython.
-- `with` on an object whose `__enter__` or `__exit__` comes from a property or `__getattr__` raises `NotImplementedError`. Part d3 closes this.
+- The arguments of an instance of an exception class are there as soon as it is made. A `__init__` of the class can read `self.args` before it calls `super().__init__`, where MicroPython raises `AttributeError`. A `__new__` of the class does not change what `print` writes: MicroPython can write `<function>` there.
 - `__set_name__` calls run in the order in which the names were stored. MicroPython walks its table of the namespace.
 - A property, a descriptor, `__setattr__` or `__delattr__` can be stored to a class that others already inherit from, and so can `__set__` and `__delete__`. MicroPython raises `AttributeError` for the first of them that such a class gets.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
@@ -626,7 +626,7 @@ Still open, for part e or f of RS13:
 
 A type value is a static object of the VM, a type of handles, or a class of the program (`class`). `class` and `type(name, bases, dict)` end in one function that makes the class.
 
-**Blocks.** A class holds its name, the tuple of its bases, the dictionary of its namespace and its **order**. An instance holds its class, the dictionary of its attributes and, for a class with a built-in base, the value of that base.
+**Blocks.** A class holds its name, the tuple of its bases, the dictionary of its namespace and its **order**. An instance holds its class, the dictionary of its attributes and, for a class with a built-in base, the value of that base. An instance of a class of an exception is different, see Exceptions.
 
 **The order** is the list of classes that a look-up searches: the class, then the orders of its bases one after another, each class once, without `object`. This gives what MicroPython's search (depth first, left to right, not Python's MRO) gives, without recursion and without the repeated visits of a tree with shared bases. It is made with the class, because bases never change. All bases are checked first. A base that the order has already is skipped, as its whole order is there too. Each class keeps the position that it was last put at, so one look says whether it is in the order: it is if the order has it there. So one step reads at most 4,096 words of entries and positions for an order that fits, and at most 64 more for one that is refused, however the classes lie in the arena. The headers of the blocks that hold them are not counted.
 
@@ -639,13 +639,15 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, three names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it.
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format` and inside a container. Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it.
 
-**A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`.
+**A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`. So far only the exception types are built-in bases. Another built-in type as a base raises `NotImplementedError`.
 
 ## Exceptions
 
-The built-in exception types are static types with MicroPython's hierarchy. A type has a `base`, and `exception::is_subclass` walks the bases for `except`. RS13 adds classes of Python there.
+The built-in exception types are static types with MicroPython's hierarchy. A type has a `base`, and `exception::is_subclass` walks the bases for `except`.
+
+**A class of an exception** is a class of the program with one of these types among its bases. Its instance is an exception block that also holds the class and the dictionary of its attributes, so raising, unwinding and the traceback are those of every exception. `except` with a class of the program looks in the order of the class of what was raised, and with a built-in type at the built-in base. The arguments are given when the instance is made. `__init__` of the built-in type, which `super().__init__` reaches, replaces them and marks the block, so that the construction does not set them again. A class without that call takes no keyword arguments. `args`, `value` and `errno` come from the built-in base and hide class attributes of later bases. `__str__` and `__repr__` of the classes are asked for by the frames that write values. The report of an uncaught exception runs no Python.
 
 An exception is a block with its class, the tuple of its arguments and the numbers of an `Error`. Rust raises an `Error`, which is data: `Context::raise` keeps it in the VM and returns `Fault::Raise`. The next step makes the exception block, which can end in `NoSpace` and run again like any other. The block has no arguments yet. They are made from the numbers when a program reads `args`, so a message costs nothing while nobody looks at it. Text is MicroPython's at its normal level of detail.
 

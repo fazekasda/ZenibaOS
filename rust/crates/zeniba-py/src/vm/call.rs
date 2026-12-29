@@ -610,6 +610,7 @@ impl Vm<'_> {
             }
             let made = class::new_instance(&mut self.heap, class)?;
             if native && args.positional > 0 {
+                self.context().charge(args.positional);
                 let tuple = self.heap.alloc_filling(Kind::Tuple, args.positional)?;
                 let items = self.stack.get(start..start + args.positional);
                 self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;

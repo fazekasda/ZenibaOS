@@ -21,7 +21,7 @@ fn try_except(
 }
 
 /// As [`try_except`], with the labels from `at` on, so that two can nest.
-fn try_except_at(
+pub(super) fn try_except_at(
     at: u32,
     code: Asm,
     body: impl FnOnce(Asm) -> Asm,
