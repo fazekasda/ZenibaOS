@@ -65,6 +65,11 @@ use tables::Tables;
 pub const MAX_TASKS: usize = 1 << 16;
 /// The values of a task: what it is, a value and two numbers.
 const TASK_VALUES: usize = 4;
+/// The scopes that one task takes the tree from.
+const DROPPED_PIECE: usize = 256;
+/// The fuel of a step that moves a dictionary on, which writes at most 512
+/// words.
+const REBUILD_FUEL: u32 = 32;
 
 /// How far a compilation has got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +273,7 @@ impl State {
         let copied = block::grow(heap, &mut array, used, used + TASK_VALUES)?;
         if copied > 0 {
             set(heap, self.tasks, 0, array)?;
-            self.cost += (copied / 64) as u32;
+            self.cost += (copied / 16) as u32;
         }
         set_number(heap, array, used, task as usize)?;
         set(heap, array, used + 1, value)?;
@@ -436,6 +441,7 @@ pub fn compile_step(
                 let cost = (state.cost, state.emit.cost);
                 state = before;
                 (state.cost, state.emit.cost) = cost;
+                state.cost = state.cost.saturating_add(REBUILD_FUEL);
             }
             // A step that ends in an error has done its work too.
             Err(Stop::Error(error)) => {

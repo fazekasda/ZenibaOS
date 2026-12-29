@@ -116,7 +116,7 @@ impl State {
         let copied = block::grow(heap, &mut array, count, count + 1)?;
         if copied > 0 {
             set(heap, self.scopes, 0, array)?;
-            self.cost += (copied / 64) as u32;
+            self.cost += (copied / 16) as u32;
         }
         set(heap, array, count, new)?;
         self.scope_count += 1;
@@ -190,7 +190,7 @@ impl State {
             if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
                 continue;
             }
-            let fuel = scope::lookup_fuel(heap, name)?;
+            let fuel = scope::lookup_fuel(heap, child, name)?;
             spent += fuel;
             self.cost += fuel;
             if scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free) {

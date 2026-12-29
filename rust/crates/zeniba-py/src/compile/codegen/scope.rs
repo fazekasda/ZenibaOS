@@ -212,13 +212,19 @@ pub(super) fn id_count(heap: &Heap<'_>, scope: Value) -> Result<usize, Fault> {
 /// bytes, so their number alone does not bound the work.
 pub(super) const NAMES_FUEL: u32 = 128;
 
-/// The fuel for looking a name up in a dictionary, which hashes its bytes and
-/// compares them with those that are there.
-pub(super) fn lookup_fuel(heap: &Heap<'_>, name: Value) -> Result<u32, Fault> {
+/// The price of a place of a dictionary that a look-up reads, in words.
+const PLACE_WORDS: usize = 4;
+
+/// The fuel for looking a name up among those of a scope: its bytes are hashed
+/// and compared, and names with the same hash make many places to read.
+pub(super) fn lookup_fuel(heap: &Heap<'_>, scope: Value, name: Value) -> Result<u32, Fault> {
     let len = str_bytes(heap, name)?.len();
     #[cfg(test)]
     BYTES_LOOKED_UP.with(|bytes| bytes.set(bytes.get() + len));
-    Ok(1 + u32::try_from(len / 32).map_err(|_| Fault::Corrupt)?)
+    let hash = dict::direct_hash(heap, name)?.ok_or(Fault::Corrupt)?;
+    let (_, places) = dict::get_hashed(heap, get(heap, scope, IDS)?, name, hash)?;
+    let fuel = len / 32 + places.saturating_mul(PLACE_WORDS) / 16;
+    Ok(1 + u32::try_from(fuel).map_err(|_| Fault::Corrupt)?)
 }
 
 // For the tests of the work of one step.
@@ -346,7 +352,8 @@ pub(super) fn compute_things(
                 if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
                     continue;
                 }
-                let fuel = lookup_fuel(heap, name)?;
+                // It is looked up here and again where it is replaced.
+                let fuel = lookup_fuel(heap, scope, name)?;
                 spent += fuel;
                 *cost += fuel;
                 match find(heap, scope, name)? {
@@ -383,7 +390,7 @@ pub(super) fn compute_things(
                 done.locals += 1;
             }
         }
-        let fuel = lookup_fuel(heap, name)?;
+        let fuel = lookup_fuel(heap, scope, name)?;
         spent += fuel;
         *cost += fuel;
         if !replace(heap, scope, name, id)? {

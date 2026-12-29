@@ -67,10 +67,26 @@ pub fn len(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
 /// The value of a key that needs no Python code. Stored keys that would need
 /// `__eq__` count as different, which suits lookups by name.
 pub fn get(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<Value>, Fault> {
-    match locate(heap, dict, key)? {
-        Some(entry) => Ok(Some(entry_at(heap, dict, entry)?.1)),
-        None => Ok(None),
-    }
+    let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
+    Ok(get_hashed(heap, dict, key, hash)?.0)
+}
+
+/// [`get`] with the [`direct_hash`] of the key, for a caller that looks in many
+/// dictionaries: a `str` is read once to hash it, not once for each. It also
+/// says how many places of the dictionary it read, which names with the same
+/// hash make many, for the caller to charge.
+pub(crate) fn get_hashed(
+    heap: &Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+) -> Result<(Option<Value>, usize), Fault> {
+    let (entry, places) = locate_hashed(heap, dict, key, hash)?;
+    let value = match entry {
+        Some(entry) => Some(entry_at(heap, dict, entry)?.1),
+        None => None,
+    };
+    Ok((value, places))
 }
 
 /// Stores under a key that needs no Python code. `false` means that the
@@ -431,16 +447,18 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
         while from < used && budget >= COPY_COST {
             let entry = triple(heap, entries, from)?;
             let [key, _, hash] = entry;
+            let mut cost = COPY_COST;
             if !key.is_null() {
                 heap.fill(new_entries, &entry)?;
                 if !new_index.is_null() {
                     let hash = hash.as_int().ok_or(Fault::Corrupt)?.cast_unsigned();
-                    place(heap, new_index, hash, to)?;
+                    // Names with one hash make long runs of slots.
+                    cost = cost.max(place(heap, new_index, hash, to)?);
                 }
                 to += 1;
             }
             from += 1;
-            budget -= COPY_COST;
+            budget = budget.saturating_sub(cost);
         }
         set_field(heap, dict, COPIED, to as u32)?;
         if from < used {
@@ -491,19 +509,36 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
 /// The entry of a key that needs no Python code.
 fn locate(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<usize>, Fault> {
     let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
+    Ok(locate_hashed(heap, dict, key, hash)?.0)
+}
+
+fn locate_hashed(
+    heap: &Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+) -> Result<(Option<usize>, usize), Fault> {
     let mut visited = 0;
     loop {
         match scan(heap, dict, key, hash, &mut visited, u32::MAX)? {
-            Look::Same(entry) => return Ok(Some(entry)),
+            Look::Same(entry) => return Ok((Some(entry), visited as usize)),
             // A stored key that needs `__eq__` counts as different.
             Look::Ask(_) | Look::More => {}
-            Look::Absent => return Ok(None),
+            Look::Absent => return Ok((None, visited as usize)),
         }
     }
 }
 
-/// Puts an entry number into the first free slot of an index.
-fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<(), Fault> {
+/// The slot of an index of this size where the search for a key begins, for a
+/// test that makes names collide.
+#[cfg(test)]
+pub(crate) fn home_slot(hash: u32, slots: usize) -> usize {
+    start_slot(hash, slots)
+}
+
+/// Puts an entry number into the first free slot of an index, and says how
+/// many slots it read.
+fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<usize, Fault> {
     let slots = heap.raw_mut(index)?;
     let mask = slots.len().checked_sub(1).ok_or(Fault::Corrupt)?;
     let start = start_slot(hash, slots.len());
@@ -511,7 +546,7 @@ fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<(
         let slot = slots.get_mut((start + n) & mask).ok_or(Fault::Corrupt)?;
         if *slot == 0 || *slot == DELETED {
             *slot = entry as u32 + 1;
-            return Ok(());
+            return Ok(n + 1);
         }
     }
     Err(Fault::Corrupt)

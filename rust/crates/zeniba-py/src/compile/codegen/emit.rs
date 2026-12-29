@@ -738,6 +738,7 @@ impl Emit {
     /// The load, store or delete of a name. The scope pass only records what
     /// the scope does with it; the later passes emit what it has become.
     fn id(&mut self, heap: &mut Heap<'_>, name: Value, access: Access) -> Result<(), Stop> {
+        self.cost += scope::lookup_fuel(heap, self.scope, name)?;
         if self.pass == Pass::Scope {
             let done = match access {
                 Access::Load => {
@@ -963,8 +964,10 @@ impl Emit {
             array = heap.alloc(Kind::Values, 4)?;
             set(heap, self.scope, scope::CHILDREN, array)?;
         }
-        if block::grow(heap, &mut array, at, at + 1)? > 0 {
+        let grown = block::grow(heap, &mut array, at, at + 1)?;
+        if grown > 0 {
             set(heap, self.scope, scope::CHILDREN, array)?;
+            self.cost += (grown / 16) as u32;
         }
         set_number(heap, array, at, child)?;
         self.children = at + 1;

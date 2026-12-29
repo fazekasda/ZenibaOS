@@ -170,7 +170,7 @@ impl Tables {
             let copied = block::grow(heap, &mut grown, index, index + 1)?;
             if copied > 0 {
                 set(heap, self.consts, at, grown)?;
-                *cost = cost.saturating_add((copied / 64) as u32);
+                *cost = cost.saturating_add((copied / 16) as u32);
             }
             set(heap, grown, index, item)?;
         }
