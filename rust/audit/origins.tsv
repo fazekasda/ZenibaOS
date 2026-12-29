@@ -162,3 +162,5 @@ crates/zeniba-py/src/dict_methods.rs	https://github.com/micropython/micropython/
 crates/zeniba-py/src/vm/fill.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objdict.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/compile/codegen/comp.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 licenses/libm-SunPro.txt	https://github.com/rust-lang/compiler-builtins/blob/dfd2203a4d6110820ad7bb65cafe1bf331a03a3d/libm/src/math/atan2.rs	dfd2203a4d6110820ad7bb65cafe1bf331a03a3d	MIT
+crates/zeniba-py/src/set_methods.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objset.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/vm/fill.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objset.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

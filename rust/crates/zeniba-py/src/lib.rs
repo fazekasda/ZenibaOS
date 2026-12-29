@@ -38,6 +38,7 @@ pub mod ops;
 mod range;
 mod seq;
 mod seq_builtins;
+mod set_methods;
 pub mod string;
 mod text;
 mod text_builtins;

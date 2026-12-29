@@ -65,6 +65,7 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
                 | Kind::Tuple
                 | Kind::Dict
                 | Kind::Set
+                | Kind::FrozenSet
                 | Kind::Range
                 | Kind::Slice
                 | Kind::Exception
@@ -209,6 +210,7 @@ fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         Kind::List => b"[",
         Kind::Tuple => b"(",
         Kind::Dict | Kind::Set => b"{",
+        Kind::FrozenSet => b"frozenset({",
         Kind::View => view::opening(frame.context().heap, value)?,
         Kind::Range => b"range(",
         Kind::Slice => b"slice(",
@@ -224,10 +226,14 @@ fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
     };
     if at == 0 {
-        if kind == Kind::Set {
+        if matches!(kind, Kind::Set | Kind::FrozenSet) {
             let cx = &frame.context();
             if ops::types::set_keys(cx, value).and_then(|keys| dict::len(cx.heap, keys))? == 0 {
-                literal(frame, b"set()")?;
+                let empty: &[u8] = match kind {
+                    Kind::Set => b"set()",
+                    _ => b"frozenset()",
+                };
+                literal(frame, empty)?;
                 return Ok(Step::Done(Value::NONE));
             }
         }
@@ -289,7 +295,7 @@ fn before_item(
         _ => {
             let cx = &frame.context();
             let keys = match kind {
-                Kind::Set => ops::types::set_keys(cx, value)?,
+                Kind::Set | Kind::FrozenSet => ops::types::set_keys(cx, value)?,
                 _ => value,
             };
             match dict::next_entry(cx.heap, keys, position)? {
@@ -306,6 +312,7 @@ fn before_item(
             Kind::List => b"]",
             Kind::Tuple if n == 1 => b",)",
             Kind::Dict | Kind::Set => b"}",
+            Kind::FrozenSet => b"})",
             Kind::View => b"])",
             _ => b")",
         };

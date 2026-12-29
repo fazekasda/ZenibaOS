@@ -214,6 +214,39 @@ pub fn copy(heap: &mut Heap<'_>, source: Value) -> Result<Value, Fault> {
     Ok(made)
 }
 
+/// Gives `into` the keys of `from`, which is left empty. `into` stays the same
+/// dictionary, so a search that is under way there begins again. It allocates
+/// nothing.
+pub(crate) fn take(heap: &mut Heap<'_>, into: Value, from: Value) -> Result<(), Fault> {
+    finish(heap, from)?;
+    clear(heap, into)?;
+    for n in [ENTRIES, INDEX] {
+        let moved = block(heap, from, n)?;
+        set_block(heap, into, n, moved)?;
+        set_block(heap, from, n, Value::NULL)?;
+    }
+    for n in [LEN, USED] {
+        let word = field(heap, from, n)?;
+        set_field(heap, into, n, word)?;
+        set_field(heap, from, n, 0)?;
+    }
+    touch(heap, into)?;
+    touch(heap, from)
+}
+
+/// The sum of the hashes of the keys, which does not depend on their order.
+pub(crate) fn hash_sum(heap: &Heap<'_>, dict: Value) -> Result<u32, Fault> {
+    let mut sum = 0u32;
+    for entry in 0..used(heap, dict)? {
+        let [key, _, hash] = triple(heap, block(heap, dict, ENTRIES)?, entry)?;
+        if !key.is_null() {
+            let hash = hash.as_int().ok_or(Fault::Corrupt)?;
+            sum = sum.wrapping_add(hash.cast_unsigned());
+        }
+    }
+    Ok(sum & HASH_MASK)
+}
+
 /// The last entry that is in use: its number, key and value.
 pub fn last_entry(heap: &Heap<'_>, dict: Value) -> Result<Option<(usize, Value, Value)>, Fault> {
     let entries = block(heap, dict, ENTRIES)?;

@@ -1,5 +1,5 @@
 //! The frames that compare containers, and what needs such a comparison: the
-//! searches of a sequence, and a table whose key is a tuple.
+//! searches of a sequence, and a table whose key is a tuple or a `frozenset`.
 //!
 //! No comparison recurses. A frame compares one pair of containers. For a pair
 //! of items that it cannot decide itself it asks for the operator `==`, which
@@ -19,7 +19,7 @@ use crate::heap::Kind;
 use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, Access, BinaryOp, Operation};
 use crate::string::HASH_MASK;
-use crate::{Error, Fault, Value, list, names, seq};
+use crate::{Error, Fault, Value, names, seq};
 
 /// The pairs that one step compares without asking.
 const PAIRS: usize = 32;
@@ -220,7 +220,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         }
         let cx = &mut frame.context();
         let (keys, others) = match kind {
-            Kind::Set => (
+            Kind::Set | Kind::FrozenSet => (
                 ops::types::set_keys(cx, left)?,
                 ops::types::set_keys(cx, right)?,
             ),
@@ -237,7 +237,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         frame.set_slot(NEXT, small(next)?)?;
         frame.set_slot(LEFT, key)?;
         frame.set_slot(RIGHT, value)?;
-        if ops::is_tuple(frame.context().heap, key)? {
+        if ops::needs_frame(frame.context().heap, key)? {
             return Ok(operator(Operation::Table(Access::Find), others, key, 3));
         }
         let cx = &mut frame.context();
@@ -453,7 +453,7 @@ fn hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     })
 }
 
-/// A dictionary and a key that is a tuple. The arguments are the dictionary,
+/// A dictionary and a key that [`ops::needs_frame`]. The arguments are the dictionary,
 /// the key, a value to store and the [`Access`]. Slots: these, a [`Search`]
 /// and the key of the entry that is being compared, or what `==` said.
 pub(crate) static KEYED: Stepped = Stepped {
@@ -542,7 +542,7 @@ fn act(frame: &mut Native<'_, '_>, search: &Search, entry: Option<usize>) -> Res
         (Access::Load | Access::Delete | Access::Pop, None) => {
             return Err(cx.raise(Error::Key(key)));
         }
-        (Access::Delete, Some(entry)) => {
+        (Access::Delete | Access::Toggle, Some(entry)) => {
             dict::remove(cx.heap, dict, entry)?;
             Value::NONE
         }
@@ -555,7 +555,7 @@ fn act(frame: &mut Native<'_, '_>, search: &Search, entry: Option<usize>) -> Res
             dict::set_value(cx.heap, dict, entry, new)?;
             Value::NONE
         }
-        (Access::Store | Access::SetDefault, None) => {
+        (Access::Store | Access::SetDefault | Access::Toggle, None) => {
             if !dict::insert_new(cx.heap, dict, key, search.hash(), new)? {
                 // A rebuild takes as long as the dictionary is large.
                 cx.charge(dict::len(cx.heap, dict)?.saturating_mul(8));
@@ -571,41 +571,4 @@ fn act(frame: &mut Native<'_, '_>, search: &Search, entry: Option<usize>) -> Res
         }
     };
     Ok(Step::Done(value))
-}
-
-/// A set of the items of a list, one of which is a tuple. The arguments are
-/// the list and the set. Slots: these and the position.
-pub(crate) static SET_FILL: Stepped = Stepped {
-    calls: Calls::ALWAYS,
-    ..frame(5, set_fill)
-};
-
-fn set_fill(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let step = frame.step()?;
-    if step == 0 {
-        reserve(frame, 3)?;
-        frame.set_slot(2, small(0)?)?;
-        return Ok(Step::More(1));
-    }
-    reserve(frame, 3)?;
-    let (items, set) = (frame.slot(0)?, frame.slot(1)?);
-    let at = read(frame.slot(2)?)?;
-    // In step 2 the item at the position has been added by a frame.
-    if step == 1 {
-        let cx = &mut frame.context();
-        let Some(next) = list::get(cx.heap, items, at)? else {
-            return Ok(Step::Done(set));
-        };
-        let keys = ops::types::set_keys(cx, set)?;
-        if ops::check_key(cx, next)? {
-            return Ok(Step::Operator {
-                operation: Operation::Table(Access::Store),
-                operands: [keys, next, Value::NONE],
-                then: 2,
-            });
-        }
-        dict::set(cx.heap, keys, next, Value::NONE)?;
-    }
-    frame.set_slot(2, small(at + 1)?)?;
-    Ok(Step::More(1))
 }

@@ -186,7 +186,7 @@ fn copy(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let &[source] = args else {
         return Err(Fault::Corrupt);
     };
-    cx.charge(dict::len(cx.heap, source)?.saturating_mul(8));
+    cx.charge(dict::used(cx.heap, source)?.saturating_mul(8));
     done(dict::copy(cx.heap, source)?)
 }
 
