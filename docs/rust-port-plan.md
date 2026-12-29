@@ -30,7 +30,7 @@ Made by the maintainer on 24 December 2026.
 | How are HTTPS certificates checked? | By our own client, always. There is no switch to turn it off |
 | USB development on after installation? | Yes, with a switch in Settings |
 | What if the Rust interpreter is slow? | It stays in Rust. We measure from the start and optimise at the end. There is no version with C MicroPython inside |
-| What is tested now? | Everything compiles and links, and tests run on the computer. The emulator for tasks that name it. No badge. See [testing](#testing) |
+| What is tested now? | Everything compiles and links, tests run on the computer, and the image boots in the emulator. No badge. See [testing](#testing) |
 | How much computer time? | Little. See [building](#building) |
 | Today's apps and the CTF? | They move later. The experiment uses new test apps only |
 
@@ -340,7 +340,7 @@ What the compiler can show, if we let it:
 
 Authors write unit tests for the pure crates with the code, because they say what the code should do. `rust/check test` runs them.
 
-**What this does not show:** whether the image works. Tests on the computer reach no driver, no pin and no timing of the chip, and nothing has run on a badge. The image has been compiled, not run.
+**What this does not show:** whether the image works on a badge. Tests on the computer reach no driver, no pin and no timing of the chip. `rust/boot-check` boots the image in the emulator, which shows no timing either. Nothing has run on a badge.
 
 ## Building
 
@@ -355,6 +355,7 @@ The present set-up builds each check as a Nix derivation. That is safe for V1, b
 | `rust/check quick CRATE` | Format, `clippy` of one crate for the badge | While writing |
 | `rust/check test [CRATE] [FILTER]` | Unit tests of one crate or of all, on the computer | While writing |
 | `rust/check full` | Format, `clippy` of everything for the badge and for the computer, unit tests, link of the image, audits | Once before a push, and in CI |
+| `rust/boot-check` | The image booted in the emulator, its log and screens checked | For a task that names the emulator, and in CI |
 
 - **The script protects the computer.** It uses 4 of the 20 threads with low priority. A lock lets only one build run at a time, also between several checkouts and agents.
 - **Little to compile.** One profile for the image and one set of features, no matrix. `clippy` replaces `cargo check`, so the same work is not done twice. No debug information except line numbers. Procedural macros only for the bindings and Embassy's own.

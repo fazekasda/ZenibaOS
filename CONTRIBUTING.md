@@ -228,7 +228,7 @@ rust/check test                # unit tests on this computer
 rust/check full                # everything: tests, the image link and the audits
 ```
 
-It runs no image. `rust/suite` runs MicroPython's test suite. The check uses 4 jobs at low priority and takes the lock `~/.cache/zeniba-heavy.lock`, or the file named by `ZENIBA_HEAVY_LOCK`. A full check writes flash use, static SRAM use and build times to `rust/target/report/report.txt`. CI runs it and the suite in [`rust.yml`](.github/workflows/rust.yml), and skips the long jobs of `check.yml` for a change to nothing but `rust/` and that workflow. It uses no Actions cache: one entry was about 400 MB and saved 45 seconds a run ([E26](docs/emulator-implementation-plan.md#after-the-station-rc)). See [rust/README.md](rust/README.md).
+It runs no image. `rust/suite` runs MicroPython's test suite, and `rust/boot-check` boots the image in the emulator. The check uses 4 jobs at low priority and takes the lock `~/.cache/zeniba-heavy.lock`, or the file named by `ZENIBA_HEAVY_LOCK`. A full check writes flash use, static SRAM use and build times to `rust/target/report/report.txt`. CI runs it and the suite in [`rust.yml`](.github/workflows/rust.yml), and the boot check in [`rust-boot.yml`](.github/workflows/rust-boot.yml). It skips the long jobs of `check.yml` for a change to nothing but `rust/` and those workflows. It uses no Actions cache: one entry was about 400 MB and saved 45 seconds a run ([E26](docs/emulator-implementation-plan.md#after-the-station-rc)). See [rust/README.md](rust/README.md).
 
 ## Sending a change
 

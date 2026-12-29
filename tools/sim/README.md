@@ -20,7 +20,9 @@ skips its own writes. Here it always writes them, and the badge's branch is not
 run. Patch 0021 puts the boot ROM's copy of `FLASH_DEVINFO` at `0x400e033c`, its
 place in boot RAM on the chip, where the Rust flash driver accepts it. The
 emulator does not check CPACR for any coprocessor, so an image that does not
-enable one passes here.
+enable one passes here. Patch 0022 gives a device the 10 ms after a USB bus
+reset that the specification gives it. Without them the Rust image did not
+enumerate again after a watchdog reset.
 
 ## Clock and speed
 

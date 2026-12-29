@@ -110,6 +110,18 @@
               pkgs.util-linux
             ];
           };
+          # The shell of rust/boot-check: host tools for the flash file of the
+          # emulator and its sandbox. Nothing of them goes into an image.
+          boot = pkgs.mkShell {
+            inputsFrom = [ default ];
+            packages = [
+              pkgs.bubblewrap
+              pkgs.dosfstools
+              pkgs.mtools
+              pkgs.picotool
+              pkgs.python3
+            ];
+          };
           # The shell of rust/suite, with the stock tools and their tests.
           suite = pkgs.mkShell {
             inputsFrom = [ default ];
