@@ -162,7 +162,7 @@ fn errno(
     args: Value,
     count: usize,
 ) -> Result<Option<&'static [u8]>, Fault> {
-    if super::class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
+    if super::base_class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
         return Ok(None);
     }
     let first = cx.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;

@@ -12,7 +12,15 @@
 use super::Vm;
 use super::call::{After, Site};
 use super::step::Flow;
-use crate::{Fault, Value, exception, names, ops};
+use crate::attribute::{Invoke, Loaded};
+use crate::{Fault, Value, exception, names, object, ops};
+
+// The phases of `SETUP_WITH`, after 0 which loads `__exit__`.
+const EXIT_GIVEN: u8 = 1;
+const LOAD_ENTER: u8 = 2;
+const ENTER_GIVEN: u8 = 3;
+const CALL_ENTER: u8 = 4;
+const ENTERED: u8 = 5;
 
 // The phases of `WITH_CLEANUP`, by what was on top of `__exit__` and `self`.
 const NORMAL: u8 = 1;
@@ -23,24 +31,44 @@ const RETURNED: u8 = 3;
 
 impl Vm<'_> {
     /// `SETUP_WITH`: the context manager becomes `__exit__` and `self`, then
-    /// `__enter__` is called and its value pushed behind a new handler.
+    /// `__enter__` is called and its value pushed behind a new handler. Either
+    /// name can take a call to load, of a property or of `__getattr__`. The
+    /// manager stays in its slot until both are loaded.
     pub(super) fn setup_with(&mut self, n_exc_stack: u16, target: u32) -> Result<Flow, Fault> {
         match self.frame()?.phase {
             0 => {
                 let manager = self.operand(0)?;
-                let cx = &mut self.context();
-                let (exit, exit_self) = ops::attribute(cx, manager, names::__EXIT__)?;
-                let (enter, enter_self) = ops::attribute(cx, manager, names::__ENTER__)?;
-                self.check_room(3)?;
-                self.set_operand(0, exit)?;
-                self.push(exit_self)?;
-                self.push(enter)?;
-                self.push(enter_self)?;
-                self.frame_mut()?.phase = 1;
+                match ops::load(&mut self.context(), manager, names::__EXIT__)? {
+                    Loaded::Found(exit, exit_self) => {
+                        self.check_room(2)?;
+                        self.push(exit)?;
+                        self.push(exit_self)?;
+                        self.frame_mut()?.phase = LOAD_ENTER;
+                        Ok(Flow::Stay)
+                    }
+                    Loaded::Call(invoke) => self.load_by_call(&invoke, EXIT_GIVEN),
+                }
+            }
+            EXIT_GIVEN => {
+                // What a call gave is no method of anything.
+                self.push(Value::NULL)?;
+                self.frame_mut()?.phase = LOAD_ENTER;
                 Ok(Flow::Stay)
             }
-            1 => self.call_from(Site::method(0), After::Resume(2)),
-            2 => {
+            LOAD_ENTER => {
+                let manager = self.operand(2)?;
+                match ops::load(&mut self.context(), manager, names::__ENTER__)? {
+                    Loaded::Found(enter, enter_self) => self.lay_out_enter(enter, enter_self),
+                    Loaded::Call(invoke) => self.load_by_call(&invoke, ENTER_GIVEN),
+                }
+            }
+            ENTER_GIVEN => {
+                let enter = self.operand(0)?;
+                self.drop_operands(1)?;
+                self.lay_out_enter(enter, Value::NULL)
+            }
+            CALL_ENTER => self.call_from(Site::method(0), After::Resume(ENTERED)),
+            ENTERED => {
                 let depth = usize::from(self.frame()?.sp)
                     .checked_sub(1)
                     .ok_or(Fault::Corrupt)?;
@@ -49,6 +77,23 @@ impl Vm<'_> {
             }
             _ => Err(Fault::Corrupt),
         }
+    }
+
+    /// The call that gives `__enter__` or `__exit__`, whose value is pushed.
+    fn load_by_call(&mut self, invoke: &Invoke, phase: u8) -> Result<Flow, Fault> {
+        self.push_operation(object::ACCESS, &invoke.slots(), 0, After::Resume(phase))
+    }
+
+    /// Turns `manager, exit, self` into `exit, self, enter, self`.
+    fn lay_out_enter(&mut self, enter: Value, enter_self: Value) -> Result<Flow, Fault> {
+        let (exit, exit_self) = (self.operand(1)?, self.peek_value(0)?);
+        self.check_room(1)?;
+        self.set_operand(2, exit)?;
+        self.set_operand(1, exit_self)?;
+        self.set_operand(0, enter)?;
+        self.push(enter_self)?;
+        self.frame_mut()?.phase = CALL_ENTER;
+        Ok(Flow::Stay)
     }
 
     /// `WITH_CLEANUP`: calls `__exit__` and leaves what `END_FINALLY` needs.
