@@ -7,6 +7,7 @@ use super::block::{get, set, set_number};
 use super::driver::Task;
 use super::emit::{Pass, encode_uint};
 use super::scope::{self, IS_PARAM, IS_STAR_PARAM, Id, IdKind, ScopeKind};
+use super::tables::Tables;
 use super::{
     CompileError, Compiled, MAX_TASKS, State, Stop, TASK_VALUES, compile_step, new_compiler,
 };
@@ -690,4 +691,33 @@ fn locals_are_numbered_with_the_star_parameter_after_the_keyword_ones() {
     assert!(scope::compute_things(&mut heap, scope, None).unwrap());
     let numbers = [a, k, rest, local].map(|n| scope::find(&heap, scope, n).unwrap().unwrap().local);
     assert_eq!(numbers, [0, 1, 2, 3]);
+}
+
+#[test]
+fn equal_constants_are_one_and_their_size_is_charged() {
+    let mut memory = std::vec![0; 1 << 16];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let file = name(&mut heap, &mut names, "t.py");
+    let mut tables = Tables::new(&mut heap, file).unwrap();
+    let tuple = heap.alloc(Kind::Tuple, 3200).unwrap();
+    for at in 0..3200 {
+        set(&mut heap, tuple, at, Value::int(at as i32).unwrap()).unwrap();
+    }
+    let text = new_str(&mut heap, b"a constant text").unwrap().unwrap();
+    let same = new_str(&mut heap, b"a constant text").unwrap().unwrap();
+    let mut cost = 0;
+    for (value, index) in [
+        (tuple, 0),
+        (text, 1),
+        (same, 1),
+        (tuple, 0),
+        (Value::TRUE, 2),
+    ] {
+        let found = tables.constant(&mut heap, value, &mut cost).unwrap();
+        assert_eq!(found, index);
+    }
+    // Twice the tuple of 3,200 items, hashed and once compared.
+    assert!(cost >= 3 * 3200 / 16, "{cost}");
+    assert_eq!(tables.const_count, 3);
 }

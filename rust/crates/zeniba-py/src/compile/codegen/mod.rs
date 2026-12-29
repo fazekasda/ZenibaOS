@@ -394,16 +394,16 @@ pub fn compile_step(
 ) -> Result<Compiled, Fault> {
     let mut state = State::load(heap, compiler)?;
     while state.status == Status::Running {
-        state.cost = 0;
+        (state.cost, state.emit.cost) = (0, 0);
         let before = state;
         match state.piece(heap) {
             Ok(()) => {}
             // A dictionary grew by a part: the same piece again. What was done
             // for it stays charged.
             Err(Stop::Again) => {
-                let cost = state.cost;
+                let cost = (state.cost, state.emit.cost);
                 state = before;
-                state.cost = cost;
+                (state.cost, state.emit.cost) = cost;
             }
             Err(Stop::Error(error)) => {
                 let (index, line) = before.error_place(heap)?;
@@ -416,7 +416,8 @@ pub fn compile_step(
                 return Err(fault);
             }
         }
-        *fuel = fuel.saturating_sub(state.cost.saturating_add(1));
+        let cost = state.cost.saturating_add(state.emit.cost);
+        *fuel = fuel.saturating_sub(cost.saturating_add(1));
         if *fuel == 0 {
             break;
         }

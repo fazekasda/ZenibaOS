@@ -4,6 +4,9 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/emitcommon.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 
+#[cfg(test)]
+extern crate std;
+
 use super::block::{self, get, set};
 use super::error::{CompileError, Stop};
 use crate::heap::{Heap, Kind};
@@ -20,8 +23,10 @@ pub(super) struct Tables {
     /// A dictionary from a name to its index. MicroPython's null name, which no
     /// dictionary can hold, is under `None`.
     pub names: Value,
-    /// A holder of one value: the array of the constants, so that it can grow
-    /// at any point of a piece.
+    /// A holder of three values: the array of the constants, so that it can
+    /// grow at any point of a piece, for each constant the one before it with
+    /// the same hash, and a dictionary from a hash to the last constant that
+    /// has it.
     pub consts: Value,
     pub const_count: usize,
 }
@@ -33,9 +38,13 @@ impl Tables {
         if !dict::set_step(heap, names, file, block::int(0)?)? {
             return Err(Fault::Corrupt);
         }
-        let consts = heap.alloc(Kind::Values, 1)?;
-        let array = heap.alloc(Kind::Values, 8)?;
-        set(heap, consts, 0, array)?;
+        let consts = heap.alloc(Kind::Values, 3)?;
+        for at in [ARRAY, CHAIN] {
+            let array = heap.alloc(Kind::Values, 8)?;
+            set(heap, consts, at, array)?;
+        }
+        let hashes = dict::new_dict(heap)?;
+        set(heap, consts, HASHES, hashes)?;
         Ok(Self {
             names,
             consts,
@@ -63,27 +72,136 @@ impl Tables {
     }
 
     pub fn constant_at(&self, heap: &Heap<'_>, index: usize) -> Result<Value, Fault> {
-        get(heap, get(heap, self.consts, 0)?, index)
+        get(heap, get(heap, self.consts, ARRAY)?, index)
     }
 
     /// The index of a constant: of one that is strictly equal, else a new one.
-    /// The search takes time in proportion to the constants before it.
-    pub fn constant(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<usize, Stop> {
-        let array = get(heap, self.consts, 0)?;
-        for index in 0..self.const_count {
-            if strictly_equal(heap, get(heap, array, index)?, value)? {
+    /// `cost` gets the fuel for the size of the constant, once for its hash and
+    /// once for each constant with that hash that it is compared with.
+    pub fn constant(
+        &mut self,
+        heap: &mut Heap<'_>,
+        value: Value,
+        cost: &mut u32,
+    ) -> Result<usize, Stop> {
+        let hashes = get(heap, self.consts, HASHES)?;
+        // Before any look at the constant: a table that grows in steps would
+        // otherwise do that again for every step.
+        if !dict::reserve_step(heap, hashes)? {
+            return Err(Stop::Again);
+        }
+        let (hash, size) = hash_of(heap, value)?;
+        *cost = cost.saturating_add(size);
+        let key = block::int(hash as usize)?;
+        let head = match dict::get(heap, hashes, key)? {
+            Some(last) => last.as_int().ok_or(Fault::Corrupt)?,
+            None => -1,
+        };
+        let mut next = head;
+        // A step that was taken back may have left its constant at the head.
+        let mut last = -1;
+        while let Ok(index) = usize::try_from(next) {
+            let before = get(heap, get(heap, self.consts, CHAIN)?, index)?;
+            next = before.as_int().ok_or(Fault::Corrupt)?;
+            if index >= self.const_count {
+                continue;
+            }
+            if last < 0 {
+                last = index as i32;
+            }
+            *cost = cost.saturating_add(size);
+            #[cfg(test)]
+            COMPARED.with(|compared| compared.set(compared.get() + 1));
+            if strictly_equal(heap, self.constant_at(heap, index)?, value)? {
                 return Ok(index);
             }
         }
         let index = self.const_count;
-        let mut grown = array;
-        if block::grow(heap, &mut grown, index, index + 1)? > 0 {
-            set(heap, self.consts, 0, grown)?;
+        for (at, item) in [
+            (ARRAY, value),
+            (CHAIN, Value::int(last).ok_or(Fault::Corrupt)?),
+        ] {
+            let mut grown = get(heap, self.consts, at)?;
+            let copied = block::grow(heap, &mut grown, index, index + 1)?;
+            if copied > 0 {
+                set(heap, self.consts, at, grown)?;
+                *cost = cost.saturating_add((copied / 64) as u32);
+            }
+            set(heap, grown, index, item)?;
         }
-        set(heap, grown, index, value)?;
+        if !dict::set_step(heap, hashes, key, block::int(index)?)? {
+            return Err(Fault::Corrupt.into());
+        }
         self.const_count += 1;
         Ok(index)
     }
+}
+
+/// The values of [`Tables::consts`].
+const ARRAY: usize = 0;
+const CHAIN: usize = 1;
+const HASHES: usize = 2;
+
+// For the tests of the work of one step.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static COMPARED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// A hash that constants which are [`strictly_equal`] share, in the range of a
+/// small integer, and the fuel for the size of the constant.
+fn hash_of(heap: &Heap<'_>, value: Value) -> Result<(u32, u32), Stop> {
+    let mut stack = [(Value::NULL, 0); MAX_TUPLE_DEPTH];
+    let mut depth = 0;
+    let (mut hash, mut len) = (0x811c_9dc5_u32, 0_usize);
+    let mut next = Some(value);
+    while let Some(value) = next {
+        let mut add = |tag: u8, bytes: &[u8]| {
+            for &byte in [tag].iter().chain(bytes) {
+                hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+            len = len.saturating_add(bytes.len() + 8);
+        };
+        if let Some(text) = text(heap, value)? {
+            add(1, text);
+        } else if !matches!(value.class(), Class::Ref(_)) {
+            add(0, &value.bits().to_le_bytes());
+        } else {
+            match heap.kind(value)? {
+                Kind::Bytes => add(2, heap.bytes(value)?),
+                Kind::BigInt => {
+                    add(3, &[heap.flags(value)?]);
+                    for word in heap.payload(value)? {
+                        add(3, &word.to_le_bytes());
+                    }
+                }
+                Kind::Float => add(4, &float::get(heap, value)?.to_bits().to_le_bytes()),
+                Kind::Tuple => {
+                    let items = heap.values(value)?.len();
+                    add(5, &items.to_le_bytes());
+                    if items > 0 {
+                        let top = stack.get_mut(depth).ok_or(CompileError::TooDeep)?;
+                        *top = (value, 0);
+                        depth += 1;
+                    }
+                }
+                _ => return Err(Fault::Corrupt.into()),
+            }
+        }
+        // The next item of the innermost tuple.
+        next = None;
+        while let Some(top) = depth.checked_sub(1).and_then(|at| stack.get_mut(at)) {
+            let (tuple, at) = *top;
+            if at < heap.values(tuple)?.len() {
+                top.1 = at + 1;
+                next = Some(get(heap, tuple, at)?);
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let cost = u32::try_from(len / 64).unwrap_or(u32::MAX);
+    Ok((hash >> 2, cost))
 }
 
 /// The text of a `str`, which in a tree is also a name.

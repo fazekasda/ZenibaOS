@@ -60,6 +60,8 @@ pub(super) const EMIT_FIELDS: usize = 20;
 #[derive(Clone, Copy)]
 pub(super) struct Emit {
     pub tables: Tables,
+    /// The fuel that a step used in here, like `State::cost`.
+    pub cost: u32,
     /// A raw block with the offset of each label, `NULL` in the scope pass.
     pub labels: Value,
     pub pass: Pass,
@@ -89,6 +91,7 @@ impl Emit {
     pub fn new(tables: Tables) -> Self {
         Self {
             tables,
+            cost: 0,
             labels: Value::NULL,
             pass: Pass::Scope,
             scope: Value::NULL,
@@ -168,6 +171,7 @@ impl Emit {
                 consts,
                 const_count: int(const_count)?,
             },
+            cost: 0,
             labels,
             pass: *PASSES.get(int(pass)?).ok_or(Fault::Corrupt)?,
             scope,
@@ -695,7 +699,7 @@ impl Emit {
     /// A constant of the table of constants.
     pub fn load_object(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
         self.adjust(heap, 1)?;
-        let index = self.tables.constant(heap, value)?;
+        let index = self.tables.constant(heap, value, &mut self.cost)?;
         self.code_bytes(heap, &[opcode::LOAD_CONST_OBJ])?;
         Ok(self.uint(heap, index)?)
     }

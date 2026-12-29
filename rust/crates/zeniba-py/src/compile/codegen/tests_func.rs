@@ -12,6 +12,7 @@ const NAMES_BEFORE: usize = 1020;
 use super::block::{get, number};
 use super::driver::Task;
 use super::scope::NAMES_READ;
+use super::tables::COMPARED;
 use super::tests::{
     WORDS, body, compile, compile_block, compile_in, compile_short_of_memory, compiler,
 };
@@ -206,6 +207,8 @@ pub(super) struct Steps {
     /// How often the name of a parameter is done again, while the table of
     /// names grows.
     repeated: usize,
+    /// Constants that the search of one compares with.
+    compared: usize,
 }
 
 pub(super) fn largest_steps(source: &str) -> Steps {
@@ -221,6 +224,7 @@ pub(super) fn largest_steps(source: &str) -> Steps {
         let position = [0, 2].map(|at| number(&heap, tasks, top + at).unwrap());
         let naming = position[0] == Task::ArgumentNames as usize;
         NAMES_READ.with(|read| read.set(0));
+        COMPARED.with(|compared| compared.set(0));
         let mut fuel = 1;
         match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
             Compiled::More => {}
@@ -234,6 +238,7 @@ pub(super) fn largest_steps(source: &str) -> Steps {
             .info_offset
             .saturating_sub(before.emit.info_offset);
         largest.info = largest.info.max(info);
+        largest.compared = largest.compared.max(COMPARED.with(core::cell::Cell::get));
         if naming {
             largest.names = largest.names.max(NAMES_READ.with(core::cell::Cell::get));
             let tasks = get(&heap, after.tasks, 0).unwrap();
@@ -247,7 +252,7 @@ pub(super) fn largest_steps(source: &str) -> Steps {
 
 pub(super) fn assert_bounded(steps: &Steps) {
     assert!(
-        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2,
+        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2 && steps.compared <= 1,
         "{steps:?}"
     );
 }
@@ -269,6 +274,17 @@ fn the_work_of_a_step_is_bounded() {
     // Closed-over names and no parameter of its own.
     let source = "def f():\n    a = 1\n    def g():\n        b = a\n        c = a\n    return g\n";
     assert_bounded(&largest_steps(source));
+}
+
+/// A constant is not compared with all those before it.
+#[test]
+fn the_search_for_a_constant_is_bounded() {
+    let source: String = (0..2000)
+        .map(|i| format!("a = 'a constant text {i}'\nb = (1, {i})\n"))
+        .collect();
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert_eq!(steps.compared, 1);
 }
 
 /// An error has the line of its node, or of the statement around it, also
