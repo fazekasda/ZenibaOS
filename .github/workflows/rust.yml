@@ -40,6 +40,8 @@ jobs:
         run: |
           ZENIBA_RUST_SHELL=1 nix develop ./rust#suite --no-update-lock-file \
             --command rust/check test zeniba-py tests_mpy 2>&1 | tee mpy.log
+          # A filter that matches no test passes too.
+          grep -q 'test result: ok. 1 passed' mpy.log
           ! grep -q SKIPPED mpy.log
       - name: Show the report
         run: |
