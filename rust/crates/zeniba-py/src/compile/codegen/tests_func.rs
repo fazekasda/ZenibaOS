@@ -4,9 +4,15 @@
 extern crate std;
 
 use std::format;
+use std::string::String;
 
-use super::CompileError;
-use super::tests::{WORDS, body, compile, compile_in, compile_short_of_memory};
+use super::tests::{
+    WORDS, body, compile, compile_block, compile_in, compile_short_of_memory, compiler,
+};
+use super::tests_mpy::OTHER_LINES;
+use super::{CompileError, Compiled, State, compile_step};
+use crate::heap::Heap;
+use crate::names::Names;
 
 /// Whether the image of `source` has these bytes, such as the whole data of a
 /// function inside: its prelude, then its bytecode.
@@ -180,4 +186,64 @@ fn functions_stop_and_start_anywhere() {
         }
     }
     assert!(enough);
+}
+
+/// The most that one step with a fuel of 1 adds to the waiting tasks, and to
+/// the prelude of the pass that it is in.
+fn largest_steps(source: &str) -> (usize, usize) {
+    let mut memory = std::vec![0; 1 << 20];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, source);
+    let (mut tasks, mut info) = (0, 0);
+    let mut before = State::load(&heap, compiler).unwrap();
+    loop {
+        let mut fuel = 1;
+        match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
+            Compiled::More => {}
+            Compiled::Done(_) => return (tasks, info),
+            failed @ Compiled::Failed { .. } => panic!("{failed:?}"),
+        }
+        let after = State::load(&heap, compiler).unwrap();
+        tasks = tasks.max(after.top.saturating_sub(before.top));
+        info = info.max(
+            after
+                .emit
+                .info_offset
+                .saturating_sub(before.emit.info_offset),
+        );
+        before = after;
+    }
+}
+
+/// A step does not do more for a longer dotted name or parameter list.
+#[test]
+fn the_work_of_a_step_is_bounded() {
+    let decorator = format!("@d{}\ndef f(): pass\n", ".a".repeat(3000));
+    let (tasks, info) = largest_steps(&decorator);
+    assert!(tasks <= 16 && info <= 16, "{tasks} {info}");
+    let parameters: String = (0..3000).map(|i| format!("p{i},")).collect();
+    let (tasks, info) = largest_steps(&format!("def f({parameters}): pass\n"));
+    assert!(tasks <= 16 && info <= 16, "{tasks} {info}");
+}
+
+/// The line is that of the fault, also where `mpy-cross` has a later one.
+#[test]
+fn an_error_has_the_line_of_the_fault() {
+    for &(source, line) in OTHER_LINES {
+        assert_eq!(compile(source).unwrap_err().1, line, "{source:?}");
+    }
+}
+
+/// The writer refuses functions that nest too deep, and names the one.
+#[test]
+fn a_function_too_deep_has_its_name() {
+    let mut source = String::from("def a():\n pass\n");
+    for depth in 0..40 {
+        source += &format!("{}def f{depth}():\n", " ".repeat(depth));
+    }
+    source += &format!("{}pass\ndef z():\n pass\n", " ".repeat(40));
+    let (error, _, block) = compile_block(WORDS, &source, 1000).unwrap_err();
+    assert_eq!(error, CompileError::TooDeep);
+    assert_eq!(block, "f31");
 }

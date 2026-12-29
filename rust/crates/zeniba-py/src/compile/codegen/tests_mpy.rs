@@ -11,7 +11,9 @@ use std::process::Command;
 use std::string::String;
 use std::vec::Vec;
 
-use super::tests::compile;
+use super::CompileError;
+use super::tests::{WORDS, compile, compile_block};
+use crate::object;
 
 /// The image of `mpy-cross`, or what it says about an error.
 fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> {
@@ -35,13 +37,14 @@ fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> 
     result
 }
 
-/// The number after the first `line ` of a traceback.
-fn line_of(said: &str) -> Option<u32> {
-    let (_, rest) = said.split_once("line ")?;
-    rest.split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
+/// The end of the traceback of an error, as `mpy-cross` writes it.
+fn traceback(error: CompileError, line: u32, block: &str) -> String {
+    let class = match error.class() {
+        object::SYNTAX_ERROR => "SyntaxError",
+        object::RUNTIME_ERROR => "RuntimeError",
+        _ => "NotImplementedError",
+    };
+    format!("line {line}, in {block}\n{class}: {error}\n")
 }
 
 /// Sources that compile. Each has to give the same bytes.
@@ -196,8 +199,8 @@ const SOURCES: &[&str] = &[
     "def f():\n    global a\n    import a.b\n    def g():\n        return a\n",
 ];
 
-/// Sources with an error, which both have to report on the same line and with
-/// the same text.
+/// Sources with an error, which both have to report with the same line, block,
+/// class and text.
 const ERRORS: &[&str] = &[
     "nonlocal x\n",
     "pass\n1 = x\n",
@@ -252,6 +255,28 @@ const ERRORS: &[&str] = &[
     "pass\nclass C(**a, *b): pass\n",
 ];
 
+/// Sources where `compile.c` goes on after the error and ends up with the line
+/// of a later statement. We keep the line of the fault, which is given here.
+pub(super) const OTHER_LINES: &[(&str, u32)] = &[
+    ("pass\ndef f(a, a):\n    x = 1\n    y = 2\n", 2),
+    ("pass\ndef f(/):\n    x = 1\n    y = 2\n", 2),
+    ("pass\ndef f(**k, a):\n    x = 1\n    y = 2\n", 2),
+    ("pass\nf = lambda a, a: [\n    x.y,\n    z.w]\n", 2),
+    (
+        "pass\n@micropython\n@a([\n    b.c,\n    d.e])\ndef f(): pass\n",
+        2,
+    ),
+    (
+        "pass\n@micropython.foo\n@a([\n    b.c,\n    d.e])\ndef f(): pass\n",
+        2,
+    ),
+    ("pass\nif (1 := x):\n    y = 1\n    z = 2\n", 2),
+    (
+        "def f():\n    return 1 if (1 := x) else [\n        a.b,\n        c.d]\n",
+        1,
+    ),
+];
+
 #[test]
 fn the_images_are_those_of_mpy_cross() {
     let Ok(program) = std::env::var("MICROPY_MPYCROSS") else {
@@ -272,10 +297,32 @@ fn the_images_are_those_of_mpy_cross() {
     }
     for (at, source) in ERRORS.iter().enumerate() {
         let theirs = mpy_cross(&program, SOURCES.len() + at, source);
-        let ours = compile(source);
+        let ours = compile_block(WORDS, source, 1000);
         let same = match (&ours, &theirs) {
-            (Err((error, line)), Err(said)) => {
-                line_of(said) == Some(*line) && said.contains(&format!("{error}"))
+            (Err((error, line, block)), Err(said)) => {
+                said.ends_with(&traceback(*error, *line, block))
+            }
+            _ => false,
+        };
+        if !same {
+            wrong.push(format!(
+                "{source:?}\n  ours   {ours:?}\n  theirs {theirs:?}"
+            ));
+        }
+    }
+    for (at, (source, line)) in OTHER_LINES.iter().enumerate() {
+        let theirs = mpy_cross(&program, SOURCES.len() + ERRORS.len() + at, source);
+        let ours = compile_block(WORDS, source, 1000);
+        // The same but for the line.
+        let same = match (&ours, &theirs) {
+            (Err((error, found, block)), Err(said)) => {
+                let end = traceback(*error, *found, block);
+                let rest =
+                    |text: &str| text.split_once(", in ").map(|(_, rest)| String::from(rest));
+                found == line
+                    && !said.ends_with(&end)
+                    && rest(&end)
+                        == rest(said.trim_start_matches("Traceback (most recent call last):\n"))
             }
             _ => false,
         };

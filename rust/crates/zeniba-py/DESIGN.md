@@ -182,7 +182,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 
 **Functions.** `def` and `lambda` share the tasks for defaults and parameters, which differ only in the rules of the tree. Annotations are not compiled, as in MicroPython, so their names do not even get a number. A decorator of `micropython` is not a value: `@micropython.bytecode` is dropped.
 
-**Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the line and the text. The comparison is skipped where `MICROPY_MPYCROSS` is not set.
+**Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the whole line of the traceback with the block, the class and the text. The comparison is skipped where `MICROPY_MPYCROSS` is not set.
 
 **Settings of `mpy-cross`.** It builds at MicroPython's default level with its own `mpconfigport.h`, and that decides what is optimised: two and three values are swapped without a tuple, and the special case for `OrderedDict` in a dictionary display is off, since its level is below the one that turns it on and it has no `collections`.
 
@@ -190,7 +190,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 
 **Memory.** Not measured. For a module of 1,000 lines the tree is about 80 KB. The tables of names and constants and the scopes are guessed at 10 to 30 KB, the labels at a few KB, the work stack at a few KB, and the code and the image at about 10 KB each. The image grows by doubling, so for a moment it takes up to three times its size. Once the code of all scopes is written, the compiler drops its references to the tree and the labels before it writes the image, so the tree goes if the parser is dropped too.
 
-**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is found as `compile_error_set_line` finds it: that of the node where the error is, else of the nearest statement of a list around it, else of the tree of the scope.
+**Errors** are `CompileError`, with MicroPython's class and text, the line and the name of the module or function. The line is that of the node where the error is, else of the nearest statement of a list around it, else of the tree of the scope.
 
 **Differences from MicroPython.**
 
@@ -201,6 +201,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 - A constant tuple that nests more than 31 deep, and functions that nest more than 32 deep, are refused, as the loader would refuse them.
 - A function with more than 65,535 locals and stack slots is `RuntimeError: function too large`, and a file name of more than 255 bytes `RuntimeError: name too long`. Neither would load.
 - The limit of the work stack above.
+- The line of an error is that of the fault: the `def` or the faulty statement. `compile.c` goes on after it, and a later statement list sets the line again, so `mpy-cross` reports a line further down for errors of parameters, of `@micropython` and of `:=` in an `if` or `return`. That is a side effect and points away from the fault.
 - There is no native code. `@micropython.native`, `viper`, `asm_thumb` and the other assemblers are `SyntaxError: invalid micropython decorator`, as in a MicroPython without them. `mpy-cross` without `-march` says `invalid arch`, and the badge's MicroPython compiles them.
 - A call with more than 255 positional or 255 keyword arguments is `SyntaxError: too many args`, and more than 255 targets before or after a `*x` are `SyntaxError: too many targets around *x`. The instructions have 8 bits for each count, and `mpy-cross` writes bytes that mean something else.
 - More than 255 variables closed over by one function, or a cell whose local number is above 255, is `RuntimeError: too many closed-over variables`. `mpy-cross` asserts or cuts the byte.

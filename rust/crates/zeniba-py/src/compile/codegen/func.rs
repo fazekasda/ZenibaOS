@@ -69,11 +69,7 @@ impl State {
             return self.push(heap, Task::Decorators, value, at + 1, calls);
         }
         self.compile(heap, first)?;
-        for part in 1..len {
-            let name = list_item(heap, dotted, Rule::DottedName, part)?;
-            self.push(heap, Task::LoadAttr, name, 0, 0)?;
-        }
-        self.cost += (len / 16) as u32;
+        self.push(heap, Task::LoadAttrs, dotted, 1, 0)?;
         // The arguments are a call of their own, of what the name gives.
         self.compile(heap, node::child(heap, decorator, 1)?)?;
         self.push(heap, Task::Decorators, value, at + 1, calls + 1)

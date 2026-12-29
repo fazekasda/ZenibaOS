@@ -72,7 +72,7 @@ pub(super) struct Emit {
     line: u32,
     stack: i32,
     bytecode_offset: usize,
-    info_offset: usize,
+    pub(super) info_offset: usize,
     bytecode_size: usize,
     info_size: usize,
     /// The bytes of the names and lines, and the number of cells, of the pass
@@ -278,7 +278,7 @@ impl Emit {
 
     // The passes.
 
-    /// `mp_emit_bc_start_pass`: the prelude up to the cells.
+    /// `mp_emit_bc_start_pass`: the prelude up to the names of the parameters.
     pub fn start_pass(
         &mut self,
         heap: &mut Heap<'_>,
@@ -317,8 +317,7 @@ impl Emit {
             self.size(heap)?;
         }
         self.info = self.info_offset;
-        self.info_name(heap, get(heap, scope, scope::NAME)?)?;
-        self.argument_names(heap)
+        self.info_name(heap, get(heap, scope, scope::NAME)?)
     }
 
     /// `MP_BC_PRELUDE_SIG_ENCODE`.
@@ -359,32 +358,37 @@ impl Emit {
         }
     }
 
-    /// The names of the parameters, by which arguments are passed. A position
-    /// without one gets the null name.
-    fn argument_names(&mut self, heap: &mut Heap<'_>) -> Result<(), Stop> {
-        let scope = self.scope;
-        let pos_only = number(heap, scope, scope::POS_ONLY)?;
-        let count = number(heap, scope, scope::POS)? + number(heap, scope, scope::KWONLY)?;
-        let ids = scope::id_count(heap, scope)?;
-        // The parameters have rising numbers in the order of the names.
-        let mut at = 0;
-        for i in 0..count {
-            let mut name = Value::NULL;
-            if i >= pos_only {
-                while at < ids {
-                    let (found, id) = scope::id_at(heap, scope, at)?;
-                    if id.flags & IS_PARAM != 0 && id.local >= i {
-                        if id.local == i {
-                            name = found;
-                        }
-                        break;
+    /// The number of parameters, whose names follow in the prelude.
+    pub fn argument_count(&self, heap: &Heap<'_>) -> Result<usize, Fault> {
+        Ok(number(heap, self.scope, scope::POS)? + number(heap, self.scope, scope::KWONLY)?)
+    }
+
+    /// The name of the parameter `i`, by which arguments are passed. A position
+    /// without one gets the null name. The parameters have rising numbers in
+    /// the order of the names, so the search goes on at `at`, and the place
+    /// for the next parameter is returned.
+    pub fn argument_name(
+        &mut self,
+        heap: &mut Heap<'_>,
+        i: usize,
+        mut at: usize,
+    ) -> Result<usize, Stop> {
+        let mut name = Value::NULL;
+        if i >= number(heap, self.scope, scope::POS_ONLY)? {
+            let ids = scope::id_count(heap, self.scope)?;
+            while at < ids {
+                let (found, id) = scope::id_at(heap, self.scope, at)?;
+                if id.flags & IS_PARAM != 0 && id.local >= i {
+                    if id.local == i {
+                        name = found;
                     }
-                    at += 1;
+                    break;
                 }
+                at += 1;
             }
-            self.info_name(heap, name)?;
         }
-        Ok(())
+        self.info_name(heap, name)?;
+        Ok(at)
     }
 
     /// `mp_emit_bc_end_pass`. `false` if the code has to be written again,
