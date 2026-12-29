@@ -517,7 +517,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 - A function of a module that takes a buffer (`bind::Buffer`) takes a view and raises for one that it cannot read, as above. One that writes (`bind::Writable`) takes a view of a `bytearray` and writes its bytes.
 - A view is not hashable and prints as `<memoryview>`. It has the method `hex` and the attribute `itemsize`.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone.
+**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the rebuild of a table that `setattr` makes grow, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone.
 
 ## Sequences and iterators
 
@@ -555,7 +555,10 @@ These are on purpose and stay.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
 - A traceback keeps 32 entries. MicroPython keeps as many as it has memory for.
 - The address in the `repr` of an instance, a function or a generator is the value of the object in the arena, so it is a small number.
-- A class has at most 64 entries in its order. More raise `RuntimeError`.
+- A class has at most 64 entries in its order and at most 64 bases. More raise `RuntimeError`.
+- A class name of more than 255 characters is accepted. MicroPython raises `RuntimeError`.
+- `c.__class__ = 7` stores the value, and reading `__class__` still gives the class. MicroPython gives 7 to `c.__class__` and the class to `getattr`.
+- `object.__dict__` and `int.__dict__` raise `AttributeError`.
 - A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.
 - `__dict__` of a class or an instance is a copy that can be changed, and the change reaches nothing. In MicroPython it cannot be changed.
 - `type(name, bases, dict)` copies the dictionary.
@@ -596,7 +599,7 @@ These are on purpose and stay.
 
 Still open, for part e or f of RS13:
 
-- `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, as in `str(OSError(2, [1]))`.
+- `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, a class, an instance or a function, as in `str(OSError(2, [1]))`.
 
 ## Classes
 
@@ -604,9 +607,9 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **Blocks.** A class holds its name, the tuple of its bases, the dictionary of its namespace and its **order**. An instance holds its class, the dictionary of its attributes and, for a class with a built-in base, the value of that base.
 
-**The order** is the list of classes that a look-up searches: the class, then the orders of its bases one after another, each class once, without `object`. This gives what MicroPython's search (depth first, left to right, not Python's MRO) gives, without recursion and without the repeated visits of a tree with shared bases. It is made with the class, because bases never change. It has at most 64 entries, and more is `RuntimeError`.
+**The order** is the list of classes that a look-up searches: the class, then the orders of its bases one after another, each class once, without `object`. This gives what MicroPython's search (depth first, left to right, not Python's MRO) gives, without recursion and without the repeated visits of a tree with shared bases. It is made with the class, because bases never change. It has at most 64 entries, and `class` takes at most 64 bases. More of either is `RuntimeError`.
 
-**Look-up.** `class::lookup` searches the dictionaries of the order. That is at most 64 look-ups by name in one step, paid with fuel, and it calls no Python. Nothing is cached and no position is kept after it, so a class may change at any time, also while a call that followed a look-up runs.
+**Look-up.** `class::lookup` searches the dictionaries of the order. That is at most 64 look-ups by name in one step, paid with fuel, and it calls no Python. A look-up in one dictionary also steps over the places of the keys that were deleted from it, which is bounded only by its size. Nothing is cached and no position is kept after it, so a class may change at any time, also while a call that followed a look-up runs.
 
 **One door.** `ops::attribute` loads and `ops::set_attribute` stores and deletes, for instructions and built-ins alike. A load answers with a value and, for a method, what it is bound to, so calling a method makes no bound method. A load or store that needs Python (a property, a descriptor, `__getattr__` and the like) will answer with what to call, and whoever asked starts a frame for it.
 

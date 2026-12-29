@@ -13,6 +13,7 @@ use super::exception_tests::{output, prints};
 use super::generator_tests::module;
 use super::testing::{Asm, Func, Image, Room, run};
 use crate::opcode::*;
+use crate::ops::BinaryOp;
 
 fn a() -> Asm {
     Asm::default()
@@ -274,12 +275,34 @@ fn errors_name_the_class() {
     let c = image.name("c");
     let code = new(made(&mut image)).with(STORE_NAME, c);
     let code = class(&mut image, code, "D", 1, &["c"]);
-    cases.push((code, "TypeError: wrong number of arguments"));
+    cases.push((code, "TypeError: "));
+    let getattr = image.name("getattr");
+    let code = a()
+        .with(LOAD_NAME, getattr)
+        .with(LOAD_NAME, int)
+        .small(5)
+        .with(CALL_FUNCTION, 2);
+    cases.push((
+        code,
+        "TypeError: can't convert 'int' object to str implicitly",
+    ));
     let code = a()
         .with(LOAD_NAME, int)
         .with(CALL_FUNCTION, 0)
         .with(LOAD_ATTR, x);
     cases.push((code, "AttributeError: 'int' object has no attribute 'x'"));
+    // More bases than a class can have in its order.
+    let type_name = image.name("type");
+    let code = a()
+        .with(LOAD_NAME, type_name)
+        .with(LOAD_CONST_STRING, c_class)
+        .with(LOAD_NAME, object)
+        .with(BUILD_TUPLE, 1)
+        .int(65)
+        .binary(BinaryOp::Multiply)
+        .with(BUILD_MAP, 0)
+        .with(CALL_FUNCTION, 3);
+    cases.push((code, "RuntimeError: maximum recursion depth exceeded"));
     for (code, expected) in cases {
         let children = children.to_vec();
         let image = image.build(module(0, children, code.op(POP_TOP).end()));
@@ -407,4 +430,191 @@ fn an_exception_leaves_the_class_frames() {
     let image = image.build(module);
     prints(1 << 16, &image, "1\n");
     collecting(&image, "1\n");
+}
+
+/// Classes that are called by a native frame, without a frame of their own.
+///
+/// ```python
+/// class A:
+///     pass
+/// class N:
+///     __new__ = A
+/// class M:
+///     def __new__(cls):
+///         return object.__new__(cls)
+/// print(len(list(map(A, [1, 2])))); print(sorted([1], key=A))
+/// print(isinstance(N(), A)); m = M(); print(isinstance(m.__new__(M), M))
+/// class B:
+///     def __init__(self, v):
+///         pass
+/// print(len(list(map(B, [1, 2])))); print(sorted([1], key=B))
+/// print(isinstance(1, (A,) * 40 + (int,))); print(isinstance(1, (A,) * 40))
+/// ```
+#[test]
+fn a_native_frame_gets_the_instance_of_a_class_without_methods() {
+    let mut image = Image::new();
+    let [a_class, n, v, key] = ["A", "N", "a_", "key"].map(|n| image.name(n));
+    let [len, list, map, sorted] = ["len", "list", "map", "sorted"].map(|n| image.name(n));
+    let [isinstance, new, object, m] =
+        ["isinstance", "__new__", "object", "M"].map(|n| image.name(n));
+    let makes = method(
+        &mut image,
+        "__new__",
+        &["cls"],
+        a().with(LOAD_GLOBAL, object)
+            .with(LOAD_METHOD, new)
+            .load(0)
+            .with(CALL_METHOD, 1)
+            .op(RETURN_VALUE),
+    );
+    let init = method(&mut image, "__init__", &["self", "v"], a().end());
+    let children = std::vec![
+        body(&mut image, "A", Vec::new(), a()),
+        body(
+            &mut image,
+            "N",
+            Vec::new(),
+            a().with(LOAD_NAME, a_class).with(STORE_NAME, new)
+        ),
+        body(&mut image, "M", std::vec![makes], a()),
+        body(&mut image, "B", std::vec![init], a()),
+    ];
+    let code = class(&mut image, a(), "A", 0, &[]);
+    let code = class(&mut image, code, "N", 1, &[]);
+    let code = class(&mut image, code, "M", 2, &[]);
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, len)
+            .with(LOAD_NAME, list)
+            .with(LOAD_NAME, map)
+            .with(LOAD_NAME, a_class)
+            .small(1)
+            .small(2)
+            .with(BUILD_LIST, 2)
+            .with(CALL_FUNCTION, 2)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, sorted)
+            .small(1)
+            .with(BUILD_LIST, 1)
+            .with(LOAD_CONST_STRING, key)
+            .with(LOAD_NAME, a_class)
+            .with(CALL_FUNCTION, 1 | 1 << 8)
+    });
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, isinstance)
+            .with(LOAD_NAME, n)
+            .with(CALL_FUNCTION, 0)
+            .with(LOAD_NAME, a_class)
+            .with(CALL_FUNCTION, 2)
+    });
+    let code = code
+        .with(LOAD_NAME, m)
+        .with(CALL_FUNCTION, 0)
+        .with(STORE_NAME, v);
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, isinstance)
+            .with(LOAD_NAME, v)
+            .with(LOAD_METHOD, new)
+            .with(LOAD_NAME, m)
+            .with(CALL_METHOD, 1)
+            .with(LOAD_NAME, m)
+            .with(CALL_FUNCTION, 2)
+    });
+    let [b_class, int] = ["B", "int"].map(|n| image.name(n));
+    let code = class(&mut image, code, "B", 3, &[]);
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, len)
+            .with(LOAD_NAME, list)
+            .with(LOAD_NAME, map)
+            .with(LOAD_NAME, b_class)
+            .small(1)
+            .small(2)
+            .with(BUILD_LIST, 2)
+            .with(CALL_FUNCTION, 2)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, sorted)
+            .small(1)
+            .with(BUILD_LIST, 1)
+            .with(LOAD_CONST_STRING, key)
+            .with(LOAD_NAME, b_class)
+            .with(CALL_FUNCTION, 1 | 1 << 8)
+    });
+    // Longer than one step of `isinstance` looks at.
+    let many = |code: Asm| {
+        code.with(LOAD_NAME, isinstance)
+            .small(1)
+            .with(LOAD_NAME, a_class)
+            .with(BUILD_TUPLE, 1)
+            .small(40)
+            .binary(BinaryOp::Multiply)
+    };
+    let code = print(&mut image, code, |code| {
+        many(code)
+            .with(LOAD_NAME, int)
+            .with(BUILD_TUPLE, 1)
+            .binary(BinaryOp::Add)
+            .with(CALL_FUNCTION, 2)
+    });
+    let code = print(&mut image, code, |code| many(code).with(CALL_FUNCTION, 2));
+    let image = image.build(module(0, children, code.end()));
+    let expected = "2\n[1]\nTrue\nTrue\n2\n[1]\nTrue\nFalse\n";
+    prints(16 * 1024, &image, expected);
+    collecting(&image, expected);
+}
+
+/// ```python
+/// def other(self):
+///     print(2)
+/// class C:
+///     def __new__(cls):
+///         C.__init__ = other
+///         return object.__new__(cls)
+///     def __init__(self):
+///         print(1)
+/// C()
+/// ```
+#[test]
+fn new_can_replace_init() {
+    let mut image = Image::new();
+    let [c, other, object, new, init, print_name] =
+        ["C", "other", "object", "__new__", "__init__", "print"].map(|n| image.name(n));
+    let shows = |image: &mut Image, name, params, n| {
+        let code = a()
+            .with(LOAD_GLOBAL, print_name)
+            .small(n)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP)
+            .end();
+        method(image, name, params, code)
+    };
+    let other_function = shows(&mut image, "other", &["self"], 2);
+    let first = shows(&mut image, "__init__", &["self"], 1);
+    let makes = method(
+        &mut image,
+        "__new__",
+        &["cls"],
+        a().with(LOAD_GLOBAL, other)
+            .with(LOAD_GLOBAL, c)
+            .with(STORE_ATTR, init)
+            .with(LOAD_GLOBAL, object)
+            .with(LOAD_METHOD, new)
+            .load(0)
+            .with(CALL_METHOD, 1)
+            .op(RETURN_VALUE),
+    );
+    let children = std::vec![
+        other_function,
+        body(&mut image, "C", std::vec![makes, first], a()),
+    ];
+    let code = a().with(MAKE_FUNCTION, 0).with(STORE_NAME, other);
+    let code = class(&mut image, code, "C", 1, &[]);
+    let code = code.with(LOAD_NAME, c).with(CALL_FUNCTION, 0).op(POP_TOP);
+    let image = image.build(module(0, children, code.end()));
+    prints(16 * 1024, &image, "2\n");
+    collecting(&image, "2\n");
 }

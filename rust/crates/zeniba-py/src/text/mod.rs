@@ -152,7 +152,7 @@ pub(crate) fn contains(
         }
         _ if str => {
             let given = ops::type_name(cx, item)?;
-            return Err(cx.raise(Error::KeywordNotStr(given)));
+            return Err(cx.raise(Error::NotStr(given)));
         }
         _ => match byte_number(cx, item)? {
             Some(byte) => string::new_bytes(cx.heap, &[byte])?,
@@ -296,7 +296,7 @@ fn encoding(cx: &mut Context<'_, '_>, name: Value) -> Result<u32, Fault> {
     }
     let Some(Text::Str(text)) = string::text(cx.heap, name)? else {
         let given = ops::type_name(cx, name)?;
-        return Err(cx.raise(Error::KeywordNotStr(given)));
+        return Err(cx.raise(Error::NotStr(given)));
     };
     match text {
         b"utf-8" | b"utf8" => Ok(UTF_8),
@@ -345,7 +345,7 @@ pub(crate) fn count(text: Value) -> Job {
 pub(crate) fn ord(cx: &mut Context<'_, '_>, value: Value) -> Result<Reply, Fault> {
     let Some(text) = string::text(cx.heap, value)? else {
         let given = ops::type_name(cx, value)?;
-        return Err(cx.raise(Error::KeywordNotStr(given)));
+        return Err(cx.raise(Error::NotStr(given)));
     };
     let (bytes, len) = match text {
         // Four bytes are one character at most, so a longer text is wrong.

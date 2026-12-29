@@ -563,12 +563,13 @@ fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<O
     if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
     }
-    let subject = container;
-    let container = type_of(cx, container)?;
-    match container.iterate {
+    match type_of(cx, container)?.iterate {
         // As MicroPython, which walks the iterator.
-        Some(_) => Ok(Outcome::Frame(object::CONTAINS, subject, item)),
-        None => Err(cx.raise(Error::NotIterable(container.name))),
+        Some(_) => Ok(Outcome::Frame(object::CONTAINS, container, item)),
+        None => {
+            let name = type_name(cx, container)?;
+            Err(cx.raise(Error::NotIterable(name)))
+        }
     }
 }
 
@@ -826,10 +827,12 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
 
 /// Fails for a value that cannot be iterated.
 pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
-    let kind = type_of(cx, value)?;
-    match kind.iterate {
+    match type_of(cx, value)?.iterate {
         Some(_) => Ok(()),
-        None => Err(cx.raise(Error::NotIterable(kind.name))),
+        None => {
+            let name = type_name(cx, value)?;
+            Err(cx.raise(Error::NotIterable(name)))
+        }
     }
 }
 
@@ -966,6 +969,10 @@ fn instance_attribute(
             return Ok((dict_copy(cx, members)?, Value::NULL));
         }
         if let Some(member) = class::lookup(cx, class, name)? {
+            // MicroPython makes `__new__` a static method.
+            if name == crate::names::__NEW__ {
+                return Ok((member, Value::NULL));
+            }
             return class::bind(cx.heap, member, instance);
         }
     } else if name == crate::names::__INIT__ {
