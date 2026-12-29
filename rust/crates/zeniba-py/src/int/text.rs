@@ -525,6 +525,7 @@ impl ToStr {
         budget: &mut Budget,
     ) -> Result<Option<Value>, Fault> {
         loop {
+            let before = self.way;
             let work = match self.way {
                 Way::Copy => self.copy_piece(heap)?,
                 Way::Bits => self.bits(heap)?,
@@ -533,7 +534,9 @@ impl ToStr {
                 Way::Done => return Ok(Some(self.out)),
             };
             budget.spend(work);
-            if budget.is_spent() && self.way != Way::Done {
+            // The move does not share a step with what made the digits.
+            let moves = self.way == Way::Move && before != Way::Move;
+            if (budget.is_spent() || moves) && self.way != Way::Done {
                 return Ok(None);
             }
         }
@@ -569,7 +572,8 @@ impl ToStr {
             let digit = (window >> (bit % 32)) as u32 & (u32::from(self.style.base) - 1);
             self.style.put(heap.bytes_mut(self.out)?, at, digit)?;
         }
-        let work = end.checked_sub(self.count).ok_or(Fault::Corrupt)?;
+        // Two words of the magnitude are read for each digit.
+        let work = 3 * end.checked_sub(self.count).ok_or(Fault::Corrupt)?;
         self.count = end;
         if end == total {
             self.complete(heap, n.neg)?;

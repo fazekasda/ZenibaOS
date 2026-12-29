@@ -845,3 +845,133 @@ fn the_text_of_a_very_large_integer_is_whole() {
     let expected = format!("{}\n-0x1{}\n", power_of_two(20_000), "0".repeat(10_000));
     prints(64 * 1024, &image, &expected);
 }
+
+/// The quote of one value does not stay for the next, whichever comes first.
+///
+/// ```python
+/// a = (b"x" * 128) + b"'"     # and as str
+/// b = b'c"d'
+/// print(a, b, sep=" ")
+/// print(b, a, sep=" ")
+/// print([a, b, a])
+/// ```
+#[test]
+fn each_value_chooses_its_own_quote() {
+    let x = "x".repeat(128);
+    for bytes in [false, true] {
+        let mut image = Image::new();
+        let names = ["a", "b", "x", "'", "c\"d", "sep", " ", "print", "encode"];
+        let [a, b, xs, quote, double, sep, space, print, encode] =
+            names.map(|name| image.name(name));
+        // `value.encode()` for `bytes`.
+        let finish = |code: Asm| match bytes {
+            true => code.with(LOAD_METHOD, encode).with(CALL_METHOD, 0),
+            false => code,
+        };
+        let code = Asm::default()
+            .with(LOAD_CONST_STRING, xs)
+            .int(128)
+            .binary(BinaryOp::Multiply)
+            .with(LOAD_CONST_STRING, quote)
+            .binary(BinaryOp::Add);
+        let code = finish(code).with(STORE_NAME, a);
+        let code = finish(code.with(LOAD_CONST_STRING, double)).with(STORE_NAME, b);
+        let code = [(a, b), (b, a)]
+            .into_iter()
+            .fold(code, |code, (first, then)| {
+                code.with(LOAD_NAME, print)
+                    .with(LOAD_NAME, first)
+                    .with(LOAD_NAME, then)
+                    .with(LOAD_CONST_STRING, sep)
+                    .with(LOAD_CONST_STRING, space)
+                    .with(CALL_FUNCTION, 2 | 1 << 8)
+                    .op(POP_TOP)
+            });
+        let code = show(code, print, |code| {
+            code.with(LOAD_NAME, a)
+                .with(LOAD_NAME, b)
+                .with(LOAD_NAME, a)
+                .with(BUILD_LIST, 3)
+        });
+        let image = image.build(Image::module(16, code.end()));
+        // A `str` as an argument is written as it is.
+        let (first, then) = match bytes {
+            true => (format!("b\"{x}'\""), String::from("b'c\"d'")),
+            false => (format!("{x}'"), String::from("c\"d")),
+        };
+        let (in_list, after) = match bytes {
+            true => (first.clone(), then.clone()),
+            false => (format!("\"{x}'\""), String::from("'c\"d'")),
+        };
+        let expected = format!("{first} {then}\n{then} {first}\n[{in_list}, {after}, {in_list}]\n");
+        prints(32 * 1024, &image, &expected);
+    }
+}
+
+/// More chains of exceptions than one scan follows: a frame writes them.
+///
+/// ```python
+/// e = "x"
+/// for i in range(100):
+///     e = ValueError(e)
+/// print(e, e, e)
+/// ```
+#[test]
+fn many_chains_of_exceptions_are_printed() {
+    let mut image = Image::new();
+    let names = ["e", "i", "x", "range", "ValueError", "print"];
+    let [e, i, x, range, value_error, print] = names.map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_CONST_STRING, x)
+        .with(STORE_NAME, e);
+    let code = for_loop(
+        0,
+        code,
+        |code| code.with(LOAD_NAME, range).int(100).with(CALL_FUNCTION, 1),
+        i,
+        |code| {
+            code.with(LOAD_NAME, value_error)
+                .with(LOAD_NAME, e)
+                .with(CALL_FUNCTION, 1)
+                .with(STORE_NAME, e)
+        },
+    )
+    .with(LOAD_NAME, print)
+    .with(LOAD_NAME, e)
+    .with(LOAD_NAME, e)
+    .with(LOAD_NAME, e)
+    .with(CALL_FUNCTION, 3)
+    .op(POP_TOP);
+    let mut main = module(0, std::vec![], code.end());
+    main.n_state = 16;
+    let image = image.build(main);
+    prints(64 * 1024, &image, "x x x\n");
+}
+
+/// The value of a `SystemExit` shows an exception behind an error number.
+///
+/// ```python
+/// raise SystemExit(OSError(2, ValueError("x")))
+/// ```
+#[test]
+fn a_system_exit_shows_an_exception_behind_an_error_number() {
+    let mut image = Image::new();
+    let names = ["SystemExit", "OSError", "ValueError", "x"];
+    let [exit, os_error, value_error, x] = names.map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, exit)
+        .with(LOAD_NAME, os_error)
+        .int(2)
+        .with(LOAD_NAME, value_error)
+        .with(LOAD_CONST_STRING, x)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 2)
+        .with(CALL_FUNCTION, 1)
+        .op(RAISE_OBJ);
+    let image = image.build(Image::module(8, code.end()));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        vm.print_system_exit().unwrap();
+        assert_eq!(output(vm), b"[Errno 2] ENOENT: x\n");
+    });
+}

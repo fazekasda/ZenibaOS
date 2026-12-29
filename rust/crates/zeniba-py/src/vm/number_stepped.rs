@@ -733,7 +733,9 @@ fn write_quoted(frame: &mut Native<'_, '_>, at: usize, value: Value) -> Result<S
 }
 
 fn next_piece(frame: &mut Native<'_, '_>, at: usize) -> Result<Step, Fault> {
+    // The next value starts with no position and no quote.
     frame.set_slot(WRITTEN, small(0)?)?;
+    frame.set_slot(QUOTE, small(0)?)?;
     frame.set_slot(TEXT, Value::NULL)?;
     frame.set_slot(1, small(at + 1)?)?;
     Ok(Step::More(1))

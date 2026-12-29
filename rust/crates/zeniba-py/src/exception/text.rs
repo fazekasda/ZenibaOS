@@ -130,9 +130,19 @@ pub(crate) fn shown_at(
     cx: &mut Context<'_, '_>,
     exception: Value,
 ) -> Result<(Shown, Value), Fault> {
-    let (mut at, mut links) = (exception, 0);
-    let shown = follow(cx, &mut at, &mut links);
-    cx.charge(links * LINK_WORDS);
+    shown_within(cx, exception, &mut 0)
+}
+
+/// [`shown_at`] for a scan over several values, which share `links`: how many
+/// of [`LINKS`] have been followed. Without any left the chain goes on.
+pub(crate) fn shown_within(
+    cx: &mut Context<'_, '_>,
+    exception: Value,
+    links: &mut usize,
+) -> Result<(Shown, Value), Fault> {
+    let (mut at, before) = (exception, *links);
+    let shown = follow(cx, &mut at, links);
+    cx.charge((*links - before) * LINK_WORDS);
     Ok((shown?, at))
 }
 
@@ -232,6 +242,26 @@ pub(crate) fn errno_name(
         .as_int()
         .and_then(|n| ERRNO.iter().find(|e| e.0 == n))
         .map(|e| e.1))
+}
+
+/// The parts of an `OSError` with an error number before its second argument.
+pub(crate) const ERRNO_PARTS: usize = 5;
+
+/// The second argument of such an `OSError` if it is an exception and part `n`,
+/// which would be it, is next. A writer that does not ask for a frame goes on
+/// with what that one shows.
+pub(crate) fn behind_errno(
+    heap: &Heap<'_>,
+    shown: Shown,
+    n: usize,
+) -> Result<Option<Value>, Fault> {
+    let Shown::Errno(args, _) = shown else {
+        return Ok(None);
+    };
+    match heap.values(args)?.get(1) {
+        Some(second) if n == ERRNO_PARTS && is_instance(heap, second)? => Ok(Some(second)),
+        _ => Ok(None),
+    }
 }
 
 /// Part `n` of the text.
@@ -796,7 +826,10 @@ pub(crate) fn write_part_to(
         cursor.offset += len as u32;
         return Ok(last);
     };
-    if !matches!(cursor.quote, b'\'' | b'"') && !choose_quote(cx, value, cursor)? {
+    // The look for the quote is a call of its own, so that no step both reads
+    // a long text for it and writes.
+    if !matches!(cursor.quote, b'\'' | b'"') {
+        choose_quote(cx, value, cursor)?;
         return Ok(false);
     }
     let done = cursor.offset as usize;
@@ -849,13 +882,9 @@ pub(crate) fn write_part_to(
 const SCAN: usize = 16 * 1024;
 
 /// Chooses the quote of a `str` or `bytes`, `"` for one that has a `'` and no
-/// `"`. `false` while a long one is not read to its end: the cursor then has
-/// the position, and 1 for a quote if a `'` was seen.
-fn choose_quote(
-    cx: &mut Context<'_, '_>,
-    value: Value,
-    cursor: &mut Cursor,
-) -> Result<bool, Fault> {
+/// `"`. While a long one is not read to its end, the cursor has the position,
+/// and 1 for a quote if a `'` was seen.
+fn choose_quote(cx: &mut Context<'_, '_>, value: Value, cursor: &mut Cursor) -> Result<(), Fault> {
     let text = match string::text(cx.heap, value)? {
         Some(Text::Str(text) | Text::Bytes(text)) => text,
         None => bytearray::contents(cx.heap, value)?,
@@ -869,11 +898,11 @@ fn choose_quote(
     if !double && !last {
         cursor.offset += read as u32;
         cursor.quote = u8::from(single);
-        return Ok(false);
+        return Ok(());
     }
     cursor.offset = 0;
     cursor.quote = if single && !double { b'"' } else { b'\'' };
-    Ok(true)
+    Ok(())
 }
 
 /// `print` of an exception, all at once, as for a `str`. It allocates

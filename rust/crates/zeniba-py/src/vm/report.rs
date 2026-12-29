@@ -13,16 +13,13 @@
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
 use super::{State, Vm};
-use crate::exception::text::{self, Cursor, Part, Shown};
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown};
 use crate::exception::{self, trace};
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};
 
 /// The pieces of the line of one traceback entry.
 const PIECES: usize = 7;
-/// The parts of the message of an `OSError` with an error number before its
-/// second argument.
-const ERRNO_PARTS: usize = 5;
 
 /// How far the report of the uncaught exception has been written.
 #[derive(Clone, Copy)]
@@ -142,21 +139,15 @@ impl Vm<'_> {
     /// The exception that is the second argument of an `OSError` with an error
     /// number, when the report has got there.
     fn behind_errno(&self, raised: Value, report: &Report) -> Result<Option<Value>, Fault> {
-        let Shown::Errno(args, _) = report.shown else {
-            return Ok(None);
-        };
         let entries = trace::len(&self.heap, raised)?;
         // The traceback with its first line, then the class and `: `.
         let traceback = match entries {
             0 => 0,
             _ => 1 + entries * PIECES,
         };
-        if report.part != traceback + 2 + report.before + ERRNO_PARTS {
-            return Ok(None);
-        }
-        match self.heap.values(args)?.get(1) {
-            Some(second) if exception::is_instance(&self.heap, second)? => Ok(Some(second)),
-            _ => Ok(None),
+        match report.part.checked_sub(traceback + 2 + report.before) {
+            Some(n) => text::behind_errno(&self.heap, report.shown, n),
+            None => Ok(None),
         }
     }
 
