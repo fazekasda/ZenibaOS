@@ -24,6 +24,7 @@ mod driver;
 mod emit;
 mod error;
 mod expr;
+mod func;
 mod image;
 mod rules;
 mod scope;
@@ -34,6 +35,10 @@ mod tests;
 mod tests_comp;
 #[cfg(test)]
 mod tests_expr;
+#[cfg(test)]
+mod tests_func;
+#[cfg(test)]
+mod tests_mpy;
 
 pub use error::CompileError;
 
