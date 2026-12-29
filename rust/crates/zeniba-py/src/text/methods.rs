@@ -104,7 +104,7 @@ fn bound(cx: &mut Context<'_, '_>, str: bool, arg: Option<Value>) -> Result<u32,
         word(cx, arg)?
     } else {
         // As `mp_get_index` has it.
-        let given = ops::type_of(cx, arg)?.name;
+        let given = ops::type_name(cx, arg)?;
         let class = names::BYTES;
         return Err(cx.raise(Error::IndexType { class, given }));
     };

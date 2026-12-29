@@ -6,13 +6,14 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objint.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 
+use crate::dict_methods::view;
 use crate::float;
 use crate::heap::Kind;
 use crate::int::{self, MAX_DIGITS};
 use crate::object::{self, Builtin};
 use crate::ops::{self, UnaryOp, number};
 use crate::string;
-use crate::{Context, Error, Fault, Later, Value, memoryview, names, set_methods};
+use crate::{Context, Error, Fault, Later, Value, dict, memoryview, names, set_methods};
 
 /// The bytes of an integer of [`MAX_DIGITS`].
 const MAX_BYTES: usize = MAX_DIGITS * 4;
@@ -120,6 +121,12 @@ pub(crate) fn hash(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Faul
                 return Err(cx.raise(Error::Unhashable(name)));
             }
         }
+    } else if is_key_view(cx, value)? {
+        // A view of keys or items compares by content and has no hash.
+        let name = ops::type_name(cx, value)?;
+        return Err(cx.raise(Error::Unhashable(name)));
+    } else if let Some(hash) = dict::identity_hash(cx.heap, value)? {
+        hash.cast_signed()
     } else {
         return ops::not_yet(cx, Later::Rs13);
     };
@@ -127,6 +134,12 @@ pub(crate) fn hash(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Faul
         Some(small) => Ok(small),
         None => int::from_i64(cx.heap, i64::from(hash)),
     }
+}
+
+fn is_key_view(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference()
+        && cx.heap.kind(value)? == Kind::View
+        && view::which(cx.heap, value)? != view::VALUES)
 }
 
 /// Whether the argument asks for the lowest byte first. MicroPython takes any

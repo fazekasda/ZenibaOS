@@ -208,7 +208,7 @@ fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let iterator = frame.slot(0)?;
             if !frame.is_iterator(iterator)? {
                 let mut context = frame.context();
-                let class = ops::type_of(&context, iterator)?.name;
+                let class = ops::type_name(&context, iterator)?;
                 return Err(context.raise(Error::NotIterator(class)));
             }
             if frame.len()? == 2 {

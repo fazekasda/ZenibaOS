@@ -50,6 +50,13 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::STR, object::STR_TYPE),
     (names::TUPLE, object::TUPLE_TYPE),
     (names::TYPE, object::TYPE_TYPE),
+    (names::OBJECT, object::OBJECT_TYPE),
+    (names::GETATTR, object::GETATTR),
+    (names::HASATTR, object::HASATTR),
+    (names::SETATTR, object::SETATTR),
+    (names::DELATTR, object::DELATTR),
+    (names::ISINSTANCE, object::ISINSTANCE),
+    (names::ISSUBCLASS, object::ISSUBCLASS),
 ];
 
 /// The built-in of this name.

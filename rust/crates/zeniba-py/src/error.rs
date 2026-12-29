@@ -277,6 +277,17 @@ pub enum Error {
     PairLength,
     /// `KeyError: pop from an empty set`.
     SetEmpty,
+    /// A type that no class can inherit from.
+    BaseType(Value),
+    /// What `__init__` returned, by its class.
+    InitNotNone(Value),
+    TypeArguments,
+    /// `object.__new__` of what is no class of the program.
+    UserType,
+    /// The first argument of `issubclass` is no class.
+    NotClass,
+    /// The second argument of `isinstance` or `issubclass`.
+    NotClassInfo,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -384,6 +395,12 @@ impl Error {
                 object::VALUE_ERROR
             }
             Self::DictEmpty | Self::SetEmpty => object::KEY_ERROR,
+            Self::BaseType(_)
+            | Self::InitNotNone(_)
+            | Self::TypeArguments
+            | Self::UserType
+            | Self::NotClass
+            | Self::NotClassInfo => object::TYPE_ERROR,
             Self::DictChanged => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -591,6 +608,12 @@ impl Error {
             Self::DictEmpty => none(107),
             Self::PairLength => none(108),
             Self::SetEmpty => none(109),
+            Self::BaseType(name) => one(110, name),
+            Self::InitNotNone(class) => one(111, class),
+            Self::TypeArguments => none(112),
+            Self::UserType => none(113),
+            Self::NotClass => none(114),
+            Self::NotClassInfo => none(115),
         }
     }
 
@@ -740,6 +763,12 @@ impl Error {
             107 => Self::DictEmpty,
             108 => Self::PairLength,
             109 => Self::SetEmpty,
+            110 => Self::BaseType(first),
+            111 => Self::InitNotNone(first),
+            112 => Self::TypeArguments,
+            113 => Self::UserType,
+            114 => Self::NotClass,
+            115 => Self::NotClassInfo,
             _ => return None,
         })
     }
@@ -776,6 +805,12 @@ mod tests {
             Error::CannotCreate(Value::NONE),
             Error::ZeroStep,
             Error::NotTupleOrList(Value::TRUE),
+            Error::BaseType(Value::NONE),
+            Error::InitNotNone(Value::TRUE),
+            Error::TypeArguments,
+            Error::UserType,
+            Error::NotClass,
+            Error::NotClassInfo,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

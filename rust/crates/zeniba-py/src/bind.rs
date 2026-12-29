@@ -254,7 +254,7 @@ pub trait Arg: Sized {
 }
 
 fn type_name(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
-    Ok(ops::type_of(cx, value)?.name)
+    ops::type_name(cx, value)
 }
 
 /// An `int` or a `bool`, as `mp_obj_get_int`. A `float` is not one.

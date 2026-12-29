@@ -383,7 +383,7 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 
 **Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
 
-**Still missing.** `repr` and `str` of values other than numbers, `str`, `bytes` and exceptions raise `NotImplementedError` with `RS13`. `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
+**Still missing.** `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
 A large integer as an index, or as the count of a repeat, raises `OverflowError`. It is a key of a `dict` or `set`.
 
@@ -554,7 +554,11 @@ These are on purpose and stay.
 - A keyword name in a `**` dictionary has to be a `str`. MicroPython also takes `bytes`, only because of how its text types work, and here it is a `TypeError`.
 - `MemoryError` has no message. MicroPython says how many bytes it could not allocate.
 - A traceback keeps 32 entries. MicroPython keeps as many as it has memory for.
-- A class, a function, an iterator, a generator and other objects without a text of their own have no `repr` yet: `print` and `repr` raise `NotImplementedError` there, also inside a container or the arguments of an exception. A part of the line can have been written by then.
+- The address in the `repr` of an instance, a function or a generator is the value of the object in the arena, so it is a small number.
+- A class has at most 64 entries in its order. More raise `RuntimeError`.
+- A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.
+- `__dict__` of a class or an instance is a copy that can be changed, and the change reaches nothing. In MicroPython it cannot be changed.
+- `type(name, bases, dict)` copies the dictionary.
 - `list.sort` and `sorted` keep equal items in their order, also with `reverse`, as CPython does. MicroPython's quicksort does not. It also calls `key` again for each comparison and sorts the list in place, so its `key` sees the list half sorted. Here a list that changes while it is sorted raises `ValueError: list modified during sort`.
 - A value in which tuples are nested deeper than the frame table, as a key or in a comparison, raises the recursion error.
 - `min` and `max` refuse a keyword other than `key` and `default`, which MicroPython ignores. `key=None` means no key function.
@@ -606,7 +610,7 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **One door.** `ops::attribute` loads and `ops::set_attribute` stores and deletes, for instructions and built-ins alike. A load answers with a value and, for a method, what it is bound to, so calling a method makes no bound method. A load or store that needs Python (a property, a descriptor, `__getattr__` and the like) will answer with what to call, and whoever asked starts a frame for it.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until part e of RS13, an instance whose classes define the method that an operation needs raises `NotImplementedError`, so that no program runs on with the default.
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part d2 and part e take names off it.
 
 **A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`.
 
