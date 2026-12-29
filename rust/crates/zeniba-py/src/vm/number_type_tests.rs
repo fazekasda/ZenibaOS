@@ -196,6 +196,40 @@ fn print_writes_a_long_integer_in_steps() {
     }
 }
 
+/// Twenty times `3 ** 600` in one `print`: each is short enough to be written
+/// at once, all of them are not.
+#[test]
+fn print_writes_many_large_integers_in_steps() {
+    let mut image = Image::new();
+    let [print, r] = ["print", "r"].map(|name| image.name(name));
+    let mut code = Asm::default()
+        .small(3)
+        .int(600)
+        .binary(BinaryOp::Power)
+        .with(STORE_NAME, r)
+        .with(LOAD_NAME, print);
+    for _ in 0..20 {
+        code = code.with(LOAD_NAME, r);
+    }
+    let code = code.with(CALL_FUNCTION, 20).op(POP_TOP).end();
+    let image = image.build(Image::module(32, code));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            let text: Vec<u8> = output(vm);
+            // 3^600 has 287 digits.
+            let mut parts = text.split(|&b| b == b' ' || b == b'\n');
+            let first = parts.next().unwrap();
+            assert_eq!((first.len(), text.len()), (287, 20 * 288));
+            assert!(parts.take(19).all(|part| part == first));
+        });
+    }
+}
+
 /// Each of these ends the program with its error.
 #[test]
 fn the_functions_refuse_what_micropython_refuses() {

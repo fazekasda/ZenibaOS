@@ -799,13 +799,18 @@ impl Vm<'_> {
 
     /// What writing `value` in one step costs, in bytes of a `str`. `bytes`
     /// are read three times for their quote and then written. An exception
-    /// that needs no frame can hold a little of that.
+    /// that needs no frame can hold a little of that. A large integer divides
+    /// all its digits for each nine decimal ones. The rest is short.
     fn print_cost(&self, value: Value) -> Result<usize, Fault> {
         if exception::is_instance(&self.heap, value)? {
             return Ok(TEXT_STEP / 4);
         }
         let Some(bytes) = buffer(&self.heap, value)? else {
-            return Ok(0);
+            if value.is_reference() && self.heap.kind(value)? == Kind::BigInt {
+                let digits = self.heap.payload(value)?.len();
+                return Ok(digits.saturating_mul(digits.saturating_add(4)));
+            }
+            return Ok(16);
         };
         let times = match string::text(&self.heap, value)? {
             Some(Text::Str(_)) => 1,
