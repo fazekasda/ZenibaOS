@@ -1,5 +1,6 @@
 extern crate std;
 
+use std::string::String;
 use std::vec::Vec;
 
 use super::block::{get, set, set_number};
@@ -13,7 +14,7 @@ use crate::compile::parser::{Input, Parsed, new_parser, parse_step};
 use crate::heap::{Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::names::Names;
-use crate::string::{new_bytes, new_str};
+use crate::string::{self, new_bytes, new_str};
 use crate::{Fault, Value, code};
 
 pub(super) const WORDS: usize = 1 << 16;
@@ -38,7 +39,7 @@ fn name(heap: &mut Heap<'_>, names: &mut Names, text: &str) -> Value {
 }
 
 /// A compiler of the tree of `source`, from a file with the name `t.py`.
-fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> Value {
+pub(super) fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> Value {
     let source = new_bytes(heap, source.as_bytes()).unwrap();
     let parser = new_parser(heap, source, Input::File).unwrap();
     let root = loop {
@@ -99,13 +100,25 @@ pub(super) fn compile_in(
     source: &str,
     fuel: u32,
 ) -> Result<Vec<u8>, (CompileError, u32)> {
+    compile_block(words, source, fuel).map_err(|(error, line, _)| (error, line))
+}
+
+/// The image, or the error with its line and the name of its block.
+pub(super) fn compile_block(
+    words: usize,
+    source: &str,
+    fuel: u32,
+) -> Result<Vec<u8>, (CompileError, u32, String)> {
     let mut memory = std::vec![0; words];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
     let compiler = compiler(&mut heap, &mut names, source);
     match run(&mut heap, &mut names, compiler, fuel) {
         Compiled::Done(image) => Ok(loaded(&mut heap, &mut names, image)),
-        Compiled::Failed { error, line, .. } => Err((error, line)),
+        Compiled::Failed { error, line, block } => {
+            let block = string::str_bytes(&heap, block).unwrap();
+            Err((error, line, String::from_utf8_lossy(block).into_owned()))
+        }
         Compiled::More => panic!("not done"),
     }
 }
@@ -588,6 +601,10 @@ fn a_function_put_together_by_hand() {
     ] {
         for pass in [Pass::StackSize, Pass::CodeSize, Pass::Emit] {
             state.emit.start_pass(&mut heap, pass, scope).unwrap();
+            let mut at = 0;
+            for i in 0..state.emit.argument_count(&heap).unwrap() {
+                at = state.emit.argument_name(&mut heap, i, at).unwrap();
+            }
             body(&mut heap, &mut state);
             assert!(state.emit.end_pass(&mut heap).unwrap());
         }

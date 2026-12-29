@@ -10,7 +10,7 @@ use super::assign::Assign;
 use super::block::{get, number, set};
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
-use super::expr::{is_name, name_of};
+use super::expr::{is_name, list_item, list_len, name_of};
 use super::rules::{INTERN_LEN, declared_name};
 use super::scope::{self, IdKind, ScopeKind};
 use super::{State, TASK_VALUES};
@@ -33,8 +33,12 @@ macro_rules! tasks {
 }
 
 tasks! {
-    /// `(; scope, pass)`: starts a pass and appends the body of the scope.
+    /// `(; scope, pass)`: starts a pass.
     Begin,
+    /// `(; i, at)`: the names of the parameters from `i` on, one a task.
+    ArgumentNames,
+    /// `(;)`: appends the body of the scope.
+    Body,
     /// `(; scope, pass)`: ends the pass and appends what comes next.
     End,
     /// `(; scope, at)`: looks at the names of a scope from `at` on, after its
@@ -116,6 +120,8 @@ tasks! {
     DeleteSubscr,
     /// `(name)`
     LoadAttr,
+    /// `(dotted_name; at)`: the attributes from the part `at` on.
+    LoadAttrs,
     /// `(name)`
     StoreAttr,
     /// `(name)`
@@ -235,8 +241,9 @@ impl State {
         let array = get(heap, self.tasks, 0)?;
         let task = Task::from_number(number(heap, array, top * TASK_VALUES)?)?;
         // A pass starts, or the numbers of the locals are computed, while the
-        // scope index is still that of the scope before.
-        let index = if matches!(task, Task::Begin | Task::Compute) {
+        // scope index is still that of the scope before. The writer has the
+        // index of the last scope that was compiled.
+        let index = if matches!(task, Task::Begin | Task::Compute | Task::WriteFunction) {
             number(heap, array, top * TASK_VALUES + 2)?
         } else {
             self.scope_index
@@ -273,6 +280,15 @@ impl State {
     ) -> Result<(), Stop> {
         match task {
             Task::Begin => self.begin(heap, b, c)?,
+            Task::ArgumentNames => {
+                if b < self.emit.argument_count(heap)? {
+                    let at = self.emit.argument_name(heap, b, c)?;
+                    self.push(heap, Task::ArgumentNames, Value::NULL, b + 1, at)?;
+                } else {
+                    self.push(heap, Task::Body, Value::NULL, 0, 0)?;
+                }
+            }
+            Task::Body => self.body(heap)?,
             Task::End => self.end(heap, b, c)?,
             Task::Analyse => self.analyse(heap, b, c)?,
             Task::CloseSearch => self.close_search(heap, value, b, c)?,
@@ -370,6 +386,13 @@ impl State {
             Task::StoreSubscr => self.emit.store_subscr(heap)?,
             Task::DeleteSubscr => self.emit.delete_subscr(heap)?,
             Task::LoadAttr => self.emit.load_attr(heap, value)?,
+            Task::LoadAttrs => {
+                if b < list_len(heap, value, Rule::DottedName)? {
+                    let part = list_item(heap, value, Rule::DottedName, b)?;
+                    self.emit.load_attr(heap, part)?;
+                    self.push(heap, Task::LoadAttrs, value, b + 1, 0)?;
+                }
+            }
             Task::StoreAttr => self.emit.store_attr(heap, value)?,
             Task::DeleteAttr => self.emit.delete_attr(heap, value)?,
             Task::LoadMethod => self.emit.load_method(heap, value, b != 0)?,
@@ -419,7 +442,7 @@ impl State {
         Ok(())
     }
 
-    /// `compile_scope` up to the body.
+    /// `compile_scope` up to the prelude.
     fn begin(&mut self, heap: &mut Heap<'_>, index: usize, pass: usize) -> Result<(), Stop> {
         let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
         self.scope_index = index;
@@ -433,6 +456,13 @@ impl State {
         }
         let scope = self.scope(heap, index)?;
         self.emit.start_pass(heap, pass, scope)?;
+        self.push(heap, Task::ArgumentNames, Value::NULL, 0, 0)
+    }
+
+    /// The rest of `compile_scope`.
+    fn body(&mut self, heap: &mut Heap<'_>) -> Result<(), Stop> {
+        let (index, pass) = (self.scope_index, self.emit.pass);
+        let scope = self.scope(heap, index)?;
         let root = get(heap, scope, scope::NODE)?;
         match scope::kind(heap, scope)? {
             ScopeKind::Module => {
@@ -456,6 +486,9 @@ impl State {
 
     fn end(&mut self, heap: &mut Heap<'_>, index: usize, pass: usize) -> Result<(), Stop> {
         let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
+        // The pass ends with a look at every name.
+        let scope = self.scope(heap, index)?;
+        self.cost += (scope::id_count(heap, scope)? / 8) as u32;
         let complete = self.emit.end_pass(heap)?;
         let next = |pass: Pass| pass as usize;
         match pass {
