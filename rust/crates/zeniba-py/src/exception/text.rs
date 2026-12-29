@@ -160,6 +160,14 @@ fn errno(
     if super::class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
         return Ok(None);
     }
+    errno_name(cx, args)
+}
+
+/// The name of the first of `args`, if it is an error number that has one.
+pub(crate) fn errno_name(
+    cx: &Context<'_, '_>,
+    args: Value,
+) -> Result<Option<&'static [u8]>, Fault> {
     let first = cx.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;
     Ok(first
         .as_int()

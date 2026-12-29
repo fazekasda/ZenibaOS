@@ -73,19 +73,115 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         ))
 }
 
-/// What a frame has to write for `str(value)`, `None` if `str` needs none.
-pub(crate) fn str_target(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Value>, Fault> {
+/// What a frame has to write for `str(value)`, and with which operation,
+/// `None` if `str` needs none.
+pub(crate) fn str_target(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<(Operation, Value)>, Fault> {
     if !needs(cx, value)? {
         return Ok(None);
     }
     if !exception::is_instance(cx.heap, value)? {
-        return Ok(Some(value));
+        return Ok(Some((Operation::Show, value)));
     }
     Ok(match text::shown(cx, value)? {
-        Shown::One(only) => nested(cx, only)?.then_some(only),
-        Shown::Tuple(args) => Some(args),
+        Shown::One(only) => nested(cx, only)?.then_some((Operation::Show, only)),
+        Shown::Tuple(args) => Some((Operation::Show, args)),
+        Shown::Errno(args, _) => errno_target(cx, args)?,
         _ => None,
     })
+}
+
+/// [`str_target`] of an `OSError` with an error number: only its second
+/// argument can need a frame.
+pub(crate) fn errno_target(
+    cx: &Context<'_, '_>,
+    args: Value,
+) -> Result<Option<(Operation, Value)>, Fault> {
+    Ok(match cx.heap.values(args)?.get(1) {
+        Some(second) if nested(cx, second)? => Some((Operation::ShowErrno, args)),
+        _ => None,
+    })
+}
+
+/// Writes `[Errno 2] ENOENT: ` and then the `str` of the second argument. Its
+/// arguments are those of [`WRITE`], with the arguments of the exception as the
+/// value.
+pub(crate) static WRITE_ERRNO: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: SLOTS as u16 + 2,
+    step: write_errno,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+/// The parts of [`text::part`] before the second argument.
+const ERRNO_PARTS: usize = 5;
+
+fn write_errno(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            reserve(frame, SLOTS)?;
+            for slot in [AT, OFFSET, QUOTE] {
+                frame.set_slot(slot, small(0)?)?;
+            }
+            Step::More(1)
+        }
+        1 => {
+            reserve(frame, SLOTS)?;
+            errno_piece(frame)?
+        }
+        _ => Step::Done(Value::NONE),
+    })
+}
+
+fn errno_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (args, sink) = (frame.slot(0)?, frame.slot(SINK)?);
+    let at = read(frame.slot(AT)?)?;
+    let cx = &mut frame.context();
+    let name = text::errno_name(cx, args)?.ok_or(Fault::Corrupt)?;
+    let shown = Shown::Errno(args, name);
+    if at < ERRNO_PARTS {
+        // Each of these is short, so one call writes it whole.
+        let part = text::part(cx, shown, at)?.ok_or(Fault::Corrupt)?;
+        let mut cursor = Cursor::default();
+        while !write_part_to(cx, part, &mut cursor, sink)? {}
+        frame.set_slot(AT, small(at + 1)?)?;
+        return Ok(Step::More(1));
+    }
+    let second = cx.heap.values(args)?.get(1).ok_or(Fault::Corrupt)?;
+    let target = if exception::is_instance(cx.heap, second)? {
+        str_target(cx, second)?
+    } else {
+        // A container and a long integer: `str` is `repr`.
+        nested(cx, second)?.then_some((Operation::Show, second))
+    };
+    if let Some((operation, target)) = target {
+        return Ok(Step::Operator {
+            operation,
+            operands: [target, sink, Value::NULL],
+            then: 2,
+        });
+    }
+    // A `str` is written as it is, in pieces if it is long.
+    let part = text::part(cx, shown, ERRNO_PARTS)?.ok_or(Fault::Corrupt)?;
+    if part == Part::Unprintable {
+        return ops::not_yet(cx, Later::Rs13);
+    }
+    let mut cursor = Cursor {
+        offset: u32::try_from(read(frame.slot(OFFSET)?)?).map_err(|_| Fault::Corrupt)?,
+        quote: u8::try_from(read(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?,
+    };
+    if write_part_to(&mut frame.context(), part, &mut cursor, sink)? {
+        return Ok(Step::Done(Value::NONE));
+    }
+    frame.set_slot(OFFSET, small(cursor.offset as usize)?)?;
+    frame.set_slot(QUOTE, small(usize::from(cursor.quote))?)?;
+    Ok(Step::More(1))
 }
 
 /// Writes bytes to the sink, all of them or nothing.

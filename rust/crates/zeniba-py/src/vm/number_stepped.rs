@@ -239,7 +239,7 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
         return new_str(cx, b"<memoryview>");
     }
     if display::needs(cx, value)? {
-        return start_show(frame, value);
+        return start_show(frame, 4, value);
     }
     match buffer(cx.heap, value)? {
         Some(_) => push_job(frame, &Job::new(Op::Repr, value, Value::NULL), 1, 2),
@@ -248,21 +248,21 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
 }
 
 /// Has a frame write `value` into a `bytearray` in slot 1, of which the step
-/// 5 makes the text.
-fn start_show(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+/// 5 makes the text. The step `write` asks for the frame.
+fn start_show(frame: &mut Native<'_, '_>, write: u8, value: Value) -> Result<Step, Fault> {
     // Made first: a step that finds no room runs again, and `str` decides by the
     // number of slots.
     let sink = bytearray::empty(frame.context().heap)?;
     reserve(frame, 2)?;
     frame.set_slot(0, value)?;
     frame.set_slot(1, sink)?;
-    Ok(Step::More(4))
+    Ok(Step::More(write))
 }
 
-fn show(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+fn show(frame: &mut Native<'_, '_>, operation: Operation) -> Result<Step, Fault> {
     reserve(frame, 2)?;
     Ok(Step::Operator {
-        operation: Operation::Show,
+        operation,
         operands: [frame.slot(0)?, frame.slot(1)?, Value::NULL],
         then: 5,
     })
@@ -298,8 +298,13 @@ fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault
             frame.set_slot(0, only)?;
             written(frame, only)
         }
-        Shown::Tuple(args) => start_show(frame, args),
+        Shown::Tuple(args) => start_show(frame, 4, args),
         message => {
+            if let Shown::Errno(args, _) = message
+                && let Some((_, args)) = display::errno_target(cx, args)?
+            {
+                return start_show(frame, 6, args);
+            }
             // A message is short, but for a long `str` in an `OSError`.
             let sink = bytearray::empty(cx.heap)?;
             let mut n = 0;
@@ -332,8 +337,9 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => {}
         2 => return text_step(frame, 1, 2),
         3 => return text_step(frame, 3, 3),
-        4 => return show(frame),
+        4 => return show(frame, Operation::Show),
         5 => return shown(frame),
+        6 => return show(frame, Operation::ShowErrno),
         _ => return text_job(frame),
     }
     match frame.len()? {
@@ -370,7 +376,7 @@ fn repr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             written(frame, value)
         }
         2 => text_step(frame, 1, 2),
-        4 => show(frame),
+        4 => show(frame, Operation::Show),
         5 => shown(frame),
         _ => text_job(frame),
     }
@@ -617,9 +623,9 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let cx = &mut frame.context();
     let value = cx.heap.values(args)?.get(at / 2).ok_or(Fault::Corrupt)?;
-    if let Some(target) = display::str_target(cx, value)? {
+    if let Some((operation, target)) = display::str_target(cx, value)? {
         return Ok(Step::Operator {
-            operation: Operation::Show,
+            operation,
             operands: [target, Value::NULL, Value::NULL],
             then: 4,
         });

@@ -377,6 +377,42 @@ fn a_large_integer_in_an_exception_is_written() {
     }
 }
 
+/// `OSError` with an error number writes its second argument in full too.
+///
+/// ```python
+/// e = OSError(2, 1 << 2000)
+/// print(e)
+/// print(str(e))
+/// print("%s" % e)
+/// ```
+#[test]
+fn a_large_integer_after_an_error_number_is_written() {
+    let expected = format!("[Errno 2] ENOENT: {}\n", power_of_two(2000));
+    let mut image = Image::new();
+    let [e, print, str, format] = ["e", "print", "str", "%s"].map(|name| image.name(name));
+    let code = function(
+        &mut image,
+        Asm::default(),
+        "OSError",
+        2,
+        &[Operand::Int(2), Operand::Power(2000)],
+    )
+    .with(STORE_NAME, e);
+    let code = show(code, print, |code| code.with(LOAD_NAME, e));
+    let code = show(code, print, |code| {
+        code.with(LOAD_NAME, str)
+            .with(LOAD_NAME, e)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| {
+        code.with(LOAD_CONST_STRING, format)
+            .with(LOAD_NAME, e)
+            .binary(BinaryOp::Modulo)
+    });
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, &expected.repeat(3));
+}
+
 /// A long `print` and a `str` job, again and again in an arena that the
 /// garbage fills: a repeat after a collection writes nothing twice.
 ///
