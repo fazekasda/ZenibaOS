@@ -43,6 +43,8 @@ PANIC_AT = re.compile(r"^  line (\d+) (.+)$", re.M)
 IMAGE_MAIN = "crates/zeniba-image/src/main.rs"
 PANIC_TEXT = IMAGE_MAIN + ": planted"
 PLANT_AFTER_MS = 5_000
+# A press that the compositor hands on, to an app or as HOME.
+ROUTED = re.compile(r"^input: (?:App\((\w+), Press\)|(Home)\(Press\))", re.M)
 
 
 def panic_line():
@@ -116,17 +118,24 @@ class Check:
         s.pixel_limit = NOTICE_LIMIT
         s.screen("notice")
         s.screen("test")
-        for button in ("home", "b", "c", "up", "down"):
+        order = ("home", "b", "c", "up", "down", "a")
+        for button in order[:-1]:
             self.press(s, button)
         s.screen("test")
         # Last, because the run ends at the line of its release.
-        self.press(s, "a")
+        self.press(s, order[-1])
         lines = ["private volume: was blank, formatted and mounted", "public volume: mounted",
                  "core 1: started", "panel: ", "power: USB", "clock: not set",
-                 "psram: 8388608 bytes", "input: Home(Press)"]
+                 "psram: 8388608 bytes"]
         lines += ["button %s Press at" % n for n in BUTTONS.values()]
-        lines += ["input: App(%s, Press)" % n for n in BUTTONS.values() if n != "Home"]
         log = self.play(s, flash, "input: App(A, Release)", 1, lines)
+        # One press ends before the next starts, so the order tells which button
+        # each routed press came from.
+        routed = [app or home for app, home in ROUTED.findall(log)]
+        expected = [BUTTONS[n] for n in order]
+        if routed != expected:
+            self.failures.append("first: the presses were routed as %s, expected %s"
+                                 % (" ".join(routed) or "none", " ".join(expected)))
         for bad in ("crash ", "starts that failed", "no change is possible"):
             if bad in log:
                 self.failures.append("first: the console shows %r" % bad)
@@ -190,8 +199,10 @@ def main():
     a.keep = smoke.keep_folder(a.keep, who="boot-check")
 
     with tempfile.TemporaryDirectory(prefix="boot-check-host-") as host:
-        if os.path.commonpath([os.path.realpath(host), a.keep]) == a.keep:
-            sys.exit("boot-check: the folder of --keep holds the temporary folder, where the screens are drawn")
+        # What the computer runs or trusts must not be in the emulator's reach.
+        for path in (host, ROOT, __file__, smoke.__file__, a.screens, a.uf2, a.planted_uf2, a.emulator, a.sandbox):
+            if os.path.commonpath([os.path.realpath(path), a.keep]) == a.keep:
+                sys.exit("boot-check: the folder of --keep holds %s, which the emulator must not change" % path)
         return run(a, host)
 
 
