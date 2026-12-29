@@ -33,6 +33,14 @@ jobs:
         run: rust/check full
       - name: MicroPython's test suite
         run: rust/suite basics float micropython unicode import misc cmdline
+      # The unit tests of rust/check skip this comparison, which needs mpy-cross.
+      # The shell of the suite has it.
+      - name: Compare the compiler with mpy-cross
+        shell: bash
+        run: |
+          ZENIBA_RUST_SHELL=1 nix develop ./rust#suite --no-update-lock-file \
+            --command rust/check test zeniba-py tests_mpy 2>&1 | tee mpy.log
+          ! grep -q SKIPPED mpy.log
       - name: Show the report
         run: |
           {
