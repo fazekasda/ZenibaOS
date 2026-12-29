@@ -8,7 +8,7 @@ use std::string::String;
 
 use super::CompileError;
 use super::tests::{WORDS, body, compile, compile_in, compile_short_of_memory};
-use super::tests_func::{has, largest_steps};
+use super::tests_func::{assert_bounded, has, largest_steps};
 
 #[test]
 fn a_while_loop_tests_its_condition_at_the_end() {
@@ -107,11 +107,9 @@ fn a_long_import_is_done_in_steps() {
     let image = compile_in(1 << 20, &source, 1000).unwrap();
     assert!(image.windows(3).any(|at| at == [0x22, 0x97, 0x38]));
     // The dots come in threes, of which the lexer makes one token each.
-    let (tasks, info) = largest_steps(&source);
-    assert!(tasks <= 16 && info <= 16, "{tasks} {info}");
+    assert_bounded(&largest_steps(&source));
     let source = format!("import a{} as b\n", ".a".repeat(100));
-    let (tasks, info) = largest_steps(&source);
-    assert!(tasks <= 16 && info <= 16, "{tasks} {info}");
+    assert_bounded(&largest_steps(&source));
 }
 
 #[test]

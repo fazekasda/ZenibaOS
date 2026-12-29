@@ -598,9 +598,8 @@ fn a_function_put_together_by_hand() {
     ] {
         for pass in [Pass::StackSize, Pass::CodeSize, Pass::Emit] {
             state.emit.start_pass(&mut heap, pass, scope).unwrap();
-            let mut at = 0;
             for i in 0..state.emit.argument_count(&heap).unwrap() {
-                at = state.emit.argument_name(&mut heap, i, at).unwrap();
+                state.emit.argument_name(&mut heap, i).unwrap();
             }
             body(&mut heap, &mut state);
             assert!(state.emit.end_pass(&mut heap).unwrap());

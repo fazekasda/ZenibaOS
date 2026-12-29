@@ -363,32 +363,25 @@ impl Emit {
         Ok(number(heap, self.scope, scope::POS)? + number(heap, self.scope, scope::KWONLY)?)
     }
 
-    /// The name of the parameter `i`, by which arguments are passed. A position
-    /// without one gets the null name. The parameters have rising numbers in
-    /// the order of the names, so the search goes on at `at`, and the place
-    /// for the next parameter is returned.
-    pub fn argument_name(
-        &mut self,
-        heap: &mut Heap<'_>,
-        i: usize,
-        mut at: usize,
-    ) -> Result<usize, Stop> {
+    /// The name of the parameter `i`, by which arguments are passed. A
+    /// position without one gets the null name.
+    ///
+    /// The parameters are the first names of their scope, in the order of
+    /// their positions. The positions before the first of them are those of
+    /// the free variables. A comprehension has no parameter of that
+    /// kind, only the iterator, whose name is null.
+    pub fn argument_name(&mut self, heap: &mut Heap<'_>, i: usize) -> Result<(), Stop> {
         let mut name = Value::NULL;
         if i >= number(heap, self.scope, scope::POS_ONLY)? {
-            let ids = scope::id_count(heap, self.scope)?;
-            while at < ids {
+            let (_, first) = scope::id_at(heap, self.scope, 0)?;
+            if let Some(at) = i.checked_sub(first.local) {
                 let (found, id) = scope::id_at(heap, self.scope, at)?;
-                if id.flags & IS_PARAM != 0 && id.local >= i {
-                    if id.local == i {
-                        name = found;
-                    }
-                    break;
+                if id.flags & IS_PARAM != 0 && id.local == i {
+                    name = found;
                 }
-                at += 1;
             }
         }
-        self.info_name(heap, name)?;
-        Ok(at)
+        self.info_name(heap, name)
     }
 
     /// `mp_emit_bc_end_pass`. `false` if the code has to be written again,
