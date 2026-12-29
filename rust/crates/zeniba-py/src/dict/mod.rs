@@ -12,6 +12,7 @@ mod probe;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use key::identity_hash;
 pub use key::{direct_equal, direct_hash, fold_hash};
 pub use probe::{Probe, Search};
 

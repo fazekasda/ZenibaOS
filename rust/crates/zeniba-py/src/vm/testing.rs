@@ -18,7 +18,7 @@ use crate::ops::{BinaryOp, UnaryOp};
 use crate::string::str_bytes;
 
 /// Bytecode with jumps to labels. Each jump offset takes one byte.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Asm {
     code: Vec<u8>,
     labels: Vec<(u32, usize)>,
@@ -142,7 +142,7 @@ impl Asm {
 }
 
 /// One function, or the module.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Func {
     pub(super) name: u32,
     pub(super) n_state: u32,

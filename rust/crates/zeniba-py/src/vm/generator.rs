@@ -277,7 +277,7 @@ impl Vm<'_> {
         if self.is_resumable(iterator)? {
             // An iterator of a built-in takes no value.
             if !self.is_generator(iterator)? && sent != Value::NONE {
-                let (class, name) = (ops::type_of(&self.context(), iterator)?.name, names::SEND);
+                let (class, name) = (ops::type_name(&self.context(), iterator)?, names::SEND);
                 return Err(self.context().raise(Error::NoAttribute { class, name }));
             }
             let sent = match thrown {

@@ -731,7 +731,8 @@ fn constant(heap: &mut Heap<'_>, tables: &mut Tables, value: Value) -> (usize, u
         let found = tables.constant(heap, value, &mut cost);
         calls += 1;
         total += cost;
-        assert!(cost <= 4096 / 64 + 2, "{cost}");
+        // A piece of the search, and the hash of these constants.
+        assert!(cost <= 4096 / 64 + 8, "{cost}");
         match found {
             Ok(index) => return (index, calls, total),
             Err(Stop::Again) => {}

@@ -194,8 +194,12 @@ fn bytecode_that_breaks_the_stack_is_corrupt() {
 #[test]
 fn a_part_that_does_not_exist_yet_says_which() {
     let image = Image::new();
-    let code = Asm::default().op(LOAD_BUILD_CLASS).op(POP_TOP).end();
-    let image = image.build(Image::module(1, code));
+    let mut image = image;
+    let int = image.name("int");
+    let load = Asm::default().op(LOAD_NULL).with(LOAD_NAME, int);
+    let code = load.op(LOAD_NULL).with(LOAD_SUPER_METHOD, int);
+    let code = code.op(POP_TOP).op(POP_TOP).end();
+    let image = image.build(Image::module(4, code));
     run(Room::default(), &image, |vm, status| {
         assert_eq!(status, Status::Failed);
         assert_eq!(vm.error(), Some(Error::NotImplemented(Later::Rs13)));

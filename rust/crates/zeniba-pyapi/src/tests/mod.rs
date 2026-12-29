@@ -116,7 +116,7 @@ fn takes_text_and_buffers() {
         assert_eq!(call(cx, "find", &[text, needle]), Ok(int(1)));
         assert_eq!(call(cx, "find", &[text, needle, Value::NONE]), Ok(int(1)));
         assert_eq!(call(cx, "count", &[int(1), text]), Err(Fault::Raise));
-        assert_eq!(cx.pending_error(), Some(Error::KeywordNotStr(names::INT)));
+        assert_eq!(cx.pending_error(), Some(Error::NotStr(names::INT)));
         assert_eq!(call(cx, "index", &[int(1)]), Err(Fault::Raise));
         assert_eq!(cx.pending_error(), Some(Error::BufferRequired));
         let joined = call(cx, "join", &[text, needle]).unwrap();
