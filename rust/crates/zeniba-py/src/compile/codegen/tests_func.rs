@@ -10,6 +10,7 @@ use std::string::String;
 const NAMES_BEFORE: usize = 1020;
 
 use super::block::{get, number};
+use super::comp::NAMES_PIECE;
 use super::driver::Task;
 use super::scope::NAMES_READ;
 use super::tables::COMPARED;
@@ -209,6 +210,8 @@ pub(super) struct Steps {
     repeated: usize,
     /// Constants that the search of one compares with.
     compared: usize,
+    /// Names that a task which closes over reads.
+    closing: usize,
 }
 
 pub(super) fn largest_steps(source: &str) -> Steps {
@@ -239,6 +242,9 @@ pub(super) fn largest_steps(source: &str) -> Steps {
             .saturating_sub(before.emit.info_offset);
         largest.info = largest.info.max(info);
         largest.compared = largest.compared.max(COMPARED.with(core::cell::Cell::get));
+        if position[0] == Task::CloseOver as usize {
+            largest.closing = largest.closing.max(NAMES_READ.with(core::cell::Cell::get));
+        }
         if naming {
             largest.names = largest.names.max(NAMES_READ.with(core::cell::Cell::get));
             let tasks = get(&heap, after.tasks, 0).unwrap();
@@ -252,7 +258,11 @@ pub(super) fn largest_steps(source: &str) -> Steps {
 
 pub(super) fn assert_bounded(steps: &Steps) {
     assert!(
-        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2 && steps.compared <= 1,
+        steps.tasks <= 16
+            && steps.info <= 16
+            && steps.names <= 2
+            && steps.compared <= 1
+            && steps.closing <= NAMES_PIECE,
         "{steps:?}"
     );
 }

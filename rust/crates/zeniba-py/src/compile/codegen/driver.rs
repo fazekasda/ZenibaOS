@@ -164,6 +164,9 @@ tasks! {
     LambdaEnd,
     /// `(funcdef)`: makes the function.
     Function,
+    /// `(index; at, made)`: what the scope `index` closes over, then it is
+    /// made a function.
+    CloseOver,
     /// `(decorated; at, calls)`: the decorators from `at` on, then what they
     /// decorate.
     Decorators,
@@ -456,6 +459,7 @@ impl State {
             Task::Param => self.param(heap, value, b, c != 0)?,
             Task::LambdaEnd => self.lambda_end(heap)?,
             Task::Function => self.function(heap, value)?,
+            Task::CloseOver => self.close_over_names(heap, value, b, c)?,
             Task::Decorators => self.decorators(heap, value, b, c)?,
             Task::DecoratorCalls => self.decorator_calls(heap, b)?,
             Task::Loop => {
