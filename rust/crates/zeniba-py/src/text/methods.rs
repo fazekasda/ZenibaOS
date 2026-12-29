@@ -73,7 +73,7 @@ fn slot(n: usize) -> Result<u32, Fault> {
 
 fn raise_type(cx: &mut Context<'_, '_>, value: Value) -> Result<Fault, Fault> {
     let given = ops::type_name(cx, value)?;
-    Ok(cx.raise(Error::KeywordNotStr(given)))
+    Ok(cx.raise(Error::NotStr(given)))
 }
 
 /// An argument has to be a `str` for a `str`, and `bytes` for `bytes`, as
@@ -104,7 +104,7 @@ fn bound(cx: &mut Context<'_, '_>, str: bool, arg: Option<Value>) -> Result<u32,
         word(cx, arg)?
     } else {
         // As `mp_get_index` has it.
-        let given = ops::type_of(cx, arg)?.name;
+        let given = ops::type_name(cx, arg)?;
         let class = names::BYTES;
         return Err(cx.raise(Error::IndexType { class, given }));
     };

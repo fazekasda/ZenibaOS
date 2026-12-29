@@ -10,6 +10,7 @@
 // Copyright (c) 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
+use super::construct;
 use super::display;
 use super::fill::Fill;
 use super::format_stepped;
@@ -33,7 +34,9 @@ use crate::seq_builtins;
 use crate::string::{self, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
-use crate::{Class, Context, Error, Fault, Later, Reply, Value, dict, exception, list, names};
+use crate::{
+    Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, list, names,
+};
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
 const STAR_BITS: usize = 30;
@@ -73,6 +76,17 @@ impl Site {
             var: true,
             n_pos: 1,
             n_kw: 0,
+        }
+    }
+
+    /// A call with `*tuple`, with one argument before it if `first`, and
+    /// `**dict` if `keywords`.
+    pub(super) fn unpacked(first: bool, keywords: bool) -> Self {
+        Self {
+            method: false,
+            var: true,
+            n_pos: 1 + usize::from(first),
+            n_kw: usize::from(keywords),
         }
     }
 
@@ -234,11 +248,27 @@ impl Vm<'_> {
         self.call_from(site, After::Next(instruction.len))
     }
 
-    /// Calls what `site` describes at the top of the operand stack.
+    /// Calls what `site` describes at the top of the operand stack. Where that
+    /// starts no frame, the value is on the stack and `after` is applied here.
+    /// So no way through [`Self::start_call`] can forget it.
     pub(super) fn call_from(&mut self, site: Site, after: After) -> Result<Flow, Fault> {
+        let depth = self.depth;
+        let flow = self.start_call(site, after)?;
+        match after {
+            After::Resume(phase) if self.depth == depth => {
+                self.frame_mut()?.phase = phase;
+                Ok(Flow::Stay)
+            }
+            _ => Ok(flow),
+        }
+    }
+
+    /// Starts the call: it gives a frame, which takes `after` with it, or
+    /// leaves the value on the operand stack.
+    fn start_call(&mut self, site: Site, after: After) -> Result<Flow, Fault> {
         let called = self.operand(site.operands() - 1)?;
         let callee = ops::callee(&mut self.context(), called)?;
-        let flow = match callee.target {
+        Ok(match callee.target {
             Target::Builtin(builtin) => {
                 if core::ptr::eq(builtin, &PRINT_FUNCTION)
                     && let Some(flow) = self.call_long_print(&callee, site, after)?
@@ -296,17 +326,15 @@ impl Vm<'_> {
                     _ => return Err(Fault::Corrupt),
                 }
             }
-            Target::Function(function) => {
-                match self.call_python(function, &callee, site, after)? {
-                    Flow::Switched => return Ok(Flow::Switched),
-                    // The call of a generator function, which is over.
-                    flow => flow,
-                }
-            }
+            Target::Function(function) => self.call_python(function, &callee, site, after)?,
             Target::Exception(class) => self.call_exception(class, &callee, site)?,
+            Target::Class(class) => return self.call_class(class, &callee, site, after),
             Target::Stepped(object, operation) => {
                 if format_stepped::is_format(operation) {
                     return self.call_format(object, operation, &callee, site, after);
+                }
+                if core::ptr::eq(operation, &construct::BUILD_CLASS) {
+                    return self.call_build_class(object, &callee, site, after);
                 }
                 if core::ptr::eq(operation, &order::SORT)
                     || core::ptr::eq(operation, &order::SORTED)
@@ -318,15 +346,7 @@ impl Vm<'_> {
                 }
                 return self.call_stepped(object, operation, &callee, site, after);
             }
-        };
-        // The value is on the operand stack already.
-        match after {
-            After::Next(_) => Ok(flow),
-            After::Resume(phase) => {
-                self.frame_mut()?.phase = phase;
-                Ok(Flow::Stay)
-            }
-        }
+        })
     }
 
     /// `dict(...)` and `dict.update(self, ...)`, which take one source and any
@@ -563,6 +583,77 @@ impl Vm<'_> {
         self.push_operation(object, &slots, site.operands(), after)
     }
 
+    /// A call of a class of the program. Without `__new__` and `__init__` the
+    /// instance is made at once, and the arguments are ignored, as in
+    /// MicroPython. Else a frame runs them.
+    fn call_class(
+        &mut self,
+        class: Value,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
+        let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
+        if new.is_none() && init.is_none() {
+            let made = class::new_instance(&mut self.heap, class)?;
+            self.clear(args)?;
+            self.drop_operands(site.operands())?;
+            return self.load(made);
+        }
+        let positional = match args.positional {
+            0 => Value::EMPTY_TUPLE,
+            count => {
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                let items = self.stack.get(start..start + count);
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
+        let keywords = self.keyword_dict(args)?;
+        let slots = [Value::NULL, positional, keywords, class, Value::NULL];
+        self.clear(args)?;
+        self.push_operation(object::CONSTRUCT, &slots, site.operands(), after)
+    }
+
+    /// `__build_class__(body, name, *bases)`.
+    fn call_build_class(
+        &mut self,
+        object: Value,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        if args.keywords != 0 {
+            return Err(self.context().raise(Error::NoKeywords));
+        }
+        if args.positional < 2 {
+            return Err(self.context().raise(Error::ArgumentsMissing(2)));
+        }
+        let (body, name) = (self.at(args.start)?, self.at(args.start + 1)?);
+        let count = args.positional - 2;
+        let bases = match count {
+            0 => Value::EMPTY_TUPLE,
+            _ => {
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                let items = self.stack.get(start + 2..args.end());
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
+        self.clear(args)?;
+        self.push_operation(
+            object,
+            &[body, name, bases, Value::NULL],
+            site.operands(),
+            after,
+        )
+    }
+
     /// `min` and `max`, of an iterable or of the arguments.
     fn call_extreme(
         &mut self,
@@ -746,7 +837,7 @@ impl Vm<'_> {
             if string::text(&self.heap, value)?.is_none() {
                 let mut cx = self.context();
                 let given = ops::type_name(&cx, value)?;
-                return Err(cx.raise(Error::KeywordNotStr(given)));
+                return Err(cx.raise(Error::NotStr(given)));
             }
         }
         Ok((sep, end))
@@ -937,7 +1028,7 @@ impl Vm<'_> {
     /// The pairs of a `**` argument.
     fn put_entries(&mut self, at: &mut usize, mapping: Value) -> Result<(), Fault> {
         if !mapping.is_reference() || self.heap.kind(mapping)? != Kind::Dict {
-            let class = ops::type_of(&self.context(), mapping)?.name;
+            let class = ops::type_name(&self.context(), mapping)?;
             let name = names::KEYS;
             return Err(self.context().raise(Error::NoAttribute { class, name }));
         }
@@ -967,8 +1058,8 @@ impl Vm<'_> {
                     .map_err(|_| Fault::Corrupt)
             }
             _ => {
-                let name = ops::type_of(&self.context(), key)?.name;
-                Err(self.context().raise(Error::KeywordNotStr(name)))
+                let name = ops::type_name(&self.context(), key)?;
+                Err(self.context().raise(Error::NotStr(name)))
             }
         }
     }

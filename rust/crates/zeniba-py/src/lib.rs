@@ -13,6 +13,7 @@ pub mod bind;
 mod builtins;
 mod bytearray;
 pub mod callback;
+mod class;
 pub mod code;
 pub mod compile;
 pub mod dict;

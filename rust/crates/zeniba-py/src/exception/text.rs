@@ -76,6 +76,8 @@ pub(crate) enum Part {
     Char(u8),
     /// A byte in hex, without a leading zero.
     Hex(u8),
+    /// A number in hex, as MicroPython writes an address.
+    Address(u32),
     /// The bytes of a `str`.
     Text(Value),
     Num(u32),
@@ -119,9 +121,12 @@ pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown,
         let value = if args.is_null() {
             match error_of(cx.heap, exception)? {
                 Some(Error::Key(key)) => key,
-                Some(Error::MemoryError | Error::Raised(_) | Error::StopIteration(Value::NONE)) => {
-                    return Ok(Shown::Nothing);
-                }
+                Some(
+                    Error::MemoryError
+                    | Error::BadType
+                    | Error::Raised(_)
+                    | Error::StopIteration(Value::NONE),
+                ) => return Ok(Shown::Nothing),
                 Some(Error::StopIteration(value)) => value,
                 Some(error) => return Ok(Shown::Message(error)),
                 None => return Err(Fault::Corrupt),
@@ -344,9 +349,11 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         ]
     };
     let parts = match error {
-        Error::MemoryError | Error::Raised(_) | Error::Key(_) | Error::StopIteration(_) => {
-            [None; 7]
-        }
+        Error::MemoryError
+        | Error::BadType
+        | Error::Raised(_)
+        | Error::Key(_)
+        | Error::StopIteration(_) => [None; 7],
         Error::Load(_) => one(b"incompatible .mpy file"),
         Error::Recursion => one(b"maximum recursion depth exceeded"),
         Error::NameNotDefined(name) => around(b"name '", Text(name), b"' isn't defined"),
@@ -448,7 +455,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
             b"'",
         ),
         Error::MissingKeywordOnly => one(b"function missing keyword-only argument"),
-        Error::KeywordNotStr(class) => around(
+        Error::NotStr(class) => around(
             b"can't convert '",
             Text(class),
             b"' object to str implicitly",
@@ -559,6 +566,14 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::DictChanged => one(b"dictionary changed during lookup"),
         Error::DictEmpty => one(b"popitem(): dictionary is empty"),
         Error::SetEmpty => one(b"pop from an empty set"),
+        Error::BaseType(name) => around(b"type '", Text(name), b"' isn't an acceptable base type"),
+        Error::InitNotNone(class) => {
+            around(b"__init__() should return None, not '", Text(class), b"'")
+        }
+        Error::TypeArguments => one(b"type takes 1 or 3 arguments"),
+        Error::UserType => one(b"arg must be user-type"),
+        Error::NotClass => one(b"issubclass() arg 1 must be a class"),
+        Error::NotClassInfo => one(b"issubclass() arg 2 must be a class or a tuple of classes"),
         Error::PairLength => one(b"dict update sequence has wrong length"),
         Error::NotTupleOrList(class) => {
             around(b"object '", Text(class), b"' isn't a tuple or list")
@@ -630,6 +645,26 @@ fn plain<'a>(
             let hex = |n: u8| n + if n < 10 { b'0' } else { b'a' - 10 };
             let both = [hex(byte >> 4), hex(byte & 0xf)];
             let text = both.get(usize::from(byte < 16)..).ok_or(Fault::Corrupt)?;
+            let target = buffer.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
+            target.copy_from_slice(text);
+            target
+        }
+        Part::Address(n) => {
+            let mut hex = [0; 8];
+            let mut rest = n;
+            let mut start = hex.len();
+            for slot in hex.iter_mut().rev() {
+                *slot = b"0123456789abcdef"
+                    .get((rest & 0xf) as usize)
+                    .copied()
+                    .ok_or(Fault::Corrupt)?;
+                start -= 1;
+                rest >>= 4;
+                if rest == 0 {
+                    break;
+                }
+            }
+            let text = hex.get(start..).ok_or(Fault::Corrupt)?;
             let target = buffer.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
             target.copy_from_slice(text);
             target

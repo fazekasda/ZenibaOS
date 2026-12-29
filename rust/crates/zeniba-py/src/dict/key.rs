@@ -52,6 +52,23 @@ fn text_hash(heap: &Heap<'_>, key: Value) -> Result<Option<u32>, Fault> {
     }))
 }
 
+/// The hash of a value that is equal to itself only, or to a method bound to
+/// the same two, `None` for every other value.
+pub(crate) fn identity_hash(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
+    let identity = match value.class() {
+        Class::Object(_) | Class::Module(_) => true,
+        Class::Ref(_) => {
+            let kind = heap.kind(value)?;
+            is_identity(kind) || kind == Kind::BoundMethod
+        }
+        _ => false,
+    };
+    match identity {
+        true => direct_hash(heap, value),
+        false => Ok(None),
+    }
+}
+
 /// Whether a block of this kind only equals itself.
 fn is_identity(kind: Kind) -> bool {
     matches!(
@@ -63,6 +80,8 @@ fn is_identity(kind: Kind) -> bool {
             | Kind::View
             | Kind::Exception
             | Kind::Handle
+            | Kind::Class
+            | Kind::Instance
     )
 }
 

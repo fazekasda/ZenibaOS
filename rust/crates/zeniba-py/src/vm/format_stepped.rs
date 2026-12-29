@@ -238,7 +238,9 @@ impl Vm<'_> {
         Ok(tuple)
     }
 
-    fn keyword_dict(&mut self, args: Args) -> Result<Value, Fault> {
+    /// The keyword arguments in a dictionary, in their order, `NULL` without
+    /// any. One that is given twice, by name and by `**`, is an error.
+    pub(super) fn keyword_dict(&mut self, args: Args) -> Result<Value, Fault> {
         if args.keywords() == 0 {
             return Ok(Value::NULL);
         }
@@ -246,6 +248,9 @@ impl Vm<'_> {
         for n in 0..args.keywords() {
             let at = args.start() + args.positional() + 2 * n;
             let (key, value) = (self.at(at)?, self.at(at + 1)?);
+            if dict::get(&self.heap, made, key)?.is_some() {
+                return Err(self.context().raise(Error::MultipleValues(key)));
+            }
             let cost = dict::rebuild_cost(&self.heap, made)?;
             self.context().charge(cost);
             dict::set(&mut self.heap, made, key, value)?;
@@ -823,7 +828,7 @@ fn apply_spec(
     }
     if string::text(cx.heap, value)?.is_none() {
         let given = ops::type_name(cx, value)?;
-        return Err(cx.raise(Error::KeywordNotStr(given)));
+        return Err(cx.raise(Error::NotStr(given)));
     }
     write_text(cx, state, spec)
 }

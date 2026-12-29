@@ -107,4 +107,8 @@ kinds! {
     View = 27 => Layout::Values { prefix: 1 },
     /// As `Set`, for a set that does not change.
     FrozenSet = 28 => Layout::Values { prefix: 0 },
+    /// Values: the name, the bases, the namespace and the order. See `class`.
+    Class = 29 => Layout::Values { prefix: 0 },
+    /// Values: the class and the dictionary of its attributes. See `class`.
+    Instance = 30 => Layout::Values { prefix: 0 },
 }
