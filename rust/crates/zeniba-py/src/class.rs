@@ -210,6 +210,81 @@ fn check_base(cx: &mut Context<'_, '_>, base: Value) -> Result<(), Fault> {
     Err(cx.raise(Error::BadType))
 }
 
+/// The places of the table that says which classes an order has already: twice
+/// the most that go into it, so a search of it is short.
+const PLACES: usize = 2 * MAX_ORDER;
+
+/// The order of a class that is being made. The first entry is left for the
+/// class itself.
+pub(crate) struct Order {
+    pub(crate) entries: [Value; MAX_ORDER],
+    pub(crate) used: usize,
+    /// The entries again, by their value, `NULL` in a free place.
+    table: [Value; PLACES],
+    /// The entries of the orders of the bases that were read.
+    pub(crate) read: usize,
+}
+
+impl Order {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: [Value::NULL; MAX_ORDER],
+            used: 1,
+            table: [Value::NULL; PLACES],
+            read: 0,
+        }
+    }
+
+    /// Where `class` is in the table, or the free place where it goes.
+    fn place(&self, class: Value) -> Result<usize, Fault> {
+        // The high bits of the product depend on all bits of the value.
+        let hash = class.bits().wrapping_mul(0x9E37_79B9) >> (32 - PLACES.trailing_zeros());
+        let mut at = usize::try_from(hash).map_err(|_| Fault::Corrupt)?;
+        // At most `MAX_ORDER` places are taken, so a free one comes.
+        for _ in 0..PLACES {
+            let entry = *self.table.get(at % PLACES).ok_or(Fault::Corrupt)?;
+            if entry.is_null() || entry == class {
+                return Ok(at % PLACES);
+            }
+            at = at.wrapping_add(1);
+        }
+        Err(Fault::Corrupt)
+    }
+
+    /// Adds the orders of the bases one after another, each class once, `false`
+    /// if they do not fit. A base that is there already is skipped, as all of
+    /// its order is there too. So the orders that are read hold less than
+    /// `MAX_ORDER * MAX_ORDER / 2` entries together.
+    pub(crate) fn merge(&mut self, heap: &Heap<'_>, bases: Value) -> Result<bool, Fault> {
+        for at in 0..count(heap, bases)? {
+            let base = item(heap, bases, at)?;
+            if base == object::OBJECT_TYPE {
+                continue;
+            }
+            let place = self.place(base)?;
+            if *self.table.get(place).ok_or(Fault::Corrupt)? == base {
+                continue;
+            }
+            let inherited = field(heap, base, Kind::Class, ORDER)?;
+            for entry in heap.values(inherited)?.iter() {
+                self.read += 1;
+                let place = self.place(entry)?;
+                let free = self.table.get_mut(place).ok_or(Fault::Corrupt)?;
+                if *free == entry {
+                    continue;
+                }
+                let Some(next) = self.entries.get_mut(self.used) else {
+                    return Ok(false);
+                };
+                *free = entry;
+                *next = entry;
+                self.used += 1;
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The class of `class name(bases)` with this namespace. `bases` is a tuple,
 /// and `dict` a dictionary that nobody else changes.
 pub(crate) fn new(
@@ -218,37 +293,24 @@ pub(crate) fn new(
     bases: Value,
     dict: Value,
 ) -> Result<Value, Fault> {
-    let mut order = [Value::NULL; MAX_ORDER];
-    let mut used = 1;
     let count_of_bases = count(cx.heap, bases)?;
-    // More could only fit with a base named twice, and would make one step
-    // long.
+    // More could only fit with a base named twice.
     if count_of_bases > MAX_ORDER {
         return Err(cx.raise(Error::Recursion));
     }
-    let mut compared = 0;
+    // All are checked first, so that no error for a bad base comes after the
+    // work of the order.
+    cx.charge(count_of_bases.saturating_mul(LOOK_WORDS));
     for at in 0..count_of_bases {
         let base = item(cx.heap, bases, at)?;
         check_base(cx, base)?;
-        if base == object::OBJECT_TYPE {
-            continue;
-        }
-        let inherited = field(cx.heap, base, Kind::Class, ORDER)?;
-        for at in 0..count(cx.heap, inherited)? {
-            let entry = item(cx.heap, inherited, at)?;
-            compared += used;
-            if order.get(..used).ok_or(Fault::Corrupt)?.contains(&entry) {
-                continue;
-            }
-            let Some(free) = order.get_mut(used) else {
-                cx.charge(compared);
-                return Err(cx.raise(Error::Recursion));
-            };
-            *free = entry;
-            used += 1;
-        }
     }
-    cx.charge(compared);
+    let mut order = Order::new();
+    let fits = order.merge(cx.heap, bases);
+    cx.charge(order.read);
+    if !fits? {
+        return Err(cx.raise(Error::Recursion));
+    }
     let names = dict::used(cx.heap, dict)?;
     cx.charge(names.saturating_mul(LOOK_WORDS));
     let mut from = 0;
@@ -258,10 +320,11 @@ pub(crate) fn new(
     }
     make_new_static(cx, dict)?;
     let class = cx.heap.alloc(Kind::Class, CLASS_VALUES)?;
+    let used = order.used;
     let entries = cx.heap.alloc_filling(Kind::Tuple, used)?;
-    *order.first_mut().ok_or(Fault::Corrupt)? = class;
-    cx.heap
-        .fill(entries, order.get(..used).ok_or(Fault::Corrupt)?)?;
+    *order.entries.first_mut().ok_or(Fault::Corrupt)? = class;
+    let merged = order.entries.get(..used).ok_or(Fault::Corrupt)?;
+    cx.heap.fill(entries, merged)?;
     set(cx.heap, class, NAME, name)?;
     set(cx.heap, class, BASES, bases)?;
     set(cx.heap, class, DICT, dict)?;
