@@ -621,6 +621,7 @@ These are on purpose and stay.
 Still open, for part e or f of RS13:
 
 - `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, a class, an instance or a function, as in `str(OSError(2, [1]))`.
+- `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
 
 ## Classes
 
