@@ -69,6 +69,10 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         && matches!(
             cx.heap.kind(value)?,
             Kind::List
+                | Kind::Property
+                | Kind::StaticMethod
+                | Kind::ClassMethod
+                | Kind::Super
                 | Kind::Tuple
                 | Kind::Dict
                 | Kind::Set
@@ -150,6 +154,9 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
                 Some(address),
                 Some(Part::Lit(b">")),
             ]
+        }
+        Some(Kind::Property | Kind::StaticMethod | Kind::ClassMethod | Kind::Super) => {
+            named(ops::type_name(cx, value)?)
         }
         Some(Kind::Closure | Kind::BoundMethod | Kind::Iterator | Kind::Adapter) => {
             named(ops::type_name(cx, value)?)

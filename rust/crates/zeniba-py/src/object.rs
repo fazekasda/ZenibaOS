@@ -1,6 +1,7 @@
 //! The static objects: built-in types and functions. They are immediates that
 //! index [`OBJECTS`], so they need no memory and no collection.
 
+use crate::attribute;
 use crate::builtins;
 use crate::class;
 use crate::dict_methods;
@@ -12,7 +13,7 @@ use crate::seq_builtins;
 use crate::set_methods;
 use crate::text_builtins;
 use crate::vm::{
-    Native, Step, compare, construct, display, fill, format_stepped, number_stepped, order,
+    Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order,
     sequence, stepped, text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
@@ -283,15 +284,27 @@ objects! {
     REVERSED_TYPE = Object::Type(&types::REVERSED),
     PRINT = Object::Function(&builtins::PRINT_FUNCTION),
     OBJECT_TYPE = Object::Type(&types::OBJECT),
-    GETATTR = Object::Function(&class::GETATTR),
-    HASATTR = Object::Function(&class::HASATTR),
-    SETATTR = Object::Function(&class::SETATTR),
-    DELATTR = Object::Function(&class::DELATTR),
+    PROPERTY_TYPE = Object::Type(&types::PROPERTY),
+    PROPERTY_GETTER = Object::Function(&attribute::GETTER),
+    PROPERTY_SETTER = Object::Function(&attribute::SETTER),
+    PROPERTY_DELETER = Object::Function(&attribute::DELETER),
+    STATICMETHOD_TYPE = Object::Type(&types::STATICMETHOD),
+    CLASSMETHOD_TYPE = Object::Type(&types::CLASSMETHOD),
+    SUPER_TYPE = Object::Type(&types::SUPER),
+    OBJECT_SETATTR = Object::Stepped(&access::OBJECT_SETATTR),
+    OBJECT_DELATTR = Object::Stepped(&access::OBJECT_DELATTR),
+    ACCESS = Object::Stepped(&access::ACCESS),
+    GETATTR = Object::Stepped(&access::GETATTR),
+    HASATTR = Object::Stepped(&access::HASATTR),
+    SETATTR = Object::Stepped(&access::SETATTR),
+    DELATTR = Object::Stepped(&access::DELATTR),
     OBJECT_INIT = Object::Function(&class::OBJECT_INIT),
     OBJECT_NEW = Object::Function(&class::OBJECT_NEW),
     ISINSTANCE = Object::Text(&class::ISINSTANCE),
     ISSUBCLASS = Object::Text(&class::ISSUBCLASS),
     ANY_CLASS = Object::Stepped(&class::ANY_CLASS),
+    TYPE_CALL = Object::Text(&class::TYPE_CALL),
+    SET_NAMES = Object::Stepped(&construct::SET_NAMES),
     BUILD_CLASS = Object::Stepped(&construct::BUILD_CLASS),
     CONSTRUCT = Object::Stepped(&construct::CONSTRUCT),
     LEN = Object::Text(&text_builtins::LEN),

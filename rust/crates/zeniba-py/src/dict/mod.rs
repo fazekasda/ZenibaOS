@@ -54,6 +54,11 @@ const DELETED: u32 = u32::MAX;
 const STEP_WORDS: usize = 512;
 /// What moving one entry costs, in those words.
 const COPY_COST: usize = 4;
+/// What reading one place costs, in words.
+const PLACE_WORDS: usize = 4;
+/// Words of reading that every operation may do for what its caller charges.
+/// What it reads past them is counted for the running step to pay.
+const FREE_WORDS: usize = 16;
 
 pub fn new_dict(heap: &mut Heap<'_>) -> Result<Value, Fault> {
     heap.alloc(Kind::Dict, RAW_WORDS + VALUES)
@@ -67,10 +72,27 @@ pub fn len(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
 /// The value of a key that needs no Python code. Stored keys that would need
 /// `__eq__` count as different, which suits lookups by name.
 pub fn get(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<Value>, Fault> {
-    match locate(heap, dict, key)? {
-        Some(entry) => Ok(Some(entry_at(heap, dict, entry)?.1)),
-        None => Ok(None),
-    }
+    let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
+    get_hashed(heap, dict, key, hash)
+}
+
+/// [`get`] with the [`direct_hash`] of the key, for a caller that looks in many
+/// dictionaries: a `str` is read once to hash it, not once for each.
+pub(crate) fn get_hashed(
+    heap: &Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+) -> Result<Option<Value>, Fault> {
+    Ok(match locate_hashed(heap, dict, key, hash)? {
+        Some(entry) => Some(entry_at(heap, dict, entry)?.1),
+        None => None,
+    })
+}
+
+/// Counts what an operation read, past the words that are free.
+fn note_read(heap: &Heap<'_>, words: usize) {
+    heap.note_read(words.saturating_sub(FREE_WORDS));
 }
 
 /// Stores under a key that needs no Python code. `false` means that the
@@ -184,11 +206,11 @@ pub fn remove(heap: &mut Heap<'_>, dict: Value, entry: usize) -> Result<(), Faul
         let slots = heap.raw_mut(index)?;
         let mask = slots.len().checked_sub(1).ok_or(Fault::Corrupt)?;
         let start = start_slot(hash, slots.len());
-        let slot = (0..slots.len())
-            .map(|n| (start + n) & mask)
-            .find(|&at| slots.get(at) == Some(&(entry as u32 + 1)))
+        let n = (0..slots.len())
+            .find(|&n| slots.get((start + n) & mask) == Some(&(entry as u32 + 1)))
             .ok_or(Fault::Corrupt)?;
-        *slots.get_mut(slot).ok_or(Fault::Corrupt)? = DELETED;
+        *slots.get_mut((start + n) & mask).ok_or(Fault::Corrupt)? = DELETED;
+        note_read(heap, (n + 1) * PLACE_WORDS);
     }
     for word in 0..ENTRY_WORDS {
         put(heap, entries, entry * ENTRY_WORDS + word, Value::NULL)?;
@@ -341,7 +363,18 @@ pub fn next_entry(
     dict: Value,
     position: usize,
 ) -> Result<Option<(usize, Value, Value)>, Fault> {
-    let used = field(heap, dict, USED)? as usize;
+    next_entry_before(heap, dict, position, usize::MAX)
+}
+
+/// [`next_entry`] that goes over no entry at or after `end`, for a caller that
+/// bounds its step: deleted entries count too.
+pub(crate) fn next_entry_before(
+    heap: &Heap<'_>,
+    dict: Value,
+    position: usize,
+    end: usize,
+) -> Result<Option<(usize, Value, Value)>, Fault> {
+    let used = (field(heap, dict, USED)? as usize).min(end);
     let entries = block(heap, dict, ENTRIES)?;
     for entry in position..used {
         let [key, value, _] = triple(heap, entries, entry)?;
@@ -431,16 +464,18 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
         while from < used && budget >= COPY_COST {
             let entry = triple(heap, entries, from)?;
             let [key, _, hash] = entry;
+            let mut cost = COPY_COST;
             if !key.is_null() {
                 heap.fill(new_entries, &entry)?;
                 if !new_index.is_null() {
                     let hash = hash.as_int().ok_or(Fault::Corrupt)?.cast_unsigned();
-                    place(heap, new_index, hash, to)?;
+                    // Names with one hash make long runs of slots.
+                    cost = cost.max(place(heap, new_index, hash, to)?);
                 }
                 to += 1;
             }
             from += 1;
-            budget -= COPY_COST;
+            budget = budget.saturating_sub(cost);
         }
         set_field(heap, dict, COPIED, to as u32)?;
         if from < used {
@@ -491,19 +526,38 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
 /// The entry of a key that needs no Python code.
 fn locate(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<usize>, Fault> {
     let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
-    let mut visited = 0;
-    loop {
-        match scan(heap, dict, key, hash, &mut visited, u32::MAX)? {
-            Look::Same(entry) => return Ok(Some(entry)),
-            // A stored key that needs `__eq__` counts as different.
-            Look::Ask(_) | Look::More => {}
-            Look::Absent => return Ok(None),
-        }
-    }
+    locate_hashed(heap, dict, key, hash)
 }
 
-/// Puts an entry number into the first free slot of an index.
-fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<(), Fault> {
+fn locate_hashed(
+    heap: &Heap<'_>,
+    dict: Value,
+    key: Value,
+    hash: u32,
+) -> Result<Option<usize>, Fault> {
+    let (mut visited, mut read) = (0, 0);
+    let found = loop {
+        match scan(heap, dict, key, hash, &mut visited, u32::MAX, &mut read)? {
+            Look::Same(entry) => break Some(entry),
+            // A stored key that needs `__eq__` counts as different.
+            Look::Ask(_) | Look::More => {}
+            Look::Absent => break None,
+        }
+    };
+    note_read(heap, read);
+    Ok(found)
+}
+
+/// The slot of an index of this size where the search for a key begins, for a
+/// test that makes names collide.
+#[cfg(test)]
+pub(crate) fn home_slot(hash: u32, slots: usize) -> usize {
+    start_slot(hash, slots)
+}
+
+/// Puts an entry number into the first free slot of an index, and says how
+/// many slots it read.
+fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<usize, Fault> {
     let slots = heap.raw_mut(index)?;
     let mask = slots.len().checked_sub(1).ok_or(Fault::Corrupt)?;
     let start = start_slot(hash, slots.len());
@@ -511,7 +565,8 @@ fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<(
         let slot = slots.get_mut((start + n) & mask).ok_or(Fault::Corrupt)?;
         if *slot == 0 || *slot == DELETED {
             *slot = entry as u32 + 1;
-            return Ok(());
+            note_read(heap, (n + 1) * PLACE_WORDS);
+            return Ok(n + 1);
         }
     }
     Err(Fault::Corrupt)

@@ -341,3 +341,87 @@ fn a_dictionary_keeps_its_keys_and_values_alive() {
     assert_eq!(heap.bytes(value), Ok(&b"value"[..]));
     assert_eq!(get(&heap, dict, key), Ok(Some(value)));
 }
+
+/// `count` names whose places in an index all begin at the first slot, or
+/// spread over it.
+fn names_in(heap: &mut Heap<'_>, count: usize, one_place: bool) -> Vec<Value> {
+    let mut names = Vec::new();
+    for n in 0u32.. {
+        let text = std::format!("k{n}");
+        let hash = crate::string::hash_bytes(text.as_bytes());
+        if one_place && home_slot(hash, 256) != 0 {
+            continue;
+        }
+        names.push(new_str(heap, text.as_bytes()).unwrap().unwrap());
+        if names.len() == count {
+            break;
+        }
+    }
+    names
+}
+
+/// What a copy and a rebuild read, of 64 names that collide or do not.
+#[test]
+fn colliding_names_are_counted_by_a_copy_and_a_rebuild() {
+    let mut words = std::vec![0; 1 << 16];
+    let heap = &mut Heap::new(&mut words).unwrap();
+    let mut counts = Vec::new();
+    for one_place in [false, true] {
+        let dict = new_dict(heap).unwrap();
+        for name in names_in(heap, 64, one_place) {
+            set(heap, dict, name, Value::TRUE).unwrap();
+        }
+        heap.take_read(1);
+        copy(heap, dict).unwrap();
+        let copied = heap.take_read(1);
+        while used(heap, dict).unwrap() < 64 || field(heap, dict, PHASE).unwrap() != IDLE {
+            reserve_step(heap, dict).unwrap();
+        }
+        heap.take_read(1);
+        begin(heap, dict).unwrap();
+        while !reserve_step(heap, dict).unwrap() {}
+        counts.push((copied, heap.take_read(1)));
+    }
+    let [(spread_copy, spread_rebuild), (copy, rebuild)] = counts[..] else {
+        panic!("two dictionaries");
+    };
+    // The n-th of 64 names in one run reads n places.
+    assert!(rebuild > 6_000 && copy > 6_000, "{copy} {rebuild}");
+    assert!(
+        spread_copy < copy / 8 && spread_rebuild < rebuild / 8,
+        "{spread_copy} {spread_rebuild}"
+    );
+}
+
+/// A comparison with a long name of an equal hash reads its bytes.
+#[test]
+fn the_bytes_of_a_compared_name_are_counted() {
+    let mut words = std::vec![0; 1 << 14];
+    let heap = &mut Heap::new(&mut words).unwrap();
+    let dict = new_dict(heap).unwrap();
+    let text = [b'x'; 255];
+    let stored = new_str(heap, &text).unwrap().unwrap();
+    let sought = new_str(heap, &text).unwrap().unwrap();
+    set(heap, dict, stored, Value::TRUE).unwrap();
+    heap.take_read(1);
+    assert_eq!(get(heap, dict, sought), Ok(Some(Value::TRUE)));
+    assert_eq!(heap.take_read(1), PLACE_WORDS + 255 / 4 - FREE_WORDS);
+}
+
+/// A long name that is sought among integers of its hash reads none of its
+/// bytes, so they are not counted for each of them.
+#[test]
+fn a_long_name_among_integers_of_its_hash_is_not_counted() {
+    let mut words = std::vec![0; 1 << 14];
+    let heap = &mut Heap::new(&mut words).unwrap();
+    let dict = new_dict(heap).unwrap();
+    let text = std::vec![b'x'; 4096];
+    let hash = crate::string::hash_bytes(&text);
+    let sought = new_str(heap, &text).unwrap().unwrap();
+    let same = Value::int(hash.cast_signed()).unwrap();
+    assert_eq!(direct_hash(heap, same), Ok(Some(hash)));
+    set(heap, dict, same, Value::TRUE).unwrap();
+    heap.take_read(1);
+    assert_eq!(get(heap, dict, sought), Ok(None));
+    assert_eq!(heap.take_read(1), 0);
+}
