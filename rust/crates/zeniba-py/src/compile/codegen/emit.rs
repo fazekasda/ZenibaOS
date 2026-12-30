@@ -738,7 +738,7 @@ impl Emit {
     /// The load, store or delete of a name. The scope pass only records what
     /// the scope does with it; the later passes emit what it has become.
     fn id(&mut self, heap: &mut Heap<'_>, name: Value, access: Access) -> Result<(), Stop> {
-        self.cost += scope::lookup_fuel(heap, self.scope, name)?;
+        self.cost += scope::lookup_fuel(heap, name)?;
         if self.pass == Pass::Scope {
             let done = match access {
                 Access::Load => {

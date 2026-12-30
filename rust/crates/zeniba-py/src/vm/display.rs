@@ -14,12 +14,12 @@ use super::compare::{item, read, reserve, small};
 use super::native::{Native, Step};
 use super::number_stepped::step_to_str;
 use crate::dict_methods::view;
-use crate::exception::text::{self, Cursor, Part, Shown, write_part_to};
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, write_part_to};
 use crate::heap::Kind;
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::object::{self, Calls, Object, Stepped, static_object};
 use crate::ops::{self, Operation};
-use crate::string::buffer;
+use crate::string::{self, buffer};
 use crate::{
     Context, Fault, Later, Value, class, code, dict, exception, handle, module, names, range,
 };
@@ -69,6 +69,10 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         && matches!(
             cx.heap.kind(value)?,
             Kind::List
+                | Kind::Property
+                | Kind::StaticMethod
+                | Kind::ClassMethod
+                | Kind::Super
                 | Kind::Tuple
                 | Kind::Dict
                 | Kind::Set
@@ -152,6 +156,9 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
                 Some(Part::Lit(b">")),
             ]
         }
+        Some(Kind::Property | Kind::StaticMethod | Kind::ClassMethod | Kind::Super) => {
+            named(ops::type_name(cx, value)?)
+        }
         Some(Kind::Closure | Kind::BoundMethod | Kind::Iterator | Kind::Adapter) => {
             named(ops::type_name(cx, value)?)
         }
@@ -194,19 +201,181 @@ fn describe(frame: &mut Native<'_, '_>, parts: Description, at: usize) -> Result
     Ok(Step::More(1))
 }
 
-/// What a frame has to write for `str(value)`, `None` if `str` needs none.
-pub(crate) fn str_target(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Value>, Fault> {
+/// What a frame has to write for `str(value)`, and with which operation,
+/// `None` if `str` needs none.
+pub(crate) fn str_target(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<(Operation, Value)>, Fault> {
+    str_target_within(cx, value, &mut 0)
+}
+
+/// [`str_target`] for a scan over several values, which share `links` (see
+/// [`text::shown_within`]).
+pub(crate) fn str_target_within(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    links: &mut usize,
+) -> Result<Option<(Operation, Value)>, Fault> {
     if !needs(cx, value)? {
         return Ok(None);
     }
     if !exception::is_instance(cx.heap, value)? {
-        return Ok(Some(value));
+        return Ok(Some((Operation::Show, value)));
     }
-    Ok(match text::shown(cx, value)? {
-        Shown::One(only) => needs(cx, only)?.then_some(only),
-        Shown::Tuple(args) => Some(args),
+    Ok(match text::shown_within(cx, value, links)?.0 {
+        Shown::Further(further) => Some((Operation::ShowStr, further)),
+        Shown::One(only) if nested(cx, only)? => Some((Operation::Show, only)),
+        Shown::One(only) if long_text(cx, only)? => Some((Operation::ShowStr, value)),
+        Shown::Tuple(args) => Some((Operation::Show, args)),
+        Shown::Message(error) if text::is_long_message(cx, error)? => {
+            Some((Operation::ShowStr, value))
+        }
+        Shown::Errno(args, _) => match cx.heap.values(args)?.get(1) {
+            Some(second) if nested(cx, second)? || long_text(cx, second)? => {
+                Some((Operation::ShowStr, value))
+            }
+            _ => None,
+        },
         _ => None,
     })
+}
+
+/// A `str`, `bytes` or `bytearray` of more bytes than this is written in
+/// pieces.
+const SHORT_TEXT: usize = 1024;
+
+fn long_text(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(buffer(cx.heap, value)?.is_some_and(|bytes| bytes.len() > SHORT_TEXT))
+}
+
+/// Writes `str` of a value. Its arguments are those of [`WRITE`].
+///
+/// Slot 0 holds what is in hand. For an exception it is replaced by what that
+/// one shows, so a chain of them needs one frame.
+pub(crate) static WRITE_STR: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: SLOTS as u16 + 2,
+    step: write_str,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+// What [`AT`] says for [`WRITE_STR`]: a value to look at, then `n + 1` for part
+// `n` of an `OSError` with an error number, whose arguments are in slot 0, then
+// a value to write in pieces, then `IN_MESSAGE + n` for part `n` of the message
+// of the exception in slot 0.
+const LOOK: usize = 0;
+const IN_PIECES: usize = ERRNO_PARTS + 1;
+const IN_MESSAGE: usize = IN_PIECES + 1;
+
+fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            reserve(frame, SLOTS)?;
+            for slot in [AT, OFFSET, QUOTE] {
+                frame.set_slot(slot, small(0)?)?;
+            }
+            Step::More(1)
+        }
+        1 => {
+            reserve(frame, SLOTS)?;
+            str_piece(frame)?
+        }
+        _ => Step::Done(Value::NONE),
+    })
+}
+
+fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let value = frame.slot(0)?;
+    match read(frame.slot(AT)?)? {
+        LOOK => {
+            if exception::is_instance(frame.context().heap, value)? {
+                return look(frame, value);
+            }
+            if nested(&frame.context(), value)? {
+                return show(frame, value, 2);
+            }
+            frame.set_slot(AT, small(IN_PIECES)?)?;
+            Ok(Step::More(1))
+        }
+        IN_PIECES => {
+            // A `str` is written as it is.
+            let cx = &frame.context();
+            let done = match string::text(cx.heap, value)? {
+                Some(string::Text::Str(_)) => put(frame, Part::Text(value))?,
+                _ => scalar(frame, value)?,
+            };
+            Ok(match done {
+                true => Step::Done(Value::NONE),
+                false => Step::More(1),
+            })
+        }
+        at if at < IN_PIECES => errno_part(frame, value, at - 1),
+        at => message_part(frame, value, at - IN_MESSAGE),
+    }
+}
+
+/// Takes the next link of an exception.
+fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    let (shown, last) = text::shown_at(&mut frame.context(), value)?;
+    Ok(match shown {
+        Shown::Nothing => Step::Done(Value::NONE),
+        Shown::Further(next) | Shown::One(next) => {
+            frame.set_slot(0, next)?;
+            Step::More(1)
+        }
+        Shown::Tuple(args) => return show(frame, args, 2),
+        Shown::Errno(args, _) => {
+            frame.set_slot(0, args)?;
+            frame.set_slot(AT, small(1)?)?;
+            Step::More(1)
+        }
+        // A name in a message can be as long as the program likes.
+        Shown::Message(_) => {
+            frame.set_slot(0, last)?;
+            frame.set_slot(AT, small(IN_MESSAGE)?)?;
+            Step::More(1)
+        }
+    })
+}
+
+/// Writes a piece of part `n` of the message of an exception.
+fn message_part(frame: &mut Native<'_, '_>, exception: Value, n: usize) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    let shown = text::shown(cx, exception)?;
+    let Some(part) = text::part(cx, shown, n)? else {
+        return Ok(Step::Done(Value::NONE));
+    };
+    if put(frame, part)? {
+        frame.set_slot(AT, small(IN_MESSAGE + n + 1)?)?;
+    }
+    Ok(Step::More(1))
+}
+
+/// Writes part `n` of `[Errno 2] ENOENT: `, after which comes the second
+/// argument.
+fn errno_part(frame: &mut Native<'_, '_>, args: Value, n: usize) -> Result<Step, Fault> {
+    let sink = frame.slot(SINK)?;
+    let cx = &mut frame.context();
+    let name = text::errno_name(cx, args)?.ok_or(Fault::Corrupt)?;
+    let second = cx.heap.values(args)?.get(1);
+    let Some(part) = text::part(cx, Shown::Errno(args, name), n)? else {
+        return Ok(Step::Done(Value::NONE));
+    };
+    // Each of these is short, so one call writes it whole.
+    let mut cursor = Cursor::default();
+    while !write_part_to(cx, part, &mut cursor, sink)? {}
+    if n + 1 < ERRNO_PARTS {
+        frame.set_slot(AT, small(n + 2)?)?;
+    } else {
+        frame.set_slot(0, second.ok_or(Fault::Corrupt)?)?;
+        frame.set_slot(AT, small(LOOK)?)?;
+    }
+    Ok(Step::More(1))
 }
 
 /// Writes bytes to the sink, all of them or nothing.

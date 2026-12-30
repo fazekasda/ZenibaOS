@@ -18,6 +18,7 @@ use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::order;
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
+use crate::attribute;
 use crate::bind::Function;
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
@@ -31,7 +32,7 @@ use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
 use crate::seq;
 use crate::seq_builtins;
-use crate::string::{self, buffer, str_bytes};
+use crate::string::{self, Text, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{
@@ -427,6 +428,10 @@ impl Vm<'_> {
         } else if core::ptr::eq(builtin, &seq_builtins::ENUMERATE) {
             named_pair = self.enumerate_arguments(args)?;
             &named_pair[..]
+        } else if core::ptr::eq(builtin, &attribute::PROPERTY) {
+            self.property_arguments(args)?;
+            let given = start..start + args.positional;
+            self.stack.get(given).ok_or(Fault::Corrupt)?
         } else {
             self.check_builtin_args(args, (builtin.owner, builtin.min, builtin.max))?;
             self.stack.get(start..args.end()).ok_or(Fault::Corrupt)?
@@ -702,6 +707,21 @@ impl Vm<'_> {
         Ok(named)
     }
 
+    /// `property` takes one keyword, `doc`, whose value is not kept, as in
+    /// MicroPython.
+    fn property_arguments(&mut self, args: Args) -> Result<(), Fault> {
+        if args.positional > 4 {
+            return Err(self.context().raise(Error::ExtraPositional));
+        }
+        if args.keywords != 0 {
+            let key = self.at(args.start + args.positional)?;
+            if args.keywords > 1 || args.positional == 4 || key != names::DOC {
+                return Err(self.context().raise(Error::ExtraKeywords));
+            }
+        }
+        Ok(())
+    }
+
     /// The names of `enumerate(iterable, start)`, with `NULL` for no start.
     fn enumerate_arguments(&mut self, args: Args) -> Result<[Value; 2], Fault> {
         let mut named = [Value::NULL; 2];
@@ -764,11 +784,15 @@ impl Vm<'_> {
         let args = self.gather(callee, site, start)?;
         let mut long = args.keywords != 0;
         let mut text: usize = 0;
+        // The links of all chains of exceptions together.
+        let mut links = 0;
         for n in 0..args.positional {
             let value = self.at(args.start + n)?;
-            long |= int::is_long(&self.heap, value)?;
-            long |= display::str_target(&mut self.context(), value)?.is_some();
-            text = text.saturating_add(buffer(&self.heap, value)?.map_or(0, <[u8]>::len));
+            // One that needs a frame is enough. The frame looks at each again.
+            long = long
+                || int::is_long(&self.heap, value)?
+                || display::str_target_within(&mut self.context(), value, &mut links)?.is_some();
+            text = text.saturating_add(self.print_cost(value)?);
         }
         if !long && text <= TEXT_STEP {
             self.clear(args)?;
@@ -791,6 +815,28 @@ impl Vm<'_> {
         }
         self.push_operation(object::LONG_PRINT, &slots, site.operands(), after)
             .map(Some)
+    }
+
+    /// What writing `value` in one step costs, in bytes of a `str`. `bytes`
+    /// are read three times for their quote and then written. An exception
+    /// that needs no frame can hold a little of that. A large integer divides
+    /// all its digits for each nine decimal ones. The rest is short.
+    fn print_cost(&self, value: Value) -> Result<usize, Fault> {
+        if exception::is_instance(&self.heap, value)? {
+            return Ok(TEXT_STEP / 4);
+        }
+        let Some(bytes) = buffer(&self.heap, value)? else {
+            if value.is_reference() && self.heap.kind(value)? == Kind::BigInt {
+                let digits = self.heap.payload(value)?.len();
+                return Ok(digits.saturating_mul(digits.saturating_add(4)));
+            }
+            return Ok(16);
+        };
+        let times = match string::text(&self.heap, value)? {
+            Some(Text::Str(_)) => 1,
+            _ => 4,
+        };
+        Ok(bytes.len().saturating_mul(times))
     }
 
     /// Makes an exception with the positional arguments as its `args`.
@@ -954,7 +1000,18 @@ impl Vm<'_> {
             }
         }
         if !callee.bound.is_null() {
-            self.put(&mut at, callee.bound)?;
+            // The receiver of the innermost binding comes first.
+            let (first, mut method) = (at, callee.bound);
+            while method.is_reference() && self.heap.kind(method)? == Kind::BoundMethod {
+                let parts = self.heap.values(method)?;
+                let (Some(next), Some(object)) = (parts.get(0), parts.get(1)) else {
+                    return Err(Fault::Corrupt);
+                };
+                self.put(&mut at, object)?;
+                method = next;
+            }
+            let receivers = self.stack.get_mut(first..at).ok_or(Fault::Corrupt)?;
+            receivers.reverse();
         }
         if site.method {
             let object = self.peek_value(from_top(1))?;

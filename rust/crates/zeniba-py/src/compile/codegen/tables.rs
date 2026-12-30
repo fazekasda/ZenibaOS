@@ -93,8 +93,8 @@ impl Tables {
     }
 
     /// The index of a constant: of one that is strictly equal, else a new one.
-    /// `cost` gets the fuel. [`Stop::Again`] means that a piece of the search
-    /// is done and the call has to be repeated, with the same constant.
+    /// `cost` gets the fuel. [`Stop::More`] and [`Stop::Again`] mean that the
+    /// call has to be repeated, with the same constant.
     pub fn constant(
         &mut self,
         heap: &mut Heap<'_>,
@@ -128,7 +128,7 @@ impl Tables {
         while let Ok(index) = usize::try_from(number(heap, search, NEXT)?) {
             if work >= SEARCH_PIECE {
                 charge(cost, work);
-                return Err(Stop::Again);
+                return Err(Stop::More);
             }
             let before = get(heap, get(heap, self.consts, CHAIN)?, index)?;
             // A step that was taken back may have left its constant here.
@@ -154,7 +154,7 @@ impl Tables {
                     }
                     None => {
                         charge(cost, work);
-                        return Err(Stop::Again);
+                        return Err(Stop::More);
                     }
                 }
             } else {

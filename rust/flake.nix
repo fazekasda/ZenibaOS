@@ -41,7 +41,8 @@
               enableParallelBuilding = true;
               # Keeps a make argument with spaces whole.
               __structuredAttrs = true;
-              makeFlags = arguments;
+              # The plugin only checks the C source, and needs the headers of GMP.
+              makeFlags = [ "MICROPY_USE_COMPILER_PLUGIN=none" ] ++ arguments;
               installPhase = ''
                 runHook preInstall
                 install -Dm755 ${program} "$out/bin/${name}"
@@ -107,6 +108,18 @@
               # its planted case.
               pkgs.llvm
               pkgs.util-linux
+            ];
+          };
+          # The shell of rust/boot-check: host tools for the flash file of the
+          # emulator and its sandbox. Nothing of them goes into an image.
+          boot = pkgs.mkShell {
+            inputsFrom = [ default ];
+            packages = [
+              pkgs.bubblewrap
+              pkgs.dosfstools
+              pkgs.mtools
+              pkgs.picotool
+              pkgs.python3
             ];
           };
           # The shell of rust/suite, with the stock tools and their tests.

@@ -10,7 +10,7 @@ use crate::names::Names;
 use crate::{Error, Fault};
 
 /// Words of work that one unit of fuel pays for.
-const WORDS_PER_FUEL: usize = 16;
+pub(crate) const WORDS_PER_FUEL: usize = 16;
 
 /// The system around one process.
 pub trait Host {

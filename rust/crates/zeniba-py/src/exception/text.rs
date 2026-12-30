@@ -110,13 +110,76 @@ pub(crate) enum Shown {
     Tuple(Value),
     /// `OSError` with a number that has a name, and the arguments.
     Errno(Value, &'static [u8]),
+    /// The chain of exceptions goes on at this one.
+    Further(Value),
 }
 
+/// The links of a chain of exceptions that one call of [`shown`] follows.
+const LINKS: usize = 128;
+/// The words that a link costs.
+const LINK_WORDS: usize = 12;
+
 /// What `str(exception)` shows. An only argument that is itself an exception
-/// shows its own text, so this follows the chain.
+/// shows its own text, so this follows the chain, [`LINKS`] of it at most.
 pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
+    Ok(shown_at(cx, exception)?.0)
+}
+
+/// [`shown`], and the last exception of the chain that it got to.
+pub(crate) fn shown_at(
+    cx: &mut Context<'_, '_>,
+    exception: Value,
+) -> Result<(Shown, Value), Fault> {
+    shown_within(cx, exception, &mut 0)
+}
+
+/// [`shown_at`] for a scan over several values, which share `links`: how many
+/// of [`LINKS`] have been followed. Without any left the chain goes on.
+pub(crate) fn shown_within(
+    cx: &mut Context<'_, '_>,
+    exception: Value,
+    links: &mut usize,
+) -> Result<(Shown, Value), Fault> {
+    let (mut at, before) = (exception, *links);
+    let shown = follow(cx, &mut at, links);
+    cx.charge((*links - before) * LINK_WORDS);
+    Ok((shown?, at))
+}
+
+/// A message with a name of more bytes than this is written in pieces.
+const LONG_NAME: usize = 128;
+
+/// Whether a message has a long name in it, which only a name of the program
+/// can be.
+pub(crate) fn is_long_message(cx: &Context<'_, '_>, error: Error) -> Result<bool, Fault> {
+    let mut n = 0;
+    while let Some(part) = error_part(error, n) {
+        if let Part::Text(name) = part
+            && name.is_reference()
+            && string::str_bytes(cx.heap, name)?.len() > LONG_NAME
+        {
+            return Ok(true);
+        }
+        n += 1;
+    }
+    Ok(false)
+}
+
+/// [`shown`] to the end of the chain, however long, for what runs to the end
+/// anyway.
+pub(crate) fn shown_to_end(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
     let mut exception = exception;
     loop {
+        match shown(cx, exception)? {
+            Shown::Further(next) => exception = next,
+            shown => return Ok(shown),
+        }
+    }
+}
+
+fn follow(cx: &mut Context<'_, '_>, at: &mut Value, links: &mut usize) -> Result<Shown, Fault> {
+    while *links < LINKS {
+        let exception = *at;
         let args = super::get(cx.heap, exception, super::ARGS)?;
         let value = if args.is_null() {
             match error_of(cx.heap, exception)? {
@@ -149,9 +212,10 @@ pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown,
             return Ok(Shown::One(value));
         }
         // A chain ends: an exception holds only values that are older.
-        cx.charge(4);
-        exception = value;
+        *links += 1;
+        *at = value;
     }
+    Ok(Shown::Further(*at))
 }
 
 /// The name of the error number, for an `OSError` itself with one or two
@@ -165,6 +229,14 @@ fn errno(
     if super::class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
         return Ok(None);
     }
+    errno_name(cx, args)
+}
+
+/// The name of the first of `args`, if it is an error number that has one.
+pub(crate) fn errno_name(
+    cx: &Context<'_, '_>,
+    args: Value,
+) -> Result<Option<&'static [u8]>, Fault> {
     let first = cx.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;
     Ok(first
         .as_int()
@@ -172,10 +244,31 @@ fn errno(
         .map(|e| e.1))
 }
 
+/// The parts of an `OSError` with an error number before its second argument.
+pub(crate) const ERRNO_PARTS: usize = 5;
+
+/// The second argument of such an `OSError` if it is an exception and part `n`,
+/// which would be it, is next. A writer that does not ask for a frame goes on
+/// with what that one shows.
+pub(crate) fn behind_errno(
+    heap: &Heap<'_>,
+    shown: Shown,
+    n: usize,
+) -> Result<Option<Value>, Fault> {
+    let Shown::Errno(args, _) = shown else {
+        return Ok(None);
+    };
+    match heap.values(args)?.get(1) {
+        Some(second) if n == ERRNO_PARTS && is_instance(heap, second)? => Ok(Some(second)),
+        _ => Ok(None),
+    }
+}
+
 /// Part `n` of the text.
 pub(crate) fn part(cx: &Context<'_, '_>, shown: Shown, n: usize) -> Result<Option<Part>, Fault> {
     Ok(match shown {
         Shown::Nothing => None,
+        Shown::Further(_) => return Err(Fault::Corrupt),
         Shown::Message(error) => error_part(error, n),
         Shown::One(value) => match n {
             0 => Some(display(cx, value)?),
@@ -572,6 +665,9 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         }
         Error::TypeArguments => one(b"type takes 1 or 3 arguments"),
         Error::UserType => one(b"arg must be user-type"),
+        Error::Unreadable => one(b"unreadable attribute"),
+        Error::NoSuchAttribute => one(b"no such attribute"),
+        Error::NameTooLong => one(b"name too long"),
         Error::NotClass => one(b"issubclass() arg 1 must be a class"),
         Error::NotClassInfo => one(b"issubclass() arg 2 must be a class or a tuple of classes"),
         Error::PairLength => one(b"dict update sequence has wrong length"),
@@ -708,7 +804,6 @@ pub(crate) fn write_part_to(
     sink: Value,
 ) -> Result<bool, Fault> {
     cx.charge(CHUNK / 4);
-    let mut scanned = 0;
     let done = cursor.offset as usize;
     if let Part::Big(value) = part {
         let mut buffer = [0; PRINT_TEXT];
@@ -734,6 +829,13 @@ pub(crate) fn write_part_to(
         cursor.offset += len as u32;
         return Ok(last);
     };
+    // The look for the quote is a call of its own, so that no step both reads
+    // a long text for it and writes.
+    if !matches!(cursor.quote, b'\'' | b'"') {
+        choose_quote(cx, value, cursor)?;
+        return Ok(false);
+    }
+    let done = cursor.offset as usize;
     let array = bytearray::is(cx.heap, value)?;
     let (text, is_bytes) = match string::text(cx.heap, value)? {
         Some(Text::Str(text)) => (text, false),
@@ -751,14 +853,6 @@ pub(crate) fn write_part_to(
     };
     // Offset 0 is the opening quote, offset `n + 1` is byte `n`.
     if done == 0 {
-        // The choice reads the whole string once.
-        let has = |quote| text.contains(&quote);
-        cursor.quote = if has(b'\'') && !has(b'"') {
-            b'"'
-        } else {
-            b'\''
-        };
-        scanned = text.len();
         if array {
             put(b"bytearray(b", &mut len)?;
         } else if is_bytes {
@@ -784,14 +878,40 @@ pub(crate) fn write_part_to(
     }
     cursor.offset = at as u32 + 1;
     emit(cx, sink, buffer.get(..len).ok_or(Fault::Corrupt)?)?;
-    cx.charge(scanned / 4);
     Ok(closed)
+}
+
+/// The bytes that one call of [`choose_quote`] looks at.
+const SCAN: usize = 16 * 1024;
+
+/// Chooses the quote of a `str` or `bytes`, `"` for one that has a `'` and no
+/// `"`. While a long one is not read to its end, the cursor has the position,
+/// and 1 for a quote if a `'` was seen.
+fn choose_quote(cx: &mut Context<'_, '_>, value: Value, cursor: &mut Cursor) -> Result<(), Fault> {
+    let text = match string::text(cx.heap, value)? {
+        Some(Text::Str(text) | Text::Bytes(text)) => text,
+        None => bytearray::contents(cx.heap, value)?,
+    };
+    let rest = text.get(cursor.offset as usize..).ok_or(Fault::Corrupt)?;
+    let piece = rest.get(..SCAN).unwrap_or(rest);
+    let (double, single) = (piece.contains(&b'"'), piece.contains(&b'\''));
+    let (read, last) = (piece.len(), piece.len() == rest.len());
+    cx.charge(read / 4);
+    let single = single || cursor.quote == 1;
+    if !double && !last {
+        cursor.offset += read as u32;
+        cursor.quote = u8::from(single);
+        return Ok(());
+    }
+    cursor.offset = 0;
+    cursor.quote = if single && !double { b'"' } else { b'\'' };
+    Ok(())
 }
 
 /// `print` of an exception, all at once, as for a `str`. It allocates
 /// nothing.
 pub(crate) fn print(cx: &mut Context<'_, '_>, exception: Value) -> Result<(), Fault> {
-    let shown = shown(cx, exception)?;
+    let shown = shown_to_end(cx, exception)?;
     let mut n = 0;
     while let Some(part) = part(cx, shown, n)? {
         if part == Part::Unprintable {

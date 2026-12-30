@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The checks of the all-Rust experiment. They compile and audit. They run no
-# test and no built program.
+# The checks of the all-Rust experiment. They run tests on this computer only,
+# never a built image.
 #
-#   rust/check quick CRATE   format and clippy of one crate
-#   rust/check full          everything, the image link and the audits
+#   rust/check quick CRATE           format and clippy of one crate
+#   rust/check test [CRATE] [FILTER] unit tests of one crate, or of all
+#   rust/check full                  everything: tests, image link and audits
 #
 # One build runs at a time on the computer: the lock is
 # ~/.cache/zeniba-heavy.lock, or the file named by ZENIBA_HEAVY_LOCK.
@@ -11,11 +12,11 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-  echo "usage: rust/check quick CRATE | rust/check full" >&2
+  echo "usage: rust/check quick CRATE | rust/check test [CRATE] [FILTER] | rust/check full" >&2
   exit 2
 }
 case "${1-}:$#" in
-  quick:2 | full:1) ;;
+  quick:2 | full:1 | test:1 | test:2 | test:3) ;;
   *) usage ;;
 esac
 
@@ -50,6 +51,9 @@ target=thumbv8m.main-none-eabihf
 pure=(zeniba-core zeniba-net zeniba-py zeniba-pyapi zeniba-draw zeniba-store zeniba-ui zeniba-lfs)
 badge=("${pure[@]}" zeniba-board zeniba-image)
 host=(zeniba-host zeniba-macros zb)
+# The crates with unit tests. The others have none, and most of them only build
+# for the badge.
+tested=(zeniba-core zeniba-draw zeniba-host zeniba-py zeniba-pyapi zeniba-store zeniba-ui)
 
 # "-p a -p b" from crate names.
 packages() {
@@ -67,6 +71,26 @@ clippy_host() {
   mapfile -t args < <(packages "$@")
   cargo clippy --locked --all-targets "${args[@]}" -- -D warnings
 }
+
+# Unit tests of the named crates, with an optional filter after `--`.
+test_host() {
+  local args
+  mapfile -t args < <(packages "$@")
+  cargo test --locked --no-fail-fast "${args[@]}" "${filter[@]}" -- --test-threads=4
+}
+
+filter=()
+if [[ $1 == test ]]; then
+  if (($# > 2)); then
+    filter=("$3")
+  fi
+  if (($# > 1)); then
+    test_host "$2"
+  else
+    test_host "${tested[@]}"
+  fi
+  exit
+fi
 
 if [[ $1 == quick ]]; then
   cargo fmt -p "$2" --check
@@ -118,6 +142,7 @@ step fetch cargo fetch --locked
 step format cargo fmt --all --check
 step clippy-badge clippy_badge "${badge[@]}"
 step clippy-host clippy_host "${pure[@]}" "${host[@]}"
+step test test_host "${tested[@]}"
 step link link_image
 step audit-objects audit/objects "$map" "$image"
 step audit-ramcode audit/ramcode "$image"

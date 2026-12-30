@@ -184,13 +184,14 @@ impl State {
         self.cost += ((end - at) / 8) as u32;
         let mut made = made % INDEX;
         let (mut at, mut spent) = (at, 0);
-        while at < end && spent < scope::NAMES_FUEL {
+        let read = heap.read_pending();
+        while at < end && spent + scope::names_read(heap, read) < scope::NAMES_FUEL {
             let (name, id) = scope::id_at(heap, own, at)?;
             at += 1;
             if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
                 continue;
             }
-            let fuel = scope::lookup_fuel(heap, child, name)?;
+            let fuel = scope::lookup_fuel(heap, name)?;
             spent += fuel;
             self.cost += fuel;
             if scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free) {

@@ -19,6 +19,7 @@ use super::{DROPPED_PIECE, State, TASK_VALUES};
 use crate::compile::Rule;
 use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
 use crate::loader::MAX_NAME_LEN;
 use crate::{BinaryOp, Class, Fault, UnaryOp, Value, dict, string};
 
@@ -226,9 +227,9 @@ tasks! {
     LoadNone,
     Return,
 
-    /// `(;)`: the head of the image.
-    /// `(; at)`
+    /// `(; at)`: lets go of the scopes from `at` on, and with them the tree.
     DropTree,
+    /// `(;)`: the head of the image.
     WriteHead,
     /// `(; at)`: the names from `at` on.
     WriteNames,
@@ -346,7 +347,7 @@ impl State {
                 } else {
                     name_of(heap, value)?
                 };
-                self.cost += scope::lookup_fuel(heap, scope, name)?;
+                self.cost += scope::lookup_fuel(heap, name)?;
                 let id = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 if id.kind == IdKind::GlobalImplicit {
                     return Err(CompileError::NoNonlocal.into());
@@ -389,7 +390,10 @@ impl State {
                 }
             }
             Task::Labels => {
-                self.emit.labels = heap.alloc(Kind::Raw, self.max_labels.max(1))?;
+                let labels = self.max_labels.max(1);
+                // The allocation clears them.
+                self.cost += (labels / WORDS_PER_FUEL) as u32;
+                self.emit.labels = heap.alloc(Kind::Raw, labels)?;
                 self.push(heap, Task::Begin, Value::NULL, 0, Pass::StackSize as usize)?;
             }
             Task::Node => self.node(heap, value)?,
@@ -680,11 +684,11 @@ impl State {
         let Some(next) = scope::parent(heap, outer)? else {
             return Ok(());
         };
-        self.cost += scope::lookup_fuel(heap, outer, name)?;
+        self.cost += scope::lookup_fuel(heap, name)?;
         match scope::find(heap, outer, name)? {
             Some(id) if matches!(id.kind, IdKind::Local | IdKind::Cell | IdKind::Free) => {
                 let scope = self.scope(heap, index)?;
-                self.cost += 2 * scope::lookup_fuel(heap, scope, name)?;
+                self.cost += 2 * scope::lookup_fuel(heap, name)?;
                 let mut own = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 own.kind = IdKind::Free;
                 if !scope::put(heap, scope, name, own)? {
@@ -703,7 +707,7 @@ impl State {
     fn close_parents(&mut self, heap: &mut Heap<'_>, name: Value, walk: usize) -> Result<(), Stop> {
         let scope = self.scope(heap, walk)?;
         let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
-        self.cost += 2 * scope::lookup_fuel(heap, scope, name)?;
+        self.cost += 2 * scope::lookup_fuel(heap, name)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);
         };

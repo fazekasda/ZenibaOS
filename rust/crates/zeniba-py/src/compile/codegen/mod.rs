@@ -52,6 +52,7 @@ pub use error::CompileError;
 
 use crate::compile::parser::Input;
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
 use crate::int::TO_STR_SLOTS;
 use crate::{Fault, Value};
 use block::{get, int, number, set, set_number};
@@ -68,7 +69,7 @@ const TASK_VALUES: usize = 4;
 /// The scopes that one task takes the tree from.
 const DROPPED_PIECE: usize = 256;
 /// The fuel of a step that moves a dictionary on, which writes at most 512
-/// words.
+/// words. What it reads of the slots, the dictionary counts.
 const REBUILD_FUEL: u32 = 32;
 
 /// How far a compilation has got.
@@ -422,6 +423,13 @@ pub fn new_compiler(
     Ok(compiler)
 }
 
+/// The fuel of what the step's dictionaries have read past what every look-up
+/// may, which names with one hash make much.
+fn read_fuel(heap: &Heap<'_>) -> u32 {
+    let words = heap.take_read(WORDS_PER_FUEL);
+    u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX - 1)
+}
+
 /// Does about `fuel` pieces of work, and at least one. After [`Compiled::Done`]
 /// or [`Compiled::Failed`] it gives the same again.
 pub fn compile_step(
@@ -435,13 +443,15 @@ pub fn compile_step(
         let before = state;
         match state.piece(heap) {
             Ok(()) => {}
-            // A dictionary grew by a part: the same piece again. What was done
-            // for it stays charged.
-            Err(Stop::Again) => {
+            // The same piece again, as after a part of the growth of a
+            // dictionary. What was done for it stays charged.
+            Err(stop @ (Stop::Again | Stop::More)) => {
                 let cost = (state.cost, state.emit.cost);
                 state = before;
                 (state.cost, state.emit.cost) = cost;
-                state.cost = state.cost.saturating_add(REBUILD_FUEL);
+                if matches!(stop, Stop::Again) {
+                    state.cost = state.cost.saturating_add(REBUILD_FUEL);
+                }
             }
             // A step that ends in an error has done its work too.
             Err(Stop::Error(error)) => {
@@ -453,13 +463,13 @@ pub fn compile_step(
             }
             Err(Stop::Fault(fault)) => {
                 let cost = state.cost.saturating_add(state.emit.cost);
-                *fuel = fuel.saturating_sub(cost.saturating_add(1));
+                *fuel = fuel.saturating_sub(cost.saturating_add(read_fuel(heap) + 1));
                 before.save(heap, compiler)?;
                 return Err(fault);
             }
         }
         let cost = state.cost.saturating_add(state.emit.cost);
-        *fuel = fuel.saturating_sub(cost.saturating_add(1));
+        *fuel = fuel.saturating_sub(cost.saturating_add(read_fuel(heap) + 1));
         if *fuel == 0 {
             break;
         }

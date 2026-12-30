@@ -190,7 +190,7 @@ What `compile.c` does in a loop over a list is a task that handles one item and 
 
 **Blocks.** `try` and `with` count how deep they are nested, for the frame size and for `break` and `continue`, which leave as many blocks as are between them and their loop. An `except` block and an item of `with` take a task each. A program that `Input::Single` reads prints the values of the expression statements of its module scope through `__repl_print__`. `mpy-cross` has no such mode, so a test compares it with a file that calls `__repl_print__`. The built-in function `__repl_print__` comes with `compile`, `eval` and `exec`.
 
-**Walks over names and targets.** The numbers of the locals, the cells that end a prelude and what a function closes over take up to 64 names in a task, and fewer long ones, since each name is hashed and a task stops at about 128 fuel of that. The places of the dictionary that a look-up reads are charged too. The search for a starred target takes 256. The `*x` parameter is put in its place from the counts of parameters, the first parameter of `super()` is the first name, and the defaults are counted as they are compiled, so none of these three walks. The arguments of a call are counted as they are compiled too.
+**Walks over names and targets.** The numbers of the locals, the cells that end a prelude and what a function closes over take up to 64 names in a task, and fewer long ones, since each name is hashed and a task stops at about 128 fuel of that. What a dictionary reads, its places past the first few and the keys that it compares, it counts, and the compiler and the parser charge that after each step, so it holds for every look-up of theirs. A walk that stops by its work looks at the same count. The search for a starred target takes 256. The `*x` parameter is put in its place from the counts of parameters, the first parameter of `super()` is the first name, and the defaults are counted as they are compiled, so none of these three walks. The arguments of a call are counted as they are compiled too.
 
 **Comparison with `mpy-cross`.** A test compiles a list of sources with both and compares the images byte by byte, and for errors the whole line of the traceback with the block, the class and the text. The comparison is skipped where `MICROPY_MPYCROSS` is not set.
 
@@ -397,7 +397,7 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 
 `int(text)` refuses a text that is longer than the digits of `MAX_DIGITS` need, with 64 characters of room, before it reads it. `to_bytes` and `from_bytes` take at most 32,768 bytes. `float(text)` reads its text in one step.
 
-**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
+**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. `print`, `str` and `repr` also write a longer one that is among the arguments of an exception in full. The report of an uncaught exception writes it as `...`.
 
 **Still missing.** `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
@@ -533,7 +533,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 - A function of a module that takes a buffer (`bind::Buffer`) takes a view and raises for one that it cannot read, as above. One that writes (`bind::Writable`) takes a view of a `bytearray` and writes its bytes.
 - A view is not hashable and prints as `<memoryview>`. It has the method `hex` and the attribute `itemsize`.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the rebuild of a table that `setattr` makes grow, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone. In the compiler, a block that grows, such as the image, the table of constants, the work stack or the list of scopes, is made, cleared and copied in one step, which is charged.
+**Still in one step:** the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append` and of the one that `str` and `repr` write a container or an exception into, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, `float()` and `int()` of a text, and the `str` that `args` makes of a message with a long name. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone, and the look-up of a name in a dictionary whose names a program chose to have one hash. With keys that a program chose to collide, one look-up, insertion, placement of a rebuild or copy of a dictionary is one step that reads many places. A dictionary counts what it reads past the first few places, and the bytes of the keys that it compares, and the step that did it pays. In the compiler, a block that grows, such as the image, the table of constants, the work stack or the list of scopes, is made, cleared and copied in one step, which is charged, and so is the clearing of the block of labels.
 
 ## Sequences and iterators
 
@@ -573,7 +573,21 @@ These are on purpose and stay.
 - The address in the `repr` of an instance, a function or a generator is the value of the object in the arena, so it is a small number.
 - A class has at most 64 entries in its order and at most 64 bases. More raise `RuntimeError`.
 - A class name of more than 255 characters is accepted. MicroPython raises `RuntimeError`.
-- Until `__new__` is a static method (part d2): a `__new__` that is stored after the class was made, as in `C.__new__ = f`, is not bound on an instance. MicroPython binds it.
+- `hasattr` and `getattr` with a default take an `AttributeError` that a getter or a `__get__` raises as a missing attribute. MicroPython then answers that there is one, and gives the property or descriptor itself. For a property without a getter both do as MicroPython.
+- `with` on an object whose `__enter__` or `__exit__` comes from a property or `__getattr__` raises `NotImplementedError`. Part d3 closes this.
+- `__set_name__` calls run in the order in which the names were stored. MicroPython walks its table of the namespace.
+- A property, a descriptor, `__setattr__` or `__delattr__` can be stored to a class that others already inherit from, and so can `__set__` and `__delete__`. MicroPython raises `AttributeError` for the first of them that such a class gets.
+- `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
+- Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
+- A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
+- A class that is a class attribute and defines `__get__` in its own body is given as it is.
+- `staticmethod(property(f))` gives the property.
+- A `__getattr__` that is itself a property raises `TypeError`.
+- A special method of a descriptor or of attribute access (`__get__`, `__set__`, `__delete__`, `__setattr__`, `__delattr__`, `__getattr__`) that is itself a property or descriptor is called as it is.
+- A `staticmethod` of a property as a class attribute is not unwrapped for a store or delete, and a `classmethod` of a descriptor is not resolved against the class.
+- `__set_name__` of a class that is used as a value is not called, and the `__class__` cell is filled before the `__set_name__` calls, both as in CPython.
+- A method bound more than 16 times over raises `RuntimeError`. `C.f()` can pass one receiver more than a saved `f` can, because the call instruction brings one itself.
+- `object.__setattr__` and `object.__delattr__` refuse a name of more than 255 bytes, as `setattr` and `delattr` do. MicroPython accepts it there.
 - `c.__class__ = 7` stores the value, and reading `__class__` still gives the class. MicroPython gives 7 to `c.__class__` and the class to `getattr`.
 - `object.__dict__` and `int.__dict__` raise `AttributeError`.
 - A class body that raises leaves the namespace of the caller as it was. MicroPython goes on storing names in the namespace of the class.
@@ -591,7 +605,7 @@ These are on purpose and stay.
 - A function of a module converts its arguments after it has checked how many and which there are. `mp_arg_parse_all` converts an `int` inside that loop, so a call with two faults can report the other one.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
-- A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
+- In the report of an uncaught exception, an integer of more than about 308 decimal digits among its arguments is written as `...`.
 - UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
 - `strip` works on characters of a `str`, and `replace` of an empty `str` puts the new text between characters. MicroPython works on bytes in both, which can cut a character apart.
 - `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.
@@ -614,23 +628,24 @@ These are on purpose and stay.
 - `l[1:1] = l` puts a copy of the list into itself. MicroPython can read items that it has moved already.
 - A `list` keeps more room after it shrank than MicroPython, or less: the block is halved only when three quarters are empty or more.
 
-Still open, for part e or f of RS13:
-
-- `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, a class, an instance or a function, as in `str(OSError(2, [1]))`.
-
 ## Classes
 
 A type value is a static object of the VM, a type of handles, or a class of the program (`class`). `class` and `type(name, bases, dict)` end in one function that makes the class.
 
 **Blocks.** A class holds its name, the tuple of its bases, the dictionary of its namespace and its **order**. An instance holds its class, the dictionary of its attributes and, for a class with a built-in base, the value of that base.
 
-**The order** is the list of classes that a look-up searches: the class, then the orders of its bases one after another, each class once, without `object`. This gives what MicroPython's search (depth first, left to right, not Python's MRO) gives, without recursion and without the repeated visits of a tree with shared bases. It is made with the class, because bases never change. All bases are checked first. A base that the order has already is skipped, as its whole order is there too. Each class keeps the position that it was last put at, so one look says whether it is in the order: it is if the order has it there. So one step reads at most 4,096 words of entries and positions, however the classes lie in the arena. The headers of the blocks that hold them are not counted.
+**The order** is the list of classes that a look-up searches: the class, then the orders of its bases one after another, each class once, without `object`. This gives what MicroPython's search (depth first, left to right, not Python's MRO) gives, without recursion and without the repeated visits of a tree with shared bases. It is made with the class, because bases never change. All bases are checked first. A base that the order has already is skipped, as its whole order is there too. Each class keeps the position that it was last put at, so one look says whether it is in the order: it is if the order has it there. So one step reads at most 4,096 words of entries and positions for an order that fits, and at most 64 more for one that is refused, however the classes lie in the arena. The headers of the blocks that hold them are not counted.
 
 **Look-up.** `class::lookup` searches the dictionaries of the order. That is at most 64 look-ups by name in one step, paid with fuel, and it calls no Python. A look-up in one dictionary also steps over the places of the keys that were deleted from it, which is bounded only by its size. Nothing is cached and no position is kept after it, so a class may change at any time, also while a call that followed a look-up runs.
 
-**One door.** `ops::attribute` loads and `ops::set_attribute` stores and deletes, for instructions and built-ins alike. A load answers with a value and, for a method, what it is bound to, so calling a method makes no bound method. A load or store that needs Python (a property, a descriptor, `__getattr__` and the like) will answer with what to call, and whoever asked starts a frame for it.
+**One door.** `ops::load` loads and `ops::store` stores and deletes, for instructions and frames alike. A load answers with a value and, for a method, what it is bound to, so calling a method makes no bound method, or with the call of Python that gives the value. `attribute.rs` has the rules for classes, instances and `super` objects, after `objtype.c`.
+**A look-up that runs Python** does not run it itself. A load or store that needs a property, a descriptor, `__getattr__`, `__setattr__` or `__delattr__` answers with one call: the function and at most three arguments, taken from the classes and dictionaries in that step. Whoever asked starts a native frame for the call (`vm/access.rs`). The frame keeps these four values and nothing else: no dictionary, no entry and no place in an order. So the call may change the class, the instance or the descriptor in any way. The result of the call is the value of the load, or is dropped for a store, and nothing is looked up again. `getattr`, `hasattr`, `setattr`, `delattr`, `object.__setattr__` and `object.__delattr__` are such frames too, and `getattr` with a default and `hasattr` also catch an `AttributeError` that passes through them.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part d2 and part e take names off it.
+**`super`.** `super(C, x)` makes an object that keeps `C` and `x`. A look-up through it searches the order of `C` without `C`, then what every object has from `object`, and calls no Python: a property that it finds is not run, as in MicroPython. `super().f()` compiles to one instruction that looks up without making the object.
+
+**Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, three names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
+
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call, `repr`). Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it.
 
 **A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`.
 
@@ -640,7 +655,7 @@ The built-in exception types are static types with MicroPython's hierarchy. A ty
 
 An exception is a block with its class, the tuple of its arguments and the numbers of an `Error`. Rust raises an `Error`, which is data: `Context::raise` keeps it in the VM and returns `Fault::Raise`. The next step makes the exception block, which can end in `NoSpace` and run again like any other. The block has no arguments yet. They are made from the numbers when a program reads `args`, so a message costs nothing while nobody looks at it. Text is MicroPython's at its normal level of detail.
 
-`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion.
+`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion. One step follows 128 links of such a chain. A longer chain, a text of more than 1,024 bytes, a message with a name of more than 128 bytes and a value that only a frame can write go to the frame `WRITE_STR`, which writes `str` in pieces.
 
 **`NotImplementedError`** is what a part of the plan that does not exist yet raises, with the text `not supported yet (RS13)` and the task that adds it. It is not an `AttributeError` or a `TypeError`, so `except` for those and `hasattr` do not take a missing method for a value that cannot do something. It is a `RuntimeError` and an `Exception`, so a program that catches everything does catch it.
 

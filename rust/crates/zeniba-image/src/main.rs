@@ -37,7 +37,7 @@ const PSRAM_EXERCISE: bool = false;
 /// A failure to plant for a badge run, or `None`. Each must restart the badge and
 /// show its record in the log of the next start. It comes [`PLANT_AFTER_MS`]
 /// after the start, so that three of them in a row also show a safe start.
-const PLANT: Option<Plant> = None;
+const PLANT: Option<Plant> = OF_THE_BUILD;
 /// Plants it on core 1 instead of core 0.
 const PLANT_ON_CORE1: bool = false;
 const PLANT_AFTER_MS: u64 = 5_000;
@@ -527,3 +527,11 @@ fn recurse(depth: u32) -> u32 {
 fn panic(info: &PanicInfo<'_>) -> ! {
     fault::panic(info)
 }
+
+/// What [`PLANT`] is: a panic in the second image of `rust/boot-check`. Down
+/// here so that no line number of the normal image moves.
+const OF_THE_BUILD: Option<Plant> = if cfg!(feature = "plant") {
+    Some(Plant::Panic)
+} else {
+    None
+};

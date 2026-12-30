@@ -4,6 +4,7 @@
 use super::{
     Access, BinaryOp, Item, Keyed, Reply, UnaryOp, check_key, not_yet, number, table, type_of,
 };
+use crate::attribute;
 use crate::dict_methods::view;
 use crate::exception::text::{Cursor, Part, write_part};
 use crate::float;
@@ -234,7 +235,7 @@ pub static ELLIPSIS: Type = Type {
 pub static TYPE: Type = Type {
     name: names::TYPE,
     object: object::TYPE_TYPE,
-    construct: Some(&class::TYPE_CALL),
+    construct_stepped: object::TYPE_CALL,
     ..EMPTY_SLOTS
 };
 
@@ -245,8 +246,43 @@ pub static OBJECT: Type = Type {
     members: &[
         (names::__INIT__, object::OBJECT_INIT),
         (names::__NEW__, object::OBJECT_NEW),
+        (names::__SETATTR__, object::OBJECT_SETATTR),
+        (names::__DELATTR__, object::OBJECT_DELATTR),
     ],
     construct: Some(&class::OBJECT),
+    ..EMPTY_SLOTS
+};
+
+pub static PROPERTY: Type = Type {
+    name: names::PROPERTY,
+    object: object::PROPERTY_TYPE,
+    members: &[
+        (names::GETTER, object::PROPERTY_GETTER),
+        (names::SETTER, object::PROPERTY_SETTER),
+        (names::DELETER, object::PROPERTY_DELETER),
+    ],
+    construct: Some(&attribute::PROPERTY),
+    ..EMPTY_SLOTS
+};
+
+pub static STATICMETHOD: Type = Type {
+    name: names::STATICMETHOD,
+    object: object::STATICMETHOD_TYPE,
+    construct: Some(&attribute::STATICMETHOD),
+    ..EMPTY_SLOTS
+};
+
+pub static CLASSMETHOD: Type = Type {
+    name: names::CLASSMETHOD,
+    object: object::CLASSMETHOD_TYPE,
+    construct: Some(&attribute::CLASSMETHOD),
+    ..EMPTY_SLOTS
+};
+
+pub static SUPER: Type = Type {
+    name: names::SUPER,
+    object: object::SUPER_TYPE,
+    construct: Some(&attribute::SUPER),
     ..EMPTY_SLOTS
 };
 

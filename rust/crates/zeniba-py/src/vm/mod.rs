@@ -4,6 +4,9 @@
 //! instruction after the other and collects garbage, each in small pieces that
 //! cost fuel. Between two calls all state is in the `Vm` and its memory.
 
+pub(crate) mod access;
+#[cfg(test)]
+mod attribute_tests;
 mod call;
 #[cfg(test)]
 mod call_tests;
@@ -338,6 +341,10 @@ impl<'m> Vm<'m> {
             if let Err(fault) = result {
                 self.fail(fault);
             }
+            // What the step's dictionaries read, which names with one hash
+            // make many.
+            let read = self.heap.take_read(crate::host::WORDS_PER_FUEL);
+            self.context().charge(read);
         }
     }
 

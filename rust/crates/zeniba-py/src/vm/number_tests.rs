@@ -168,7 +168,7 @@ fn unary_operators_and_chains() {
         let code = code.binary(Less).forward(JUMP_IF_FALSE_OR_POP, 0);
         let code = push(code, 1 << 40).op(DUP_TOP).op(ROT_THREE);
         let code = code.binary(Less).forward(JUMP_IF_FALSE_OR_POP, 0);
-        let code = code.small(3).binary(More).forward(JUMP, 1);
+        let code = code.small(3).binary(More).jump(JUMP, 1);
         code.label(0).op(ROT_TWO).op(POP_TOP).label(1)
     });
     let image = image.build(Image::module(8, code.end()));

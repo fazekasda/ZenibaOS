@@ -4,8 +4,7 @@
 #
 #   rust/suite GROUP...     basics float micropython unicode import misc cmdline
 #
-# Running tests is not opened yet (the plan, stages of testing), so it does
-# nothing without ZENIBA_STAGE_2=1. It takes the lock of rust/check.
+# It takes the lock of rust/check.
 set -euo pipefail
 export LC_ALL=C
 
@@ -21,10 +20,6 @@ for group in "$@"; do
     *) usage ;;
   esac
 done
-if [[ ${ZENIBA_STAGE_2-} != 1 ]]; then
-  echo "suite: running tests is not opened yet. Nothing was built or run. ZENIBA_STAGE_2=1 overrides." >&2
-  exit 2
-fi
 
 rust=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 

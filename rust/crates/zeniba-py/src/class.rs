@@ -9,6 +9,7 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2016 Paul Sokolovsky
 
+use crate::attribute;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Builtin, Calls, Object, Stepped, TextFn, static_object};
 use crate::string::{self, Text};
@@ -35,6 +36,8 @@ pub(crate) const MAX_ORDER: usize = 64;
 /// The price of one look into a dictionary or one name, in words: one unit of
 /// fuel, so that also a single one costs.
 const LOOK_WORDS: usize = 16;
+/// The longest name of an attribute, in bytes.
+const MAX_NAME: usize = 255;
 /// The classes of a tuple that `isinstance` looks at in one step.
 const MATCHES_PER_STEP: usize = 16;
 
@@ -48,16 +51,12 @@ const NOT_YET: &[&[u8]] = &[
     b"__bytes__",
     b"__call__",
     b"__contains__",
-    b"__delattr__",
-    b"__delete__",
     b"__delitem__",
     b"__divmod__",
     b"__eq__",
     b"__float__",
     b"__floordiv__",
     b"__ge__",
-    b"__get__",
-    b"__getattr__",
     b"__getitem__",
     b"__gt__",
     b"__hash__",
@@ -106,9 +105,6 @@ const NOT_YET: &[&[u8]] = &[
     b"__rsub__",
     b"__rtruediv__",
     b"__rxor__",
-    b"__set__",
-    b"__set_name__",
-    b"__setattr__",
     b"__setitem__",
     b"__str__",
     b"__sub__",
@@ -257,7 +253,8 @@ impl Order {
     /// if they do not fit. A base that is there already is skipped, as all of
     /// its order is there too. So each base whose order is read adds itself,
     /// and the entries and positions that are read come to at most 4,096
-    /// together.
+    /// together for an order that fits. One that is refused copies at most
+    /// one order more.
     pub(crate) fn merge(&mut self, heap: &mut Heap<'_>, bases: Value) -> Result<bool, Fault> {
         for at in 0..count(heap, bases)? {
             let base = item(heap, bases, at)?;
@@ -271,8 +268,9 @@ impl Order {
             for (copy, entry) in inherited.iter_mut().zip(order.iter()) {
                 *copy = entry;
             }
+            // All of them, also when the order is refused part of the way.
+            self.read += length;
             for &entry in inherited.get(..length).ok_or(Fault::Corrupt)? {
-                self.read += 1;
                 if self.has(heap, entry)? {
                     continue;
                 }
@@ -322,6 +320,7 @@ pub(crate) fn new(
         check_name(cx, key)?;
         from = next;
     }
+    make_new_static(cx, dict)?;
     let class = cx.heap.alloc(Kind::Class, CLASS_VALUES)?;
     let used = order.used;
     let entries = cx.heap.alloc_filling(Kind::Tuple, used)?;
@@ -335,6 +334,33 @@ pub(crate) fn new(
     Ok(class)
 }
 
+/// `__new__` in a new namespace is a static method, as MicroPython makes it.
+/// One that is stored later is not.
+fn make_new_static(cx: &mut Context<'_, '_>, dict: Value) -> Result<(), Fault> {
+    let Some(new) = dict::get(cx.heap, dict, names::__NEW__)? else {
+        return Ok(());
+    };
+    if !new.is_reference() || !matches!(cx.heap.kind(new)?, Kind::Function | Kind::Closure) {
+        return Ok(());
+    }
+    let wrapper = attribute::alloc(cx.heap, Kind::StaticMethod, &[new])?;
+    let cost = dict::set_cost(cx.heap, dict, names::__NEW__)?;
+    cx.charge(cost);
+    dict::set(cx.heap, dict, names::__NEW__, wrapper)
+}
+
+/// [`dict::get`] of a name in one dictionary, charged. What it reads in a run
+/// of names with one hash, the dictionary counts.
+pub(crate) fn get_charged(
+    cx: &mut Context<'_, '_>,
+    dict: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
+    cx.charge(LOOK_WORDS);
+    dict::get_hashed(cx.heap, dict, name, hash)
+}
+
 /// What the classes of the order of `class` have under `name`, the first one
 /// that has it. `object` is not among them, as in MicroPython. It calls no
 /// Python and takes at most [`MAX_ORDER`] look-ups.
@@ -343,6 +369,15 @@ pub(crate) fn lookup(
     class: Value,
     name: Value,
 ) -> Result<Option<Value>, Fault> {
+    search(cx, class, name, 0)
+}
+
+fn search(
+    cx: &mut Context<'_, '_>,
+    class: Value,
+    name: Value,
+    from: usize,
+) -> Result<Option<Value>, Fault> {
     if class == object::OBJECT_TYPE {
         return Ok(None);
     }
@@ -350,26 +385,27 @@ pub(crate) fn lookup(
     let entries = count(cx.heap, order)?;
     // The price of all of them, which is at most `MAX_ORDER`.
     cx.charge(entries.saturating_mul(LOOK_WORDS));
-    for at in 0..entries {
+    // Once, for a name from `getattr` can be long.
+    let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
+    let mut result = None;
+    for at in from..entries {
         let entry = item(cx.heap, order, at)?;
-        if let Some(found) = dict::get(cx.heap, namespace(cx.heap, entry)?, name)? {
-            return Ok(Some(found));
+        let found = dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)?;
+        if found.is_some() {
+            result = found;
+            break;
         }
     }
-    Ok(None)
+    Ok(result)
 }
 
-/// A member of a class as an attribute of `instance`, `NULL` for the class
-/// itself: what it is and what it is bound to. A function of Python takes the
-/// instance, every other value is as it is (`mp_convert_member_lookup`).
-pub(crate) fn bind(
-    heap: &Heap<'_>,
-    member: Value,
-    instance: Value,
-) -> Result<(Value, Value), Fault> {
-    let function =
-        member.is_reference() && matches!(heap.kind(member)?, Kind::Function | Kind::Closure);
-    Ok((member, if function { instance } else { Value::NULL }))
+/// As [`lookup`], but without `class` itself, which is where `super` searches.
+pub(crate) fn lookup_after(
+    cx: &mut Context<'_, '_>,
+    class: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    search(cx, class, name, 1)
 }
 
 /// Whether the class `class` is `of` or inherits from it. An `of` that is no
@@ -406,7 +442,7 @@ fn is_type(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 
 /// `type(name, bases, dict)`. The dictionary is copied, so a later change of it
 /// does not reach the class.
-fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Value, Fault> {
+fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Reply, Fault> {
     let [name, bases, dict] = parts;
     if !matches!(string::text(cx.heap, name)?, Some(Text::Str(_))) {
         let given = ops::type_name(cx, name)?;
@@ -419,14 +455,15 @@ fn from_parts(cx: &mut Context<'_, '_>, parts: [Value; 3]) -> Result<Value, Faul
         return Err(cx.raise(Error::BadType));
     }
     let cost = dict::used(cx.heap, dict)?;
-    cx.charge(cost);
+    cx.charge(cost.saturating_mul(4));
     let copy = dict::copy(cx.heap, dict)?;
-    new(cx, name, bases, copy)
+    let made = new(cx, name, bases, copy)?;
+    Ok(Reply::Frame(object::SET_NAMES, made, Value::NULL))
 }
 
-fn type_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+fn type_call(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     match *args {
-        [value] => ops::type_value(cx, value),
+        [value] => ops::type_value(cx, value).map(Reply::Value),
         [name, bases, dict] => from_parts(cx, [name, bases, dict]),
         _ => Err(cx.raise(Error::TypeArguments)),
     }
@@ -557,7 +594,13 @@ const fn function(
     }
 }
 
-pub(crate) static TYPE_CALL: Builtin = function(names::TYPE, 1, 3, type_call);
+pub(crate) static TYPE_CALL: TextFn = TextFn {
+    name: names::TYPE,
+    owner: Value::NULL,
+    min: 1,
+    max: 3,
+    function: type_call,
+};
 pub(crate) static ISINSTANCE: TextFn = TextFn {
     name: names::ISINSTANCE,
     owner: Value::NULL,
@@ -579,87 +622,18 @@ pub(crate) static OBJECT_NEW: Builtin = function(names::__NEW__, 1, 1, object_ne
 /// A name as the program gives it to `getattr` and the like. A `str` with the
 /// text of a static name becomes that name, which the tables of the built-in
 /// types compare.
-fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Value, Fault> {
+pub(crate) fn attribute_name(cx: &mut Context<'_, '_>, name: Value) -> Result<Value, Fault> {
     let Some(Text::Str(bytes)) = string::text(cx.heap, name)? else {
         let given = ops::type_name(cx, name)?;
         return Err(cx.raise(Error::NotStr(given)));
     };
+    // As `qstr_from_strn` of MicroPython, so a name is always short.
+    if bytes.len() > MAX_NAME {
+        return Err(cx.raise(Error::NameTooLong));
+    }
     cx.charge(bytes.len() / 4);
     let Some(Text::Str(bytes)) = string::text(cx.heap, name)? else {
         return Err(Fault::Corrupt);
     };
     Ok(names::find_static(bytes).unwrap_or(name))
 }
-
-/// The attribute as a value, `None` if the object does not have it.
-fn find(cx: &mut Context<'_, '_>, object: Value, name: Value) -> Result<Option<Value>, Fault> {
-    let name = attribute_name(cx, name)?;
-    match ops::attribute(cx, object, name) {
-        Ok((value, receiver)) if receiver.is_null() => Ok(Some(value)),
-        Ok((method, receiver)) => ops::bind(cx.heap, method, receiver).map(Some),
-        Err(Fault::Raise)
-            if matches!(
-                cx.error,
-                Some(Error::NoAttribute { .. } | Error::TypeNoAttribute { .. })
-            ) =>
-        {
-            *cx.error = None;
-            Ok(None)
-        }
-        Err(fault) => Err(fault),
-    }
-}
-
-fn getattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let (&[object, name], default) = (args.get(..2).ok_or(Fault::Corrupt)?, args.get(2)) else {
-        return Err(Fault::Corrupt);
-    };
-    match (find(cx, object, name)?, default) {
-        (Some(value), _) => Ok(value),
-        (None, Some(&default)) => Ok(default),
-        (None, None) => {
-            let name = attribute_name(cx, name)?;
-            // Fails again, with the text of the load.
-            ops::attribute(cx, object, name).map(|found| found.0)
-        }
-    }
-}
-
-fn hasattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[object, name] = args else {
-        return Err(Fault::Corrupt);
-    };
-    Ok(Value::bool(find(cx, object, name)?.is_some()))
-}
-
-/// Stores, or deletes with a `NULL` value. A dictionary that grows does it in
-/// parts, which all happen here.
-fn store(
-    cx: &mut Context<'_, '_>,
-    object: Value,
-    name: Value,
-    value: Value,
-) -> Result<Value, Fault> {
-    let name = attribute_name(cx, name)?;
-    while ops::set_attribute(cx, object, name, value)? == Reply::More {}
-    Ok(Value::NONE)
-}
-
-fn setattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[object, name, value] = args else {
-        return Err(Fault::Corrupt);
-    };
-    store(cx, object, name, value)
-}
-
-fn delattr(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
-    let &[object, name] = args else {
-        return Err(Fault::Corrupt);
-    };
-    store(cx, object, name, Value::NULL)
-}
-
-pub(crate) static GETATTR: Builtin = function(names::GETATTR, 2, 3, getattr);
-pub(crate) static HASATTR: Builtin = function(names::HASATTR, 2, 2, hasattr);
-pub(crate) static SETATTR: Builtin = function(names::SETATTR, 3, 3, setattr);
-pub(crate) static DELATTR: Builtin = function(names::DELATTR, 2, 2, delattr);

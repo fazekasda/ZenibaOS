@@ -9,6 +9,7 @@
 #[cfg(test)]
 extern crate self as zeniba_py;
 
+mod attribute;
 pub mod bind;
 mod builtins;
 mod bytearray;

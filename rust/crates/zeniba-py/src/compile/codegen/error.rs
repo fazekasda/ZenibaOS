@@ -161,6 +161,8 @@ pub(super) enum Stop {
     Fault(Fault),
     /// A dictionary is being rebuilt: the same piece has to run again.
     Again,
+    /// A piece of a long search is done: the same call has to run again.
+    More,
     Error(CompileError),
 }
 

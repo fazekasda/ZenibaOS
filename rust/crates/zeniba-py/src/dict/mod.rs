@@ -54,6 +54,11 @@ const DELETED: u32 = u32::MAX;
 const STEP_WORDS: usize = 512;
 /// What moving one entry costs, in those words.
 const COPY_COST: usize = 4;
+/// What reading one place costs, in words.
+const PLACE_WORDS: usize = 4;
+/// Words of reading that every operation may do for what its caller charges.
+/// What it reads past them is counted for the running step to pay.
+const FREE_WORDS: usize = 16;
 
 pub fn new_dict(heap: &mut Heap<'_>) -> Result<Value, Fault> {
     heap.alloc(Kind::Dict, RAW_WORDS + VALUES)
@@ -68,25 +73,26 @@ pub fn len(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
 /// `__eq__` count as different, which suits lookups by name.
 pub fn get(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<Value>, Fault> {
     let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
-    Ok(get_hashed(heap, dict, key, hash)?.0)
+    get_hashed(heap, dict, key, hash)
 }
 
 /// [`get`] with the [`direct_hash`] of the key, for a caller that looks in many
-/// dictionaries: a `str` is read once to hash it, not once for each. It also
-/// says how many places of the dictionary it read, which names with the same
-/// hash make many, for the caller to charge.
+/// dictionaries: a `str` is read once to hash it, not once for each.
 pub(crate) fn get_hashed(
     heap: &Heap<'_>,
     dict: Value,
     key: Value,
     hash: u32,
-) -> Result<(Option<Value>, usize), Fault> {
-    let (entry, places) = locate_hashed(heap, dict, key, hash)?;
-    let value = match entry {
+) -> Result<Option<Value>, Fault> {
+    Ok(match locate_hashed(heap, dict, key, hash)? {
         Some(entry) => Some(entry_at(heap, dict, entry)?.1),
         None => None,
-    };
-    Ok((value, places))
+    })
+}
+
+/// Counts what an operation read, past the words that are free.
+fn note_read(heap: &Heap<'_>, words: usize) {
+    heap.note_read(words.saturating_sub(FREE_WORDS));
 }
 
 /// Stores under a key that needs no Python code. `false` means that the
@@ -200,11 +206,11 @@ pub fn remove(heap: &mut Heap<'_>, dict: Value, entry: usize) -> Result<(), Faul
         let slots = heap.raw_mut(index)?;
         let mask = slots.len().checked_sub(1).ok_or(Fault::Corrupt)?;
         let start = start_slot(hash, slots.len());
-        let slot = (0..slots.len())
-            .map(|n| (start + n) & mask)
-            .find(|&at| slots.get(at) == Some(&(entry as u32 + 1)))
+        let n = (0..slots.len())
+            .find(|&n| slots.get((start + n) & mask) == Some(&(entry as u32 + 1)))
             .ok_or(Fault::Corrupt)?;
-        *slots.get_mut(slot).ok_or(Fault::Corrupt)? = DELETED;
+        *slots.get_mut((start + n) & mask).ok_or(Fault::Corrupt)? = DELETED;
+        note_read(heap, (n + 1) * PLACE_WORDS);
     }
     for word in 0..ENTRY_WORDS {
         put(heap, entries, entry * ENTRY_WORDS + word, Value::NULL)?;
@@ -357,7 +363,18 @@ pub fn next_entry(
     dict: Value,
     position: usize,
 ) -> Result<Option<(usize, Value, Value)>, Fault> {
-    let used = field(heap, dict, USED)? as usize;
+    next_entry_before(heap, dict, position, usize::MAX)
+}
+
+/// [`next_entry`] that goes over no entry at or after `end`, for a caller that
+/// bounds its step: deleted entries count too.
+pub(crate) fn next_entry_before(
+    heap: &Heap<'_>,
+    dict: Value,
+    position: usize,
+    end: usize,
+) -> Result<Option<(usize, Value, Value)>, Fault> {
+    let used = (field(heap, dict, USED)? as usize).min(end);
     let entries = block(heap, dict, ENTRIES)?;
     for entry in position..used {
         let [key, value, _] = triple(heap, entries, entry)?;
@@ -509,7 +526,7 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
 /// The entry of a key that needs no Python code.
 fn locate(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<usize>, Fault> {
     let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
-    Ok(locate_hashed(heap, dict, key, hash)?.0)
+    locate_hashed(heap, dict, key, hash)
 }
 
 fn locate_hashed(
@@ -517,16 +534,18 @@ fn locate_hashed(
     dict: Value,
     key: Value,
     hash: u32,
-) -> Result<(Option<usize>, usize), Fault> {
-    let mut visited = 0;
-    loop {
-        match scan(heap, dict, key, hash, &mut visited, u32::MAX)? {
-            Look::Same(entry) => return Ok((Some(entry), visited as usize)),
+) -> Result<Option<usize>, Fault> {
+    let (mut visited, mut read) = (0, 0);
+    let found = loop {
+        match scan(heap, dict, key, hash, &mut visited, u32::MAX, &mut read)? {
+            Look::Same(entry) => break Some(entry),
             // A stored key that needs `__eq__` counts as different.
             Look::Ask(_) | Look::More => {}
-            Look::Absent => return Ok((None, visited as usize)),
+            Look::Absent => break None,
         }
-    }
+    };
+    note_read(heap, read);
+    Ok(found)
 }
 
 /// The slot of an index of this size where the search for a key begins, for a
@@ -546,6 +565,7 @@ fn place(heap: &mut Heap<'_>, index: Value, hash: u32, entry: usize) -> Result<u
         let slot = slots.get_mut((start + n) & mask).ok_or(Fault::Corrupt)?;
         if *slot == 0 || *slot == DELETED {
             *slot = entry as u32 + 1;
+            note_read(heap, (n + 1) * PLACE_WORDS);
             return Ok(n + 1);
         }
     }

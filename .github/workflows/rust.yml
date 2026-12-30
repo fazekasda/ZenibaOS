@@ -1,4 +1,5 @@
-# The all-Rust experiment (rust/). It compiles and audits, and runs nothing.
+# The all-Rust experiment (rust/). It compiles and audits, and runs the unit tests
+# and MicroPython's test suite on the runner. It runs no image; rust-boot.yml does.
 #
 # No Actions cache, on purpose. It saved about 45 seconds a run, and each new
 # lock file added about 800 MB of entries that no later lock file could use.
@@ -30,6 +31,18 @@ jobs:
 
       - name: Check
         run: rust/check full
+      - name: MicroPython's test suite
+        run: rust/suite basics float micropython unicode import misc cmdline
+      # The unit tests of rust/check skip this comparison, which needs mpy-cross.
+      # The shell of the suite has it.
+      - name: Compare the compiler with mpy-cross
+        shell: bash
+        run: |
+          ZENIBA_RUST_SHELL=1 nix develop ./rust#suite --no-update-lock-file \
+            --command rust/check test zeniba-py tests_mpy 2>&1 | tee mpy.log
+          # A filter that matches no test passes too.
+          grep -q 'test result: ok. 1 passed' mpy.log
+          ! grep -q SKIPPED mpy.log
       - name: Show the report
         run: |
           {

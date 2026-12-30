@@ -9,6 +9,7 @@ mod int;
 pub(crate) mod number;
 pub(crate) mod types;
 
+use crate::attribute::{self, Loaded, Stored, one_or_none};
 use crate::bind::Function;
 use crate::dict_methods::view;
 use crate::exception;
@@ -243,6 +244,9 @@ pub(crate) enum Operation {
     /// The `repr` of left, written to the `bytearray` right, or to the host
     /// if it is `NULL`.
     Show,
+    /// The `str` of the exception left, written as [`Operation::Show`] writes,
+    /// for one whose text takes more than a step.
+    ShowStr,
     /// The hash of the tuple left.
     Hash,
     /// [`table`] with the dictionary left, the key right and the value third.
@@ -296,6 +300,10 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::Handle => handle::type_of(cx, value)?,
             Kind::Class => &types::TYPE,
             Kind::Instance => &types::INSTANCE,
+            Kind::Property => &types::PROPERTY,
+            Kind::StaticMethod => &types::STATICMETHOD,
+            Kind::ClassMethod => &types::CLASSMETHOD,
+            Kind::Super => &types::SUPER,
             Kind::CodeObject => &types::CODE,
             _ => return Err(Fault::Corrupt),
         },
@@ -498,6 +506,7 @@ pub(crate) fn operate(
         Operation::Item => item(cx, left, right, Item::Load)?,
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
+        Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
         // The hash of a `frozenset` is made of the hashes that it stores.
         Operation::Hash if set_methods::is_set(cx.heap, left)? => {
             Reply::Value(number_builtins::hash(cx, left)?)
@@ -848,8 +857,37 @@ pub fn next(
 }
 
 /// The attribute of a value: what it is, and the object that a method is to be
-/// called with, else `NULL`.
+/// called with, `NULL` for none. An attribute that only a call of Python gives,
+/// a property or `__getattr__`, is [`NotImplemented`](Error) here: the VM loads
+/// those with [`load`].
 pub fn attribute(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    name: Value,
+) -> Result<(Value, Value), Fault> {
+    match load(cx, object, name)? {
+        Loaded::Found(value, receiver) => Ok((value, receiver)),
+        Loaded::Call(_) => not_yet(cx, Later::Rs13),
+    }
+}
+
+/// As [`attribute`], and also the call that gives an attribute, which the
+/// caller has to make.
+pub(crate) fn load(cx: &mut Context<'_, '_>, object: Value, name: Value) -> Result<Loaded, Fault> {
+    if class::is_instance(cx.heap, object)? && name != crate::names::__CLASS__ {
+        return attribute::of_instance(cx, object, name);
+    }
+    if attribute::is_super(cx.heap, object)? {
+        let (of, instance) = attribute::super_parts(cx.heap, object)?;
+        let (value, receiver) = attribute::of_super(cx, of, instance, name)?;
+        return Ok(Loaded::Found(value, receiver));
+    }
+    let (value, receiver) = plain_attribute(cx, object, name)?;
+    Ok(Loaded::Found(value, receiver))
+}
+
+/// The attributes that no call of Python takes part in.
+fn plain_attribute(
     cx: &mut Context<'_, '_>,
     object: Value,
     name: Value,
@@ -864,11 +902,8 @@ pub fn attribute(
     if name == crate::names::__CLASS__ {
         return Ok((type_value(cx, object)?, Value::NULL));
     }
-    if class::is_instance(cx.heap, object)? {
-        return instance_attribute(cx, object, name);
-    }
     if class::is_class(cx.heap, object)? {
-        return class_attribute(cx, object, name);
+        return attribute::of_class(cx, object, name);
     }
     let kind = type_of(cx, object)?;
     if kind.object == object::MEMORYVIEW_TYPE && name == crate::names::ITEMSIZE {
@@ -934,110 +969,6 @@ pub fn attribute(
     Err(cx.raise(Error::NoAttribute { class, name }))
 }
 
-/// A tuple of one value, or the empty one for `NULL`.
-fn one_or_none(cx: &mut Context<'_, '_>, item: Value) -> Result<Value, Fault> {
-    if item.is_null() {
-        return Ok(Value::EMPTY_TUPLE);
-    }
-    let tuple = cx.heap.alloc_filling(Kind::Tuple, 1)?;
-    cx.heap.fill(tuple, &[item])?;
-    Ok(tuple)
-}
-
-/// A copy of a dictionary of attributes, so that a change of it reaches
-/// nothing.
-fn dict_copy(cx: &mut Context<'_, '_>, dict: Value) -> Result<Value, Fault> {
-    let cost = dict::used(cx.heap, dict)?;
-    cx.charge(cost);
-    dict::copy(cx.heap, dict)
-}
-
-/// An attribute of an instance of a class of the program or of `object`, as
-/// `mp_obj_instance_load_attr` of `py/objtype.c`: its own attributes first,
-/// then those of the classes.
-fn instance_attribute(
-    cx: &mut Context<'_, '_>,
-    instance: Value,
-    name: Value,
-) -> Result<(Value, Value), Fault> {
-    let class = class::of(cx.heap, instance)?;
-    let members = class::members(cx.heap, instance)?;
-    if !members.is_null() {
-        if let Some(value) = dict::get(cx.heap, members, name)? {
-            return Ok((value, Value::NULL));
-        }
-        if name == crate::names::__DICT__ {
-            return Ok((dict_copy(cx, members)?, Value::NULL));
-        }
-        if let Some(member) = class::lookup(cx, class, name)? {
-            // MicroPython makes `__new__` a static method.
-            if name == crate::names::__NEW__ {
-                return Ok((member, Value::NULL));
-            }
-            return class::bind(cx.heap, member, instance);
-        }
-    } else if name == crate::names::__INIT__ {
-        return Ok((object::OBJECT_INIT, instance));
-    } else if name == crate::names::__NEW__ {
-        return Ok((object::OBJECT_NEW, Value::NULL));
-    }
-    let class = type_name(cx, instance)?;
-    Err(cx.raise(Error::NoAttribute { class, name }))
-}
-
-/// An attribute of a class of the program, as `type_attr` of `py/objtype.c`.
-fn class_attribute(
-    cx: &mut Context<'_, '_>,
-    class: Value,
-    name: Value,
-) -> Result<(Value, Value), Fault> {
-    if name == crate::names::__NAME__ {
-        return Ok((class::name(cx.heap, class)?, Value::NULL));
-    }
-    if name == crate::names::__DICT__ {
-        let namespace = class::namespace(cx.heap, class)?;
-        return Ok((dict_copy(cx, namespace)?, Value::NULL));
-    }
-    if name == crate::names::__BASES__ {
-        let bases = class::bases(cx.heap, class)?;
-        return Ok(match bases {
-            Value::EMPTY_TUPLE => (one_or_none(cx, object::OBJECT_TYPE)?, Value::NULL),
-            bases => (bases, Value::NULL),
-        });
-    }
-    if let Some(member) = class::lookup(cx, class, name)? {
-        return class::bind(cx.heap, member, Value::NULL);
-    }
-    let class = class::name(cx.heap, class)?;
-    Err(cx.raise(Error::TypeNoAttribute { class, name }))
-}
-
-/// Stores or deletes an attribute of a class or of an instance. Both have a
-/// dictionary.
-fn store_in(
-    cx: &mut Context<'_, '_>,
-    object: Value,
-    dict: Value,
-    name: Value,
-    value: Value,
-) -> Result<Reply, Fault> {
-    if value.is_null() {
-        let cost = dict::delete_cost(cx.heap, dict, name)?;
-        cx.charge(cost);
-        if !dict::delete(cx.heap, dict, name)? {
-            let class = type_name(cx, object)?;
-            return Err(cx.raise(Error::NoAttribute { class, name }));
-        }
-        return Ok(Reply::Value(Value::NONE));
-    }
-    let cost = dict::store_cost(cx.heap, dict, name)?;
-    cx.charge(cost);
-    Ok(match dict::set_step(cx.heap, dict, name, value)? {
-        true => Reply::Value(Value::NONE),
-        false => Reply::More,
-    })
-}
-
 /// Fails for an attribute of a type that a later task adds.
 fn check_later(cx: &mut Context<'_, '_>, kind: &Type, name: Value) -> Result<(), Fault> {
     match kind.later {
@@ -1051,24 +982,36 @@ fn is_window(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
     Ok(bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)?)
 }
 
-/// `object.name = value`, or `del object.name` for a `NULL` value.
+/// `object.name = value`, or `del object.name` for a `NULL` value. As
+/// [`attribute`], a store that needs a call of Python is `NotImplemented` here.
 pub fn set_attribute(
     cx: &mut Context<'_, '_>,
     object: Value,
     name: Value,
     value: Value,
 ) -> Result<Reply, Fault> {
+    match store(cx, object, name, value)? {
+        Stored::Done => Ok(Reply::Value(Value::NONE)),
+        Stored::More => Ok(Reply::More),
+        Stored::Call(_) => not_yet(cx, Later::Rs13),
+    }
+}
+
+/// As [`set_attribute`], and also the call that stores, which the caller has
+/// to make.
+pub(crate) fn store(
+    cx: &mut Context<'_, '_>,
+    object: Value,
+    name: Value,
+    value: Value,
+) -> Result<Stored, Fault> {
     if class::is_class(cx.heap, object)? {
-        if !value.is_null() {
-            class::check_name(cx, name)?;
-        }
-        let namespace = class::namespace(cx.heap, object)?;
-        return store_in(cx, object, namespace, name, value);
+        return attribute::store_class(cx, object, name, value);
     }
     if class::is_instance(cx.heap, object)? {
         let members = class::members(cx.heap, object)?;
         if !members.is_null() {
-            return store_in(cx, object, members, name, value);
+            return attribute::store_instance(cx, object, members, name, value);
         }
     }
     let kind = type_of(cx, object)?;
@@ -1077,7 +1020,11 @@ pub fn set_attribute(
         None => Reply::Unsupported,
     };
     if reply != Reply::Unsupported {
-        return Ok(reply);
+        return Ok(match reply {
+            Reply::More => Stored::More,
+            Reply::Value(_) => Stored::Done,
+            _ => return Err(Fault::Corrupt),
+        });
     }
     let class = type_name(cx, object)?;
     Err(cx.raise(Error::NoAttribute { class, name }))
@@ -1107,9 +1054,13 @@ pub struct Callee {
     pub target: Target,
     /// The closure that is being called, `NULL` without one.
     pub closure: Value,
-    /// The object of a bound method, `NULL` without one.
+    /// The bound method that is called, `NULL` for another value. It and the
+    /// methods it binds give the receivers.
     pub bound: Value,
 }
+
+/// The most times that a method is bound over another one.
+const MAX_BOUND: usize = 16;
 
 /// What calling this value reaches: a built-in function, a function of Python
 /// or the constructor of a type, through a bound method and a closure.
@@ -1117,12 +1068,15 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
     let mut value = called;
     let mut bound = Value::NULL;
     let mut closure = Value::NULL;
-    if value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
-        let parts = cx.heap.values(value)?;
-        let (Some(method), Some(object)) = (parts.get(0), parts.get(1)) else {
-            return Err(Fault::Corrupt);
-        };
-        (value, bound) = (method, object);
+    // A method can be bound again, as a `classmethod` of a bound method is.
+    let mut depth = 0;
+    while value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+        if depth == MAX_BOUND {
+            return Err(cx.raise(Error::Recursion));
+        }
+        depth += 1;
+        bound = called;
+        value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
     }
     if value.is_reference() && cx.heap.kind(value)? == Kind::Closure {
         closure = value;
