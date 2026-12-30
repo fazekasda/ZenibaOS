@@ -899,10 +899,12 @@ fn writing_goes_on_after_an_allocation_that_fails() {
     collect(&mut heap, &roots);
     heap.alloc_uninit(16).unwrap();
     let mut job = ToStr::load(&slots).unwrap();
-    let out = job
-        .step(&mut heap, &mut Budget::new(usize::MAX))
-        .unwrap()
-        .unwrap();
+    // The move of the digits is a step of its own.
+    let out = loop {
+        if let Some(out) = job.step(&mut heap, &mut Budget::new(usize::MAX)).unwrap() {
+            break out;
+        }
+    };
     let text = String::from_utf8(str_bytes(&heap, out).unwrap().to_vec()).unwrap();
     assert_eq!(
         text,

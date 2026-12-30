@@ -387,7 +387,7 @@ A simple operation is linear and is not sliced, as the growth of a list is not. 
 
 `int(text)` refuses a text that is longer than the digits of `MAX_DIGITS` need, with 64 characters of room, before it reads it. `to_bytes` and `from_bytes` take at most 32,768 bytes. `float(text)` reads its text in one step.
 
-**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. A longer integer among the arguments of an exception is written as `...`.
+**Writing a large integer.** `print` and the report of an exception allocate nothing, so they write an integer of at most 32 digits of 32 bits, about 308 decimal digits, from a copy on the stack. A longer argument of `print` makes a frame that converts it in steps and writes it 256 bytes at a time. `print`, `str` and `repr` also write a longer one that is among the arguments of an exception in full. The report of an uncaught exception writes it as `...`.
 
 **Still missing.** `parse` leaves out the white space in front and behind before it allocates. It does not check the rest first, so a long text that is no number can end in `MemoryError` where MicroPython raises `ValueError`.
 
@@ -523,7 +523,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 - A function of a module that takes a buffer (`bind::Buffer`) takes a view and raises for one that it cannot read, as above. One that writes (`bind::Writable`) takes a view of a `bytearray` and writes its bytes.
 - A view is not hashable and prints as `<memoryview>`. It has the method `hex` and the attribute `itemsize`.
 
-**Still in one step:** the look for quotes in front of a `bytes` that `print` writes, the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, and `float()` and `int()` of a text. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone, and the look-up of a name in a dictionary whose names a program chose to have one hash. With keys that a program chose to collide, one look-up, insertion, placement of a rebuild or copy of a dictionary is one step that reads many places. A dictionary counts what it reads past the first few places, and the bytes of the keys that it compares, and the step that did it pays.
+**Still in one step:** the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append` and of the one that `str` and `repr` write a container or an exception into, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, `float()` and `int()` of a text, and the `str` that `args` makes of a message with a long name. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, and the look of `set.pop` for the first key behind those that are gone, and the look-up of a name in a dictionary whose names a program chose to have one hash. With keys that a program chose to collide, one look-up, insertion, placement of a rebuild or copy of a dictionary is one step that reads many places. A dictionary counts what it reads past the first few places, and the bytes of the keys that it compares, and the step that did it pays.
 
 ## Sequences and iterators
 
@@ -595,7 +595,7 @@ These are on purpose and stay.
 - A function of a module converts its arguments after it has checked how many and which there are. `mp_arg_parse_all` converts an `int` inside that loop, so a call with two faults can report the other one.
 - `**` uses `powf` of `libm`, which can differ from the badge's C library in the last bit.
 - An integer has at most 8,192 digits. MicroPython has what its memory holds.
-- A large integer of more than about 308 decimal digits among the arguments of an exception is written as `...`.
+- In the report of an uncaught exception, an integer of more than about 308 decimal digits among its arguments is written as `...`.
 - UTF-8 is checked strictly. `decode` and `str` with an encoding raise `UnicodeError` for surrogates and overlong forms, which MicroPython takes, and `chr` raises it for a surrogate.
 - `strip` works on characters of a `str`, and `replace` of an empty `str` puts the new text between characters. MicroPython works on bytes in both, which can cut a character apart.
 - `rsplit` with a limit and the separator of `hex` are checked: a `str` is not split at `bytes`, and `hex` takes an ASCII separator.
@@ -617,10 +617,6 @@ These are on purpose and stay.
 - `list.insert` with a place that is no `int` raises `TypeError`. MicroPython reads the value as a number anyway.
 - `l[1:1] = l` puts a copy of the list into itself. MicroPython can read items that it has moved already.
 - A `list` keeps more room after it shrank than MicroPython, or less: the block is halved only when three quarters are empty or more.
-
-Still open, for part e or f of RS13:
-
-- `str` of an `OSError` with an error number raises `NotImplementedError` when the second argument is a container, a class, an instance or a function, as in `str(OSError(2, [1]))`.
 
 ## Classes
 
@@ -649,7 +645,7 @@ The built-in exception types are static types with MicroPython's hierarchy. A ty
 
 An exception is a block with its class, the tuple of its arguments and the numbers of an `Error`. Rust raises an `Error`, which is data: `Context::raise` keeps it in the VM and returns `Fault::Raise`. The next step makes the exception block, which can end in `NoSpace` and run again like any other. The block has no arguments yet. They are made from the numbers when a program reads `args`, so a message costs nothing while nobody looks at it. Text is MicroPython's at its normal level of detail.
 
-`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion.
+`print` of an exception writes the text in pieces without allocating. An only argument that is an exception shows its own text, which is a loop and not a recursion. One step follows 128 links of such a chain. A longer chain, a text of more than 1,024 bytes, a message with a name of more than 128 bytes and a value that only a frame can write go to the frame `WRITE_STR`, which writes `str` in pieces.
 
 **`NotImplementedError`** is what a part of the plan that does not exist yet raises, with the text `not supported yet (RS13)` and the task that adds it. It is not an `AttributeError` or a `TypeError`, so `except` for those and `hasattr` do not take a missing method for a value that cannot do something. It is a `RuntimeError` and an `Exception`, so a program that catches everything does catch it.
 

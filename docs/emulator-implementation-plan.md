@@ -249,7 +249,7 @@ Networking is not part of it and stays a badge test.
 
 #### Rules
 
-- **Images.** The native image gets the full set. On pull requests, the run that loads an app on each core uses one PSRAM delay. The V1 candidate keeps only the smoke check, without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out while its own plan is compile-only.
+- **Images.** The native image gets the full set. On pull requests, the run that loads an app on each core uses one PSRAM delay. The V1 candidate keeps only the smoke check, without that run. The CTF image's check stays on pull requests until 40C3 is over and then runs at night. The [all-Rust image](rust-port-plan.md) stays out of these: it has checks of its own, see its plan.
 - **When a check runs.** Pull requests run all checks except USB/IP and, after 40C3, the CTF check. USB/IP also runs there if USB, disk, volume or emulator files changed. The nightly job runs USB/IP, and the full power cut sweep if the firmware or the sweep changed since its last pass. Pushes to `main` run USB/IP too.
 - **Merging.** GitHub blocks a merge while a check is red or missing. The maintainer can bypass this. An agent never does.
 - **A red run that looks like chance.** Save the log in an issue first. Then one rerun may unblock the merge. After its second false alarm a check stops blocking until it is fixed. Nothing repeats a failed check by itself.

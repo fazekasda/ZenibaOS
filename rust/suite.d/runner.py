@@ -2,7 +2,7 @@
 
     runner.py TESTS_FOLDER RESULTS_FILE [arguments of run-tests.py]
 
-Three things differ from a plain call:
+Five things differ from a plain call:
 
 - Expected output without a .exp file comes from the reference MicroPython and
   not from CPython, so floats and the feature level are those of the badge.
@@ -12,6 +12,11 @@ Three things differ from a plain call:
 - A test that skips itself counts as failed unless the reference skips it too.
   Else what our VM lacks, or raises NotImplementedError for, would vanish from
   the count.
+- A run of our program that ends by a signal or does not end in time goes to
+  the crash log. The runner turns both into output, where a listed test would
+  pass them off as its expected failure.
+- The repl_ tests do not run. We have no REPL, and the runner talks to them over
+  a pipe without a time limit, so a program that dies at once would hang it.
 
 The results go to RESULTS_FILE, one test a line with its status, for
 suite-check, which decides.
@@ -21,6 +26,8 @@ import importlib.util
 import os
 import subprocess
 import sys
+import threading
+import types
 
 
 def main():
@@ -49,13 +56,45 @@ def main():
 
     run_test = runner.run_micropython
 
+    # How the last run of our program on this thread ended, if it died.
+    ended = threading.local()
+    program = os.path.abspath(os.environ["MICROPY_MICROPYTHON"])
+
+    # The runner starts our program with check_output. The repl_ tests, which it
+    # starts another way, are left out.
+    def watched_check_output(command, *args, **kwargs):
+        if os.path.abspath(command[0]) != program:
+            return subprocess.check_output(command, *args, **kwargs)
+        # The command-line tests set no limit and do not handle a timeout.
+        unlimited = "timeout" not in kwargs
+        kwargs.setdefault("timeout", runner.TEST_TIMEOUT)
+        try:
+            return subprocess.check_output(command, *args, **kwargs)
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                ended.how = f"died by signal {-error.returncode}"
+            raise
+        except subprocess.TimeoutExpired as error:
+            ended.how = f"did not end within {error.timeout:g} s"
+            if unlimited:
+                raise subprocess.CalledProcessError(1, command, error.output) from error
+            raise
+
+    runner.subprocess = types.SimpleNamespace(**vars(subprocess))
+    runner.subprocess.check_output = watched_check_output
+
+    def log_death(test):
+        with open(os.environ["ZENIBA_CRASH_LOG"], "a") as file:
+            file.write(f"{ended.how}: {test.test_file()}\n")
+
     # A test guards itself with print("SKIP") on a missing name, module or
     # NotImplementedError, and the runner believes it. SKIP-TOO-LARGE is the
-    # same for memory. The runner also returns SKIP itself, for a repl_ test on
-    # a host without a terminal to give it: that is no skip of the reference, so
-    # it counts as failed here too, and repl_ tests are on the never list.
+    # same for memory.
     def checked_run(pyb, args, test, is_special=False, is_feature_check=False):
+        ended.how = None
         output = run_test(pyb, args, test, is_special, is_feature_check)
+        if ended.how:
+            log_death(test)
         if is_feature_check:
             return output
         if output in (b"SKIP\n", b"SKIP-TOO-LARGE\n") and output != run_reference(test):
@@ -90,7 +129,7 @@ def main():
 
     runner.create_test_report = keep_results
 
-    sys.argv = ["run-tests.py", *arguments]
+    sys.argv = ["run-tests.py", "--exclude", "/repl_", *arguments]
     try:
         runner.main()
     except SystemExit as end:

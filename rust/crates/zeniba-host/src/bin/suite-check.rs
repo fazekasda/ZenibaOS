@@ -37,7 +37,8 @@ fn run() -> Result<bool, String> {
     for finding in &findings {
         println!("{finding}");
     }
-    // A crash is never an expected failure, also in a listed test.
+    // A crash, a death by signal or a timeout is never an expected failure, also
+    // in a listed test.
     for crash in crashes.lines() {
         println!("crash: {crash}");
     }
