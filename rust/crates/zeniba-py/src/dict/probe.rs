@@ -195,7 +195,7 @@ pub(super) fn scan(
             return Ok(Look::More);
         }
         left -= 1;
-        *read += PLACE_WORDS;
+        *read = read.saturating_add(PLACE_WORDS);
         let n = *visited as usize;
         *visited += 1;
         let entry = match slots {
@@ -213,7 +213,7 @@ pub(super) fn scan(
         if stored.is_null() || stored_hash.as_int() != Some(hash.cast_signed()) {
             continue;
         }
-        *read += compared_words(heap, key)?;
+        *read = read.saturating_add(compared_words(heap, stored, key)?);
         match direct_equal(heap, stored, key)? {
             Some(true) => return Ok(Look::Same(entry)),
             Some(false) => {}

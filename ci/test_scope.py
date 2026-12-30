@@ -88,7 +88,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(decide("push", [BENCH]), (scope.GROUPS, [], True))
 
     def test_only_rust(self):
-        rust = ["rust/a.rs", ".github/workflows/rust.yml"]
+        rust = ["rust/a.rs", ".github/workflows/rust.yml", ".github/workflows/rust-boot.yml"]
         for event in ("pull_request", "push"):
             self.assertFalse(decide(event, rust)[2])
             self.assertTrue(decide(event, rust + ["docs/a.md"])[2])
