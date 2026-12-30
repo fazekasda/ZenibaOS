@@ -2,6 +2,7 @@
 
 extern crate std;
 
+use std::format;
 use std::string::String;
 use std::vec::Vec;
 
@@ -195,6 +196,40 @@ fn print_writes_a_long_integer_in_steps() {
     }
 }
 
+/// Twenty times `3 ** 600` in one `print`: each is short enough to be written
+/// at once, all of them are not.
+#[test]
+fn print_writes_many_large_integers_in_steps() {
+    let mut image = Image::new();
+    let [print, r] = ["print", "r"].map(|name| image.name(name));
+    let mut code = Asm::default()
+        .small(3)
+        .int(600)
+        .binary(BinaryOp::Power)
+        .with(STORE_NAME, r)
+        .with(LOAD_NAME, print);
+    for _ in 0..20 {
+        code = code.with(LOAD_NAME, r);
+    }
+    let code = code.with(CALL_FUNCTION, 20).op(POP_TOP).end();
+    let image = image.build(Image::module(32, code));
+    for fuel in [u32::MAX, 1] {
+        let room = Room {
+            fuel,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{:?}", vm.error());
+            let text: Vec<u8> = output(vm);
+            // 3^600 has 287 digits.
+            let mut parts = text.split(|&b| b == b' ' || b == b'\n');
+            let first = parts.next().unwrap();
+            assert_eq!((first.len(), text.len()), (287, 20 * 288));
+            assert!(parts.take(19).all(|part| part == first));
+        });
+    }
+}
+
 /// Each of these ends the program with its error.
 #[test]
 fn the_functions_refuse_what_micropython_refuses() {
@@ -337,15 +372,32 @@ fn a_long_text_is_parsed_in_a_frame() {
     prints(32 * 1024, &image, "True\n");
 }
 
-/// A large integer among the arguments of an exception is written, and one
-/// that is too long for that is `...`. 2^70 is 1180591620717411303424.
+/// The decimal text of `2^n`, doubled digit by digit.
+fn power_of_two(n: u32) -> String {
+    let mut digits = std::vec![1_u8];
+    for _ in 0..n {
+        let mut carry = 0;
+        for digit in &mut digits {
+            let twice = *digit * 2 + carry;
+            (*digit, carry) = (twice % 10, twice / 10);
+        }
+        if carry > 0 {
+            digits.push(carry);
+        }
+    }
+    digits.iter().rev().map(|&d| char::from(b'0' + d)).collect()
+}
+
+/// `print` writes a large integer among the arguments of an exception in full,
+/// also one that is too long to be written without a frame.
 #[test]
 fn a_large_integer_in_an_exception_is_written() {
     use Operand::Power;
-    let cases: [(&[Operand], &str); 3] = [
-        (&[Power(70)], "1180591620717411303424\n"),
-        (&[Power(2000)], "...\n"),
-        (&[Power(70), Power(2000)], "(1180591620717411303424, ...)\n"),
+    let [short, long] = [70, 2000].map(power_of_two);
+    let cases: [(&[Operand], String); 3] = [
+        (&[Power(70)], format!("{short}\n")),
+        (&[Power(2000)], format!("{long}\n")),
+        (&[Power(70), Power(2000)], format!("({short}, {long})\n")),
     ];
     for (args, expected) in cases {
         let mut image = Image::new();
@@ -355,8 +407,44 @@ fn a_large_integer_in_an_exception_is_written() {
             function(&mut image, code, "ValueError", count, args)
         });
         let image = image.build(Image::module(8, code.end()));
-        prints(16 * 1024, &image, expected);
+        prints(16 * 1024, &image, &expected);
     }
+}
+
+/// `OSError` with an error number writes its second argument in full too.
+///
+/// ```python
+/// e = OSError(2, 1 << 2000)
+/// print(e)
+/// print(str(e))
+/// print("%s" % e)
+/// ```
+#[test]
+fn a_large_integer_after_an_error_number_is_written() {
+    let expected = format!("[Errno 2] ENOENT: {}\n", power_of_two(2000));
+    let mut image = Image::new();
+    let [e, print, str, format] = ["e", "print", "str", "%s"].map(|name| image.name(name));
+    let code = function(
+        &mut image,
+        Asm::default(),
+        "OSError",
+        2,
+        &[Operand::Int(2), Operand::Power(2000)],
+    )
+    .with(STORE_NAME, e);
+    let code = show(code, print, |code| code.with(LOAD_NAME, e));
+    let code = show(code, print, |code| {
+        code.with(LOAD_NAME, str)
+            .with(LOAD_NAME, e)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| {
+        code.with(LOAD_CONST_STRING, format)
+            .with(LOAD_NAME, e)
+            .binary(BinaryOp::Modulo)
+    });
+    let image = image.build(Image::module(8, code.end()));
+    prints(32 * 1024, &image, &expected.repeat(3));
 }
 
 /// A long `print` and a `str` job, again and again in an arena that the
@@ -395,7 +483,10 @@ fn a_long_print_after_a_collection_writes_once() {
             })
         },
     );
-    let image = image.build(module(0, std::vec![], code.end()));
+    let mut main = module(0, std::vec![], code.end());
+    // Room for the tuple.
+    main.n_state = 32;
+    let image = image.build(main);
     for fuel in [u32::MAX, 1] {
         let room = Room {
             arena: 2 * 1024,
@@ -497,4 +588,424 @@ fn to_bytes_refuses_wrong_arguments() {
             assert_eq!(vm.error(), Some(expected), "{args:?} {keywords:?}");
         });
     }
+}
+
+/// Runs `print(e)`, `print(str(e))` and `print("%s" % e)`, where `make` pushes
+/// `e`, and expects `line` each time.
+fn written_three_ways(make: impl FnOnce(&mut Image, Asm) -> Asm, line: &str) {
+    let mut image = Image::new();
+    let [e, print, str, format] = ["e", "print", "str", "%s"].map(|name| image.name(name));
+    let code = make(&mut image, Asm::default()).with(STORE_NAME, e);
+    let code = show(code, print, |code| code.with(LOAD_NAME, e));
+    let code = show(code, print, |code| {
+        code.with(LOAD_NAME, str)
+            .with(LOAD_NAME, e)
+            .with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| {
+        code.with(LOAD_CONST_STRING, format)
+            .with(LOAD_NAME, e)
+            .binary(BinaryOp::Modulo)
+    });
+    let mut main = module(0, std::vec![], code.end());
+    main.n_state = 16;
+    let image = image.build(main);
+    prints(256 * 1024, &image, &format!("{line}\n").repeat(3));
+}
+
+/// ```python
+/// e = OSError(2, ValueError("x"))  # and others as the second argument
+/// ```
+#[test]
+fn an_exception_after_an_error_number_shows_its_text() {
+    use Operand::{Int, Text};
+    let inner: [(&str, &[Operand], &str); 4] = [
+        ("ValueError", &[Text("x")], "x"),
+        ("ValueError", &[], ""),
+        ("OSError", &[Int(5)], "[Errno 5] EIO"),
+        ("ValueError", &[Int(1), Int(2)], "(1, 2)"),
+    ];
+    for (class, args, text) in inner {
+        written_three_ways(
+            |image, code| {
+                let os_error = image.name("OSError");
+                let code = code.with(LOAD_NAME, os_error).int(2);
+                function(image, code, class, args.len() as u32, args).with(CALL_FUNCTION, 2)
+            },
+            &format!("[Errno 2] ENOENT: {text}"),
+        );
+    }
+}
+
+/// A class and a function after an error number are written as `repr` does.
+///
+/// ```python
+/// e = OSError(2, ValueError)
+/// ```
+#[test]
+fn a_class_after_an_error_number_is_written() {
+    for (name, text) in [
+        ("ValueError", "<class 'ValueError'>"),
+        ("len", "<function>"),
+    ] {
+        written_three_ways(
+            |image, code| {
+                let [os_error, name] = ["OSError", name].map(|name| image.name(name));
+                code.with(LOAD_NAME, os_error)
+                    .int(2)
+                    .with(LOAD_NAME, name)
+                    .with(CALL_FUNCTION, 2)
+            },
+            &format!("[Errno 2] ENOENT: {text}"),
+        );
+    }
+}
+
+/// A chain of exceptions that is longer than one step follows.
+///
+/// ```python
+/// a = 1 << 2000
+/// for x in range(600):
+///     a = ValueError(a)
+/// e = OSError(2, a)
+/// ```
+#[test]
+fn a_long_chain_of_exceptions_is_written() {
+    written_three_ways(
+        |image, code| {
+            let [a, x, value_error, os_error] =
+                ["a", "x", "ValueError", "OSError"].map(|name| image.name(name));
+            let code = load(image, code, Operand::Power(2000)).with(STORE_NAME, a);
+            let range = image.name("range");
+            let code = for_loop(
+                0,
+                code,
+                |code| code.with(LOAD_NAME, range).int(600).with(CALL_FUNCTION, 1),
+                x,
+                |code| {
+                    code.with(LOAD_NAME, value_error)
+                        .with(LOAD_NAME, a)
+                        .with(CALL_FUNCTION, 1)
+                        .with(STORE_NAME, a)
+                },
+            );
+            code.with(LOAD_NAME, os_error)
+                .int(2)
+                .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 2)
+        },
+        &format!("[Errno 2] ENOENT: {}", power_of_two(2000)),
+    );
+}
+
+/// A text that is written and copied in pieces.
+///
+/// ```python
+/// e = OSError(2, "s" * 20000)
+/// ```
+#[test]
+fn a_long_text_after_an_error_number_is_written() {
+    written_three_ways(
+        |image, code| {
+            let [s, os_error] = ["s", "OSError"].map(|name| image.name(name));
+            code.with(LOAD_NAME, os_error)
+                .int(2)
+                .with(LOAD_CONST_STRING, s)
+                .int(20_000)
+                .binary(BinaryOp::Multiply)
+                .with(CALL_FUNCTION, 2)
+        },
+        &format!("[Errno 2] ENOENT: {}", "s".repeat(20_000)),
+    );
+}
+
+/// Runs `message = ...; e = OSError(2, message)` and then prints `str(e)` and
+/// `str(message)` again and again, in arenas of many sizes, so that the
+/// collections come at many places of the writing.
+///
+/// ```python
+/// try:
+///     ...                  # raises
+/// except class as x:
+///     e = OSError(2, x)
+/// for i in (0, 1, ..., 19):
+///     print(str(e))
+///     print(str(x))
+/// ```
+fn written_once_after_collections(
+    class: &str,
+    raises: impl FnOnce(&mut Image, Asm) -> Asm,
+    message: &str,
+) {
+    let mut image = Image::new();
+    let names = ["x", "e", "i", "print", "str", "OSError", class];
+    let [x, e, i, print, str, os_error, class] = names.map(|name| image.name(name));
+    let code = super::handler_tests::try_except(
+        Asm::default(),
+        |code| raises(&mut image, code),
+        class,
+        x,
+        |code| {
+            code.with(LOAD_NAME, os_error)
+                .int(2)
+                .with(LOAD_NAME, x)
+                .with(CALL_FUNCTION, 2)
+                .with(STORE_NAME, e)
+        },
+    );
+    let code = for_loop(
+        0,
+        code,
+        |code| {
+            (0..20)
+                .fold(code, |code, n| code.small(n))
+                .with(BUILD_TUPLE, 20)
+        },
+        i,
+        |code| {
+            [e, x].into_iter().fold(code, |code, name| {
+                show(code, print, |code| {
+                    code.with(LOAD_NAME, str)
+                        .with(LOAD_NAME, name)
+                        .with(CALL_FUNCTION, 1)
+                })
+            })
+        },
+    );
+    let mut main = module(1, std::vec![], code.end());
+    main.n_state = 32;
+    let image = image.build(main);
+    let expected = format!("[Errno 2] ENOENT: {message}\n{message}\n").repeat(20);
+    for arena in (6 * 1024..16 * 1024).step_by(52) {
+        let room = Room {
+            arena,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert_eq!(status, Status::Finished, "{arena}: {:?}", vm.error());
+            assert_eq!(output(vm), expected.as_bytes(), "arena {arena}");
+        });
+    }
+}
+
+#[test]
+fn a_message_with_a_long_name_is_written_once() {
+    let name = "n".repeat(200);
+    let name: &'static str = name.leak();
+    written_once_after_collections(
+        "NameError",
+        |image, code| {
+            let name = image.name(name);
+            code.with(LOAD_NAME, name).op(POP_TOP)
+        },
+        &format!("name '{name}' isn't defined"),
+    );
+}
+
+/// A class name has no limit.
+///
+/// ```python
+/// type("b" * 700, (), {})()()
+/// ```
+#[test]
+fn a_message_with_a_long_class_name_is_written_once() {
+    written_once_after_collections(
+        "TypeError",
+        |image, code| {
+            let [kind, b] = ["type", "b"].map(|name| image.name(name));
+            code.with(LOAD_NAME, kind)
+                .with(LOAD_CONST_STRING, b)
+                .int(700)
+                .binary(BinaryOp::Multiply)
+                .with(BUILD_TUPLE, 0)
+                .with(BUILD_MAP, 0)
+                .with(CALL_FUNCTION, 3)
+                .with(CALL_FUNCTION, 0)
+                .with(CALL_FUNCTION, 0)
+                .op(POP_TOP)
+        },
+        &format!("'{}' object isn't callable", "b".repeat(700)),
+    );
+}
+
+/// The quote of long `bytes` is chosen in pieces, by what stands at their end
+/// also.
+///
+/// ```python
+/// print(ValueError(b"x" * 40000 + last))
+/// ```
+#[test]
+fn the_quote_of_long_bytes_is_chosen_at_their_end() {
+    for (last, quote) in [("'", '"'), ("\"", '\''), ("y", '\'')] {
+        let mut image = Image::new();
+        let names = ["x", "print", "ValueError", last];
+        let [x, print, value_error, last_name] = names.map(|name| image.name(name));
+        let code = show(Asm::default(), print, |code| {
+            code.with(LOAD_NAME, value_error)
+                .with(LOAD_CONST_STRING, x)
+                .int(40_000)
+                .binary(BinaryOp::Multiply)
+                .with(LOAD_CONST_STRING, last_name)
+                .binary(BinaryOp::Add)
+                .with(LOAD_METHOD, image.name("encode"))
+                .with(CALL_METHOD, 0)
+                .with(CALL_FUNCTION, 1)
+        });
+        let image = image.build(Image::module(8, code.end()));
+        let expected = format!("b{quote}{}{last}{quote}\n", "x".repeat(40_000));
+        prints(256 * 1024, &image, &expected);
+    }
+}
+
+/// The digits of a very large integer move to their place in pieces.
+///
+/// ```python
+/// print(str(1 << 20000))
+/// print(hex(-(1 << 40000)))
+/// ```
+#[test]
+fn the_text_of_a_very_large_integer_is_whole() {
+    let mut image = Image::new();
+    let [print, str, hex] = ["print", "str", "hex"].map(|name| image.name(name));
+    let code = show(Asm::default(), print, |code| {
+        let code = code.with(LOAD_NAME, str);
+        load(&mut image, code, Operand::Power(20_000)).with(CALL_FUNCTION, 1)
+    });
+    let code = show(code, print, |code| {
+        let code = code.with(LOAD_NAME, hex).int(-1).int(40_000);
+        code.binary(BinaryOp::Lshift).with(CALL_FUNCTION, 1)
+    });
+    let image = image.build(Image::module(8, code.end()));
+    let expected = format!("{}\n-0x1{}\n", power_of_two(20_000), "0".repeat(10_000));
+    prints(64 * 1024, &image, &expected);
+}
+
+/// The quote of one value does not stay for the next, whichever comes first.
+///
+/// ```python
+/// a = (b"x" * 128) + b"'"     # and as str
+/// b = b'c"d'
+/// print(a, b, sep=" ")
+/// print(b, a, sep=" ")
+/// print([a, b, a])
+/// ```
+#[test]
+fn each_value_chooses_its_own_quote() {
+    let x = "x".repeat(128);
+    for bytes in [false, true] {
+        let mut image = Image::new();
+        let names = ["a", "b", "x", "'", "c\"d", "sep", " ", "print", "encode"];
+        let [a, b, xs, quote, double, sep, space, print, encode] =
+            names.map(|name| image.name(name));
+        // `value.encode()` for `bytes`.
+        let finish = |code: Asm| match bytes {
+            true => code.with(LOAD_METHOD, encode).with(CALL_METHOD, 0),
+            false => code,
+        };
+        let code = Asm::default()
+            .with(LOAD_CONST_STRING, xs)
+            .int(128)
+            .binary(BinaryOp::Multiply)
+            .with(LOAD_CONST_STRING, quote)
+            .binary(BinaryOp::Add);
+        let code = finish(code).with(STORE_NAME, a);
+        let code = finish(code.with(LOAD_CONST_STRING, double)).with(STORE_NAME, b);
+        let code = [(a, b), (b, a)]
+            .into_iter()
+            .fold(code, |code, (first, then)| {
+                code.with(LOAD_NAME, print)
+                    .with(LOAD_NAME, first)
+                    .with(LOAD_NAME, then)
+                    .with(LOAD_CONST_STRING, sep)
+                    .with(LOAD_CONST_STRING, space)
+                    .with(CALL_FUNCTION, 2 | 1 << 8)
+                    .op(POP_TOP)
+            });
+        let code = show(code, print, |code| {
+            code.with(LOAD_NAME, a)
+                .with(LOAD_NAME, b)
+                .with(LOAD_NAME, a)
+                .with(BUILD_LIST, 3)
+        });
+        let image = image.build(Image::module(16, code.end()));
+        // A `str` as an argument is written as it is.
+        let (first, then) = match bytes {
+            true => (format!("b\"{x}'\""), String::from("b'c\"d'")),
+            false => (format!("{x}'"), String::from("c\"d")),
+        };
+        let (in_list, after) = match bytes {
+            true => (first.clone(), then.clone()),
+            false => (format!("\"{x}'\""), String::from("'c\"d'")),
+        };
+        let expected = format!("{first} {then}\n{then} {first}\n[{in_list}, {after}, {in_list}]\n");
+        prints(32 * 1024, &image, &expected);
+    }
+}
+
+/// More chains of exceptions than one scan follows: a frame writes them.
+///
+/// ```python
+/// e = "x"
+/// for i in range(100):
+///     e = ValueError(e)
+/// print(e, e, e)
+/// ```
+#[test]
+fn many_chains_of_exceptions_are_printed() {
+    let mut image = Image::new();
+    let names = ["e", "i", "x", "range", "ValueError", "print"];
+    let [e, i, x, range, value_error, print] = names.map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_CONST_STRING, x)
+        .with(STORE_NAME, e);
+    let code = for_loop(
+        0,
+        code,
+        |code| code.with(LOAD_NAME, range).int(100).with(CALL_FUNCTION, 1),
+        i,
+        |code| {
+            code.with(LOAD_NAME, value_error)
+                .with(LOAD_NAME, e)
+                .with(CALL_FUNCTION, 1)
+                .with(STORE_NAME, e)
+        },
+    )
+    .with(LOAD_NAME, print)
+    .with(LOAD_NAME, e)
+    .with(LOAD_NAME, e)
+    .with(LOAD_NAME, e)
+    .with(CALL_FUNCTION, 3)
+    .op(POP_TOP);
+    let mut main = module(0, std::vec![], code.end());
+    main.n_state = 16;
+    let image = image.build(main);
+    prints(64 * 1024, &image, "x x x\n");
+}
+
+/// The value of a `SystemExit` shows an exception behind an error number.
+///
+/// ```python
+/// raise SystemExit(OSError(2, ValueError("x")))
+/// ```
+#[test]
+fn a_system_exit_shows_an_exception_behind_an_error_number() {
+    let mut image = Image::new();
+    let names = ["SystemExit", "OSError", "ValueError", "x"];
+    let [exit, os_error, value_error, x] = names.map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_NAME, exit)
+        .with(LOAD_NAME, os_error)
+        .int(2)
+        .with(LOAD_NAME, value_error)
+        .with(LOAD_CONST_STRING, x)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 2)
+        .with(CALL_FUNCTION, 1)
+        .op(RAISE_OBJ);
+    let image = image.build(Image::module(8, code.end()));
+    run(Room::default(), &image, |vm, status| {
+        assert_eq!(status, Status::Failed);
+        vm.print_system_exit().unwrap();
+        assert_eq!(output(vm), b"[Errno 2] ENOENT: x\n");
+    });
 }

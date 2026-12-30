@@ -244,6 +244,9 @@ pub(crate) enum Operation {
     /// The `repr` of left, written to the `bytearray` right, or to the host
     /// if it is `NULL`.
     Show,
+    /// The `str` of the exception left, written as [`Operation::Show`] writes,
+    /// for one whose text takes more than a step.
+    ShowStr,
     /// The hash of the tuple left.
     Hash,
     /// [`table`] with the dictionary left, the key right and the value third.
@@ -502,6 +505,7 @@ pub(crate) fn operate(
         Operation::Item => item(cx, left, right, Item::Load)?,
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
+        Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
         // The hash of a `frozenset` is made of the hashes that it stores.
         Operation::Hash if set_methods::is_set(cx.heap, left)? => {
             Reply::Value(number_builtins::hash(cx, left)?)

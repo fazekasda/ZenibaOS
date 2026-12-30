@@ -13,8 +13,8 @@
 
 use super::convert::text;
 use super::{
-    Budget, CHUNK, Failure, IntError, Num, alloc, copy, finish, from_parts, magnitude_bits,
-    trimmed, write,
+    Budget, CHUNK, Failure, IntError, Num, alloc, finish, from_parts, magnitude_bits, trimmed,
+    write,
 };
 use crate::heap::{Heap, Kind};
 use crate::string::alloc_text;
@@ -436,9 +436,10 @@ impl Style {
         Ok(())
     }
 
-    /// Moves the `count` digits behind the sign and prefix at the start, and
-    /// returns the length of the whole.
-    fn assemble(self, out: &mut [u8], count: usize, neg: bool) -> Result<usize, Fault> {
+    /// Writes the sign and prefix at the start, behind which the `count`
+    /// digits at the end have to move. Returns where they are and where they
+    /// go.
+    fn header(self, out: &mut [u8], count: usize, neg: bool) -> Result<(usize, usize), Fault> {
         let last = count.checked_sub(1).ok_or(Fault::Corrupt)?;
         let start = self.place(out.len(), last).ok_or(Fault::Corrupt)?;
         let mut header = [0; 3];
@@ -468,28 +469,32 @@ impl Style {
                 letter
             });
         }
-        let digits = out.len() - start;
         if len > start {
             return Err(Fault::Corrupt);
         }
-        out.copy_within(start.., len);
         out.get_mut(..len)
             .ok_or(Fault::Corrupt)?
             .copy_from_slice(header.get(..len).ok_or(Fault::Corrupt)?);
-        Ok(len + digits)
+        Ok((start, len))
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
+    /// Copy the magnitude, which the divisions then use up.
+    Copy,
     /// Take the digits of a base 2, 8 or 16 from the bits.
     Bits,
     /// Divide by 10^9, which gives the next nine digits.
     Divide,
+    /// Move the digits down to the sign and prefix.
+    Move,
     Done,
 }
 
-const WAYS: [Way; 3] = [Way::Bits, Way::Divide, Way::Done];
+const WAYS: [Way; 5] = [Way::Copy, Way::Bits, Way::Divide, Way::Move, Way::Done];
+/// The bytes of digits that move at a time.
+const MOVE: usize = 4096;
 
 /// A number under way to text.
 #[derive(Clone, Copy, Debug)]
@@ -501,11 +506,13 @@ pub struct ToStr {
     out: Value,
     way: Way,
     style: Style,
-    /// Digits of `work`, and how many of them are still to divide.
+    /// Digits of `work`, and how many of them are still to divide, during the
+    /// copy how many are there. During the move where the digits go to and how
+    /// many bytes of them have.
     len: usize,
     left: usize,
     rest: u32,
-    /// Digits of the text so far.
+    /// Digits of the text so far, during the move where they are.
     count: usize,
 }
 
@@ -518,16 +525,36 @@ impl ToStr {
         budget: &mut Budget,
     ) -> Result<Option<Value>, Fault> {
         loop {
+            let before = self.way;
             let work = match self.way {
+                Way::Copy => self.copy_piece(heap)?,
                 Way::Bits => self.bits(heap)?,
                 Way::Divide => self.divide(heap)?,
+                Way::Move => self.move_piece(heap)?,
                 Way::Done => return Ok(Some(self.out)),
             };
             budget.spend(work);
-            if budget.is_spent() && self.way != Way::Done {
+            // The move does not share a step with what made the digits.
+            let moves = self.way == Way::Move && before != Way::Move;
+            if (budget.is_spent() || moves) && self.way != Way::Done {
                 return Ok(None);
             }
         }
+    }
+
+    /// Copies the next digits of the magnitude. Returns the words touched.
+    fn copy_piece(&mut self, heap: &mut Heap<'_>) -> Result<usize, Fault> {
+        let n = Num::of(heap, self.value)?;
+        let count = CHUNK.min(self.len.saturating_sub(self.left));
+        let mut digits = [0; CHUNK];
+        let part = digits.get_mut(..count).ok_or(Fault::Corrupt)?;
+        n.read(heap, self.left, part)?;
+        write(heap, self.work, self.left, part)?;
+        self.left += count;
+        if self.left == self.len {
+            self.way = Way::Divide;
+        }
+        Ok(2 * count)
     }
 
     fn bits(&mut self, heap: &mut Heap<'_>) -> Result<usize, Fault> {
@@ -545,7 +572,8 @@ impl ToStr {
             let digit = (window >> (bit % 32)) as u32 & (u32::from(self.style.base) - 1);
             self.style.put(heap.bytes_mut(self.out)?, at, digit)?;
         }
-        let work = end.checked_sub(self.count).ok_or(Fault::Corrupt)?;
+        // Two words of the magnitude are read for each digit.
+        let work = 3 * end.checked_sub(self.count).ok_or(Fault::Corrupt)?;
         self.count = end;
         if end == total {
             self.complete(heap, n.neg)?;
@@ -597,13 +625,30 @@ impl ToStr {
     }
 
     fn complete(&mut self, heap: &mut Heap<'_>, neg: bool) -> Result<(), Fault> {
-        let len = self
+        let (start, len) = self
             .style
-            .assemble(heap.bytes_mut(self.out)?, self.count, neg)?;
-        heap.shrink_bytes(self.out, len)?;
-        self.way = Way::Done;
+            .header(heap.bytes_mut(self.out)?, self.count, neg)?;
+        (self.count, self.len, self.left) = (start, len, 0);
+        self.way = Way::Move;
         self.work = Value::NULL;
         Ok(())
+    }
+
+    /// Moves the next digits, towards the start. Returns the words touched.
+    fn move_piece(&mut self, heap: &mut Heap<'_>) -> Result<usize, Fault> {
+        let out = heap.bytes_mut(self.out)?;
+        let digits = out.len().checked_sub(self.count).ok_or(Fault::Corrupt)?;
+        let moved = digits.saturating_sub(self.left).min(MOVE);
+        let from = self.count + self.left;
+        if self.count != self.len {
+            out.copy_within(from..from + moved, self.len + self.left);
+        }
+        self.left += moved;
+        if self.left == digits {
+            heap.shrink_bytes(self.out, self.len + digits)?;
+            self.way = Way::Done;
+        }
+        Ok(moved / 2)
     }
 
     pub fn save(&self) -> Result<[Value; TO_STR_SLOTS], Fault> {
@@ -679,15 +724,11 @@ pub fn to_str(heap: &mut Heap<'_>, value: Value, style: Style) -> Result<Begun<T
     let (way, count) = match style.digit_bits() {
         Some(width) => (Way::Bits, bits.div_ceil(width) as usize),
         // log10 2 is a little below 0.30103.
-        None => (
-            Way::Divide,
-            (u64::from(bits) * 30103 / 100_000) as usize + 2,
-        ),
+        None => (Way::Copy, (u64::from(bits) * 30103 / 100_000) as usize + 2),
     };
-    let work = if way == Way::Divide {
-        let work = alloc(heap, n.len)?;
-        copy(heap, &n, work)?;
-        work
+    // The job fills it, in pieces.
+    let work = if way == Way::Copy {
+        alloc(heap, n.len)?
     } else {
         Value::NULL
     };
@@ -699,7 +740,7 @@ pub fn to_str(heap: &mut Heap<'_>, value: Value, style: Style) -> Result<Begun<T
         way,
         style,
         len: n.len,
-        left: n.len,
+        left: 0,
         rest: 0,
         count: 0,
     }))
@@ -724,7 +765,10 @@ fn short_text(heap: &mut Heap<'_>, n: &Num, style: Style) -> Result<Value, Fault
             break;
         }
     }
-    let len = style.assemble(out, count, n.neg)?;
+    let (start, len) = style.header(out, count, n.neg)?;
+    let digits = out.len() - start;
+    out.copy_within(start.., len);
+    let len = len + digits;
     alloc_text(heap, Kind::Str, out.get(..len).ok_or(Fault::Corrupt)?)
 }
 

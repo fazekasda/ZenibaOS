@@ -4,7 +4,8 @@ A second badge image in which all our code on the RP2350 is Rust. The [plan](../
 
 ```sh
 rust/check quick zeniba-core   # while writing: format and clippy of one crate
-rust/check full                # before a push: everything, image link, audits
+rust/check test                # unit tests of all crates, or of `test CRATE [FILTER]`
+rust/check full                # before a push: everything, tests, image link, audits
 ```
 
 The script needs Nix with flakes and a Git checkout. It enters the shell of `flake.nix` itself. It builds with 4 jobs at low priority and waits while another checkout builds.
@@ -37,15 +38,13 @@ The image is at `target/thumbv8m.main-none-eabihf/release/zeniba-image`.
 
 ## MicroPython's test suite
 
-**Not run yet.** Running tests is not opened, so `rust/suite` refuses to start without `ZENIBA_STAGE_2=1`. All of this is compiled or evaluated only.
-
 ```sh
 rust/suite basics float micropython unicode import misc cmdline
 ```
 
 It builds `zeniba-host`, the stock MicroPython and `mpy-cross` of the pinned revision (`nix develop rust#suite`), and calls `tests/run-tests.py --via-mpy`. Neither stock tool goes into an image. The reference is the Unix port at the badge's feature level with 32-bit floats and no `complex`. Its output is the expected one where a test has no `.exp` file, and it also answers the runner's feature checks, so a `# requires:` line never skips a test because our VM lacks something.
 
-`suite.d/never.txt` and `suite.d/waiting.txt` name the tests that do not pass, each with a reason. A run fails for a failing test on neither list, for a listed test that passes, and for a panic or a corrupt VM also in a listed test. The lists were made by searching the test sources, so the first run has to correct them.
+`suite.d/never.txt` and `suite.d/waiting.txt` name the tests that do not pass, each with a reason. A run fails for a failing test on neither list, for a listed test that passes, and for a panic or a corrupt VM also in a listed test. Keep the lists sorted, with one test a line. After a change that moves tests, take the result of a fresh run.
 
 A float test can also differ for one more reason: `mpy-cross` folds float constants in double precision, and the reference in 32 bits. `mpy-cross` sets its float type without `#ifndef`, so a build flag cannot change it.
 
