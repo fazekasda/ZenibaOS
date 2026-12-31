@@ -27,6 +27,9 @@ const STORED: u8 = 1;
 /// The phase of a load of a method whose frame has left the value.
 const LOADED: u8 = 1;
 
+/// The most items of a set display that one step looks at and stores.
+const SET_AT_ONCE: usize = 8;
+
 /// A number of operands, which the instruction gives.
 fn count(n: u32) -> Result<usize, Fault> {
     usize::try_from(n).map_err(|_| Fault::Corrupt)
@@ -235,10 +238,15 @@ impl Vm<'_> {
                 let n = count(n)?;
                 let range = self.operands(n)?;
                 let keys = dict::new_dict(&mut self.heap)?;
-                let mut framed = false;
+                // A larger set is filled by a frame without looking, as a look
+                // through the classes of an item can be long.
+                let mut framed = n > SET_AT_ONCE;
                 for at in range.clone() {
+                    if framed {
+                        break;
+                    }
                     let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
-                    framed |= ops::needs_frame(&mut self.context(), item)?;
+                    framed = ops::needs_frame(&mut self.context(), item)?;
                 }
                 let mut walked = Value::NULL;
                 if framed {

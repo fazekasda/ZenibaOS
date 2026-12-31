@@ -489,9 +489,15 @@ fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 }
                 KeyRule::Part(part) => dict::direct_hash(cx.heap, part)?,
                 KeyRule::Identity => dict::direct_hash(cx.heap, value)?,
-                KeyRule::Unhashable => return Err(Fault::Corrupt),
+                KeyRule::Unhashable => None,
             };
-            Step::Done(small(hash.ok_or(Fault::Corrupt)? as usize)?)
+            // The class may have lost its `__hash__` since the key was
+            // checked, by a call from outside.
+            let Some(hash) = hash else {
+                let name = ops::type_name(cx, value)?;
+                return Err(cx.raise(Error::Unhashable(name)));
+            };
+            Step::Done(small(hash as usize)?)
         }
         // What `__hash__` gave.
         1 => {
@@ -500,7 +506,10 @@ fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let hash = match value.as_int() {
                 Some(n) => n,
                 None if int::is_int(cx.heap, value)? => int::hash(cx.heap, value)?,
-                None => return Err(cx.raise(Error::BadType)),
+                None => {
+                    let name = ops::type_name(cx, value)?;
+                    return Err(cx.raise(Error::CannotConvertInt(name)));
+                }
             };
             Step::Done(small(dict::fold_hash(hash) as usize)?)
         }

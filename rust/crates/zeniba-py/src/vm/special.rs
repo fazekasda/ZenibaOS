@@ -80,7 +80,8 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 n if n == Gives::Hash as i32 => {
                     let value = ops::as_number(value);
                     if !int::is_int(cx.heap, value)? {
-                        return Err(cx.raise(Error::BadType));
+                        let name = ops::type_name(&cx, value)?;
+                        return Err(cx.raise(Error::CannotConvertInt(name)));
                     }
                     match value.as_int() {
                         Some(_) => value,
@@ -128,7 +129,11 @@ fn truth_of(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => {
             reserve(frame, SLOTS)?;
             let value = frame.slot(0)?;
-            let found = truth(&mut frame.context(), value)?.ok_or(Fault::Corrupt)?;
+            // A call from outside may have taken the method away.
+            let Some(found) = truth(&mut frame.context(), value)? else {
+                let truth = ops::truth(&mut frame.context(), value)?;
+                return Ok(Step::Done(Value::bool(truth)));
+            };
             for (at, value) in found.into_iter().enumerate() {
                 frame.set_slot(at, value)?;
             }
@@ -404,7 +409,15 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => {
             let (container, item) = (frame.slot(0)?, frame.slot(1)?);
             let found = class::special(&mut frame.context(), container, names::__CONTAINS__)?;
-            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            // A call from outside may have taken the method away, so `in` is
+            // asked again.
+            let Some((function, receiver)) = found else {
+                return Ok(Step::Operator {
+                    operation: Operation::Binary(BinaryOp::In),
+                    operands: [item, container, Value::NULL],
+                    then: 3,
+                });
+            };
             while frame.len()? <= AT {
                 frame.push(Value::NULL)?;
             }
