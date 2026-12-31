@@ -7,6 +7,11 @@ crates/zeniba-py/src/code.rs	https://github.com/micropython/micropython/blob/1be
 crates/zeniba-board/src/core1.rs	https://github.com/embassy-rs/embassy/blob/8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f/embassy-rp/src/multicore.rs	8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f	MIT OR Apache-2.0
 crates/zeniba-board/src/flash/rom.rs	https://github.com/embassy-rs/embassy/blob/8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f/embassy-rp/src/flash.rs	8d6bfc1a2c7ca3bc932d3f9ac899db6d81b7508f	MIT OR Apache-2.0
 crates/zeniba-board/src/flash/rom.rs	https://github.com/raspberrypi/pico-sdk/blob/98a542c1a62fb549ffb5d66a3e5892b06276b670/src/rp2_common/hardware_flash/flash.c	98a542c1a62fb549ffb5d66a3e5892b06276b670	BSD-3-Clause
+crates/zeniba-py/src/system.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modsys.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/system.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modgc.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/system.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modmicropython.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/vm/system.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modsys.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/vm/system.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/obj.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/testing.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/bc.h	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 vendor/littlefs-rust-core/Cargo.toml	https://github.com/light-player/littlefs-rust/blob/732d038b684803edb713a0f87d00b6878674276a/littlefs-rust-core/Cargo.toml	732d038b684803edb713a0f87d00b6878674276a	BSD-3-Clause
 vendor/littlefs-rust-core/LICENSE	https://github.com/light-player/littlefs-rust/blob/732d038b684803edb713a0f87d00b6878674276a/LICENSE	732d038b684803edb713a0f87d00b6878674276a	BSD-3-Clause
