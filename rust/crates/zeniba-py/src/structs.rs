@@ -66,6 +66,7 @@ impl Format {
             return Err(cx.raise(Error::StructTooLarge));
         };
         target.copy_from_slice(source.get(..len).ok_or(Fault::Corrupt)?);
+        cx.charge(len / 4);
         if core::str::from_utf8(target.get(..len).ok_or(Fault::Corrupt)?).is_err() {
             return Err(cx.raise(Error::Raised(object::UNICODE_ERROR)));
         }
