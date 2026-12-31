@@ -190,9 +190,10 @@ fn print_exception(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     _ => show(Operation::ShowStr, item(&cx, 1)?),
                 });
             };
-            let mut cursor = Cursor::default();
-            cursor.offset = u32::try_from(offset).map_err(|_| Fault::Corrupt)?;
-            cursor.quote = u8::try_from(quote).map_err(|_| Fault::Corrupt)?;
+            let mut cursor = Cursor {
+                offset: u32::try_from(offset).map_err(|_| Fault::Corrupt)?,
+                quote: u8::try_from(quote).map_err(|_| Fault::Corrupt)?,
+            };
             if write_part_to(&mut cx, part, &mut cursor, Value::NULL)? {
                 cursor = Cursor::default();
                 frame.set_slot(PART, small(at + 1)?)?;
