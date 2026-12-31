@@ -100,6 +100,19 @@ pub(crate) struct Cursor {
     pub(crate) quote: u8,
 }
 
+/// What scans of chains have used of [`LINKS`] and [`SCAN_WORDS`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Spent {
+    pub(crate) links: usize,
+    words: usize,
+}
+
+impl Spent {
+    pub(crate) fn words(self) -> usize {
+        self.words
+    }
+}
+
 /// Where the text of an exception comes from.
 #[derive(Clone, Copy)]
 pub(crate) enum Shown {
@@ -119,6 +132,9 @@ pub(crate) enum Shown {
 pub(crate) const LINKS: usize = 128;
 /// The words that a link costs.
 const LINK_WORDS: usize = 12;
+/// The words after which a call of [`shown`] follows no further link: a link
+/// with a text method to look for costs a look at every class of its order.
+const SCAN_WORDS: usize = 4096;
 /// The links that the whole text of one exception follows. `__init__` called
 /// again can close a chain to a ring, which MicroPython ends when its
 /// recursion goes too deep.
@@ -133,20 +149,22 @@ pub(crate) fn shown(
     exception: Value,
     hooks: bool,
 ) -> Result<Shown, Fault> {
-    Ok(shown_within(cx, exception, hooks, &mut 0)?.0)
+    Ok(shown_within(cx, exception, hooks, &mut Spent::default())?.0)
 }
 
-/// [`shown`], and the last exception of the chain that it got to, for a scan over several values, which share `links`: how many
-/// of [`LINKS`] have been followed. Without any left the chain goes on.
+/// [`shown`], and the last exception of the chain that it got to, for a scan
+/// over several values, which share what they have `spent`: the links out of
+/// [`LINKS`] and the words out of [`SCAN_WORDS`]. Without any left the chain
+/// goes on.
 pub(crate) fn shown_within(
     cx: &mut Context<'_, '_>,
     exception: Value,
     hooks: bool,
-    links: &mut usize,
+    spent: &mut Spent,
 ) -> Result<(Shown, Value), Fault> {
-    let (mut at, before) = (exception, *links);
-    let shown = follow(cx, &mut at, hooks, links);
-    cx.charge((*links - before) * LINK_WORDS);
+    let (mut at, before) = (exception, spent.links);
+    let shown = follow(cx, &mut at, hooks, spent);
+    cx.charge((spent.links - before) * LINK_WORDS);
     Ok((shown?, at))
 }
 
@@ -170,7 +188,8 @@ pub(crate) fn is_long_message(cx: &Context<'_, '_>, error: Error) -> Result<bool
 }
 
 /// [`shown`] to the end of the chain, however long, for what runs to the end
-/// anyway. `links` counts towards [`MAX_CHAIN`], and `None` is a ring.
+/// anyway. `links` counts towards [`MAX_CHAIN`], and `None` is a longer chain,
+/// as a ring is.
 pub(crate) fn shown_to_end(
     cx: &mut Context<'_, '_>,
     exception: Value,
@@ -178,13 +197,15 @@ pub(crate) fn shown_to_end(
 ) -> Result<Option<Shown>, Fault> {
     let mut exception = exception;
     loop {
-        match shown(cx, exception, false)? {
-            Shown::Further(next) => exception = next,
-            shown => return Ok(Some(shown)),
-        }
-        *links += LINKS;
+        let mut spent = Spent::default();
+        let shown = shown_within(cx, exception, false, &mut spent)?.0;
+        *links += spent.links;
         if *links > MAX_CHAIN {
             return Ok(None);
+        }
+        match shown {
+            Shown::Further(next) => exception = next,
+            shown => return Ok(Some(shown)),
         }
     }
 }
@@ -193,9 +214,9 @@ fn follow(
     cx: &mut Context<'_, '_>,
     at: &mut Value,
     hooks: bool,
-    links: &mut usize,
+    spent: &mut Spent,
 ) -> Result<Shown, Fault> {
-    while *links < LINKS {
+    while spent.links < LINKS && spent.words < SCAN_WORDS {
         let exception = *at;
         let args = super::get(cx.heap, exception, super::ARGS)?;
         let value = if args.is_null() {
@@ -225,12 +246,17 @@ fn follow(
                 _ => return Ok(Shown::Tuple(args)),
             }
         };
-        if !is_instance(cx.heap, value)? || hooks && class::text_method(cx, value, true)?.is_some()
-        {
+        let mut hooked = false;
+        if hooks && is_instance(cx.heap, value)? {
+            spent.words += class::look_words(cx.heap, class::of(cx.heap, value)?)?;
+            hooked = class::text_method(cx, value, true)?.is_some();
+        }
+        if hooked || !is_instance(cx.heap, value)? {
             return Ok(Shown::One(value));
         }
         // A ring ends at the limit of the caller.
-        *links += 1;
+        spent.links += 1;
+        spent.words += LINK_WORDS;
         *at = value;
     }
     Ok(Shown::Further(*at))

@@ -220,6 +220,12 @@ pub(crate) fn init(heap: &mut Heap<'_>, exception: Value, args: Value) -> Result
     set_raw(heap, exception, INITIALISED, CALLED)
 }
 
+/// Whether an instance has arguments, from its construction or from
+/// `__init__`.
+pub(crate) fn given(heap: &Heap<'_>, exception: Value) -> Result<bool, Fault> {
+    Ok(raw(heap, exception, INITIALISED)? != NOT_GIVEN)
+}
+
 pub(crate) fn initialised(heap: &Heap<'_>, exception: Value) -> Result<bool, Fault> {
     Ok(raw(heap, exception, INITIALISED)? == CALLED)
 }
