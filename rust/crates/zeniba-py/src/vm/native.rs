@@ -11,6 +11,7 @@ use super::call::{After, Site};
 use super::fill::Fill;
 use super::step::Flow;
 use super::{Frame, Vm};
+use crate::class;
 use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Keyed, Operation, Outcome};
@@ -504,6 +505,8 @@ impl<'m> Vm<'m> {
     fn request_item(&mut self, then: u8) -> Result<(), Fault> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
+        // What an instance with a built-in base is walked as.
+        let container = class::native_part(&self.heap, container)?;
         if self.is_resumable(container)? {
             return self.resume_from_native(container, Sent::Value(Value::NONE), then);
         }

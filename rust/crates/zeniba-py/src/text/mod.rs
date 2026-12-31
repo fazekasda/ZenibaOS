@@ -37,6 +37,7 @@ pub(crate) use methods::{
 };
 pub(crate) use walk::{code_point, is_continuation};
 
+use crate::class;
 use crate::heap::Kind;
 use crate::int::{is_int, to_word};
 use crate::number_builtins::word;
@@ -164,7 +165,7 @@ pub(crate) fn contains(
 
 /// The byte that a number is equal to.
 pub(crate) fn byte_number(cx: &Context<'_, '_>, item: Value) -> Result<Option<u8>, Fault> {
-    let item = ops::as_number(item);
+    let item = ops::as_number(class::native_part(cx.heap, item)?);
     if let Some(n) = item.as_int() {
         return Ok(u8::try_from(n).ok());
     }
@@ -177,6 +178,7 @@ pub(crate) fn byte_number(cx: &Context<'_, '_>, item: Value) -> Result<Option<u8
 
 /// An index of a `str`, as `mp_obj_get_int_maybe`.
 fn str_index(cx: &mut Context<'_, '_>, index: Value) -> Result<i32, Fault> {
+    let index = class::native_part(cx.heap, index)?;
     if let Some(n) = ops::as_number(index).as_int() {
         return Ok(n);
     }

@@ -6,6 +6,7 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objint.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
 
+use crate::class;
 use crate::dict_methods::view;
 use crate::float;
 use crate::heap::Kind;
@@ -48,6 +49,7 @@ pub(crate) static TO_BYTES: Builtin = Builtin {
 /// The value of an argument that has to be an integer of a machine word, as
 /// `mp_obj_get_int`.
 pub(crate) fn word(cx: &mut Context<'_, '_>, value: Value) -> Result<i32, Fault> {
+    let value = class::native_part(cx.heap, value)?;
     if let Some(n) = ops::as_number(value).as_int() {
         return Ok(n);
     }
@@ -152,6 +154,7 @@ fn from_bytes(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> 
     let &[_, source, ..] = args else {
         return Err(Fault::Corrupt);
     };
+    let source = class::native_part(cx.heap, source)?;
     memoryview::refuse_unreadable(cx, source)?;
     let Some(len) = string::buffer(cx.heap, source)?.map(<[u8]>::len) else {
         return Err(cx.raise(Error::BufferRequired));

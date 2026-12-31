@@ -21,6 +21,7 @@ use super::call::{After, Args, Site};
 use super::native::{Native, Step};
 use super::number_stepped::step_to_str;
 use super::step::Flow;
+use crate::class;
 use crate::error::FormatText;
 use crate::format::{self, Align, Amount, Field, FormatError, Integer, Item, Percent, Range, Spec};
 use crate::heap::{Heap, Kind, MAX_WORDS};
@@ -750,7 +751,7 @@ fn key(cx: &mut Context<'_, '_>, pattern: Value, from: usize, to: usize) -> Resu
 
 /// Whether a value is a number for the defaults of a specification.
 fn looks_numeric(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
-    let number = ops::as_number(value);
+    let number = ops::as_number(class::native_part(cx.heap, value)?);
     Ok(int::is_int(cx.heap, number)? || float::is_float(cx.heap, number)?)
 }
 
@@ -811,7 +812,7 @@ fn apply_spec(
     spec: &Spec,
 ) -> Result<Turn, Fault> {
     let value = state.value(VALUE);
-    let number = ops::as_number(value);
+    let number = ops::as_number(class::native_part(cx.heap, value)?);
     if int::is_int(cx.heap, number)? {
         return match spec.integer() {
             Ok(Integer::Digits(style)) => digits(cx, state, job, number, style, spec),
@@ -820,7 +821,7 @@ fn apply_spec(
             Err(error) => Err(spec_error(cx, error, value)?),
         };
     }
-    if float::is_float(cx.heap, value)? {
+    if float::is_float(cx.heap, number)? {
         return real(cx, state, spec);
     }
     if let Err(error) = spec.check_text() {
@@ -835,6 +836,7 @@ fn apply_spec(
 
 /// A float, or an integer as one.
 fn float_of(cx: &Context<'_, '_>, value: Value) -> Result<f32, Fault> {
+    let value = class::native_part(cx.heap, value)?;
     match float::is_float(cx.heap, value)? {
         true => float::get(cx.heap, value),
         false => int::to_f32(cx.heap, ops::as_number(value)),
@@ -1039,9 +1041,9 @@ fn apply_percent(
     let value = state.value(VALUE);
     let mut spec = state.spec();
     let code = spec.kind.ok_or(Fault::Corrupt)?;
-    let number = ops::as_number(value);
+    let number = ops::as_number(class::native_part(cx.heap, value)?);
     let is_int = int::is_int(cx.heap, number)?;
-    let is_float = float::is_float(cx.heap, value)?;
+    let is_float = float::is_float(cx.heap, number)?;
     match code {
         // Text has no zeros in front.
         b'c' | b'r' | b's' => {
@@ -1068,7 +1070,7 @@ fn apply_percent(
             let number = match () {
                 () if is_int => number,
                 () if is_float && code == b'd' => {
-                    let x = float::get(cx.heap, value)?;
+                    let x = float::get(cx.heap, number)?;
                     let made = int::from_f32(cx.heap, x);
                     made.map_err(|failure| number::int_fault(cx, failure))?
                 }
