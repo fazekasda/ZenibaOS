@@ -51,6 +51,7 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::TUPLE, object::TUPLE_TYPE),
     (names::TYPE, object::TYPE_TYPE),
     (names::OBJECT, object::OBJECT_TYPE),
+    (names::NOT_IMPLEMENTED, Value::NOT_IMPLEMENTED),
     (names::PROPERTY, object::PROPERTY_TYPE),
     (names::STATICMETHOD, object::STATICMETHOD_TYPE),
     (names::CLASSMETHOD, object::CLASSMETHOD_TYPE),
@@ -106,6 +107,8 @@ pub(crate) fn print_constant(cx: &mut Context<'_, '_>, value: Value) -> Result<(
         Value::NONE => b"None",
         Value::FALSE => b"False",
         Value::TRUE => b"True",
+        Value::NOT_IMPLEMENTED => b"NotImplemented",
+        Value::ELLIPSIS => b"Ellipsis",
         _ => return Err(Fault::Corrupt),
     };
     cx.host.write(text);

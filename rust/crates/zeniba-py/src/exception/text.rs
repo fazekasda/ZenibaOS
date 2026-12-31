@@ -380,6 +380,7 @@ pub(crate) fn repr(cx: &Context<'_, '_>, value: Value) -> Result<Part, Fault> {
         Class::Constant(Constant::False) => Part::Lit(b"False"),
         Class::Constant(Constant::True) => Part::Lit(b"True"),
         Class::Constant(Constant::Ellipsis) => Part::Lit(b"Ellipsis"),
+        Class::Constant(Constant::NotImplemented) => Part::Lit(b"NotImplemented"),
         Class::Constant(Constant::EmptyTuple) => Part::Lit(b"()"),
         Class::Ref(_) if float::is_float(cx.heap, value)? => {
             Part::Float(float::get(cx.heap, value)?.to_bits())

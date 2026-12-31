@@ -47,6 +47,9 @@ impl Vm<'_> {
                 {
                     return self.start_special(&slots, 1, After::Resume(0));
                 }
+                if let Some(slots) = special::unary(&mut self.context(), op, operand)? {
+                    return self.start_special(&slots, 1, After::Next(instruction.len));
+                }
                 let result = ops::unary(&mut self.context(), op, operand)?;
                 self.set_operand(0, result)?;
                 Ok(Flow::Next)
@@ -85,6 +88,11 @@ impl Vm<'_> {
                     Outcome::Fill(fill) => self.start_fill(fill, 2, After::Next(instruction.len)),
                     Outcome::Frame(object, a, b) => {
                         self.push_operation(object, &[a, b], 2, After::Next(instruction.len))
+                    }
+                    Outcome::Arithmetic(code, a, b) => {
+                        let code = Value::int(code).ok_or(Fault::Corrupt)?;
+                        let after = After::Next(instruction.len);
+                        self.push_operation(object::ARITHMETIC, &[a, b, code], 2, after)
                     }
                 }
             }

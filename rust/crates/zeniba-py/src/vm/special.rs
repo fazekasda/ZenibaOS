@@ -9,9 +9,9 @@ use super::native::{Native, Step};
 use super::step::Flow;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Calls, Stepped};
-use crate::ops::{self, BinaryOp, Operation};
+use crate::ops::{self, BinaryOp, Operation, UnaryOp};
 use crate::seq_builtins::adapter;
-use crate::{Context, Error, Fault, Value, class, int, names};
+use crate::{Context, Error, Fault, Value, class, float, int, names, string};
 
 /// What the value of the method becomes. In the last slot of the frame.
 #[derive(Clone, Copy)]
@@ -30,6 +30,10 @@ pub(crate) enum Gives {
     Length,
     /// The iterator that a loop walks.
     Iterator,
+    /// What `__int__` gave, which has to be an integer.
+    Int,
+    /// What `__float__` gave, which has to be a float.
+    Float,
 }
 
 /// The function and at most three arguments, then [`Gives`].
@@ -88,7 +92,13 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     }
                 }
                 n if n == Gives::Bool as i32 => Value::bool(value == Value::TRUE),
-                n if n == Gives::Length as i32 => {
+                n if n == Gives::Float as i32 => {
+                    if !float::is_float(cx.heap, value)? {
+                        return Err(cx.raise(Error::BadType));
+                    }
+                    value
+                }
+                n if n == Gives::Length as i32 || n == Gives::Int as i32 => {
                     if !int::is_int(cx.heap, value)? {
                         return Err(cx.raise(Error::BadType));
                     }
@@ -384,6 +394,12 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         4 => Step::Done(Value::bool(frame.top()? != Value::TRUE)),
         _ => {
             let answer = frame.top()?;
+            // The next candidate is asked, as if this one were not there.
+            if answer == Value::NOT_IMPLEMENTED {
+                // Its answer is dropped, so that the next has the same room.
+                reserve(frame, COUNT + 1)?;
+                return Ok(Step::More(1));
+            }
             if frame.slot(TURNED)? == Value::TRUE {
                 return Ok(Step::Operator {
                     operation: Operation::Truth,
@@ -394,6 +410,195 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             Step::Done(answer)
         }
     })
+}
+
+/// The code of `divmod`, which is no [`BinaryOp`], in an [`ARITHMETIC`] frame.
+pub(crate) const DIVMOD: i32 = -1;
+
+/// The methods of the binary operators, from [`BinaryOp::Or`] on, and those
+/// with the operands swapped.
+const PLAIN: [Value; 13] = [
+    names::__OR__,
+    names::__XOR__,
+    names::__AND__,
+    names::__LSHIFT__,
+    names::__RSHIFT__,
+    names::__ADD__,
+    names::__SUB__,
+    names::__MUL__,
+    names::__MATMUL__,
+    names::__FLOORDIV__,
+    names::__TRUEDIV__,
+    names::__MOD__,
+    names::__POW__,
+];
+const REVERSE: [Value; 13] = [
+    names::__ROR__,
+    names::__RXOR__,
+    names::__RAND__,
+    names::__RLSHIFT__,
+    names::__RRSHIFT__,
+    names::__RADD__,
+    names::__RSUB__,
+    names::__RMUL__,
+    names::__RMATMUL__,
+    names::__RFLOORDIV__,
+    names::__RTRUEDIV__,
+    names::__RMOD__,
+    names::__RPOW__,
+];
+
+/// Whether `name` is a method of a binary operator.
+pub(crate) fn is_binary(name: Value) -> bool {
+    PLAIN.contains(&name)
+        || REVERSE.contains(&name)
+        || [names::__IADD__, names::__ISUB__, names::__DIVMOD__].contains(&name)
+}
+
+/// The methods that an operator may call, `NULL` for none: that of an operator
+/// in place, the plain one and the one of the right operand. In place
+/// MicroPython has `+=` and `-=` only.
+fn operator_names(code: i32) -> Option<[Value; 3]> {
+    if code == DIVMOD {
+        return Some([Value::NULL, names::__DIVMOD__, Value::NULL]);
+    }
+    let op = BinaryOp::from_code(u32::try_from(code).ok()?)?;
+    let at = (op.plain() as usize).checked_sub(BinaryOp::Or as usize)?;
+    let in_place = match op {
+        BinaryOp::InplaceAdd => names::__IADD__,
+        BinaryOp::InplaceSubtract => names::__ISUB__,
+        _ => Value::NULL,
+    };
+    Some([in_place, *PLAIN.get(at)?, *REVERSE.get(at)?])
+}
+
+/// The code of an operator in an [`ARITHMETIC`] frame if a class of an operand
+/// has a method for it.
+pub(crate) fn arithmetic(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Option<i32>, Fault> {
+    if !(class::is_instance(cx.heap, left)? || class::is_instance(cx.heap, right)?) {
+        return Ok(None);
+    }
+    let code = i32::from(op.code());
+    let Some([in_place, plain, reverse]) = operator_names(code) else {
+        return Ok(None);
+    };
+    let part = class::native_part(cx.heap, left)?;
+    if !in_place.is_null() && class::has(cx, left, in_place)? {
+        return Ok(Some(code));
+    }
+    // A built-in base does its own operator in place before the plain method.
+    if !(op.is_inplace() && part != left) && class::has(cx, left, plain)? {
+        return Ok(Some(code));
+    }
+    // The format of a string comes before what its argument says.
+    if op.plain() == BinaryOp::Modulo && string::text(cx.heap, part)?.is_some() {
+        return Ok(None);
+    }
+    Ok(class::has(cx, right, reverse)?.then_some(code))
+}
+
+/// The frame of an arithmetic or bit operator with a method. The arguments are
+/// the operands and the code of the operator. Slots as for a comparison: what
+/// is called and its arguments, the operands, the candidate, the code and the
+/// count of arguments.
+pub(crate) static ARITHMETIC: Stepped = frame(arithmetic_step);
+
+const CODE: usize = 6;
+
+fn arithmetic_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let number = |value: Value| value.as_int().ok_or(Fault::Corrupt);
+    Ok(match frame.step()? {
+        0 => {
+            let (left, right, code) = (frame.slot(0)?, frame.slot(1)?, frame.slot(2)?);
+            while frame.len()? <= COUNT {
+                frame.push(Value::NULL)?;
+            }
+            frame.set_slot(LEFT, left)?;
+            frame.set_slot(RIGHT, right)?;
+            frame.set_slot(CODE, code)?;
+            frame.set_slot(AT, Value::int(0).ok_or(Fault::Corrupt)?)?;
+            Step::More(1)
+        }
+        1 => {
+            let (left, right) = (frame.slot(LEFT)?, frame.slot(RIGHT)?);
+            let code = number(frame.slot(CODE)?)?;
+            let names = operator_names(code).ok_or(Fault::Corrupt)?;
+            let at = usize::try_from(number(frame.slot(AT)?)?).map_err(|_| Fault::Corrupt)?;
+            let Some(&name) = names.get(at) else {
+                let mut cx = frame.context();
+                // `divmod` has no name among the operators.
+                let Some(op) = u32::try_from(code).ok().and_then(BinaryOp::from_code) else {
+                    return Err(cx.raise(Error::BadType));
+                };
+                let left = ops::type_name(&cx, left)?;
+                let right = ops::type_name(&cx, right)?;
+                let op = op.plain();
+                return Err(cx.raise(Error::UnsupportedBinary { op, left, right }));
+            };
+            let next = Value::int(at as i32 + 1).ok_or(Fault::Corrupt)?;
+            let (value, mut other) = match at {
+                2 => (right, left),
+                _ => (left, right),
+            };
+            let found = match name.is_null() {
+                true => None,
+                false => class::special(&mut frame.context(), value, name)?,
+            };
+            let Some((function, receiver)) = found else {
+                frame.set_slot(AT, next)?;
+                return Ok(Step::More(1));
+            };
+            if at == 2 {
+                // A left operand without a method of its own is the value of
+                // its base, and `False` and `True` are integers, as in
+                // MicroPython.
+                let mut cx = frame.context();
+                let [in_place, plain, _] = names;
+                let own = !in_place.is_null() && class::has(&mut cx, left, in_place)?
+                    || class::has(&mut cx, left, plain)?;
+                if !own {
+                    other = ops::as_number(class::native_part(cx.heap, left)?);
+                }
+            }
+            let arguments = prepare(frame, function, receiver, other)?;
+            frame.set_slot(AT, next)?;
+            let arguments = Value::int(arguments as i32).ok_or(Fault::Corrupt)?;
+            frame.set_slot(COUNT, arguments)?;
+            Step::More(6)
+        }
+        6 => Step::Call {
+            arguments: usize::try_from(number(frame.slot(COUNT)?)?).map_err(|_| Fault::Corrupt)?,
+            then: 2,
+        },
+        _ => match frame.top()? {
+            Value::NOT_IMPLEMENTED => {
+                reserve(frame, COUNT + 1)?;
+                Step::More(1)
+            }
+            answer => Step::Done(answer),
+        },
+    })
+}
+
+/// As [`method`] for an operator of one operand.
+pub(crate) fn unary(
+    cx: &mut Context<'_, '_>,
+    op: UnaryOp,
+    value: Value,
+) -> Result<Option<[Value; SLOTS]>, Fault> {
+    let name = match op {
+        UnaryOp::Positive => names::__POS__,
+        UnaryOp::Negative => names::__NEG__,
+        UnaryOp::Invert => names::__INVERT__,
+        UnaryOp::Abs => names::__ABS__,
+        _ => return Ok(None),
+    };
+    method(cx, value, name, &[], Gives::Itself)
 }
 
 /// `item in container` with a `__contains__`.

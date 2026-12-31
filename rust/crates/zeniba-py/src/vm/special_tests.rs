@@ -978,3 +978,144 @@ print(hash((a, b)) == hash((a, b)), {a: 1, b: 2} == {b: 2, a: 1}, {a: 1, b: 2} =
         "True True False\n",
     );
 }
+
+#[test]
+fn operators_of_a_class() {
+    check(
+        "class V:
+    def __init__(s, n):
+        s.n = n
+    def __add__(s, o):
+        return 'add', o
+    def __radd__(s, o):
+        return 'radd', o
+    def __iadd__(s, o):
+        return 'iadd', o
+    def __mul__(s, o):
+        return 'mul', o
+    def __divmod__(s, o):
+        return 'divmod', o
+    def __neg__(s):
+        return 'neg'
+    def __abs__(s):
+        return 'abs'
+a = V(1)
+print(a + 1, 1 + a, True + a, a * 2, divmod(a, 3), -a, abs(a))
+a += 1
+print(a)
+a = V(2)
+a *= 3
+print(a, sum([V(3)]))
+",
+        "('add', 1) ('radd', 1) ('radd', 1) ('mul', 2) ('divmod', 3) neg abs
+('iadd', 1)
+('mul', 3) ('radd', 0)
+",
+    );
+}
+
+#[test]
+fn not_implemented_asks_the_next_method() {
+    check(
+        "class N:
+    def __add__(s, o):
+        return NotImplemented
+    def __iadd__(s, o):
+        return NotImplemented
+    def __eq__(s, o):
+        return NotImplemented
+    def __ne__(s, o):
+        return NotImplemented
+class F:
+    def __radd__(s, o):
+        return 'radd'
+    def __eq__(s, o):
+        return 'F'
+x = N()
+x += F()
+print(x, N() + F(), N() == F(), F() == N(), N() != F(), N() == N())
+try:
+    N() + 1
+except TypeError:
+    print('TypeError')
+print(NotImplemented, repr(NotImplemented), [NotImplemented], ...)
+",
+        "radd radd F F False False
+TypeError
+NotImplemented NotImplemented [NotImplemented] Ellipsis
+",
+    );
+}
+
+#[test]
+fn a_built_in_base_and_the_operators() {
+    check(
+        "class M(int):
+    def __add__(s, o):
+        return 'madd'
+class I(int):
+    pass
+class L(list):
+    pass
+class R:
+    def __radd__(s, o):
+        return o
+    def __rmul__(s, o):
+        return 'rmul'
+a = L([1])
+a += [2]
+print(M(1) + 2, M(3) - 1, I(2) + R(), L() + R(), [1] * R(), 'ab' * R(), a)
+",
+        "madd 2 2 [] rmul rmul [1, 2]\n",
+    );
+}
+
+#[test]
+fn int_and_float_of_an_instance() {
+    check(
+        "class U:
+    def __int__(s):
+        return 7
+    def __float__(s):
+        return 2.5
+class V:
+    def __int__(s):
+        return 2.5
+    def __float__(s):
+        return 1
+print(int(U()), float(U()))
+for f in (int, float):
+    try:
+        f(V())
+    except TypeError:
+        print('TypeError')
+",
+        "7 2.5\nTypeError\nTypeError\n",
+    );
+}
+
+#[test]
+fn operators_without_room_for_the_call() {
+    tight(
+        "class N:
+    def __add__(s, o):
+        return NotImplemented
+    def __neg__(s):
+        return 1
+    def __int__(s):
+        return 2
+    def __eq__(s, o):
+        return NotImplemented
+class F:
+    def __radd__(s, o):
+        return 3
+    def __eq__(s, o):
+        return True
+n, f = N(), F()
+for i in range(100):
+    r = n + f, -n, int(n), n == f, abs(-5)
+print(r)
+",
+        "(3, 1, 2, True, 5)\n",
+    );
+}

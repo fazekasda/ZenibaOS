@@ -229,6 +229,7 @@ pub static NONE: Type = Type {
 /// The type of `...` and `NotImplemented`, which has no name in MicroPython.
 pub static ELLIPSIS: Type = Type {
     object: object::ELLIPSIS_TYPE,
+    print: Some(builtins::print_constant),
     ..EMPTY_SLOTS
 };
 

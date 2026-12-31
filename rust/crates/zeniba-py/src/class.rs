@@ -51,56 +51,7 @@ pub(crate) const MATCHES_PER_STEP: usize = 16;
 
 /// The special methods that no operation calls yet. A class that defines one
 /// is refused, so no program runs on with the default.
-const NOT_YET: &[&[u8]] = &[
-    b"__abs__",
-    b"__add__",
-    b"__and__",
-    b"__bytes__",
-    b"__divmod__",
-    b"__float__",
-    b"__floordiv__",
-    b"__iadd__",
-    b"__iand__",
-    b"__ifloordiv__",
-    b"__ilshift__",
-    b"__imatmul__",
-    b"__imod__",
-    b"__imul__",
-    b"__int__",
-    b"__invert__",
-    b"__ior__",
-    b"__ipow__",
-    b"__irshift__",
-    b"__isub__",
-    b"__itruediv__",
-    b"__ixor__",
-    b"__lshift__",
-    b"__matmul__",
-    b"__mod__",
-    b"__mul__",
-    b"__neg__",
-    b"__or__",
-    b"__pos__",
-    b"__pow__",
-    b"__radd__",
-    b"__rand__",
-    b"__reversed__",
-    b"__rfloordiv__",
-    b"__rlshift__",
-    b"__rmatmul__",
-    b"__rmod__",
-    b"__rmul__",
-    b"__ror__",
-    b"__rpow__",
-    b"__rrshift__",
-    b"__rshift__",
-    b"__rsub__",
-    b"__rtruediv__",
-    b"__rxor__",
-    b"__sub__",
-    b"__truediv__",
-    b"__xor__",
-];
+const NOT_YET: &[&[u8]] = &[b"__reversed__"];
 
 /// Fails for the name of a special method that does not work yet.
 pub(crate) fn check_name(cx: &mut Context<'_, '_>, name: Value) -> Result<(), Fault> {
@@ -675,9 +626,15 @@ fn has_slot(base: Value, name: Value) -> bool {
         );
     let holds = items || matches!(base, object::SET_TYPE | object::FROZENSET_TYPE);
     match name {
-        names::__BOOL__ | names::__LEN__ | names::__HASH__ => {
-            (number || holds) && base != object::BYTES_TYPE
-        }
+        names::__BOOL__
+        | names::__LEN__
+        | names::__HASH__
+        | names::__INT__
+        | names::__FLOAT__
+        | names::__POS__
+        | names::__NEG__
+        | names::__INVERT__
+        | names::__ABS__ => (number || holds) && base != object::BYTES_TYPE,
         names::__EQ__
         | names::__NE__
         | names::__LT__
@@ -685,6 +642,7 @@ fn has_slot(base: Value, name: Value) -> bool {
         | names::__GT__
         | names::__GE__
         | names::__CONTAINS__ => number || holds,
+        name if special::is_binary(name) => number || holds,
         names::__GETITEM__ | names::__SETITEM__ | names::__DELITEM__ => items,
         names::__ITER__ => holds || walker,
         _ => false,

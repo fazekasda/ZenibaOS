@@ -77,6 +77,12 @@ impl BinaryOp {
         BINARY.get(code as usize).copied()
     }
 
+    /// The number of [`Self::from_code`].
+    pub(crate) fn code(self) -> u8 {
+        let at = BINARY.iter().position(|&op| op == self);
+        at.and_then(|at| u8::try_from(at).ok()).unwrap_or(u8::MAX)
+    }
+
     pub fn is_inplace(self) -> bool {
         (Self::InplaceOr as usize..Self::Or as usize).contains(&(self as usize))
     }
@@ -208,6 +214,9 @@ pub enum Outcome {
     Seq(seq::Job),
     /// As [`Reply::Frame`].
     Frame(Value, Value, Value),
+    /// A frame that calls the methods of the operands, with the code of the
+    /// operator (`special::ARITHMETIC`).
+    Arithmetic(i32, Value, Value),
     Keyed(Keyed),
     /// As [`Reply::Fill`].
     Fill(Fill),
@@ -443,6 +452,9 @@ pub fn binary(
     if let Some(frame) = class::comparison(cx, op, left, right)? {
         return Ok(Outcome::Frame(frame, left, right));
     }
+    if let Some(code) = special::arithmetic(cx, op, left, right)? {
+        return Ok(Outcome::Arithmetic(code, left, right));
+    }
     // What the class of the container says comes before its built-in base,
     // but a base with items of its own also answers `in` itself, whatever
     // `__iter__` and `__getitem__` say.
@@ -585,6 +597,9 @@ pub(crate) fn operate(
             }
             let none = seq::New::Items(Value::EMPTY_TUPLE);
             seq::splice(cx, left, at, at + 1, none, Value::NONE)?
+        }
+        Operation::DivMod if class::has(cx, left, names::__DIVMOD__)? => {
+            return Ok(Outcome::Arithmetic(special::DIVMOD, left, right));
         }
         Operation::DivMod => {
             let (left, right) = (as_number(left), as_number(right));
