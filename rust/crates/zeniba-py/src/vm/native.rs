@@ -542,9 +542,13 @@ impl<'m> Vm<'m> {
             None => container,
         };
         // What an instance with a built-in base is walked as. It takes the place
-        // of the instance, whose base the program may make again meanwhile.
+        // of the instance, whose base the program may make again meanwhile: a
+        // position in one value means nothing in another. A dictionary is the
+        // exception. A frame reads by the instance that it is to be walked for
+        // its keys, and every position is good in a dictionary.
         let part = class::native_part(&self.heap, container)?;
-        if part != container {
+        let dictionary = part.is_reference() && self.heap.kind(part)? == crate::heap::Kind::Dict;
+        if part != container && !dictionary {
             Native { vm: self }.set_slot(0, part)?;
         }
         let container = part;

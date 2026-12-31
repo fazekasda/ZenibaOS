@@ -293,7 +293,7 @@ fn class_method(
         }
         _ => return Ok(None),
     };
-    let own = found.is_some() && class::native_member(native, name) != found;
+    let own = found.is_some_and(|f| f != method && class::native_member(native, name) != Some(f));
     Ok((!own).then_some((method, kind)))
 }
 

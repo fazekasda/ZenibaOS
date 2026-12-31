@@ -185,6 +185,9 @@ pub(crate) fn set_native_part(
     instance: Value,
     part: Value,
 ) -> Result<(), Fault> {
+    if heap.kind(instance)? != Kind::Instance {
+        return Err(Fault::Corrupt);
+    }
     set(heap, instance, PART, native_part(heap, part)?)
 }
 
@@ -536,7 +539,10 @@ fn search(
                 if from > 0 && name == names::__INIT__ {
                     return Ok(Some(object::NATIVE_INIT));
                 }
-                if let Some(member) = native_member(entry, name) {
+                // `fromkeys` is no member of `dict`, as it binds the type.
+                let keys = entry == object::DICT_TYPE && name == names::FROMKEYS;
+                let keys = keys.then_some(object::DICT_FROMKEYS);
+                if let Some(member) = native_member(entry, name).or(keys) {
                     return Ok(Some(member));
                 }
                 if matches!(name, names::__STR__ | names::__REPR__) {
