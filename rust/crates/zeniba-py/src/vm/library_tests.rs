@@ -584,9 +584,11 @@ fn the_first_draw_asks_for_one_seed_when_it_runs_again() {
 
 #[test]
 fn a_sleep_that_rounds_to_nothing_is_not_negative() {
-    let source = "import time\ntime.sleep(-1e-8)\nprint('ok')\n";
+    // Half a microsecond rounds away from zero, as in the reference.
+    let source = "import time\ntime.sleep(-1e-8)\nprint('ok')\n\
+                  try:\n\x20   time.sleep(-5e-7)\nexcept OSError:\n\x20   print('no')\n";
     let (status, written, sleeps) = run(64 * 1024, source, false);
-    assert_eq!((status, written.as_str()), (Status::Finished, "ok\n"));
+    assert_eq!((status, written.as_str()), (Status::Finished, "ok\nno\n"));
     assert_eq!(sleeps, [0]);
 }
 

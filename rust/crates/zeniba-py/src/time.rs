@@ -111,7 +111,7 @@ fn sleep(cx: &mut Context<'_, '_>, seconds: Value) -> Result<Started, Fault> {
     let number = class::native_part(cx.heap, seconds)?;
     let us = if float::is_float(cx.heap, seconds)? {
         // Whole microseconds first, as the reference: -1e-8 is 0.
-        let us = libm::rintf(float::get(cx.heap, seconds)? * 1e6);
+        let us = libm::roundf(float::get(cx.heap, seconds)? * 1e6);
         // Not a number is in no range.
         (0.0..BEYOND).contains(&us).then_some(us as u64)
     } else if int::is_int(cx.heap, ops::as_number(number))? {

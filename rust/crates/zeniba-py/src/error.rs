@@ -322,6 +322,10 @@ pub enum Error {
     /// `ValueError: requested length 2 but object has length n`, of the
     /// separators of `json.dumps`.
     SeparatorsLength(u32),
+    /// `ValueError: number too long`, in `json.loads`.
+    NumberTooLong,
+    /// `ValueError: separator too long`, of `json.dumps`.
+    SeparatorTooLong,
     /// `OSError: [Errno 22] EINVAL`.
     InvalidArgument,
 }
@@ -446,6 +450,8 @@ impl Error {
             | Self::BadTypecode
             | Self::StructTooLarge
             | Self::JsonSyntax
+            | Self::NumberTooLong
+            | Self::SeparatorTooLong
             | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
@@ -682,6 +688,8 @@ impl Error {
             Self::JsonSyntax => none(129),
             Self::SeparatorsLength(n) => count(130, n, 0),
             Self::InvalidArgument => none(131),
+            Self::NumberTooLong => none(132),
+            Self::SeparatorTooLong => none(133),
         }
     }
 
@@ -853,6 +861,8 @@ impl Error {
             129 => Self::JsonSyntax,
             130 => Self::SeparatorsLength(a),
             131 => Self::InvalidArgument,
+            132 => Self::NumberTooLong,
+            133 => Self::SeparatorTooLong,
             _ => return None,
         })
     }

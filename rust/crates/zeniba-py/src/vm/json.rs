@@ -1,9 +1,13 @@
 //! `json.dumps` and `json.loads` in frames of their own. Both keep their
 //! containers in a list in the arena, so nesting takes no frames and no Rust
-//! stack, and both take a long text a piece a step.
+//! stack, and both take a long text a piece a step. So nothing that grows with
+//! the data is done in one step, and a stop is taken between two.
 //!
-//! A step makes at most one allocation that changes what a repeat would see,
-//! so a step that finds no room runs again and writes nothing twice.
+//! `dumps` writes into `bytearray`s of a few KiB and joins them at the end.
+//! `loads` reads a long string twice, for its length and then into its `str`.
+//!
+//! A step that finds no room runs again, so no step changes anything before
+//! its last allocation.
 
 // What the two functions accept and write follows `modjson.c`, the escapes
 // `mp_str_print_json`, and the keys of a dictionary `dict_print`.
@@ -39,6 +43,23 @@ const PIECE: usize = 1024;
 /// The bytes of a `str` that one step escapes. Each takes at most six.
 const ESCAPED: usize = 256;
 
+/// The bytes after which `dumps` starts another `bytearray`, so that none
+/// takes long to grow.
+const CHUNK: usize = 4096;
+
+/// The bytes that one step joins.
+const JOINED: usize = 8 * PIECE;
+
+/// The bytes of a separator. MicroPython has no such limit.
+pub(crate) const MAX_SEPARATOR: usize = 64;
+
+/// The characters of a number in `loads`, which is converted and checked in a
+/// few steps. MicroPython has no such limit.
+const MAX_NUMBER: usize = 4096;
+
+/// The entries of a dictionary, deleted ones too, that one step looks at.
+const WINDOW: usize = 512;
+
 pub(crate) static MODULE: Module = Module::new(required("json"), {
     const MEMBERS: &[(Value, Member)] = &ordered([
         (required("dump"), Member::Value(object::JSON_DUMP)),
@@ -59,7 +80,9 @@ pub(crate) static DUMPS: Stepped = Stepped {
     slots: 12,
     step: dumps,
     catch: None,
-    calls: Calls::ALWAYS,
+    // Before the steps that walk containers, which shared parts make as long as
+    // `repr`. None of them keeps an offset into a text.
+    calls: Calls::at(&[WRITE_VALUE, ENTER, NEXT]),
 };
 
 /// `dump`, which needs streams.
@@ -98,7 +121,19 @@ pub(crate) static LOADS: Stepped = Stepped {
     slots: 16,
     step: loads,
     catch: None,
-    calls: Calls::ALWAYS,
+    // Not before the input is copied: a call can change a `bytearray` or a
+    // `memoryview`, and the copy keeps its length. What is read after is ours
+    // or cannot change.
+    calls: Calls::at(&[
+        VALIDATE,
+        TOKEN,
+        STRING,
+        STRING_COPY,
+        NUMBER,
+        ATTACH,
+        DESCEND,
+        END,
+    ]),
 };
 
 // The slots of `dumps`. The first is the value in hand.
@@ -107,14 +142,20 @@ const ITEM_SEPARATOR: usize = 1;
 const KEY_SEPARATOR: usize = 2;
 const SINK: usize = 3;
 /// A list of the containers that are open, each a list of the container, the
-/// position in it and what comes next of an entry of a dictionary.
+/// position in it, what comes next of an entry of a dictionary, and the key
+/// and value of the entry.
 const STACK: usize = 4;
+/// The position in the `str` in hand, and later in the piece that is joined.
 const OFFSET: usize = 5;
+/// The result, which is being joined from the pieces.
 const MADE: usize = 6;
 const COPIED: usize = 7;
-const DUMPS_SLOTS: usize = 8;
+/// The `bytearray`s that are full.
+const PIECES: usize = 8;
+const PIECE_AT: usize = 9;
+const DUMPS_SLOTS: usize = 10;
 
-// The steps of `dumps` after the first.
+// The steps of `dumps` after the first. Those up to `NEXT` write.
 const WRITE_VALUE: u8 = 1;
 const OPEN_QUOTE: u8 = 2;
 const CHARACTERS: u8 = 3;
@@ -122,16 +163,40 @@ const CLOSE_QUOTE: u8 = 4;
 const ENTER: u8 = 5;
 const NEXT: u8 = 6;
 const SHOWN: u8 = 7;
-const COPY: u8 = 8;
+const FINISH: u8 = 8;
+const JOIN: u8 = 9;
+
+// What comes next in a dictionary.
+const FIRST: usize = 0;
+const FIND: usize = 1;
+const SEPARATE: usize = 2;
+const KEY_PART: usize = 3;
+const QUOTE: usize = 4;
+const COLON: usize = 5;
+const VALUE_PART: usize = 6;
 
 fn dumps(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    Ok(match frame.step()? {
+    let step = frame.step()?;
+    if step != 0 {
+        frame.interruptible()?;
+    }
+    if (WRITE_VALUE..=NEXT).contains(&step) {
+        let sink = frame.slot(SINK)?;
+        if bytearray::len(frame.context().heap, sink)? >= CHUNK {
+            set_aside(frame)?;
+            return Ok(Step::More(step));
+        }
+    }
+    Ok(match step {
         0 => {
             reserve(frame, DUMPS_SLOTS)?;
-            let sink = bytearray::empty(frame.context().heap)?;
+            let heap = frame.context().heap;
+            let sink = bytearray::empty(heap)?;
+            let stack = list::new_list(heap, &[])?;
+            let pieces = list::new_list(heap, &[])?;
             frame.set_slot(SINK, sink)?;
-            let stack = list::new_list(frame.context().heap, &[])?;
             frame.set_slot(STACK, stack)?;
+            frame.set_slot(PIECES, pieces)?;
             frame.set_slot(OFFSET, small(0)?)?;
             Step::More(WRITE_VALUE)
         }
@@ -151,7 +216,8 @@ fn dumps(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let container = frame.slot(VALUE)?;
             let stack = frame.slot(STACK)?;
             let mut cx = frame.context();
-            let level = list::new_list(cx.heap, &[container, small(0)?, small(0)?])?;
+            let first = small(FIRST)?;
+            let level = list::new_list(cx.heap, &[container, small(0)?, first, first, first])?;
             let cost = list::growth_cost(cx.heap, stack)?;
             cx.charge(cost);
             list::append(cx.heap, stack, level)?;
@@ -162,10 +228,11 @@ fn dumps(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.pop()?;
             Step::More(NEXT)
         }
-        COPY => match copy_text(frame, SINK, MADE, COPIED)? {
-            Some(text) => Step::Done(text),
-            None => Step::More(COPY),
-        },
+        FINISH => {
+            set_aside(frame)?;
+            Step::More(JOIN)
+        }
+        JOIN => join(frame)?,
         _ => return Err(Fault::Corrupt),
     })
 }
@@ -184,30 +251,82 @@ fn write_part(frame: &mut Native<'_, '_>, part: Part) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Writes the next piece of a separator, `true` when it is all written.
 fn write_separator(
     frame: &mut Native<'_, '_>,
     slot: usize,
     default: &'static [u8],
-) -> Result<bool, Fault> {
+) -> Result<(), Fault> {
     let separator = frame.slot(slot)?;
     if separator.is_null() {
-        write(frame, default)?;
-        return Ok(true);
+        return write(frame, default);
     }
-    let done = read(frame.slot(OFFSET)?)?;
-    let mut piece = [0; ESCAPED];
+    let mut piece = [0; MAX_SEPARATOR];
+    let text = string::buffer(frame.context().heap, separator)?.ok_or(Fault::Corrupt)?;
+    let target = piece.get_mut(..text.len()).ok_or(Fault::Corrupt)?;
+    target.copy_from_slice(text);
+    let len = text.len();
+    write(frame, piece.get(..len).ok_or(Fault::Corrupt)?)
+}
+
+/// Puts the `bytearray` that is written into with the full ones and takes a
+/// new one.
+fn set_aside(frame: &mut Native<'_, '_>) -> Result<(), Fault> {
+    let (sink, pieces) = (frame.slot(SINK)?, frame.slot(PIECES)?);
     let mut cx = frame.context();
-    let rest = string::buffer(cx.heap, separator)?.ok_or(Fault::Corrupt)?;
-    let rest = rest.get(done..).ok_or(Fault::Corrupt)?;
-    let len = rest.len().min(ESCAPED);
-    let last = len == rest.len();
-    let target = piece.get_mut(..len).ok_or(Fault::Corrupt)?;
-    target.copy_from_slice(rest.get(..len).ok_or(Fault::Corrupt)?);
-    cx.charge(ESCAPED / 4);
-    write(frame, piece.get(..len).ok_or(Fault::Corrupt)?)?;
-    frame.set_slot(OFFSET, small(if last { 0 } else { done + len })?)?;
-    Ok(last)
+    let next = bytearray::empty(cx.heap)?;
+    let cost = list::growth_cost(cx.heap, pieces)?;
+    cx.charge(cost);
+    list::append(cx.heap, pieces, sink)?;
+    frame.set_slot(SINK, next)
+}
+
+/// Makes the `str` of the pieces, over several steps if it is long.
+fn join(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let pieces = frame.slot(PIECES)?;
+    let text = frame.slot(MADE)?;
+    let mut cx = frame.context();
+    if text.is_null() {
+        let count = list::len(cx.heap, pieces)?;
+        let mut total = 0;
+        for at in 0..count {
+            let piece = list::get(cx.heap, pieces, at)?.ok_or(Fault::Corrupt)?;
+            total += bytearray::len(cx.heap, piece)?;
+        }
+        cx.charge(count * 4);
+        let text = cx.heap.alloc_bytes_uninit(Kind::Str, total)?;
+        frame.set_slot(MADE, text)?;
+        for slot in [PIECE_AT, OFFSET, COPIED] {
+            frame.set_slot(slot, small(0)?)?;
+        }
+        return Ok(Step::More(JOIN));
+    }
+    let mut at = read(frame.slot(PIECE_AT)?)?;
+    let mut from = read(frame.slot(OFFSET)?)?;
+    let mut to = read(frame.slot(COPIED)?)?;
+    let mut cx = frame.context();
+    let mut room = JOINED;
+    while room > 0 {
+        let Some(piece) = list::get(cx.heap, pieces, at)? else {
+            cx.charge((JOINED - room) / 2);
+            return Ok(Step::Done(text));
+        };
+        let len = bytearray::len(cx.heap, piece)?;
+        let count = len.saturating_sub(from).min(room);
+        if count > 0 {
+            let data = bytearray::data(cx.heap, piece)?;
+            cx.heap.copy_bytes(data, from, text, to, count)?;
+        }
+        (from, to, room) = (from + count, to + count, room - count);
+        if from == len {
+            (at, from) = (at + 1, 0);
+        }
+    }
+    // Read and written.
+    cx.charge(JOINED / 2);
+    frame.set_slot(PIECE_AT, small(at)?)?;
+    frame.set_slot(OFFSET, small(from)?)?;
+    frame.set_slot(COPIED, small(to)?)?;
+    Ok(Step::More(JOIN))
 }
 
 fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -234,9 +353,13 @@ fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         write(frame, constant)?;
         return Ok(Step::More(NEXT));
     }
-    // An exception is written as the tuple of its arguments, as in
-    // MicroPython.
+    // An exception is written as the tuple of its arguments, and one of a
+    // class of the program as `repr` writes it, as in MicroPython.
     if exception::is_instance(frame.context().heap, value)? {
+        let heap = frame.context().heap;
+        if exception::class_of(heap, value)? != exception::base_class_of(heap, value)? {
+            return Ok(show(value));
+        }
         let args = exception::args(&mut frame.context(), value)?;
         frame.set_slot(VALUE, args)?;
         return Ok(Step::More(WRITE_VALUE));
@@ -324,12 +447,11 @@ fn characters(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 
 /// Goes on in the container that was entered last.
 fn walk(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    frame.interruptible()?;
     let stack = frame.slot(STACK)?;
     let cx = frame.context();
     let depth = list::len(cx.heap, stack)?;
     let Some(top) = depth.checked_sub(1) else {
-        return Ok(Step::More(COPY));
+        return Ok(Step::More(FINISH));
     };
     let level = list::get(cx.heap, stack, top)?.ok_or(Fault::Corrupt)?;
     let field = |at| list::get(cx.heap, level, at)?.ok_or(Fault::Corrupt);
@@ -340,52 +462,78 @@ fn walk(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             return leave(frame, stack, top, b"]");
         }
         let item = cx.heap.values(block)?.get(position).ok_or(Fault::Corrupt)?;
-        if position > 0 && !write_separator(frame, ITEM_SEPARATOR, b", ")? {
-            return Ok(Step::More(NEXT));
+        if position > 0 {
+            write_separator(frame, ITEM_SEPARATOR, b", ")?;
         }
         frame.set_slot(VALUE, item)?;
         list::set(frame.context().heap, level, 1, small(position + 1)?)?;
         return Ok(Step::More(WRITE_VALUE));
     }
-    // A `__repr__` of the program may have changed the dictionary.
-    let Some((after, key, value)) = dict::next_entry(cx.heap, container, position)? else {
-        return leave(frame, stack, top, b"}");
-    };
+    // What a `__repr__` of the program does to the dictionary does not change
+    // an entry that is begun.
+    let (key, value) = (field(3)?, field(4)?);
     // A key that is no `str` or `bytes` stands in quotes.
     let quoted = string::text(cx.heap, key)?.is_none();
-    match state {
-        0 => {
-            if position > 0 && !write_separator(frame, ITEM_SEPARATOR, b", ")? {
-                return Ok(Step::More(NEXT));
-            }
+    let (next, step) = match state {
+        FIRST | FIND => return find(frame, stack, top, level, container, position, state),
+        SEPARATE => {
+            write_separator(frame, ITEM_SEPARATOR, b", ")?;
+            (KEY_PART, NEXT)
         }
-        1 => {
+        KEY_PART => {
             if quoted {
                 write(frame, b"\"")?;
             }
             frame.set_slot(VALUE, key)?;
-            list::set(frame.context().heap, level, 2, small(2)?)?;
-            return Ok(Step::More(WRITE_VALUE));
+            (QUOTE, WRITE_VALUE)
         }
-        2 => {
+        QUOTE => {
             if quoted {
                 write(frame, b"\"")?;
             }
+            (COLON, NEXT)
         }
-        3 => {
-            if !write_separator(frame, KEY_SEPARATOR, b": ")? {
-                return Ok(Step::More(NEXT));
-            }
+        COLON => {
+            write_separator(frame, KEY_SEPARATOR, b": ")?;
+            (VALUE_PART, NEXT)
         }
-        _ => {
+        VALUE_PART => {
             frame.set_slot(VALUE, value)?;
-            let heap = frame.context().heap;
-            list::set(heap, level, 1, small(after)?)?;
-            list::set(heap, level, 2, small(0)?)?;
-            return Ok(Step::More(WRITE_VALUE));
+            (FIND, WRITE_VALUE)
         }
+        _ => return Err(Fault::Corrupt),
+    };
+    list::set(frame.context().heap, level, 2, small(next)?)?;
+    Ok(Step::More(step))
+}
+
+/// Looks for the next entry of a dictionary, in a part of it, and keeps its
+/// key and value.
+fn find(
+    frame: &mut Native<'_, '_>,
+    stack: Value,
+    top: usize,
+    level: Value,
+    dictionary: Value,
+    position: usize,
+    state: usize,
+) -> Result<Step, Fault> {
+    let end = position + WINDOW;
+    let mut cx = frame.context();
+    let found = dict::next_entry_before(cx.heap, dictionary, position, end)?;
+    let Some((after, key, value)) = found else {
+        cx.charge(WINDOW * 3);
+        if end < dict::used(cx.heap, dictionary)? {
+            list::set(cx.heap, level, 1, small(end)?)?;
+            return Ok(Step::More(NEXT));
+        }
+        return leave(frame, stack, top, b"}");
+    };
+    cx.charge((after - position) * 3);
+    let next = if state == FIRST { KEY_PART } else { SEPARATE };
+    for (at, value) in [(1, small(after)?), (2, small(next)?), (3, key), (4, value)] {
+        list::set(cx.heap, level, at, value)?;
     }
-    list::set(frame.context().heap, level, 2, small(state + 1)?)?;
     Ok(Step::More(NEXT))
 }
 
@@ -399,41 +547,6 @@ fn leave(
     write(frame, closing)?;
     list::remove(frame.context().heap, stack, top)?;
     Ok(Step::More(NEXT))
-}
-
-/// Makes the `str` of what the `bytearray` in `sink` holds, over several steps
-/// if it is long, with the slots `made` and `copied`.
-fn copy_text(
-    frame: &mut Native<'_, '_>,
-    sink: usize,
-    made: usize,
-    copied: usize,
-) -> Result<Option<Value>, Fault> {
-    let sink = frame.slot(sink)?;
-    let mut text = frame.slot(made)?;
-    let cx = frame.context();
-    let len = bytearray::len(cx.heap, sink)?;
-    if len == 0 {
-        return Ok(Some(names::EMPTY));
-    }
-    let mut done = 0;
-    if text.is_null() {
-        text = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
-        frame.set_slot(made, text)?;
-    } else {
-        done = read(frame.slot(copied)?)?;
-    }
-    let mut cx = frame.context();
-    let count = len.saturating_sub(done).min(8 * PIECE);
-    // Read and written.
-    cx.charge(count / 2);
-    let data = bytearray::data(cx.heap, sink)?;
-    cx.heap.copy_bytes(data, done, text, done, count)?;
-    if done + count == len {
-        return Ok(Some(text));
-    }
-    frame.set_slot(copied, small(done + count)?)?;
-    Ok(None)
 }
 
 // The slots of `loads`. The first two are for the call of `int` or `float`,
@@ -450,8 +563,11 @@ const FILLED: usize = 5;
 /// dictionaries.
 const KEY: usize = 6;
 const NEW: usize = 7;
+/// The `str` that a long string is read into.
 const TEXT: usize = 8;
-const COPY_OF: usize = 9;
+/// The copy of the input, and later the length of a string that is read.
+const COUNT: usize = 9;
+/// Where the reading of a string is.
 const PROGRESS: usize = 10;
 const LOADS_SLOTS: usize = 11;
 
@@ -462,31 +578,25 @@ const TOKEN: u8 = 3;
 const STRING: u8 = 4;
 const STRING_COPY: u8 = 5;
 const NUMBER: u8 = 6;
-const NUMBER_COPY: u8 = 7;
+const CONVERT: u8 = 7;
 const CONVERTED: u8 = 8;
 const ATTACH: u8 = 9;
 const DESCEND: u8 = 10;
 const END: u8 = 11;
-const CONVERT: u8 = 12;
 
 fn loads(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    Ok(match frame.step()? {
+    let step = frame.step()?;
+    if step != 0 {
+        frame.interruptible()?;
+    }
+    Ok(match step {
         0 => start(frame)?,
         TAKE_COPY => take_copy(frame)?,
         VALIDATE => validate(frame)?,
         TOKEN => token(frame)?,
-        STRING => characters_in(frame)?,
-        STRING_COPY => match copy_text(frame, TEXT, COPY_OF, PROGRESS)? {
-            Some(text) => {
-                frame.set_slot(NEW, text)?;
-                frame.set_slot(TEXT, Value::NULL)?;
-                frame.set_slot(COPY_OF, Value::NULL)?;
-                Step::More(ATTACH)
-            }
-            None => Step::More(STRING_COPY),
-        },
+        STRING => measure(frame)?,
+        STRING_COPY => decode(frame)?,
         NUMBER => number(frame)?,
-        NUMBER_COPY => number_copy(frame)?,
         CONVERT => Step::Call {
             arguments: 1,
             then: CONVERTED,
@@ -495,8 +605,6 @@ fn loads(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let made = frame.top()?;
             frame.pop()?;
             frame.set_slot(NEW, made)?;
-            frame.set_slot(COPY_OF, Value::NULL)?;
-            frame.set_slot(AT, frame.slot(PROGRESS)?)?;
             Step::More(ATTACH)
         }
         ATTACH => attach(frame)?,
@@ -547,19 +655,18 @@ fn start(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         Some(Text::Bytes(_)) => (VALIDATE, source, Value::NULL),
         None => {
             let copy = cx.heap.alloc_bytes_uninit(Kind::Bytes, len)?;
-            cx.heap.bytes_mut(copy)?.fill(0);
             (TAKE_COPY, source, copy)
         }
     };
     frame.set_slot(OUTER, outer)?;
     frame.set_slot(SOURCE, source)?;
-    frame.set_slot(COPY_OF, copy)?;
+    frame.set_slot(COUNT, copy)?;
     frame.set_slot(AT, small(0)?)?;
     Ok(Step::More(step))
 }
 
 fn take_copy(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let (source, copy) = (frame.slot(SOURCE)?, frame.slot(COPY_OF)?);
+    let (source, copy) = (frame.slot(SOURCE)?, frame.slot(COUNT)?);
     let at = read(frame.slot(AT)?)?;
     let mut piece = [0; PIECE];
     let mut cx = frame.context();
@@ -579,7 +686,7 @@ fn take_copy(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return Ok(Step::More(TAKE_COPY));
     }
     frame.set_slot(SOURCE, copy)?;
-    frame.set_slot(COPY_OF, Value::NULL)?;
+    frame.set_slot(COUNT, Value::NULL)?;
     frame.set_slot(AT, small(0)?)?;
     Ok(Step::More(VALIDATE))
 }
@@ -607,7 +714,6 @@ fn validate(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 /// Takes the next token, after what stands between two. Commas and colons are
 /// space, as in MicroPython.
 fn token(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    frame.interruptible()?;
     let source = frame.slot(SOURCE)?;
     let from = read(frame.slot(AT)?)?;
     frame.context().charge(ESCAPED / 4);
@@ -646,7 +752,6 @@ fn token(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         b'-' | b'0'..=b'9' => {
             frame.set_slot(AT, small(at)?)?;
-            frame.set_slot(PROGRESS, small(at + 1)?)?;
             Ok(Step::More(NUMBER))
         }
         b'[' | b'{' => {
@@ -704,30 +809,36 @@ fn unicode(input: &[u8], at: usize) -> Option<(char, usize)> {
     Some((char::from_u32(both)?, at + 10))
 }
 
-/// Reads the next piece of a string.
-fn characters_in(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let source = frame.slot(SOURCE)?;
-    let mut at = read(frame.slot(AT)?)?;
-    let started = !frame.slot(TEXT)?.is_null();
+/// The next piece of a string, decoded.
+struct Decoded {
+    out: [u8; PIECE + 4],
+    len: usize,
+    /// Where the input goes on.
+    at: usize,
+    /// Whether the string ends here.
+    closed: bool,
+}
+
+/// Decodes from `at` up to the end of the string or about [`PIECE`] bytes.
+/// `None` is a syntax error.
+fn piece_of(input: &[u8], mut at: usize) -> Result<Option<Decoded>, Fault> {
     // Room for the last character, which may take four.
     let mut out = [0; PIECE + 4];
     let mut len = 0;
-    frame.context().charge(PIECE / 2);
-    let all = input(frame, source)?;
     let closed = loop {
         if len >= PIECE {
             break false;
         }
-        let Some(mut next) = byte(all, at) else {
-            return syntax(frame);
+        let Some(mut next) = byte(input, at) else {
+            return Ok(None);
         };
         at += 1;
         if next == b'"' {
             break true;
         }
         if next == b'\\' {
-            let Some(letter) = byte(all, at) else {
-                return syntax(frame);
+            let Some(letter) = byte(input, at) else {
+                return Ok(None);
             };
             at += 1;
             next = match letter {
@@ -737,8 +848,8 @@ fn characters_in(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 b'r' => b'\r',
                 b't' => b'\t',
                 b'u' => {
-                    let Some((character, end)) = unicode(all, at) else {
-                        return syntax(frame);
+                    let Some((character, end)) = unicode(input, at) else {
+                        return Ok(None);
                     };
                     let target = out.get_mut(len..).ok_or(Fault::Corrupt)?;
                     len += character.encode_utf8(target).len();
@@ -751,48 +862,102 @@ fn characters_in(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         *out.get_mut(len).ok_or(Fault::Corrupt)? = next;
         len += 1;
     };
-    let out = out.get(..len).ok_or(Fault::Corrupt)?;
-    if closed && !started {
-        let text = match len {
-            0 => names::EMPTY,
-            _ => alloc_text(frame.context().heap, Kind::Str, out)?,
-        };
-        frame.set_slot(NEW, text)?;
-        frame.set_slot(AT, small(at)?)?;
-        return Ok(Step::More(ATTACH));
-    }
-    if !started {
-        // Made first, and the same piece is read again.
-        let sink = bytearray::empty(frame.context().heap)?;
-        frame.set_slot(TEXT, sink)?;
-        return Ok(Step::More(STRING));
-    }
-    let sink = frame.slot(TEXT)?;
-    emit(&mut frame.context(), sink, out)?;
-    frame.set_slot(AT, small(at)?)?;
-    Ok(Step::More(if closed { STRING_COPY } else { STRING }))
+    Ok(Some(Decoded {
+        out,
+        len,
+        at,
+        closed,
+    }))
 }
 
-/// Looks for the end of a number. [`PROGRESS`] is where the scan is.
+fn next_piece(frame: &mut Native<'_, '_>, from: usize) -> Result<Decoded, Fault> {
+    let source = frame.slot(SOURCE)?;
+    frame.context().charge(PIECE / 2);
+    let decoded = piece_of(input(frame, source)?, from)?;
+    match decoded {
+        Some(decoded) => Ok(decoded),
+        None => syntax(frame),
+    }
+}
+
+/// Finds the length of a string, and makes a short one at once.
+fn measure(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let start = read(frame.slot(AT)?)?;
+    let counted = frame.slot(COUNT)?;
+    let (before, from) = match counted.is_null() {
+        true => (0, start),
+        false => (read(counted)?, read(frame.slot(PROGRESS)?)?),
+    };
+    let piece = next_piece(frame, from)?;
+    let len = before + piece.len;
+    if !piece.closed {
+        frame.set_slot(COUNT, small(len)?)?;
+        frame.set_slot(PROGRESS, small(piece.at)?)?;
+        return Ok(Step::More(STRING));
+    }
+    if counted.is_null() {
+        let text = match len {
+            0 => names::EMPTY,
+            _ => {
+                let out = piece.out.get(..len).ok_or(Fault::Corrupt)?;
+                alloc_text(frame.context().heap, Kind::Str, out)?
+            }
+        };
+        frame.set_slot(NEW, text)?;
+        frame.set_slot(AT, small(piece.at)?)?;
+        return Ok(Step::More(ATTACH));
+    }
+    let text = frame.context().heap.alloc_bytes_uninit(Kind::Str, len)?;
+    frame.set_slot(TEXT, text)?;
+    frame.set_slot(COUNT, small(0)?)?;
+    frame.set_slot(PROGRESS, small(start)?)?;
+    Ok(Step::More(STRING_COPY))
+}
+
+/// Reads a long string into the `str` that was made for it.
+fn decode(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (text, to) = (frame.slot(TEXT)?, read(frame.slot(COUNT)?)?);
+    let from = read(frame.slot(PROGRESS)?)?;
+    let piece = next_piece(frame, from)?;
+    let end = to + piece.len;
+    let target = frame.context().heap.bytes_mut(text)?.get_mut(to..end);
+    target
+        .ok_or(Fault::Corrupt)?
+        .copy_from_slice(piece.out.get(..piece.len).ok_or(Fault::Corrupt)?);
+    if !piece.closed {
+        frame.set_slot(COUNT, small(end)?)?;
+        frame.set_slot(PROGRESS, small(piece.at)?)?;
+        return Ok(Step::More(STRING_COPY));
+    }
+    frame.set_slot(NEW, text)?;
+    frame.set_slot(AT, small(piece.at)?)?;
+    frame.set_slot(TEXT, Value::NULL)?;
+    frame.set_slot(COUNT, Value::NULL)?;
+    Ok(Step::More(ATTACH))
+}
+
+/// Reads a number. All but a short integer are converted by a call of `int`
+/// or `float`, which gets a `str` of the number.
 fn number(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let source = frame.slot(SOURCE)?;
     let at = read(frame.slot(AT)?)?;
-    let from = read(frame.slot(PROGRESS)?)?;
     frame.context().charge(PIECE / 4);
     let all = input(frame, source)?;
-    let more = all
-        .get(from..)
+    let mut float = false;
+    let len = all
+        .get(at..)
         .ok_or(Fault::Corrupt)?
         .iter()
-        .take(PIECE)
-        .take_while(|byte| matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
+        .take(MAX_NUMBER + 1)
+        .take_while(|&&byte| {
+            float |= matches!(byte, b'.' | b'e' | b'E');
+            matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+        })
         .count();
-    let end = from + more;
-    if more == PIECE {
-        frame.set_slot(PROGRESS, small(end)?)?;
-        return Ok(Step::More(NUMBER));
+    if len > MAX_NUMBER {
+        return Err(frame.context().raise(Error::NumberTooLong));
     }
-    // Most numbers are short integers, which need no call.
+    let end = at + len;
     let short = all
         .get(at..end)
         .filter(|number| number.len() <= 9)
@@ -803,41 +968,18 @@ fn number(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         frame.set_slot(AT, small(end)?)?;
         return Ok(Step::More(ATTACH));
     }
-    let copy = frame
-        .context()
-        .heap
-        .alloc_bytes_uninit(Kind::Str, end - at)?;
-    frame.context().heap.bytes_mut(copy)?.fill(b'0');
-    frame.set_slot(COPY_OF, copy)?;
-    frame.set_slot(PROGRESS, small(end)?)?;
-    frame.set_slot(ARGUMENT, small(0)?)?;
-    Ok(Step::More(NUMBER_COPY))
-}
-
-/// Copies a number into a `str` of its own, and calls `int` or `float` with
-/// it, which take as long a one as there is, in steps.
-fn number_copy(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let (source, copy) = (frame.slot(SOURCE)?, frame.slot(COPY_OF)?);
-    let (at, end) = (read(frame.slot(AT)?)?, read(frame.slot(PROGRESS)?)?);
-    let done = read(frame.slot(ARGUMENT)?)?;
-    let mut piece = [0; PIECE];
-    let len = (end - at - done).min(PIECE);
-    frame.context().charge(PIECE / 4);
-    let from = input(frame, source)?.get(at + done..at + done + len);
-    let target = piece.get_mut(..len).ok_or(Fault::Corrupt)?;
-    target.copy_from_slice(from.ok_or(Fault::Corrupt)?);
-    let target = frame.context().heap.bytes_mut(copy)?;
-    let target = target.get_mut(done..done + len).ok_or(Fault::Corrupt)?;
-    target.copy_from_slice(piece.get(..len).ok_or(Fault::Corrupt)?);
-    if done + len < end - at {
-        frame.set_slot(ARGUMENT, small(done + len)?)?;
-        return Ok(Step::More(NUMBER_COPY));
-    }
-    let all = frame.context();
-    let float = string::buffer(all.heap, copy)?
+    let number = all.get(at..end).ok_or(Fault::Corrupt)?;
+    let float = number.iter().any(|byte| matches!(byte, b'.' | b'e' | b'E'));
+    let mut piece = [0; MAX_NUMBER];
+    piece
+        .get_mut(..len)
         .ok_or(Fault::Corrupt)?
-        .iter()
-        .any(|byte| matches!(byte, b'.' | b'e' | b'E'));
+        .copy_from_slice(number);
+    let mut cx = frame.context();
+    // Read and written twice.
+    cx.charge(len);
+    let number = piece.get(..len).ok_or(Fault::Corrupt)?;
+    let copy = alloc_text(cx.heap, Kind::Str, number)?;
     frame.set_slot(
         CALLED,
         if float {
@@ -847,8 +989,7 @@ fn number_copy(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         },
     )?;
     frame.set_slot(ARGUMENT, copy)?;
-    // A step of its own: a call that finds no room runs its step again, which
-    // must not read the slots that are set here.
+    frame.set_slot(AT, small(end)?)?;
     Ok(Step::More(CONVERT))
 }
 

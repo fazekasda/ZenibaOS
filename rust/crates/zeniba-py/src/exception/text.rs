@@ -718,6 +718,8 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::SeparatorsLength(n) => {
             around(b"requested length 2 but object has length ", Num(n), b"")
         }
+        Error::NumberTooLong => one(b"number too long"),
+        Error::SeparatorTooLong => one(b"separator too long"),
         Error::InvalidArgument => one(b"[Errno 22] EINVAL"),
         Error::DictEmpty => one(b"popitem(): dictionary is empty"),
         Error::SetEmpty => one(b"pop from an empty set"),

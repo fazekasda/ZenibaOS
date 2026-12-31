@@ -62,11 +62,13 @@ impl Format {
         // What MicroPython reads ends at a null byte.
         let len = source.iter().position(|&b| b == 0).unwrap_or(source.len());
         let mut text = [0; MAX_FORMAT];
-        let Some(target) = text.get_mut(..len) else {
-            return Err(cx.raise(Error::StructTooLarge));
-        };
-        target.copy_from_slice(source.get(..len).ok_or(Fault::Corrupt)?);
+        let kept = len.min(MAX_FORMAT);
+        let target = text.get_mut(..kept).ok_or(Fault::Corrupt)?;
+        target.copy_from_slice(source.get(..kept).ok_or(Fault::Corrupt)?);
         cx.charge(len / 4);
+        if len > MAX_FORMAT {
+            return Err(cx.raise(Error::StructTooLarge));
+        }
         if core::str::from_utf8(target.get(..len).ok_or(Fault::Corrupt)?).is_err() {
             return Err(cx.raise(Error::Raised(object::UNICODE_ERROR)));
         }

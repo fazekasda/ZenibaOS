@@ -621,6 +621,12 @@ impl Vm<'_> {
             }
             for (at, separator) in separators.iter_mut().enumerate() {
                 *separator = cx.heap.values(block)?.get(at).ok_or(Fault::Corrupt)?;
+                // Refused before the pass over a long text.
+                if string::buffer(cx.heap, *separator)?
+                    .is_some_and(|text| text.len() > json::MAX_SEPARATOR)
+                {
+                    return Err(cx.raise(Error::SeparatorTooLong));
+                }
                 <crate::bind::Str as crate::bind::Arg>::take(&mut cx, *separator)?;
             }
         }
