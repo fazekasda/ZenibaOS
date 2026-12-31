@@ -340,7 +340,21 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 - **Attributes.** `__name__` is there for every module. A store or a delete raises `AttributeError`, as for a built-in module of MicroPython. `__dict__` is missing.
 - **`import`.** A dotted name goes through the submodules of the first module, as `MICROPY_MODULE_BUILTIN_SUBPACKAGES` does. A name in a built-in module that has no such submodule is `ImportError`. A module that is not in the lists, and a relative import, raise `NotImplementedError` for RS32, from one function, `module::not_built_in`. `from a import *` stores all names without a leading `_` in one step, because a table is short and firmware.
 - **Submodules** have their full name, such as `net.wifi` for the member `wifi` of `net`, and `Module::new` checks it. So no search at the top level finds one by its last part. The owner's list is a `module::ModuleList`, which does not compile when a submodule is missing from it, a name is there twice or it is too long.
-- **`sys.modules`** and the contents of the modules are RS17.
+- **`sys.modules`** is an empty dictionary that `import` looks in before the built-in modules, under each prefix of a dotted name. What a program puts there may be any value. `from x import y` then loads the attribute, also through a property, and a missing one is `ImportError`. `from x import *` of such a value raises `NotImplementedError` for RS32. Built-in modules are not added to the dictionary, as in MicroPython.
+
+### The modules of the VM
+
+`sys`, `gc` and `micropython` are in the VM's own list (`system`), which the owner's list may not repeat. `sys.implementation` is a submodule, so it has no items and no tuple `repr`, unlike MicroPython's attribute tuple.
+
+- **State of a process.** `sys.argv`, `sys.path`, `sys.modules` and the settings of `gc` are in one block that `start` makes and the collector keeps. `Vm::set_arguments` fills the first two. `sys.path = value` is the one store that a built-in module takes.
+- **What the host says.** `sys.platform` and `sys.implementation._machine` are `Host::platform` and `Host::machine`, `"rp2"` unless the owner says else.
+- **`sys.exit`** and `sys.print_exception` run in frames. The report writes one piece a step and then the message as `print` does, so `__str__` of the program is called. A stream as second argument raises `NotImplementedError` for RS82.
+- **`gc.collect()`** starts a collection, which `Vm::run` does in pieces before the frame goes on. So a run stays short and other processes go on.
+- **`gc.disable()`** makes a full heap raise `MemoryError` at once, as in MicroPython. `gc.collect()` still works.
+- **`gc.threshold`** keeps the number in blocks of 16 bytes and has no effect: the collector runs only when an allocation fails.
+- **`gc.mem_free()` and `gc.mem_alloc()`** are in bytes of the arena and count block headers. MicroPython counts blocks of 16 bytes.
+
+`Vm::request_collection` starts a collection between two runs. `zeniba-host` does so after every step with `-X gc-every-step`, which finds a value that nothing roots.
 
 ### Functions of modules
 

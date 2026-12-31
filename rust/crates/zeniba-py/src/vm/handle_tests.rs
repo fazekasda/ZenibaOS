@@ -11,7 +11,7 @@ use std::vec::Vec;
 
 use super::testing::*;
 use super::*;
-use crate::module::{ModuleList, Modules};
+use crate::module::ModuleList;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
 
@@ -71,7 +71,7 @@ impl Host for Board {
     }
 }
 
-#[zeniba_macros::py_module(name = "micropython")]
+#[zeniba_macros::py_module(name = "sample")]
 mod sample {
     use super::Board;
     use crate::Error;
@@ -214,7 +214,7 @@ fn board(
     let mut frames = std::vec![Frame::EMPTY; 16];
     let mut board = Board::default();
     let mut vm = Vm::new(&mut memory, &mut stack, &mut frames, &mut board).unwrap();
-    vm.modules = Modules::new(&MODULES);
+    vm.modules.give(&MODULES);
     vm.start(image).unwrap();
     drive(&mut vm, &mut |vm| {
         for _ in 0..1_000_000 {
@@ -238,25 +238,25 @@ fn ran(arena: usize, image: &[u8], status: Status) -> (Board, Option<Error>) {
     (board, error)
 }
 
-/// `import micropython` and then `code`.
+/// `import sample` and then `code`.
 fn imported(image: &mut Image) -> Asm {
-    let micropython = image.name("micropython");
+    let sample = image.name("sample");
     Asm::default()
         .small(0)
         .op(LOAD_CONST_NONE)
-        .with(IMPORT_NAME, micropython)
-        .with(STORE_NAME, micropython)
+        .with(IMPORT_NAME, sample)
+        .with(STORE_NAME, sample)
 }
 
-/// Pushes `micropython.name()`.
+/// Pushes `sample.name()`.
 fn made(image: &mut Image, code: Asm, name: &str) -> Asm {
-    let [micropython, name] = ["micropython", name].map(|name| image.name(name));
-    code.with(LOAD_NAME, micropython)
+    let [sample, name] = ["sample", name].map(|name| image.name(name));
+    code.with(LOAD_NAME, sample)
         .with(LOAD_METHOD, name)
         .with(CALL_METHOD, 0)
 }
 
-/// `with micropython.open() as f:` around the `body`.
+/// `with sample.open() as f:` around the `body`.
 fn with_file(image: &mut Image, body: impl FnOnce(&mut Image, Asm) -> Asm) -> Vec<u8> {
     let f = image.name("f");
     let code = imported(image);
@@ -331,10 +331,10 @@ fn a_handle_has_a_repr_and_a_str() {
 fn a_method_of_a_type_refuses_another_handle() {
     for method in ["read", "close", "__enter__"] {
         let mut image = Image::new();
-        let [micropython, file, method] =
-            ["micropython", "file", method].map(|name| image.name(name));
+        let [sample, file, method] =
+            ["sample", "file", method].map(|name| image.name(name));
         let code = imported(&mut image)
-            .with(LOAD_NAME, micropython)
+            .with(LOAD_NAME, sample)
             .with(LOAD_ATTR, file)
             .with(LOAD_ATTR, method);
         let code = made(&mut image, code, "start")
@@ -353,7 +353,7 @@ fn a_method_of_a_type_refuses_another_handle() {
 /// ```python
 /// n = 1000
 /// while n:
-///     micropython.open()
+///     sample.open()
 ///     n -= 1
 /// ```
 #[test]
@@ -380,7 +380,7 @@ fn collections_close_dead_handles() {
 }
 
 /// ```python
-/// print(micropython.open().read())
+/// print(sample.open().read())
 /// ```
 /// Nothing but the frame of the wait holds the handle.
 #[test]
@@ -404,10 +404,10 @@ fn a_function_that_waits_gives_the_outcome() {
 }
 
 /// ```python
-/// f = micropython.open()
+/// f = sample.open()
 /// def g():
 ///     f.close()
-/// micropython.set(g)
+/// sample.set(g)
 /// f.read()
 /// ```
 /// The kept function closes the handle while the program waits for it: the
@@ -415,8 +415,8 @@ fn a_function_that_waits_gives_the_outcome() {
 #[test]
 fn a_kept_function_can_close_a_handle_that_is_waited_for() {
     let mut image = Image::new();
-    let [f, g, close, set, read, micropython] =
-        ["f", "g", "close", "set", "read", "micropython"].map(|name| image.name(name));
+    let [f, g, close, set, read, sample] =
+        ["f", "g", "close", "set", "read", "sample"].map(|name| image.name(name));
     let child = Func {
         name: g,
         n_state: 8,
@@ -433,7 +433,7 @@ fn a_kept_function_can_close_a_handle_that_is_waited_for() {
         .with(STORE_NAME, f)
         .with(MAKE_FUNCTION, 0)
         .with(STORE_NAME, g)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, set)
         .with(LOAD_NAME, g)
         .with(CALL_METHOD, 1)
@@ -465,15 +465,15 @@ fn a_kept_function_can_close_a_handle_that_is_waited_for() {
 /// ```python
 /// def g():
 ///     pass
-/// micropython.set(g)
-/// micropython.open().read()
+/// sample.set(g)
+/// sample.open().read()
 /// ```
 /// Without a free frame the call stays pending, and the owner sees it.
 #[test]
 fn a_call_without_room_stays_pending() {
     let mut image = Image::new();
-    let [g, set, read, micropython] =
-        ["g", "set", "read", "micropython"].map(|name| image.name(name));
+    let [g, set, read, sample] =
+        ["g", "set", "read", "sample"].map(|name| image.name(name));
     let child = Func {
         name: g,
         n_state: 8,
@@ -483,7 +483,7 @@ fn a_call_without_room_stays_pending() {
     let code = imported(&mut image)
         .with(MAKE_FUNCTION, 0)
         .with(STORE_NAME, g)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, set)
         .with(LOAD_NAME, g)
         .with(CALL_METHOD, 1)
@@ -520,22 +520,22 @@ enum View {
     Viewed,
 }
 
-/// `v = micropython.slice()`, then `how`, then enough dead handles for
+/// `v = sample.slice()`, then `how`, then enough dead handles for
 /// collections, then `print(bytes(v))` when there is a view.
 fn shared_view(how: View) -> Board {
     let mut image = Image::new();
-    let [v, n, slice, micropython, print, bytes, memoryview] = [
+    let [v, n, slice, sample, print, bytes, memoryview] = [
         "v",
         "n",
         "slice",
-        "micropython",
+        "sample",
         "print",
         "bytes",
         "memoryview",
     ]
     .map(|name| image.name(name));
     let code = imported(&mut image)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, slice)
         .with(CALL_METHOD, 0)
         .with(STORE_NAME, v);
@@ -593,19 +593,19 @@ fn a_view_keeps_its_handle_alive() {
 }
 
 /// ```python
-/// micropython.set(<a function that prints 1>)
+/// sample.set(<a function that prints 1>)
 /// n = 3000
 /// while n:
-///     micropython.open()
+///     sample.open()
 ///     n -= 1
-/// micropython.open().read()
+/// sample.open().read()
 /// ```
 /// Only the table holds the function, over many collections.
 #[test]
 fn a_function_that_only_the_table_holds_stays() {
     let mut image = Image::new();
-    let [g, n, set, read, micropython, print] =
-        ["g", "n", "set", "read", "micropython", "print"].map(|name| image.name(name));
+    let [g, n, set, read, sample, print] =
+        ["g", "n", "set", "read", "sample", "print"].map(|name| image.name(name));
     let child = Func {
         name: g,
         n_state: 8,
@@ -618,7 +618,7 @@ fn a_function_that_only_the_table_holds_stays() {
         ..Func::default()
     };
     let code = imported(&mut image)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, set)
         .with(MAKE_FUNCTION, 0)
         .with(CALL_METHOD, 1)
@@ -652,13 +652,13 @@ fn a_function_that_only_the_table_holds_stays() {
     assert_eq!(board.written, b"1\n");
 }
 
-/// `micropython.set(1)`
+/// `sample.set(1)`
 #[test]
 fn a_value_that_cannot_be_called_is_not_kept() {
     let mut image = Image::new();
-    let [set, micropython] = ["set", "micropython"].map(|name| image.name(name));
+    let [set, sample] = ["set", "sample"].map(|name| image.name(name));
     let code = imported(&mut image)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, set)
         .small(1)
         .with(CALL_METHOD, 1)
@@ -672,19 +672,19 @@ fn a_value_that_cannot_be_called_is_not_kept() {
 /// ```python
 /// n = 17
 /// while n:
-///     micropython.set(print)
+///     sample.set(print)
 ///     n -= 1
 /// ```
 #[test]
 fn the_table_refuses_the_seventeenth_function() {
     let mut image = Image::new();
-    let [n, set, micropython, print] =
-        ["n", "set", "micropython", "print"].map(|name| image.name(name));
+    let [n, set, sample, print] =
+        ["n", "set", "sample", "print"].map(|name| image.name(name));
     let code = imported(&mut image)
         .small(17)
         .with(STORE_NAME, n)
         .label(0)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, set)
         .with(LOAD_NAME, print)
         .with(CALL_METHOD, 1)
@@ -701,13 +701,13 @@ fn the_table_refuses_the_seventeenth_function() {
     assert_eq!(board.kept.len(), 16);
 }
 
-/// `micropython.set(print, True)`
+/// `sample.set(print, True)`
 #[test]
 fn a_refused_function_leaves_its_place_free() {
     let mut image = Image::new();
-    let [set, micropython, print] = ["set", "micropython", "print"].map(|name| image.name(name));
+    let [set, sample, print] = ["set", "sample", "print"].map(|name| image.name(name));
     let code = imported(&mut image)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, set)
         .with(LOAD_NAME, print)
         .op(LOAD_CONST_TRUE)
@@ -722,19 +722,19 @@ fn a_refused_function_leaves_its_place_free() {
 }
 
 /// ```python
-/// micropython.split(print)
-/// micropython.split(print)
-/// micropython.open().read()
+/// sample.split(print)
+/// sample.split(print)
+/// sample.open().read()
 /// ```
 #[test]
 fn a_new_handler_takes_the_place_of_the_old_one() {
     let mut image = Image::new();
-    let [split, read, micropython, print] =
-        ["split", "read", "micropython", "print"].map(|name| image.name(name));
+    let [split, read, sample, print] =
+        ["split", "read", "sample", "print"].map(|name| image.name(name));
     let mut code = imported(&mut image);
     for _ in 0..2 {
         code = code
-            .with(LOAD_NAME, micropython)
+            .with(LOAD_NAME, sample)
             .with(LOAD_METHOD, split)
             .with(LOAD_NAME, print)
             .with(CALL_METHOD, 1)
@@ -754,7 +754,7 @@ fn a_new_handler_takes_the_place_of_the_old_one() {
 }
 
 /// ```python
-/// f = micropython.open()
+/// f = sample.open()
 /// v = f.write()
 /// f.close()
 /// bytes(v)
@@ -785,7 +785,7 @@ fn a_view_of_a_closed_handle_is_gone() {
     assert_eq!(board.closed, [(1, 1)]);
 }
 
-/// `print(micropython.open().read())`, as above.
+/// `print(sample.open().read())`, as above.
 fn reading(image: &mut Image) -> Vec<u8> {
     let [print, read] = ["print", "read"].map(|name| image.name(name));
     let code = imported(image).with(LOAD_NAME, print);
@@ -829,8 +829,8 @@ fn a_raise_after_the_result_leaves_it() {
 }
 
 /// ```python
-/// micropython.sum()
-/// micropython.stop()
+/// sample.sum()
+/// sample.stop()
 /// ```
 /// Each part runs out of memory once and runs again, and the host starts one
 /// operation.
@@ -853,16 +853,16 @@ fn both_parts_of_a_wait_run_again_after_a_collection() {
 
 /// ```python
 /// b = bytearray(3)
-/// micropython.sum()
-/// micropython.send("a" + "b", b)
+/// sample.sum()
+/// sample.send("a" + "b", b)
 /// print(b)
 /// ```
 /// Only the frame of the wait holds the new `str`, over a collection.
 #[test]
 fn a_str_and_a_bytearray_are_kept_over_a_wait() {
     let mut image = Image::new();
-    let [b, a, second, bytearray, print, micropython, send] =
-        ["b", "a", "bc", "bytearray", "print", "micropython", "send"].map(|name| image.name(name));
+    let [b, a, second, bytearray, print, sample, send] =
+        ["b", "a", "bc", "bytearray", "print", "sample", "send"].map(|name| image.name(name));
     let code = imported(&mut image)
         .with(LOAD_NAME, bytearray)
         .small(3)
@@ -870,7 +870,7 @@ fn a_str_and_a_bytearray_are_kept_over_a_wait() {
         .with(STORE_NAME, b);
     let code = made(&mut image, code, "sum")
         .op(POP_TOP)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, send)
         .with(LOAD_CONST_STRING, a)
         .with(LOAD_CONST_STRING, second)
@@ -906,9 +906,9 @@ fn a_number_above_32_bits_comes_back_whole() {
 #[test]
 fn a_type_of_handles_cannot_be_called() {
     let mut image = Image::new();
-    let [micropython, file] = ["micropython", "file"].map(|name| image.name(name));
+    let [sample, file] = ["sample", "file"].map(|name| image.name(name));
     let code = imported(&mut image)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, file)
         .with(CALL_METHOD, 0)
         .op(POP_TOP);

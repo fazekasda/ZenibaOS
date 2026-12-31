@@ -298,11 +298,9 @@ impl Default for Modules {
 }
 
 impl Modules {
-    pub(crate) fn new(list: &ModuleList) -> Self {
-        Self {
-            given: list.modules,
-            ..Self::default()
-        }
+    /// Adds the modules of the owner.
+    pub(crate) fn give(&mut self, list: &ModuleList) {
+        self.given = list.modules;
     }
 
     pub(crate) fn state(self) -> Value {

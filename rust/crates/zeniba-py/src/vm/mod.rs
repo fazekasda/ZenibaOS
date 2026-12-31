@@ -242,7 +242,7 @@ impl<'m> Vm<'m> {
     /// [`Vm::start`].
     #[must_use]
     pub fn with_modules(mut self, modules: &ModuleList) -> Self {
-        self.modules = Modules::new(modules);
+        self.modules.give(modules);
         self
     }
 
