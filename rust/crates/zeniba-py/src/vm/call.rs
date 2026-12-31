@@ -1400,7 +1400,8 @@ impl Vm<'_> {
 
 /// Whether a call of `called` takes, for an instance of a class with a
 /// built-in base, the value of that base: the built-in types and functions that
-/// read their arguments by their kind and store none of them.
+/// read their arguments by their kind. An argument that they keep or give back,
+/// such as the function of `map` or the default of `next`, is left as it is.
 fn takes_base(called: Value) -> bool {
     [
         object::BOOL_TYPE,
