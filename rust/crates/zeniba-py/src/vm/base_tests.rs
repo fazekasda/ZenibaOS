@@ -13,7 +13,8 @@ use super::container_tests::collecting;
 use super::exception_tests::prints;
 use super::generator_tests::module;
 use super::handler_tests::try_except_at;
-use super::testing::{Asm, Func, Image};
+use super::testing::{Asm, Func, Image, Room};
+use super::traceback_tests::reports;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
 
@@ -393,4 +394,348 @@ fn with_takes_enter_and_exit_from_a_property_or_getattr() {
     code = print(&mut image, code, |code| code.with(LOAD_CONST_STRING, end));
     let expected = "in\nout\n__exit__\n__enter__\nin\nout\nend\n";
     check(&image, children, code, expected);
+}
+
+/// A function of the module that has only `n_state` slots, as the compiler
+/// gives it.
+fn tight(image: &mut Image, name: &str, n_state: u32, code: Asm) -> Func {
+    Func {
+        n_state,
+        ..method(image, name, &[], code)
+    }
+}
+
+fn define_all(image: &mut Image, code: Asm, names: &[&str], from: u32) -> Asm {
+    names.iter().zip(from..).fold(code, |code, (name, child)| {
+        code.with(MAKE_FUNCTION, child)
+            .with(STORE_NAME, image.name(name))
+    })
+}
+
+/// ```python
+/// class E(Exception):
+///     def __init__(self): pass
+/// class C(Exception):
+///     def __new__(cls): return cls
+/// class V(Exception):
+///     def __new__(cls): return ValueError
+/// def f(): raise E
+/// def g(): raise E from None
+/// def c(): raise C
+/// def v(): raise V
+/// for x in (f, g, c, v):
+///     try: x()
+///     except Exception as e: print(repr(e))
+/// ```
+#[test]
+fn raise_constructs_in_a_frame_without_spare_slots() {
+    let mut image = Image::new();
+    let [e, c, v, value_error] = ["E", "C", "V", "ValueError"].map(|n| image.name(n));
+    let init = method(&mut image, "__init__", &["self"], a().end());
+    let itself = method(
+        &mut image,
+        "__new__",
+        &["cls"],
+        a().load(0).op(RETURN_VALUE),
+    );
+    let other = method(
+        &mut image,
+        "__new__",
+        &["cls"],
+        a().with(LOAD_GLOBAL, value_error).op(RETURN_VALUE),
+    );
+    let children = std::vec![
+        body(&mut image, "E", std::vec![init], a()),
+        body(&mut image, "C", std::vec![itself], a()),
+        body(&mut image, "V", std::vec![other], a()),
+        tight(&mut image, "f", 1, a().with(LOAD_GLOBAL, e).op(RAISE_OBJ)),
+        tight(
+            &mut image,
+            "g",
+            2,
+            a().with(LOAD_GLOBAL, e).op(LOAD_CONST_NONE).op(RAISE_FROM)
+        ),
+        tight(&mut image, "c", 1, a().with(LOAD_GLOBAL, c).op(RAISE_OBJ)),
+        tight(&mut image, "v", 1, a().with(LOAD_GLOBAL, v).op(RAISE_OBJ)),
+    ];
+    let mut code = class(&mut image, a(), "E", 0, &["Exception"]);
+    code = class(&mut image, code, "C", 1, &["Exception"]);
+    code = class(&mut image, code, "V", 2, &["Exception"]);
+    code = define_all(&mut image, code, &["f", "g", "c", "v"], 3);
+    for (at, function) in [(0, "f"), (10, "g"), (20, "c"), (30, "v")] {
+        code = caught(
+            &mut image,
+            code,
+            at,
+            "Exception",
+            |image, code| {
+                load(image, code, function)
+                    .with(CALL_FUNCTION, 0)
+                    .op(POP_TOP)
+            },
+            |image, code| print_of(image, code, "repr", "e"),
+        );
+    }
+    let refused = "TypeError('exceptions must derive from BaseException',)\n";
+    let expected = std::format!("E()\nE()\n{refused}{refused}");
+    check(&image, children, code, &expected);
+}
+
+/// ```python
+/// class B(Exception): pass
+/// kept = B("kept")
+/// plain = B()
+/// def k(cls, a): return kept
+/// def p(cls, a): return plain
+/// B.__new__ = k
+/// B("other"); print(kept.args)
+/// B.__new__ = p
+/// B("other"); print(plain.args)
+/// class P(Exception): pass
+/// class Q(StopIteration): pass
+/// print(super(P, P(1, 2)).args)
+/// print(super(Q, Q(5)).value)
+/// classes = tuple([KeyError] * 40) + (ValueError,)
+/// try: raise ValueError(1)
+/// except classes as e: print(e)
+/// ```
+#[test]
+fn an_instance_keeps_its_arguments_and_shows_them_through_super() {
+    let mut image = Image::new();
+    let [b, kept, plain, args, new, value, classes] =
+        ["B", "kept", "plain", "args", "__new__", "value", "classes"].map(|n| image.name(n));
+    let gives = |image: &mut Image, name, global| {
+        method(
+            image,
+            name,
+            &["cls", "a"],
+            a().with(LOAD_GLOBAL, global).op(RETURN_VALUE),
+        )
+    };
+    let children = std::vec![
+        body(&mut image, "B", Vec::new(), a()),
+        gives(&mut image, "k", kept),
+        gives(&mut image, "p", plain),
+        body(&mut image, "P", Vec::new(), a()),
+        body(&mut image, "Q", Vec::new(), a()),
+    ];
+    let mut code = class(&mut image, a(), "B", 0, &["Exception"]);
+    let other = image.name("other");
+    code = code
+        .with(LOAD_NAME, b)
+        .with(LOAD_CONST_STRING, kept)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, kept)
+        .with(LOAD_NAME, b)
+        .with(CALL_FUNCTION, 0)
+        .with(STORE_NAME, plain);
+    code = define_all(&mut image, code, &["k", "p"], 1);
+    for (function, saved) in [("k", kept), ("p", plain)] {
+        let function = image.name(function);
+        code = code
+            .with(LOAD_NAME, function)
+            .with(LOAD_NAME, b)
+            .with(STORE_ATTR, new)
+            .with(LOAD_NAME, b)
+            .with(LOAD_CONST_STRING, other)
+            .with(CALL_FUNCTION, 1)
+            .op(POP_TOP);
+        code = print(&mut image, code, |code| {
+            code.with(LOAD_NAME, saved).with(LOAD_ATTR, args)
+        });
+    }
+    code = class(&mut image, code, "P", 3, &["Exception"]);
+    code = class(&mut image, code, "Q", 4, &["StopIteration"]);
+    let super_name = image.name("super");
+    for (class, numbers, attribute) in [("P", &[1, 2][..], args), ("Q", &[5][..], value)] {
+        let class = image.name(class);
+        code = print(&mut image, code, |code| {
+            let mut code = code
+                .with(LOAD_NAME, super_name)
+                .with(LOAD_NAME, class)
+                .with(LOAD_NAME, class);
+            for &n in numbers {
+                code = code.small(n);
+            }
+            code.with(CALL_FUNCTION, numbers.len() as u32)
+                .with(CALL_FUNCTION, 2)
+                .with(LOAD_ATTR, attribute)
+        });
+    }
+    let [tuple, key_error, value_error] =
+        ["tuple", "KeyError", "ValueError"].map(|n| image.name(n));
+    code = code
+        .with(LOAD_NAME, tuple)
+        .with(LOAD_NAME, key_error)
+        .with(BUILD_LIST, 1)
+        .small(40)
+        .binary(BinaryOp::Multiply)
+        .with(CALL_FUNCTION, 1)
+        .with(LOAD_NAME, value_error)
+        .with(BUILD_TUPLE, 1)
+        .binary(BinaryOp::Add)
+        .with(STORE_NAME, classes);
+    code = caught(
+        &mut image,
+        code,
+        0,
+        "classes",
+        |image, code| {
+            load(image, code, "ValueError")
+                .small(1)
+                .with(CALL_FUNCTION, 1)
+                .op(RAISE_OBJ)
+        },
+        |image, code| {
+            let e = image.name("e");
+            print(image, code, |code| code.with(LOAD_NAME, e))
+        },
+    );
+    let expected = "('kept',)\n()\n(1, 2)\n5\n1\n";
+    check(&image, children, code, expected);
+}
+
+/// ```python
+/// class E(Exception):
+///     def __str__(self): return "five"
+/// print(ValueError(E()))
+/// print(str(Exception(ValueError(KeyError(E())))))
+/// class H(Exception):
+///     def __str__(self): return ValueError("boom")
+/// class W(Exception):
+///     def __repr__(self): return KeyError("k")
+/// print(H()); print(str(H())); print(repr(W()))
+/// ```
+#[test]
+fn a_text_method_is_used_through_exceptions_and_may_return_one() {
+    let mut image = Image::new();
+    let [five, boom, k, value_error, key_error] =
+        ["five", "boom", "k", "ValueError", "KeyError"].map(|n| image.name(n));
+    let text = method(
+        &mut image,
+        "__str__",
+        &["self"],
+        a().with(LOAD_CONST_STRING, five).op(RETURN_VALUE),
+    );
+    let raising = |image: &mut Image, name, class, argument| {
+        method(
+            image,
+            name,
+            &["self"],
+            a().with(LOAD_GLOBAL, class)
+                .with(LOAD_CONST_STRING, argument)
+                .with(CALL_FUNCTION, 1)
+                .op(RETURN_VALUE),
+        )
+    };
+    let h = raising(&mut image, "__str__", value_error, boom);
+    let w = raising(&mut image, "__repr__", key_error, k);
+    let children = std::vec![
+        body(&mut image, "E", std::vec![text], a()),
+        body(&mut image, "H", std::vec![h], a()),
+        body(&mut image, "W", std::vec![w], a()),
+    ];
+    let mut code = class(&mut image, a(), "E", 0, &["Exception"]);
+    code = class(&mut image, code, "H", 1, &["Exception"]);
+    code = class(&mut image, code, "W", 2, &["Exception"]);
+    let [e, h, w, exception, str_name, repr_name] =
+        ["E", "H", "W", "Exception", "str", "repr"].map(|n| image.name(n));
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, value_error)
+            .with(LOAD_NAME, e)
+            .with(CALL_FUNCTION, 0)
+            .with(CALL_FUNCTION, 1)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, str_name)
+            .with(LOAD_NAME, exception)
+            .with(LOAD_NAME, value_error)
+            .with(LOAD_NAME, key_error)
+            .with(LOAD_NAME, e)
+            .with(CALL_FUNCTION, 0)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, h).with(CALL_FUNCTION, 0)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, str_name)
+            .with(LOAD_NAME, h)
+            .with(CALL_FUNCTION, 0)
+            .with(CALL_FUNCTION, 1)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, repr_name)
+            .with(LOAD_NAME, w)
+            .with(CALL_FUNCTION, 0)
+            .with(CALL_FUNCTION, 1)
+    });
+    check(&image, children, code, "five\nfive\nboom\nboom\nk\n");
+}
+
+/// ```python
+/// class U(Exception):
+///     def re(self): super().__init__("new")
+/// u = U("old")
+/// def one(): raise u
+/// try: one()
+/// except U: pass
+/// u.re()
+/// raise u
+/// ```
+#[test]
+fn a_second_init_drops_the_frames_the_exception_passed() {
+    let mut image = Image::new();
+    let [super_name, u_class, init, u, old, new, re, one] =
+        ["super", "U", "__init__", "u", "old", "new", "re", "one"].map(|n| image.name(n));
+    let again = method(
+        &mut image,
+        "re",
+        &["self"],
+        a().with(LOAD_GLOBAL, super_name)
+            .with(LOAD_GLOBAL, u_class)
+            .load(0)
+            .with(LOAD_SUPER_METHOD, init)
+            .with(LOAD_CONST_STRING, new)
+            .with(CALL_METHOD, 1)
+            .op(POP_TOP)
+            .end(),
+    );
+    let children = std::vec![
+        body(&mut image, "U", std::vec![again], a()),
+        tight(&mut image, "one", 1, a().with(LOAD_GLOBAL, u).op(RAISE_OBJ)),
+    ];
+    let mut code = class(&mut image, a(), "U", 0, &["Exception"]);
+    code = code
+        .with(LOAD_NAME, u_class)
+        .with(LOAD_CONST_STRING, old)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, u);
+    code = define_all(&mut image, code, &["one"], 1);
+    code = caught(
+        &mut image,
+        code,
+        0,
+        "U",
+        |_, code| code.with(LOAD_NAME, one).with(CALL_FUNCTION, 0).op(POP_TOP),
+        |_, code| code,
+    );
+    code = code
+        .with(LOAD_NAME, u)
+        .with(LOAD_METHOD, re)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP)
+        .with(LOAD_NAME, u)
+        .op(RAISE_OBJ);
+    let built = image.build(module(1, children, code.end()));
+    reports(
+        Room::default(),
+        &built,
+        "Traceback (most recent call last):\n  \
+         File \"t.py\", line 1, in <module>\n\
+         U: new\n",
+    );
 }
