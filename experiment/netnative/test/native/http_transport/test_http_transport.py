@@ -1843,7 +1843,9 @@ for i in range(3):
     c.end(i, 1)
 restart()
 
-# The service stops while core 1 waits, before and after core 0 answers.
+# The service stops while core 1 waits, before and after core 0 answers. On the badge
+# shutdown() refuses beside a worker (../ctf_radio). Here the worker slot is empty, as for a
+# plain thread on core 1.
 t = c.transport()
 for name, turn in (
     ("before the answer", lambda: (svc.shutdown(), n.advance(5))),

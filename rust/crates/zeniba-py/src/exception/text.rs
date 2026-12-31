@@ -27,6 +27,7 @@
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
 use super::{error_of, is_instance};
+use crate::class;
 use crate::error::FormatText;
 use crate::heap::{Heap, Kind};
 use crate::int::{self, PRINT_TEXT, short_decimal};
@@ -99,6 +100,19 @@ pub(crate) struct Cursor {
     pub(crate) quote: u8,
 }
 
+/// What scans of chains have used of [`LINKS`] and [`SCAN_WORDS`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Spent {
+    pub(crate) links: usize,
+    words: usize,
+}
+
+impl Spent {
+    pub(crate) fn words(self) -> usize {
+        self.words
+    }
+}
+
 /// Where the text of an exception comes from.
 #[derive(Clone, Copy)]
 pub(crate) enum Shown {
@@ -115,34 +129,42 @@ pub(crate) enum Shown {
 }
 
 /// The links of a chain of exceptions that one call of [`shown`] follows.
-const LINKS: usize = 128;
+pub(crate) const LINKS: usize = 128;
 /// The words that a link costs.
 const LINK_WORDS: usize = 12;
+/// The words after which a call of [`shown`] follows no further link: a link
+/// with a text method to look for costs a look at every class of its order.
+const SCAN_WORDS: usize = 4096;
+/// The links that the whole text of one exception follows. `__init__` called
+/// again can close a chain to a ring, which MicroPython ends when its
+/// recursion goes too deep.
+pub(crate) const MAX_CHAIN: usize = 4096;
 
 /// What `str(exception)` shows. An only argument that is itself an exception
-/// shows its own text, so this follows the chain, [`LINKS`] of it at most.
-pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
-    Ok(shown_at(cx, exception)?.0)
-}
-
-/// [`shown`], and the last exception of the chain that it got to.
-pub(crate) fn shown_at(
+/// shows its own text, so this follows the chain, [`LINKS`] of it at most. With
+/// `hooks` it stops at one whose class has a `__str__` or `__repr__` that `str`
+/// calls, for a caller that can run Python.
+pub(crate) fn shown(
     cx: &mut Context<'_, '_>,
     exception: Value,
-) -> Result<(Shown, Value), Fault> {
-    shown_within(cx, exception, &mut 0)
+    hooks: bool,
+) -> Result<Shown, Fault> {
+    Ok(shown_within(cx, exception, hooks, &mut Spent::default())?.0)
 }
 
-/// [`shown_at`] for a scan over several values, which share `links`: how many
-/// of [`LINKS`] have been followed. Without any left the chain goes on.
+/// [`shown`], and the last exception of the chain that it got to, for a scan
+/// over several values, which share what they have `spent`: the links out of
+/// [`LINKS`] and the words out of [`SCAN_WORDS`]. Without any left the chain
+/// goes on.
 pub(crate) fn shown_within(
     cx: &mut Context<'_, '_>,
     exception: Value,
-    links: &mut usize,
+    hooks: bool,
+    spent: &mut Spent,
 ) -> Result<(Shown, Value), Fault> {
-    let (mut at, before) = (exception, *links);
-    let shown = follow(cx, &mut at, links);
-    cx.charge((*links - before) * LINK_WORDS);
+    let (mut at, before) = (exception, spent.links);
+    let shown = follow(cx, &mut at, hooks, spent);
+    cx.charge((spent.links - before) * LINK_WORDS);
     Ok((shown?, at))
 }
 
@@ -166,19 +188,35 @@ pub(crate) fn is_long_message(cx: &Context<'_, '_>, error: Error) -> Result<bool
 }
 
 /// [`shown`] to the end of the chain, however long, for what runs to the end
-/// anyway.
-pub(crate) fn shown_to_end(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
+/// anyway. `links` counts towards [`MAX_CHAIN`], and `None` is a longer chain,
+/// as a ring is.
+pub(crate) fn shown_to_end(
+    cx: &mut Context<'_, '_>,
+    exception: Value,
+    links: &mut usize,
+) -> Result<Option<Shown>, Fault> {
     let mut exception = exception;
     loop {
-        match shown(cx, exception)? {
+        let mut spent = Spent::default();
+        let shown = shown_within(cx, exception, false, &mut spent)?.0;
+        *links += spent.links;
+        if *links > MAX_CHAIN {
+            return Ok(None);
+        }
+        match shown {
             Shown::Further(next) => exception = next,
-            shown => return Ok(shown),
+            shown => return Ok(Some(shown)),
         }
     }
 }
 
-fn follow(cx: &mut Context<'_, '_>, at: &mut Value, links: &mut usize) -> Result<Shown, Fault> {
-    while *links < LINKS {
+fn follow(
+    cx: &mut Context<'_, '_>,
+    at: &mut Value,
+    hooks: bool,
+    spent: &mut Spent,
+) -> Result<Shown, Fault> {
+    while spent.links < LINKS && spent.words < SCAN_WORDS {
         let exception = *at;
         let args = super::get(cx.heap, exception, super::ARGS)?;
         let value = if args.is_null() {
@@ -208,11 +246,17 @@ fn follow(cx: &mut Context<'_, '_>, at: &mut Value, links: &mut usize) -> Result
                 _ => return Ok(Shown::Tuple(args)),
             }
         };
-        if !is_instance(cx.heap, value)? {
+        let mut hooked = false;
+        if hooks && is_instance(cx.heap, value)? {
+            spent.words += class::look_words(cx.heap, class::of(cx.heap, value)?)?;
+            hooked = class::text_method(cx, value, true)?.is_some();
+        }
+        if hooked || !is_instance(cx.heap, value)? {
             return Ok(Shown::One(value));
         }
-        // A chain ends: an exception holds only values that are older.
-        *links += 1;
+        // A ring ends at the limit of the caller.
+        spent.links += 1;
+        spent.words += LINK_WORDS;
         *at = value;
     }
     Ok(Shown::Further(*at))
@@ -226,7 +270,7 @@ fn errno(
     args: Value,
     count: usize,
 ) -> Result<Option<&'static [u8]>, Fault> {
-    if super::class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
+    if super::base_class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
         return Ok(None);
     }
     errno_name(cx, args)
@@ -668,6 +712,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::Unreadable => one(b"unreadable attribute"),
         Error::NoSuchAttribute => one(b"no such attribute"),
         Error::NameTooLong => one(b"name too long"),
+        Error::LayoutConflict => one(b"multiple bases have instance lay-out conflict"),
         Error::NotClass => one(b"issubclass() arg 1 must be a class"),
         Error::NotClassInfo => one(b"issubclass() arg 2 must be a class or a tuple of classes"),
         Error::PairLength => one(b"dict update sequence has wrong length"),
@@ -911,7 +956,9 @@ fn choose_quote(cx: &mut Context<'_, '_>, value: Value, cursor: &mut Cursor) -> 
 /// `print` of an exception, all at once, as for a `str`. It allocates
 /// nothing.
 pub(crate) fn print(cx: &mut Context<'_, '_>, exception: Value) -> Result<(), Fault> {
-    let shown = shown_to_end(cx, exception)?;
+    let Some(shown) = shown_to_end(cx, exception, &mut 0)? else {
+        return Err(cx.raise(Error::Recursion));
+    };
     let mut n = 0;
     while let Some(part) = part(cx, shown, n)? {
         if part == Part::Unprintable {

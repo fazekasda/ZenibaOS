@@ -15,6 +15,7 @@ basics/array_micropython.py  RS13 RS32 RS83: list, dict or set, module array, im
 basics/assign_expr_scope.py  RS13: built-ins, container methods, list, dict or set
 basics/async_await.py  after the experiment: async
 basics/async_def.py  after the experiment: async
+basics/async_for.py  after the experiment: async
 basics/async_with.py  after the experiment: async
 basics/async_with_break.py  after the experiment: async
 basics/async_with_return.py  after the experiment: async
@@ -63,7 +64,6 @@ basics/class_reverse_op.py  RS12c RS13: formatting, classes, built-ins
 basics/class_setname_hazard_rand.py  RS13 RS17 RS32 RS83: classes, built-ins, list, dict or set, container methods, module random, module re, import
 basics/class_staticclassmethod.py  RS13: classes, built-ins, list, dict or set
 basics/class_store_class.py  RS13 RS32 RS83: list, dict or set, classes, built-ins, module collections, import
-basics/class_str.py  RS12c RS13: formatting, classes
 basics/class_super.py  RS13: the text of a `super` object
 basics/deque1.py  RS13 RS32 RS83: container methods, module collections, import
 basics/deque2.py  RS13 RS32 RS83: list, dict or set, container methods, built-ins, module collections, import

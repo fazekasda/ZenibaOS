@@ -70,7 +70,7 @@ slot is occupied, because the worker may be inside a call into the service. The
 shell empties both slots first. On the console, stop the worker with
 `_zeniba.stop()` and call `_zeniba.run()` until `_zeniba.occupant(1)` is 0. A soft
 reset needs none of this. A slot that a soft reset left occupied does not count,
-because the worker loop on core 1 has ended. The CTF image has no such check until 40C3 is over.
+because the worker loop on core 1 has ended.
 
 The timeout is `ZNC_COVER_MS`, 12 seconds. With the radio up, the stop path
 makes at most three radio ioctls: the leave, then the signal and BSSID reads
@@ -160,7 +160,8 @@ Sleep and USB disk mode each rebooted after about 12 s and were reported once.
 
 ## A scan while the service does not run
 
-Fixed on 26 December 2026 in `tufty2350-netnative` and `tufty2350-netnative-full`.
+Fixed on 26 December 2026 in `tufty2350-netnative` and `tufty2350-netnative-full`, and
+on 31 December 2026 in `tufty2350-ctf`.
 
 The scan service in `firmware/net/scan_service.c` works only while the network
 service runs. An app can ask at other times. Before the fix that went wrong in
@@ -186,10 +187,11 @@ from the beginning of its stop. A scan is [refused as
 busy](wifi-scan.md#while-the-network-service-does-not-run) then, and a soft reset
 before the first start leaves the scan service alone.
 
-**The CTF image does not have this fix**, in any of the three cases. It stays the
-image that was tested for 40C3. `ctfRuntime` in `experiment/netnative/default.nix`
-takes the change back out with `patches/scan-before-service.patch`. After 40C3,
-delete that block and the patch, and record the new digest.
+The build of the CTF image for 40C3 (UF2 `42460fca…`) does not have this fix, in any
+of the three cases. On 31 December a copy of Citizen that scans while it is loaded was
+saved as boot app, one emulator run for each image. The build for 40C3 halted core 0. The
+present image (`94d08e39…`) refused the scan as busy and went on. No check repeats this on
+the image. `netnative-ctf-radio-tests` covers the refusal with the image's sources.
 
 ## Signal and BSSID readings
 
@@ -285,7 +287,7 @@ Core 0 holds that lock with MicroPython's scheduler locked
 Other reads of `/system`, by the shell, the Settings pages and an app's own
 `open()`, do not take that lock. Below it, every call into FatFs and littlefs takes
 a lock of its own (`zeniba_fs_guard.c`,
-[file access from two cores](file-access.md)). The CTF image is without that one.
+[file access from two cores](file-access.md)).
 
 ## Compatibility matrix
 

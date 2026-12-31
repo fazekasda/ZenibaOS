@@ -68,7 +68,7 @@ HF16 (the parser takes no shared arena) changed C code, not the frozen modules. 
 
 ## The CTF image
 
-`tufty2350-ctf` is outside the growth limit. It keeps at least 393,216 B (384 KiB) of the partition free, which its [audit](../experiment/netnative/audit.py) checks on the linked image. The other native networking images keep 327,680 B. With the CTF store and mailbox frozen in, the datagrams of CTF16 and the answer deadline of CTF28, the image leaves 424,280 B free, 31,064 B above its floor. Every later change keeps it above the floor or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
+`tufty2350-ctf` is outside the growth limit. It keeps at least 393,216 B (384 KiB) of the partition free, which its [audit](../experiment/netnative/audit.py) checks on the linked image. The other native networking images keep 327,680 B. With the CTF store and mailbox frozen in, the datagrams of CTF16, the answer deadline of CTF28 and the three fixes of 31 December 2026, the image leaves 421,920 B free, 28,704 B above its floor. Every later change keeps it above the floor or states the shortfall in `CTF_SHORT` ([rule](ctf-flash.md#rule)).
 
 ## Tests
 

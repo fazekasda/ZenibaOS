@@ -579,7 +579,7 @@ impl<'m> Vm<'m> {
             self.raised = Value::NULL;
             self.calling = false;
         } else if let Some(catch) = operation.catch {
-            let class = exception::class_of(&self.heap, self.raised)?;
+            let class = exception::base_class_of(&self.heap, self.raised)?;
             if let Some(value) = catch(&mut Native { vm: self }, class)? {
                 self.raised = Value::NULL;
                 self.leave_frame(value)?;
@@ -588,7 +588,7 @@ impl<'m> Vm<'m> {
         }
         self.pop_frame()?;
         if adapter {
-            let class = exception::class_of(&self.heap, self.raised)?;
+            let class = exception::base_class_of(&self.heap, self.raised)?;
             // As `vm.c`, which ends a `for` loop, and a `yield from` with the
             // value.
             if exception::is_subclass(class, object::STOP_ITERATION) {

@@ -12,7 +12,7 @@ use super::container_tests::collecting;
 use super::exception_tests::{output, prints};
 use super::generator_tests::module;
 use super::testing::{Asm, Func, Image, Room, run, run_with};
-use crate::class::{self, Order};
+use crate::class::{self, Merged, Order};
 use crate::heap::Kind;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
@@ -247,7 +247,7 @@ fn errors_name_the_class() {
         &["self"],
         a().small(1).op(RETURN_VALUE),
     );
-    let repr = method(&mut image, "__repr__", &["self"], a().end());
+    let repr = method(&mut image, "__add__", &["self"], a().end());
     let children = std::vec![
         body(&mut image, "C", Vec::new(), a()),
         body(&mut image, "D", std::vec![init], a()),
@@ -642,7 +642,7 @@ fn merged(cx: &mut Context<'_, '_>, bases: &[Value]) -> (Vec<Value>, usize, usiz
     let tuple = cx.heap.alloc_filling(Kind::Tuple, bases.len()).unwrap();
     cx.heap.fill(tuple, bases).unwrap();
     let mut order = Order::new();
-    assert!(order.merge(cx.heap, tuple).unwrap());
+    assert_eq!(order.merge(cx.heap, tuple).unwrap(), Merged::Done);
     let entries = order.entries[1..order.used].to_vec();
     (entries, order.read, order.looked)
 }
@@ -724,7 +724,7 @@ fn a_refused_order_counts_its_whole_copy() {
         let tuple = cx.heap.alloc_filling(Kind::Tuple, bases.len()).unwrap();
         cx.heap.fill(tuple, &bases).unwrap();
         let mut order = Order::new();
-        assert!(!order.merge(cx.heap, tuple).unwrap());
+        assert_eq!(order.merge(cx.heap, tuple).unwrap(), Merged::Full);
         // The chain fills the order, and nothing of the last base fits.
         assert_eq!((order.read, order.looked), (2016 + 64, 63 + 2016 + 2));
         assert_eq!(class_with(cx, &bases), Err(Fault::Raise));
