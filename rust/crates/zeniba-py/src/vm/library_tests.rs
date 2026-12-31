@@ -542,3 +542,42 @@ fn a_choice_that_runs_again_after_a_collection_asks_the_same() {
         assert_eq!((status, written.as_str()), (Status::Finished, "done\n"));
     }
 }
+
+/// The heap is full when the first float is made, so the step runs again. The
+/// host is asked for one seed.
+#[test]
+fn the_first_draw_asks_for_one_seed_when_it_runs_again() {
+    let source = "import gc, random\n\
+                  held = None\n\
+                  gc.collect()\n\
+                  gc.disable()\n\
+                  spare = bytes(1000)\n\
+                  try:\n\
+                  \x20   while True:\n\
+                  \x20       held = (held, bytes(1))\n\
+                  except MemoryError:\n\
+                  \x20   pass\n\
+                  try:\n\
+                  \x20   while True:\n\
+                  \x20       held = (held,)\n\
+                  except MemoryError:\n\
+                  \x20   pass\n\
+                  spare = None\n\
+                  gc.enable()\n\
+                  number = random.random()\n\
+                  held = None\n\
+                  print('ok')\n";
+    for arena in 4000..4024 {
+        let room = Room::default();
+        let mut arena = std::vec![0; arena];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut board = Board::default();
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut board).unwrap();
+        vm.start_source(source.as_bytes(), "t.py", Input::File)
+            .unwrap();
+        while vm.run(1024) == Status::Spent {}
+        let board = vm.host.as_any().downcast_mut::<Board>().unwrap();
+        assert_eq!((board.written.as_slice(), board.seeds), (&b"ok\n"[..], 1));
+    }
+}

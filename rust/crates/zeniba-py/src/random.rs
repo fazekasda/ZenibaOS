@@ -83,7 +83,10 @@ fn load(cx: &mut Context<'_, '_>) -> Result<State, Fault> {
         return Err(Fault::Corrupt);
     };
     if seeded == 0 {
-        return Ok(State::seeded(cx.host.seed()));
+        // Kept at once: a step that runs again must not ask for another seed.
+        let state = State::seeded(cx.host.seed());
+        store(cx, &state)?;
+        return Ok(state);
     }
     Ok(State {
         pad: u32::from_le_bytes([a, b, c, d]),
