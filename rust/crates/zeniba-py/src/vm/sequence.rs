@@ -373,6 +373,9 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         (1, adapter::FILTER) => {
             let item = frame.top()?;
             if first == Value::NONE {
+                if class::is_instance(frame.context().heap, item)? {
+                    return Ok(truth_of(item, 6));
+                }
                 if ops::truth(&mut frame.context(), item)? {
                     return Ok(Step::Done(item));
                 }
@@ -418,8 +421,32 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.set_slot(SECOND, arguments)?;
             Step::More(5)
         }
+        // What a method said about the item, which stands below.
+        (6, adapter::FILTER) => {
+            let verdict = frame.top()?;
+            frame.pop()?;
+            if ops::truth(&mut frame.context(), verdict)? {
+                return Ok(Step::Done(frame.top()?));
+            }
+            frame.pop()?;
+            Step::More(0)
+        }
+        // What a method said about what the function gave, which stands below.
+        (7, adapter::FILTER) => {
+            let verdict = frame.top()?;
+            frame.pop()?;
+            if ops::truth(&mut frame.context(), verdict)? {
+                return Ok(Step::Done(frame.slot(HELD)?));
+            }
+            frame.set_slot(HELD, Value::NULL)?;
+            frame.pop()?;
+            Step::More(0)
+        }
         (4, adapter::FILTER) => {
             let verdict = frame.top()?;
+            if class::is_instance(frame.context().heap, verdict)? {
+                return Ok(truth_of(verdict, 7));
+            }
             if ops::truth(&mut frame.context(), verdict)? {
                 return Ok(Step::Done(frame.slot(HELD)?));
             }
@@ -431,6 +458,15 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         (5, adapter::MAP) => Step::CallStar { then: 4 },
         _ => return Err(Fault::Corrupt),
     })
+}
+
+/// Asks a method for the truth of `value`, which the step `then` finds on top.
+fn truth_of(value: Value, then: u8) -> Step {
+    Step::Operator {
+        operation: Operation::Truth,
+        operands: [value, Value::NULL, Value::NULL],
+        then,
+    }
 }
 
 fn number(value: Value) -> Result<usize, Fault> {

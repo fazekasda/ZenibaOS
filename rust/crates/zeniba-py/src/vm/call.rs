@@ -641,12 +641,14 @@ impl Vm<'_> {
             return Err(self.context().raise(Error::ExtraPositional));
         }
         let [key, reverse] = self.keywords(args, [names::KEY, names::REVERSE])?;
+        // An instance is kept for the frame, which can call its method.
         let reverse = match reverse.is_null() {
-            true => false,
-            false => ops::truth(&mut self.context(), reverse)?,
+            true => Value::FALSE,
+            false if class::is_instance(&self.heap, reverse)? => reverse,
+            false => Value::bool(ops::truth(&mut self.context(), reverse)?),
         };
         let key = if key == Value::NONE { Value::NULL } else { key };
-        let slots = [source, Value::NULL, key, Value::bool(reverse)];
+        let slots = [source, Value::NULL, key, reverse];
         self.clear(args)?;
         self.push_operation(object, &slots, site.operands(), after)
     }

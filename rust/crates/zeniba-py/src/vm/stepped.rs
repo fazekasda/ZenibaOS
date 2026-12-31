@@ -148,7 +148,7 @@ pub(crate) static ANY: Stepped = Stepped {
     owner: Value::NULL,
     min: 1,
     max: 1,
-    slots: 3,
+    slots: 4,
     step: any,
     catch: None,
     calls: Calls::at(&[1, 2]),
@@ -179,10 +179,22 @@ fn search(frame: &mut Native<'_, '_>, wanted: bool) -> Result<Step, Fault> {
         }
         1 => Step::Item { then: 2 },
         _ if frame.exhausted()? => Step::Done(Value::bool(!wanted)),
-        _ => {
-            let item = frame.top()?;
-            if ops::truth(&mut frame.context(), item)? == wanted {
+        then => {
+            let top = frame.top()?;
+            // A method of its class says whether an instance is true.
+            if then == 2 && class::is_instance(frame.context().heap, top)? {
+                return Ok(Step::Operator {
+                    operation: Operation::Truth,
+                    operands: [top, Value::NULL, Value::NULL],
+                    then: 3,
+                });
+            }
+            if ops::truth(&mut frame.context(), top)? == wanted {
                 return Ok(Step::Done(Value::bool(wanted)));
+            }
+            // What it said stands above the item.
+            if then == 3 {
+                frame.pop()?;
             }
             frame.pop()?;
             Step::More(1)

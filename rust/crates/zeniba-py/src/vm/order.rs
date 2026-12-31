@@ -108,6 +108,15 @@ fn sort(frame: &mut Native<'_, '_>, fresh: bool) -> Result<Step, Fault> {
     let step = frame.step()?;
     if step == 0 {
         reserve(frame, SORT_SLOTS)?;
+        // A method says whether `reverse` is true, before anything is done.
+        let reverse = frame.slot(REVERSE)?;
+        if class::is_instance(frame.context().heap, reverse)? {
+            return Ok(Step::Operator {
+                operation: Operation::Truth,
+                operands: [reverse, Value::NULL, Value::NULL],
+                then: 9,
+            });
+        }
         let source = frame.slot(SOURCE)?;
         if !fresh {
             frame.set_slot(LIST, source)?;
@@ -133,6 +142,12 @@ fn sort(frame: &mut Native<'_, '_>, fresh: bool) -> Result<Step, Fault> {
             cx.charge(cost);
             list::append(cx.heap, made, next)?;
             Step::More(1)
+        }
+        9 => {
+            let said = frame.top()?;
+            frame.set_slot(REVERSE, said)?;
+            frame.pop()?;
+            Step::More(0)
         }
         3 => prepare(frame)?,
         // The keys, one call each.

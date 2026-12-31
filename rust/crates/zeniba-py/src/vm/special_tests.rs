@@ -1321,3 +1321,29 @@ print(len(s), (1, 2) in s)
         "7\nTrue\nTrue\nTrue\nv w\nmiss False False p False\nKeyError\nasked\nasked\nasked\ncleared\n8 True\n",
     );
 }
+
+// `any`, `all`, `filter` and the `reverse` of a sort ask the method.
+#[test]
+fn built_ins_ask_an_instance_whether_it_is_true() {
+    check(
+        "class B:
+    def __init__(s, n):
+        s.n = n
+    def __bool__(s):
+        return s.n > 1
+class L:
+    def __init__(s, n):
+        s.n = n
+    def __len__(s):
+        return s.n
+items = [B(0), B(2), L(0), L(3)]
+print(any(items), all(items), any([B(0), L(0)]), all([B(2), L(1)]))
+print([v.n for v in filter(None, items)])
+print([v.n for v in filter(lambda v: v, items)])
+a = [2, 1, 3]
+a.sort(reverse=B(2))
+print(a, sorted(a, reverse=L(0)))
+",
+        "True False False True\n[2, 3]\n[2, 3]\n[3, 2, 1] [1, 2, 3]\n",
+    );
+}
