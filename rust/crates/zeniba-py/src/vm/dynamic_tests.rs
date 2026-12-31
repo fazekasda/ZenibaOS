@@ -553,3 +553,34 @@ fn a_long_value_is_written_in_several_pieces() {
     // The quotes are part of the representation.
     assert_eq!(lengths, [256, 256, 90, 1]);
 }
+
+#[test]
+fn a_printed_exception_gives_its_room_to_the_next_source() {
+    let room = Room::default();
+    let mut arena = std::vec![0; room.arena];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(b"raise ValueError('a' * 40000)\n", "t.py", Input::File)
+        .unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Failed);
+    let raised = vm.exception().unwrap();
+    // It fits only without the exception.
+    let next = format!("#{}\nprint(2)\n", "#".repeat(30000));
+    let refused = vm.next_source(next.as_bytes(), "t.py", Input::File);
+    assert_eq!(refused, Err(Fault::NoSpace));
+    // A report that is under way stays too.
+    assert!(!vm.print_exception(1).unwrap());
+    let refused = vm.next_source(next.as_bytes(), "t.py", Input::File);
+    assert_eq!(refused, Err(Fault::NoSpace));
+    assert_eq!(vm.exception(), Some(raised));
+    while !vm.print_exception(100).unwrap() {}
+    vm.next_source(next.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Finished);
+    let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
+    let got = String::from_utf8(output.0.clone()).unwrap();
+    let end = format!("ValueError: {}\n2\n", "a".repeat(40000));
+    assert!(got.ends_with(&end), "{}", got.len());
+}

@@ -276,13 +276,22 @@ impl<'m> Vm<'m> {
     /// has run, there are none and this is [`Vm::start_source`]. A heap
     /// without room for the source is collected here, in one go: nothing runs
     /// that would do it. What the last program raised and its report stay until
-    /// the source is accepted.
+    /// the source is accepted, or until there is no room for it and
+    /// [`Vm::print_exception`] has said that all is written: then they go
+    /// before the collection. While the report is not finished they stay, and
+    /// `NoSpace` says to finish it first. So a host that prints every report
+    /// always gets on.
     pub fn next_source(&mut self, source: &[u8], file: &str, input: Input) -> Result<(), Fault> {
         if !matches!(self.state, State::Finished | State::Failed) {
             return Err(Fault::Corrupt);
         }
         match self.compile_source(source, file, input) {
             Err(Fault::NoSpace) => {
+                if self.report.is_some_and(|report| report.written) {
+                    self.raised = Value::NULL;
+                    self.error = None;
+                    self.report = None;
+                }
                 self.collect_all()?;
                 self.compile_source(source, file, input)
             }
