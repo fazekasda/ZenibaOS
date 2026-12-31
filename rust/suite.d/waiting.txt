@@ -37,13 +37,11 @@ basics/builtin_range_binop.py  RS13: built-ins
 basics/builtin_range_maxsize.py  RS13 RS17 RS32: built-ins, list, dict or set, module sys, import
 basics/builtin_reversed.py  RS13: built-ins, list, dict or set, classes
 basics/builtin_slice.py  RS13: classes, list, dict or set
-basics/bytearray_construct.py  RS12c RS13: bytearray or memoryview, list, dict or set, classes
 basics/bytearray_construct_array.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/bytearray_construct_endian.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/bytes_add_array.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/bytes_add_endian.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/bytes_compare_array.py  RS13 RS32 RS83: list, dict or set, module array, import
-basics/bytes_construct.py  RS13: list, dict or set, classes
 basics/bytes_construct_array.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/bytes_construct_endian.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/bytes_strip.py  RS13: built-ins
@@ -147,9 +145,7 @@ basics/struct2.py  RS12c RS17 RS32: bytearray or memoryview, module struct, impo
 basics/struct_endian.py  RS12c RS13 RS17 RS32: bytearray or memoryview, list, dict or set, module struct, import
 basics/subclass_native1.py  RS13: classes, list, dict or set
 basics/subclass_native3.py  RS13: classes, writing tuples
-basics/subclass_native_buffer.py  RS13: classes, list, dict or set
 basics/subclass_native_exc_new.py  RS13: classes, list, dict or set
-basics/subclass_native_iter.py  RS13: classes, built-ins
 basics/subclass_native_specmeth.py  RS13: classes, list, dict or set, built-ins
 basics/syntaxerror.py  RS15: compiles at run time
 basics/syntaxerror_return.py  RS15: compiles at run time
