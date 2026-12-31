@@ -437,6 +437,12 @@ static_names! {
         UNIFORM = "uniform",
         UNPACK = "unpack",
         UNPACK_FROM = "unpack_from",
+        JSON = "json",
+        DUMP = "dump",
+        DUMPS = "dumps",
+        LOAD = "load",
+        LOADS = "loads",
+        SEPARATORS = "separators",
     }
 }
 

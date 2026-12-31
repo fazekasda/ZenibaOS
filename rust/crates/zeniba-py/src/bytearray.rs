@@ -301,6 +301,10 @@ pub(crate) fn extend_bytes(
         return Ok(());
     }
     let len = len(cx.heap, array)?;
+    // Without data there is no block to write nothing into.
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let end = len.checked_add(bytes.len()).ok_or(Fault::NoSpace)?;
     if end > room(cx.heap, array)? {
         let larger = end.saturating_mul(2).max(MIN_ROOM);

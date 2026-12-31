@@ -542,3 +542,66 @@ fn a_choice_that_runs_again_after_a_collection_asks_the_same() {
         assert_eq!((status, written.as_str()), (Status::Finished, "done\n"));
     }
 }
+
+/// The heap is full when the first float is made, so the step runs again. The
+/// host is asked for one seed.
+#[test]
+fn the_first_draw_asks_for_one_seed_when_it_runs_again() {
+    let source = "import gc, random\n\
+                  held = None\n\
+                  gc.collect()\n\
+                  gc.disable()\n\
+                  spare = bytes(1000)\n\
+                  try:\n\
+                  \x20   while True:\n\
+                  \x20       held = (held, bytes(1))\n\
+                  except MemoryError:\n\
+                  \x20   pass\n\
+                  try:\n\
+                  \x20   while True:\n\
+                  \x20       held = (held,)\n\
+                  except MemoryError:\n\
+                  \x20   pass\n\
+                  spare = None\n\
+                  gc.enable()\n\
+                  number = random.random()\n\
+                  held = None\n\
+                  print('ok')\n";
+    for arena in 4000..4024 {
+        let room = Room::default();
+        let mut arena = std::vec![0; arena];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut board = Board::default();
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut board).unwrap();
+        vm.start_source(source.as_bytes(), "t.py", Input::File)
+            .unwrap();
+        while vm.run(1024) == Status::Spent {}
+        let board = vm.host.as_any().downcast_mut::<Board>().unwrap();
+        assert_eq!((board.written.as_slice(), board.seeds), (&b"ok\n"[..], 1));
+    }
+}
+
+#[test]
+fn a_sleep_that_rounds_to_nothing_is_not_negative() {
+    // Half a microsecond rounds away from zero, as in the reference.
+    let source = "import time\ntime.sleep(-1e-8)\nprint('ok')\n\
+                  try:\n\x20   time.sleep(-5e-7)\nexcept OSError:\n\x20   print('no')\n";
+    let (status, written, sleeps) = run(64 * 1024, source, false);
+    assert_eq!((status, written.as_str()), (Status::Finished, "ok\nno\n"));
+    assert_eq!(sleeps, [0]);
+}
+
+#[test]
+fn randint_takes_the_integers_of_a_32_bit_board() {
+    writes(
+        "import random\n\
+         top = (1 << 31) - 1\n\
+         print(-top <= random.randint(-top, top) <= top)\n\
+         try:\n\
+         \x20   random.randint(-(1 << 31), top)\n\
+         except OverflowError:\n\
+         \x20   print('no')\n",
+        "True\nno\n",
+    );
+}

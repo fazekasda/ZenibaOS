@@ -715,6 +715,12 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::StructTooLarge => one(b"format too large"),
         Error::TicksOverflow => one(b"ticks interval overflow"),
         Error::MktimeLength => one(b"mktime needs a tuple of length 8 or 9"),
+        Error::JsonSyntax => one(b"syntax error in JSON"),
+        Error::SeparatorsLength(n) => {
+            around(b"requested length 2 but object has length ", Num(n), b"")
+        }
+        Error::NumberTooLong => one(b"number too long"),
+        Error::SeparatorTooLong => one(b"separator too long"),
         Error::InvalidArgument => one(b"[Errno 22] EINVAL"),
         Error::DictEmpty => one(b"popitem(): dictionary is empty"),
         Error::SetEmpty => one(b"pop from an empty set"),
@@ -952,7 +958,8 @@ fn choose_quote(cx: &mut Context<'_, '_>, value: Value, cursor: &mut Cursor) -> 
         Some(Text::Str(text) | Text::Bytes(text)) => text,
         None => bytearray::contents(cx.heap, value)?,
     };
-    let rest = text.get(cursor.offset as usize..).ok_or(Fault::Corrupt)?;
+    // A call from outside can have made a `bytearray` shorter.
+    let rest = text.get(cursor.offset as usize..).unwrap_or_default();
     let piece = rest.get(..SCAN).unwrap_or(rest);
     let (double, single) = (piece.contains(&b'"'), piece.contains(&b'\''));
     let (read, last) = (piece.len(), piece.len() == rest.len());

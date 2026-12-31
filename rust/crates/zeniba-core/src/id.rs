@@ -25,7 +25,7 @@ impl Slot {
     ];
 
     /// The element of a per-slot array. It cannot be out of range.
-    fn of<T>(self, items: &[T; PROCESSES]) -> &T {
+    pub(crate) fn of<T>(self, items: &[T; PROCESSES]) -> &T {
         let [a, b, c, d] = items;
         match self {
             Self::Foreground => a,
@@ -35,7 +35,7 @@ impl Slot {
         }
     }
 
-    fn of_mut<T>(self, items: &mut [T; PROCESSES]) -> &mut T {
+    pub(crate) fn of_mut<T>(self, items: &mut [T; PROCESSES]) -> &mut T {
         let [a, b, c, d] = items;
         match self {
             Self::Foreground => a,

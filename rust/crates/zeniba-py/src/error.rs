@@ -317,6 +317,15 @@ pub enum Error {
     TicksOverflow,
     /// `TypeError: mktime needs a tuple of length 8 or 9`.
     MktimeLength,
+    /// `ValueError: syntax error in JSON`.
+    JsonSyntax,
+    /// `ValueError: requested length 2 but object has length n`, of the
+    /// separators of `json.dumps`.
+    SeparatorsLength(u32),
+    /// `ValueError: number too long`, in `json.loads`.
+    NumberTooLong,
+    /// `ValueError: separator too long`, of `json.dumps`.
+    SeparatorTooLong,
     /// `OSError: [Errno 22] EINVAL`.
     InvalidArgument,
 }
@@ -439,7 +448,11 @@ impl Error {
             | Self::TooManyBits
             | Self::BufferTooSmall
             | Self::BadTypecode
-            | Self::StructTooLarge => object::VALUE_ERROR,
+            | Self::StructTooLarge
+            | Self::JsonSyntax
+            | Self::NumberTooLong
+            | Self::SeparatorTooLong
+            | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
             Self::InvalidArgument => object::OS_ERROR,
@@ -672,7 +685,11 @@ impl Error {
             Self::StructTooLarge => none(126),
             Self::TicksOverflow => none(127),
             Self::MktimeLength => none(128),
+            Self::JsonSyntax => none(129),
+            Self::SeparatorsLength(n) => count(130, n, 0),
             Self::InvalidArgument => none(131),
+            Self::NumberTooLong => none(132),
+            Self::SeparatorTooLong => none(133),
         }
     }
 
@@ -841,7 +858,11 @@ impl Error {
             126 => Self::StructTooLarge,
             127 => Self::TicksOverflow,
             128 => Self::MktimeLength,
+            129 => Self::JsonSyntax,
+            130 => Self::SeparatorsLength(a),
             131 => Self::InvalidArgument,
+            132 => Self::NumberTooLong,
+            133 => Self::SeparatorTooLong,
             _ => return None,
         })
     }
