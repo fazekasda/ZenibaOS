@@ -697,7 +697,8 @@ pub(crate) fn key_rule(cx: &mut Context<'_, '_>, value: Value) -> Result<KeyRule
     let equality = has(cx, value, names::__EQ__)?;
     if part != value {
         // These types hash in MicroPython whatever the class compares with.
-        let hashes = int::is_int(cx.heap, ops::as_number(part))?
+        let hashes = part == Value::EMPTY_TUPLE
+            || int::is_int(cx.heap, ops::as_number(part))?
             || float::is_float(cx.heap, part)?
             || matches!(string::text(cx.heap, part)?, Some(string::Text::Str(_)))
             || (part.is_reference()

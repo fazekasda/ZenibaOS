@@ -605,6 +605,10 @@ These are on purpose and stay.
 - A function that reads its argument by its kind and does not ask for the value of the base refuses the instance, for example `"".join` of a list that holds one.
 - The argument of `%` is not replaced by its value, so that `%s` and `%r` call the `__str__` and `__repr__` of its class. As in MicroPython, an instance of a `tuple` subclass there is one argument.
 - A look-up of an instance of a `str` subclass finds an equal `str` key in every dictionary. MicroPython does not in one whose keys are all names.
+- A key that is the stored object itself is found without asking, so `x in {x}` is `True` for a NaN or for an object whose `__eq__` says `False`.
+- The `__eq__` of a key is asked only when the two hashes are equal.
+- With a `str` subclass as a key, the format `%(a)s` and an attribute that `type` made from such a dictionary do not find it.
+- A set display of more than eight items is filled by a frame.
 - A `__call__` that is a built-in function or a `staticmethod` is called. MicroPython refuses some of these.
 - The traceback of a `StopIteration` that a `__next__` raised to `next` has no line for `__next__`.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
@@ -671,7 +675,7 @@ Still open, for part e or f of RS13:
 - `!=` and the truth of an instance of a subclass of `zip` or a like built-in that has no such operation are not as in MicroPython.
 - A subclass of `IndexError` that `__getitem__` raises ends a walk.
 - A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
-- `__len__`, `__bool__` and `__hash__` that are static methods are not supported.
+- `__len__` and `__bool__` that are static methods are not supported.
 
 ## Classes
 

@@ -5,7 +5,7 @@ extern crate std;
 use std::format;
 
 use super::exception_tests::output;
-use super::testing::{Room, run};
+use super::testing::{Room, run, run_with};
 use super::unwrap_tests::{check, compile};
 use crate::Status;
 
@@ -976,6 +976,144 @@ a, b = C(), C()
 print(hash((a, b)) == hash((a, b)), {a: 1, b: 2} == {b: 2, a: 1}, {a: 1, b: 2} == {a: 1, b: 3})
 ",
         "True True False\n",
+    );
+}
+
+/// Runs a program and calls its `drop` from outside after every number of
+/// steps, so also between a check in one step and its use in a later one. An
+/// exception may end it, but the VM stays whole.
+fn poked(source: &str) {
+    let image = compile(source);
+    for steps in 0..4000 {
+        let mut ended = false;
+        let ask = |vm: &mut crate::Vm<'_>| {
+            for _ in 0..steps {
+                if vm.run(1) != Status::Spent {
+                    ended = true;
+                    return;
+                }
+            }
+            // Before the first step there is no module and no globals.
+            if vm.depth == 0 {
+                return;
+            }
+            let globals = vm.globals;
+            if let Some(drop) = vm.global(globals, "drop") {
+                vm.interrupt(drop, &[]);
+            }
+        };
+        run_with(Room::default(), &image, ask, |vm, status| {
+            assert!(
+                matches!(status, Status::Finished | Status::Failed),
+                "{source}\nstep {steps}: {status:?} {:?}",
+                vm.error()
+            );
+        });
+        if ended {
+            return;
+        }
+    }
+    panic!("{source}\ndid not end");
+}
+
+#[test]
+fn a_hash_that_a_call_takes_away() {
+    for of in [
+        "{k: 1}",
+        "k in {1}",
+        "{k}",
+        "hash((k, 1))",
+        "{1: 2}.get(k)",
+        "{1: 1} == {k: 1}",
+        "{l: 1}",
+        "hash((l, 1))",
+    ] {
+        poked(&format!(
+            "class K:
+    def __hash__(self):
+        return 1
+class L(list):
+    def __hash__(self):
+        return 1
+def drop():
+    del K.__hash__
+    del L.__hash__
+k, l = K(), L()
+try:
+    {of}
+except TypeError:
+    pass
+"
+        ));
+    }
+}
+
+#[test]
+fn methods_that_a_call_takes_away() {
+    for of in [
+        "1 in c",
+        "if t: pass",
+        "not t",
+        "e == 1",
+        "for x in i: pass",
+    ] {
+        poked(&format!(
+            "class C:
+    def __contains__(self, o):
+        return True
+class T:
+    def __bool__(self):
+        return True
+class E:
+    def __eq__(self, o):
+        return T()
+class I:
+    def __iter__(self):
+        return iter((1, 2))
+def drop():
+    del C.__contains__
+    del T.__bool__
+    del E.__eq__
+    del I.__iter__
+c, t, e, i = C(), T(), E(), I()
+try:
+    {of}
+except TypeError:
+    pass
+"
+        ));
+    }
+}
+
+#[test]
+fn a_large_set_display_and_small_hashes() {
+    check(
+        "class C:
+    pass
+c = C()
+s = {c, c, c, c, c, c, c, c, c, 1}
+print(len(s), hash(None) == hash(None), hash(...) == hash(...), {None: 1}[None])
+class T(tuple):
+    def __eq__(s, o):
+        return True
+print(len({T(), T()}))
+class H:
+    def __init__(s, h):
+        s.h = h
+    def __hash__(s):
+        return s.h
+for h in (None, 'a', 1.5):
+    try:
+        {H(h)}
+    except TypeError as e:
+        print(e)
+",
+        "2 True True 1
+1
+can't convert NoneType to int
+can't convert str to int
+can't convert float to int
+",
     );
 }
 
