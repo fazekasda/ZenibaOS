@@ -32,7 +32,7 @@ jobs:
       - name: Check
         run: rust/check full
       - name: MicroPython's test suite
-        run: rust/suite basics float micropython unicode import misc cmdline
+        run: rust/suite basics float micropython unicode import misc cmdline extmod
       # The unit tests of rust/check skip this comparison, which needs mpy-cross.
       # The shell of the suite has it.
       - name: Compare the compiler with mpy-cross
