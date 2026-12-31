@@ -1,26 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Tue, 29 Dec 2026 12:06:14 +0100
-Subject: [PATCH 21/21] rp2350: give a device 10 ms after a USB bus reset
+Subject: [PATCH] rp2350: give a device 10 ms after a USB bus reset
 
 A USB host gives a device 10 ms after a bus reset before it expects an answer to a transfer: USB 2.0, section 9.2.6.2, "Reset/Resume Recovery Time" (TRSTRCY in section 7.1.7.5). The RP2350's controller reports the reset in SIE_STATUS, and firmware has that time to serve it.
 
 The built-in host sent its first request 100 cycles after the reset. After a watchdog reset the Rust image did not answer that request, the host did not ask again, and the console stayed silent.
 
-With the 10 ms the first request can reach firmware that sleeps by then. The native image sleeps 250 ms for its display, and all that time the unanswered request kept the idle jump, the burst and the fused display engine off. The host is now idle in the 10 ms, which a deadline ends on its cycle, and while a request waits for firmware that has not touched the controller since the last poll. A jump in an enumeration keeps the 8-cycle grid of the host's polls. Firmware that enables the start-of-frame interrupt is stepped, because a jump would delay that interrupt.
+With the 10 ms the first request can reach firmware that sleeps by then. The native image sleeps 250 ms for its display, and all that time the unanswered request kept the idle jump, the burst and the fused display engine off. The host is now idle in the 10 ms, which a deadline ends on its cycle, and while a request waits for firmware that has not touched the controller since the last poll. A jump in an enumeration keeps the 8-cycle grid of the host's polls, and a DMA write to the controller ends a burst, so the host takes a packet at the cycle at which it would when stepped. The frame number and the raw start-of-frame status are brought up to date when the firmware accesses the controller; in the fused engine they stood still, also in a running device. Firmware that enables the start-of-frame interrupt is stepped, because a jump would delay that interrupt.
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- internal/rp2350/chip.go              |  15 +-
+ internal/rp2350/chip.go              |  45 ++-
  internal/rp2350/snapshot.go          |   1 +
  internal/rp2350/snapshot_usb.go      |   1 +
- internal/rp2350/usb.go               |  63 ++++++-
- internal/rp2350/usb_recovery_test.go | 244 +++++++++++++++++++++++++++
- 5 files changed, 318 insertions(+), 6 deletions(-)
+ internal/rp2350/usb.go               |  90 +++++-
+ internal/rp2350/usb_recovery_test.go | 437 +++++++++++++++++++++++++++
+ 5 files changed, 557 insertions(+), 17 deletions(-)
  create mode 100644 internal/rp2350/usb_recovery_test.go
 
 diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
-index 89069c8..d86f0cb 100644
+index 89069c8..9ba31e3 100644
 --- a/internal/rp2350/chip.go
 +++ b/internal/rp2350/chip.go
 @@ -963,7 +963,7 @@ func (c *Chip) Run(n uint64) uint64 {
@@ -32,8 +32,19 @@ index 89069c8..d86f0cb 100644
  				c.tickPeripherals()
  				continue
  			}
-@@ -979,7 +979,7 @@ func (c *Chip) Run(n uint64) uint64 {
- 				c.advanceBurst(skip - 1)
+@@ -976,10 +976,17 @@ func (c *Chip) Run(n uint64) uint64 {
+ 			coreIdle(c.CPU0) && coreIdle(c.CPU1) {
+ 			if bound, ok := c.burstBound(n - done); ok {
+ 				skip := bound - c.Cycles
+-				c.advanceBurst(skip - 1)
++				if n, stopped := c.advanceBurst(skip - 1); stopped {
++					// This cycle is complete but for the cores.
++					c.Cycles += n
++					done += n
++					c.usbPoll = int((uint64(c.usbPoll) + n) % 8)
++					c.stepCores()
++					continue
++				}
  				c.Cycles += skip
  				done += skip
 -				c.usbPoll = 7 // check host input on this tick
@@ -41,7 +52,7 @@ index 89069c8..d86f0cb 100644
  				c.tickPeripherals()
  				continue
  			}
-@@ -991,6 +991,17 @@ func (c *Chip) Run(n uint64) uint64 {
+@@ -991,6 +998,17 @@ func (c *Chip) Run(n uint64) uint64 {
  	return done
  }
  
@@ -59,6 +70,54 @@ index 89069c8..d86f0cb 100644
  // SetHangDetection enables tight-loop detection after cycles of virtual time.
  // Zero disables it. It clears any previous report.
  func (c *Chip) SetHangDetection(cycles uint64) {
+@@ -1423,13 +1441,21 @@ func (c *Chip) advancePIO(cycles uint64) {
+ // runs the full tickPeripherals. chip.Cycles advances with the loop, so PIO
+ // parks and register reads by DMA match the per-cycle path, and is put back at
+ // the end.
+-func (c *Chip) advanceBurst(cycles uint64) {
++//
++// In a USB enumeration a DMA write to the controller can give the host a packet
++// to take. It ends the burst: the result is then the number of cycles done, and
++// true.
++func (c *Chip) advanceBurst(cycles uint64) (uint64, bool) {
+ 	// Hoisted: neither can become busy during the burst (PWM enables
+ 	// and DMA starts need CPU/DMA-chain writes, and chains need an
+ 	// active channel to complete — dma.tick below handles those).
+ 	pwmBusy := c.pwm != nil && c.pwm.busy()
+ 	dmaBusy := c.dma != nil && c.dma.busy()
+-	for range cycles {
++	watchUSB := dmaBusy && c.usb != nil && c.usb.enumerating()
++	if watchUSB {
++		c.usb.quiet = true // it is, in a control request; unused in the recovery
++	}
++	for n := uint64(1); n <= cycles; n++ {
+ 		c.Cycles++ // the ticked engines see the cycle they are in
+ 		if pwmBusy {
+ 			c.pwm.tick()
+@@ -1437,14 +1463,23 @@ func (c *Chip) advanceBurst(cycles uint64) {
+ 		if dmaBusy {
+ 			c.dma.tick()
+ 		}
++		stop := watchUSB && !c.usb.quiet
++		if stop && (uint64(c.usbPoll)+n)%8 == 0 {
++			c.usb.tick(c) // a poll is due in this very cycle
++		}
+ 		raw := c.pioInputLevelsAt(c.Cycles)
+ 		for _, p := range c.pio {
+ 			if p != nil {
+ 				p.tickWithInputs(raw)
+ 			}
+ 		}
++		if stop {
++			c.Cycles -= n
++			return n, true
++		}
+ 	}
+ 	c.Cycles -= cycles // the caller adds the whole burst
++	return cycles, false
+ }
+ 
+ // burstBound returns the landing cycle for a burst starting now, or
 diff --git a/internal/rp2350/snapshot.go b/internal/rp2350/snapshot.go
 index 6809f29..81b6230 100644
 --- a/internal/rp2350/snapshot.go
@@ -84,7 +143,7 @@ index 2b92d70..9942412 100644
  	u.intf = s.Intf
  	u.buffStatus = s.BuffStatus
 diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
-index 9ba0f77..1fe61b6 100644
+index 9ba0f77..31314a9 100644
 --- a/internal/rp2350/usb.go
 +++ b/internal/rp2350/usb.go
 @@ -88,6 +88,11 @@ type usbBlock struct {
@@ -107,15 +166,26 @@ index 9ba0f77..1fe61b6 100644
  	u.dpram = newRegBlock(usbDPRAMBase, 0x1000)
  	u.dpram.noAliases = true
  	u.dpram.byteAddressed = true
-@@ -504,6 +510,7 @@ func (u *usbBlock) read(c *Chip, off uint32) (uint32, bool) {
+@@ -477,6 +483,9 @@ func newUSB(c *Chip) *usbBlock {
+ }
+ 
+ func (u *usbBlock) read(c *Chip, off uint32) (uint32, bool) {
++	if off == usbSOFRd || off == usbINTR || off == usbINTS {
++		u.startFrames(c)
++	}
+ 	switch off {
+ 	case usbADDRENDP:
+ 		return u.addr, true
+@@ -504,6 +513,8 @@ func (u *usbBlock) read(c *Chip, off uint32) (uint32, bool) {
  }
  
  func (u *usbBlock) write(c *Chip, off, v uint32) {
 +	u.quiet = false
++	u.startFrames(c) // the write may enable the interrupt
  	switch off {
  	case usbADDRENDP:
  		u.addr = v & 0x7F
-@@ -544,6 +551,7 @@ func (u *usbBlock) write(c *Chip, off, v uint32) {
+@@ -544,6 +555,7 @@ func (u *usbBlock) write(c *Chip, off, v uint32) {
  // registers are write-1-to-clear, so they need the written mask; plain control
  // registers take the usual read-modify-write result.
  func (u *usbBlock) clear(c *Chip, off, v uint32) {
@@ -123,7 +193,7 @@ index 9ba0f77..1fe61b6 100644
  	switch off {
  	case usbSIESTATUS, usbBUFFSTATUS, usbINTS, usbEPABORTDONE:
  		u.write(c, off, v)
-@@ -611,6 +619,10 @@ func (u *usbBlock) detach() {
+@@ -611,6 +623,10 @@ func (u *usbBlock) detach() {
  	u.host.Detach()
  }
  
@@ -134,7 +204,7 @@ index 9ba0f77..1fe61b6 100644
  // usbBuiltin is the built-in host: it enumerates the device and serves the
  // console, MSC, networking, HID and MIDI. Its state lives in usbBlock.
  type usbBuiltin struct{ u *usbBlock }
-@@ -622,11 +634,49 @@ func (h usbBuiltin) Attach() {
+@@ -622,11 +638,50 @@ func (h usbBuiltin) Attach() {
  
  func (h usbBuiltin) Poll(uint64) { h.u.pollEndpoints(h.u.chip) }
  
@@ -156,8 +226,9 @@ index 9ba0f77..1fe61b6 100644
 +	return false
 +}
 +
-+// enumerating reports a wait in which a jump keeps the 8-cycle grid of Tick, so
-+// that the host takes each packet at the cycle at which stepping would.
++// enumerating reports a wait in which a jump keeps the 8-cycle grid of Tick. So
++// the host polls on the cycles on which it would without jumps, and takes a
++// packet that is armed at a given cycle at the same cycle as stepping does.
 +func (u *usbBlock) enumerating() bool {
 +	return u.attached && u.enabled() && (u.state == usbHostAfterReset || u.state == usbHostControl)
 +}
@@ -185,7 +256,7 @@ index 9ba0f77..1fe61b6 100644
  	u.state = usbHostDetached
  	u.step = 0
  	u.wait = 0
-@@ -661,6 +711,7 @@ func (u *usbBlock) word(off uint32) uint32 { return u.dpram.regs[off/4] }
+@@ -661,6 +716,7 @@ func (u *usbBlock) word(off uint32) uint32 { return u.dpram.regs[off/4] }
  func (u *usbBlock) setWord(off, v uint32) { u.dpram.regs[off/4] = v }
  
  func (u *usbBlock) writeDPRAM(c *Chip, off, v uint32) {
@@ -193,7 +264,7 @@ index 9ba0f77..1fe61b6 100644
  	if off < usbBufCtrlOff(0) || off >= 0x100 {
  		return
  	}
-@@ -706,6 +757,7 @@ func (u *usbBlock) syncBuffIRQ(c *Chip) {
+@@ -706,6 +762,7 @@ func (u *usbBlock) syncBuffIRQ(c *Chip) {
  }
  
  func (u *usbBlock) completeBuffer(ep int, in bool, buf int) {
@@ -201,7 +272,7 @@ index 9ba0f77..1fe61b6 100644
  	dir := usbDirection(in)
  	if u.epDouble(ep, in) {
  		u.bufSelect[ep][dir] = buf == 0
-@@ -770,6 +822,7 @@ func (u *usbBlock) clearBuffStatus(v uint32) {
+@@ -770,6 +827,7 @@ func (u *usbBlock) clearBuffStatus(v uint32) {
  }
  
  func (u *usbBlock) setSIEStatus(bits uint32) {
@@ -209,7 +280,38 @@ index 9ba0f77..1fe61b6 100644
  	u.sieStatus |= bits
  	if bits&usbSIESetupRec != 0 {
  		u.intr |= usbINTSetupReq
-@@ -892,21 +945,23 @@ func (u *usbBlock) tick(c *Chip) {
+@@ -875,16 +933,22 @@ func (u *usbBlock) buildTail() {
+ 	}
+ }
+ 
++// startFrames counts the frames that have begun. A register access
++// calls it too: tick does not run in a jump or in the fused engine.
++func (u *usbBlock) startFrames(c *Chip) {
++	if !u.attached || !u.enabled() || !u.sofOn {
++		return
++	}
++	for c.Cycles >= u.nextSof {
++		u.sofNum = (u.sofNum + 1) & 0x7FF
++		u.intr |= usbINTDevSOF
++		u.nextSof += cyclesPerMicrosecond * 1000
++	}
++}
++
+ // tick advances the host state machine. It is called once per chip cycle.
+ func (u *usbBlock) tick(c *Chip) {
+-	if u.attached && u.enabled() && u.sofOn {
+-		frame := uint64(cyclesPerMicrosecond) * 1000
+-		for c.Cycles >= u.nextSof {
+-			u.sofNum = (u.sofNum + 1) & 0x7FF
+-			u.intr |= usbINTDevSOF
+-			u.nextSof += frame
+-		}
+-	}
++	u.startFrames(c)
+ 	u.syncIRQ(c)
+ 	if !u.attached || !u.enabled() {
+ 		return
+@@ -892,21 +956,23 @@ func (u *usbBlock) tick(c *Chip) {
  	u.host.Tick(c.Cycles)
  }
  
@@ -238,13 +340,18 @@ index 9ba0f77..1fe61b6 100644
  		// USB full-speed packets are microseconds apart; sampling the
 diff --git a/internal/rp2350/usb_recovery_test.go b/internal/rp2350/usb_recovery_test.go
 new file mode 100644
-index 0000000..5b1fa84
+index 0000000..c20e808
 --- /dev/null
 +++ b/internal/rp2350/usb_recovery_test.go
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,437 @@
 +package rp2350
 +
-+import "testing"
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"testing"
++)
 +
 +// attachForRecovery enables the controller and the pull-up at a cycle that is
 +// on no microsecond, with both cores asleep.
@@ -484,5 +591,193 @@ index 0000000..5b1fa84
 +	stepUntil(t, c, usbHostAfterReset)
 +	if c.canIdleSkip() {
 +		t.Fatal("the idle jump is on although the firmware takes start-of-frame interrupts")
++	}
++}
++
++// Frames go on in a jump, a burst and the fused engine. Every millisecond of the
++// recovery, SOF_RD and the raw interrupt status, which SOF_RD clears, read as
++// when stepped.
++func TestUSBResetRecoveryStartOfFrame(t *testing.T) {
++	reset, request := recoveryCycles(t)
++	jumped := New()
++	fused, _ := lcd4Like(t)
++	for _, c := range []*Chip{jumped, fused} {
++		attachForRecovery(c)
++	}
++	ref := New()
++	attachForRecovery(ref)
++	const frame = 1000 * cyclesPerMicrosecond
++	for at := reset + 3*frame; at < request; at += frame {
++		for _, cycle := range []uint64{at - 1, at} {
++			for ref.Cycles < cycle {
++				ref.Step()
++			}
++			raw, sof := ref.Read32(usbRegsBase+usbINTR), ref.Read32(usbRegsBase+usbSOFRd)
++			if want := uint32((cycle - reset) / frame); sof != want {
++				t.Fatalf("stepped: SOF_RD = %d, want %d", sof, want)
++			}
++			for name, c := range map[string]*Chip{"jumped": jumped, "fused": fused} {
++				c.Run(cycle - c.Cycles)
++				if r := c.Read32(usbRegsBase + usbINTR); r != raw {
++					t.Fatalf("%s at %d: INTR = %#x, stepped %#x", name, cycle-reset, r, raw)
++				}
++				if s := c.Read32(usbRegsBase + usbSOFRd); s != sof {
++					t.Fatalf("%s at %d: SOF_RD = %d, stepped %d", name, cycle-reset, s, sof)
++				}
++			}
++		}
++	}
++	if !fused.FusedActive() {
++		t.Fatal("the fused engine is off")
++	}
++}
++
++// A DMA channel can arm the answer while both cores sleep. The host takes the
++// packet, and raises its interrupt, at the same cycle as when stepped, wherever
++// in a burst the write falls.
++func TestUSBAnswerFromDMA(t *testing.T) {
++	_, request := recoveryCycles(t)
++	const (
++		dma  = 0x50000000
++		text = SRAMBase + 0x1000
++		word = 2 << 2
++		free = 0x3F << 17 // no pacing
++	)
++	setup := func(words uint32) *Chip {
++		c := New()
++		attachForRecovery(c)
++		c.Write32(usbRegsBase+usbINTE, usbINTBuffStatus)
++		c.Write32(usbRegsBase+0x2000+usbSIECTRL, usbSIEEP0Int1Buf)
++		c.Write32(text, usbBufFull|usbBufAvail|18)
++		c.Run(request + 1000 - c.Cycles)
++		c.Write32(usbRegsBase+usbSIESTATUS, usbSIESetupRec)
++		// Channel 1 arms the buffer. Channel 0 only takes time, and starts it.
++		c.Write32(dma+0x50, dmaCtrlEN|word|free|1<<13) // CTRL without a trigger
++		c.Write32(dma+0x40, text)
++		c.Write32(dma+0x44, usbDPRAMBase+usbBufCtrlOff(0))
++		c.Write32(dma+0x48, 1)
++		c.Write32(dma+0x00, text+4)
++		c.Write32(dma+0x04, text+8)
++		c.Write32(dma+0x08, words)
++		c.Write32(dma+0x0C, dmaCtrlEN|word|free|1<<13)
++		return c
++	}
++	pending := func(c *Chip) bool { return c.ppb[0].pending[0]&(1<<usbIRQ) != 0 }
++	for words := uint32(1); words < 600; words += 37 {
++		ref := setup(words)
++		start := ref.Cycles
++		for !pending(ref) {
++			if ref.Step(); ref.Cycles > start+10_000 {
++				t.Fatal("no packet")
++			}
++		}
++		packet := ref.Cycles
++		// One Run to the cycle before the packet, and one over it.
++		c := setup(words)
++		c.Run(packet - 1 - c.Cycles)
++		if pending(c) || len(c.usb.collected) != 0 {
++			t.Fatalf("%d words: packet too early", words)
++		}
++		c = setup(words)
++		c.Run(packet - c.Cycles)
++		if !pending(c) || len(c.usb.collected) != 18 {
++			t.Fatalf("%d words: no packet %d cycles after the start, as when stepped", words, packet-start)
++		}
++		c = setup(words)
++		c.Logger = slog.New(&usbLog{Handler: slog.DiscardHandler, c: c, seen: func(cycle uint64, what string) {
++			if what == "usb in packet" && cycle != packet {
++				t.Errorf("%d words: packet at %d, stepped at %d", words, cycle-start, packet-start)
++			}
++		}})
++		c.Run(5000)
++	}
++}
++
++// usbLog gives each message of the host with its cycle.
++type usbLog struct {
++	slog.Handler
++	c    *Chip
++	seen func(cycle uint64, what string)
++}
++
++func (l *usbLog) Enabled(context.Context, slog.Level) bool { return true }
++
++func (l *usbLog) Handle(_ context.Context, r slog.Record) error {
++	what := r.Message
++	r.Attrs(func(a slog.Attr) bool {
++		what += " " + a.String()
++		return true
++	})
++	if r.Message == "usb in packet" {
++		what = r.Message
++	}
++	l.seen(l.c.Cycles, what)
++	return nil
++}
++
++// A whole enumeration, by firmware that sleeps between its answers for one cycle
++// up to 1.2 ms, has every packet at the same cycle as when stepped.
++func TestUSBEnumerationEquivalence(t *testing.T) {
++	sleeps := []uint64{1, 977, 3, 300_007, 8, 61, 40_000, 5, 250, 7_777}
++	play := func(c *Chip) *[]string {
++		log := &[]string{}
++		note := func(cycle uint64, what string) { *log = append(*log, fmt.Sprint(cycle, " ", what)) }
++		c.Logger = slog.New(&usbLog{Handler: slog.DiscardHandler, c: c, seen: note})
++		attachForRecovery(c)
++		c.Write32(usbRegsBase+0x2000+usbSIECTRL, usbSIEEP0Int1Buf)
++		ep0 := &ep0Fixture{u: c.usb, maxPacket: 8, lineCoding: make([]byte, 7), descs: map[uint16][]byte{
++			0x0100: usbTestDeviceDescriptor(8, 1, 0, 0),
++			0x0200: usbTestConfigDescriptor(),
++			0x0300: {4, 3, 9, 4},
++			0x0301: {8, 3, 'a', 0, 'b', 0, 'c', 0},
++		}}
++		n := 0
++		var firmware *Deadline
++		firmware = c.AddDeadline(func() {
++			if c.usb.state == usbHostRunning {
++				return
++			}
++			if c.usb.state == usbHostControl {
++				ep0.serve()
++				// The fixture writes the DPRAM directly. Firmware uses the bus.
++				for _, off := range []uint32{usbBufCtrlOff(0), usbBufCtrlOffOut(0)} {
++					c.Write32(usbDPRAMBase+off, c.usb.word(off))
++				}
++				note(c.Cycles, fmt.Sprint("firmware sees frame ", c.Read32(usbRegsBase+usbSOFRd)))
++			}
++			firmware.Schedule(c.Cycles + sleeps[n%len(sleeps)])
++			n++
++		})
++		firmware.Schedule(c.Cycles + 1000)
++		return log
++	}
++	for _, display := range []bool{false, true} {
++		mk := func() (*Chip, *[][3]uint64) {
++			if display {
++				return lcd4Like(t)
++			}
++			return New(), &[][3]uint64{}
++		}
++		ref, evRef := mk()
++		got, evGot := mk()
++		logRef, logGot := play(ref), play(got)
++		stepUntil(t, ref, usbHostRunning)
++		got.Run(ref.Cycles - got.Cycles)
++		if got.usb.state != usbHostRunning {
++			t.Fatalf("display %v: host state %d, stepped it runs", display, got.usb.state)
++		}
++		if _, _, pixels, _, _ := got.FusedStats(); display && pixels == 0 {
++			t.Fatal("the fused engine never ran")
++		}
++		for i := range min(len(*logRef), len(*logGot)) {
++			if (*logRef)[i] != (*logGot)[i] {
++				t.Fatalf("display %v, event %d: %q, stepped %q", display, i, (*logGot)[i], (*logRef)[i])
++			}
++		}
++		if len(*logRef) != len(*logGot) || len(*logRef) < 50 {
++			t.Fatalf("display %v: %d events, stepped %d", display, len(*logGot), len(*logRef))
++		}
++		assertFusedEventsEqual(t, evRef, evGot)
++		t.Logf("display %v: %d events equal in %d cycles", display, len(*logRef), ref.Cycles)
 +	}
 +}

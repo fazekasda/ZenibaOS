@@ -27,12 +27,17 @@ enumerate again after a watchdog reset.
 With the 10 ms, the first USB request of a start reaches the native image while it
 sleeps 250 ms for its display, and the image answers after that sleep. The
 emulator skips idle time in the 10 ms and while such a request is unanswered.
-The first request keeps its cycle, and the host takes each packet of the
-enumeration at the cycle at which it would without skipping. The firmware may
-answer a few cycles later or earlier, as after every skip.
+The first request keeps its cycle. The host polls on the same cycles as without
+skipping, and takes a packet that the firmware or a DMA channel arms at a given
+cycle at the same cycle. The firmware itself can answer a few cycles later or
+earlier: a core that a skip wakes starts one cycle late, as after every skip.
 If the firmware turns the start-of-frame interrupt on, both waits run cycle by
 cycle, which is slow but exact. See
 [issue 409](https://github.com/fazekasda/ZenibaOS/issues/409).
+
+One older limit stays. The fused display engine raises no start-of-frame interrupt
+once the device is enumerated. The frame number and the raw status are right when
+the firmware reads them. The Tufty board does not use that engine.
 
 ## Clock and speed
 
