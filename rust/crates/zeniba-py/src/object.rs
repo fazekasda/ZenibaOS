@@ -11,6 +11,7 @@ use crate::number_builtins;
 use crate::ops::types;
 use crate::seq_builtins;
 use crate::set_methods;
+use crate::system;
 use crate::text_builtins;
 use crate::vm::{
     Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order,
@@ -328,6 +329,18 @@ objects! {
     GENERATOR_CLOSE = Object::Stepped(&stepped::CLOSE),
     INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
     WAIT_JOB = Object::Stepped(&waiting::FINISH),
+    SYS_EXIT = Object::Stepped(&crate::vm::system::EXIT),
+    SYS_PRINT_EXCEPTION = Object::Stepped(&crate::vm::system::PRINT_EXCEPTION),
+    GC_COLLECT = Object::Stepped(&crate::vm::system::COLLECT),
+    GC_ENABLE = Object::Function(&system::ENABLE),
+    GC_DISABLE = Object::Function(&system::DISABLE),
+    GC_ISENABLED = Object::Function(&system::ISENABLED),
+    GC_MEM_ALLOC = Object::Function(&system::MEM_ALLOC),
+    GC_MEM_FREE = Object::Function(&system::MEM_FREE),
+    GC_THRESHOLD_FN = Object::Function(&system::THRESHOLD),
+    MICROPYTHON_CONST = Object::Function(&system::CONST),
+    EXIT_MESSAGE = Object::Stepped(&crate::vm::system::EXIT_MESSAGE),
+    IMPORT_STAR = Object::Stepped(&crate::vm::import::IMPORT_STAR),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
     SYSTEM_EXIT = Object::Type(&exceptions::SYSTEM_EXIT),
     KEYBOARD_INTERRUPT = Object::Type(&exceptions::KEYBOARD_INTERRUPT),

@@ -85,6 +85,9 @@ pub(crate) enum Step {
     Store { at: usize, value: Value },
     /// Drop the frame and give the frame below nothing.
     Leave,
+    /// The frame has done the work of an instruction that gives no value: drop
+    /// it and go past the instruction.
+    Pass,
 }
 
 /// What a step of an operation reaches: the slots of its frame and what the
@@ -150,6 +153,12 @@ impl<'m> Native<'_, 'm> {
     /// The globals and locals of the code below this frame.
     pub(super) fn namespaces(&mut self) -> Result<(Value, Value), Fault> {
         self.vm.namespaces()
+    }
+
+    /// Starts a collection, which the loop of the VM does before the next step
+    /// of this frame.
+    pub(super) fn collect(&mut self) -> Result<(), Fault> {
+        self.vm.start_collection()
     }
 
     /// Raises this exception, in place of the value of the operation.
@@ -432,6 +441,13 @@ impl<'m> Vm<'m> {
                         self.start_fill(fill, 0, After::Resume(then))?;
                     }
                 }
+            }
+            Step::Pass => {
+                let advance = self.frame()?.advance;
+                self.pop_frame()?;
+                let frame = self.frame_mut()?;
+                frame.ip += u32::from(advance);
+                frame.phase = 0;
             }
             // Only the frame of an interrupting call ends so.
             Step::Leave => {

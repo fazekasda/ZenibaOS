@@ -16,6 +16,7 @@ use super::{State, Vm};
 use crate::class;
 use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, Spent};
 use crate::exception::{self, trace};
+use crate::heap::Heap;
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};
 
@@ -165,12 +166,8 @@ impl Vm<'_> {
     /// The exception that is the second argument of an `OSError` with an error
     /// number, when the report has got there.
     fn behind_errno(&self, raised: Value, report: &Report) -> Result<Option<Value>, Fault> {
-        let entries = trace::len(&self.heap, raised)?;
         // The traceback with its first line, then the class and `: `.
-        let traceback = match entries {
-            0 => 0,
-            _ => 1 + entries * PIECES,
-        };
+        let traceback = traceback_len(&self.heap, raised)?;
         match report.part.checked_sub(traceback + 2 + report.before) {
             Some(n) => text::behind_errno(&self.heap, report.shown, n),
             None => Ok(None),
@@ -180,38 +177,12 @@ impl Vm<'_> {
     /// The piece of the report that is next.
     fn report_part(&mut self, raised: Value, report: &Report) -> Result<Option<Part>, Fault> {
         let (shown, before) = (report.shown, report.before);
-        let entries = trace::len(&self.heap, raised)?;
-        let mut n = report.part;
-        if entries != 0 {
-            let Some(at) = n.checked_sub(1) else {
-                return Ok(Some(Part::Lit(b"Traceback (most recent call last):\n")));
-            };
-            if at / PIECES < entries {
-                // The outermost frame comes first.
-                let entry = trace::entry(&self.heap, raised, entries - 1 - at / PIECES)?;
-                return Ok(Some(match at % PIECES {
-                    0 => Part::Lit(b"  File \""),
-                    1 => Part::Text(entry.file),
-                    2 => Part::Lit(b"\", line "),
-                    3 => Part::Num(entry.line),
-                    // A source that could not be parsed has no function.
-                    4 if entry.function.is_null() => Part::Lit(b""),
-                    5 if entry.function.is_null() => Part::Lit(b""),
-                    4 => Part::Lit(b", in "),
-                    5 => Part::Text(entry.function),
-                    _ => Part::Lit(b"\n"),
-                }));
-            }
-            n = at - entries * PIECES;
-        }
-        let class = exception::class_of(&self.heap, raised)?;
-        let name = match static_object(class) {
-            Some(Object::Type(kind)) => kind.name,
-            _ if class::is_class(&self.heap, class)? => class::name(&self.heap, class)?,
-            _ => return Err(Fault::Corrupt),
+        let lines = traceback_len(&self.heap, raised)?;
+        let Some(n) = report.part.checked_sub(lines) else {
+            return traceback_part(&self.heap, raised, report.part).map(Some);
         };
         Ok(match n {
-            0 => Some(Part::Text(name)),
+            0 => Some(class_name(&self.heap, raised)?),
             1 => Some(Part::Lit(b": ")),
             _ => {
                 let context = self.context();
@@ -269,4 +240,47 @@ impl Vm<'_> {
         };
         trace::add(&mut self.heap, raised, entry)
     }
+}
+
+/// The parts of the traceback of an exception, none without entries.
+pub(super) fn traceback_len(heap: &Heap<'_>, raised: Value) -> Result<usize, Fault> {
+    Ok(match trace::len(heap, raised)? {
+        0 => 0,
+        entries => 1 + entries * PIECES,
+    })
+}
+
+/// Part `n` of the traceback, which is below [`traceback_len`].
+pub(super) fn traceback_part(heap: &Heap<'_>, raised: Value, n: usize) -> Result<Part, Fault> {
+    let Some(at) = n.checked_sub(1) else {
+        return Ok(Part::Lit(b"Traceback (most recent call last):\n"));
+    };
+    // The outermost frame comes first.
+    let behind = 1 + at / PIECES;
+    let entry = trace::len(heap, raised)?
+        .checked_sub(behind)
+        .ok_or(Fault::Corrupt)?;
+    let entry = trace::entry(heap, raised, entry)?;
+    Ok(match at % PIECES {
+        0 => Part::Lit(b"  File \""),
+        1 => Part::Text(entry.file),
+        2 => Part::Lit(b"\", line "),
+        3 => Part::Num(entry.line),
+        // A source that could not be parsed has no function.
+        4 if entry.function.is_null() => Part::Lit(b""),
+        5 if entry.function.is_null() => Part::Lit(b""),
+        4 => Part::Lit(b", in "),
+        5 => Part::Text(entry.function),
+        _ => Part::Lit(b"\n"),
+    })
+}
+
+/// The name of the class of an exception.
+pub(super) fn class_name(heap: &Heap<'_>, raised: Value) -> Result<Part, Fault> {
+    let class = exception::class_of(heap, raised)?;
+    Ok(Part::Text(match static_object(class) {
+        Some(Object::Type(kind)) => kind.name,
+        _ if class::is_class(heap, class)? => class::name(heap, class)?,
+        _ => return Err(Fault::Corrupt),
+    }))
 }
