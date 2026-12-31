@@ -238,7 +238,7 @@ impl Vm<'_> {
                 let mut framed = false;
                 for at in range.clone() {
                     let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
-                    framed |= ops::needs_frame(&self.heap, item)?;
+                    framed |= ops::needs_frame(&mut self.context(), item)?;
                 }
                 let mut walked = Value::NULL;
                 if framed {
@@ -421,9 +421,8 @@ impl Vm<'_> {
                 }
             }
             (2, Kind::Set) => {
-                let tuple = ops::check_key(&mut self.context(), value)?;
                 let keys = types::set_keys(&self.context(), target)?;
-                if tuple {
+                if ops::takes_frame(&mut self.context(), keys, value)? {
                     let keyed = Keyed::new(Access::Store, keys, value, Value::NONE);
                     return self.start_keyed(keyed, 1, After::Resume(STORED));
                 }

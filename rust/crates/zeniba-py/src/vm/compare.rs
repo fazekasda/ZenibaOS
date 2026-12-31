@@ -14,12 +14,13 @@
 // Copyright (c) 2013, 2014 Damien P. George
 
 use super::native::{Native, Step};
+use crate::class::{self, KeyRule};
 use crate::dict::{self, Probe, Search};
 use crate::heap::Kind;
 use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, Access, BinaryOp, Operation};
 use crate::string::HASH_MASK;
-use crate::{Error, Fault, Value, names, seq};
+use crate::{Error, Fault, Value, int, names, seq};
 
 /// The pairs that one step compares without asking.
 const PAIRS: usize = 32;
@@ -237,7 +238,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         frame.set_slot(NEXT, small(next)?)?;
         frame.set_slot(LEFT, key)?;
         frame.set_slot(RIGHT, value)?;
-        if ops::needs_frame(frame.context().heap, key)? {
+        if ops::takes_frame(&mut frame.context(), others, key)? {
             return Ok(operator(Operation::Table(Access::Find), others, key, 3));
         }
         let cx = &mut frame.context();
@@ -453,7 +454,55 @@ fn hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     })
 }
 
-/// A dictionary and a key that [`ops::needs_frame`]. The arguments are the dictionary,
+/// The hash of an instance as a key. The argument is the instance. Slots: the
+/// method and what it is called with.
+pub(crate) static KEY_HASH: Stepped = Stepped {
+    calls: Calls::ALWAYS,
+    ..frame(8, key_hash)
+};
+
+fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            reserve(frame, 2)?;
+            let value = frame.slot(0)?;
+            let cx = &mut frame.context();
+            let hash = match class::key_rule(cx, value)? {
+                KeyRule::Method => {
+                    let Some((function, receiver)) = class::special(cx, value, names::__HASH__)?
+                    else {
+                        return Err(Fault::Corrupt);
+                    };
+                    frame.set_slot(0, function)?;
+                    frame.set_slot(1, receiver)?;
+                    let arguments = usize::from(!receiver.is_null());
+                    return Ok(Step::Call { arguments, then: 1 });
+                }
+                KeyRule::Part(part) if ops::needs_frame(cx, part)? => {
+                    return Ok(operator(Operation::Hash, part, Value::NULL, 2));
+                }
+                KeyRule::Part(part) => dict::direct_hash(cx.heap, part)?,
+                KeyRule::Identity => dict::direct_hash(cx.heap, value)?,
+                KeyRule::Unhashable => return Err(Fault::Corrupt),
+            };
+            Step::Done(small(hash.ok_or(Fault::Corrupt)? as usize)?)
+        }
+        // What `__hash__` gave.
+        1 => {
+            let value = ops::as_number(frame.top()?);
+            let cx = &mut frame.context();
+            let hash = match value.as_int() {
+                Some(n) => n,
+                None if int::is_int(cx.heap, value)? => int::hash(cx.heap, value)?,
+                None => return Err(cx.raise(Error::BadType)),
+            };
+            Step::Done(small(dict::fold_hash(hash) as usize)?)
+        }
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+/// A dictionary and a key that [`ops::takes_frame`]. The arguments are the dictionary,
 /// the key, a value to store and the [`Access`]. Slots: these, a [`Search`]
 /// and the key of the entry that is being compared, or what `==` said.
 pub(crate) static KEYED: Stepped = Stepped {

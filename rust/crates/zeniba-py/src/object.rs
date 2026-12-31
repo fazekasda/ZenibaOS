@@ -268,6 +268,7 @@ objects! {
     TUPLE_COUNT = Object::Stepped(&compare::TUPLE_COUNT),
     TUPLE_INDEX = Object::Stepped(&compare::TUPLE_INDEX),
     TUPLE_HASH = Object::Stepped(&compare::HASH),
+    KEY_HASH = Object::Stepped(&compare::KEY_HASH),
     KEYED = Object::Stepped(&compare::KEYED),
     FILL = Object::Stepped(&fill::FILL),
     WRITE = Object::Stepped(&display::WRITE),

@@ -2,7 +2,7 @@
 //! methods and the operations that are not here yet.
 
 use super::{
-    Access, BinaryOp, Item, Keyed, Reply, UnaryOp, check_key, not_yet, number, table, type_of,
+    Access, BinaryOp, Item, Keyed, Reply, UnaryOp, not_yet, number, table, takes_frame, type_of,
 };
 use crate::attribute;
 use crate::dict_methods::view;
@@ -1348,7 +1348,7 @@ fn dict_item(
     };
     // A store of an instruction grows a large dictionary in steps.
     match action {
-        Item::Store(new) if !check_key(cx, key)? => store(cx, target, key, new),
+        Item::Store(new) if !takes_frame(cx, target, key)? => store(cx, target, key, new),
         _ => table(cx, Keyed::new(access, target, key, new)),
     }
 }

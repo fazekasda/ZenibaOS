@@ -550,6 +550,22 @@ fn locate_hashed(
     Ok(found)
 }
 
+/// Whether a look-up of `key`, which needs no Python code itself, has to ask
+/// Python: a stored key with its hash comes before any that is equal to it.
+pub(crate) fn asks(heap: &Heap<'_>, dict: Value, key: Value) -> Result<bool, Fault> {
+    let hash = direct_hash(heap, key)?.ok_or(Fault::Corrupt)?;
+    let (mut visited, mut read) = (0, 0);
+    let asks = loop {
+        match scan(heap, dict, key, hash, &mut visited, u32::MAX, &mut read)? {
+            Look::Ask(_) => break true,
+            Look::More => {}
+            Look::Same(_) | Look::Absent => break false,
+        }
+    };
+    note_read(heap, read);
+    Ok(asks)
+}
+
 /// The slot of an index of this size where the search for a key begins, for a
 /// test that makes names collide.
 #[cfg(test)]

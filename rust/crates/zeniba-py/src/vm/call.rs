@@ -305,14 +305,6 @@ impl Vm<'_> {
                     && let Some(name) = asked
                 {
                     let value = self.at(args.start)?;
-                    // A class with its own equality and no hash has none.
-                    if name == names::__HASH__
-                        && class::has(&mut self.context(), value, names::__EQ__)?
-                        && !class::has(&mut self.context(), value, names::__HASH__)?
-                    {
-                        let name = ops::type_name(&self.context(), value)?;
-                        return Err(self.context().raise(Error::Unhashable(name)));
-                    }
                     let gives = Gives::Length;
                     let found = special::method(&mut self.context(), value, name, &[], gives)?;
                     if let Some(slots) = found {
