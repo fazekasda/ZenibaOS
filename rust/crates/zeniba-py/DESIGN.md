@@ -583,6 +583,8 @@ These are on purpose and stay.
 - An instance with a built-in base counts as the value of the base on either side of an operator, in an unbound method, as the number of a format, in `+=` and as an index. MicroPython takes it only on the left of an operator, and raises `TypeError` in many of the other places.
 - A function that reads its argument by its kind and does not ask for the value of the base refuses the instance, for example `"".join` of a list that holds one. An instance with a built-in base is not stored as a key of a `dict` or a `set`: a store and a subscript raise `NotImplementedError`. `x in d` compares it with the keys as an object, so `S("a") in {"a": 1}` is `True` for a `str` subclass `S`.
 - The argument of `%` is not replaced by its value, so that `%s` and `%r` call the `__str__` and `__repr__` of its class. As in MicroPython, an instance of a `tuple` subclass there is one argument.
+- A `__call__` that is a built-in function or a `staticmethod` is called. MicroPython refuses some of these.
+- The traceback of a `StopIteration` that a `__next__` raised to `next` has no line for `__next__`.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
 - Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
 - A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
@@ -637,6 +639,9 @@ These are on purpose and stay.
 Still open, for part e or f of RS13:
 
 - `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
+- An instance of a class with `__eq__` or `__hash__` is not taken as a key of a `dict` or a `set`.
+- `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
+- The arithmetic and bit operators, `__int__`, `__float__`, `__abs__`, `__bytes__` and `__divmod__` are refused at `class`. There is no `NotImplemented`.
 
 ## Classes
 
@@ -655,7 +660,13 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, three names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format` and inside a container. Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it.
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. Until a door asks, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it. A member that a class only inherits from its built-in base is not a special method of the class.
+
+**A door that needs one value** of a method starts the frame `SPECIAL` (`vm/special.rs`): items, `len`, `hash`, `bool`, truth and `in`. The frame calls the method and turns the result into what the door gives, such as the number of `__len__` or the truth of the result of `__bool__`, which is true only for `True`. A `__call__` is the function of the call itself and needs no frame.
+
+**A comparison** of an instance is one of six frames, one for each operator. A frame asks the methods in the order of MicroPython and each step takes one result. `==` asks `__eq__` of the left side and then of the right. `!=` asks `__ne__`, or takes the opposite of `__eq__`. The orderings ask the left side only. When no method answers, the values of the built-in bases are compared, and without them identity decides or the operator is refused.
+
+**Iteration** of an instance with `__iter__`, `__getitem__` or `__next__` goes through an adapter, the block that `map` and `zip` use, so every loop and every function that walks a value takes it without a frame of its own. `for` and `iter` call `__iter__` at once. The other users call it when they ask for the first item. An adapter of `__getitem__` ends at `IndexError` or `StopIteration`, one of `__next__` at `StopIteration`.
 
 **A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`. The exception types are built-in bases, and so are `bool`, `bytearray`, `bytes`, `dict`, `enumerate`, `filter`, `float`, `frozenset`, `int`, `list`, `map`, `reversed`, `set`, `str`, `tuple` and `zip`. Another built-in type with a constructor raises `NotImplementedError`, among them `range` and `memoryview`, which MicroPython takes as bases. One without a constructor raises `TypeError`, as in MicroPython.
 
