@@ -443,9 +443,12 @@ pub fn binary(
     if let Some(frame) = class::comparison(cx, op, left, right)? {
         return Ok(Outcome::Frame(frame, left, right));
     }
-    // What the class of the container says comes before its built-in base.
+    // What the class of the container says comes before its built-in base,
+    // but a base with items of its own also answers `in` itself, whatever
+    // `__iter__` and `__getitem__` say.
     if op == BinaryOp::In
-        && (class::has(cx, right, names::__CONTAINS__)? || walks_by_method(cx, right)?)
+        && (class::has(cx, right, names::__CONTAINS__)?
+            || walks_by_method(cx, right)? && !has_items(cx, right)?)
     {
         return contains(cx, right, left);
     }
@@ -455,7 +458,15 @@ pub fn binary(
     let (left, right) = match op {
         BinaryOp::ExceptionMatch => (left, right),
         _ => {
-            let left = class::native_part(cx.heap, left)?;
+            // What is walked compares each item with this one, so its
+            // `__eq__` has to be there.
+            let own = op == BinaryOp::In
+                && class::has(cx, left, names::__EQ__)?
+                && compares_items(cx, right)?;
+            let left = match own {
+                true => left,
+                false => class::native_part(cx.heap, left)?,
+            };
             let format = op.plain() == BinaryOp::Modulo && string::text(cx.heap, left)?.is_some();
             let right = match format {
                 true => right,
@@ -572,7 +583,7 @@ pub(crate) fn operate(
             let at = at.ok_or(Fault::Corrupt)?;
             // The program can change a list, so no position is taken on trust.
             if at >= crate::list::len(cx.heap, left)? {
-                return Err(cx.raise(Error::NotInSequence));
+                return Err(cx.raise(Error::IndexRange(names::LIST)));
             }
             let none = seq::New::Items(Value::EMPTY_TUPLE);
             seq::splice(cx, left, at, at + 1, none, Value::NONE)?
@@ -618,6 +629,23 @@ fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Resul
         Ok(found) => Ok(Outcome::Value(Value::bool(found))),
         Err(item) => Err(exception::refused(cx, left, item)?),
     }
+}
+
+/// Whether a value is an instance of a class with a built-in base that has
+/// items.
+fn has_items(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    let part = class::native_part(cx.heap, value)?;
+    Ok(part != value && type_of(cx, part)?.iterate.is_some())
+}
+
+/// Whether `in` this container asks `==` of its items, as a list and a
+/// `range` do, not a table or a string.
+fn compares_items(cx: &mut Context<'_, '_>, container: Value) -> Result<bool, Fault> {
+    let part = class::native_part(cx.heap, container)?;
+    Ok(!matches!(
+        type_name(cx, part)?,
+        names::STR | names::BYTES | names::BYTEARRAY | names::DICT | names::SET | names::FROZENSET
+    ))
 }
 
 /// `item in container`.

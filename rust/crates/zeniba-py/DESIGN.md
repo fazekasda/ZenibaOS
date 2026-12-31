@@ -563,7 +563,7 @@ What a native frame does after a call reads lengths and items again: a function 
 
 ## Containers
 
-**Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. After an `==` that took a frame, `remove` checks that the item is still at its place and looks again from the start if not, so it never takes away an unequal item. A search over a list that shrinks can pass over an item, in CPython and MicroPython too. `remove` then raises `ValueError` although an equal one is there, as CPython does. MicroPython goes on with the old length and reads slots that `list_pop` has cleared, so what it does then is not sure. `index` gives the position that it compared.
+**Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. `remove` takes away the item at the position that compared equal, as MicroPython does, also if the `==` has moved the items meanwhile, and raises `IndexError` if the list has become too short. A search over a list that shrinks can pass over an item, in CPython and MicroPython too. `remove` then raises `ValueError` although an equal one is there, as CPython does. MicroPython goes on with the old length and reads slots that `list_pop` has cleared, so what it does then is not sure. `index` gives the position that it compared.
 
 **Dictionaries from Python.** `ops::table` is the door to a table for a key that a program gives: `in`, a method, a frame, and a subscript that loads or deletes. A store of a subscript that needs no frame goes to `ops::types::store`, which grows the table in steps. `ops::table` checks the key and answers at once, or with `Reply::Keyed` for a look-up that only a frame can do. `dict` of a source, `update`, `|`, `|=` and `fromkeys` are the frame `FILL` (`vm::fill`). It takes one item at a time, so a source may be any iterable, and it stores each pair through that door. A dictionary source is read by position. What was stored before an error stays stored.
 
@@ -658,8 +658,14 @@ Still open, for part e or f of RS13:
 - The arithmetic and bit operators, `__int__`, `__float__`, `__abs__`, `__bytes__` and `__divmod__` are refused at `class`. There is no `NotImplemented`.
 - An order of two lists or tuples gives what the `__lt__` of their items gave, not a `bool`.
 - `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
-- A `**` argument that is an instance with `keys` is refused with a `TypeError`.
+- A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
+- `yield from` over an iterator of a class of the program passes on neither `send`, `throw` nor `close`, so its `close` is not called.
+- A `__next__` or `__getitem__` that is stored on the instance, or given by `__getattr__`, is not found.
+- `!=` and the truth of an instance of a subclass of `zip` or a like built-in that has no such operation are not as in MicroPython.
+- A subclass of `IndexError` that `__getitem__` raises ends a walk.
+- A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
+- `__len__`, `__bool__` and `__hash__` that are static methods are not supported.
 
 ## Classes
 

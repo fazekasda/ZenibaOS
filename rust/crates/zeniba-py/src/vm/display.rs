@@ -349,12 +349,15 @@ fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let made = frame.top()?;
             reserve(frame, SLOTS)?;
             if nested(&frame.context(), made)? {
-                return show_str(frame, made, 2);
+                // Asked for in a later step: the slot keeps the value.
+                frame.set_slot(ITEM, made)?;
+                return Ok(Step::More(4));
             }
             frame.set_slot(0, made)?;
             frame.set_slot(AT, small(IN_PIECES)?)?;
             Step::More(1)
         }
+        4 => show_str(frame, frame.slot(ITEM)?, 2)?,
         _ => Step::Done(Value::NONE),
     })
 }
@@ -581,9 +584,10 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.set_slot(ITEM, made)?;
             match string::text(frame.context().heap, made)? {
                 Some(string::Text::Str(_)) => Step::More(6),
-                _ => return show_str(frame, made, 7),
+                _ => Step::More(8),
             }
         }
+        8 => show_str(frame, frame.slot(ITEM)?, 7)?,
         6 => {
             let made = frame.slot(ITEM)?;
             match put(frame, Part::Text(made))? {

@@ -91,10 +91,10 @@ fn operator(operation: Operation, left: Value, right: Value, then: u8) -> Step {
     }
 }
 
-/// Asks for the truth of what `==` gave, which is on top.
+/// Asks for the truth of what `==` gave, which is on top. It stays there, as
+/// the step runs again if there is no room for the request.
 pub(super) fn truth_of_top(frame: &mut Native<'_, '_>, then: u8) -> Result<Step, Fault> {
     let value = frame.top()?;
-    frame.pop()?;
     Ok(operator(Operation::Truth, value, Value::NULL, then))
 }
 
@@ -279,14 +279,12 @@ fn mismatch(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
 /// `item in container` and the methods that search, on a tuple or list. The
 /// arguments are the sequence, what is looked for and for `index` the two ends.
 /// Slots: the sequence, what is looked for, the position, the end, the number
-/// found and the item that `==` was asked about.
-const SEARCH: usize = 6;
+/// found.
+const SEARCH: usize = 5;
 const WANTED: usize = 1;
 const AT: usize = 2;
 const END: usize = 3;
 const FOUND: usize = 4;
-/// The item that `==` was asked about.
-const ASKED: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sought {
@@ -304,7 +302,7 @@ macro_rules! searches {
                 min: 2,
                 max: $max,
                 calls: Calls::ALWAYS,
-                ..frame(SEARCH as u16 + 2, $step)
+                ..frame(SEARCH as u16 + 3, $step)
             };
 
             fn $step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -367,30 +365,18 @@ fn search(frame: &mut Native<'_, '_>, sought: Sought) -> Result<Step, Fault> {
                         }
                     }
                     Some(false) => frame.set_slot(AT, small(at + 1)?)?,
-                    None => {
-                        frame.set_slot(ASKED, next)?;
-                        return Ok(equals(next, wanted, 4));
-                    }
+                    None => return Ok(equals(next, wanted, 4)),
                 }
             }
             Step::More(1)
         }
         4 => truth_of_top(frame, 2)?,
-        2 if frame.top()? == Value::TRUE => {
-            // What ran since the question may have moved the item. A removal
-            // then looks for it again from the start.
-            let at = read(frame.slot(AT)?)?;
-            let (sequence, asked) = (frame.slot(0)?, frame.slot(ASKED)?);
-            if sought == Sought::Remove && item(frame, sequence, at)? != Some(asked) {
-                reserve(frame, SEARCH)?;
-                frame.set_slot(AT, small(0)?)?;
-                return Ok(Step::More(1));
-            }
-            match matched(frame, sought)? {
-                Some(step) => step,
-                None => Step::More(1),
-            }
-        }
+        // A removal takes the item at this position, whatever `==` has done
+        // to the list, as MicroPython does.
+        2 if frame.top()? == Value::TRUE => match matched(frame, sought)? {
+            Some(step) => step,
+            None => Step::More(1),
+        },
         2 => {
             let at = read(frame.slot(AT)?)?;
             frame.set_slot(AT, small(at + 1)?)?;
@@ -540,9 +526,12 @@ fn keyed(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         3 => {
             let equal = frame.top()?;
             frame.set_slot(STORED, equal)?;
-            frame.pop()?;
+            reserve(frame, KEYED_SLOTS)?;
             Step::More(4)
         }
+        // Asked in a step of its own, as the slot then holds the stored key
+        // and no answer.
+        6 => equals(frame.slot(STORED)?, frame.slot(1)?, 5),
         step => {
             let (dict, key) = (frame.slot(0)?, frame.slot(1)?);
             let mut slots = [Value::NULL; 5];
@@ -567,7 +556,7 @@ fn keyed(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     let (stored, _) = dict::entry_at(frame.context().heap, dict, entry)?;
                     frame.set_slot(STORED, stored)?;
                     save(frame, &search)?;
-                    equals(stored, key, 5)
+                    Step::More(6)
                 }
                 Probe::More => {
                     save(frame, &search)?;

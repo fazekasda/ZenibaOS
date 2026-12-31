@@ -93,8 +93,7 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         3 => match frame.top()? == Value::TRUE {
             true => Step::Done(Value::TRUE),
             false => {
-                frame.pop()?;
-                frame.pop()?;
+                super::compare::reserve(frame, 3)?;
                 Step::More(1)
             }
         },
