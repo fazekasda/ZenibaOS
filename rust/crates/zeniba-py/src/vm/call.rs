@@ -661,7 +661,8 @@ impl Vm<'_> {
             true => class::native(&self.heap, class::of(&self.heap, instance)?)?,
             false => Value::NULL,
         };
-        if native.is_null() {
+        // An exception has its base from the start, in a block of its own shape.
+        if native.is_null() || exception::is_exception_type(native) {
             return Err(self.context().raise(Error::BadType));
         }
         let positional = match args.positional {

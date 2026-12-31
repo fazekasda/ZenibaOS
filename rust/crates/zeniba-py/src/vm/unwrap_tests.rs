@@ -324,8 +324,22 @@ def f(v):
     return v
 m = M(f, [1, 2, 3])
 print(sorted(m))
+class S(str):
+    pass
+s = S('ab')
+def g(c):
+    super(S, s).__init__('\\u00e9\\u00e9\\u00e9')
+    return c
+print(max(s, key=g))
+class L(list):
+    pass
+r = L([3, 1])
+def h(v):
+    super(L, r).__init__([0, 0, 0])
+    return v
+print(max(r, key=h), sorted(S('ba'), key=g))
 ",
-        "[1, 2, 3]\n",
+        "[1, 2, 3]\nb\n3 ['a', 'b']\n",
     );
 }
 
@@ -367,5 +381,56 @@ class Y(bytes):
 print(I.from_bytes(b'\\x01'), D.one([1]), D().two([2]), B.read('0102'), Y.read('03'))
 ",
         "1 {1: 5} {2: 6} bytearray(b'\\x01\\x02') b'\\x03'\n",
+    );
+}
+
+#[test]
+fn a_dict_subclass_is_read_one_way() {
+    check(
+        "class D(dict):
+    pass
+d = {}
+d.update(D({(1, 2): 10, (3, 4): 20}))
+print(d)
+",
+        "{1: 2, 3: 4}\n",
+    );
+}
+
+#[test]
+fn an_exception_has_no_base_to_make() {
+    check(
+        "class L(list):
+    def reset(self):
+        super().__init__(7)
+class E(Exception):
+    pass
+e = E('old')
+try:
+    L.reset(e)
+except TypeError:
+    print('TypeError')
+print(e, e.args)
+",
+        "TypeError\nold ('old',)\n",
+    );
+}
+
+#[test]
+fn a_class_method_after_the_base_comes_after_it() {
+    check(
+        "class Mix:
+    @classmethod
+    def fromkeys(cls, k, v):
+        return 'mixin'
+class D(dict, Mix):
+    @classmethod
+    def make(cls):
+        return super().fromkeys([1], 5)
+class M(Mix, dict):
+    pass
+print(D.make(), D.fromkeys([2]), M.fromkeys([3], 4))
+",
+        "{1: 5} {2: None} mixin\n",
     );
 }
