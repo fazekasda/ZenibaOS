@@ -537,7 +537,9 @@ pub(crate) fn public(
         let Class::Name(id) = name.class() else {
             return Err(Fault::Corrupt);
         };
-        if !static_text(id).ok_or(Fault::Corrupt)?.starts_with(b"_") {
+        // `sys.path` is not in the table there, for it can be replaced.
+        let hidden = matches!(member, Member::State(system::PATH));
+        if !hidden && !static_text(id).ok_or(Fault::Corrupt)?.starts_with(b"_") {
             return Ok(Some((at + 1, name, value_of(cx, number, at, member)?)));
         }
     }
@@ -586,6 +588,8 @@ pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Resul
     for part in text.split(|&byte| byte == b'.') {
         end += part.len() + usize::from(!at.is_null());
         let prefix = text.get(..end).ok_or(Fault::Corrupt)?;
+        // Each prefix is hashed and looked up.
+        cx.charge(end / 4);
         let found = match loaded(cx, prefix)? {
             Some(value) => Some(value),
             None if at.is_null() => {

@@ -40,7 +40,7 @@ mod generator_tests;
 mod handle_tests;
 #[cfg(test)]
 mod handler_tests;
-mod import;
+pub(crate) mod import;
 #[cfg(test)]
 mod import_tests;
 mod names;

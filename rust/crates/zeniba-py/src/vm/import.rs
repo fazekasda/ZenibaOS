@@ -2,9 +2,11 @@
 
 use super::Vm;
 use super::call::After;
+use super::native::{Native, Step};
 use super::step::Flow;
 use crate::attribute::Loaded;
 use crate::code::Code;
+use crate::object::{self, Calls, Stepped};
 use crate::{Error, Fault, Value, dict, module, ops};
 
 impl Vm<'_> {
@@ -57,20 +59,48 @@ impl Vm<'_> {
         }
     }
 
-    /// `from module import *`. The names are stored in one step, because a
-    /// module is a short table of the firmware. Storing a name again does no
-    /// harm, so the instruction can run again after a collection.
-    pub(super) fn import_star(&mut self, code: &Code) -> Result<Flow, Fault> {
+    /// `from module import *`, which takes a frame: the names of the module
+    /// may go into a long dictionary.
+    pub(super) fn import_star(&mut self, code: &Code, length: u8) -> Result<Flow, Fault> {
         let module = self.operand(0)?;
-        let locals = self.locals(code)?;
-        let mut at = 0;
-        while let Some((next, name, value)) = module::public(&mut self.context(), module, at)? {
-            at = next;
-            let cost = dict::store_cost(&self.heap, locals, name)?;
-            self.context().charge(cost);
-            dict::set(&mut self.heap, locals, name, value)?;
-        }
-        self.drop_operands(1)?;
-        Ok(Flow::Next)
+        let at = Value::int(0).ok_or(Fault::Corrupt)?;
+        let slots = [module, self.locals(code)?, at];
+        self.push_operation(object::IMPORT_STAR, &slots, 1, After::Next(length))
     }
+}
+
+// The slots of `import *`.
+const MODULE: usize = 0;
+const LOCALS: usize = 1;
+const AT: usize = 2;
+
+pub(crate) static IMPORT_STAR: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: 3,
+    step: star,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
+/// Stores one name in each step. A dictionary that grows is rebuilt over
+/// several, and then the same name comes again.
+fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let (module, locals) = (frame.slot(MODULE)?, frame.slot(LOCALS)?);
+    let at = frame.slot(AT)?.as_int();
+    let at = at.and_then(|n| usize::try_from(n).ok());
+    let mut cx = frame.context();
+    let Some((next, name, value)) = module::public(&mut cx, module, at.ok_or(Fault::Corrupt)?)?
+    else {
+        return Ok(Step::Pass);
+    };
+    let cost = dict::store_cost(cx.heap, locals, name)?;
+    cx.charge(cost);
+    if dict::set_step(cx.heap, locals, name, value)? {
+        let next = i32::try_from(next).ok().and_then(Value::int);
+        frame.set_slot(AT, next.ok_or(Fault::Corrupt)?)?;
+    }
+    Ok(Step::More(0))
 }

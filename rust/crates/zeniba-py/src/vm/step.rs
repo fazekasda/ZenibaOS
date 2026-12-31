@@ -246,7 +246,7 @@ impl Vm<'_> {
             (opcode::YIELD_FROM, _) => self.yield_from(),
             (opcode::IMPORT_NAME, Arg::Name(n)) => self.import_name(code, n),
             (opcode::IMPORT_FROM, Arg::Name(n)) => self.import_from(code, n, instruction.len),
-            (opcode::IMPORT_STAR, _) => self.import_star(code),
+            (opcode::IMPORT_STAR, _) => self.import_star(code, instruction.len),
             (
                 opcode::MAKE_FUNCTION
                 | opcode::MAKE_FUNCTION_DEFARGS
