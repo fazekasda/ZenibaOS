@@ -76,7 +76,7 @@ const MEMBERS: [(Value, Member); 5] = ordered([
     (required("count"), Member::Value(required("join"))),
     (required("_"), Member::Value(Value::NONE)),
 ]);
-static FIRST: Module = Module::new(required("micropython"), &MEMBERS);
+static FIRST: Module = Module::new(required("sample"), &MEMBERS);
 
 static MODULES: ModuleList = ModuleList::new(&[&FIRST, &NET, &WIFI]);
 
@@ -112,7 +112,7 @@ fn show(image: &mut Image, code: Asm, path: &str) -> Asm {
 
 /// Runs the image with the modules of the tests to its end.
 fn check<R>(image: &[u8], check: impl FnOnce(&mut Vm<'_>, Status) -> R) -> R {
-    let prepare = |vm: &mut Vm<'_>| vm.modules = Modules::new(&MODULES);
+    let prepare = |vm: &mut Vm<'_>| vm.modules.give(&MODULES);
     run_with(Room::default(), image, prepare, check)
 }
 
@@ -123,7 +123,7 @@ fn shows(image: &[u8], expected: &str) {
             fuel,
             ..Room::default()
         };
-        let prepare = |vm: &mut Vm<'_>| vm.modules = Modules::new(&MODULES);
+        let prepare = |vm: &mut Vm<'_>| vm.modules.give(&MODULES);
         run_with(room, image, prepare, |vm, status| {
             assert_eq!(status, Status::Finished, "{:?}", vm.error());
             assert_eq!(output(vm), expected.as_bytes(), "fuel {fuel}");
@@ -132,50 +132,50 @@ fn shows(image: &[u8], expected: &str) {
 }
 
 /// ```python
-/// import micropython
-/// print(micropython)
-/// print(repr(micropython))
-/// print(micropython.__name__)
-/// print(micropython.count)
-/// print(micropython.key)
-/// print(micropython.pow)
-/// print(micropython.get(7))
-/// import micropython as m
-/// print(m is micropython)
+/// import sample
+/// print(sample)
+/// print(repr(sample))
+/// print(sample.__name__)
+/// print(sample.count)
+/// print(sample.key)
+/// print(sample.pow)
+/// print(sample.get(7))
+/// import sample as m
+/// print(m is sample)
 /// print(m.get is m.get)
 /// ```
 #[test]
 fn a_module_has_its_members() {
     let mut image = Image::new();
-    let [micropython, m, get, repr, print] =
-        ["micropython", "m", "get", "repr", "print"].map(|name| image.name(name));
-    let code = import(&mut image, Asm::default(), "micropython", 0, &[]);
-    let mut code = code.with(STORE_NAME, micropython);
-    code = show(&mut image, code, "micropython");
+    let [sample, m, get, repr, print] =
+        ["sample", "m", "get", "repr", "print"].map(|name| image.name(name));
+    let code = import(&mut image, Asm::default(), "sample", 0, &[]);
+    let mut code = code.with(STORE_NAME, sample);
+    code = show(&mut image, code, "sample");
     code = code
         .with(LOAD_NAME, print)
         .with(LOAD_NAME, repr)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(CALL_FUNCTION, 1)
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP);
     for path in ["__name__", "count", "key", "pow"] {
-        let path = std::format!("micropython.{path}");
+        let path = std::format!("sample.{path}");
         code = show(&mut image, code, &path);
     }
     code = code
         .with(LOAD_NAME, print)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, get)
         .small(7)
         .with(CALL_METHOD, 1)
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP);
-    code = import(&mut image, code, "micropython", 0, &[]).with(STORE_NAME, m);
+    code = import(&mut image, code, "sample", 0, &[]).with(STORE_NAME, m);
     code = code
         .with(LOAD_NAME, print)
         .with(LOAD_NAME, m)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .binary(BinaryOp::Is)
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP)
@@ -190,16 +190,16 @@ fn a_module_has_its_members() {
     let image = image.build(Image::module(6, code.end()));
     shows(
         &image,
-        "<module 'micropython'>\n<module 'micropython'>\nmicropython\njoin\n\
+        "<module 'sample'>\n<module 'sample'>\nsample\njoin\n\
          a text that is no static name\n1.5\n7\nTrue\nTrue\n",
     );
 }
 
 /// ```python
-/// from micropython import count, key
+/// from sample import count, key
 /// print(count)
 /// print(key)
-/// from micropython import *
+/// from sample import *
 /// print(key)
 /// print(get(3))
 /// print(__name__)
@@ -209,13 +209,7 @@ fn a_module_has_its_members() {
 fn from_takes_names_and_a_star_takes_the_public_ones() {
     let mut image = Image::new();
     let [count, key, get, print] = ["count", "key", "get", "print"].map(|n| image.name(n));
-    let code = import(
-        &mut image,
-        Asm::default(),
-        "micropython",
-        0,
-        &["count", "copy"],
-    );
+    let code = import(&mut image, Asm::default(), "sample", 0, &["count", "copy"]);
     let mut code = code
         .with(IMPORT_FROM, count)
         .with(STORE_NAME, count)
@@ -224,7 +218,7 @@ fn from_takes_names_and_a_star_takes_the_public_ones() {
         .op(POP_TOP);
     code = show(&mut image, code, "count");
     code = show(&mut image, code, "key");
-    code = import(&mut image, code, "micropython", 0, &["*"]).op(IMPORT_STAR);
+    code = import(&mut image, code, "sample", 0, &["*"]).op(IMPORT_STAR);
     code = show(&mut image, code, "key");
     code = code
         .with(LOAD_NAME, print)
@@ -405,7 +399,7 @@ fn what_is_not_built_in_waits_for_rs32() {
     for (name, level) in [
         ("zip", 0),
         ("not_a_static_name", 0),
-        ("micropython", 1),
+        ("sample", 1),
         // The last part of a submodule's name is no module.
         ("wifi", 0),
     ] {
@@ -420,17 +414,17 @@ fn what_is_not_built_in_waits_for_rs32() {
 }
 
 /// ```python
-/// import micropython
-/// micropython.count = 1
+/// import sample
+/// sample.count = 1
 /// ```
 #[test]
 fn a_built_in_module_takes_no_store() {
     let mut image = Image::new();
-    let [micropython, count] = ["micropython", "count"].map(|name| image.name(name));
-    let code = import(&mut image, Asm::default(), "micropython", 0, &[])
-        .with(STORE_NAME, micropython)
+    let [sample, count] = ["sample", "count"].map(|name| image.name(name));
+    let code = import(&mut image, Asm::default(), "sample", 0, &[])
+        .with(STORE_NAME, sample)
         .small(1)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(STORE_ATTR, count);
     let image = image.build(Image::module(3, code.end()));
     fails(
@@ -445,21 +439,21 @@ fn a_table_is_put_in_the_order_of_its_names() {
 }
 
 /// ```python
-/// import micropython
-/// print([micropython])
+/// import sample
+/// print([sample])
 /// ```
 #[test]
 fn a_container_shows_a_module_as_repr_does() {
     let mut image = Image::new();
-    let [micropython, print] = ["micropython", "print"].map(|name| image.name(name));
-    let code = import(&mut image, Asm::default(), "micropython", 0, &[]);
+    let [sample, print] = ["sample", "print"].map(|name| image.name(name));
+    let code = import(&mut image, Asm::default(), "sample", 0, &[]);
     let code = code
-        .with(STORE_NAME, micropython)
+        .with(STORE_NAME, sample)
         .with(LOAD_NAME, print)
-        .with(LOAD_NAME, micropython)
+        .with(LOAD_NAME, sample)
         .with(BUILD_LIST, 1)
         .with(CALL_FUNCTION, 1)
         .op(POP_TOP);
     let image = image.build(Image::module(6, code.end()));
-    shows(&image, "[<module 'micropython'>]\n");
+    shows(&image, "[<module 'sample'>]\n");
 }

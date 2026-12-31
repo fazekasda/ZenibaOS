@@ -614,10 +614,80 @@ pub(crate) fn special(
     // What the built-in base has is no method of the program: the operations
     // work with the value of the base.
     match lookup(cx, class, name)? {
-        Some(member) if native_member(native(cx.heap, class)?, name) != Some(member) => {
+        Some(member)
+            if native_member(native(cx.heap, class)?, name) != Some(member)
+                && !base_comes_first(cx, class, name)? =>
+        {
             attribute::convert(cx, member, value, class).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+/// Whether the built-in base of `class` does what `name` says before any class
+/// that comes after it in the order is asked, as the look at the slot of a type
+/// in `mp_obj_class_lookup` does.
+fn base_comes_first(cx: &mut Context<'_, '_>, class: Value, name: Value) -> Result<bool, Fault> {
+    let base = native(cx.heap, class)?;
+    if base.is_null() || !has_slot(base, name) {
+        return Ok(false);
+    }
+    let order = field(cx.heap, class, Kind::Class, ORDER)?;
+    let entries = count(cx.heap, order)?;
+    cx.charge(entries.saturating_mul(LOOK_WORDS));
+    let hash = dict::direct_hash(cx.heap, name)?.ok_or(Fault::Corrupt)?;
+    for at in 0..entries {
+        let entry = item(cx.heap, order, at)?;
+        if !entry.is_reference() {
+            return Ok(true);
+        }
+        if dict::get_hashed(cx.heap, namespace(cx.heap, entry)?, name, hash)?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the type has the slot of MicroPython that does what `name` says.
+/// The iterators that the built-ins make have that of `__iter__` only, and
+/// `bytes` has none for the operations of one operand.
+fn has_slot(base: Value, name: Value) -> bool {
+    let number = matches!(
+        base,
+        object::INT_TYPE | object::FLOAT_TYPE | object::BOOL_TYPE
+    );
+    let walker = matches!(
+        base,
+        object::ENUMERATE_TYPE
+            | object::ZIP_TYPE
+            | object::MAP_TYPE
+            | object::FILTER_TYPE
+            | object::REVERSED_TYPE
+    );
+    let text = matches!(
+        base,
+        object::STR_TYPE | object::BYTES_TYPE | object::BYTEARRAY_TYPE
+    );
+    let items = text
+        || matches!(
+            base,
+            object::LIST_TYPE | object::TUPLE_TYPE | object::DICT_TYPE
+        );
+    let holds = items || matches!(base, object::SET_TYPE | object::FROZENSET_TYPE);
+    match name {
+        names::__BOOL__ | names::__LEN__ | names::__HASH__ => {
+            (number || holds) && base != object::BYTES_TYPE
+        }
+        names::__EQ__
+        | names::__NE__
+        | names::__LT__
+        | names::__LE__
+        | names::__GT__
+        | names::__GE__
+        | names::__CONTAINS__ => number || holds,
+        names::__GETITEM__ | names::__SETITEM__ | names::__DELITEM__ => items,
+        names::__ITER__ => holds || walker,
+        _ => false,
     }
 }
 

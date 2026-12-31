@@ -39,6 +39,11 @@ pub struct Options {
     /// run.
     pub write_mpy: Option<PathBuf>,
     pub fuel: u32,
+    /// `-X gc-every-step`: a collection starts after each step, so that a
+    /// value that nothing roots is found.
+    pub gc_every_step: bool,
+    /// What follows the script, the module or the command, for `sys.argv`.
+    pub rest: Vec<OsString>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,8 +66,7 @@ impl ArgsError {
     }
 }
 
-/// The arguments without the name of the program. What follows the script, the
-/// module or the command is for `sys.argv`, which the VM does not have yet.
+/// The arguments without the name of the program.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsError> {
     let mut args = args.into_iter();
     let mut heap_bytes = DEFAULT_HEAP_BYTES;
@@ -71,6 +75,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
     let mut fuel = DEFAULT_FUEL;
     let mut compiler = Compiler::Zeniba;
     let mut write_mpy = None;
+    let mut gc_every_step = false;
     let source = loop {
         let Some(arg) = args.next() else {
             return Err(ArgsError::NoScript);
@@ -115,11 +120,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
                             .filter(|&n| n != 0)
                             .ok_or(ArgsError::Invalid)?;
                     }
-                    None if value == "gc-every-step" => {
-                        return Err(ArgsError::Unsupported(
-                            "-X gc-every-step needs a way to start a collection, which the VM does not offer",
-                        ));
-                    }
+                    None if value == "gc-every-step" => gc_every_step = true,
                     _ => return Err(ArgsError::Invalid),
                 }
             }
@@ -147,6 +148,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
         compiler,
         write_mpy,
         fuel,
+        gc_every_step,
+        rest: args.collect(),
     })
 }
 
@@ -186,6 +189,7 @@ mod tests {
         let options = parsed(&["-X", "emit=bytecode", "-m", "tmp", "rest"]).unwrap();
         assert_eq!(options.source, Source::Module("tmp".into()));
         assert_eq!(options.heap_bytes, DEFAULT_HEAP_BYTES);
+        assert_eq!(options.rest, [OsString::from("rest")]);
     }
 
     #[test]

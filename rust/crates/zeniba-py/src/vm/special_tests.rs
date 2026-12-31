@@ -337,3 +337,324 @@ for f in (lambda: {R(): 1}, lambda: R() in {1}, lambda: {R()}):
         "changed\nchanged\nRuntimeError\nh\nh\nh\n",
     );
 }
+
+#[test]
+fn and_or_keep_the_depth_of_the_stack() {
+    check(
+        "class Z:
+    def __len__(self):
+        return 0
+class B:
+    def __init__(self, t):
+        self.t = t
+    def __bool__(self):
+        return self.t
+    def __repr__(self):
+        return 'B%d' % self.t
+def g():
+    return Z() or 1
+print(g())
+def f(a, b):
+    x = a and b
+    y = a or b
+    return x, y, a, b
+print(f(B(True), 2))
+print(f(B(False), 2))
+def h(a):
+    return [a or B(True), (a and 1, a or 2)]
+print(h(B(False)), h(B(True)))
+print(B(False) or B(False) or 5, B(True) and B(True) and 6)
+",
+        "1
+(2, B1, B1, 2)
+(B0, 2, B0, 2)
+[B1, (B0, 2)] [B1, (1, B1)]
+5 6
+",
+    );
+}
+
+#[test]
+fn methods_taken_away_during_a_walk() {
+    check(
+        "class A:
+    def __init__(self):
+        self.i = 0
+    def __iter__(self):
+        return self
+    def __next__(self):
+        self.i += 1
+        if self.i > 3:
+            raise StopIteration
+        return self.i
+def t(f):
+    try:
+        print(f())
+    except TypeError:
+        print('TypeError')
+def a():
+    out = []
+    for x in A():
+        out.append(x)
+        if hasattr(A, '__next__'):
+            saved = A.__next__
+            del A.__next__
+    A.__next__ = saved
+    return out
+t(a)
+class G:
+    def __getitem__(self, i):
+        if i >= 3:
+            raise IndexError
+        return i
+def b():
+    out = []
+    saved = G.__getitem__
+    for x in G():
+        out.append(x)
+        if x == 0:
+            del G.__getitem__
+    G.__getitem__ = saved
+    return out
+t(b)
+def make():
+    class C:
+        def __iter__(self):
+            print('iter')
+            return iter([1, 2])
+    return C
+print(list(zip()))
+for name in ('zip', 'map', 'filter', 'enumerate'):
+    C = make()
+    if name == 'zip':
+        z = zip(C(), C())
+    elif name == 'map':
+        z = map(str, C())
+    elif name == 'filter':
+        z = filter(None, C())
+    else:
+        z = enumerate(C())
+    print(name, 'made')
+    del C.__iter__
+    t(lambda: list(z))
+",
+        "TypeError
+[0, 1, 2]
+[]
+iter
+iter
+zip made
+[(1, 1), (2, 2)]
+iter
+map made
+['1', '2']
+iter
+filter made
+[1, 2]
+iter
+enumerate made
+[(0, 1), (1, 2)]
+",
+    );
+}
+
+#[test]
+fn a_built_in_base_walks_before_getitem() {
+    check(
+        "def over(base):
+    class C(base):
+        def __getitem__(self, k):
+            return 'x'
+    return C
+for base, arg in ((list, [2, 1]), (str, 'ba'), (tuple, (2, 1)), (dict, {2: 0, 1: 0})):
+    C = over(base)
+    c = C(arg)
+    print([x for x in c], sorted(c), max(c), list(c))
+    print(list(arg)[0] in c)
+    for x in c:
+        print(x)
+    a, b = c
+    print(a, b)
+    def f(*a):
+        return a
+    print(f(*c))
+class S(list):
+    def __getitem__(self, k):
+        return 5
+print(sum(S([1, 2])))
+",
+        "[2, 1] [1, 2] 2 [2, 1]
+True
+2
+1
+2 1
+(2, 1)
+['b', 'a'] ['a', 'b'] b ['b', 'a']
+True
+b
+a
+b a
+('b', 'a')
+[2, 1] [1, 2] 2 [2, 1]
+True
+2
+1
+2 1
+(2, 1)
+[2, 1] [1, 2] 2 [2, 1]
+True
+2
+1
+2 1
+(2, 1)
+3
+",
+    );
+}
+
+#[test]
+fn a_built_in_base_comes_before_later_classes() {
+    check(
+        "class Eq:
+    def __eq__(self, o):
+        return 'mixin'
+    def __len__(self):
+        return 1
+    def __bool__(self):
+        return False
+    def __contains__(self, x):
+        return True
+    def __getitem__(self, i):
+        return 'mixin'
+    def __setitem__(self, i, v):
+        print('mixin set')
+    def __delitem__(self, i):
+        print('mixin del')
+    def __iter__(self):
+        return iter(['mixin'])
+    def __lt__(self, o):
+        return 'mixin lt'
+    def __hash__(self):
+        return 7
+class A(list, Eq):
+    pass
+a = A([1, 2])
+print(a == [1, 2], len(a), bool(a), 9 in a, a[0], [x for x in a], a < [3])
+a[0] = 5
+del a[1]
+print(a)
+try:
+    print(hash(a) == 7)
+except TypeError:
+    print('unhashable')
+class S(str, Eq):
+    pass
+s = S('ab')
+print(s == 'ab', len(s), bool(s), 'z' in s, s[0], [x for x in s], hash(s) == hash('ab'))
+class M(Eq, list):
+    pass
+m = M([1, 2])
+print(m == [1, 2], len(m), bool(m), 9 in m, m[0], [x for x in m], m < [3])
+",
+        "True 2 True False 1 [1, 2] True
+[5]
+unhashable
+True 2 True False a ['a', 'b'] True
+mixin 1 False True mixin ['mixin'] mixin lt
+",
+    );
+}
+
+#[test]
+fn equality_is_judged_by_its_truth() {
+    check(
+        "class E:
+    def __init__(self, r):
+        self.r = r
+    def __eq__(self, o):
+        return self.r
+class T:
+    def __bool__(self):
+        return True
+print([E(1)] == [E(1)], (E(''),) == (1,), [E(T())] == [2], {1: E(5)} == {1: 3})
+print(E(1) in [2], E(0) in (2,), [E('a')].count(3), [E(T()), 2].index(9))
+l = [E(2), 1]
+l.remove(7)
+print(len(l))
+print([E(0)] != [E(0)])
+",
+        "True False True True
+True False 1 0
+1
+True
+",
+    );
+}
+
+#[test]
+fn iter_gives_what_the_method_gave() {
+    check(
+        "class I:
+    def __init__(self):
+        self.n = 0
+        self.name = 'i'
+    def __iter__(self):
+        return self
+    def __next__(self):
+        self.n += 1
+        if self.n > 2:
+            raise StopIteration
+        return self.n
+i = I()
+it = iter(i)
+print(it is i, iter(it) is i, it.name, next(it), list(it))
+class H:
+    def __iter__(self):
+        return I()
+print(iter(H()).name, list(H()))
+class G:
+    def __getitem__(self, k):
+        if k > 1:
+            raise IndexError
+        return k
+g = iter(G())
+print(next(g), list(g), iter(g) is g)
+",
+        "True True i 1 [2]
+i [1, 2]
+0 [1] True
+",
+    );
+}
+
+#[test]
+fn hash_and_length_of_other_types() {
+    check(
+        "class H:
+    def __hash__(self):
+        return True
+class L:
+    def __len__(self):
+        return 'x'
+print(hash(H()))
+try:
+    bool(L())
+except TypeError:
+    print('TypeError')
+class W:
+    def __bool__(self):
+        return False
+class E:
+    def __eq__(self, o):
+        return W()
+class C:
+    def __contains__(self, x):
+        return E() == 1
+print([E()] == [1], 1 in C(), E() != 1, [1, E()].count(1))
+",
+        "1
+TypeError
+False False True 1
+",
+    );
+}
