@@ -20,7 +20,7 @@ use crate::heap::Kind;
 use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, Access, BinaryOp, Operation};
 use crate::string::HASH_MASK;
-use crate::{Error, Fault, Value, int, names, seq};
+use crate::{Error, Fault, Value, int, names, seq, string};
 
 /// The pairs that one step compares without asking.
 const PAIRS: usize = 32;
@@ -487,7 +487,17 @@ fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 KeyRule::Part(part) if ops::needs_frame(cx, part)? => {
                     return Ok(operator(Operation::Hash, part, Value::NULL, 2));
                 }
-                KeyRule::Part(part) => dict::direct_hash(cx.heap, part)?,
+                KeyRule::Part(part) => {
+                    // A text is read to its end. The other values that come
+                    // here are hashed in a few words.
+                    if let Some(string::Text::Str(bytes) | string::Text::Bytes(bytes)) =
+                        string::text(cx.heap, part)?
+                    {
+                        let pass = bytes.len() / 4;
+                        cx.charge(pass);
+                    }
+                    dict::direct_hash(cx.heap, part)?
+                }
                 KeyRule::Identity => dict::direct_hash(cx.heap, value)?,
                 KeyRule::Unhashable => None,
             };
