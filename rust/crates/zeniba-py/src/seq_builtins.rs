@@ -52,6 +52,15 @@ pub(crate) mod adapter {
     /// Values: an instance with `__getitem__` and the next index.
     pub(crate) const GETITEM: u32 = 7;
 
+    /// Whether a value is the iterator of an instance whose `__iter__` has
+    /// not been called.
+    pub(crate) fn waits(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+        Ok(value.is_reference()
+            && heap.kind(value)? == Kind::Adapter
+            && which(heap, value)? == ITER
+            && values(heap, value)?[1] == Value::NONE)
+    }
+
     pub(crate) fn new(
         heap: &mut Heap<'_>,
         which: u32,
@@ -288,8 +297,15 @@ fn iterators(cx: &mut Context<'_, '_>, sources: &[Value]) -> Result<Value, Fault
     }
     cx.charge(sources.len());
     let tuple = cx.heap.alloc_filling(Kind::Tuple, sources.len())?;
+    // Behind a source whose `__iter__` has yet to be called, the others are
+    // kept as given, so that each is looked at in its turn.
+    let mut later = false;
     for &source in sources {
-        let iterator = ops::get_iter(cx, source)?;
+        let iterator = match later {
+            true => source,
+            false => ops::get_iter(cx, source)?,
+        };
+        later = later || adapter::waits(cx.heap, iterator)?;
         cx.heap.fill(tuple, &[iterator])?;
     }
     Ok(tuple)

@@ -165,8 +165,8 @@ fn sort(frame: &mut Native<'_, '_>, fresh: bool) -> Result<Step, Fault> {
         }
         // What `<` said about the items in hand.
         7 => {
-            let truth = frame.top()?;
-            let less = ops::truth(&mut frame.context(), truth)?;
+            // As `min` and `max`, only `True` counts.
+            let less = frame.top()? == Value::TRUE;
             take(frame, less)?;
             Step::More(6)
         }

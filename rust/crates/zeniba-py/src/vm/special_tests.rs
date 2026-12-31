@@ -1,6 +1,13 @@
 //! The special methods of classes. The stock MicroPython prints the same.
 
-use super::unwrap_tests::check;
+extern crate std;
+
+use std::format;
+
+use super::exception_tests::output;
+use super::testing::{Room, run};
+use super::unwrap_tests::{check, compile};
+use crate::Status;
 
 #[test]
 fn items_length_and_containment() {
@@ -523,5 +530,204 @@ print([E()] == [1], 1 in C(), E() != 1, [1, E()].count(1))
 TypeError
 False False True 1
 ",
+    );
+}
+
+/// Runs a program in arenas from small to large. A step that finds no room for
+/// a call runs again, so only a lack of memory may end the program early.
+fn tight(source: &str, expected: &str) {
+    let image = compile(source);
+    for arena in (4 * 1024..40 * 1024).step_by(60) {
+        let room = Room {
+            arena,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| match status {
+            Status::Finished => assert_eq!(output(vm), expected.as_bytes(), "arena {arena}"),
+            _ => {
+                let error = format!("{:?}", vm.error());
+                assert!(error.contains("Memory"), "arena {arena}: {error}");
+            }
+        });
+    }
+}
+
+#[test]
+fn truth_of_a_method_without_room_for_the_call() {
+    tight(
+        "class T:
+    def __len__(*a):
+        return 1
+class E:
+    def __eq__(self, o):
+        return T()
+    def __contains__(self, o):
+        return T()
+l = [E()]
+n = 0
+for i in range(200):
+    n += (3 in l) + ([E()] == [1]) + (not E() != 1) + (1 in E())
+print(n)
+",
+        "800\n",
+    );
+}
+
+#[test]
+fn comparison_methods_without_room_for_the_call() {
+    tight(
+        "class A:
+    def __eq__(*a):
+        return 'eq'
+    def __lt__(*a):
+        return 'lt'
+    def __contains__(*a):
+        return True
+class B:
+    def __eq__(*a):
+        return 'other'
+x = A()
+y = B()
+for i in range(200):
+    r = x == y, x != y, x < y, y == x, 1 in x
+print(r)
+",
+        "('eq', False, 'lt', 'other', True)\n",
+    );
+}
+
+#[test]
+fn iterators_started_without_room_for_the_call() {
+    tight(
+        "class C:
+    def __iter__(*a):
+        return iter([1, 2])
+for i in range(100):
+    r = list(zip(C(), C(), C())), list(map(str, C()))
+print(r)
+",
+        "([(1, 1, 1), (2, 2, 2)], ['1', '2'])\n",
+    );
+}
+
+#[test]
+fn a_value_is_printed_again_without_room() {
+    tight(
+        "a = 'abcdefghij' * 20
+for i in range(20):
+    __repl_print__([a])
+print(len(_[0]))
+",
+        &(format!("['{}']\n", "abcdefghij".repeat(20)).repeat(20) + "200\n"),
+    );
+}
+
+#[test]
+fn keys_and_shown_values_without_room() {
+    tight(
+        "class S:
+    def __str__(*a):
+        return 10 ** 30
+    def __repr__(*a):
+        return 'repr'
+d = {}
+for i in range(100):
+    d[(1, (2, 3))] = i
+    r = d[(1, (2, 3))], [S()], (1, (2, 3)) in d
+print(r)
+",
+        "(99, [repr], True)\n",
+    );
+}
+
+#[test]
+fn in_asks_the_eq_of_the_item() {
+    check(
+        "class E(int):
+    def __eq__(self, other):
+        return True
+class L(list):
+    def __iter__(self):
+        return iter((2,))
+class D(dict):
+    def __iter__(self):
+        return iter((2,))
+class R(str):
+    def __eq__(self, other):
+        return True
+a = L([1])
+d = D({1: 0})
+print(E(1) in [2], E(1) in (2,), [5, E(1)].count(1), R('a') in ['b'])
+print(1 in a, 2 in a, 1 in d, 2 in d)
+",
+        "True True 1 True\nTrue False True False\n",
+    );
+}
+
+#[test]
+fn remove_takes_the_position_that_matched() {
+    check(
+        "class M:
+    def __eq__(s, o):
+        if len(l) == 4:
+            l.insert(0, 'x')
+            return True
+        return False
+l = [1, 2, 3, 4]
+l.remove(M())
+print(l)
+q = [1, 2]
+class Z:
+    def __eq__(s, o):
+        q.clear()
+        return True
+try:
+    q.remove(Z())
+except IndexError:
+    print(q)
+",
+        "[1, 2, 3, 4]\n[]\n",
+    );
+}
+
+#[test]
+fn zip_and_map_take_one_source_at_a_time() {
+    check(
+        "class First:
+    def __iter__(s):
+        print('first')
+        return iter((1, 2))
+class Second:
+    def __iter__(s):
+        print('second')
+        return iter((3, 4))
+for make in (lambda: zip(First(), 3), lambda: map(print, First(), 3), lambda: zip(First(), 3, Second()), lambda: zip(First(), Second(), [5, 6])):
+    try:
+        print(list(make()))
+    except TypeError:
+        print('TypeError')
+",
+        "first\nTypeError\nfirst\nTypeError\nfirst\nTypeError\nfirst\nsecond\n[(1, 3, 5), (2, 4, 6)]\n",
+    );
+}
+
+#[test]
+fn only_true_orders_and_len_is_an_integer() {
+    check(
+        "class A:
+    def __init__(s, n):
+        s.n = n
+    def __lt__(s, o):
+        return 1
+print([x.n for x in sorted([A(2), A(1), A(3)])])
+class N:
+    def __len__(s):
+        return True
+try:
+    bool(N())
+except TypeError:
+    print('TypeError')
+",
+        "[2, 1, 3]\nTypeError\n",
     );
 }
