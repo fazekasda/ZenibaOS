@@ -5,7 +5,6 @@
 //! begin and end a process, so no part is ever left behind. The calls of
 //! streams and buffers take [`Ipc::pool`].
 
-use crate::Error;
 use crate::buffers::Buffers;
 use crate::events::Events;
 use crate::id::{ProcessId, WakeSet};
@@ -15,6 +14,7 @@ use crate::requests::{RequestValues, Requests};
 use crate::streams::Streams;
 use crate::timers::Timers;
 use crate::topics::{TopicValues, Topics};
+use crate::{Error, Time};
 
 /// What the end of a process leaves for the caller to do.
 #[must_use = "wake the processes and release what the results refer to"]
@@ -26,6 +26,8 @@ pub struct Closed {
     pub results: [Option<Completion>; OPERATIONS],
 }
 
+/// Never replace a part, as with `mem::take`: the new one does not know the live
+/// processes, and `close_all` would stop half way.
 pub struct Ipc<'m> {
     pub requests: Requests<'m>,
     pub topics: Topics<'m>,
@@ -56,6 +58,20 @@ impl<'m> Ipc<'m> {
             events: Events::new(),
             pool: Pool::new(pool),
         }
+    }
+
+    /// The earliest time at which [`Self::expire`] has something to do.
+    pub fn next_deadline(&self) -> Option<Time> {
+        let requests = self.requests.next_deadline();
+        requests
+            .into_iter()
+            .chain(self.timers.next_deadline())
+            .min()
+    }
+
+    /// Ends the requests whose time is over and marks the due timers.
+    pub fn expire(&mut self, now: Time) -> WakeSet {
+        self.requests.expire(now).union(self.timers.expire(now))
     }
 
     /// `Busy` while the slot still holds a process that was not closed.

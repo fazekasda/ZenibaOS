@@ -286,8 +286,9 @@ impl Buffers {
     /// Gives up a grant of the caller that nobody has accepted. The handle
     /// gives nothing from then on.
     ///
-    /// `Busy` if the peer has accepted it, which changes nothing. `Stale` for
-    /// anything else that is no grant of the caller.
+    /// `Busy` if the peer has accepted it and still holds it, which changes
+    /// nothing. `Stale` for anything else that is no grant of the caller, so
+    /// also once the peer has closed it.
     pub fn withdraw(
         &mut self,
         pool: &mut Pool<'_>,

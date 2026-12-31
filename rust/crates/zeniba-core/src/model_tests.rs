@@ -1739,11 +1739,60 @@ struct Ledger {
     flows: Vec<Flow>,
     /// The seed of the bytes of each buffer handle and grant.
     buffers: Vec<(BufferId, usize)>,
-    grants: Vec<([u8; codec::HANDLE], usize)>,
+    /// Grants that wait, with their seed, who made each and for whom.
+    grants: Vec<([u8; codec::HANDLE], usize, ProcessId, ProcessId)>,
+}
+
+/// Deaths with each of these open, and streams whose writer they woke.
+#[derive(Default)]
+struct Deaths {
+    accepted_stream: u32,
+    shared_buffer: u32,
+    waiting_grant: u32,
+    writer_woken: u32,
 }
 
 impl Ledger {
+    /// Looks at what is open when `process` is about to die, and at what
+    /// its end woke.
+    fn dies(&self, process: ProcessId, wake: WakeSet, deaths: &mut Deaths) {
+        for slot in Slot::ALL {
+            let live = |p: &ProcessId| p.slot() == slot && *p != process;
+            assert!(!wake.contains(slot) || self.live.iter().any(live));
+        }
+        for flow in &self.flows {
+            let (writer, reader) = if flow.creator_writes {
+                (flow.creator, flow.peer)
+            } else {
+                (flow.peer, flow.creator)
+            };
+            let mine = writer == process || reader == process;
+            deaths.accepted_stream += u32::from(mine && flow.accepted.is_some());
+            let writes = flow.writer().is_some_and(|id| self.ends.contains(&id));
+            // A writer waits only for a full stream.
+            let full = flow.written - flow.read == STREAM_MIN;
+            if full && reader == process && writer != process && writes && !flow.reader_gone {
+                assert!(wake.contains(writer.slot()), "the writer sleeps");
+                deaths.writer_woken += 1;
+            }
+        }
+        let shared = self.buffers.iter().any(|(id, seed)| {
+            id.process() == process
+                && self
+                    .buffers
+                    .iter()
+                    .any(|(other, s)| s == seed && other.process() != process)
+        });
+        deaths.shared_buffer += u32::from(shared);
+        let waiting =
+            |grant: &(_, _, ProcessId, ProcessId)| grant.2 == process || grant.3 == process;
+        deaths.waiting_grant += u32::from(self.grants.iter().any(waiting));
+    }
+
     fn died(&mut self, process: ProcessId) {
+        self.grants
+            .retain(|grant| grant.2 != process && grant.3 != process);
+        self.buffers.retain(|(id, _)| id.process() != process);
         self.live.retain(|p| *p != process);
         self.requests.retain(|id| id.client() != process);
         self.ends.retain(|id| id.process() != process);
@@ -1783,14 +1832,23 @@ fn random_deaths_leave_nothing_behind_in_the_facade() {
     let mut requests = [[0; MESSAGE]; PROCESSES * OPEN_REQUESTS];
     let mut topics = [[0; TOPIC_VALUE]; TOPICS];
     let mut memory = std::vec![0; FACADE_PAGES * PAGE];
+    let mut deaths = Deaths::default();
     for seed in 1..=64_u64 {
         run_facade(
             seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
             &mut requests,
             &mut topics,
             &mut memory,
+            &mut deaths,
         );
     }
+    let counts = [
+        deaths.accepted_stream,
+        deaths.shared_buffer,
+        deaths.waiting_grant,
+        deaths.writer_woken,
+    ];
+    assert!(counts.iter().all(|count| *count > 5), "{counts:?}");
 }
 
 fn run_facade(
@@ -1798,6 +1856,7 @@ fn run_facade(
     request_values: &mut RequestValues,
     topic_values: &mut TopicValues,
     memory: &mut [u8],
+    deaths: &mut Deaths,
 ) {
     let mut random = Random(seed);
     let mut generations = Generations::new();
@@ -1855,7 +1914,8 @@ fn run_facade(
                     assert_eq!(got, Err(Error::Stale));
                     continue;
                 }
-                let results = got.unwrap().results;
+                let Closed { wake, results } = got.unwrap();
+                ledger.dies(process, wake, deaths);
                 let mine: Vec<Completion> = ledger
                     .operations
                     .iter()
@@ -2068,21 +2128,24 @@ fn run_facade(
                     continue;
                 }
                 let flow = ledger.flow_of(id).unwrap();
-                let (seed, start) = (flow.seed, flow.written);
-                let length = 1 + random.below(600) as usize;
-                let bytes: Vec<u8> = (start..start + length)
-                    .map(|at| pattern(seed, at))
-                    .collect();
-                match ipc.streams.write(&mut ipc.pool, id, &bytes) {
-                    Ok((count, _)) => {
-                        assert_eq!(flow.writer(), Some(id));
-                        assert!(!flow.reader_gone);
-                        flow.written += count;
+                let rounds = if random.below(8) == 0 { 16 } else { 1 };
+                for _ in 0..rounds {
+                    let (seed, start) = (flow.seed, flow.written);
+                    let length = 1 + random.below(600) as usize;
+                    let bytes: Vec<u8> = (start..start + length)
+                        .map(|at| pattern(seed, at))
+                        .collect();
+                    match ipc.streams.write(&mut ipc.pool, id, &bytes) {
+                        Ok((count, _)) => {
+                            assert_eq!(flow.writer(), Some(id));
+                            assert!(!flow.reader_gone);
+                            flow.written += count;
+                        }
+                        Err(Error::PeerGone) => assert!(flow.reader_gone),
+                        Err(Error::Busy) => assert!(!flow.reader_gone),
+                        Err(Error::Invalid) => assert_eq!(flow.reader(), Some(id)),
+                        Err(error) => panic!("write: {error:?}"),
                     }
-                    Err(Error::PeerGone) => assert!(flow.reader_gone),
-                    Err(Error::Busy) => assert!(!flow.reader_gone),
-                    Err(Error::Invalid) => assert_eq!(flow.reader(), Some(id)),
-                    Err(error) => panic!("write: {error:?}"),
                 }
             }
             15 => {
@@ -2168,14 +2231,15 @@ fn run_facade(
                 };
                 if let Ok(handle) = ipc.buffers.grant(id, other) {
                     handles.push(handle);
-                    ledger.grants.push((handle, seed));
+                    ledger.grants.push((handle, seed, id.process(), other));
                 }
             }
             19 => {
                 let caller = if random.below(2) == 0 { process } else { other };
                 if let Ok(id) = ipc.buffers.accept(caller, &handle) {
-                    let grant = ledger.grants.iter().find(|(h, _)| *h == handle);
-                    ledger.buffers.push((id, grant.unwrap().1));
+                    let at = ledger.grants.iter().position(|g| g.0 == handle);
+                    let grant = ledger.grants.remove(at.unwrap());
+                    ledger.buffers.push((id, grant.1));
                 }
             }
             20 => {
@@ -2194,10 +2258,18 @@ fn run_facade(
                 let Some((id, _)) = random.pick(&ledger.buffers) else {
                     continue;
                 };
-                let _ = ipc.buffers.close(&mut ipc.pool, id);
+                if ipc.buffers.close(&mut ipc.pool, id).is_ok() {
+                    ledger.buffers.retain(|(open, _)| *open != id);
+                }
             }
             _ => {
-                let _ = ipc.buffers.withdraw(&mut ipc.pool, process, &handle);
+                if ipc
+                    .buffers
+                    .withdraw(&mut ipc.pool, process, &handle)
+                    .is_ok()
+                {
+                    ledger.grants.retain(|g| g.0 != handle);
+                }
                 // Ids of the other kind give nothing.
                 if handle[0] == 1 {
                     assert_eq!(ipc.buffers.accept(other, &handle).ok(), None);
