@@ -21,7 +21,7 @@ use crate::heap::{Heap, Kind};
 use crate::loader::{Load, load_step, new_loader};
 use crate::object::{self, Calls, Stepped};
 use crate::string::{self, Text};
-use crate::{Context, Error, Fault, Later, Value, names, ops};
+use crate::{Context, Error, Fault, Value, names, ops};
 
 // The values of a build: how far it is, the parser, compiler or loader that
 // is at work, the name of the source file and what the source is.
@@ -54,7 +54,7 @@ fn item(heap: &Heap<'_>, block: Value, at: usize) -> Result<Value, Fault> {
     heap.values(block)?.get(at).ok_or(Fault::Corrupt)
 }
 
-fn set_item(heap: &mut Heap<'_>, block: Value, at: usize, value: Value) -> Result<(), Fault> {
+pub(super) fn set_item(heap: &mut Heap<'_>, block: Value, at: usize, value: Value) -> Result<(), Fault> {
     match heap.values_mut(block)?.set(at, value) {
         true => Ok(()),
         false => Err(Fault::Corrupt),
@@ -77,6 +77,20 @@ pub(super) fn new_build(
     set_item(heap, build, WORK, parser)?;
     set_item(heap, build, FILE, file)?;
     set_item(heap, build, INPUT, small(input.ok_or(Fault::Corrupt)?)?)?;
+    Ok(build)
+}
+
+/// A build of an image that is in the arena already.
+pub(super) fn new_image_build(
+    heap: &mut Heap<'_>,
+    image: Value,
+    file: Value,
+) -> Result<Value, Fault> {
+    let loader = new_loader(heap, image)?;
+    let build = heap.alloc(Kind::Values, BUILD)?;
+    set_item(heap, build, STAGE, small(LOAD)?)?;
+    set_item(heap, build, WORK, loader)?;
+    set_item(heap, build, FILE, file)?;
     Ok(build)
 }
 
@@ -155,7 +169,7 @@ impl Write for Message {
 }
 
 /// An exception of `class` with this message as its argument.
-fn new_message(
+pub(super) fn new_message(
     heap: &mut Heap<'_>,
     class: Value,
     message: core::fmt::Arguments<'_>,
@@ -527,16 +541,6 @@ fn repl_print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         _ => return Err(Fault::Corrupt),
     })
 }
-
-/// `execfile` reads a file, and the VM has none yet. This is the one place
-/// that RS32 has to fill.
-pub(crate) static EXECFILE: crate::object::Builtin = crate::object::Builtin {
-    name: names::EXECFILE,
-    owner: Value::NULL,
-    min: 1,
-    max: 3,
-    function: |cx, _| Err(cx.raise(Error::NotImplemented(Later::Rs32))),
-};
 
 impl Vm<'_> {
     /// The globals and the locals of the code that is running, for code that

@@ -18,12 +18,13 @@
 // Copyright (c) 2013-2019 Damien P. George
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
+use crate::attribute::{Invoke, Loaded};
 use crate::bind::Function;
 use crate::handle::PyType;
-use crate::heap::Kind;
+use crate::heap::{Heap, Kind};
 use crate::names::{self, find_static, required, static_text};
 use crate::object::{self, Object, Type, static_object};
-use crate::ops::Reply;
+use crate::ops::{self, Reply};
 use crate::ops::types::EMPTY_SLOTS;
 use crate::string::{alloc_text, str_bytes};
 use crate::{
@@ -554,10 +555,39 @@ pub(crate) fn public(
     Ok(None)
 }
 
-/// The one place for a module that is not built in. RS32 looks for files,
-/// folders and packages here.
-pub(crate) fn not_built_in<T>(cx: &mut Context<'_, '_>) -> Result<T, Fault> {
-    Err(cx.raise(Error::NotImplemented(Later::Rs32)))
+/// The modules that a file of the same name comes before, those that
+/// MicroPython registers as extensible.
+const EXTENSIBLE: &[&[u8]] = &[b"json", b"random", b"struct", b"time"];
+
+/// The built-in module of this name, of those that a file comes before with
+/// `behind_files` and of the others without.
+pub(crate) fn built_in(
+    modules: Modules,
+    name: Value,
+    behind_files: bool,
+) -> Result<Option<Value>, Fault> {
+    let extensible = EXTENSIBLE.iter().any(|&text| find_static(text) == Some(name));
+    if extensible != behind_files {
+        return Ok(None);
+    }
+    modules
+        .find(name)
+        .map(|(number, _)| immediate(number, 0))
+        .transpose()
+}
+
+/// The submodule `name` of a built-in module.
+pub(crate) fn submodule(
+    modules: Modules,
+    outer: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let inner = module_of(modules, outer).and_then(|(_, module)| module.find(name));
+    let Some((_, Member::Module(inner))) = inner else {
+        return Ok(None);
+    };
+    let number = modules.find(inner.name).ok_or(Fault::Corrupt)?.0;
+    immediate(number, 0).map(Some)
 }
 
 /// What `sys.modules` has under this name.
@@ -576,10 +606,16 @@ fn loaded(cx: &mut Context<'_, '_>, name: &[u8]) -> Result<Option<Value>, Fault>
     dict::get(cx.heap, modules, name)
 }
 
-/// `import name`: the module, or with `leaf` unset the first package of a
-/// dotted name, as `mp_builtin___import___default`. What a program has put
-/// into `sys.modules` comes before a built-in module.
-pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Result<Value, Fault> {
+/// `import name` of what needs no file: the module, or with `leaf` unset the
+/// first package of a dotted name, `None` when a file has to be looked for.
+/// What a program has put into `sys.modules` comes before a built-in module.
+/// The built-in modules `__main__` and those that a file comes before are the
+/// caller's.
+pub(crate) fn import(
+    cx: &mut Context<'_, '_>,
+    name: Value,
+    leaf: bool,
+) -> Result<Option<Value>, Fault> {
     let mut buffer = [0; MAX_NAME];
     let text = str_bytes(cx.heap, name)?;
     let len = text.len();
@@ -589,6 +625,7 @@ pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Resul
         .copy_from_slice(text);
     let text = buffer.get(..len).ok_or(Fault::Corrupt)?;
     cx.charge(len / 4);
+    let files = cx.host.files().is_some();
 
     let (mut top, mut at) = (Value::NULL, Value::NULL);
     // The bytes of the name that have been found.
@@ -600,26 +637,20 @@ pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Resul
         cx.charge(end / 4);
         let found = match loaded(cx, prefix)? {
             Some(value) => Some(value),
-            None if at.is_null() => {
-                match find_static(part).and_then(|name| cx.modules.find(name)) {
-                    Some((number, _)) => Some(immediate(number, 0)?),
-                    None => return not_built_in(cx),
-                }
-            }
-            None => {
-                let inner = module_of(cx.modules, at)
-                    .and_then(|(_, module)| find_static(part).and_then(|name| module.find(name)));
-                match inner {
-                    Some((_, Member::Module(inner))) => {
-                        let number = cx.modules.find(inner.name).ok_or(Fault::Corrupt)?.0;
-                        Some(immediate(number, 0)?)
-                    }
-                    // A built-in module is no package, so no file can be in it.
-                    _ => None,
-                }
-            }
+            None => match find_static(part) {
+                Some(part) if at.is_null() => match built_in(cx.modules, part, false)? {
+                    None if !files => built_in(cx.modules, part, true)?,
+                    found => found,
+                },
+                Some(part) => submodule(cx.modules, at, part)?,
+                None => None,
+            },
         };
         let Some(found) = found else {
+            // A package of a file may have it, and a file may give the first.
+            if files {
+                return Ok(None);
+            }
             let missing = match end == len {
                 true => name,
                 false => cx
@@ -634,7 +665,7 @@ pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Resul
         }
         at = found;
     }
-    Ok(if leaf { at } else { top })
+    Ok(Some(if leaf { at } else { top }))
 }
 
 /// The type of a module object.
@@ -646,6 +677,76 @@ pub(crate) static MODULE: Type = Type {
     print: Some(print),
     ..EMPTY_SLOTS
 };
+
+/// The type of the module of a file and of `__main__`, a block with its
+/// dictionary. `ops::load` reads its attributes.
+pub(crate) static FILE_MODULE: Type = Type {
+    name: names::MODULE,
+    object: object::MODULE_TYPE,
+    set_attribute: Some(set_file_attribute),
+    ..EMPTY_SLOTS
+};
+
+/// A module object with these globals.
+pub(crate) fn new_file_module(heap: &mut Heap<'_>, globals: Value) -> Result<Value, Fault> {
+    let module = heap.alloc(Kind::Module, 1)?;
+    match heap.values_mut(module)?.set(0, globals) {
+        true => Ok(module),
+        false => Err(Fault::Corrupt),
+    }
+}
+
+/// The dictionary of a module object, `None` for another value.
+pub(crate) fn globals_of(heap: &Heap<'_>, value: Value) -> Result<Option<Value>, Fault> {
+    if !value.is_reference() || heap.kind(value)? != Kind::Module {
+        return Ok(None);
+    }
+    heap.values(value)?.get(0).ok_or(Fault::Corrupt).map(Some)
+}
+
+/// `module.name`, as `module_attr`: the dictionary, then `__dict__`, then
+/// what `__getattr__` of the module gives.
+pub(crate) fn file_attribute(
+    cx: &mut Context<'_, '_>,
+    module: Value,
+    name: Value,
+) -> Result<Loaded, Fault> {
+    let globals = globals_of(cx.heap, module)?.ok_or(Fault::Corrupt)?;
+    if let Some(value) = dict::get(cx.heap, globals, name)? {
+        return Ok(Loaded::Found(value, Value::NULL));
+    }
+    if name == names::__DICT__ {
+        return Ok(Loaded::Found(globals, Value::NULL));
+    }
+    if name != names::__GETATTR__
+        && let Some(getter) = dict::get(cx.heap, globals, names::__GETATTR__)?
+    {
+        return Ok(Loaded::Call(Invoke::new(getter, Value::NULL, &[name])?));
+    }
+    let class = ops::type_name(cx, module)?;
+    Err(cx.raise(Error::NoAttribute { class, name }))
+}
+
+fn set_file_attribute(
+    cx: &mut Context<'_, '_>,
+    module: Value,
+    name: Value,
+    value: Value,
+) -> Result<Reply, Fault> {
+    let globals = globals_of(cx.heap, module)?.ok_or(Fault::Corrupt)?;
+    if value.is_null() {
+        cx.charge(dict::delete_cost(cx.heap, globals, name)?);
+        return match dict::delete(cx.heap, globals, name)? {
+            true => Ok(Reply::Value(Value::NONE)),
+            false => Err(cx.raise(Error::Key(name))),
+        };
+    }
+    cx.charge(dict::store_cost(cx.heap, globals, name)?);
+    Ok(match dict::set_step(cx.heap, globals, name, value)? {
+        true => Reply::Value(Value::NONE),
+        false => Reply::More,
+    })
+}
 
 /// The type of a function of a module: that of any function, without the
 /// attributes of a function of Python.

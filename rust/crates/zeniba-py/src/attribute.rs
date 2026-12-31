@@ -30,7 +30,7 @@ pub(crate) struct Invoke {
 
 impl Invoke {
     /// A call of `function`, with `receiver` first unless it is `NULL`.
-    fn new(function: Value, receiver: Value, rest: &[Value]) -> Result<Self, Fault> {
+    pub(crate) fn new(function: Value, receiver: Value, rest: &[Value]) -> Result<Self, Fault> {
         let mut args = [Value::NULL; ARGUMENTS];
         let first = Some(receiver).filter(|value| !value.is_null());
         for (at, value) in first.into_iter().chain(rest.iter().copied()).enumerate() {

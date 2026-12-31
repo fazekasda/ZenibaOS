@@ -23,8 +23,48 @@ pub trait Clock {
     fn sleep(&mut self, us: u64) -> u32;
 }
 
+/// What a call of [`Files`] gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer<T> {
+    Now(T),
+    /// Asks again when the host has delivered this operation, with `None`.
+    Later(u32),
+    /// The error number of the system.
+    Failed(i32),
+}
+
+/// What is at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stat {
+    Missing,
+    Folder,
+    /// A file of this many bytes.
+    File(u32),
+}
+
+/// The files that `import` and `execfile` read. The host decides what a path
+/// may reach: this trait knows no folders of apps and no rights.
+///
+/// A call may answer `Later`, and the VM then waits for the operation and
+/// makes the same call again with the same arguments. That call may answer
+/// `Later` once more, for the program and a call from outside can wait for
+/// files at the same time and the host may have dropped the first result for
+/// the second. A host must get on by itself then. A wait can also be given up,
+/// by Stop or at the end of the process, so no one may ever ask for a result.
+pub trait Files {
+    fn stat(&mut self, path: &[u8]) -> Answer<Stat>;
+    /// Copies bytes of the file from `offset` on into `into` and says how
+    /// many, 0 behind the end. A failed call may have written to `into`.
+    fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize>;
+}
+
 /// The system around one process.
 pub trait Host {
+    /// The files of this process, `None` for a host that has none.
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        None
+    }
+
     /// `sys.platform`: the name that MicroPython has for this kind of system.
     fn platform(&self) -> &'static str {
         "rp2"
@@ -99,6 +139,19 @@ impl Context<'_, '_> {
     #[must_use]
     pub fn pending_error(&self) -> Option<Error> {
         *self.error
+    }
+
+    /// Whether the error that waits is that of an attribute that is not
+    /// there.
+    pub(crate) fn pending_is_missing(&self) -> bool {
+        matches!(
+            self.error,
+            Some(Error::NoAttribute { .. } | Error::TypeNoAttribute { .. })
+        )
+    }
+
+    pub(crate) fn forget_error(&mut self) {
+        *self.error = None;
     }
 
     /// Keeps the error for the VM, which gets the returned fault.

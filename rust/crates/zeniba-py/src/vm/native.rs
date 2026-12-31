@@ -55,10 +55,6 @@ pub(crate) enum Step {
     /// pushed.
     Call { arguments: usize, then: u8 },
     /// Wait for the result of an operation, which is pushed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no operation of the product waits yet")
-    )]
     Wait { operation: u32, then: u8 },
     /// An operator, or one of the other [`Operation`]s, on values that the
     /// slots of this frame keep. The result is pushed. The third operand is

@@ -30,6 +30,9 @@ mod dynamic_tests;
 #[cfg(test)]
 mod exception_tests;
 mod exit;
+pub(crate) mod files;
+#[cfg(test)]
+mod files_tests;
 pub(crate) mod fill;
 pub(crate) mod format_stepped;
 mod frame;
@@ -92,7 +95,7 @@ pub(crate) mod waiting;
 mod with;
 
 pub(crate) use dynamic::{
-    COMPILE_FUNCTION, EVAL_FUNCTION, EXEC_FUNCTION, EXECFILE, REPL_PRINT, print_code,
+    COMPILE_FUNCTION, EVAL_FUNCTION, EXEC_FUNCTION, REPL_PRINT, print_code,
 };
 pub use exit::SystemExit;
 pub use frame::Frame;
@@ -183,6 +186,8 @@ pub struct Vm<'m> {
     module: Value,
     /// The globals of the main module, which live as long as the process.
     globals: Value,
+    /// The module that `import __main__` gives, made when first asked for.
+    main_module: Value,
     /// What `__repl_print__` printed last, which the name `_` gives where no
     /// namespace of the program has it, as a built-in name. Else `NULL`.
     underscore: Value,
@@ -238,6 +243,7 @@ impl<'m> Vm<'m> {
             loader: Value::NULL,
             module: Value::NULL,
             globals: Value::NULL,
+            main_module: Value::NULL,
             underscore: Value::NULL,
             error: None,
             raised: Value::NULL,
@@ -642,6 +648,7 @@ impl<'m> Vm<'m> {
             self.loader,
             self.module,
             self.globals,
+            self.main_module,
             self.keyboard_interrupt,
             self.underscore,
         ] {
