@@ -731,3 +731,91 @@ except TypeError:
         "[2, 1, 3]\nTypeError\n",
     );
 }
+
+#[test]
+fn zip_and_map_with_many_kinds_of_source() {
+    check(
+        "class G:
+    def __getitem__(s, i):
+        return (7, 8)[i]
+class I:
+    def __iter__(s):
+        return iter((1, 2))
+def g():
+    yield 5
+    yield 6
+print(list(zip([1, 2], G(), g(), I(), 'ab', range(2))))
+print(list(map(max, (1, 9), G(), I())))
+try:
+    zip([1], G(), 3)
+except TypeError:
+    print('TypeError')
+class M(map):
+    pass
+print(list(M(max, [1, 2], [2, 1])))
+",
+        "[(1, 7, 5, 1, 'a', 0), (2, 8, 6, 2, 'b', 1)]\n[7, 9]\nTypeError\n[2, 2]\n",
+    );
+}
+
+#[test]
+fn in_a_subclass_of_an_iterator_walks_its_iter() {
+    check(
+        "class M(map):
+    def __iter__(s):
+        return iter((2,))
+class Z(zip):
+    def __iter__(s):
+        return iter((2,))
+print(2 in M(int, (1,)), 1 in M(int, (1,)), 2 in Z(), 2 not in Z())
+",
+        "True False True False\n",
+    );
+}
+
+#[test]
+fn a_table_does_not_look_up_the_base_of_a_key_with_its_own_hash() {
+    check(
+        "class CI(str):
+    def __eq__(self, o):
+        return True
+    def __hash__(self):
+        return 1
+class E(int):
+    def __hash__(self):
+        return int(self)
+class P(int):
+    pass
+d = {5: 1}
+for item, table in ((CI('A'), {'a'}), (E(5), d), (E(5), d.keys()), (E(5), frozenset((5,)))):
+    try:
+        print(item in table)
+    except NotImplementedError:
+        print('NotImplementedError')
+    try:
+        print(item not in table)
+    except NotImplementedError:
+        print('NotImplementedError')
+print(P(5) in d, P(5) in d.keys(), P(5) in {5}, E(5) in [5], E(5) in range(6))
+",
+        &("NotImplementedError\n".repeat(8) + "True True True True True\n"),
+    );
+}
+
+#[test]
+fn an_order_of_sequences_is_a_bool() {
+    check(
+        "class A:
+    def __init__(s, n):
+        s.n = n
+    def __eq__(s, o):
+        return False
+    def __gt__(s, o):
+        return 1
+    def __lt__(s, o):
+        return 1
+print((A(1),) < (A(2),), [A(1)] > [A(2)])
+",
+        "False False\n",
+    );
+}

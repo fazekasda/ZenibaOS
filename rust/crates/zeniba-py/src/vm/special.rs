@@ -4,7 +4,7 @@
 
 use super::Vm;
 use super::call::After;
-use super::compare::reserve;
+use super::compare::{read, reserve, small};
 use super::native::{Native, Step};
 use super::step::Flow;
 use crate::heap::{Heap, Kind};
@@ -441,16 +441,13 @@ pub(crate) static START_ITERS: Stepped = Stepped {
     ..SPECIAL
 };
 
-/// Where the iterator is in [`START_ITERS`].
+/// Where the iterator is in [`START_ITERS`], and the place of the source that
+/// is next.
 const MADE: usize = 2;
+const NEXT_SOURCE: usize = 3;
 
-/// The first source of `made` that is not ready, and its place in a tuple of
-/// them: an iterator whose `__iter__` has not been called, or a value that
-/// waits behind one for its turn.
-pub(crate) fn unstarted(heap: &Heap<'_>, made: Value) -> Result<Option<(usize, Value)>, Fault> {
-    if !(made.is_reference() && heap.kind(made)? == Kind::Adapter) {
-        return Ok(None);
-    }
+/// The source of `made` at `at`, `None` past the last.
+fn source(heap: &Heap<'_>, made: Value, at: usize) -> Result<Option<Value>, Fault> {
     let [first, second] = adapter::values(heap, made)?;
     let (tuple, single) = match adapter::which(heap, made)? {
         adapter::ZIP => (first, Value::NULL),
@@ -460,56 +457,49 @@ pub(crate) fn unstarted(heap: &Heap<'_>, made: Value) -> Result<Option<(usize, V
         _ => return Ok(None),
     };
     if !single.is_null() {
-        return Ok(adapter::waits(heap, single)?.then_some((0, single)));
+        return Ok((at == 0).then_some(single));
     }
     // `zip()` has none.
     if tuple == Value::EMPTY_TUPLE {
         return Ok(None);
     }
-    let sources = heap.values(tuple)?;
-    for at in 0..sources.len() {
-        let source = sources.get(at).ok_or(Fault::Corrupt)?;
-        if adapter::waits(heap, source)? || !ops::is_iterator(heap, source)? {
-            return Ok(Some((at, source)));
-        }
+    Ok(heap.values(tuple)?.get(at))
+}
+
+/// Whether `made` is an iterator with a source that is not ready: one whose
+/// `__iter__` has not been called, or a value that waits for its turn.
+pub(crate) fn unstarted(heap: &Heap<'_>, made: Value) -> Result<bool, Fault> {
+    if !(made.is_reference() && heap.kind(made)? == Kind::Adapter) {
+        return Ok(false);
     }
-    Ok(None)
+    let mut at = 0;
+    while let Some(source) = source(heap, made, at)? {
+        if adapter::waits(heap, source)? || !ops::is_iterator(heap, source)? {
+            return Ok(true);
+        }
+        at += 1;
+    }
+    Ok(false)
 }
 
 fn start_iters(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let step = frame.step()?;
     if step == 0 {
-        reserve(frame, MADE + 1)?;
+        reserve(frame, NEXT_SOURCE + 1)?;
     }
     // The arguments lie in the first slot when the frame begins.
-    let made = match step == 0 && frame.slot(MADE)?.is_null() {
-        true => {
-            let made = frame.slot(0)?;
-            frame.set_slot(MADE, made)?;
-            made
-        }
-        false => frame.slot(MADE)?,
-    };
-    let Some((at, source)) = unstarted(frame.context().heap, made)? else {
+    if step == 0 && frame.slot(MADE)?.is_null() {
+        let made = frame.slot(0)?;
+        frame.set_slot(NEXT_SOURCE, small(0)?)?;
+        frame.set_slot(MADE, made)?;
+    }
+    let made = frame.slot(MADE)?;
+    let at = read(frame.slot(NEXT_SOURCE)?)?;
+    let Some(source) = source(frame.context().heap, made, at)? else {
         return Ok(Step::Done(made));
     };
-    frame.context().charge(at);
-    if step == 0 && !adapter::waits(frame.context().heap, source)? {
-        // Its turn has come. Only `zip` and `map` keep a value like this.
-        let iterator = ops::get_iter(&mut frame.context(), source)?;
-        let [first, second] = adapter::values(frame.context().heap, made)?;
-        let tuple = match adapter::which(frame.context().heap, made)? {
-            adapter::ZIP => first,
-            _ => second,
-        };
-        let mut values = frame.context().heap.values_mut(tuple)?;
-        return match values.set(at, iterator) {
-            true => Ok(Step::More(0)),
-            false => Err(Fault::Corrupt),
-        };
-    }
     Ok(match step {
-        0 => {
+        0 if adapter::waits(frame.context().heap, source)? => {
             let [instance, _] = adapter::values(frame.context().heap, source)?;
             let found = class::special(&mut frame.context(), instance, names::__ITER__)?;
             let Some((function, receiver)) = found else {
@@ -523,6 +513,25 @@ fn start_iters(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 arguments: usize::from(!receiver.is_null()),
                 then: 1,
             }
+        }
+        0 if !ops::is_iterator(frame.context().heap, source)? => {
+            // Only `zip` and `map` keep a value like this.
+            let iterator = ops::get_iter(&mut frame.context(), source)?;
+            let [first, second] = adapter::values(frame.context().heap, made)?;
+            let tuple = match adapter::which(frame.context().heap, made)? {
+                adapter::ZIP => first,
+                _ => second,
+            };
+            let mut values = frame.context().heap.values_mut(tuple)?;
+            if !values.set(at, iterator) {
+                return Err(Fault::Corrupt);
+            }
+            // One that waits for its `__iter__` is called in the next step.
+            Step::More(0)
+        }
+        0 => {
+            frame.set_slot(NEXT_SOURCE, small(at + 1)?)?;
+            Step::More(0)
         }
         _ => {
             let given = frame.top()?;

@@ -663,7 +663,6 @@ Still open, for part e or f of RS13:
 - An instance of a class with `__eq__` or `__hash__` is not taken as a key of a `dict` or a `set`.
 - `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
 - The arithmetic and bit operators, `__int__`, `__float__`, `__abs__`, `__bytes__` and `__divmod__` are refused at `class`. There is no `NotImplemented`.
-- An order of two lists or tuples gives what the `__lt__` of their items gave, not a `bool`.
 - `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.

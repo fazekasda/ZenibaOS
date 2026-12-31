@@ -297,15 +297,14 @@ fn iterators(cx: &mut Context<'_, '_>, sources: &[Value]) -> Result<Value, Fault
     }
     cx.charge(sources.len());
     let tuple = cx.heap.alloc_filling(Kind::Tuple, sources.len())?;
-    // Behind a source whose `__iter__` has yet to be called, the others are
-    // kept as given, so that each is looked at in its turn.
-    let mut later = false;
-    for &source in sources {
-        let iterator = match later {
-            true => source,
-            false => ops::get_iter(cx, source)?,
+    // Only the first is looked at here. The others are kept as given, and a
+    // frame takes one in each step: a look through the classes of one can be
+    // long.
+    for (n, &source) in sources.iter().enumerate() {
+        let iterator = match n {
+            0 => ops::get_iter(cx, source)?,
+            _ => source,
         };
-        later = later || adapter::waits(cx.heap, iterator)?;
         cx.heap.fill(tuple, &[iterator])?;
     }
     Ok(tuple)
