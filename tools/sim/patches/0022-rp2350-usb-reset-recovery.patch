@@ -1,24 +1,129 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: ZenibaOS <noreply@zenibaos.invalid>
 Date: Tue, 29 Dec 2026 12:06:14 +0100
-Subject: [PATCH] rp2350: give a device 10 ms after a USB bus reset
+Subject: [PATCH 21/21] rp2350: give a device 10 ms after a USB bus reset
 
 A USB host gives a device 10 ms after a bus reset before it expects an answer to a transfer: USB 2.0, section 9.2.6.2, "Reset/Resume Recovery Time" (TRSTRCY in section 7.1.7.5). The RP2350's controller reports the reset in SIE_STATUS, and firmware has that time to serve it.
 
 The built-in host sent its first request 100 cycles after the reset. After a watchdog reset the Rust image did not answer that request, the host did not ask again, and the console stayed silent.
 
+With the 10 ms the first request can reach firmware that sleeps by then. The native image sleeps 250 ms for its display, and all that time the unanswered request kept the idle jump, the burst and the fused display engine off. The host is now idle in the 10 ms, which a deadline ends on its cycle, and while a request waits for firmware that has not touched the controller since the last poll. A jump in an enumeration keeps the 8-cycle grid of the host's polls. Firmware that enables the start-of-frame interrupt is stepped, because a jump would delay that interrupt.
+
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- internal/rp2350/usb.go               | 10 +++++++---
- internal/rp2350/usb_recovery_test.go | 27 +++++++++++++++++++++++++++
- 2 files changed, 34 insertions(+), 3 deletions(-)
+ internal/rp2350/chip.go              |  15 +-
+ internal/rp2350/snapshot.go          |   1 +
+ internal/rp2350/snapshot_usb.go      |   1 +
+ internal/rp2350/usb.go               |  63 ++++++-
+ internal/rp2350/usb_recovery_test.go | 244 +++++++++++++++++++++++++++
+ 5 files changed, 318 insertions(+), 6 deletions(-)
  create mode 100644 internal/rp2350/usb_recovery_test.go
 
+diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
+index 89069c8..d86f0cb 100644
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -963,7 +963,7 @@ func (c *Chip) Run(n uint64) uint64 {
+ 				c.advancePIO(skip - 1)
+ 				c.Cycles += skip
+ 				done += skip
+-				c.usbPoll = 7 // check host input on this tick
++				c.pollAfterJump(skip)
+ 				c.tickPeripherals()
+ 				continue
+ 			}
+@@ -979,7 +979,7 @@ func (c *Chip) Run(n uint64) uint64 {
+ 				c.advanceBurst(skip - 1)
+ 				c.Cycles += skip
+ 				done += skip
+-				c.usbPoll = 7 // check host input on this tick
++				c.pollAfterJump(skip)
+ 				c.tickPeripherals()
+ 				continue
+ 			}
+@@ -991,6 +991,17 @@ func (c *Chip) Run(n uint64) uint64 {
+ 	return done
+ }
+ 
++// pollAfterJump sets the phase of the host poll for the tick that ends a jump of
++// skip cycles. Host input is checked on that tick, but a USB enumeration keeps
++// its 8-cycle grid.
++func (c *Chip) pollAfterJump(skip uint64) {
++	if c.usb != nil && c.usb.enumerating() {
++		c.usbPoll = int((uint64(c.usbPoll) + skip - 1) % 8)
++		return
++	}
++	c.usbPoll = 7
++}
++
+ // SetHangDetection enables tight-loop detection after cycles of virtual time.
+ // Zero disables it. It clears any previous report.
+ func (c *Chip) SetHangDetection(cycles uint64) {
+diff --git a/internal/rp2350/snapshot.go b/internal/rp2350/snapshot.go
+index 6809f29..81b6230 100644
+--- a/internal/rp2350/snapshot.go
++++ b/internal/rp2350/snapshot.go
+@@ -412,6 +412,7 @@ func (c *Chip) Restore(s ChipSnapshot) {
+ 	// deadlines so they do not fire for time that has been rewound.
+ 	c.cancelDeadlines()
+ 	c.rewindPeriodicHooks()
++	c.usb.armRecovery()
+ }
+ 
+ // SaveSnapshot writes a snapshot to a file.
+diff --git a/internal/rp2350/snapshot_usb.go b/internal/rp2350/snapshot_usb.go
+index 2b92d70..9942412 100644
+--- a/internal/rp2350/snapshot_usb.go
++++ b/internal/rp2350/snapshot_usb.go
+@@ -275,6 +275,7 @@ func (u *usbBlock) snapshot() USBState {
+ }
+ 
+ func (u *usbBlock) restore(s USBState) {
++	u.quiet = false
+ 	u.intr = s.Intr
+ 	u.intf = s.Intf
+ 	u.buffStatus = s.BuffStatus
 diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
-index 9ba0f77..01774b0 100644
+index 9ba0f77..1fe61b6 100644
 --- a/internal/rp2350/usb.go
 +++ b/internal/rp2350/usb.go
-@@ -611,6 +611,10 @@ func (u *usbBlock) detach() {
+@@ -88,6 +88,11 @@ type usbBlock struct {
+ 	state    usbHostState
+ 	step     int
+ 	wait     int
++	recovery *Deadline // ends usbHostAfterReset
++	// quiet: the last poll of a control request moved nothing, and neither the
++	// firmware nor the host has touched the controller since. So the next poll
++	// moves nothing either.
++	quiet    bool
+ 	pollTick int
+ 	outSent  bool
+ 	// needStatus/statusSent track the OUT zero-length status packet that ends
+@@ -463,6 +468,7 @@ func (u *usbBlock) reset() {
+ func newUSB(c *Chip) *usbBlock {
+ 	u := &usbBlock{chip: c, ep0MaxPacket: 64}
+ 	u.host = usbBuiltin{u}
++	u.recovery = c.AddDeadline(u.endRecovery)
+ 	u.dpram = newRegBlock(usbDPRAMBase, 0x1000)
+ 	u.dpram.noAliases = true
+ 	u.dpram.byteAddressed = true
+@@ -504,6 +510,7 @@ func (u *usbBlock) read(c *Chip, off uint32) (uint32, bool) {
+ }
+ 
+ func (u *usbBlock) write(c *Chip, off, v uint32) {
++	u.quiet = false
+ 	switch off {
+ 	case usbADDRENDP:
+ 		u.addr = v & 0x7F
+@@ -544,6 +551,7 @@ func (u *usbBlock) write(c *Chip, off, v uint32) {
+ // registers are write-1-to-clear, so they need the written mask; plain control
+ // registers take the usual read-modify-write result.
+ func (u *usbBlock) clear(c *Chip, off, v uint32) {
++	u.quiet = false
+ 	switch off {
+ 	case usbSIESTATUS, usbBUFFSTATUS, usbINTS, usbEPABORTDONE:
+ 		u.write(c, off, v)
+@@ -611,6 +619,10 @@ func (u *usbBlock) detach() {
  	u.host.Detach()
  }
  
@@ -29,7 +134,82 @@ index 9ba0f77..01774b0 100644
  // usbBuiltin is the built-in host: it enumerates the device and serves the
  // console, MSC, networking, HID and MIDI. Its state lives in usbBlock.
  type usbBuiltin struct{ u *usbBlock }
-@@ -892,17 +896,17 @@ func (u *usbBlock) tick(c *Chip) {
+@@ -622,11 +634,49 @@ func (h usbBuiltin) Attach() {
+ 
+ func (h usbBuiltin) Poll(uint64) { h.u.pollEndpoints(h.u.chip) }
+ 
+-func (h usbBuiltin) Idle() bool { return h.u.state == usbHostRunning }
++// Idle: besides a running device, the host is idle where only a deadline or the
++// firmware can move it: in the recovery after a bus reset, and while a control
++// request waits for firmware that sleeps. A jump would delay the start-of-frame
++// interrupt, so enumeration is stepped for firmware that enables it.
++func (h usbBuiltin) Idle() bool {
++	u := h.u
++	switch u.state {
++	case usbHostRunning:
++		return true
++	case usbHostAfterReset:
++		return u.chip.Cycles < uint64(u.wait) && u.inte()&usbINTDevSOF == 0
++	case usbHostControl:
++		return u.quiet && u.inte()&usbINTDevSOF == 0
++	}
++	return false
++}
++
++// enumerating reports a wait in which a jump keeps the 8-cycle grid of Tick, so
++// that the host takes each packet at the cycle at which stepping would.
++func (u *usbBlock) enumerating() bool {
++	return u.attached && u.enabled() && (u.state == usbHostAfterReset || u.state == usbHostControl)
++}
++
++// armRecovery sets the deadline for the end of the recovery. A restored
++// snapshot needs it again.
++func (u *usbBlock) armRecovery() {
++	if u.state == usbHostAfterReset {
++		u.recovery.Schedule(uint64(u.wait))
++	}
++}
++
++// endRecovery ticks the host on the exact cycle, also between two polls. A
++// controller that is disabled now is served once it is enabled again.
++func (u *usbBlock) endRecovery() {
++	if u.state == usbHostAfterReset {
++		u.tick(u.chip)
++	}
++}
+ 
+ func (h usbBuiltin) Detach() {
+ 	u := h.u
+ 	u.setConsole(false)
++	u.recovery.Cancel()
+ 	u.state = usbHostDetached
+ 	u.step = 0
+ 	u.wait = 0
+@@ -661,6 +711,7 @@ func (u *usbBlock) word(off uint32) uint32 { return u.dpram.regs[off/4] }
+ func (u *usbBlock) setWord(off, v uint32) { u.dpram.regs[off/4] = v }
+ 
+ func (u *usbBlock) writeDPRAM(c *Chip, off, v uint32) {
++	u.quiet = false
+ 	if off < usbBufCtrlOff(0) || off >= 0x100 {
+ 		return
+ 	}
+@@ -706,6 +757,7 @@ func (u *usbBlock) syncBuffIRQ(c *Chip) {
+ }
+ 
+ func (u *usbBlock) completeBuffer(ep int, in bool, buf int) {
++	u.quiet = false
+ 	dir := usbDirection(in)
+ 	if u.epDouble(ep, in) {
+ 		u.bufSelect[ep][dir] = buf == 0
+@@ -770,6 +822,7 @@ func (u *usbBlock) clearBuffStatus(v uint32) {
+ }
+ 
+ func (u *usbBlock) setSIEStatus(bits uint32) {
++	u.quiet = false
+ 	u.sieStatus |= bits
+ 	if bits&usbSIESetupRec != 0 {
+ 		u.intr |= usbINTSetupReq
+@@ -892,21 +945,23 @@ func (u *usbBlock) tick(c *Chip) {
  	u.host.Tick(c.Cycles)
  }
  
@@ -43,6 +223,7 @@ index 9ba0f77..01774b0 100644
  			u.state = usbHostAfterReset
 -			u.wait = 100
 +			u.wait = int(now) + usbResetRecoveryCycles
++			u.armRecovery()
  		}
  	case usbHostAfterReset:
 -		if u.wait--; u.wait <= 0 {
@@ -50,36 +231,258 @@ index 9ba0f77..01774b0 100644
  			u.step = 0
  			u.beginStep()
  		}
+ 	case usbHostControl:
++		u.quiet = true // cleared by whatever moves
+ 		u.pollControl()
+ 	case usbHostRunning:
+ 		// USB full-speed packets are microseconds apart; sampling the
 diff --git a/internal/rp2350/usb_recovery_test.go b/internal/rp2350/usb_recovery_test.go
 new file mode 100644
-index 0000000..b71f98b
+index 0000000..5b1fa84
 --- /dev/null
 +++ b/internal/rp2350/usb_recovery_test.go
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,244 @@
 +package rp2350
 +
 +import "testing"
 +
++// attachForRecovery enables the controller and the pull-up at a cycle that is
++// on no microsecond, with both cores asleep.
++func attachForRecovery(c *Chip) {
++	c.CPU0.Sleeping = true
++	c.CPU1.Parked = true
++	for range 123 {
++		c.Step()
++	}
++	c.Write32(usbRegsBase+usbMAINCTRL, usbMainEnable)
++	c.Write32(usbRegsBase+usbSIECTRL, usbSIEPullupEn)
++}
++
++// stepUntil steps to the state and returns the cycle.
++func stepUntil(t *testing.T, c *Chip, state usbHostState) uint64 {
++	t.Helper()
++	for limit := c.Cycles + 100_000_000; c.Cycles < limit; c.Step() {
++		if c.usb.state == state {
++			return c.Cycles
++		}
++	}
++	t.Fatalf("the host did not reach state %d", state)
++	return 0
++}
++
++// recoveryCycles returns the cycles of the bus reset and of the first request
++// of a chip that attachForRecovery set up, stepped cycle by cycle.
++func recoveryCycles(t *testing.T) (reset, request uint64) {
++	t.Helper()
++	c := New()
++	attachForRecovery(c)
++	return stepUntil(t, c, usbHostAfterReset), stepUntil(t, c, usbHostControl)
++}
++
++// wantRequestAt runs the chip and checks that the first request comes at the
++// cycle, not before and not after.
++func wantRequestAt(t *testing.T, c *Chip, request uint64) {
++	t.Helper()
++	c.Run(request - 1 - c.Cycles)
++	if c.usb.state != usbHostAfterReset {
++		t.Fatalf("host state %d one cycle before the first request", c.usb.state)
++	}
++	c.Run(1)
++	if c.usb.state != usbHostControl || c.Cycles != request {
++		t.Fatalf("host state %d at cycle %d, want the first request at %d", c.usb.state, c.Cycles, request)
++	}
++}
++
 +// A device has 10 ms after a bus reset before the host sends a request (USB
 +// 2.0, TRSTRCY). Firmware that serves the reset in a task needs some of it.
 +func TestUSBHostWaitsAfterTheBusReset(t *testing.T) {
-+	c := New()
-+	u := c.usb
-+	u.host.Attach()
-+	var now uint64
-+	until := func(state usbHostState) uint64 {
-+		for ; now < 100_000_000; now++ {
-+			if u.state == state {
-+				return now
-+			}
-+			u.host.Tick(now)
-+		}
-+		t.Fatalf("the host did not reach state %d", state)
-+		return 0
++	reset, request := recoveryCycles(t)
++	if got, want := request-reset, 10_000*uint64(cyclesPerMicrosecond); got != want {
++		t.Fatalf("first request %d cycles after the bus reset, want %d", got, want)
 +	}
-+	reset := until(usbHostAfterReset)
-+	want := 10_000 * uint64(cyclesPerMicrosecond)
-+	if got := until(usbHostControl) - reset; got < want {
-+		t.Fatalf("first request %d cycles after the bus reset, want %d or more", got, want)
++}
++
++// The wait must not turn the fast paths off, and they must not move its end.
++func TestUSBResetRecoveryKeepsTheFastPaths(t *testing.T) {
++	reset, request := recoveryCycles(t)
++	c := New()
++	attachForRecovery(c)
++	c.Run(reset - c.Cycles)
++	for c.Cycles+2*cyclesPerMicrosecond < request {
++		if c.usb.state != usbHostAfterReset {
++			t.Fatalf("host state %d at cycle %d", c.usb.state, c.Cycles)
++		}
++		if !c.canIdleSkip() {
++			t.Fatalf("no idle jump at cycle %d of the wait", c.Cycles-reset)
++		}
++		// Off the grid, where a jump may only be two cycles long.
++		c.Run(cyclesPerMicrosecond + 7)
++		if _, ok := c.burstBound(cyclesPerMicrosecond); !ok && c.Cycles%cyclesPerMicrosecond < cyclesPerMicrosecond-2 {
++			t.Fatalf("no burst at cycle %d of the wait", c.Cycles-reset)
++		}
++	}
++	wantRequestAt(t, c, request)
++	if c.canIdleSkip() {
++		t.Fatal("the idle jump is on during a control transfer")
++	}
++}
++
++// answerAfter lets the firmware sleep for some cycles after the first request.
++// Then it takes the SETUP and arms the 18 bytes of the device descriptor. The
++// result is the cycle at which it does so.
++func answerAfter(c *Chip, request, cycles uint64) uint64 {
++	c.AddDeadline(func() {
++		c.Write32(usbRegsBase+usbSIESTATUS, usbSIESetupRec)
++		c.Write32(usbDPRAMBase+usbBufCtrlOff(0), usbBufFull|usbBufAvail|18)
++	}).Schedule(request + cycles)
++	return request + cycles
++}
++
++// packetCycle steps until the host has taken the first packet.
++func packetCycle(t *testing.T, c *Chip) uint64 {
++	t.Helper()
++	for limit := c.Cycles + 100_000_000; c.Cycles < limit; c.Step() {
++		if len(c.usb.collected) > 0 {
++			return c.Cycles
++		}
++	}
++	t.Fatal("the host took no packet")
++	return 0
++}
++
++// wantPacketAt runs the chip and checks that the host takes the first packet at
++// the cycle.
++func wantPacketAt(t *testing.T, c *Chip, packet uint64) {
++	t.Helper()
++	c.Run(packet - 1 - c.Cycles)
++	if len(c.usb.collected) != 0 {
++		t.Fatal("the host took the packet too early")
++	}
++	c.Run(1)
++	if len(c.usb.collected) != 18 {
++		t.Fatalf("the host has %d bytes at cycle %d, want 18", len(c.usb.collected), packet)
++	}
++}
++
++// Firmware that sleeps when the first request comes answers it much later. That
++// time must not turn the fast paths off either: this is what made a start of
++// the native image slow, which sleeps 250 ms for its display. The host takes
++// the answer at the same cycle as without jumps.
++func TestUSBUnansweredRequestKeepsTheFastPaths(t *testing.T) {
++	_, request := recoveryCycles(t)
++	for _, sleep := range []uint64{1, 1_000_003, 2_000_250} {
++		ref := New()
++		attachForRecovery(ref)
++		answerAfter(ref, request, sleep)
++		packet := packetCycle(t, ref)
++
++		c := New()
++		attachForRecovery(c)
++		answer := answerAfter(c, request, sleep)
++		c.Run(request + 8 - c.Cycles)
++		for c.Cycles+2*cyclesPerMicrosecond < answer {
++			if !c.canIdleSkip() {
++				t.Fatalf("no idle jump %d cycles after the request", c.Cycles-request)
++			}
++			c.Run(cyclesPerMicrosecond + 7)
++			if _, ok := c.burstBound(cyclesPerMicrosecond); !ok && c.Cycles%cyclesPerMicrosecond < cyclesPerMicrosecond-2 {
++				t.Fatalf("no burst %d cycles after the request", c.Cycles-request)
++			}
++		}
++		if c.Cycles < answer {
++			c.Run(answer - c.Cycles)
++		}
++		if c.Cycles == answer && c.canIdleSkip() {
++			t.Fatal("the idle jump is on although the host has a packet to take")
++		}
++		if c.Cycles < packet {
++			wantPacketAt(t, c, packet)
++		} else if len(c.usb.collected) != 18 {
++			t.Fatalf("sleep %d: the host took no packet", sleep)
++		}
++	}
++}
++
++// The fused display engine stays engaged in the wait and while a request is
++// unanswered. The request and the answer keep their cycles, and the pins and
++// state machines do what they do when every cycle is stepped.
++func TestUSBResetRecoveryFused(t *testing.T) {
++	_, request := recoveryCycles(t)
++	got, evGot := lcd4Like(t)
++	ref, evRef := lcd4Like(t)
++	for _, c := range []*Chip{got, ref} {
++		attachForRecovery(c)
++		answerAfter(c, request, 500_003)
++	}
++	reset := stepUntil(t, ref, usbHostAfterReset)
++	if at := stepUntil(t, ref, usbHostControl); at != request {
++		t.Fatalf("first request at %d, want %d", at, request)
++	}
++	packet := packetCycle(t, ref)
++	drawn := func() uint64 {
++		_, _, pixels, _, _ := got.FusedStats()
++		return pixels
++	}
++	got.Run(reset - got.Cycles)
++	before := drawn()
++	got.Run((request - reset) / 2)
++	if !got.FusedActive() || drawn() == before {
++		t.Fatal("the fused engine is off in the wait")
++	}
++	wantRequestAt(t, got, request)
++	before = drawn()
++	got.Run(250_000)
++	if !got.FusedActive() || drawn() == before {
++		t.Fatal("the fused engine is off while the request is unanswered")
++	}
++	wantPacketAt(t, got, packet)
++	got.Run(20_000)
++	for ref.Cycles < got.Cycles {
++		ref.Step()
++	}
++	assertFusedEventsEqual(t, evRef, evGot)
++	assertFusedSMsEqual(t, ref, got)
++}
++
++// A chip restored in the middle of the wait sends the request at its cycle.
++func TestUSBResetRecoverySnapshot(t *testing.T) {
++	reset, request := recoveryCycles(t)
++	c := New()
++	attachForRecovery(c)
++	c.Run(reset + 1_000_003 - c.Cycles)
++	s := c.Snapshot()
++	c.Run(2 * (request - reset))
++	c.Restore(s)
++	if !c.canIdleSkip() {
++		t.Fatal("no idle jump after the restore")
++	}
++	wantRequestAt(t, c, request)
++}
++
++// A device that leaves the bus in the wait gets a new reset and all of the
++// recovery when it comes back.
++func TestUSBResetRecoveryAfterADetach(t *testing.T) {
++	reset, request := recoveryCycles(t)
++	c := New()
++	attachForRecovery(c)
++	c.Run(reset + 1_000_000 - c.Cycles)
++	c.Write32(usbRegsBase+0x3000+usbSIECTRL, usbSIEPullupEn)
++	if c.usb.recovery.Live() {
++		t.Fatal("the wait goes on without a device")
++	}
++	c.Write32(usbRegsBase+usbSIECTRL, usbSIEPullupEn)
++	again := stepUntil(t, c, usbHostAfterReset)
++	wantRequestAt(t, c, again+request-reset)
++}
++
++// Start-of-frame interrupts keep their cycles: with them on, the wait is
++// stepped.
++func TestUSBResetRecoveryStepsForStartOfFrame(t *testing.T) {
++	c := New()
++	attachForRecovery(c)
++	c.Write32(usbRegsBase+usbINTE, usbINTDevSOF)
++	stepUntil(t, c, usbHostAfterReset)
++	if c.canIdleSkip() {
++		t.Fatal("the idle jump is on although the firmware takes start-of-frame interrupts")
 +	}
 +}

@@ -24,6 +24,16 @@ enable one passes here. Patch 0022 gives a device the 10 ms after a USB bus
 reset that the specification gives it. Without them the Rust image did not
 enumerate again after a watchdog reset.
 
+With the 10 ms, the first USB request of a start reaches the native image while it
+sleeps 250 ms for its display, and the image answers after that sleep. The
+emulator skips idle time in the 10 ms and while such a request is unanswered.
+The first request keeps its cycle, and the host takes each packet of the
+enumeration at the cycle at which it would without skipping. The firmware may
+answer a few cycles later or earlier, as after every skip.
+If the firmware turns the start-of-frame interrupt on, both waits run cycle by
+cycle, which is slow but exact. See
+[issue 409](https://github.com/fazekasda/ZenibaOS/issues/409).
+
 ## Clock and speed
 
 The emulated clk_sys is 250 MHz, as on the badge. It is a constant: the
