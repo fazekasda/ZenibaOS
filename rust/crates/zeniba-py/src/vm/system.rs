@@ -14,7 +14,7 @@ use crate::attribute::one_or_none;
 use crate::exception::{self, text::Cursor, text::write_part_to};
 use crate::object::{self, Calls, Stepped};
 use crate::ops::Operation;
-use crate::{Error, Fault, Later, Value, names};
+use crate::{Context, Error, Fault, Later, Value, class, names};
 
 // The slots of `print_exception`: the exception, the stream, which there is
 // none of yet, then how far it is.
@@ -70,6 +70,14 @@ fn small(n: usize) -> Result<Value, Fault> {
         .ok_or(Fault::Corrupt)
 }
 
+fn writes_itself(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if !class::is_instance(cx.heap, value)? {
+        return Ok(false);
+    }
+    let class = class::of(cx.heap, value)?;
+    Ok(class::lookup(cx, class, names::__REPR__)?.is_some())
+}
+
 fn print_exception(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
@@ -103,6 +111,15 @@ fn print_exception(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             cursor.quote = u8::try_from(number(frame.slot(QUOTE)?)?).map_err(|_| Fault::Corrupt)?;
             let mut cx = frame.context();
             let lines = traceback_len(cx.heap, value)?;
+            // A `__repr__` of a class of the program writes the whole line,
+            // as `instance_print` does for an exception that nothing caught.
+            if at == lines && writes_itself(&mut cx, value)? {
+                return Ok(Step::Operator {
+                    operation: Operation::Show,
+                    operands: [value, Value::NULL, Value::NULL],
+                    then: 3,
+                });
+            }
             let part = match at.checked_sub(lines) {
                 None => traceback_part(cx.heap, value, at)?,
                 Some(0) => class_name(cx.heap, value)?,
@@ -118,12 +135,25 @@ fn print_exception(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.set_slot(QUOTE, small(cursor.quote.into())?)?;
             Step::More(1)
         }
-        // The message is what `print` writes.
-        2 => Step::Operator {
-            operation: Operation::ShowStr,
-            operands: [frame.slot(0)?, Value::NULL, Value::NULL],
-            then: 3,
-        },
+        // The message is that of the arguments, which no `__str__` of the
+        // program changes: an exception of the built-in type with them writes
+        // it.
+        2 => {
+            let mut value = frame.slot(0)?;
+            let mut cx = frame.context();
+            if class::is_instance(cx.heap, value)? {
+                let native = class::native(cx.heap, class::of(cx.heap, value)?)?;
+                let args = exception::args(&mut cx, value)?;
+                value = exception::new(cx.heap, native, args)?;
+            }
+            // The slot keeps it, and no stream is left to write to.
+            frame.set_slot(STREAM, value)?;
+            Step::Operator {
+                operation: Operation::ShowStr,
+                operands: [value, Value::NULL, Value::NULL],
+                then: 3,
+            }
+        }
         3 => {
             frame.pop()?;
             frame.context().host.write(b"\n");
@@ -153,5 +183,32 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(1)
         }
         _ => Step::Done(Value::NONE),
+    })
+}
+
+/// Writes `str` of the argument of a `SystemExit` that the host reports, and a
+/// new line, for [`Vm::print_system_exit`](crate::Vm::print_system_exit).
+pub(crate) static EXIT_MESSAGE: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    slots: 2,
+    step: exit_message,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+fn exit_message(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => Step::Operator {
+            operation: Operation::ShowStr,
+            operands: [frame.slot(0)?, Value::NULL, Value::NULL],
+            then: 1,
+        },
+        _ => {
+            frame.context().host.write(b"\n");
+            Step::Done(Value::NONE)
+        }
     })
 }

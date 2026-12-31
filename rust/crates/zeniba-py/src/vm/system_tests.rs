@@ -157,17 +157,23 @@ fn print_exception_writes_the_report() {
 }
 
 #[test]
-fn print_exception_calls_str_of_a_class_of_the_program() {
+fn print_exception_asks_a_class_of_the_program_for_its_repr_only() {
     writes(
         "import sys\n\
-         class Mine(Exception):\n\
+         class A(Exception):\n\
          \x20   def __str__(self):\n\
-         \x20       return 'mine'\n\
-         class Plain(ValueError):\n\
+         \x20       return 'str'\n\
+         class B(Exception):\n\
+         \x20   def __repr__(self):\n\
+         \x20       return 'repr'\n\
+         class C(B):\n\
+         \x20   def __str__(self):\n\
+         \x20       return 'str'\n\
+         class D(OSError):\n\
          \x20   pass\n\
-         sys.print_exception(Mine())\n\
-         sys.print_exception(Plain(2))\n",
-        "Mine: mine\nPlain: 2\n",
+         for e in (A(), A('arg'), A(1, 2), B('x'), C('x'), D(2, 'y')):\n\
+         \x20   sys.print_exception(e)\n",
+        "A: \nA: arg\nA: (1, 2)\nrepr\nrepr\nD: [Errno 2] ENOENT: y\n",
     );
 }
 
@@ -298,8 +304,11 @@ fn import_looks_into_sys_modules_first() {
 }
 
 #[test]
-fn a_stop_between_the_pieces_ends_a_report() {
-    let source = "import sys\nsys.print_exception(ValueError('a' * 5000))\nprint('after')\n";
+fn a_stop_during_a_report_is_taken_after_it() {
+    let source = "import sys\n\
+                  e = ValueError('a' * 5000)\n\
+                  while True:\n\
+                  \x20   sys.print_exception(e)\n";
     let room = Room::default();
     let mut arena = std::vec![0; 64 * 1024];
     let mut stack = std::vec![Value::NULL; room.stack];
@@ -308,16 +317,54 @@ fn a_stop_between_the_pieces_ends_a_report() {
     let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
     vm.start_source(source.as_bytes(), "t.py", Input::File)
         .unwrap();
+    let mut written = 0;
     for _ in 0..100_000 {
         assert_eq!(vm.run(1), Status::Spent);
-        let written = &vm.host.as_any().downcast_mut::<Output>().unwrap().0;
-        if written.len() > 100 {
+        written = vm.host.as_any().downcast_mut::<Output>().unwrap().0.len();
+        if written > 100 {
             break;
         }
     }
+    // The message has begun and is not done.
+    let report = "ValueError: ".len() + 5000 + 1;
+    assert!(written > 100 && written < report);
     vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
     while vm.run(u32::MAX) == Status::Spent {}
-    assert_eq!(vm.exception().map(|_| ()), None);
-    let written = &vm.host.as_any().downcast_mut::<Output>().unwrap().0;
-    assert!(written.ends_with(b"aaa\nafter\n"));
+    assert!(vm.exception().is_some());
+    let output = &vm.host.as_any().downcast_mut::<Output>().unwrap().0;
+    // All of the first report and none of a second one.
+    assert_eq!(output.len(), report);
+}
+
+#[test]
+fn import_star_stores_one_name_in_each_step() {
+    let source = "d = {}\n\
+                  for i in range(600):\n\
+                  \x20   d['k%d' % i] = i\n\
+                  exec('from gc import *', d)\n\
+                  exec('from sys import *', d)\n\
+                  print(d['collect']().__class__ is type(None), 'argv' in d, 'path' in d)\n";
+    writes(source, "True True False\n");
+}
+
+#[test]
+fn an_exit_message_is_what_str_gives() {
+    let room = Room::default();
+    let mut arena = std::vec![0; 64 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    let source = "import sys\n\
+                  class S:\n\
+                  \x20   def __str__(self):\n\
+                  \x20       return 'own'\n\
+                  sys.exit([1, 'a'] * 200 + [S])\n";
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    while vm.run(u32::MAX) == Status::Spent {}
+    vm.print_system_exit().unwrap();
+    let output = &vm.host.as_any().downcast_mut::<Output>().unwrap().0;
+    assert!(output.starts_with(b"[1, 'a', 1, 'a', "));
+    assert!(output.ends_with(b"<class 'S'>]\n"));
 }

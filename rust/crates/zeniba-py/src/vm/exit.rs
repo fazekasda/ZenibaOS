@@ -1,8 +1,8 @@
 //! The `SystemExit` that ended a program, for a host that has to leave with its
 //! value as `ports/unix/main.c` does.
 
-use super::Vm;
-use crate::exception::{self, text};
+use super::{Frame, State, Status, Vm};
+use crate::exception;
 use crate::{Fault, Value, int, object};
 
 /// The value of an uncaught `SystemExit`: its first argument.
@@ -46,48 +46,46 @@ impl Vm<'_> {
         }))
     }
 
+    /// The first frame of a VM whose program has ended, which writes `value`.
+    fn start_message(&mut self, value: Value) -> Result<(), Fault> {
+        let slots = self.stack.get_mut(..2).ok_or(Fault::Corrupt)?;
+        slots.copy_from_slice(&[value, Value::NULL]);
+        self.push_frame(Frame {
+            function: object::EXIT_MESSAGE,
+            size: 2,
+            n_state: 2,
+            sp: 1,
+            ..Frame::EMPTY
+        })?;
+        self.raised = Value::NULL;
+        self.state = State::Running;
+        Ok(())
+    }
+
     /// Writes `str` of the first argument of that `SystemExit` and a new line, as
     /// `pyexec.c` prints `mp_obj_exception_get_value`. It runs to the end, so it
-    /// is for a host without a limit on time.
+    /// is for a host without a limit on time. It runs in a frame, for the
+    /// argument may be a container or have a `__str__` of the program. After
+    /// it the VM has ended, and [`Self::system_exit`] says nothing any more.
     pub fn print_system_exit(&mut self) -> Result<(), Fault> {
         let Some(raised) = self.exception() else {
             return Ok(());
         };
-        self.fuel = u32::MAX;
         let mut context = self.context();
         let args = exception::args(&mut context, raised)?;
         if args == Value::EMPTY_TUPLE {
             return Ok(());
         }
         let value = context.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;
-        // A list, another container or a class still shows as `...`: RS13 brings
-        // their `repr`.
-        let mut links = 0;
-        let mut shown = if exception::is_instance(context.heap, value)? {
-            text::shown_to_end(&mut context, value, &mut links)?.unwrap_or(text::Shown::Nothing)
-        } else {
-            text::Shown::One(value)
-        };
-        let mut n = 0;
+        self.start_message(value)?;
         loop {
-            if let Some(second) = text::behind_errno(context.heap, shown, n)? {
-                links += 1;
-                // A ring of exceptions is left out.
-                let next = match links > text::MAX_CHAIN {
-                    true => None,
-                    false => text::shown_to_end(&mut context, second, &mut links)?,
-                };
-                (shown, n) = (next.unwrap_or(text::Shown::Nothing), 0);
-                continue;
+            match self.run(u32::MAX) {
+                Status::Spent => {}
+                Status::Corrupt => return Err(Fault::Corrupt),
+                // What `__str__` raises, or a wait in it, ends the message.
+                Status::Finished | Status::Failed | Status::Waiting(_) => return Ok(()),
             }
-            let Some(part) = text::part(&context, shown, n)? else {
-                break;
-            };
-            let mut cursor = text::Cursor::default();
-            while !text::write_part(&mut context, part, &mut cursor)? {}
-            n += 1;
         }
-        context.host.write(b"\n");
-        Ok(())
     }
+
 }
