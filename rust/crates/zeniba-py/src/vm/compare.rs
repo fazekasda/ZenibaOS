@@ -501,13 +501,15 @@ fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         // What `__hash__` gave.
         1 => {
-            let value = ops::as_number(frame.top()?);
+            let made = frame.top()?;
             let cx = &mut frame.context();
+            // An instance of an `int` subclass gives the value it holds.
+            let value = ops::as_number(class::native_part(cx.heap, made)?);
             let hash = match value.as_int() {
                 Some(n) => n,
                 None if int::is_int(cx.heap, value)? => int::hash(cx.heap, value)?,
                 None => {
-                    let name = ops::type_name(cx, value)?;
+                    let name = ops::type_name(cx, made)?;
                     return Err(cx.raise(Error::CannotConvertInt(name)));
                 }
             };

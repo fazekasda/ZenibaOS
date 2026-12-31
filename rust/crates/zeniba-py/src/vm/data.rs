@@ -246,7 +246,7 @@ impl Vm<'_> {
                 let n = count(n)?;
                 let range = self.operands(n)?;
                 let keys = dict::new_dict(&mut self.heap)?;
-                // A larger set is filled by a frame without looking, as a look
+                // A frame fills a larger set, and one with an instance: a look
                 // through the classes of an item can be long.
                 let mut framed = n > SET_AT_ONCE;
                 for at in range.clone() {
@@ -254,7 +254,7 @@ impl Vm<'_> {
                         break;
                     }
                     let item = self.stack.get(at).copied().ok_or(Fault::Corrupt)?;
-                    framed = ops::needs_frame(&mut self.context(), item)?;
+                    framed = ops::may_need_frame(&self.heap, item)?;
                 }
                 let mut walked = Value::NULL;
                 if framed {
