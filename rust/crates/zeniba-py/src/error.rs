@@ -300,6 +300,25 @@ pub enum Error {
     NameTooLong,
     /// `TypeError: multiple bases have instance lay-out conflict`.
     LayoutConflict,
+    /// `ValueError: math domain error`.
+    MathDomain,
+    /// `ValueError: negative factorial`.
+    NegativeFactorial,
+    /// `ValueError: bits must be 32 or less`, of `getrandbits`.
+    TooManyBits,
+    /// `ValueError: buffer too small`, of `struct`.
+    BufferTooSmall,
+    /// `ValueError: bad typecode`.
+    BadTypecode,
+    /// `ValueError: format too large`: more than a `struct` function takes
+    /// in one step.
+    StructTooLarge,
+    /// `OverflowError: ticks interval overflow`.
+    TicksOverflow,
+    /// `TypeError: mktime needs a tuple of length 8 or 9`.
+    MktimeLength,
+    /// `OSError: [Errno 22] EINVAL`.
+    InvalidArgument,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -415,6 +434,15 @@ impl Error {
             | Self::NotClassInfo
             | Self::BadType
             | Self::LayoutConflict => object::TYPE_ERROR,
+            Self::MathDomain
+            | Self::NegativeFactorial
+            | Self::TooManyBits
+            | Self::BufferTooSmall
+            | Self::BadTypecode
+            | Self::StructTooLarge => object::VALUE_ERROR,
+            Self::TicksOverflow => object::OVERFLOW_ERROR,
+            Self::MktimeLength => object::TYPE_ERROR,
+            Self::InvalidArgument => object::OS_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -636,6 +664,15 @@ impl Error {
             Self::NoSuchAttribute => none(118),
             Self::NameTooLong => none(119),
             Self::LayoutConflict => none(120),
+            Self::MathDomain => none(121),
+            Self::NegativeFactorial => none(122),
+            Self::TooManyBits => none(123),
+            Self::BufferTooSmall => none(124),
+            Self::BadTypecode => none(125),
+            Self::StructTooLarge => none(126),
+            Self::TicksOverflow => none(127),
+            Self::MktimeLength => none(128),
+            Self::InvalidArgument => none(131),
         }
     }
 
@@ -796,6 +833,15 @@ impl Error {
             118 => Self::NoSuchAttribute,
             119 => Self::NameTooLong,
             120 => Self::LayoutConflict,
+            121 => Self::MathDomain,
+            122 => Self::NegativeFactorial,
+            123 => Self::TooManyBits,
+            124 => Self::BufferTooSmall,
+            125 => Self::BadTypecode,
+            126 => Self::StructTooLarge,
+            127 => Self::TicksOverflow,
+            128 => Self::MktimeLength,
+            131 => Self::InvalidArgument,
             _ => return None,
         })
     }

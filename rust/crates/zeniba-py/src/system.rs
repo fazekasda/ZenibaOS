@@ -27,7 +27,9 @@ pub(crate) const MODULES: usize = 2;
 pub(crate) const GC_ENABLED: usize = 3;
 /// What `gc.threshold` was given, -1 for none.
 pub(crate) const GC_THRESHOLD: usize = 4;
-const PARTS: usize = 5;
+/// The state of the generator of `random`.
+pub(crate) const RANDOM: usize = 5;
+const PARTS: usize = 6;
 
 /// `gc.threshold` counts in blocks of this many bytes, as MicroPython does.
 const BLOCK_BYTES: i32 = 16;
@@ -102,8 +104,9 @@ pub(crate) fn new_state(heap: &mut Heap<'_>) -> Result<Value, Fault> {
     let argv = list::new_list(heap, &[])?;
     let path = list::new_list(heap, &[])?;
     let modules = dict::new_dict(heap)?;
+    let generator = crate::random::new_state(heap)?;
     let state = heap.alloc(Kind::Tuple, PARTS)?;
-    for (at, value) in [argv, path, modules, Value::TRUE, small(-1)]
+    for (at, value) in [argv, path, modules, Value::TRUE, small(-1), generator]
         .into_iter()
         .enumerate()
     {

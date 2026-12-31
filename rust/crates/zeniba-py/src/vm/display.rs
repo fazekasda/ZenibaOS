@@ -506,18 +506,42 @@ fn put(frame: &mut Native<'_, '_>, part: Part) -> Result<bool, Fault> {
     Ok(done)
 }
 
+/// The bytes of static parts that one step writes.
+const STATIC_PIECE: usize = 64;
+
+/// [`put`] for a text of static parts, such as `<module 'sys'>`. It takes no
+/// heap space, so a report can write it when the heap is full.
+fn put_static(frame: &mut Native<'_, '_>, parts: [&[u8]; 3]) -> Result<bool, Fault> {
+    let done = read(frame.slot(OFFSET)?)?;
+    let mut piece = [0; STATIC_PIECE];
+    let mut len = 0;
+    let rest = parts.iter().copied().flatten().skip(done);
+    for (target, &byte) in piece.iter_mut().zip(rest) {
+        *target = byte;
+        len += 1;
+    }
+    let total: usize = parts.iter().map(|part| part.len()).sum();
+    let last = done + len >= total;
+    let sink = frame.slot(SINK)?;
+    let cx = &mut frame.context();
+    cx.charge(STATIC_PIECE / 4);
+    emit(cx, sink, piece.get(..len).ok_or(Fault::Corrupt)?)?;
+    frame.set_slot(OFFSET, small(if last { 0 } else { done + len })?)?;
+    Ok(last)
+}
+
 /// Writes a piece of a scalar. `true` when it is all written.
 fn scalar(frame: &mut Native<'_, '_>, value: Value) -> Result<bool, Fault> {
     let cx = &mut frame.context();
-    // A module and a handle have a `str` to be made, as for `repr` of them.
-    // It is the same at every step, and the cursor says how far it is written.
-    let part = if module::is_module(value) {
-        Part::Text(module::repr(cx, value)?)
-    } else if handle::is(cx.heap, value)? {
-        Part::Text(handle::repr(cx, value)?)
-    } else {
-        text::repr(cx, value)?
-    };
+    if module::is_module(value) {
+        let parts = module::shown(cx, value)?;
+        return put_static(frame, parts);
+    }
+    if handle::is(cx.heap, value)? {
+        let parts = handle::shown(cx, value)?;
+        return put_static(frame, parts);
+    }
+    let part = text::repr(cx, value)?;
     if part == Part::Unprintable {
         return ops::not_yet(cx, Later::Rs13);
     }

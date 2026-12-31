@@ -177,6 +177,9 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
                 None => equals(value, found, 5),
             }
         }
+        // The order of the first pair that differs, which is a `bool` as in
+        // `mp_seq_cmp_objs`.
+        4 => done(frame.top()? == Value::TRUE),
         _ => Step::Done(frame.top()?),
     })
 }

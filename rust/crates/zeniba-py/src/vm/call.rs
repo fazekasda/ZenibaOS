@@ -496,7 +496,7 @@ impl Vm<'_> {
         };
         let result = (builtin.function)(&mut context, slice)?;
         self.clear(args)?;
-        if special::unstarted(&self.heap, result)?.is_some() {
+        if special::unstarted(&self.heap, result)? {
             return self.push_operation(object::START_ITERS, &[result], site.operands(), after);
         }
         self.drop_operands(site.operands())?;

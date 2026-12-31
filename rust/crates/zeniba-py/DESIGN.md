@@ -356,6 +356,13 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 
 `Vm::collect_garbage` does a whole collection between two runs. `zeniba-host` does so after every step with `-X gc-every-step`, which finds a value that nothing roots.
 
+`math`, `struct`, `random` and `time` are in the VM's own list too, because `random` and `time` reach the process and the host.
+
+- **`math`** is on `f32` with `libm`. A class of the program with `__float__` is not converted (RS13). `isclose` also takes the two tolerances by position. The exponent of `ldexp` is a number of 32 bits, else `OverflowError`. `factorial` multiplies one number a step in a frame.
+- **`struct`** follows a 32-bit board: `l` is 4 bytes and `q` and `d` align to 8. A format has at most 256 bytes, 1,024 values and 8 KiB, else `ValueError`, so each function is one short step; MicroPython has no such limit. The codes `O`, `P` and `S` are refused. `e` rounds a carry and the largest subnormals correctly, unlike MicroPython. An instance of a subclass of a built-in type is taken where the reference takes it.
+- **`random`** is MicroPython's generator, with its state in the block of the process. The first use seeds it from `Host::seed`, as `seed()` without an argument does. `choice` asks `len` and the item in a frame. A number below a limit is drawn until it fits, as in MicroPython: each draw is accepted with a chance of at least one half, and fuel does not count them. `randint` over all 2^32 numbers gives a draw, where MicroPython does not return. The generator moves on only when the result exists, so a step that runs again after a collection draws the same.
+- **`time`** asks the `Clock` of `Host::clock`; a host without one raises `RuntimeError`. The three sleeps wait: the host gets the length, gives the number of an operation and delivers it when the time is over, so nothing blocks. `time` is in whole seconds, as with 32-bit floats. The epoch is 1970. There are no time zones, `localtime` and `gmtime` give 8 values, and `mktime` takes them back. `sleep` raises `OSError` with `EINVAL` for a negative time, infinity, not a number and more microseconds than 64 bits hold, as the reference does. `ticks_cpu` is `ticks_us`. An instance of a subclass of a built-in type is taken where the reference takes it, and `sleep` also takes one of `int`.
+
 ### Functions of modules
 
 `bind::Function` has the names of the parameters, which of them are required, whether they may be given by name and whether a rest follows, and one wrapper. `Function::invoke` binds the arguments in one place into an array of 12, and the wrapper converts them with `bind::Arg` and the result with `bind::Ret`. The errors are those of MicroPython's built-ins and do not name the function: a function with keywords has those of `mp_arg_parse_all`. A parameter with a default comes after those without, also with keywords, because a stub cannot say anything else. Conversions: `int` takes a `bool` and not a `float`, a number out of range is `OverflowError`, `str` takes `bytes` with UTF-8 text, a buffer is `bytes`, `bytearray`, `str` or a `memoryview` of one of them, and one that may be written is a `bytearray` or a view of one. Taking a `str` or a buffer pays fuel for its length.
@@ -656,7 +663,6 @@ Still open, for part e or f of RS13:
 - `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
 - `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
 - The arithmetic and bit operators, `__int__`, `__float__`, `__abs__`, `__bytes__` and `__divmod__` are refused at `class`. There is no `NotImplemented`.
-- An order of two lists or tuples gives what the `__lt__` of their items gave, not a `bool`.
 - `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.

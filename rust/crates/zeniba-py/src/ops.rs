@@ -458,11 +458,9 @@ pub fn binary(
     let (left, right) = match op {
         BinaryOp::ExceptionMatch => (left, right),
         _ => {
-            // What is walked compares each item with this one, so its
-            // `__eq__` has to be there.
-            let own = op == BinaryOp::In
-                && class::has(cx, left, names::__EQ__)?
-                && compares_items(cx, right)?;
+            // The container may ask this item how it compares and hashes,
+            // so its class has to be there.
+            let own = op == BinaryOp::In && asks_item(cx, right, left)?;
             let left = match own {
                 true => left,
                 false => class::native_part(cx.heap, left)?,
@@ -631,21 +629,37 @@ fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Resul
     }
 }
 
-/// Whether a value is an instance of a class with a built-in base that has
-/// items.
+/// Whether a value is an instance of a class with a built-in base that answers
+/// `in` itself. The built-in iterators have no such answer.
 fn has_items(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
     let part = class::native_part(cx.heap, value)?;
-    Ok(part != value && type_of(cx, part)?.iterate.is_some())
+    Ok(part != value
+        && matches!(
+            type_name(cx, part)?,
+            names::LIST
+                | names::TUPLE
+                | names::STR
+                | names::BYTES
+                | names::BYTEARRAY
+                | names::DICT
+                | names::SET
+                | names::FROZENSET
+                | names::RANGE
+        ))
 }
 
-/// Whether `in` this container asks `==` of its items, as a list, a `range`
-/// and a table do, not a string.
-fn compares_items(cx: &mut Context<'_, '_>, container: Value) -> Result<bool, Fault> {
+/// Whether `item in container` asks the class of the item. A list or a `range`
+/// asks `__eq__`, a table and its views ask `__hash__` too, a string neither.
+fn asks_item(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<bool, Fault> {
+    if !class::is_instance(cx.heap, item)? {
+        return Ok(false);
+    }
     let part = class::native_part(cx.heap, container)?;
-    Ok(!matches!(
-        type_name(cx, part)?,
-        names::STR | names::BYTES | names::BYTEARRAY
-    ))
+    Ok(match type_name(cx, part)? {
+        names::STR | names::BYTES | names::BYTEARRAY => false,
+        names::LIST | names::TUPLE | names::RANGE => class::has(cx, item, names::__EQ__)?,
+        _ => class::has(cx, item, names::__EQ__)? || class::has(cx, item, names::__HASH__)?,
+    })
 }
 
 /// `item in container`.
