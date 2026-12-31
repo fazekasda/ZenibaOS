@@ -190,3 +190,4 @@ crates/zeniba-py/src/time.rs	https://github.com/micropython/micropython/blob/1be
 crates/zeniba-py/src/vm/library.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/extmod/modrandom.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/json.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/extmod/modjson.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
 crates/zeniba-py/src/vm/json.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT
+crates/zeniba-py/src/vm/json.rs	https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objdict.c	1befe939e149fee32bcdafd8e0a85b7888320817	MIT

@@ -175,3 +175,17 @@ fn a_stop_ends_a_long_dumps_or_loads() {
         assert_eq!(vm.exception(), Some(vm.keyboard_interrupt));
     }
 }
+
+/// A long number is converted by a call, which the heap may refuse.
+#[test]
+fn a_number_that_is_converted_again_after_a_collection_is_the_same() {
+    let source = "import json\n\
+                  for i in range(200):\n\
+                  \x20   if json.loads('[1234567890123, 0.5]') != [1234567890123, 0.5]:\n\
+                  \x20       print('wrong')\n\
+                  print('done')\n";
+    for arena in 3 * 1024..3 * 1024 + 48 {
+        let (status, written) = run(arena, source, false);
+        assert_eq!((status, written.as_str()), (Status::Finished, "done\n"));
+    }
+}

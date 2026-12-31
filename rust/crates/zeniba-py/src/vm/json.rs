@@ -11,7 +11,10 @@
 // Copyright (c) 2014-2019 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objstr.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
-// Copyright (c) 2014 Paul Sokolovsky
+// Copyright (c) 2014-2018 Paul Sokolovsky
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objdict.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2014-2017 Paul Sokolovsky
 
 use super::compare::{read, reserve, small};
 use super::display::emit;
@@ -464,6 +467,7 @@ const CONVERTED: u8 = 8;
 const ATTACH: u8 = 9;
 const DESCEND: u8 = 10;
 const END: u8 = 11;
+const CONVERT: u8 = 12;
 
 fn loads(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
@@ -483,6 +487,10 @@ fn loads(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         },
         NUMBER => number(frame)?,
         NUMBER_COPY => number_copy(frame)?,
+        CONVERT => Step::Call {
+            arguments: 1,
+            then: CONVERTED,
+        },
         CONVERTED => {
             let made = frame.top()?;
             frame.pop()?;
@@ -839,10 +847,9 @@ fn number_copy(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         },
     )?;
     frame.set_slot(ARGUMENT, copy)?;
-    Ok(Step::Call {
-        arguments: 1,
-        then: CONVERTED,
-    })
+    // A step of its own: a call that finds no room runs its step again, which
+    // must not read the slots that are set here.
+    Ok(Step::More(CONVERT))
 }
 
 /// Puts the new value where it belongs.
