@@ -2,17 +2,26 @@
 # Runs MicroPython's test suite against zeniba-host and compares the result with
 # the lists in suite.d/.
 #
-#   rust/suite GROUP...     basics float micropython unicode import misc cmdline
+#   rust/suite [--via-mpy] GROUP...
+#                           basics float micropython unicode import misc cmdline
 #
+# zeniba-host compiles the tests itself. With --via-mpy the stock mpy-cross
+# does, to compare the two; the lists are those of a run without it.
 # It takes the lock of rust/check.
 set -euo pipefail
 export LC_ALL=C
 
 usage() {
-  echo "usage: rust/suite GROUP..." >&2
+  echo "usage: rust/suite [--via-mpy] GROUP..." >&2
   echo "groups: basics float micropython unicode import misc cmdline" >&2
   exit 2
 }
+args=("$@")
+compiler=()
+if [[ ${1-} == --via-mpy ]]; then
+  compiler=(--via-mpy)
+  shift
+fi
 (($#)) || usage
 for group in "$@"; do
   case $group in
@@ -33,7 +42,7 @@ if [[ ${ZENIBA_SUITE_SHELL-} != 1 ]]; then
   echo "suite: taking $lock"
   exec flock "$lock" nice -n 15 nix --extra-experimental-features 'nix-command flakes' \
     develop "$rust#suite" --no-update-lock-file --max-jobs 1 --cores 4 \
-    --command "$rust/suite" "$@"
+    --command "$rust/suite" "${args[@]}"
 fi
 
 cd "$rust"
@@ -57,7 +66,7 @@ export PYTHONDONTWRITEBYTECODE=1
 (
   cd "$work/micropython/tests"
   python3 "$rust/suite.d/runner.py" "$work/micropython/tests" "$work/results.tsv" \
-    --via-mpy --jobs 4 --result-dir "$work/results" --test-dirs "$@"
+    "${compiler[@]}" --jobs 4 --result-dir "$work/results" --test-dirs "$@"
 )
 "$CARGO_TARGET_DIR/debug/suite-check" "$work/results.tsv" "$work/crashes.log" \
   suite.d/never.txt suite.d/waiting.txt -- "$@"

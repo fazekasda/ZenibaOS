@@ -13,18 +13,13 @@ basics/array_construct_endian.py  RS32 RS83: module array, import
 basics/array_intbig.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/array_micropython.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/assign_expr_scope.py  RS13: built-ins, container methods, list, dict or set
-basics/assign_expr_syntaxerror.py  RS15: compiles at run time
 basics/attrtuple1.py  RS13 RS17 RS32: built-ins, module sys, import
 basics/attrtuple2.py  RS13 RS32 RS82: built-ins, module os, import
 basics/builtin_callable.py  RS13 RS17: built-ins, list, dict or set, classes, module sys
-basics/builtin_compile.py  RS13 RS15: list, dict or set, compiles at run time
+basics/builtin_compile.py  RS13: built-ins
 basics/builtin_dir.py  RS13 RS17: built-ins, classes, module sys
 basics/builtin_ellipsis.py  RS13: built-ins
-basics/builtin_eval.py  RS15: compiles at run time
-basics/builtin_eval_buffer.py  RS12c RS15: bytearray or memoryview, compiles at run time
-basics/builtin_eval_error.py  RS15: compiles at run time
-basics/builtin_exec.py  RS13 RS15: list, dict or set, built-ins, compiles at run time
-basics/builtin_exec_buffer.py  RS12c RS15: bytearray or memoryview, compiles at run time
+basics/builtin_exec.py  RS13: built-ins
 basics/builtin_hash.py  RS13: list, dict or set, built-ins, classes
 basics/builtin_hash_gen.py  RS13: built-ins
 basics/builtin_hash_intbig.py  RS13: list, dict or set, classes
@@ -74,15 +69,11 @@ basics/dict_fixed.py  RS13 RS32 RS83: container methods, list, dict or set, modu
 basics/errno1.py  RS13 RS32 RS83: list, dict or set, module errno, import
 basics/exception_chain.py  RS13 RS17 RS32: built-ins, module sys, import
 basics/exception_rom_str.py  RS13 RS17 RS32: list, dict or set, module sys, import
-basics/fun_calldblstar2.py  RS13 RS15: list, dict or set, compiles at run time
 basics/fun_calldblstar3.py  RS13: built-ins, container methods, classes, list, dict or set
-basics/fun_callstar_kwarg.py  RS15: compiles at run time
-basics/fun_callstardblstar.py  RS13 RS15: list, dict or set, built-ins, classes, compiles at run time
 basics/fun_code.py  RS13: list, dict or set
 basics/fun_code_colines.py  RS12c: formatting
 basics/fun_code_full.py  RS13: list, dict or set, built-ins
 basics/fun_globals.py  RS13: built-ins, list, dict or set
-basics/fun_posonly_syntaxerror.py  RS15: compiles at run time
 basics/gc1.py  RS13 RS17 RS32: built-ins, list, dict or set, module gc, import
 basics/gen_yield_from_close.py  RS13: writing tuples, built-ins, classes
 basics/gen_yield_from_ducktype.py  RS13: classes
@@ -107,7 +98,6 @@ basics/io_stringio_with.py  RS32 RS82: module io, import
 basics/io_write_ext.py  RS32 RS82: module io, import
 basics/iter1.py  RS13: classes
 basics/iter2.py  RS13: classes
-basics/lexer.py  RS12c RS13 RS15: formatting, built-ins, list, dict or set, compiles at run time
 basics/list_sort.py  RS13: list, dict or set, built-ins, container methods, classes
 basics/memoryview1.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/memoryview2.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
@@ -124,23 +114,20 @@ basics/op_error.py  RS13 RS17 RS32: list, dict or set, module sys, import
 basics/ordereddict1.py  RS13 RS32 RS83: list, dict or set, container methods, module collections, import
 basics/ordereddict_eq.py  RS13 RS32 RS83: list, dict or set, module collections, import
 basics/ordereddict_fromkeys.py  RS13 RS32 RS83: container methods, list, dict or set, module collections, import
-basics/parser.py  RS15: compiles at run time
-basics/python34.py  RS13 RS15 RS17: list, dict or set, compiles at run time, module sys
+basics/python34.py  RS13 RS17 RS32: list, dict or set, module sys, import
 basics/self_type_check.py  RS13 RS17 RS32: built-ins, list, dict or set, module sys, import
 basics/slice_attrs.py  RS13: classes, list, dict or set
 basics/slice_indices.py  RS13: classes, list, dict or set
 basics/slice_optimise.py  RS13 RS32 RS83: list, dict or set, container methods, module collections, import
 basics/slots_bool_len.py  RS13: classes
-basics/special_comparisons.py  RS12c RS13 RS15: formatting, classes, compiles at run time
+basics/special_comparisons.py  RS12c RS13: formatting, classes
 basics/special_comparisons2.py  RS13: classes
 basics/special_methods.py  RS13: classes
 basics/special_methods2.py  RS13: classes, list, dict or set, built-ins
 basics/special_methods_intbig.py  RS13: classes
-basics/stopiteration.py  RS13 RS15: built-ins, classes, compiles at run time
+basics/stopiteration.py  RS13: built-ins, classes
 basics/string_compare.py  RS17 RS32: module sys, import
 basics/string_format_modulo.py  RS12c RS13: formatting, list, dict or set, classes
-basics/string_fstring.py  RS12c RS13 RS15: f-strings, list, dict or set, compiles at run time
-basics/string_fstring_invalid.py  RS12c RS15: f-strings, compiles at run time
 basics/string_strip.py  RS13: built-ins
 basics/struct1.py  RS12c RS17 RS32: bytearray or memoryview, module struct, import
 basics/struct1_intbig.py  RS17 RS32: module struct, import
@@ -159,8 +146,6 @@ basics/subclass_native_init.py  RS13: built-ins, classes, list, dict or set
 basics/subclass_native_iter.py  RS13: classes, built-ins
 basics/subclass_native_specmeth.py  RS13: classes, list, dict or set, built-ins
 basics/subclass_native_str.py  RS13: classes
-basics/syntaxerror.py  RS15: compiles at run time
-basics/syntaxerror_return.py  RS15: compiles at run time
 basics/sys1.py  RS13 RS17 RS32: built-ins, module sys, import
 basics/sys_exit.py  RS17 RS32: module sys, import
 basics/sys_getsizeof.py  RS13 RS17 RS32 RS83: list, dict or set, classes, module sys, module collections, import
@@ -213,6 +198,7 @@ import/import2a.py  RS32: import of files
 import/import3a.py  RS32: import of files
 import/import_broken.py  RS32: import of files
 import/import_circular.py  RS32: import of files
+import/import_file.py  RS13 RS32: built-ins, import
 import/import_long_dyn.py  RS32: import of files
 import/import_long_dyn2.py  RS32: import of files
 import/import_override.py  RS32: import of files
@@ -227,12 +213,10 @@ import/import_pkg7.py  RS32: import of files
 import/import_pkg8.py  RS32: import of files
 import/import_pkg9.py  RS32: import of files
 import/import_star.py  RS32: import of files
-import/import_star_error.py  RS32: import of files
 import/module_dict.py  RS32: import of files
 import/module_getattr.py  RS32: import of files
 import/try_module.py  RS32: import of files
 micropython/builtin_execfile.py  RS12c RS13 RS32 RS82: bytearray or memoryview, classes, list, dict or set, module io, module os, module vfs, files, import
-micropython/decorator_error.py  RS15: compiles at run time
 micropython/gc_ptr_typecodes.py  RS12c RS13 RS17 RS32 RS83: bytearray or memoryview, list, dict or set, built-ins, module struct, module gc, module array, import
 micropython/heapalloc_large.py  RS12c RS13 RS17 RS32: bytearray or memoryview, built-ins, list, dict or set, module gc, import
 micropython/import_mpy_invalid.py  RS12c RS13 RS17 RS32 RS82: bytearray or memoryview, formatting, classes, built-ins, list, dict or set, container methods, module sys, import, module io, module vfs, files
@@ -243,9 +227,7 @@ micropython/io_badlength.py  RS12c RS13 RS17 RS82: bytearray or memoryview, clas
 misc/cexample_class.py  RS17 RS32: module time, import
 misc/cexample_module.py  RS13 RS32: built-ins, import
 misc/cexample_subclass.py  RS13 RS17 RS32: classes, built-ins, module time, import
-misc/features.py  RS12c RS13 RS15: formatting, built-ins, list, dict or set, classes, compiles at run time
-misc/non_compliant.py  RS12c RS13 RS15 RS17 RS32 RS83: formatting, bytearray or memoryview, list, dict or set, classes, built-ins, compiles at run time, module struct, module array, import
-misc/non_compliant_lexer.py  RS15: compiles at run time
+misc/non_compliant.py  RS12c RS13 RS17 RS32 RS83: formatting, bytearray or memoryview, list, dict or set, classes, built-ins, module struct, module array, import
 misc/print_exception.py  RS13 RS17 RS32 RS82: built-ins, list, dict or set, module sys, import, module io
 misc/rge_sm.py  RS12c RS13 RS17 RS32: formatting, classes, built-ins, list, dict or set, module math, import
 misc/sys_atexit.py  RS17 RS32: module sys, import
@@ -255,5 +237,4 @@ unicode/file2.py  RS82: files
 unicode/file_invalid.py  RS82: files
 unicode/str_from_buffer_errors.py  RS12c RS32 RS83: bytearray or memoryview, module array, import
 unicode/str_from_buffer_snapshot.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, built-ins, module array, import
-unicode/unicode.py  RS12c RS13 RS15: formatting, bytearray or memoryview, built-ins, list, dict or set, compiles at run time
 unicode/unicode_ure.py  RS32 RS83: module re, import
