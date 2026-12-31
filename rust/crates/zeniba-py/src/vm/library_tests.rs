@@ -21,6 +21,9 @@ struct Board {
     /// The sleeps that have been started: the number is the place.
     sleeps: Vec<u64>,
     seeds: u32,
+    /// Gives its clock only every other time it is asked.
+    flaky: bool,
+    asked: u32,
 }
 
 impl Host for Board {
@@ -29,6 +32,10 @@ impl Host for Board {
     }
 
     fn clock(&mut self) -> Option<&mut dyn Clock> {
+        self.asked += 1;
+        if self.flaky && self.asked % 2 == 0 {
+            return None;
+        }
         Some(self)
     }
 
@@ -224,7 +231,7 @@ fn sleeps_wait_for_the_host_and_move_its_clock() {
                   print(time.mktime(time.gmtime()) == time.time())\n\
                   try:\n\
                   \x20   time.sleep(-1)\n\
-                  except ValueError:\n\
+                  except OSError:\n\
                   \x20   print('no')\n";
     for collect in [false, true] {
         let (status, written, sleeps) = run(64 * 1024, source, collect);
@@ -425,4 +432,113 @@ fn a_field_of_a_long_buffer_is_cheap() {
         assert_eq!(vm.run(16), Status::Spent);
     }
     assert_eq!(vm.run(20_000), Status::Finished);
+}
+
+/// The clock is asked once in a call, so one that goes away is not a fault of
+/// the VM.
+#[test]
+fn a_clock_is_asked_once_in_a_call() {
+    let room = Room::default();
+    let mut arena = std::vec![0; 64 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut board = Board {
+        flaky: true,
+        ..Board::default()
+    };
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut board).unwrap();
+    let source = "import time\nprint(time.time())\n";
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    while vm.run(u32::MAX) == Status::Spent {}
+    let board = vm.host.as_any().downcast_mut::<Board>().unwrap();
+    assert_eq!(board.written, b"1700000000\n");
+}
+
+/// The words of the reference.
+#[test]
+fn what_cannot_be_slept_and_a_float_time_are_refused() {
+    writes(
+        "import time\n\
+         for a in (float('inf'), float('nan'), -1, -1.0, 1 << 70, 1e30, None, 'a'):\n\
+         \x20   try:\n\
+         \x20       time.sleep(a)\n\
+         \x20   except (OSError, TypeError) as e:\n\
+         \x20       print(type(e).__name__, e)\n\
+         for f in (time.gmtime, time.localtime):\n\
+         \x20   try:\n\
+         \x20       f(1.0)\n\
+         \x20   except TypeError as e:\n\
+         \x20       print(e)\n",
+        "OSError [Errno 22] EINVAL\n\
+         OSError [Errno 22] EINVAL\n\
+         OSError [Errno 22] EINVAL\n\
+         OSError [Errno 22] EINVAL\n\
+         OSError [Errno 22] EINVAL\n\
+         OSError [Errno 22] EINVAL\n\
+         TypeError can't convert NoneType to float\n\
+         TypeError can't convert str to float\n\
+         can't convert float to int\n\
+         can't convert float to int\n",
+    );
+}
+
+/// Values of the reference, with leap days, a year 2100 and fields out of
+/// range.
+#[test]
+fn the_calendar_is_that_of_the_reference() {
+    writes(
+        "import time\n\
+         for t in (0, 951782399, 951782400, 4102444800, 2000000000):\n\
+         \x20   print(time.gmtime(t), time.mktime(time.gmtime(t)))\n\
+         for t in ((2000, 13, 0, 25, 61, 61, 0, 0), (1999, 0, 32, 0, 0, 0, 0, 0), (2000, -13, 1, 0, 0, 0, 0, 0)):\n\
+         \x20   print(time.mktime(t))\n",
+        "(1970, 1, 1, 0, 0, 0, 3, 1) 0\n\
+         (2000, 2, 28, 23, 59, 59, 0, 59) 951782399\n\
+         (2000, 2, 29, 0, 0, 0, 1, 60) 951782400\n\
+         (2100, 1, 1, 0, 0, 0, 4, 1) 4102444800\n\
+         (2033, 5, 18, 3, 33, 20, 2, 138) 2000000000\n\
+         978314521\n915148800\n909878400\n",
+    );
+}
+
+/// A small arena, so many draws run again after a collection. The rows are
+/// those of the reference.
+#[test]
+fn a_seed_gives_the_same_row_when_the_heap_fills_up() {
+    let source = "import random\n\
+                  def row(f):\n\
+                  \x20   random.seed(1)\n\
+                  \x20   c = 0\n\
+                  \x20   for i in range(3000):\n\
+                  \x20       c = (c * 31 + f()) & 0xffffff\n\
+                  \x20   return c\n\
+                  print(row(lambda: int(random.random() * 256)))\n\
+                  print(row(lambda: random.getrandbits(32) & 0xffff))\n\
+                  print(row(lambda: int(random.uniform(0, 256))))\n\
+                  print(row(lambda: random.randint(-1073741824, 1073741823) & 0xffff))\n\
+                  print(row(lambda: random.choice(range(1073741824, 1073742824)) & 0xffff))\n";
+    let (status, written, _) = run(4 * 1024, source, false);
+    assert_eq!(
+        (status, written.as_str()),
+        (
+            Status::Finished,
+            "7392357\n13062312\n7392357\n7370514\n10484361\n"
+        )
+    );
+}
+
+/// The item of `choice` has a long index here, which the heap may refuse.
+#[test]
+fn a_choice_that_runs_again_after_a_collection_asks_the_same() {
+    let source = "import random\n\
+                  r = range(1073741824, 1073741825)\n\
+                  for i in range(400):\n\
+                  \x20   if random.choice(r) != 1073741824:\n\
+                  \x20       print('wrong')\n\
+                  print('done')\n";
+    for arena in 3 * 1024..3 * 1024 + 24 {
+        let (status, written, _) = run(arena, source, false);
+        assert_eq!((status, written.as_str()), (Status::Finished, "done\n"));
+    }
 }

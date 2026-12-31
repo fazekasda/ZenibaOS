@@ -317,6 +317,8 @@ pub enum Error {
     TicksOverflow,
     /// `TypeError: mktime needs a tuple of length 8 or 9`.
     MktimeLength,
+    /// `OSError: [Errno 22] EINVAL`.
+    InvalidArgument,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -440,6 +442,7 @@ impl Error {
             | Self::StructTooLarge => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
+            Self::InvalidArgument => object::OS_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -669,6 +672,7 @@ impl Error {
             Self::StructTooLarge => none(126),
             Self::TicksOverflow => none(127),
             Self::MktimeLength => none(128),
+            Self::InvalidArgument => none(131),
         }
     }
 
@@ -837,6 +841,7 @@ impl Error {
             126 => Self::StructTooLarge,
             127 => Self::TicksOverflow,
             128 => Self::MktimeLength,
+            131 => Self::InvalidArgument,
             _ => return None,
         })
     }

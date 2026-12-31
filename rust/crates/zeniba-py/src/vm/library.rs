@@ -5,7 +5,7 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modmath.c, MIT.
 // Copyright (c) 2013-2017 Damien P. George
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/extmod/modrandom.c, MIT.
-// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2016 Paul Sokolovsky
 
 use super::native::{Native, Step};
 use crate::bind::Arg;
@@ -72,7 +72,9 @@ fn factorial(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     })
 }
 
-// The first slots of `choice`: what is called, then the sequence.
+// The first slots of `choice`: what is called, then the sequence. A step
+// that runs out of heap runs again, so none changes a slot before it
+// allocates, or before what it asks of the program.
 pub(crate) static CHOICE: Stepped = Stepped {
     name: names::required("choice"),
     owner: Value::NULL,
@@ -91,28 +93,31 @@ fn choice(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let sequence = frame.slot(0)?;
             frame.push(sequence)?;
             frame.set_slot(0, object::LEN)?;
-            Step::Call {
-                arguments: 1,
-                then: 1,
-            }
+            Step::More(1)
         }
-        1 => {
+        1 => Step::Call {
+            arguments: 1,
+            then: 2,
+        },
+        2 => {
             let length = frame.top()?;
-            frame.pop()?;
             let mut cx = frame.context();
             let length = <i32 as Arg>::take(&mut cx, length)?;
             let Ok(length @ 1..) = u32::try_from(length) else {
                 return Err(cx.raise(Error::Raised(object::INDEX_ERROR)));
             };
-            let at = random::below(&mut cx, length)?;
-            let at = int::from_u64(cx.heap, at.into())?;
-            Step::Operator {
-                operation: Operation::Item,
-                operands: [frame.slot(1)?, at, Value::NULL],
-                then: 2,
-            }
+            let at = random::below(&mut cx, length, |cx, at| int::from_u64(cx.heap, at.into()))?;
+            // In the place of the length, which cannot fail.
+            frame.pop()?;
+            frame.push(at)?;
+            Step::More(3)
         }
-        2 => Step::Done(frame.top()?),
+        3 => Step::Operator {
+            operation: Operation::Item,
+            operands: [frame.slot(1)?, frame.top()?, Value::NULL],
+            then: 4,
+        },
+        4 => Step::Done(frame.top()?),
         _ => return Err(Fault::Corrupt),
     })
 }
