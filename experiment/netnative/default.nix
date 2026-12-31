@@ -646,7 +646,6 @@ target_link_options(usermod_zeniba INTERFACE
 )
 CMAKE
         # One core at a time in FatFs and littlefs. The file names what it wraps.
-        # ctfRuntime takes this block out again, so it stays the last one.
         wraps=$(sed -n 's/^WRAP([a-z0-9_A-Z]*, \([a-z0-9_]*\), (.*$/    "LINKER:--wrap=\1"/p' "$out/runtime/zeniba_fs_guard.c")
         test "$(printf '%s\n' "$wraps" | grep -c wrap=)" -eq "$(grep -c '^WRAP(' "$out/runtime/zeniba_fs_guard.c")"
         cat >> "$out/runtime/micropython.cmake" <<CMAKE
@@ -740,7 +739,7 @@ CMAKE
       # littlefs, the current volume and the mount table (docs/file-access.md).
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/fs-shared-path.patch}
       # A read-only volume refuses an erase, so a late close cannot reach the volume
-      # that a format put in its place (docs/file-access.md). ctfImage takes it out.
+      # that a format put in its place (docs/file-access.md).
       patch -s -p1 --fuzz=0 -d micropython < ${./patches/readonly-erase.patch}
 
       # K06: the receive pool holds what the receive table may keep, and
@@ -769,7 +768,7 @@ CMAKE
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/k16-shell-stuck.patch}
       # A pending launch refuses only its own reference (launch-pending-runtime.patch).
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/launch-pending-shell.patch}
-      # A format stops the apps and closes their files first. ctfImage takes this one out.
+      # A format stops the apps and closes their files first.
       patch -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
       # Nothing that stays imports what went. Apps import zeniba_net, which
       # the worker handover (N44) gives them; the module imports above are
@@ -899,25 +898,6 @@ CMAKE
     mkdir -p "$out"
     cp -r ${netRuntime}/runtime ${netRuntime}/net "$out/"
     chmod -R u+w "$out"
-    # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the fix for
-    # a scan or a soft reset while the network service does not run, so that it
-    # stays the image that was tested for 40C3. Here a saved app that scans in
-    # start() stops the badge at boot. After Sleep it can stop the badge as well,
-    # or leave every later scan busy (docs/network-native-reference.md). After
-    # 40C3, delete this block, the patch and its use in the run.sh of the
-    # ctf_radio and http_transport tests, and record the new digest of the CTF
-    # image.
-    patch -R -s -p1 --fuzz=0 --no-backup-if-mismatch -d "$out" < ${./patches/scan-before-service.patch}
-    ! grep -q 'ready()' "$out/net/scan_service.c"
-    ! grep -q 'zn_scansvc_open\|ZENIBA_SLOT_WORKER' "$out/runtime/zeniba_net_service.c"
-    # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the lock
-    # around FatFs and littlefs, so that it stays the image that was tested for
-    # 40C3. HOME while a worker loads can fail the load here and can damage memory
-    # (docs/file-access.md). After 40C3, delete this block and record the new
-    # digest of the CTF image. ctfImage has a second block, for MicroPython.
-    sed -i '/^# ZenibaOS filesystem lock/,$d' "$out/runtime/micropython.cmake"
-    rm "$out/runtime/zeniba_fs_guard.c"
-    ! grep -q 'fs_guard\|wrap=f_open' "$out/runtime/micropython.cmake"
     cp ${./ctf/znet_http_lwip.c} "$out/runtime/znet_http_lwip.c"
     cp ${./ctf/znet_http_lwip.h} "$out/runtime/znet_http_lwip.h"
     for p in ${./patches/ctf11-service-http.patch} ${./patches/ctf11-runtime-http.patch}; do
@@ -1053,8 +1033,8 @@ CMAKE
   # taken for the netnative candidate.
   ctfImage = image.overrideAttrs (old: {
     pname = "tufty2350-zeniba-ctf";
-    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf-20261223.1";
-    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf-20261223.1";
+    MICROPY_GIT_TAG = "bw-1.29.0-gc-zenibaos-ctf-20261231.1";
+    MICROPY_GIT_HASH = "bw-1.29.0-gc-zenibaos-ctf-20261231.1";
     objectSeed = image.objects;
     passthru = old.passthru // {
       inherit ctfRuntime ctfRuntimeLib;
@@ -1068,11 +1048,6 @@ CMAKE
       substituteInPlace $board/usermodules.cmake --replace-fail \
         'set(ZENIBA_RUST_LIB ${netRuntimeLib}/lib/libzenibaos.a)' \
         'set(ZENIBA_RUST_LIB ${ctfRuntimeLib}/lib/libzenibaos.a)'
-      # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the lock
-      # of FatFs and littlefs (ctfRuntime) and so without what belongs to it above
-      # the libraries (docs/file-access.md). After 40C3, delete this block too.
-      patch -R -s -p1 --fuzz=0 -d micropython < ${./patches/fs-shared-path.patch}
-      ! grep -q ZenibaOS micropython/extmod/vfs.c micropython/extmod/vfs_lfs*.c
       ! grep -qF -e '${netRuntime}/' -e '${netRuntimeLib}/' $board/usermodules.cmake
       sed -i 's|"Pimoroni Tufty 2350 (ZenibaOS netnative)"|"Pimoroni Tufty 2350 (ZenibaOS CTF)"|' $board/mpconfigboard.h
       grep -q '"Pimoroni Tufty 2350 (ZenibaOS CTF)"' $board/mpconfigboard.h
@@ -1115,17 +1090,6 @@ CMAKE
         test ! -e tufty2350/modules/zeniba/${baseNameOf m}
         install -m644 ${m} tufty2350/modules/zeniba/${baseNameOf m}
       '') ctf.modules}
-      # DELIBERATE EXCEPTION, 26 December 2026: this image goes without the
-      # change to the two formats, in the shell and in MicroPython, so that it
-      # stays the image that was tested for 40C3. After 40C3, delete this block and
-      # record the new digest. These build the CTF shell from lists of patches of
-      # their own, and then need format-stops-apps.patch as well:
-      # tests/ctf/image.nix, tests/citizen/inbox.nix and tools/sim/smoke.nix
-      # (ctfScreens). Then correct experiment/netnative/README.md,
-      # docs/file-access.md and docs/launcher.md.
-      patch -R -s --fuzz=0 --no-backup-if-mismatch tufty2350/modules/zeniba/zeniba_shell.py < ${./patches/format-stops-apps.patch}
-      patch -R -s -p1 --fuzz=0 -d micropython < ${./patches/readonly-erase.patch}
-      ! grep -q ZenibaOS micropython/extmod/vfs_blockdev.c
       ${ctf.patchShell "tufty2350/modules/zeniba/zeniba_shell.py"}
     '';
     # The sources and the built-in names go beside the image, so that the
@@ -1619,8 +1583,15 @@ CMAKE
           install -Dm644 ${ctfImage}/zenibaos-ctf.$f mutant-digest/zenibaos-ctf.$f
         done
         printf '\001' | dd of=mutant-digest/zenibaos-ctf.uf2 bs=1 seek=400 conv=notrunc status=none
-        mutant digest "the UF2 is the image tested for 40C3"
+        mutant digest "the UF2 is the recorded build"
         test "$(grep -c '^FAIL' out-digest.txt)" -eq 1
+        }
+
+        # The lock around FatFs and littlefs is in this image too (docs/file-access.md).
+        fs_guard() {
+          python3 -I ${./fs_guard.py} ${ctfImage}/zenibaos-ctf.{dis,elf,elf.map} > fs-guard.txt \
+            || { cat fs-guard.txt; exit 1; }
+          cat fs-guard.txt
         }
 
         # ap DIRECTORY [ARGUMENT...]
@@ -1690,12 +1661,12 @@ CMAKE
         planted _msc.py gone "_msc is not frozen"
         cat frozen-mutants.txt
         }
-        for p in unit_tests ap_tests ctf_audit ctf_audit_mutants ap_audit ap_mutants frozen_audit frozen_mutants; do
+        for p in unit_tests ap_tests ctf_audit ctf_audit_mutants fs_guard ap_audit ap_mutants frozen_audit frozen_mutants; do
           part $p
         done
         finish_parts
         mkdir "$out"
-        cp frozen.txt frozen-mutants.txt "$out/"
+        cp frozen.txt frozen-mutants.txt fs-guard.txt "$out/"
         cp ap-tests.txt ap.txt ap-frame.txt ap-pointer.txt "$out/"
         cp audit-tests.txt ctf-out.txt out-n45.txt out-full.txt out-map.txt "$out/"
         cp ctf-out/report.txt "$out/ctf-report.txt"
@@ -3948,7 +3919,6 @@ PYDUP
         ./patches/ctf12-network-cyw43.patch
         ./patches/n50-ap-dhcp-server.patch
         ./patches/lwip-dns-flush.patch
-        ./patches/scan-before-service.patch
         ./test/native/ctf_radio
         ./test/native/http_transport
         ./test/native/service_host
@@ -3980,8 +3950,8 @@ PYDUP
       cat test-log
       [ "$status" -eq 0 ]
       ! grep -q '^FAIL ' test-log
-      grep -qE '^ctf radio: ok \(408 scenarios, ' test-log
-      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 50
+      grep -qE '^ctf radio: ok \(409 scenarios, ' test-log
+      test "$(grep -c '^ok   mutant [a-z0-9]* caught$' test-log)" -eq 52
       grep -qx 'ctf radio mutants: ok' test-log
       mkdir "$out"
       cp test-log "$out/"
@@ -3999,7 +3969,6 @@ PYDUP
         ./ctf
         ./patches/ctf11-service-http.patch
         ./patches/lwip-dns-flush.patch
-        ./patches/scan-before-service.patch
         ./test/native/http_transport
         ./test/native/service_host
         ./test/native/service_workflow/usermod

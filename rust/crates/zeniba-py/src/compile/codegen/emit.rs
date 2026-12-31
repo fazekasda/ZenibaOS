@@ -261,6 +261,15 @@ impl Emit {
         self.uint(heap, value)
     }
 
+    /// The number of a name in the table, and the fuel for the two hashes that
+    /// finding it may take. `NULL` stands for no name.
+    fn table_name(&mut self, heap: &mut Heap<'_>, name: Value) -> Result<usize, Stop> {
+        if !name.is_null() {
+            self.cost += 2 * scope::lookup_fuel(heap, name)?;
+        }
+        self.tables.name(heap, name)
+    }
+
     fn op_name(
         &mut self,
         heap: &mut Heap<'_>,
@@ -269,13 +278,13 @@ impl Emit {
         name: Value,
     ) -> Result<(), Stop> {
         self.adjust(heap, delta)?;
-        let index = self.tables.name(heap, name)?;
+        let index = self.table_name(heap, name)?;
         self.code_bytes(heap, &[op])?;
         Ok(self.uint(heap, index)?)
     }
 
     fn info_name(&mut self, heap: &mut Heap<'_>, name: Value) -> Result<(), Stop> {
-        let index = self.tables.name(heap, name)?;
+        let index = self.table_name(heap, name)?;
         let (bytes, at) = encode_uint(index);
         Ok(self.info_bytes(heap, bytes.get(at..).ok_or(Fault::Corrupt)?)?)
     }

@@ -102,7 +102,7 @@ class Decide(unittest.TestCase):
         with self.assertRaises(SystemExit):
             decide("workflow_dispatch", None, wanted=["v1", "sim"])
 
-    def test_the_switch_after_40c3(self):
+    def test_the_switch(self):
         self.assertIn("sim-ctf", decide("pull_request", [DISK], False)[0])
         self.assertIn("sim-ctf", decide("push", [DISK], False)[0])
         self.assertEqual(scope.nightly(False), ["sim-usbip"])
@@ -111,6 +111,9 @@ class Decide(unittest.TestCase):
                          (without("sim-usbip", "sim-ctf"), ["sim-usbip", "sim-ctf"], True))
         self.assertEqual(decide("push", None, True), (without("sim-ctf"), ["sim-ctf"], True))
         self.assertEqual(scope.nightly(True), ["sim-usbip", "sim-ctf"])
+
+    def test_the_ctf_check_runs_at_night(self):
+        self.assertIs(scope.CTF_AT_NIGHT, True)
 
     def test_the_switch_is_one_line(self):
         with open(os.path.join(ROOT, "ci", "scope.py"), encoding="utf-8") as file:

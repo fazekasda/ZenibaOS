@@ -11,6 +11,7 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 
+use crate::class;
 use crate::heap::{Heap, Kind, MAX_WORDS};
 use crate::int::{self, is_int};
 use crate::ops::{self, Reply};
@@ -152,6 +153,7 @@ pub(crate) fn append(cx: &mut Context<'_, '_>, array: Value, byte: u8) -> Result
 /// The byte that is stored for a value: the low 8 bits of an `int` or a
 /// `bool`, as MicroPython stores them without a check.
 pub(crate) fn low_byte(cx: &mut Context<'_, '_>, value: Value) -> Result<u8, Fault> {
+    let value = class::native_part(cx.heap, value)?;
     let number = ops::as_number(value);
     if number.as_int().is_none() && !is_int(cx.heap, number)? {
         let name = ops::type_name(cx, value)?;

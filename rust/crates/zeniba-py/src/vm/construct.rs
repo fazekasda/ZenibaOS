@@ -299,11 +299,14 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             match then {
                 5 => Step::Done(frame.slot(INSTANCE)?),
                 _ => {
+                    // The `None` goes in a step of its own: what follows can
+                    // run again, which must not look at what is below.
                     frame.pop()?;
-                    constructed(frame)?
+                    Step::More(7)
                 }
             }
         }
+        7 => constructed(frame)?,
         // What the constructor of the built-in base made.
         _ => {
             let (instance, part) = (frame.slot(INSTANCE)?, frame.top()?);

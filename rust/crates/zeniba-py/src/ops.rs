@@ -307,6 +307,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::StaticMethod => &types::STATICMETHOD,
             Kind::ClassMethod => &types::CLASSMETHOD,
             Kind::Super => &types::SUPER,
+            Kind::CodeObject => &types::CODE,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -360,6 +361,7 @@ fn unary_slot(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Rep
 
 /// Whether a value counts as true.
 pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    let value = class::native_part(cx.heap, value)?;
     match value {
         Value::FALSE | Value::NONE => return Ok(false),
         Value::TRUE => return Ok(true),
@@ -391,7 +393,7 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
     if op == UnaryOp::Not {
         return Ok(Value::bool(!truth(cx, value)?));
     }
-    let value = as_number(value);
+    let value = as_number(class::native_part(cx.heap, value)?);
     match unary_slot(cx, op, value)? {
         Reply::Value(result) => Ok(result),
         _ => {
@@ -435,13 +437,19 @@ pub fn binary(
         return value(Value::bool(left == right));
     }
     // An instance of a class with a built-in base counts as one of it, on either
-    // side. What `except` matches is the value itself.
+    // side. What `except` matches is the value itself, and so is the argument of
+    // a format, which may have its own `__str__`.
     let (left, right) = match op {
         BinaryOp::ExceptionMatch => (left, right),
-        _ => (
-            class::native_part(cx.heap, left)?,
-            class::native_part(cx.heap, right)?,
-        ),
+        _ => {
+            let left = class::native_part(cx.heap, left)?;
+            let format = op.plain() == BinaryOp::Modulo && string::text(cx.heap, left)?.is_some();
+            let right = match format {
+                true => right,
+                false => class::native_part(cx.heap, right)?,
+            };
+            (left, right)
+        }
     };
     match op {
         BinaryOp::Equal | BinaryOp::NotEqual => {
@@ -655,8 +663,9 @@ pub fn equality(
     left: Value,
     right: Value,
 ) -> Result<Option<bool>, Fault> {
-    // A NaN is not equal to itself, so a float is compared by its number.
-    if left == right && !crate::float::is_float(cx.heap, left)? {
+    // A NaN is not equal to itself, so a float is compared by its number, also
+    // that of an instance.
+    if left == right && !crate::float::is_float(cx.heap, class::native_part(cx.heap, left)?)? {
         return Ok(Some(true));
     }
     let (left, right) = (

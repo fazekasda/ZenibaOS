@@ -44,6 +44,7 @@ pkgs.stdenv.mkDerivation {
       ../../experiment/netnative/patches/k09-power-message.patch
       ../../experiment/netnative/patches/k16-shell-stuck.patch
       ../../experiment/netnative/patches/launch-pending-shell.patch
+      ../../experiment/netnative/patches/format-stops-apps.patch
       ../../experiment/netnative/test/shell/k16_fake.py
       ../../experiment/packages/zeniba_packages.py
       ../../experiment/netconfig/zeniba_wifi.py
@@ -81,6 +82,7 @@ pkgs.stdenv.mkDerivation {
     patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < experiment/netnative/patches/k09-power-message.patch
     patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/k16-shell-stuck.patch
     patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/launch-pending-shell.patch
+    patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/format-stops-apps.patch
     ${ctf.patchShell "$src/zeniba_shell.py"}
     mkdir -p "$src/apps"
     cp -R apps/citizen apps/ctf "$src/apps/"

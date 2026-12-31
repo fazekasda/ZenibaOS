@@ -19,12 +19,25 @@ pub enum Source {
     Command(OsString),
 }
 
+/// What compiles a source file or the text of `-c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compiler {
+    /// Ours, in the VM.
+    Zeniba,
+    /// The stock `mpy-cross`, `-X compiler=mpy-cross`.
+    MpyCross,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
     pub source: Source,
     pub heap_bytes: usize,
     /// The level of `-O`, which only the compiler uses.
     pub optimise: u8,
+    pub compiler: Compiler,
+    /// `-X write-mpy=FILE`: where the image of our compiler goes before it is
+    /// run.
+    pub write_mpy: Option<PathBuf>,
     pub fuel: u32,
 }
 
@@ -54,7 +67,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
     let mut args = args.into_iter();
     let mut heap_bytes = DEFAULT_HEAP_BYTES;
     let mut optimise = 0;
+    let mut level_given = false;
     let mut fuel = DEFAULT_FUEL;
+    let mut compiler = Compiler::Zeniba;
+    let mut write_mpy = None;
     let source = loop {
         let Some(arg) = args.next() else {
             return Err(ArgsError::NoScript);
@@ -81,6 +97,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
                 match value.split_once('=') {
                     None if value == "realtime" => {}
                     Some(("emit", "bytecode")) => {}
+                    Some(("compiler", "mpy-cross")) => compiler = Compiler::MpyCross,
+                    Some(("compiler", "zeniba")) => compiler = Compiler::Zeniba,
+                    Some(("write-mpy", file)) if !file.is_empty() => {
+                        write_mpy = Some(PathBuf::from(file));
+                    }
                     Some(("emit", "native" | "viper")) => {
                         return Err(ArgsError::Unsupported("only -X emit=bytecode is supported"));
                     }
@@ -103,6 +124,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
                 }
             }
             [b'-', b'O', rest @ ..] => {
+                level_given = true;
                 optimise = match rest.first() {
                     Some(&digit) if digit.is_ascii_digit() => digit - b'0',
                     _ => {
@@ -114,10 +136,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
             _ => return Err(ArgsError::Invalid),
         }
     };
+    // Our compiler has no levels, and another one is only taken if asked for.
+    if level_given && compiler == Compiler::Zeniba {
+        return Err(ArgsError::Unsupported("-O needs -X compiler=mpy-cross"));
+    }
     Ok(Options {
         source,
         heap_bytes,
         optimise,
+        compiler,
+        write_mpy,
         fuel,
     })
 }
@@ -162,13 +190,45 @@ mod tests {
 
     #[test]
     fn sizes_and_levels() {
-        let options = parsed(&["-X", "heapsize=16wK", "-OOO", "a.py"]).unwrap();
+        let args = ["-X", "heapsize=16wK", "-OOO", "a.py"];
+        assert!(matches!(parsed(&args), Err(ArgsError::Unsupported(_))));
+        assert!(matches!(
+            parsed(&["-O0", "a.py"]),
+            Err(ArgsError::Unsupported(_))
+        ));
+        let args = [
+            "-X",
+            "compiler=mpy-cross",
+            "-X",
+            "heapsize=16wK",
+            "-OOO",
+            "a.py",
+        ];
+        let options = parsed(&args).unwrap();
         assert_eq!(options.heap_bytes, 16 * 1024);
         assert_eq!(options.optimise, 3);
         assert_eq!(heap_size("0x1000"), Some(4096));
         assert_eq!(heap_size("2m"), Some(2 * 1024 * 1024));
         assert_eq!(heap_size("2g"), None);
         assert_eq!(heap_size(""), None);
+    }
+
+    #[test]
+    fn the_compiler_and_its_image() {
+        let ours = parsed(&["a.py"]).unwrap();
+        assert_eq!((ours.compiler, ours.write_mpy), (Compiler::Zeniba, None));
+        let theirs = parsed(&["-X", "compiler=mpy-cross", "a.py"]).unwrap();
+        assert_eq!(theirs.compiler, Compiler::MpyCross);
+        assert!(matches!(
+            parsed(&["-O", "a.py"]),
+            Err(ArgsError::Unsupported(_))
+        ));
+        let written = parsed(&["-X", "write-mpy=a.mpy", "a.py"]).unwrap();
+        assert_eq!(written.write_mpy, Some(PathBuf::from("a.mpy")));
+        assert_eq!(
+            parsed(&["-X", "write-mpy=", "a.py"]),
+            Err(ArgsError::Invalid)
+        );
     }
 
     #[test]

@@ -48,7 +48,7 @@ const STAR_BITS: usize = 30;
 const CODE: usize = 0;
 const DEFAULTS: usize = 1;
 const KW_DEFAULTS: usize = 2;
-const FUNCTION_VALUES: usize = 3;
+pub(super) const FUNCTION_VALUES: usize = 3;
 
 /// What the caller does when the call is over.
 #[derive(Clone, Copy)]
@@ -678,9 +678,18 @@ impl Vm<'_> {
     ) -> Result<Flow, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
-        let instance = self.at(args.start)?;
-        let class = class::of(&self.heap, instance)?;
-        let native = class::native(&self.heap, class)?;
+        let instance = match args.positional {
+            0 => Value::NULL,
+            _ => self.at(args.start)?,
+        };
+        // `super(C, C)` binds it to a class, which has no built-in base to make.
+        let native = match !instance.is_null() && class::is_instance(&self.heap, instance)? {
+            true => class::native(&self.heap, class::of(&self.heap, instance)?)?,
+            false => Value::NULL,
+        };
+        if native.is_null() {
+            return Err(self.context().raise(Error::BadType));
+        }
         let positional = match args.positional {
             0 | 1 => Value::EMPTY_TUPLE,
             count => {
@@ -1132,7 +1141,8 @@ impl Vm<'_> {
             }
         }
         let positional = at - start;
-        if takes_base(self.operand(total - 1)?) {
+        let called = self.operand(total - 1)?;
+        if takes_base(called) || (called == object::STR_TYPE && positional > 1) {
             for slot in self.stack.get_mut(start..at).ok_or(Fault::Corrupt)? {
                 *slot = class::native_part(&self.heap, *slot)?;
             }
@@ -1380,8 +1390,8 @@ impl Vm<'_> {
 }
 
 /// Whether a call of `called` takes, for an instance of a class with a
-/// built-in base, the value of that base: the built-in types that read their
-/// arguments by their kind.
+/// built-in base, the value of that base: the built-in types and functions that
+/// read their arguments by their kind and store none of them.
 fn takes_base(called: Value) -> bool {
     [
         object::BOOL_TYPE,
@@ -1402,6 +1412,15 @@ fn takes_base(called: Value) -> bool {
         object::SLICE_TYPE,
         object::TUPLE_TYPE,
         object::ZIP_TYPE,
+        object::ABS,
+        object::CHR,
+        object::DIVMOD,
+        object::HASH,
+        object::HEX,
+        object::ITER,
+        object::LEN,
+        object::NEXT,
+        object::OCT,
     ]
     .contains(&called)
 }

@@ -237,7 +237,7 @@ impl State {
         let mut budget = Budget::new(PIECE);
         let done = job.step(heap, &mut budget)?;
         self.integer = job.save()?;
-        self.cost += (PIECE / 64) as u32;
+        self.cost += (budget.used() / 16) as u32;
         if let Some(text) = done {
             self.integer = [Value::NULL; TO_STR_SLOTS];
             self.result = text;

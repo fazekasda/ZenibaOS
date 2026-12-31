@@ -130,7 +130,7 @@ The refusal looks like this:
 
 It is the same `busy` as during a [drain](#draining), so the same answer fits: try `start()` again every half second or so, with the same `Scanner`. A scan that runs when the network stops ends as `cancelled`, and it drains like any other.
 
-The native images have this since 26 December 2026. The CTF image does not: there a scan in `start()` of a saved app can [halt a core or leave every later scan busy](network-native-reference.md#a-scan-while-the-service-does-not-run).
+The native images have this since 26 December 2026 and the CTF image since 31 December. In the CTF build for 40C3 (UF2 `42460fca…`) a scan in `start()` of a saved app can [halt a core or leave every later scan busy](network-native-reference.md#a-scan-while-the-service-does-not-run).
 
 `Service.shutdown()` [refuses](network-native-reference.md#shutdown-watchdog-cover) while a worker runs, so the network cannot stop in the middle of a worker's scan request.
 

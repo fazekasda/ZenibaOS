@@ -91,7 +91,8 @@ pub(crate) fn identity_hash(heap: &Heap<'_>, value: Value) -> Result<Option<u32>
 fn is_identity(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Function
+        Kind::CodeObject
+            | Kind::Function
             | Kind::Closure
             | Kind::Iterator
             | Kind::Adapter

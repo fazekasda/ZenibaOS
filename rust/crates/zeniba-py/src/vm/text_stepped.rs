@@ -7,6 +7,7 @@
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
 use super::native::{Native, Step};
+use crate::class;
 use crate::heap::{Kind, MAX_WORDS};
 use crate::number_builtins::word;
 use crate::object::{self, Calls, Stepped};
@@ -256,6 +257,7 @@ fn collect(frame: &mut Native<'_, '_>, array: bool) -> Result<(), Fault> {
 
 /// The byte of an item of `bytes()`, which has to be one.
 fn byte_of(cx: &mut Context<'_, '_>, item: Value) -> Result<u8, Fault> {
+    let item = class::native_part(cx.heap, item)?;
     let byte = match ops::as_number(item).as_int() {
         Some(n) => u8::try_from(n).ok(),
         // One that is no machine word is an overflow, as for `mp_obj_get_int`.

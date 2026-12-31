@@ -61,6 +61,14 @@ const BUILTINS: &[(Value, Value)] = &[
     (names::DELATTR, object::DELATTR),
     (names::ISINSTANCE, object::ISINSTANCE),
     (names::ISSUBCLASS, object::ISSUBCLASS),
+    (names::COMPILE, object::COMPILE),
+    (names::EVAL, object::EVAL),
+    (names::EXEC, object::EXEC),
+    (names::EXECFILE, object::EXECFILE),
+    (names::__REPL_PRINT__, object::REPL_PRINT),
+    // The name of the module of the built-ins, which code finds where its
+    // globals have none.
+    (names::__NAME__, names::BUILTINS),
 ];
 
 /// The built-in of this name.
