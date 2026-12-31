@@ -54,7 +54,12 @@ fn item(heap: &Heap<'_>, block: Value, at: usize) -> Result<Value, Fault> {
     heap.values(block)?.get(at).ok_or(Fault::Corrupt)
 }
 
-pub(super) fn set_item(heap: &mut Heap<'_>, block: Value, at: usize, value: Value) -> Result<(), Fault> {
+pub(super) fn set_item(
+    heap: &mut Heap<'_>,
+    block: Value,
+    at: usize,
+    value: Value,
+) -> Result<(), Fault> {
     match heap.values_mut(block)?.set(at, value) {
         true => Ok(()),
         false => Err(Fault::Corrupt),

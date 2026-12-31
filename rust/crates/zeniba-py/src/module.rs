@@ -24,8 +24,8 @@ use crate::handle::PyType;
 use crate::heap::{Heap, Kind};
 use crate::names::{self, find_static, required, static_text};
 use crate::object::{self, Object, Type, static_object};
-use crate::ops::{self, Reply};
 use crate::ops::types::EMPTY_SLOTS;
+use crate::ops::{self, Reply};
 use crate::string::{alloc_text, str_bytes};
 use crate::{
     Class, Context, Error, Fault, Later, Value, dict, float, int, math, random, structs, system,
@@ -566,7 +566,9 @@ pub(crate) fn built_in(
     name: Value,
     behind_files: bool,
 ) -> Result<Option<Value>, Fault> {
-    let extensible = EXTENSIBLE.iter().any(|&text| find_static(text) == Some(name));
+    let extensible = EXTENSIBLE
+        .iter()
+        .any(|&text| find_static(text) == Some(name));
     if extensible != behind_files {
         return Ok(None);
     }

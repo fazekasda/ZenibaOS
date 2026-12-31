@@ -18,12 +18,7 @@ const MAX_NAME: usize = 255;
 impl Vm<'_> {
     /// Operands: the level of a relative import below, and the names that
     /// `from` asks for, or `None`, on top. Both give way to the module.
-    pub(super) fn import_name(
-        &mut self,
-        code: &Code,
-        n: u32,
-        length: u8,
-    ) -> Result<Flow, Fault> {
+    pub(super) fn import_name(&mut self, code: &Code, n: u32, length: u8) -> Result<Flow, Fault> {
         let name = self.name(code, n)?;
         let (level, from) = (self.operand(1)?, self.operand(0)?);
         let level = level.as_int().ok_or(Fault::Corrupt)?;
@@ -161,8 +156,8 @@ pub(crate) static IMPORT_STAR: Stepped = Stepped {
     owner: Value::NULL,
     min: 0,
     max: 0,
-    // More for the copies of `getattr` and its two arguments.
-    slots: STAR_SLOTS as u16 + 3,
+    // More for the copies of `getattr` and its three arguments.
+    slots: STAR_SLOTS as u16 + 4,
     step: star,
     catch: None,
     calls: Calls::NEVER,
@@ -192,10 +187,7 @@ fn bind(frame: &mut Native<'_, '_>, name: Value, value: Value) -> Result<bool, F
 }
 
 /// The attribute of a value that is no built-in module, if it needs no call.
-fn attribute(
-    frame: &mut Native<'_, '_>,
-    name: Value,
-) -> Result<Option<Value>, Fault> {
+fn attribute(frame: &mut Native<'_, '_>, name: Value) -> Result<Option<Value>, Fault> {
     let module = frame.slot(MODULE)?;
     let mut cx = frame.context();
     if let Some(globals) = module::globals_of(cx.heap, module)? {
@@ -217,7 +209,8 @@ fn attribute(
 }
 
 // Steps: 0 what there is, 1 a name of a built-in module, 2 one of the
-// dictionary, 3 the next of `__all__`, 4 its value, 5 stored.
+// dictionary, 3 the next of `__all__`, 4 its value, 5 it is stored, 6 what
+// `__getattr__` gave for `__all__`, 7 the dictionary.
 fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
@@ -229,6 +222,35 @@ fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 frame.set_slot(SOURCE, all)?;
                 return Ok(Step::More(3));
             }
+            // `__getattr__` of a module is asked, and only `AttributeError` of
+            // it counts as no `__all__`: the module stands for that.
+            let cx = frame.context();
+            let getter = match module::globals_of(cx.heap, module)? {
+                Some(globals) => dict::get(cx.heap, globals, names::__GETATTR__)?,
+                None => None,
+            };
+            if getter.is_some() {
+                frame.set_slot(0, object::GETATTR)?;
+                frame.set_slot(1, module)?;
+                frame.set_slot(2, names::__ALL__)?;
+                frame.set_slot(3, module)?;
+                return Ok(Step::Call {
+                    arguments: 3,
+                    then: 6,
+                });
+            }
+            Step::More(7)
+        }
+        6 => {
+            let all = frame.top()?;
+            frame.pop()?;
+            if all == frame.slot(MODULE)? {
+                return Ok(Step::More(7));
+            }
+            frame.set_slot(SOURCE, all)?;
+            Step::More(3)
+        }
+        7 => {
             let Some(names) = attribute(frame, names::__DICT__)? else {
                 let module = frame.slot(MODULE)?;
                 let mut cx = frame.context();
@@ -329,7 +351,7 @@ fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.pop()?;
             Step::More(5)
         }
-        _ => {
+        5 => {
             let (name, value) = (frame.slot(NAME)?, frame.slot(VALUE)?);
             if !bind(frame, name, value)? {
                 return Ok(Step::More(5));
@@ -338,5 +360,6 @@ fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.set_slot(AT, small(at + 1)?)?;
             Step::More(3)
         }
+        _ => return Err(Fault::Corrupt),
     })
 }

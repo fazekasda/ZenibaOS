@@ -1095,7 +1095,10 @@ pub(crate) fn load(cx: &mut Context<'_, '_>, object: Value, name: Value) -> Resu
     if class::is_instance(cx.heap, object)? && name != crate::names::__CLASS__ {
         return attribute::of_instance(cx, object, name);
     }
-    if object.is_reference() && cx.heap.kind(object)? == Kind::Module && name != crate::names::__CLASS__ {
+    if object.is_reference()
+        && cx.heap.kind(object)? == Kind::Module
+        && name != crate::names::__CLASS__
+    {
         return module::file_attribute(cx, object, name);
     }
     if attribute::is_super(cx.heap, object)? {

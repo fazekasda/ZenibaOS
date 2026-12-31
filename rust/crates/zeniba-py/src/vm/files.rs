@@ -215,11 +215,7 @@ fn stat(frame: &mut Native<'_, '_>) -> Result<Result<Stat, u32>, Fault> {
 
 /// Makes `FILE` from `PATH` and a suffix, unless it is there, and asks what is
 /// at it. `Err` is the step that comes instead: this one again.
-fn look(
-    frame: &mut Native<'_, '_>,
-    suffix: &[u8],
-    again: u8,
-) -> Result<Result<Stat, Step>, Fault> {
+fn look(frame: &mut Native<'_, '_>, suffix: &[u8], again: u8) -> Result<Result<Stat, Step>, Fault> {
     if frame.slot(FILE)?.is_null() {
         let mut path = copy_of(frame, PATH)?;
         append(frame, &mut path, suffix)?;
@@ -345,10 +341,10 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         EXECUTE => execute(frame),
         // What the code of the module gives has been taken off above.
         EXECUTED => Ok(if frame.slot(GLOBALS)?.is_null() {
-                Step::More(ADOPT)
-            } else {
-                Step::Done(Value::NONE)
-            }),
+            Step::More(ADOPT)
+        } else {
+            Step::Done(Value::NONE)
+        }),
         ADOPT => adopt(frame),
         ADOPTED => advance(frame),
         SIZE_OF_FILE => size_of_file(frame),
@@ -507,9 +503,7 @@ fn look_up(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     // MicroPython.
     let path = search_path(frame)?;
     let searching = item(frame, path, 0)?.is_some();
-    if searching
-        && let Some(value) = dict::get(frame.context().heap, loaded, key)?
-    {
+    if searching && let Some(value) = dict::get(frame.context().heap, loaded, key)? {
         return take(frame, value);
     }
     let text = copy_of(frame, KEY)?;
@@ -685,10 +679,12 @@ fn set_file(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let mut context = frame.context();
     let globals = module::globals_of(context.heap, module)?.ok_or(Fault::Corrupt)?;
     context.charge(dict::store_cost(context.heap, globals, names::__FILE__)?);
-    Ok(match dict::set_step(context.heap, globals, names::__FILE__, file)? {
-        true => Step::More(OPEN),
-        false => Step::More(SET_FILE),
-    })
+    Ok(
+        match dict::set_step(context.heap, globals, names::__FILE__, file)? {
+            true => Step::More(OPEN),
+            false => Step::More(SET_FILE),
+        },
+    )
 }
 
 /// Takes the memory for the file. It is not cleared: nothing reads a byte

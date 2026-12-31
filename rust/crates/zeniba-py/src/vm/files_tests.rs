@@ -147,7 +147,9 @@ fn finish(vm: &mut Vm<'_>, how: How) -> Status {
             Status::Waiting(operation) => {
                 let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
                 let at = drive.operations.iter().position(|&n| n == operation);
-                drive.operations.remove(at.expect("an operation of the host"));
+                drive
+                    .operations
+                    .remove(at.expect("an operation of the host"));
                 assert!(vm.deliver(operation, Value::NONE));
             }
             status => return status,
@@ -201,7 +203,10 @@ fn a_module_of_a_file() {
 #[test]
 fn packages_and_relative_imports() {
     let files = [
-        ("pkg/__init__.py", "from . import other as o\nfrom .other import v as rel\n"),
+        (
+            "pkg/__init__.py",
+            "from . import other as o\nfrom .other import v as rel\n",
+        ),
         ("pkg/other.py", "v = 3\n"),
         (
             "pkg/sub/__init__.py",
@@ -230,9 +235,16 @@ fn packages_and_relative_imports() {
 fn a_circle_of_imports_sees_the_module_as_far_as_it_is() {
     let files = [
         ("a.py", "before = 1\nimport b\nafter = 2\n"),
-        ("b.py", "import a\nseen = (hasattr(a, 'before'), hasattr(a, 'after'))\n"),
+        (
+            "b.py",
+            "import a\nseen = (hasattr(a, 'before'), hasattr(a, 'after'))\n",
+        ),
     ];
-    writes(&files, "import a\nprint(a.after, a.b.seen)\n", "2 (True, False)\n");
+    writes(
+        &files,
+        "import a\nprint(a.after, a.b.seen)\n",
+        "2 (True, False)\n",
+    );
 }
 
 #[test]
@@ -259,8 +271,14 @@ fn a_module_that_fails_is_not_kept() {
 fn what_a_module_says_of_itself_counts() {
     let files = [
         ("swap.py", "import sys\nsys.modules['swap'] = 42\n"),
-        ("lazy.py", "hello = 'h'\ndef __getattr__(n):\n    return 'got ' + n\n"),
-        ("allmod.py", "__all__ = ('one', 'two')\none = 1\ntwo = 2\nthree = 3\n"),
+        (
+            "lazy.py",
+            "hello = 'h'\ndef __getattr__(n):\n    return 'got ' + n\n",
+        ),
+        (
+            "allmod.py",
+            "__all__ = ('one', 'two')\none = 1\ntwo = 2\nthree = 3\n",
+        ),
         ("star.py", "pub = 1\n_hidden = 2\n"),
     ];
     writes(
@@ -396,7 +414,10 @@ fn stop_ends_an_import_in_every_phase() {
         }
         vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
         // It ends before long, and not with a corrupt VM.
-        let how = How { later: true, ..AT_ONCE };
+        let how = How {
+            later: true,
+            ..AT_ONCE
+        };
         let status = loop {
             match vm.run(how.fuel) {
                 Status::Spent => {}
@@ -410,4 +431,27 @@ fn stop_ends_an_import_in_every_phase() {
         );
     }
     panic!("the import takes more steps than the test makes");
+}
+
+/// As `import_star.py` of MicroPython: `__getattr__` is asked for `__all__`,
+/// and only its `AttributeError` means that there is none.
+#[test]
+fn getattr_of_a_module_is_asked_for_all() {
+    let files = [
+        (
+            "none.py",
+            "pub = 1\ndef __getattr__(n):\n    raise AttributeError(n)\n",
+        ),
+        (
+            "list.py",
+            "def __getattr__(n):\n    return ['made'] if n == '__all__' else 2\n",
+        ),
+        ("bad.py", "def __getattr__(n):\n    raise ValueError(n)\n"),
+    ];
+    writes(
+        &files,
+        "from none import *\nprint(pub)\nfrom list import *\nprint(made)\n\
+         try:\n    from bad import *\nexcept ValueError as e:\n    print(e)\n",
+        "1\n2\n__all__\n",
+    );
 }

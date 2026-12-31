@@ -94,9 +94,7 @@ mod wait_tests;
 pub(crate) mod waiting;
 mod with;
 
-pub(crate) use dynamic::{
-    COMPILE_FUNCTION, EVAL_FUNCTION, EXEC_FUNCTION, REPL_PRINT, print_code,
-};
+pub(crate) use dynamic::{COMPILE_FUNCTION, EVAL_FUNCTION, EXEC_FUNCTION, REPL_PRINT, print_code};
 pub use exit::SystemExit;
 pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;

@@ -219,7 +219,9 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
 fn module_description(cx: &mut Context<'_, '_>, value: Value) -> Result<Description, Fault> {
     let globals = module::globals_of(cx.heap, value)?.ok_or(Fault::Corrupt)?;
     let text = |name| match dict::get(cx.heap, globals, name)? {
-        Some(value) if string::text(cx.heap, value)?.is_some() => Ok::<_, Fault>(Some(Part::Text(value))),
+        Some(value) if string::text(cx.heap, value)?.is_some() => {
+            Ok::<_, Fault>(Some(Part::Text(value)))
+        }
         _ => Ok(None),
     };
     let name = text(names::__NAME__)?.unwrap_or(Part::Lit(b""));
