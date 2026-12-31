@@ -30,6 +30,7 @@ pub(super) use fold::truth_of;
 use super::Rule;
 use super::lexer::{TokenKind, new_lexer, next_token};
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
 use crate::names::Names;
 use crate::{Fault, Value, dict};
 use state::{FIELDS, INITIAL_RESULTS, INITIAL_RULES, Phase, RULE_WORDS, State};
@@ -110,7 +111,11 @@ pub fn parse_step(
     let mut state = State::load(heap, parser)?;
     let outcome = loop {
         let before = state;
-        match state.piece(heap, names, fuel) {
+        let outcome = state.piece(heap, names, fuel);
+        // What the dictionary of constant names has read past what every
+        // look-up may.
+        charge(fuel, heap.take_read(WORDS_PER_FUEL));
+        match outcome {
             Ok(Some(parsed)) => break parsed,
             Ok(None) if *fuel == 0 => break Parsed::More,
             Ok(None) => {}
@@ -253,6 +258,6 @@ impl State {
 
 /// Takes the fuel of work on `words` words.
 fn charge(fuel: &mut u32, words: usize) {
-    let cost = u32::try_from(words / 16).unwrap_or(u32::MAX);
+    let cost = u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX);
     *fuel = fuel.saturating_sub(cost);
 }

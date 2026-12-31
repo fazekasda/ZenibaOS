@@ -17,11 +17,26 @@ use crate::{BinaryOp, Class, Fault, UnaryOp, Value, names, opcode};
 /// arguments takes all but the sign.
 const SMALL_INT_BITS: usize = 31;
 
-// What `compile_trailer_paren_helper` has seen, and whether the call is one of
-// a method.
+// What `compile_trailer_paren_helper` has seen, and what kind of call it is.
 const METHOD: usize = 1;
 const KEYWORD: usize = 2;
 const DOUBLE_STAR: usize = 4;
+/// The call of a class statement, which has two arguments before these.
+pub(super) const BASES: usize = 8;
+/// There is a `*` or `**` argument.
+const STARRED: usize = 16;
+// Above the flags are the counts of the positional and of the keyword
+// arguments, each in 9 bits. A call takes 255, so they stop at 256.
+const POSITIONALS: usize = 1 << 5;
+const KEYWORDS: usize = 1 << 14;
+
+fn counted(seen: usize, unit: usize) -> usize {
+    (seen / unit) & 0x1ff
+}
+
+fn count(seen: usize, unit: usize) -> usize {
+    seen + if counted(seen, unit) > 0xff { 0 } else { unit }
+}
 
 /// The children of the branch `value` if its rule is `list`, else `value`
 /// itself unless it is no node: `mp_parse_node_extract_list`.
@@ -351,15 +366,12 @@ impl State {
     ) -> Result<(), Stop> {
         self.push(heap, Task::LoadId, names::__CLASS__, 0, 0)?;
         let scope = self.scope(heap, self.scope_index)?;
+        // The parameters are the first names, so only the first one can be it.
         let mut first = None;
-        for at in 0..scope::id_count(heap, scope)? {
-            let (name, id) = scope::id_at(heap, scope, at)?;
-            if id.flags & IS_PARAM != 0 {
-                first = Some(name);
-                break;
-            }
+        if scope::id_count(heap, scope)? > 0 {
+            let (name, id) = scope::id_at(heap, scope, 0)?;
+            first = (id.flags & IS_PARAM != 0).then_some(name);
         }
-        self.cost += (scope::id_count(heap, scope)? / 8) as u32;
         let Some(first) = first else {
             // The error has the line of the `()`.
             let paren = list_item(heap, list, Rule::AtomExprTrailers, 0)?;
@@ -395,8 +407,7 @@ impl State {
     }
 
     /// The loop of `compile_trailer_paren_helper` from the argument `at` on,
-    /// with what it has `seen`. The counts are taken after it, from the
-    /// arguments again.
+    /// with what it has `seen` and counted.
     pub(super) fn arguments(
         &mut self,
         heap: &mut Heap<'_>,
@@ -405,7 +416,7 @@ impl State {
         seen: usize,
     ) -> Result<(), Stop> {
         if at >= list_len(heap, args, Rule::Arglist)? {
-            return self.push(heap, Task::CallEnd, args, seen & METHOD, 0);
+            return self.push(heap, Task::CallEnd, args, seen, 0);
         }
         let arg = list_item(heap, args, Rule::Arglist, at)?;
         let mut seen_now = seen;
@@ -420,10 +431,11 @@ impl State {
                 if at >= SMALL_INT_BITS - 1 {
                     return self.fail_at(heap, arg, CompileError::TooManyArguments);
                 }
+                seen_now = count(seen_now | STARRED, POSITIONALS);
                 self.compile(heap, node::child(heap, arg, 0)?)?;
             }
             Some(Rule::ArglistDblStar) => {
-                seen_now |= KEYWORD | DOUBLE_STAR;
+                seen_now = count(seen_now | KEYWORD | DOUBLE_STAR | STARRED, KEYWORDS);
                 self.then(heap, Task::LoadNull, 0)?;
                 self.compile(heap, node::child(heap, arg, 0)?)?;
             }
@@ -435,9 +447,11 @@ impl State {
                     Some(Rule::Argument3) => {
                         let target = node::child(heap, arg, 0)?;
                         let expression = node::child(heap, value, 0)?;
+                        seen_now = count(seen_now, POSITIONALS);
                         self.named(heap, target, expression)?;
                     }
                     Some(Rule::CompFor) => {
+                        seen_now = count(seen_now, POSITIONALS);
                         self.comprehension(heap, arg, ScopeKind::GenExpr)?;
                     }
                     _ => {
@@ -445,7 +459,7 @@ impl State {
                         let Node::Name(name) = node::node(heap, target)? else {
                             return self.fail_at(heap, arg, CompileError::KeywordNotName);
                         };
-                        seen_now |= KEYWORD;
+                        seen_now = count(seen_now | KEYWORD, KEYWORDS);
                         self.push(heap, Task::LoadStr, name, 0, 0)?;
                         self.compile(heap, value)?;
                     }
@@ -458,6 +472,7 @@ impl State {
                 if seen & KEYWORD != 0 {
                     return self.fail_at(heap, arg, CompileError::PositionalAfterKeyword);
                 }
+                seen_now = count(seen_now, POSITIONALS);
                 self.compile(heap, arg)?;
             }
         }
@@ -465,44 +480,33 @@ impl State {
     }
 
     /// The end of `compile_trailer_paren_helper`: the map of the `*` arguments
-    /// and the call.
+    /// and the call, with what [`Self::arguments`] has `seen`.
     pub(super) fn call_end(
         &mut self,
         heap: &mut Heap<'_>,
         args: Value,
-        method: usize,
+        seen: usize,
     ) -> Result<(), Stop> {
-        let len = list_len(heap, args, Rule::Arglist)?;
-        let (mut positional, mut keyword, mut star, mut map) = (0, 0, false, 0_i32);
-        for at in 0..len {
-            let arg = list_item(heap, args, Rule::Arglist, at)?;
-            match node::rule_of(heap, arg)? {
-                Some(Rule::ArglistStar) => {
-                    star = true;
-                    map |= 1_i32.checked_shl(at as u32).ok_or(Fault::Corrupt)?;
-                    positional += 1;
-                }
-                Some(Rule::ArglistDblStar) => {
-                    star = true;
-                    keyword += 1;
-                }
-                Some(Rule::Argument)
-                    if !matches!(
-                        node::rule_of(heap, node::child(heap, arg, 1)?)?,
-                        Some(Rule::Argument3 | Rule::CompFor)
-                    ) =>
-                {
-                    keyword += 1;
-                }
-                _ => positional += 1,
-            }
+        let mut positional = counted(seen, POSITIONALS);
+        if seen & BASES != 0 {
+            positional += 2;
         }
-        self.cost += (len / 16) as u32;
+        let star = seen & STARRED != 0;
         if star {
+            // A `*` argument comes no later than the map has bits.
+            let len = list_len(heap, args, Rule::Arglist)?.min(SMALL_INT_BITS - 1);
+            let mut map = 0_i32;
+            for at in 0..len {
+                let arg = list_item(heap, args, Rule::Arglist, at)?;
+                if node::rule_of(heap, arg)? == Some(Rule::ArglistStar) {
+                    map |= 1 << at;
+                }
+            }
             self.emit.load_small_int(heap, map)?;
         }
+        let keyword = counted(seen, KEYWORDS);
         self.emit
-            .call(heap, method != 0, positional, keyword, star)?;
+            .call(heap, seen & METHOD != 0, positional, keyword, star)?;
         Ok(())
     }
 

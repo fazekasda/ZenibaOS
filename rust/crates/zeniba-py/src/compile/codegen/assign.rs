@@ -12,7 +12,7 @@ use crate::compile::Rule;
 use crate::compile::lexer::TokenKind;
 use crate::compile::node::{self, Node};
 use crate::heap::Heap;
-use crate::{BinaryOp, Fault, Value, opcode};
+use crate::{BinaryOp, Fault, Value, opcode, string};
 
 /// `assign_kind_t`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,18 @@ pub(super) enum Assign {
 }
 
 const ASSIGNS: [Assign; 3] = [Assign::Store, Assign::AugmentedLoad, Assign::AugmentedStore];
+
+/// The targets that one task looks at for the starred one.
+pub(super) const ITEMS_PIECE: usize = 256;
+
+#[cfg(test)]
+extern crate std;
+
+// For the tests of the work of one step.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static ITEMS_READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 impl Assign {
     pub fn from_number(number: usize) -> Result<Self, Fault> {
@@ -41,7 +53,7 @@ impl State {
         let left = node::child(heap, value, 0)?;
         let mut right = node::child(heap, value, 1)?;
         match node::rule_of(heap, right)? {
-            None if right.is_null() => return self.lonely(heap, left),
+            None if right.is_null() => return self.expression(heap, left),
             Some(Rule::Annassign) => {
                 let assigned = node::child(heap, right, 1)?;
                 if assigned.is_null() {
@@ -90,8 +102,21 @@ impl State {
         Ok(())
     }
 
-    /// An expression that is a statement: its value is dropped, and nothing is
-    /// done with a lonely constant.
+    /// An expression that is a statement. An interactive one of the module
+    /// prints its value.
+    fn expression(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
+        if !self.repl || self.scope_index != 0 {
+            return self.lonely(heap, value);
+        }
+        let name = string::new_str(heap, b"__repl_print__")?.ok_or(Fault::Corrupt)?;
+        self.emit.load_id(heap, name)?;
+        self.compile(heap, value)?;
+        self.then(heap, Task::Call, 1)?;
+        self.then(heap, Task::PopTop, 0)
+    }
+
+    /// The value of an expression is dropped, and nothing is done with a lonely
+    /// constant.
     fn lonely(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
         let constant = match node::node(heap, value)? {
             Node::Int(_) | Node::Token(_) => true,
@@ -209,19 +234,38 @@ impl State {
     /// `c_assign_tuple` of the children of `list`: the unpacking, then
     /// [`Task::UnpackEach`].
     fn unpack(&mut self, heap: &mut Heap<'_>, list: Value) -> Result<(), Stop> {
+        self.find_star(heap, list, 0, 0)
+    }
+
+    /// Looks for the starred target among [`ITEMS_PIECE`] children from `at`
+    /// on, and unpacks after the last one. `found` is its place and 1, or 0.
+    pub(super) fn find_star(
+        &mut self,
+        heap: &mut Heap<'_>,
+        list: Value,
+        at: usize,
+        found: usize,
+    ) -> Result<(), Stop> {
         let len = node::branch(heap, list)?.len;
-        let mut star = None;
-        for at in 0..len {
+        let end = len.min(at + ITEMS_PIECE);
+        let mut found = found;
+        // Before the walk, which may end in an error.
+        self.cost += ((end - at) / 16) as u32;
+        for at in at..end {
+            #[cfg(test)]
+            ITEMS_READ.with(|read| read.set(read.get() + 1));
             let item = node::child(heap, list, at)?;
             if node::rule_of(heap, item)? == Some(Rule::StarExpr) {
-                if star.is_some() {
+                if found != 0 {
                     return self.fail_at(heap, item, CompileError::MultipleStar);
                 }
-                star = Some(at);
+                found = at + 1;
             }
         }
-        self.cost += (len / 16) as u32;
-        match star {
+        if end < len {
+            return self.push(heap, Task::FindStar, list, end, found);
+        }
+        match found.checked_sub(1) {
             Some(at) => self.emit.unpack_ex(heap, at, len - at - 1)?,
             None => self.emit.unpack_sequence(heap, len)?,
         }

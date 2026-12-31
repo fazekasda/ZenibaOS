@@ -60,6 +60,8 @@ pub(super) const EMIT_FIELDS: usize = 20;
 #[derive(Clone, Copy)]
 pub(super) struct Emit {
     pub tables: Tables,
+    /// The fuel that a step used in here, like `State::cost`.
+    pub cost: u32,
     /// A raw block with the offset of each label, `NULL` in the scope pass.
     pub labels: Value,
     pub pass: Pass,
@@ -89,6 +91,7 @@ impl Emit {
     pub fn new(tables: Tables) -> Self {
         Self {
             tables,
+            cost: 0,
             labels: Value::NULL,
             pass: Pass::Scope,
             scope: Value::NULL,
@@ -168,6 +171,7 @@ impl Emit {
                 consts,
                 const_count: int(const_count)?,
             },
+            cost: 0,
             labels,
             pass: *PASSES.get(int(pass)?).ok_or(Fault::Corrupt)?,
             scope,
@@ -384,24 +388,33 @@ impl Emit {
         self.info_name(heap, name)
     }
 
-    /// `mp_emit_bc_end_pass`. `false` if the code has to be written again,
-    /// since it came out shorter than the pass before said.
-    pub fn end_pass(&mut self, heap: &mut Heap<'_>) -> Result<bool, Stop> {
-        if self.pass == Pass::Scope {
-            return Ok(true);
+    /// The cells among `len` names from `at` on, which end the prelude. The
+    /// first piece, at 0, also ends the names and lines. Gives the next name.
+    pub fn cells(&mut self, heap: &mut Heap<'_>, at: usize, len: usize) -> Result<usize, Stop> {
+        if at == 0 {
+            self.info = self.info_offset - self.info;
+            self.cells = 0;
         }
-        if self.stack != 0 {
-            return Err(Fault::Corrupt.into());
-        }
-        self.info = self.info_offset - self.info;
-        self.cells = 0;
-        for at in 0..scope::id_count(heap, self.scope)? {
+        let end = scope::id_count(heap, self.scope)?.min(at + len);
+        for at in at..end {
             let (_, id) = scope::id_at(heap, self.scope, at)?;
             if id.kind == IdKind::Cell {
                 let local = u8::try_from(id.local).map_err(|_| CompileError::TooManyClosedOver)?;
                 self.info_bytes(heap, &[local])?;
                 self.cells += 1;
             }
+        }
+        Ok(end)
+    }
+
+    /// `mp_emit_bc_end_pass`, after [`Self::cells`]. `false` if the code has
+    /// to be written again, since it came out shorter than the pass before said.
+    pub fn end_pass(&mut self, heap: &mut Heap<'_>) -> Result<bool, Stop> {
+        if self.pass == Pass::Scope {
+            return Ok(true);
+        }
+        if self.stack != 0 {
+            return Err(Fault::Corrupt.into());
         }
         match self.pass {
             Pass::CodeSize => {
@@ -695,7 +708,7 @@ impl Emit {
     /// A constant of the table of constants.
     pub fn load_object(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
         self.adjust(heap, 1)?;
-        let index = self.tables.constant(heap, value)?;
+        let index = self.tables.constant(heap, value, &mut self.cost)?;
         self.code_bytes(heap, &[opcode::LOAD_CONST_OBJ])?;
         Ok(self.uint(heap, index)?)
     }
@@ -705,6 +718,10 @@ impl Emit {
     }
 
     // Names, attributes and subscripts.
+
+    pub fn load_global(&mut self, heap: &mut Heap<'_>, name: Value) -> Result<(), Stop> {
+        self.op_name(heap, 1, opcode::LOAD_GLOBAL, name)
+    }
 
     pub fn load_id(&mut self, heap: &mut Heap<'_>, name: Value) -> Result<(), Stop> {
         self.id(heap, name, Access::Load)
@@ -721,6 +738,7 @@ impl Emit {
     /// The load, store or delete of a name. The scope pass only records what
     /// the scope does with it; the later passes emit what it has become.
     fn id(&mut self, heap: &mut Heap<'_>, name: Value, access: Access) -> Result<(), Stop> {
+        self.cost += scope::lookup_fuel(heap, name)?;
         if self.pass == Pass::Scope {
             let done = match access {
                 Access::Load => {
@@ -946,8 +964,10 @@ impl Emit {
             array = heap.alloc(Kind::Values, 4)?;
             set(heap, self.scope, scope::CHILDREN, array)?;
         }
-        if block::grow(heap, &mut array, at, at + 1)? > 0 {
+        let grown = block::grow(heap, &mut array, at, at + 1)?;
+        if grown > 0 {
             set(heap, self.scope, scope::CHILDREN, array)?;
+            self.cost += (grown / 16) as u32;
         }
         set_number(heap, array, at, child)?;
         self.children = at + 1;

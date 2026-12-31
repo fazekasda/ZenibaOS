@@ -21,6 +21,10 @@ use crate::{Fault, Value, code, names, opcode};
 /// The child of a `comp_for` that the parser left blank, for the scope that the
 /// node makes.
 const COMP_BLANK: usize = 3;
+/// The names that one task looks at for a function to close over.
+pub(super) const NAMES_PIECE: usize = 64;
+/// What the index of a scope is times in [`Task::CloseOver`].
+const INDEX: usize = 1024;
 
 /// How the parameters of a `def` and of a `lambda` are written in the tree.
 pub(super) struct Params {
@@ -65,10 +69,12 @@ fn params_of(heap: &Heap<'_>, node: Value) -> Result<&'static Params, Fault> {
     })
 }
 
-// What `compile_funcdef_lambdef_param` has seen.
+// What `compile_funcdef_lambdef_param` has seen. `DICT` is set by a default
+// after the star. Above the flags is the number of defaults before it.
 const STAR: usize = 1;
 const DEFAULT: usize = 2;
 const DICT: usize = 4;
+const POSITIONAL: usize = 8;
 
 fn set_child(heap: &mut Heap<'_>, node: Value, at: usize, child: Value) -> Result<(), Fault> {
     set(heap, node, at + 1, child)
@@ -78,7 +84,7 @@ impl State {
     /// `scope_new_and_link`: a scope inside the current one, after all others.
     /// Its index goes into the blank child of `holder`, where the later passes
     /// find it.
-    fn link_scope(
+    pub(super) fn link_scope(
         &mut self,
         heap: &mut Heap<'_>,
         kind: ScopeKind,
@@ -89,25 +95,40 @@ impl State {
         if self.emit.pass != Pass::Scope {
             return Ok(());
         }
+        let count = self.scope_count;
+        let array = get(heap, self.scopes, 0)?;
+        // A step that was taken back may have left its scope here. It is used
+        // again: a new one would have to find room while this one is held.
+        if count < heap.values(array)?.len() {
+            let left = get(heap, array, count)?;
+            if !left.is_null() && get(heap, left, scope::NODE)? == node {
+                self.scope_count += 1;
+                return Ok(set_child(heap, holder, blank, block::int(count)?)?);
+            }
+        }
         let parent = Some(self.scope_index);
         let name = match kind {
             ScopeKind::Function | ScopeKind::Class => node::child(heap, node, 0)?,
             _ => kind.simple_name(),
         };
         let new = scope::new_scope(heap, kind, parent, node, name)?;
-        let count = self.scope_count;
         let mut array = get(heap, self.scopes, 0)?;
         let copied = block::grow(heap, &mut array, count, count + 1)?;
         if copied > 0 {
             set(heap, self.scopes, 0, array)?;
-            self.cost += (copied / 64) as u32;
+            self.cost += (copied / 16) as u32;
         }
         set(heap, array, count, new)?;
         self.scope_count += 1;
         Ok(set_child(heap, holder, blank, block::int(count)?)?)
     }
 
-    fn linked_scope(&self, heap: &Heap<'_>, holder: Value, blank: usize) -> Result<usize, Fault> {
+    pub(super) fn linked_scope(
+        &self,
+        heap: &Heap<'_>,
+        holder: Value,
+        blank: usize,
+    ) -> Result<usize, Fault> {
         let child = node::child(heap, holder, blank)?;
         match node::node(heap, child)? {
             Node::Int(index) => usize::try_from(index).map_err(|_| Fault::Corrupt),
@@ -117,9 +138,10 @@ impl State {
 
     /// `close_over_variables_etc`: loads what the scope `index` takes from this
     /// one, and makes the function.
-    fn close_over(
+    pub(super) fn close_over(
         &mut self,
         heap: &mut Heap<'_>,
+        node: Value,
         index: usize,
         positional: usize,
         keyword: usize,
@@ -131,24 +153,61 @@ impl State {
         }
         set_number(heap, child, scope::DEF_POS, positional)?;
 
-        // In the order of the names of this scope.
-        let mut closed = 0;
+        let defaults = positional > 0 || keyword > 0;
+        // There is nothing to pass to a scope without names, such as any in
+        // the scope pass of this one, and the module passes nothing on.
         let own = self.scope(heap, self.scope_index)?;
-        if scope::kind(heap, own)? != ScopeKind::Module {
-            let count = scope::id_count(heap, own)?;
-            self.cost += (count / 8) as u32;
-            for at in 0..count {
-                let (name, id) = scope::id_at(heap, own, at)?;
-                if matches!(id.kind, IdKind::Cell | IdKind::Free)
-                    && scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free)
-                {
-                    self.emit.load_fast(heap, id.local)?;
-                    closed += 1;
+        if scope::id_count(heap, child)? == 0 || scope::kind(heap, own)? == ScopeKind::Module {
+            return self.emit.make_function(heap, index, 0, defaults);
+        }
+        let made = index * INDEX + usize::from(defaults);
+        self.push(heap, Task::CloseOver, node, 0, made)
+    }
+
+    /// The cells of this scope that the scope `index` takes, from the name `at`
+    /// on and in the order of the names, then the function. `made` is
+    /// [`INDEX`] times that index, plus twice the number of cells loaded so
+    /// far, plus 1 for defaults.
+    pub(super) fn close_over_names(
+        &mut self,
+        heap: &mut Heap<'_>,
+        node: Value,
+        at: usize,
+        made: usize,
+    ) -> Result<(), Stop> {
+        let scope_index = made / INDEX;
+        let child = self.scope(heap, scope_index)?;
+        let own = self.scope(heap, self.scope_index)?;
+        let count = scope::id_count(heap, own)?;
+        let end = count.min(at + NAMES_PIECE);
+        // Before the walk, which may end in an error.
+        self.cost += ((end - at) / 8) as u32;
+        let mut made = made % INDEX;
+        let (mut at, mut spent) = (at, 0);
+        let read = heap.read_pending();
+        while at < end && spent + scope::names_read(heap, read) < scope::NAMES_FUEL {
+            let (name, id) = scope::id_at(heap, own, at)?;
+            at += 1;
+            if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
+                continue;
+            }
+            let fuel = scope::lookup_fuel(heap, name)?;
+            spent += fuel;
+            self.cost += fuel;
+            if scope::find(heap, child, name)?.is_some_and(|c| c.kind == IdKind::Free) {
+                self.emit.load_fast(heap, id.local)?;
+                made += 2;
+                if made / 2 > usize::from(u8::MAX) {
+                    return Err(CompileError::TooManyClosedOver.into());
                 }
             }
         }
-        let defaults = positional > 0 || keyword > 0;
-        self.emit.make_function(heap, index, closed, defaults)
+        if at < count {
+            self.push(heap, Task::CloseOver, node, at, scope_index * INDEX + made)
+        } else {
+            self.emit
+                .make_function(heap, scope_index, made / 2, made % 2 == 1)
+        }
     }
 
     /// `compile_lambdef`.
@@ -176,13 +235,14 @@ impl State {
         let shape = params_of(heap, value)?;
         let params = node::child(heap, value, shape.at)?;
         if at >= list_len(heap, params, shape.list)? {
-            let (positional, keyword) = self.count_defaults(heap, shape, params, at)?;
+            let positional = seen / POSITIONAL;
+            let keyword = usize::from(seen & DICT != 0);
             if positional > 0 && keyword == 0 {
                 self.emit.build(heap, opcode::BUILD_TUPLE, positional)?;
                 self.emit.load_null(heap)?;
             }
             let index = self.linked_scope(heap, value, shape.blank)?;
-            return self.close_over(heap, index, positional, keyword);
+            return self.close_over(heap, value, index, positional, keyword);
         }
         let param = list_item(heap, params, shape.list, at)?;
         let mut seen_now = seen;
@@ -197,13 +257,13 @@ impl State {
                 if default.is_null() {
                     plain = true;
                 } else if seen & STAR == 0 {
-                    seen_now |= DEFAULT;
+                    seen_now = (seen_now | DEFAULT) + POSITIONAL;
                     self.compile(heap, default)?;
                 } else {
                     // The first default after a star makes the tuple of the
                     // positional ones and the map.
                     if seen & DICT == 0 {
-                        let (positional, _) = self.count_defaults(heap, shape, params, at)?;
+                        let positional = seen / POSITIONAL;
                         if positional > 0 {
                             self.emit.build(heap, opcode::BUILD_TUPLE, positional)?;
                         } else {
@@ -223,37 +283,6 @@ impl State {
             return self.fail_at(heap, param, CompileError::NonDefaultAfterDefault);
         }
         self.push(heap, Task::Defaults, value, at + 1, seen_now)
-    }
-
-    /// The defaults before and after the star among the first `end`
-    /// parameters.
-    fn count_defaults(
-        &mut self,
-        heap: &Heap<'_>,
-        shape: &Params,
-        params: Value,
-        end: usize,
-    ) -> Result<(usize, usize), Fault> {
-        let (mut positional, mut keyword, mut star) = (0, 0, false);
-        for at in 0..end {
-            let param = list_item(heap, params, shape.list, at)?;
-            match node::rule_of(heap, param)? {
-                Some(rule) if rule == shape.star => star = true,
-                Some(rule)
-                    if rule == shape.name
-                        && !node::child(heap, param, shape.default)?.is_null() =>
-                {
-                    if star {
-                        keyword += 1;
-                    } else {
-                        positional += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.cost += (end / 16) as u32;
-        Ok((positional, keyword))
     }
 
     /// `compile_scope_func_lambda_param` of the parameters from `at` on, in the
@@ -398,7 +427,7 @@ impl State {
         let comp_for = node::child(heap, value, 1)?;
         self.link_scope(heap, kind, value, comp_for, COMP_BLANK)?;
         let index = self.linked_scope(heap, comp_for, COMP_BLANK)?;
-        self.close_over(heap, index, 0, 0)?;
+        self.close_over(heap, value, index, 0, 0)?;
         self.compile(heap, node::child(heap, comp_for, 1)?)?;
         if kind == ScopeKind::GenExpr {
             self.then(heap, Task::GetIter, 0)?;

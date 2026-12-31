@@ -1,4 +1,4 @@
-//! `def`, decorators and `return`.
+//! `def`, `class` statements, decorators and `return`.
 
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/compile.c, MIT.
 // Copyright (c) 2013-2020 Damien P. George
@@ -12,12 +12,19 @@ use super::scope::{self, ScopeKind};
 use crate::compile::Rule;
 use crate::compile::node;
 use crate::heap::Heap;
-use crate::{Value, names};
+use crate::{Fault, Value, names};
 
 impl State {
     /// `compile_funcdef`: the function, then the store of its name.
     pub(super) fn funcdef(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
         self.push(heap, Task::Function, value, 0, 0)?;
+        let name = node::child(heap, value, 0)?;
+        self.push(heap, Task::Assign, name, Assign::Store as usize, 0)
+    }
+
+    /// `compile_classdef`: the class, then the store of its name.
+    pub(super) fn classdef(&mut self, heap: &mut Heap<'_>, value: Value) -> Result<(), Stop> {
+        self.push(heap, Task::Class, value, 0, 0)?;
         let name = node::child(heap, value, 0)?;
         self.push(heap, Task::Assign, name, Assign::Store as usize, 0)
     }
@@ -35,10 +42,13 @@ impl State {
         let list = node::child(heap, value, 0)?;
         if at >= list_len(heap, list, Rule::Decorators)? {
             let body = node::child(heap, value, 1)?;
-            if node::rule_of(heap, body)? != Some(Rule::Funcdef) {
-                return Err(CompileError::NotSupported.into());
-            }
-            self.push(heap, Task::Function, body, 0, 0)?;
+            // The parser has no `async`.
+            let make = match node::rule_of(heap, body)? {
+                Some(Rule::Funcdef) => Task::Function,
+                Some(Rule::Classdef) => Task::Class,
+                _ => return Err(Fault::Corrupt.into()),
+            };
+            self.push(heap, make, body, 0, 0)?;
             self.then(heap, Task::DecoratorCalls, calls)?;
             let name = node::child(heap, body, 0)?;
             return self.push(heap, Task::Assign, name, Assign::Store as usize, 0);

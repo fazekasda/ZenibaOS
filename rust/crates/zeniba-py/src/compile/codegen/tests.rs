@@ -4,9 +4,11 @@ use std::string::String;
 use std::vec::Vec;
 
 use super::block::{get, set, set_number};
+use super::comp::NAMES_PIECE;
 use super::driver::Task;
 use super::emit::{Pass, encode_uint};
 use super::scope::{self, IS_PARAM, IS_STAR_PARAM, Id, IdKind, ScopeKind};
+use super::tables::Tables;
 use super::{
     CompileError, Compiled, MAX_TASKS, State, Stop, TASK_VALUES, compile_step, new_compiler,
 };
@@ -34,14 +36,18 @@ fn collect(heap: &mut Heap<'_>, names: &mut Names, roots: &[Value]) {
     }
 }
 
-fn name(heap: &mut Heap<'_>, names: &mut Names, text: &str) -> Value {
+pub(super) fn name(heap: &mut Heap<'_>, names: &mut Names, text: &str) -> Value {
     names.intern(heap, text.as_bytes()).unwrap().unwrap()
 }
 
 /// A compiler of the tree of `source`, from a file with the name `t.py`.
 pub(super) fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> Value {
+    compiler_of(heap, names, source, Input::File)
+}
+
+fn compiler_of(heap: &mut Heap<'_>, names: &mut Names, source: &str, input: Input) -> Value {
     let source = new_bytes(heap, source.as_bytes()).unwrap();
-    let parser = new_parser(heap, source, Input::File).unwrap();
+    let parser = new_parser(heap, source, input).unwrap();
     let root = loop {
         let mut fuel = 1000;
         match parse_step(heap, names, parser, &mut fuel).unwrap() {
@@ -51,7 +57,7 @@ pub(super) fn compiler(heap: &mut Heap<'_>, names: &mut Names, source: &str) -> 
         }
     };
     let file = name(heap, names, "t.py");
-    new_compiler(heap, root, file).unwrap()
+    new_compiler(heap, root, file, input).unwrap()
 }
 
 /// Runs a compiler with `fuel` for each step, collecting when memory runs out,
@@ -93,6 +99,18 @@ fn loaded(heap: &mut Heap<'_>, names: &mut Names, image: Value) -> Vec<u8> {
             Load::Failed(error) => panic!("{error:?} in {bytes:02x?}"),
         }
     }
+}
+
+/// The image of an interactive statement.
+pub(super) fn single_image(source: &str) -> Vec<u8> {
+    let mut memory = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler_of(&mut heap, &mut names, source, Input::Single);
+    let Compiled::Done(image) = run(&mut heap, &mut names, compiler, 1000) else {
+        panic!("{source:?}");
+    };
+    loaded(&mut heap, &mut names, image)
 }
 
 pub(super) fn compile_in(
@@ -191,10 +209,15 @@ fn an_if_with_an_else_has_short_jumps() {
 
 /// The bytecode of the module of an image: what follows its prelude.
 pub(super) fn body(source: &str) -> Vec<u8> {
+    body_of(source, Input::File)
+}
+
+/// The bytecode of the module.
+pub(super) fn body_of(source: &str, input: Input) -> Vec<u8> {
     let mut memory = std::vec![0; WORDS];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
-    let compiler = compiler(&mut heap, &mut names, source);
+    let compiler = compiler_of(&mut heap, &mut names, source, input);
     let Compiled::Done(image) = run(&mut heap, &mut names, compiler, 1000) else {
         panic!("{source:?}");
     };
@@ -262,8 +285,8 @@ fn errors() {
     assert_eq!(failed("nonlocal x\n"), (CompileError::NonlocalInModule, 1));
     assert_eq!(failed("pass\n1 = x\n"), (CompileError::CantAssign, 2));
     assert_eq!(
-        failed("x = 1\nwhile x:\n    pass\n"),
-        (CompileError::NotSupported, 2)
+        failed("x = 1\nraise x from y\ndel 1\n"),
+        (CompileError::CantDelete, 3)
     );
     assert!(compile("x = 1\nglobal x\n").is_err());
     assert!(compile("global x\nx = 1\n").is_ok());
@@ -323,7 +346,7 @@ fn a_file_name_that_no_image_can_hold() {
         panic!("not parsed");
     };
     let file = new_str(&mut heap, &[b'a'; 256]).unwrap().unwrap();
-    let compiler = new_compiler(&mut heap, root, file).unwrap();
+    let compiler = new_compiler(&mut heap, root, file, Input::File).unwrap();
     let got = run(&mut heap, &mut names, compiler, 1000);
     assert!(matches!(
         got,
@@ -539,7 +562,7 @@ fn add_scope(heap: &mut Heap<'_>, state: &mut State, parent: usize, name: Value)
     new
 }
 
-fn put(heap: &mut Heap<'_>, scope: Value, name: Value, kind: IdKind, flags: u8) {
+pub(super) fn put(heap: &mut Heap<'_>, scope: Value, name: Value, kind: IdKind, flags: u8) {
     let id = Id {
         kind,
         flags,
@@ -592,8 +615,8 @@ fn a_function_put_together_by_hand() {
         assert!(state.emit.end_pass(&mut heap).unwrap());
     }
     set_number(&mut heap, function, scope::POS, 1).unwrap();
-    assert!(scope::compute_things(&mut heap, module, None).unwrap());
-    assert!(scope::compute_things(&mut heap, function, Some(module)).unwrap());
+    assert!(numbered(&mut heap, module, None));
+    assert!(numbered(&mut heap, function, Some(module)));
     state.emit.labels = heap.alloc(Kind::Raw, 1).unwrap();
     for (scope, body) in [
         (module, &module_body as &dyn Fn(&mut Heap<'_>, &mut State)),
@@ -605,6 +628,7 @@ fn a_function_put_together_by_hand() {
                 state.emit.argument_name(&mut heap, i).unwrap();
             }
             body(&mut heap, &mut state);
+            state.emit.cells(&mut heap, 0, NAMES_PIECE).unwrap();
             assert!(state.emit.end_pass(&mut heap).unwrap());
         }
     }
@@ -666,7 +690,7 @@ fn a_name_of_an_outer_function_is_closed_over() {
         (middle, Some(outer), IdKind::Free),
         (inner, Some(middle), IdKind::Free),
     ] {
-        assert!(scope::compute_things(&mut heap, scope, parent).unwrap());
+        assert!(numbered(&mut heap, scope, parent));
         let id = scope::find(&heap, scope, x).unwrap().unwrap();
         assert_eq!((id.kind, id.local), (kind, 0));
     }
@@ -687,10 +711,236 @@ fn locals_are_numbered_with_the_star_parameter_after_the_keyword_ones() {
         IdKind::Local,
         IS_PARAM | IS_STAR_PARAM,
     );
-    put(&mut heap, scope, local, IdKind::Cell, 0);
     put(&mut heap, scope, k, IdKind::Local, IS_PARAM);
+    put(&mut heap, scope, local, IdKind::Cell, 0);
+    // As the parameter pass leaves it: the parameters first, and their counts.
+    set_number(&mut heap, scope, scope::POS, 1).unwrap();
+    set_number(&mut heap, scope, scope::KWONLY, 1).unwrap();
     set_number(&mut heap, scope, scope::FLAGS, usize::from(code::VARARGS)).unwrap();
-    assert!(scope::compute_things(&mut heap, scope, None).unwrap());
+    assert!(numbered(&mut heap, scope, None));
     let numbers = [a, k, rest, local].map(|n| scope::find(&heap, scope, n).unwrap().unwrap().local);
     assert_eq!(numbers, [0, 1, 2, 3]);
+}
+
+/// The index of a constant, with the calls and the fuel that it takes. No call
+/// does more than a piece.
+fn constant(heap: &mut Heap<'_>, tables: &mut Tables, value: Value) -> (usize, u32, u32) {
+    let (mut calls, mut total) = (0, 0);
+    loop {
+        let mut cost = 0;
+        let found = tables.constant(heap, value, &mut cost);
+        calls += 1;
+        total += cost;
+        // A piece of the search, and the hash of these constants.
+        assert!(cost <= 4096 / 64 + 8, "{cost}");
+        match found {
+            Ok(index) => return (index, calls, total),
+            Err(Stop::More | Stop::Again) => {}
+            Err(_) => panic!("no index"),
+        }
+    }
+}
+
+#[test]
+fn long_constants_are_compared_in_pieces_and_charged() {
+    let mut memory = std::vec![0; 1 << 18];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let file = name(&mut heap, &mut names, "t.py");
+    let mut tables = Tables::new(&mut heap, file).unwrap();
+    let mut long = std::vec![b'a'; 100_000];
+    let text = new_str(&mut heap, &long).unwrap().unwrap();
+    let same = new_str(&mut heap, &long).unwrap().unwrap();
+    // It differs from the others in the middle, which the hash does not see.
+    long[50_000] = b'b';
+    let other = new_str(&mut heap, &long).unwrap().unwrap();
+    // Two equal tuples with a long text far inside, and many items.
+    let [tuple, twin] = [(); 2].map(|()| {
+        let inner = heap.alloc(Kind::Tuple, 2).unwrap();
+        set(&mut heap, inner, 0, Value::TRUE).unwrap();
+        let copy = new_str(&mut heap, &long).unwrap().unwrap();
+        set(&mut heap, inner, 1, copy).unwrap();
+        let tuple = heap.alloc(Kind::Tuple, 3200).unwrap();
+        for at in 0..3200 {
+            set(&mut heap, tuple, at, Value::int(at as i32).unwrap()).unwrap();
+        }
+        set(&mut heap, tuple, 1600, inner).unwrap();
+        tuple
+    });
+    assert_eq!(constant(&mut heap, &mut tables, text).0, 0);
+    let (index, calls, cost) = constant(&mut heap, &mut tables, same);
+    assert_eq!(index, 0);
+    assert!(calls >= 24 && cost >= 100_000 / 64, "{calls} {cost}");
+    assert_eq!(constant(&mut heap, &mut tables, other).0, 1);
+    assert_eq!(constant(&mut heap, &mut tables, tuple).0, 2);
+    let (index, calls, cost) = constant(&mut heap, &mut tables, twin);
+    assert_eq!(index, 2);
+    assert!(calls >= 60 && cost >= 3200 + 100_000 / 64, "{calls} {cost}");
+    assert_eq!(tables.const_count, 3);
+}
+
+/// A step that fails after it has made a scope leaves it in its place, where
+/// the next try takes it. A new one beside it would need room while the
+/// collector still finds the old one.
+#[test]
+fn a_scope_that_a_failed_step_made_is_used_again() {
+    let source = "class C: pass\ndef f(): pass\ng = lambda: [a for a in b]\n";
+    let expected = compile(source).unwrap();
+    let mut taken_again = 0;
+    for free in 1..3000 {
+        let mut memory = std::vec![0; 1 << 14];
+        let mut heap = Heap::new(&mut memory).unwrap();
+        let mut names = Names::new();
+        let compiler = compiler(&mut heap, &mut names, source);
+        collect(&mut heap, &mut names, &[compiler]);
+        let hole = heap.alloc(Kind::Raw, free).unwrap();
+        for words in [1024, 256, 64, 16, 4, 1, 0] {
+            while heap.alloc(Kind::Raw, words).is_ok() {}
+        }
+        heap.free(hole).unwrap();
+        // The place and the value of a scope that a failed step left.
+        let mut left = None;
+        let mut failed = false;
+        let image = loop {
+            let mut fuel = 1;
+            match compile_step(&mut heap, compiler, &mut fuel) {
+                Ok(Compiled::More) => {}
+                Ok(Compiled::Done(image)) => break image,
+                Err(Fault::NoSpace) => {
+                    assert!(!failed, "the arena is full");
+                    failed = true;
+                    let state = State::load(&heap, compiler).unwrap();
+                    let scopes = get(&heap, state.scopes, 0).unwrap();
+                    if state.scope_count < heap.values(scopes).unwrap().len() {
+                        let scope = get(&heap, scopes, state.scope_count).unwrap();
+                        left = (!scope.is_null()).then_some((state.scope_count, scope));
+                    }
+                    collect(&mut heap, &mut names, &[compiler]);
+                }
+                other => panic!("{other:?}"),
+            }
+            if let Some((at, scope)) = left {
+                let state = State::load(&heap, compiler).unwrap();
+                if state.scope_count > at {
+                    assert_eq!(state.scope(&heap, at).unwrap(), scope, "{free}");
+                    taken_again += 1;
+                    left = None;
+                }
+            }
+        };
+        collect(&mut heap, &mut names, &[compiler]);
+        assert_eq!(loaded(&mut heap, &mut names, image), expected, "{free}");
+        if !failed {
+            break;
+        }
+    }
+    assert!(taken_again > 0);
+}
+
+/// All pieces of the numbers of the locals.
+fn numbered(heap: &mut Heap<'_>, scope: Value, outer: Option<Value>) -> bool {
+    let mut done = scope::Numbering {
+        walk: 0,
+        at: 0,
+        free: 0,
+        locals: 0,
+    };
+    while done.walk < scope::NUMBERED {
+        done = scope::compute_things(heap, scope, outer, done, &mut 0)
+            .unwrap()
+            .unwrap();
+    }
+    scope::set_numbers(heap, scope, done).unwrap()
+}
+
+/// The fuel of the step that ends a program in an error.
+fn fuel_of_the_last_step(source: &str) -> u32 {
+    let count = |last: Option<usize>| {
+        let mut memory = std::vec![0; 1 << 18];
+        let mut heap = Heap::new(&mut memory).unwrap();
+        let mut names = Names::new();
+        let compiler = compiler(&mut heap, &mut names, source);
+        let mut steps = 0;
+        loop {
+            let given = if last == Some(steps) { 1000 } else { 1 };
+            let mut fuel = given;
+            let end = compile_step(&mut heap, compiler, &mut fuel).unwrap();
+            if !matches!(end, Compiled::More) {
+                return (steps, given - fuel);
+            }
+            steps += 1;
+        }
+    };
+    let (steps, _) = count(None);
+    count(Some(steps)).1
+}
+
+/// The work of a step is charged also when it ends in an error or for want of
+/// memory.
+#[test]
+fn a_step_that_fails_is_charged() {
+    let parameters: String = (0..300).map(|i| std::format!("p{i},")).collect();
+    let uses: String = (0..300).map(|i| std::format!("        p{i}\n")).collect();
+    // The step that finds the 256th name has read a piece of them.
+    let source = std::format!("def f({parameters}):\n    def g():\n{uses}");
+    assert!(fuel_of_the_last_step(&source) > 1);
+
+    let mut memory = std::vec![0; 1 << 14];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, "x = 'a longer text'\n");
+    while heap.alloc(Kind::Raw, 1).is_ok() {}
+    let mut fuel = 1000;
+    let failed = compile_step(&mut heap, compiler, &mut fuel);
+    assert_eq!(failed, Err(Fault::NoSpace));
+    assert!(fuel < 1000);
+}
+
+#[test]
+fn an_empty_file() {
+    // The module returns `None`.
+    assert_eq!(body(""), [0x51, 0x63]);
+}
+
+/// `__class__` takes no local of a class, but its number follows the free
+/// variables, for what stores to it all the same.
+#[test]
+fn class_in_a_class_is_numbered_after_the_free_variables() {
+    let mut memory = std::vec![0; WORDS];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let [f, a] = ["f", "a"].map(|n| name(&mut heap, &mut names, n));
+    let outer = scope::new_scope(&mut heap, ScopeKind::Function, None, Value::NULL, f).unwrap();
+    put(&mut heap, outer, a, IdKind::Cell, 0);
+    let class = scope::new_scope(&mut heap, ScopeKind::Class, None, Value::NULL, f).unwrap();
+    put(&mut heap, class, crate::names::__CLASS__, IdKind::Local, 0);
+    put(&mut heap, class, a, IdKind::Free, 0);
+    assert!(numbered(&mut heap, class, Some(outer)));
+    let found = scope::find(&heap, class, crate::names::__CLASS__);
+    assert_eq!(found.unwrap().unwrap().local, 1);
+}
+
+/// What a comparison did before it was too deep is charged.
+#[test]
+fn a_comparison_that_is_too_deep_is_charged() {
+    let mut memory = std::vec![0; 1 << 16];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let file = name(&mut heap, &mut names, "t.py");
+    let mut tables = Tables::new(&mut heap, file).unwrap();
+    let [first, second] = [(); 2].map(|()| {
+        let mut tuple = Value::TRUE;
+        for _ in 0..40 {
+            let outer = heap.alloc(Kind::Tuple, 1).unwrap();
+            set(&mut heap, outer, 0, tuple).unwrap();
+            tuple = outer;
+        }
+        tuple
+    });
+    let mut cost = 0;
+    assert!(tables.constant(&mut heap, first, &mut cost).is_ok());
+    cost = 0;
+    let found = tables.constant(&mut heap, second, &mut cost);
+    assert!(matches!(found, Err(Stop::Error(CompileError::TooDeep))));
+    assert!(cost >= 32, "{cost}");
 }

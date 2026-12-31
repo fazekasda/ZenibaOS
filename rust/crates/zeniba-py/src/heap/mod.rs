@@ -197,6 +197,12 @@ impl<'m> Heap<'m> {
         self.read.set(self.read.get().saturating_add(words));
     }
 
+    /// The words counted and not taken yet, for a task that ends by the work
+    /// it has done.
+    pub(crate) fn read_pending(&self) -> usize {
+        self.read.get()
+    }
+
     /// The words counted and not taken, in multiples of `unit`. The rest
     /// stays for later.
     pub(crate) fn take_read(&self, unit: usize) -> usize {
