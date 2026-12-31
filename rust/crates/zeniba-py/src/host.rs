@@ -12,6 +12,17 @@ use crate::{Error, Fault};
 /// Words of work that one unit of fuel pays for.
 pub(crate) const WORDS_PER_FUEL: usize = 16;
 
+/// The time of the system, which `time` asks.
+pub trait Clock {
+    /// Microseconds since a fixed moment, which never go back.
+    fn ticks_us(&mut self) -> u64;
+    /// Nanoseconds since 1 January 1970.
+    fn unix_ns(&mut self) -> u64;
+    /// Starts a wait of `us` microseconds and says the number of the
+    /// operation, which the host delivers with `None` when the time is over.
+    fn sleep(&mut self, us: u64) -> u32;
+}
+
 /// The system around one process.
 pub trait Host {
     /// `sys.platform`: the name that MicroPython has for this kind of system.
@@ -49,6 +60,14 @@ pub trait Host {
     /// for ever.
     fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
         let _ = (kind, number);
+    }
+    /// The clock of `time`, `None` for a host that has none.
+    fn clock(&mut self) -> Option<&mut dyn Clock> {
+        None
+    }
+    /// A seed for `random`, different on each call where the host can.
+    fn seed(&mut self) -> u32 {
+        0
     }
     /// How other crates reach their own type.
     fn as_any(&mut self) -> &mut dyn Any;

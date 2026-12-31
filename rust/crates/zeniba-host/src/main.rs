@@ -13,18 +13,19 @@
 mod compile;
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use compile::{CompileError, Input, compile};
 use zeniba_host::args::{self, Compiler, Options, Source};
 use zeniba_host::modules::{self, Found};
 use zeniba_py::compile::parser::Input as Parse;
-use zeniba_py::{Fault, Frame, Host, Status, SystemExit, Value, Vm};
+use zeniba_py::{Clock, Fault, Frame, Host, Status, SystemExit, Value, Vm};
 
 /// The value stack and frame table, about 10 KiB of SRAM: a quarter of the
 /// 40 KB that the plan has for the VMs.
@@ -37,7 +38,13 @@ const EXIT_CORRUPT: u8 = 70;
 /// The VM waits for something that nobody will deliver.
 const EXIT_STUCK: u8 = 71;
 
+/// The sleeps that the VM has started: their numbers and when they end.
+type Sleeps = Rc<RefCell<Vec<(u32, Instant)>>>;
+
 struct Terminal {
+    started: Instant,
+    sleeps: Sleeps,
+    operations: u32,
     /// Whether output goes to standard error, which the VM cannot reach.
     errors: Rc<Cell<bool>>,
 }
@@ -59,6 +66,16 @@ impl Host for Terminal {
         "zeniba-host"
     }
 
+    fn clock(&mut self) -> Option<&mut dyn Clock> {
+        Some(self)
+    }
+
+    fn seed(&mut self) -> u32 {
+        // Any number that two runs do not share.
+        let nanos = since_1970().subsec_nanos();
+        nanos ^ std::process::id().rotate_left(16) ^ self.started.elapsed().subsec_nanos()
+    }
+
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
@@ -66,6 +83,50 @@ impl Host for Terminal {
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
+}
+
+fn since_1970() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl Clock for Terminal {
+    fn ticks_us(&mut self) -> u64 {
+        nanos(self.started.elapsed()) / 1000
+    }
+
+    fn unix_ns(&mut self) -> u64 {
+        nanos(since_1970())
+    }
+
+    fn sleep(&mut self, us: u64) -> u32 {
+        self.operations = self.operations.wrapping_add(1);
+        let length = Duration::from_micros(us);
+        let now = Instant::now();
+        // A sleep that no clock reaches is one of a century.
+        let end = now
+            .checked_add(length)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
+        self.sleeps.borrow_mut().push((self.operations, end));
+        self.operations
+    }
+}
+
+/// Waits for the sleep with this number and delivers it. `false` if there is
+/// none.
+fn wake(vm: &mut Vm<'_>, sleeps: &Sleeps, operation: u32) -> bool {
+    let mut sleeps = sleeps.borrow_mut();
+    let Some(at) = sleeps.iter().position(|sleep| sleep.0 == operation) else {
+        return false;
+    };
+    let (_, end) = sleeps.swap_remove(at);
+    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    vm.deliver(operation, Value::NONE)
 }
 
 /// Flushed at once, so both streams keep their order in a shared pipe. A closed
@@ -238,7 +299,11 @@ fn run(options: &Options) -> ExitCode {
     let mut frames = vec![Frame::EMPTY; FRAMES];
     let traceback_errors = errors.get();
     errors.set(false);
+    let sleeps = Sleeps::default();
     let mut host = Terminal {
+        started: Instant::now(),
+        sleeps: Rc::clone(&sleeps),
+        operations: 0,
         errors: Rc::clone(&errors),
     };
     let Ok(mut vm) = Vm::new(&mut arena, &mut stack, &mut frames, &mut host) else {
@@ -283,8 +348,11 @@ fn run(options: &Options) -> ExitCode {
             Status::Finished => return ExitCode::SUCCESS,
             Status::Failed => break,
             Status::Corrupt => return corrupt("run"),
-            // This host starts no operation, so none can finish.
+            // The only operations of this host are sleeps.
             Status::Waiting(operation) => {
+                if wake(&mut vm, &sleeps, operation) {
+                    continue;
+                }
                 let text = format!("the VM waits for operation {operation}, which nobody started");
                 say(&text);
                 log_crash(&text);

@@ -311,6 +311,8 @@ pub(crate) fn args(cx: &mut Context<'_, '_>, exception: Value) -> Result<Value, 
     let argument = match error_of(cx.heap, exception)? {
         Some(Error::Key(key)) => Some(key),
         Some(Error::StopIteration(value)) => Some(value).filter(|&value| value != Value::NONE),
+        // The number, so `errno` has it and the text has its name.
+        Some(Error::InvalidArgument) => Some(Value::int(22).ok_or(Fault::Corrupt)?),
         Some(error) => text::message_str(cx, error)?,
         None => return Err(Fault::Corrupt),
     };

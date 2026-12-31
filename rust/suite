@@ -4,6 +4,9 @@
 #
 #   rust/suite [--via-mpy] GROUP...
 #                           basics float micropython unicode import misc cmdline
+#                           extmod
+#
+# Of extmod only the tests of the modules that are here run.
 #
 # zeniba-host compiles the tests itself. With --via-mpy the stock mpy-cross
 # does, to compare the two; the lists are those of a run without it.
@@ -13,7 +16,7 @@ export LC_ALL=C
 
 usage() {
   echo "usage: rust/suite [--via-mpy] GROUP..." >&2
-  echo "groups: basics float micropython unicode import misc cmdline" >&2
+  echo "groups: basics float micropython unicode import misc cmdline extmod" >&2
   exit 2
 }
 args=("$@")
@@ -25,7 +28,7 @@ fi
 (($#)) || usage
 for group in "$@"; do
   case $group in
-    basics | float | micropython | unicode | import | misc | cmdline) ;;
+    basics | float | micropython | unicode | import | misc | cmdline | extmod) ;;
     *) usage ;;
   esac
 done
@@ -58,6 +61,9 @@ mkdir -p "$work/micropython"
 for part in tests tools extmod; do
   cp -r --no-preserve=mode "$MICROPYTHON_SOURCE/$part" "$work/micropython/"
 done
+# The other tests of extmod are of modules that no step of the plan has yet.
+find "$work/micropython/tests/extmod" -type f \
+  ! -name 'random*' ! -name 'ticks*' ! -name 'time*' -delete
 : >"$work/crashes.log"
 
 export MICROPY_MICROPYTHON=$CARGO_TARGET_DIR/debug/zeniba-host
