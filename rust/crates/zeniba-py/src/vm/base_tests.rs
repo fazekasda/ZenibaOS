@@ -924,6 +924,67 @@ fn nested_error_numbers_are_written_to_the_end() {
     reports(room, &built, &report);
 }
 
+/// The limit of links holds to the last one, also when several arguments end
+/// the chain.
+///
+/// ```python
+/// x = Exception(1, 2)
+/// x = Exception(x)   # 4,096 or 4,097 times
+/// print(str(x))      # only of the shorter chain
+/// raise x
+/// ```
+#[test]
+fn a_chain_is_shown_up_to_the_limit_of_links() {
+    for (links, text) in [(4096, "(1, 2)"), (4097, "")] {
+        for shown in [true, false] {
+            let mut image = Image::new();
+            let [x, exception, str_name] = ["x", "Exception", "str"].map(|n| image.name(n));
+            let mut code = a()
+                .with(LOAD_NAME, exception)
+                .small(1)
+                .small(2)
+                .with(CALL_FUNCTION, 2)
+                .with(STORE_NAME, x);
+            for _ in 0..links {
+                code = code
+                    .with(LOAD_NAME, exception)
+                    .with(LOAD_NAME, x)
+                    .with(CALL_FUNCTION, 1)
+                    .with(STORE_NAME, x);
+            }
+            if shown {
+                code = print(&mut image, code, |code| {
+                    code.with(LOAD_NAME, str_name)
+                        .with(LOAD_NAME, x)
+                        .with(CALL_FUNCTION, 1)
+                });
+            } else {
+                code = code.with(LOAD_NAME, x).op(RAISE_OBJ);
+            }
+            let built = image.build(module(1, Vec::new(), code.end()));
+            let room = Room {
+                arena: 1024 * 1024,
+                ..Room::default()
+            };
+            if !shown {
+                let report = std::format!(
+                    "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\n\
+                     Exception: {text}\n"
+                );
+                reports(room, &built, &report);
+                continue;
+            }
+            run(room, &built, |vm, status| match text {
+                "" => assert_eq!(status, Status::Failed),
+                text => {
+                    assert_eq!(status, Status::Finished, "{:?}", vm.error());
+                    assert_eq!(output(vm), std::format!("{text}\n").as_bytes());
+                }
+            });
+        }
+    }
+}
+
 /// A step follows a chain only as far as the work of looking for a `__str__`
 /// in each class order goes.
 ///

@@ -381,9 +381,10 @@ fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let mut spent = Spent::default();
     let (shown, last) = text::shown_within(&mut frame.context(), value, true, &mut spent)?;
-    match shown {
-        Shown::Further(_) | Shown::One(_) => follow_links(frame, spent.links)?,
-        _ => {}
+    let links = count_links(frame, spent.links)?;
+    // A tuple has a frame of its own, and asking for one can be repeated.
+    if !matches!(shown, Shown::Tuple(_)) {
+        frame.set_slot(POSITION, links)?;
     }
     Ok(match shown {
         Shown::Nothing => Step::Done(Value::NONE),
@@ -406,14 +407,14 @@ fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     })
 }
 
-/// Counts the links that [`WRITE_STR`] has followed, and ends a ring as
+/// The links that [`WRITE_STR`] has followed with these. Ends a ring as
 /// MicroPython does, whose recursion goes too deep.
-fn follow_links(frame: &mut Native<'_, '_>, links: usize) -> Result<(), Fault> {
+fn count_links(frame: &mut Native<'_, '_>, links: usize) -> Result<Value, Fault> {
     let total = read(frame.slot(POSITION)?)?.saturating_add(links);
     if total > text::MAX_CHAIN {
         return Err(frame.context().raise(Error::Recursion));
     }
-    frame.set_slot(POSITION, small(total)?)
+    small(total)
 }
 
 /// Writes a piece of part `n` of the message of an exception.
@@ -445,7 +446,8 @@ fn errno_part(frame: &mut Native<'_, '_>, args: Value, n: usize) -> Result<Step,
     if n + 1 < ERRNO_PARTS {
         frame.set_slot(AT, small(n + 2)?)?;
     } else {
-        follow_links(frame, 1)?;
+        let links = count_links(frame, 1)?;
+        frame.set_slot(POSITION, links)?;
         frame.set_slot(0, second.ok_or(Fault::Corrupt)?)?;
         frame.set_slot(AT, small(LOOK)?)?;
     }

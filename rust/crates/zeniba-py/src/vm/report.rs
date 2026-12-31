@@ -120,14 +120,12 @@ impl Vm<'_> {
                 if self.fuel == 0 {
                     break false;
                 }
+                let (shown, links) = self.scan(next)?;
+                report.links += links;
                 // A ring is left out, and the line ends where it stands.
                 report.shown = match report.links > text::MAX_CHAIN {
                     true => Shown::Nothing,
-                    false => {
-                        let (shown, links) = self.scan(next)?;
-                        report.links += links;
-                        shown
-                    }
+                    false => shown,
                 };
                 continue;
             }
