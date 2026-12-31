@@ -581,3 +581,11 @@ fn the_first_draw_asks_for_one_seed_when_it_runs_again() {
         assert_eq!((board.written.as_slice(), board.seeds), (&b"ok\n"[..], 1));
     }
 }
+
+#[test]
+fn a_sleep_that_rounds_to_nothing_is_not_negative() {
+    let source = "import time\ntime.sleep(-1e-8)\nprint('ok')\n";
+    let (status, written, sleeps) = run(64 * 1024, source, false);
+    assert_eq!((status, written.as_str()), (Status::Finished, "ok\n"));
+    assert_eq!(sleeps, [0]);
+}
