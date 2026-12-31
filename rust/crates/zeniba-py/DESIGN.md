@@ -356,6 +356,11 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 
 `Vm::collect_garbage` does a whole collection between two runs. `zeniba-host` does so after every step with `-X gc-every-step`, which finds a value that nothing roots.
 
+`math` and `struct` are in the VM's own list too. A report writes the text of a built-in module or of a handle without heap space.
+
+- **`math`** is on `f32` with `libm`. A class of the program with `__float__` is not converted (RS13). `isclose` also takes the two tolerances by position. The exponent of `ldexp` is a number of 32 bits, else `OverflowError`. `factorial` multiplies one number a step in a frame.
+- **`struct`** follows a 32-bit board: `l` is 4 bytes and `q` and `d` align to 8. A format has at most 256 bytes, 1,024 values and 8 KiB, else `ValueError`, so each function is one short step; MicroPython has no such limit. The codes `O`, `P` and `S` are refused. `e` rounds a carry and the largest subnormals correctly, unlike MicroPython. An instance of a subclass of a built-in type is taken where the reference takes it.
+
 ### Functions of modules
 
 `bind::Function` has the names of the parameters, which of them are required, whether they may be given by name and whether a rest follows, and one wrapper. `Function::invoke` binds the arguments in one place into an array of 12, and the wrapper converts them with `bind::Arg` and the result with `bind::Ret`. The errors are those of MicroPython's built-ins and do not name the function: a function with keywords has those of `mp_arg_parse_all`. A parameter with a default comes after those without, also with keywords, because a stub cannot say anything else. Conversions: `int` takes a `bool` and not a `float`, a number out of range is `OverflowError`, `str` takes `bytes` with UTF-8 text, a buffer is `bytes`, `bytearray`, `str` or a `memoryview` of one of them, and one that may be written is a `bytearray` or a view of one. Taking a `str` or a buffer pays fuel for its length.

@@ -404,7 +404,7 @@ fn exit_of<T: PyClass>(
 }
 
 /// `<name>`, the parts of `repr` of a handle.
-fn shown(cx: &Context<'_, '_>, value: Value) -> Result<[&'static [u8]; 3], Fault> {
+pub(crate) fn shown(cx: &Context<'_, '_>, value: Value) -> Result<[&'static [u8]; 3], Fault> {
     let block = parts(cx.heap, value)?.ok_or(Fault::Corrupt)?;
     let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
     let Class::Name(id) = class.name.class() else {

@@ -300,6 +300,17 @@ pub enum Error {
     NameTooLong,
     /// `TypeError: multiple bases have instance lay-out conflict`.
     LayoutConflict,
+    /// `ValueError: math domain error`.
+    MathDomain,
+    /// `ValueError: negative factorial`.
+    NegativeFactorial,
+    /// `ValueError: buffer too small`, of `struct`.
+    BufferTooSmall,
+    /// `ValueError: bad typecode`.
+    BadTypecode,
+    /// `ValueError: format too large`: more than a `struct` function takes
+    /// in one step.
+    StructTooLarge,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -415,6 +426,11 @@ impl Error {
             | Self::NotClassInfo
             | Self::BadType
             | Self::LayoutConflict => object::TYPE_ERROR,
+            Self::MathDomain
+            | Self::NegativeFactorial
+            | Self::BufferTooSmall
+            | Self::BadTypecode
+            | Self::StructTooLarge => object::VALUE_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -636,6 +652,11 @@ impl Error {
             Self::NoSuchAttribute => none(118),
             Self::NameTooLong => none(119),
             Self::LayoutConflict => none(120),
+            Self::MathDomain => none(121),
+            Self::NegativeFactorial => none(122),
+            Self::BufferTooSmall => none(124),
+            Self::BadTypecode => none(125),
+            Self::StructTooLarge => none(126),
         }
     }
 
@@ -796,6 +817,11 @@ impl Error {
             118 => Self::NoSuchAttribute,
             119 => Self::NameTooLong,
             120 => Self::LayoutConflict,
+            121 => Self::MathDomain,
+            122 => Self::NegativeFactorial,
+            124 => Self::BufferTooSmall,
+            125 => Self::BadTypecode,
+            126 => Self::StructTooLarge,
             _ => return None,
         })
     }
