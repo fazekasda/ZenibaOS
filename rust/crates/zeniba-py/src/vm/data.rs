@@ -14,10 +14,12 @@ use crate::heap::Kind;
 use crate::object;
 use crate::opcode::{self, Arg, Instruction};
 use crate::ops::{self, Access, BinaryOp, Item, Keyed, Outcome, Reply, UnaryOp, types};
-use crate::{Error, Fault, Later, Value, dict, list, names, seq};
+use crate::{Error, Fault, Value, dict, list, names, seq};
 
 /// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
 const ITER_SLOTS: usize = 4;
+/// The phase of `and` and `or` once a method has said the truth of the value.
+const TRUTHED: u8 = 200;
 /// The first of them, when the iterator is in the slots themselves.
 const IN_SLOTS: i32 = 0;
 /// The phase of a store whose frame has done the work.
@@ -329,12 +331,21 @@ impl Vm<'_> {
     }
 
     fn jump_or_pop(&mut self, target: u32, when: bool) -> Result<Flow, Fault> {
-        let value = self.operand(0)?;
-        // The value stays for a jump, so its truth is asked on a copy.
-        if special::truth(&mut self.context(), value)?.is_some() {
-            return ops::not_yet(&mut self.context(), Later::Rs13);
-        }
-        if ops::truth(&mut self.context(), value)? == when {
+        // The value stays for a jump: what its method says is on top of it
+        // when the instruction runs again.
+        let truth = if self.frame()?.phase == TRUTHED {
+            let truth = self.operand(0)? == Value::TRUE;
+            self.drop_operands(1)?;
+            self.frame_mut()?.phase = 0;
+            truth
+        } else {
+            let value = self.operand(0)?;
+            if let Some(slots) = special::truth(&mut self.context(), value)? {
+                return self.start_special(&slots, 0, After::Resume(TRUTHED));
+            }
+            ops::truth(&mut self.context(), value)?
+        };
+        if truth == when {
             return Ok(Flow::Jump(target));
         }
         self.drop_operands(1)?;
@@ -425,7 +436,11 @@ impl Vm<'_> {
 
     /// The length of the tuple or list that is being unpacked, `None` for any
     /// other value.
-    fn unpack_len(&self, source: Value) -> Result<Option<usize>, Fault> {
+    fn unpack_len(&mut self, source: Value) -> Result<Option<usize>, Fault> {
+        // A class that says how to walk its instances is walked so.
+        if ops::walks_by_method(&mut self.context(), source)? {
+            return Ok(None);
+        }
         Ok(seq::items(&self.heap, source)?.map(|(_, len)| len))
     }
 
@@ -539,6 +554,10 @@ impl Vm<'_> {
     fn get_iter_stack(&mut self) -> Result<Flow, Fault> {
         if let Some(flow) = self.iter_special()? {
             return Ok(flow);
+        }
+        let given = self.operand(0)?;
+        if let Some(walk) = ops::instance_iterator(&mut self.context(), given)? {
+            self.set_operand(0, walk)?;
         }
         // A loop over an instance with a built-in base goes over that.
         let value = class::native_part(&self.heap, self.operand(0)?)?;

@@ -436,6 +436,9 @@ pub fn binary(
     if op == BinaryOp::Is {
         return value(Value::bool(left == right));
     }
+    if let Some(frame) = class::comparison(cx, op, left, right)? {
+        return Ok(Outcome::Frame(frame, left, right));
+    }
     // An instance of a class with a built-in base counts as one of it, on either
     // side. What `except` matches is the value itself, and so is the argument of
     // a format, which may have its own `__str__`.
@@ -599,11 +602,13 @@ fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<O
     if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
     }
-    class::refuse(
-        cx,
-        container,
-        &[names::__CONTAINS__, names::__ITER__, names::__GETITEM__],
-    )?;
+    if class::has(cx, container, names::__CONTAINS__)? {
+        let frame = object::CONTAINS_METHOD;
+        return Ok(Outcome::Frame(frame, container, item));
+    }
+    if walks_by_method(cx, container)? {
+        return Ok(Outcome::Frame(object::CONTAINS, container, item));
+    }
     match type_of(cx, container)?.iterate {
         // As MicroPython, which walks the iterator.
         Some(_) => Ok(Outcome::Frame(object::CONTAINS, container, item)),
@@ -663,6 +668,9 @@ pub fn equality(
     left: Value,
     right: Value,
 ) -> Result<Option<bool>, Fault> {
+    if class::has(cx, left, names::__EQ__)? || class::has(cx, right, names::__EQ__)? {
+        return Ok(None);
+    }
     // A NaN is not equal to itself, so a float is compared by its number, also
     // that of an instance.
     if left == right && !crate::float::is_float(cx.heap, class::native_part(cx.heap, left)?)? {
@@ -812,6 +820,8 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
 /// Fails for a value that no dictionary or set can hold. `true` for a key that
 /// [`needs_frame`].
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
+    // A class with its own equality or hash takes a search that asks it.
+    class::refuse(cx, key, &[names::__EQ__, names::__HASH__])?;
     let part = class::native_part(cx.heap, key)?;
     if part != key {
         // A key hashes and compares as its built-in part, which the tables do
@@ -860,7 +870,9 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fa
 
 /// An iterator over a value, which an iterator is itself.
 pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
-    class::refuse(cx, value, &[names::__ITER__])?;
+    if let Some(walk) = instance_iterator(cx, value)? {
+        return Ok(walk);
+    }
     let value = class::native_part(cx.heap, value)?;
     if is_iterator(cx.heap, value)? {
         return Ok(value);
@@ -890,9 +902,33 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
         ))
 }
 
+/// Whether the class of an instance says how to walk it, as
+/// `mp_obj_instance_getiter` and the `__getitem__` of `mp_getiter` do.
+pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(class::has(cx, value, names::__ITER__)? || class::has(cx, value, names::__GETITEM__)?)
+}
+
+/// The iterator of such an instance. Its methods are called when the first item
+/// is asked for.
+pub(crate) fn instance_iterator(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<Value>, Fault> {
+    let (which, second) = if class::has(cx, value, names::__ITER__)? {
+        (adapter::ITER, Value::NONE)
+    } else if class::has(cx, value, names::__GETITEM__)? {
+        (adapter::GETITEM, Value::int(0).ok_or(Fault::Corrupt)?)
+    } else {
+        return Ok(None);
+    };
+    adapter::new(cx.heap, which, value, second).map(Some)
+}
+
 /// Fails for a value that cannot be iterated.
 pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
-    class::refuse(cx, value, &[names::__ITER__, names::__GETITEM__])?;
+    if walks_by_method(cx, value)? {
+        return Ok(());
+    }
     let value = class::native_part(cx.heap, value)?;
     match type_of(cx, value)?.iterate {
         Some(_) => Ok(()),

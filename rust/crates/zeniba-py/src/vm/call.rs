@@ -292,13 +292,28 @@ impl Vm<'_> {
                 }
                 let start = self.frame()?.end();
                 let args = self.gather(&callee, site, start)?;
-                // `len` of an instance calls its method.
+                // `len` and `hash` of an instance call its method.
+                let asked = if core::ptr::eq(function, &text_builtins::LEN) {
+                    Some(names::__LEN__)
+                } else if core::ptr::eq(function, &text_builtins::HASH) {
+                    Some(names::__HASH__)
+                } else {
+                    None
+                };
                 if args.positional == 1
                     && args.keywords == 0
-                    && core::ptr::eq(function, &text_builtins::LEN)
+                    && let Some(name) = asked
                 {
                     let value = self.at(args.start)?;
-                    let (name, gives) = (names::__LEN__, Gives::Length);
+                    // A class with its own equality and no hash has none.
+                    if name == names::__HASH__
+                        && class::has(&mut self.context(), value, names::__EQ__)?
+                        && !class::has(&mut self.context(), value, names::__HASH__)?
+                    {
+                        let name = ops::type_name(&self.context(), value)?;
+                        return Err(self.context().raise(Error::Unhashable(name)));
+                    }
+                    let gives = Gives::Length;
                     let found = special::method(&mut self.context(), value, name, &[], gives)?;
                     if let Some(slots) = found {
                         self.clear(args)?;
@@ -438,6 +453,18 @@ impl Vm<'_> {
     ) -> Result<Flow, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
+        // As do `iter` and `next`.
+        if args.positional == 1
+            && args.keywords == 0
+            && core::ptr::eq(builtin, &seq_builtins::ITER)
+        {
+            let value = self.at(args.start)?;
+            let (name, gives) = (names::__ITER__, Gives::Iterator);
+            if let Some(slots) = special::method(&mut self.context(), value, name, &[], gives)? {
+                self.clear(args)?;
+                return self.start_special(&slots, site.operands(), after);
+            }
+        }
         // `bool` of an instance calls its method.
         if args.positional == 1
             && args.keywords == 0
@@ -704,6 +731,33 @@ impl Vm<'_> {
         let slots = [native, positional, keywords, instance];
         self.clear(args)?;
         self.push_operation(object, &slots, site.operands(), after)
+    }
+
+    /// Whether the class of an instance has its own method for what `called`
+    /// does with it.
+    fn overrides(&mut self, called: Value, value: Value) -> Result<bool, Fault> {
+        let names: &[Value] = match called {
+            object::LEN => &[names::__LEN__],
+            object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
+            object::HASH => &[names::__HASH__, names::__EQ__],
+            object::NEXT => &[names::__NEXT__],
+            object::ITER
+            | object::LIST_TYPE
+            | object::TUPLE_TYPE
+            | object::SET_TYPE
+            | object::FROZENSET_TYPE
+            | object::ENUMERATE_TYPE
+            | object::ZIP_TYPE
+            | object::MAP_TYPE
+            | object::FILTER_TYPE => &[names::__ITER__],
+            _ => return Ok(false),
+        };
+        for &name in names {
+            if class::has(&mut self.context(), value, name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Checks the object that a method of a built-in type was taken for, in the
@@ -1152,8 +1206,14 @@ impl Vm<'_> {
                 positional
             };
             let slots = self.stack.get_mut(start..at).ok_or(Fault::Corrupt)?;
-            for slot in slots.iter_mut().take(read).skip(skipped) {
-                *slot = class::native_part(&self.heap, *slot)?;
+            for n in skipped..read.min(at - start) {
+                let value = self.at(start + n)?;
+                // A method of the class comes before the built-in base.
+                if self.overrides(called, value)? {
+                    continue;
+                }
+                let part = class::native_part(&self.heap, value)?;
+                *self.stack.get_mut(start + n).ok_or(Fault::Corrupt)? = part;
             }
         }
 

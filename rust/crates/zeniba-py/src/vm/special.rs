@@ -7,7 +7,7 @@ use super::native::{Native, Step};
 use super::step::Flow;
 use super::Vm;
 use crate::object::{self, Calls, Stepped};
-use crate::ops;
+use crate::ops::{self, BinaryOp};
 use crate::seq_builtins::adapter;
 use crate::{Context, Error, Fault, Value, class, int, names};
 
@@ -72,7 +72,7 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 }
 
 /// What a loop walks for what `__iter__` gave.
-fn iterator(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+pub(crate) fn iterator(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
     if class::has(cx, value, names::__NEXT__)? {
         return adapter::new(cx.heap, adapter::NEXT, value, Value::NONE);
     }
@@ -147,4 +147,180 @@ impl Vm<'_> {
             None => Ok(None),
         }
     }
+}
+
+/// Where to look for a method that compares: whether on the right operand,
+/// which name, and whether its answer is turned round.
+pub(crate) type Candidate = (bool, Value, bool);
+
+const EQUAL: &[Candidate] = &[(false, names::__EQ__, false), (true, names::__EQ__, false)];
+const NOT_EQUAL: &[Candidate] = &[
+    (false, names::__NE__, false),
+    (false, names::__EQ__, true),
+    (true, names::__NE__, false),
+    (true, names::__EQ__, true),
+];
+const LESS: &[Candidate] = &[(false, names::__LT__, false), (true, names::__GT__, false)];
+const MORE: &[Candidate] = &[(false, names::__GT__, false), (true, names::__LT__, false)];
+const LESS_EQUAL: &[Candidate] = &[(false, names::__LE__, false), (true, names::__GE__, false)];
+const MORE_EQUAL: &[Candidate] = &[(false, names::__GE__, false), (true, names::__LE__, false)];
+
+/// The frame of a comparison and what it tries, in order.
+pub(crate) fn candidates(op: BinaryOp) -> Option<(Value, &'static [Candidate])> {
+    Some(match op {
+        BinaryOp::Equal => (object::EQUAL_METHOD, EQUAL),
+        BinaryOp::NotEqual => (object::NOT_EQUAL_METHOD, NOT_EQUAL),
+        BinaryOp::Less => (object::LESS_METHOD, LESS),
+        BinaryOp::More => (object::MORE_METHOD, MORE),
+        BinaryOp::LessEqual => (object::LESS_EQUAL_METHOD, LESS_EQUAL),
+        BinaryOp::MoreEqual => (object::MORE_EQUAL_METHOD, MORE_EQUAL),
+        _ => return None,
+    })
+}
+
+// The slots of a comparison: what is called and its two arguments first, then
+// the operands, the candidate and whether its answer is turned round.
+const LEFT: usize = 3;
+const RIGHT: usize = 4;
+const AT: usize = 5;
+const TURNED: usize = 6;
+
+const fn frame(step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>) -> Stepped {
+    Stepped {
+        name: Value::NULL,
+        owner: Value::NULL,
+        min: 0,
+        max: 0,
+        slots: 12,
+        step,
+        catch: None,
+        calls: Calls::NEVER,
+    }
+}
+
+macro_rules! comparisons {
+    ($($name:ident = $step:ident($op:ident),)*) => {
+        $(
+            pub(crate) static $name: Stepped = frame($step);
+
+            fn $step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+                compare(frame, BinaryOp::$op)
+            }
+        )*
+    };
+}
+
+comparisons! {
+    EQUAL_METHOD = equal(Equal),
+    NOT_EQUAL_METHOD = not_equal(NotEqual),
+    LESS_METHOD = less(Less),
+    MORE_METHOD = more(More),
+    LESS_EQUAL_METHOD = less_equal(LessEqual),
+    MORE_EQUAL_METHOD = more_equal(MoreEqual),
+}
+
+/// Puts the method, its receiver and `other` in the first slots and says how
+/// many arguments there are.
+fn prepare(
+    frame: &mut Native<'_, '_>,
+    function: Value,
+    receiver: Value,
+    other: Value,
+) -> Result<usize, Fault> {
+    frame.set_slot(0, function)?;
+    if receiver.is_null() {
+        frame.set_slot(1, other)?;
+        return Ok(1);
+    }
+    frame.set_slot(1, receiver)?;
+    frame.set_slot(2, other)?;
+    Ok(2)
+}
+
+fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
+    let number = |value: Value| value.as_int().ok_or(Fault::Corrupt);
+    Ok(match frame.step()? {
+        0 => {
+            let (left, right) = (frame.slot(0)?, frame.slot(1)?);
+            while frame.len()? <= TURNED {
+                frame.push(Value::NULL)?;
+            }
+            frame.set_slot(LEFT, left)?;
+            frame.set_slot(RIGHT, right)?;
+            frame.set_slot(AT, Value::int(0).ok_or(Fault::Corrupt)?)?;
+            Step::More(1)
+        }
+        1 => {
+            let (left, right) = (frame.slot(LEFT)?, frame.slot(RIGHT)?);
+            let at = usize::try_from(number(frame.slot(AT)?)?).map_err(|_| Fault::Corrupt)?;
+            let (_, list) = candidates(op).ok_or(Fault::Corrupt)?;
+            let Some(&(swapped, name, turned)) = list.get(at) else {
+                // No class has a method any more: only the value itself is
+                // equal, and there is no order.
+                return Ok(match op {
+                    BinaryOp::Equal => Step::Done(Value::bool(left == right)),
+                    BinaryOp::NotEqual => Step::Done(Value::bool(left != right)),
+                    _ => {
+                        let mut cx = frame.context();
+                        let left = ops::type_name(&cx, left)?;
+                        let right = ops::type_name(&cx, right)?;
+                        return Err(cx.raise(Error::UnsupportedOperand { left, right }));
+                    }
+                });
+            };
+            let next = Value::int(at as i32 + 1).ok_or(Fault::Corrupt)?;
+            let (value, other) = if swapped {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let Some((function, receiver)) = class::special(&mut frame.context(), value, name)?
+            else {
+                frame.set_slot(AT, next)?;
+                return Ok(Step::More(1));
+            };
+            let arguments = prepare(frame, function, receiver, other)?;
+            frame.set_slot(AT, next)?;
+            frame.set_slot(TURNED, Value::bool(turned))?;
+            Step::Call { arguments, then: 2 }
+        }
+        _ => {
+            let answer = frame.top()?;
+            if frame.slot(TURNED)? == Value::TRUE {
+                let truth = ops::truth(&mut frame.context(), answer)?;
+                return Ok(Step::Done(Value::bool(!truth)));
+            }
+            Step::Done(answer)
+        }
+    })
+}
+
+/// `item in container` with a `__contains__`.
+pub(crate) static CONTAINS_METHOD: Stepped = frame(contains);
+
+fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let (container, item) = (frame.slot(0)?, frame.slot(1)?);
+            let found = class::special(&mut frame.context(), container, names::__CONTAINS__)?;
+            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            while frame.len()? < 3 {
+                frame.push(Value::NULL)?;
+            }
+            let arguments = prepare(frame, function, receiver, item)?;
+            frame.set_slot(AT, Value::int(arguments as i32).ok_or(Fault::Corrupt)?)?;
+            Step::More(1)
+        }
+        1 => {
+            let arguments = frame.slot(AT)?.as_int().ok_or(Fault::Corrupt)?;
+            Step::Call {
+                arguments: arguments as usize,
+                then: 2,
+            }
+        }
+        _ => {
+            let answer = frame.top()?;
+            Step::Done(Value::bool(ops::truth(&mut frame.context(), answer)?))
+        }
+    })
 }

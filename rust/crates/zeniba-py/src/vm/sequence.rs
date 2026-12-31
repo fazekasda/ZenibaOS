@@ -18,6 +18,7 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objreversed.c, MIT.
 // Copyright (c) 2014 Damien P. George
 
+use super::special;
 use super::native::{Native, Step};
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
@@ -277,6 +278,52 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             then: 7,
         },
         (7, adapter::NEXT) => Step::Done(frame.top()?),
+        (0, adapter::ITER) if second == Value::NONE => {
+            let found = class::special(&mut frame.context(), first, names::__ITER__)?;
+            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            frame.set_slot(CURRENT, function)?;
+            frame.set_slot(SECOND, receiver)?;
+            Step::More(8)
+        }
+        (8, adapter::ITER) => Step::Call {
+            arguments: usize::from(!frame.slot(SECOND)?.is_null()),
+            then: 9,
+        },
+        (9, adapter::ITER) => {
+            let given = frame.top()?;
+            let iterator = special::iterator(&mut frame.context(), given)?;
+            adapter::set(frame.context().heap, this, 1, iterator)?;
+            frame.pop()?;
+            Step::More(0)
+        }
+        (0, adapter::ITER) => ask(frame, second)?,
+        (1, adapter::ITER) => Step::Done(frame.top()?),
+        (0, adapter::GETITEM) => {
+            let found = class::special(&mut frame.context(), first, names::__GETITEM__)?;
+            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            let heap = frame.context().heap;
+            let arguments = if receiver.is_null() {
+                let tuple = heap.alloc_filling(Kind::Tuple, 1)?;
+                heap.fill(tuple, &[second])?;
+                tuple
+            } else {
+                let tuple = heap.alloc_filling(Kind::Tuple, 2)?;
+                heap.fill(tuple, &[receiver, second])?;
+                tuple
+            };
+            frame.set_slot(CURRENT, function)?;
+            frame.set_slot(SECOND, arguments)?;
+            Step::More(10)
+        }
+        (10, adapter::GETITEM) => Step::CallStar { then: 11 },
+        (11, adapter::GETITEM) => {
+            let item = frame.top()?;
+            let index = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
+            let next = index.checked_add(1).ok_or(Fault::Corrupt)?;
+            let next = int::from_i64(frame.context().heap, next)?;
+            adapter::set(frame.context().heap, this, 1, next)?;
+            Step::Done(item)
+        }
         (0, adapter::ENUMERATE) => ask(frame, first)?,
         (0, adapter::FILTER) => ask(frame, second)?,
         (0, adapter::REVERSED) => {

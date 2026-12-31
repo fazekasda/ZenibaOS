@@ -54,14 +54,9 @@ const NOT_YET: &[&[u8]] = &[
     b"__add__",
     b"__and__",
     b"__bytes__",
-    b"__contains__",
     b"__divmod__",
-    b"__eq__",
     b"__float__",
     b"__floordiv__",
-    b"__ge__",
-    b"__gt__",
-    b"__hash__",
     b"__iadd__",
     b"__iand__",
     b"__ifloordiv__",
@@ -77,13 +72,10 @@ const NOT_YET: &[&[u8]] = &[
     b"__isub__",
     b"__itruediv__",
     b"__ixor__",
-    b"__le__",
     b"__lshift__",
-    b"__lt__",
     b"__matmul__",
     b"__mod__",
     b"__mul__",
-    b"__ne__",
     b"__neg__",
     b"__or__",
     b"__pos__",
@@ -615,6 +607,25 @@ pub(crate) fn special(
         Some(member) => attribute::convert(cx, member, value, class).map(Some),
         None => Ok(None),
     }
+}
+
+/// The frame that compares two values when a class of either says how.
+pub(crate) fn comparison(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Option<Value>, Fault> {
+    let Some((frame, candidates)) = special::candidates(op) else {
+        return Ok(None);
+    };
+    for &(swapped, name, _) in candidates {
+        let value = if swapped { right } else { left };
+        if has(cx, value, name)? {
+            return Ok(Some(frame));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether [`special`] has a method of this name.

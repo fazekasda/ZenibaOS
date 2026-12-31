@@ -32,7 +32,7 @@ pub(crate) mod adapter {
     use crate::heap::{Heap, Kind};
     use crate::object::Type;
     use crate::ops::types;
-    use crate::{Fault, Value};
+    use crate::{Fault, Value, object};
 
     /// Values: the iterator and the count of the next item.
     pub(crate) const ENUMERATE: u32 = 0;
@@ -46,6 +46,11 @@ pub(crate) mod adapter {
     pub(crate) const REVERSED: u32 = 4;
     /// Values: an instance with `__next__` and `None`.
     pub(crate) const NEXT: u32 = 5;
+    /// Values: an instance with `__iter__` and what it gave, `None` before it
+    /// is called.
+    pub(crate) const ITER: u32 = 6;
+    /// Values: an instance with `__getitem__` and the next index.
+    pub(crate) const GETITEM: u32 = 7;
 
     pub(crate) fn new(
         heap: &mut Heap<'_>,
@@ -90,6 +95,19 @@ pub(crate) mod adapter {
         }
     }
 
+    /// The exceptions with which the method of an instance says that there is
+    /// no further item.
+    pub(crate) fn ends_with(heap: &Heap<'_>, adapter: Value) -> Result<&'static [Value], Fault> {
+        if heap.kind(adapter)? != Kind::Adapter {
+            return Ok(&[]);
+        }
+        Ok(match which(heap, adapter)? {
+            NEXT => &[object::STOP_ITERATION],
+            GETITEM => &[object::STOP_ITERATION, object::INDEX_ERROR],
+            _ => &[],
+        })
+    }
+
     pub(crate) fn type_of(heap: &Heap<'_>, adapter: Value) -> Result<&'static Type, Fault> {
         Ok(match which(heap, adapter)? {
             ENUMERATE => &types::ENUMERATE,
@@ -97,6 +115,7 @@ pub(crate) mod adapter {
             MAP => &types::MAP,
             FILTER => &types::FILTER,
             REVERSED => &types::REVERSED,
+            NEXT | ITER | GETITEM => &types::ITERATOR,
             _ => return Err(Fault::Corrupt),
         })
     }
