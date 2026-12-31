@@ -8,12 +8,13 @@ basics/array_limits_intbig.py  unittest of micropython-lib is not fetched
 basics/async_await2.py  async is after the experiment
 basics/async_for2.py  async is after the experiment
 basics/async_with2.py  async is after the experiment
-basics/builtin_help.py  the module micropython is in no step of the plan
+basics/attrtuple1.py  sys.implementation is a module here, not an attribute tuple
+basics/builtin_help.py  help is not provided
 basics/fun_code_lnotab.py  unittest of micropython-lib is not fetched
-basics/int_big_to_small.py  the module micropython is in no step of the plan
-basics/int_big_to_small_int29.py  the module micropython is in no step of the plan
+basics/int_big_to_small.py  micropython.heap_lock is not provided: the arena has no lock
+basics/int_big_to_small_int29.py  micropython.heap_lock is not provided: the arena has no lock
 basics/memoryview_slice_size.py  the module uctypes is in no step of the plan
-basics/nanbox_smallint.py  the module micropython is in no step of the plan
+basics/nanbox_smallint.py  micropython.heap_lock is not provided: the arena has no lock
 basics/string_module_tstring.py  no t-strings: docs/rust-port-plan.md
 basics/string_tstring_basic.py  no t-strings: docs/rust-port-plan.md
 basics/string_tstring_basic1.py  no t-strings: docs/rust-port-plan.md
@@ -35,6 +36,8 @@ basics/weakref_ref_basic.py  the module weakref is in no step of the plan
 basics/weakref_ref_collect.py  the module weakref is in no step of the plan
 basics/weakref_ref_collect_both.py  the module weakref is in no step of the plan
 cmdline/cmd_compile_only.py  needs -X compile-only
+cmdline/cmd_module_atexit.py  sys.atexit is not provided
+cmdline/cmd_module_atexit_exc.py  sys.atexit is not provided
 cmdline/cmd_parsetree.py  prints MicroPython's parse tree
 cmdline/cmd_showbc.py  prints MicroPython's bytecode listing
 cmdline/cmd_showbc_const.py  prints MicroPython's bytecode listing
@@ -55,43 +58,34 @@ float/float_format_ints_power10.py  DESIGN.md: a precision is rounded from the e
 float/int_big_float.py  there is no complex
 float/true_value.py  there is no complex
 float/types.py  there is no complex
-micropython/buf_contains_ptrs.py  the module micropython is in no step of the plan; the module weakref is in no step of the plan
-micropython/const.py  the module micropython is in no step of the plan
-micropython/const2.py  the module micropython is in no step of the plan
-micropython/const_alltypes.py  the module micropython is in no step of the plan
-micropython/const_annotated.py  the module micropython is in no step of the plan
-micropython/const_error.py  the module micropython is in no step of the plan
-micropython/const_float.py  the module micropython is in no step of the plan
-micropython/const_intbig.py  the module micropython is in no step of the plan
-micropython/const_math.py  the module micropython is in no step of the plan
-micropython/emg_exc.py  the module micropython is in no step of the plan
-micropython/extreme_exc.py  the module micropython is in no step of the plan
-micropython/heap_lock.py  the module micropython is in no step of the plan
-micropython/heap_locked.py  the module micropython is in no step of the plan
-micropython/heapalloc.py  the module micropython is in no step of the plan
-micropython/heapalloc_bytesio.py  the module micropython is in no step of the plan
-micropython/heapalloc_bytesio2.py  the module micropython is in no step of the plan
-micropython/heapalloc_exc_compressed.py  the module micropython is in no step of the plan
-micropython/heapalloc_exc_compressed_emg_exc.py  the module micropython is in no step of the plan
-micropython/heapalloc_exc_raise.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_bytearray.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_dict.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_list.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_memoryview.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_set.py  the module micropython is in no step of the plan
-micropython/heapalloc_fail_tstring.py  the module micropython is in no step of the plan; no t-strings: docs/rust-port-plan.md
-micropython/heapalloc_fail_tuple.py  the module micropython is in no step of the plan
-micropython/heapalloc_inst_call.py  the module micropython is in no step of the plan
-micropython/heapalloc_int_from_bytes.py  the module micropython is in no step of the plan
-micropython/heapalloc_iter.py  the module micropython is in no step of the plan
-micropython/heapalloc_slice.py  the module micropython is in no step of the plan
-micropython/heapalloc_str.py  the module micropython is in no step of the plan
-micropython/heapalloc_super.py  the module micropython is in no step of the plan
-micropython/heapalloc_traceback.py  the module micropython is in no step of the plan
-micropython/heapalloc_yield_from.py  the module micropython is in no step of the plan
-micropython/kbd_intr.py  the module micropython is in no step of the plan
-micropython/meminfo.py  the module micropython is in no step of the plan
-micropython/memstats.py  the module micropython is in no step of the plan
+micropython/buf_contains_ptrs.py  the module weakref is in no step of the plan; micropython.buf_contains_ptrs is not provided
+micropython/emg_exc.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/extreme_exc.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heap_lock.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heap_locked.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_bytesio.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_bytesio2.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_exc_compressed.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_exc_compressed_emg_exc.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_exc_raise.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_fail_bytearray.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_fail_dict.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_fail_list.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_fail_memoryview.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_fail_set.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_fail_tstring.py  micropython.heap_lock is not provided: the arena has no lock; no t-strings: docs/rust-port-plan.md
+micropython/heapalloc_fail_tuple.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_inst_call.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_int_from_bytes.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_iter.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_str.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_super.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_traceback.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_yield_from.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/kbd_intr.py  micropython.kbd_intr is not provided
+micropython/meminfo.py  micropython.mem_info is not provided
+micropython/memstats.py  micropython.mem_total and its like are not provided
 micropython/native_closure.py  native and viper emitters are not in the experiment
 micropython/native_const.py  native and viper emitters are not in the experiment
 micropython/native_const_intbig.py  native and viper emitters are not in the experiment
@@ -105,16 +99,16 @@ micropython/native_try.py  native and viper emitters are not in the experiment
 micropython/native_try_deep.py  native and viper emitters are not in the experiment
 micropython/native_while.py  native and viper emitters are not in the experiment
 micropython/native_with.py  native and viper emitters are not in the experiment
-micropython/opt_level.py  the module micropython is in no step of the plan
-micropython/opt_level_lineno.py  the module micropython is in no step of the plan
+micropython/opt_level.py  micropython.opt_level is not provided: the compiler has no levels
+micropython/opt_level_lineno.py  micropython.opt_level is not provided: the compiler has no levels
 micropython/pow3_big_zero.py  needs MicroPython's big integer zero, which our integers cannot be
-micropython/ringio.py  the module micropython is in no step of the plan
-micropython/ringio_async.py  asyncio is after the experiment; the module micropython is in no step of the plan; async is after the experiment
-micropython/ringio_big.py  the module micropython is in no step of the plan
-micropython/schedule.py  the module micropython is in no step of the plan
-micropython/schedule_kbd_intr.py  the module micropython is in no step of the plan
-micropython/schedule_sleep.py  the module micropython is in no step of the plan
-micropython/stack_use.py  the module micropython is in no step of the plan
+micropython/ringio.py  micropython.RingIO is not provided
+micropython/ringio_async.py  after the experiment: async; micropython.RingIO is not provided
+micropython/ringio_big.py  micropython.RingIO is not provided
+micropython/schedule.py  micropython.schedule is not provided
+micropython/schedule_kbd_intr.py  micropython.schedule is not provided
+micropython/schedule_sleep.py  micropython.schedule is not provided
+micropython/stack_use.py  micropython.stack_use is not provided
 micropython/viper_addr.py  native and viper emitters are not in the experiment
 micropython/viper_args.py  native and viper emitters are not in the experiment
 micropython/viper_args_posonly.py  native and viper emitters are not in the experiment
@@ -157,6 +151,8 @@ micropython/viper_try.py  native and viper emitters are not in the experiment
 micropython/viper_types.py  native and viper emitters are not in the experiment
 micropython/viper_unop.py  native and viper emitters are not in the experiment
 micropython/viper_with.py  native and viper emitters are not in the experiment
+misc/sys_atexit.py  sys.atexit is not provided
+misc/sys_exc_info.py  sys.exc_info is not provided
 misc/sys_settrace_cov.py  sys.settrace is after the experiment
 misc/sys_settrace_features.py  sys.settrace is after the experiment
 misc/sys_settrace_generator.py  sys.settrace is after the experiment
