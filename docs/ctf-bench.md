@@ -4,7 +4,7 @@
 
 ## What it needs
 
-- A badge with the image `tufty2350-ctf` (its version is `zenibaos-ctf` with a release date, such as `zenibaos-ctf-20261223.1`, not `zenibaos-ctf-badge`) that has the radio and web tasks (CTF12, CTF19, CTF14), and the CTF packages with the page installed.
+- A badge with the image `tufty2350-ctf` (its version is `zenibaos-ctf` with a release date, such as `zenibaos-ctf-20261231.1`, not `zenibaos-ctf-badge`) that has the radio and web tasks (CTF12, CTF19, CTF14), and the CTF packages with the page installed.
 - No saved Wi-Fi network on the badge: `wifi.json` renamed as in [Install and play](ctf-install.md#back-up). The game needs none, and the run is written for a badge that joins nothing.
 - `settings.json` as [below](#set-the-badge-for-a-run): mode hotspot, 2 players, at least the rounds lease, cache and route, and a season of its own. The run plays only those three.
 - **Boot apps**, in Settings, with the worker slot at `None`. Another boot worker would hold the slot that CTF Controls needs, and a CTF worker started at each boot changes what the run sees after a restart.

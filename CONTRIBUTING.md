@@ -170,10 +170,10 @@ The job `scope` runs [`ci/scope.py`](ci/scope.py), which holds the list of the g
 
 | Event | `sim-usbip` | `sim-ctf` |
 | --- | --- | --- |
-| Pull request | Unless no changed file can reach the check | Yes. At night only after 40C3. |
-| Push to `main` | Yes | Yes. At night only after 40C3. |
+| Pull request | Unless no changed file can reach the check | No |
+| Push to `main` | Yes | No |
 | By hand | Yes, or what `groups` names | Yes, or what `groups` names |
-| [At night](#at-night) | Yes, without stored results | After 40C3, without stored results |
+| [At night](#at-night) | Yes, without stored results | Yes, without stored results |
 
 All other groups always run. A pull request or a push that changes only the all-Rust experiment builds nothing at all, also no `sim-usbip`.
 
@@ -187,13 +187,13 @@ ci/scope.py why tools/hwbench/hwbench.py experiment/launcher/zeniba_shell.py
 
 **`all-checks` decides for itself.** It works out the changed files and the rules again and compares that with what `scope` said and with the reports. It fails if a group is missing, has no report or was left out against the rules. If it cannot read the changes, nothing may be left out.
 
-**The switch after 40C3** is the line `CTF_AT_NIGHT = False` in `ci/scope.py`. `True` takes `sim-ctf` out of pull requests and pushes to `main` and puts it into the nightly run. Nothing else changes. The tests cover both positions.
+**`sim-ctf` runs at night only**, since 31 December 2026. The switch is the line `CTF_AT_NIGHT = True` in `ci/scope.py`. `False` takes the check out of the nightly run and puts it back into pull requests and pushes to `main`. The tests cover both positions. A pull request that changes the CTF image or its apps can start the check by hand with `groups`.
 
 ### At night
 
 [`nightly.yml`](.github/workflows/nightly.yml) runs every night on `main`, at 01:23 UTC or later. It has three parts:
 
-- **`sim-usbip`**, and `sim-ctf` after 40C3. No stored result is restored, so the check runs also when nothing changed.
+- **`sim-usbip` and `sim-ctf`.** No stored result is restored, so the checks run also when nothing changed.
 - **`sweep`**, the [full power cut sweep](tools/sim/README.md#power-cuts). It does not run if its latest run with the same image, script and emulator passed. The memory is a small text in the Actions cache, under the hash of the sweep's derivation. Each run that sweeps adds one entry before the build and one with the result, and the newest one counts. Only the report of the whole sweep is a pass. GitHub deletes an entry that nobody read for 7 days. Without an entry the sweep runs again.
 - **`report`**, which opens an issue for each part that did not pass. It has the commit, the links and the end of the log. While that issue is open, a later failure of the same part adds a comment. After you closed it, the next failure opens a new one. A time limit, a cancelled job and a failure before the check count too. You may change the title, but keep the first two lines of the text, which are not visible on the page. If GitHub's API fails three times, the job `report` is red, and a red run may have no issue.
 

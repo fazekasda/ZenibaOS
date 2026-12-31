@@ -23,7 +23,7 @@ It was seen in the emulator: HOME while a worker loads makes the launcher read t
 | Image | State |
 | --- | --- |
 | `tufty2350-netnative`, `-netnative-full` and their two test images | Fixed by the lock and the patch below |
-| `tufty2350-ctf` | **Open.** It keeps the image that was tested for 40C3. `ctfRuntime` in `experiment/netnative/default.nix` takes the lock out again and `ctfImage` the patch. Comments there say how to end that after the event. |
+| `tufty2350-ctf` | Fixed in the same way since 31 December 2026. The build for 40C3 (UF2 `42460fca…`) has the fault. |
 | `tufty2350-v1-candidate` and the experiments below it | Open. V1 also loads a worker on core 1. Nobody has looked for a failure there. |
 
 ## The lock
@@ -42,7 +42,7 @@ It was seen in the emulator: HOME while a worker loads makes the launcher read t
 | Case | What happens |
 | --- | --- |
 | A call raises, because a block device in Python raised | The exception unwinds the C stack and releases the lock on its way |
-| A worker is stopped, on the Processes page or by Sleep, USB disk mode or a format of the app volume, in the native image also of the settings volume | The stop is asked for and the callback ends by itself. `KeyboardInterrupt` for a worker that ignores it arrives at a bytecode, never inside FatFs or littlefs. |
+| A worker is stopped, on the Processes page or by Sleep, USB disk mode or a format of the app volume, in the native and CTF images also of the settings volume | The stop is asked for and the callback ends by itself. `KeyboardInterrupt` for a worker that ignores it arrives at a bytecode, never inside FatFs or littlefs. |
 | HOME is held in an app that is inside a call | The interrupt and the abort wait for the end of the call |
 | Soft reset | Core 1 is asked to leave first. If it does not within 2 s, the whole chip reboots. Core 1 is never reset alone, so the lock cannot stay with a dead core. |
 | Rust panic, watchdog reboot | The chip starts again and the lock is new. The panic handler uses no files. |
@@ -118,12 +118,12 @@ MicroPython's file system layer keeps state of its own above the calls that the 
 | The current volume (`vfs_cur`) | **Closed** for memory: a name lookup and `getcwd()` load it once. |
 | The mount table | **Closed** for memory: `mount()` and `umount()` change it in an atomic section. A reader on the other core follows the old list or the new one. |
 | One current directory for the whole badge | **Open, by design of MicroPython.** An `os.chdir()` in the app also moves the worker's relative names. Use absolute paths. Of two `chdir()` at once the last one counts. |
-| Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`, and in the native image before it formats `/` too. |
+| Unmounting a volume in use | **Open.** A core that looked the volume up before the `umount()` still uses it. The shell stops the apps before it unmounts or formats `/system`, and in the native and CTF images before it formats `/` too. |
 | One file or listing object used by both cores | **Open.** Each library call is locked. The checks around it are not: if one core closes a littlefs file while the other reads it, the read can go through a null pointer or a closed file. Give each core its own object. |
 | `stat()` on littlefs, `remove()`, `rename()` and `rmdir()` on FAT, `seek()` | **Open, no memory at risk.** Each is several library calls. The other core can change the file in between, so the time can be another file's, or the second step fails with an error. `remove()` on FAT can delete the wrong thing: it looks whether the name is a file, and if the other core then puts an empty directory in its place, that directory is removed. |
 | A block device's arguments (`vfs_blockdev.c`) | Closed by the lock, which every read, write and control call of a mounted volume holds. |
 | A block device that `vfs.mount()` probes for its file system | Closed for the arguments, which are on the caller's stack. The probe itself runs without the lock, so a device in Python that is also mounted can be called by both cores. |
-| Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Only a [format](#files-that-a-stopped-app-left-open) in the native image does this, after both apps have stopped. |
+| Mounting one volume object a second time with `readonly=True` | **Open.** It takes the write method away without the lock, while the other core may be about to call it. Only a [format](#files-that-a-stopped-app-left-open) in the native and CTF images does this, after both apps have stopped. |
 
 A lock around the whole operation would also have closed the relative names. It would have needed a change in each of the ten operations and a new entry into the lock from MicroPython's sources, and `getcwd()` would wait for a flash write. The copy needs neither.
 
@@ -139,7 +139,7 @@ Stopping an app does not close its files. The garbage collector closes them at s
 | Image | State |
 | --- | --- |
 | `tufty2350-netnative`, `-netnative-full` and their two test images | **Both closed** by [`format-stops-apps.patch`](../experiment/netnative/patches/format-stops-apps.patch) and [`readonly-erase.patch`](../experiment/netnative/patches/readonly-erase.patch) |
-| `tufty2350-ctf` | **Both open** until after 40C3. `ctfImage` takes the patches out. |
+| `tufty2350-ctf` | **Both closed** by the same patches since 31 December 2026. In the build for 40C3 both are open. |
 | `tufty2350-v1-candidate` | **Both open.** |
 
 Both formats now do the same: stop both apps, or refuse and erase nothing. Then close what they left open (`Shell.drop_files()`). Then format. The second step is two things:
@@ -190,6 +190,7 @@ The volume cannot become read-only here, and a collection right after the stop d
 | --- | --- |
 | `netnative-fs-guard-tests` | The lock itself on MicroPython's unix port with two real threads: every call that reaches the block device holds it, one core at a time, exceptions, callbacks and aborts. Then the closed rows of [the table above](#above-the-lock): core 1 makes another name while core 0 waits with its own, for every operation. Also calls with interrupts disabled. The test decides when the other core comes in, at each allocation, at the atomic section or while core 0 waits for the lock, so the result does not depend on the speed of the machine. A race between two instructions, with none of these places between them, is covered only by chance, by one short loop of `getcwd()` against `chdir()`. 25 planted faults must be found, three of them the source without the patch. Automatic collection is off except in one case, where both cores make garbage and collect. The unix port stops the other thread in another way than the badge does, so the badge's own collector is covered by reasoning only. |
 | `tufty2350-netnative` | [`fs_guard.py`](../experiment/netnative/fs_guard.py) reads the linked image. No code and no pointer reaches a function of `ff.c`, `lfs2.c` or the disk layer past the lock. An instruction that has the bytes of such a pointer by chance is named in the result and does not fail. A planted call and three planted pointers must fail, and so must V1. |
+| `tufty2350-ctf` | The same program reads the linked CTF image. |
 | `tufty2350-sim-smoke-netnative` | HOME while the worker loads, in the emulator, at a PSRAM delay of 20. **The image without the lock passed at 20 as well**, so this run shows that the lock does no harm, not that it helps. |
 
 ## Before and after

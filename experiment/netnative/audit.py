@@ -136,10 +136,11 @@ import sys
 # The current-build table of docs/v1-qualification.md records this UF2
 # digest for the V1 candidate. The frozen sources must keep building it.
 V1_UF2_SHA256 = "1c0fd4b2cbb9dfd0fb51629967dad94fb3934c5be762c392d9f31cbcc6061695"
-# The CTF image that was tested for 40C3, pinned on 26 December 2026. It goes
-# without the fixes that default.nix marks as DELIBERATE EXCEPTION. After 40C3
-# this pin goes away together with those exceptions (docs/ctf-network.md).
-CTF_UF2_SHA256 = "42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc"
+# The current CTF image, of 31 December 2026: the first one with the file system
+# lock, the change to the two formats and the scan refusal of the native image. The
+# build for 40C3 was 42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc.
+# A change of the image needs its new digest here and in docs/ctf-network.md.
+CTF_UF2_SHA256 = "94d08e39c190deeef61cae424056ca42d62335cf90cd91e5ef894ecd6da556ec"
 V1_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS V1 candidate)"
 NN_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS netnative)"
 V1_VERSION = "bw-1.29.0-gc-zenibaos-v1-candidate"
@@ -603,9 +604,9 @@ def digest_checks(cand_sha, nn_sha):
 
 
 def ctf_digest_checks(ctf_sha):
-    """The digest of the CTF image that was tested for 40C3."""
+    """The recorded digest of the CTF image."""
     return [(ctf_sha == CTF_UF2_SHA256,
-             "ctf: the UF2 is the image tested for 40C3", ctf_sha)]
+             "ctf: the UF2 is the recorded build", ctf_sha)]
 
 
 def binary_info_string(elf, wanted_id):
@@ -1614,7 +1615,7 @@ def full_main(args):
 # ---- CTF11: the HTTP subset image ----
 
 CTF_BOARD = b"Pimoroni Tufty 2350 (ZenibaOS CTF)"
-CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf-20261223.1"
+CTF_VERSION = "bw-1.29.0-gc-zenibaos-ctf-20261231.1"
 # The server is useful only with its transport: znhl_start binds the table,
 # znhl_step runs the server, and zn_tcp_listen_open is reachable from the
 # image only through that table. The full image has the first symbol and none
@@ -1656,11 +1657,14 @@ CTF_TRANSPORT_OBJECTS = ("znet_http_lwip.c.o", "tcp_listen.c.o")
 # bytes, static SRAM +352 bytes, GC heap -352 bytes.
 # K16 (a stuck app and HOME): firmware use +2,408 bytes, static SRAM +156 bytes,
 # GC heap -156 bytes.
+# The end of the 40C3 exceptions (the file system lock, the change to the two
+# formats and the scan refusal): firmware use +2,360 bytes, static SRAM +12 bytes,
+# GC heap -12 bytes.
 CTF_PINS = {
-    "firmware_use": 1672872,
-    "free": 424280,
-    "static_sram": 373928,
-    "gc_heap": 123732,
+    "firmware_use": 1675232,
+    "free": 421920,
+    "static_sram": 373940,
+    "gc_heap": 123720,
     "http_static": 43909,
     "transport_static": 3668,
 }
