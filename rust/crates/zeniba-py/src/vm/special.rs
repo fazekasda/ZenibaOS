@@ -170,7 +170,7 @@ fn truth_of(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 
 /// What a loop walks for what `__iter__` gave.
 pub(crate) fn iterator(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
-    if class::has(cx, value, names::__NEXT__)? {
+    if ops::has_next(cx, value)? {
         return adapter::new(cx.heap, adapter::NEXT, value, Value::NONE);
     }
     if ops::is_iterator(cx.heap, value)? {

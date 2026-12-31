@@ -24,7 +24,7 @@ use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
-use crate::{Error, Fault, Value, class, int, list, names, seq};
+use crate::{Error, Fault, Value, attribute, class, exception, int, list, names, object, seq};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -266,23 +266,33 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let which = adapter::which(frame.context().heap, this)?;
     let [first, second] = adapter::values(frame.context().heap, this)?;
     Ok(match (frame.step()?, which) {
-        (0, adapter::NEXT) => {
-            let found = class::special(&mut frame.context(), first, names::__NEXT__)?;
-            // The program may have taken the method away.
-            let Some((function, receiver)) = found else {
-                let mut cx = frame.context();
-                let name = ops::type_name(&cx, first)?;
-                return Err(cx.raise(Error::NotIterator(name)));
+        (0, adapter::NEXT) => match frame.slot(WHICH)?.as_int() {
+            Some(0) => ask_next(frame, first)?,
+            _ => pass_on(frame, first)?,
+        },
+        (6, adapter::NEXT) => {
+            let second = frame.slot(SECOND)?;
+            let then = match frame.slot(WHICH)?.as_int() {
+                // What `__getattr__` gives is called in turn.
+                Some(0) if second == names::__NEXT__ => 9,
+                // What follows `close` is not yielded.
+                Some(2) if second.is_null() => 8,
+                _ => 7,
             };
+            Step::Call {
+                arguments: usize::from(!second.is_null()),
+                then,
+            }
+        }
+        (7, adapter::NEXT) => Step::Done(frame.top()?),
+        (8, adapter::NEXT) => Step::Exhausted(frame.top()?),
+        (9, adapter::NEXT) => {
+            let function = frame.top()?;
             frame.set_slot(CURRENT, function)?;
-            frame.set_slot(SECOND, receiver)?;
+            frame.set_slot(SECOND, Value::NULL)?;
+            frame.pop()?;
             Step::More(6)
         }
-        (6, adapter::NEXT) => Step::Call {
-            arguments: usize::from(!frame.slot(SECOND)?.is_null()),
-            then: 7,
-        },
-        (7, adapter::NEXT) => Step::Done(frame.top()?),
         (0, adapter::ITER) if second == Value::NONE => {
             let found = class::special(&mut frame.context(), first, names::__ITER__)?;
             let Some((function, receiver)) = found else {
@@ -306,6 +316,23 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(0)
         }
         (0, adapter::ITER) => ask(frame, second)?,
+        (0, adapter::GETATTR_ITEM) => {
+            frame.set_slot(CURRENT, first)?;
+            frame.set_slot(SECOND, names::__GETITEM__)?;
+            Step::More(1)
+        }
+        (1, adapter::GETATTR_ITEM) => Step::Call {
+            arguments: 1,
+            then: 2,
+        },
+        (2, adapter::GETATTR_ITEM) => {
+            // What it gave is the `__getitem__` of the walk from here on.
+            let function = frame.top()?;
+            let heap = frame.context().heap;
+            adapter::become_getitem(heap, this, function)?;
+            frame.pop()?;
+            Step::More(0)
+        }
         (0, adapter::GETITEM) => {
             let arguments = frame.context().heap.alloc_filling(Kind::Tuple, 1)?;
             frame.context().heap.fill(arguments, &[second])?;
@@ -458,6 +485,66 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         (5, adapter::MAP) => Step::CallStar { then: 4 },
         _ => return Err(Fault::Corrupt),
     })
+}
+
+/// Takes `__next__` of an instance into the slots for the call, as
+/// `mp_load_method_maybe` finds it: on the instance, on its class, or from
+/// `__getattr__`.
+fn ask_next(frame: &mut Native<'_, '_>, instance: Value) -> Result<Step, Fault> {
+    let mut cx = frame.context();
+    let (function, second) = match attribute::method(&mut cx, instance, names::__NEXT__)? {
+        Some(found) => found,
+        None => match class::special(&mut cx, instance, names::__GETATTR__)? {
+            Some((getattr, receiver)) => {
+                let getattr = ops::bind(cx.heap, getattr, receiver)?;
+                (getattr, names::__NEXT__)
+            }
+            // The program may have taken the method away.
+            None => {
+                let name = ops::type_name(&cx, instance)?;
+                return Err(cx.raise(Error::NotIterator(name)));
+            }
+        },
+    };
+    frame.set_slot(CURRENT, function)?;
+    frame.set_slot(SECOND, second)?;
+    Ok(Step::More(6))
+}
+
+/// What `yield from` passes to an iterator of a class, as `mp_resume` does: a
+/// value to its `send`, an exception to its `throw`, and `GeneratorExit` to
+/// its `close`. Without the last two the exception is raised here.
+fn pass_on(frame: &mut Native<'_, '_>, instance: Value) -> Result<Step, Fault> {
+    let thrown = frame.slot(WHICH)?.as_int() == Some(2);
+    let what = frame.slot(HELD)?;
+    let mut cx = frame.context();
+    let (name, argument) = match thrown {
+        false => (names::SEND, what),
+        true => {
+            let class = exception::base_class_of(cx.heap, what)?;
+            match exception::is_subclass(class, object::GENERATOR_EXIT) {
+                true => (names::CLOSE, Value::NULL),
+                false => (names::THROW, what),
+            }
+        }
+    };
+    let Some((mut function, receiver)) = attribute::method(&mut cx, instance, name)? else {
+        if !thrown {
+            let class = ops::type_name(&cx, instance)?;
+            return Err(cx.raise(Error::NoAttribute { class, name }));
+        }
+        let class = exception::base_class_of(cx.heap, what)?;
+        if exception::is_subclass(class, object::STOP_ITERATION) {
+            return Err(cx.raise(Error::GeneratorStopIteration));
+        }
+        return Err(frame.throw(what));
+    };
+    if !receiver.is_null() {
+        function = ops::bind(cx.heap, function, receiver)?;
+    }
+    frame.set_slot(CURRENT, function)?;
+    frame.set_slot(SECOND, argument)?;
+    Ok(Step::More(6))
 }
 
 /// Asks a method for the truth of `value`, which the step `then` finds on top.

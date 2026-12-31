@@ -219,7 +219,7 @@ fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
             let mut iterator = frame.slot(0)?;
-            if class::has(&mut frame.context(), iterator, names::__NEXT__)? {
+            if ops::has_next(&mut frame.context(), iterator)? {
                 let heap = frame.context().heap;
                 iterator = adapter::new(heap, adapter::NEXT, iterator, Value::NONE)?;
                 frame.set_slot(0, iterator)?;

@@ -1036,6 +1036,13 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
         ))
 }
 
+/// Whether an instance has `__next__`, itself or by its class, or a
+/// `__getattr__` that may give it.
+pub(crate) fn has_next(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(attribute::method(cx, value, names::__NEXT__)?.is_some()
+        || class::has(cx, value, names::__GETATTR__)?)
+}
+
 /// Whether the class of an instance says how to walk it, as
 /// `mp_obj_instance_getiter` and the `__getitem__` of `mp_getiter` do.
 pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
@@ -1047,7 +1054,8 @@ pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<
     if part != value && type_of(cx, part)?.iterate.is_some() {
         return Ok(false);
     }
-    class::has(cx, value, names::__GETITEM__)
+    Ok(attribute::method(cx, value, names::__GETITEM__)?.is_some()
+        || class::has(cx, value, names::__GETATTR__)?)
 }
 
 /// The iterator of such an instance. Its methods are called when the first item
@@ -1063,14 +1071,22 @@ pub(crate) fn instance_iterator(
         return Ok(None);
     }
     // The method is taken now, as `mp_getiter` does, and kept for the walk.
-    let found = class::special(cx, value, names::__GETITEM__)?;
-    let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+    let first = Value::int(0).ok_or(Fault::Corrupt)?;
+    let (which, function, receiver) = match attribute::method(cx, value, names::__GETITEM__)? {
+        Some((function, receiver)) => (adapter::GETITEM, function, receiver),
+        // Only a call says what `__getattr__` gives, so the walk makes it
+        // before its first item.
+        None => {
+            let found = class::special(cx, value, names::__GETATTR__)?;
+            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            (adapter::GETATTR_ITEM, function, receiver)
+        }
+    };
     let function = match receiver.is_null() {
         true => function,
         false => bind(cx.heap, function, receiver)?,
     };
-    let first = Value::int(0).ok_or(Fault::Corrupt)?;
-    adapter::new(cx.heap, adapter::GETITEM, function, first).map(Some)
+    adapter::new(cx.heap, which, function, first).map(Some)
 }
 
 /// Fails for a value that cannot be iterated.
