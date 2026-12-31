@@ -11,6 +11,7 @@ use super::call::{After, Site};
 use super::fill::Fill;
 use super::step::Flow;
 use super::{Frame, Vm};
+use crate::class;
 use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Keyed, Operation, Outcome};
@@ -530,6 +531,17 @@ impl<'m> Vm<'m> {
     fn request_item(&mut self, then: u8) -> Result<(), Fault> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
+        // What an instance with a built-in base is walked as. It takes the place
+        // of the instance, whose base the program may make again meanwhile: a
+        // position in one value means nothing in another. A dictionary is the
+        // exception. A frame reads by the instance that it is to be walked for
+        // its keys, and every position is good in a dictionary.
+        let part = class::native_part(&self.heap, container)?;
+        let dictionary = part.is_reference() && self.heap.kind(part)? == crate::heap::Kind::Dict;
+        if part != container && !dictionary {
+            Native { vm: self }.set_slot(0, part)?;
+        }
+        let container = part;
         if self.is_resumable(container)? {
             return self.resume_from_native(container, Sent::Value(Value::NONE), then);
         }

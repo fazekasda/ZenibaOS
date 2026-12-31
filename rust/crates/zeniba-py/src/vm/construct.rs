@@ -289,7 +289,7 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 None => Step::Done(instance),
             }
         }
-        then => {
+        then @ (3 | 5) => {
             let returned = frame.top()?;
             if returned != Value::NONE {
                 let mut cx = frame.context();
@@ -298,8 +298,48 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
             match then {
                 5 => Step::Done(frame.slot(INSTANCE)?),
-                _ => constructed(frame)?,
+                _ => {
+                    // The `None` goes in a step of its own: what follows can
+                    // run again, which must not look at what is below.
+                    frame.pop()?;
+                    Step::More(7)
+                }
             }
+        }
+        7 => constructed(frame)?,
+        // What the constructor of the built-in base made.
+        _ => {
+            let (instance, part) = (frame.slot(INSTANCE)?, frame.top()?);
+            class::set_native_part(frame.context().heap, instance, part)?;
+            Step::Done(instance)
+        }
+    })
+}
+
+/// `__init__` of a built-in base that is not an exception, as
+/// `native_base_init_wrapper`. Slots: the built-in type, the tuple of
+/// arguments, the dictionary of keywords or `NULL` and the instance.
+pub(crate) static NATIVE_INIT: Stepped = Stepped {
+    name: names::__INIT__,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: 11,
+    step: native_init,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
+fn native_init(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => Step::CallPacked {
+            first: Value::NULL,
+            then: 1,
+        },
+        _ => {
+            let (instance, part) = (frame.slot(3)?, frame.top()?);
+            class::set_native_part(frame.context().heap, instance, part)?;
+            Step::Done(Value::NONE)
         }
     })
 }
@@ -314,6 +354,16 @@ fn constructed(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         && !exception::initialised(cx.heap, instance)?
     {
         return Err(cx.raise(Error::NoKeywords));
+    }
+    // A built-in base that `__init__` has not made gets the arguments of the
+    // call.
+    let native = class::unmade_part(cx.heap, instance)?;
+    if !native.is_null() {
+        frame.set_slot(CALLED, native)?;
+        return Ok(Step::CallPacked {
+            first: Value::NULL,
+            then: 6,
+        });
     }
     Ok(Step::Done(instance))
 }

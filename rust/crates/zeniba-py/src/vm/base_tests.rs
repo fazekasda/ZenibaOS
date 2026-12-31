@@ -1147,3 +1147,128 @@ fn super_past_a_mixin_and_a_new_with_an_instance_made_before() {
     });
     check(&image, children, code, "no\nTrue\n");
 }
+
+/// A built-in type that is no exception as a base: the value of the base takes
+/// the operations, and its constructor runs after an `__init__` that left it
+/// out.
+///
+/// ```python
+/// class L(list): pass
+/// class K(list):
+///     def __init__(self, a): super().__init__((a, a))
+/// class N(list):
+///     def __init__(self, a): pass
+/// class I(int): pass
+/// x = L((1, 2)); x.append(3)
+/// print(x); print(len(x)); print(x[2]); print(x + [4]); print(x == [1, 2, 3])
+/// print(K(5)); print(N((7,)))
+/// print(I("12") + 1); print([4, 5][I(1)]); print(int(I(9)))
+/// ```
+#[test]
+fn a_built_in_type_as_a_base_keeps_the_value_of_that_type() {
+    let mut image = Image::new();
+    let [super_name, k, init, x, append, int_name, i] =
+        ["super", "K", "__init__", "x", "append", "int", "I"].map(|n| image.name(n));
+    let twice = method(
+        &mut image,
+        "__init__",
+        &["self", "a"],
+        a().with(LOAD_GLOBAL, super_name)
+            .with(LOAD_GLOBAL, k)
+            .load(0)
+            .with(LOAD_SUPER_METHOD, init)
+            .load(1)
+            .load(1)
+            .with(BUILD_TUPLE, 2)
+            .with(CALL_METHOD, 1)
+            .op(POP_TOP)
+            .end(),
+    );
+    let nothing = method(&mut image, "__init__", &["self", "a"], a().end());
+    let children = std::vec![
+        body(&mut image, "L", Vec::new(), a()),
+        body(&mut image, "K", std::vec![twice], a()),
+        body(&mut image, "N", std::vec![nothing], a()),
+        body(&mut image, "I", Vec::new(), a()),
+    ];
+    let mut code = class(&mut image, a(), "L", 0, &["list"]);
+    code = class(&mut image, code, "K", 1, &["list"]);
+    code = class(&mut image, code, "N", 2, &["list"]);
+    code = class(&mut image, code, "I", 3, &["int"]);
+    let [l, n] = ["L", "N"].map(|n| image.name(n));
+    code = code
+        .with(LOAD_NAME, l)
+        .small(1)
+        .small(2)
+        .with(BUILD_TUPLE, 2)
+        .with(CALL_FUNCTION, 1)
+        .with(STORE_NAME, x)
+        .with(LOAD_NAME, x)
+        .with(LOAD_METHOD, append)
+        .small(3)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP);
+    code = print(&mut image, code, |code| code.with(LOAD_NAME, x));
+    let len = image.name("len");
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, len)
+            .with(LOAD_NAME, x)
+            .with(CALL_FUNCTION, 1)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, x).small(2).op(LOAD_SUBSCR)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, x)
+            .small(4)
+            .with(BUILD_LIST, 1)
+            .binary(BinaryOp::Add)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, x)
+            .small(1)
+            .small(2)
+            .small(3)
+            .with(BUILD_LIST, 3)
+            .binary(BinaryOp::Equal)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, k).small(5).with(CALL_FUNCTION, 1)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, n)
+            .small(7)
+            .with(BUILD_TUPLE, 1)
+            .with(CALL_FUNCTION, 1)
+    });
+    let twelve = image.name("12");
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, i)
+            .with(LOAD_CONST_STRING, twelve)
+            .with(CALL_FUNCTION, 1)
+            .small(1)
+            .binary(BinaryOp::Add)
+    });
+    code = print(&mut image, code, |code| {
+        code.small(4)
+            .small(5)
+            .with(BUILD_LIST, 2)
+            .with(LOAD_NAME, i)
+            .small(1)
+            .with(CALL_FUNCTION, 1)
+            .op(LOAD_SUBSCR)
+    });
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, int_name)
+            .with(LOAD_NAME, i)
+            .small(9)
+            .with(CALL_FUNCTION, 1)
+            .with(CALL_FUNCTION, 1)
+    });
+    check(
+        &image,
+        children,
+        code,
+        "[1, 2, 3]\n3\n3\n[1, 2, 3, 4]\nTrue\n[5, 5]\n[7]\n13\n5\n9\n",
+    );
+}

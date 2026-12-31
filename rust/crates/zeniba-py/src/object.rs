@@ -314,6 +314,7 @@ objects! {
     ANY_MATCH = Object::Stepped(&crate::exception::ANY_MATCH),
     TYPE_CALL = Object::Text(&class::TYPE_CALL),
     SET_NAMES = Object::Stepped(&construct::SET_NAMES),
+    NATIVE_INIT = Object::Stepped(&construct::NATIVE_INIT),
     BUILD_CLASS = Object::Stepped(&construct::BUILD_CLASS),
     CONSTRUCT = Object::Stepped(&construct::CONSTRUCT),
     LEN = Object::Text(&text_builtins::LEN),
