@@ -1,23 +1,75 @@
-//! Tests of `math` and `struct` for what the suite of MicroPython does not
-//! reach: small arenas, a stop in the middle and collections between steps.
+//! Tests of `math`, `struct`, `random` and `time` for what the suite of
+//! MicroPython does not reach: small arenas, a stop in the middle, collections
+//! between steps and a host whose clock the test turns.
 
 extern crate std;
 
+use core::any::Any;
 use std::string::String;
+use std::vec::Vec;
 
 use super::testing::{Output, Room};
 use super::*;
 use crate::compile::parser::Input;
+use crate::{Clock, Host};
 
-/// Runs the source to its end. `collect` starts a collection before each run of
-/// one unit of fuel.
-fn run(arena: usize, source: &str, collect: bool) -> (Status, String) {
+/// A host with a clock that goes on only when the program sleeps.
+#[derive(Default)]
+struct Board {
+    written: Vec<u8>,
+    now_us: u64,
+    /// The sleeps that have been started: the number is the place.
+    sleeps: Vec<u64>,
+    seeds: u32,
+}
+
+impl Host for Board {
+    fn write(&mut self, bytes: &[u8]) {
+        self.written.extend(bytes);
+    }
+
+    fn clock(&mut self) -> Option<&mut dyn Clock> {
+        Some(self)
+    }
+
+    fn seed(&mut self) -> u32 {
+        self.seeds += 1;
+        self.seeds
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl Clock for Board {
+    fn ticks_us(&mut self) -> u64 {
+        self.now_us
+    }
+
+    fn unix_ns(&mut self) -> u64 {
+        1_700_000_000_000_000_000 + self.now_us * 1000
+    }
+
+    fn sleep(&mut self, us: u64) -> u32 {
+        self.sleeps.push(us);
+        u32::try_from(self.sleeps.len()).unwrap()
+    }
+}
+
+/// Runs the source to its end, waking it after each sleep. `collect` starts a
+/// collection before each run of one unit of fuel.
+fn run(arena: usize, source: &str, collect: bool) -> (Status, String, Vec<u64>) {
     let room = Room::default();
     let mut arena = std::vec![0; arena];
     let mut stack = std::vec![Value::NULL; room.stack];
     let mut frames = std::vec![Frame::EMPTY; room.frames];
-    let mut output = Output::default();
-    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    let mut board = Board::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut board).unwrap();
     vm.start_source(source.as_bytes(), "t.py", Input::File)
         .unwrap();
     let mut status = Status::Spent;
@@ -26,21 +78,28 @@ fn run(arena: usize, source: &str, collect: bool) -> (Status, String) {
             vm.collect_garbage().unwrap();
         }
         status = vm.run(if collect { 1 } else { u32::MAX });
-        if status != Status::Spent {
-            break;
+        match status {
+            Status::Spent => {}
+            Status::Waiting(operation) => {
+                let board = vm.host.as_any().downcast_mut::<Board>().unwrap();
+                board.now_us += board.sleeps[operation as usize - 1];
+                assert!(vm.deliver(operation, Value::NONE));
+            }
+            _ => break,
         }
     }
     if status == Status::Failed {
         while !vm.print_exception(u32::MAX).unwrap() {}
     }
-    let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
-    (status, String::from_utf8(output.0.clone()).unwrap())
+    let board = vm.host.as_any().downcast_mut::<Board>().unwrap();
+    let written = String::from_utf8(board.written.clone()).unwrap();
+    (status, written, board.sleeps.clone())
 }
 
 #[track_caller]
 fn writes(source: &str, expected: &str) {
     for collect in [false, true] {
-        let (status, written) = run(64 * 1024, source, collect);
+        let (status, written, _) = run(64 * 1024, source, collect);
         assert_eq!(
             (status, written.as_str()),
             (Status::Finished, expected),
@@ -78,7 +137,7 @@ fn a_factorial_without_end_fills_the_heap_and_can_be_stopped() {
                   \x20   math.factorial(1 << 30)\n\
                   except MemoryError:\n\
                   \x20   print('never')\n";
-    let (status, written) = run(16 * 1024, source, false);
+    let (status, written, _) = run(16 * 1024, source, false);
     assert_eq!(
         (status, written.as_str()),
         (Status::Finished, "full\nnever\n")
@@ -130,6 +189,100 @@ fn struct_packs_and_unpacks() {
     );
 }
 
+#[test]
+fn random_is_seeded_by_the_host_once_and_repeats_after_a_seed() {
+    writes(
+        "import random\n\
+         a = [random.getrandbits(32) for i in range(3)]\n\
+         random.seed(1)\n\
+         b = [random.getrandbits(32) for i in range(3)]\n\
+         print(a == b)\n\
+         random.seed(2)\n\
+         c = random.getrandbits(32)\n\
+         random.seed(-1 << 64 | 2)\n\
+         print(c == random.getrandbits(32), c == a[0])\n\
+         print(all(-3 <= random.randint(-3, 3) <= 3 for i in range(50)))\n\
+         print(-2147483648 <= random.randint(-2147483647, 2147483647) <= 2147483647)\n\
+         print(random.choice('a'), random.choice([7]), 0 <= random.random() < 1)\n\
+         random.seed(3)\n\
+         print(all(0 <= random.choice(range(2147483647)) < 2147483647 for i in range(20)))\n",
+        "True\nTrue False\nTrue\nTrue\na 7 True\nTrue\n",
+    );
+}
+
+#[test]
+fn sleeps_wait_for_the_host_and_move_its_clock() {
+    let source = "import time\n\
+                  t = time.ticks_ms()\n\
+                  time.sleep(2)\n\
+                  time.sleep(0.5)\n\
+                  time.sleep_ms(3)\n\
+                  time.sleep_us(4)\n\
+                  time.sleep_ms(-1)\n\
+                  print(time.ticks_diff(time.ticks_ms(), t), time.time())\n\
+                  print(time.localtime(0))\n\
+                  print(time.mktime(time.gmtime()) == time.time())\n\
+                  try:\n\
+                  \x20   time.sleep(-1)\n\
+                  except ValueError:\n\
+                  \x20   print('no')\n";
+    for collect in [false, true] {
+        let (status, written, sleeps) = run(64 * 1024, source, collect);
+        assert_eq!(status, Status::Finished);
+        assert_eq!(
+            written,
+            "2503 1700000002\n(1970, 1, 1, 0, 0, 0, 3, 1)\nTrue\nno\n"
+        );
+        assert_eq!(sleeps, [2_000_000, 500_000, 3000, 4, 0]);
+    }
+}
+
+#[test]
+fn an_exception_ends_a_sleep() {
+    let room = Room::default();
+    let mut arena = std::vec![0; 64 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut board = Board::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut board).unwrap();
+    let source = "import time\n\
+                  try:\n\
+                  \x20   time.sleep(100)\n\
+                  finally:\n\
+                  \x20   print('left')\n";
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Waiting(1));
+    assert!(vm.waits_for(1));
+    vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
+    assert!(!vm.waits_for(1));
+    while vm.run(u32::MAX) == Status::Spent {}
+    assert!(vm.exception().is_some());
+    let board = vm.host.as_any().downcast_mut::<Board>().unwrap();
+    assert_eq!(board.written, b"left\n");
+}
+
+#[test]
+fn a_host_without_a_clock_has_no_time() {
+    let room = Room::default();
+    let mut arena = std::vec![0; 64 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    let source = "import time\n\
+                  for f in (time.time, time.ticks_ms, lambda: time.sleep(1)):\n\
+                  \x20   try:\n\
+                  \x20       f()\n\
+                  \x20   except RuntimeError:\n\
+                  \x20       print('none')\n";
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    while vm.run(u32::MAX) == Status::Spent {}
+    let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
+    assert_eq!(output.0, b"none\nnone\nnone\n");
+}
+
 /// The text of a built-in module is static, so a report of an exception can
 /// write it when the heap is full.
 #[test]
@@ -162,7 +315,7 @@ fn a_report_writes_built_in_modules_on_a_full_heap() {
                   sys.print_exception(c)\n\
                   sys.print_exception(d)\n\
                   sys.print_exception(f)\n";
-    let (status, written) = run(16 * 1024, source, false);
+    let (status, written, _) = run(16 * 1024, source, false);
     assert_eq!(status, Status::Finished, "{written}");
     assert!(written.contains("E: <module 'gc'>\n"), "{written}");
     assert!(
@@ -180,22 +333,32 @@ fn a_report_writes_built_in_modules_on_a_full_heap() {
     );
 }
 
-/// What the reference does with an instance of a class with a built-in base.
+/// What the reference does with an instance of a class with a built-in base,
+/// except that `ticks_add` reads its value there as if it were a small `int`.
 #[test]
 fn the_modules_take_instances_of_built_in_types() {
     writes(
-        "import math, struct\n\
+        "import math, struct, random, time, sys, gc\n\
          class I(int): pass\n\
          class F(float): pass\n\
          class S(str): pass\n\
          class B(bytes): pass\n\
+         class L(list): pass\n\
+         class T(tuple): pass\n\
          class A(bytearray): pass\n\
          print(math.factorial(I(5)), math.ldexp(1, I(2)))\n\
          a = A(4)\n\
          struct.pack_into('<h', a, I(1), I(5))\n\
          print(struct.pack('<h3s', I(2), B(b'ab')), struct.pack('2s', S('ab')))\n\
          print(bytes(a), struct.unpack('<h', B(b'ab')), struct.unpack_from('<h', a, I(1)))\n\
-         for f, x in ((math.sqrt, I(4)), (math.floor, F(1)), (struct.calcsize, S('h'))):\n\
+         random.seed(I(7))\n\
+         x = random.getrandbits(I(16))\n\
+         random.seed(7)\n\
+         print(x == random.getrandbits(16), random.randint(I(2), I(2)))\n\
+         print(random.choice(L([4])), random.choice(T((5,))), random.choice(S('a')))\n\
+         print(time.ticks_add(I(1), I(2)), time.ticks_diff(I(3), I(1)), time.gmtime(I(0))[0])\n\
+         gc.threshold(I(100))\n\
+         for f, x in ((math.sqrt, I(4)), (math.floor, F(1)), (time.mktime, T((0,) * 8)), (struct.calcsize, S('h'))):\n\
          \x20   try:\n\
          \x20       f(x)\n\
          \x20   except TypeError:\n\
@@ -203,6 +366,25 @@ fn the_modules_take_instances_of_built_in_types() {
         "120 4.0\n\
          b'\\x02\\x00ab\\x00' b'ab'\n\
          b'\\x00\\x05\\x00\\x00' (25185,) (5,)\n\
-         no\nno\nno\n",
+         True 2\n\
+         4 5 a\n\
+         3 2 1970\n\
+         no\nno\nno\nno\n",
     );
+}
+
+/// As the reference, which exits with 1 for an instance of a subclass of
+/// `int` and prints it.
+#[test]
+fn an_exit_with_an_instance_of_an_int_subclass_is_no_status() {
+    let room = Room::default();
+    let mut arena = std::vec![0; 64 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    let source = b"import sys\nclass I(int): pass\nsys.exit(I(3))\n";
+    vm.start_source(source, "t.py", Input::File).unwrap();
+    while vm.run(u32::MAX) == Status::Spent {}
+    assert_eq!(vm.system_exit().unwrap(), Some(SystemExit::Other));
 }

@@ -57,7 +57,7 @@ basics/class_notimpl.py  RS12c RS13: formatting, classes
 basics/class_number.py  RS13: classes
 basics/class_ordereddict.py  RS13 RS32 RS83: built-ins, list, dict or set, container methods, module collections, import
 basics/class_reverse_op.py  RS12c RS13: formatting, classes, built-ins
-basics/class_setname_hazard_rand.py  RS13 RS17 RS32 RS83: classes, built-ins, list, dict or set, container methods, module random, module re, import
+basics/class_setname_hazard_rand.py  RS13 RS32 RS83: classes, built-ins, list, dict or set, container methods, module re, import
 basics/class_staticclassmethod.py  RS13: classes, built-ins, list, dict or set
 basics/class_store_class.py  RS13 RS32 RS83: list, dict or set, classes, built-ins, module collections, import
 basics/class_super.py  RS13: the text of a `super` object
@@ -129,6 +129,7 @@ basics/tuple_subclass.py  RS13 RS32 RS83: classes, module collections, import
 basics/unary_op.py  RS13: list, dict or set, classes
 cmdline/cmd_file_variable.py  RS32: __file__
 cmdline/cmd_optimise.py  RS15: optimisation levels of our compiler
+extmod/time_res.py  RS13: built-in globals
 float/array_construct.py  RS13 RS32 RS83: list, dict or set, module array, import
 float/bytearray_construct_endian.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 float/bytes_construct_endian.py  RS13 RS32 RS83: list, dict or set, module array, import
@@ -136,7 +137,7 @@ float/float2int_doubleprec_intbig.py  RS12c RS13: formatting, list, dict or set,
 float/float_array.py  RS12c RS13 RS32 RS83: formatting, list, dict or set, module array, import
 float/float_divmod.py  RS12c RS13: formatting, writing tuples, built-ins
 float/float_dunder.py  RS12c RS13: formatting, classes
-float/float_format_accuracy.py  RS12c RS13 RS17 RS32 RS83: bytearray or memoryview, formatting, built-ins, list, dict or set, module random, module array, import
+float/float_format_accuracy.py  RS12c RS13 RS32 RS83: bytearray or memoryview, formatting, built-ins, list, dict or set, module array, import
 float/float_format_ints_doubleprec.py  RS12c RS13 RS83: formatting, list, dict or set, built-ins, module sys, module array
 float/float_parse_doubleprec.py  RS12c: formatting
 float/float_struct_e_doubleprec.py  RS12c RS13: formatting, list, dict or set
@@ -178,9 +179,9 @@ micropython/import_mpy_native.py  RS12c RS13 RS32 RS82: bytearray or memoryview,
 micropython/import_mpy_native_gc.py  RS12c RS13 RS32 RS82: bytearray or memoryview, classes, built-ins, list, dict or set, container methods, module gc, module sys, import, module io, module vfs, files
 micropython/incomplete_exc.py  RS13: classes
 micropython/io_badlength.py  RS12c RS13 RS82: bytearray or memoryview, classes, module json, module io
-misc/cexample_class.py  RS17 RS32: module time, import
+misc/cexample_class.py  RS32: import
 misc/cexample_module.py  RS13 RS32: built-ins, import
-misc/cexample_subclass.py  RS13 RS17 RS32: classes, built-ins, module time, import
+misc/cexample_subclass.py  RS13 RS32: classes, built-ins, import
 misc/non_compliant.py  RS12c RS13 RS32 RS83: formatting, bytearray or memoryview, list, dict or set, classes, built-ins, module array, import
 misc/print_exception.py  RS82: module io, a stream for sys.print_exception
 unicode/file1.py  RS82: files

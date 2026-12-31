@@ -1,14 +1,17 @@
-//! What `math` does in a frame of its own: a factorial, which has no bound.
+//! What `math` and `random` do in frames of their own: a factorial, which has
+//! no bound, and a choice, which asks the sequence.
 
-// What it does follows MicroPython.
+// What the two functions do follows MicroPython.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/modmath.c, MIT.
 // Copyright (c) 2013-2017 Damien P. George
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/extmod/modrandom.c, MIT.
+// Copyright (c) 2013, 2014 Damien P. George
 
 use super::native::{Native, Step};
 use crate::bind::Arg;
-use crate::object::{Calls, Stepped};
+use crate::object::{self, Calls, Stepped};
 use crate::ops::Operation;
-use crate::{BinaryOp, Error, Fault, Value, names};
+use crate::{BinaryOp, Error, Fault, Value, int, names, random};
 
 // The slots of `factorial`: what is left to multiply, then the product.
 const LEFT: usize = 0;
@@ -65,6 +68,51 @@ fn factorial(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.set_slot(LEFT, small(n - 1)?)?;
             Step::More(1)
         }
+        _ => return Err(Fault::Corrupt),
+    })
+}
+
+// The first slots of `choice`: what is called, then the sequence.
+pub(crate) static CHOICE: Stepped = Stepped {
+    name: names::required("choice"),
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    // The two, their copies for the call and what it gives.
+    slots: 5,
+    step: choice,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+fn choice(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            let sequence = frame.slot(0)?;
+            frame.push(sequence)?;
+            frame.set_slot(0, object::LEN)?;
+            Step::Call {
+                arguments: 1,
+                then: 1,
+            }
+        }
+        1 => {
+            let length = frame.top()?;
+            frame.pop()?;
+            let mut cx = frame.context();
+            let length = <i32 as Arg>::take(&mut cx, length)?;
+            let Ok(length @ 1..) = u32::try_from(length) else {
+                return Err(cx.raise(Error::Raised(object::INDEX_ERROR)));
+            };
+            let at = random::below(&mut cx, length)?;
+            let at = int::from_u64(cx.heap, at.into())?;
+            Step::Operator {
+                operation: Operation::Item,
+                operands: [frame.slot(1)?, at, Value::NULL],
+                then: 2,
+            }
+        }
+        2 => Step::Done(frame.top()?),
         _ => return Err(Fault::Corrupt),
     })
 }
