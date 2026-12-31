@@ -47,10 +47,8 @@ impl Vm<'_> {
     pub(super) fn import_from(&mut self, code: &Code, n: u32, after: u8) -> Result<Flow, Fault> {
         let name = self.name(code, n)?;
         let module = self.operand(0)?;
-        if module::globals_of(&self.heap, module)?.is_some() {
-            if let Some(flow) = self.import_submodule(module, name, after)? {
-                return Ok(flow);
-            }
+        if let Some(flow) = self.import_submodule(module, name, after)? {
+            return Ok(flow);
         }
         if module::is_module(module) {
             return match module::member(&mut self.context(), module, name)? {
