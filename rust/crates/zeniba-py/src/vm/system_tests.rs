@@ -368,3 +368,33 @@ fn an_exit_message_is_what_str_gives() {
     assert!(output.starts_with(b"[1, 'a', 1, 'a', "));
     assert!(output.ends_with(b"<class 'S'>]\n"));
 }
+
+#[test]
+fn print_exception_needs_no_memory_for_the_native_text() {
+    let source = "import sys, gc\n\
+                  class E(Exception):\n\
+                  \x20   pass\n\
+                  class O(OSError):\n\
+                  \x20   pass\n\
+                  a, b, c, d = E('message'), E(1, 'two'), O(2, 'x'), E()\n\
+                  gc.collect()\n\
+                  gc.disable()\n\
+                  held = None\n\
+                  try:\n\
+                  \x20   while True:\n\
+                  \x20       held = (held, bytes(1))\n\
+                  except MemoryError:\n\
+                  \x20   pass\n\
+                  sys.print_exception(a)\n\
+                  sys.print_exception(b)\n\
+                  sys.print_exception(c)\n\
+                  sys.print_exception(d)\n";
+    let (status, written) = run(16 * 1024, source, DRIVES[0], &[]);
+    assert_eq!(
+        (status, written.as_str()),
+        (
+            Status::Finished,
+            "E: message\nE: (1, 'two')\nO: [Errno 2] ENOENT: x\nE: \n"
+        )
+    );
+}

@@ -11,7 +11,7 @@
 use super::native::{Native, Step};
 use super::report::{class_name, traceback_len, traceback_part};
 use crate::attribute::one_or_none;
-use crate::exception::{self, text::Cursor, text::write_part_to};
+use crate::exception::{self, text::Cursor, text::Part, text::errno_name, text::write_part_to};
 use crate::object::{self, Calls, Stepped};
 use crate::ops::Operation;
 use crate::{Context, Error, Fault, Later, Value, class, names};
@@ -123,7 +123,7 @@ fn print_exception(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let part = match at.checked_sub(lines) {
                 None => traceback_part(cx.heap, value, at)?,
                 Some(0) => class_name(cx.heap, value)?,
-                Some(1) => exception::text::Part::Lit(b": "),
+                Some(1) => Part::Lit(b": "),
                 Some(_) => return Ok(Step::More(2)),
             };
             let done = write_part_to(&mut cx, part, &mut cursor, Value::NULL)?;
@@ -136,26 +136,77 @@ fn print_exception(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(1)
         }
         // The message is that of the arguments, which no `__str__` of the
-        // program changes: an exception of the built-in type with them writes
-        // it.
+        // class changes. It is written from the exception as it is: a full
+        // heap has no room for a copy.
         2 => {
-            let mut value = frame.slot(0)?;
+            let value = frame.slot(0)?;
+            let at = number(frame.slot(PART)?)?;
+            let offset = number(frame.slot(OFFSET)?)?;
+            let quote = number(frame.slot(QUOTE)?)?;
             let mut cx = frame.context();
-            if class::is_instance(cx.heap, value)? {
-                let native = class::native(cx.heap, class::of(cx.heap, value)?)?;
-                let args = exception::args(&mut cx, value)?;
-                value = exception::new(cx.heap, native, args)?;
-            }
-            // The slot keeps it, and no stream is left to write to.
-            frame.set_slot(STREAM, value)?;
-            Step::Operator {
-                operation: Operation::ShowStr,
-                operands: [value, Value::NULL, Value::NULL],
+            let show = |operation, operand| Step::Operator {
+                operation,
+                operands: [operand, Value::NULL, Value::NULL],
                 then: 3,
+            };
+            if !class::is_instance(cx.heap, value)? {
+                return Ok(show(Operation::ShowStr, value));
             }
+            let lines = traceback_len(cx.heap, value)?;
+            let args = exception::args(&mut cx, value)?;
+            let count = match args {
+                Value::EMPTY_TUPLE => 0,
+                _ => cx.heap.values(args)?.len(),
+            };
+            let item = |cx: &Context<'_, '_>, n| cx.heap.values(args)?.get(n).ok_or(Fault::Corrupt);
+            let errno = match exception::base_class_of(cx.heap, value)? == object::OS_ERROR
+                && (1..=2).contains(&count)
+            {
+                true => errno_name(&cx, args)?,
+                false => None,
+            };
+            let Some(name) = errno else {
+                return Ok(match count {
+                    0 => Step::More(4),
+                    1 => show(Operation::ShowStr, item(&cx, 0)?),
+                    _ => show(Operation::Show, args),
+                });
+            };
+            // `[Errno 2] ENOENT`, then `: ` and the second argument.
+            let first = item(&cx, 0)?.as_int().ok_or(Fault::Corrupt)?;
+            let parts = [
+                Part::Lit(b"[Errno "),
+                Part::Int(first),
+                Part::Lit(b"] "),
+                Part::Lit(name),
+                Part::Lit(b": "),
+            ];
+            let wanted = parts.len() - usize::from(count == 1);
+            // The class name and the colon came before these.
+            let n = at.checked_sub(lines + 2).ok_or(Fault::Corrupt)?;
+            let Some(&part) = parts.get(..wanted).and_then(|parts| parts.get(n)) else {
+                return Ok(match count {
+                    1 => Step::More(4),
+                    _ => show(Operation::ShowStr, item(&cx, 1)?),
+                });
+            };
+            let mut cursor = Cursor::default();
+            cursor.offset = u32::try_from(offset).map_err(|_| Fault::Corrupt)?;
+            cursor.quote = u8::try_from(quote).map_err(|_| Fault::Corrupt)?;
+            if write_part_to(&mut cx, part, &mut cursor, Value::NULL)? {
+                cursor = Cursor::default();
+                frame.set_slot(PART, small(at + 1)?)?;
+            }
+            frame.set_slot(OFFSET, small(cursor.offset as usize)?)?;
+            frame.set_slot(QUOTE, small(cursor.quote.into())?)?;
+            Step::More(2)
         }
+        // What the operator gave goes, then the line ends.
         3 => {
             frame.pop()?;
+            Step::More(4)
+        }
+        4 => {
             frame.context().host.write(b"\n");
             Step::Done(Value::NONE)
         }
