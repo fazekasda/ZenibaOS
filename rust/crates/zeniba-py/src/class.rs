@@ -636,11 +636,8 @@ pub(crate) fn comparison(
     let Some((frame, candidates)) = special::candidates(op) else {
         return Ok(None);
     };
-    for &(swapped, name, turned) in candidates {
+    for &(swapped, name) in candidates {
         let value = if swapped { right } else { left };
-        if turned && native_part(cx.heap, value)? != value {
-            continue;
-        }
         if has(cx, value, name)? {
             return Ok(Some(frame));
         }

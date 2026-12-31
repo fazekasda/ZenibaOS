@@ -14,6 +14,7 @@ use super::construct;
 use super::display;
 use super::fill::Fill;
 use super::format_stepped;
+use super::json;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::order;
 use super::special::{self, Gives};
@@ -373,6 +374,9 @@ impl Vm<'_> {
                 if core::ptr::eq(operation, &order::MIN) || core::ptr::eq(operation, &order::MAX) {
                     return self.call_extreme(object, &callee, site, after);
                 }
+                if core::ptr::eq(operation, &json::DUMPS) {
+                    return self.call_dumps(object, operation, &callee, site, after);
+                }
                 return self.call_stepped(object, operation, &callee, site, after);
             }
         })
@@ -663,6 +667,51 @@ impl Vm<'_> {
         self.push_operation(object, &slots, site.operands(), after)
     }
 
+    /// `json.dumps(obj, *, separators)`, whose frame gets the two separators.
+    fn call_dumps(
+        &mut self,
+        object: Value,
+        operation: &'static Stepped,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        match args.positional {
+            1 => {}
+            0 => return Err(self.context().raise(Error::ArgumentsMissing(1))),
+            _ => return Err(self.context().raise(Error::ExtraPositional)),
+        }
+        let value = self.receiver(operation.owner, args.start)?;
+        let [given, _] = self.keywords(args, [names::SEPARATORS, Value::NULL])?;
+        let mut separators = [Value::NULL; 2];
+        if !given.is_null() && given != Value::NONE {
+            let mut cx = self.context();
+            let Some((block, len)) = seq::items(cx.heap, given)? else {
+                let name = ops::type_name(&cx, given)?;
+                return Err(cx.raise(Error::NotTupleOrList(name)));
+            };
+            if len != 2 {
+                let len = u32::try_from(len).map_err(|_| Fault::Corrupt)?;
+                return Err(cx.raise(Error::SeparatorsLength(len)));
+            }
+            for (at, separator) in separators.iter_mut().enumerate() {
+                *separator = cx.heap.values(block)?.get(at).ok_or(Fault::Corrupt)?;
+                // Refused before the pass over a long text.
+                if string::buffer(cx.heap, *separator)?
+                    .is_some_and(|text| text.len() > json::MAX_SEPARATOR)
+                {
+                    return Err(cx.raise(Error::SeparatorTooLong));
+                }
+                <crate::bind::Str as crate::bind::Arg>::take(&mut cx, *separator)?;
+            }
+        }
+        let [item, key] = separators;
+        self.clear(args)?;
+        self.push_operation(object, &[value, item, key], site.operands(), after)
+    }
+
     /// A call of a class of the program. Without `__new__` and `__init__` the
     /// instance is made at once, and the arguments are ignored, as in
     /// MicroPython. Else a frame runs them.
@@ -766,6 +815,7 @@ impl Vm<'_> {
             object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
             object::INT_TYPE => &[names::__INT__],
             object::FLOAT_TYPE => &[names::__FLOAT__],
+            object::ABS => &[names::__ABS__],
             object::HASH => &[names::__HASH__, names::__EQ__],
             object::NEXT => &[names::__NEXT__],
             object::REVERSED_TYPE => &[names::__GETITEM__],
@@ -1511,7 +1561,6 @@ fn takes_base(called: Value) -> bool {
         object::ZIP_TYPE,
         object::ABS,
         object::CHR,
-        object::DIVMOD,
         object::HASH,
         object::HEX,
         object::ITER,

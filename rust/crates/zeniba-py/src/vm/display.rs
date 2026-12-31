@@ -331,7 +331,13 @@ const IN_PIECES: usize = ERRNO_PARTS + 1;
 const IN_MESSAGE: usize = IN_PIECES + 1;
 
 fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    Ok(match frame.step()? {
+    let step = frame.step()?;
+    // A long text takes many steps and no jump, so a stop is taken here. Not
+    // for the host, where a report has to come out whole.
+    if step != 0 && !frame.slot(SINK)?.is_null() {
+        frame.interruptible()?;
+    }
+    Ok(match step {
         0 => {
             reserve(frame, SLOTS)?;
             for slot in [AT, POSITION, OFFSET, QUOTE] {
@@ -575,7 +581,13 @@ fn show_str(frame: &mut Native<'_, '_>, value: Value, then: u8) -> Result<Step, 
 }
 
 fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    Ok(match frame.step()? {
+    let step = frame.step()?;
+    // A long text takes many steps and no jump, so a stop is taken here. Not
+    // for the host, where a report has to come out whole.
+    if step != 0 && !frame.slot(SINK)?.is_null() {
+        frame.interruptible()?;
+    }
+    Ok(match step {
         0 => {
             reserve(frame, SLOTS)?;
             for slot in [AT, POSITION, OFFSET, QUOTE] {
