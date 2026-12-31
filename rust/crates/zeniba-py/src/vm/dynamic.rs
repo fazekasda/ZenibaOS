@@ -218,6 +218,8 @@ const COPIED: usize = 11;
 const SLOTS: u16 = 14;
 /// Bytes of a source that one step copies.
 const COPY_PIECE: usize = 4096;
+/// Bytes that one step of `__repl_print__` writes, as `print` does.
+const PRINT_PIECE: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Builtin {
@@ -240,8 +242,10 @@ const fn dynamic(
         slots: SLOTS,
         step,
         catch: None,
-        // Parsing and compiling a long source takes a long time.
-        calls: Calls::at(&[1, 2]),
+        // Parsing and compiling a long source takes a long time. No call may
+        // start between the pieces of the copy, step 1: it could change the
+        // source.
+        calls: Calls::at(&[2]),
     }
 }
 
@@ -289,10 +293,7 @@ fn run(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault> {
             frame.set_slot(0, function)?;
             Step::Execute { locals, then: 4 }
         }
-        _ => Step::Done(match builtin {
-            Builtin::Exec => Value::NONE,
-            _ => frame.top()?,
-        }),
+        _ => Step::Done(frame.top()?),
     })
 }
 
@@ -310,29 +311,21 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
     if builtin == Builtin::Compile {
         let (file, mode) = (argument(frame, 1)?, argument(frame, 2)?);
         let mut context = frame.context();
-        for value in [source, file] {
-            if string::text(context.heap, value)?.is_none() {
+        // The source is a `str` or `bytes`, the name and the mode are `str`.
+        for (value, bytes_too) in [(source, true), (file, false), (mode, false)] {
+            let fits = match string::text(context.heap, value)? {
+                Some(Text::Str(_)) => true,
+                Some(Text::Bytes(_)) => bytes_too,
+                None => false,
+            };
+            if !fits {
                 let given = ops::type_name(&context, value)?;
                 return Err(context.raise(Error::NotStr(given)));
             }
         }
-        name = match string::text(context.heap, file)? {
-            Some(Text::Bytes(bytes)) => {
-                let len = bytes.len();
-                let mut copy = [0; 256];
-                copy.get_mut(..len.min(256))
-                    .ok_or(Fault::Corrupt)?
-                    .copy_from_slice(bytes.get(..len.min(256)).ok_or(Fault::Corrupt)?);
-                let copy = copy.get(..len.min(256)).ok_or(Fault::Corrupt)?;
-                match string::new_str(context.heap, copy)? {
-                    Some(name) => name,
-                    None => return Err(context.raise(Error::BadType)),
-                }
-            }
-            _ => file,
-        };
+        name = file;
         input = match string::text(context.heap, mode)? {
-            Some(Text::Str(mode) | Text::Bytes(mode)) => match mode {
+            Some(Text::Str(mode)) => match mode {
                 b"single" => Input::Single,
                 b"exec" => Input::File,
                 b"eval" => Input::Eval,
@@ -342,10 +335,7 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
                     return Err(frame.throw(exception));
                 }
             },
-            None => {
-                let given = ops::type_name(&context, mode)?;
-                return Err(context.raise(Error::NotStr(given)));
-            }
+            _ => return Err(Fault::Corrupt),
         };
     } else {
         (globals, locals) = frame.namespaces()?;
@@ -466,6 +456,8 @@ fn copy(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let name = frame.slot(NAME)?;
     let build = new_build(frame.context().heap, source, name, input)?;
     frame.set_slot(STATE, build)?;
+    // A copy of a changeable source is for the build only, and can be large.
+    frame.set_slot(COPY, Value::NULL)?;
     Ok(Step::More(2))
 }
 
@@ -499,12 +491,27 @@ fn repl_print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
         }
         1 => {
+            // From here on the slot of `repr` counts the bytes written.
+            frame.set_slot(0, small(0)?)?;
+            Step::More(2)
+        }
+        2 => {
             let text = frame.top()?;
+            let done = frame.slot(0)?.as_int().ok_or(Fault::Corrupt)?;
+            let done = usize::try_from(done).map_err(|_| Fault::Corrupt)?;
             let mut context = frame.context();
+            context.charge(PRINT_PIECE / 4);
             let text = string::str_bytes(context.heap, text)?;
-            context.host.write(text);
+            let end = text.len().min(done.saturating_add(PRINT_PIECE));
+            context
+                .host
+                .write(text.get(done..end).ok_or(Fault::Corrupt)?);
+            if end < text.len() {
+                let end = i32::try_from(end).map_err(|_| Fault::Corrupt)?;
+                frame.set_slot(0, small(end)?)?;
+                return Ok(Step::More(2));
+            }
             context.host.write(b"\n");
-            context.charge(text.len() / 4);
             let value = frame.slot(2)?;
             frame.keep_underscore(value);
             Step::Done(Value::NONE)

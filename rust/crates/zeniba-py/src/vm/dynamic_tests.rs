@@ -164,7 +164,7 @@ fn a_code_object_runs_as_often_as_it_is_given() {
         "print(exec(compile('z = 3', 'f', 'exec')), z)\n",
         "None 3\n",
     );
-    writes("print(eval(compile(b'2 + 2', b'f', b'eval')))\n", "4\n");
+    writes("print(eval(compile(b'2 + 2', 'f', 'eval')))\n", "4\n");
 }
 
 #[test]
@@ -264,6 +264,14 @@ fn what_is_wrong_in_eval_exec_or_compile_can_be_caught() {
             "TypeError: can't convert 'NoneType' object to str implicitly",
         ),
         ("eval(1)", "TypeError: object with buffer protocol required"),
+        (
+            "compile('1', b'f', 'eval')",
+            "TypeError: can't convert 'bytes' object to str implicitly",
+        ),
+        (
+            "compile('1', 'f', b'eval')",
+            "TypeError: can't convert 'bytes' object to str implicitly",
+        ),
         ("eval('1', 1)", "TypeError: "),
         ("exec('1', {}, [])", "TypeError: "),
         (
@@ -327,4 +335,130 @@ fn a_source_that_the_heap_cannot_hold_is_a_memory_error() {
     let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
     let started = vm.start_source(source.as_bytes(), "t.py", Input::File);
     assert_eq!(started, Err(Fault::NoSpace));
+}
+
+#[test]
+fn exec_gives_what_the_code_gives() {
+    writes(
+        "print(exec(compile('7', 'f', 'eval')), exec('1'))\n",
+        "7 None\n",
+    );
+}
+
+#[test]
+fn globals_without_a_name_have_that_of_the_built_ins() {
+    writes(
+        "print(eval('__name__', {}))\nexec('class C: pass', {})\nprint(__name__)\n",
+        "builtins\n__main__\n",
+    );
+}
+
+#[test]
+fn a_long_value_is_printed_in_pieces() {
+    let expected = format!("'{}'\n", "x".repeat(2000));
+    for drive in DRIVES {
+        let got = session(roomy(), drive, Input::Single, &[b"'x' * 2000\n"]);
+        assert_eq!(got, expected, "fuel {}", drive.fuel);
+    }
+}
+
+/// A scheduled function that changes the source while it is copied would leave
+/// old text in front and new text behind.
+#[test]
+fn no_call_comes_between_the_pieces_of_a_copy() {
+    let source = b"def f():\n    b[4] = 50\n    b[-2] = 50\n\
+                   b = bytearray(b'x = 1\\n' + b'#' * 5000 + b'\\ny = 1\\n')\n\
+                   g = {}\nexec(b, g)\nprint(g['x'], g['y'])\n";
+    for steps in 0..200 {
+        let room = roomy();
+        let mut arena = std::vec![0; room.arena];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut output = Output::default();
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+        vm.start_source(source, "t.py", Input::File).unwrap();
+        // To the line before `exec`, then some steps into it.
+        loop {
+            assert_eq!(vm.run(1), Status::Spent);
+            if vm.depth != 0 && vm.global(vm.globals, "g").is_some() {
+                break;
+            }
+        }
+        for _ in 0..steps {
+            if vm.run(1) != Status::Spent {
+                break;
+            }
+        }
+        let f = vm.global(vm.globals, "f").unwrap();
+        vm.interrupt(f, &[]);
+        assert_eq!(vm.run(u32::MAX), Status::Finished, "after {steps}");
+        let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
+        assert!(
+            output.0 == b"1 1\n" || output.0 == b"2 2\n",
+            "after {steps}: {:?}",
+            String::from_utf8_lossy(&output.0)
+        );
+    }
+}
+
+#[test]
+fn a_next_source_that_finds_no_room_collects_first() {
+    let room = roomy();
+    let mut arena = std::vec![0; room.arena];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(b"x = 1\n", "t.py", Input::File).unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Finished);
+    // Garbage up to the last block.
+    for words in [256, 16, 1] {
+        while vm.heap.alloc(Kind::Raw, words).is_ok() {}
+    }
+    vm.next_source(b"print(x)\n", "t.py", Input::File).unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Finished);
+    let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
+    assert_eq!(output.0, b"1\n");
+}
+
+#[test]
+fn a_source_too_large_to_compile_leaves_room_for_the_next() {
+    let large = format!("x = [{}]\n", "1,".repeat(8000));
+    let got = session(
+        Room::default(),
+        AT_ONCE,
+        Input::File,
+        &[large.as_bytes(), b"print(2)\n"],
+    );
+    assert!(got.contains("MemoryError"), "{got}");
+    assert!(got.ends_with("2\n"), "{got}");
+}
+
+/// The two ways a REPL ran out of memory for good: garbage that no collection
+/// took between two sources, and a failed build that stayed.
+#[test]
+fn a_repl_goes_on_when_its_heap_has_filled() {
+    let room = Room::default();
+    let mut arena = std::vec![0; room.arena];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(b"x = 1\n", "t.py", Input::Single).unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Finished);
+    for at in 0..100 {
+        vm.next_source(b"x = [1] * 50\n", "t.py", Input::Single)
+            .unwrap_or_else(|fault| panic!("{fault:?} at {at}"));
+        assert_eq!(vm.run(u32::MAX), Status::Finished, "at {at}");
+    }
+    let large = format!("[{}]\n", "1,".repeat(6000));
+    vm.next_source(large.as_bytes(), "t.py", Input::Single)
+        .unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Failed);
+    assert_eq!(vm.error(), Some(Error::MemoryError));
+    assert!(vm.loader.is_null());
+    for at in 0..20 {
+        vm.next_source(b"x = 2\n", "t.py", Input::Single).unwrap();
+        assert_eq!(vm.run(u32::MAX), Status::Finished, "at {at}");
+    }
 }
