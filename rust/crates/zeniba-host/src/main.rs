@@ -275,7 +275,7 @@ fn run(options: &Options) -> ExitCode {
         options.fuel
     };
     loop {
-        if options.gc_every_step && vm.request_collection().is_err() {
+        if options.gc_every_step && vm.collect_garbage().is_err() {
             return corrupt("collection");
         }
         match vm.run(fuel) {

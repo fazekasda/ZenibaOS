@@ -47,9 +47,7 @@ fn run(arena: usize, source: &str, drive: Drive, argv: &[&str]) -> (Status, Stri
     let mut status = Status::Spent;
     for _ in 0..1_000_000 {
         if drive.collect {
-            // To its end, or the program would never get a step.
-            vm.request_collection().unwrap();
-            while vm.collection != Collection::Off && vm.run(1) == Status::Spent {}
+            vm.collect_garbage().unwrap();
         }
         status = vm.run(drive.fuel);
         if status != Status::Spent {

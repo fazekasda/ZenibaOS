@@ -304,7 +304,7 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// A whole collection, between two programs.
+    /// A whole collection at once.
     fn collect_all(&mut self) -> Result<(), Fault> {
         let fuel = self.fuel;
         if self.collection == Collection::Off {
@@ -480,14 +480,14 @@ impl<'m> Vm<'m> {
         crate::system::get(&self.heap, state, crate::system::GC_ENABLED) != Ok(Value::FALSE)
     }
 
-    /// Starts a collection between two runs, if none runs and a program is
-    /// under way. It goes on in [`Vm::run`]. It lets an owner test that a
-    /// program keeps what it needs whenever it is collected.
-    pub fn request_collection(&mut self) -> Result<(), Fault> {
-        if self.state == State::Running && self.collection == Collection::Off {
-            self.start_collection()?;
+    /// A whole collection between two runs of a program under way, in one go.
+    /// It lets an owner test that a program keeps what it needs whenever it is
+    /// collected.
+    pub fn collect_garbage(&mut self) -> Result<(), Fault> {
+        match self.state {
+            State::Running => self.collect_all(),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Fills `sys.argv` and `sys.path`, after [`Vm::start`] or

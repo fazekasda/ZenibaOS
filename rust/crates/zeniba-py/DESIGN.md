@@ -354,7 +354,7 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 - **`gc.threshold`** keeps the number in blocks of 16 bytes and has no effect: the collector runs only when an allocation fails.
 - **`gc.mem_free()` and `gc.mem_alloc()`** are in bytes of the arena and count block headers. MicroPython counts blocks of 16 bytes.
 
-`Vm::request_collection` starts a collection between two runs. `zeniba-host` does so after every step with `-X gc-every-step`, which finds a value that nothing roots.
+`Vm::collect_garbage` does a whole collection between two runs. `zeniba-host` does so after every step with `-X gc-every-step`, which finds a value that nothing roots.
 
 ### Functions of modules
 
