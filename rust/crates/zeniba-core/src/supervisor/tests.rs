@@ -143,6 +143,9 @@ fn both(run: &mut Run<'_>, model: &mut Model, step: Step) -> Result<Vec<Order>, 
         Step::Finished(id, outcome, now) => supervisor
             .finished(id, outcome, Time(now))
             .map_err(Fail::Error),
+        Step::Failing(id, cause, now) => supervisor
+            .failing(id, cause, Time(now))
+            .map_err(Fail::Error),
         Step::Exited(id) => supervisor.exited(id).map_err(Fail::Error),
         Step::Dropped(id) => supervisor
             .dropped(ipc, id)
@@ -196,6 +199,8 @@ enum Setup {
     Asked,
     /// "Not responding" is up and a page pauses the process.
     AskedPaused,
+    /// It has failed and still says why.
+    Failing,
     /// It has failed and its error page is up.
     ErrorUp,
     /// Another app waits for its place.
@@ -209,6 +214,7 @@ enum Input {
     Loaded,
     Finished,
     Failed,
+    Failing,
     Exited,
     Dropped,
     Home,
@@ -234,6 +240,7 @@ fn every_state_meets_every_input() {
         Ending,
         Asked,
         AskedPaused,
+        Failing,
         ErrorUp,
         Queued,
     ];
@@ -243,6 +250,7 @@ fn every_state_meets_every_input() {
         Input::Loaded,
         Input::Finished,
         Input::Failed,
+        Input::Failing,
         Input::Exited,
         Input::Dropped,
         Input::Home,
@@ -293,6 +301,7 @@ fn every_state_meets_every_input() {
                     Step::Slice(id, Slice::Busy, NOT_RESPONDING_MS),
                     Step::Pause(id),
                 ],
+                Failing => &[loaded, Step::Failing(id, Cause::Exception, 0)],
                 ErrorUp => &[loaded, failed, Step::Dropped(id)],
                 Queued => &[loaded, other],
             };
@@ -306,6 +315,7 @@ fn every_state_meets_every_input() {
                 Input::Loaded => loaded,
                 Input::Finished => Step::Finished(id, Ok(()), 9),
                 Input::Failed => Step::Finished(id, Err(Cause::ArenaFull), 9),
+                Input::Failing => Step::Failing(id, Cause::Broken, 9),
                 Input::Exited => Step::Exited(id),
                 Input::Dropped => Step::Dropped(id),
                 Input::Home => Step::Home(9),
@@ -330,6 +340,47 @@ fn home_after_a_failed_load_leaves_no_error_page() {
     assert_eq!(run.finished(id, Err(Cause::Broken), 1), [Order::Drop(id)]);
     assert!(list(run.supervisor.home(Time(2))).is_empty());
     assert!(run.dropped(id).is_empty());
+}
+
+#[test]
+fn a_failure_that_is_still_told_stays_a_failure() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let failing = |run: &mut Run<'_>, id, now| {
+        let orders = run.supervisor.failing(id, Cause::Broken, Time(now));
+        assert!(list(orders.unwrap()).is_empty());
+    };
+    // Also before it has loaded, and whatever asks it to end.
+    let id = loaded_process(&run.start(Place::Foreground, APP, 0).unwrap()).unwrap();
+    failing(&mut run, id, 0);
+    assert!(list(run.supervisor.stop(id, Time(1)).unwrap()).is_empty());
+    assert_eq!(run.state(FG), State::Stopping);
+    assert_eq!(run.finished(id, Err(Cause::Broken), 2), [Order::Drop(id)]);
+    let orders = run.dropped(id);
+    assert!(matches!(
+        orders[..],
+        [Order::ShowError {
+            cause: Cause::Broken,
+            ..
+        }]
+    ));
+    // A second stop ends it.
+    let id = run.running(Place::Foreground, APP);
+    failing(&mut run, id, 10);
+    assert!(list(run.supervisor.stop(id, Time(11)).unwrap()).is_empty());
+    assert_eq!(
+        list(run.supervisor.stop(id, Time(12)).unwrap()),
+        [Order::Drop(id)]
+    );
+    assert_eq!(run.dropped(id).len(), 1);
+    assert_eq!(run.last(FG), Some(End::Failed(Cause::Broken)));
+    // The time limit does too, and this is the third failure.
+    let id = run.running(Place::Background, APP);
+    failing(&mut run, id, 20);
+    assert_eq!(run.supervisor.next_deadline(), Some(Time(20 + ON_EXIT_MS)));
+    let orders = list(run.supervisor.expire(Time(20 + ON_EXIT_MS)));
+    assert_eq!(orders, [Order::Drop(id)]);
+    assert!(run.dropped(id).contains(&Order::NoticeGivenUp { app: APP }));
 }
 
 #[test]
@@ -913,7 +964,7 @@ fn random_run(seed: u64, reached: &mut [u32; KINDS]) -> usize {
             0 => None,
             len => Some(pool[random.below(len as u64) as usize]),
         };
-        let step = match (random.below(14), id) {
+        let step = match (random.below(15), id) {
             (0, _) => {
                 let place = [Place::Foreground, Place::Background][random.below(2) as usize];
                 let starter = [Starter::Wearer, Starter::System][random.below(2) as usize];
@@ -944,6 +995,7 @@ fn random_run(seed: u64, reached: &mut [u32; KINDS]) -> usize {
             }
             (5, Some(id)) => Step::Dropped(id),
             (12, Some(id)) => Step::Exited(id),
+            (13, Some(id)) => Step::Failing(id, Cause::Exception, now),
             (6, Some(id)) => Step::Stop(id, now),
             (7, Some(id)) => Step::Pause(id),
             (8, Some(id)) => Step::Resume(id),

@@ -1,5 +1,7 @@
 extern crate std;
 
+use core::num::NonZeroU64;
+
 use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
@@ -9,7 +11,7 @@ use zeniba_core::{
     Ipc, MESSAGE, PAGE, ProcessId, RequestValues, TOPIC_VALUE, TOPICS, Time, TopicValues,
 };
 use zeniba_py::module::ModuleList;
-use zeniba_py::{Frame, Value};
+use zeniba_py::{Frame, Status, Value, object};
 
 use super::{Platform, ProcessHost, Program, Runner, Turn};
 
@@ -17,8 +19,24 @@ use super::{Platform, ProcessHost, Program, Runner, Turn};
 mod net {
     use super::Board;
     use crate::runner::ProcessHost;
-    use zeniba_py::Fault;
+    use core::num::NonZeroU64;
     use zeniba_py::bind::{Callable, Py};
+    use zeniba_py::handle::NewHandle;
+    use zeniba_py::{Error, Fault};
+
+    #[py_class(kind = 1, name = "file")]
+    pub struct File;
+
+    #[py_fn]
+    pub fn open(mut py: Py) -> Result<NewHandle<File>, Fault> {
+        let handle = py.new_handle::<File>()?;
+        py.commit_open(handle, (), |host: &mut ProcessHost<Board>, ()| {
+            host.platform.opened += 1;
+            let number = host.platform.opened;
+            host.platform.open.push(number);
+            NonZeroU64::new(number).ok_or(Error::IntOverflow)
+        })
+    }
 
     /// Sets `on_exit`.
     #[py_fn]
@@ -44,6 +62,11 @@ struct Board {
     written: Vec<u8>,
     now_us: u64,
     kept: Option<u32>,
+    /// What `ticks_us` goes on by at each call.
+    tick_us: u64,
+    /// How many handles were made, and those that are open.
+    opened: u64,
+    open: Vec<u64>,
 }
 
 impl Platform for Board {
@@ -51,7 +74,14 @@ impl Platform for Board {
         self.written.extend_from_slice(bytes);
     }
 
+    fn close_handle(&mut self, _: u16, number: NonZeroU64) {
+        let before = self.open.len();
+        self.open.retain(|&open| open != number.get());
+        assert_eq!(self.open.len() + 1, before, "closed once");
+    }
+
     fn ticks_us(&mut self) -> u64 {
+        self.now_us = self.now_us.wrapping_add(self.tick_us);
         self.now_us
     }
 
@@ -101,6 +131,10 @@ impl One {
     }
 
     fn sized(source: &str, words: usize) -> Self {
+        Self::of(Program::Source(source.as_bytes(), "app.py"), words).unwrap()
+    }
+
+    fn of(program: Program<'_>, words: usize) -> Result<Self, Cause> {
         let mut ipc = ipc();
         let mut supervisor = Supervisor::new(4096);
         let orders = supervisor
@@ -114,13 +148,12 @@ impl One {
             )
             .unwrap();
         let id = loading(orders).unwrap().0;
-        let program = Program::Source(source.as_bytes(), "app.py");
-        let runner = runner(id, words, program).unwrap();
-        Self {
+        let runner = runner(id, words, program)?;
+        Ok(Self {
             ipc,
             runner,
             now: 0,
-        }
+        })
     }
 
     /// One slice, a millisecond after the last.
@@ -443,12 +476,13 @@ impl Random {
     }
 }
 
-const APPS: [&str; 5] = [
+const APPS: [&str; 6] = [
     "import net\ndef bye():\n    print('bye')\nnet.set(bye)\nimport time\nwhile True:\n    time.sleep_ms(3)\n",
     "l = []\nwhile True:\n    l.append([1] * 50)\n",
     "def g():\n    while True:\n        yield 1\nfor x in g():\n    pass\n",
     "import time\ntime.sleep_ms(20)\nraise ValueError\n",
     "import net\nnet.set(print)\n",
+    "import net\nf = net.open()\ng = net.open()\nh = net.open()\ng.close()\nwhile True:\n    pass\n",
 ];
 
 /// A supervisor with its owner, which does what it is told.
@@ -458,6 +492,9 @@ struct World {
     runners: Vec<(Runner<'static, Board>, bool)>,
     now: Time,
     ended: usize,
+    /// Pages of the pool taken for handles, and handles that the owner closed.
+    pages: usize,
+    closed: u64,
 }
 
 impl World {
@@ -493,7 +530,10 @@ impl World {
                 }
                 Order::Drop(id) => {
                     let at = self.find(id).unwrap();
-                    self.runners.swap_remove(at);
+                    let (mut runner, _) = self.runners.swap_remove(at);
+                    // No run and no collection closes these.
+                    self.closed += runner.host().unwrap().platform.open.len() as u64;
+                    drop(runner.host().unwrap().platform.open.drain(..));
                     self.ended += 1;
                     let (_, orders) = self.supervisor.dropped(&mut self.ipc, id).unwrap();
                     orders
@@ -510,8 +550,24 @@ impl World {
             return;
         }
         let id = runner.id();
+        let before = runner.host().unwrap().platform.opened;
         let turn = runner.slice(&mut self.ipc, self.now, fuel);
+        for _ in before..runner.host().unwrap().platform.opened {
+            // The owner gives each handle a page, as the object of a module.
+            if self
+                .ipc
+                .buffers
+                .create(&mut self.ipc.pool, id, PAGE)
+                .is_ok()
+            {
+                self.pages += 1;
+            }
+        }
         let orders = match turn {
+            Turn::Failing(cause) => {
+                *paused = false;
+                self.supervisor.failing(id, cause, self.now)
+            }
             Turn::Loaded => self.supervisor.loaded(id),
             Turn::Ran(slice) => self.supervisor.slice(id, slice, self.now),
             Turn::Waits => self.supervisor.slice(id, Slice::Alive, self.now),
@@ -531,6 +587,8 @@ fn three_processes_killed_at_random_points_leave_nothing() {
         runners: Vec::new(),
         now: Time(0),
         ended: 0,
+        pages: 0,
+        closed: 0,
     };
     let mut random = Random(0x2545_F491_4F6C_DD1D);
     let mut most = 0;
@@ -574,6 +632,8 @@ fn three_processes_killed_at_random_points_leave_nothing() {
     }
     assert_eq!(most, 3);
     assert!(world.ended > 100, "{}", world.ended);
+    assert!(world.pages > 20, "{}", world.pages);
+    assert!(world.closed > 20, "{}", world.closed);
     while !world.runners.is_empty() {
         let id = world.runners[0].0.id();
         let orders = world.supervisor.stop(id, world.now).unwrap();
@@ -584,4 +644,404 @@ fn three_processes_killed_at_random_points_leave_nothing() {
     }
     assert_eq!(world.ipc.pool.used(), 0);
     assert_eq!(world.ipc.next_deadline(), None);
+}
+
+/// `n = 6`, `def f(x): return x * 7`, `print('image', f(n))` as `app.py`.
+const IMAGE: &[u8] = &[
+    0x4d, 0x06, 0x00, 0x1f, 0x07, 0x00, 0x0c, 0x61, 0x70, 0x70, 0x2e, 0x70, 0x79, 0x00, 0x0f, 0x0a,
+    0x69, 0x6d, 0x61, 0x67, 0x65, 0x00, 0x02, 0x66, 0x00, 0x02, 0x6e, 0x00, 0x81, 0x77, 0x02, 0x78,
+    0x00, 0x81, 0x5c, 0x18, 0x06, 0x01, 0x23, 0x44, 0x86, 0x16, 0x04, 0x32, 0x00, 0x16, 0x03, 0x11,
+    0x05, 0x10, 0x02, 0x11, 0x03, 0x11, 0x04, 0x34, 0x01, 0x34, 0x02, 0x59, 0x51, 0x63, 0x01, 0x48,
+    0x11, 0x06, 0x03, 0x06, 0x40, 0xb0, 0x87, 0xf4, 0x63,
+];
+
+#[test]
+fn runs_an_image() {
+    let mut one = One::of(Program::Image(IMAGE), ARENA_WORDS).unwrap();
+    assert_eq!(one.until(1, |turn| turn == Turn::Loaded), Turn::Loaded);
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "image 42\n");
+}
+
+#[test]
+fn a_damaged_image_is_broken() {
+    let mut magic = IMAGE.to_vec();
+    magic[0] = b'N';
+    for image in [&magic[..], &IMAGE[..IMAGE.len() - 9], &IMAGE[..3], &[]] {
+        let mut one = One::of(Program::Image(image), ARENA_WORDS).unwrap();
+        assert_eq!(one.end(), Turn::Finished(Err(Cause::Broken)), "{image:?}");
+        assert_eq!(one.written(), one.text());
+    }
+}
+
+#[test]
+fn an_image_too_large_for_its_arena() {
+    let mut large = IMAGE.to_vec();
+    large.resize(20_000, 0);
+    let refused = One::of(Program::Image(&large), 4096).err();
+    assert_eq!(refused, Some(Cause::ArenaFull));
+    // One that is taken, and leaves no room to load it.
+    let mut full = 0;
+    for len in (8000..16_384).step_by(64) {
+        large.resize(len, 0);
+        if let Ok(mut one) = One::of(Program::Image(&large), 4096) {
+            let turn = one.end();
+            full += usize::from(turn == Turn::Finished(Err(Cause::ArenaFull)));
+        }
+    }
+    assert!(full > 0);
+}
+
+/// Where a process is when its VM breaks.
+#[derive(Clone, Copy, Debug)]
+enum Broken {
+    Loading,
+    Running,
+    Reporting,
+    OnExit,
+}
+
+#[test]
+fn a_corrupt_vm_ends_its_process_once() {
+    let sleeps = "import time\nwhile True:\n    time.sleep_ms(3)\n";
+    let fails = "raise ValueError\n";
+    let exits =
+        "import net\nimport time\ndef bye():\n    time.sleep(100)\nnet.set(bye)\ntime.sleep(100)\n";
+    for (at, source) in [
+        (Broken::Loading, sleeps),
+        (Broken::Running, sleeps),
+        (Broken::Reporting, fails),
+        (Broken::OnExit, exits),
+    ] {
+        let mut ipc = ipc();
+        let mut supervisor = Supervisor::new(4096);
+        let orders = supervisor
+            .start(
+                &mut ipc,
+                Place::Foreground,
+                App(1),
+                64,
+                Starter::Wearer,
+                Time(0),
+            )
+            .unwrap();
+        let id = loading(orders).unwrap().0;
+        let program = Program::Source(source.as_bytes(), "app.py");
+        let mut runner = runner(id, ARENA_WORDS, program).unwrap();
+        match at {
+            Broken::Loading => {
+                assert_eq!(runner.slice(&mut ipc, Time(1), 1), Turn::Ran(Slice::Busy))
+            }
+            Broken::Running | Broken::OnExit => {
+                while runner.slice(&mut ipc, Time(1), 64) != Turn::Waits {}
+                assert!(ipc.next_deadline().is_some());
+                let _ = supervisor.loaded(id).unwrap();
+            }
+            Broken::Reporting => {
+                while runner.slice(&mut ipc, Time(1), 1) != Turn::Loaded {}
+                let _ = supervisor.loaded(id).unwrap();
+                // The first turn after the failure only starts the report.
+                let turn = runner.slice(&mut ipc, Time(1), 64);
+                assert_eq!(turn, Turn::Failing(Cause::Exception));
+                let _ = supervisor.failing(id, Cause::Exception, Time(1)).unwrap();
+            }
+        }
+        if matches!(at, Broken::OnExit) {
+            let _ = supervisor.stop(id, Time(1)).unwrap();
+            assert!(runner.exit(&mut ipc));
+            assert_eq!(runner.slice(&mut ipc, Time(1), 64), Turn::Waits);
+        }
+        runner.vm.corrupt_for_tests();
+        let orders = match runner.slice(&mut ipc, Time(2), 64) {
+            Turn::Finished(outcome) => supervisor.finished(id, outcome, Time(2)),
+            Turn::Exited => supervisor.exited(id),
+            turn => panic!("{at:?}: {turn:?}"),
+        }
+        .unwrap();
+        assert!(
+            orders.iter().any(|order| order == Order::Drop(id)),
+            "{at:?}"
+        );
+        for _ in 0..3 {
+            assert_eq!(runner.slice(&mut ipc, Time(3), 64), Turn::Waits, "{at:?}");
+        }
+        assert!(!runner.exit(&mut ipc), "{at:?}");
+        let _ = supervisor.dropped(&mut ipc, id).unwrap();
+        assert_eq!(ipc.next_deadline(), None, "{at:?}");
+        assert_eq!(ipc.pool.used(), 0);
+    }
+}
+
+#[test]
+fn a_sleep_never_takes_less_than_asked() {
+    // The slice has used 4 ms when the program calls `sleep`.
+    for (sleep, delay) in [("sleep_ms(5)", 10), ("sleep_us(1)", 6), ("sleep_ms(0)", 5)] {
+        let mut one = One::new(&std::format!("import time\ntime.{sleep}\n"));
+        one.until(64, |turn| turn == Turn::Loaded);
+        let host = one.runner.host().unwrap();
+        host.platform.tick_us = 4000;
+        // The zero points of the two clocks differ.
+        host.platform.now_us = u64::MAX - 2000;
+        // The timer comes with the slice that calls `sleep`.
+        while one.ipc.next_deadline().is_none() {
+            one.slice(64);
+        }
+        let due = Some(Time(one.now + delay));
+        assert_eq!(one.ipc.next_deadline(), due, "{sleep}");
+    }
+}
+
+#[test]
+fn a_sleep_without_a_free_timer_raises_and_runs_on() {
+    let source =
+        "import time\ntry:\n    time.sleep(1)\nexcept RuntimeError:\n    print('raised')\n";
+    let mut one = One::new(source);
+    let id = one.runner.id();
+    while one.ipc.timers.once(id, Time(0), 1_000_000).is_ok() {}
+    let turn = one.until(64, |turn| matches!(turn, Turn::Waits | Turn::Finished(_)));
+    assert_eq!(turn, Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "raised\n");
+}
+
+#[test]
+fn takes_only_the_marks_of_its_own_timers() {
+    let mut one = One::new("import time\ntime.sleep_ms(20)\ntime.sleep_ms(20)\n");
+    let id = one.runner.id();
+    let other = one.ipc.timers.once(id, Time(0), 3).unwrap();
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.ipc.timers.take(other), Ok(true));
+}
+
+#[test]
+fn a_released_function_does_not_start() {
+    let source = "import net\ndef f(x):\n    print('called')\nnet.add(f)\nwhile True:\n    pass\n";
+    let mut one = One::new(source);
+    one.run(40);
+    let number = one.kept();
+    assert!(one.runner.call(number, Value::NONE));
+    // The VM has the call, and no frame for it yet.
+    assert_eq!(one.slice(0), Turn::Ran(Slice::Busy));
+    assert!(one.runner.vm.call_pending());
+    one.runner.release(number);
+    assert!(!one.runner.vm.call_pending());
+    one.run(40);
+    assert_eq!(one.written(), "");
+}
+
+#[test]
+fn a_long_traceback_is_cut_between_characters() {
+    for pad in ["", "a", "aa", "aaa"] {
+        let source = std::format!("raise ValueError('{pad}' + '\u{20ac}' * 300)\n");
+        let mut one = One::new(&source);
+        assert_eq!(one.end(), Turn::Finished(Err(Cause::Exception)));
+        let text = one.runner.error_text().to_vec();
+        assert!(text.len() > super::ERROR_TEXT - 3, "{}", text.len());
+        assert!(core::str::from_utf8(&text).is_ok(), "{pad}");
+        // Read again, it is the same.
+        assert_eq!(one.runner.error_text(), text);
+    }
+}
+
+#[test]
+fn a_stop_while_the_traceback_is_written_leaves_it_a_failure() {
+    let mut ipc = ipc();
+    let mut supervisor = Supervisor::new(4096);
+    let orders = supervisor
+        .start(
+            &mut ipc,
+            Place::Foreground,
+            App(1),
+            64,
+            Starter::Wearer,
+            Time(0),
+        )
+        .unwrap();
+    let id = loading(orders).unwrap().0;
+    let source = "def f(n):\n    if n:\n        f(n - 1)\n    raise KeyError(n)\nf(5)\n";
+    let program = Program::Source(source.as_bytes(), "app.py");
+    let mut runner = runner(id, ARENA_WORDS, program).unwrap();
+    let cause = loop {
+        match runner.slice(&mut ipc, Time(1), 1) {
+            Turn::Loaded => assert_eq!(supervisor.loaded(id).unwrap().iter().count(), 0),
+            Turn::Failing(cause) => break cause,
+            _ => {}
+        }
+    };
+    assert_eq!(
+        supervisor
+            .failing(id, cause, Time(1))
+            .unwrap()
+            .iter()
+            .count(),
+        0
+    );
+    assert_eq!(supervisor.stop(id, Time(2)).unwrap().iter().count(), 0);
+    assert!(!runner.exit(&mut ipc));
+    let outcome = loop {
+        if let Turn::Finished(outcome) = runner.slice(&mut ipc, Time(3), 1) {
+            break outcome;
+        }
+    };
+    assert_eq!(outcome, Err(Cause::Exception));
+    let orders = supervisor.finished(id, outcome, Time(3)).unwrap();
+    assert!(orders.iter().eq([Order::Drop(id)]));
+    let (_, orders) = supervisor.dropped(&mut ipc, id).unwrap();
+    let cause = Cause::Exception;
+    let page = |order| matches!(order, Order::ShowError { cause: c, .. } if c == cause);
+    assert!(orders.iter().any(page));
+}
+
+/// Loads, then does `steps` single steps, then asks for the end. `None` once
+/// the program ends before that.
+fn exit_after(source: &str, steps: usize) -> Option<std::string::String> {
+    let mut one = One::new(source);
+    one.until(64, |turn| turn == Turn::Loaded);
+    for _ in 0..steps {
+        if matches!(one.slice(1), Turn::Failing(_) | Turn::Finished(_)) {
+            return None;
+        }
+    }
+    if one.runner.host().unwrap().on_exit.is_none() {
+        return Some("unset".into());
+    }
+    assert!(one.exit(), "{steps}");
+    assert_eq!(one.end(), Turn::Exited, "{steps}");
+    Some(one.written())
+}
+
+#[test]
+fn on_exit_runs_also_while_an_exception_is_on_its_way() {
+    for raise in ["sys.exit()", "raise ValueError"] {
+        let source = std::format!(
+            "import net\nimport sys\ndef bye():\n    print('bye')\nnet.set(bye)\ndef c():\n    {raise}\ndef b():\n    c()\ndef a():\n    b()\na()\n"
+        );
+        let mut steps = 0;
+        let mut ran = 0;
+        while let Some(written) = exit_after(&source, steps) {
+            if written != "unset" {
+                assert_eq!(written, "bye\n", "{raise} {steps}");
+                ran += 1;
+            }
+            steps += 1;
+            assert!(steps < 500);
+        }
+        assert!(ran > 5, "{raise} {ran}");
+    }
+}
+
+#[test]
+fn an_exit_after_each_single_step_runs_on_exit() {
+    let source = "
+import net
+def bye():
+    print('bye')
+net.set(bye)
+def g():
+    for i in range(3):
+        yield [i] * 40
+def k(x):
+    return -x[0]
+for n in range(3):
+    sorted(g(), key=k)
+    try:
+        {}[1]
+    except KeyError:
+        pass
+while True:
+    pass
+";
+    for steps in 0..700 {
+        let written = exit_after(source, steps).unwrap();
+        assert!(
+            written == "unset" || written == "bye\n",
+            "{steps}: {written}"
+        );
+    }
+}
+
+#[test]
+fn on_exit_starts_when_the_program_has_no_room_left() {
+    let head = "
+import net
+import time
+def bye():
+    print('bye')
+net.set(bye)
+def deep(n, end):
+    if n:
+        deep(n - 1, end)
+    else:
+        end()
+def sleeps():
+    time.sleep(100)
+def spins():
+    n = 0
+    while True:
+        n += 1
+";
+    // At the end of the frame table, and in a call that is that deep.
+    for depth in 22..34 {
+        for end in ["sleeps", "spins"] {
+            for call in [false, true] {
+                let main = match call {
+                    false => std::format!(
+                        "try:\n    deep({depth}, {end})\nexcept RuntimeError:\n    pass\nwhile True:\n    pass\n"
+                    ),
+                    true => std::format!(
+                        "def f(x):\n    deep({depth}, {end})\nnet.add(f)\nwhile True:\n    pass\n"
+                    ),
+                };
+                let mut one = One::new(&std::format!("{head}{main}"));
+                one.run(400);
+                if call {
+                    let number = one.kept();
+                    assert!(one.runner.call(number, Value::NONE));
+                }
+                for _ in 0..200 {
+                    let _ = one.slice(64);
+                }
+                if one.runner.stage == super::Stage::Running {
+                    assert!(one.exit(), "{depth} {end} {call}");
+                    assert_eq!(one.end(), Turn::Exited, "{depth} {end} {call}");
+                    assert!(one.written().ends_with("bye\n"), "{depth} {end} {call}");
+                }
+            }
+        }
+    }
+    // A stack that is full before the frame table is.
+    let many: Vec<_> = (0..24).map(|i| std::format!("v{i}")).collect();
+    let many = many.join(" = ");
+    let full = std::format!(
+        "{head}def fill():\n    {many} = 0\n    try:\n        fill()\n    except RuntimeError:\n        spins()\nfill()\n"
+    );
+    let mut one = One::new(&full);
+    one.run(200);
+    assert!(one.exit());
+    assert_eq!(one.end(), Turn::Exited);
+    assert_eq!(one.written(), "bye\n");
+}
+
+#[test]
+fn a_wait_below_on_exit_takes_no_result() {
+    let mut one = One::new("import net\nimport time\nnet.set(print)\ntime.sleep(100)\n");
+    one.until(64, |turn| turn == Turn::Waits);
+    let (operation, _) = one.runner.timers[0].unwrap();
+    assert!(one.runner.vm.waits_for(operation));
+    assert!(one.exit());
+    assert!(!one.runner.vm.waits_for(operation));
+    assert!(!one.runner.deliver(operation, Value::NONE));
+    assert_eq!(one.end(), Turn::Exited);
+    assert!(!one.runner.deliver(operation, Value::NONE));
+}
+
+#[test]
+fn a_raise_at_a_program_that_has_ended_breaks_nothing() {
+    let mut one = One::new("import net\ndef bye():\n    print('bye')\nnet.set(bye)\n");
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    one.runner.vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+    assert_eq!(one.runner.vm.run(64), Status::Finished);
+    assert!(one.exit());
+    one.runner.vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+    assert_ne!(one.runner.vm.run(1), Status::Corrupt);
+    assert_eq!(one.end(), Turn::Exited);
 }

@@ -329,7 +329,7 @@ Vm::raise(exception_type)
 Vm::print_exception(fuel)
 ```
 
-`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. `end_with` is a last call, for what runs when a process ends: nothing below it goes on, its return ends the program and so does an exception that leaves it, and it also runs after the program has ended. `is_loading`, `host`, `call_pending`, `in_call` and `call_stuck` tell the owner where the VM stands.
+`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. `end_with` is a last call, for what runs when a process ends: it starts as soon as the top frame lets a call in, then drops every frame, and an exception that the program has not handled by then goes with them. Its return ends the program and so does an exception that leaves it, and it also runs after the program has ended. So it starts over a call that hangs and when the stack or the frame table is full. A frame that waits always lets it in. A built-in that lets no call in ends by itself first. `is_loading`, `host`, `call_pending`, `in_call` and `call_stuck` tell the owner where the VM stands.
 
 Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
 

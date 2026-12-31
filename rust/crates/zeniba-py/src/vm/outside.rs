@@ -71,6 +71,10 @@ impl Vm<'_> {
         let frames = self.frames.get(..self.depth)?;
         // The newest first, so an interrupting call comes before what it
         // interrupted.
+        // The last call is about to drop them all.
+        if self.last && self.call_pending() {
+            return None;
+        }
         let n = frames
             .iter()
             .rposition(|frame| frame.waiting && frame.wait == operation)?;
@@ -89,9 +93,10 @@ impl Vm<'_> {
     /// `false` without a running program, while a call is pending, and for
     /// arguments that do not fit these rules.
     pub fn interrupt(&mut self, function: Value, arguments: &[Value]) -> bool {
+        let pending = self.call_pending();
         let [first, rest @ ..] = &mut self.call;
         if self.state != State::Running
-            || !first.is_null()
+            || pending
             || function.is_null()
             || !arguments.iter().all(|&value| is_immediate(value))
         {
@@ -103,17 +108,35 @@ impl Vm<'_> {
         rest.copy_from_slice(arguments);
         *first = function;
         self.call_arguments = arguments.len();
+        self.call_number = None;
         true
+    }
+
+    /// As [`Vm::interrupt`], with the kept function of this number. It does
+    /// not start once the number has been released. `false` also for a number
+    /// that names nothing.
+    pub fn interrupt_kept(&mut self, number: u32, arguments: &[Value]) -> bool {
+        let Some(function) = self.callbacks.get(number) else {
+            return false;
+        };
+        let taken = self.interrupt(function, arguments);
+        if taken {
+            self.call_number = Some(number);
+        }
+        taken
     }
 
     /// Ends the program with a call of `function`, which the program must
     /// still hold, without arguments. It is for a function that runs when a
-    /// process ends. The call starts as one of [`Vm::interrupt`] does, also
-    /// while another such call runs, and also after the program has ended.
-    /// Nothing below it goes on: when it returns, [`Vm::run`] says `Finished`,
-    /// and an exception that leaves it is the program's end. It takes the
-    /// place of a pending call and of an exception from outside. `false`
-    /// while the program loads, and after it could not.
+    /// process ends. It starts as soon as what runs lets a call in, also while
+    /// another such call runs, and also after the program has ended. Then
+    /// every frame goes, so it has the whole stack and the frame table, and
+    /// nothing goes on: when it returns, [`Vm::run`] says `Finished`, and an
+    /// exception that leaves it is the program's end. It takes the place of a
+    /// pending call, of an exception from outside and of one that the program
+    /// has not handled yet. From here on [`Vm::deliver`] says `false` until
+    /// the call has started. `false` while the program loads, and after it
+    /// could not.
     pub fn end_with(&mut self, function: Value) -> bool {
         if function.is_null() {
             return false;
@@ -121,15 +144,17 @@ impl Vm<'_> {
         match self.state {
             State::Running => {}
             // Nothing has a frame any more.
-            State::Finished | State::Failed if self.depth == 0 => {
-                self.raised = Value::NULL;
-                self.error = None;
-                self.report = None;
-                self.calling = false;
-                self.state = State::Running;
-            }
+            State::Finished | State::Failed if self.depth == 0 => {}
             _ => return false,
         }
+        // Without a frame the last end is over, with all it said.
+        if self.depth == 0 {
+            self.raised = Value::NULL;
+            self.error = None;
+            self.report = None;
+            self.calling = false;
+        }
+        self.state = State::Running;
         self.drop_call();
         self.interrupted = Value::NULL;
         self.call[0] = function;
@@ -143,7 +168,10 @@ impl Vm<'_> {
     /// program waits: the owner then ends the wait, or raises with
     /// [`Vm::raise`].
     pub fn call_pending(&self) -> bool {
-        !self.call[0].is_null()
+        let released = self
+            .call_number
+            .is_some_and(|number| self.callbacks.get(number).is_none());
+        !self.call[0].is_null() && !released
     }
 
     /// Whether a call of [`Vm::interrupt`] has a frame and has not returned.
@@ -182,6 +210,7 @@ impl Vm<'_> {
     pub(super) fn drop_call(&mut self) {
         self.call = [Value::NULL; CALL_VALUES];
         self.call_arguments = 0;
+        self.call_number = None;
         self.last = false;
     }
 
@@ -218,12 +247,9 @@ impl Vm<'_> {
     /// ([`Calls`](crate::object::Calls)). The frame table has to hold the
     /// frame of the call as well.
     pub(super) fn call_can_start(&self) -> bool {
-        // The last call of a program that has ended.
-        if self.depth == 0 {
-            return self.last && !self.call[0].is_null();
-        }
         let Some(top) = self.depth.checked_sub(1).and_then(|n| self.frames.get(n)) else {
-            return false;
+            // The last call of a program that has ended.
+            return self.last && self.call_pending();
         };
         // A job over texts says by its operands whether one may start, and the
         // frame that asked for it has to let one in as well.
@@ -234,12 +260,14 @@ impl Vm<'_> {
             }
             false => takes_call(top),
         };
+        // The last call drops what runs, so it needs no room above it.
         between
-            && !self.call[0].is_null()
-            && self.interrupted.is_null()
-            && (!self.calling || self.last)
-            && self.depth + 1 < self.frames.len()
-            && top.end() + usize::from(INTERRUPT.slots) <= self.stack.len()
+            && self.call_pending()
+            && (self.last
+                || self.interrupted.is_null()
+                    && !self.calling
+                    && self.depth + 1 < self.frames.len()
+                    && top.end() + usize::from(INTERRUPT.slots) <= self.stack.len())
     }
 
     /// Whether the `TEXT_JOB` of `frame` reads nothing that a call could
@@ -254,6 +282,10 @@ impl Vm<'_> {
     /// Puts the frame of the pending call on top.
     pub(super) fn push_call(&mut self) -> Result<(), Fault> {
         self.fuel = self.fuel.saturating_sub(1);
+        if self.last {
+            self.drop_frames()?;
+            self.collected = false;
+        }
         let base = match self.depth {
             0 => 0,
             _ => self.frame()?.end(),

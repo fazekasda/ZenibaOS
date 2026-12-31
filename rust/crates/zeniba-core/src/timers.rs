@@ -95,6 +95,18 @@ impl Timers {
         Ok(TimerId { process, key })
     }
 
+    /// Takes the mark of this one timer, as [`Self::take_fired`] does, and
+    /// leaves the marks of the others. `false` without a mark.
+    pub fn take(&mut self, id: TimerId) -> Result<bool, Error> {
+        let table = self.processes.get_mut(id.process)?;
+        let timer = table.get_mut(id.key).ok_or(Error::Stale)?;
+        let fired = timer.fired.take().is_some();
+        if fired && timer.due.is_none() {
+            table.remove(id.key);
+        }
+        Ok(fired)
+    }
+
     /// Ends the timer and drops a mark that was not taken.
     pub fn cancel(&mut self, id: TimerId) -> Result<(), Error> {
         let table = self.processes.get_mut(id.process)?;
@@ -210,6 +222,22 @@ mod tests {
         let _ = timers.expire(Time(20));
         assert_eq!(timers.take_fired(process), Ok(Some(fast)));
         assert_eq!(timers.take_fired(process), Ok(Some(slow)));
+    }
+
+    #[test]
+    fn one_mark_is_taken_and_the_others_stay() {
+        let (_, mut timers, process) = started();
+        let first = timers.once(process, Time(0), 1).unwrap();
+        let second = timers.once(process, Time(0), 2).unwrap();
+        let every = timers.every(process, Time(0), 2).unwrap();
+        assert_eq!(timers.take(second), Ok(false));
+        let _ = timers.expire(Time(2));
+        assert_eq!(timers.take(second), Ok(true));
+        assert_eq!(timers.take(second), Err(Error::Stale));
+        assert_eq!(timers.take(every), Ok(true));
+        assert_eq!(timers.take(every), Ok(false));
+        assert_eq!(timers.take_fired(process), Ok(Some(first)));
+        assert_eq!(timers.take_fired(process), Ok(None));
     }
 
     #[test]

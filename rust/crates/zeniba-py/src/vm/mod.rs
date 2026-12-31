@@ -205,6 +205,8 @@ pub struct Vm<'m> {
     call_arguments: usize,
     /// An interrupting call has a frame.
     calling: bool,
+    /// The number of the pending call's function, if it was called by it.
+    call_number: Option<u32>,
     /// The pending call ends the program, see [`Vm::end_with`].
     last: bool,
     /// The functions that the host keeps to call later.
@@ -247,6 +249,7 @@ impl<'m> Vm<'m> {
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
             calling: false,
+            call_number: None,
             last: false,
             callbacks: Callbacks::default(),
             report: None,
@@ -259,6 +262,13 @@ impl<'m> Vm<'m> {
     pub fn with_modules(mut self, modules: &ModuleList) -> Self {
         self.modules.give(modules);
         self
+    }
+
+    /// The state after a broken invariant, which no program brings about, so
+    /// that the tests of an owner can see what it does then.
+    #[doc(hidden)]
+    pub fn corrupt_for_tests(&mut self) {
+        self.state = State::Corrupt;
     }
 
     /// What a built-in gets to work with, so that the tests of a module can
@@ -435,20 +445,32 @@ impl<'m> Vm<'m> {
 
     /// One step of the program.
     fn advance(&mut self) -> Result<(), Fault> {
+        let ending = self.last && self.call_pending();
         if self.error.is_some() || !self.raised.is_null() {
+            if ending {
+                // An exception on its way is no failure yet: it could still be
+                // caught. It goes with the frames.
+                self.raised = Value::NULL;
+                self.error = None;
+                return self.push_call();
+            }
             return self.propagate();
         }
         if self.state == State::Running {
             // A wait ends at once, and so does a job, which may else take
             // practically without end. Other code takes it where it may.
-            if !self.interrupted.is_null() && self.may_take()? {
+            // It stays for the last call, which starts first. Without a frame
+            // there is nothing to raise in.
+            if !self.interrupted.is_null() && !ending && self.depth > 0 && self.may_take()? {
                 // From here on `deliver` finds no wait to end.
                 self.frame_mut()?.waiting = false;
                 self.take_interrupt()?;
                 return self.propagate();
             }
-            // Not between a step and its repeat after a collection.
-            if !self.collected && self.call_can_start() {
+            // Not between a step and its repeat after a collection. With no
+            // frame there is no step to repeat.
+            // The last call repeats no step, so it need not wait for one.
+            if (!self.collected || ending) && self.call_can_start() {
                 return self.push_call();
             }
         }

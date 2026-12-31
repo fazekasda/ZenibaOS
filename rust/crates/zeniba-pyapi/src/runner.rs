@@ -8,6 +8,7 @@
 //! the process held, through the supervisor.
 
 use core::any::Any;
+use core::num::NonZeroU64;
 
 use zeniba_core::supervisor::{Cause, Slice};
 use zeniba_core::{Ipc, ProcessId, Time, TimerId};
@@ -26,6 +27,8 @@ const SLEEPS: usize = 2;
 pub trait Platform: Any {
     /// Output of the program.
     fn write(&mut self, bytes: &[u8]);
+    /// As [`Host::close_handle`].
+    fn close_handle(&mut self, kind: u16, number: NonZeroU64);
     /// As [`Clock::ticks_us`].
     fn ticks_us(&mut self) -> u64;
     /// As [`Clock::unix_ns`].
@@ -46,11 +49,17 @@ pub struct ProcessHost<P> {
     /// The process has called `present` or taken an event.
     pub alive: bool,
     operations: u32,
-    /// Sleeps that have no timer yet, as number and microseconds.
+    /// `ticks_us` when the slice began.
+    slice_from: u64,
+    /// Sleeps that have no timer yet, as number and microseconds from the
+    /// start of the slice.
     sleeps: [Option<(u32, u64)>; SLEEPS],
-    /// The end of the last traceback.
+    /// The end of the last traceback, as a ring from `error_from`.
     error: [u8; ERROR_TEXT],
+    error_from: usize,
     error_len: usize,
+    /// The start of the text has been written over.
+    error_cut: bool,
     reporting: bool,
 }
 
@@ -61,9 +70,12 @@ impl<P: Platform> ProcessHost<P> {
             on_exit: None,
             alive: false,
             operations: 0,
+            slice_from: 0,
             sleeps: [None; SLEEPS],
             error: [0; ERROR_TEXT],
+            error_from: 0,
             error_len: 0,
+            error_cut: false,
             reporting: false,
         }
     }
@@ -74,18 +86,39 @@ impl<P: Platform> ProcessHost<P> {
         self.operations
     }
 
+    /// The work goes with the piece, however long the traceback is.
     fn keep_error(&mut self, bytes: &[u8]) {
-        let bytes = bytes
-            .get(bytes.len().saturating_sub(ERROR_TEXT)..)
-            .unwrap_or_default();
-        let drop = (self.error_len + bytes.len()).saturating_sub(ERROR_TEXT);
-        self.error.copy_within(drop.min(self.error_len).., 0);
-        self.error_len = self.error_len.saturating_sub(drop);
-        let room = self.error.get_mut(self.error_len..);
-        if let Some(to) = room.and_then(|room| room.get_mut(..bytes.len())) {
-            to.copy_from_slice(bytes);
-            self.error_len += bytes.len();
+        let skipped = bytes.len().saturating_sub(ERROR_TEXT);
+        for &byte in bytes.get(skipped..).unwrap_or_default() {
+            let at = (self.error_from + self.error_len) % ERROR_TEXT;
+            if let Some(to) = self.error.get_mut(at) {
+                *to = byte;
+            }
+            if self.error_len < ERROR_TEXT {
+                self.error_len += 1;
+            } else {
+                self.error_from = (self.error_from + 1) % ERROR_TEXT;
+                self.error_cut = true;
+            }
         }
+        self.error_cut |= skipped > 0;
+    }
+
+    /// The text in one piece, from a whole character.
+    fn kept_error(&mut self) -> &[u8] {
+        self.error.rotate_left(self.error_from);
+        self.error_from = 0;
+        let text = self.error.get(..self.error_len).unwrap_or_default();
+        let cut = match self.error_cut {
+            // Bytes that only go on a UTF-8 character.
+            true => text
+                .iter()
+                .take(3)
+                .take_while(|&&b| b & 0xC0 == 0x80)
+                .count(),
+            false => 0,
+        };
+        text.get(cut..).unwrap_or_default()
     }
 }
 
@@ -95,6 +128,10 @@ impl<P: Platform> Host for ProcessHost<P> {
             self.keep_error(bytes);
         }
         self.platform.write(bytes);
+    }
+
+    fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
+        self.platform.close_handle(kind, number);
     }
 
     fn clock(&mut self) -> Option<&mut dyn Clock> {
@@ -125,6 +162,9 @@ impl<P: Platform> Clock for ProcessHost<P> {
 
     fn sleep(&mut self, us: u64) -> u32 {
         let number = self.new_operation();
+        // The timer counts from the start of the slice.
+        let used = self.platform.ticks_us().wrapping_sub(self.slice_from);
+        let us = us.saturating_add(used);
         // The runner takes them after each run, so one is always free.
         if let Some(free) = self.sleeps.iter_mut().find(|sleep| sleep.is_none()) {
             *free = Some((number, us));
@@ -147,6 +187,10 @@ pub enum Program<'a> {
 pub enum Turn {
     /// The program is loaded: `Supervisor::loaded`.
     Loaded,
+    /// The program has failed: `Supervisor::failing`. Its traceback is still
+    /// to be written, so the owner slices on, also out of a pause, until
+    /// `Finished` or until it is told to drop the process.
+    Failing(Cause),
     /// It ran and can go on: `Supervisor::slice`.
     Ran(Slice),
     /// Nothing to do until a timer, a result or a call. A sign of life.
@@ -231,9 +275,10 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// The end of the traceback of the failure, for the error page and the
     /// development channel. Empty without one.
     pub fn error_text(&mut self) -> &[u8] {
-        let host = self.host();
-        host.and_then(|host| host.error.get(..host.error_len))
-            .unwrap_or_default()
+        match self.host() {
+            Some(host) => host.kept_error(),
+            None => &[],
+        }
     }
 
     /// Queues a call of the kept function with this number, which the process
@@ -260,7 +305,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     }
 
     /// Runs the process for `fuel`, and until then moves timers and calls
-    /// between it and `ipc`.
+    /// between it and `ipc`. `now` is the time of this call.
     pub fn slice(&mut self, ipc: &mut Ipc<'_>, now: Time, fuel: u32) -> Turn {
         match self.stage {
             Stage::Loading => return self.load(fuel),
@@ -272,8 +317,12 @@ impl<'m, P: Platform> Runner<'m, P> {
         if self.stage == Stage::Running {
             self.next_call();
         }
+        if let Some(host) = self.host() {
+            host.slice_from = host.platform.ticks_us();
+        }
         let status = self.vm.run(fuel);
-        self.sleep(ipc, now);
+        // What was raised here has to run, whatever the status says.
+        let raised = self.sleep(ipc, now);
         let exiting = self.stage == Stage::Exiting;
         match status {
             Status::Spent => {
@@ -283,6 +332,9 @@ impl<'m, P: Platform> Runner<'m, P> {
                 Turn::Ran(if alive { Slice::Alive } else { Slice::Busy })
             }
             Status::Waiting(_) => {
+                if raised {
+                    return Turn::Ran(Slice::Alive);
+                }
                 // No room for a call: without this neither might move.
                 if self.vm.call_stuck() {
                     // Only fails for a value that is no exception type.
@@ -347,7 +399,12 @@ impl<'m, P: Platform> Runner<'m, P> {
                 continue;
             }
             return match status {
-                Status::Failed | Status::Corrupt => {
+                // A broken VM is not asked for a traceback.
+                Status::Corrupt => {
+                    self.stage = Stage::Over;
+                    Turn::Finished(Err(Cause::Broken))
+                }
+                Status::Failed => {
                     let cause = self.failure(Cause::Broken);
                     self.fail(cause)
                 }
@@ -369,14 +426,16 @@ impl<'m, P: Platform> Runner<'m, P> {
 
     fn fail(&mut self, cause: Cause) -> Turn {
         if let Some(host) = self.host() {
+            host.error_from = 0;
             host.error_len = 0;
+            host.error_cut = false;
             host.reporting = true;
         }
         self.stage = Stage::Reporting(cause);
-        Turn::Ran(Slice::Alive)
+        Turn::Failing(cause)
     }
 
-    /// The failure is told when its text is there.
+    /// The end is told when the text of the failure is there.
     fn report(&mut self, cause: Cause, fuel: u32) -> Turn {
         if let Ok(false) = self.vm.print_exception(fuel) {
             return Turn::Ran(Slice::Alive);
@@ -395,20 +454,21 @@ impl<'m, P: Platform> Runner<'m, P> {
 
     /// Delivers the sleeps whose timers have fired.
     fn wake(&mut self, ipc: &mut Ipc<'_>) {
-        // Each turn takes one mark, and a process has a fixed number of timers.
-        while let Ok(Some(fired)) = ipc.timers.take_fired(self.id) {
-            let found = self
-                .timers
-                .iter_mut()
-                .find(|entry| entry.is_some_and(|(_, timer)| timer == fired));
-            if let Some((number, _)) = found.and_then(Option::take) {
+        for entry in &mut self.timers {
+            // Only its own: the other marks are for who made the timer.
+            if let Some((number, timer)) = *entry
+                && ipc.timers.take(timer) == Ok(true)
+            {
                 self.vm.deliver(number, Value::NONE);
+                *entry = None;
             }
         }
     }
 
     /// Gives new sleeps their timers, and drops those whose wait has ended.
-    fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) {
+    /// `true` if it has raised in the program.
+    fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) -> bool {
+        let mut raised = false;
         for entry in &mut self.timers {
             if let Some((number, timer)) = *entry
                 && !self.vm.waits_for(number)
@@ -423,15 +483,16 @@ impl<'m, P: Platform> Runner<'m, P> {
                 continue;
             }
             let free = self.timers.iter_mut().find(|entry| entry.is_none());
-            let timer = ipc.timers.once(self.id, now, us.div_ceil(1000));
+            // `now` has lost up to a millisecond.
+            let delay = us.div_ceil(1000).saturating_add(1);
+            let timer = ipc.timers.once(self.id, now, delay);
             match (free, timer) {
                 (Some(free), Ok(timer)) => *free = Some((number, timer)),
                 // Nothing would ever end the wait.
-                _ => {
-                    let _ = self.vm.raise(object::RUNTIME_ERROR);
-                }
+                _ => raised |= self.vm.raise(object::RUNTIME_ERROR).is_ok(),
             }
         }
+        raised
     }
 
     /// Asks the VM for the oldest queued call, one at a time. A slice goes to
@@ -447,9 +508,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                 return;
             };
             self.calls.rotate_left(1);
-            if let Some(function) = self.vm.callback(call.function)
-                && self.vm.interrupt(function, &[call.argument])
-            {
+            if self.vm.interrupt_kept(call.function, &[call.argument]) {
                 self.calling = true;
                 return;
             }

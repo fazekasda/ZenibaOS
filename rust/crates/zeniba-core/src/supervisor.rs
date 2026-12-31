@@ -216,6 +216,8 @@ struct Process {
     busy_since: Option<Time>,
     /// The serial of the "not responding" page about it.
     asked: Option<u32>,
+    /// It was asked to end after it had failed.
+    stopped_failing: bool,
 }
 
 /// The failures of one app.
@@ -376,6 +378,29 @@ impl Supervisor {
         Ok(orders)
     }
 
+    /// The program has failed, and the owner is still writing what it says
+    /// about that. From here the end of the process is this failure, told and
+    /// counted once: a stop does not replace it. `finished` then ends the
+    /// process, as does a second `stop` or [`ON_EXIT_MS`].
+    pub fn failing(&mut self, id: ProcessId, cause: Cause, now: Time) -> Result<Orders, Error> {
+        let process = self.live(id)?;
+        let mut orders = Orders::default();
+        if !matches!(process.phase, Phase::Starting | Phase::Running) {
+            return Ok(orders);
+        }
+        if process.asked.take().is_some() {
+            orders.push(Order::WithdrawNotResponding);
+        }
+        let end = End::Failed(cause);
+        let deadline = Time(now.0.saturating_add(ON_EXIT_MS));
+        process.phase = Phase::Stopping { end, deadline };
+        let app = process.app;
+        if id.slot() != Slot::Repl {
+            self.record_failure(app, now);
+        }
+        Ok(orders)
+    }
+
     /// What [`Order::Exit`] asked for is done.
     pub fn exited(&mut self, id: ProcessId) -> Result<Orders, Error> {
         let phase = self.live(id)?.phase;
@@ -460,9 +485,18 @@ impl Supervisor {
 
     /// Asks a process to end, from the process list or from the system.
     pub fn stop(&mut self, id: ProcessId, now: Time) -> Result<Orders, Error> {
-        self.live(id)?;
+        let process = self.live(id)?;
         let mut orders = Orders::default();
-        self.end(id.slot(), End::Stopped, now, &mut orders);
+        // Only `failing` leaves a failure to wait for.
+        if let Phase::Stopping { end, .. } = process.phase
+            && matches!(end, End::Failed(_))
+        {
+            if core::mem::replace(&mut process.stopped_failing, true) {
+                self.drop_now(id.slot(), end, &mut orders);
+            }
+        } else {
+            self.end(id.slot(), End::Stopped, now, &mut orders);
+        }
         Ok(orders)
     }
 
@@ -620,6 +654,7 @@ impl Supervisor {
             dismissed: false,
             busy_since: None,
             asked: None,
+            stopped_failing: false,
         });
         orders.push(Order::Load {
             process: id,
