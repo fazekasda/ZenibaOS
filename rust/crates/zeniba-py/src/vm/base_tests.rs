@@ -10,11 +10,12 @@ use std::vec::Vec;
 
 use super::class_tests::{a, body, class, method, print};
 use super::container_tests::collecting;
-use super::exception_tests::prints;
+use super::exception_tests::{output, prints};
 use super::generator_tests::module;
 use super::handler_tests::try_except_at;
-use super::testing::{Asm, Func, Image, Room};
+use super::testing::{Asm, Func, Image, Room, run};
 use super::traceback_tests::reports;
+use crate::Status;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
 
@@ -738,4 +739,142 @@ fn a_second_init_drops_the_frames_the_exception_passed() {
          File \"t.py\", line 1, in <module>\n\
          U: new\n",
     );
+}
+
+/// `__init__` called again closes a chain to a ring.
+///
+/// ```python
+/// class R(Exception):
+///     def reset(self): super().__init__(self)
+/// class O(OSError):
+///     def reset(self): super().__init__(2, self)
+/// r = R(); r.reset()
+/// o = O(); o.reset()
+/// for x in (r, o):
+///     try: str(x)
+///     except RuntimeError as e: print(e)
+/// try: print(r)
+/// except RuntimeError as e: print(e)
+/// raise r
+/// ```
+#[test]
+fn a_ring_of_exceptions_ends_in_a_recursion_error() {
+    let mut image = Image::new();
+    let [super_name, init, reset, r_class, o_class, r, o, str_name] =
+        ["super", "__init__", "reset", "R", "O", "r", "o", "str"].map(|n| image.name(n));
+    let again = |image: &mut Image, class, number: bool| {
+        let mut code = a()
+            .with(LOAD_GLOBAL, super_name)
+            .with(LOAD_GLOBAL, class)
+            .load(0)
+            .with(LOAD_SUPER_METHOD, init);
+        if number {
+            code = code.small(2);
+        }
+        let code = code
+            .load(0)
+            .with(CALL_METHOD, 1 + u32::from(number))
+            .op(POP_TOP);
+        method(image, "reset", &["self"], code.end())
+    };
+    let first = again(&mut image, r_class, false);
+    let second = again(&mut image, o_class, true);
+    let children = std::vec![
+        body(&mut image, "R", std::vec![first], a()),
+        body(&mut image, "O", std::vec![second], a()),
+    ];
+    let mut code = class(&mut image, a(), "R", 0, &["Exception"]);
+    code = class(&mut image, code, "O", 1, &["OSError"]);
+    for (class, name) in [(r_class, r), (o_class, o)] {
+        code = code
+            .with(LOAD_NAME, class)
+            .with(CALL_FUNCTION, 0)
+            .with(STORE_NAME, name)
+            .with(LOAD_NAME, name)
+            .with(LOAD_METHOD, reset)
+            .with(CALL_METHOD, 0)
+            .op(POP_TOP);
+    }
+    let print_name = image.name("print");
+    for (at, function, value) in [(0, str_name, r), (10, str_name, o), (20, print_name, r)] {
+        code = caught(
+            &mut image,
+            code,
+            at,
+            "RuntimeError",
+            |_, code| {
+                code.with(LOAD_NAME, function)
+                    .with(LOAD_NAME, value)
+                    .with(CALL_FUNCTION, 1)
+                    .op(POP_TOP)
+            },
+            |image, code| {
+                let e = image.name("e");
+                print(image, code, |code| code.with(LOAD_NAME, e))
+            },
+        );
+    }
+    code = code.with(LOAD_NAME, r).op(RAISE_OBJ);
+    let built = image.build(module(1, children, code.end()));
+    // The text behind the error numbers takes room until the limit.
+    let room = Room {
+        arena: 256 * 1024,
+        ..Room::default()
+    };
+    let caught = "maximum recursion depth exceeded\n".repeat(3);
+    for fuel in [1, u32::MAX] {
+        run(room, &built, |vm, status| {
+            assert_eq!(status, Status::Failed, "fuel {fuel}: {:?}", vm.error());
+            assert_eq!(output(vm), caught.as_bytes());
+            while !vm.print_exception(fuel).unwrap() {}
+            let report = std::format!(
+                "{caught}Traceback (most recent call last):\n  \
+                 File \"t.py\", line 1, in <module>\n\
+                 R: \n"
+            );
+            assert_eq!(std::string::String::from_utf8(output(vm)).unwrap(), report);
+        });
+    }
+}
+
+/// A class can have a name of any length, which `repr` writes in pieces, also
+/// when the collector runs between them.
+///
+/// ```python
+/// x = type("b" * 3000, (Exception,), {})()
+/// print(repr(x)); print(repr(x)); print(repr(x))
+/// ```
+#[test]
+fn a_long_class_name_is_written_once_by_repr() {
+    let mut image = Image::new();
+    let [kind, b, x, exception] = ["type", "b", "x", "Exception"].map(|n| image.name(n));
+    // 2,976 bytes, which a small integer can ask for in two steps.
+    let mut code = a()
+        .with(LOAD_NAME, kind)
+        .with(LOAD_CONST_STRING, b)
+        .int(48)
+        .binary(BinaryOp::Multiply)
+        .int(62)
+        .binary(BinaryOp::Multiply)
+        .with(LOAD_NAME, exception)
+        .with(BUILD_TUPLE, 1)
+        .with(BUILD_MAP, 0)
+        .with(CALL_FUNCTION, 3)
+        .with(CALL_FUNCTION, 0)
+        .with(STORE_NAME, x);
+    for _ in 0..3 {
+        code = print_of(&mut image, code, "repr", "x");
+    }
+    let built = image.build(Image::module(8, code.end()));
+    let expected = std::format!("{}()\n", "b".repeat(48 * 62)).repeat(3);
+    for arena in (16 * 1024..48 * 1024).step_by(196) {
+        let room = Room {
+            arena,
+            ..Room::default()
+        };
+        run(room, &built, |vm, status| {
+            assert_eq!(status, Status::Finished, "{arena}: {:?}", vm.error());
+            assert_eq!(output(vm), expected.as_bytes(), "arena {arena}");
+        });
+    }
 }
