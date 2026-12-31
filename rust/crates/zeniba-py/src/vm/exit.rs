@@ -62,13 +62,27 @@ impl Vm<'_> {
         let value = context.heap.values(args)?.get(0).ok_or(Fault::Corrupt)?;
         // A list, another container or a class still shows as `...`: RS13 brings
         // their `repr`.
-        let shown = if exception::is_instance(context.heap, value)? {
-            text::shown(&mut context, value, false)?
+        let mut links = 0;
+        let mut shown = if exception::is_instance(context.heap, value)? {
+            text::shown_to_end(&mut context, value, &mut links)?.unwrap_or(text::Shown::Nothing)
         } else {
             text::Shown::One(value)
         };
         let mut n = 0;
-        while let Some(part) = text::part(&context, shown, n)? {
+        loop {
+            if let Some(second) = text::behind_errno(context.heap, shown, n)? {
+                links += 1;
+                // A ring of exceptions is left out.
+                let next = match links > text::MAX_CHAIN {
+                    true => None,
+                    false => text::shown_to_end(&mut context, second, &mut links)?,
+                };
+                (shown, n) = (next.unwrap_or(text::Shown::Nothing), 0);
+                continue;
+            }
+            let Some(part) = text::part(&context, shown, n)? else {
+                break;
+            };
             let mut cursor = text::Cursor::default();
             while !text::write_part(&mut context, part, &mut cursor)? {}
             n += 1;

@@ -32,7 +32,7 @@ use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target};
 use crate::seq;
 use crate::seq_builtins;
-use crate::string::{self, buffer, str_bytes};
+use crate::string::{self, Text, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{
@@ -789,9 +789,10 @@ impl Vm<'_> {
         Ok(None)
     }
 
-    /// Starts the frame that prints, if there is a keyword, an integer that
-    /// `print` cannot write at once or more text than one step writes. `None`
-    /// if there is none of these.
+    /// Starts the frame that prints, if there is a keyword or something that
+    /// `print` cannot write at once: a large integer, many of them, more than
+    /// 1,024 short values or more text than one step writes. `None` if there
+    /// is none of these.
     fn call_long_print(
         &mut self,
         callee: &Callee,
@@ -802,11 +803,15 @@ impl Vm<'_> {
         let args = self.gather(callee, site, start)?;
         let mut long = args.keywords != 0;
         let mut text: usize = 0;
+        // The links of all chains of exceptions together.
+        let mut links = 0;
         for n in 0..args.positional {
             let value = self.at(args.start + n)?;
-            long |= int::is_long(&self.heap, value)?;
-            long |= display::str_target(&mut self.context(), value)?.is_some();
-            text = text.saturating_add(buffer(&self.heap, value)?.map_or(0, <[u8]>::len));
+            // One that needs a frame is enough. The frame looks at each again.
+            long = long
+                || int::is_long(&self.heap, value)?
+                || display::str_target_within(&mut self.context(), value, &mut links)?.is_some();
+            text = text.saturating_add(self.print_cost(value)?);
         }
         if !long && text <= TEXT_STEP {
             self.clear(args)?;
@@ -829,6 +834,28 @@ impl Vm<'_> {
         }
         self.push_operation(object::LONG_PRINT, &slots, site.operands(), after)
             .map(Some)
+    }
+
+    /// What writing `value` in one step costs, in bytes of a `str`. `bytes`
+    /// are read three times for their quote and then written. An exception
+    /// that needs no frame can hold a little of that. A large integer divides
+    /// all its digits for each nine decimal ones. The rest is short.
+    fn print_cost(&self, value: Value) -> Result<usize, Fault> {
+        if exception::is_instance(&self.heap, value)? {
+            return Ok(TEXT_STEP / 4);
+        }
+        let Some(bytes) = buffer(&self.heap, value)? else {
+            if value.is_reference() && self.heap.kind(value)? == Kind::BigInt {
+                let digits = self.heap.payload(value)?.len();
+                return Ok(digits.saturating_mul(digits.saturating_add(4)));
+            }
+            return Ok(16);
+        };
+        let times = match string::text(&self.heap, value)? {
+            Some(Text::Str(_)) => 1,
+            _ => 4,
+        };
+        Ok(bytes.len().saturating_mul(times))
     }
 
     /// Makes an exception with the positional arguments as its `args`.

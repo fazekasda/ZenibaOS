@@ -21,4 +21,4 @@ The audit finds markers and copyright notices. It cannot find a copy that has ne
 
 ## Planted cases
 
-`planted` puts one bad case before each audit and expects it to fail. It is not part of `check` or CI. It waits until the maintainer opens a test stage.
+`planted` puts one bad case before each audit and expects it to fail. It is not part of `check` or CI.

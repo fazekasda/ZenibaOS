@@ -14,7 +14,7 @@
 
 use super::{State, Vm};
 use crate::class;
-use crate::exception::text::{self, Cursor, Part, Shown};
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown};
 use crate::exception::{self, trace};
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};
@@ -29,6 +29,11 @@ pub(super) struct Report {
     shown: Shown,
     part: usize,
     cursor: Cursor,
+    /// The parts of the message that stood before an exception behind an error
+    /// number, whose own message `shown` then is.
+    before: usize,
+    /// The links of the chain of exceptions that have been followed.
+    links: usize,
 }
 
 impl Vm<'_> {
@@ -103,10 +108,30 @@ impl Vm<'_> {
                 shown: text::shown(&mut self.context(), raised, false)?,
                 part: 0,
                 cursor: Cursor::default(),
+                before: 0,
+                links: 0,
             },
         };
         let done = loop {
-            let Some(part) = self.report_part(raised, report.shown, report.part)? else {
+            if let Shown::Further(next) = report.shown {
+                if self.fuel == 0 {
+                    break false;
+                }
+                // A ring is left out, and the line ends where it stands.
+                report.links += text::LINKS;
+                report.shown = match report.links > text::MAX_CHAIN {
+                    true => Shown::Nothing,
+                    false => text::shown(&mut self.context(), next, false)?,
+                };
+                continue;
+            }
+            if let Some(second) = self.behind_errno(raised, &report)? {
+                report.shown = Shown::Further(second);
+                report.before += ERRNO_PARTS;
+                report.links += 1;
+                continue;
+            }
+            let Some(part) = self.report_part(raised, &report)? else {
                 break true;
             };
             if self.fuel == 0 {
@@ -121,15 +146,26 @@ impl Vm<'_> {
         Ok(done)
     }
 
-    /// Piece `n` of the report.
-    fn report_part(
-        &mut self,
-        raised: Value,
-        shown: Shown,
-        n: usize,
-    ) -> Result<Option<Part>, Fault> {
+    /// The exception that is the second argument of an `OSError` with an error
+    /// number, when the report has got there.
+    fn behind_errno(&self, raised: Value, report: &Report) -> Result<Option<Value>, Fault> {
         let entries = trace::len(&self.heap, raised)?;
-        let mut n = n;
+        // The traceback with its first line, then the class and `: `.
+        let traceback = match entries {
+            0 => 0,
+            _ => 1 + entries * PIECES,
+        };
+        match report.part.checked_sub(traceback + 2 + report.before) {
+            Some(n) => text::behind_errno(&self.heap, report.shown, n),
+            None => Ok(None),
+        }
+    }
+
+    /// The piece of the report that is next.
+    fn report_part(&mut self, raised: Value, report: &Report) -> Result<Option<Part>, Fault> {
+        let (shown, before) = (report.shown, report.before);
+        let entries = trace::len(&self.heap, raised)?;
+        let mut n = report.part;
         if entries != 0 {
             let Some(at) = n.checked_sub(1) else {
                 return Ok(Some(Part::Lit(b"Traceback (most recent call last):\n")));
@@ -160,10 +196,11 @@ impl Vm<'_> {
             1 => Some(Part::Lit(b": ")),
             _ => {
                 let context = self.context();
-                match text::part(&context, shown, n - 2)? {
+                let at = (n - 2).checked_sub(before).ok_or(Fault::Corrupt)?;
+                match text::part(&context, shown, at)? {
                     Some(part) => Some(part),
                     // One line end behind the last part of the message.
-                    None if n == 2 || text::part(&context, shown, n - 3)?.is_some() => {
+                    None if at == 0 || text::part(&context, shown, at - 1)?.is_some() => {
                         Some(Part::Lit(b"\n"))
                     }
                     None => None,

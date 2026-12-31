@@ -17,7 +17,7 @@ These instructions apply throughout the repository. Read [CONTRIBUTING.md](CONTR
 4. Distinguish an inspected artifact from a test on retail hardware. Flash a physical badge only on an explicit request. Identify the board and image, preserve user files, and report which behavior was observed.
 5. Update public documentation when commands, interfaces or accepted decisions change. In the handoff, state what changed, what was tested and what still needs hardware evidence.
 
-Work under `rust/`, the [all-Rust experiment](docs/rust-port-plan.md), uses `rust/check` in place of `nix build` and `nix flake check`. For now it is compile-only: run no test, no built program, no emulator and no badge for it, and say "compiled, not run". Its image is built with Cargo in the shell of `rust/flake.nix`, so the rule about sandboxed builds applies only to a release of it.
+Work under `rust/`, the [all-Rust experiment](docs/rust-port-plan.md), uses `rust/check` in place of `nix build` and `nix flake check`. Run its unit tests with `rust/check test` and MicroPython's suite with `rust/suite`. Run its image in the emulator, with `rust/boot-check`, only for a task that names it, and not on a badge without the maintainer's request. Say what ran. For what the emulator does not reach, say "compiled, not run" where that is still true. Its image is built with Cargo in the shell of `rust/flake.nix`, so the rule about sandboxed builds applies only to a release of it.
 
 ## Pull request reviews
 

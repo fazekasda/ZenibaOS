@@ -14,14 +14,14 @@ use super::compare::{item, read, reserve, small};
 use super::native::{Native, Step};
 use super::number_stepped::step_to_str;
 use crate::dict_methods::view;
-use crate::exception::text::{self, Cursor, Part, Shown, write_part_to};
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, write_part_to};
 use crate::heap::Kind;
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::object::{self, Calls, Object, Stepped, static_object};
 use crate::ops::{self, Operation};
 use crate::string::{self, buffer};
 use crate::{
-    Context, Fault, Later, Value, class, code, dict, exception, handle, module, names, range,
+    Context, Error, Fault, Later, Value, class, code, dict, exception, handle, module, names, range,
 };
 
 /// The bytes of a long integer that one step writes.
@@ -42,9 +42,7 @@ const OFFSET: usize = 6;
 const QUOTE: usize = 7;
 const JOB: usize = 8;
 const TEXT: usize = JOB + TO_STR_SLOTS;
-/// 1 when the value is written as `str` does, which is the outermost only.
-const STR: usize = TEXT + 1;
-const SLOTS: usize = STR + 1;
+const SLOTS: usize = TEXT + 1;
 
 pub(crate) static WRITE: Stepped = Stepped {
     name: Value::NULL,
@@ -56,27 +54,6 @@ pub(crate) static WRITE: Stepped = Stepped {
     catch: None,
     calls: Calls::ALWAYS,
 };
-
-/// [`WRITE`] as `str` writes an instance with a `__str__`.
-pub(crate) static WRITE_STR: Stepped = Stepped {
-    name: Value::NULL,
-    owner: Value::NULL,
-    min: 0,
-    max: 0,
-    slots: SLOTS as u16 + 2,
-    step: write_str,
-    catch: None,
-    calls: Calls::ALWAYS,
-};
-
-fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let first = frame.step()? == 0;
-    let step = write(frame)?;
-    if first {
-        frame.set_slot(STR, small(1)?)?;
-    }
-    Ok(step)
-}
 
 /// Calls a `__str__` or `__repr__`. Slots: the function, what it is bound to
 /// or `NULL`, and room for the call.
@@ -99,6 +76,16 @@ fn text_call(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         },
         _ => Step::Done(frame.top()?),
     })
+}
+
+/// Asks for the call of a `__str__` or `__repr__`, whose result the step
+/// `then` finds on top.
+fn invoke(function: Value, receiver: Value, then: u8) -> Step {
+    Step::Operator {
+        operation: Operation::Invoke,
+        operands: [function, receiver, Value::NULL],
+        then,
+    }
 }
 
 /// Whether `value` is written by a frame only.
@@ -245,29 +232,222 @@ fn describe(frame: &mut Native<'_, '_>, parts: Description, at: usize) -> Result
     Ok(Step::More(1))
 }
 
-/// What a frame has to write for `str(value)` and how, `None` if `str` needs
-/// none.
+/// What a frame has to write for `str(value)`, and with which operation,
+/// `None` if `str` needs none.
 pub(crate) fn str_target(
     cx: &mut Context<'_, '_>,
     value: Value,
-) -> Result<Option<(Value, Operation)>, Fault> {
+) -> Result<Option<(Operation, Value)>, Fault> {
+    str_target_within(cx, value, &mut 0)
+}
+
+/// [`str_target`] for a scan over several values, which share `links` (see
+/// [`text::shown_within`]).
+pub(crate) fn str_target_within(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    links: &mut usize,
+) -> Result<Option<(Operation, Value)>, Fault> {
     if !needs(cx, value)? {
         return Ok(None);
     }
     if class::text_method(cx, value, true)?.is_some() {
-        return Ok(Some((value, Operation::ShowStr)));
+        return Ok(Some((Operation::ShowStr, value)));
     }
     if !exception::is_instance(cx.heap, value)? {
-        return Ok(Some((value, Operation::Show)));
+        return Ok(Some((Operation::Show, value)));
     }
-    Ok(match text::shown(cx, value, true)? {
+    Ok(match text::shown_within(cx, value, true, links)?.0 {
+        Shown::Further(further) => Some((Operation::ShowStr, further)),
         Shown::One(only) if class::text_method(cx, only, true)?.is_some() => {
-            Some((only, Operation::ShowStr))
+            Some((Operation::ShowStr, only))
         }
-        Shown::One(only) => needs(cx, only)?.then_some((only, Operation::Show)),
-        Shown::Tuple(args) => Some((args, Operation::Show)),
+        Shown::One(only) if nested(cx, only)? => Some((Operation::Show, only)),
+        Shown::One(only) if long_text(cx, only)? => Some((Operation::ShowStr, value)),
+        Shown::Tuple(args) => Some((Operation::Show, args)),
+        Shown::Message(error) if text::is_long_message(cx, error)? => {
+            Some((Operation::ShowStr, value))
+        }
+        Shown::Errno(args, _) => match cx.heap.values(args)?.get(1) {
+            Some(second) if nested(cx, second)? || long_text(cx, second)? => {
+                Some((Operation::ShowStr, value))
+            }
+            _ => None,
+        },
         _ => None,
     })
+}
+
+/// A `str`, `bytes` or `bytearray` of more bytes than this is written in
+/// pieces.
+const SHORT_TEXT: usize = 1024;
+
+fn long_text(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(buffer(cx.heap, value)?.is_some_and(|bytes| bytes.len() > SHORT_TEXT))
+}
+
+/// Writes `str` of a value. Its arguments are those of [`WRITE`].
+///
+/// Slot 0 holds what is in hand. For an exception it is replaced by what that
+/// one shows, so a chain of them needs one frame. [`POSITION`] counts the links
+/// that have been followed, as a chain can be a ring. A `__str__` or
+/// `__repr__` of a class of the program is called.
+pub(crate) static WRITE_STR: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: SLOTS as u16 + 2,
+    step: write_str,
+    catch: None,
+    calls: Calls::ALWAYS,
+};
+
+// What [`AT`] says for [`WRITE_STR`]: a value to look at, then `n + 1` for part
+// `n` of an `OSError` with an error number, whose arguments are in slot 0, then
+// a value to write in pieces, then `IN_MESSAGE + n` for part `n` of the message
+// of the exception in slot 0.
+const LOOK: usize = 0;
+const IN_PIECES: usize = ERRNO_PARTS + 1;
+const IN_MESSAGE: usize = IN_PIECES + 1;
+
+fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            reserve(frame, SLOTS)?;
+            for slot in [AT, POSITION, OFFSET, QUOTE] {
+                frame.set_slot(slot, small(0)?)?;
+            }
+            Step::More(1)
+        }
+        1 => {
+            reserve(frame, SLOTS)?;
+            str_piece(frame)?
+        }
+        // What `__str__` or `__repr__` gave. One that is no `str` can ask for
+        // itself again, so it gets a frame of its own.
+        3 => {
+            let made = frame.top()?;
+            reserve(frame, SLOTS)?;
+            if nested(&frame.context(), made)? {
+                return show_str(frame, made, 2);
+            }
+            frame.set_slot(0, made)?;
+            frame.set_slot(AT, small(IN_PIECES)?)?;
+            Step::More(1)
+        }
+        _ => Step::Done(Value::NONE),
+    })
+}
+
+fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let value = frame.slot(0)?;
+    match read(frame.slot(AT)?)? {
+        LOOK => {
+            if let Some((function, receiver)) =
+                class::text_method(&mut frame.context(), value, true)?
+            {
+                return Ok(invoke(function, receiver, 3));
+            }
+            if exception::is_instance(frame.context().heap, value)? {
+                return look(frame, value);
+            }
+            if nested(&frame.context(), value)? {
+                return show(frame, value, 2);
+            }
+            frame.set_slot(AT, small(IN_PIECES)?)?;
+            Ok(Step::More(1))
+        }
+        IN_PIECES => {
+            // A `str` is written as it is.
+            let cx = &frame.context();
+            let done = match string::text(cx.heap, value)? {
+                Some(string::Text::Str(_)) => put(frame, Part::Text(value))?,
+                _ => scalar(frame, value)?,
+            };
+            Ok(match done {
+                true => Step::Done(Value::NONE),
+                false => Step::More(1),
+            })
+        }
+        at if at < IN_PIECES => errno_part(frame, value, at - 1),
+        at => message_part(frame, value, at - IN_MESSAGE),
+    }
+}
+
+/// Takes the next link of an exception.
+fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+    let mut links = 0;
+    let (shown, last) = text::shown_within(&mut frame.context(), value, true, &mut links)?;
+    match shown {
+        Shown::Further(_) | Shown::One(_) => follow_links(frame, links)?,
+        _ => {}
+    }
+    Ok(match shown {
+        Shown::Nothing => Step::Done(Value::NONE),
+        Shown::Further(next) | Shown::One(next) => {
+            frame.set_slot(0, next)?;
+            Step::More(1)
+        }
+        Shown::Tuple(args) => return show(frame, args, 2),
+        Shown::Errno(args, _) => {
+            frame.set_slot(0, args)?;
+            frame.set_slot(AT, small(1)?)?;
+            Step::More(1)
+        }
+        // A name in a message can be as long as the program likes.
+        Shown::Message(_) => {
+            frame.set_slot(0, last)?;
+            frame.set_slot(AT, small(IN_MESSAGE)?)?;
+            Step::More(1)
+        }
+    })
+}
+
+/// Counts the links that [`WRITE_STR`] has followed, and ends a ring as
+/// MicroPython does, whose recursion goes too deep.
+fn follow_links(frame: &mut Native<'_, '_>, links: usize) -> Result<(), Fault> {
+    let total = read(frame.slot(POSITION)?)?.saturating_add(links);
+    if total > text::MAX_CHAIN {
+        return Err(frame.context().raise(Error::Recursion));
+    }
+    frame.set_slot(POSITION, small(total)?)
+}
+
+/// Writes a piece of part `n` of the message of an exception.
+fn message_part(frame: &mut Native<'_, '_>, exception: Value, n: usize) -> Result<Step, Fault> {
+    let cx = &mut frame.context();
+    let shown = text::shown(cx, exception, false)?;
+    let Some(part) = text::part(cx, shown, n)? else {
+        return Ok(Step::Done(Value::NONE));
+    };
+    if put(frame, part)? {
+        frame.set_slot(AT, small(IN_MESSAGE + n + 1)?)?;
+    }
+    Ok(Step::More(1))
+}
+
+/// Writes part `n` of `[Errno 2] ENOENT: `, after which comes the second
+/// argument.
+fn errno_part(frame: &mut Native<'_, '_>, args: Value, n: usize) -> Result<Step, Fault> {
+    let sink = frame.slot(SINK)?;
+    let cx = &mut frame.context();
+    let name = text::errno_name(cx, args)?.ok_or(Fault::Corrupt)?;
+    let second = cx.heap.values(args)?.get(1);
+    let Some(part) = text::part(cx, Shown::Errno(args, name), n)? else {
+        return Ok(Step::Done(Value::NONE));
+    };
+    // Each of these is short, so one call writes it whole.
+    let mut cursor = Cursor::default();
+    while !write_part_to(cx, part, &mut cursor, sink)? {}
+    if n + 1 < ERRNO_PARTS {
+        frame.set_slot(AT, small(n + 2)?)?;
+    } else {
+        follow_links(frame, 1)?;
+        frame.set_slot(0, second.ok_or(Fault::Corrupt)?)?;
+        frame.set_slot(AT, small(LOOK)?)?;
+    }
+    Ok(Step::More(1))
 }
 
 /// Writes bytes to the sink, all of them or nothing.
@@ -333,11 +513,19 @@ fn show(frame: &mut Native<'_, '_>, value: Value, then: u8) -> Result<Step, Faul
     })
 }
 
+fn show_str(frame: &mut Native<'_, '_>, value: Value, then: u8) -> Result<Step, Fault> {
+    Ok(Step::Operator {
+        operation: Operation::ShowStr,
+        operands: [value, frame.slot(SINK)?, Value::NULL],
+        then,
+    })
+}
+
 fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
             reserve(frame, SLOTS)?;
-            for slot in [AT, POSITION, OFFSET, QUOTE, STR] {
+            for slot in [AT, POSITION, OFFSET, QUOTE] {
                 frame.set_slot(slot, small(0)?)?;
             }
             Step::More(1)
@@ -360,19 +548,14 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             None => Step::More(3),
         },
         4 => long_digits(frame)?,
-        // What `__str__` or `__repr__` gave. What is no `str` is written as
-        // `str` writes it.
+        // What `__repr__` gave. What is no `str` is written as `str` writes it.
         5 => {
             let made = frame.top()?;
             frame.pop()?;
             frame.set_slot(ITEM, made)?;
             match string::text(frame.context().heap, made)? {
                 Some(string::Text::Str(_)) => Step::More(6),
-                _ => Step::Operator {
-                    operation: Operation::Invoke,
-                    operands: [object::STR_TYPE, made, Value::NULL],
-                    then: 5,
-                },
+                _ => return show_str(frame, made, 7),
             }
         }
         6 => {
@@ -411,16 +594,10 @@ fn long_digits(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let value = frame.slot(0)?;
     let at = read(frame.slot(AT)?)?;
-    let str_mode = frame.slot(STR)?.as_int() == Some(1);
     if at == 0
-        && let Some((function, receiver)) =
-            class::text_method(&mut frame.context(), value, str_mode)?
+        && let Some((function, receiver)) = class::text_method(&mut frame.context(), value, false)?
     {
-        return Ok(Step::Operator {
-            operation: Operation::Invoke,
-            operands: [function, receiver, Value::NULL],
-            then: 5,
-        });
+        return Ok(invoke(function, receiver, 5));
     }
     if let Some(parts) = description(&mut frame.context(), value)? {
         return describe(frame, parts, at);
@@ -555,12 +732,10 @@ fn before_item(
 fn exception_piece(frame: &mut Native<'_, '_>, value: Value, at: usize) -> Result<Step, Fault> {
     if at == 0 {
         let name = ops::type_name(&frame.context(), value)?;
-        let sink = frame.slot(SINK)?;
-        let cx = &mut frame.context();
-        let mut cursor = Cursor::default();
-        // A name is short.
-        while !write_part_to(cx, Part::Text(name), &mut cursor, sink)? {}
-        frame.set_slot(AT, small(1)?)?;
+        // A class of the program can have a name of any length.
+        if put(frame, Part::Text(name))? {
+            frame.set_slot(AT, small(1)?)?;
+        }
         return Ok(Step::More(1));
     }
     if at > 1 {

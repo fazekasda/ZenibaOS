@@ -678,7 +678,14 @@ impl<'m> World<'m> {
                             self.up = None;
                         }
                         if n + 1 == STRIPS {
-                            assert_eq!(self.strips, [part; STRIPS as usize]);
+                            // While a frame is awaited, a notice may go up over
+                            // a blank screen that is not finished. It stays.
+                            let mut whole = self.strips;
+                            if surface == Surface::Blank && matches!(whole[0], Part::Notice(_)) {
+                                assert!(job.ui.top.is_some());
+                                whole[0] = part;
+                            }
+                            assert_eq!(whole, [part; STRIPS as usize]);
                             if let (Surface::Page(serial), Part::Page(colour)) = (surface, part) {
                                 self.up = Some((serial, colour));
                             }

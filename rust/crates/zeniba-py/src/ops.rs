@@ -244,7 +244,9 @@ pub(crate) enum Operation {
     /// The `repr` of left, written to the `bytearray` right, or to the host
     /// if it is `NULL`.
     Show,
-    /// As [`Self::Show`], with the text that `str` writes.
+    /// The `str` of left, written as [`Operation::Show`] writes: of an
+    /// instance with a `__str__`, or of an exception whose text takes more than
+    /// a step.
     ShowStr,
     /// Calls the function left, with right unless it is `NULL`.
     Invoke,

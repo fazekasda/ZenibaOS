@@ -541,3 +541,83 @@ fn an_interrupt_after_a_completed_try_body_does_not_reach_its_handler() {
     assert!(runs.iter().any(|run| run.1 == "in\nrollback\n"));
     assert!(runs.iter().any(|run| run.1 == "in\ndone\n"));
 }
+
+/// The report follows a chain that is longer than one step of it, also with
+/// little fuel.
+///
+/// ```python
+/// a = "deep"
+/// for x in range(600):
+///     a = ValueError(a)
+/// raise a
+/// ```
+#[test]
+fn a_report_follows_a_long_chain_of_exceptions() {
+    let mut image = Image::new();
+    let [a, x, range, value_error, deep] =
+        ["a", "x", "range", "ValueError", "deep"].map(|name| image.name(name));
+    let code = Asm::default()
+        .with(LOAD_CONST_STRING, deep)
+        .with(STORE_NAME, a);
+    let code = super::generator_tests::for_loop(
+        0,
+        code,
+        |code| code.with(LOAD_NAME, range).int(600).with(CALL_FUNCTION, 1),
+        x,
+        |code| {
+            code.with(LOAD_NAME, value_error)
+                .with(LOAD_NAME, a)
+                .with(CALL_FUNCTION, 1)
+                .with(STORE_NAME, a)
+        },
+    )
+    .with(LOAD_NAME, a)
+    .op(RAISE_OBJ);
+    let mut main = super::generator_tests::module(0, std::vec![], code.end());
+    main.n_state = 16;
+    let image = image.build(main);
+    let room = Room {
+        arena: 128 * 1024,
+        ..Room::default()
+    };
+    reports(
+        room,
+        &image,
+        "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\nValueError: deep\n",
+    );
+}
+
+/// The report writes an exception behind an error number, as `str` does.
+///
+/// ```python
+/// raise ValueError(OSError(2, ValueError(...)))
+/// ```
+#[test]
+fn a_report_shows_an_exception_behind_an_error_number() {
+    for (inner, line) in [
+        (Some("x"), "ValueError: [Errno 2] ENOENT: x\n"),
+        (None, "ValueError: [Errno 2] ENOENT: \n"),
+    ] {
+        let mut image = Image::new();
+        let names = ["ValueError", "OSError", inner.unwrap_or("x")];
+        let [value_error, os_error, text] = names.map(|name| image.name(name));
+        let code = Asm::default()
+            .with(LOAD_NAME, value_error)
+            .with(LOAD_NAME, os_error)
+            .int(2)
+            .with(LOAD_NAME, value_error);
+        let code = match inner {
+            Some(_) => code.with(LOAD_CONST_STRING, text).with(CALL_FUNCTION, 1),
+            None => code.with(CALL_FUNCTION, 0),
+        };
+        let code = code
+            .with(CALL_FUNCTION, 2)
+            .with(CALL_FUNCTION, 1)
+            .op(RAISE_OBJ);
+        let image = image.build(Image::module(8, code.end()));
+        let expected = std::format!(
+            "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\n{line}"
+        );
+        reports(Room::default(), &image, &expected);
+    }
+}

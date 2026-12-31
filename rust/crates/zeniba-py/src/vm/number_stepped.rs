@@ -240,7 +240,7 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
         return new_str(cx, b"<memoryview>");
     }
     if display::needs(cx, value)? {
-        return start_show(frame, value);
+        return start_show(frame, 4, value);
     }
     match buffer(cx.heap, value)? {
         Some(_) => push_job(frame, &Job::new(Op::Repr, value, Value::NULL), 1, 2),
@@ -249,28 +249,18 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
 }
 
 /// Has a frame write `value` into a `bytearray` in slot 1, of which the step
-/// 5 makes the text.
-fn start_show(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
+/// 5 makes the text. The step `write` asks for the frame.
+fn start_show(frame: &mut Native<'_, '_>, write: u8, value: Value) -> Result<Step, Fault> {
     // Made first: a step that finds no room runs again, and `str` decides by the
     // number of slots.
     let sink = bytearray::empty(frame.context().heap)?;
     reserve(frame, 2)?;
     frame.set_slot(0, value)?;
     frame.set_slot(1, sink)?;
-    Ok(Step::More(4))
+    Ok(Step::More(write))
 }
 
-/// As [`start_show`], for a value whose `__str__` writes it.
-fn start_str(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
-    start_show(frame, value)?;
-    Ok(Step::More(6))
-}
-
-fn show(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    show_as(frame, Operation::Show)
-}
-
-fn show_as(frame: &mut Native<'_, '_>, operation: Operation) -> Result<Step, Fault> {
+fn show(frame: &mut Native<'_, '_>, operation: Operation) -> Result<Step, Fault> {
     reserve(frame, 2)?;
     Ok(Step::Operator {
         operation,
@@ -279,9 +269,41 @@ fn show_as(frame: &mut Native<'_, '_>, operation: Operation) -> Result<Step, Fau
     })
 }
 
+/// The bytes of a finished text that one step copies.
+const COPY: usize = 8 * 1024;
+
+/// Makes the `str` of the text in slot 1. A long one is made in slot 2, of
+/// which slot 3 says how much is there.
 fn shown(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let sink = frame.slot(1)?;
-    Ok(Step::Done(sink_text(&mut frame.context(), sink)?))
+    // In step 5 what the operator gave stands above the sink.
+    if frame.step()? == 5 {
+        reserve(frame, 2)?;
+        reserve(frame, 4)?;
+    }
+    let (sink, made) = (frame.slot(1)?, frame.slot(2)?);
+    let cx = &mut frame.context();
+    let len = bytearray::len(cx.heap, sink)?;
+    if made.is_null() {
+        if len <= COPY {
+            return Ok(Step::Done(sink_text(cx, sink)?));
+        }
+        let made = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
+        frame.set_slot(2, made)?;
+        frame.set_slot(3, small(0)?)?;
+        return Ok(Step::More(7));
+    }
+    let done = read(frame.slot(3)?)?;
+    let cx = &mut frame.context();
+    let count = len.saturating_sub(done).min(COPY);
+    // Read and written.
+    cx.charge(count / 2);
+    let data = bytearray::data(cx.heap, sink)?;
+    cx.heap.copy_bytes(data, done, made, done, count)?;
+    if done + count == len {
+        return Ok(Step::Done(made));
+    }
+    frame.set_slot(3, small(done + count)?)?;
+    Ok(Step::More(7))
 }
 
 /// A `str` of what a `bytearray` holds.
@@ -290,7 +312,8 @@ fn sink_text(cx: &mut Context<'_, '_>, sink: Value) -> Result<Value, Fault> {
     if len == 0 {
         return Ok(names::EMPTY);
     }
-    cx.charge(len / 4);
+    // Read and written.
+    cx.charge(len / 2);
     let made = cx.heap.alloc_bytes_uninit(Kind::Str, len)?;
     let data = bytearray::data(cx.heap, sink)?;
     cx.heap.copy_bytes(data, 0, made, 0, len)?;
@@ -300,21 +323,28 @@ fn sink_text(cx: &mut Context<'_, '_>, sink: Value) -> Result<Value, Fault> {
 /// `str` of an exception: its argument, its arguments or its message.
 fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
-    match exception::text::shown(cx, value, true)? {
+    let shown = exception::text::shown(cx, value, true)?;
+    // A `str` that is there needs no copy.
+    if let Shown::One(only) = shown
+        && matches!(string::text(cx.heap, only)?, Some(Text::Str(_)))
+    {
+        return Ok(Step::Done(only));
+    }
+    if let Some((operation, target)) = display::str_target(cx, value)? {
+        let write = match operation {
+            Operation::ShowStr => 6,
+            _ => 4,
+        };
+        return start_show(frame, write, target);
+    }
+    match shown {
         Shown::Nothing => Ok(Step::Done(names::EMPTY)),
         Shown::One(only) => {
-            if matches!(string::text(cx.heap, only)?, Some(Text::Str(_))) {
-                return Ok(Step::Done(only));
-            }
             frame.set_slot(0, only)?;
-            match class::text_method(&mut frame.context(), only, true)?.is_some() {
-                true => start_str(frame, only),
-                false => written(frame, only),
-            }
+            written(frame, only)
         }
-        Shown::Tuple(args) => start_show(frame, args),
+        // A message with short names, or an error number with little behind it.
         message => {
-            // A message is short, but for a long `str` in an `OSError`.
             let sink = bytearray::empty(cx.heap)?;
             let mut n = 0;
             while let Some(part) = exception::text::part(cx, message, n)? {
@@ -346,9 +376,9 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         0 => {}
         2 => return text_step(frame, 1, 2),
         3 => return text_step(frame, 3, 3),
-        4 => return show(frame),
-        5 => return shown(frame),
-        6 => return show_as(frame, Operation::ShowStr),
+        4 => return show(frame, Operation::Show),
+        5 | 7 => return shown(frame),
+        6 => return show(frame, Operation::ShowStr),
         _ => return text_job(frame),
     }
     match frame.len()? {
@@ -362,7 +392,7 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 return Ok(Step::Done(value));
             }
             if class::text_method(&mut frame.context(), value, true)?.is_some() {
-                return start_str(frame, value);
+                return start_show(frame, 6, value);
             }
             match exception::is_instance(frame.context().heap, value)? {
                 true => str_exception(frame, value),
@@ -388,8 +418,8 @@ fn repr(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             written(frame, value)
         }
         2 => text_step(frame, 1, 2),
-        4 => show(frame),
-        5 => shown(frame),
+        4 => show(frame, Operation::Show),
+        5 | 7 => shown(frame),
         _ => text_job(frame),
     }
 }
@@ -635,7 +665,7 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let cx = &mut frame.context();
     let value = cx.heap.values(args)?.get(at / 2).ok_or(Fault::Corrupt)?;
-    if let Some((target, operation)) = display::str_target(cx, value)? {
+    if let Some((operation, target)) = display::str_target(cx, value)? {
         return Ok(Step::Operator {
             operation,
             operands: [target, Value::NULL, Value::NULL],
@@ -707,7 +737,9 @@ fn write_quoted(frame: &mut Native<'_, '_>, at: usize, value: Value) -> Result<S
 }
 
 fn next_piece(frame: &mut Native<'_, '_>, at: usize) -> Result<Step, Fault> {
+    // The next value starts with no position and no quote.
     frame.set_slot(WRITTEN, small(0)?)?;
+    frame.set_slot(QUOTE, small(0)?)?;
     frame.set_slot(TEXT, Value::NULL)?;
     frame.set_slot(1, small(at + 1)?)?;
     Ok(Step::More(1))
