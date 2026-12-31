@@ -11,16 +11,16 @@ With the 10 ms the first request can reach firmware that sleeps by then. The nat
 
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
- internal/rp2350/chip.go              |  45 ++-
+ internal/rp2350/chip.go              |  47 ++-
  internal/rp2350/snapshot.go          |   1 +
  internal/rp2350/snapshot_usb.go      |   1 +
- internal/rp2350/usb.go               |  90 +++++-
- internal/rp2350/usb_recovery_test.go | 437 +++++++++++++++++++++++++++
- 5 files changed, 557 insertions(+), 17 deletions(-)
+ internal/rp2350/usb.go               |  91 ++++-
+ internal/rp2350/usb_recovery_test.go | 479 +++++++++++++++++++++++++++
+ 5 files changed, 602 insertions(+), 17 deletions(-)
  create mode 100644 internal/rp2350/usb_recovery_test.go
 
 diff --git a/internal/rp2350/chip.go b/internal/rp2350/chip.go
-index 89069c8..9ba31e3 100644
+index 89069c8..4e7f188 100644
 --- a/internal/rp2350/chip.go
 +++ b/internal/rp2350/chip.go
 @@ -963,7 +963,7 @@ func (c *Chip) Run(n uint64) uint64 {
@@ -70,7 +70,7 @@ index 89069c8..9ba31e3 100644
  // SetHangDetection enables tight-loop detection after cycles of virtual time.
  // Zero disables it. It clears any previous report.
  func (c *Chip) SetHangDetection(cycles uint64) {
-@@ -1423,13 +1441,21 @@ func (c *Chip) advancePIO(cycles uint64) {
+@@ -1423,13 +1441,23 @@ func (c *Chip) advancePIO(cycles uint64) {
  // runs the full tickPeripherals. chip.Cycles advances with the loop, so PIO
  // parks and register reads by DMA match the per-cycle path, and is put back at
  // the end.
@@ -88,13 +88,15 @@ index 89069c8..9ba31e3 100644
 -	for range cycles {
 +	watchUSB := dmaBusy && c.usb != nil && c.usb.enumerating()
 +	if watchUSB {
-+		c.usb.quiet = true // it is, in a control request; unused in the recovery
++		// It is, in a control request. Otherwise nothing reads it before the next
++		// write, which clears it.
++		c.usb.quiet = true
 +	}
 +	for n := uint64(1); n <= cycles; n++ {
  		c.Cycles++ // the ticked engines see the cycle they are in
  		if pwmBusy {
  			c.pwm.tick()
-@@ -1437,14 +1463,23 @@ func (c *Chip) advanceBurst(cycles uint64) {
+@@ -1437,14 +1465,23 @@ func (c *Chip) advanceBurst(cycles uint64) {
  		if dmaBusy {
  			c.dma.tick()
  		}
@@ -143,7 +145,7 @@ index 2b92d70..9942412 100644
  	u.intf = s.Intf
  	u.buffStatus = s.BuffStatus
 diff --git a/internal/rp2350/usb.go b/internal/rp2350/usb.go
-index 9ba0f77..31314a9 100644
+index 9ba0f77..949305d 100644
 --- a/internal/rp2350/usb.go
 +++ b/internal/rp2350/usb.go
 @@ -88,6 +88,11 @@ type usbBlock struct {
@@ -204,7 +206,7 @@ index 9ba0f77..31314a9 100644
  // usbBuiltin is the built-in host: it enumerates the device and serves the
  // console, MSC, networking, HID and MIDI. Its state lives in usbBlock.
  type usbBuiltin struct{ u *usbBlock }
-@@ -622,11 +638,50 @@ func (h usbBuiltin) Attach() {
+@@ -622,11 +638,51 @@ func (h usbBuiltin) Attach() {
  
  func (h usbBuiltin) Poll(uint64) { h.u.pollEndpoints(h.u.chip) }
  
@@ -229,8 +231,9 @@ index 9ba0f77..31314a9 100644
 +// enumerating reports a wait in which a jump keeps the 8-cycle grid of Tick. So
 +// the host polls on the cycles on which it would without jumps, and takes a
 +// packet that is armed at a given cycle at the same cycle as stepping does.
++// It holds while the controller is disabled too: a DMA channel can enable it.
 +func (u *usbBlock) enumerating() bool {
-+	return u.attached && u.enabled() && (u.state == usbHostAfterReset || u.state == usbHostControl)
++	return u.state != usbHostDetached && u.state != usbHostRunning
 +}
 +
 +// armRecovery sets the deadline for the end of the recovery. A restored
@@ -256,7 +259,7 @@ index 9ba0f77..31314a9 100644
  	u.state = usbHostDetached
  	u.step = 0
  	u.wait = 0
-@@ -661,6 +716,7 @@ func (u *usbBlock) word(off uint32) uint32 { return u.dpram.regs[off/4] }
+@@ -661,6 +717,7 @@ func (u *usbBlock) word(off uint32) uint32 { return u.dpram.regs[off/4] }
  func (u *usbBlock) setWord(off, v uint32) { u.dpram.regs[off/4] = v }
  
  func (u *usbBlock) writeDPRAM(c *Chip, off, v uint32) {
@@ -264,7 +267,7 @@ index 9ba0f77..31314a9 100644
  	if off < usbBufCtrlOff(0) || off >= 0x100 {
  		return
  	}
-@@ -706,6 +762,7 @@ func (u *usbBlock) syncBuffIRQ(c *Chip) {
+@@ -706,6 +763,7 @@ func (u *usbBlock) syncBuffIRQ(c *Chip) {
  }
  
  func (u *usbBlock) completeBuffer(ep int, in bool, buf int) {
@@ -272,7 +275,7 @@ index 9ba0f77..31314a9 100644
  	dir := usbDirection(in)
  	if u.epDouble(ep, in) {
  		u.bufSelect[ep][dir] = buf == 0
-@@ -770,6 +827,7 @@ func (u *usbBlock) clearBuffStatus(v uint32) {
+@@ -770,6 +828,7 @@ func (u *usbBlock) clearBuffStatus(v uint32) {
  }
  
  func (u *usbBlock) setSIEStatus(bits uint32) {
@@ -280,7 +283,7 @@ index 9ba0f77..31314a9 100644
  	u.sieStatus |= bits
  	if bits&usbSIESetupRec != 0 {
  		u.intr |= usbINTSetupReq
-@@ -875,16 +933,22 @@ func (u *usbBlock) buildTail() {
+@@ -875,16 +934,22 @@ func (u *usbBlock) buildTail() {
  	}
  }
  
@@ -311,7 +314,7 @@ index 9ba0f77..31314a9 100644
  	u.syncIRQ(c)
  	if !u.attached || !u.enabled() {
  		return
-@@ -892,21 +956,23 @@ func (u *usbBlock) tick(c *Chip) {
+@@ -892,21 +957,23 @@ func (u *usbBlock) tick(c *Chip) {
  	u.host.Tick(c.Cycles)
  }
  
@@ -340,10 +343,10 @@ index 9ba0f77..31314a9 100644
  		// USB full-speed packets are microseconds apart; sampling the
 diff --git a/internal/rp2350/usb_recovery_test.go b/internal/rp2350/usb_recovery_test.go
 new file mode 100644
-index 0000000..c20e808
+index 0000000..c9783e7
 --- /dev/null
 +++ b/internal/rp2350/usb_recovery_test.go
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,479 @@
 +package rp2350
 +
 +import (
@@ -632,64 +635,106 @@ index 0000000..c20e808
 +	}
 +}
 +
-+// A DMA channel can arm the answer while both cores sleep. The host takes the
-+// packet, and raises its interrupt, at the same cycle as when stepped, wherever
-+// in a burst the write falls.
-+func TestUSBAnswerFromDMA(t *testing.T) {
++// A DMA channel can move an enumeration while both cores sleep: it arms the
++// answer, or enables the controller again. The interrupt that follows comes at
++// the same cycle as when stepped, wherever in a burst the write falls.
++func TestUSBDMAInAnEnumeration(t *testing.T) {
 +	_, request := recoveryCycles(t)
 +	const (
-+		dma  = 0x50000000
-+		text = SRAMBase + 0x1000
-+		word = 2 << 2
-+		free = 0x3F << 17 // no pacing
++		dma    = 0x50000000
++		text   = SRAMBase + 0x1000
++		word   = 2 << 2
++		free   = 0x3F << 17 // no pacing
++		ep0In  = usbDPRAMBase + 0x80
++		answer = usbBufFull | usbBufAvail | 18
 +	)
-+	setup := func(words uint32) *Chip {
-+		c := New()
-+		attachForRecovery(c)
-+		c.Write32(usbRegsBase+usbINTE, usbINTBuffStatus)
-+		c.Write32(usbRegsBase+0x2000+usbSIECTRL, usbSIEEP0Int1Buf)
-+		c.Write32(text, usbBufFull|usbBufAvail|18)
++	atRequest := func(c *Chip) {
 +		c.Run(request + 1000 - c.Cycles)
 +		c.Write32(usbRegsBase+usbSIESTATUS, usbSIESetupRec)
-+		// Channel 1 arms the buffer. Channel 0 only takes time, and starts it.
-+		c.Write32(dma+0x50, dmaCtrlEN|word|free|1<<13) // CTRL without a trigger
-+		c.Write32(dma+0x40, text)
-+		c.Write32(dma+0x44, usbDPRAMBase+usbBufCtrlOff(0))
-+		c.Write32(dma+0x48, 1)
-+		c.Write32(dma+0x00, text+4)
-+		c.Write32(dma+0x04, text+8)
-+		c.Write32(dma+0x08, words)
-+		c.Write32(dma+0x0C, dmaCtrlEN|word|free|1<<13)
-+		return c
 +	}
-+	pending := func(c *Chip) bool { return c.ppb[0].pending[0]&(1<<usbIRQ) != 0 }
-+	for words := uint32(1); words < 600; words += 37 {
-+		ref := setup(words)
-+		start := ref.Cycles
-+		for !pending(ref) {
-+			if ref.Step(); ref.Cycles > start+10_000 {
-+				t.Fatal("no packet")
++	for _, tc := range []struct {
++		name    string
++		inte    uint32
++		prepare func(c *Chip)
++		to      uint32 // the word that the channel writes
++		value   uint32
++		bytes   int
++	}{
++		{"answer", usbINTBuffStatus, atRequest, ep0In, answer, 18},
++		{"enable with an answer armed", usbINTBuffStatus, func(c *Chip) {
++			atRequest(c)
++			c.Write32(usbRegsBase+usbMAINCTRL, 0)
++			c.Write32(ep0In, answer)
++			c.Run(1003)
++		}, usbRegsBase + usbMAINCTRL, usbMainEnable, 18},
++		{"enable after the recovery", usbINTSetupReq, func(c *Chip) {
++			c.Run(request - 1000 - c.Cycles)
++			c.Write32(usbRegsBase+usbMAINCTRL, 0)
++			c.Run(2003)
++		}, usbRegsBase + usbMAINCTRL, usbMainEnable, 0},
++		{"enable before the bus reset", usbINTBusReset, func(c *Chip) {
++			c.Run(1000)
++			c.Write32(usbRegsBase+usbMAINCTRL, 0)
++			c.Run(1003)
++		}, usbRegsBase + usbMAINCTRL, usbMainEnable, 0},
++	} {
++		setup := func(words uint32) *Chip {
++			c := New()
++			attachForRecovery(c)
++			c.Write32(usbRegsBase+usbINTE, tc.inte)
++			c.Write32(usbRegsBase+0x2000+usbSIECTRL, usbSIEEP0Int1Buf)
++			c.Write32(text, tc.value)
++			tc.prepare(c)
++			// Channel 1 writes the word. Channel 0 only takes time, and starts it.
++			c.Write32(dma+0x50, dmaCtrlEN|word|free|1<<13) // CTRL without a trigger
++			c.Write32(dma+0x40, text)
++			c.Write32(dma+0x44, tc.to)
++			c.Write32(dma+0x48, 1)
++			c.Write32(dma+0x00, text+4)
++			c.Write32(dma+0x04, text+8)
++			c.Write32(dma+0x08, words)
++			c.Write32(dma+0x0C, dmaCtrlEN|word|free|1<<13)
++			return c
++		}
++		pending := func(c *Chip) bool { return c.ppb[0].pending[0]&(1<<usbIRQ) != 0 }
++		t.Run(tc.name, func(t *testing.T) {
++			for words := uint32(1); words < 600; words += 37 {
++				ref := setup(words)
++				start := ref.Cycles
++				if pending(ref) {
++					t.Fatal("the interrupt is pending before the write")
++				}
++				for !pending(ref) {
++					if ref.Step(); ref.Cycles > start+30_000 {
++						t.Fatal("no interrupt")
++					}
++				}
++				at := ref.Cycles
++				// A Run to the cycle before the interrupt, and one to its cycle.
++				c := setup(words)
++				if c.Run(at - 1 - c.Cycles); pending(c) || len(c.usb.collected) != 0 {
++					t.Fatalf("%d words: interrupt too early, stepped at %d", words, at-start)
++				}
++				c = setup(words)
++				if c.Run(at - c.Cycles); !pending(c) || len(c.usb.collected) != tc.bytes {
++					t.Errorf("%d words: no interrupt at %d, as when stepped", words, at-start)
++				}
++				// One that goes on: its burst does not end at that cycle.
++				c = setup(words)
++				seen := false
++				c.Logger = slog.New(&usbLog{Handler: slog.DiscardHandler, c: c, seen: func(cycle uint64, what string) {
++					if what == "usb in packet" {
++						seen = true
++						if cycle != at {
++							t.Errorf("%d words: packet at %d, stepped at %d", words, cycle-start, at-start)
++						}
++					}
++				}})
++				if c.Run(30_000); seen != (tc.bytes > 0) {
++					t.Errorf("%d words: packet %v", words, seen)
++				}
 +			}
-+		}
-+		packet := ref.Cycles
-+		// One Run to the cycle before the packet, and one over it.
-+		c := setup(words)
-+		c.Run(packet - 1 - c.Cycles)
-+		if pending(c) || len(c.usb.collected) != 0 {
-+			t.Fatalf("%d words: packet too early", words)
-+		}
-+		c = setup(words)
-+		c.Run(packet - c.Cycles)
-+		if !pending(c) || len(c.usb.collected) != 18 {
-+			t.Fatalf("%d words: no packet %d cycles after the start, as when stepped", words, packet-start)
-+		}
-+		c = setup(words)
-+		c.Logger = slog.New(&usbLog{Handler: slog.DiscardHandler, c: c, seen: func(cycle uint64, what string) {
-+			if what == "usb in packet" && cycle != packet {
-+				t.Errorf("%d words: packet at %d, stepped at %d", words, cycle-start, packet-start)
-+			}
-+		}})
-+		c.Run(5000)
++		})
 +	}
 +}
 +

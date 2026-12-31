@@ -35,9 +35,10 @@ If the firmware turns the start-of-frame interrupt on, both waits run cycle by
 cycle, which is slow but exact. See
 [issue 409](https://github.com/fazekasda/ZenibaOS/issues/409).
 
-One older limit stays. The fused display engine raises no start-of-frame interrupt
-once the device is enumerated. The frame number and the raw status are right when
-the firmware reads them. The Tufty board does not use that engine.
+One older limit stays. While the fused display engine runs, it raises no
+start-of-frame interrupt of its own once the device is enumerated. The frame
+number and the raw status are right when the firmware reads them. The Tufty
+board does not use that engine.
 
 ## Clock and speed
 
