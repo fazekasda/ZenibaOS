@@ -195,12 +195,12 @@ fn bytecode_that_breaks_the_stack_is_corrupt() {
 fn a_part_that_does_not_exist_yet_says_which() {
     let image = Image::new();
     let mut image = image;
-    // `type("int", (int,), {})`: a built-in base is not there yet.
-    let [kind, int] = ["type", "int"].map(|n| image.name(n));
+    // `type("r", (range,), {})`: this built-in base is not there yet.
+    let [kind, range] = ["type", "range"].map(|n| image.name(n));
     let code = Asm::default()
         .with(LOAD_NAME, kind)
-        .with(LOAD_CONST_STRING, int)
-        .with(LOAD_NAME, int)
+        .with(LOAD_CONST_STRING, range)
+        .with(LOAD_NAME, range)
         .with(BUILD_TUPLE, 1)
         .with(BUILD_MAP, 0)
         .with(CALL_FUNCTION, 3)

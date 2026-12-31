@@ -335,6 +335,9 @@ impl Vm<'_> {
                 if format_stepped::is_format(operation) {
                     return self.call_format(object, operation, &callee, site, after);
                 }
+                if core::ptr::eq(operation, &construct::NATIVE_INIT) {
+                    return self.call_native_init(object, &callee, site, after);
+                }
                 if core::ptr::eq(operation, &construct::BUILD_CLASS) {
                     return self.call_build_class(object, &callee, site, after);
                 }
@@ -366,11 +369,10 @@ impl Vm<'_> {
         let update = core::ptr::eq(function, &dict_methods::UPDATE);
         let taken = usize::from(update);
         if update {
-            let first = match args.positional {
-                0 => return Err(self.context().raise(Error::ArgumentsMissing(1))),
-                _ => self.at(args.start)?,
-            };
-            ops::check_receiver(&mut self.context(), function.owner, Some(first))?;
+            if args.positional == 0 {
+                return Err(self.context().raise(Error::ArgumentsMissing(1)));
+            }
+            self.receiver(function.owner, args.start)?;
         }
         if args.positional > taken + 1 {
             let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
@@ -486,11 +488,9 @@ impl Vm<'_> {
         args: Args,
         (owner, min, max): (Value, u16, u16),
     ) -> Result<(), Fault> {
-        let first = match args.positional {
-            0 => None,
-            _ => Some(self.at(args.start)?),
-        };
-        ops::check_receiver(&mut self.context(), owner, first)?;
+        if args.positional > 0 {
+            self.receiver(owner, args.start)?;
+        }
         if args.keywords != 0 {
             return Err(self.context().raise(Error::NoKeywords));
         }
@@ -521,8 +521,7 @@ impl Vm<'_> {
         if args.positional == 0 {
             return Err(self.context().raise(Error::ArgumentsMissing(1)));
         }
-        let first = self.at(args.start)?;
-        ops::check_receiver(&mut self.context(), owner, Some(first))?;
+        let first = self.receiver(owner, args.start)?;
         let key = self.at(args.start + args.positional)?;
         if args.positional != 1 || key != names::KEEPENDS {
             return Err(self.context().raise(Error::ExtraKeywords));
@@ -538,8 +537,7 @@ impl Vm<'_> {
         if given == 0 {
             return Err(self.context().raise(Error::ArgumentsMissing(1)));
         }
-        let first = self.at(args.start)?;
-        ops::check_receiver(&mut self.context(), object::INT_TYPE, Some(first))?;
+        self.receiver(object::INT_TYPE, args.start)?;
         if given > 3 {
             return Err(self.context().raise(Error::ExtraPositional));
         }
@@ -573,8 +571,7 @@ impl Vm<'_> {
         if args.positional == 0 {
             return Err(self.context().raise(Error::ArgumentsMissing(1)));
         }
-        let source = self.at(args.start)?;
-        ops::check_receiver(&mut self.context(), operation.owner, Some(source))?;
+        let source = self.receiver(operation.owner, args.start)?;
         if args.positional > 1 {
             return Err(self.context().raise(Error::ExtraPositional));
         }
@@ -603,9 +600,11 @@ impl Vm<'_> {
         let args = self.gather(callee, site, start)?;
         let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
         let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
-        if new.is_none() && init.is_none() {
+        let base = class::native(&self.heap, class)?;
+        let plain = base.is_null() || exception::is_exception_type(base);
+        if new.is_none() && init.is_none() && plain {
             // A built-in exception takes the arguments, and no keywords.
-            let native = !class::native(&self.heap, class)?.is_null();
+            let native = !base.is_null();
             if native && args.keywords != 0 {
                 return Err(self.context().raise(Error::NoKeywords));
             }
@@ -640,6 +639,62 @@ impl Vm<'_> {
         let slots = [Value::NULL, positional, keywords, class, Value::NULL];
         self.clear(args)?;
         self.push_operation(object::CONSTRUCT, &slots, site.operands(), after)
+    }
+
+    /// `super().__init__` of a class with a built-in base. The receiver is the
+    /// instance.
+    fn call_native_init(
+        &mut self,
+        object: Value,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let instance = match args.positional {
+            0 => Value::NULL,
+            _ => self.at(args.start)?,
+        };
+        // `super(C, C)` binds it to a class, which has no built-in base to make.
+        let native = match !instance.is_null() && class::is_instance(&self.heap, instance)? {
+            true => class::native(&self.heap, class::of(&self.heap, instance)?)?,
+            false => Value::NULL,
+        };
+        // An exception has its base from the start, in a block of its own shape.
+        if native.is_null() || exception::is_exception_type(native) {
+            return Err(self.context().raise(Error::BadType));
+        }
+        let positional = match args.positional {
+            0 | 1 => Value::EMPTY_TUPLE,
+            count => {
+                self.context().charge(count);
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count - 1)?;
+                let items = self.stack.get(start + 1..start + count);
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
+        let keywords = self.keyword_dict(args)?;
+        let slots = [native, positional, keywords, instance];
+        self.clear(args)?;
+        self.push_operation(object, &slots, site.operands(), after)
+    }
+
+    /// Checks the object that a method of a built-in type was taken for, in the
+    /// place `at` of the arguments. An instance of a class with that base gives
+    /// its built-in part, as `checked_fun_call` of MicroPython.
+    pub(super) fn receiver(&mut self, owner: Value, at: usize) -> Result<Value, Fault> {
+        let mut value = self.at(at)?;
+        if !owner.is_null() {
+            let part = class::native_part(&self.heap, value)?;
+            if part != value && ops::type_of(&self.context(), part)?.object == owner {
+                *self.stack.get_mut(at).ok_or(Fault::Corrupt)? = part;
+                value = part;
+            }
+        }
+        ops::check_receiver(&mut self.context(), owner, Some(value))?;
+        Ok(value)
     }
 
     /// `__build_class__(body, name, *bases)`.
@@ -813,7 +868,8 @@ impl Vm<'_> {
             }
             let value = self.at(args.start + n)?;
             let before = spent.words();
-            long = int::is_long(&self.heap, value)?
+            long = class::native_part(&self.heap, value)? != value
+                || int::is_long(&self.heap, value)?
                 || display::str_target_within(&mut self.context(), value, &mut spent)?.is_some();
             // The class orders that were searched count as text too, four
             // bytes a word.
@@ -1060,6 +1116,21 @@ impl Vm<'_> {
             }
         }
         let positional = at - start;
+        let called = self.operand(total - 1)?;
+        if takes_base(called) || (called == object::STR_TYPE && positional > 1) {
+            // Only what is read by its kind: a function that is kept and a
+            // value that is given back stay as they are.
+            let skipped = usize::from(called == object::MAP_TYPE || called == object::FILTER_TYPE);
+            let read = if called == object::NEXT {
+                1
+            } else {
+                positional
+            };
+            let slots = self.stack.get_mut(start..at).ok_or(Fault::Corrupt)?;
+            for slot in slots.iter_mut().take(read).skip(skipped) {
+                *slot = class::native_part(&self.heap, *slot)?;
+            }
+        }
 
         for n in 0..site.n_kw {
             let pair = site.first() + site.n_pos + 2 * n;
@@ -1086,6 +1157,7 @@ impl Vm<'_> {
 
     /// The items of a `*` argument.
     fn put_items(&mut self, at: &mut usize, sequence: Value) -> Result<(), Fault> {
+        let sequence = class::native_part(&self.heap, sequence)?;
         if sequence == Value::EMPTY_TUPLE {
             return Ok(());
         }
@@ -1116,6 +1188,7 @@ impl Vm<'_> {
 
     /// The pairs of a `**` argument.
     fn put_entries(&mut self, at: &mut usize, mapping: Value) -> Result<(), Fault> {
+        let mapping = class::native_part(&self.heap, mapping)?;
         if !mapping.is_reference() || self.heap.kind(mapping)? != Kind::Dict {
             let class = ops::type_name(&self.context(), mapping)?;
             let name = names::KEYS;
@@ -1298,4 +1371,41 @@ impl Vm<'_> {
     fn item(&self, tuple: Value, n: usize) -> Result<Value, Fault> {
         self.heap.values(tuple)?.get(n).ok_or(Fault::Corrupt)
     }
+}
+
+/// Whether a call of `called` takes, for an instance of a class with a
+/// built-in base, the value of that base: the built-in types and functions that
+/// read their arguments by their kind. An argument that they keep or give back,
+/// such as the function of `map` or the default of `next`, is left as it is.
+fn takes_base(called: Value) -> bool {
+    [
+        object::BOOL_TYPE,
+        object::BYTEARRAY_TYPE,
+        object::BYTES_TYPE,
+        object::DICT_TYPE,
+        object::ENUMERATE_TYPE,
+        object::FILTER_TYPE,
+        object::FLOAT_TYPE,
+        object::FROZENSET_TYPE,
+        object::INT_TYPE,
+        object::LIST_TYPE,
+        object::MAP_TYPE,
+        object::MEMORYVIEW_TYPE,
+        object::RANGE_TYPE,
+        object::REVERSED_TYPE,
+        object::SET_TYPE,
+        object::SLICE_TYPE,
+        object::TUPLE_TYPE,
+        object::ZIP_TYPE,
+        object::ABS,
+        object::CHR,
+        object::DIVMOD,
+        object::HASH,
+        object::HEX,
+        object::ITER,
+        object::LEN,
+        object::NEXT,
+        object::OCT,
+    ]
+    .contains(&called)
 }

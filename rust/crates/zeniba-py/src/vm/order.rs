@@ -11,6 +11,7 @@
 
 use super::compare::{read, reserve, small};
 use super::native::{Native, Step};
+use crate::class;
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
@@ -342,7 +343,10 @@ fn extreme(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             reserve(frame, EXTREME_SLOTS)?;
             let source = frame.slot(SOURCE)?;
             ops::check_iterable(&mut frame.context(), source)?;
-            frame.set_slot(WALKED, source)?;
+            // The value of a built-in base is taken once, as the position in it
+            // is kept here.
+            let walked = class::native_part(frame.context().heap, source)?;
+            frame.set_slot(WALKED, walked)?;
             frame.set_slot(POSITION, small(0)?)?;
             Step::More(1)
         }

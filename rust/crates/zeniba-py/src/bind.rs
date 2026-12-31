@@ -21,6 +21,7 @@
 
 use core::any::Any;
 
+use crate::class;
 use crate::heap::{Heap, Kind};
 use crate::int;
 use crate::names::{self, find_static};
@@ -259,7 +260,7 @@ fn type_name(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
 
 /// An `int` or a `bool`, as `mp_obj_get_int`. A `float` is not one.
 fn integer(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
-    let number = ops::as_number(value);
+    let number = ops::as_number(class::native_part(cx.heap, value)?);
     if int::is_int(cx.heap, number)? {
         return Ok(number);
     }

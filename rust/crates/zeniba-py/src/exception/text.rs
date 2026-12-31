@@ -247,12 +247,16 @@ fn follow(
             }
         };
         let mut hooked = false;
-        if hooks && is_instance(cx.heap, value)? {
+        if hooks && class::is_instance(cx.heap, value)? {
             spent.words += class::look_words(cx.heap, class::of(cx.heap, value)?)?;
             hooked = class::text_method(cx, value, true)?.is_some();
         }
-        if hooked || !is_instance(cx.heap, value)? {
+        if hooked {
             return Ok(Shown::One(value));
+        }
+        if !is_instance(cx.heap, value)? {
+            // An instance with a built-in base shows what that does.
+            return Ok(Shown::One(class::native_part(cx.heap, value)?));
         }
         // A ring ends at the limit of the caller.
         spent.links += 1;

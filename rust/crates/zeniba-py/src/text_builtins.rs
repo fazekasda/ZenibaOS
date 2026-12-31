@@ -9,6 +9,7 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
+use crate::heap::Kind;
 use crate::object::{self, Builtin, TextFn};
 use crate::string::{self, Text};
 use crate::{
@@ -59,6 +60,11 @@ fn len(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
 
 fn hash(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
     let value = argument(args, 0)?;
+    // What MicroPython has no hash for, before the search for one.
+    if value.is_reference() && matches!(cx.heap.kind(value)?, Kind::List | Kind::Dict | Kind::Set) {
+        let name = ops::type_name(cx, value)?;
+        return Err(cx.raise(Error::Unhashable(name)));
+    }
     match string::text(cx.heap, value)? {
         Some(_) => text::Job::new(text::Op::Hash, value, Value::NULL).begin(cx),
         None if bytearray::is(cx.heap, value)? || memoryview::is(cx.heap, value)? => {

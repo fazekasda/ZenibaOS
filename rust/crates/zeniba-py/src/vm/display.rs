@@ -234,6 +234,20 @@ fn describe(frame: &mut Native<'_, '_>, parts: Description, at: usize) -> Result
     Ok(Step::More(1))
 }
 
+/// What `str`, or `repr` without `str_mode`, writes in place of a value: the
+/// built-in part of an instance, unless its class has a method that writes it.
+pub(crate) fn shown_as(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    str_mode: bool,
+) -> Result<Value, Fault> {
+    let part = class::native_part(cx.heap, value)?;
+    if part == value || class::text_method(cx, value, str_mode)?.is_some() {
+        return Ok(value);
+    }
+    Ok(part)
+}
+
 /// What a frame has to write for `str(value)`, and with which operation,
 /// `None` if `str` needs none.
 pub(crate) fn str_target(
@@ -250,6 +264,7 @@ pub(crate) fn str_target_within(
     value: Value,
     spent: &mut Spent,
 ) -> Result<Option<(Operation, Value)>, Fault> {
+    let value = shown_as(cx, value, true)?;
     if !needs(cx, value)? {
         return Ok(None);
     }
@@ -346,6 +361,7 @@ fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 
 fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let value = frame.slot(0)?;
+    let value = shown_as(&mut frame.context(), value, true)?;
     match read(frame.slot(AT)?)? {
         LOOK => {
             if let Some((function, receiver)) =
@@ -448,9 +464,13 @@ fn errno_part(frame: &mut Native<'_, '_>, args: Value, n: usize) -> Result<Step,
     if n + 1 < ERRNO_PARTS {
         frame.set_slot(AT, small(n + 2)?)?;
     } else {
-        let links = count_links(frame, 1)?;
-        frame.set_slot(POSITION, links)?;
-        frame.set_slot(0, second.ok_or(Fault::Corrupt)?)?;
+        let second = second.ok_or(Fault::Corrupt)?;
+        // As the report, only an exception is a link of the chain.
+        if exception::is_instance(frame.context().heap, second)? {
+            let links = count_links(frame, 1)?;
+            frame.set_slot(POSITION, links)?;
+        }
+        frame.set_slot(0, second)?;
         frame.set_slot(AT, small(LOOK)?)?;
     }
     Ok(Step::More(1))
@@ -604,6 +624,12 @@ fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         && let Some((function, receiver)) = class::text_method(&mut frame.context(), value, false)?
     {
         return Ok(invoke(function, receiver, 5));
+    }
+    // An instance of a class with a built-in base and no `__repr__`.
+    let value = class::native_part(frame.context().heap, value)?;
+    if value != frame.slot(0)? {
+        frame.set_slot(0, value)?;
+        return Ok(Step::More(1));
     }
     if let Some(parts) = description(&mut frame.context(), value)? {
         return describe(frame, parts, at);

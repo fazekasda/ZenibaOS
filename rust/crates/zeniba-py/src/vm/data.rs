@@ -7,6 +7,7 @@ use super::fill::{Fill, Filling};
 use super::native::Sent;
 use super::step::Flow;
 use crate::attribute::{self, Invoke, Loaded, Stored};
+use crate::class;
 use crate::code::Code;
 use crate::heap::Kind;
 use crate::object;
@@ -501,7 +502,8 @@ impl Vm<'_> {
     }
 
     fn get_iter_stack(&mut self) -> Result<Flow, Fault> {
-        let value = self.operand(0)?;
+        // A loop over an instance with a built-in base goes over that.
+        let value = class::native_part(&self.heap, self.operand(0)?)?;
         let zero = Value::int(IN_SLOTS).ok_or(Fault::Corrupt)?;
         let slots = if self.is_iterator(value)? {
             [Value::NULL, value, Value::NULL, Value::NULL]

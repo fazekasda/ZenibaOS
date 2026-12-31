@@ -187,13 +187,26 @@ pub(crate) fn of_instance(
     if name == names::__DICT__ {
         return Ok(Loaded::Found(dict_copy(cx, members)?, Value::NULL));
     }
-    if let Some(member) = class::lookup(cx, class, name)? {
+    let found = class::lookup(cx, class, name)?;
+    if let Some((method, kind)) = class_method(cx.heap, class, name, found)? {
+        return Ok(Loaded::Found(method, kind));
+    }
+    if let Some(member) = found {
         if kind_of(cx.heap, member)? == Some(Kind::Property) {
             let getter = property_part(cx.heap, member, 0)?;
             if getter == Value::NONE {
                 return Err(cx.raise(Error::Unreadable));
             }
             return Ok(Loaded::Call(Invoke::new(getter, instance, &[])?));
+        }
+        // A method of the built-in base gets the built-in part.
+        let native = class::native(cx.heap, class)?;
+        if class::native_member(native, name) == Some(member) {
+            let part = class::native_part(cx.heap, instance)?;
+            if part == instance {
+                return missing(cx, instance, name);
+            }
+            return Ok(Loaded::Found(member, part));
         }
         let (value, bound) = convert(cx, member, instance, class)?;
         // A descriptor is asked for its value.
@@ -252,11 +265,36 @@ pub(crate) fn of_class(
             bases => (bases, Value::NULL),
         });
     }
-    if let Some(member) = class::lookup(cx, class, name)? {
+    let found = class::lookup(cx, class, name)?;
+    if let Some(bound) = class_method(cx.heap, class, name, found)? {
+        return Ok(bound);
+    }
+    if let Some(member) = found {
         return convert(cx, member, Value::NULL, class);
     }
     let class = class::name(cx.heap, class)?;
     Err(cx.raise(Error::TypeNoAttribute { class, name }))
+}
+
+/// A class method of the built-in base, which gets that type and no instance.
+/// `None` if a class of the program has something else under the name.
+fn class_method(
+    heap: &Heap<'_>,
+    class: Value,
+    name: Value,
+    found: Option<Value>,
+) -> Result<Option<(Value, Value)>, Fault> {
+    let native = class::native(heap, class)?;
+    let (method, kind) = match name {
+        names::FROM_BYTES if native == object::INT_TYPE => (object::INT_FROM_BYTES, native),
+        names::FROMKEYS if native == object::DICT_TYPE => (object::DICT_FROMKEYS, native),
+        names::FROMHEX if native == object::BYTES_TYPE || native == object::BYTEARRAY_TYPE => {
+            (object::BYTES_FROMHEX, native)
+        }
+        _ => return Ok(None),
+    };
+    let own = found.is_some_and(|f| f != method && class::native_member(native, name) != Some(f));
+    Ok((!own).then_some((method, kind)))
 }
 
 /// An attribute of `super(of, object)`, as `super_attr`: the classes of the
@@ -271,11 +309,30 @@ pub(crate) fn of_super(
     if name == names::__CLASS__ {
         return Ok((object::SUPER_TYPE, Value::NULL));
     }
+    let found = match class::is_class(cx.heap, of)? {
+        true => class::lookup_after(cx, of, name)?,
+        false => None,
+    };
+    // A class method of the built-in base binds its type, also through `super`.
     if class::is_class(cx.heap, of)?
-        && let Some(member) = class::lookup_after(cx, of, name)?
+        && let Some(method) = class_method(cx.heap, of, name, found)?
     {
-        if member == object::EXCEPTION_INIT {
+        return Ok(method);
+    }
+    if let Some(member) = found {
+        if member == object::EXCEPTION_INIT || member == object::NATIVE_INIT {
             return Ok((member, instance));
+        }
+        if let Some(class) = class_of_instance(cx, instance)?
+            && class::native_member(class::native(cx.heap, class)?, name) == Some(member)
+        {
+            let part = class::native_part(cx.heap, instance)?;
+            // Before the built-in base is made it has no methods.
+            if part == instance {
+                let class = names::SUPER;
+                return Err(cx.raise(Error::NoAttribute { class, name }));
+            }
+            return Ok((member, part));
         }
         return convert(cx, member, instance, of);
     }
@@ -294,6 +351,15 @@ pub(crate) fn of_super(
             Err(cx.raise(Error::NoAttribute { class, name }))
         }
     }
+}
+
+/// The class of an instance of a class of the program, not of `object`.
+fn class_of_instance(cx: &Context<'_, '_>, value: Value) -> Result<Option<Value>, Fault> {
+    if !class::is_instance(cx.heap, value)? {
+        return Ok(None);
+    }
+    let class = class::of(cx.heap, value)?;
+    Ok((class != object::OBJECT_TYPE).then_some(class))
 }
 
 /// The getter, setter or deleter of a property.

@@ -10,6 +10,7 @@
 
 use super::walk::{Search, is_continuation};
 use super::{Job, Op, is_str, str_index};
+use crate::class;
 use crate::heap::{Kind, MAX_WORDS};
 use crate::int::is_int;
 use crate::number_builtins::word;
@@ -139,8 +140,9 @@ pub(crate) fn find(
     raises: bool,
 ) -> Result<Reply, Fault> {
     let (text, mut needle) = (argument(args, 0)?, argument(args, 1)?);
+    // `bytes` also looks for a number, or for the value of an instance.
+    needle = class::native_part(cx.heap, needle)?;
     let number = ops::as_number(needle).as_int();
-    // `bytes` also looks for a number.
     if !is_str(cx, text)? && (number.is_some() || is_int(cx.heap, needle)?) {
         // One that is no machine word is an overflow.
         let Ok(byte) = u8::try_from(word(cx, needle)?) else {

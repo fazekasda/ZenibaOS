@@ -76,6 +76,8 @@ mod text_tests;
 mod traceback_tests;
 mod unwind;
 #[cfg(test)]
+mod unwrap_tests;
+#[cfg(test)]
 mod wait_tests;
 pub(crate) mod waiting;
 mod with;
