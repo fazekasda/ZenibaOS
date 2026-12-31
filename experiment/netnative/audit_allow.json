@@ -233,7 +233,7 @@
           "count": 1
         },
         {
-          "line": "# that a format put in its place (docs/file-access.md). ctfImage takes it out.",
+          "line": "# that a format put in its place (docs/file-access.md).",
           "count": 1
         },
         {
@@ -569,7 +569,7 @@
           "count": 1
         },
         {
-          "line": "# A format stops the apps and closes their files first. ctfImage takes this one out.",
+          "line": "# A format stops the apps and closes their files first.",
           "count": 1
         },
         {

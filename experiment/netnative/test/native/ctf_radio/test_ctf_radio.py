@@ -827,13 +827,15 @@ def only_wpa2_at_the_driver():
 
 @scenario()
 def scan_without_the_service():
-    """On wake from Sleep a saved worker starts before the network does. Its scan is
-    refused and leaves the radio and the next scan alone."""
+    """A scan after the service has stopped is refused and leaves the radio and the next
+    scan alone. The scan comes from core 0 here. On the badge a saved worker can ask on
+    core 1, on wake from Sleep before the network starts."""
     global svc
     c.instance(1, 0, 0, "")
     svc.shutdown()
     svc = None
-    calls, commands = c.chip()[CALLS], c.commands()
+    c.commands()  # forget those of the shutdown
+    calls = c.chip()[CALLS]
     early = ws.Scanner()
     check(early.start() is False and early.reason == "busy", "a scan is refused as busy while the service is stopped")
     early.cancel()
