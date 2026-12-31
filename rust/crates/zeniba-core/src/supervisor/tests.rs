@@ -194,6 +194,8 @@ enum Setup {
     Ending,
     /// "Not responding" is up.
     Asked,
+    /// "Not responding" is up and a page pauses the process.
+    AskedPaused,
     /// It has failed and its error page is up.
     ErrorUp,
     /// Another app waits for its place.
@@ -231,6 +233,7 @@ fn every_state_meets_every_input() {
         Stopping,
         Ending,
         Asked,
+        AskedPaused,
         ErrorUp,
         Queued,
     ];
@@ -283,6 +286,12 @@ fn every_state_meets_every_input() {
                     loaded,
                     Step::Slice(id, Slice::Busy, 0),
                     Step::Slice(id, Slice::Busy, NOT_RESPONDING_MS),
+                ],
+                AskedPaused => &[
+                    loaded,
+                    Step::Slice(id, Slice::Busy, 0),
+                    Step::Slice(id, Slice::Busy, NOT_RESPONDING_MS),
+                    Step::Pause(id),
                 ],
                 ErrorUp => &[loaded, failed, Step::Dropped(id)],
                 Queued => &[loaded, other],
@@ -1076,4 +1085,49 @@ fn a_start_by_the_wearer_wins_over_the_third_failure() {
     let new = loaded_process(&orders).unwrap();
     let _ = run.supervisor.loaded(new).unwrap();
     assert!(system_start(&mut run, APP, 4).is_ok());
+}
+
+#[test]
+fn a_block_that_was_told_is_not_told_again_by_an_old_process() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let given_up = Order::NoticeGivenUp { app: APP };
+    for now in [0, 1] {
+        run.fail(Place::Background, APP, now);
+    }
+    // The third leaves its drop open.
+    let old = run.running(Place::Background, APP);
+    assert_eq!(
+        run.finished(old, Err(Cause::Exception), 2),
+        [Order::Drop(old)]
+    );
+    // The wearer's start loads, which clears the block, and the app is given
+    // up once more in the other background slot.
+    run.running(Place::Foreground, APP);
+    for now in [3, 4] {
+        assert!(!run.fail(Place::Background, APP, now).contains(&given_up));
+    }
+    assert!(run.fail(Place::Background, APP, 5).contains(&given_up));
+    assert!(!run.dropped(old).contains(&given_up));
+}
+
+#[test]
+fn the_notice_stays_due_when_the_new_start_does_not_load() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let given_up = Order::NoticeGivenUp { app: APP };
+    let mut id = third_failure(&mut run);
+    // Twice, so the notice goes on to a third process.
+    for now in [3, 5] {
+        run.start(Place::Foreground, APP, now).unwrap();
+        let orders = run.dropped(id);
+        assert!(!orders.contains(&given_up));
+        id = loaded_process(&orders).unwrap();
+        assert_eq!(
+            run.finished(id, Err(Cause::Broken), now + 1),
+            [Order::Drop(id)]
+        );
+    }
+    assert!(run.dropped(id).contains(&given_up));
+    assert!(system_start(&mut run, APP, 9).is_err());
 }

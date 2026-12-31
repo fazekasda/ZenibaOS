@@ -212,8 +212,6 @@ struct Process {
     wearer: bool,
     /// HOME was pressed, so no error page follows.
     dismissed: bool,
-    /// Its failure gave the app up, which `dropped` tells.
-    gave_up: bool,
     /// The first slice without a sign of life since the last one with.
     busy_since: Option<Time>,
     /// The serial of the "not responding" page about it.
@@ -227,6 +225,8 @@ struct History {
     /// The newest first.
     times: [Option<Time>; FAILURES],
     given_up: bool,
+    /// The notice of that has not gone out.
+    owed: bool,
 }
 
 /// The process table. There is one for the whole system.
@@ -426,10 +426,15 @@ impl Supervisor {
                 });
             }
         }
-        // Not if the wearer has started it again meanwhile.
+        // Not if the wearer has started it again at once: the notice then
+        // stays owed, unless the new process loads, which clears the block.
         let app = process.app;
         let restarted = next.is_some_and(|(a, _, s)| a == app && s == Starter::Wearer);
-        if process.gave_up && !restarted && self.history(app).is_some_and(|h| h.given_up) {
+        if slot != Slot::Repl
+            && !restarted
+            && let Some(history) = self.history_mut(app)
+            && core::mem::take(&mut history.owed)
+        {
             orders.push(Order::NoticeGivenUp { app });
         }
         if let Some((app, arena_kb, starter)) = next {
@@ -613,7 +618,6 @@ impl Supervisor {
             paused: false,
             wearer: starter == Starter::Wearer,
             dismissed: false,
-            gave_up: false,
             busy_since: None,
             asked: None,
         });
@@ -649,9 +653,8 @@ impl Supervisor {
         let Some(app) = slot.of(&self.processes).map(|p| p.app) else {
             return;
         };
-        let gave_up = slot != Slot::Repl && self.record_failure(app, now);
-        if let Some(process) = slot.of_mut(&mut self.processes) {
-            process.gave_up = gave_up;
+        if slot != Slot::Repl {
+            self.record_failure(app, now);
         }
     }
 
@@ -709,24 +712,24 @@ impl Supervisor {
         }
     }
 
-    /// `true` if the system has just given the app up.
-    fn record_failure(&mut self, app: App, now: Time) -> bool {
+    fn record_failure(&mut self, app: App, now: Time) {
         if self.history(app).is_none() {
             // A free place, else the app that was quiet longest, of those not
             // given up if there is one.
             let place = self.histories.iter_mut().min_by_key(|place| {
-                place.map(|h| (h.given_up, h.times.first().copied().flatten()))
+                place.map(|h| (h.given_up, h.owed, h.times.first().copied().flatten()))
             });
             if let Some(place) = place {
                 *place = Some(History {
                     app,
                     times: [None; FAILURES],
                     given_up: false,
+                    owed: false,
                 });
             }
         }
         let Some(history) = self.history_mut(app) else {
-            return false;
+            return;
         };
         history.times.rotate_right(1);
         if let Some(newest) = history.times.first_mut() {
@@ -735,9 +738,10 @@ impl Supervisor {
         let recent = |time: &Option<Time>| {
             time.is_some_and(|time| now.0.saturating_sub(time.0) < FAILURE_WINDOW_MS)
         };
-        let given_up = !history.given_up && history.times.iter().all(recent);
-        history.given_up |= given_up;
-        given_up
+        if !history.given_up && history.times.iter().all(recent) {
+            history.given_up = true;
+            history.owed = true;
+        }
     }
 }
 

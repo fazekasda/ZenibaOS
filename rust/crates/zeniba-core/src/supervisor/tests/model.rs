@@ -1,5 +1,7 @@
-//! A second account of the rules, written from `DESIGN.md` and not from the
-//! supervisor, which says which orders each input must give.
+//! A second account of the rules, written from `DESIGN.md`, which says which
+//! orders each input must give. Its structure mirrors the supervisor's: a table
+//! of slots and the same inputs, so it finds slips in one of the two and not a
+//! rule that both have wrong.
 
 extern crate std;
 
@@ -51,7 +53,6 @@ struct Proc {
     life: Life,
     paused: bool,
     dismissed: bool,
-    gave_up: bool,
     busy_since: Option<u64>,
     asked: Option<u32>,
 }
@@ -69,6 +70,9 @@ pub(super) struct Model {
     /// apps to fill the table of the supervisor.
     failures: Vec<(App, u64)>,
     blocked: Vec<App>,
+    /// Apps that were blocked and have had no notice of it, and no start by
+    /// the wearer that loaded them either.
+    owed: Vec<App>,
 }
 
 type Orders = Result<Vec<Order>, Fail>;
@@ -133,7 +137,6 @@ impl Model {
             life: Life::Loading,
             paused: false,
             dismissed: false,
-            gave_up: false,
             busy_since: None,
             asked: None,
         });
@@ -189,7 +192,7 @@ impl Model {
                 .all(|t| now.saturating_sub(*t) < FAILURE_WINDOW_MS);
         if many && !self.blocked.contains(&app) {
             self.blocked.push(app);
-            self.proc(slot).gave_up = true;
+            self.owed.push(app);
         }
     }
 
@@ -266,7 +269,8 @@ impl Model {
             _ => {}
         }
         let restarted = waiting.is_some_and(|w| w.0 == app && w.2 == Starter::Wearer);
-        if process.gave_up && !restarted && self.blocked.contains(&app) {
+        if slot != Slot::Repl && !restarted && self.owed.contains(&app) {
+            self.owed.retain(|a| *a != app);
             out.push(Order::NoticeGivenUp { app });
         }
         if let Some((app, kb, starter)) = waiting {
@@ -332,6 +336,7 @@ impl Model {
                     if by_wearer && self.blocked.contains(&app) {
                         self.failures.retain(|(a, _)| *a != app);
                         self.blocked.retain(|a| *a != app);
+                        self.owed.retain(|a| *a != app);
                     }
                 }
             }
