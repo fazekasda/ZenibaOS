@@ -637,6 +637,8 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         return Ok(Step::More(1));
     }
+    // A long value takes many steps and no jump.
+    frame.interruptible()?;
     if step == 2 {
         return Ok(match step_to_str(frame, JOB)? {
             Some(text) => {
@@ -679,7 +681,7 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     if let Some((operation, target)) = display::str_target(cx, value)? {
         return Ok(Step::Operator {
             operation,
-            operands: [target, Value::NULL, Value::NULL],
+            operands: [target, display::PRINTED, Value::NULL],
             then: 4,
         });
     }

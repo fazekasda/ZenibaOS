@@ -27,8 +27,8 @@ use crate::{
 /// The bytes of a long integer that one step writes.
 const PIECE: usize = 256;
 
-// The slots of [`WRITE`]. The arguments are the value and the `bytearray`,
-// `NULL` for the host.
+// The slots of [`WRITE`]. The arguments are the value and the sink: a
+// `bytearray`, `NULL` for the host, or [`PRINTED`].
 const SINK: usize = 1;
 /// What is next: 0 for the opening, then `2n + 1` for what stands before item
 /// `n` and `2n + 2` for the item.
@@ -42,7 +42,49 @@ const OFFSET: usize = 6;
 const QUOTE: usize = 7;
 const JOB: usize = 8;
 const TEXT: usize = JOB + TO_STR_SLOTS;
-const SLOTS: usize = TEXT + 1;
+/// The block that the `bytearray` moves into and how much of it is filled,
+/// while it grows (see [`bytearray::grow`](crate::bytearray::grow)).
+const LARGER: usize = TEXT + 1;
+const MOVED: usize = TEXT + 2;
+const SLOTS: usize = TEXT + 3;
+
+/// The sink of what `print` writes to the host. Unlike a report, it can be
+/// stopped in the middle.
+pub(crate) const PRINTED: Value = Value::NONE;
+
+fn to_host(sink: Value) -> bool {
+    sink.is_null() || sink == PRINTED
+}
+
+/// What a step of a writer does before it writes: it takes a stop, and it
+/// makes room in the `bytearray`, for which the step is asked for again.
+fn prepare(frame: &mut Native<'_, '_>, step: u8) -> Result<Option<Step>, Fault> {
+    if step == 0 {
+        return Ok(None);
+    }
+    let sink = frame.slot(SINK)?;
+    // A report has to come out whole.
+    if sink.is_null() {
+        return Ok(None);
+    }
+    // A long text takes many steps and no jump, so a stop is taken here.
+    frame.interruptible()?;
+    if to_host(sink) {
+        return Ok(None);
+    }
+    let larger = frame.slot(LARGER)?;
+    let done = match larger.is_null() {
+        true => 0,
+        false => read(frame.slot(MOVED)?)?,
+    };
+    let grown = crate::bytearray::grow(&mut frame.context(), sink, larger, done)?;
+    let Some((larger, done)) = grown else {
+        return Ok(None);
+    };
+    frame.set_slot(LARGER, larger)?;
+    frame.set_slot(MOVED, small(done)?)?;
+    Ok(Some(Step::More(step)))
+}
 
 pub(crate) static WRITE: Stepped = Stepped {
     name: Value::NULL,
@@ -332,10 +374,8 @@ const IN_MESSAGE: usize = IN_PIECES + 1;
 
 fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let step = frame.step()?;
-    // A long text takes many steps and no jump, so a stop is taken here. Not
-    // for the host, where a report has to come out whole.
-    if step != 0 && !frame.slot(SINK)?.is_null() {
-        frame.interruptible()?;
+    if let Some(again) = prepare(frame, step)? {
+        return Ok(again);
     }
     Ok(match step {
         0 => {
@@ -487,7 +527,7 @@ fn errno_part(frame: &mut Native<'_, '_>, args: Value, n: usize) -> Result<Step,
 
 /// Writes bytes to the sink, all of them or nothing.
 pub(crate) fn emit(cx: &mut Context<'_, '_>, sink: Value, bytes: &[u8]) -> Result<(), Fault> {
-    if sink.is_null() {
+    if to_host(sink) {
         cx.host.write(bytes);
         return Ok(());
     }
@@ -582,10 +622,8 @@ fn show_str(frame: &mut Native<'_, '_>, value: Value, then: u8) -> Result<Step, 
 
 fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let step = frame.step()?;
-    // A long text takes many steps and no jump, so a stop is taken here. Not
-    // for the host, where a report has to come out whole.
-    if step != 0 && !frame.slot(SINK)?.is_null() {
-        frame.interruptible()?;
+    if let Some(again) = prepare(frame, step)? {
+        return Ok(again);
     }
     Ok(match step {
         0 => {

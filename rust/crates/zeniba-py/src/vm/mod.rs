@@ -49,6 +49,8 @@ mod json_tests;
 pub(crate) mod library;
 #[cfg(test)]
 mod library_tests;
+#[cfg(test)]
+mod long_text_tests;
 mod names;
 mod native;
 pub(crate) mod number_stepped;

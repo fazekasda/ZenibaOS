@@ -122,6 +122,59 @@ pub(crate) fn set(heap: &mut Heap<'_>, array: Value, at: usize, byte: u8) -> Res
     Ok(())
 }
 
+/// A writer's `bytearray` with more bytes than this grows over several steps.
+const GROWN_AT_ONCE: usize = 4 * 1024;
+/// More than one step of a writer adds.
+const STEP_ROOM: usize = 1024;
+/// The bytes that one step of [`grow`] copies or clears.
+const GROWTH_PIECE: usize = 8 * 1024;
+
+/// One step of the growth of a long `bytearray` that only its writer can
+/// reach, so that [`extend_bytes`] does not move all of it in one step. A
+/// writer asks before each step that writes. `larger` is the new block, `NULL`
+/// between two growths, and `done` is how much of it is filled; the writer
+/// keeps both. `None` if there is room and the writer can go on.
+///
+/// Only the first step allocates, so a step that found no room has changed
+/// nothing.
+pub(crate) fn grow(
+    cx: &mut Context<'_, '_>,
+    array: Value,
+    larger: Value,
+    done: usize,
+) -> Result<Option<(Value, usize)>, Fault> {
+    let len = len(cx.heap, array)?;
+    if larger.is_null() {
+        if len < GROWN_AT_ONCE || room(cx.heap, array)?.saturating_sub(len) >= STEP_ROOM {
+            return Ok(None);
+        }
+        let new = cx
+            .heap
+            .alloc_bytes_uninit(Kind::Bytes, len.saturating_mul(2))?;
+        return Ok(Some((new, 0)));
+    }
+    let size = cx.heap.bytes(larger)?.len();
+    let old = data(cx.heap, array)?;
+    let end = if done < len { len } else { size };
+    let count = end.saturating_sub(done).min(GROWTH_PIECE);
+    if done < len {
+        // Read and written.
+        cx.charge(count / 2);
+        cx.heap.copy_bytes(old, done, larger, done, count)?;
+    } else {
+        // The rest is read by nothing, but has to hold bytes.
+        cx.charge(count / 4);
+        let rest = cx.heap.bytes_mut(larger)?.get_mut(done..done + count);
+        rest.ok_or(Fault::Corrupt)?.fill(0);
+    }
+    if done + count < size {
+        return Ok(Some((larger, done + count)));
+    }
+    set_data(cx.heap, array, larger)?;
+    cx.heap.free(old)?;
+    Ok(Some((Value::NULL, 0)))
+}
+
 /// Adds a byte at the end. Data that is full moves to a block twice as large
 /// in one go, as a list does.
 pub(crate) fn append(cx: &mut Context<'_, '_>, array: Value, byte: u8) -> Result<(), Fault> {
