@@ -328,3 +328,44 @@ print(sorted(m))
         "[1, 2, 3]\n",
     );
 }
+
+#[test]
+fn the_default_of_next_is_given_back() {
+    check(
+        "class I(int):
+    pass
+class L(list):
+    pass
+END = L()
+print(type(next(iter([]), I(3))) is I, next(iter(()), END) is END)
+",
+        "True True\n",
+    );
+}
+
+#[test]
+fn class_methods_of_a_base_through_super() {
+    check(
+        "class I(int):
+    @classmethod
+    def from_bytes(cls, b):
+        return super().from_bytes(b, 'big')
+class D(dict):
+    @classmethod
+    def one(cls, k):
+        return super().fromkeys(k, 5)
+    def two(self, k):
+        return super().fromkeys(k, 6)
+class B(bytearray):
+    @classmethod
+    def read(cls, t):
+        return super().fromhex(t)
+class Y(bytes):
+    @classmethod
+    def read(cls, t):
+        return super().fromhex(t)
+print(I.from_bytes(b'\\x01'), D.one([1]), D().two([2]), B.read('0102'), Y.read('03'))
+",
+        "1 {1: 5} {2: 6} bytearray(b'\\x01\\x02') b'\\x03'\n",
+    );
+}

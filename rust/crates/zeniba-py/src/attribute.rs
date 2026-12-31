@@ -309,9 +309,17 @@ pub(crate) fn of_super(
     if name == names::__CLASS__ {
         return Ok((object::SUPER_TYPE, Value::NULL));
     }
+    let found = match class::is_class(cx.heap, of)? {
+        true => class::lookup_after(cx, of, name)?,
+        false => None,
+    };
+    // A class method of the built-in base binds its type, also through `super`.
     if class::is_class(cx.heap, of)?
-        && let Some(member) = class::lookup_after(cx, of, name)?
+        && let Some(method) = class_method(cx.heap, of, name, found)?
     {
+        return Ok(method);
+    }
+    if let Some(member) = found {
         if member == object::EXCEPTION_INIT || member == object::NATIVE_INIT {
             return Ok((member, instance));
         }
