@@ -312,7 +312,7 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
         let mut context = frame.context();
         for value in [source, file] {
             if string::text(context.heap, value)?.is_none() {
-                let given = ops::type_name(&mut context, value)?;
+                let given = ops::type_name(&context, value)?;
                 return Err(context.raise(Error::NotStr(given)));
             }
         }
@@ -343,7 +343,7 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
                 }
             },
             None => {
-                let given = ops::type_name(&mut context, mode)?;
+                let given = ops::type_name(&context, mode)?;
                 return Err(context.raise(Error::NotStr(given)));
             }
         };
