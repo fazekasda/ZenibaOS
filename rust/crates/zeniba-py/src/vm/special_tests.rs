@@ -1257,3 +1257,22 @@ print(r)
         "(3, 1, 2, True, 5)\n",
     );
 }
+
+// The text of an instance is collected in a `bytearray`, which has no block
+// until a byte comes.
+#[test]
+fn an_instance_whose_text_is_empty() {
+    check(
+        "class C:
+    def __repr__(s):
+        return ''
+class D:
+    def __str__(s):
+        return ''
+for v in C(), D(), Exception(C()):
+    print(len(str(v)), len('%s' % v), len('{}'.format(v)))
+print(repr(C()) == '', '%r|%r' % (C(), C()))
+",
+        "0 0 0\n0 0 0\n0 0 0\nTrue |\n",
+    );
+}
