@@ -78,9 +78,10 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     Value::bool(ops::truth(&mut cx, value)?)
                 }
                 n if n == Gives::Hash as i32 => {
-                    let value = ops::as_number(value);
+                    let made = value;
+                    let value = ops::as_number(class::native_part(cx.heap, made)?);
                     if !int::is_int(cx.heap, value)? {
-                        let name = ops::type_name(&cx, value)?;
+                        let name = ops::type_name(&cx, made)?;
                         return Err(cx.raise(Error::CannotConvertInt(name)));
                     }
                     match value.as_int() {

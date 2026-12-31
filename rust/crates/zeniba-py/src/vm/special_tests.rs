@@ -1116,3 +1116,48 @@ can't convert float to int
 ",
     );
 }
+
+// The `int` part of a `__hash__` result counts, and a table that never had an
+// entry asks for no hash.
+#[test]
+fn hashes_of_int_subclasses_and_of_look_ups_in_empty_tables() {
+    check(
+        "class Number(int):
+    pass
+class K:
+    def __hash__(s):
+        return Number(7)
+    def __eq__(s, o):
+        return o == 7 or s is o
+k = K()
+print(hash(k))
+for t in ({k: 1}, {k}, frozenset([k])):
+    print(7 in t)
+print({7: 'v'}[k], {k: 'w'}[7])
+class B:
+    def __hash__(s):
+        raise ValueError(\"asked\")
+b = B()
+d, e = {}, set()
+print(d.get(b, 'miss'), b in d, b in e, d.pop(b, 'p'), b in frozenset())
+try:
+    d[b]
+except KeyError:
+    print(\"KeyError\")
+d[1] = 1
+del d[1]
+for f in (lambda: d.get(b), lambda: b in d, lambda: {}.setdefault(b)):
+    try:
+        f()
+    except ValueError as x:
+        print(x)
+d.clear()
+print(d.get(b, 'cleared'))
+class N:
+    pass
+s = {N(), N(), N(), 1, \"a\", (1, 2), frozenset([3]), N()}
+print(len(s), (1, 2) in s)
+",
+        "7\nTrue\nTrue\nTrue\nv w\nmiss False False p False\nKeyError\nasked\nasked\nasked\ncleared\n8 True\n",
+    );
+}

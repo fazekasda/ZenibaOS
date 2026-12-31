@@ -69,6 +69,11 @@ pub fn len(heap: &Heap<'_>, dict: Value) -> Result<usize, Fault> {
     Ok(field(heap, dict, LEN)? as usize)
 }
 
+/// Whether the dictionary had no entry since it was made or cleared.
+pub(crate) fn never_filled(heap: &Heap<'_>, dict: Value) -> Result<bool, Fault> {
+    Ok(len(heap, dict)? == 0 && block(heap, dict, ENTRIES)?.is_null())
+}
+
 /// The value of a key that needs no Python code. Stored keys that would need
 /// `__eq__` count as different, which suits lookups by name.
 pub fn get(heap: &Heap<'_>, dict: Value, key: Value) -> Result<Option<Value>, Fault> {

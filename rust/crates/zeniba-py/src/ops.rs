@@ -849,7 +849,14 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
         key,
         value,
     } = keyed;
-    if takes_frame(cx, dict, key)? {
+    // MicroPython calls no `__hash__` to look in a table that never had an
+    // entry.
+    let adds = matches!(access, Access::Store | Access::SetDefault | Access::Toggle);
+    let unasked = !adds
+        && dict::never_filled(cx.heap, dict)?
+        && class::is_instance(cx.heap, key)?
+        && matches!(class::key_rule(cx, key)?, KeyRule::Method);
+    if !unasked && takes_frame(cx, dict, key)? {
         return Ok(Reply::Keyed(keyed));
     }
     let found = dict::get(cx.heap, dict, key)?;
@@ -889,7 +896,16 @@ pub(crate) fn takes_frame(
     dict: Value,
     key: Value,
 ) -> Result<bool, Fault> {
-    Ok(check_key(cx, key)? || dict::asks(cx.heap, dict, key)?)
+    if check_key(cx, key)? {
+        return Ok(true);
+    }
+    // A text is hashed here and again by the look-up that follows.
+    if let Some(string::Text::Str(bytes) | string::Text::Bytes(bytes)) = string::text(cx.heap, key)?
+    {
+        let both = bytes.len() / 2;
+        cx.charge(both);
+    }
+    dict::asks(cx.heap, dict, key)
 }
 
 /// Fails for a value that no dictionary or set can hold. `true` for a key that
@@ -976,6 +992,13 @@ pub(crate) fn needs_frame(cx: &mut Context<'_, '_>, value: Value) -> Result<bool
         return Ok(!matches!(class::key_rule(cx, value)?, KeyRule::Identity));
     }
     Ok(value.is_reference() && matches!(cx.heap.kind(value)?, Kind::Tuple | Kind::FrozenSet))
+}
+
+/// Whether `value` can be a key that [`needs_frame`], found without a look
+/// through a class.
+pub(crate) fn may_need_frame(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(class::is_instance(heap, value)?
+        || value.is_reference() && matches!(heap.kind(value)?, Kind::Tuple | Kind::FrozenSet))
 }
 
 /// Whether a value is an iterator already.
