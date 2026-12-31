@@ -9,6 +9,8 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
+use crate::class::{self, KeyRule};
+use crate::dict;
 use crate::heap::Kind;
 use crate::object::{self, Builtin, TextFn};
 use crate::string::{self, Text};
@@ -59,7 +61,27 @@ fn len(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
 }
 
 fn hash(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Reply, Fault> {
-    let value = argument(args, 0)?;
+    let mut value = argument(args, 0)?;
+    if class::is_instance(cx.heap, value)? {
+        match class::key_rule(cx, value)? {
+            KeyRule::Method => return Ok(Reply::Frame(object::KEY_HASH, value, Value::NULL)),
+            KeyRule::Part(part) => value = part,
+            KeyRule::Identity => {}
+            KeyRule::Unhashable => {
+                let name = ops::type_name(cx, value)?;
+                return Err(cx.raise(Error::Unhashable(name)));
+            }
+        }
+    }
+    // The empty tuple is a constant, which hashes as a dictionary takes it.
+    if value == Value::EMPTY_TUPLE {
+        let hash = dict::direct_hash(cx.heap, value)?.ok_or(Fault::Corrupt)?;
+        let hash = Value::int(hash.cast_signed()).ok_or(Fault::Corrupt)?;
+        return Ok(Reply::Value(hash));
+    }
+    if value.is_reference() && cx.heap.kind(value)? == Kind::Tuple {
+        return Ok(Reply::Frame(object::TUPLE_HASH, value, Value::NULL));
+    }
     // What MicroPython has no hash for, before the search for one.
     if value.is_reference() && matches!(cx.heap.kind(value)?, Kind::List | Kind::Dict | Kind::Set) {
         let name = ops::type_name(cx, value)?;

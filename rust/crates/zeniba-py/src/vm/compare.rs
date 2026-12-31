@@ -14,12 +14,13 @@
 // Copyright (c) 2013, 2014 Damien P. George
 
 use super::native::{Native, Step};
+use crate::class::{self, KeyRule};
 use crate::dict::{self, Probe, Search};
 use crate::heap::Kind;
 use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, Access, BinaryOp, Operation};
 use crate::string::HASH_MASK;
-use crate::{Error, Fault, Value, names, seq};
+use crate::{Error, Fault, Value, int, names, seq, string};
 
 /// The pairs that one step compares without asking.
 const PAIRS: usize = 32;
@@ -248,7 +249,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         frame.set_slot(NEXT, small(next)?)?;
         frame.set_slot(LEFT, key)?;
         frame.set_slot(RIGHT, value)?;
-        if ops::needs_frame(frame.context().heap, key)? {
+        if ops::takes_frame(&mut frame.context(), others, key)? {
             return Ok(operator(Operation::Table(Access::Find), others, key, 3));
         }
         let cx = &mut frame.context();
@@ -259,6 +260,10 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             Some(true) => advance(frame)?,
             Some(false) => return Ok(differs),
             None => return Ok(equals(value, found, 5)),
+        }
+        // As in the hash of a tuple, one instance is enough for a step.
+        if class::is_instance(frame.context().heap, key)? {
+            break;
         }
     }
     Ok(Step::More(1))
@@ -440,6 +445,10 @@ fn hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 }
                 let hash = dict::direct_hash(frame.context().heap, next)?;
                 mix(frame, hash.ok_or(Fault::Corrupt)?)?;
+                // The look through its classes is as long as they are many.
+                if class::is_instance(frame.context().heap, next)? {
+                    break;
+                }
             }
             Step::More(1)
         }
@@ -451,7 +460,80 @@ fn hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     })
 }
 
-/// A dictionary and a key that [`ops::needs_frame`]. The arguments are the dictionary,
+/// The hash of an instance as a key. The argument is the instance. Slots: the
+/// method and what it is called with.
+pub(crate) static KEY_HASH: Stepped = Stepped {
+    calls: Calls::ALWAYS,
+    ..frame(8, key_hash)
+};
+
+fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => {
+            reserve(frame, 2)?;
+            let value = frame.slot(0)?;
+            let cx = &mut frame.context();
+            let hash = match class::key_rule(cx, value)? {
+                KeyRule::Method => {
+                    let Some((function, receiver)) = class::special(cx, value, names::__HASH__)?
+                    else {
+                        return Err(Fault::Corrupt);
+                    };
+                    frame.set_slot(0, function)?;
+                    frame.set_slot(1, receiver)?;
+                    // Asked for in a later step: the value is no longer in slot 0.
+                    return Ok(Step::More(3));
+                }
+                KeyRule::Part(part) if ops::needs_frame(cx, part)? => {
+                    return Ok(operator(Operation::Hash, part, Value::NULL, 2));
+                }
+                KeyRule::Part(part) => {
+                    // A text is read to its end. The other values that come
+                    // here are hashed in a few words.
+                    if let Some(string::Text::Str(bytes) | string::Text::Bytes(bytes)) =
+                        string::text(cx.heap, part)?
+                    {
+                        let pass = bytes.len() / 4;
+                        cx.charge(pass);
+                    }
+                    dict::direct_hash(cx.heap, part)?
+                }
+                KeyRule::Identity => dict::direct_hash(cx.heap, value)?,
+                KeyRule::Unhashable => None,
+            };
+            // The class may have lost its `__hash__` since the key was
+            // checked, by a call from outside.
+            let Some(hash) = hash else {
+                let name = ops::type_name(cx, value)?;
+                return Err(cx.raise(Error::Unhashable(name)));
+            };
+            Step::Done(small(hash as usize)?)
+        }
+        // What `__hash__` gave.
+        1 => {
+            let made = frame.top()?;
+            let cx = &mut frame.context();
+            // An instance of an `int` subclass gives the value it holds.
+            let value = ops::as_number(class::native_part(cx.heap, made)?);
+            let hash = match value.as_int() {
+                Some(n) => n,
+                None if int::is_int(cx.heap, value)? => int::hash(cx.heap, value)?,
+                None => {
+                    let name = ops::type_name(cx, made)?;
+                    return Err(cx.raise(Error::CannotConvertInt(name)));
+                }
+            };
+            Step::Done(small(dict::fold_hash(hash) as usize)?)
+        }
+        3 => Step::Call {
+            arguments: usize::from(!frame.slot(1)?.is_null()),
+            then: 1,
+        },
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+/// A dictionary and a key that [`ops::takes_frame`]. The arguments are the dictionary,
 /// the key, a value to store and the [`Access`]. Slots: these, a [`Search`]
 /// and the key of the entry that is being compared, or what `==` said.
 pub(crate) static KEYED: Stepped = Stepped {
