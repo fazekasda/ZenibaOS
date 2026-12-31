@@ -134,9 +134,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
             _ => return Err(ArgsError::Invalid),
         }
     };
-    // Our compiler has no levels yet.
-    if optimise != 0 {
-        compiler = Compiler::MpyCross;
+    // Our compiler has no levels, and another one is only taken if asked for.
+    if optimise != 0 && compiler == Compiler::Zeniba {
+        return Err(ArgsError::Unsupported("-O needs -X compiler=mpy-cross"));
     }
     Ok(Options {
         source,
@@ -188,7 +188,17 @@ mod tests {
 
     #[test]
     fn sizes_and_levels() {
-        let options = parsed(&["-X", "heapsize=16wK", "-OOO", "a.py"]).unwrap();
+        let args = ["-X", "heapsize=16wK", "-OOO", "a.py"];
+        assert!(matches!(parsed(&args), Err(ArgsError::Unsupported(_))));
+        let args = [
+            "-X",
+            "compiler=mpy-cross",
+            "-X",
+            "heapsize=16wK",
+            "-OOO",
+            "a.py",
+        ];
+        let options = parsed(&args).unwrap();
         assert_eq!(options.heap_bytes, 16 * 1024);
         assert_eq!(options.optimise, 3);
         assert_eq!(heap_size("0x1000"), Some(4096));
@@ -203,10 +213,10 @@ mod tests {
         assert_eq!((ours.compiler, ours.write_mpy), (Compiler::Zeniba, None));
         let theirs = parsed(&["-X", "compiler=mpy-cross", "a.py"]).unwrap();
         assert_eq!(theirs.compiler, Compiler::MpyCross);
-        assert_eq!(
-            parsed(&["-O", "a.py"]).unwrap().compiler,
-            Compiler::MpyCross
-        );
+        assert!(matches!(
+            parsed(&["-O", "a.py"]),
+            Err(ArgsError::Unsupported(_))
+        ));
         let written = parsed(&["-X", "write-mpy=a.mpy", "a.py"]).unwrap();
         assert_eq!(written.write_mpy, Some(PathBuf::from("a.mpy")));
         assert_eq!(

@@ -13,11 +13,11 @@ basics/array_construct_endian.py  RS32 RS83: module array, import
 basics/array_intbig.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/array_micropython.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/assign_expr_scope.py  RS13: built-ins, container methods, list, dict or set
-basics/async_await.py  RS15: async and await
-basics/async_def.py  RS15: async and await
-basics/async_with.py  RS15: async and await
-basics/async_with_break.py  RS15: async and await
-basics/async_with_return.py  RS15: async and await
+basics/async_await.py  after the experiment: async
+basics/async_def.py  after the experiment: async
+basics/async_with.py  after the experiment: async
+basics/async_with_break.py  after the experiment: async
+basics/async_with_return.py  after the experiment: async
 basics/attrtuple1.py  RS13 RS17 RS32: built-ins, module sys, import
 basics/attrtuple2.py  RS13 RS32 RS82: built-ins, module os, import
 basics/builtin_callable.py  RS13 RS17: built-ins, list, dict or set, classes, module sys
@@ -163,6 +163,7 @@ basics/unary_op.py  RS13: list, dict or set, classes
 cmdline/cmd_file_variable.py  RS32: __file__
 cmdline/cmd_module_atexit.py  RS13 RS17: built-ins, module sys
 cmdline/cmd_module_atexit_exc.py  RS13 RS17: built-ins, module sys
+cmdline/cmd_optimise.py  RS15: optimisation levels of our compiler
 cmdline/cmd_sys_exit_0.py  RS17: module sys
 cmdline/cmd_sys_exit_none.py  RS17: module sys
 float/array_construct.py  RS13 RS32 RS83: list, dict or set, module array, import

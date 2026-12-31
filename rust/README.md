@@ -50,4 +50,4 @@ A float test can also differ for one more reason: `mpy-cross` folds float consta
 
 A test that skips itself counts as failed unless the reference skips it too.
 
-`zeniba-host` compiles a source file itself. `-X compiler=mpy-cross` and an optimisation level (`-O`) take `mpy-cross` instead, at the path in `MICROPY_MPYCROSS`, and `-X write-mpy=FILE` writes the image that runs. Its arena has 2 MiB, the plan's foreground arena, and `-X heapsize` changes it. The value stack has 1,024 slots and the frame table 128 entries. It has no REPL and no `import` yet (RS32).
+`zeniba-host` compiles a source file itself. `-X compiler=mpy-cross` takes `mpy-cross` instead, at the path in `MICROPY_MPYCROSS`, and only it takes an optimisation level (`-O`), and `-X write-mpy=FILE` writes the image that runs. Its arena has 2 MiB, the plan's foreground arena, and `-X heapsize` changes it. The value stack has 1,024 slots and the frame table 128 entries. It has no REPL and no `import` yet (RS32).
