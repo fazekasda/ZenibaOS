@@ -717,7 +717,7 @@ impl Supervisor {
             // A free place, else the app that was quiet longest, of those not
             // given up if there is one.
             let place = self.histories.iter_mut().min_by_key(|place| {
-                place.map(|h| (h.given_up, h.owed, h.times.first().copied().flatten()))
+                place.map(|h| (h.given_up, h.times.first().copied().flatten()))
             });
             if let Some(place) = place {
                 *place = Some(History {
