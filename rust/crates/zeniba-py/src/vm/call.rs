@@ -754,6 +754,7 @@ impl Vm<'_> {
             object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
             object::INT_TYPE => &[names::__INT__],
             object::FLOAT_TYPE => &[names::__FLOAT__],
+            object::ABS => &[names::__ABS__],
             object::HASH => &[names::__HASH__, names::__EQ__],
             object::NEXT => &[names::__NEXT__],
             object::ITER
@@ -1498,7 +1499,6 @@ fn takes_base(called: Value) -> bool {
         object::ZIP_TYPE,
         object::ABS,
         object::CHR,
-        object::DIVMOD,
         object::HASH,
         object::HEX,
         object::ITER,

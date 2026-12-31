@@ -668,7 +668,7 @@ Still open, for part e or f of RS13:
 
 - `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
 - `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
-- Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`.
+- Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`. It uses them in operators too, as in `1.5 + x`, `'%d' % x` and `[0] * x`. There ours asks `__radd__` or `__rmul__` of `x`, or refuses the operator.
 - `__reversed__` is refused at `class`.
 - `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
@@ -678,7 +678,7 @@ Still open, for part e or f of RS13:
 - `!=` and the truth of an instance of a subclass of `zip` or a like built-in that has no such operation are not as in MicroPython.
 - A subclass of `IndexError` that `__getitem__` raises ends a walk.
 - A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
-- `__len__` and `__bool__` that are static methods are not supported.
+- `__len__` and `__bool__` that are static methods are not supported. A static method of an operator, such as `__neg__`, is called without the instance, where MicroPython passes it.
 
 ## Classes
 
@@ -697,7 +697,21 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, three names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
 
-**Operators.** An operator on an instance whose class has a method for it is the frame `ARITHMETIC` (`vm::special`). It asks for `__iadd__` or `__isub__`, the plain method of the left operand and the reflected one of the right operand, in this order, and goes on with the next after `NotImplemented`. MicroPython has no other methods in place and no reflected `divmod`. A built-in base does its own operator in place before the plain method of the class. A comparison method that gives `NotImplemented` is skipped in the same way.
+**Operators.** For an operator with an instance on a side, `special::arithmetic` says who is asked, after `mp_binary_op` and `instance_binary_op` of MicroPython. The first row that applies decides. A method that is called runs in the frame `ARITHMETIC` (`vm::special`), and after `NotImplemented` the frame goes on with the rows below. A method is asked once.
+
+| Order | Who | What happens |
+|---|---|---|
+| 1 | Left instance, in place | `__iadd__` or `__isub__` of its class. MicroPython has no other methods in place |
+| 2 | Left instance with a built-in base, in place | The built-in type does the operator in place on the value of the base, before the plain method of the class. It goes on at row 5 |
+| 3 | Left instance | The plain method of its class. Without a base, an operator in place is the plain one from here on |
+| 4 | Left instance with a built-in base | Its value stands for it from here on |
+| 5 | Built-in left operand that takes the right one | `str % x` takes the instance. A `str` or `bytes` times an `int` count, and `bytes` plus a buffer. A `tuple` plus a `tuple` or times a count. A `list` times a count, and `+=` of a `list` takes what it can walk. `+` and `+=` of a `bytearray` and `\|` and `\|=` of a `dict` never ask the right side |
+| 6 | Right instance | The reflected method of its class, also for an operator in place, as `__radd__` for `+=` |
+| 7 | Both | The built-in types, with the value of the base of the right instance. Without a base the operator is refused |
+
+A side without an instance skips the rows for it. Row 7 differs from MicroPython: where MicroPython refuses a built-in left operand with a right operand that has a built-in base and no reflected method, as in `1 + x` or `x < y` with `x` an `int` and `y` of a subclass of `int`, ours takes the value of the base, as CPython does.
+
+`divmod` asks `__divmod__` of the left operand only, as MicroPython has no reflected one, and then divides the values of the bases. `pow` with three arguments takes the values of the bases. A unary operator, `abs` included, asks the method of the class and without it uses the value of the base.
 
 **Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. Until a door asks, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list. A member that a class only inherits from its built-in base is not a special method of the class. Neither is one of a class after the base in the order, when the type of the base has the slot of MicroPython for that operation (`class::has_slot`). So a mixin after `list` does not say what `==` or `len` do.
 
@@ -705,7 +719,15 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **Truth** that a method says goes through the same frame. `and` and `or` give it the value too, so that the value stack gets no deeper than the compiler counted. A frame that compares containers asks `Operation::Truth` for what `==` gave.
 
-**A comparison** of an instance is one of six frames, one for each operator. A frame asks the methods in the order of MicroPython and each step takes one result. `==` asks `__eq__` of the left side and then of the right. `!=` asks `__ne__`, or takes the opposite of `__eq__`. The orderings ask the left side only. When no method answers, the values of the built-in bases are compared, and without them identity decides or the operator is refused.
+**A comparison** of an instance is one of six frames, one for each operator. A frame asks the methods in the order of MicroPython and each step takes one result.
+
+| Operator | Who is asked, until one does not give `NotImplemented` |
+|---|---|
+| `==` | `__eq__` of the left side, then of the right side |
+| `!=` | `__ne__` and then `__eq__` of the left side, with the answer of `__eq__` turned round, then the same of the right side |
+| `<`, `>`, `<=`, `>=` | `__lt__`, `__gt__`, `__le__` or `__ge__` of the left side only. The sides are never swapped |
+
+For `==` and `!=`, a side with a built-in base and without the method asked for ends the search: the comparison starts again with the value of the base. A `!=` that does so at `__eq__` goes on as the opposite of `==`. When nothing answers, identity decides. An ordering without a method compares the values of the bases. It is refused when there is no base, or when the method gave `NotImplemented`.
 
 **Iteration** of an instance with `__iter__`, `__getitem__` or `__next__` goes through an adapter, the block that `map` and `zip` use, so every loop and every function that walks a value takes it without a frame of its own. `for`, `iter`, `zip`, `map`, `filter` and `enumerate` call `__iter__` at once, the last four with the frame `START_ITERS`. The other users call it when they ask for the first item. `iter` gives what `__iter__` gave. A built-in base with an iterator comes before `__getitem__`. The `__getitem__` of a walk is taken when the walk begins, and `__next__` is looked up for each item. An adapter of `__getitem__` ends at `IndexError` or `StopIteration`, one of `__next__` at `StopIteration`.
 

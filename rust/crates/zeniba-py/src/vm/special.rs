@@ -71,6 +71,7 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let value = frame.top()?;
             let gives = frame.slot(GIVES)?.as_int().ok_or(Fault::Corrupt)?;
             let (kept, when) = (frame.slot(KEPT)?, frame.slot(WHEN)?);
+            let receiver = frame.slot(1)?;
             let mut cx = frame.context();
             let result = match gives {
                 n if n == Gives::Itself as i32 => value,
@@ -96,6 +97,11 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 n if n == Gives::Bool as i32 => Value::bool(value == Value::TRUE),
                 n if n == Gives::Float as i32 => {
                     if !float::is_float(cx.heap, value)? {
+                        // The error names the class of the instance.
+                        if !receiver.is_null() && class::is_instance(cx.heap, receiver)? {
+                            let name = ops::type_name(&cx, receiver)?;
+                            return Err(cx.raise(Error::CannotConvertFloat(name)));
+                        }
                         return Err(cx.raise(Error::BadType));
                     }
                     value
@@ -236,21 +242,21 @@ impl Vm<'_> {
 }
 
 /// Where to look for a method that compares: whether on the right operand,
-/// which name, and whether its answer is turned round.
-pub(crate) type Candidate = (bool, Value, bool);
+/// and which name.
+pub(crate) type Candidate = (bool, Value);
 
-const EQUAL: &[Candidate] = &[(false, names::__EQ__, false), (true, names::__EQ__, false)];
+const EQUAL: &[Candidate] = &[(false, names::__EQ__), (true, names::__EQ__)];
 const NOT_EQUAL: &[Candidate] = &[
-    (false, names::__NE__, false),
-    (false, names::__EQ__, true),
-    (true, names::__NE__, false),
-    (true, names::__EQ__, true),
+    (false, names::__NE__),
+    (false, names::__EQ__),
+    (true, names::__NE__),
+    (true, names::__EQ__),
 ];
 // An order is asked of the left operand only, as in `mp_binary_op`.
-const LESS: &[Candidate] = &[(false, names::__LT__, false)];
-const MORE: &[Candidate] = &[(false, names::__GT__, false)];
-const LESS_EQUAL: &[Candidate] = &[(false, names::__LE__, false)];
-const MORE_EQUAL: &[Candidate] = &[(false, names::__GE__, false)];
+const LESS: &[Candidate] = &[(false, names::__LT__)];
+const MORE: &[Candidate] = &[(false, names::__GT__)];
+const LESS_EQUAL: &[Candidate] = &[(false, names::__LE__)];
+const MORE_EQUAL: &[Candidate] = &[(false, names::__GE__)];
 
 /// The frame of a comparison and what it tries, in order.
 pub(crate) fn candidates(op: BinaryOp) -> Option<(Value, &'static [Candidate])> {
@@ -273,6 +279,8 @@ const AT: usize = 5;
 const TURNED: usize = 6;
 /// How many arguments the method that is called takes.
 const COUNT: usize = 7;
+/// Whether the result is turned round, after `!=` has become an `==`.
+const NEGATE: usize = 8;
 
 const fn frame(step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>) -> Stepped {
     Stepped {
@@ -280,7 +288,7 @@ const fn frame(step: fn(&mut Native<'_, '_>) -> Result<Step, Fault>) -> Stepped 
         owner: Value::NULL,
         min: 0,
         max: 0,
-        slots: 12,
+        slots: 13,
         step,
         catch: None,
         calls: Calls::NEVER,
@@ -326,71 +334,106 @@ fn prepare(
     Ok(2)
 }
 
+/// A comparison, as `mp_obj_equal_not_equal` for `==` and `!=` and as
+/// `mp_binary_op` for the orderings. [`AT`] counts what has been tried: for
+/// `==` and `!=` the `__ne__` and `__eq__` of the left side and then of the
+/// right one.
 fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
     let number = |value: Value| value.as_int().ok_or(Fault::Corrupt);
+    let equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
     Ok(match frame.step()? {
         0 => {
             let (left, right) = (frame.slot(0)?, frame.slot(1)?);
-            while frame.len()? <= COUNT {
+            while frame.len()? <= NEGATE {
                 frame.push(Value::NULL)?;
             }
             frame.set_slot(LEFT, left)?;
             frame.set_slot(RIGHT, right)?;
-            frame.set_slot(AT, Value::int(0).ok_or(Fault::Corrupt)?)?;
+            frame.set_slot(AT, small(0)?)?;
+            frame.set_slot(NEGATE, Value::FALSE)?;
             Step::More(1)
         }
         1 => {
             let (left, right) = (frame.slot(LEFT)?, frame.slot(RIGHT)?);
             let at = usize::try_from(number(frame.slot(AT)?)?).map_err(|_| Fault::Corrupt)?;
-            let (_, list) = candidates(op).ok_or(Fault::Corrupt)?;
-            let Some(&(swapped, name, turned)) = list.get(at) else {
-                // No class has a method that answers. A built-in base does.
-                let parts = [
-                    class::native_part(frame.context().heap, left)?,
-                    class::native_part(frame.context().heap, right)?,
-                ];
-                if parts != [left, right] {
-                    let [left, right] = parts;
-                    return Ok(Step::Operator {
-                        operation: Operation::Binary(op),
-                        operands: [left, right, Value::NULL],
-                        then: 3,
-                    });
-                }
-                return Ok(match op {
-                    BinaryOp::Equal => Step::Done(Value::bool(left == right)),
-                    BinaryOp::NotEqual => Step::Done(Value::bool(left != right)),
-                    _ => {
-                        let mut cx = frame.context();
-                        let left = ops::type_name(&cx, left)?;
-                        let right = ops::type_name(&cx, right)?;
-                        return Err(cx.raise(Error::UnsupportedBinary { op, left, right }));
-                    }
-                });
-            };
-            let next = Value::int(at as i32 + 1).ok_or(Fault::Corrupt)?;
+            let negate = frame.slot(NEGATE)? == Value::TRUE;
+            // A `!=` that has become the opposite of an `==` goes on as one.
+            let not_equal = op == BinaryOp::NotEqual && !negate;
+            if equality && at >= 4 {
+                // Identity decides between what no method answers for.
+                return Ok(Step::Done(Value::bool(
+                    ((left == right) != not_equal) != negate,
+                )));
+            }
+            let swapped = equality && at >= 2;
             let (value, other) = if swapped {
                 (right, left)
             } else {
                 (left, right)
             };
-            let found = match turned && class::native_part(frame.context().heap, value)? != value {
-                // A built-in base has its own `!=`.
-                true => None,
-                false => class::special(&mut frame.context(), value, name)?,
+            let name = match op {
+                BinaryOp::Equal | BinaryOp::NotEqual => match at % 2 {
+                    0 => not_equal.then_some(names::__NE__),
+                    _ => Some(names::__EQ__),
+                },
+                BinaryOp::Less => Some(names::__LT__),
+                BinaryOp::More => Some(names::__GT__),
+                BinaryOp::LessEqual => Some(names::__LE__),
+                _ => Some(names::__GE__),
             };
-            let Some((function, receiver)) = found else {
-                frame.set_slot(AT, next)?;
-                return Ok(Step::More(1));
+            let instance = class::is_instance(frame.context().heap, value)?;
+            let (Some(name), true) = (name, instance) else {
+                if equality {
+                    frame.set_slot(AT, small(at + 1)?)?;
+                    return Ok(Step::More(1));
+                }
+                return built_in(frame, op, left, right);
+            };
+            let Some((function, receiver)) = class::special(&mut frame.context(), value, name)?
+            else {
+                // A built-in base compares for a class without the method, and
+                // what it says stands.
+                let part = class::native_part(frame.context().heap, value)?;
+                if part == value {
+                    if !equality {
+                        return built_in(frame, op, left, right);
+                    }
+                    frame.set_slot(AT, small(at + 1)?)?;
+                    return Ok(Step::More(1));
+                }
+                if !equality {
+                    return built_in(frame, op, left, right);
+                }
+                // The comparison starts again with the value of the base.
+                if op == BinaryOp::NotEqual && at % 2 == 1 {
+                    frame.set_slot(NEGATE, Value::TRUE)?;
+                }
+                frame.set_slot(LEFT, part)?;
+                frame.set_slot(RIGHT, other)?;
+                frame.set_slot(AT, small(0)?)?;
+                return Ok(Step::More(5));
             };
             let arguments = prepare(frame, function, receiver, other)?;
-            frame.set_slot(AT, next)?;
-            frame.set_slot(TURNED, Value::bool(turned))?;
-            let arguments = Value::int(arguments as i32).ok_or(Fault::Corrupt)?;
-            frame.set_slot(COUNT, arguments)?;
+            frame.set_slot(AT, small(at + 1)?)?;
+            frame.set_slot(TURNED, Value::bool(not_equal && name == names::__EQ__))?;
+            frame.set_slot(COUNT, small(arguments)?)?;
             // The call is asked for in a later step, as this one does not run
             // again the same once the candidate is counted.
             Step::More(6)
+        }
+        // Without an instance left, the built-in types compare.
+        5 => {
+            let (left, right) = (frame.slot(LEFT)?, frame.slot(RIGHT)?);
+            let heap = frame.context().heap;
+            if class::is_instance(heap, left)? || class::is_instance(heap, right)? {
+                return Ok(Step::More(1));
+            }
+            let negate = frame.slot(NEGATE)? == Value::TRUE;
+            Step::Operator {
+                operation: Operation::Binary(if negate { BinaryOp::Equal } else { op }),
+                operands: [left, right, Value::NULL],
+                then: if negate { 4 } else { 3 },
+            }
         }
         6 => Step::Call {
             arguments: usize::try_from(number(frame.slot(COUNT)?)?).map_err(|_| Fault::Corrupt)?,
@@ -400,13 +443,17 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         4 => Step::Done(Value::bool(frame.top()? != Value::TRUE)),
         _ => {
             let answer = frame.top()?;
-            // The next candidate is asked, as if this one were not there.
             if answer == Value::NOT_IMPLEMENTED {
+                // An order has no other to ask.
+                if !equality {
+                    return refused(frame, op);
+                }
                 // Its answer is dropped, so that the next has the same room.
-                reserve(frame, COUNT + 1)?;
+                reserve(frame, NEGATE + 1)?;
                 return Ok(Step::More(1));
             }
-            if frame.slot(TURNED)? == Value::TRUE {
+            let turned = frame.slot(TURNED)? == Value::TRUE;
+            if turned || frame.slot(NEGATE)? == Value::TRUE {
                 return Ok(Step::Operator {
                     operation: Operation::Truth,
                     operands: [answer, Value::NULL, Value::NULL],
@@ -416,6 +463,38 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             Step::Done(answer)
         }
     })
+}
+
+/// The ordering of a side without a method: that of the values of the built-in
+/// bases.
+fn built_in(
+    frame: &mut Native<'_, '_>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Step, Fault> {
+    let parts = [
+        class::native_part(frame.context().heap, left)?,
+        class::native_part(frame.context().heap, right)?,
+    ];
+    if parts == [left, right] {
+        return refused(frame, op);
+    }
+    let [left, right] = parts;
+    Ok(Step::Operator {
+        operation: Operation::Binary(op),
+        operands: [left, right, Value::NULL],
+        then: 3,
+    })
+}
+
+/// The error of an ordering that nothing answers.
+fn refused(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
+    let (left, right) = (frame.slot(LEFT)?, frame.slot(RIGHT)?);
+    let mut cx = frame.context();
+    let left = ops::type_name(&cx, left)?;
+    let right = ops::type_name(&cx, right)?;
+    Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
 }
 
 /// The code of `divmod`, which is no [`BinaryOp`], in an [`ARITHMETIC`] frame.
@@ -478,34 +557,117 @@ fn operator_names(code: i32) -> Option<[Value; 3]> {
     Some([in_place, *PLAIN.get(at)?, *REVERSE.get(at)?])
 }
 
-/// The code of an operator in an [`ARITHMETIC`] frame if a class of an operand
-/// has a method for it.
+/// How an operator goes on for an instance.
+pub(crate) enum Order {
+    /// With the frame [`ARITHMETIC`], which calls methods: its code and the
+    /// operands.
+    Frame(i32, Value, Value),
+    /// With the operator of a built-in type, on these operands as they are.
+    Builtin(BinaryOp, Value, Value),
+}
+
+/// Who is asked about an operator of which one side is an instance, in the
+/// order of `mp_binary_op` and `instance_binary_op`. The table is in
+/// `DESIGN.md`. `None` for any other operator.
 pub(crate) fn arithmetic(
     cx: &mut Context<'_, '_>,
     op: BinaryOp,
     left: Value,
     right: Value,
-) -> Result<Option<i32>, Fault> {
+) -> Result<Option<Order>, Fault> {
     if !(class::is_instance(cx.heap, left)? || class::is_instance(cx.heap, right)?) {
         return Ok(None);
     }
-    let code = i32::from(op.code());
-    let Some([in_place, plain, reverse]) = operator_names(code) else {
+    let Some([in_place, plain, reverse]) = operator_names(i32::from(op.code())) else {
         return Ok(None);
     };
-    let part = class::native_part(cx.heap, left)?;
-    if !in_place.is_null() && class::has(cx, left, in_place)? {
-        return Ok(Some(code));
+    let (mut op, mut left) = (op, left);
+    if class::is_instance(cx.heap, left)? {
+        if op.is_inplace() {
+            if !in_place.is_null() && class::has(cx, left, in_place)? {
+                return Ok(Some(Order::Frame(i32::from(op.code()), left, right)));
+            }
+            // A built-in base does the operator in place, before the plain
+            // method of the class. Without a base there is no method in place.
+            let part = class::native_part(cx.heap, left)?;
+            match part == left {
+                true => op = op.plain(),
+                false => left = part,
+            }
+        }
+        if class::is_instance(cx.heap, left)? {
+            if class::has(cx, left, plain)? {
+                return Ok(Some(Order::Frame(i32::from(op.code()), left, right)));
+            }
+            left = class::native_part(cx.heap, left)?;
+        }
     }
-    // A built-in base does its own operator in place before the plain method.
-    if !(op.is_inplace() && part != left) && class::has(cx, left, plain)? {
-        return Ok(Some(code));
+    // The left side has no method of its own here.
+    if !class::is_instance(cx.heap, right)? {
+        return Ok(Some(Order::Builtin(op, left, right)));
     }
-    // The format of a string comes before what its argument says.
-    if op.plain() == BinaryOp::Modulo && string::text(cx.heap, part)?.is_some() {
+    if let Some(taken) = builtin_takes(cx, op, left, right)? {
+        return Ok(Some(Order::Builtin(op, left, taken)));
+    }
+    if class::has(cx, right, reverse)? {
+        let code = i32::from(op.plain().code());
+        return Ok(Some(Order::Frame(code, left, right)));
+    }
+    let part = class::native_part(cx.heap, right)?;
+    Ok(Some(Order::Builtin(op, left, part)))
+}
+
+/// What a built-in left operand makes of the instance `right` before the
+/// reflected method of its class is asked: the operand that it goes on with,
+/// `None` if it leaves the operator to that method.
+fn builtin_takes(
+    cx: &mut Context<'_, '_>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Option<Value>, Fault> {
+    if class::is_instance(cx.heap, left)? {
         return Ok(None);
     }
-    Ok(class::has(cx, right, reverse)?.then_some(code))
+    let part = class::native_part(cx.heap, right)?;
+    let plain = op.plain();
+    // Only a count of repeats is read as a number.
+    let count = plain == BinaryOp::Multiply && int::is_int(cx.heap, ops::as_number(part))?;
+    let counted = count.then_some(part);
+    let buffered = string::buffer(cx.heap, part)?.is_some();
+    match string::text(cx.heap, left)? {
+        // A format gets the instance, which may have its own `__str__`.
+        Some(_) if plain == BinaryOp::Modulo => return Ok(Some(right)),
+        Some(string::Text::Bytes(_)) if plain == BinaryOp::Add => {
+            return Ok(buffered.then_some(part));
+        }
+        Some(_) => return Ok(counted),
+        None => {}
+    }
+    if left == Value::EMPTY_TUPLE || left.is_reference() && cx.heap.kind(left)? == Kind::Tuple {
+        let tuple =
+            part == Value::EMPTY_TUPLE || part.is_reference() && cx.heap.kind(part)? == Kind::Tuple;
+        return Ok(match plain == BinaryOp::Add {
+            true => tuple.then_some(part),
+            false => counted,
+        });
+    }
+    if !left.is_reference() {
+        return Ok(None);
+    }
+    Ok(match cx.heap.kind(left)? {
+        // It extends by what the instance gives when it is walked.
+        Kind::List if op == BinaryOp::InplaceAdd => Some(right),
+        Kind::List => counted,
+        // Never reflected: what has no bytes is refused.
+        Kind::ByteArray if plain == BinaryOp::Add => Some(match buffered {
+            true => part,
+            false => right,
+        }),
+        // Never reflected: `update` takes the instance or refuses it.
+        Kind::Dict if plain == BinaryOp::Or => Some(right),
+        _ => None,
+    })
 }
 
 /// The frame of an arithmetic or bit operator with a method. The arguments are
@@ -513,6 +675,19 @@ pub(crate) fn arithmetic(
 /// is called and its arguments, the operands, the candidate, the code and the
 /// count of arguments.
 pub(crate) static ARITHMETIC: Stepped = frame(arithmetic_step);
+
+/// Asks for the plain operator of an [`ARITHMETIC`] frame in place, which goes
+/// on as if there were no method in place.
+fn plainly(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let code = frame.slot(CODE)?.as_int().ok_or(Fault::Corrupt)?;
+    let op = u32::try_from(code).ok().and_then(BinaryOp::from_code);
+    let op = op.ok_or(Fault::Corrupt)?.plain();
+    Ok(Step::Operator {
+        operation: Operation::Binary(op),
+        operands: [frame.slot(LEFT)?, frame.slot(RIGHT)?, Value::NULL],
+        then: 3,
+    })
+}
 
 const CODE: usize = 6;
 
@@ -541,14 +716,23 @@ fn arithmetic_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 let Some(op) = u32::try_from(code).ok().and_then(BinaryOp::from_code) else {
                     return Err(cx.raise(Error::BadType));
                 };
+                // A right side without the reflected method is asked by the
+                // value of its base, which the error then names.
+                let [_, _, reverse] = names;
+                let right = match class::has(&mut cx, right, reverse)? {
+                    true => right,
+                    false => class::native_part(cx.heap, right)?,
+                };
                 let left = ops::type_name(&cx, left)?;
                 let right = ops::type_name(&cx, right)?;
                 let op = op.plain();
                 return Err(cx.raise(Error::UnsupportedBinary { op, left, right }));
             };
             let next = Value::int(at as i32 + 1).ok_or(Fault::Corrupt)?;
-            let (value, mut other) = match at {
-                2 => (right, left),
+            // `False` and `True` are integers to the reflected method, as in
+            // MicroPython.
+            let (value, other) = match at {
+                2 => (right, ops::as_number(left)),
                 _ => (left, right),
             };
             let found = match name.is_null() {
@@ -556,21 +740,13 @@ fn arithmetic_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 false => class::special(&mut frame.context(), value, name)?,
             };
             let Some((function, receiver)) = found else {
+                // Without its method in place, the plain operator.
+                if at == 0 && !names.first().ok_or(Fault::Corrupt)?.is_null() {
+                    return plainly(frame);
+                }
                 frame.set_slot(AT, next)?;
                 return Ok(Step::More(1));
             };
-            if at == 2 {
-                // A left operand without a method of its own is the value of
-                // its base, and `False` and `True` are integers, as in
-                // MicroPython.
-                let mut cx = frame.context();
-                let [in_place, plain, _] = names;
-                let own = !in_place.is_null() && class::has(&mut cx, left, in_place)?
-                    || class::has(&mut cx, left, plain)?;
-                if !own {
-                    other = ops::as_number(class::native_part(cx.heap, left)?);
-                }
-            }
             let arguments = prepare(frame, function, receiver, other)?;
             frame.set_slot(AT, next)?;
             let arguments = Value::int(arguments as i32).ok_or(Fault::Corrupt)?;
@@ -581,8 +757,15 @@ fn arithmetic_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             arguments: usize::try_from(number(frame.slot(COUNT)?)?).map_err(|_| Fault::Corrupt)?,
             then: 2,
         },
+        3 => Step::Done(frame.top()?),
         _ => match frame.top()? {
             Value::NOT_IMPLEMENTED => {
+                // The method in place was the first to be asked.
+                let code = number(frame.slot(CODE)?)?;
+                let [in_place, ..] = operator_names(code).ok_or(Fault::Corrupt)?;
+                if !in_place.is_null() && number(frame.slot(AT)?)? == 1 {
+                    return plainly(frame);
+                }
                 reserve(frame, COUNT + 1)?;
                 Step::More(1)
             }
