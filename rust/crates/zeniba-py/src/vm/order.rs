@@ -345,7 +345,10 @@ fn extreme(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             ops::check_iterable(&mut frame.context(), source)?;
             // The value of a built-in base is taken once, as the position in it
             // is kept here.
-            let walked = class::native_part(frame.context().heap, source)?;
+            let walked = match ops::instance_iterator(&mut frame.context(), source)? {
+                Some(walk) => walk,
+                None => class::native_part(frame.context().heap, source)?,
+            };
             frame.set_slot(WALKED, walked)?;
             frame.set_slot(POSITION, small(0)?)?;
             Step::More(1)

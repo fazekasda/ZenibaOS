@@ -439,6 +439,12 @@ pub fn binary(
     if let Some(frame) = class::comparison(cx, op, left, right)? {
         return Ok(Outcome::Frame(frame, left, right));
     }
+    // What the class of the container says comes before its built-in base.
+    if op == BinaryOp::In
+        && (class::has(cx, right, names::__CONTAINS__)? || walks_by_method(cx, right)?)
+    {
+        return contains(cx, right, left);
+    }
     // An instance of a class with a built-in base counts as one of it, on either
     // side. What `except` matches is the value itself, and so is the argument of
     // a format, which may have its own `__str__`.

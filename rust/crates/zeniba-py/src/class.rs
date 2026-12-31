@@ -13,7 +13,9 @@ use crate::attribute;
 use crate::exception;
 use crate::heap::{Heap, Kind};
 use crate::object::{self, Builtin, Calls, Object, Stepped, TextFn, static_object};
+use crate::ops::BinaryOp;
 use crate::string::{self, Text};
+use crate::vm::special;
 use crate::vm::{Native, Step};
 use crate::{Context, Error, Fault, Later, Reply, Value, dict, module, names, ops};
 
@@ -609,9 +611,13 @@ pub(crate) fn special(
     if class == object::OBJECT_TYPE {
         return Ok(None);
     }
+    // What the built-in base has is no method of the program: the operations
+    // work with the value of the base.
     match lookup(cx, class, name)? {
-        Some(member) => attribute::convert(cx, member, value, class).map(Some),
-        None => Ok(None),
+        Some(member) if native_member(native(cx.heap, class)?, name) != Some(member) => {
+            attribute::convert(cx, member, value, class).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -625,8 +631,11 @@ pub(crate) fn comparison(
     let Some((frame, candidates)) = special::candidates(op) else {
         return Ok(None);
     };
-    for &(swapped, name, _) in candidates {
+    for &(swapped, name, turned) in candidates {
         let value = if swapped { right } else { left };
+        if turned && native_part(cx.heap, value)? != value {
+            continue;
+        }
         if has(cx, value, name)? {
             return Ok(Some(frame));
         }

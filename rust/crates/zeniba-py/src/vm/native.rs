@@ -11,12 +11,12 @@ use super::call::{After, Site};
 use super::fill::Fill;
 use super::step::Flow;
 use super::{Frame, Vm};
-use crate::seq_builtins::adapter as adapters;
 use crate::class;
 use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Keyed, Operation, Outcome};
 use crate::seq;
+use crate::seq_builtins::adapter as adapters;
 use crate::vm::stepped::INTERRUPT;
 use crate::{Context, Error, Fault, Value, exception, text};
 

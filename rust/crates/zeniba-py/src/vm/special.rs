@@ -2,12 +2,12 @@
 //! operations that do not ask here refuse such an instance, so that none runs
 //! on with the default.
 
+use super::Vm;
 use super::call::After;
 use super::native::{Native, Step};
 use super::step::Flow;
-use super::Vm;
 use crate::object::{self, Calls, Stepped};
-use crate::ops::{self, BinaryOp};
+use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
 use crate::{Context, Error, Fault, Value, class, int, names};
 
@@ -18,8 +18,10 @@ pub(crate) enum Gives {
     Itself,
     /// `None`, as a store and a `del` give.
     Nothing,
-    /// The truth of it.
+    /// Whether it is a number that is not zero, as a length.
     Truth,
+    /// Whether it is `True`, which is all that `__bool__` can say truly.
+    Bool,
     /// It has to be an integer.
     Length,
     /// The iterator that a loop walks.
@@ -59,6 +61,7 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 n if n == Gives::Itself as i32 => value,
                 n if n == Gives::Nothing as i32 => Value::NONE,
                 n if n == Gives::Truth as i32 => Value::bool(ops::truth(&mut cx, value)?),
+                n if n == Gives::Bool as i32 => Value::bool(value == Value::TRUE),
                 n if n == Gives::Length as i32 => {
                     if !int::is_int(cx.heap, value)? {
                         return Err(cx.raise(Error::BadType));
@@ -114,8 +117,10 @@ pub(crate) fn truth(
     cx: &mut Context<'_, '_>,
     value: Value,
 ) -> Result<Option<[Value; SLOTS]>, Fault> {
-    match method(cx, value, names::__BOOL__, &[], Gives::Truth)? {
+    match method(cx, value, names::__BOOL__, &[], Gives::Bool)? {
         Some(slots) => Ok(Some(slots)),
+        // The truth of a built-in base is its own, not that of a `__len__`.
+        None if class::native_part(cx.heap, value)? != value => Ok(None),
         None => method(cx, value, names::__LEN__, &[], Gives::Truth),
     }
 }
@@ -160,10 +165,11 @@ const NOT_EQUAL: &[Candidate] = &[
     (true, names::__NE__, false),
     (true, names::__EQ__, true),
 ];
-const LESS: &[Candidate] = &[(false, names::__LT__, false), (true, names::__GT__, false)];
-const MORE: &[Candidate] = &[(false, names::__GT__, false), (true, names::__LT__, false)];
-const LESS_EQUAL: &[Candidate] = &[(false, names::__LE__, false), (true, names::__GE__, false)];
-const MORE_EQUAL: &[Candidate] = &[(false, names::__GE__, false), (true, names::__LE__, false)];
+// An order is asked of the left operand only, as in `mp_binary_op`.
+const LESS: &[Candidate] = &[(false, names::__LT__, false)];
+const MORE: &[Candidate] = &[(false, names::__GT__, false)];
+const LESS_EQUAL: &[Candidate] = &[(false, names::__LE__, false)];
+const MORE_EQUAL: &[Candidate] = &[(false, names::__GE__, false)];
 
 /// The frame of a comparison and what it tries, in order.
 pub(crate) fn candidates(op: BinaryOp) -> Option<(Value, &'static [Candidate])> {
@@ -255,8 +261,19 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             let at = usize::try_from(number(frame.slot(AT)?)?).map_err(|_| Fault::Corrupt)?;
             let (_, list) = candidates(op).ok_or(Fault::Corrupt)?;
             let Some(&(swapped, name, turned)) = list.get(at) else {
-                // No class has a method any more: only the value itself is
-                // equal, and there is no order.
+                // No class has a method that answers. A built-in base does.
+                let parts = [
+                    class::native_part(frame.context().heap, left)?,
+                    class::native_part(frame.context().heap, right)?,
+                ];
+                if parts != [left, right] {
+                    let [left, right] = parts;
+                    return Ok(Step::Operator {
+                        operation: Operation::Binary(op),
+                        operands: [left, right, Value::NULL],
+                        then: 3,
+                    });
+                }
                 return Ok(match op {
                     BinaryOp::Equal => Step::Done(Value::bool(left == right)),
                     BinaryOp::NotEqual => Step::Done(Value::bool(left != right)),
@@ -264,7 +281,7 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
                         let mut cx = frame.context();
                         let left = ops::type_name(&cx, left)?;
                         let right = ops::type_name(&cx, right)?;
-                        return Err(cx.raise(Error::UnsupportedOperand { left, right }));
+                        return Err(cx.raise(Error::UnsupportedBinary { op, left, right }));
                     }
                 });
             };
@@ -274,8 +291,12 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             } else {
                 (left, right)
             };
-            let Some((function, receiver)) = class::special(&mut frame.context(), value, name)?
-            else {
+            let found = match turned && class::native_part(frame.context().heap, value)? != value {
+                // A built-in base has its own `!=`.
+                true => None,
+                false => class::special(&mut frame.context(), value, name)?,
+            };
+            let Some((function, receiver)) = found else {
                 frame.set_slot(AT, next)?;
                 return Ok(Step::More(1));
             };
@@ -284,6 +305,7 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             frame.set_slot(TURNED, Value::bool(turned))?;
             Step::Call { arguments, then: 2 }
         }
+        3 => Step::Done(frame.top()?),
         _ => {
             let answer = frame.top()?;
             if frame.slot(TURNED)? == Value::TRUE {
@@ -304,7 +326,7 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let (container, item) = (frame.slot(0)?, frame.slot(1)?);
             let found = class::special(&mut frame.context(), container, names::__CONTAINS__)?;
             let (function, receiver) = found.ok_or(Fault::Corrupt)?;
-            while frame.len()? < 3 {
+            while frame.len()? <= AT {
                 frame.push(Value::NULL)?;
             }
             let arguments = prepare(frame, function, receiver, item)?;

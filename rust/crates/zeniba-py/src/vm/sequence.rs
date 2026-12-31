@@ -18,8 +18,8 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/objreversed.c, MIT.
 // Copyright (c) 2014 Damien P. George
 
-use super::special;
 use super::native::{Native, Step};
+use super::special;
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
@@ -297,7 +297,6 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(0)
         }
         (0, adapter::ITER) => ask(frame, second)?,
-        (1, adapter::ITER) => Step::Done(frame.top()?),
         (0, adapter::GETITEM) => {
             let found = class::special(&mut frame.context(), first, names::__GETITEM__)?;
             let (function, receiver) = found.ok_or(Fault::Corrupt)?;
@@ -360,6 +359,7 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         // With what the iterator returned.
         (1, _) if frame.exhausted()? => Step::Exhausted(frame.top()?),
+        (1, adapter::ITER) => Step::Done(frame.top()?),
         (1, adapter::ENUMERATE) => {
             let item = frame.top()?;
             let count = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;

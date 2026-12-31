@@ -13,8 +13,8 @@ use crate::seq_builtins;
 use crate::set_methods;
 use crate::text_builtins;
 use crate::vm::{
-    Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order, special,
-    sequence, stepped, text_stepped, waiting,
+    Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order,
+    sequence, special, stepped, text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 

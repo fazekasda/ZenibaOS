@@ -454,9 +454,7 @@ impl Vm<'_> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
         // As do `iter` and `next`.
-        if args.positional == 1
-            && args.keywords == 0
-            && core::ptr::eq(builtin, &seq_builtins::ITER)
+        if args.positional == 1 && args.keywords == 0 && core::ptr::eq(builtin, &seq_builtins::ITER)
         {
             let value = self.at(args.start)?;
             let (name, gives) = (names::__ITER__, Gives::Iterator);
@@ -1206,7 +1204,6 @@ impl Vm<'_> {
             } else {
                 positional
             };
-            let slots = self.stack.get_mut(start..at).ok_or(Fault::Corrupt)?;
             for n in skipped..read.min(at - start) {
                 let value = self.at(start + n)?;
                 // A method of the class comes before the built-in base.
