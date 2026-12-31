@@ -59,6 +59,7 @@ float/int_big_float.py  there is no complex
 float/true_value.py  there is no complex
 float/types.py  there is no complex
 micropython/buf_contains_ptrs.py  the module weakref is in no step of the plan; micropython.buf_contains_ptrs is not provided
+micropython/const_math.py  the compiler folds no constants of modules, so const(2.0 * math.pi) is a SyntaxError
 micropython/emg_exc.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/extreme_exc.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heap_lock.py  micropython.heap_lock is not provided: the arena has no lock

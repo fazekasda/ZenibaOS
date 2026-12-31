@@ -26,7 +26,7 @@ use crate::object::{self, Object, Type, static_object};
 use crate::ops::Reply;
 use crate::ops::types::EMPTY_SLOTS;
 use crate::string::{alloc_text, str_bytes};
-use crate::{Class, Context, Error, Fault, Later, Value, dict, float, int, system};
+use crate::{Class, Context, Error, Fault, Later, Value, dict, float, int, math, structs, system};
 
 /// The 27 bits of an index are the number of the module, then the member (0 is
 /// the module, `n` is member `n-1`), then a method of a type that is a member
@@ -170,6 +170,8 @@ const OWN: &[&Module] = &[
     &system::IMPLEMENTATION,
     &system::GC,
     &system::MICROPYTHON,
+    &math::MATH,
+    &structs::STRUCT,
 ];
 const _: ModuleList = ModuleList::checked(OWN);
 
@@ -648,7 +650,7 @@ pub(crate) static MODULE_FUNCTION: Type = Type {
 };
 
 /// The parts of `<module 'name'>`.
-fn shown(cx: &Context<'_, '_>, value: Value) -> Result<[&'static [u8]; 3], Fault> {
+pub(crate) fn shown(cx: &Context<'_, '_>, value: Value) -> Result<[&'static [u8]; 3], Fault> {
     let (_, module) = module_of(cx.modules, value).ok_or(Fault::Corrupt)?;
     let Class::Name(id) = module.name.class() else {
         return Err(Fault::Corrupt);

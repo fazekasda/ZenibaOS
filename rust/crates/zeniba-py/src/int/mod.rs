@@ -334,6 +334,16 @@ pub fn to_u32(heap: &Heap<'_>, value: Value) -> Result<Option<u32>, Fault> {
     Ok(to_u64(heap, value)?.and_then(|n| u32::try_from(n).ok()))
 }
 
+/// The low 64 bits of the two's complement of an `int`, of any size.
+pub fn low_u64(heap: &Heap<'_>, value: Value) -> Result<u64, Fault> {
+    let n = Num::of(heap, value)?;
+    let mut low = 0;
+    for at in 0..n.len.min(2) {
+        low |= u64::from(n.digit(heap, at)?) << (32 * at);
+    }
+    Ok(if n.neg { low.wrapping_neg() } else { low })
+}
+
 /// The low 8 bits of the two's complement of an `int`, of any size.
 pub fn low_byte(heap: &Heap<'_>, value: Value) -> Result<u8, Fault> {
     let n = Num::of(heap, value)?;

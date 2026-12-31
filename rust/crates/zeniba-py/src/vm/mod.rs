@@ -43,6 +43,9 @@ mod handler_tests;
 pub(crate) mod import;
 #[cfg(test)]
 mod import_tests;
+pub(crate) mod library;
+#[cfg(test)]
+mod library_tests;
 mod names;
 mod native;
 pub(crate) mod number_stepped;

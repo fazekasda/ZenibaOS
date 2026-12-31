@@ -102,6 +102,16 @@ impl<'m> Native<'_, 'm> {
         Ok(self.vm.frame()?.phase)
     }
 
+    /// Takes an exception that was raised from outside. For a step of a loop
+    /// that can go on a long time and makes no jump.
+    pub(crate) fn interruptible(&mut self) -> Result<(), Fault> {
+        if self.vm.interrupted.is_null() {
+            return Ok(());
+        }
+        self.vm.take_interrupt()?;
+        Err(Fault::Raise)
+    }
+
     /// The slots in use, which is the number of arguments in the first step.
     pub(crate) fn len(&self) -> Result<usize, Fault> {
         Ok(usize::from(self.vm.frame()?.sp))

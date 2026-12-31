@@ -339,6 +339,7 @@ objects! {
     GC_MEM_FREE = Object::Function(&system::MEM_FREE),
     GC_THRESHOLD_FN = Object::Function(&system::THRESHOLD),
     MICROPYTHON_CONST = Object::Function(&system::CONST),
+    MATH_FACTORIAL = Object::Stepped(&crate::vm::library::FACTORIAL),
     EXIT_MESSAGE = Object::Stepped(&crate::vm::system::EXIT_MESSAGE),
     IMPORT_STAR = Object::Stepped(&crate::vm::import::IMPORT_STAR),
     BASE_EXCEPTION = Object::Type(&exceptions::BASE_EXCEPTION),
