@@ -273,17 +273,14 @@ impl<'m> Vm<'m> {
 
     /// Takes the next source of a program that has ended, as a REPL does: it
     /// runs with the globals that the earlier ones have left. Before a module
-    /// has run, there are none and this is [`Vm::start_source`]. What the last
-    /// program raised is let go. A heap without room for the source is
-    /// collected here, in one go: nothing runs that would do it.
+    /// has run, there are none and this is [`Vm::start_source`]. A heap
+    /// without room for the source is collected here, in one go: nothing runs
+    /// that would do it. What the last program raised and its report stay until
+    /// the source is accepted.
     pub fn next_source(&mut self, source: &[u8], file: &str, input: Input) -> Result<(), Fault> {
         if !matches!(self.state, State::Finished | State::Failed) {
             return Err(Fault::Corrupt);
         }
-        // They can hold much of the arena.
-        self.raised = Value::NULL;
-        self.error = None;
-        self.report = None;
         match self.compile_source(source, file, input) {
             Err(Fault::NoSpace) => {
                 self.collect_all()?;

@@ -2,8 +2,10 @@
 
 extern crate std;
 
+use std::any::Any;
 use std::format;
 use std::string::{String, ToString};
+use std::vec::Vec;
 
 use super::testing::{Output, Room};
 use super::*;
@@ -461,4 +463,93 @@ fn a_repl_goes_on_when_its_heap_has_filled() {
         vm.next_source(b"x = 2\n", "t.py", Input::Single).unwrap();
         assert_eq!(vm.run(u32::MAX), Status::Finished, "at {at}");
     }
+}
+
+#[test]
+fn a_refused_source_leaves_the_last_exception_and_its_report() {
+    let room = Room::default();
+    let mut arena = std::vec![0; room.arena];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(b"raise ValueError('first')\n", "t.py", Input::File)
+        .unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Failed);
+    let raised = vm.exception().unwrap();
+    // Larger than the arena, so the whole collection does not help.
+    let huge = std::vec![b'#'; room.arena * size_of::<u32>()];
+    assert_eq!(
+        vm.next_source(&huge, "t.py", Input::File),
+        Err(Fault::NoSpace)
+    );
+    assert_eq!(vm.exception(), Some(raised));
+    while !vm.print_exception(u32::MAX).unwrap() {}
+    vm.next_source(b"print(2)\n", "t.py", Input::File).unwrap();
+    assert_eq!(vm.exception(), None);
+    assert_eq!(vm.run(u32::MAX), Status::Finished);
+    let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
+    let got = String::from_utf8(output.0.clone()).unwrap();
+    assert!(got.ends_with("ValueError: first\n2\n"), "{got}");
+}
+
+#[test]
+fn an_interrupt_left_at_the_end_does_not_stop_the_next_program() {
+    // Neither has a branch behind the call, so the interrupt is never taken.
+    for (source, ends) in [
+        (&b"g = 1\nx = [2]\n"[..], Status::Finished),
+        (b"g = 1\nraise ValueError\n", Status::Failed),
+    ] {
+        let room = Room::default();
+        let mut arena = std::vec![0; room.arena];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut output = Output::default();
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+        vm.start_source(source, "t.py", Input::File).unwrap();
+        vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        assert_eq!(vm.run(u32::MAX), ends);
+        vm.next_source(
+            b"n = 0\nwhile n < 3:\n    n += 1\nprint(n)\n",
+            "t.py",
+            Input::File,
+        )
+        .unwrap();
+        assert_eq!(vm.run(u32::MAX), Status::Finished, "after {ends:?}");
+    }
+}
+
+/// Keeps each write of the program by itself.
+#[derive(Default)]
+struct Writes(Vec<Vec<u8>>);
+
+impl Host for Writes {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.push(bytes.to_vec());
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[test]
+fn a_long_value_is_written_in_several_pieces() {
+    let room = roomy();
+    let mut arena = std::vec![0; room.arena];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Writes::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(b"'a' * 600\n", "t.py", Input::Single)
+        .unwrap();
+    assert_eq!(vm.run(u32::MAX), Status::Finished);
+    let output = vm.host.as_any().downcast_mut::<Writes>().unwrap();
+    let lengths: Vec<usize> = output.0.iter().map(Vec::len).collect();
+    // The quotes are part of the representation.
+    assert_eq!(lengths, [256, 256, 90, 1]);
 }

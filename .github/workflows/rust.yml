@@ -42,7 +42,7 @@ jobs:
             --command rust/check test zeniba-py codegen::tests 2>&1 | tee mpy.log
           # A filter that matches no test passes too.
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' mpy.log
-          ! grep -q SKIPPED mpy.log
+          if grep -q SKIPPED mpy.log; then exit 1; fi
           for part in tests_mpy tests_walks; do
             grep -q "codegen::$part::the_images_are_those_of_mpy_cross ... ok" mpy.log
           done

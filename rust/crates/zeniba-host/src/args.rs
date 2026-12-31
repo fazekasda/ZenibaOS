@@ -67,6 +67,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
     let mut args = args.into_iter();
     let mut heap_bytes = DEFAULT_HEAP_BYTES;
     let mut optimise = 0;
+    let mut level_given = false;
     let mut fuel = DEFAULT_FUEL;
     let mut compiler = Compiler::Zeniba;
     let mut write_mpy = None;
@@ -123,6 +124,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
                 }
             }
             [b'-', b'O', rest @ ..] => {
+                level_given = true;
                 optimise = match rest.first() {
                     Some(&digit) if digit.is_ascii_digit() => digit - b'0',
                     _ => {
@@ -135,7 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, ArgsEr
         }
     };
     // Our compiler has no levels, and another one is only taken if asked for.
-    if optimise != 0 && compiler == Compiler::Zeniba {
+    if level_given && compiler == Compiler::Zeniba {
         return Err(ArgsError::Unsupported("-O needs -X compiler=mpy-cross"));
     }
     Ok(Options {
@@ -190,6 +192,10 @@ mod tests {
     fn sizes_and_levels() {
         let args = ["-X", "heapsize=16wK", "-OOO", "a.py"];
         assert!(matches!(parsed(&args), Err(ArgsError::Unsupported(_))));
+        assert!(matches!(
+            parsed(&["-O0", "a.py"]),
+            Err(ArgsError::Unsupported(_))
+        ));
         let args = [
             "-X",
             "compiler=mpy-cross",
