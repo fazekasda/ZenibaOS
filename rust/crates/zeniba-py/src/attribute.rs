@@ -15,7 +15,7 @@
 
 use crate::heap::{Heap, Kind};
 use crate::object::Builtin;
-use crate::{Context, Error, Fault, Value, class, dict, names, object, ops};
+use crate::{Context, Error, Fault, Value, class, dict, exception, names, object, ops};
 
 /// The most arguments of a call that a load or a store asks for.
 pub(crate) const ARGUMENTS: usize = 3;
@@ -206,6 +206,11 @@ pub(crate) fn of_instance(
         }
         return Ok(Loaded::Found(value, bound));
     }
+    if exception::is_instance(cx.heap, instance)?
+        && let Some(value) = exception::attribute(cx, instance, name)?
+    {
+        return Ok(Loaded::Found(value, Value::NULL));
+    }
     if !own_protocol(name)
         && let Some((getattr, receiver)) = method(cx, instance, names::__GETATTR__)?
     {
@@ -269,7 +274,18 @@ pub(crate) fn of_super(
     if class::is_class(cx.heap, of)?
         && let Some(member) = class::lookup_after(cx, of, name)?
     {
+        if member == object::EXCEPTION_INIT {
+            return Ok((member, instance));
+        }
         return convert(cx, member, instance, of);
+    }
+    // What the built-in base of an exception has, past all classes, when the
+    // search after `of` gets to one: not after a class without it.
+    if exception::is_instance(cx.heap, instance)?
+        && !exception::base_of(cx.heap, of)?.is_null()
+        && let Some(value) = exception::attribute(cx, instance, name)?
+    {
+        return Ok((value, Value::NULL));
     }
     match object_member(name, instance) {
         Some(found) => Ok(found),

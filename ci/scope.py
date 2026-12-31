@@ -24,10 +24,10 @@ import sys
 GROUPS = """early-images storage-images v1 native full-ctf sim-native sim-usbip sim-ctf
             host-settings host-shell host-ctf host-apps host-network host-transport""".split()
 
-# THE SWITCH AFTER 40C3. False: the CTF image's emulator check, sim-ctf, runs for
-# pull requests and on main. True: it runs at night only. This line is the whole
+# True: the CTF image's emulator check, sim-ctf, runs at night only, since 40C3 is
+# over. False: it runs for pull requests and on main. This line is the whole
 # switch. ci/test_scope.py tests both positions.
-CTF_AT_NIGHT = False
+CTF_AT_NIGHT = True
 
 # In all three lists a name that ends in "/" is a folder with all that is in it,
 # and "*" stands for anything. ci/test_scope.py fails if one matches no file.

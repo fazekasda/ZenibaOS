@@ -21,9 +21,9 @@ The emulator does not model the timing of the PSRAM exactly, so the delay is a g
 
 Task CTF30 removed the shared block from the native images, and HF16 moved that change into V1, on which they are built. Loading an app now takes its parse trees from the Python heap in PSRAM, which is slower. Nobody has measured by how much.
 
-The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap is left in this image: the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1.
+The other state that both cores use while they load apps was checked, too. The table of interned strings and the garbage collector have locks, and each app has its own list of modules. One gap was left in the build for 40C3 (UF2 `42460fca…`): the file systems have no lock of their own. The loader and the network service share one, but the shell's own reads and writes on core 0 do not take it, so they can run while a worker loads its files on core 1.
 
-In the emulator, HOME during the load made the worker fail in some runs. This was the CTF image (UF2 `42460fca…`) with Citizen and the CTF worker in the boot slots:
+In the emulator, HOME during the load made the worker fail in some runs. This was the CTF build for 40C3 (UF2 `42460fca…`) with Citizen and the CTF worker in the boot slots:
 
 | Run | Worker failed |
 | --- | --- |
@@ -35,16 +35,16 @@ In the emulator, HOME during the load made the worker fail in some runs. This wa
 - The errors were an `OSError` at line 13 and an exception at line 336 or 46. Once an `AttributeError` came after the worker had reported itself as loaded, so a load can end with wrong contents.
 - Citizen never failed. The public volume was byte for byte the same after every run.
 - B on CTF Controls started the worker again after each kind of failure, one run each.
-- The missing lock is the cause ([file access from two cores](file-access.md)). It can also corrupt memory. `tufty2350-netnative` has the lock since 26 December, this image keeps the state that was tested for 40C3. The steps to see it are in the [emulator README](../tools/sim/README.md#home-while-a-worker-loads).
-- A deletion or a Wi-Fi save during the load was not tested. No badge was tried, and no automatic check covers any of this in the CTF image.
+- The missing lock is the cause ([file access from two cores](file-access.md)). It can also corrupt memory. `tufty2350-netnative` has the lock since 26 December and `tufty2350-ctf` since 31 December 2026. The steps to see it are in the [emulator README](../tools/sim/README.md#home-while-a-worker-loads).
+- A deletion or a Wi-Fi save during the load was not tested. No badge was tried.
 
-The CTF image stays as it is for the event, so the wearer has to [wait after a RESET](ctf-event-hour.md#after-every-reset). The fix is planned for the native image.
+On 31 December 2026 the image with the lock (UF2 `94d08e39…`) was run in the emulator with HOME at 17 moments of the load: nine at a delay of 20, from 4.0 to 6.4 s after `worker CTF Controls spawned`, and eight at 40, from 5.0 to 9.8 s. The worker loaded and got its store each time. **This does not show that the lock helped:** the build for 40C3 also passed the three moments that were tried beside it. The runs that show the effect of the lock are those of the [native image](file-access.md#before-and-after). No check presses HOME during the load on the CTF image, and no badge has run it. So [wait for the worker](ctf-event-hour.md#after-every-reset) to answer before you start a game.
 
 ## Plain file names
 
-For a plain name such as `notes.txt` on a littlefs volume, MicroPython builds the path in one buffer that both cores share. Two calls at the same moment can overwrite each other's path. A full path such as `/notes.txt` avoids this buffer. **It does not replace the missing lock** described [above](#boot-freeze): file use on both cores at once stays unsafe on the CTF image ([the rules](ctf-event-hour.md#if-your-own-app-or-worker-uses-files)).
+This section is about the CTF build for 40C3 (UF2 `42460fca…`). For a plain name such as `notes.txt` on a littlefs volume, MicroPython there builds the path in one buffer that both cores share. Two calls at the same moment can overwrite each other's path. A full path such as `/notes.txt` avoids this buffer. **It does not replace the missing lock** described [above](#boot-freeze): file use on both cores at once is unsafe in that build.
 
-This comes from a review of the source and a test on a unix build with a littlefs volume at `/`. That build had the new file system lock, which the CTF image does not have. Even with the lock, plain names went wrong: `two.txt` then held the data of `one.txt`, and no call reported an error. The full-path run showed no mix-up. Full paths without the lock were not tested. Nothing of this was shown on a badge or on the CTF image. The CTF image keeps this fault.
+This comes from a review of the source and a test on a unix build with a littlefs volume at `/`. That test had the new file system lock, which the build for 40C3 does not have. Even with the lock, plain names went wrong: `two.txt` then held the data of `one.txt`, and no call reported an error. The full-path run showed no mix-up. Full paths without the lock were not tested. Nothing of this was shown on a badge or on the CTF image. `tufty2350-ctf` has the lock and the fix for plain names since 31 December 2026 ([above the lock](file-access.md#above-the-lock)). Full paths are still the rule, because both cores share one current directory.
 
 ## Hotspot start
 

@@ -23,6 +23,7 @@ use crate::bind::Function;
 use crate::builtins::PRINT_FUNCTION;
 use crate::code::{self, Code, DEFKWARGS, GENERATOR, VARARGS, VARKEYWORDS};
 use crate::dict_methods;
+use crate::exception::text::Spent;
 use crate::heap::Kind;
 use crate::int;
 use crate::number_builtins;
@@ -603,7 +604,25 @@ impl Vm<'_> {
         let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
         let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
         if new.is_none() && init.is_none() {
+            // A built-in exception takes the arguments, and no keywords.
+            let native = !class::native(&self.heap, class)?.is_null();
+            if native && args.keywords != 0 {
+                return Err(self.context().raise(Error::NoKeywords));
+            }
             let made = class::new_instance(&mut self.heap, class)?;
+            if native {
+                let tuple = match args.positional {
+                    0 => Value::EMPTY_TUPLE,
+                    count => {
+                        self.context().charge(count);
+                        let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                        let items = self.stack.get(start..start + count);
+                        self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                        tuple
+                    }
+                };
+                exception::give_args(&mut self.heap, made, tuple)?;
+            }
             self.clear(args)?;
             self.drop_operands(site.operands())?;
             return self.load(made);
@@ -771,9 +790,10 @@ impl Vm<'_> {
         Ok(None)
     }
 
-    /// Starts the frame that prints, if there is a keyword, an integer that
-    /// `print` cannot write at once or more text than one step writes. `None`
-    /// if there is none of these.
+    /// Starts the frame that prints, if there is a keyword or something that
+    /// `print` cannot write at once: a large integer, many of them, more than
+    /// 1,024 short values or more text than one step writes. `None` if there
+    /// is none of these.
     fn call_long_print(
         &mut self,
         callee: &Callee,
@@ -784,15 +804,27 @@ impl Vm<'_> {
         let args = self.gather(callee, site, start)?;
         let mut long = args.keywords != 0;
         let mut text: usize = 0;
-        // The links of all chains of exceptions together.
-        let mut links = 0;
+        // What the scans of all chains of exceptions use together.
+        let mut spent = Spent::default();
         for n in 0..args.positional {
+            // One reason is enough: the frame looks at each value again.
+            if long || text > TEXT_STEP {
+                break;
+            }
             let value = self.at(args.start + n)?;
-            // One that needs a frame is enough. The frame looks at each again.
-            long = long
-                || int::is_long(&self.heap, value)?
-                || display::str_target_within(&mut self.context(), value, &mut links)?.is_some();
-            text = text.saturating_add(self.print_cost(value)?);
+            let before = spent.words();
+            long = int::is_long(&self.heap, value)?
+                || display::str_target_within(&mut self.context(), value, &mut spent)?.is_some();
+            // The class orders that were searched count as text too, four
+            // bytes a word.
+            let mut searched = spent.words() - before;
+            if class::is_instance(&self.heap, value)? {
+                let class = class::of(&self.heap, value)?;
+                searched = searched.saturating_add(class::look_words(&self.heap, class)?);
+            }
+            text = text
+                .saturating_add(self.print_cost(value)?)
+                .saturating_add(searched.saturating_mul(4));
         }
         if !long && text <= TEXT_STEP {
             self.clear(args)?;

@@ -307,13 +307,14 @@ candidate did these two runs, and its image without the fix (UF2 SHA-256
 ### HOME while a worker loads
 
 The two-app run found a fault in the firmware on 26 December 2026. **It is fixed
-in the native image and open in the CTF image**, which stays as it was tested for
-40C3. [File access from two cores](../../docs/file-access.md) has the cause, the
-lock and the runs before and after it.
+in the native image, and since 31 December 2026 in the CTF image.** [File access
+from two cores](../../docs/file-access.md) has the cause, the lock and the runs before
+and after it.
 
 HOME opens the launcher, and the shell then reads the packages on core 0. A
 worker that is still loading reads its modules from the same FAT volume on core 1.
-Without the lock, the worker then fails with a random error:
+Without the lock, the worker then fails with a random error. These runs are of the CTF
+build for 40C3 (UF2 `42460fca…`):
 
 | Image | PSRAM delay | HOME after `worker CTF Controls spawned` | Console |
 | --- | --- | --- | --- |
@@ -329,7 +330,8 @@ and 22 and failed at 22 and 40. The public volume was unchanged after every run,
 never failed. **B** on CTF Controls in the launcher starts the worker again, and so does a
 reset. All of this is from the emulator, whose timing is not a badge's.
 
-To see it, save `citizen` and `ctf` in the boot slots of `tufty2350-ctf` with the
+To see it, build `tufty2350-ctf` at commit `7ab229d8` and save `citizen` and `ctf` in its
+boot slots with the
 drive of `ctf-drive`. Start `rp2350sim` as `smoke.py` does, with the PSRAM delay
 in the board file and this scenario:
 
@@ -489,7 +491,7 @@ reset after a disk eject does not restart the native image.
 A firmware fault that task E19b found. It is **closed for the native images** since
 26 December 2026 ([what
 changed](../../docs/network-native-reference.md#a-scan-while-the-service-does-not-run))
-and **open for the CTF image**, which stays as it is until after 40C3. The [fault of
+and for the CTF image since 31 December 2026. The [fault of
 HOME while a worker loads](#home-while-a-worker-loads) is another one.
 
 On the fixed native image (UF2 `40950324…`) the USB serial and window checks pass.
@@ -535,7 +537,7 @@ A delay in the app only wins a race with the start of the network. It is no fix.
 After a C-held boot the launcher has no Settings, so the Wi-Fi page is not a way
 to the fault.
 
-The CTF image (UF2 `42460fca…`) has the same fault: a saved boot app that scans in
+The CTF build for 40C3 (UF2 `42460fca…`) has the same fault: a saved boot app that scans in
 `start()` halts it at every boot. Its own two apps, saved as boot app and
 worker, started twice without a halt, and neither calls the scan.
 

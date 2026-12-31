@@ -6,7 +6,6 @@
 basics/array_int_repr.py  unittest of micropython-lib is not fetched
 basics/array_limits_intbig.py  unittest of micropython-lib is not fetched
 basics/async_await2.py  async is after the experiment
-basics/async_for.py  async is after the experiment
 basics/async_for2.py  async is after the experiment
 basics/async_syntaxerror.py  async is after the experiment
 basics/async_with2.py  async is after the experiment

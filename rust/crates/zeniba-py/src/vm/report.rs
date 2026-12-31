@@ -13,7 +13,8 @@
 // Copyright (c) 2014-2015 Paul Sokolovsky
 
 use super::{State, Vm};
-use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown};
+use crate::class;
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, Spent};
 use crate::exception::{self, trace};
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};
@@ -31,6 +32,8 @@ pub(super) struct Report {
     /// The parts of the message that stood before an exception behind an error
     /// number, whose own message `shown` then is.
     before: usize,
+    /// The links of the chain of exceptions that have been followed.
+    links: usize,
 }
 
 impl Vm<'_> {
@@ -101,24 +104,35 @@ impl Vm<'_> {
         self.fuel = fuel;
         let mut report = match self.report {
             Some(report) => report,
-            None => Report {
-                shown: text::shown(&mut self.context(), raised)?,
-                part: 0,
-                cursor: Cursor::default(),
-                before: 0,
-            },
+            None => {
+                let (shown, links) = self.scan(raised)?;
+                Report {
+                    shown,
+                    part: 0,
+                    cursor: Cursor::default(),
+                    before: 0,
+                    links,
+                }
+            }
         };
         let done = loop {
             if let Shown::Further(next) = report.shown {
                 if self.fuel == 0 {
                     break false;
                 }
-                report.shown = text::shown(&mut self.context(), next)?;
+                let (shown, links) = self.scan(next)?;
+                report.links += links;
+                // A ring is left out, and the line ends where it stands.
+                report.shown = match report.links > text::MAX_CHAIN {
+                    true => Shown::Nothing,
+                    false => shown,
+                };
                 continue;
             }
             if let Some(second) = self.behind_errno(raised, &report)? {
                 report.shown = Shown::Further(second);
                 report.before += ERRNO_PARTS;
+                report.links += 1;
                 continue;
             }
             let Some(part) = self.report_part(raised, &report)? else {
@@ -134,6 +148,13 @@ impl Vm<'_> {
         };
         self.report = Some(report);
         Ok(done)
+    }
+
+    /// What an exception shows, and the links that it took to find out.
+    fn scan(&mut self, exception: Value) -> Result<(Shown, usize), Fault> {
+        let mut spent = Spent::default();
+        let shown = text::shown_within(&mut self.context(), exception, false, &mut spent)?.0;
+        Ok((shown, spent.links))
     }
 
     /// The exception that is the second argument of an `OSError` with an error
@@ -176,11 +197,13 @@ impl Vm<'_> {
             n = at - entries * PIECES;
         }
         let class = exception::class_of(&self.heap, raised)?;
-        let Some(Object::Type(kind)) = static_object(class) else {
-            return Err(Fault::Corrupt);
+        let name = match static_object(class) {
+            Some(Object::Type(kind)) => kind.name,
+            _ if class::is_class(&self.heap, class)? => class::name(&self.heap, class)?,
+            _ => return Err(Fault::Corrupt),
         };
         Ok(match n {
-            0 => Some(Part::Text(kind.name)),
+            0 => Some(Part::Text(name)),
             1 => Some(Part::Lit(b": ")),
             _ => {
                 let context = self.context();

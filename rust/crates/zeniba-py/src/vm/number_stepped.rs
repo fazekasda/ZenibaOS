@@ -16,8 +16,9 @@ use super::display;
 use super::native::{Native, Step};
 use super::text_stepped::{push_job, step_job};
 use crate::bytearray;
+use crate::class;
 use crate::exception;
-use crate::exception::text::{Cursor, Part, Shown, write_part, write_part_to};
+use crate::exception::text::{Cursor, Part, Shown, Spent, write_part, write_part_to};
 use crate::float;
 use crate::format;
 use crate::handle;
@@ -322,14 +323,16 @@ fn sink_text(cx: &mut Context<'_, '_>, sink: Value) -> Result<Value, Fault> {
 /// `str` of an exception: its argument, its arguments or its message.
 fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
-    let shown = exception::text::shown(cx, value)?;
+    // The two scans of a chain share what one step may read.
+    let mut spent = Spent::default();
+    let shown = exception::text::shown_within(cx, value, true, &mut spent)?.0;
     // A `str` that is there needs no copy.
     if let Shown::One(only) = shown
         && matches!(string::text(cx.heap, only)?, Some(Text::Str(_)))
     {
         return Ok(Step::Done(only));
     }
-    if let Some((operation, target)) = display::str_target(cx, value)? {
+    if let Some((operation, target)) = display::str_target_within(cx, value, &mut spent)? {
         let write = match operation {
             Operation::ShowStr => 6,
             _ => 4,
@@ -389,6 +392,9 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 Some(Text::Str(_))
             ) {
                 return Ok(Step::Done(value));
+            }
+            if class::text_method(&mut frame.context(), value, true)?.is_some() {
+                return start_show(frame, 6, value);
             }
             match exception::is_instance(frame.context().heap, value)? {
                 true => str_exception(frame, value),
