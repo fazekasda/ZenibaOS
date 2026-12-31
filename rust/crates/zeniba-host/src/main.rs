@@ -3,6 +3,10 @@
 //!
 //! As there, an uncaught exception of a file or of `-c` goes to standard output
 //! and one of `-m` to standard error.
+//!
+//! The VM compiles sources with our compiler. `-X compiler=mpy-cross` has the
+//! stock one make the image instead, and `-X write-mpy=FILE` writes the image of
+//! ours into a file and runs that.
 
 #![forbid(unsafe_code)]
 
@@ -17,8 +21,9 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use compile::{CompileError, Input, compile};
-use zeniba_host::args::{self, Options, Source};
+use zeniba_host::args::{self, Compiler, Options, Source};
 use zeniba_host::modules::{self, Found};
+use zeniba_py::compile::parser::Input as Parse;
 use zeniba_py::{Fault, Frame, Host, Status, SystemExit, Value, Vm};
 
 /// The value stack and frame table, about 10 KiB of SRAM: a quarter of the
@@ -109,17 +114,39 @@ fn main() -> ExitCode {
     }
 }
 
-/// The image of the program, or the exit code after saying why there is none.
-fn image(options: &Options, errors: &Cell<bool>) -> Result<Vec<u8>, ExitCode> {
-    let file = |path: &Path| match path.extension() {
-        Some(extension) if extension == "mpy" => fs::read(path).map_err(|e| {
+/// What the VM is given.
+enum Program {
+    Image(Vec<u8>),
+    /// Python, with its name in tracebacks.
+    Source(Vec<u8>, String),
+}
+
+/// The program, or the exit code after saying why there is none.
+fn program(options: &Options, errors: &Cell<bool>) -> Result<Program, ExitCode> {
+    let read = |path: &Path| {
+        fs::read(path).map_err(|e| {
             say(&format!("cannot read {}: {e}", path.display()));
             ExitCode::from(2)
-        }),
-        _ => compiled(Input::File(path), options.optimise, errors),
+        })
+    };
+    let theirs = options.compiler == Compiler::MpyCross;
+    let file = |path: &Path| match path.extension() {
+        Some(extension) if extension == "mpy" => read(path).map(Program::Image),
+        _ if theirs => compiled(Input::File(path), options.optimise, errors).map(Program::Image),
+        // The name in tracebacks is the path as it was given.
+        _ => Ok(Program::Source(
+            read(path)?,
+            path.to_string_lossy().into_owned(),
+        )),
     };
     match &options.source {
-        Source::Command(text) => compiled(Input::Command(text), options.optimise, errors),
+        Source::Command(text) if theirs => {
+            compiled(Input::Command(text), options.optimise, errors).map(Program::Image)
+        }
+        Source::Command(text) => Ok(Program::Source(
+            text.as_encoded_bytes().to_vec(),
+            "<stdin>".into(),
+        )),
         Source::File(path) if path.is_file() => file(path),
         Source::File(path) => {
             say(&format!("can't open file '{}'", path.display()));
@@ -145,11 +172,28 @@ fn image(options: &Options, errors: &Cell<bool>) -> Result<Vec<u8>, ExitCode> {
     }
 }
 
+/// `-X write-mpy`: the image of a source goes into the file and is what runs. A
+/// source with no image stays, so that the VM says what is wrong.
+fn written(program: Program, path: &Path) -> Result<Program, ExitCode> {
+    let image = match &program {
+        Program::Image(image) => image.clone(),
+        Program::Source(source, file) => match compile::ours(source, file) {
+            Some(image) => image,
+            None => return Ok(program),
+        },
+    };
+    fs::write(path, &image).map_err(|e| {
+        say(&format!("cannot write {}: {e}", path.display()));
+        ExitCode::FAILURE
+    })?;
+    Ok(Program::Image(image))
+}
+
 fn compiled(input: Input<'_>, optimise: u8, errors: &Cell<bool>) -> Result<Vec<u8>, ExitCode> {
     compile(input, optimise).map_err(|error| {
         match error {
             CompileError::NoCompiler => {
-                say("source needs mpy-cross: set MICROPY_MPYCROSS to it (until RS15)");
+                say("mpy-cross is asked for: set MICROPY_MPYCROSS to it");
             }
             CompileError::Refused(text) => {
                 if errors.get() {
@@ -166,8 +210,12 @@ fn compiled(input: Input<'_>, optimise: u8, errors: &Cell<bool>) -> Result<Vec<u
 
 fn run(options: &Options) -> ExitCode {
     let errors = Rc::new(Cell::new(matches!(options.source, Source::Module(_))));
-    let image = match image(options, &errors) {
-        Ok(image) => image,
+    let program = program(options, &errors).and_then(|program| match &options.write_mpy {
+        Some(path) => written(program, path),
+        None => Ok(program),
+    });
+    let program = match program {
+        Ok(program) => program,
         Err(code) => return code,
     };
 
@@ -189,7 +237,11 @@ fn run(options: &Options) -> ExitCode {
         say("the heap size is outside what the VM takes, 4 KiB to 8 MiB");
         return ExitCode::FAILURE;
     };
-    match vm.start(&image) {
+    let started = match &program {
+        Program::Image(image) => vm.start(image),
+        Program::Source(source, file) => vm.start_source(source, file, Parse::File),
+    };
+    match started {
         Ok(()) => {}
         Err(Fault::NoSpace) => {
             say("MemoryError: the heap cannot hold the program");

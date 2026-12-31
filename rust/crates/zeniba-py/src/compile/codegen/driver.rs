@@ -566,8 +566,12 @@ impl State {
         let root = get(heap, scope, scope::NODE)?;
         match scope::kind(heap, scope)? {
             ScopeKind::Module => {
-                self.push(heap, Task::Node, root, 0, 0)?;
-                if node::rule_of(heap, root)? != Some(Rule::EvalInput) {
+                if node::rule_of(heap, root)? == Some(Rule::EvalInput) {
+                    // Only the expression: its value is what the code returns.
+                    let expression = node::child(heap, root, 0)?;
+                    self.push(heap, Task::Node, expression, 0, 0)?;
+                } else {
+                    self.push(heap, Task::Node, root, 0, 0)?;
                     self.push(heap, Task::LoadNone, Value::NULL, 0, 0)?;
                 }
             }
@@ -749,6 +753,8 @@ impl State {
         next: Option<Task>,
         global: bool,
     ) -> Result<(), Stop> {
+        // The name is hashed to find and to keep it, here and in the module.
+        self.cost += 2 * scope::lookup_fuel(heap, name)?;
         let scope = self.scope(heap, self.scope_index)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);

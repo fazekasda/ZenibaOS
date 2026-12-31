@@ -3,7 +3,7 @@
 use super::Vm;
 use super::step::Flow;
 use crate::code::{self, Code};
-use crate::{Error, Fault, Value, builtins, dict};
+use crate::{Error, Fault, Value, builtins, dict, names};
 
 impl Vm<'_> {
     /// Name `n` of the module of this code.
@@ -27,8 +27,11 @@ impl Vm<'_> {
     }
 
     pub(super) fn load_global(&mut self, code: &Code, name: Value) -> Result<Flow, Fault> {
-        let value =
-            dict::get(&self.heap, self.globals(code)?, name)?.or_else(|| builtins::lookup(name));
+        let value = dict::get(&self.heap, self.globals(code)?, name)?
+            .or_else(|| builtins::lookup(name))
+            .or_else(|| {
+                Some(self.underscore).filter(|v| name == names::UNDERSCORE && !v.is_null())
+            });
         let Some(value) = value else {
             return Err(self.context().raise(Error::NameNotDefined(name)));
         };

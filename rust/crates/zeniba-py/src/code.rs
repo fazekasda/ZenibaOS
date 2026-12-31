@@ -125,6 +125,18 @@ pub(crate) fn new_code(heap: &mut Heap<'_>, parts: &Parts) -> Result<Value, Faul
     }
 }
 
+/// The dictionary that the functions of a module find their globals in.
+pub(crate) fn set_globals(
+    heap: &mut Heap<'_>,
+    context: Value,
+    globals: Value,
+) -> Result<(), Fault> {
+    match heap.values_mut(context)?.set(GLOBALS, globals) {
+        true => Ok(()),
+        false => Err(Fault::Corrupt),
+    }
+}
+
 pub(crate) fn new_context(heap: &mut Heap<'_>, context: ModuleContext) -> Result<Value, Fault> {
     let block = heap.alloc(Kind::ModuleContext, CONTEXT_VALUES)?;
     let mut values = heap.values_mut(block)?;

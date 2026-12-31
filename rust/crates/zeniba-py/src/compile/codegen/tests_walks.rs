@@ -3,6 +3,7 @@
 extern crate std;
 
 use std::format;
+use std::io::Write as _;
 use std::string::String;
 
 use super::tests::compiler;
@@ -111,6 +112,9 @@ fn too_many_closed_over_has_the_line_of_the_function() {
 #[test]
 fn the_images_are_those_of_mpy_cross() {
     let Ok(program) = std::env::var("MICROPY_MPYCROSS") else {
+        // Not through `eprintln`, which the test harness holds back.
+        let _ = std::io::stderr()
+            .write_all(b"SKIPPED: MICROPY_MPYCROSS is not set, nothing was compared\n");
         return;
     };
     // Names of all kinds, mixed, so that each walk has some in each piece.

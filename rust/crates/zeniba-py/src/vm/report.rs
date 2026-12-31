@@ -32,6 +32,8 @@ pub(super) struct Report {
     /// The parts of the message that stood before an exception behind an error
     /// number, whose own message `shown` then is.
     before: usize,
+    /// All of it has been written.
+    pub(super) written: bool,
     /// The links of the chain of exceptions that have been followed.
     links: usize,
 }
@@ -39,7 +41,8 @@ pub(super) struct Report {
 impl Vm<'_> {
     /// Raises an exception of this class in the program, such as
     /// `KeyboardInterrupt`, at its next branch. A later call replaces one that
-    /// has not been raised yet. The program can catch it. A built-in function
+    /// has not been raised yet. One made between two programs is raised in the
+    /// next one. The program can catch it. A built-in function
     /// that goes through an iterator takes it at every 1,024th item.
     pub fn raise(&mut self, class: Value) -> Result<(), Fault> {
         if !exception::is_exception_type(class) {
@@ -112,6 +115,7 @@ impl Vm<'_> {
                     cursor: Cursor::default(),
                     before: 0,
                     links,
+                    written: false,
                 }
             }
         };
@@ -146,6 +150,7 @@ impl Vm<'_> {
                 report.cursor = Cursor::default();
             }
         };
+        report.written = done;
         self.report = Some(report);
         Ok(done)
     }
@@ -189,6 +194,9 @@ impl Vm<'_> {
                     1 => Part::Text(entry.file),
                     2 => Part::Lit(b"\", line "),
                     3 => Part::Num(entry.line),
+                    // A source that could not be parsed has no function.
+                    4 if entry.function.is_null() => Part::Lit(b""),
+                    5 if entry.function.is_null() => Part::Lit(b""),
                     4 => Part::Lit(b", in "),
                     5 => Part::Text(entry.function),
                     _ => Part::Lit(b"\n"),

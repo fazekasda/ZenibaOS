@@ -307,6 +307,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::StaticMethod => &types::STATICMETHOD,
             Kind::ClassMethod => &types::CLASSMETHOD,
             Kind::Super => &types::SUPER,
+            Kind::CodeObject => &types::CODE,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),

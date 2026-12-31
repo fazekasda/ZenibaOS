@@ -478,6 +478,13 @@ pub static RANGE: Type = Type {
     ..EMPTY_SLOTS
 };
 
+pub static CODE: Type = Type {
+    name: names::CODE,
+    object: object::CODE_TYPE,
+    print: Some(crate::vm::print_code),
+    ..EMPTY_SLOTS
+};
+
 /// The types of the iterators that built-ins make. Calling one makes one.
 const fn adapter(name: Value, object: Value, construct: &'static Builtin) -> Type {
     Type {

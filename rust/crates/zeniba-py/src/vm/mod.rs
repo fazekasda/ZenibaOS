@@ -24,6 +24,9 @@ mod data_tests;
 #[cfg(test)]
 mod dict_tests;
 pub(crate) mod display;
+mod dynamic;
+#[cfg(test)]
+mod dynamic_tests;
 #[cfg(test)]
 mod exception_tests;
 mod exit;
@@ -74,20 +77,26 @@ mod wait_tests;
 pub(crate) mod waiting;
 mod with;
 
+pub(crate) use dynamic::{
+    COMPILE_FUNCTION, EVAL_FUNCTION, EXEC_FUNCTION, EXECFILE, REPL_PRINT, print_code,
+};
 pub use exit::SystemExit;
 pub use frame::Frame;
 pub(crate) use generator::RAW_WORDS as GENERATOR_RAW_WORDS;
 pub(crate) use native::{Native, Step};
 
+use dynamic::{Progress as Built, new_build};
+
 use crate::callback::Callbacks;
 use crate::code::{self, Code};
+use crate::compile::parser::Input;
 use crate::exception::trace;
 use crate::handle;
 use crate::heap::{ArenaError, Heap, Kind, Progress};
 use crate::loader::{Load, load_step, new_loader};
 use crate::module::{ModuleList, Modules};
 use crate::names::{__MAIN__, __NAME__, Names};
-use crate::string::new_bytes;
+use crate::string::{self, new_bytes};
 use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
 use frame::HANDLER_SLOTS;
 use outside::CALL_VALUES;
@@ -120,6 +129,8 @@ pub enum Status {
 enum State {
     /// No program yet.
     Idle,
+    /// The source is being compiled and loaded.
+    Compiling,
     Loading,
     /// The program is loaded and has no frame yet.
     Entering,
@@ -158,6 +169,9 @@ pub struct Vm<'m> {
     module: Value,
     /// The globals of the main module, which live as long as the process.
     globals: Value,
+    /// What `__repl_print__` printed last, which the name `_` gives where no
+    /// namespace of the program has it, as a built-in name. Else `NULL`.
+    underscore: Value,
     /// An error that a step has raised and that has no exception yet.
     error: Option<Error>,
     /// The exception that is on its way, or that ended the program.
@@ -210,6 +224,7 @@ impl<'m> Vm<'m> {
             loader: Value::NULL,
             module: Value::NULL,
             globals: Value::NULL,
+            underscore: Value::NULL,
             error: None,
             raised: Value::NULL,
             memory_error: Value::NULL,
@@ -243,6 +258,76 @@ impl<'m> Vm<'m> {
     /// Takes a program in the `.mpy` format, which [`Vm::run`] then loads and
     /// runs. It is copied into the arena. A `Vm` runs one program.
     pub fn start(&mut self, image: &[u8]) -> Result<(), Fault> {
+        self.prepare()?;
+        let image = new_bytes(&mut self.heap, image)?;
+        self.loader = new_loader(&mut self.heap, image)?;
+        self.state = State::Loading;
+        Ok(())
+    }
+
+    /// Takes a program as source, which [`Vm::run`] then compiles, loads and
+    /// runs. `file` is its name in tracebacks. With [`Input::Single`] it is a
+    /// statement of an interactive session, whose expressions are printed.
+    pub fn start_source(&mut self, source: &[u8], file: &str, input: Input) -> Result<(), Fault> {
+        self.prepare()?;
+        self.compile_source(source, file, input)
+    }
+
+    /// Takes the next source of a program that has ended, as a REPL does: it
+    /// runs with the globals that the earlier ones have left. Before a module
+    /// has run, there are none and this is [`Vm::start_source`]. A heap
+    /// without room for the source is collected here, in one go: nothing runs
+    /// that would do it. What the last program raised and its report stay until
+    /// the source is accepted, or until there is no room for it and
+    /// [`Vm::print_exception`] has said that all is written: then they go
+    /// before the collection. While the report is not finished they stay, and
+    /// `NoSpace` says to finish it first. So a host that prints every report
+    /// always gets on.
+    pub fn next_source(&mut self, source: &[u8], file: &str, input: Input) -> Result<(), Fault> {
+        if !matches!(self.state, State::Finished | State::Failed) {
+            return Err(Fault::Corrupt);
+        }
+        match self.compile_source(source, file, input) {
+            Err(Fault::NoSpace) => {
+                if self.report.is_some_and(|report| report.written) {
+                    self.raised = Value::NULL;
+                    self.error = None;
+                    self.report = None;
+                }
+                self.collect_all()?;
+                self.compile_source(source, file, input)
+            }
+            done => done,
+        }
+    }
+
+    /// A whole collection, between two programs.
+    fn collect_all(&mut self) -> Result<(), Fault> {
+        let fuel = self.fuel;
+        if self.collection == Collection::Off {
+            self.start_collection()?;
+        }
+        while self.collection != Collection::Off {
+            self.fuel = PIECE_FUEL;
+            self.collect()?;
+        }
+        self.fuel = fuel;
+        Ok(())
+    }
+
+    fn compile_source(&mut self, source: &[u8], file: &str, input: Input) -> Result<(), Fault> {
+        let source = new_bytes(&mut self.heap, source)?;
+        let file = string::new_str(&mut self.heap, file.as_bytes())?.ok_or(Fault::Corrupt)?;
+        self.loader = new_build(&mut self.heap, source, file, input)?;
+        self.raised = Value::NULL;
+        self.error = None;
+        self.report = None;
+        self.state = State::Compiling;
+        Ok(())
+    }
+
+    /// Makes what a program needs before its first step.
+    fn prepare(&mut self) -> Result<(), Fault> {
         if self.state != State::Idle {
             return Err(Fault::Corrupt);
         }
@@ -251,9 +336,6 @@ impl<'m> Vm<'m> {
         let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
         self.keyboard_interrupt = exception::new_error(&mut self.heap, interrupt)?;
         trace::reserve(&mut self.heap, self.keyboard_interrupt, RESERVED_ENTRIES)?;
-        let image = new_bytes(&mut self.heap, image)?;
-        self.loader = new_loader(&mut self.heap, image)?;
-        self.state = State::Loading;
         Ok(())
     }
 
@@ -278,7 +360,7 @@ impl<'m> Vm<'m> {
                 State::Idle | State::Finished => return Status::Finished,
                 State::Failed => return Status::Failed,
                 State::Corrupt => return Status::Corrupt,
-                State::Loading | State::Entering | State::Running => {}
+                State::Compiling | State::Loading | State::Entering | State::Running => {}
             }
             if let Some(operation) = self.blocked() {
                 return Status::Waiting(operation);
@@ -341,6 +423,7 @@ impl<'m> Vm<'m> {
             }
         }
         match self.state {
+            State::Compiling => self.compile_piece(),
             State::Loading => self.load_piece(),
             State::Entering => self.enter(),
             State::Running => {
@@ -386,6 +469,25 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// A piece of the compilation of the program.
+    fn compile_piece(&mut self) -> Result<(), Fault> {
+        let build = self.loader;
+        match dynamic::build_step(&mut self.context(), build)? {
+            Built::More => {}
+            Built::Code(module) => {
+                self.module = module;
+                self.loader = Value::NULL;
+                self.state = State::Entering;
+            }
+            Built::Raise(exception) => {
+                self.loader = Value::NULL;
+                self.raised = exception;
+                return Err(Fault::Raise);
+            }
+        }
+        Ok(())
+    }
+
     /// One piece of the loader, so that each repeat after a collection starts
     /// where the last one failed.
     fn load_piece(&mut self) -> Result<(), Fault> {
@@ -406,9 +508,14 @@ impl<'m> Vm<'m> {
     fn enter(&mut self) -> Result<(), Fault> {
         self.fuel = self.fuel.saturating_sub(1);
         let code = code::read(&self.heap, self.module)?;
-        let globals = code::context(&self.heap, code.context)?.globals;
-        if !dict::set_step(&mut self.heap, globals, __NAME__, __MAIN__)? {
-            return Ok(());
+        let mut globals = code::context(&self.heap, code.context)?.globals;
+        if self.globals.is_null() {
+            if !dict::set_step(&mut self.heap, globals, __NAME__, __MAIN__)? {
+                return Ok(());
+            }
+        } else {
+            globals = self.globals;
+            code::set_globals(&mut self.heap, code.context, globals)?;
         }
         let size = usize::from(code.prelude.n_state)
             + usize::from(code.prelude.n_exc_stack) * HANDLER_SLOTS;
@@ -488,6 +595,7 @@ impl<'m> Vm<'m> {
             self.module,
             self.globals,
             self.keyboard_interrupt,
+            self.underscore,
         ] {
             self.heap.mark_root(value)?;
         }

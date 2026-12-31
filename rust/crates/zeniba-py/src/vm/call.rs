@@ -47,7 +47,7 @@ const STAR_BITS: usize = 30;
 const CODE: usize = 0;
 const DEFAULTS: usize = 1;
 const KW_DEFAULTS: usize = 2;
-const FUNCTION_VALUES: usize = 3;
+pub(super) const FUNCTION_VALUES: usize = 3;
 
 /// What the caller does when the call is over.
 #[derive(Clone, Copy)]

@@ -7,7 +7,6 @@ basics/array_int_repr.py  unittest of micropython-lib is not fetched
 basics/array_limits_intbig.py  unittest of micropython-lib is not fetched
 basics/async_await2.py  async is after the experiment
 basics/async_for2.py  async is after the experiment
-basics/async_syntaxerror.py  async is after the experiment
 basics/async_with2.py  async is after the experiment
 basics/builtin_help.py  the module micropython is in no step of the plan
 basics/fun_code_lnotab.py  unittest of micropython-lib is not fetched
@@ -163,3 +162,4 @@ misc/sys_settrace_features.py  sys.settrace is after the experiment
 misc/sys_settrace_generator.py  sys.settrace is after the experiment
 misc/sys_settrace_loop.py  sys.settrace is after the experiment
 unicode/bytes_decode_encoding.py  DESIGN.md: UTF-8 is checked strictly, MicroPython takes code points beyond it
+unicode/unicode.py  chr raises for a surrogate: crates/zeniba-py/DESIGN.md

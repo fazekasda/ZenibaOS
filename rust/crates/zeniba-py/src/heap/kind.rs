@@ -119,4 +119,6 @@ kinds! {
     ClassMethod = 33 => Layout::Values { prefix: 0 },
     /// Values: the class and the object of `super`.
     Super = 34 => Layout::Values { prefix: 0 },
+    /// What `compile` gives. Value: the code block of the module.
+    CodeObject = 35 => Layout::Values { prefix: 0 },
 }
