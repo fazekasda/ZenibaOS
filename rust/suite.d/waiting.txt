@@ -82,7 +82,7 @@ basics/memoryview2.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict
 basics/memoryview_intbig.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/memoryview_itemsize.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/memoryview_slice_assign.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, built-ins, module array, import
-basics/module_dict.py  RS32: __dict__ of a built-in module
+basics/module_dict.py  difference: a built-in module has no __dict__, see DESIGN.md of zeniba-py
 basics/namedtuple1.py  RS12c RS13 RS32 RS83: formatting, list, dict or set, built-ins, module collections, import
 basics/namedtuple_asdict.py  RS13 RS32 RS83: list, dict or set, container methods, module collections, import
 basics/ordereddict1.py  RS13 RS32 RS83: list, dict or set, container methods, module collections, import
@@ -127,7 +127,7 @@ float/float_parse_doubleprec.py  RS12c: formatting
 float/float_struct_e_doubleprec.py  RS12c RS13: formatting, list, dict or set
 float/math_constants.py  RS13 RS32 RS83: list, dict or set, module sys, module array, import
 float/math_dunder.py  RS13: a __float__ of a class of the program
-import/builtin_ext.py  RS32: __dict__ of a built-in module
+import/builtin_ext.py  difference: a built-in module has no __dict__, see DESIGN.md of zeniba-py
 import/builtin_import.py  RS32: the module builtins
 import/import_file.py  RS13 RS32: built-ins, import
 import/import_long_dyn.py  RS13: built-in globals
@@ -135,7 +135,7 @@ import/import_long_dyn2.py  RS13: built-in globals
 import/import_override.py  RS32: the module builtins and storing into it
 import/import_override2.py  RS32: the module builtins and storing into it
 import/import_star.py  RS13: built-in globals
-import/module_dict.py  RS32: __dict__ of a built-in module
+import/module_dict.py  difference: a built-in module has no __dict__, see DESIGN.md of zeniba-py
 micropython/builtin_execfile.py  RS12c RS13 RS32 RS82: bytearray or memoryview, classes, list, dict or set, module io, module os, module vfs, files, import
 micropython/const2.py  RS13: built-in globals
 micropython/const_alltypes.py  RS13: built-in globals
