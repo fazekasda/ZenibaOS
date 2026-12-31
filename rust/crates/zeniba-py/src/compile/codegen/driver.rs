@@ -753,6 +753,8 @@ impl State {
         next: Option<Task>,
         global: bool,
     ) -> Result<(), Stop> {
+        // The name is hashed to find and to keep it, here and in the module.
+        self.cost += 2 * scope::lookup_fuel(heap, name)?;
         let scope = self.scope(heap, self.scope_index)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);

@@ -514,6 +514,8 @@ fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
     let copied = field(heap, dict, COPIED)?;
     set_field(heap, dict, USED, copied)?;
     set_field(heap, dict, PHASE, IDLE)?;
+    // A step that goes on is charged by its caller. This one reports success.
+    heap.note_read(STEP_WORDS.saturating_sub(budget));
     touch(heap, dict)?;
     for old in [old_entries, old_index] {
         if !old.is_null() {
