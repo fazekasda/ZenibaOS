@@ -326,7 +326,8 @@ fn arguments(options: &Options) -> (Vec<String>, Vec<String>) {
     let argv = std::iter::once(first).chain(rest).collect();
     let variable = std::env::var("MICROPYPATH")
         .unwrap_or_else(|_| ".frozen:~/.micropython/lib:/usr/lib/micropython".to_string());
-    let entries = variable.split(':').filter(|entry| !entry.is_empty());
+    // The empty entries stay, as there. `~` is not replaced.
+    let entries = variable.split(':');
     let path = std::iter::once(folder)
         .chain(entries.map(str::to_string))
         .collect();

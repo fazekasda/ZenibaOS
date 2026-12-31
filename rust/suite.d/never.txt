@@ -65,7 +65,7 @@ micropython/heap_lock.py  micropython.heap_lock is not provided: the arena has n
 micropython/heap_locked.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_bytesio.py  micropython.heap_lock is not provided: the arena has no lock
-micropython/heapalloc_bytesio2.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/heapalloc_bytesio2.py  needs io.BytesIO and micropython.mem_total, which is not provided
 micropython/heapalloc_exc_compressed.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_exc_compressed_emg_exc.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_exc_raise.py  micropython.heap_lock is not provided: the arena has no lock
@@ -78,7 +78,6 @@ micropython/heapalloc_fail_tstring.py  micropython.heap_lock is not provided: th
 micropython/heapalloc_fail_tuple.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_inst_call.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_int_from_bytes.py  micropython.heap_lock is not provided: the arena has no lock
-micropython/heapalloc_iter.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_str.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_super.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc_traceback.py  micropython.heap_lock is not provided: the arena has no lock

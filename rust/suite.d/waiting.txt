@@ -205,6 +205,7 @@ micropython/const2.py  RS13: built-in globals
 micropython/const_alltypes.py  RS13: built-in globals
 micropython/const_math.py  RS17: module math
 micropython/gc_ptr_typecodes.py  RS12c RS13 RS17 RS32 RS83: bytearray or memoryview, list, dict or set, built-ins, module struct, module gc, module array, import
+micropython/heapalloc_iter.py  RS32 RS83: modules array and frozenset, import
 micropython/import_mpy_invalid.py  RS12c RS13 RS17 RS32 RS82: bytearray or memoryview, formatting, classes, built-ins, list, dict or set, container methods, module sys, import, module io, module vfs, files
 micropython/import_mpy_native.py  RS12c RS13 RS17 RS32 RS82: bytearray or memoryview, formatting, classes, built-ins, list, dict or set, container methods, module sys, import, module io, module vfs, files
 micropython/import_mpy_native_gc.py  RS12c RS13 RS17 RS32 RS82: bytearray or memoryview, classes, built-ins, list, dict or set, container methods, module gc, module sys, import, module io, module vfs, files
