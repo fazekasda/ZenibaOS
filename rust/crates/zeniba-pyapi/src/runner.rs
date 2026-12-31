@@ -237,7 +237,8 @@ pub struct Runner<'m, P> {
     vm: Vm<'m>,
     id: ProcessId,
     stage: Stage,
-    timers: [Option<(Sleep, TimerId)>; SLEEPS],
+    /// The sleeps that go on, with no timer while none is free.
+    sleeping: [Option<(Sleep, Option<TimerId>)>; SLEEPS],
     /// Oldest first, all `None` at the end.
     calls: [Option<Call>; CALL_QUEUE],
     /// The last slice began with a call under way.
@@ -270,7 +271,7 @@ impl<'m, P: Platform> Runner<'m, P> {
             vm,
             id,
             stage: Stage::Loading,
-            timers: [None; SLEEPS],
+            sleeping: [None; SLEEPS],
             calls: [None; CALL_QUEUE],
             calling: false,
             platform: core::marker::PhantomData,
@@ -331,8 +332,9 @@ impl<'m, P: Platform> Runner<'m, P> {
             self.next_call();
         }
         let status = self.vm.run(fuel);
-        // What was raised here has to run, whatever the status says.
-        let raised = self.sleep(ipc, now);
+        self.sleep(ipc, now);
+        // Without a timer only the next slice can end a sleep.
+        let polls = self.sleeping.iter().flatten().any(|(_, t)| t.is_none());
         let exiting = self.stage == Stage::Exiting;
         match status {
             Status::Spent => {
@@ -342,7 +344,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                 Turn::Ran(if alive { Slice::Alive } else { Slice::Busy })
             }
             Status::Waiting(_) => {
-                if raised {
+                if polls {
                     return Turn::Ran(Slice::Alive);
                 }
                 // No room for a call: without this neither might move.
@@ -392,8 +394,10 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
         // Nothing below goes on, so nothing of it may wake the process.
         self.calls = [None; CALL_QUEUE];
-        for (_, timer) in self.timers.iter_mut().filter_map(Option::take) {
-            let _ = ipc.timers.cancel(timer);
+        for (_, timer) in self.sleeping.iter_mut().filter_map(Option::take) {
+            if let Some(timer) = timer {
+                let _ = ipc.timers.cancel(timer);
+            }
         }
         self.stage = Stage::Exiting;
         true
@@ -462,62 +466,56 @@ impl<'m, P: Platform> Runner<'m, P> {
         Turn::Finished(Ok(()))
     }
 
-    /// Delivers the sleeps that are over, and gives a new timer to one whose
-    /// timer has fired too early.
+    /// Delivers the sleeps that are over. One whose timer has fired too early,
+    /// or that has none, asks for one for the rest.
     fn wake(&mut self, ipc: &mut Ipc<'_>, now: Time) {
-        for at in 0..SLEEPS {
-            // Only its own: the other marks are for who made the timer.
-            let Some((sleep, timer)) = self.timers.get(at).copied().flatten() else {
+        let Some(ticks) = self.host().map(|host| host.platform.ticks_us()) else {
+            return;
+        };
+        for entry in &mut self.sleeping {
+            let Some((sleep, timer)) = *entry else {
                 continue;
             };
-            if ipc.timers.take(timer) != Ok(true) {
+            // Only its own: the other marks are for who made the timer.
+            if timer.is_some_and(|timer| ipc.timers.take(timer) != Ok(true)) {
                 continue;
             }
-            if let Some(entry) = self.timers.get_mut(at) {
-                *entry = None;
-            }
-            let ticks = self.host().map(|host| host.platform.ticks_us());
-            match ticks.and_then(|ticks| sleep.left(ticks)) {
-                // A raise here is taken by the run that follows.
-                Some(left) => _ = self.arm(ipc, now, sleep, left),
-                None => _ = self.vm.deliver(sleep.number, Value::NONE),
-            }
+            *entry = match sleep.left(ticks) {
+                Some(left) => {
+                    let timer = ipc.timers.once(self.id, now, left.div_ceil(1000));
+                    Some((sleep, timer.ok()))
+                }
+                None => {
+                    self.vm.deliver(sleep.number, Value::NONE);
+                    None
+                }
+            };
         }
     }
 
-    /// Makes the timer for the `left` microseconds of a sleep. Without one
-    /// nothing would ever end the wait, so it raises: `true` then.
-    fn arm(&mut self, ipc: &mut Ipc<'_>, now: Time, sleep: Sleep, left: u64) -> bool {
-        let free = self.timers.iter_mut().find(|entry| entry.is_none());
-        let timer = ipc.timers.once(self.id, now, left.div_ceil(1000));
-        match (free, timer) {
-            (Some(free), Ok(timer)) => {
-                *free = Some((sleep, timer));
-                false
-            }
-            _ => self.vm.raise(object::RUNTIME_ERROR).is_ok(),
-        }
-    }
-
-    /// Gives new sleeps their timers, and drops those whose wait has ended.
-    /// `true` if it has raised in the program.
-    fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) -> bool {
-        let mut raised = false;
-        for entry in &mut self.timers {
+    /// Takes up new sleeps, and drops those whose wait has ended.
+    fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) {
+        for entry in &mut self.sleeping {
             if let Some((sleep, timer)) = *entry
                 && !self.vm.waits_for(sleep.number)
             {
-                let _ = ipc.timers.cancel(timer);
+                if let Some(timer) = timer {
+                    let _ = ipc.timers.cancel(timer);
+                }
                 *entry = None;
             }
         }
         let sleeps = self.host().map(|host| core::mem::take(&mut host.sleeps));
         for sleep in sleeps.into_iter().flatten().flatten() {
-            if self.vm.waits_for(sleep.number) {
-                raised |= self.arm(ipc, now, sleep, sleep.us);
+            // The program and one call can sleep at once, so one is free.
+            let free = self.sleeping.iter_mut().find(|entry| entry.is_none());
+            if let Some(free) = free
+                && self.vm.waits_for(sleep.number)
+            {
+                let timer = ipc.timers.once(self.id, now, sleep.us.div_ceil(1000));
+                *free = Some((sleep, timer.ok()));
             }
         }
-        raised
     }
 
     /// Asks the VM for the oldest queued call, one at a time. A slice goes to

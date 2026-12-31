@@ -8,7 +8,7 @@ use std::vec::Vec;
 
 use zeniba_core::supervisor::{App, Cause, Order, Orders, Place, Slice, Starter, Supervisor};
 use zeniba_core::{
-    Ipc, MESSAGE, PAGE, ProcessId, RequestValues, TOPIC_VALUE, TOPICS, Time, TopicValues,
+    Ipc, MESSAGE, PAGE, ProcessId, RequestValues, TOPIC_VALUE, TOPICS, Time, TimerId, TopicValues,
 };
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Frame, Status, Value, object};
@@ -826,16 +826,103 @@ fn a_sleep_never_takes_less_than_asked() {
     }
 }
 
-#[test]
-fn a_sleep_without_a_free_timer_raises_and_runs_on() {
-    let source =
-        "import time\ntry:\n    time.sleep(1)\nexcept RuntimeError:\n    print('raised')\n";
-    let mut one = One::new(source);
+/// Takes every timer that the process has left.
+fn use_up_timers(one: &mut One) -> Vec<TimerId> {
     let id = one.runner.id();
-    while one.ipc.timers.once(id, Time(0), 1_000_000).is_ok() {}
+    core::iter::from_fn(|| one.ipc.timers.once(id, Time(0), 1_000_000).ok()).collect()
+}
+
+#[test]
+fn a_sleep_without_a_free_timer_still_ends() {
+    let mut one = One::new("import time\ntime.sleep_ms(5)\nprint('awake')\n");
+    one.until(64, |turn| turn == Turn::Loaded);
+    let _ = use_up_timers(&mut one);
+    let from = one.now;
+    // Nothing would wake it, so it does not say that it waits.
     let turn = one.until(64, |turn| matches!(turn, Turn::Waits | Turn::Finished(_)));
     assert_eq!(turn, Turn::Finished(Ok(())));
-    assert_eq!(one.written(), "raised\n");
+    assert!((5..12).contains(&(one.now - from)), "{}", one.now - from);
+    assert_eq!(one.written(), "awake\n");
+}
+
+#[test]
+fn a_program_and_a_call_that_sleep_without_timers_both_end() {
+    let source = "
+import net
+import time
+def f(x):
+    try:
+        next(map(time.sleep_ms, (5,)))
+    except RuntimeError:
+        print('caught')
+    print('f')
+net.add(f)
+next(map(time.sleep_ms, (5,)))
+print('main')
+";
+    for frees in [false, true] {
+        let mut both = 0;
+        // Ask for the call after each single step, so also when the program
+        // is on its way into its sleep.
+        for steps in 0..60 {
+            let mut one = One::new(source);
+            one.until(64, |turn| turn == Turn::Loaded);
+            let timers = use_up_timers(&mut one);
+            while one.runner.host().unwrap().platform.kept.is_none() {
+                one.slice(1);
+            }
+            let ended = (0..steps).any(|_| matches!(one.slice(1), Turn::Finished(_)));
+            if ended {
+                break;
+            }
+            let number = one.kept();
+            assert!(one.runner.call(number, Value::NONE));
+            let turn = one.slice(1000);
+            if one.runner.sleeping.iter().flatten().count() == 2 {
+                both += 1;
+                assert_eq!(turn, Turn::Ran(Slice::Alive), "{steps}");
+                if frees {
+                    for &timer in &timers {
+                        one.ipc.timers.cancel(timer).unwrap();
+                    }
+                    one.until(64, |turn| turn == Turn::Waits);
+                }
+            }
+            if turn != Turn::Finished(Ok(())) {
+                assert_eq!(one.end(), Turn::Finished(Ok(())), "{steps}");
+            }
+            let written = one.written();
+            assert!(written.contains("f\n"), "{steps}: {written}");
+            assert!(written.contains("main\n"), "{steps}: {written}");
+            assert!(!written.contains("caught"), "{steps}: {written}");
+        }
+        assert!(both > 0, "{frees}");
+    }
+}
+
+#[test]
+fn a_process_ends_while_a_sleep_waits_for_a_timer() {
+    let source =
+        "import net\nimport time\ndef bye():\n    print('bye')\nnet.set(bye)\ntime.sleep(100)\n";
+    for exit in [true, false] {
+        let mut one = One::new(source);
+        one.until(64, |turn| turn == Turn::Loaded);
+        let _ = use_up_timers(&mut one);
+        one.run(40);
+        assert!(matches!(one.runner.sleeping[0], Some((_, None))));
+        if exit {
+            assert!(one.exit());
+            assert_eq!(one.end(), Turn::Exited);
+            assert_eq!(one.written(), "bye\n");
+        }
+        let id = one.runner.id();
+        let One {
+            mut ipc, runner, ..
+        } = one;
+        let _ = runner;
+        let _ = ipc.close_all(id).unwrap();
+        assert_eq!(ipc.next_deadline(), None);
+    }
 }
 
 #[test]
@@ -1060,7 +1147,7 @@ def spins():
 fn a_wait_below_on_exit_takes_no_result() {
     let mut one = One::new("import net\nimport time\nnet.set(print)\ntime.sleep(100)\n");
     one.until(64, |turn| turn == Turn::Waits);
-    let operation = one.runner.timers[0].unwrap().0.number;
+    let operation = one.runner.sleeping[0].unwrap().0.number;
     assert!(one.runner.vm.waits_for(operation));
     assert!(one.exit());
     assert!(!one.runner.vm.waits_for(operation));
