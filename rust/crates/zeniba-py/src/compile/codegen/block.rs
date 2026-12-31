@@ -41,9 +41,10 @@ pub(super) fn set_number(
 }
 
 /// Makes an array of values hold at least `need` values, of which the first
-/// `used` are kept. It gives the number of values that it copied, 0 if the
-/// array was large enough. It copies in one step, as the stacks of the parser
-/// do. The caller keeps the new block and ends its step.
+/// `used` are kept. It gives the number of words that it cleared and copied,
+/// for the caller to charge, and 0 if the array was large enough. It does so
+/// in one step, as the stacks of the parser do. The caller keeps the new block
+/// and ends its step.
 pub(super) fn grow(
     heap: &mut Heap<'_>,
     array: &mut Value,
@@ -54,9 +55,10 @@ pub(super) fn grow(
     if need <= len {
         return Ok(0);
     }
-    let new = heap.alloc(Kind::Values, need.max(len * 2))?;
+    let new_len = need.max(len * 2);
+    let new = heap.alloc(Kind::Values, new_len)?;
     heap.copy_values(*array, 0, new, 0, used)?;
     heap.free(*array)?;
     *array = new;
-    Ok(used.max(1))
+    Ok(new_len + used)
 }

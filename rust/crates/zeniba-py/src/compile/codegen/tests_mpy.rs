@@ -12,11 +12,11 @@ use std::string::String;
 use std::vec::Vec;
 
 use super::CompileError;
-use super::tests::{WORDS, compile, compile_block};
+use super::tests::{WORDS, compile, compile_block, single_image};
 use crate::object;
 
 /// The image of `mpy-cross`, or what it says about an error.
-fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> {
+pub(super) fn mpy_cross(program: &str, at: usize, source: &str) -> Result<Vec<u8>, String> {
     let directory = std::env::temp_dir().join(format!("zeniba-mpy-{}-{at}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let input = directory.join("t.py");
@@ -78,6 +78,8 @@ const SOURCES: &[&str] = &[
     "if a and (b or not c):\n    pass\n",
     "global x\nx = 1\nx\n",
     // Longer chains.
+    // Cells on both sides of the pieces of a search for them.
+    "def f():\n    a = b = 0\n    c = d = e = 0\n    def g(h=a):\n        return e, c, a\n    class C:\n        x = d\n        y = [b for i in x]\n    return g, lambda: (b, d)\n",
     "x = a < b not in c is not d\n*(a, *b), c = d\na.b.c += 1\na().b = c\na[b] += c\n",
     // `lambda`, comprehensions, `yield` and the walrus.
     "f = lambda: 0\ng = lambda a, b=c, *d, e, f=g, **h: a\n",
@@ -119,6 +121,110 @@ const SOURCES: &[&str] = &[
     "def f():\n    x = 1\n    def g():\n        return x\n    del x\n",
     "def f(*, a=1): pass\ndef g(*b, c, d=e): pass\n",
     "def f(*a): super().g()\ndef h(**k): return super()\n",
+    // Loops.
+    "while a:\n    b\n",
+    "while a:\n    b\nelse:\n    c\n",
+    "while 1:\n    b\n",
+    "while True:\n    break\nelse:\n    c\n",
+    "while 0:\n    break\nelse:\n    c\n",
+    "while False:\n    x = 1\n",
+    "while not a and (b or c):\n    continue\n",
+    "while a:\n    if b:\n        break\n    elif c:\n        continue\n    d\n",
+    "while a:\n    while b:\n        break\n    else:\n        break\n    continue\n",
+    "for a in b:\n    c\n",
+    "for a in b:\n    c\nelse:\n    d\n",
+    "for a, *b in c:\n    break\nfor a.x in c:\n    continue\nfor a[0] in c, d:\n    pass\n",
+    "for a in b:\n    for c in d:\n        break\n    else:\n        break\n    while e:\n        break\n    break\n",
+    "def f(x):\n    for a in x:\n        if a:\n            return a\n    while x:\n        for b in x:\n            continue\n        break\n",
+    "for i in range(3):\n    i\n",
+    "for i in range(a):\n    i\nelse:\n    b\n",
+    "for i in range(1, 10):\n    break\nelse:\n    b\n",
+    "for i in range(a, b, 2):\n    continue\n",
+    "for i in range(a, b, -2):\n    break\n",
+    "for i in range(100, -100, -100):\n    i\n",
+    "for i in range(1, 100000000000000000000):\n    i\n",
+    "for i in range(a.b, c(), 1):\n    i\nelse:\n    j\n",
+    "for i in range(a, b, 0):\n    i\n",
+    "for i in range(a, b, c):\n    i\n",
+    "for i in range(a, b, 1, 2):\n    i\n",
+    "for i in range():\n    i\n",
+    "for i in range(*a):\n    i\nfor i in range(a, *b):\n    i\nfor i in range(**a):\n    i\nfor i in range(k=1):\n    i\n",
+    "for i in range(a for a in b):\n    i\n",
+    "for i, j in range(3):\n    i\nfor i.x in range(3):\n    i\nfor i in range(3).x:\n    i\nfor i in range(3)(4):\n    i\nfor i in a.range(3):\n    i\n",
+    "def f(n):\n    for i in range(n):\n        for j in range(i, n):\n            if j:\n                break\n        else:\n            continue\n        return i\n    else:\n        return n\n",
+    "for a in b:\n    for i in range(3):\n        break\n    else:\n        break\n",
+    "f = [a for a in range(3)]\nfor i in range(x if y else z):\n    pass\n",
+    "for i in range(-1):\n    pass\nfor i in range(0x7fffffff, +5):\n    pass\n",
+    // Classes.
+    "class C:\n    pass\n",
+    "class C():\n    x = 1\n    y = x\n",
+    "class C(A): pass\n",
+    "class C(A, B, metaclass=M, k=1): pass\n",
+    "class C(*a, **b): pass\nclass D(e, *a, f=1, **b): pass\n",
+    "class C:\n    'doc'\n    def f(self):\n        return self\n",
+    "class C:\n    def f(self):\n        super().f()\n",
+    "class C:\n    def f(self):\n        return __class__\n    g = lambda self: super()\n",
+    "class C:\n    __class__\n",
+    "class C:\n    class D:\n        def f(self):\n            super().f()\n    x = D\n",
+    "def f(a):\n    class C(a):\n        x = a\n        def g(self):\n            return a\n    return C\n",
+    "def f():\n    x = 1\n    class C:\n        nonlocal x\n        x = 2\n        y = x\n    return x\n",
+    "def f():\n    x = 1\n    class C:\n        x = 2\n        def g(self):\n            return x\n",
+    "class C:\n    global x\n    x = 1\n    del x\n    z: int = 2\n",
+    "x = 1\nclass C:\n    y = [x for x in range(3)]\n    z = (i for i in y)\n    for i in y:\n        break\n",
+    "@a\n@b(1)\nclass C(D): pass\n",
+    "for a in b:\n    class C:\n        while a:\n            break\n    break\n",
+    "class C:\n    if a:\n        def f(): pass\n    else:\n        f = None\n",
+    // `import`.
+    "import a\n",
+    "import a, b as c, d\n",
+    "import a.b\n",
+    "import a.b.c as d\n",
+    "import a.b.c, d.e as f\n",
+    "import abcdefghij.klmnopqrst.uvwxyz\nimport sys\nimport os.path\n",
+    "from a import b\n",
+    "from a import b as c, d\n",
+    "from a.b import (c, d as e)\n",
+    "from a import (b,)\n",
+    "from . import a\n",
+    "from .. import a\n",
+    "from ... import a\n",
+    "from .... import a\n",
+    "from . . . . . import a\n",
+    "from .a import b\n",
+    "from ...a.b import c\n",
+    "from a import *\n",
+    "from a.b import *\n",
+    "from . import *\n",
+    "from ..a import *\n",
+    "def f():\n    import a.b as c\n    from d import e\n    return c, e\n",
+    "class C:\n    import a\n    from b import c\n",
+    "def f():\n    global a\n    import a.b\n    def g():\n        return a\n",
+    // Blocks.
+    "try:\n    a\nexcept:\n    b\n",
+    "try:\n    a\nexcept A:\n    b\nexcept (B, C) as e:\n    e\nexcept:\n    c\nelse:\n    d\n",
+    "try:\n    a\nfinally:\n    b\n",
+    "try:\n    a\nexcept A as e:\n    b\nelse:\n    c\nfinally:\n    d\n",
+    "def f():\n    try:\n        return a\n    except A as e:\n        return e\n    finally:\n        b\n",
+    "def f():\n    for x in a:\n        try:\n            continue\n        finally:\n            break\n",
+    "for i in range(a):\n    with b:\n        try:\n            break\n        except:\n            continue\n",
+    "while a:\n    try:\n        for x in b:\n            with c:\n                break\n    finally:\n        continue\n",
+    "with a:\n    b\n",
+    "with a as b, c, d() as (e, f.g):\n    h\n",
+    "def f(a):\n    with a as b:\n        return b\n",
+    "raise\n",
+    "raise a\n",
+    "raise a from b\n",
+    "def f():\n    raise ValueError('no') from None\n",
+    "assert a\n",
+    "assert a, 'a message'\n",
+    "assert not a or b, (a,\n    b)\n",
+    "assert 0\n",
+    "assert 1, a\n",
+    "def f():\n    assert x\n    return AssertionError\n",
+    "def j(*a):\n    class C:\n        a\n        import b as __class__\n",
+    "",
+    "# a comment\n",
+    "\n\n",
 ];
 
 /// Sources with an error, which both have to report with the same line, block,
@@ -157,6 +263,27 @@ const ERRORS: &[&str] = &[
     "pass\ndef f(a,\n      *b,\n      *c): pass\n",
     "pass\ndef f(**k,\n      a): pass\n",
     "pass\ndef f(\n    a,\n    /,\n    b,\n    /,\n): pass\n",
+    "pass\nbreak\n",
+    "pass\ncontinue\n",
+    "if a:\n    break\n",
+    "while a:\n    pass\nelse:\n    break\n",
+    "for a in b:\n    pass\nelse:\n    continue\n",
+    "for i in range(3):\n    pass\nelse:\n    break\n",
+    "while a:\n    def f():\n        break\n",
+    "for a in b:\n    class C:\n        continue\n",
+    "while 0:\n    pass\nbreak\n",
+    "class C:\n    return\n",
+    "class C:\n    yield\n",
+    "def f():\n    class C:\n        nonlocal x\n",
+    "def f():\n    from a import *\n",
+    "class C:\n    from a import *\n",
+    "pass\nfor 1 in a:\n    pass\n",
+    "pass\nfor f() in range(3):\n    pass\n",
+    "pass\nclass C(a=1, b): pass\n",
+    "pass\nclass C(**a, *b): pass\n",
+    "try:\n    pass\nexcept:\n    pass\nexcept A:\n    pass\n",
+    "try:\n    a\nexcept:\n    break\n",
+    "def f():\n    with a as 1:\n        pass\n",
 ];
 
 /// Sources where `compile.c` goes on after the error and ends up with the line
@@ -243,4 +370,38 @@ fn the_images_are_those_of_mpy_cross() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// The `single` mode has no counterpart in `mpy-cross`, but what it prints a
+/// value with is a call that a file can make.
+#[test]
+fn a_single_statement_is_a_call_of_the_printer() {
+    let Ok(program) = std::env::var("MICROPY_MPYCROSS") else {
+        return;
+    };
+    let cases = [
+        ("x\n", "__repl_print__(x)\n"),
+        ("1\n", "__repl_print__(1)\n"),
+        ("'a longer text'\n", "__repl_print__('a longer text')\n"),
+        ("x = 1\n", "x = 1\n"),
+        (
+            "a; b.c; d += 1\n",
+            "__repl_print__(a); __repl_print__(b.c); d += 1\n",
+        ),
+        (
+            "if a:\n    b, c\n    d += 1\n",
+            "if a:\n    __repl_print__((b, c))\n    d += 1\n",
+        ),
+        (
+            "for h in i:\n    h()\n",
+            "for h in i:\n    __repl_print__(h())\n",
+        ),
+        ("class C:\n    x\n", "class C:\n    x\n"),
+        ("def f():\n    y\n", "def f():\n    y\n"),
+    ];
+    for (at, (single, file)) in cases.iter().enumerate() {
+        let theirs = mpy_cross(&program, 20_000 + at, file).unwrap();
+        let ours = single_image(single);
+        assert!(ours == theirs, "{single:?}\n{ours:02x?}\n{theirs:02x?}");
+    }
 }

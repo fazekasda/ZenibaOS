@@ -47,9 +47,12 @@ pub enum CompileError {
     ReturnOutside,
     /// `@micropython.native`, `viper` and the assemblers are not there.
     InvalidDecorator,
+    OutsideLoop,
+    ImportStarInside,
+    DefaultExceptNotLast,
 }
 
-const ERRORS: [CompileError; 31] = [
+const ERRORS: [CompileError; 34] = [
     CompileError::NotSupported,
     CompileError::TooDeep,
     CompileError::BytecodeOverflow,
@@ -81,6 +84,9 @@ const ERRORS: [CompileError; 31] = [
     CompileError::NonlocalInModule,
     CompileError::ReturnOutside,
     CompileError::InvalidDecorator,
+    CompileError::OutsideLoop,
+    CompileError::ImportStarInside,
+    CompileError::DefaultExceptNotLast,
 ];
 
 impl CompileError {
@@ -142,6 +148,9 @@ impl fmt::Display for CompileError {
             Self::NonlocalInModule => "can't declare nonlocal in outer code",
             Self::ReturnOutside => "'return' outside function",
             Self::InvalidDecorator => "invalid micropython decorator",
+            Self::OutsideLoop => "'break'/'continue' outside loop",
+            Self::ImportStarInside => "import * not at module level",
+            Self::DefaultExceptNotLast => "default 'except' must be last",
         })
     }
 }
@@ -152,6 +161,8 @@ pub(super) enum Stop {
     Fault(Fault),
     /// A dictionary is being rebuilt: the same piece has to run again.
     Again,
+    /// A piece of a long search is done: the same call has to run again.
+    More,
     Error(CompileError),
 }
 

@@ -9,9 +9,12 @@ use std::string::String;
 /// With so many names in the module, the table grows at the name `x` below.
 const NAMES_BEFORE: usize = 1020;
 
+use super::assign::{ITEMS_PIECE, ITEMS_READ};
 use super::block::{get, number};
+use super::comp::NAMES_PIECE;
 use super::driver::Task;
-use super::scope::NAMES_READ;
+use super::scope::{BYTES_LOOKED_UP, NAMES_FUEL, NAMES_READ};
+use super::tables::{COMPARED, COMPARED_PIECE};
 use super::tests::{
     WORDS, body, compile, compile_block, compile_in, compile_short_of_memory, compiler,
 };
@@ -22,7 +25,7 @@ use crate::names::Names;
 
 /// Whether the image of `source` has these bytes, such as the whole data of a
 /// function inside: its prelude, then its bytecode.
-fn has(source: &str, data: &[u8]) -> bool {
+pub(super) fn has(source: &str, data: &[u8]) -> bool {
     let image = compile(source).unwrap();
     image.windows(data.len()).any(|at| at == data)
 }
@@ -196,9 +199,9 @@ fn functions_stop_and_start_anywhere() {
 
 /// The most that one step with a fuel of 1 does.
 #[derive(Default, Debug)]
-struct Steps {
+pub(super) struct Steps {
     /// Tasks added to the waiting ones.
-    tasks: usize,
+    pub(super) tasks: usize,
     /// Bytes added to the prelude of the pass that it is in.
     info: usize,
     /// Names of the scope that the prelude of the arguments reads.
@@ -206,9 +209,24 @@ struct Steps {
     /// How often the name of a parameter is done again, while the table of
     /// names grows.
     repeated: usize,
+    /// Constants that the search of one compares with.
+    compared: usize,
+    /// Names of a scope that are read at their place in the order.
+    walked: usize,
+    /// Targets that the search for the starred one looks at.
+    items: usize,
+    /// Bytes of the names that a walk looks up.
+    looked_up: usize,
 }
 
-fn largest_steps(source: &str) -> Steps {
+pub(super) fn largest_steps(source: &str) -> Steps {
+    let (steps, end) = steps_to_the_end(source);
+    assert!(matches!(end, Compiled::Done(_)), "{end:?}");
+    steps
+}
+
+/// [`largest_steps`] and how the compiler ended.
+pub(super) fn steps_to_the_end(source: &str) -> (Steps, Compiled) {
     let mut memory = std::vec![0; 1 << 20];
     let mut heap = Heap::new(&mut memory).unwrap();
     let mut names = Names::new();
@@ -221,11 +239,20 @@ fn largest_steps(source: &str) -> Steps {
         let position = [0, 2].map(|at| number(&heap, tasks, top + at).unwrap());
         let naming = position[0] == Task::ArgumentNames as usize;
         NAMES_READ.with(|read| read.set(0));
+        COMPARED.with(|compared| compared.set(0));
+        ITEMS_READ.with(|read| read.set(0));
+        BYTES_LOOKED_UP.with(|bytes| bytes.set(0));
         let mut fuel = 1;
-        match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
-            Compiled::More => {}
-            Compiled::Done(_) => return largest,
-            failed @ Compiled::Failed { .. } => panic!("{failed:?}"),
+        let end = match compile_step(&mut heap, compiler, &mut fuel).unwrap() {
+            Compiled::More => None,
+            end => Some(end),
+        };
+        largest.walked = largest.walked.max(NAMES_READ.with(core::cell::Cell::get));
+        largest.items = largest.items.max(ITEMS_READ.with(core::cell::Cell::get));
+        let looked_up = BYTES_LOOKED_UP.with(core::cell::Cell::get);
+        largest.looked_up = largest.looked_up.max(looked_up);
+        if let Some(end) = end {
+            return (largest, end);
         }
         let after = State::load(&heap, compiler).unwrap();
         largest.tasks = largest.tasks.max(after.top.saturating_sub(before.top));
@@ -234,6 +261,7 @@ fn largest_steps(source: &str) -> Steps {
             .info_offset
             .saturating_sub(before.emit.info_offset);
         largest.info = largest.info.max(info);
+        largest.compared = largest.compared.max(COMPARED.with(core::cell::Cell::get));
         if naming {
             largest.names = largest.names.max(NAMES_READ.with(core::cell::Cell::get));
             let tasks = get(&heap, after.tasks, 0).unwrap();
@@ -245,9 +273,14 @@ fn largest_steps(source: &str) -> Steps {
     }
 }
 
-fn assert_bounded(steps: &Steps) {
+pub(super) fn assert_bounded(steps: &Steps) {
     assert!(
-        steps.tasks <= 16 && steps.info <= 16 && steps.names <= 2,
+        steps.tasks <= 16
+            && steps.info <= 16
+            && steps.names <= 2
+            && steps.compared <= COMPARED_PIECE
+            && steps.walked <= NAMES_PIECE
+            && steps.items <= ITEMS_PIECE,
         "{steps:?}"
     );
 }
@@ -271,6 +304,65 @@ fn the_work_of_a_step_is_bounded() {
     assert_bounded(&largest_steps(source));
 }
 
+/// Names have up to 255 bytes, so a walk that looks them up ends its task by
+/// their bytes and not only by their number.
+#[test]
+fn a_walk_over_long_names_is_done_in_steps() {
+    let long = "n".repeat(250);
+    let assigned: String = (0..200)
+        .map(|i| format!("    {long}{i:03} = 0\n"))
+        .collect();
+    let used: String = (0..200)
+        .map(|i| format!("        {long}{i:03}\n"))
+        .collect();
+    let source = format!("def f():\n{assigned}    def g():\n{used}    return g\n");
+    let steps = largest_steps(&source);
+    let most = NAMES_FUEL as usize * 32 + 2 * 255;
+    assert!((1000..=most).contains(&steps.looked_up), "{steps:?}");
+}
+
+/// A constant is not compared with all those before it.
+#[test]
+fn the_search_for_a_constant_is_bounded() {
+    let source: String = (0..2000)
+        .map(|i| format!("a = 'a constant text {i}'\nb = (1, {i})\n"))
+        .collect();
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert_eq!(steps.compared, 1);
+}
+
+/// Constants with one hash, which differ only where it does not look, are
+/// compared a few in a step, at a cost that grows with them.
+#[test]
+fn the_search_among_colliding_constants_is_done_in_steps() {
+    let end = "a".repeat(32);
+    let source: String = (0..300)
+        .map(|i| format!("a = '{end}{i:03}{end}'\n"))
+        .collect();
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert!(steps.compared > 16, "{steps:?}");
+}
+
+/// The hash of a constant with many large integers costs as much as a whole
+/// piece of the search, which compares something in each step all the same.
+#[test]
+fn a_constant_that_is_costly_to_hash_is_found() {
+    let digits = "9f".repeat(31);
+    let items: String = (10..41).map(|i| format!("0x{digits}{i}, ")).collect();
+    let source = format!("a = ({items})\nb = ({items})\nc = ({items}0)\n");
+    let mut memory = std::vec![0; 1 << 20];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let compiler = compiler(&mut heap, &mut names, &source);
+    let ended = (0..4000).any(|_| {
+        let end = compile_step(&mut heap, compiler, &mut 1).unwrap();
+        matches!(end, Compiled::Done(_))
+    });
+    assert!(ended);
+}
+
 /// An error has the line of its node, or of the statement around it, also
 /// where `mpy-cross` has a later one.
 #[test]
@@ -291,4 +383,15 @@ fn a_function_too_deep_has_its_name() {
     let (error, _, block) = compile_block(WORDS, &source, 1000).unwrap_err();
     assert_eq!(error, CompileError::TooDeep);
     assert_eq!(block, "f31");
+}
+
+/// Tuples that differ only in tuples inside them have their own hashes.
+#[test]
+fn nested_tuples_are_not_compared_with_each_other() {
+    let source: String = (0..250)
+        .map(|i| format!("a = ((1, {i}), (2, {i}))\n"))
+        .collect();
+    let steps = largest_steps(&source);
+    assert_bounded(&steps);
+    assert_eq!(steps.compared, 1);
 }

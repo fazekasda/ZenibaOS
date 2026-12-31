@@ -12,7 +12,10 @@
 extern crate std;
 
 use super::block::{get, number, set, set_number};
+use super::comp::NAMES_PIECE;
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
+use crate::string::str_bytes;
 use crate::{Fault, Value, dict};
 
 // The values of the block of a scope.
@@ -206,10 +209,32 @@ pub(super) fn id_count(heap: &Heap<'_>, scope: Value) -> Result<usize, Fault> {
     dict::len(heap, get(heap, scope, IDS)?)
 }
 
+/// The fuel at which a walk over names ends its task. A name has up to 255
+/// bytes, so their number alone does not bound the work.
+pub(super) const NAMES_FUEL: u32 = 128;
+
+/// The fuel of what the dictionaries have read since `from` words were counted.
+pub(super) fn names_read(heap: &Heap<'_>, from: usize) -> u32 {
+    let words = heap.read_pending().saturating_sub(from);
+    u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX / 2)
+}
+
+/// The fuel for looking a name up among those of a scope, for the hash of its
+/// bytes. What the dictionary then reads it counts itself.
+pub(super) fn lookup_fuel(heap: &Heap<'_>, name: Value) -> Result<u32, Fault> {
+    let len = str_bytes(heap, name)?.len();
+    #[cfg(test)]
+    BYTES_LOOKED_UP.with(|bytes| bytes.set(bytes.get() + len));
+    let fuel = len / 32;
+    Ok(1 + u32::try_from(fuel).map_err(|_| Fault::Corrupt)?)
+}
+
 // For the tests of the work of one step.
 #[cfg(test)]
 std::thread_local! {
     pub(super) static NAMES_READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(super) static BYTES_LOOKED_UP: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
 }
 
 /// The name and what is known of it at a place in the order of the names,
@@ -275,92 +300,131 @@ pub(super) fn modify(heap: &mut Heap<'_>, scope: Value, name: Value) -> Result<b
     put(heap, scope, name, id)
 }
 
-/// Where the free variables of a scope come among the names of the outer one:
-/// `scope_compute_things`. It allocates nothing and takes time in proportion to
-/// the names of the scope and of the outer one.
-///
-/// `false` means that the numbers do not fit the prelude.
+/// The walks of [`compute_things`]: the free variables, which come first and in
+/// the order of the outer scope, the fast locals, then the cells, the last one.
+const FREE: usize = 0;
+const FAST: usize = 1;
+pub(super) const NUMBERED: usize = 3;
+
+/// How far [`compute_things`] is.
+#[derive(Clone, Copy)]
+pub(super) struct Numbering {
+    /// The walk, and the name in it.
+    pub walk: usize,
+    pub at: usize,
+    /// The free variables found, and the next number of a local.
+    pub free: usize,
+    pub locals: usize,
+}
+
+/// The numbers of the locals: `scope_compute_things`, part of one walk in a
+/// call, at most [`NAMES_PIECE`] names and about [`NAMES_FUEL`] for their
+/// lookups, which is added to `cost`. It allocates nothing, and doing a piece
+/// again gives the same. `None` means that the numbers do not fit the prelude.
 pub(super) fn compute_things(
     heap: &mut Heap<'_>,
     scope: Value,
     outer: Option<Value>,
-) -> Result<bool, Fault> {
-    let count = id_count(heap, scope)?;
+    mut done: Numbering,
+    cost: &mut u32,
+) -> Result<Option<Numbering>, Fault> {
     let kind = kind(heap, scope)?;
     let flags = number(heap, scope, FLAGS)?;
-    if flags & usize::from(crate::code::VARARGS) != 0 {
-        swap_star(heap, scope, count)?;
+    if done.walk == FREE && done.at == 0 && flags & usize::from(crate::code::VARARGS) != 0 {
+        swap_star(heap, scope)?;
     }
 
-    let mut locals = 0;
-    for at in 0..count {
-        let (name, mut id) = id_at(heap, scope, at)?;
-        if kind == ScopeKind::Class && name == crate::names::__CLASS__ {
-            // It is no local; if it is used it becomes a cell.
-            continue;
+    let walked = if done.walk == FREE {
+        outer
+    } else {
+        Some(scope)
+    };
+    let count = match walked {
+        Some(walked) => id_count(heap, walked)?,
+        None => 0,
+    };
+    let end = count.min(done.at + NAMES_PIECE);
+    let (mut at, mut spent) = (done.at, 0);
+    let read = heap.read_pending();
+    while at < end && spent + names_read(heap, read) < NAMES_FUEL {
+        let walked = walked.ok_or(Fault::Corrupt)?;
+        let (name, mut id) = id_at(heap, walked, at)?;
+        at += 1;
+        match done.walk {
+            FREE => {
+                if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
+                    continue;
+                }
+                // It is looked up here and again where it is replaced.
+                let fuel = lookup_fuel(heap, name)?;
+                spent += fuel;
+                *cost += fuel;
+                match find(heap, scope, name)? {
+                    Some(own) if own.kind == IdKind::Free => id = own,
+                    _ => continue,
+                }
+                id.local = done.free;
+                done.free += 1;
+            }
+            FAST => {
+                if kind == ScopeKind::Class && name == crate::names::__CLASS__ {
+                    // It takes no local of its own; if it is used it becomes a
+                    // cell. What stores to it all the same uses the first one
+                    // after the free variables.
+                    id.local = done.free;
+                } else {
+                    if kind.is_function_like() && id.kind == IdKind::GlobalImplicit {
+                        id.kind = IdKind::GlobalExplicit;
+                    }
+                    // Parameters always count for a local, also as cells.
+                    if id.kind == IdKind::Local || id.flags & IS_PARAM != 0 {
+                        id.local = done.locals;
+                        done.locals += 1;
+                    }
+                }
+            }
+            // The cells come after the fast locals. Parameters stay at the
+            // start, also if they are cells.
+            _ => {
+                if id.kind != IdKind::Cell || id.flags & IS_PARAM != 0 {
+                    continue;
+                }
+                id.local = done.locals;
+                done.locals += 1;
+            }
         }
-        if kind.is_function_like() && id.kind == IdKind::GlobalImplicit {
-            id.kind = IdKind::GlobalExplicit;
-        }
-        // Parameters always count for a local, also as cells.
-        if id.kind == IdKind::Local || id.flags & IS_PARAM != 0 {
-            id.local = locals;
-            locals += 1;
-        }
+        let fuel = lookup_fuel(heap, name)?;
+        spent += fuel;
+        *cost += fuel;
         if !replace(heap, scope, name, id)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    // The cells come after the fast locals. Parameters stay at the start, also
-    // if they are cells.
-    for at in 0..count {
-        let (name, mut id) = id_at(heap, scope, at)?;
-        if id.kind == IdKind::Cell && id.flags & IS_PARAM == 0 {
-            id.local = locals;
-            locals += 1;
-            if !replace(heap, scope, name, id)? {
-                return Ok(false);
-            }
+    done.at = at;
+    if at >= count {
+        if done.walk == FREE {
+            done.locals = done.free;
         }
+        (done.walk, done.at) = (done.walk + 1, 0);
     }
-    // The free variables come first, in the order of the outer scope.
-    let mut free = 0;
-    if let Some(outer) = outer {
-        for at in 0..id_count(heap, outer)? {
-            let (name, id) = id_at(heap, outer, at)?;
-            if !matches!(id.kind, IdKind::Cell | IdKind::Free) {
-                continue;
-            }
-            if let Some(mut own) = find(heap, scope, name)?
-                && own.kind == IdKind::Free
-            {
-                own.local = free;
-                free += 1;
-                if !replace(heap, scope, name, own)? {
-                    return Ok(false);
-                }
-            }
-        }
+    Ok(Some(done))
+}
+
+/// Stores the counts after the last walk. `false` means that they do not fit
+/// the prelude.
+pub(super) fn set_numbers(
+    heap: &mut Heap<'_>,
+    scope: Value,
+    done: Numbering,
+) -> Result<bool, Fault> {
+    // The free variables are passed in as positional arguments that have no
+    // name.
+    for field in [POS_ONLY, POS] {
+        let n = number(heap, scope, field)?;
+        set_number(heap, scope, field, n + done.free)?;
     }
-    if free > 0 {
-        for at in 0..count {
-            let (name, mut id) = id_at(heap, scope, at)?;
-            if id.kind != IdKind::Free || id.flags & IS_PARAM != 0 {
-                id.local += free;
-                if !replace(heap, scope, name, id)? {
-                    return Ok(false);
-                }
-            }
-        }
-        // They are passed in as positional arguments that have no name.
-        for field in [POS_ONLY, POS] {
-            let n = number(heap, scope, field)?;
-            set_number(heap, scope, field, n + free)?;
-        }
-        locals += free;
-    }
-    set_number(heap, scope, LOCALS, locals)?;
-    Ok(locals <= MAX_LOCAL)
+    set_number(heap, scope, LOCALS, done.locals)?;
+    Ok(done.locals <= MAX_LOCAL)
 }
 
 /// Replaces what is known of a name that is there, which allocates nothing.
@@ -377,21 +441,15 @@ fn replace(heap: &mut Heap<'_>, scope: Value, name: Value, id: Id) -> Result<boo
 }
 
 /// MicroPython puts the `*x` parameter after all others except `**y`.
-fn swap_star(heap: &mut Heap<'_>, scope: Value, count: usize) -> Result<(), Fault> {
-    let ids = get(heap, scope, IDS)?;
-    let mut last_param = None;
-    for at in (0..count).rev() {
-        let (_, packed) = dict::entry_at(heap, ids, at)?;
-        let id = Id::unpack(packed)?;
-        if id.flags & IS_STAR_PARAM != 0 {
-            if let Some(param) = last_param {
-                set_number(heap, scope, SWAP_A, at)?;
-                set_number(heap, scope, SWAP_B, param)?;
-            }
-            break;
-        } else if last_param.is_none() && id.flags == IS_PARAM {
-            last_param = Some(at);
-        }
+fn swap_star(heap: &mut Heap<'_>, scope: Value) -> Result<(), Fault> {
+    // The parameters are the first names, in the order in which they are
+    // written: `*x` comes after the positional ones, and before the keyword
+    // ones.
+    let keyword = number(heap, scope, KWONLY)?;
+    if keyword > 0 {
+        let star = number(heap, scope, POS)?;
+        set_number(heap, scope, SWAP_A, star)?;
+        set_number(heap, scope, SWAP_B, star + keyword)?;
     }
     Ok(())
 }

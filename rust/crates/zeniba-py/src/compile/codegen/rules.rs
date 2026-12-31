@@ -31,18 +31,12 @@ impl State {
                 TokenKind::KwNone => self.emit.load_none(heap)?,
                 TokenKind::KwTrue => self.emit.load_bool(heap, true)?,
                 TokenKind::KwFalse => self.emit.load_bool(heap, false)?,
-                TokenKind::Ellipsis => self.load_object(heap, Value::ELLIPSIS)?,
+                TokenKind::Ellipsis => self.emit.load_object(heap, Value::ELLIPSIS)?,
                 _ => return Err(Fault::Corrupt.into()),
             },
             Node::Branch(branch) => self.branch(heap, branch)?,
         }
         Ok(())
-    }
-
-    /// A constant of the table, which is searched one by one.
-    fn load_object(&mut self, heap: &mut Heap<'_>, object: Value) -> Result<(), Stop> {
-        self.cost += (self.emit.tables.const_count / 8) as u32;
-        self.emit.load_object(heap, object)
     }
 
     fn branch(&mut self, heap: &mut Heap<'_>, branch: Branch) -> Result<(), Stop> {
@@ -54,11 +48,15 @@ impl State {
                 return self.emit.load_str(heap, object);
             }
             self.emit.set_source_line(heap, branch.line)?;
-            return self.load_object(heap, object);
+            return self.emit.load_object(heap, object);
         }
         self.emit.set_source_line(heap, branch.line)?;
         match branch.rule {
-            Rule::FileInput2 | Rule::SimpleStmt2 | Rule::SuiteBlockStmts | Rule::EvalInput => {
+            Rule::FileInput
+            | Rule::FileInput2
+            | Rule::SimpleStmt2
+            | Rule::SuiteBlockStmts
+            | Rule::EvalInput => {
                 self.compile_all(heap, value)?;
             }
             Rule::PassStmt => {}
@@ -111,6 +109,21 @@ impl State {
             Rule::Funcdef => self.funcdef(heap, value)?,
             Rule::Decorated => self.push(heap, Task::Decorators, value, 0, 0)?,
             Rule::ReturnStmt => self.return_stmt(heap, value)?,
+            Rule::TryStmt => self.try_stmt(heap, value)?,
+            Rule::WithStmt => self.push(heap, Task::WithItems, value, 0, 0)?,
+            Rule::RaiseStmt => self.raise_stmt(heap, value)?,
+            Rule::AssertStmt => self.assert_stmt(heap, value)?,
+            Rule::WhileStmt => self.while_stmt(heap, value)?,
+            Rule::ForStmt => self.for_stmt(heap, value)?,
+            Rule::BreakStmt | Rule::ContinueStmt => {
+                self.leave_loop(heap, branch.rule == Rule::BreakStmt)?;
+            }
+            Rule::Classdef => self.classdef(heap, value)?,
+            Rule::ImportName => {
+                let list = node::child(heap, value, 0)?;
+                self.push(heap, Task::ImportEach, list, 0, 0)?;
+            }
+            Rule::ImportFrom => self.push(heap, Task::ImportFrom, value, 0, 0)?,
             Rule::GlobalStmt | Rule::NonlocalStmt => {
                 self.global_stmt(heap, value, branch.rule == Rule::GlobalStmt)?;
             }

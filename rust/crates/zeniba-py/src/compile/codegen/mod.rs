@@ -23,26 +23,36 @@ mod comp;
 mod driver;
 mod emit;
 mod error;
+mod except;
 mod expr;
 mod func;
 mod image;
 mod rules;
 mod scope;
+mod stmt;
 mod tables;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_comp;
 #[cfg(test)]
+mod tests_except;
+#[cfg(test)]
 mod tests_expr;
 #[cfg(test)]
 mod tests_func;
 #[cfg(test)]
 mod tests_mpy;
+#[cfg(test)]
+mod tests_stmt;
+#[cfg(test)]
+mod tests_walks;
 
 pub use error::CompileError;
 
+use crate::compile::parser::Input;
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
 use crate::int::TO_STR_SLOTS;
 use crate::{Fault, Value};
 use block::{get, int, number, set, set_number};
@@ -56,6 +66,11 @@ use tables::Tables;
 pub const MAX_TASKS: usize = 1 << 16;
 /// The values of a task: what it is, a value and two numbers.
 const TASK_VALUES: usize = 4;
+/// The scopes that one task takes the tree from.
+const DROPPED_PIECE: usize = 256;
+/// The fuel of a step that moves a dictionary on, which writes at most 512
+/// words. What it reads of the slots, the dictionary counts.
+const REBUILD_FUEL: u32 = 32;
 
 /// How far a compilation has got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,9 +119,14 @@ enum Field {
     ErrorLine,
     ErrorBlock,
     Result,
+    BreakLabel,
+    ContinueLabel,
+    LoopLevel,
+    ExceptLevel,
+    Repl,
 }
 
-const OWN_FIELDS: usize = Field::Result as usize + 1;
+const OWN_FIELDS: usize = Field::Repl as usize + 1;
 const FIELDS: usize = OWN_FIELDS + EMIT_FIELDS + TO_STR_SLOTS;
 
 /// The state of a compiler as a plain value. A step changes a copy, which is
@@ -123,6 +143,12 @@ struct State {
     scope_index: usize,
     next_label: usize,
     max_labels: usize,
+    /// The loop around the statement that is being compiled.
+    inner: stmt::Loop,
+    /// The blocks of `try` and `with` around it, `cur_except_level`.
+    except_level: usize,
+    /// Whether expression statements of the module print their value.
+    repl: bool,
     out: Value,
     out_len: usize,
     error: usize,
@@ -157,6 +183,11 @@ impl State {
             (F::ErrorLine, int(self.error_line as usize)?),
             (F::ErrorBlock, self.error_block),
             (F::Result, self.result),
+            (F::BreakLabel, int(self.inner.brk)?),
+            (F::ContinueLabel, int(self.inner.cont)?),
+            (F::LoopLevel, int(self.inner.level)?),
+            (F::ExceptLevel, int(self.except_level)?),
+            (F::Repl, int(self.repl.into())?),
         ];
         for (field, value) in values {
             set(heap, compiler, field as usize, value)?;
@@ -191,6 +222,13 @@ impl State {
             scope_index: count(F::ScopeIndex)?,
             next_label: count(F::NextLabel)?,
             max_labels: count(F::MaxLabels)?,
+            inner: stmt::Loop {
+                brk: count(F::BreakLabel)?,
+                cont: count(F::ContinueLabel)?,
+                level: count(F::LoopLevel)?,
+            },
+            except_level: count(F::ExceptLevel)?,
+            repl: count(F::Repl)? != 0,
             out: value(F::Out)?,
             out_len: count(F::OutLen)?,
             error: count(F::Error)?,
@@ -236,7 +274,7 @@ impl State {
         let copied = block::grow(heap, &mut array, used, used + TASK_VALUES)?;
         if copied > 0 {
             set(heap, self.tasks, 0, array)?;
-            self.cost += (copied / 64) as u32;
+            self.cost += (copied / 16) as u32;
         }
         set_number(heap, array, used, task as usize)?;
         set(heap, array, used + 1, value)?;
@@ -314,7 +352,14 @@ impl State {
 }
 
 /// A compiler of the tree at `root`, from the source file with the name `file`.
-pub fn new_compiler(heap: &mut Heap<'_>, root: Value, file: Value) -> Result<Value, Fault> {
+/// `input` is what the parser was asked for: with [`Input::Single`] an
+/// expression statement of the module prints its value.
+pub fn new_compiler(
+    heap: &mut Heap<'_>,
+    root: Value,
+    file: Value,
+    input: Input,
+) -> Result<Value, Fault> {
     let tables = Tables::new(heap, file)?;
     let tasks = heap.alloc(Kind::Values, 1)?;
     let array = heap.alloc(Kind::Values, 64 * TASK_VALUES)?;
@@ -345,6 +390,13 @@ pub fn new_compiler(heap: &mut Heap<'_>, root: Value, file: Value) -> Result<Val
         scope_index: 0,
         next_label: 0,
         max_labels: 0,
+        inner: stmt::Loop {
+            brk: 0,
+            cont: 0,
+            level: 0,
+        },
+        except_level: 0,
+        repl: input == Input::Single,
         out,
         out_len: 0,
         error: 0,
@@ -371,6 +423,13 @@ pub fn new_compiler(heap: &mut Heap<'_>, root: Value, file: Value) -> Result<Val
     Ok(compiler)
 }
 
+/// The fuel of what the step's dictionaries have read past what every look-up
+/// may, which names with one hash make much.
+fn read_fuel(heap: &Heap<'_>) -> u32 {
+    let words = heap.take_read(WORDS_PER_FUEL);
+    u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX - 1)
+}
+
 /// Does about `fuel` pieces of work, and at least one. After [`Compiled::Done`]
 /// or [`Compiled::Failed`] it gives the same again.
 pub fn compile_step(
@@ -380,29 +439,37 @@ pub fn compile_step(
 ) -> Result<Compiled, Fault> {
     let mut state = State::load(heap, compiler)?;
     while state.status == Status::Running {
-        state.cost = 0;
+        (state.cost, state.emit.cost) = (0, 0);
         let before = state;
         match state.piece(heap) {
             Ok(()) => {}
-            // A dictionary grew by a part: the same piece again. What was done
-            // for it stays charged.
-            Err(Stop::Again) => {
-                let cost = state.cost;
+            // The same piece again, as after a part of the growth of a
+            // dictionary. What was done for it stays charged.
+            Err(stop @ (Stop::Again | Stop::More)) => {
+                let cost = (state.cost, state.emit.cost);
                 state = before;
-                state.cost = cost;
+                (state.cost, state.emit.cost) = cost;
+                if matches!(stop, Stop::Again) {
+                    state.cost = state.cost.saturating_add(REBUILD_FUEL);
+                }
             }
+            // A step that ends in an error has done its work too.
             Err(Stop::Error(error)) => {
                 let (index, line) = before.error_place(heap)?;
+                let cost = (state.cost, state.emit.cost);
                 state = before;
-                state.cost = 0;
+                (state.cost, state.emit.cost) = cost;
                 state.fail(heap, error, index, line)?;
             }
             Err(Stop::Fault(fault)) => {
+                let cost = state.cost.saturating_add(state.emit.cost);
+                *fuel = fuel.saturating_sub(cost.saturating_add(read_fuel(heap) + 1));
                 before.save(heap, compiler)?;
                 return Err(fault);
             }
         }
-        *fuel = fuel.saturating_sub(state.cost.saturating_add(1));
+        let cost = state.cost.saturating_add(state.emit.cost);
+        *fuel = fuel.saturating_sub(cost.saturating_add(read_fuel(heap) + 1));
         if *fuel == 0 {
             break;
         }

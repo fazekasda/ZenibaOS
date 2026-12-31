@@ -7,16 +7,19 @@
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/scope.c, MIT.
 
 use super::assign::Assign;
-use super::block::{get, number, set};
+use super::block::{self, get, number, set, set_number};
+use super::comp::NAMES_PIECE;
 use super::emit::Pass;
 use super::error::{CompileError, Stop};
 use super::expr::{is_name, list_item, list_len, name_of};
 use super::rules::{INTERN_LEN, declared_name};
 use super::scope::{self, IdKind, ScopeKind};
-use super::{State, TASK_VALUES};
+use super::stmt::Loop;
+use super::{DROPPED_PIECE, State, TASK_VALUES};
 use crate::compile::Rule;
 use crate::compile::node::{self, Node};
 use crate::heap::{Heap, Kind};
+use crate::host::WORDS_PER_FUEL;
 use crate::loader::MAX_NAME_LEN;
 use crate::{BinaryOp, Class, Fault, UnaryOp, Value, dict, string};
 
@@ -39,7 +42,8 @@ tasks! {
     ArgumentNames,
     /// `(;)`: appends the body of the scope.
     Body,
-    /// `(; scope, pass)`: ends the pass and appends what comes next.
+    /// `(at; scope, pass)`: ends the pass, the cells from the name `at` on
+    /// first, and appends what comes next.
     End,
     /// `(; scope, at)`: looks at the names of a scope from `at` on, after its
     /// scope pass, for those that an outer function has.
@@ -52,7 +56,7 @@ tasks! {
     /// `(node; scope, at)`: a `nonlocal` name must have been found. The node
     /// is the statement with the name at `at`, or the target of a walrus.
     NonlocalCheck,
-    /// `(; scope)`: the numbers of the locals.
+    /// `(free; scope, at * 4 + walk)`: the numbers of the locals, a piece.
     Compute,
     /// `(;)`: the block of the labels, then the other passes.
     Labels,
@@ -76,6 +80,9 @@ tasks! {
     Assign,
     /// `(list; at, last)`: the targets of a chain of assignments.
     AssignEach,
+    /// `(list; at, star + 1)`: the search for the starred target from `at` on,
+    /// then the unpacking.
+    FindStar,
     /// `(list; at)`: the stores of an unpacking.
     UnpackEach,
     /// `(node)`: `c_del_stmt`.
@@ -133,6 +140,24 @@ tasks! {
     /// `(name)`: a keyword.
     LoadStr,
     LoadNull,
+    /// `(name)`: the global of the name, whatever the scope knows of it.
+    LoadGlobal,
+    /// `(; n, down)`: the depth of the stack changes by `n`.
+    Adjust,
+    /// `(; kind, label)`: the block of a `try` or `with`.
+    Enter,
+    /// `(;)`: its end.
+    Leave,
+    /// `(excepts; at, end)`: the `except` blocks from `at` on.
+    Excepts,
+    /// `(with_stmt; at)`: the items from `at` on, then the body.
+    WithItems,
+    /// `(; label)`
+    WithCleanup,
+    /// `(; label)`
+    PopExceptJump,
+    /// `(; n)`: `RAISE_VARARGS`.
+    Raise,
     /// The depth of the stack goes up by one.
     Grow,
     /// The depth of the stack goes down by one.
@@ -145,11 +170,31 @@ tasks! {
     LambdaEnd,
     /// `(funcdef)`: makes the function.
     Function,
+    /// `(node; at, index * 1024 + made)`: what the scope `index` closes over,
+    /// then it is made a function. The node gives an error its line.
+    CloseOver,
     /// `(decorated; at, calls)`: the decorators from `at` on, then what they
     /// decorate.
     Decorators,
     /// `(; calls)`: the calls of the decorators.
     DecoratorCalls,
+    /// `(; break, continue)`: the loop around what follows, as in `Loop`.
+    Loop,
+    /// `(classdef)`: makes the class.
+    Class,
+    /// `(;)`: what a class returns.
+    ClassEnd,
+    /// `(list; at)`: the modules of an `import`.
+    ImportEach,
+    /// `(module; as)`: `IMPORT_NAME`.
+    ImportModule,
+    ImportStar,
+    /// `(import_from; at, level)`: a `from` import, the dots from `at` on.
+    ImportFrom,
+    /// `(list; at)`: the names of a `from` import.
+    FromNames,
+    /// `(list; at)`: their stores.
+    FromStores,
     /// `(comp_for; depth)`: one `for` of a comprehension.
     CompLoop,
     /// `(comp_iter; top, depth)`: what follows the targets of a `for`.
@@ -182,6 +227,8 @@ tasks! {
     LoadNone,
     Return,
 
+    /// `(; at)`: lets go of the scopes from `at` on, and with them the tree.
+    DropTree,
     /// `(;)`: the head of the image.
     WriteHead,
     /// `(; at)`: the names from `at` on.
@@ -289,7 +336,7 @@ impl State {
                 }
             }
             Task::Body => self.body(heap)?,
-            Task::End => self.end(heap, b, c)?,
+            Task::End => self.end(heap, value, b, c)?,
             Task::Analyse => self.analyse(heap, b, c)?,
             Task::CloseSearch => self.close_search(heap, value, b, c)?,
             Task::CloseParents => self.close_parents(heap, value, b)?,
@@ -300,6 +347,7 @@ impl State {
                 } else {
                     name_of(heap, value)?
                 };
+                self.cost += scope::lookup_fuel(heap, name)?;
                 let id = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 if id.kind == IdKind::GlobalImplicit {
                     return Err(CompileError::NoNonlocal.into());
@@ -311,23 +359,41 @@ impl State {
                     Some(parent) => Some(self.scope(heap, parent)?),
                     None => None,
                 };
-                // The next task first: the numbers may be computed only once.
-                if b + 1 < self.scope_count {
-                    self.push(heap, Task::Compute, Value::NULL, b + 1, 0)?;
+                let free = match value.as_int() {
+                    Some(free) => usize::try_from(free).map_err(|_| Fault::Corrupt)?,
+                    None => 0,
+                };
+                let done = scope::Numbering {
+                    walk: c % 4,
+                    at: c / 4,
+                    free,
+                    locals: number(heap, scope, scope::LOCALS)?,
+                };
+                self.cost += (NAMES_PIECE / 2) as u32;
+                let done = scope::compute_things(heap, scope, outer, done, &mut self.cost)?
+                    .ok_or(CompileError::TooManyLocals)?;
+                // The next task first, as it allocates: the piece can be done
+                // again, the counts of the scope cannot.
+                if done.walk < scope::NUMBERED {
+                    let free = block::int(done.free)?;
+                    self.push(heap, Task::Compute, free, b, done.at * 4 + done.walk)?;
+                    set_number(heap, scope, scope::LOCALS, done.locals)?;
                 } else {
-                    self.push(heap, Task::Labels, Value::NULL, 0, 0)?;
+                    if b + 1 < self.scope_count {
+                        self.push(heap, Task::Compute, Value::NULL, b + 1, 0)?;
+                    } else {
+                        self.push(heap, Task::Labels, Value::NULL, 0, 0)?;
+                    }
+                    if !scope::set_numbers(heap, scope, done)? {
+                        return Err(CompileError::TooManyLocals.into());
+                    }
                 }
-                if !scope::compute_things(heap, scope, outer)? {
-                    return Err(CompileError::TooManyLocals.into());
-                }
-                let mut names = scope::id_count(heap, scope)?;
-                if let Some(outer) = outer {
-                    names += scope::id_count(heap, outer)?;
-                }
-                self.cost += (names / 8) as u32;
             }
             Task::Labels => {
-                self.emit.labels = heap.alloc(Kind::Raw, self.max_labels.max(1))?;
+                let labels = self.max_labels.max(1);
+                // The allocation clears them.
+                self.cost += (labels / WORDS_PER_FUEL) as u32;
+                self.emit.labels = heap.alloc(Kind::Raw, labels)?;
                 self.push(heap, Task::Begin, Value::NULL, 0, Pass::StackSize as usize)?;
             }
             Task::Node => self.node(heap, value)?,
@@ -351,6 +417,7 @@ impl State {
             Task::Elif => self.elif(heap, value, b, c)?,
             Task::Assign => self.assign(heap, value, Assign::from_number(b)?)?,
             Task::AssignEach => self.assign_each(heap, value, b, c)?,
+            Task::FindStar => self.find_star(heap, value, b, c)?,
             Task::UnpackEach => self.unpack_each(heap, value, b)?,
             Task::Delete => self.delete(heap, value)?,
             Task::DeleteEach => self.delete_each(heap, value, b)?,
@@ -399,14 +466,46 @@ impl State {
             Task::LoadId => self.emit.load_id(heap, value)?,
             Task::LoadStr => self.emit.load_str(heap, value)?,
             Task::LoadNull => self.emit.load_null(heap)?,
+            Task::LoadGlobal => self.emit.load_global(heap, value)?,
+            Task::Adjust => {
+                let by = i32::try_from(b).map_err(|_| Fault::Corrupt)?;
+                self.emit.adjust(heap, if c == 0 { by } else { -by })?;
+            }
+            Task::Enter => self.enter_block(heap, b, c)?,
+            Task::Leave => self.leave_block(heap)?,
+            Task::Excepts => self.excepts(heap, value, b, c)?,
+            Task::WithItems => self.with_items(heap, value, b)?,
+            Task::WithCleanup => self.emit.with_cleanup(heap, b)?,
+            Task::PopExceptJump => self.emit.pop_except_jump(heap, b)?,
+            Task::Raise => {
+                let n = u8::try_from(b).map_err(|_| Fault::Corrupt)?;
+                self.emit.raise(heap, n)?;
+            }
             Task::Grow => self.emit.adjust(heap, 1)?,
             Task::Shrink => self.emit.adjust(heap, -1)?,
             Task::Defaults => self.defaults(heap, value, b, c)?,
             Task::Param => self.param(heap, value, b, c != 0)?,
             Task::LambdaEnd => self.lambda_end(heap)?,
             Task::Function => self.function(heap, value)?,
+            Task::CloseOver => self.close_over_names(heap, value, b, c)?,
             Task::Decorators => self.decorators(heap, value, b, c)?,
             Task::DecoratorCalls => self.decorator_calls(heap, b)?,
+            Task::Loop => {
+                let level = value.as_int().and_then(|n| usize::try_from(n).ok());
+                self.inner = Loop {
+                    brk: b,
+                    cont: c,
+                    level: level.ok_or(Fault::Corrupt)?,
+                };
+            }
+            Task::Class => self.class(heap, value)?,
+            Task::ClassEnd => self.class_end(heap)?,
+            Task::ImportEach => self.import_each(heap, value, b)?,
+            Task::ImportModule => self.import_module(heap, value, b != 0)?,
+            Task::ImportStar => self.emit.import_star(heap)?,
+            Task::ImportFrom => self.import_from(heap, value, b, c)?,
+            Task::FromNames => self.imported_names(heap, value, b)?,
+            Task::FromStores => self.imported_stores(heap, value, b)?,
             Task::CompLoop => self.comprehension_loop(heap, value, b)?,
             Task::CompIter => self.comprehension_iter(heap, value, b, c)?,
             Task::StoreComp => self.store_element(heap, b)?,
@@ -426,6 +525,7 @@ impl State {
             Task::PopTop => self.emit.pop_top(heap)?,
             Task::LoadNone => self.emit.load_none(heap)?,
             Task::Return => self.emit.return_value(heap)?,
+            Task::DropTree => self.drop_tree(heap, b)?,
             Task::WriteHead => self.write_head(heap)?,
             Task::WriteNames => self.write_name(heap, b)?,
             Task::WriteConstants => self.write_constants(heap, b)?,
@@ -477,18 +577,33 @@ impl State {
             | ScopeKind::SetComp
             | ScopeKind::GenExpr) => self.comprehension_body(heap, root, kind)?,
             ScopeKind::Function => self.function_body(heap, root)?,
-            ScopeKind::Class => return Err(CompileError::NotSupported.into()),
+            ScopeKind::Class => self.class_body(heap, root)?,
         }
         self.push(heap, Task::Return, Value::NULL, 0, 0)?;
         self.push(heap, Task::End, Value::NULL, index, pass as usize)?;
         Ok(())
     }
 
-    fn end(&mut self, heap: &mut Heap<'_>, index: usize, pass: usize) -> Result<(), Stop> {
+    fn end(
+        &mut self,
+        heap: &mut Heap<'_>,
+        value: Value,
+        index: usize,
+        pass: usize,
+    ) -> Result<(), Stop> {
         let pass = *PASSES.get(pass).ok_or(Fault::Corrupt)?;
-        // The pass ends with a look at every name.
-        let scope = self.scope(heap, index)?;
-        self.cost += (scope::id_count(heap, scope)? / 8) as u32;
+        // All passes but the first write the cells, a piece in a task.
+        if pass != Pass::Scope {
+            let at = value.as_int().and_then(|at| usize::try_from(at).ok());
+            let at = at.unwrap_or(0);
+            self.cost += (NAMES_PIECE / 8) as u32;
+            let next = self.emit.cells(heap, at, NAMES_PIECE)?;
+            let scope = self.scope(heap, index)?;
+            if next < scope::id_count(heap, scope)? {
+                let next = block::int(next)?;
+                return self.push(heap, Task::End, next, index, pass as usize);
+            }
+        }
         let complete = self.emit.end_pass(heap)?;
         let next = |pass: Pass| pass as usize;
         match pass {
@@ -506,25 +621,27 @@ impl State {
                 let pass = next(Pass::StackSize);
                 self.push(heap, Task::Begin, Value::NULL, index + 1, pass)?;
             }
-            Pass::Emit => {
-                self.drop_tree(heap)?;
-                self.push(heap, Task::WriteHead, Value::NULL, 0, 0)?;
-            }
+            Pass::Emit => self.push(heap, Task::DropTree, Value::NULL, 0, 0)?,
         }
         Ok(())
     }
 
     /// The code is complete, so the writer needs neither the tree nor the
-    /// labels.
-    fn drop_tree(&mut self, heap: &mut Heap<'_>) -> Result<(), Fault> {
-        for index in 0..self.scope_count {
+    /// labels. The scopes let go of their nodes from `at` on, a part of them
+    /// in a task.
+    fn drop_tree(&mut self, heap: &mut Heap<'_>, at: usize) -> Result<(), Stop> {
+        let end = self.scope_count.min(at + DROPPED_PIECE);
+        for index in at..end {
             let scope = self.scope(heap, index)?;
             set(heap, scope, scope::NODE, Value::NULL)?;
         }
-        self.cost += (self.scope_count / 16) as u32;
+        self.cost += ((end - at) / 8) as u32;
+        if end < self.scope_count {
+            return self.push(heap, Task::DropTree, Value::NULL, end, 0);
+        }
         self.root = Value::NULL;
         self.emit.labels = Value::NULL;
-        Ok(())
+        self.push(heap, Task::WriteHead, Value::NULL, 0, 0)
     }
 
     /// The close-over pass after the scope pass of a scope, one name a task.
@@ -563,9 +680,11 @@ impl State {
         let Some(next) = scope::parent(heap, outer)? else {
             return Ok(());
         };
+        self.cost += scope::lookup_fuel(heap, name)?;
         match scope::find(heap, outer, name)? {
             Some(id) if matches!(id.kind, IdKind::Local | IdKind::Cell | IdKind::Free) => {
                 let scope = self.scope(heap, index)?;
+                self.cost += 2 * scope::lookup_fuel(heap, name)?;
                 let mut own = scope::find(heap, scope, name)?.ok_or(Fault::Corrupt)?;
                 own.kind = IdKind::Free;
                 if !scope::put(heap, scope, name, own)? {
@@ -584,6 +703,7 @@ impl State {
     fn close_parents(&mut self, heap: &mut Heap<'_>, name: Value, walk: usize) -> Result<(), Stop> {
         let scope = self.scope(heap, walk)?;
         let parent = scope::parent(heap, scope)?.ok_or(Fault::Corrupt)?;
+        self.cost += 2 * scope::lookup_fuel(heap, name)?;
         let Some(mut id) = scope::find_or_add(heap, scope, name, IdKind::Undecided)? else {
             return Err(Stop::Again);
         };
