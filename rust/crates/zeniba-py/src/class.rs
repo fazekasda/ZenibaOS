@@ -436,6 +436,15 @@ pub(crate) fn get_charged(
     dict::get_hashed(cx.heap, dict, name, hash)
 }
 
+/// What one [`lookup`] in `class` is charged, `0` for a built-in type.
+pub(crate) fn look_words(heap: &Heap<'_>, class: Value) -> Result<usize, Fault> {
+    if !is_class(heap, class)? {
+        return Ok(0);
+    }
+    let order = field(heap, class, Kind::Class, ORDER)?;
+    Ok(count(heap, order)?.saturating_mul(LOOK_WORDS))
+}
+
 /// What the classes of the order of `class` have under `name`, the first one
 /// that has it. `object` is not among them, as in MicroPython. It calls no
 /// Python and takes at most [`MAX_ORDER`] look-ups.

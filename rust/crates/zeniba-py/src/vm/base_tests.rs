@@ -13,7 +13,7 @@ use super::container_tests::collecting;
 use super::exception_tests::{output, prints};
 use super::generator_tests::module;
 use super::handler_tests::try_except_at;
-use super::testing::{Asm, Func, Image, Room, run};
+use super::testing::{Asm, Func, Image, Room, run, run_with};
 use super::traceback_tests::reports;
 use crate::Status;
 use crate::opcode::*;
@@ -877,4 +877,212 @@ fn a_long_class_name_is_written_once_by_repr() {
             assert_eq!(output(vm), expected.as_bytes(), "arena {arena}");
         });
     }
+}
+
+/// An error number costs the report one link, so a long nest keeps its end.
+///
+/// ```python
+/// x = "tail marker"
+/// x = OSError(2, x)   # 40 times
+/// print(str(x))
+/// raise x
+/// ```
+#[test]
+fn nested_error_numbers_are_written_to_the_end() {
+    let mut image = Image::new();
+    let [x, os_error, str_name, tail] =
+        ["x", "OSError", "str", "tail marker"].map(|n| image.name(n));
+    let mut code = a().with(LOAD_CONST_STRING, tail).with(STORE_NAME, x);
+    for _ in 0..40 {
+        code = code
+            .with(LOAD_NAME, os_error)
+            .small(2)
+            .with(LOAD_NAME, x)
+            .with(CALL_FUNCTION, 2)
+            .with(STORE_NAME, x);
+    }
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, str_name)
+            .with(LOAD_NAME, x)
+            .with(CALL_FUNCTION, 1)
+    });
+    code = code.with(LOAD_NAME, x).op(RAISE_OBJ);
+    let built = image.build(module(1, Vec::new(), code.end()));
+    let text = std::format!("{}tail marker", "[Errno 2] ENOENT: ".repeat(40));
+    let report = std::format!(
+        "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\n\
+         OSError: {text}\n"
+    );
+    let room = Room {
+        arena: 128 * 1024,
+        ..Room::default()
+    };
+    run(room, &built, |vm, status| {
+        assert_eq!(status, Status::Failed, "{:?}", vm.error());
+        assert_eq!(output(vm), std::format!("{text}\n").as_bytes());
+    });
+    reports(room, &built, &report);
+}
+
+/// A step follows a chain only as far as the work of looking for a `__str__`
+/// in each class order goes.
+///
+/// ```python
+/// C = Exception
+/// C = type("C", (C,), {})   # 60 times
+/// x = "tail"
+/// x = C(x)                  # 130 times
+/// print(x)
+/// ```
+#[test]
+fn a_long_chain_of_a_deep_class_is_shown_in_many_steps() {
+    // The steps of the program with and without the last call of `print`.
+    let steps = |shown: bool| {
+        let mut image = Image::new();
+        let [x, c, kind, exception, tail] =
+            ["x", "C", "type", "Exception", "tail"].map(|n| image.name(n));
+        let mut code = a().with(LOAD_NAME, exception).with(STORE_NAME, c);
+        for _ in 0..60 {
+            code = code
+                .with(LOAD_NAME, kind)
+                .with(LOAD_CONST_STRING, c)
+                .with(LOAD_NAME, c)
+                .with(BUILD_TUPLE, 1)
+                .with(BUILD_MAP, 0)
+                .with(CALL_FUNCTION, 3)
+                .with(STORE_NAME, c);
+        }
+        code = code.with(LOAD_CONST_STRING, tail).with(STORE_NAME, x);
+        for _ in 0..130 {
+            code = code
+                .with(LOAD_NAME, c)
+                .with(LOAD_NAME, x)
+                .with(CALL_FUNCTION, 1)
+                .with(STORE_NAME, x);
+        }
+        if shown {
+            code = print(&mut image, code, |code| code.with(LOAD_NAME, x));
+        }
+        let built = image.build(module(1, Vec::new(), code.end()));
+        let room = Room {
+            arena: 256 * 1024,
+            fuel: 1,
+            ..Room::default()
+        };
+        let count = core::cell::Cell::new(0);
+        run_with(
+            room,
+            &built,
+            |vm| {
+                while vm.run(1) == Status::Spent {
+                    count.set(count.get() + 1);
+                }
+            },
+            |vm, status| {
+                assert_eq!(status, Status::Finished, "{:?}", vm.error());
+                let expected: &[u8] = if shown { b"tail\n" } else { b"" };
+                assert_eq!(output(vm), expected);
+            },
+        );
+        count.get()
+    };
+    // 130 links with 62 classes each are more than 128,000 words to look at.
+    assert!(steps(true) - steps(false) > 25);
+}
+
+/// `super` past a class that has no built-in base does not reach its arguments,
+/// and an exception that was made before takes no part of the call.
+///
+/// ```python
+/// class M: pass
+/// class E(M, Exception): pass
+/// class G:
+///     def new(cls, name): return saved
+/// try: super(M, E("x")).args
+/// except AttributeError: print("no")
+/// saved = E()
+/// E.__new__ = staticmethod(G.new)
+/// print(E(name="x") is saved)
+/// ```
+#[test]
+fn super_past_a_mixin_and_a_new_with_an_instance_made_before() {
+    let mut image = Image::new();
+    let [
+        super_name,
+        m,
+        e,
+        g,
+        new,
+        new_method,
+        x,
+        args,
+        saved,
+        static_method,
+    ] = [
+        "super",
+        "M",
+        "E",
+        "G",
+        "new",
+        "__new__",
+        "x",
+        "args",
+        "saved",
+        "staticmethod",
+    ]
+    .map(|n| image.name(n));
+    let kept = method(
+        &mut image,
+        "new",
+        &["cls", "name"],
+        a().with(LOAD_GLOBAL, saved).op(RETURN_VALUE),
+    );
+    let children = std::vec![
+        body(&mut image, "M", Vec::new(), a()),
+        body(&mut image, "E", Vec::new(), a()),
+        body(&mut image, "G", std::vec![kept], a()),
+    ];
+    let mut code = class(&mut image, a(), "M", 0, &[]);
+    code = class(&mut image, code, "E", 1, &["M", "Exception"]);
+    code = class(&mut image, code, "G", 2, &[]);
+    code = caught(
+        &mut image,
+        code,
+        0,
+        "AttributeError",
+        |_, code| {
+            code.with(LOAD_NAME, super_name)
+                .with(LOAD_NAME, m)
+                .with(LOAD_NAME, e)
+                .with(LOAD_CONST_STRING, x)
+                .with(CALL_FUNCTION, 1)
+                .with(CALL_FUNCTION, 2)
+                .with(LOAD_ATTR, args)
+                .op(POP_TOP)
+        },
+        |image, code| {
+            let no = image.name("no");
+            print(image, code, |code| code.with(LOAD_CONST_STRING, no))
+        },
+    );
+    code = code
+        .with(LOAD_NAME, e)
+        .with(CALL_FUNCTION, 0)
+        .with(STORE_NAME, saved)
+        .with(LOAD_NAME, static_method)
+        .with(LOAD_NAME, g)
+        .with(LOAD_ATTR, new)
+        .with(CALL_FUNCTION, 1)
+        .with(LOAD_NAME, e)
+        .with(STORE_ATTR, new_method);
+    let name_key = image.name("name");
+    code = print(&mut image, code, |code| {
+        code.with(LOAD_NAME, e)
+            .with(LOAD_CONST_STRING, name_key)
+            .with(LOAD_CONST_STRING, x)
+            .with(CALL_FUNCTION, 0x100)
+            .with(LOAD_NAME, saved)
+            .binary(BinaryOp::Is)
+    });
+    check(&image, children, code, "no\nTrue\n");
 }

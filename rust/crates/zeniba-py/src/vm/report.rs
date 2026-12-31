@@ -14,7 +14,7 @@
 
 use super::{State, Vm};
 use crate::class;
-use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown};
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, Spent};
 use crate::exception::{self, trace};
 use crate::object::{self, Object, static_object};
 use crate::{Error, Fault, Value, opcode};
@@ -104,13 +104,16 @@ impl Vm<'_> {
         self.fuel = fuel;
         let mut report = match self.report {
             Some(report) => report,
-            None => Report {
-                shown: text::shown(&mut self.context(), raised, false)?,
-                part: 0,
-                cursor: Cursor::default(),
-                before: 0,
-                links: 0,
-            },
+            None => {
+                let (shown, links) = self.scan(raised)?;
+                Report {
+                    shown,
+                    part: 0,
+                    cursor: Cursor::default(),
+                    before: 0,
+                    links,
+                }
+            }
         };
         let done = loop {
             if let Shown::Further(next) = report.shown {
@@ -118,10 +121,13 @@ impl Vm<'_> {
                     break false;
                 }
                 // A ring is left out, and the line ends where it stands.
-                report.links += text::LINKS;
                 report.shown = match report.links > text::MAX_CHAIN {
                     true => Shown::Nothing,
-                    false => text::shown(&mut self.context(), next, false)?,
+                    false => {
+                        let (shown, links) = self.scan(next)?;
+                        report.links += links;
+                        shown
+                    }
                 };
                 continue;
             }
@@ -144,6 +150,13 @@ impl Vm<'_> {
         };
         self.report = Some(report);
         Ok(done)
+    }
+
+    /// What an exception shows, and the links that it took to find out.
+    fn scan(&mut self, exception: Value) -> Result<(Shown, usize), Fault> {
+        let mut spent = Spent::default();
+        let shown = text::shown_within(&mut self.context(), exception, false, &mut spent)?.0;
+        Ok((shown, spent.links))
     }
 
     /// The exception that is the second argument of an `OSError` with an error

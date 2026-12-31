@@ -243,7 +243,13 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
             frame.set_slot(INSTANCE, made)?;
             frame.pop()?;
-            Step::More(2)
+            // An exception that was made before has its built-in base, which
+            // takes nothing from this call.
+            let heap = frame.context().heap;
+            match exception::is_instance(heap, made)? && exception::given(heap, made)? {
+                true => Step::More(4),
+                false => Step::More(2),
+            }
         }
         2 => {
             let (instance, positional) = (frame.slot(INSTANCE)?, frame.slot(POSITIONAL)?);
@@ -267,14 +273,33 @@ fn construct(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 None => constructed(frame)?,
             }
         }
-        _ => {
+        // As step 2, for an instance that was made before.
+        4 => {
+            let instance = frame.slot(INSTANCE)?;
+            match class::lookup(&mut frame.context(), class, names::__INIT__)? {
+                Some(init) => {
+                    let (init, bound) =
+                        attribute::convert(&mut frame.context(), init, instance, class)?;
+                    frame.set_slot(CALLED, init)?;
+                    Step::CallPacked {
+                        first: bound,
+                        then: 5,
+                    }
+                }
+                None => Step::Done(instance),
+            }
+        }
+        then => {
             let returned = frame.top()?;
             if returned != Value::NONE {
                 let mut cx = frame.context();
                 let name = ops::type_name(&cx, returned)?;
                 return Err(cx.raise(Error::InitNotNone(name)));
             }
-            constructed(frame)?
+            match then {
+                5 => Step::Done(frame.slot(INSTANCE)?),
+                _ => constructed(frame)?,
+            }
         }
     })
 }

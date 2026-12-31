@@ -279,8 +279,10 @@ pub(crate) fn of_super(
         }
         return convert(cx, member, instance, of);
     }
-    // What the built-in base of an exception has, past all classes.
+    // What the built-in base of an exception has, past all classes, when the
+    // search after `of` gets to one: not after a class without it.
     if exception::is_instance(cx.heap, instance)?
+        && !exception::base_of(cx.heap, of)?.is_null()
         && let Some(value) = exception::attribute(cx, instance, name)?
     {
         return Ok((value, Value::NULL));

@@ -14,7 +14,7 @@ use super::compare::{item, read, reserve, small};
 use super::native::{Native, Step};
 use super::number_stepped::step_to_str;
 use crate::dict_methods::view;
-use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, write_part_to};
+use crate::exception::text::{self, Cursor, ERRNO_PARTS, Part, Shown, Spent, write_part_to};
 use crate::heap::Kind;
 use crate::int::{self, Begun, Style, TO_STR_SLOTS};
 use crate::object::{self, Calls, Object, Stepped, static_object};
@@ -238,15 +238,15 @@ pub(crate) fn str_target(
     cx: &mut Context<'_, '_>,
     value: Value,
 ) -> Result<Option<(Operation, Value)>, Fault> {
-    str_target_within(cx, value, &mut 0)
+    str_target_within(cx, value, &mut Spent::default())
 }
 
-/// [`str_target`] for a scan over several values, which share `links` (see
-/// [`text::shown_within`]).
+/// [`str_target`] for a scan over several values, which share what a scan may
+/// use (see [`text::shown_within`]).
 pub(crate) fn str_target_within(
     cx: &mut Context<'_, '_>,
     value: Value,
-    links: &mut usize,
+    spent: &mut Spent,
 ) -> Result<Option<(Operation, Value)>, Fault> {
     if !needs(cx, value)? {
         return Ok(None);
@@ -257,10 +257,12 @@ pub(crate) fn str_target_within(
     if !exception::is_instance(cx.heap, value)? {
         return Ok(Some((Operation::Show, value)));
     }
-    Ok(match text::shown_within(cx, value, true, links)?.0 {
-        Shown::Further(further) => Some((Operation::ShowStr, further)),
+    // A writer of a longer chain starts at `value` again, so that it counts
+    // each link once.
+    Ok(match text::shown_within(cx, value, true, spent)?.0 {
+        Shown::Further(_) => Some((Operation::ShowStr, value)),
         Shown::One(only) if class::text_method(cx, only, true)?.is_some() => {
-            Some((Operation::ShowStr, only))
+            Some((Operation::ShowStr, value))
         }
         Shown::One(only) if nested(cx, only)? => Some((Operation::Show, only)),
         Shown::One(only) if long_text(cx, only)? => Some((Operation::ShowStr, value)),
@@ -377,10 +379,10 @@ fn str_piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 
 /// Takes the next link of an exception.
 fn look(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
-    let mut links = 0;
-    let (shown, last) = text::shown_within(&mut frame.context(), value, true, &mut links)?;
+    let mut spent = Spent::default();
+    let (shown, last) = text::shown_within(&mut frame.context(), value, true, &mut spent)?;
     match shown {
-        Shown::Further(_) | Shown::One(_) => follow_links(frame, links)?,
+        Shown::Further(_) | Shown::One(_) => follow_links(frame, spent.links)?,
         _ => {}
     }
     Ok(match shown {
