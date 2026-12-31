@@ -5,10 +5,14 @@
 //! can run again.
 
 use super::Vm;
+use super::call::After;
 use crate::code::{self, Code};
 use crate::heap::Kind;
 use crate::opcode::{self, Arg, Instruction};
-use crate::{Error, Fault, Value, exception};
+use crate::{Error, Fault, Value, class, exception, names, object};
+
+/// The phase of a `raise` that waits for the call of its class.
+const RAISING: u8 = 1;
 
 /// Where the frame goes after an instruction.
 pub(super) enum Flow {
@@ -63,6 +67,39 @@ impl Vm<'_> {
             return Err(self.throw(made));
         }
         Err(self.context().raise(Error::NotException))
+    }
+
+    /// `raise` of the operand `from_top`: of a class of the program, or what
+    /// [`Self::raise_object`] takes. `operands` are those of the instruction.
+    fn raise_operand(&mut self, from_top: usize, operands: usize) -> Result<Flow, Fault> {
+        let object = self.operand(from_top)?;
+        if !exception::is_instance(&self.heap, object)?
+            && !exception::is_exception_type(object)
+            && exception::is_raisable_class(&self.heap, object)?
+        {
+            return self.raise_class(object, operands);
+        }
+        self.raise_object(object)
+    }
+
+    /// `raise` of a class of the program. One with `__new__` or `__init__` is
+    /// called, in place of the operands, so that its result has a slot.
+    fn raise_class(&mut self, class: Value, operands: usize) -> Result<Flow, Fault> {
+        let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
+        let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
+        if new.is_none() && init.is_none() {
+            let made = class::new_instance(&mut self.heap, class)?;
+            exception::give_args(&mut self.heap, made, Value::EMPTY_TUPLE)?;
+            return Err(self.throw(made));
+        }
+        let slots = [
+            Value::NULL,
+            Value::EMPTY_TUPLE,
+            Value::NULL,
+            class,
+            Value::NULL,
+        ];
+        self.push_operation(object::CONSTRUCT, &slots, operands, After::Resume(RAISING))
     }
 
     fn execute(&mut self, code: &Code, instruction: &Instruction) -> Result<Flow, Fault> {
@@ -189,17 +226,22 @@ impl Vm<'_> {
                 Some(exception) => Err(self.throw(exception)),
                 None => Err(self.context().raise(Error::NoActiveException)),
             },
-            (opcode::RAISE_OBJ, _) => {
-                let object = self.operand(0)?;
-                self.raise_object(object)
+            // What the call of a class gave is on top, in place of the
+            // operands. It has to be an exception already.
+            (opcode::RAISE_OBJ | opcode::RAISE_FROM, _) if self.frame()?.phase == RAISING => {
+                self.frame_mut()?.phase = 0;
+                let made = self.operand(0)?;
+                if !exception::is_instance(&self.heap, made)? {
+                    return Err(self.context().raise(Error::NotException));
+                }
+                Err(self.throw(made))
             }
+            (opcode::RAISE_OBJ, _) => self.raise_operand(0, 1),
             (opcode::RAISE_FROM, _) => {
                 // The cause is ignored, as MicroPython does.
                 self.operand(0)?;
-                let object = self.operand(1)?;
-                self.raise_object(object)
+                self.raise_operand(1, 2)
             }
-
             (opcode::YIELD_VALUE, _) => self.yield_value(instruction),
             (opcode::YIELD_FROM, _) => self.yield_from(),
             (opcode::IMPORT_NAME, Arg::Name(n)) => self.import_name(code, n),

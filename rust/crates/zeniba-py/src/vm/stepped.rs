@@ -17,7 +17,7 @@ use crate::int::{Budget, Job, SLOTS};
 use crate::object::{self, Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation};
-use crate::{Error, Fault, Value, exception, list, names};
+use crate::{Error, Fault, Later, Value, class, exception, list, names};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -288,6 +288,20 @@ fn throw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 object
             } else if exception::is_exception_type(object) {
                 exception::new(context.heap, object, Value::EMPTY_TUPLE)?
+            } else if exception::is_raisable_class(context.heap, object)? {
+                let mut context = frame.context();
+                let new = class::lookup(&mut context, object, names::__NEW__)?;
+                let init = class::lookup(&mut context, object, names::__INIT__)?;
+                // A class that runs Python to make its instance is not yet
+                // made here.
+                if new.is_some() || init.is_some() {
+                    return ops::not_yet(&mut context, Later::Rs13);
+                }
+                let made = class::new_instance(context.heap, object)?;
+                if exception::is_instance(context.heap, made)? {
+                    exception::give_args(context.heap, made, Value::EMPTY_TUPLE)?;
+                }
+                made
             } else {
                 // It is raised inside the generator, which can catch it.
                 exception::new_error(context.heap, Error::NotException)?

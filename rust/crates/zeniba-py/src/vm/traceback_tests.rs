@@ -23,7 +23,7 @@ fn report(vm: &mut Vm<'_>, fuel: u32) -> std::string::String {
 }
 
 /// Runs an image that fails and compares its report, whole and in pieces.
-fn reports(room: Room, image: &[u8], expected: &str) {
+pub(super) fn reports(room: Room, image: &[u8], expected: &str) {
     for fuel in [1, u32::MAX] {
         run(room, image, |vm, status| {
             assert_eq!(status, Status::Failed);

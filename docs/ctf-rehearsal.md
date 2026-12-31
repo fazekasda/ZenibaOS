@@ -15,9 +15,9 @@ For the hour before the event, use [the short checklist](ctf-event-hour.md).
 
 A restart, also by ejecting the USB drive, starts whatever is in **Settings**, **Boot apps**. A worker there starts by itself. The game's worker starts with the radio off, but [step 8](#8-radio-bench-run-permitted-place-only) puts a bench worker in the same folder that goes on the air as soon as it starts. So both slots are `none` at every step except during the boot test of step 6. The screen writes this as `FG: none` and `WK: none (slot free)`.
 
-**With the CTF worker in a boot slot, do not press HOME after a restart until the worker is ready.** Do not delete files or save Wi-Fi settings before that either. In Citizen press B, DOWN until **Capture the flag** shows, then B. `NO GAME YET` means ready. For any other answer, and when it fails, follow [the event list](ctf-event-hour.md#after-every-reset). B on CTF Controls loads the worker, too: wherever a step says B and A, [wait until the worker runs](ctf-event-hour.md#after-b-on-ctf-controls) before you press A. The fault behind this was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)).
+**With the CTF worker in a boot slot, wait after a restart until the worker is ready.** In Citizen press B, DOWN until **Capture the flag** shows, then B. `NO GAME YET` means ready. For any other answer, and when it fails, follow [the event list](ctf-event-hour.md#after-every-reset). B on CTF Controls loads the worker, too: wherever a step says B and A, [wait until the worker runs](ctf-event-hour.md#after-b-on-ctf-controls) before you press A. HOME while the worker loads could break the load in the build for 40C3. The present image has the fix, tried in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)).
 
-**If you bring your own app and worker, use files only in the app and not in the worker.** The file systems have no lock, so data can be lost if both use files at the same moment. Use full paths, such as `/notes.txt`, not plain names ([the rules](ctf-event-hour.md#if-your-own-app-or-worker-uses-files)).
+**If you bring your own app and worker**, use full paths, such as `/notes.txt`, not plain names, and no `os.chdir()` ([the rules](ctf-event-hour.md#if-your-own-app-or-worker-uses-files)).
 
 ## Equipment
 
@@ -51,7 +51,7 @@ nix build .#tufty2350-v1-candidate -o v1
 sha256sum ctf/*.uf2 v1/*.uf2
 ```
 
-See: three builds without an error. The CTF UF2 of the documented image is `42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc` ([figures](ctf-network.md#figures)). A commit that changes the firmware gives another digest.
+See: three builds without an error. The CTF UF2 of the documented image is `94d08e39c190deeef61cae424056ca42d62335cf90cd91e5ef894ecd6da556ec` ([figures](ctf-network.md#figures)). A commit that changes the firmware gives another digest.
 
 Write: the commit and both digests.
 
@@ -107,9 +107,9 @@ Gate: worker load time and Controls on a badge ([CTF07, CTF08](ctf-interfaces.md
 
 This is the boot that froze on 23 December 2026. The [cause and fix](threaded-vm.md#the-parsers-arena) are in the image. The fix is not confirmed on a badge.
 
-Do: **Settings**, **Boot apps**: `FG: citizen`, `WK: ctf`, save. Press RESET. Wait for `NO GAME YET` under **Capture the flag** in Citizen before you press HOME ([why](#boot-apps-and-restarts)). Repeat at least ten times, and once after the battery and cable were both off.
+Do: **Settings**, **Boot apps**: `FG: citizen`, `WK: ctf`, save. Press RESET. Wait for `NO GAME YET` under **Capture the flag** in Citizen. Repeat at least ten times, and once after the battery and cable were both off. Then press HOME while the worker still loads in five more boots.
 
-See: Citizen's name card each time, buttons react, and CTF Controls opens (launcher, A) with the worker answering. No freeze and no panic line in the log.
+See: Citizen's name card each time, buttons react, and CTF Controls opens (launcher, A) with the worker answering, also after an early HOME. No freeze and no panic line in the log.
 
 Write: the number of boots, every `failed to start` in the launcher, and every freeze or restart with its log lines. If the badge restarted by itself, read the [panic record](panic-recovery.md) before anything else restarts it. With the hotspot off, press Ctrl-C and type:
 

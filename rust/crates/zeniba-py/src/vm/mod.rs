@@ -7,6 +7,8 @@
 pub(crate) mod access;
 #[cfg(test)]
 mod attribute_tests;
+#[cfg(test)]
+mod base_tests;
 mod call;
 #[cfg(test)]
 mod call_tests;
@@ -61,6 +63,8 @@ pub(crate) mod stepped;
 #[cfg(test)]
 mod stepped_tests;
 pub(crate) mod system;
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]

@@ -244,9 +244,12 @@ pub(crate) enum Operation {
     /// The `repr` of left, written to the `bytearray` right, or to the host
     /// if it is `NULL`.
     Show,
-    /// The `str` of the exception left, written as [`Operation::Show`] writes,
-    /// for one whose text takes more than a step.
+    /// The `str` of left, written as [`Operation::Show`] writes: of an
+    /// instance with a `__str__`, or of an exception whose text takes more than
+    /// a step.
     ShowStr,
+    /// Calls the function left, with right unless it is `NULL`.
+    Invoke,
     /// The hash of the tuple left.
     Hash,
     /// [`table`] with the dictionary left, the key right and the value third.
@@ -325,8 +328,10 @@ pub(crate) fn type_value(cx: &Context<'_, '_>, value: Value) -> Result<Value, Fa
 
 /// The type of an exception is that of its class.
 fn exception_type(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Fault> {
-    match static_object(exception::class_of(cx.heap, value)?) {
+    let class = exception::class_of(cx.heap, value)?;
+    match static_object(class) {
         Some(Object::Type(class)) => Ok(class),
+        _ if class::is_class(cx.heap, class)? => Ok(&types::INSTANCE),
         _ => Err(Fault::Corrupt),
     }
 }
@@ -455,7 +460,7 @@ pub fn binary(
                 }
             });
         }
-        BinaryOp::ExceptionMatch => return value(exception_match(cx, left, right)?),
+        BinaryOp::ExceptionMatch => return exception_match(cx, left, right),
         BinaryOp::In => return contains(cx, right, left),
         _ => {}
     }
@@ -507,6 +512,7 @@ pub(crate) fn operate(
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
         Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
+        Operation::Invoke => Reply::Frame(object::TEXT_CALL, left, right),
         // The hash of a `frozenset` is made of the hashes that it stores.
         Operation::Hash if set_methods::is_set(cx.heap, left)? => {
             Reply::Value(number_builtins::hash(cx, left)?)
@@ -557,14 +563,13 @@ fn is_sequence(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 }
 
 /// `except right:`. A marker of a pending jump is no exception.
-fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Value, Fault> {
+fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Outcome, Fault> {
+    if exception::is_long_match(cx.heap, right)? {
+        return Ok(Outcome::Frame(object::ANY_MATCH, left, right));
+    }
     match exception::matches(cx, left, right)? {
-        Ok(found) => Ok(Value::bool(found)),
-        Err(refused) => {
-            let (left, right) = (type_name(cx, left)?, type_name(cx, refused)?);
-            let op = BinaryOp::ExceptionMatch;
-            Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
-        }
+        Ok(found) => Ok(Outcome::Value(Value::bool(found))),
+        Err(item) => Err(exception::refused(cx, left, item)?),
     }
 }
 

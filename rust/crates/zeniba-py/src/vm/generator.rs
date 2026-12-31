@@ -198,7 +198,7 @@ impl Vm<'_> {
                 return Ok(());
             }
             // A built-in iterator cannot take it.
-            let class = exception::class_of(&self.heap, raised)?;
+            let class = exception::base_class_of(&self.heap, raised)?;
             if exception::is_subclass(class, object::STOP_ITERATION) {
                 self.error = Some(Error::GeneratorStopIteration);
                 return Ok(());
@@ -318,7 +318,7 @@ impl Vm<'_> {
     fn end_yield_from(&mut self, result: Value) -> Result<(), Fault> {
         if self.frame()?.phase == THROWN {
             let thrown = self.operand(0)?;
-            let class = exception::class_of(&self.heap, thrown)?;
+            let class = exception::base_class_of(&self.heap, thrown)?;
             if exception::is_subclass(class, object::GENERATOR_EXIT) {
                 return Err(self.throw(thrown));
             }
@@ -415,7 +415,7 @@ impl Vm<'_> {
             return Ok(());
         }
         self.finish_generator(generator)?;
-        let class = exception::class_of(&self.heap, self.raised)?;
+        let class = exception::base_class_of(&self.heap, self.raised)?;
         if exception::is_subclass(class, object::STOP_ITERATION) {
             // The next step makes it, so this one allocates nothing.
             self.raised = Value::NULL;

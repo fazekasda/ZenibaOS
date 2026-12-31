@@ -331,8 +331,7 @@ fn a_handle_has_a_repr_and_a_str() {
 fn a_method_of_a_type_refuses_another_handle() {
     for method in ["read", "close", "__enter__"] {
         let mut image = Image::new();
-        let [sample, file, method] =
-            ["sample", "file", method].map(|name| image.name(name));
+        let [sample, file, method] = ["sample", "file", method].map(|name| image.name(name));
         let code = imported(&mut image)
             .with(LOAD_NAME, sample)
             .with(LOAD_ATTR, file)
@@ -472,8 +471,7 @@ fn a_kept_function_can_close_a_handle_that_is_waited_for() {
 #[test]
 fn a_call_without_room_stays_pending() {
     let mut image = Image::new();
-    let [g, set, read, sample] =
-        ["g", "set", "read", "sample"].map(|name| image.name(name));
+    let [g, set, read, sample] = ["g", "set", "read", "sample"].map(|name| image.name(name));
     let child = Func {
         name: g,
         n_state: 8,
@@ -524,16 +522,8 @@ enum View {
 /// collections, then `print(bytes(v))` when there is a view.
 fn shared_view(how: View) -> Board {
     let mut image = Image::new();
-    let [v, n, slice, sample, print, bytes, memoryview] = [
-        "v",
-        "n",
-        "slice",
-        "sample",
-        "print",
-        "bytes",
-        "memoryview",
-    ]
-    .map(|name| image.name(name));
+    let [v, n, slice, sample, print, bytes, memoryview] =
+        ["v", "n", "slice", "sample", "print", "bytes", "memoryview"].map(|name| image.name(name));
     let code = imported(&mut image)
         .with(LOAD_NAME, sample)
         .with(LOAD_METHOD, slice)
@@ -678,8 +668,7 @@ fn a_value_that_cannot_be_called_is_not_kept() {
 #[test]
 fn the_table_refuses_the_seventeenth_function() {
     let mut image = Image::new();
-    let [n, set, sample, print] =
-        ["n", "set", "sample", "print"].map(|name| image.name(name));
+    let [n, set, sample, print] = ["n", "set", "sample", "print"].map(|name| image.name(name));
     let code = imported(&mut image)
         .small(17)
         .with(STORE_NAME, n)

@@ -45,7 +45,12 @@ impl Vm<'_> {
             }
             Ok(Loaded::Call(invoke)) => self.start_access(&invoke, 0, After::Next(after)),
             // MicroPython raises `ImportError` for a name that is not there.
-            Err(Fault::Raise) if matches!(self.error, Some(Error::NoAttribute { .. })) => {
+            Err(Fault::Raise)
+                if matches!(
+                    self.error,
+                    Some(Error::NoAttribute { .. } | Error::TypeNoAttribute { .. })
+                ) =>
+            {
                 Err(self.context().raise(Error::CannotImportName(name)))
             }
             Err(fault) => Err(fault),

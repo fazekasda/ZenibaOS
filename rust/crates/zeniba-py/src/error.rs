@@ -298,6 +298,8 @@ pub enum Error {
     NoSuchAttribute,
     /// `RuntimeError: name too long`, for an attribute name.
     NameTooLong,
+    /// `TypeError: multiple bases have instance lay-out conflict`.
+    LayoutConflict,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -411,7 +413,8 @@ impl Error {
             | Self::UserType
             | Self::NotClass
             | Self::NotClassInfo
-            | Self::BadType => object::TYPE_ERROR,
+            | Self::BadType
+            | Self::LayoutConflict => object::TYPE_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -632,6 +635,7 @@ impl Error {
             Self::Unreadable => none(117),
             Self::NoSuchAttribute => none(118),
             Self::NameTooLong => none(119),
+            Self::LayoutConflict => none(120),
         }
     }
 
@@ -791,6 +795,7 @@ impl Error {
             117 => Self::Unreadable,
             118 => Self::NoSuchAttribute,
             119 => Self::NameTooLong,
+            120 => Self::LayoutConflict,
             _ => return None,
         })
     }
@@ -837,6 +842,7 @@ mod tests {
             Error::Unreadable,
             Error::NoSuchAttribute,
             Error::NameTooLong,
+            Error::LayoutConflict,
             Error::Format(FormatText::IncompleteKey),
             Error::UnsupportedFormat {
                 code: 0xff,

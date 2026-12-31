@@ -290,6 +290,9 @@ pub static SUPER: Type = Type {
 /// `ops::type_value` reads from it.
 pub static INSTANCE: Type = Type {
     name: names::OBJECT,
+    // Only an exception is written this way, and every other instance by a
+    // frame.
+    print: Some(crate::exception::text::print),
     ..EMPTY_SLOTS
 };
 

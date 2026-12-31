@@ -209,13 +209,7 @@ fn a_module_has_its_members() {
 fn from_takes_names_and_a_star_takes_the_public_ones() {
     let mut image = Image::new();
     let [count, key, get, print] = ["count", "key", "get", "print"].map(|n| image.name(n));
-    let code = import(
-        &mut image,
-        Asm::default(),
-        "sample",
-        0,
-        &["count", "copy"],
-    );
+    let code = import(&mut image, Asm::default(), "sample", 0, &["count", "copy"]);
     let mut code = code
         .with(IMPORT_FROM, count)
         .with(STORE_NAME, count)
