@@ -51,6 +51,14 @@ impl Host for Terminal {
         }
     }
 
+    fn platform(&self) -> &'static str {
+        "linux"
+    }
+
+    fn machine(&self) -> &'static str {
+        "zeniba-host"
+    }
+
     fn as_any(&mut self) -> &mut dyn Any {
         self
     }
@@ -249,8 +257,28 @@ fn run(options: &Options) -> ExitCode {
         }
         Err(_) => return corrupt("start"),
     }
+    // The Unix program takes them as `-c`, the module or the script first.
+    let (argv, path) = arguments(options);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    match vm.set_arguments(&argv, &path) {
+        Ok(()) => {}
+        Err(Fault::NoSpace) => {
+            say("MemoryError: the heap cannot hold the arguments");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => return corrupt("arguments"),
+    }
+    let fuel = if options.gc_every_step {
+        1
+    } else {
+        options.fuel
+    };
     loop {
-        match vm.run(options.fuel) {
+        if options.gc_every_step && vm.request_collection().is_err() {
+            return corrupt("collection");
+        }
+        match vm.run(fuel) {
             Status::Spent => {}
             Status::Finished => return ExitCode::SUCCESS,
             Status::Failed => break,
@@ -272,6 +300,37 @@ fn run(options: &Options) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `sys.argv` and `sys.path` as `ports/unix/main.c` fills them.
+fn arguments(options: &Options) -> (Vec<String>, Vec<String>) {
+    let (first, folder) = match &options.source {
+        Source::Command(_) => ("-c".to_string(), String::new()),
+        Source::Module(name) => (name.clone(), String::new()),
+        Source::File(path) => {
+            // MicroPython resolves the path first, so links lead to the folder
+            // of the file.
+            let folder = fs::canonicalize(path)
+                .ok()
+                .and_then(|path| path.parent().map(|p| p.to_string_lossy().into_owned()));
+            (
+                path.to_string_lossy().into_owned(),
+                folder.unwrap_or_default(),
+            )
+        }
+    };
+    let rest = options
+        .rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned());
+    let argv = std::iter::once(first).chain(rest).collect();
+    let variable = std::env::var("MICROPYPATH")
+        .unwrap_or_else(|_| ".frozen:~/.micropython/lib:/usr/lib/micropython".to_string());
+    let entries = variable.split(':').filter(|entry| !entry.is_empty());
+    let path = std::iter::once(folder)
+        .chain(entries.map(str::to_string))
+        .collect();
+    (argv, path)
 }
 
 /// The report and the exit code after an uncaught exception. `-m` follows

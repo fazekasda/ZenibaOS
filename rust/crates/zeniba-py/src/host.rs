@@ -14,6 +14,14 @@ pub(crate) const WORDS_PER_FUEL: usize = 16;
 
 /// The system around one process.
 pub trait Host {
+    /// `sys.platform`: the name that MicroPython has for this kind of system.
+    fn platform(&self) -> &'static str {
+        "rp2"
+    }
+    /// `sys.implementation._machine`.
+    fn machine(&self) -> &'static str {
+        "ZenibaOS with RP2350"
+    }
     /// Output of the program, such as what `print` writes.
     fn write(&mut self, bytes: &[u8]);
     /// Copies bytes of the shared buffer that a handle of `kind` with `number`

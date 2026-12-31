@@ -21,11 +21,12 @@
 use crate::bind::Function;
 use crate::handle::PyType;
 use crate::heap::Kind;
-use crate::names::{self, find_static, static_text};
+use crate::names::{self, find_static, required, static_text};
 use crate::object::{self, Object, Type, static_object};
+use crate::ops::Reply;
 use crate::ops::types::EMPTY_SLOTS;
 use crate::string::{alloc_text, str_bytes};
-use crate::{Class, Context, Error, Fault, Later, Value, float};
+use crate::{Class, Context, Error, Fault, Later, Value, dict, float, int, system};
 
 /// The 27 bits of an index are the number of the module, then the member (0 is
 /// the module, `n` is member `n-1`), then a method of a type that is a member
@@ -56,6 +57,24 @@ pub enum Member {
     /// A submodule. Its name is that of the module, a dot and the name of the
     /// member, and the [`ModuleList`] holds it too.
     Module(&'static Module),
+    /// An `int`, made each time it is read.
+    Int(i64),
+    /// A tuple of immediates, made each time it is read.
+    Tuple(&'static [Value]),
+    /// A value of this process, at this place of its block (`system`). Only
+    /// the VM's own modules have these.
+    State(usize),
+    /// A `str` that the owner of the VM says.
+    Host(HostText),
+}
+
+/// What [`Member::Host`] asks the host for.
+#[derive(Clone, Copy)]
+pub enum HostText {
+    /// `sys.platform`.
+    Platform,
+    /// `sys.implementation._machine`.
+    Machine,
 }
 
 /// A built-in module. [`Module::new`] checks the table, so a table that
@@ -145,9 +164,14 @@ pub const fn ordered<const N: usize>(mut members: [(Value, Member); N]) -> [(Val
     members
 }
 
-/// The modules that the VM itself has. `sys` and the like come here.
-const OWN: &[&Module] = &[];
-const _: ModuleList = ModuleList::new(OWN);
+/// The modules that the VM itself has.
+const OWN: &[&Module] = &[
+    &system::SYS,
+    &system::IMPLEMENTATION,
+    &system::GC,
+    &system::MICROPYTHON,
+];
+const _: ModuleList = ModuleList::checked(OWN);
 
 /// The modules that an owner adds to a VM, checked as a whole.
 pub struct ModuleList {
@@ -155,6 +179,29 @@ pub struct ModuleList {
 }
 
 impl ModuleList {
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::panic,
+        reason = "evaluated by the compiler for a static list, which rejects both"
+    )]
+    /// As [`ModuleList::checked`], and no module may have the name of one of
+    /// the VM.
+    pub const fn new(modules: &'static [&'static Module]) -> Self {
+        let mut at = 0;
+        while at < modules.len() {
+            let mut own = 0;
+            while own < OWN.len() {
+                assert!(
+                    modules[at].name.bits() != OWN[own].name.bits(),
+                    "a module of the VM has this name"
+                );
+                own += 1;
+            }
+            at += 1;
+        }
+        Self::checked(modules)
+    }
+
     /// For constants only: a list that is too long, has a name twice or lacks
     /// a submodule of one of its modules does not compile. At run time it
     /// would panic.
@@ -163,7 +210,7 @@ impl ModuleList {
         clippy::panic,
         reason = "evaluated by the compiler for a static list, which rejects both"
     )]
-    pub const fn new(modules: &'static [&'static Module]) -> Self {
+    const fn checked(modules: &'static [&'static Module]) -> Self {
         assert!(modules.len() <= MAX_MODULES - OWN.len(), "too many modules");
         let mut at = 0;
         while at < modules.len() {
@@ -234,16 +281,36 @@ const fn listed(modules: &[&Module], name: Value) -> bool {
 }
 
 /// The modules of one VM: its own and then the ones of its owner.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct Modules {
     given: &'static [&'static Module],
+    /// The block of [`system::new_state`], `NULL` before a program.
+    state: Value,
+}
+
+impl Default for Modules {
+    fn default() -> Self {
+        Self {
+            given: &[],
+            state: Value::NULL,
+        }
+    }
 }
 
 impl Modules {
     pub(crate) fn new(list: &ModuleList) -> Self {
         Self {
             given: list.modules,
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn state(self) -> Value {
+        self.state
+    }
+
+    pub(crate) fn set_state(&mut self, state: Value) {
+        self.state = state;
     }
 
     fn get(self, number: usize) -> Option<&'static Module> {
@@ -383,13 +450,21 @@ fn value_of(
     match member {
         Member::Value(value) => Ok(value),
         Member::Float(x) => float::new(cx.heap, x),
-        Member::Str(text) => match find_static(text.as_bytes()) {
-            Some(name) => Ok(name),
-            None => {
-                cx.charge(text.len() / 4);
-                alloc_text(cx.heap, Kind::Str, text.as_bytes())
-            }
-        },
+        Member::Str(text) => text_value(cx, text),
+        Member::Host(which) => {
+            let text = match which {
+                HostText::Platform => cx.host.platform(),
+                HostText::Machine => cx.host.machine(),
+            };
+            text_value(cx, text)
+        }
+        Member::Int(n) => int::from_i64(cx.heap, n),
+        Member::Tuple(items) => {
+            let tuple = cx.heap.alloc_filling(Kind::Tuple, items.len())?;
+            cx.heap.fill(tuple, items)?;
+            Ok(tuple)
+        }
+        Member::State(at) => system::get(cx.heap, cx.modules.state(), at),
         Member::Bytes(bytes) => {
             cx.charge(bytes.len() / 4);
             alloc_text(cx.heap, Kind::Bytes, bytes)
@@ -400,6 +475,32 @@ fn value_of(
             immediate(number, 0)
         }
     }
+}
+
+fn text_value(cx: &mut Context<'_, '_>, text: &str) -> Result<Value, Fault> {
+    match find_static(text.as_bytes()) {
+        Some(name) => Ok(name),
+        None => {
+            cx.charge(text.len() / 4);
+            alloc_text(cx.heap, Kind::Str, text.as_bytes())
+        }
+    }
+}
+
+/// `sys.path = value`, the one store that a built-in module takes
+/// (`MICROPY_PY_SYS_ATTR_DELEGATION`).
+fn set_attribute(
+    cx: &mut Context<'_, '_>,
+    module: Value,
+    name: Value,
+    value: Value,
+) -> Result<Reply, Fault> {
+    let sys = module_of(cx.modules, module).is_some_and(|(_, m)| m.name == system::SYS.name);
+    if !sys || name != required("path") || value.is_null() {
+        return Ok(Reply::Unsupported);
+    }
+    system::set(cx.heap, cx.modules.state(), system::PATH, value)?;
+    Ok(Reply::Value(Value::NONE))
 }
 
 /// The attribute `name` of a module, `None` if there is none or the value is no
@@ -429,8 +530,10 @@ pub(crate) fn public(
     value: Value,
     from: usize,
 ) -> Result<Option<(usize, Value, Value)>, Fault> {
+    // What a program has put into `sys.modules` has its names in a dictionary
+    // of its own, which comes with the modules of files.
     let Some((number, module)) = module_of(cx.modules, value) else {
-        return Err(cx.raise(Error::WrongArgumentType));
+        return Err(cx.raise(Error::NotImplemented(Later::Rs32)));
     };
     for (at, &(name, member)) in module.members.iter().enumerate().skip(from) {
         let Class::Name(id) = name.class() else {
@@ -449,8 +552,25 @@ pub(crate) fn not_built_in<T>(cx: &mut Context<'_, '_>) -> Result<T, Fault> {
     Err(cx.raise(Error::NotImplemented(Later::Rs32)))
 }
 
+/// What `sys.modules` has under this name.
+fn loaded(cx: &mut Context<'_, '_>, name: &[u8]) -> Result<Option<Value>, Fault> {
+    let modules = system::get(cx.heap, cx.modules.state(), system::MODULES)?;
+    if dict::used(cx.heap, modules)? == 0 {
+        return Ok(None);
+    }
+    let name = match find_static(name) {
+        Some(name) => name,
+        None => cx
+            .names
+            .intern(cx.heap, name)?
+            .map_err(|_| Fault::Corrupt)?,
+    };
+    dict::get(cx.heap, modules, name)
+}
+
 /// `import name`: the module, or with `leaf` unset the first package of a
-/// dotted name, as `mp_builtin___import___default`.
+/// dotted name, as `mp_builtin___import___default`. What a program has put
+/// into `sys.modules` comes before a built-in module.
 pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Result<Value, Fault> {
     let mut buffer = [0; MAX_NAME];
     let text = str_bytes(cx.heap, name)?;
@@ -462,38 +582,49 @@ pub(crate) fn import(cx: &mut Context<'_, '_>, name: Value, leaf: bool) -> Resul
     let text = buffer.get(..len).ok_or(Fault::Corrupt)?;
     cx.charge(len / 4);
 
-    let mut parts = text.split(|&byte| byte == b'.');
-    let first = parts.next().ok_or(Fault::Corrupt)?;
-    let found = find_static(first).and_then(|name| cx.modules.find(name));
-    let Some((top, mut module)) = found else {
-        return not_built_in(cx);
-    };
-    let mut number = top;
+    let (mut top, mut at) = (Value::NULL, Value::NULL);
     // The bytes of the name that have been found.
-    let mut end = first.len();
-    for part in parts {
-        end += 1 + part.len();
-        let inner = find_static(part).and_then(|name| module.find(name));
-        match inner {
-            Some((_, Member::Module(inner))) => {
-                module = inner;
-                number = cx.modules.find(inner.name).ok_or(Fault::Corrupt)?.0;
+    let mut end = 0;
+    for part in text.split(|&byte| byte == b'.') {
+        end += part.len() + usize::from(!at.is_null());
+        let prefix = text.get(..end).ok_or(Fault::Corrupt)?;
+        let found = match loaded(cx, prefix)? {
+            Some(value) => Some(value),
+            None if at.is_null() => {
+                match find_static(part).and_then(|name| cx.modules.find(name)) {
+                    Some((number, _)) => Some(immediate(number, 0)?),
+                    None => return not_built_in(cx),
+                }
             }
-            // A built-in module is no package, so no file can be in it.
-            _ => {
-                let missing = match end == len {
-                    true => name,
-                    false => {
-                        let prefix = text.get(..end).ok_or(Fault::Corrupt)?;
-                        let interned = cx.names.intern(cx.heap, prefix)?;
-                        interned.map_err(|_| Fault::Corrupt)?
+            None => {
+                let inner = module_of(cx.modules, at)
+                    .and_then(|(_, module)| find_static(part).and_then(|name| module.find(name)));
+                match inner {
+                    Some((_, Member::Module(inner))) => {
+                        let number = cx.modules.find(inner.name).ok_or(Fault::Corrupt)?.0;
+                        Some(immediate(number, 0)?)
                     }
-                };
-                return Err(cx.raise(Error::NoModule(missing)));
+                    // A built-in module is no package, so no file can be in it.
+                    _ => None,
+                }
             }
+        };
+        let Some(found) = found else {
+            let missing = match end == len {
+                true => name,
+                false => cx
+                    .names
+                    .intern(cx.heap, prefix)?
+                    .map_err(|_| Fault::Corrupt)?,
+            };
+            return Err(cx.raise(Error::NoModule(missing)));
+        };
+        if at.is_null() {
+            top = found;
         }
+        at = found;
     }
-    immediate(if leaf { number } else { top }, 0)
+    Ok(if leaf { at } else { top })
 }
 
 /// The type of a module object.
@@ -501,6 +632,7 @@ pub(crate) static MODULE: Type = Type {
     name: names::MODULE,
     object: object::MODULE_TYPE,
     attribute: Some(member),
+    set_attribute: Some(set_attribute),
     print: Some(print),
     ..EMPTY_SLOTS
 };

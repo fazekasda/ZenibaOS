@@ -1,9 +1,11 @@
 //! The `IMPORT_*` instructions. `module` has the rules.
 
 use super::Vm;
+use super::call::After;
 use super::step::Flow;
+use crate::attribute::Loaded;
 use crate::code::Code;
-use crate::{Error, Fault, Value, dict, module};
+use crate::{Error, Fault, Value, dict, module, ops};
 
 impl Vm<'_> {
     /// Operands: the level of a relative import below, and the names that
@@ -22,13 +24,31 @@ impl Vm<'_> {
         Ok(Flow::Next)
     }
 
-    /// Pushes the name from the module on top.
-    pub(super) fn import_from(&mut self, code: &Code, n: u32) -> Result<Flow, Fault> {
+    /// Pushes the name from the module on top. What a program has put into
+    /// `sys.modules` may be any value, whose attribute it then is, also one
+    /// that a call gives.
+    pub(super) fn import_from(&mut self, code: &Code, n: u32, after: u8) -> Result<Flow, Fault> {
         let name = self.name(code, n)?;
         let module = self.operand(0)?;
-        match module::member(&mut self.context(), module, name)? {
-            Some(value) => self.load(value),
-            None => Err(self.context().raise(Error::CannotImportName(name))),
+        if module::is_module(module) {
+            return match module::member(&mut self.context(), module, name)? {
+                Some(value) => self.load(value),
+                None => Err(self.context().raise(Error::CannotImportName(name))),
+            };
+        }
+        match ops::load(&mut self.context(), module, name) {
+            Ok(Loaded::Found(mut value, receiver)) => {
+                if !receiver.is_null() {
+                    value = self.bind(value, receiver)?;
+                }
+                self.load(value)
+            }
+            Ok(Loaded::Call(invoke)) => self.start_access(&invoke, 0, After::Next(after)),
+            // MicroPython raises `ImportError` for a name that is not there.
+            Err(Fault::Raise) if matches!(self.error, Some(Error::NoAttribute { .. })) => {
+                Err(self.context().raise(Error::CannotImportName(name)))
+            }
+            Err(fault) => Err(fault),
         }
     }
 

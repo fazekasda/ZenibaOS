@@ -3,8 +3,8 @@
 use crate::py_module;
 
 /// A module with each type of argument.
-#[py_module(name = "micropython")]
-pub mod micropython {
+#[py_module(name = "sample")]
+pub mod sample_module {
     use super::super::Output;
     use core::num::NonZeroU64;
     use zeniba_py::Value;
@@ -201,8 +201,8 @@ pub mod net {
     use zeniba_py::{Error, Fault, Value};
 
     // A class of another module.
-    #[py_class(module = "micropython", name = "file")]
-    use super::micropython::File;
+    #[py_class(module = "sample", name = "file")]
+    use super::sample_module::File;
 
     #[py_submodule]
     use super::wifi;

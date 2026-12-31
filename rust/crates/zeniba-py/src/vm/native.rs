@@ -151,6 +151,12 @@ impl<'m> Native<'_, 'm> {
         self.vm.namespaces()
     }
 
+    /// Starts a collection, which the loop of the VM does before the next step
+    /// of this frame.
+    pub(super) fn collect(&mut self) -> Result<(), Fault> {
+        self.vm.start_collection()
+    }
+
     /// Raises this exception, in place of the value of the operation.
     pub(super) fn throw(&mut self, exception: Value) -> Fault {
         self.vm.raised = exception;

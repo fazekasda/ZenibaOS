@@ -42,6 +42,7 @@ mod seq;
 mod seq_builtins;
 mod set_methods;
 pub mod string;
+mod system;
 mod text;
 mod text_builtins;
 mod value;

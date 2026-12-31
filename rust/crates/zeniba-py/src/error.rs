@@ -11,6 +11,8 @@ pub enum Later {
     Rs13,
     /// Modules that are not built in: files, folders and packages.
     Rs32,
+    /// Streams: the module `io` and files.
+    Rs82,
 }
 
 /// Why a program failed. Values in it are names, type names or keys. The text
@@ -341,7 +343,7 @@ pub(crate) struct Encoded {
     pub(crate) values: [Value; 2],
 }
 
-const LATER: [Later; 2] = [Later::Rs13, Later::Rs32];
+const LATER: [Later; 3] = [Later::Rs13, Later::Rs32, Later::Rs82];
 const UNARY: [UnaryOp; 7] = [
     UnaryOp::Positive,
     UnaryOp::Negative,

@@ -390,6 +390,7 @@ fn task(part: Later) -> &'static [u8] {
     match part {
         Later::Rs13 => b"RS13",
         Later::Rs32 => b"RS32",
+        Later::Rs82 => b"RS82",
     }
 }
 

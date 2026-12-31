@@ -16,7 +16,7 @@ use zeniba_py::{
     Context, Error, Fault, Frame, Host, Value, Vm, bind, float, names, object, string,
 };
 
-modules!(sample::micropython, sample::net, sample::wifi);
+modules!(sample::sample_module, sample::net, sample::wifi);
 
 /// The owner's host: what was written, what is to be read and the time.
 #[derive(Default)]
@@ -75,7 +75,7 @@ fn bytearray_of(cx: &mut Context<'_, '_>, len: usize) -> Value {
 
 /// Calls a function of the sample with positional arguments.
 fn call(cx: &mut Context<'_, '_>, name: &str, args: &[Value]) -> Result<Value, Fault> {
-    call_of(cx, &sample::micropython::MODULE, name, args, &[])
+    call_of(cx, &sample::sample_module::MODULE, name, args, &[])
 }
 
 fn call_of(
@@ -131,7 +131,7 @@ fn takes_choices_and_keywords() {
         assert_eq!(call(cx, "get", &[signed]), Ok(int(1)));
         assert_eq!(call(cx, "get", &[int(0)]), Ok(int(0)));
         assert_eq!(call(cx, "get", &[int(9)]), Err(Fault::Raise));
-        let module = &sample::micropython::MODULE;
+        let module = &sample::sample_module::MODULE;
         let keywords = [names::VALUE, int(4)];
         assert_eq!(call_of(cx, module, "set", &[], &keywords), Ok(int(4)));
         let keywords = [names::KEY, int(4)];
@@ -176,7 +176,7 @@ fn asks_the_host_before_it_takes_memory() {
 #[test]
 fn checks_keywords_as_mp_arg_parse_all() {
     with_context(&mut Output::default(), |cx| {
-        let module = &sample::micropython::MODULE;
+        let module = &sample::sample_module::MODULE;
         let key = [names::KEY, int(1)];
         assert_eq!(call_of(cx, module, "update", &[], &key), Err(Fault::Raise));
         assert_eq!(
@@ -322,7 +322,7 @@ fn a_second_module_opens_and_accepts_files() {
 fn writes_a_stub() {
     assert_eq!(STUBS.len(), 3);
     assert_eq!(STUBS[2].0, "net.wifi");
-    let stub = sample::micropython::STUB;
+    let stub = sample::sample_module::STUB;
     assert!(stub.starts_with("\"\"\"A module with each type of argument.\"\"\"\n"));
     assert!(stub.contains("from typing import Literal\n"));
     assert!(stub.contains("signed: bool\n"));
@@ -335,7 +335,7 @@ fn writes_a_stub() {
     assert!(stub.contains("def sum(*rest: object) -> int:\n"));
     let stub = sample::net::STUB;
     assert!(stub.contains("from net import wifi as wifi\n"));
-    assert!(stub.contains("from micropython import file\n"));
+    assert!(stub.contains("from sample import file\n"));
     assert!(stub.contains("def open(path: str, /) -> file:\n"));
     assert!(stub.contains("def start(server: file, /) -> object:\n"));
 }
