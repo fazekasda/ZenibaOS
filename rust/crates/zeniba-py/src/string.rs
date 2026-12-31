@@ -83,7 +83,6 @@ pub(crate) enum Text<'a> {
 /// `bytearray` or a `memoryview` of one of them. Every
 /// operation that works on bytes and not on the kind of a block asks here.
 pub(crate) fn buffer<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Option<&'a [u8]>, Fault> {
-    let value = crate::class::native_part(heap, value)?;
     if bytearray::is(heap, value)? {
         return bytearray::contents(heap, value).map(Some);
     }

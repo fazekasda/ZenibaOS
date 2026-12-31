@@ -146,18 +146,11 @@ basics/struct1_intbig.py  RS17 RS32: module struct, import
 basics/struct2.py  RS12c RS17 RS32: bytearray or memoryview, module struct, import
 basics/struct_endian.py  RS12c RS13 RS17 RS32: bytearray or memoryview, list, dict or set, module struct, import
 basics/subclass_native1.py  RS13: classes, list, dict or set
-basics/subclass_native2_list.py  RS13: classes
-basics/subclass_native2_tuple.py  RS13: classes, list, dict or set
 basics/subclass_native3.py  RS13: classes, writing tuples
-basics/subclass_native4.py  RS13: classes, list, dict or set
 basics/subclass_native_buffer.py  RS13: classes, list, dict or set
-basics/subclass_native_cmp.py  RS13: classes, writing tuples
-basics/subclass_native_containment.py  RS13: classes, list, dict or set
 basics/subclass_native_exc_new.py  RS13: classes, list, dict or set
-basics/subclass_native_init.py  RS13: built-ins, classes, list, dict or set
 basics/subclass_native_iter.py  RS13: classes, built-ins
 basics/subclass_native_specmeth.py  RS13: classes, list, dict or set, built-ins
-basics/subclass_native_str.py  RS13: classes
 basics/syntaxerror.py  RS15: compiles at run time
 basics/syntaxerror_return.py  RS15: compiles at run time
 basics/sys1.py  RS13 RS17 RS32: built-ins, module sys, import

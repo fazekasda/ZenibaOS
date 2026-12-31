@@ -1075,6 +1075,7 @@ pub(crate) fn slice_end(
 
 /// An index of a sequence as a machine word.
 fn index_word(cx: &mut Context<'_, '_>, class: &Type, index: Value) -> Result<i32, Fault> {
+    let index = class::native_part(cx.heap, index)?;
     let n = match index {
         Value::FALSE => 0,
         Value::TRUE => 1,

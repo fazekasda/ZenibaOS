@@ -462,9 +462,13 @@ fn errno_part(frame: &mut Native<'_, '_>, args: Value, n: usize) -> Result<Step,
     if n + 1 < ERRNO_PARTS {
         frame.set_slot(AT, small(n + 2)?)?;
     } else {
-        let links = count_links(frame, 1)?;
-        frame.set_slot(POSITION, links)?;
-        frame.set_slot(0, second.ok_or(Fault::Corrupt)?)?;
+        let second = second.ok_or(Fault::Corrupt)?;
+        // As the report, only an exception is a link of the chain.
+        if exception::is_instance(frame.context().heap, second)? {
+            let links = count_links(frame, 1)?;
+            frame.set_slot(POSITION, links)?;
+        }
+        frame.set_slot(0, second)?;
         frame.set_slot(AT, small(LOOK)?)?;
     }
     Ok(Step::More(1))

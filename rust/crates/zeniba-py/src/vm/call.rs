@@ -1106,6 +1106,11 @@ impl Vm<'_> {
             }
         }
         let positional = at - start;
+        if takes_base(self.operand(total - 1)?) {
+            for slot in self.stack.get_mut(start..at).ok_or(Fault::Corrupt)? {
+                *slot = class::native_part(&self.heap, *slot)?;
+            }
+        }
 
         for n in 0..site.n_kw {
             let pair = site.first() + site.n_pos + 2 * n;
@@ -1346,4 +1351,31 @@ impl Vm<'_> {
     fn item(&self, tuple: Value, n: usize) -> Result<Value, Fault> {
         self.heap.values(tuple)?.get(n).ok_or(Fault::Corrupt)
     }
+}
+
+/// Whether a call of `called` takes, for an instance of a class with a
+/// built-in base, the value of that base: the built-in types that read their
+/// arguments by their kind.
+fn takes_base(called: Value) -> bool {
+    [
+        object::BOOL_TYPE,
+        object::BYTEARRAY_TYPE,
+        object::BYTES_TYPE,
+        object::DICT_TYPE,
+        object::ENUMERATE_TYPE,
+        object::FILTER_TYPE,
+        object::FLOAT_TYPE,
+        object::FROZENSET_TYPE,
+        object::INT_TYPE,
+        object::LIST_TYPE,
+        object::MAP_TYPE,
+        object::MEMORYVIEW_TYPE,
+        object::RANGE_TYPE,
+        object::REVERSED_TYPE,
+        object::SET_TYPE,
+        object::SLICE_TYPE,
+        object::TUPLE_TYPE,
+        object::ZIP_TYPE,
+    ]
+    .contains(&called)
 }
