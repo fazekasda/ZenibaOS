@@ -1143,7 +1143,16 @@ impl Vm<'_> {
         let positional = at - start;
         let called = self.operand(total - 1)?;
         if takes_base(called) || (called == object::STR_TYPE && positional > 1) {
-            for slot in self.stack.get_mut(start..at).ok_or(Fault::Corrupt)? {
+            // Only what is read by its kind: a function that is kept and a
+            // value that is given back stay as they are.
+            let skipped = usize::from(called == object::MAP_TYPE || called == object::FILTER_TYPE);
+            let read = if called == object::NEXT {
+                1
+            } else {
+                positional
+            };
+            let slots = self.stack.get_mut(start..at).ok_or(Fault::Corrupt)?;
+            for slot in slots.iter_mut().take(read).skip(skipped) {
                 *slot = class::native_part(&self.heap, *slot)?;
             }
         }

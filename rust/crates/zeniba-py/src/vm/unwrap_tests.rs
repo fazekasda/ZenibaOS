@@ -66,7 +66,8 @@ fn value_of_the_base_after_init_without_memory() {
             Status::Finished => assert_eq!(output(vm), b"[(0, 1)]\n", "arena {arena}"),
             _ => {
                 let error = format!("{:?}", vm.error());
-                assert!(!error.contains("BadType"), "arena {arena}: {error}");
+                // Only a true lack of memory may end it.
+                assert!(error.contains("Memory"), "arena {arena}: {error}");
             }
         });
     }
@@ -270,5 +271,60 @@ print(eval(S('1+1')))
 exec(S('print(2)'))
 ",
         "2\n2\n",
+    );
+}
+
+#[test]
+fn a_receiver_with_no_base_to_make() {
+    check(
+        "class L(list):
+    def reset(self):
+        super().__init__()
+class M:
+    pass
+for value in (object(), M(), 1):
+    try:
+        L.reset(value)
+    except TypeError:
+        print('TypeError')
+",
+        "TypeError\nTypeError\nTypeError\n",
+    );
+}
+
+#[test]
+fn values_given_back_stay_instances() {
+    check(
+        "class L(list):
+    pass
+x = L()
+print(next(iter(()), x) is x, getattr(1, 'zz', x) is x, min([], default=x) is x, max([], default=x) is x)
+d = {}
+print(d.get(1, x) is x, d.setdefault(2, x) is x, d[2] is x, d.pop(3, x) is x, sorted([x])[0] is x)
+l = []
+l.append(x)
+class O:
+    pass
+o = O()
+setattr(o, 'a', x)
+print(l[0] is x, o.a is x)
+",
+        "True True True True\nTrue True True True True\nTrue True\n",
+    );
+}
+
+#[test]
+fn a_map_made_again_while_it_is_sorted() {
+    check(
+        "class M(map):
+    pass
+def f(v):
+    if v == 1:
+        super(M, m).__init__(f, [9, 9, 9])
+    return v
+m = M(f, [1, 2, 3])
+print(sorted(m))
+",
+        "[1, 2, 3]\n",
     );
 }
