@@ -278,7 +278,7 @@ fn what_is_wrong_in_eval_exec_or_compile_can_be_caught() {
         ("exec('1', {}, [])", "TypeError: "),
         (
             "execfile('a.py')",
-            "NotImplementedError: not supported yet (RS32)",
+            "OSError: [Errno 2] ENOENT",
         ),
     ];
     for (call, last) in cases {
