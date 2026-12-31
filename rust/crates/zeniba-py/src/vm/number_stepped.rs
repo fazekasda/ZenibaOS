@@ -217,6 +217,7 @@ pub(super) fn step_to_str(frame: &mut Native<'_, '_>, at: usize) -> Result<Optio
 /// `str(value)`, or `repr(value)`, of a value that is a number or `None`.
 fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
+    let value = display::shown_as(cx, value, false)?;
     if module::is_module(value) {
         return Ok(Step::Done(module::repr(cx, value)?));
     }
@@ -393,6 +394,13 @@ fn str_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             }
             if class::text_method(&mut frame.context(), value, true)?.is_some() {
                 return start_show(frame, 6, value);
+            }
+            let value = class::native_part(frame.context().heap, value)?;
+            if matches!(
+                string::text(frame.context().heap, value)?,
+                Some(Text::Str(_))
+            ) {
+                return Ok(Step::Done(value));
             }
             match exception::is_instance(frame.context().heap, value)? {
                 true => str_exception(frame, value),
@@ -665,6 +673,7 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let cx = &mut frame.context();
     let value = cx.heap.values(args)?.get(at / 2).ok_or(Fault::Corrupt)?;
+    let value = display::shown_as(cx, value, true)?;
     if let Some((operation, target)) = display::str_target(cx, value)? {
         return Ok(Step::Operator {
             operation,

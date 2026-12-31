@@ -334,6 +334,9 @@ impl Vm<'_> {
                 if format_stepped::is_format(operation) {
                     return self.call_format(object, operation, &callee, site, after);
                 }
+                if core::ptr::eq(operation, &construct::NATIVE_INIT) {
+                    return self.call_native_init(object, &callee, site, after);
+                }
                 if core::ptr::eq(operation, &construct::BUILD_CLASS) {
                     return self.call_build_class(object, &callee, site, after);
                 }
@@ -369,7 +372,7 @@ impl Vm<'_> {
                 0 => return Err(self.context().raise(Error::ArgumentsMissing(1))),
                 _ => self.at(args.start)?,
             };
-            ops::check_receiver(&mut self.context(), function.owner, Some(first))?;
+            self.receiver(function.owner, args.start)?;
         }
         if args.positional > taken + 1 {
             let number = |n: usize| u32::try_from(n).map_err(|_| Fault::Corrupt);
@@ -485,11 +488,9 @@ impl Vm<'_> {
         args: Args,
         (owner, min, max): (Value, u16, u16),
     ) -> Result<(), Fault> {
-        let first = match args.positional {
-            0 => None,
-            _ => Some(self.at(args.start)?),
-        };
-        ops::check_receiver(&mut self.context(), owner, first)?;
+        if args.positional > 0 {
+            self.receiver(owner, args.start)?;
+        }
         if args.keywords != 0 {
             return Err(self.context().raise(Error::NoKeywords));
         }
@@ -520,8 +521,7 @@ impl Vm<'_> {
         if args.positional == 0 {
             return Err(self.context().raise(Error::ArgumentsMissing(1)));
         }
-        let first = self.at(args.start)?;
-        ops::check_receiver(&mut self.context(), owner, Some(first))?;
+        let first = self.receiver(owner, args.start)?;
         let key = self.at(args.start + args.positional)?;
         if args.positional != 1 || key != names::KEEPENDS {
             return Err(self.context().raise(Error::ExtraKeywords));
@@ -537,8 +537,7 @@ impl Vm<'_> {
         if given == 0 {
             return Err(self.context().raise(Error::ArgumentsMissing(1)));
         }
-        let first = self.at(args.start)?;
-        ops::check_receiver(&mut self.context(), object::INT_TYPE, Some(first))?;
+        self.receiver(object::INT_TYPE, args.start)?;
         if given > 3 {
             return Err(self.context().raise(Error::ExtraPositional));
         }
@@ -572,8 +571,7 @@ impl Vm<'_> {
         if args.positional == 0 {
             return Err(self.context().raise(Error::ArgumentsMissing(1)));
         }
-        let source = self.at(args.start)?;
-        ops::check_receiver(&mut self.context(), operation.owner, Some(source))?;
+        let source = self.receiver(operation.owner, args.start)?;
         if args.positional > 1 {
             return Err(self.context().raise(Error::ExtraPositional));
         }
@@ -602,9 +600,11 @@ impl Vm<'_> {
         let args = self.gather(callee, site, start)?;
         let new = class::lookup(&mut self.context(), class, names::__NEW__)?;
         let init = class::lookup(&mut self.context(), class, names::__INIT__)?;
-        if new.is_none() && init.is_none() {
+        let base = class::native(&self.heap, class)?;
+        let plain = base.is_null() || exception::is_exception_type(base);
+        if new.is_none() && init.is_none() && plain {
             // A built-in exception takes the arguments, and no keywords.
-            let native = !class::native(&self.heap, class)?.is_null();
+            let native = !base.is_null();
             if native && args.keywords != 0 {
                 return Err(self.context().raise(Error::NoKeywords));
             }
@@ -639,6 +639,52 @@ impl Vm<'_> {
         let slots = [Value::NULL, positional, keywords, class, Value::NULL];
         self.clear(args)?;
         self.push_operation(object::CONSTRUCT, &slots, site.operands(), after)
+    }
+
+    /// `super().__init__` of a class with a built-in base. The receiver is the
+    /// instance.
+    fn call_native_init(
+        &mut self,
+        object: Value,
+        callee: &Callee,
+        site: Site,
+        after: After,
+    ) -> Result<Flow, Fault> {
+        let start = self.frame()?.end();
+        let args = self.gather(callee, site, start)?;
+        let instance = self.at(args.start)?;
+        let class = class::of(&self.heap, instance)?;
+        let native = class::native(&self.heap, class)?;
+        let positional = match args.positional {
+            0 | 1 => Value::EMPTY_TUPLE,
+            count => {
+                self.context().charge(count);
+                let tuple = self.heap.alloc_filling(Kind::Tuple, count - 1)?;
+                let items = self.stack.get(start + 1..start + count);
+                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                tuple
+            }
+        };
+        let keywords = self.keyword_dict(args)?;
+        let slots = [native, positional, keywords, instance];
+        self.clear(args)?;
+        self.push_operation(object, &slots, site.operands(), after)
+    }
+
+    /// Checks the object that a method of a built-in type was taken for, in the
+    /// place `at` of the arguments. An instance of a class with that base gives
+    /// its built-in part, as `checked_fun_call` of MicroPython.
+    pub(super) fn receiver(&mut self, owner: Value, at: usize) -> Result<Value, Fault> {
+        let mut value = self.at(at)?;
+        if !owner.is_null() {
+            let part = class::native_part(&self.heap, value)?;
+            if part != value && ops::type_of(&self.context(), part)?.object == owner {
+                *self.stack.get_mut(at).ok_or(Fault::Corrupt)? = part;
+                value = part;
+            }
+        }
+        ops::check_receiver(&mut self.context(), owner, Some(value))?;
+        Ok(value)
     }
 
     /// `__build_class__(body, name, *bases)`.
@@ -809,6 +855,7 @@ impl Vm<'_> {
             let value = self.at(args.start + n)?;
             // One that needs a frame is enough. The frame looks at each again.
             long = long
+                || class::native_part(&self.heap, value)? != value
                 || int::is_long(&self.heap, value)?
                 || display::str_target_within(&mut self.context(), value, &mut links)?.is_some();
             text = text.saturating_add(self.print_cost(value)?);
@@ -1073,6 +1120,7 @@ impl Vm<'_> {
 
     /// The items of a `*` argument.
     fn put_items(&mut self, at: &mut usize, sequence: Value) -> Result<(), Fault> {
+        let sequence = class::native_part(&self.heap, sequence)?;
         if sequence == Value::EMPTY_TUPLE {
             return Ok(());
         }
@@ -1103,6 +1151,7 @@ impl Vm<'_> {
 
     /// The pairs of a `**` argument.
     fn put_entries(&mut self, at: &mut usize, mapping: Value) -> Result<(), Fault> {
+        let mapping = class::native_part(&self.heap, mapping)?;
         if !mapping.is_reference() || self.heap.kind(mapping)? != Kind::Dict {
             let class = ops::type_name(&self.context(), mapping)?;
             let name = names::KEYS;

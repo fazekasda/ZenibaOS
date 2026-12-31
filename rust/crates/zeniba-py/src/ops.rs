@@ -351,6 +351,7 @@ pub(crate) fn not_yet<T>(cx: &mut Context<'_, '_>, part: Later) -> Result<T, Fau
 }
 
 fn unary_slot(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Reply, Fault> {
+    let value = class::native_part(cx.heap, value)?;
     match type_of(cx, value)?.unary {
         Some(slot) => slot(cx, op, value),
         None => Ok(Reply::Unsupported),
@@ -428,8 +429,19 @@ pub fn binary(
     right: Value,
 ) -> Result<Outcome, Fault> {
     let value = |value| Ok(Outcome::Value(value));
+    if op == BinaryOp::Is {
+        return value(Value::bool(left == right));
+    }
+    // An instance of a class with a built-in base counts as one of it, on either
+    // side. What `except` matches is the value itself.
+    let (left, right) = match op {
+        BinaryOp::ExceptionMatch => (left, right),
+        _ => (
+            class::native_part(cx.heap, left)?,
+            class::native_part(cx.heap, right)?,
+        ),
+    };
     match op {
-        BinaryOp::Is => return value(Value::bool(left == right)),
         BinaryOp::Equal | BinaryOp::NotEqual => {
             // A `bytearray` or a `memoryview` is equal to anything with the
             // same bytes, from either side.
@@ -640,6 +652,10 @@ pub fn equality(
     if left == right && !crate::float::is_float(cx.heap, left)? {
         return Ok(Some(true));
     }
+    let (left, right) = (
+        class::native_part(cx.heap, left)?,
+        class::native_part(cx.heap, right)?,
+    );
     if is_window(cx, left)? || is_window(cx, right)? {
         memoryview::refuse_compare(cx, left, right)?;
         let (a, b) = (
@@ -709,6 +725,7 @@ pub fn item(
     index: Value,
     action: Item,
 ) -> Result<Reply, Fault> {
+    let object = class::native_part(cx.heap, object)?;
     let reply = match type_of(cx, object)?.item {
         Some(slot) => slot(cx, object, index, action)?,
         None => Reply::Unsupported,
@@ -770,6 +787,13 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
 /// Fails for a value that no dictionary or set can hold. `true` for a key that
 /// [`needs_frame`].
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
+    let part = class::native_part(cx.heap, key)?;
+    if part != key {
+        // A key hashes and compares as its built-in part, which the tables do
+        // not do yet. What has no hash is refused as the part is.
+        check_key(cx, part)?;
+        return not_yet(cx, Later::Rs13);
+    }
     if key.is_reference() {
         if needs_frame(cx.heap, key)? {
             return Ok(true);
@@ -811,6 +835,7 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fa
 
 /// An iterator over a value, which an iterator is itself.
 pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    let value = class::native_part(cx.heap, value)?;
     if is_iterator(cx.heap, value)? {
         return Ok(value);
     }
@@ -841,6 +866,7 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
 
 /// Fails for a value that cannot be iterated.
 pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let value = class::native_part(cx.heap, value)?;
     match type_of(cx, value)?.iterate {
         Some(_) => Ok(()),
         None => {
@@ -856,6 +882,7 @@ pub fn next(
     container: Value,
     position: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
+    let container = class::native_part(cx.heap, container)?;
     let slot = type_of(cx, container)?.iterate.ok_or(Fault::Corrupt)?;
     slot(cx, container, position)
 }

@@ -195,6 +195,15 @@ pub(crate) fn of_instance(
             }
             return Ok(Loaded::Call(Invoke::new(getter, instance, &[])?));
         }
+        // A method of the built-in base gets the built-in part.
+        let native = class::native(cx.heap, class)?;
+        if class::native_member(native, name) == Some(member) {
+            let part = class::native_part(cx.heap, instance)?;
+            if part == instance {
+                return missing(cx, instance, name);
+            }
+            return Ok(Loaded::Found(member, part));
+        }
         let (value, bound) = convert(cx, member, instance, class)?;
         // A descriptor is asked for its value.
         if let Some((get, receiver)) = method(cx, value, names::__GET__)? {
@@ -274,8 +283,13 @@ pub(crate) fn of_super(
     if class::is_class(cx.heap, of)?
         && let Some(member) = class::lookup_after(cx, of, name)?
     {
-        if member == object::EXCEPTION_INIT {
+        if member == object::EXCEPTION_INIT || member == object::NATIVE_INIT {
             return Ok((member, instance));
+        }
+        if let Some(class) = class_of_instance(cx, instance)?
+            && class::native_member(class::native(cx.heap, class)?, name) == Some(member)
+        {
+            return Ok((member, class::native_part(cx.heap, instance)?));
         }
         return convert(cx, member, instance, of);
     }
@@ -292,6 +306,15 @@ pub(crate) fn of_super(
             Err(cx.raise(Error::NoAttribute { class, name }))
         }
     }
+}
+
+/// The class of an instance of a class of the program, not of `object`.
+fn class_of_instance(cx: &Context<'_, '_>, value: Value) -> Result<Option<Value>, Fault> {
+    if !class::is_instance(cx.heap, value)? {
+        return Ok(None);
+    }
+    let class = class::of(cx.heap, value)?;
+    Ok((class != object::OBJECT_TYPE).then_some(class))
 }
 
 /// The getter, setter or deleter of a property.

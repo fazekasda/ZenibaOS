@@ -32,7 +32,10 @@ const CLASS_VALUES: usize = 6;
 // Values of an instance block.
 const CLASS: usize = 0;
 const MEMBERS: usize = 1;
-const INSTANCE_VALUES: usize = 2;
+/// The value of the built-in base that the instance also is, `NULL` without
+/// one and until its constructor has run.
+const PART: usize = 2;
+const INSTANCE_VALUES: usize = 3;
 
 /// The most entries of an order. A look-up searches them all in one step.
 pub(crate) const MAX_ORDER: usize = 64;
@@ -175,6 +178,50 @@ pub(crate) fn native(heap: &Heap<'_>, class: Value) -> Result<Value, Fault> {
     field(heap, class, Kind::Class, NATIVE)
 }
 
+/// What an operation on a value works with: for an instance of a class with a
+/// built-in base the value of that base, else the value itself. As `subobj[0]`
+/// of MicroPython, and never an instance.
+pub(crate) fn native_part(heap: &Heap<'_>, value: Value) -> Result<Value, Fault> {
+    if value.is_reference() && heap.kind(value)? == Kind::Instance {
+        let part = field(heap, value, Kind::Instance, PART)?;
+        if !part.is_null() {
+            return Ok(part);
+        }
+    }
+    Ok(value)
+}
+
+/// Keeps what the constructor of the built-in base made.
+pub(crate) fn set_native_part(
+    heap: &mut Heap<'_>,
+    instance: Value,
+    part: Value,
+) -> Result<(), Fault> {
+    set(heap, instance, PART, native_part(heap, part)?)
+}
+
+/// The built-in base of the class of an instance that still needs its
+/// constructor to run, `NULL` for no other value.
+pub(crate) fn unmade_part(heap: &Heap<'_>, instance: Value) -> Result<Value, Fault> {
+    if !(instance.is_reference() && heap.kind(instance)? == Kind::Instance)
+        || !field(heap, instance, Kind::Instance, PART)?.is_null()
+    {
+        return Ok(Value::NULL);
+    }
+    match of(heap, instance)? {
+        object::OBJECT_TYPE => Ok(Value::NULL),
+        class => native(heap, class),
+    }
+}
+
+/// The method `name` that a built-in type has.
+pub(crate) fn native_member(kind: Value, name: Value) -> Option<Value> {
+    let Some(Object::Type(kind)) = static_object(kind) else {
+        return None;
+    };
+    kind.members.iter().find(|m| m.0 == name).map(|m| m.1)
+}
+
 /// The dictionary of the attributes of an instance, `NULL` for an `object()`,
 /// which takes none.
 pub(crate) fn members(heap: &Heap<'_>, instance: Value) -> Result<Value, Fault> {
@@ -198,7 +245,7 @@ pub(crate) fn new_instance(heap: &mut Heap<'_>, class: Value) -> Result<Value, F
         true => Value::NULL,
         false => dict::new_dict(heap)?,
     };
-    if class != object::OBJECT_TYPE && !native(heap, class)?.is_null() {
+    if class != object::OBJECT_TYPE && exception::is_exception_type(native(heap, class)?) {
         return exception::new_of_class(heap, class, members);
     }
     let instance = heap.alloc(Kind::Instance, INSTANCE_VALUES)?;
@@ -227,9 +274,28 @@ fn check_base(cx: &mut Context<'_, '_>, base: Value) -> Result<(), Fault> {
         return Ok(());
     }
     if let Some(Object::Type(kind)) = static_object(base) {
-        // A built-in base comes with a later part.
+        // Those whose instances no operation tells apart by their kind.
+        let works = [
+            object::BOOL_TYPE,
+            object::BYTEARRAY_TYPE,
+            object::BYTES_TYPE,
+            object::DICT_TYPE,
+            object::ENUMERATE_TYPE,
+            object::FILTER_TYPE,
+            object::FLOAT_TYPE,
+            object::FROZENSET_TYPE,
+            object::INT_TYPE,
+            object::LIST_TYPE,
+            object::MAP_TYPE,
+            object::REVERSED_TYPE,
+            object::SET_TYPE,
+            object::STR_TYPE,
+            object::TUPLE_TYPE,
+            object::ZIP_TYPE,
+        ];
         let callable = kind.construct.is_some() || !kind.construct_stepped.is_null();
         return match callable {
+            true if works.contains(&base) => Ok(()),
             true => ops::not_yet(cx, Later::Rs13),
             false => Err(cx.raise(Error::BaseType(kind.name))),
         };
@@ -468,6 +534,18 @@ fn search(
         // The built-in type. Its `__init__` is found by `super` only, and its
         // attributes hide those of later classes.
         if !entry.is_reference() {
+            if !exception::is_exception_type(entry) {
+                if from > 0 && name == names::__INIT__ {
+                    return Ok(Some(object::NATIVE_INIT));
+                }
+                if let Some(member) = native_member(entry, name) {
+                    return Ok(Some(member));
+                }
+                if matches!(name, names::__STR__ | names::__REPR__) {
+                    break;
+                }
+                continue;
+            }
             if from > 0 && name == names::__INIT__ {
                 return Ok(Some(object::EXCEPTION_INIT));
             }
