@@ -403,9 +403,6 @@ pub(crate) fn store_class(
     name: Value,
     value: Value,
 ) -> Result<Stored, Fault> {
-    if !value.is_null() {
-        class::check_name(cx, name)?;
-    }
     let namespace = class::namespace(cx.heap, class)?;
     store_in(cx, class, namespace, name, value)
 }

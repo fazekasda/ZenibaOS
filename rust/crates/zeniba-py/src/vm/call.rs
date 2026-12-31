@@ -458,6 +458,16 @@ impl Vm<'_> {
                 return self.start_special(&slots, site.operands(), after);
             }
         }
+        if args.positional == 1
+            && args.keywords == 0
+            && core::ptr::eq(builtin, &seq_builtins::REVERSED)
+        {
+            let value = self.at(args.start)?;
+            if let Some(slots) = special::reversed(&mut self.context(), value)? {
+                self.clear(args)?;
+                return self.start_special(&slots, site.operands(), after);
+            }
+        }
         // So do `float` and `abs`.
         if args.positional == 1 && args.keywords == 0 {
             let value = self.at(args.start)?;
@@ -758,6 +768,7 @@ impl Vm<'_> {
             object::FLOAT_TYPE => &[names::__FLOAT__],
             object::HASH => &[names::__HASH__, names::__EQ__],
             object::NEXT => &[names::__NEXT__],
+            object::REVERSED_TYPE => &[names::__GETITEM__],
             object::ITER
             | object::LIST_TYPE
             | object::TUPLE_TYPE

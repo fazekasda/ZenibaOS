@@ -335,6 +335,8 @@ fn reversed(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
     let &[source] = args else {
         return Err(Fault::Corrupt);
     };
-    let len = ops::length(cx, source)?;
+    // The length of a built-in base, whose items the class may give its own way.
+    let part = crate::class::native_part(cx.heap, source)?;
+    let len = ops::length(cx, part)?;
     adapter::new(cx.heap, adapter::REVERSED, source, len)
 }

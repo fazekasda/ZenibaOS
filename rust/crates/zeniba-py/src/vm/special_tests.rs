@@ -1347,3 +1347,35 @@ print(a, sorted(a, reverse=L(0)))
         "True False False True\n[2, 3]\n[2, 3]\n[3, 2, 1] [1, 2, 3]\n",
     );
 }
+
+#[test]
+fn reversed_of_an_instance() {
+    check(
+        "class R:
+    def __reversed__(s):
+        return iter('zy')
+class S:
+    def __len__(s):
+        return 3
+    def __getitem__(s, i):
+        return i * 10
+class U:
+    pass
+u = U()
+u.__reversed__ = lambda: iter([7])
+class L(list):
+    def __getitem__(s, i):
+        return -i
+print(list(reversed(R())), list(reversed(S())), list(reversed(u)))
+print(list(reversed(L([1, 2]))))
+class B:
+    def __len__(s):
+        return 1 << 100
+try:
+    reversed(B())
+except OverflowError:
+    print('over')
+",
+        "['z', 'y'] [20, 10, 0] [7]\n[-1, 0]\nover\n",
+    );
+}

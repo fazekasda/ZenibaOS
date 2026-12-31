@@ -11,7 +11,7 @@ use crate::heap::{Heap, Kind};
 use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation, UnaryOp};
 use crate::seq_builtins::adapter;
-use crate::{Context, Error, Fault, Value, class, float, int, names, string};
+use crate::{Context, Error, Fault, Value, attribute, class, float, int, names, string};
 
 /// What the value of the method becomes. In the last slot of the frame.
 #[derive(Clone, Copy)]
@@ -34,6 +34,9 @@ pub(crate) enum Gives {
     Int,
     /// What `__float__` gave, which has to be a float.
     Float,
+    /// The length of the value that is kept, which `reversed` walks from the
+    /// end.
+    Reversed,
 }
 
 /// The function and at most three arguments, then [`Gives`].
@@ -105,6 +108,16 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                         return Err(cx.raise(Error::BadType));
                     }
                     value
+                }
+                n if n == Gives::Reversed as i32 => {
+                    let len = ops::as_number(class::native_part(cx.heap, value)?);
+                    if !int::is_int(cx.heap, len)? {
+                        return Err(cx.raise(Error::BadType));
+                    }
+                    if int::to_i64(cx.heap, len)?.is_none() {
+                        return Err(cx.raise(Error::IntOverflow));
+                    }
+                    adapter::new(cx.heap, adapter::REVERSED, kept, len)?
                 }
                 _ => iterator(&mut cx, value)?,
             };
@@ -191,6 +204,29 @@ pub(crate) fn method(
     let gives = Value::int(gives as i32).ok_or(Fault::Corrupt)?;
     *slots.get_mut(GIVES).ok_or(Fault::Corrupt)? = gives;
     Ok(Some(slots))
+}
+
+/// What `reversed` calls for an instance: its `__reversed__`, which it may have
+/// itself, else the `__len__` of its class.
+pub(crate) fn reversed(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<[Value; SLOTS]>, Fault> {
+    if let Some((function, receiver)) = attribute::method(cx, value, names::__REVERSED__)? {
+        let mut slots = [Value::NULL; SLOTS];
+        let receiver = (!receiver.is_null()).then_some(receiver);
+        for (slot, value) in slots.iter_mut().zip([function].into_iter().chain(receiver)) {
+            *slot = value;
+        }
+        let gives = Value::int(Gives::Itself as i32).ok_or(Fault::Corrupt)?;
+        *slots.get_mut(GIVES).ok_or(Fault::Corrupt)? = gives;
+        return Ok(Some(slots));
+    }
+    let mut slots = method(cx, value, names::__LEN__, &[], Gives::Reversed)?;
+    if let Some(slots) = &mut slots {
+        *slots.get_mut(KEPT).ok_or(Fault::Corrupt)? = value;
+    }
+    Ok(slots)
 }
 
 /// As [`method`] for the truth of a value: `__bool__`, else `__len__`.

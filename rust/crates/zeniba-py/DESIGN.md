@@ -669,7 +669,7 @@ Still open, for part e or f of RS13:
 - `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
 - `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
 - Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`.
-- `__reversed__` is refused at `class`.
+-
 - `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.

@@ -563,7 +563,18 @@ pub(crate) fn operate(
     let reply = match operation {
         Operation::Binary(op) => return binary(cx, op, left, right),
         Operation::PowMod => number::pow_mod(cx, left, right, third)?,
-        Operation::Item => item(cx, left, right, Item::Load)?,
+        // The `__getitem__` of a class gets a frame, the one that calls a
+        // function with one argument.
+        Operation::Item => match class::special(cx, left, names::__GETITEM__)? {
+            Some((function, receiver)) => {
+                let function = match receiver.is_null() {
+                    true => function,
+                    false => bind(cx.heap, function, receiver)?,
+                };
+                Reply::Frame(object::TEXT_CALL, function, right)
+            }
+            None => item(cx, left, right, Item::Load)?,
+        },
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
         Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
