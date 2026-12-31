@@ -1,12 +1,16 @@
 extern crate std;
 
+mod model;
+
 use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
+use self::model::{Fail, Model, Step};
 use super::*;
 use crate::{
-    Event, MESSAGE, PAGE, RequestValues, StreamEnd, TOPIC_VALUE, TOPICS, Target, TopicValues,
+    Completion, Event, MESSAGE, PAGE, RequestValues, StreamEnd, TOPIC_VALUE, TOPICS, Target,
+    TopicValues,
 };
 
 const APPS_KB: u32 = 4096;
@@ -56,6 +60,8 @@ fn page(orders: &[Order]) -> Option<u32> {
 struct Run<'m> {
     supervisor: Supervisor,
     ipc: Ipc<'m>,
+    /// What the ends of processes left, where `both` made them.
+    closed: Vec<(ProcessId, Closed)>,
 }
 
 impl<'m> Run<'m> {
@@ -63,6 +69,7 @@ impl<'m> Run<'m> {
         Self {
             supervisor: Supervisor::new(APPS_KB),
             ipc: memory.ipc(),
+            closed: Vec::new(),
         }
     }
 
@@ -83,21 +90,21 @@ impl<'m> Run<'m> {
         list(self.supervisor.finished(id, outcome, Time(now)).unwrap())
     }
 
-    fn dropped(&mut self, id: ProcessId, now: u64) -> Vec<Order> {
-        let (_, orders) = self
-            .supervisor
-            .dropped(&mut self.ipc, id, Time(now))
-            .unwrap();
+    fn dropped(&mut self, id: ProcessId) -> Vec<Order> {
+        let (_, orders) = self.supervisor.dropped(&mut self.ipc, id).unwrap();
         list(orders)
     }
 
     fn fail(&mut self, place: Place, app: App, now: u64) -> Vec<Order> {
         let id = self.running(place, app);
-        assert_eq!(
-            self.finished(id, Err(Cause::Exception), now),
-            [Order::Drop(id)]
-        );
-        self.dropped(id, now)
+        let mut orders = self.finished(id, Err(Cause::Exception), now);
+        assert_eq!(orders.remove(0), Order::Drop(id));
+        orders.extend(self.dropped(id));
+        orders
+    }
+
+    fn exited(&mut self, id: ProcessId) -> Vec<Order> {
+        list(self.supervisor.exited(id).unwrap())
     }
 
     fn state(&self, slot: Slot) -> State {
@@ -119,12 +126,88 @@ impl<'m> Run<'m> {
     }
 }
 
+/// Gives the step to the supervisor and to the model. They must agree on the
+/// orders and on the table that is left.
+fn both(run: &mut Run<'_>, model: &mut Model, step: Step) -> Result<Vec<Order>, Fail> {
+    let Run {
+        supervisor,
+        ipc,
+        closed: ends,
+    } = run;
+    let got = match step {
+        Step::Start(place, app, kb, starter, now) => supervisor
+            .start(ipc, place, app, kb, starter, Time(now))
+            .map_err(Fail::Refused),
+        Step::StartRepl => supervisor.start_repl(ipc).map_err(Fail::Refused),
+        Step::Loaded(id) => supervisor.loaded(id).map_err(Fail::Error),
+        Step::Finished(id, outcome, now) => supervisor
+            .finished(id, outcome, Time(now))
+            .map_err(Fail::Error),
+        Step::Exited(id) => supervisor.exited(id).map_err(Fail::Error),
+        Step::Dropped(id) => supervisor
+            .dropped(ipc, id)
+            .map(|(closed, orders)| {
+                ends.push((id, closed));
+                orders
+            })
+            .map_err(Fail::Error),
+        Step::Home(now) => Ok(supervisor.home(Time(now))),
+        Step::Stop(id, now) => supervisor.stop(id, Time(now)).map_err(Fail::Error),
+        Step::Pause(id) => supervisor.pause(id).map_err(Fail::Error),
+        Step::Resume(id) => supervisor.resume(id).map_err(Fail::Error),
+        Step::Slice(id, slice, now) => supervisor.slice(id, slice, Time(now)).map_err(Fail::Error),
+        Step::Answer(serial, answer, now) => supervisor
+            .answer(ipc, serial, answer, Time(now))
+            .map_err(Fail::Refused),
+        Step::Expire(now) => Ok(supervisor.expire(Time(now))),
+    };
+    let got = got.map(list);
+    assert_eq!(got, model.apply(step), "{step:?}");
+    if let Step::Dropped(id) = step
+        && got.is_ok()
+        && let Some((_, closed)) = ends.last()
+    {
+        // Only live processes are woken, and only its results come back.
+        for slot in Slot::ALL {
+            assert!(!closed.wake.contains(slot) || model.info(slot).process.is_some());
+        }
+        let own = [id.slot() as u32, id.generation().get()];
+        assert!(closed.results.iter().flatten().all(|r| r.words == own));
+    }
+    for slot in Slot::ALL {
+        assert_eq!(supervisor.info(slot), model.info(slot), "{step:?}");
+    }
+    assert_eq!(supervisor.next_deadline(), model.deadline(), "{step:?}");
+    got
+}
+
+/// What the foreground can be in when an input arrives.
+#[derive(Clone, Copy, Debug)]
+enum Setup {
+    Empty,
+    Starting,
+    /// A page is up before it has loaded.
+    StartingPaused,
+    Running,
+    Paused,
+    Stopping,
+    Ending,
+    /// "Not responding" is up.
+    Asked,
+    /// It has failed and its error page is up.
+    ErrorUp,
+    /// Another app waits for its place.
+    Queued,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Input {
     Start,
+    StartRepl,
     Loaded,
     Finished,
     Failed,
+    Exited,
     Dropped,
     Home,
     Stop,
@@ -132,191 +215,220 @@ enum Input {
     Resume,
     Busy,
     Alive,
-    Answer,
+    Answer(Answer),
     Expire,
-}
-
-const INPUTS: [Input; 13] = [
-    Input::Start,
-    Input::Loaded,
-    Input::Finished,
-    Input::Failed,
-    Input::Dropped,
-    Input::Home,
-    Input::Stop,
-    Input::Pause,
-    Input::Resume,
-    Input::Busy,
-    Input::Alive,
-    Input::Answer,
-    Input::Expire,
-];
-
-const STATES: [State; 6] = [
-    State::Empty,
-    State::Starting,
-    State::Running,
-    State::Paused,
-    State::Stopping,
-    State::Ending,
-];
-
-/// Brings the foreground into `state`. In `Empty` the id is of a process that
-/// has ended.
-fn enter(run: &mut Run<'_>, state: State) -> ProcessId {
-    let id = loaded_process(&run.start(Place::Foreground, APP, 0).unwrap()).unwrap();
-    if state == State::Starting {
-        return id;
-    }
-    let _ = run.supervisor.loaded(id).unwrap();
-    match state {
-        State::Paused => drop(run.supervisor.pause(id).unwrap()),
-        State::Stopping => drop(run.supervisor.stop(id, Time(0)).unwrap()),
-        State::Ending | State::Empty => {
-            let _ = run.finished(id, Err(Cause::Exception), 0);
-            if state == State::Empty {
-                let serial = page(&run.dropped(id, 0)).unwrap();
-                let closed = run
-                    .supervisor
-                    .answer(&mut run.ipc, serial, Answer::Close, Time(0));
-                assert_eq!(closed, Ok(Orders::default()));
-            }
-        }
-        _ => {}
-    }
-    assert_eq!(run.state(FG), state);
-    id
-}
-
-/// What the input does in the state: the new state and the orders. `Err` for a
-/// refusal.
-fn expected(state: State, input: Input, id: ProcessId) -> Result<(State, Vec<Order>), ()> {
-    use State::{Empty, Ending, Paused, Running, Starting, Stopping};
-    let drop = vec![Order::Drop(id)];
-    let exit = vec![Order::Exit(id)];
-    let stay = Ok((state, Vec::new()));
-    match (input, state) {
-        (Input::Start, Empty) => Ok((Starting, Vec::new())),
-        (Input::Start | Input::Home | Input::Stop, Starting) => Ok((Ending, drop)),
-        (Input::Start | Input::Home | Input::Stop, Running | Paused) => Ok((Stopping, exit)),
-        (Input::Start | Input::Home, Stopping | Ending) | (Input::Home, Empty) => stay,
-        (Input::Stop, Stopping | Ending) => stay,
-        (Input::Answer | Input::Stop, Empty) => Err(()),
-        (Input::Loaded, Starting) => Ok((Running, Vec::new())),
-        (Input::Finished | Input::Failed, Starting | Stopping) => Ok((Ending, drop)),
-        (Input::Failed, Running | Paused) => Ok((Ending, drop)),
-        (Input::Finished, Running | Paused) => Ok((Stopping, exit)),
-        // The process of `Ending` has failed.
-        (Input::Dropped, Ending) => {
-            let page = Order::ShowError {
-                serial: 1,
-                process: id,
-                app: APP,
-                cause: Cause::Exception,
-            };
-            Ok((Empty, vec![page]))
-        }
-        (Input::Dropped, _) => Err(()),
-        (Input::Pause, Starting) => stay,
-        (Input::Pause, Running) => Ok((Paused, vec![Order::Pause(id)])),
-        (Input::Resume, Paused) => Ok((Running, vec![Order::Resume(id)])),
-        (Input::Expire, Stopping) => Ok((Ending, drop)),
-        (Input::Expire, _) => stay,
-        (Input::Answer, _) => Err(()),
-        (
-            Input::Loaded
-            | Input::Finished
-            | Input::Failed
-            | Input::Pause
-            | Input::Resume
-            | Input::Busy
-            | Input::Alive,
-            Empty,
-        ) => Err(()),
-        (
-            Input::Loaded
-            | Input::Finished
-            | Input::Failed
-            | Input::Pause
-            | Input::Resume
-            | Input::Busy
-            | Input::Alive,
-            _,
-        ) => stay,
-    }
 }
 
 #[test]
 fn every_state_meets_every_input() {
-    for state in STATES {
-        for input in INPUTS {
+    use Setup::*;
+    let setups = [
+        Empty,
+        Starting,
+        StartingPaused,
+        Running,
+        Paused,
+        Stopping,
+        Ending,
+        Asked,
+        ErrorUp,
+        Queued,
+    ];
+    let inputs = [
+        Input::Start,
+        Input::StartRepl,
+        Input::Loaded,
+        Input::Finished,
+        Input::Failed,
+        Input::Exited,
+        Input::Dropped,
+        Input::Home,
+        Input::Stop,
+        Input::Pause,
+        Input::Resume,
+        Input::Busy,
+        Input::Alive,
+        Input::Answer(Answer::Restart),
+        Input::Answer(Answer::Close),
+        Input::Answer(Answer::Wait),
+        Input::Answer(Answer::Stop),
+        Input::Expire,
+    ];
+    for setup in setups {
+        for input in inputs {
             let mut memory = Memory::new();
             let mut run = Run::new(&mut memory);
-            let id = enter(&mut run, state);
-            let Run { supervisor, ipc } = &mut run;
-            let got: Result<Vec<Order>, ()> = match input {
-                Input::Start => supervisor
-                    .start(
-                        ipc,
-                        Place::Foreground,
-                        OTHER,
-                        1024,
-                        Starter::Wearer,
-                        Time(0),
-                    )
-                    .map(list)
-                    .map_err(drop),
-                Input::Loaded => supervisor.loaded(id).map(list).map_err(drop),
-                Input::Finished => supervisor
-                    .finished(id, Ok(()), Time(0))
-                    .map(list)
-                    .map_err(drop),
-                Input::Failed => supervisor
-                    .finished(id, Err(Cause::ArenaFull), Time(0))
-                    .map(list)
-                    .map_err(drop),
-                Input::Dropped => supervisor
-                    .dropped(ipc, id, Time(0))
-                    .map(|(_, orders)| list(orders))
-                    .map_err(drop),
-                Input::Home => Ok(list(supervisor.home(Time(0)))),
-                Input::Stop => supervisor.stop(id, Time(0)).map(list).map_err(drop),
-                Input::Pause => supervisor.pause(id).map(list).map_err(drop),
-                Input::Resume => supervisor.resume(id).map(list).map_err(drop),
-                Input::Busy => supervisor
-                    .slice(id, Slice::Busy, Time(9))
-                    .map(list)
-                    .map_err(drop),
-                Input::Alive => supervisor
-                    .slice(id, Slice::Alive, Time(9))
-                    .map(list)
-                    .map_err(drop),
-                Input::Answer => supervisor
-                    .answer(ipc, 77, Answer::Wait, Time(0))
-                    .map(list)
-                    .map_err(drop),
-                Input::Expire => Ok(list(supervisor.expire(Time(ON_EXIT_MS)))),
+            let mut model = Model::default();
+            let started = Step::Start(Place::Foreground, APP, 1024, Starter::Wearer, 0);
+            let first = both(&mut run, &mut model, started).unwrap();
+            // In `Empty` it is the id of a process that has ended.
+            let id = loaded_process(&first).unwrap();
+            let failed = Step::Finished(id, Err(Cause::Exception), 0);
+            let loaded = Step::Loaded(id);
+            let other = Step::Start(Place::Foreground, OTHER, 1024, Starter::Wearer, 0);
+            let steps: &[Step] = match setup {
+                Starting => &[],
+                StartingPaused => &[Step::Pause(id)],
+                Running => &[loaded],
+                Paused => &[loaded, Step::Pause(id)],
+                Stopping => &[loaded, Step::Stop(id, 0)],
+                Ending => &[loaded, failed],
+                Empty => &[
+                    loaded,
+                    Step::Stop(id, 0),
+                    Step::Expire(500),
+                    Step::Dropped(id),
+                ],
+                Asked => &[
+                    loaded,
+                    Step::Slice(id, Slice::Busy, 0),
+                    Step::Slice(id, Slice::Busy, NOT_RESPONDING_MS),
+                ],
+                ErrorUp => &[loaded, failed, Step::Dropped(id)],
+                Queued => &[loaded, other],
             };
-            let want = expected(state, input, id);
-            let case = std::format!("{state:?} {input:?}");
-            let (after, orders) = match (&got, &want) {
-                (Err(()), Err(())) => (state, None),
-                (Ok(orders), Ok((after, _))) => (*after, Some(orders)),
-                _ => panic!("{case}: {got:?}, expected {want:?}"),
-            };
-            // A start in an empty slot names a new process.
-            let new = matches!((input, state), (Input::Start, State::Empty));
-            if let (Some(orders), Ok((_, wanted))) = (orders, &want) {
-                if new {
-                    assert!(loaded_process(orders).is_some(), "{case}");
-                } else {
-                    assert_eq!(orders, wanted, "{case}");
-                }
+            for step in steps {
+                both(&mut run, &mut model, *step).unwrap();
             }
-            // The app that waited starts when the old one is gone.
-            assert_eq!(run.state(FG), after, "{case}");
+            let serial = model.asked().or(model.error.map(|e| e.0)).unwrap_or(77);
+            let step = match input {
+                Input::Start => other,
+                Input::StartRepl => Step::StartRepl,
+                Input::Loaded => loaded,
+                Input::Finished => Step::Finished(id, Ok(()), 9),
+                Input::Failed => Step::Finished(id, Err(Cause::ArenaFull), 9),
+                Input::Exited => Step::Exited(id),
+                Input::Dropped => Step::Dropped(id),
+                Input::Home => Step::Home(9),
+                Input::Stop => Step::Stop(id, 9),
+                Input::Pause => Step::Pause(id),
+                Input::Resume => Step::Resume(id),
+                Input::Busy => Step::Slice(id, Slice::Busy, 9000),
+                Input::Alive => Step::Slice(id, Slice::Alive, 9000),
+                Input::Answer(answer) => Step::Answer(serial, answer, 9),
+                Input::Expire => Step::Expire(ON_EXIT_MS),
+            };
+            let _ = both(&mut run, &mut model, step);
         }
     }
+}
+
+#[test]
+fn home_after_a_failed_load_leaves_no_error_page() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let id = loaded_process(&run.start(Place::Foreground, APP, 0).unwrap()).unwrap();
+    assert_eq!(run.finished(id, Err(Cause::Broken), 1), [Order::Drop(id)]);
+    assert!(list(run.supervisor.home(Time(2))).is_empty());
+    assert!(run.dropped(id).is_empty());
+}
+
+#[test]
+fn a_sign_of_life_withdraws_the_page_while_a_pause_is_pending() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let id = run.running(Place::Foreground, APP);
+    let serial = page(&run.busy(id, 0, 5000)).unwrap();
+    let _ = run.supervisor.pause(id).unwrap();
+    let alive = run.supervisor.slice(id, Slice::Alive, Time(5100)).unwrap();
+    assert_eq!(list(alive), [Order::WithdrawNotResponding]);
+    let stop = run
+        .supervisor
+        .answer(&mut run.ipc, serial, Answer::Stop, Time(5200));
+    assert_eq!(stop, Err(Refused::Stale));
+}
+
+#[test]
+fn a_start_by_the_system_that_waits_is_checked_again() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    for now in 0..2 {
+        run.fail(Place::Background, APP, now);
+    }
+    // It fails to load, and the system asks for it again before it is gone.
+    let started = system_start_in(&mut run, Place::Foreground, APP, 2).unwrap();
+    let id = loaded_process(&started).unwrap();
+    assert!(
+        run.finished(id, Err(Cause::Broken), 3)
+            .contains(&Order::Drop(id))
+    );
+    assert_eq!(
+        system_start_in(&mut run, Place::Foreground, APP, 4),
+        Err(Refused::Failures)
+    );
+    // Queued before the failure that gives it up.
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    for now in 0..2 {
+        run.fail(Place::Background, APP, now);
+    }
+    let id = run.running(Place::Foreground, OTHER);
+    system_start_in(&mut run, Place::Foreground, APP, 2).unwrap();
+    let background = run.running(Place::Background, APP);
+    let _ = run.finished(background, Err(Cause::Exception), 3);
+    let _ = run.finished(id, Ok(()), 4);
+    let _ = run.exited(id);
+    assert_eq!(loaded_process(&run.dropped(id)), None);
+    assert_eq!(run.state(FG), State::Empty);
+}
+
+#[test]
+fn a_failure_counts_from_when_it_happens() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let given_up = Order::NoticeGivenUp { app: APP };
+    for now in [0, 1] {
+        run.fail(Place::Background, APP, now);
+    }
+    let id = run.running(Place::Background, APP);
+    // It is dropped after the window has passed, which does not matter.
+    let _ = run.finished(id, Err(Cause::Exception), FAILURE_WINDOW_MS - 1);
+    assert!(run.dropped(id).contains(&given_up));
+    assert_eq!(
+        system_start(&mut run, APP, FAILURE_WINDOW_MS),
+        Err(Refused::Failures)
+    );
+}
+
+#[test]
+fn only_a_loaded_start_by_the_wearer_forgets_failures() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    for now in 0..3 {
+        run.fail(Place::Background, APP, now);
+    }
+    // Queued and then cancelled.
+    let front = run.running(Place::Foreground, OTHER);
+    run.start(Place::Foreground, APP, 3).unwrap();
+    let _ = run.supervisor.home(Time(4));
+    let _ = run.exited(front);
+    assert!(run.dropped(front).is_empty());
+    assert_eq!(system_start(&mut run, APP, 6), Err(Refused::Failures));
+    // Loaded: the count begins again.
+    let id = run.running(Place::Background, APP);
+    let _ = run.finished(id, Ok(()), 7);
+    let _ = run.exited(id);
+    let _ = run.dropped(id);
+    let given_up = Order::NoticeGivenUp { app: APP };
+    for now in [8, 9] {
+        assert!(!run.fail(Place::Background, APP, now).contains(&given_up));
+    }
+    assert!(run.fail(Place::Background, APP, 10).contains(&given_up));
+}
+
+#[test]
+fn a_history_that_is_not_given_up_is_forgotten_first() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    // Every place holds an app that is given up, and the first is the oldest.
+    for app in 0..APPS_REMEMBERED as u32 {
+        for _ in 0..FAILURES {
+            run.fail(Place::Background, App(app), u64::from(app));
+        }
+    }
+    run.fail(Place::Background, App(100), 100);
+    assert!(system_start(&mut run, App(0), 101).is_ok());
+    assert_eq!(system_start(&mut run, App(1), 101), Err(Refused::Failures));
 }
 
 #[test]
@@ -334,17 +446,14 @@ fn a_replaced_process_ends_fully_before_the_new_one_starts() {
     assert!(list(run.supervisor.expire(Time(599))).is_empty());
     assert_eq!(list(run.supervisor.expire(Time(600))), [Order::Drop(old)]);
     assert_eq!(run.supervisor.next_deadline(), None);
-    let orders = run.dropped(old, 600);
+    let orders = run.dropped(old);
     let new = loaded_process(&orders).unwrap();
     assert_ne!(new, old);
     assert!(matches!(orders[..], [Order::Load { app: App(3), .. }]));
     assert_eq!(run.last(FG), Some(End::Replaced));
     assert_eq!(run.supervisor.loaded(old), Err(Error::Stale));
     assert_eq!(run.supervisor.stop(old, Time(700)), Err(Error::Stale));
-    assert_eq!(
-        run.supervisor.dropped(&mut run.ipc, old, Time(700)),
-        Err(Error::Stale)
-    );
+    assert_eq!(run.supervisor.dropped(&mut run.ipc, old), Err(Error::Stale));
 }
 
 #[test]
@@ -354,8 +463,8 @@ fn home_forgets_the_app_that_waits() {
     let old = run.running(Place::Foreground, APP);
     run.start(Place::Foreground, OTHER, 0).unwrap();
     assert!(list(run.supervisor.home(Time(1))).is_empty());
-    let _ = run.finished(old, Ok(()), 2);
-    assert!(run.dropped(old, 2).is_empty());
+    let _ = run.exited(old);
+    assert!(run.dropped(old).is_empty());
     assert_eq!(run.state(FG), State::Empty);
     assert_eq!(run.last(FG), Some(End::Replaced));
 }
@@ -403,12 +512,10 @@ fn not_responding_is_asked_after_five_seconds_and_the_wearer_decides() {
     let stop = run
         .supervisor
         .answer(&mut run.ipc, serial, Answer::Stop, Time(26_000));
-    assert_eq!(
-        list(stop.unwrap()),
-        [Order::WithdrawNotResponding, Order::Drop(id)]
-    );
+    // The display takes the page away when it ends the process.
+    assert_eq!(list(stop.unwrap()), [Order::Drop(id)]);
     // No error page: the wearer chose.
-    assert!(run.dropped(id, 26_000).is_empty());
+    assert!(run.dropped(id).is_empty());
     assert_eq!(run.last(FG), Some(End::Failed(Cause::NotResponding)));
 }
 
@@ -425,7 +532,7 @@ fn a_process_that_does_not_respond_gets_no_on_exit() {
             End::Replaced => run.start(Place::Foreground, OTHER, 6000).unwrap(),
             _ => run.finished(id, Err(Cause::Exception), 6000),
         };
-        assert_eq!(orders, [Order::WithdrawNotResponding, Order::Drop(id)]);
+        assert_eq!(orders, [Order::Drop(id)]);
     }
 }
 
@@ -495,7 +602,7 @@ fn memory_is_checked_before_anything_changes() {
         start(&mut run, Place::Background, 1025),
         refused(1025, 1024)
     );
-    let _ = run.dropped(fg, 0);
+    let _ = run.dropped(fg);
     start(&mut run, Place::Background, 1025).unwrap();
     assert_eq!(start(&mut run, Place::Background, 1), Err(Refused::Busy));
     // The REPL has its arena always.
@@ -538,7 +645,15 @@ fn a_failure_shows_a_page_in_front_and_a_notice_behind() {
     let restart = run
         .supervisor
         .answer(&mut run.ipc, serial, Answer::Restart, Time(1));
-    let id = loaded_process(&list(restart.unwrap())).unwrap();
+    let restart = list(restart.unwrap());
+    let id = loaded_process(&restart).unwrap();
+    let load = Order::Load {
+        process: id,
+        app: OTHER,
+        arena_kb: 1024,
+    };
+    // The display has closed the page itself.
+    assert_eq!(restart, [load]);
     assert_eq!(run.supervisor.info(FG).process, Some((id, OTHER, 1024)));
     let again = run
         .supervisor
@@ -547,12 +662,12 @@ fn a_failure_shows_a_page_in_front_and_a_notice_behind() {
 
     // A load failure, then another start and Home each close the page.
     let _ = run.finished(id, Err(Cause::Broken), 2);
-    assert!(page(&run.dropped(id, 2)).is_some());
+    assert!(page(&run.dropped(id)).is_some());
     let started = run.start(Place::Foreground, APP, 3).unwrap();
     assert_eq!(started[0], Order::WithdrawError);
     let id = loaded_process(&started).unwrap();
     let _ = run.finished(id, Err(Cause::NoArena), 4);
-    assert!(page(&run.dropped(id, 4)).is_some());
+    assert!(page(&run.dropped(id)).is_some());
     assert_eq!(list(run.supervisor.home(Time(5))), [Order::WithdrawError]);
 }
 
@@ -587,19 +702,23 @@ fn no_page_for_a_failure_that_another_app_replaces() {
     let id = run.running(Place::Foreground, APP);
     let _ = run.finished(id, Err(Cause::Exception), 0);
     assert_eq!(run.start(Place::Foreground, OTHER, 0), Ok(vec![]));
-    let orders = run.dropped(id, 0);
+    let orders = run.dropped(id);
     assert!(matches!(orders[..], [Order::Load { app: OTHER, .. }]));
 }
 
 fn system_start(run: &mut Run<'_>, app: App, now: u64) -> Result<Vec<Order>, Refused> {
-    let got = run.supervisor.start(
-        &mut run.ipc,
-        Place::Background,
-        app,
-        1024,
-        Starter::System,
-        Time(now),
-    );
+    system_start_in(run, Place::Background, app, now)
+}
+
+fn system_start_in(
+    run: &mut Run<'_>,
+    place: Place,
+    app: App,
+    now: u64,
+) -> Result<Vec<Order>, Refused> {
+    let got = run
+        .supervisor
+        .start(&mut run.ipc, place, app, 1024, Starter::System, Time(now));
     got.map(list)
 }
 
@@ -623,11 +742,11 @@ fn three_failures_in_ten_minutes_end_the_starts_by_the_system() {
     // The wearer may, and after that the system again, until three more.
     let id = run.running(Place::Foreground, APP);
     let _ = run.finished(id, Ok(()), later);
-    let _ = run.finished(id, Ok(()), later);
-    let _ = run.dropped(id, later);
+    let _ = run.exited(id);
+    let _ = run.dropped(id);
     let id = loaded_process(&system_start(&mut run, APP, later).unwrap()).unwrap();
     let _ = run.finished(id, Err(Cause::Broken), later);
-    assert!(!run.dropped(id, later).contains(&given_up));
+    assert!(!run.dropped(id).contains(&given_up));
 }
 
 #[test]
@@ -679,91 +798,6 @@ impl Random {
     }
 }
 
-/// What the owner of a process knows from the orders.
-#[derive(Clone, Copy)]
-struct Owned {
-    id: ProcessId,
-    arena_kb: u32,
-    exit: Option<u64>,
-    drop: bool,
-    paused: bool,
-}
-
-#[derive(Default)]
-struct Owner {
-    processes: [Option<Owned>; PROCESSES],
-    past: Vec<ProcessId>,
-    pages: Vec<u32>,
-    loads: u32,
-    drops: u32,
-    reached: [u32; 7],
-}
-
-impl Owner {
-    fn owned(&mut self, id: ProcessId) -> &mut Owned {
-        let owned = id.slot().of_mut(&mut self.processes).as_mut();
-        let owned = owned.filter(|owned| owned.id == id);
-        owned.expect("an order for a process that is not there")
-    }
-
-    fn carry_out(&mut self, orders: Orders, now: u64) {
-        for order in orders.iter() {
-            match order {
-                Order::Load {
-                    process, arena_kb, ..
-                } => {
-                    let cell = process.slot().of_mut(&mut self.processes);
-                    assert!(cell.is_none(), "a slot was given twice");
-                    assert!(!self.past.contains(&process));
-                    *cell = Some(Owned {
-                        id: process,
-                        arena_kb,
-                        exit: None,
-                        drop: false,
-                        paused: false,
-                    });
-                    self.past.push(process);
-                    self.loads += 1;
-                }
-                Order::Exit(id) => {
-                    let owned = self.owned(id);
-                    assert!(owned.exit.is_none() && !owned.drop);
-                    owned.exit = Some(now);
-                    self.reached[0] += 1;
-                }
-                Order::Drop(id) => {
-                    let owned = self.owned(id);
-                    assert!(!owned.drop, "dropped twice");
-                    owned.drop = true;
-                    self.drops += 1;
-                }
-                Order::Pause(id) | Order::Resume(id) => {
-                    let paused = matches!(order, Order::Pause(_));
-                    let owned = self.owned(id);
-                    assert!(!owned.drop);
-                    owned.paused = paused;
-                    self.reached[1] += 1;
-                }
-                Order::ShowError { serial, .. } => {
-                    self.pages.push(serial);
-                    self.reached[2] += 1;
-                }
-                Order::ShowNotResponding {
-                    serial, process, ..
-                } => {
-                    assert_eq!(process.slot(), FG);
-                    assert!(!self.owned(process).paused);
-                    self.pages.push(serial);
-                    self.reached[3] += 1;
-                }
-                Order::WithdrawError | Order::WithdrawNotResponding => self.reached[4] += 1,
-                Order::NoticeFailed { .. } => self.reached[5] += 1,
-                Order::NoticeGivenUp { .. } => self.reached[6] += 1,
-            }
-        }
-    }
-}
-
 /// Opens things that only the end of the process takes away again.
 fn use_ipc(ipc: &mut Ipc<'_>, random: &mut Random, id: ProcessId, peer: ProcessId) {
     let _ = ipc.requests.register(id, "s");
@@ -771,7 +805,13 @@ fn use_ipc(ipc: &mut Ipc<'_>, random: &mut Random, id: ProcessId, peer: ProcessI
         .requests
         .request(id, Target::Name("s"), &[1], Time(0), 10);
     let _ = ipc.topics.publish(id, "t", &[2]);
-    let _ = ipc.operations.open(id);
+    if let Ok(operation) = ipc.operations.open(id) {
+        let done = Completion {
+            status: Ok(()),
+            words: [id.slot() as u32, id.generation().get()],
+        };
+        let _ = ipc.operations.complete(operation, done);
+    }
     let _ = ipc.timers.every(id, Time(0), 7);
     let _ = ipc.events.post(id, Event { kind: 1, arg: 2 });
     let stream = ipc
@@ -788,27 +828,44 @@ fn use_ipc(ipc: &mut Ipc<'_>, random: &mut Random, id: ProcessId, peer: ProcessI
     }
 }
 
-#[test]
-fn random_inputs_in_any_order_lose_no_process() {
-    let mut reached = [0; 7];
-    let mut loads = 0;
-    for seed in 1..=64_u64 {
-        let mut memory = Memory::new();
-        random_run(
-            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            &mut memory,
-            &mut reached,
-            &mut loads,
-        );
+/// The number of an order's kind.
+fn kind(order: &Order) -> usize {
+    match order {
+        Order::Load { .. } => 0,
+        Order::Drop(_) => 1,
+        Order::Exit(_) => 2,
+        Order::Pause(_) | Order::Resume(_) => 3,
+        Order::ShowError { .. } => 4,
+        Order::ShowNotResponding { .. } => 5,
+        Order::WithdrawError | Order::WithdrawNotResponding => 6,
+        Order::NoticeFailed { .. } => 7,
+        Order::NoticeGivenUp { .. } => 8,
     }
-    assert!(loads > 1000, "{loads}");
+}
+
+const KINDS: usize = 9;
+
+#[test]
+fn random_inputs_give_the_orders_of_the_model() {
+    let mut reached = [0; KINDS];
+    let mut results = 0;
+    for seed in 1..=64_u64 {
+        results += random_run(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), &mut reached);
+    }
+    assert!(results > 100, "{results}");
+    assert!(reached[0] > 1000, "{reached:?}");
     assert!(reached.iter().all(|count| *count > 20), "{reached:?}");
 }
 
-fn random_run(seed: u64, memory: &mut Memory, reached: &mut [u32; 7], loads: &mut u32) {
+/// Returns how many results the ends of processes handed back.
+fn random_run(seed: u64, reached: &mut [u32; KINDS]) -> usize {
     let mut random = Random(seed);
-    let mut run = Run::new(memory);
-    let mut owner = Owner::default();
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let mut model = Model::default();
+    let mut past: Vec<ProcessId> = Vec::new();
+    let mut serials = vec![0];
+    let mut counts = [0; KINDS];
     // Some runs cross the end of the clock.
     let mut now = if seed & 8 == 0 {
         0
@@ -816,59 +873,57 @@ fn random_run(seed: u64, memory: &mut Memory, reached: &mut [u32; 7], loads: &mu
         u64::MAX - 2_000_000
     };
 
+    let mut give = |run: &mut Run<'_>,
+                    model: &mut Model,
+                    past: &mut Vec<ProcessId>,
+                    serials: &mut Vec<u32>,
+                    step| {
+        for order in both(run, model, step).unwrap_or_default() {
+            counts[kind(&order)] += 1;
+            if let Order::Load { process, .. } = order {
+                past.push(process);
+            }
+            serials.extend(page(&[order]));
+        }
+    };
+    let live = |run: &Run<'_>| {
+        let all = Slot::ALL.map(|slot| run.supervisor.info(slot).process);
+        all.into_iter().flatten().map(|p| p.0).collect::<Vec<_>>()
+    };
+
     for _ in 0..3000 {
         now = now.saturating_add(random.below(800));
-        let slot = Slot::ALL[random.below(4) as usize];
-        let current = slot.of(&owner.processes).map(|owned| owned.id);
-        // Mostly the live process of a slot, sometimes one from the past.
-        let past = owner.past.len() as u64;
-        let id = match current {
-            Some(id) if random.below(6) != 0 => Some(id),
-            _ if past > 0 => Some(owner.past[random.below(past) as usize]),
-            _ => None,
+        // Mostly a live process, sometimes one from the past.
+        let alive = live(&run);
+        let pool = if alive.is_empty() || random.below(6) == 0 {
+            &past
+        } else {
+            &alive
         };
-        let live = id.is_some_and(|id| id.slot().of(&owner.processes).is_some_and(|o| o.id == id));
-        let input = random.below(12);
-        let Run { supervisor, ipc } = &mut run;
-        let orders = match (input, id) {
+        let id = match pool.len() {
+            0 => None,
+            len => Some(pool[random.below(len as u64) as usize]),
+        };
+        let step = match (random.below(14), id) {
             (0, _) => {
                 let place = [Place::Foreground, Place::Background][random.below(2) as usize];
                 let starter = [Starter::Wearer, Starter::System][random.below(2) as usize];
                 let app = App(random.below(3) as u32);
-                let arena_kb = random.below(2048) as u32;
-                supervisor
-                    .start(ipc, place, app, arena_kb, starter, Time(now))
-                    .unwrap_or_default()
+                Step::Start(place, app, random.below(2048) as u32, starter, now)
             }
-            (1, _) => {
-                if random.below(4) == 0 {
-                    supervisor.start_repl(ipc).unwrap_or_default()
-                } else {
-                    supervisor.expire(Time(now))
-                }
-            }
+            (1, _) if random.below(4) == 0 => Step::StartRepl,
+            (1, _) => Step::Expire(now),
+            (2, _) if random.below(8) == 0 => Step::Home(now),
             (2, _) => {
-                if random.below(8) == 0 {
-                    supervisor.home(Time(now))
-                } else {
-                    let count = owner.pages.len() as u64;
-                    let serial = match owner.pages.last() {
-                        Some(last) if random.below(4) != 0 => *last,
-                        _ => random.below(count + 2) as u32,
-                    };
-                    let answers = [Answer::Restart, Answer::Close, Answer::Wait, Answer::Stop];
-                    let answer = answers[random.below(4) as usize];
-                    supervisor
-                        .answer(ipc, serial, answer, Time(now))
-                        .unwrap_or_default()
-                }
+                let serial = match serials.last() {
+                    Some(last) if random.below(4) != 0 => *last,
+                    _ => random.below(serials.len() as u64 + 2) as u32,
+                };
+                let answers = [Answer::Restart, Answer::Close, Answer::Wait, Answer::Stop];
+                Step::Answer(serial, answers[random.below(4) as usize], now)
             }
             (_, None) => continue,
-            (3, Some(id)) => {
-                let got = supervisor.loaded(id);
-                assert_eq!(got.is_ok(), live);
-                got.unwrap_or_default()
-            }
+            (3, Some(id)) => Step::Loaded(id),
             (4, Some(id)) => {
                 let causes = [Cause::Exception, Cause::ArenaFull, Cause::Broken];
                 let outcome = if random.below(2) == 0 {
@@ -876,103 +931,149 @@ fn random_run(seed: u64, memory: &mut Memory, reached: &mut [u32; 7], loads: &mu
                 } else {
                     Err(causes[random.below(3) as usize])
                 };
-                supervisor
-                    .finished(id, outcome, Time(now))
-                    .unwrap_or_default()
+                Step::Finished(id, outcome, now)
             }
-            (5, Some(id)) => match supervisor.dropped(ipc, id, Time(now)) {
-                Ok((closed, orders)) => {
-                    assert!(owner.owned(id).drop, "closed before it was dropped");
-                    let _ = closed;
-                    *id.slot().of_mut(&mut owner.processes) = None;
-                    orders
-                }
-                Err(_) => {
-                    assert!(!live || !owner.owned(id).drop);
-                    Orders::default()
-                }
-            },
-            (6, Some(id)) => supervisor.stop(id, Time(now)).unwrap_or_default(),
-            (7, Some(id)) => supervisor.pause(id).unwrap_or_default(),
-            (8, Some(id)) => supervisor.resume(id).unwrap_or_default(),
-            (9 | 10, Some(id)) => {
+            (5, Some(id)) => Step::Dropped(id),
+            (12, Some(id)) => Step::Exited(id),
+            (6, Some(id)) => Step::Stop(id, now),
+            (7, Some(id)) => Step::Pause(id),
+            (8, Some(id)) => Step::Resume(id),
+            (9..=11, Some(id)) => {
                 // A long stretch of computing, so that the page is reached.
                 now = now.saturating_add(random.below(3000));
-                supervisor
-                    .slice(id, Slice::Busy, Time(now))
-                    .unwrap_or_default()
+                Step::Slice(id, Slice::Busy, now)
             }
-            (_, Some(id)) if random.below(2) == 0 => supervisor
-                .slice(id, Slice::Busy, Time(now))
-                .unwrap_or_default(),
             (_, Some(id)) => {
-                if live {
-                    let peer = owner
-                        .processes
-                        .iter()
-                        .flatten()
-                        .map(|o| o.id)
-                        .find(|p| *p != id);
-                    use_ipc(ipc, &mut random, id, peer.unwrap_or(id));
+                if alive.contains(&id) {
+                    let peer = alive.iter().copied().find(|p| *p != id);
+                    use_ipc(&mut run.ipc, &mut random, id, peer.unwrap_or(id));
                 }
-                supervisor
-                    .slice(id, Slice::Alive, Time(now))
-                    .unwrap_or_default()
+                Step::Slice(id, Slice::Alive, now)
             }
         };
-        owner.carry_out(orders, now);
-        check(&run.supervisor, &owner, now);
+        give(&mut run, &mut model, &mut past, &mut serials, step);
     }
 
     // Whatever happened, everything can be brought to an end.
-    let Run { supervisor, ipc } = &mut run;
-    owner.carry_out(supervisor.home(Time(now)), now);
+    give(
+        &mut run,
+        &mut model,
+        &mut past,
+        &mut serials,
+        Step::Home(now),
+    );
     for _ in 0..3 {
-        for owned in owner.processes.into_iter().flatten() {
-            let orders = supervisor.stop(owned.id, Time(now)).unwrap();
-            owner.carry_out(orders, now);
+        for id in live(&run) {
+            give(
+                &mut run,
+                &mut model,
+                &mut past,
+                &mut serials,
+                Step::Stop(id, now),
+            );
         }
-        owner.carry_out(supervisor.expire(Time(u64::MAX)), now);
-        for owned in owner.processes.into_iter().flatten() {
-            let (_, orders) = supervisor.dropped(ipc, owned.id, Time(now)).unwrap();
-            *owned.id.slot().of_mut(&mut owner.processes) = None;
-            owner.carry_out(orders, now);
+        let expire = Step::Expire(u64::MAX);
+        give(&mut run, &mut model, &mut past, &mut serials, expire);
+        for id in live(&run) {
+            give(
+                &mut run,
+                &mut model,
+                &mut past,
+                &mut serials,
+                Step::Dropped(id),
+            );
         }
     }
-    assert!(owner.processes.iter().all(Option::is_none));
-    assert_eq!(owner.loads, owner.drops);
-    assert_eq!(supervisor.next_deadline(), None);
-    assert_eq!(ipc.pool.used_pages(), (0, 0, 0));
-    assert_eq!(ipc.next_deadline(), None);
-    for (total, count) in reached.iter_mut().zip(owner.reached) {
+    assert!(live(&run).is_empty());
+    // Every process that was loaded has been dropped.
+    assert_eq!(counts[0], counts[1]);
+    assert_eq!(run.supervisor.next_deadline(), None);
+    assert_eq!(run.ipc.pool.used_pages(), (0, 0, 0));
+    assert_eq!(run.ipc.next_deadline(), None);
+    for (total, count) in reached.iter_mut().zip(counts) {
         *total += count;
     }
-    *loads += owner.loads;
+    run.closed
+        .iter()
+        .map(|(_, closed)| closed.results.iter().flatten().count())
+        .sum()
 }
 
-/// The table and the owner agree, and the arenas fit.
-fn check(supervisor: &Supervisor, owner: &Owner, now: u64) {
-    let mut apps_kb = 0;
-    for slot in Slot::ALL {
-        let info = supervisor.info(slot);
-        match slot.of(&owner.processes) {
-            None => assert_eq!((info.state, info.process), (State::Empty, None)),
-            Some(owned) => {
-                assert_eq!(
-                    info.process.map(|p| (p.0, p.2)),
-                    Some((owned.id, owned.arena_kb))
-                );
-                assert_eq!(info.state == State::Ending, owned.drop);
-                if info.state == State::Stopping {
-                    let asked = owned.exit.expect("stopping without Exit");
-                    let deadline = supervisor.next_deadline().unwrap();
-                    assert!(deadline.0 <= now.saturating_add(ON_EXIT_MS), "{asked}");
-                }
-                if slot != Slot::Repl {
-                    apps_kb += owned.arena_kb;
-                }
-            }
-        }
+#[test]
+fn on_exit_still_runs_after_the_program_has_ended() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let id = run.running(Place::Foreground, APP);
+    assert_eq!(run.finished(id, Ok(()), 0), [Order::Exit(id)]);
+    assert!(list(run.supervisor.home(Time(1))).is_empty());
+    assert!(run.finished(id, Ok(()), 2).is_empty());
+    assert_eq!(run.exited(id), [Order::Drop(id)]);
+    assert!(run.exited(id).is_empty());
+    let _ = run.dropped(id);
+    assert_eq!(run.last(FG), Some(End::Exited));
+}
+
+#[test]
+fn a_stopped_process_says_so_and_the_earlier_deadline_counts() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let first = run.running(Place::Background, APP);
+    let second = run.running(Place::Background, OTHER);
+    let _ = run.supervisor.stop(second, Time(100)).unwrap();
+    let _ = run.supervisor.stop(first, Time(200)).unwrap();
+    assert_eq!(run.supervisor.next_deadline(), Some(Time(600)));
+    assert_eq!(run.exited(second), [Order::Drop(second)]);
+    assert_eq!(run.supervisor.next_deadline(), Some(Time(700)));
+    let _ = run.dropped(second);
+    assert_eq!(run.last(Slot::Background1), Some(End::Stopped));
+}
+
+#[test]
+fn a_page_before_loading_pauses_the_process_once_it_has_loaded() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let id = loaded_process(&run.start(Place::Foreground, APP, 0).unwrap()).unwrap();
+    assert!(list(run.supervisor.pause(id).unwrap()).is_empty());
+    assert_eq!(list(run.supervisor.loaded(id).unwrap()), [Order::Pause(id)]);
+    assert_eq!(run.state(FG), State::Paused);
+}
+
+/// `APP` has failed twice and its third process has just failed too.
+fn third_failure(run: &mut Run<'_>) -> ProcessId {
+    for now in 0..2 {
+        run.fail(Place::Background, APP, now);
     }
-    assert!(apps_kb <= APPS_KB, "{apps_kb}");
+    let id = run.running(Place::Foreground, APP);
+    assert_eq!(
+        run.finished(id, Err(Cause::Exception), 2),
+        [Order::Drop(id)]
+    );
+    id
+}
+
+#[test]
+fn the_third_failure_counts_before_the_process_is_dropped() {
+    for place in [Place::Foreground, Place::Background] {
+        let mut memory = Memory::new();
+        let mut run = Run::new(&mut memory);
+        let id = third_failure(&mut run);
+        let again = system_start_in(&mut run, place, APP, 3);
+        assert_eq!(again, Err(Refused::Failures), "{place:?}");
+        let orders = run.dropped(id);
+        assert_eq!(loaded_process(&orders), None);
+        assert!(orders.contains(&Order::NoticeGivenUp { app: APP }));
+    }
+}
+
+#[test]
+fn a_start_by_the_wearer_wins_over_the_third_failure() {
+    let mut memory = Memory::new();
+    let mut run = Run::new(&mut memory);
+    let id = third_failure(&mut run);
+    run.start(Place::Foreground, APP, 3).unwrap();
+    let orders = run.dropped(id);
+    assert!(!orders.contains(&Order::NoticeGivenUp { app: APP }));
+    let new = loaded_process(&orders).unwrap();
+    let _ = run.supervisor.loaded(new).unwrap();
+    assert!(system_start(&mut run, APP, 4).is_ok());
 }

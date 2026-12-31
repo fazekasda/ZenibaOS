@@ -122,9 +122,10 @@ pub enum Refused {
 /// What the owner has to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
-    /// Make the arena and load the app. For the foreground, clear the frame
-    /// and tell the display of its new process. Then call `loaded`, or
-    /// `finished` with why it failed.
+    /// Make the arena and load what the slot says: the app, or the REPL, whose
+    /// app number means nothing. For the foreground, clear the frame and tell
+    /// the display of its new process. Then call `loaded`, or `finished` with
+    /// why it failed. Loading has to come to an end.
     Load {
         process: ProcessId,
         app: App,
@@ -133,11 +134,12 @@ pub enum Order {
     /// Stop running it at its next `present`, or within 100 ms.
     Pause(ProcessId),
     Resume(ProcessId),
-    /// Run it, also out of a pause, and call its `on_exit` if it has one. Call
-    /// `finished` when that is done.
+    /// Run it, also out of a pause, and call its `on_exit` if it has one, also
+    /// when its program has ended. Call `exited` when that is done.
     Exit(ProcessId),
     /// Stop the VM, cancel what the hardware does for it, forget its kept
-    /// functions and drop its arena. Then call `dropped`.
+    /// functions and drop its arena. For the foreground, end it on the display,
+    /// which takes its pages away. Then call `dropped`.
     Drop(ProcessId),
     ShowError {
         serial: u32,
@@ -206,6 +208,12 @@ struct Process {
     arena_kb: u32,
     phase: Phase,
     paused: bool,
+    /// Started by the wearer, so loading it forgets the app's failures.
+    wearer: bool,
+    /// HOME was pressed, so no error page follows.
+    dismissed: bool,
+    /// Its failure gave the app up, which `dropped` tells.
+    gave_up: bool,
     /// The first slice without a sign of life since the last one with.
     busy_since: Option<Time>,
     /// The serial of the "not responding" page about it.
@@ -228,8 +236,9 @@ pub struct Supervisor {
     last: [Option<End>; PROCESSES],
     /// What the arenas of the apps may take together.
     apps_kb: u32,
-    /// The app and arena that take the foreground when it is free.
-    next: Option<(App, u32)>,
+    /// The app, its arena and who asked, to take the foreground when it is
+    /// free.
+    next: Option<(App, u32, Starter)>,
     /// The serial, app and arena of the error page.
     error: Option<(u32, App, u32)>,
     /// The serial of the last page.
@@ -301,21 +310,16 @@ impl Supervisor {
                 free_kb,
             });
         }
-        if starter == Starter::Wearer
-            && let Some(history) = self.history_mut(app)
-        {
-            history.given_up = false;
-        }
         let mut orders = Orders::default();
         if place == Place::Foreground {
             self.close_error(&mut orders);
             if slot.of(&self.processes).is_some() {
-                self.next = Some((app, arena_kb));
+                self.next = Some((app, arena_kb, starter));
                 self.end(slot, End::Replaced, now, &mut orders);
                 return Ok(orders);
             }
         }
-        self.begin(ipc, slot, app, arena_kb, &mut orders)?;
+        self.begin(ipc, slot, app, arena_kb, starter, &mut orders)?;
         Ok(orders)
     }
 
@@ -325,7 +329,9 @@ impl Supervisor {
             return Err(Refused::Busy);
         }
         let mut orders = Orders::default();
-        self.begin(ipc, Slot::Repl, App(0), REPL_ARENA_KB, &mut orders)?;
+        // It is no app, so it has no failures to forget.
+        let starter = Starter::System;
+        self.begin(ipc, Slot::Repl, App(0), REPL_ARENA_KB, starter, &mut orders)?;
         Ok(orders)
     }
 
@@ -338,12 +344,15 @@ impl Supervisor {
             if process.paused {
                 orders.push(Order::Pause(id));
             }
+            let (app, wearer) = (process.app, process.wearer);
+            if wearer && self.history(app).is_some_and(|h| h.given_up) {
+                self.forget_failures(app);
+            }
         }
         Ok(orders)
     }
 
-    /// The program ended or failed, loading it failed, or its `on_exit` is
-    /// done.
+    /// The program ended or failed, or loading it failed.
     pub fn finished(
         &mut self,
         id: ProcessId,
@@ -354,27 +363,34 @@ impl Supervisor {
         let mut orders = Orders::default();
         match (phase, outcome) {
             (Phase::Starting | Phase::Running, Err(cause)) => {
-                self.drop_now(id.slot(), End::Failed(cause), &mut orders);
+                self.fail(id.slot(), cause, now, &mut orders);
             }
             // Nothing is registered that could run before it has loaded.
             (Phase::Starting, Ok(())) => self.drop_now(id.slot(), End::Exited, &mut orders),
             (Phase::Running, Ok(())) => self.end(id.slot(), End::Exited, now, &mut orders),
-            // The reason stays the one that stopped it.
-            (Phase::Stopping { end, .. }, _) => self.drop_now(id.slot(), end, &mut orders),
-            (Phase::Ending(_), _) => {}
+            // `on_exit` is still to run. A failure ends that too, and the
+            // reason stays the one that stopped it.
+            (Phase::Stopping { end, .. }, Err(_)) => self.drop_now(id.slot(), end, &mut orders),
+            (Phase::Stopping { .. }, Ok(())) | (Phase::Ending(_), _) => {}
+        }
+        Ok(orders)
+    }
+
+    /// What [`Order::Exit`] asked for is done.
+    pub fn exited(&mut self, id: ProcessId) -> Result<Orders, Error> {
+        let phase = self.live(id)?.phase;
+        let mut orders = Orders::default();
+        if let Phase::Stopping { end, .. } = phase {
+            self.drop_now(id.slot(), end, &mut orders);
         }
         Ok(orders)
     }
 
     /// The owner has done what [`Order::Drop`] says. This closes what the
     /// process had in `ipc`, frees the slot and starts what waits for it.
+    /// Release the results of [`Closed`] before carrying out the orders.
     /// `Invalid` unless the order was given.
-    pub fn dropped(
-        &mut self,
-        ipc: &mut Ipc<'_>,
-        id: ProcessId,
-        now: Time,
-    ) -> Result<(Closed, Orders), Error> {
+    pub fn dropped(&mut self, ipc: &mut Ipc<'_>, id: ProcessId) -> Result<(Closed, Orders), Error> {
         let process = *self.live(id)?;
         let Phase::Ending(end) = process.phase else {
             return Err(Error::Invalid);
@@ -383,49 +399,56 @@ impl Supervisor {
         let slot = id.slot();
         *slot.of_mut(&mut self.processes) = None;
         *slot.of_mut(&mut self.last) = Some(end);
-        let next = if slot == Slot::Foreground {
-            self.next.take()
-        } else {
-            None
-        };
+        let mut next = None;
+        if slot == Slot::Foreground {
+            // The app that waits may have been given up since it was asked for.
+            next = self.next.take().filter(|&(app, _, starter)| {
+                starter == Starter::Wearer || !self.history(app).is_some_and(|h| h.given_up)
+            });
+        }
         let mut orders = Orders::default();
+        // The wearer chose the end of a process that did not respond.
         if let End::Failed(cause) = end
+            && cause != Cause::NotResponding
             && slot != Slot::Repl
         {
             let app = process.app;
-            let given_up = self.record_failure(app, now);
-            // The wearer chose the end of a process that did not respond.
-            if cause != Cause::NotResponding {
-                if slot != Slot::Foreground {
-                    orders.push(Order::NoticeFailed { app, cause });
-                } else if next.is_none() {
-                    let serial = self.next_serial();
-                    self.error = Some((serial, app, process.arena_kb));
-                    orders.push(Order::ShowError {
-                        serial,
-                        process: id,
-                        app,
-                        cause,
-                    });
-                }
-            }
-            if given_up {
-                orders.push(Order::NoticeGivenUp { app });
+            if slot != Slot::Foreground {
+                orders.push(Order::NoticeFailed { app, cause });
+            } else if next.is_none() && !process.dismissed {
+                let serial = self.next_serial();
+                self.error = Some((serial, app, process.arena_kb));
+                orders.push(Order::ShowError {
+                    serial,
+                    process: id,
+                    app,
+                    cause,
+                });
             }
         }
-        if let Some((app, arena_kb)) = next {
+        // Not if the wearer has started it again meanwhile.
+        let app = process.app;
+        let restarted = next.is_some_and(|(a, _, s)| a == app && s == Starter::Wearer);
+        if process.gave_up && !restarted && self.history(app).is_some_and(|h| h.given_up) {
+            orders.push(Order::NoticeGivenUp { app });
+        }
+        if let Some((app, arena_kb, starter)) = next {
             // The slot was just closed, so this cannot be refused.
-            let _ = self.begin(ipc, slot, app, arena_kb, &mut orders);
+            let _ = self.begin(ipc, slot, app, arena_kb, starter, &mut orders);
         }
         Ok((closed, orders))
     }
 
     /// HOME: the foreground process is ended, the error page closes and no app
-    /// waits for the foreground any more.
+    /// waits for the foreground any more. No error page follows for a process
+    /// that was there.
     pub fn home(&mut self, now: Time) -> Orders {
         let mut orders = Orders::default();
         self.close_error(&mut orders);
         self.next = None;
+        if let Some(process) = Slot::Foreground.of_mut(&mut self.processes) {
+            process.dismissed = true;
+        }
         self.end(Slot::Foreground, End::Home, now, &mut orders);
         orders
     }
@@ -454,19 +477,19 @@ impl Supervisor {
         let mut orders = Orders::default();
         let serial = following(self.serial).get();
         let process = self.live(id)?;
-        if id.slot() != Slot::Foreground
-            || process.paused
-            || !matches!(process.phase, Phase::Running)
-        {
+        if id.slot() != Slot::Foreground || !matches!(process.phase, Phase::Running) {
             return Ok(orders);
         }
         match slice {
+            // Also with a pause under way: the display asks for one before it
+            // shows the page, and the process may then reach its `present`.
             Slice::Alive => {
                 process.busy_since = None;
                 if process.asked.take().is_some() {
                     orders.push(Order::WithdrawNotResponding);
                 }
             }
+            Slice::Busy if process.paused => {}
             Slice::Busy => {
                 let since = *process.busy_since.get_or_insert(now);
                 if process.asked.is_none() && now.0.saturating_sub(since.0) >= NOT_RESPONDING_MS {
@@ -518,8 +541,7 @@ impl Supervisor {
                 process.busy_since = None;
             }
             Answer::Stop => {
-                let end = End::Failed(Cause::NotResponding);
-                self.drop_now(Slot::Foreground, end, &mut orders);
+                self.fail(Slot::Foreground, Cause::NotResponding, now, &mut orders);
             }
             Answer::Restart | Answer::Close => return Err(Refused::Stale),
         }
@@ -565,7 +587,7 @@ impl Supervisor {
         let arena = |process: &Option<Process>| process.map_or(0, |p| p.arena_kb);
         let mut taken = arena(first).saturating_add(arena(second));
         if place == Place::Background {
-            let next = self.next.map_or(0, |(_, arena_kb)| arena_kb);
+            let next = self.next.map_or(0, |(_, arena_kb, _)| arena_kb);
             taken = taken.saturating_add(arena(foreground).max(next));
         }
         self.apps_kb.saturating_sub(taken)
@@ -577,6 +599,7 @@ impl Supervisor {
         slot: Slot,
         app: App,
         arena_kb: u32,
+        starter: Starter,
         orders: &mut Orders,
     ) -> Result<(), Refused> {
         let id = self.generations.issue(slot);
@@ -588,6 +611,9 @@ impl Supervisor {
             arena_kb,
             phase: Phase::Starting,
             paused: false,
+            wearer: starter == Starter::Wearer,
+            dismissed: false,
+            gave_up: false,
             busy_since: None,
             asked: None,
         });
@@ -616,13 +642,24 @@ impl Supervisor {
         }
     }
 
+    /// Ends a process that has failed, and counts it at the time of the
+    /// failure.
+    fn fail(&mut self, slot: Slot, cause: Cause, now: Time, orders: &mut Orders) {
+        self.drop_now(slot, End::Failed(cause), orders);
+        let Some(app) = slot.of(&self.processes).map(|p| p.app) else {
+            return;
+        };
+        let gave_up = slot != Slot::Repl && self.record_failure(app, now);
+        if let Some(process) = slot.of_mut(&mut self.processes) {
+            process.gave_up = gave_up;
+        }
+    }
+
     fn drop_now(&mut self, slot: Slot, end: End, orders: &mut Orders) {
         let Some(process) = slot.of_mut(&mut self.processes) else {
             return;
         };
-        if process.asked.take().is_some() {
-            orders.push(Order::WithdrawNotResponding);
-        }
+        process.asked = None;
         process.phase = Phase::Ending(end);
         orders.push(Order::Drop(process.id));
     }
@@ -662,6 +699,14 @@ impl Supervisor {
 
     fn history_mut(&mut self, app: App) -> Option<&mut History> {
         self.histories.iter_mut().flatten().find(|h| h.app == app)
+    }
+
+    fn forget_failures(&mut self, app: App) {
+        for place in &mut self.histories {
+            if place.is_some_and(|history| history.app == app) {
+                *place = None;
+            }
+        }
     }
 
     /// `true` if the system has just given the app up.

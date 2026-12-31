@@ -15,7 +15,7 @@ These rules hold for every structure in this crate. New ways of communication fo
 - `Slot` names one of the `PROCESSES` places. `Generations` issues a `ProcessId` for a slot. Generation 0 does not exist. The counter skips it when it wraps.
 - Per-process state lives in `PerProcess`. It is the only place that compares generations. Every public method that names a process or an id goes through it and returns `Stale` for an ended process. `start` is the exception: it trusts its caller to pass a fresh id.
 - `Generations` is the only source of ids, and an id is never passed to `start` twice. A new table restarts its sequence numbers, so ids of the first life would match again.
-- The supervisor calls `Ipc::start` for a new process and `Ipc::close_all` when it ends. Nothing replaces a part of `Ipc`, because a new part does not know the live processes. They call every part, and nothing else can. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
+- The supervisor calls `Ipc::start` for a new process and `Ipc::close_all` when it ends. They call every part, and nothing else can. Nothing replaces a part of `Ipc`, because a new part does not know the live processes. `start` returns `Busy` until the old process is closed. A stale `close_all` changes nothing.
 - Entries that come and go live in `table::Table`. Its key holds the index and a sequence number, so a key of a freed entry is `Stale`. An id is a `ProcessId` and such a key.
 - A method on something that two processes can name takes the caller and checks it. The server of a request learns its `RequestId`, so `take_reply` and `cancel` are refused to all but the client, and `reply` to all but the server.
 
@@ -116,25 +116,27 @@ These rules hold for every structure in this crate. New ways of communication fo
 | Starting | `loaded`: Running. A failure, Home, stop or replacement: Ending, `Drop` |
 | Running | The program ends, Home, stop or replacement: Stopping, `Exit`. A failure: Ending, `Drop` |
 | Paused | As Running. It is Running with a page over it, and `resume` ends it |
-| Stopping | `finished`, or 500 ms through `expire`: Ending, `Drop` |
+| Stopping | `exited`, a failure, or 500 ms through `expire`: Ending, `Drop` |
 | Ending | `dropped`: Empty. Only here `Ipc::close_all` runs |
 
 - **Slots.** One foreground process, two background processes and the REPL.
 - **Start.** A foreground start over a process ends that one first. The new app waits and starts from `dropped`. One app waits at most, the last one asked for. A background start needs a free slot.
 - **Memory.** `new` takes what the arenas of the apps may take together. The REPL's 512 KB are outside that and always free. A start that does not fit is refused with both numbers, and nothing changes. A replacement gets the memory of the process it replaces. Until that one is gone, the larger of the two counts against a background start.
-- **`on_exit`.** A running process gets `Exit` and 500 ms. It gets none after a failure, a full arena or "not responding", and none before it is loaded. What `on_exit` does, raising too, does not change why the process ended.
+- **`on_exit`.** A running process gets `Exit` and 500 ms. It gets none after a failure, a full arena or "not responding", and none before it is loaded. `finished` is about the program and `exited` about `on_exit`, so a program that has ended does not take its `on_exit` with it. What `on_exit` does, raising too, does not change why the process ended.
 - **Home.** It ends the foreground process, closes the error page and forgets the waiting app, in every state. It leaves the background processes alone.
 - **Pause.** The display task asks for it, one process at a time. It belongs to the process: a process that ends under a page is not resumed, and the next one is not paused. `Exit` ends a pause.
-- **Not responding.** Only the foreground process, after 5 s of slices without a sign of life: a `present`, an event or a wait. A background process may compute as long as it likes, and so may the REPL. Wait starts the 5 s again. A pause or a sign of life does too, and the latter takes the page away.
-- **Failures.** A failed foreground process gets an error page with Restart and Close, unless another app waits for its place. A failed background process gets a notice. Neither happens after Stop on "not responding", which the wearer chose. The REPL gets neither.
-- **Three failures.** 3 failures of one app within 10 minutes make the system stop starting it by itself. A start by the wearer is never refused for this, and ends it until the next such three. 8 apps are remembered. A new one takes the place of the one that was quiet longest, of those not given up if there is one.
+- **Not responding.** Only the foreground process, after 5 s of slices without a sign of life: a `present`, an event or a wait. A background process may compute as long as it likes, and so may the REPL. Wait starts the 5 s again. A pause or a sign of life does too, and the latter takes the page away, also while a pause is pending.
+- **Failures.** A failed foreground process gets an error page with Restart and Close, unless another app waits for its place or Home was pressed. A failed background process gets a notice. Neither happens after Stop on "not responding", which the wearer chose. The REPL gets neither. The owner releases the results of `Closed` before it carries out the orders of `dropped`.
+- **Three failures.** 3 failures of one app within 10 minutes make the system stop starting it by itself. A failure counts from when it is reported. A start by the system that waits for the foreground is checked again before it loads. The notice comes with `dropped`, unless the wearer has started the app again. A start by the wearer is never refused for this. When it has loaded an app that was given up, that app's failures are forgotten. 8 apps are remembered. A new one takes the place of the one that was quiet longest, of those not given up if there is one.
 - **Pages.** Each has a serial. An answer with another serial gets `Stale`.
+
+Loading has to come to an end, which the loader guarantees. A job that a process waits for is a sign of life, which the executors report. The slot says what `Load` loads: `App(0)` of the REPL is not a number that no app may have.
 
 The owner keeps the VM, the arena, the text of the last error and the names of the apps. It reads `next_deadline` of the supervisor and of `Ipc` after each call, and sleeps until the earlier one.
 
 | Task | Uses |
 | --- | --- |
-| RS32, the loader | `App` numbers for folders, `Order::Load`, `loaded`, `finished` with `Broken` or `NoArena` |
+| RS32, the loader | `App` numbers for folders, `Order::Load`, `loaded`, `finished` with `Broken` or `NoArena`. Loading ends |
 | RS33, the modules | `slice` for `present`, events and waits, `start` with `Place::Background` for a manifest, `stop` |
 | RS38, leases | `Order::Drop` and `dropped` to take devices back |
-| RS80, the executors | All orders, `slice`, `pause`, `resume`, `answer`, `home`, `expire` |
+| RS80, the executors | All orders, `exited`, `slice` also during a job, `pause`, `resume`, `answer`, `home`, `expire` |
