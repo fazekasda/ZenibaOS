@@ -150,11 +150,11 @@ pub(crate) static ISENABLED: Builtin = builtin(required("isenabled"), 0, 0, |cx,
     get(cx.heap, state, GC_ENABLED)
 });
 pub(crate) static MEM_ALLOC: Builtin = builtin(required("mem_alloc"), 0, 0, |cx, _| {
-    let words = cx.heap.stats().used;
+    let (words, _) = cx.heap.usage();
     int::from_u32(cx.heap, words.saturating_mul(4))
 });
 pub(crate) static MEM_FREE: Builtin = builtin(required("mem_free"), 0, 0, |cx, _| {
-    let words = cx.heap.stats().free;
+    let (_, words) = cx.heap.usage();
     int::from_u32(cx.heap, words.saturating_mul(4))
 });
 pub(crate) static THRESHOLD: Builtin = builtin(required("threshold"), 0, 1, threshold);
