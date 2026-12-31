@@ -966,3 +966,15 @@ print(r)
         "(99, True, 7, True)\n",
     );
 }
+
+#[test]
+fn instances_that_are_their_own_key() {
+    check(
+        "class C:
+    pass
+a, b = C(), C()
+print(hash((a, b)) == hash((a, b)), {a: 1, b: 2} == {b: 2, a: 1}, {a: 1, b: 2} == {a: 1, b: 3})
+",
+        "True True False\n",
+    );
+}

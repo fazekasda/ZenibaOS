@@ -25,7 +25,6 @@ basics/builtin_compile.py  RS13: built-ins
 basics/builtin_dir.py  RS13: built-in dir
 basics/builtin_ellipsis.py  RS13: built-ins
 basics/builtin_exec.py  RS13: built-ins
-basics/builtin_hash.py  RS13: list, dict or set, built-ins, classes
 basics/builtin_hash_gen.py  RS13: built-ins
 basics/builtin_id.py  RS13: built-ins, list, dict or set
 basics/builtin_locals.py  RS13: built-ins, list, dict or set, classes

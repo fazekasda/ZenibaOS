@@ -261,6 +261,10 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             Some(false) => return Ok(differs),
             None => return Ok(equals(value, found, 5)),
         }
+        // As in the hash of a tuple, one instance is enough for a step.
+        if class::is_instance(frame.context().heap, key)? {
+            break;
+        }
     }
     Ok(Step::More(1))
 }
@@ -441,6 +445,10 @@ fn hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 }
                 let hash = dict::direct_hash(frame.context().heap, next)?;
                 mix(frame, hash.ok_or(Fault::Corrupt)?)?;
+                // The look through its classes is as long as they are many.
+                if class::is_instance(frame.context().heap, next)? {
+                    break;
+                }
             }
             Step::More(1)
         }
