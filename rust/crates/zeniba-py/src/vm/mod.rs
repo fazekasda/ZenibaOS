@@ -656,6 +656,10 @@ impl<'m> Vm<'m> {
 
     /// Gives every value that the process still uses to a new collection.
     fn start_collection(&mut self) -> Result<(), Fault> {
+        // A call whose function was released must not keep it.
+        if !self.call[0].is_null() && !self.call_pending() {
+            self.drop_call();
+        }
         self.heap.gc_start()?;
         self.collection = Collection::Heap;
         self.names.mark_roots(&mut self.heap)?;

@@ -62,11 +62,18 @@ struct Board {
     written: Vec<u8>,
     now_us: u64,
     kept: Option<u32>,
-    /// What `ticks_us` goes on by at each call.
-    tick_us: u64,
+    /// What `ticks_us` is ahead of the time of `Ipc`.
+    ticks_from: u64,
     /// How many handles were made, and those that are open.
     opened: u64,
     open: Vec<u64>,
+}
+
+impl Board {
+    /// The clock of the badge has come to `ms` of the time of `Ipc`.
+    fn tick(&mut self, ms: u64) {
+        self.now_us = self.ticks_from.wrapping_add(ms * 1000);
+    }
 }
 
 impl Platform for Board {
@@ -81,7 +88,6 @@ impl Platform for Board {
     }
 
     fn ticks_us(&mut self) -> u64 {
-        self.now_us = self.now_us.wrapping_add(self.tick_us);
         self.now_us
     }
 
@@ -161,6 +167,7 @@ impl One {
         self.now += 1;
         let now = Time(self.now);
         let _ = self.ipc.expire(now);
+        self.runner.host().unwrap().platform.tick(now.0);
         self.runner.slice(&mut self.ipc, now, fuel)
     }
 
@@ -550,6 +557,7 @@ impl World {
             return;
         }
         let id = runner.id();
+        runner.host().unwrap().platform.tick(self.now.0);
         let before = runner.host().unwrap().platform.opened;
         let turn = runner.slice(&mut self.ipc, self.now, fuel);
         for _ in before..runner.host().unwrap().platform.opened {
@@ -774,20 +782,47 @@ fn a_corrupt_vm_ends_its_process_once() {
 
 #[test]
 fn a_sleep_never_takes_less_than_asked() {
-    // The slice has used 4 ms when the program calls `sleep`.
-    for (sleep, delay) in [("sleep_ms(5)", 10), ("sleep_us(1)", 6), ("sleep_ms(0)", 5)] {
-        let mut one = One::new(&std::format!("import time\ntime.{sleep}\n"));
-        one.until(64, |turn| turn == Turn::Loaded);
-        let host = one.runner.host().unwrap();
-        host.platform.tick_us = 4000;
-        // The zero points of the two clocks differ.
-        host.platform.now_us = u64::MAX - 2000;
-        // The timer comes with the slice that calls `sleep`.
-        while one.ipc.next_deadline().is_none() {
-            one.slice(64);
+    // The task is held up for this long after the owner has read `now`.
+    for gap_us in [0, 1, 4000, 70_000] {
+        for (sleep, us) in [
+            ("sleep_ms(5)", 5000),
+            ("sleep_us(1)", 1),
+            ("sleep_ms(0)", 0),
+        ] {
+            let mut one = One::new(&std::format!("import time\ntime.{sleep}\nprint()\n"));
+            one.until(64, |turn| turn == Turn::Loaded);
+            // The zero points of the two clocks differ, and `ticks_us` wraps.
+            one.runner.host().unwrap().platform.ticks_from = u64::MAX - 20_000;
+            let mut called = None;
+            while one.written().is_empty() {
+                one.now += 1;
+                let now = Time(one.now);
+                let _ = one.ipc.expire(now);
+                let board = &mut one.runner.host().unwrap().platform;
+                board.tick(now.0);
+                if called.is_none() {
+                    board.now_us = board.now_us.wrapping_add(gap_us);
+                }
+                let ticks = board.now_us;
+                let _ = one.runner.slice(&mut one.ipc, now, 64);
+                if one.ipc.next_deadline().is_some() && called.is_none() {
+                    called = Some(ticks);
+                    // The time has gone on for the owner too.
+                    one.now += gap_us / 1000;
+                }
+                assert!(one.now < 1000, "{sleep} {gap_us}");
+            }
+            // A sleep of nothing may end in its own slice.
+            let Some(called) = called else {
+                assert_eq!(us, 0, "{sleep}");
+                continue;
+            };
+            let ended = one.runner.host().unwrap().platform.now_us;
+            let slept = ended.wrapping_sub(called);
+            // Never less, and no more than two slices late.
+            assert!(slept >= us, "{sleep} {gap_us}: {slept}");
+            assert!(slept <= us + 2000, "{sleep} {gap_us}: {slept}");
         }
-        let due = Some(Time(one.now + delay));
-        assert_eq!(one.ipc.next_deadline(), due, "{sleep}");
     }
 }
 
@@ -1025,7 +1060,7 @@ def spins():
 fn a_wait_below_on_exit_takes_no_result() {
     let mut one = One::new("import net\nimport time\nnet.set(print)\ntime.sleep(100)\n");
     one.until(64, |turn| turn == Turn::Waits);
-    let (operation, _) = one.runner.timers[0].unwrap();
+    let operation = one.runner.timers[0].unwrap().0.number;
     assert!(one.runner.vm.waits_for(operation));
     assert!(one.exit());
     assert!(!one.runner.vm.waits_for(operation));
@@ -1044,4 +1079,31 @@ fn a_raise_at_a_program_that_has_ended_breaks_nothing() {
     one.runner.vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
     assert_ne!(one.runner.vm.run(1), Status::Corrupt);
     assert_eq!(one.end(), Turn::Exited);
+}
+
+#[test]
+fn a_released_function_of_a_pending_call_is_collected() {
+    let source = "
+import net
+import time
+def make():
+    big = bytearray(36000)
+    def f(x):
+        print(len(big))
+    net.add(f)
+make()
+time.sleep_ms(50)
+big = bytearray(36000)
+print('fits')
+";
+    let mut one = One::new(source);
+    one.until(64, |turn| turn == Turn::Waits);
+    let number = one.kept();
+    assert!(one.runner.call(number, Value::NONE));
+    // The VM has the call, and no frame for it yet.
+    let _ = one.slice(0);
+    assert!(one.runner.vm.call_pending());
+    one.runner.release(number);
+    assert_eq!(one.end(), Turn::Finished(Ok(())), "{}", one.text());
+    assert_eq!(one.written(), "fits\n");
 }

@@ -29,7 +29,8 @@ pub trait Platform: Any {
     fn write(&mut self, bytes: &[u8]);
     /// As [`Host::close_handle`].
     fn close_handle(&mut self, kind: u16, number: NonZeroU64);
-    /// As [`Clock::ticks_us`].
+    /// As [`Clock::ticks_us`]. It has to go on as fast as the time of
+    /// [`Ipc`], from any zero.
     fn ticks_us(&mut self) -> u64;
     /// As [`Clock::unix_ns`].
     fn unix_ns(&mut self) -> u64;
@@ -49,11 +50,8 @@ pub struct ProcessHost<P> {
     /// The process has called `present` or taken an event.
     pub alive: bool,
     operations: u32,
-    /// `ticks_us` when the slice began.
-    slice_from: u64,
-    /// Sleeps that have no timer yet, as number and microseconds from the
-    /// start of the slice.
-    sleeps: [Option<(u32, u64)>; SLEEPS],
+    /// Sleeps that have no timer yet.
+    sleeps: [Option<Sleep>; SLEEPS],
     /// The end of the last traceback, as a ring from `error_from`.
     error: [u8; ERROR_TEXT],
     error_from: usize,
@@ -70,7 +68,6 @@ impl<P: Platform> ProcessHost<P> {
             on_exit: None,
             alive: false,
             operations: 0,
-            slice_from: 0,
             sleeps: [None; SLEEPS],
             error: [0; ERROR_TEXT],
             error_from: 0,
@@ -162,14 +159,30 @@ impl<P: Platform> Clock for ProcessHost<P> {
 
     fn sleep(&mut self, us: u64) -> u32 {
         let number = self.new_operation();
-        // The timer counts from the start of the slice.
-        let used = self.platform.ticks_us().wrapping_sub(self.slice_from);
-        let us = us.saturating_add(used);
+        let from = self.platform.ticks_us();
         // The runner takes them after each run, so one is always free.
         if let Some(free) = self.sleeps.iter_mut().find(|sleep| sleep.is_none()) {
-            *free = Some((number, us));
+            *free = Some(Sleep { number, from, us });
         }
         number
+    }
+}
+
+/// One wait of `sleep`. Its end is told by `ticks_us` alone: a timer only
+/// says when to look, and may say it early.
+#[derive(Clone, Copy)]
+struct Sleep {
+    number: u32,
+    /// `ticks_us` at the call.
+    from: u64,
+    us: u64,
+}
+
+impl Sleep {
+    /// What is left of it at `ticks`, `None` once it is over.
+    fn left(self, ticks: u64) -> Option<u64> {
+        let gone = ticks.wrapping_sub(self.from);
+        self.us.checked_sub(gone).filter(|&left| left > 0)
     }
 }
 
@@ -224,7 +237,7 @@ pub struct Runner<'m, P> {
     vm: Vm<'m>,
     id: ProcessId,
     stage: Stage,
-    timers: [Option<(u32, TimerId)>; SLEEPS],
+    timers: [Option<(Sleep, TimerId)>; SLEEPS],
     /// Oldest first, all `None` at the end.
     calls: [Option<Call>; CALL_QUEUE],
     /// The last slice began with a call under way.
@@ -313,12 +326,9 @@ impl<'m, P: Platform> Runner<'m, P> {
             Stage::Ended | Stage::Over => return Turn::Waits,
             Stage::Running | Stage::Exiting => {}
         }
-        self.wake(ipc);
+        self.wake(ipc, now);
         if self.stage == Stage::Running {
             self.next_call();
-        }
-        if let Some(host) = self.host() {
-            host.slice_from = host.platform.ticks_us();
         }
         let status = self.vm.run(fuel);
         // What was raised here has to run, whatever the status says.
@@ -452,16 +462,40 @@ impl<'m, P: Platform> Runner<'m, P> {
         Turn::Finished(Ok(()))
     }
 
-    /// Delivers the sleeps whose timers have fired.
-    fn wake(&mut self, ipc: &mut Ipc<'_>) {
-        for entry in &mut self.timers {
+    /// Delivers the sleeps that are over, and gives a new timer to one whose
+    /// timer has fired too early.
+    fn wake(&mut self, ipc: &mut Ipc<'_>, now: Time) {
+        for at in 0..SLEEPS {
             // Only its own: the other marks are for who made the timer.
-            if let Some((number, timer)) = *entry
-                && ipc.timers.take(timer) == Ok(true)
-            {
-                self.vm.deliver(number, Value::NONE);
+            let Some((sleep, timer)) = self.timers.get(at).copied().flatten() else {
+                continue;
+            };
+            if ipc.timers.take(timer) != Ok(true) {
+                continue;
+            }
+            if let Some(entry) = self.timers.get_mut(at) {
                 *entry = None;
             }
+            let ticks = self.host().map(|host| host.platform.ticks_us());
+            match ticks.and_then(|ticks| sleep.left(ticks)) {
+                // A raise here is taken by the run that follows.
+                Some(left) => _ = self.arm(ipc, now, sleep, left),
+                None => _ = self.vm.deliver(sleep.number, Value::NONE),
+            }
+        }
+    }
+
+    /// Makes the timer for the `left` microseconds of a sleep. Without one
+    /// nothing would ever end the wait, so it raises: `true` then.
+    fn arm(&mut self, ipc: &mut Ipc<'_>, now: Time, sleep: Sleep, left: u64) -> bool {
+        let free = self.timers.iter_mut().find(|entry| entry.is_none());
+        let timer = ipc.timers.once(self.id, now, left.div_ceil(1000));
+        match (free, timer) {
+            (Some(free), Ok(timer)) => {
+                *free = Some((sleep, timer));
+                false
+            }
+            _ => self.vm.raise(object::RUNTIME_ERROR).is_ok(),
         }
     }
 
@@ -470,26 +504,17 @@ impl<'m, P: Platform> Runner<'m, P> {
     fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) -> bool {
         let mut raised = false;
         for entry in &mut self.timers {
-            if let Some((number, timer)) = *entry
-                && !self.vm.waits_for(number)
+            if let Some((sleep, timer)) = *entry
+                && !self.vm.waits_for(sleep.number)
             {
                 let _ = ipc.timers.cancel(timer);
                 *entry = None;
             }
         }
         let sleeps = self.host().map(|host| core::mem::take(&mut host.sleeps));
-        for (number, us) in sleeps.into_iter().flatten().flatten() {
-            if !self.vm.waits_for(number) {
-                continue;
-            }
-            let free = self.timers.iter_mut().find(|entry| entry.is_none());
-            // `now` has lost up to a millisecond.
-            let delay = us.div_ceil(1000).saturating_add(1);
-            let timer = ipc.timers.once(self.id, now, delay);
-            match (free, timer) {
-                (Some(free), Ok(timer)) => *free = Some((number, timer)),
-                // Nothing would ever end the wait.
-                _ => raised |= self.vm.raise(object::RUNTIME_ERROR).is_ok(),
+        for sleep in sleeps.into_iter().flatten().flatten() {
+            if self.vm.waits_for(sleep.number) {
+                raised |= self.arm(ipc, now, sleep, sleep.us);
             }
         }
         raised

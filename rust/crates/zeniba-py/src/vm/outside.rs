@@ -69,12 +69,12 @@ impl Vm<'_> {
     /// The frame that a result for `operation` goes to.
     fn waiting_frame(&self, operation: u32) -> Option<usize> {
         let frames = self.frames.get(..self.depth)?;
-        // The newest first, so an interrupting call comes before what it
-        // interrupted.
         // The last call is about to drop them all.
         if self.last && self.call_pending() {
             return None;
         }
+        // The newest first, so an interrupting call comes before what it
+        // interrupted.
         let n = frames
             .iter()
             .rposition(|frame| frame.waiting && frame.wait == operation)?;
