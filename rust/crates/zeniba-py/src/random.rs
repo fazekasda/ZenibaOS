@@ -7,7 +7,7 @@
 // The generator is Yasmarang by Ilya Levin, in the public domain. The
 // functions follow MicroPython.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/extmod/modrandom.c, MIT.
-// Copyright (c) 2013, 2014 Damien P. George
+// Copyright (c) 2016 Paul Sokolovsky
 
 use crate::bind::{Arg, Function, Param, Ret};
 use crate::heap::{Heap, Kind};
@@ -93,32 +93,41 @@ fn load(cx: &mut Context<'_, '_>) -> Result<State, Fault> {
     })
 }
 
-/// Runs `f` with the generator and keeps what it has become.
-fn draw<T>(cx: &mut Context<'_, '_>, f: impl FnOnce(&mut State) -> T) -> Result<T, Fault> {
+/// Draws with `f` and gives what `make` makes of it. The generator moves on
+/// only when the result exists: a step that runs out of heap runs again, and
+/// has to draw the same.
+fn draw(
+    cx: &mut Context<'_, '_>,
+    f: impl FnOnce(&mut State) -> u32,
+    make: impl FnOnce(&mut Context<'_, '_>, u32) -> Result<Value, Fault>,
+) -> Result<Value, Fault> {
     let mut state = load(cx)?;
-    let out = f(&mut state);
+    let drawn = f(&mut state);
+    let value = make(cx, drawn)?;
     store(cx, &state)?;
-    Ok(out)
+    Ok(value)
 }
 
-/// A number below `limit`, which is not 0.
-pub(crate) fn below(cx: &mut Context<'_, '_>, limit: u32) -> Result<u32, Fault> {
+/// [`draw`] of a number below `limit`, which is not 0.
+pub(crate) fn below(
+    cx: &mut Context<'_, '_>,
+    limit: u32,
+    make: impl FnOnce(&mut Context<'_, '_>, u32) -> Result<Value, Fault>,
+) -> Result<Value, Fault> {
     // All ones up to the highest bit of the limit.
     let mask = u32::MAX >> limit.leading_zeros().min(31);
-    draw(cx, |state| {
-        loop {
-            let n = state.next() & mask;
-            if n < limit {
-                return n;
-            }
+    let below = |state: &mut State| loop {
+        let n = state.next() & mask;
+        if n < limit {
+            return n;
         }
-    })
+    };
+    draw(cx, below, make)
 }
 
-/// A number in [0, 1), from 23 random bits.
-fn unit(cx: &mut Context<'_, '_>) -> Result<f32, Fault> {
-    let bits = draw(cx, State::next)? & 0x007f_ffff;
-    Ok(f32::from_bits(0x3f80_0000 | bits) - 1.0)
+/// A number in [0, 1), from 23 of the bits.
+fn unit(bits: u32) -> f32 {
+    f32::from_bits(0x3f80_0000 | (bits & 0x007f_ffff)) - 1.0
 }
 
 fn word(cx: &mut Context<'_, '_>, value: Value) -> Result<i64, Fault> {
@@ -136,8 +145,7 @@ fn getrandbits(cx: &mut Context<'_, '_>, bits: Value) -> Result<Value, Fault> {
         Ok(bits @ 1..=32) => u32::MAX >> (32 - bits),
         _ => return Err(cx.raise(Error::TooManyBits)),
     };
-    let drawn = draw(cx, State::next)?;
-    (drawn & mask).into_value(cx)
+    draw(cx, State::next, |cx, drawn| (drawn & mask).into_value(cx))
 }
 
 fn seed(cx: &mut Context<'_, '_>, given: Value) -> Result<Value, Fault> {
@@ -161,8 +169,9 @@ fn chosen(cx: &mut Context<'_, '_>, start: i64, step: i64, count: i64) -> Result
     let Ok(count @ 1..) = u32::try_from(count) else {
         return empty(cx);
     };
-    let at = below(cx, count)?;
-    (start + step * i64::from(at)).into_value(cx)
+    below(cx, count, |cx, at| {
+        (start + step * i64::from(at)).into_value(cx)
+    })
 }
 
 fn randrange(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
@@ -194,21 +203,22 @@ fn randint(cx: &mut Context<'_, '_>, low: Value, high: Value) -> Result<Value, F
     // All 2^32 numbers: every draw is one of them.
     match u32::try_from(high - low + 1) {
         Ok(count) => chosen(cx, low, 1, i64::from(count)),
-        Err(_) => {
-            let at = draw(cx, State::next)?;
+        Err(_) => draw(cx, State::next, |cx, at| {
             (low + i64::from(at)).into_value(cx)
-        }
+        }),
     }
 }
 
 fn random(cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
-    unit(cx)?.into_value(cx)
+    draw(cx, State::next, |cx, bits| unit(bits).into_value(cx))
 }
 
 fn uniform(cx: &mut Context<'_, '_>, a: Value, b: Value) -> Result<Value, Fault> {
     let a = <f32 as Arg>::take(cx, a)?;
     let b = <f32 as Arg>::take(cx, b)?;
-    (a + (b - a) * unit(cx)?).into_value(cx)
+    draw(cx, State::next, |cx, bits| {
+        (a + (b - a) * unit(bits)).into_value(cx)
+    })
 }
 
 const fn needed(name: &'static str) -> Param {

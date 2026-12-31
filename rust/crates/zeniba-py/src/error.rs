@@ -322,6 +322,8 @@ pub enum Error {
     /// `ValueError: requested length 2 but object has length n`, of the
     /// separators of `json.dumps`.
     SeparatorsLength(u32),
+    /// `OSError: [Errno 22] EINVAL`.
+    InvalidArgument,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -447,6 +449,7 @@ impl Error {
             | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
+            Self::InvalidArgument => object::OS_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -678,6 +681,7 @@ impl Error {
             Self::MktimeLength => none(128),
             Self::JsonSyntax => none(129),
             Self::SeparatorsLength(n) => count(130, n, 0),
+            Self::InvalidArgument => none(131),
         }
     }
 
@@ -848,6 +852,7 @@ impl Error {
             128 => Self::MktimeLength,
             129 => Self::JsonSyntax,
             130 => Self::SeparatorsLength(a),
+            131 => Self::InvalidArgument,
             _ => return None,
         })
     }

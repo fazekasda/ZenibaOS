@@ -5,26 +5,48 @@
 
 // The functions follow MicroPython, with the epoch 1970.
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/extmod/modtime.c, MIT.
+// Copyright (c) 2013-2023 Damien P. George
+// Copyright (c) 2016 Paul Sokolovsky
+// The calendar is that of MicroPython's `timeutils`, with the years before
+// 1970 and after 2099.
+// Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/shared/timeutils/timeutils.c, MIT.
 // Copyright (c) 2013, 2014 Damien P. George
-// Copyright (c) 2014-2023 Paul Sokolovsky
+// Copyright (c) 2015 Daniel Campora
 
 use crate::bind::{Arg, Function, Param, Ret, Started};
 use crate::heap::Kind;
 use crate::host::Clock;
 use crate::module::{Member, Module, ordered};
 use crate::names::required;
-use crate::{Context, Error, Fault, Value, float, int, object, seq};
+use crate::{Context, Error, Fault, Value, class, float, int, object, ops, seq};
 
 /// What `ticks_ms` and `ticks_us` count up to, `TICKS_PERIOD` of MicroPython
 /// on a 32-bit board.
 const PERIOD: u64 = 1 << 30;
 const SECONDS_PER_DAY: i64 = 86_400;
 
-fn clock<'a>(cx: &'a mut Context<'_, '_>) -> Result<&'a mut dyn Clock, Fault> {
-    if cx.host.clock().is_none() {
-        return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+// The names of `timeutils.c`. The calendar counts from 1600, a year divisible
+// by 400, and its years begin in March, so a leap day is the last of one.
+const PREV_LEAP_DAY: i64 = 365 + 366 - (31 + 29);
+const QC_BASE_DAY: i64 = 134_409;
+const QC_LEAP_YEAR: i64 = 1600;
+const QC_LEAP_DAYS: i64 = 89;
+const DAYS_PER_400Y: i64 = 365 * 400 + 97;
+const DAYS_PER_100Y: i64 = 365 * 100 + 24;
+const DAYS_PER_4Y: i64 = 365 * 4 + 1;
+const DAYS_SINCE_JAN1: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+/// The months from March on.
+const DAYS_IN_MONTH: [i64; 12] = [31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 29];
+
+/// Asks the host for its clock once and uses it.
+fn with_clock<T>(
+    cx: &mut Context<'_, '_>,
+    f: impl FnOnce(&mut dyn Clock) -> T,
+) -> Result<T, Fault> {
+    if let Some(clock) = cx.host.clock() {
+        return Ok(f(clock));
     }
-    cx.host.clock().ok_or(Fault::Corrupt)
+    Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)))
 }
 
 fn small(n: u64) -> Result<Value, Fault> {
@@ -35,17 +57,17 @@ fn small(n: u64) -> Result<Value, Fault> {
 }
 
 fn time(cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
-    let seconds = clock(cx)?.unix_ns() / 1_000_000_000;
+    let seconds = with_clock(cx, |clock| clock.unix_ns())? / 1_000_000_000;
     int::from_u64(cx.heap, seconds)
 }
 
 fn time_ns(cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
-    let now = clock(cx)?.unix_ns();
+    let now = with_clock(cx, |clock| clock.unix_ns())?;
     int::from_u64(cx.heap, now)
 }
 
 fn ticks(cx: &mut Context<'_, '_>, unit_us: u64) -> Result<Value, Fault> {
-    let now = clock(cx)?.ticks_us();
+    let now = with_clock(cx, |clock| clock.ticks_us())?;
     small(now / unit_us)
 }
 
@@ -74,7 +96,7 @@ fn ticks_add(cx: &mut Context<'_, '_>, ticks: Value, delta: Value) -> Result<Val
 
 /// Starts a wait of `us`, after which the call gives `None`.
 fn wait(cx: &mut Context<'_, '_>, us: u64) -> Result<Started, Fault> {
-    let operation = clock(cx)?.sleep(us);
+    let operation = with_clock(cx, |clock| clock.sleep(us))?;
     Ok(Started {
         operation,
         kept: [Value::NULL; crate::bind::MAX_KEPT],
@@ -82,22 +104,27 @@ fn wait(cx: &mut Context<'_, '_>, us: u64) -> Result<Started, Fault> {
     })
 }
 
+/// The first number of microseconds that does not fit in 64 bits.
+const BEYOND: f32 = 18_446_744_073_709_551_616.0;
+
 fn sleep(cx: &mut Context<'_, '_>, seconds: Value) -> Result<Started, Fault> {
+    let number = class::native_part(cx.heap, seconds)?;
     let us = if float::is_float(cx.heap, seconds)? {
         let us = float::get(cx.heap, seconds)? * 1e6;
-        if us.is_nan() || us < 0.0 {
-            return Err(cx.raise(Error::Raised(object::VALUE_ERROR)));
-        }
-        libm::rintf(us) as u64
+        // Not a number is in no range.
+        (0.0..BEYOND).contains(&us).then(|| libm::rintf(us) as u64)
+    } else if int::is_int(cx.heap, ops::as_number(number))? {
+        // An `int` is exact.
+        int::to_u64(cx.heap, ops::as_number(number))?
+            .and_then(|seconds| seconds.checked_mul(1_000_000))
     } else {
-        // An `int` is exact, however long.
-        let seconds = <i64 as Arg>::take(cx, seconds)?;
-        match u64::try_from(seconds) {
-            Ok(seconds) => seconds.saturating_mul(1_000_000),
-            Err(_) => return Err(cx.raise(Error::Raised(object::VALUE_ERROR))),
-        }
+        let name = ops::type_name(cx, seconds)?;
+        return Err(cx.raise(Error::CannotConvertFloat(name)));
     };
-    wait(cx, us)
+    match us {
+        Some(us) => wait(cx, us),
+        None => Err(cx.raise(Error::InvalidArgument)),
+    }
 }
 
 /// `sleep_ms` and `sleep_us`: a time that is over at once is not negative.
@@ -106,29 +133,62 @@ fn sleep_units(cx: &mut Context<'_, '_>, given: Value, unit_us: u64) -> Result<S
     wait(cx, u64::try_from(units).unwrap_or(0) * unit_us)
 }
 
-/// The days from 1 January 1970 to the first of `month`, which is from 1 to
-/// 12, in the Gregorian calendar.
-fn days_to(year: i64, month: i64) -> i64 {
-    // With March as the first month, the leap day is the last of a year.
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5;
-    let days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
-    era * 146_097 + days - 719_468
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The day of the year, from 1. `month` is from 1 to 12.
+fn year_day(year: i64, month: i64, day: i64) -> Result<i64, Fault> {
+    let before = usize::try_from(month - 1)
+        .ok()
+        .and_then(|at| DAYS_SINCE_JAN1.get(at))
+        .ok_or(Fault::Corrupt)?;
+    Ok(before + day + i64::from(month >= 3 && is_leap_year(year)))
 }
 
 /// The year, month and day of a day since 1 January 1970.
 fn date(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let of_era = days - era * 146_097;
-    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let month = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * month + 2) / 5 + 1;
-    let month = if month < 10 { month + 3 } else { month - 9 };
-    (year + era * 400 + i64::from(month <= 2), month, day)
+    let mut days = days + PREV_LEAP_DAY + QC_BASE_DAY;
+    let qc_cycles = days.div_euclid(DAYS_PER_400Y);
+    days = days.rem_euclid(DAYS_PER_400Y);
+    let c_cycles = (days / DAYS_PER_100Y).min(3);
+    days -= c_cycles * DAYS_PER_100Y;
+    let q_cycles = (days / DAYS_PER_4Y).min(24);
+    days -= q_cycles * DAYS_PER_4Y;
+    let years = (days / 365).min(3);
+    days -= years * 365;
+    let mut year = QC_LEAP_YEAR + years + 4 * q_cycles + 100 * c_cycles + 400 * qc_cycles;
+    let mut month = 2;
+    for length in DAYS_IN_MONTH {
+        if length > days {
+            break;
+        }
+        days -= length;
+        month += 1;
+    }
+    if month >= 12 {
+        month -= 12;
+        year += 1;
+    }
+    (year, month + 1, days + 1)
+}
+
+/// Seconds since 1970 for a date. `month` is from 1 to 12, and the others may
+/// have any value.
+fn seconds_since_1970(
+    year: i64,
+    month: i64,
+    day: i64,
+    [hour, minute, second]: [i64; 3],
+) -> Result<i64, Fault> {
+    let past = year - (QC_LEAP_YEAR + 1);
+    let days = (year - 1970) * 365 + past.div_euclid(4) - past.div_euclid(100)
+        + past.div_euclid(400)
+        - QC_LEAP_DAYS
+        + year_day(year, month, 1)?
+        - 1
+        + (day - 1);
+    Ok(days * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second)
 }
 
 /// The tuple of `localtime` for seconds since the epoch.
@@ -148,7 +208,7 @@ fn broken_down(cx: &mut Context<'_, '_>, seconds: i64) -> Result<Value, Fault> {
         of_day % 60,
         // 1 January 1970 was a Thursday, and Monday is 0.
         (days + 3).rem_euclid(7),
-        days - days_to(i64::from(year), 1) + 1,
+        year_day(i64::from(year), month, day)?,
     ];
     let mut items = [Value::NULL; 8];
     for (item, field) in items.iter_mut().zip(fields) {
@@ -161,13 +221,7 @@ fn broken_down(cx: &mut Context<'_, '_>, seconds: i64) -> Result<Value, Fault> {
 
 fn localtime(cx: &mut Context<'_, '_>, given: Value) -> Result<Value, Fault> {
     let seconds = if given.is_null() || given == Value::NONE {
-        (clock(cx)?.unix_ns() / 1_000_000_000) as i64
-    } else if float::is_float(cx.heap, given)? {
-        let x = float::get(cx.heap, given)?;
-        if !x.is_finite() {
-            return Err(cx.raise(Error::IntOverflow));
-        }
-        x as i64
+        (with_clock(cx, |clock| clock.unix_ns())? / 1_000_000_000) as i64
     } else {
         <i64 as Arg>::take(cx, given)?
     };
@@ -188,8 +242,8 @@ fn mktime(cx: &mut Context<'_, '_>, tuple: Value) -> Result<Value, Fault> {
     }
     let [year, month, day, hour, minute, second] = fields;
     let months = month - 1;
-    let days = days_to(year + months.div_euclid(12), months.rem_euclid(12) + 1) + day - 1;
-    (days * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second).into_value(cx)
+    let (year, month) = (year + months.div_euclid(12), months.rem_euclid(12) + 1);
+    seconds_since_1970(year, month, day, [hour, minute, second])?.into_value(cx)
 }
 
 const fn needed(name: &'static str) -> Param {

@@ -62,6 +62,7 @@ micropython/buf_contains_ptrs.py  the module weakref is in no step of the plan; 
 micropython/const_math.py  the compiler folds no constants of modules, so const(2.0 * math.pi) is a SyntaxError
 micropython/emg_exc.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/extreme_exc.py  micropython.heap_lock is not provided: the arena has no lock
+micropython/gc_ptr_typecodes.py  struct and array have no code O
 micropython/heap_lock.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heap_locked.py  micropython.heap_lock is not provided: the arena has no lock
 micropython/heapalloc.py  micropython.heap_lock is not provided: the arena has no lock
