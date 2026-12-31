@@ -589,3 +589,17 @@ fn a_sleep_that_rounds_to_nothing_is_not_negative() {
     assert_eq!((status, written.as_str()), (Status::Finished, "ok\n"));
     assert_eq!(sleeps, [0]);
 }
+
+#[test]
+fn randint_takes_the_integers_of_a_32_bit_board() {
+    writes(
+        "import random\n\
+         top = (1 << 31) - 1\n\
+         print(-top <= random.randint(-top, top) <= top)\n\
+         try:\n\
+         \x20   random.randint(-(1 << 31), top)\n\
+         except OverflowError:\n\
+         \x20   print('no')\n",
+        "True\nno\n",
+    );
+}

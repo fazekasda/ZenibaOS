@@ -203,13 +203,8 @@ fn randint(cx: &mut Context<'_, '_>, low: Value, high: Value) -> Result<Value, F
     if low > high {
         return empty(cx);
     }
-    // All 2^32 numbers: every draw is one of them.
-    match u32::try_from(high - low + 1) {
-        Ok(count) => chosen(cx, low, 1, i64::from(count)),
-        Err(_) => draw(cx, State::next, |cx, at| {
-            (low + i64::from(at)).into_value(cx)
-        }),
-    }
+    // Neither is -2^31, so the count fits 32 bits.
+    chosen(cx, low, 1, high - low + 1)
 }
 
 fn random(cx: &mut Context<'_, '_>) -> Result<Value, Fault> {
