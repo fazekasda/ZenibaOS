@@ -307,6 +307,11 @@ static_names! {
         WIFI = "wifi",
         NET_WIFI = "net.wifi",
         FROZENSET = "frozenset",
+        CODE = "code",
+        COMPILE = "compile",
+        EXECFILE = "execfile",
+        STRING_SOURCE = "<string>",
+        __REPL_PRINT__ = "__repl_print__",
     }
 }
 

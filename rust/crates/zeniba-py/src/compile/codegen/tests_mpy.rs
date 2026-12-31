@@ -377,6 +377,8 @@ fn the_images_are_those_of_mpy_cross() {
 #[test]
 fn a_single_statement_is_a_call_of_the_printer() {
     let Ok(program) = std::env::var("MICROPY_MPYCROSS") else {
+        let _ = std::io::stderr()
+            .write_all(b"SKIPPED: MICROPY_MPYCROSS is not set, nothing was compared\n");
         return;
     };
     let cases = [

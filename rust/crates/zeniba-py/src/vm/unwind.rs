@@ -244,12 +244,15 @@ impl Vm<'_> {
         let advance = self.frame()?.advance;
         self.pop_frame()?;
         if self.depth == 0 {
+            self.drop_call();
             // What left an interrupting call and was never taken ends the
-            // program. A class that `raise` asked for is dropped.
+            // program. A class that `raise` asked for is dropped, so it does
+            // not stop the next one.
             if exception::is_instance(&self.heap, self.interrupted)? {
                 self.raised = core::mem::replace(&mut self.interrupted, Value::NULL);
                 self.state = super::State::Failed;
             } else {
+                self.interrupted = Value::NULL;
                 self.state = super::State::Finished;
             }
             return Ok(Flow::Switched);
@@ -327,6 +330,14 @@ impl Vm<'_> {
     /// the frame, or out of it. One frame for each step.
     pub(super) fn unwind(&mut self) -> Result<(), Fault> {
         if self.depth == 0 {
+            // A build or a load that failed is let go: the next source needs
+            // the room.
+            self.loader = Value::NULL;
+            self.module = Value::NULL;
+            // The program ends with its own exception. A pending one is
+            // dropped, so it does not stop the next program.
+            self.drop_call();
+            self.interrupted = Value::NULL;
             self.state = super::State::Failed;
             return Ok(());
         }

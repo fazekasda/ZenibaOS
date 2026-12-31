@@ -115,6 +115,13 @@ impl Vm<'_> {
         !self.call[0].is_null()
     }
 
+    /// Forgets a pending call when its program ends, so that it does not run
+    /// in the next one.
+    pub(super) fn drop_call(&mut self) {
+        self.call = [Value::NULL; CALL_VALUES];
+        self.call_arguments = 0;
+    }
+
     /// The function that the host keeps under this number, for
     /// [`Vm::interrupt`]. `None` when it has been released.
     pub fn callback(&self, number: u32) -> Option<Value> {
@@ -200,8 +207,7 @@ impl Vm<'_> {
             sp: u16::try_from(used).map_err(|_| Fault::Corrupt)?,
             ..Frame::EMPTY
         })?;
-        self.call = [Value::NULL; CALL_VALUES];
-        self.call_arguments = 0;
+        self.drop_call();
         self.calling = true;
         Ok(())
     }
