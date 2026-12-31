@@ -171,7 +171,6 @@ import/try_module.py  RS32: import of files
 micropython/builtin_execfile.py  RS12c RS13 RS32 RS82: bytearray or memoryview, classes, list, dict or set, module io, module os, module vfs, files, import
 micropython/const2.py  RS13: built-in globals
 micropython/const_alltypes.py  RS13: built-in globals
-micropython/gc_ptr_typecodes.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, built-ins, module gc, module array, import
 micropython/heapalloc_iter.py  RS32 RS83: modules array and frozenset, import
 micropython/import_mpy_invalid.py  RS12c RS13 RS32 RS82: bytearray or memoryview, formatting, classes, built-ins, list, dict or set, container methods, module sys, import, module io, module vfs, files
 micropython/import_mpy_native.py  RS12c RS13 RS32 RS82: bytearray or memoryview, formatting, classes, built-ins, list, dict or set, container methods, module sys, import, module io, module vfs, files

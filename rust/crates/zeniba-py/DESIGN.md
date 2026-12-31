@@ -358,8 +358,8 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 
 `math` and `struct` are in the VM's own list too. A report writes the text of a built-in module or of a handle without heap space.
 
-- **`math`** is on `f32` with `libm`. A class of the program with `__float__` is not converted (RS13). `isclose` also takes the two tolerances by position. `factorial` multiplies one number a step in a frame.
-- **`struct`** follows a 32-bit board: `l` is 4 bytes and `q` and `d` align to 8. A format has at most 256 bytes, 1,024 values and 16 KiB, else `ValueError`, so each function is one short step; MicroPython has no such limit. The codes `O`, `P` and `S` are refused. `e` rounds a carry and the largest subnormals correctly, unlike MicroPython. An instance of a subclass of a built-in type is taken where the reference takes it.
+- **`math`** is on `f32` with `libm`. A class of the program with `__float__` is not converted (RS13). `isclose` also takes the two tolerances by position. The exponent of `ldexp` is a number of 32 bits, else `OverflowError`. `factorial` multiplies one number a step in a frame.
+- **`struct`** follows a 32-bit board: `l` is 4 bytes and `q` and `d` align to 8. A format has at most 256 bytes, 1,024 values and 8 KiB, else `ValueError`, so each function is one short step; MicroPython has no such limit. The codes `O`, `P` and `S` are refused. `e` rounds a carry and the largest subnormals correctly, unlike MicroPython. An instance of a subclass of a built-in type is taken where the reference takes it.
 
 ### Functions of modules
 

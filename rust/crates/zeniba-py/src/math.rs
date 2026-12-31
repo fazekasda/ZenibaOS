@@ -73,6 +73,14 @@ macro_rules! functions {
     )*};
 }
 
+/// `libm` gives a number for some arguments below 1, which have none.
+fn acosh(x: f32) -> f32 {
+    match x < 1.0 {
+        true => f32::NAN,
+        false => libm::acoshf(x),
+    }
+}
+
 functions! {
     SQRT X |cx, a| one(cx, a, libm::sqrtf);
     EXP X |cx, a| one(cx, a, libm::expf);
@@ -82,7 +90,7 @@ functions! {
     COSH X |cx, a| one(cx, a, libm::coshf);
     SINH X |cx, a| one(cx, a, libm::sinhf);
     TANH X |cx, a| one(cx, a, libm::tanhf);
-    ACOSH X |cx, a| one(cx, a, libm::acoshf);
+    ACOSH X |cx, a| one(cx, a, acosh);
     ASINH X |cx, a| one(cx, a, libm::asinhf);
     ATANH X |cx, a| one(cx, a, libm::atanhf);
     COS X |cx, a| one(cx, a, libm::cosf);

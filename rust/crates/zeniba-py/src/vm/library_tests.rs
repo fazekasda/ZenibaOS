@@ -206,3 +206,41 @@ fn the_modules_take_instances_of_built_in_types() {
          no\nno\nno\n",
     );
 }
+
+#[test]
+fn the_edges_of_formats_halves_and_acosh() {
+    writes(
+        "import math, struct\n\
+         for f, a in ((struct.calcsize, b'x' * 300 + b'\\xff'), (struct.pack, '8193s'), (math.acosh, -100), (math.acosh, 0.5)):\n\
+         \x20   try:\n\
+         \x20       f(a) if a != '8193s' else f(a, b'')\n\
+         \x20   except ValueError as e:\n\
+         \x20       print(e)\n\
+         print(struct.pack('<e', 6.1034e-5), math.acosh(1))\n",
+        "format too large\nformat too large\nmath domain error\nmath domain error\n\
+         b'\\x00\\x04' 0.0\n",
+    );
+}
+
+/// A field of a long buffer costs what the field does, not what the buffer
+/// does.
+#[test]
+fn a_field_of_a_long_buffer_is_cheap() {
+    let room = Room::default();
+    let mut arena = std::vec![0; 128 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    let source = b"import struct\n\
+                   a = bytearray(100000)\n\
+                   print('go')\n\
+                   for i in range(100):\n\
+                   \x20   struct.pack_into('<H', a, 0, i)\n\
+                   \x20   struct.unpack_from('<H', a, 0)\n";
+    vm.start_source(source, "t.py", Input::File).unwrap();
+    while vm.host.as_any_ref().downcast_ref::<Output>().unwrap().0 != b"go\n" {
+        assert_eq!(vm.run(16), Status::Spent);
+    }
+    assert_eq!(vm.run(20_000), Status::Finished);
+}

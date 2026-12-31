@@ -7,22 +7,22 @@
 // Copyright (c) 2013, 2014 Damien P. George
 // Copyright (c) 2014 Paul Sokolovsky
 // Origin: https://github.com/micropython/micropython/blob/1befe939e149fee32bcdafd8e0a85b7888320817/py/binary.c, MIT.
-// Copyright (c) 2014 Paul Sokolovsky
+// Copyright (c) 2014-2017 Paul Sokolovsky
 // Copyright (c) 2014-2019 Damien P. George
 
-use crate::bind::{Arg, Buffer, Function, Param, Writable};
+use crate::bind::{Arg, Function, Param};
 use crate::heap::Kind;
 use crate::module::{Member, Module, ordered};
 use crate::names::required;
-use crate::string::new_bytes;
-use crate::{Context, Error, Fault, Value, class, float, int, memoryview, ops};
+use crate::string::{self, Text, new_bytes};
+use crate::{Context, Error, Fault, Value, bytearray, class, float, int, memoryview, object, ops};
 
 /// The longest format, in bytes.
 pub(crate) const MAX_FORMAT: usize = 256;
 /// The most values that a format names.
 pub(crate) const MAX_ITEMS: usize = 1024;
 /// The most bytes that a format describes.
-pub(crate) const MAX_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_BYTES: usize = 8 * 1024;
 
 /// How values are laid out: `@`, the order and alignment of the board, or `<`
 /// and `>` without alignment.
@@ -50,8 +50,15 @@ struct Field {
 
 impl Format {
     fn new(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
-        let source = <crate::bind::Str as Arg>::take(cx, value)?;
-        let source = source.get(cx.heap)?.as_bytes();
+        // Only the start is looked at, so that a long text is one short step.
+        let source = match string::text(cx.heap, value)? {
+            Some(Text::Str(source) | Text::Bytes(source)) => source,
+            None => {
+                let name = ops::type_name(cx, value)?;
+                return Err(cx.raise(Error::NotStr(name)));
+            }
+        };
+        let source = source.get(..=MAX_FORMAT).unwrap_or(source);
         // What MicroPython reads ends at a null byte.
         let len = source.iter().position(|&b| b == 0).unwrap_or(source.len());
         let mut text = [0; MAX_FORMAT];
@@ -59,6 +66,9 @@ impl Format {
             return Err(cx.raise(Error::StructTooLarge));
         };
         target.copy_from_slice(source.get(..len).ok_or(Fault::Corrupt)?);
+        if core::str::from_utf8(target.get(..len).ok_or(Fault::Corrupt)?).is_err() {
+            return Err(cx.raise(Error::Raised(object::UNICODE_ERROR)));
+        }
         let order = match text.first() {
             Some(b'<') => Order::Little,
             Some(b'>' | b'!') => Order::Big,
@@ -191,7 +201,8 @@ fn half(x: f32) -> u16 {
         exponent -= 127 - 15;
         if exponent <= 0 {
             if exponent >= -10 {
-                mantissa = (mantissa | 0x400) >> -exponent;
+                // Added, not or: the rounding may have carried into that bit.
+                mantissa = (mantissa + 0x400) >> -exponent;
                 mantissa = (mantissa >> 1) + (mantissa & 1);
             } else {
                 mantissa = 0;
@@ -272,6 +283,28 @@ impl Target {
     }
 }
 
+/// The bytes of a value that has a buffer. Unlike `bind::Buffer` it does not
+/// charge for all of them: a function pays for those that the format names.
+fn readable<'a>(cx: &'a mut Context<'_, '_>, value: Value) -> Result<&'a [u8], Fault> {
+    memoryview::refuse_unreadable(cx, value)?;
+    if string::buffer(cx.heap, value)?.is_none() {
+        return Err(cx.raise(Error::BufferRequired));
+    }
+    string::buffer(cx.heap, value)?.ok_or(Fault::Corrupt)
+}
+
+/// What `bind::Writable` checks, without its charge.
+fn check_writable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    let view = memoryview::is(cx.heap, value)? && memoryview::writable(cx.heap, value)?.is_some();
+    if view {
+        return memoryview::refuse_unreadable(cx, value);
+    }
+    match bytearray::is(cx.heap, value)? {
+        true => Ok(()),
+        false => Err(cx.raise(Error::BufferRequired)),
+    }
+}
+
 /// Writes `values` as the format says, until they or the format end. The
 /// bytes that no value names stay as they are.
 fn pack_values(
@@ -298,8 +331,7 @@ fn pack_values(
                 let value = values.next().ok_or(Fault::Corrupt)?;
                 let value = class::native_part(cx.heap, value)?;
                 left -= 1;
-                let source = <Buffer as Arg>::take(cx, value)?;
-                let len = source.get(cx.heap)?.len().min(count);
+                let len = readable(cx, value)?.len().min(count);
                 // Through a small piece: both lie in the arena.
                 let mut piece = [0; 32];
                 let mut done = 0;
@@ -308,7 +340,7 @@ fn pack_values(
                     let taken = now.min(len.saturating_sub(done));
                     piece = [0; 32];
                     if taken > 0 {
-                        let from = source.get(cx.heap)?.get(done..done + taken);
+                        let from = readable(cx, value)?.get(done..done + taken);
                         piece
                             .get_mut(..taken)
                             .ok_or(Fault::Corrupt)?
@@ -371,7 +403,7 @@ fn pack_into(
     values: &[Value],
 ) -> Result<Value, Fault> {
     let buffer = class::native_part(cx.heap, buffer)?;
-    <Writable as Arg>::take(cx, buffer)?;
+    check_writable(cx, buffer)?;
     let (size, items) = measure(cx, format)?;
     let mut format = Format::new(cx, format)?;
     let len = memoryview::writable_contents(cx.heap, buffer)?.len();
@@ -394,8 +426,7 @@ fn unpack(
     let (size, items) = measure(cx, format)?;
     let mut format = Format::new(cx, format)?;
     let buffer = class::native_part(cx.heap, buffer)?;
-    let source = <Buffer as Arg>::take(cx, buffer)?;
-    let len = source.get(cx.heap)?.len();
+    let len = readable(cx, buffer)?.len();
     let start = start_at(cx, Some(offset), len, size)?;
     cx.charge(size.saturating_add(items.saturating_mul(16)) / 4);
     let out = match items {
@@ -420,7 +451,7 @@ fn unpack(
         match code {
             b'x' => at += count,
             b's' => {
-                let value = new_field(cx, source, start + at, count)?;
+                let value = new_field(cx, buffer, start + at, count)?;
                 put(cx, &mut item, value)?;
                 at += count;
             }
@@ -430,7 +461,7 @@ fn unpack(
                     at = rounded(at, align);
                     let mut bytes = [0; 8];
                     let from = start + at..start + at + size;
-                    let from = source.get(cx.heap)?.get(from).ok_or(Fault::Corrupt)?;
+                    let from = readable(cx, buffer)?.get(from).ok_or(Fault::Corrupt)?;
                     let target = bytes.get_mut(..size).ok_or(Fault::Corrupt)?;
                     target.copy_from_slice(from);
                     if format.order == Order::Big {
@@ -449,7 +480,7 @@ fn unpack(
 /// The `bytes` of a field `s`.
 fn new_field(
     cx: &mut Context<'_, '_>,
-    source: Buffer,
+    source: Value,
     from: usize,
     len: usize,
 ) -> Result<Value, Fault> {
@@ -461,7 +492,7 @@ fn new_field(
     let mut done = 0;
     while done < len {
         let now = piece.len().min(len - done);
-        let part = source.get(cx.heap)?.get(from + done..from + done + now);
+        let part = readable(cx, source)?.get(from + done..from + done + now);
         piece
             .get_mut(..now)
             .ok_or(Fault::Corrupt)?
