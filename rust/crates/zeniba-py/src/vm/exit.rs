@@ -63,7 +63,7 @@ impl Vm<'_> {
         // A list, another container or a class still shows as `...`: RS13 brings
         // their `repr`.
         let shown = if exception::is_instance(context.heap, value)? {
-            text::shown(&mut context, value)?
+            text::shown(&mut context, value, false)?
         } else {
             text::Shown::One(value)
         };

@@ -457,7 +457,7 @@ pub fn binary(
                 }
             });
         }
-        BinaryOp::ExceptionMatch => return value(exception_match(cx, left, right)?),
+        BinaryOp::ExceptionMatch => return exception_match(cx, left, right),
         BinaryOp::In => return contains(cx, right, left),
         _ => {}
     }
@@ -560,14 +560,13 @@ fn is_sequence(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 }
 
 /// `except right:`. A marker of a pending jump is no exception.
-fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Value, Fault> {
+fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Result<Outcome, Fault> {
+    if exception::is_long_match(cx.heap, right)? {
+        return Ok(Outcome::Frame(object::ANY_MATCH, left, right));
+    }
     match exception::matches(cx, left, right)? {
-        Ok(found) => Ok(Value::bool(found)),
-        Err(refused) => {
-            let (left, right) = (type_name(cx, left)?, type_name(cx, refused)?);
-            let op = BinaryOp::ExceptionMatch;
-            Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
-        }
+        Ok(found) => Ok(Outcome::Value(Value::bool(found))),
+        Err(item) => Err(exception::refused(cx, left, item)?),
     }
 }
 

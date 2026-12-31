@@ -260,7 +260,7 @@ pub(crate) fn str_target(
     if !exception::is_instance(cx.heap, value)? {
         return Ok(Some((value, Operation::Show)));
     }
-    Ok(match text::shown(cx, value)? {
+    Ok(match text::shown(cx, value, true)? {
         Shown::One(only) if class::text_method(cx, only, true)?.is_some() => {
             Some((only, Operation::ShowStr))
         }
@@ -360,7 +360,8 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             None => Step::More(3),
         },
         4 => long_digits(frame)?,
-        // What `__str__` or `__repr__` gave.
+        // What `__str__` or `__repr__` gave. What is no `str` is written as
+        // `str` writes it.
         5 => {
             let made = frame.top()?;
             frame.pop()?;
@@ -368,9 +369,9 @@ fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             match string::text(frame.context().heap, made)? {
                 Some(string::Text::Str(_)) => Step::More(6),
                 _ => Step::Operator {
-                    operation: Operation::ShowStr,
-                    operands: [made, frame.slot(SINK)?, Value::NULL],
-                    then: 7,
+                    operation: Operation::Invoke,
+                    operands: [object::STR_TYPE, made, Value::NULL],
+                    then: 5,
                 },
             }
         }

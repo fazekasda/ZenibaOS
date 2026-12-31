@@ -300,7 +300,7 @@ fn sink_text(cx: &mut Context<'_, '_>, sink: Value) -> Result<Value, Fault> {
 /// `str` of an exception: its argument, its arguments or its message.
 fn str_exception(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
     let cx = &mut frame.context();
-    match exception::text::shown(cx, value)? {
+    match exception::text::shown(cx, value, true)? {
         Shown::Nothing => Ok(Step::Done(names::EMPTY)),
         Shown::One(only) => {
             if matches!(string::text(cx.heap, only)?, Some(Text::Str(_))) {

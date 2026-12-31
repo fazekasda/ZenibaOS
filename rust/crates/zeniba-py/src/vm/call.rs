@@ -609,11 +609,17 @@ impl Vm<'_> {
                 return Err(self.context().raise(Error::NoKeywords));
             }
             let made = class::new_instance(&mut self.heap, class)?;
-            if native && args.positional > 0 {
-                self.context().charge(args.positional);
-                let tuple = self.heap.alloc_filling(Kind::Tuple, args.positional)?;
-                let items = self.stack.get(start..start + args.positional);
-                self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+            if native {
+                let tuple = match args.positional {
+                    0 => Value::EMPTY_TUPLE,
+                    count => {
+                        self.context().charge(count);
+                        let tuple = self.heap.alloc_filling(Kind::Tuple, count)?;
+                        let items = self.stack.get(start..start + count);
+                        self.heap.fill(tuple, items.ok_or(Fault::Corrupt)?)?;
+                        tuple
+                    }
+                };
                 exception::give_args(&mut self.heap, made, tuple)?;
             }
             self.clear(args)?;

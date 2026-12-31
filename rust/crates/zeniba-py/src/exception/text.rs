@@ -27,6 +27,7 @@
 // Copyright (c) 2014-2018 Paul Sokolovsky
 
 use super::{error_of, is_instance};
+use crate::class;
 use crate::error::FormatText;
 use crate::heap::{Heap, Kind};
 use crate::int::{self, PRINT_TEXT, short_decimal};
@@ -113,8 +114,14 @@ pub(crate) enum Shown {
 }
 
 /// What `str(exception)` shows. An only argument that is itself an exception
-/// shows its own text, so this follows the chain.
-pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown, Fault> {
+/// shows its own text, so this follows the chain. With `hooks` it stops at one
+/// whose class has a `__str__` or `__repr__` that `str` calls, for a caller
+/// that can run Python.
+pub(crate) fn shown(
+    cx: &mut Context<'_, '_>,
+    exception: Value,
+    hooks: bool,
+) -> Result<Shown, Fault> {
     let mut exception = exception;
     loop {
         let args = super::get(cx.heap, exception, super::ARGS)?;
@@ -145,7 +152,8 @@ pub(crate) fn shown(cx: &mut Context<'_, '_>, exception: Value) -> Result<Shown,
                 _ => return Ok(Shown::Tuple(args)),
             }
         };
-        if !is_instance(cx.heap, value)? {
+        if !is_instance(cx.heap, value)? || hooks && class::text_method(cx, value, true)?.is_some()
+        {
             return Ok(Shown::One(value));
         }
         // A chain ends: an exception holds only values that are older.
@@ -795,7 +803,7 @@ pub(crate) fn write_part_to(
 /// `print` of an exception, all at once, as for a `str`. It allocates
 /// nothing.
 pub(crate) fn print(cx: &mut Context<'_, '_>, exception: Value) -> Result<(), Fault> {
-    let shown = shown(cx, exception)?;
+    let shown = shown(cx, exception, false)?;
     let mut n = 0;
     while let Some(part) = part(cx, shown, n)? {
         if part == Part::Unprintable {

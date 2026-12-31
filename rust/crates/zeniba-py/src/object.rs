@@ -305,6 +305,7 @@ objects! {
     ISINSTANCE = Object::Text(&class::ISINSTANCE),
     ISSUBCLASS = Object::Text(&class::ISSUBCLASS),
     ANY_CLASS = Object::Stepped(&class::ANY_CLASS),
+    ANY_MATCH = Object::Stepped(&crate::exception::ANY_MATCH),
     TYPE_CALL = Object::Text(&class::TYPE_CALL),
     SET_NAMES = Object::Stepped(&construct::SET_NAMES),
     BUILD_CLASS = Object::Stepped(&construct::BUILD_CLASS),

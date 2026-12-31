@@ -100,7 +100,7 @@ impl Vm<'_> {
         let mut report = match self.report {
             Some(report) => report,
             None => Report {
-                shown: text::shown(&mut self.context(), raised)?,
+                shown: text::shown(&mut self.context(), raised, false)?,
                 part: 0,
                 cursor: Cursor::default(),
             },

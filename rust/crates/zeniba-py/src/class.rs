@@ -42,7 +42,7 @@ const LOOK_WORDS: usize = 16;
 /// The longest name of an attribute, in bytes.
 const MAX_NAME: usize = 255;
 /// The classes of a tuple that `isinstance` looks at in one step.
-const MATCHES_PER_STEP: usize = 16;
+pub(crate) const MATCHES_PER_STEP: usize = 16;
 
 /// The special methods that no operation calls yet. A class that defines one
 /// is refused, so no program runs on with the default.

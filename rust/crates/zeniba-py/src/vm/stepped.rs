@@ -297,7 +297,11 @@ fn throw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 if new.is_some() || init.is_some() {
                     return ops::not_yet(&mut context, Later::Rs13);
                 }
-                class::new_instance(context.heap, object)?
+                let made = class::new_instance(context.heap, object)?;
+                if exception::is_instance(context.heap, made)? {
+                    exception::give_args(context.heap, made, Value::EMPTY_TUPLE)?;
+                }
+                made
             } else {
                 // It is raised inside the generator, which can catch it.
                 exception::new_error(context.heap, Error::NotException)?

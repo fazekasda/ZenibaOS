@@ -279,6 +279,12 @@ pub(crate) fn of_super(
         }
         return convert(cx, member, instance, of);
     }
+    // What the built-in base of an exception has, past all classes.
+    if exception::is_instance(cx.heap, instance)?
+        && let Some(value) = exception::attribute(cx, instance, name)?
+    {
+        return Ok((value, Value::NULL));
+    }
     match object_member(name, instance) {
         Some(found) => Ok(found),
         None => {
