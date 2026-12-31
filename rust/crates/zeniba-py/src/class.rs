@@ -175,6 +175,10 @@ pub(crate) fn of(heap: &Heap<'_>, instance: Value) -> Result<Value, Fault> {
 
 /// The built-in type that the instances of a class are also one of.
 pub(crate) fn native(heap: &Heap<'_>, class: Value) -> Result<Value, Fault> {
+    // A type of this VM, such as the class of `object()`, has none.
+    if !class.is_reference() {
+        return Ok(Value::NULL);
+    }
     field(heap, class, Kind::Class, NATIVE)
 }
 
@@ -528,7 +532,8 @@ fn search(
     name: Value,
     from: usize,
 ) -> Result<Option<Value>, Fault> {
-    if class == object::OBJECT_TYPE {
+    // `object`, and every other type of this VM, has nothing to search.
+    if !class.is_reference() {
         return Ok(None);
     }
     let order = field(cx.heap, class, Kind::Class, ORDER)?;

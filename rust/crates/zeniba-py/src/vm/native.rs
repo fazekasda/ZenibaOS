@@ -531,8 +531,13 @@ impl<'m> Vm<'m> {
     fn request_item(&mut self, then: u8) -> Result<(), Fault> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
-        // What an instance with a built-in base is walked as.
-        let container = class::native_part(&self.heap, container)?;
+        // What an instance with a built-in base is walked as. It takes the place
+        // of the instance, whose base the program may make again meanwhile.
+        let part = class::native_part(&self.heap, container)?;
+        if part != container {
+            Native { vm: self }.set_slot(0, part)?;
+        }
+        let container = part;
         if self.is_resumable(container)? {
             return self.resume_from_native(container, Sent::Value(Value::NONE), then);
         }
