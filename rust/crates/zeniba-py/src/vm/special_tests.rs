@@ -1892,3 +1892,106 @@ unsupported types for __xor__: 'int', 'float'
 "#,
     );
 }
+
+// `yield from` passes `send`, `throw` and `close` on to an iterator of a class,
+// and `__next__` and `__getitem__` may be on the instance or come from
+// `__getattr__`.
+#[test]
+fn delegation_to_iterators_of_classes() {
+    check(
+        r#"class It:
+    def __init__(s):
+        s.n = 0
+    def __iter__(s):
+        return s
+    def __next__(s):
+        s.n += 1
+        if s.n > 3:
+            raise StopIteration(s.n)
+        return s.n
+    def send(s, v):
+        print('send', v)
+        return 10
+    def throw(s, e):
+        print('throw', type(e).__name__)
+        return 20
+    def close(s):
+        print('close')
+def g():
+    r = yield from It()
+    print('r', r)
+x = g()
+print(next(x), x.send('a'), x.send(None))
+print(x.throw(ValueError()))
+x.close()
+x = g()
+next(x)
+try:
+    x.throw(GeneratorExit())
+except GeneratorExit:
+    print('exit')
+print(list(g()))
+class Bare:
+    def __iter__(s):
+        return iter([5])
+def h():
+    yield from Bare()
+x = h()
+next(x)
+try:
+    x.throw(KeyError(1))
+except KeyError as e:
+    print('raised', e)
+class A:
+    pass
+a = A()
+A.__iter__ = lambda s: s
+def end():
+    raise StopIteration
+a.__next__ = end
+print(list(a))
+class B:
+    def __getattr__(s, n):
+        print('ga', n)
+        if n == '__getitem__':
+            return lambda i: [1, 2][i]
+        raise AttributeError(n)
+print([v for v in (7, 8)], B().__getitem__(1))
+c = A()
+c.__getitem__ = lambda i: [3, 4][i]
+A.__getitem__ = lambda s, i: -i
+print(c[1])
+class N:
+    def __init__(s):
+        s.n = 0
+    def __iter__(s):
+        return s
+    def __getattr__(s, n):
+        if n != '__next__':
+            raise AttributeError(n)
+        def step():
+            s.n += 1
+            if s.n > 2:
+                raise StopIteration
+            return s.n
+        return step
+print(list(N()), tuple(N()), sum(N()))
+"#,
+        r#"send a
+1 10 2
+throw ValueError
+20
+close
+close
+exit
+r 4
+[1, 2, 3]
+raised 1
+[]
+ga __getitem__
+[7, 8] 2
+-1
+[1, 2] (1, 2) 3
+"#,
+    );
+}
