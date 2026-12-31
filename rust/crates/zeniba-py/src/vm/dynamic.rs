@@ -12,6 +12,7 @@ use core::fmt::Write;
 
 use super::Vm;
 use super::native::{Native, Step};
+use crate::class;
 use crate::code;
 use crate::compile::codegen::{Compiled, compile_step, new_compiler};
 use crate::compile::parser::{Input, Parsed, new_parser, parse_step};
@@ -304,7 +305,12 @@ fn arguments(frame: &mut Native<'_, '_>, builtin: Builtin) -> Result<Step, Fault
         true => frame.slot(n),
         false => Ok(Value::NONE),
     };
-    let source = argument(frame, 0)?;
+    let mut source = argument(frame, 0)?;
+    // `eval` and `exec` take the text of a subclass of `str`, `compile` does
+    // not, as in MicroPython.
+    if builtin != Builtin::Compile {
+        source = class::native_part(frame.context().heap, source)?;
+    }
     let (mut globals, mut locals) = (Value::NULL, Value::NULL);
     let input;
     let mut name = names::STRING_SOURCE;

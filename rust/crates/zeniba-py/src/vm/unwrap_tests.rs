@@ -260,3 +260,15 @@ print(str(O(S('x'))), str(KeyError(S('k'))))
         "bad bad\nx k\n",
     );
 }
+
+#[test]
+fn run_text_of_a_str_subclass() {
+    check(
+        "class S(str):
+    pass
+print(eval(S('1+1')))
+exec(S('print(2)'))
+",
+        "2\n2\n",
+    );
+}
