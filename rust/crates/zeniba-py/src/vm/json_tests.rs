@@ -261,6 +261,10 @@ fn a_stop_is_taken_within_one_long_text() {
         "import json\ns = 'x' * 100000\nprint('go')\njson.dumps(s)\nprint('done')\n",
         "import json\ns = '\"' + 'x' * 100000 + '\"'\nprint('go')\njson.loads(s)\nprint('done')\n",
         "import json\ns = bytearray(100000)\ns[0:2] = b'1 '\ns[2:] = b' ' * 99998\nprint('go')\njson.loads(s)\nprint('done')\n",
+        // Text that `repr` makes, which `json` copies.
+        "import json\nb = bytearray(b'x' * 100000)\nprint('go')\njson.dumps(b)\nprint('done')\n",
+        "import json\nb = bytearray(b'x' * 100000)\nprint('go')\nrepr([b])\nprint('done')\n",
+        "import json\ns = 'x' * 100000\nclass R:\n    def __repr__(self): return s\nr = R()\nprint('go')\njson.dumps(r)\nprint('done')\n",
     ] {
         let room = Room::default();
         let mut arena = std::vec![0; 512 * 1024];
@@ -357,4 +361,63 @@ fn an_empty_text_is_written_at_the_start_of_a_piece() {
          print(len(json.dumps([1] * 5000, separators=('', ':'))))\n",
         "0 ''\nTrue\n5002\n",
     );
+}
+
+/// A call from outside makes the `bytearray` shorter while its text is made,
+/// in the look for the quote or in the writing.
+#[test]
+fn a_bytearray_that_is_made_shorter_is_still_written() {
+    for (call, begins, ends) in [
+        ("repr(b)", "bytearray(b'", "')"),
+        ("repr([b])", "[bytearray(b'", "')]"),
+        ("json.dumps(b)", "bytearray(b'", "')"),
+        ("json.dumps([b])", "[bytearray(b'", "')]"),
+    ] {
+        for rest in ["b''", "b'ab'"] {
+            let source = format!(
+                "import json\nb = bytearray(b'x' * 40000)\ndef h():\n    b[:] = {rest}\n\
+                 print('go')\nt = {call}\n\
+                 print(t.startswith(\"{begins}\") and t.endswith(\"{ends}\"))\n"
+            );
+            for k in (0..40).chain((40..700).step_by(61)) {
+                let room = Room::default();
+                let mut arena = std::vec![0; 128 * 1024];
+                let mut stack = std::vec![Value::NULL; room.stack];
+                let mut frames = std::vec![Frame::EMPTY; room.frames];
+                let mut output = Output::default();
+                let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+                vm.start_source(source.as_bytes(), "t.py", Input::File)
+                    .unwrap();
+                while vm.host.as_any_ref().downcast_ref::<Output>().unwrap().0 != b"go\n" {
+                    assert_eq!(vm.run(1), Status::Spent);
+                }
+                let function = vm.global(vm.globals, "h").unwrap();
+                if (0..k).any(|_| vm.run(1) != Status::Spent) {
+                    break;
+                }
+                assert!(vm.interrupt(function, &[]));
+                while vm.run(u32::MAX) == Status::Spent {}
+                let output = &vm.host.as_any_ref().downcast_ref::<Output>().unwrap().0;
+                assert_eq!(output, b"go\nTrue\n", "{source} k {k}");
+            }
+        }
+    }
+}
+
+/// The class of a value is looked for again when a step runs again.
+#[test]
+fn instances_of_subclasses_are_written_when_the_heap_fills_up() {
+    let source = "import json\n\
+                  class L(list): pass\n\
+                  class D(dict): pass\n\
+                  class I(int): pass\n\
+                  v = [L([1]), D(), I(2)]\n\
+                  for i in range(100):\n\
+                  \x20   if json.dumps(v) != '[[1], {}, 2]':\n\
+                  \x20       print('wrong')\n\
+                  print('done')\n";
+    for arena in 3 * 1024..3 * 1024 + 48 {
+        let (status, written) = run(arena, source, false);
+        assert_eq!((status, written.as_str()), (Status::Finished, "done\n"));
+    }
 }

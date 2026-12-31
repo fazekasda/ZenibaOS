@@ -957,7 +957,8 @@ fn choose_quote(cx: &mut Context<'_, '_>, value: Value, cursor: &mut Cursor) -> 
         Some(Text::Str(text) | Text::Bytes(text)) => text,
         None => bytearray::contents(cx.heap, value)?,
     };
-    let rest = text.get(cursor.offset as usize..).ok_or(Fault::Corrupt)?;
+    // A call from outside can have made a `bytearray` shorter.
+    let rest = text.get(cursor.offset as usize..).unwrap_or_default();
     let piece = rest.get(..SCAN).unwrap_or(rest);
     let (double, single) = (piece.contains(&b'"'), piece.contains(&b'\''));
     let (read, last) = (piece.len(), piece.len() == rest.len());

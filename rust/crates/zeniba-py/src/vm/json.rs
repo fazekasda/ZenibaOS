@@ -162,9 +162,12 @@ const CHARACTERS: u8 = 3;
 const CLOSE_QUOTE: u8 = 4;
 const ENTER: u8 = 5;
 const NEXT: u8 = 6;
-const SHOWN: u8 = 7;
+const MADE_TEXT: u8 = 7;
 const FINISH: u8 = 8;
 const JOIN: u8 = 9;
+// Text that `repr` or a method of the program made, copied as it is.
+const RAW: u8 = 10;
+const STR_OF: u8 = 11;
 
 // What comes next in a dictionary.
 const FIRST: usize = 0;
@@ -180,7 +183,7 @@ fn dumps(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     if step != 0 {
         frame.interruptible()?;
     }
-    if (WRITE_VALUE..=NEXT).contains(&step) {
+    if (WRITE_VALUE..=NEXT).contains(&step) || step == RAW {
         let sink = frame.slot(SINK)?;
         if bytearray::len(frame.context().heap, sink)? >= CHUNK {
             set_aside(frame)?;
@@ -224,10 +227,9 @@ fn dumps(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(NEXT)
         }
         NEXT => walk(frame)?,
-        SHOWN => {
-            frame.pop()?;
-            Step::More(NEXT)
-        }
+        MADE_TEXT => made_text(frame)?,
+        RAW => raw(frame)?,
+        STR_OF => invoke(object::STR_TYPE, frame.slot(VALUE)?),
         FINISH => {
             set_aside(frame)?;
             Step::More(JOIN)
@@ -332,20 +334,25 @@ fn join(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(Step::More(JOIN))
 }
 
-fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let value = frame.slot(VALUE)?;
-    let sink = frame.slot(SINK)?;
-    let show = |value| Step::Operator {
-        operation: Operation::Show,
-        operands: [value, sink, Value::NULL],
-        then: SHOWN,
-    };
-    // As `instance_print`, which writes what `__repr__` gives.
-    if class::text_method(&mut frame.context(), value, false)?.is_some() {
-        return Ok(show(value));
+/// Calls a function of one argument, whose result `MADE_TEXT` finds on top.
+fn invoke(function: Value, argument: Value) -> Step {
+    Step::Operator {
+        operation: Operation::Invoke,
+        operands: [function, argument, Value::NULL],
+        then: MADE_TEXT,
     }
-    let value = class::native_part(frame.context().heap, value)?;
-    frame.set_slot(VALUE, value)?;
+}
+
+/// Writes the value in hand or says what writes it. The slot keeps the value
+/// that was given until the last allocation of the step: a step that finds no
+/// room has to find the same class again.
+fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let given = frame.slot(VALUE)?;
+    // As `instance_print`, which writes what `__repr__` gives.
+    if let Some((function, receiver)) = class::text_method(&mut frame.context(), given, false)? {
+        return Ok(invoke(function, receiver));
+    }
+    let value = class::native_part(frame.context().heap, given)?;
     let constant: Option<&[u8]> = match value {
         Value::NONE => Some(b"null"),
         Value::TRUE => Some(b"true"),
@@ -361,7 +368,7 @@ fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     if exception::is_instance(frame.context().heap, value)? {
         let heap = frame.context().heap;
         if exception::class_of(heap, value)? != exception::base_class_of(heap, value)? {
-            return Ok(show(value));
+            return Ok(invoke(object::REPR, value));
         }
         let args = exception::args(&mut frame.context(), value)?;
         frame.set_slot(VALUE, args)?;
@@ -369,6 +376,7 @@ fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let cx = frame.context();
     if string::text(cx.heap, value)?.is_some() {
+        frame.set_slot(VALUE, value)?;
         return Ok(Step::More(OPEN_QUOTE));
     }
     let dictionary = value.is_reference() && cx.heap.kind(value)? == Kind::Dict;
@@ -379,6 +387,7 @@ fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             return Err(cx.raise(Error::Recursion));
         }
         write(frame, if dictionary { b"{" } else { b"[" })?;
+        frame.set_slot(VALUE, value)?;
         return Ok(Step::More(ENTER));
     }
     // Small integers and floats; all else is written as `repr` writes it.
@@ -389,7 +398,39 @@ fn write_value(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         write_part(frame, part)?;
         return Ok(Step::More(NEXT));
     }
-    Ok(show(value))
+    // `repr` makes a `str`, so that the sink takes it in pieces.
+    Ok(invoke(object::REPR, value))
+}
+
+/// Takes what was called for. What is no `str` is written as `str` writes it.
+fn made_text(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let made = frame.top()?;
+    let is_str = matches!(
+        string::text(frame.context().heap, made)?,
+        Some(Text::Str(_))
+    );
+    frame.set_slot(VALUE, made)?;
+    frame.set_slot(OFFSET, small(0)?)?;
+    frame.pop()?;
+    Ok(Step::More(if is_str { RAW } else { STR_OF }))
+}
+
+/// Copies the next piece of the `str` in hand.
+fn raw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let value = frame.slot(VALUE)?;
+    let from = read(frame.slot(OFFSET)?)?;
+    let mut piece = [0; PIECE];
+    let mut cx = frame.context();
+    let all = string::buffer(cx.heap, value)?.ok_or(Fault::Corrupt)?;
+    let rest = all.get(from..).ok_or(Fault::Corrupt)?;
+    let len = rest.len().min(PIECE);
+    let target = piece.get_mut(..len).ok_or(Fault::Corrupt)?;
+    target.copy_from_slice(rest.get(..len).ok_or(Fault::Corrupt)?);
+    let last = len == rest.len();
+    cx.charge(PIECE / 4);
+    write(frame, piece.get(..len).ok_or(Fault::Corrupt)?)?;
+    frame.set_slot(OFFSET, small(if last { 0 } else { from + len })?)?;
+    Ok(Step::More(if last { NEXT } else { RAW }))
 }
 
 /// Escapes the next piece of the `str` or `bytes` in hand.
