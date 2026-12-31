@@ -244,6 +244,7 @@ impl Vm<'_> {
         let advance = self.frame()?.advance;
         self.pop_frame()?;
         if self.depth == 0 {
+            self.drop_call();
             // What left an interrupting call and was never taken ends the
             // program. A class that `raise` asked for is dropped, so it does
             // not stop the next one.
@@ -335,6 +336,7 @@ impl Vm<'_> {
             self.module = Value::NULL;
             // The program ends with its own exception. A pending one is
             // dropped, so it does not stop the next program.
+            self.drop_call();
             self.interrupted = Value::NULL;
             self.state = super::State::Failed;
             return Ok(());

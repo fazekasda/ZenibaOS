@@ -494,8 +494,9 @@ fn a_refused_source_leaves_the_last_exception_and_its_report() {
 }
 
 #[test]
-fn an_interrupt_left_at_the_end_does_not_stop_the_next_program() {
-    // Neither has a branch behind the call, so the interrupt is never taken.
+fn an_interrupt_and_a_call_left_at_the_end_do_not_reach_the_next_program() {
+    // Neither has a branch behind the call, so the interrupt is never taken,
+    // and while it waits the call does not start.
     for (source, ends) in [
         (&b"g = 1\nx = [2]\n"[..], Status::Finished),
         (b"g = 1\nraise ValueError\n", Status::Failed),
@@ -507,8 +508,13 @@ fn an_interrupt_left_at_the_end_does_not_stop_the_next_program() {
         let mut output = Output::default();
         let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
         vm.start_source(source, "t.py", Input::File).unwrap();
+        while vm.depth == 0 {
+            assert_eq!(vm.run(1), Status::Spent);
+        }
         vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        assert!(vm.interrupt(object::PRINT, &[Value::int(7).unwrap()]));
         assert_eq!(vm.run(u32::MAX), ends);
+        assert!(!vm.call_pending());
         vm.next_source(
             b"n = 0\nwhile n < 3:\n    n += 1\nprint(n)\n",
             "t.py",
@@ -516,6 +522,8 @@ fn an_interrupt_left_at_the_end_does_not_stop_the_next_program() {
         )
         .unwrap();
         assert_eq!(vm.run(u32::MAX), Status::Finished, "after {ends:?}");
+        let output = vm.host.as_any().downcast_mut::<Output>().unwrap();
+        assert_eq!(output.0, b"3\n", "after {ends:?}");
     }
 }
 
