@@ -5,15 +5,10 @@
 # expect CRASH, so any failure of ours passes them, also for the wrong reason.
 basics/array_int_repr.py  unittest of micropython-lib is not fetched
 basics/array_limits_intbig.py  unittest of micropython-lib is not fetched
-basics/async_await.py  async is after the experiment
 basics/async_await2.py  async is after the experiment
-basics/async_def.py  async is after the experiment
 basics/async_for.py  async is after the experiment
 basics/async_for2.py  async is after the experiment
-basics/async_with.py  async is after the experiment
 basics/async_with2.py  async is after the experiment
-basics/async_with_break.py  async is after the experiment
-basics/async_with_return.py  async is after the experiment
 basics/builtin_help.py  the module micropython is in no step of the plan
 basics/fun_code_lnotab.py  unittest of micropython-lib is not fetched
 basics/int_big_to_small.py  the module micropython is in no step of the plan
