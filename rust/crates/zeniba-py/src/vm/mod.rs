@@ -43,6 +43,9 @@ mod handler_tests;
 pub(crate) mod import;
 #[cfg(test)]
 mod import_tests;
+pub(crate) mod json;
+#[cfg(test)]
+mod json_tests;
 pub(crate) mod library;
 #[cfg(test)]
 mod library_tests;

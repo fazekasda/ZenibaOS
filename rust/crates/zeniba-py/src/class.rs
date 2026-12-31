@@ -17,7 +17,7 @@ use crate::ops::BinaryOp;
 use crate::string::{self, Text};
 use crate::vm::special;
 use crate::vm::{Native, Step};
-use crate::{Context, Error, Fault, Later, Reply, Value, dict, module, names, ops};
+use crate::{Context, Error, Fault, Later, Reply, Value, dict, float, int, module, names, ops};
 
 // Values of a class block.
 const NAME: usize = 0;
@@ -716,6 +716,50 @@ pub(crate) fn comparison(
 /// Whether [`special`] has a method of this name.
 pub(crate) fn has(cx: &mut Context<'_, '_>, value: Value, name: Value) -> Result<bool, Fault> {
     Ok(special(cx, value, name)?.is_some())
+}
+
+/// How an instance hashes and compares as a key of a `dict` or a `set`.
+pub(crate) enum KeyRule {
+    /// Its class has `__hash__`.
+    Method,
+    /// It hashes as the value of its built-in base.
+    Part(Value),
+    /// By identity.
+    Identity,
+    /// Its class has `__eq__` and nothing gives it a hash.
+    Unhashable,
+}
+
+/// As `instance_unary_op` for `MP_UNARY_OP_HASH`.
+pub(crate) fn key_rule(cx: &mut Context<'_, '_>, value: Value) -> Result<KeyRule, Fault> {
+    if has(cx, value, names::__HASH__)? {
+        return Ok(KeyRule::Method);
+    }
+    let part = native_part(cx.heap, value)?;
+    let equality = has(cx, value, names::__EQ__)?;
+    if part != value {
+        // These types hash in MicroPython whatever the class compares with.
+        let hashes = part == Value::EMPTY_TUPLE
+            || int::is_int(cx.heap, ops::as_number(part))?
+            || float::is_float(cx.heap, part)?
+            || matches!(string::text(cx.heap, part)?, Some(string::Text::Str(_)))
+            || (part.is_reference()
+                && matches!(cx.heap.kind(part)?, Kind::Tuple | Kind::FrozenSet));
+        // What no table takes is refused under the name of the base.
+        let container = part.is_reference()
+            && matches!(
+                cx.heap.kind(part)?,
+                Kind::List | Kind::Dict | Kind::Set | Kind::ByteArray
+            );
+        if hashes || container || !equality {
+            return Ok(KeyRule::Part(part));
+        }
+        return Ok(KeyRule::Unhashable);
+    }
+    Ok(match equality {
+        true => KeyRule::Unhashable,
+        false => KeyRule::Identity,
+    })
 }
 
 /// Refuses an instance whose class has one of these methods, for an operation

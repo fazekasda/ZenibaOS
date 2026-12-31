@@ -63,7 +63,7 @@ for part in tests tools extmod; do
 done
 # The other tests of extmod are of modules that no step of the plan has yet.
 find "$work/micropython/tests/extmod" -type f \
-  ! -name 'random*' ! -name 'ticks*' ! -name 'time*' -delete
+  ! -name 'json*' ! -name 'random*' ! -name 'ticks*' ! -name 'time*' -delete
 : >"$work/crashes.log"
 
 export MICROPY_MICROPYTHON=$CARGO_TARGET_DIR/debug/zeniba-host

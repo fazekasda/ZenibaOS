@@ -108,6 +108,10 @@ fn is_identity(kind: Kind) -> bool {
     )
 }
 
+fn is_instance(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference() && matches!(heap.kind(value)?, Kind::Instance | Kind::Exception))
+}
+
 /// What a key is for the purpose of equality without Python.
 enum Operand<'a> {
     /// Numbers are equal across types.
@@ -164,6 +168,10 @@ fn text_operand<'a>(heap: &'a Heap<'_>, value: Value) -> Result<Operand<'a>, Fau
 pub fn direct_equal(heap: &Heap<'_>, a: Value, b: Value) -> Result<Option<bool>, Fault> {
     if a == b {
         return Ok(Some(true));
+    }
+    // The class of an instance may have `__eq__`.
+    if is_instance(heap, a)? || is_instance(heap, b)? {
+        return Ok(None);
     }
     Ok(match (operand(heap, a)?, operand(heap, b)?) {
         (Operand::Other, _) | (_, Operand::Other) => None,

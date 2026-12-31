@@ -11,6 +11,7 @@ pub(crate) mod types;
 
 use crate::attribute::{self, Loaded, Stored, one_or_none};
 use crate::bind::Function;
+use crate::class::KeyRule;
 use crate::dict_methods::view;
 use crate::exception;
 use crate::handle;
@@ -563,7 +564,16 @@ pub(crate) fn operate(
         Operation::Hash if set_methods::is_set(cx.heap, left)? => {
             Reply::Value(number_builtins::hash(cx, left)?)
         }
-        Operation::Hash => Reply::Frame(object::TUPLE_HASH, left, Value::NULL),
+        Operation::Hash if class::is_instance(cx.heap, left)? => {
+            Reply::Frame(object::KEY_HASH, left, Value::NULL)
+        }
+        Operation::Hash if needs_frame(cx, left)? => {
+            Reply::Frame(object::TUPLE_HASH, left, Value::NULL)
+        }
+        Operation::Hash => {
+            let hash = dict::direct_hash(cx.heap, left)?.ok_or(Fault::Corrupt)?;
+            Reply::Value(Value::int(hash.cast_signed()).ok_or(Fault::Corrupt)?)
+        }
         Operation::Table(access) => table(cx, Keyed::new(access, left, right, third))?,
         Operation::Collect => Reply::Frame(object::TUPLE_FROM, left, Value::NULL),
         Operation::Cut => {
@@ -839,7 +849,14 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
         key,
         value,
     } = keyed;
-    if check_key(cx, key)? {
+    // MicroPython calls no `__hash__` to look in a table that never had an
+    // entry.
+    let adds = matches!(access, Access::Store | Access::SetDefault | Access::Toggle);
+    let unasked = !adds
+        && dict::never_filled(cx.heap, dict)?
+        && class::is_instance(cx.heap, key)?
+        && matches!(class::key_rule(cx, key)?, KeyRule::Method);
+    if !unasked && takes_frame(cx, dict, key)? {
         return Ok(Reply::Keyed(keyed));
     }
     let found = dict::get(cx.heap, dict, key)?;
@@ -872,20 +889,45 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
     }))
 }
 
+/// Whether only a frame can look `key` up in `dict`: for the key itself, or
+/// because a stored key with its hash may say with `__eq__` that it is equal.
+pub(crate) fn takes_frame(
+    cx: &mut Context<'_, '_>,
+    dict: Value,
+    key: Value,
+) -> Result<bool, Fault> {
+    if check_key(cx, key)? {
+        return Ok(true);
+    }
+    // A text is hashed here and again by the look-up that follows.
+    if let Some(string::Text::Str(bytes) | string::Text::Bytes(bytes)) = string::text(cx.heap, key)?
+    {
+        let both = bytes.len() / 2;
+        cx.charge(both);
+    }
+    dict::asks(cx.heap, dict, key)
+}
+
 /// Fails for a value that no dictionary or set can hold. `true` for a key that
 /// [`needs_frame`].
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
-    // A class with its own equality or hash takes a search that asks it.
-    class::refuse(cx, key, &[names::__EQ__, names::__HASH__])?;
-    let part = class::native_part(cx.heap, key)?;
-    if part != key {
-        // A key hashes and compares as its built-in part, which the tables do
-        // not do yet. What has no hash is refused as the part is.
-        check_key(cx, part)?;
-        return not_yet(cx, Later::Rs13);
+    // A class says how its instances hash and compare, which takes a frame.
+    if class::is_instance(cx.heap, key)? {
+        match class::key_rule(cx, key)? {
+            KeyRule::Method => return Ok(true),
+            KeyRule::Part(part) => {
+                check_key(cx, part)?;
+                return Ok(true);
+            }
+            KeyRule::Identity => {}
+            KeyRule::Unhashable => {
+                let name = type_name(cx, key)?;
+                return Err(cx.raise(Error::Unhashable(name)));
+            }
+        }
     }
     if key.is_reference() {
-        if needs_frame(cx.heap, key)? {
+        if needs_frame(cx, key)? {
             return Ok(true);
         }
         let kind = cx.heap.kind(key)?;
@@ -942,10 +984,21 @@ pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, 
     }
 }
 
-/// Whether only a frame can look this key up: a tuple with items or a
-/// `frozenset`, which compare what they hold.
-pub(crate) fn needs_frame(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
-    Ok(value.is_reference() && matches!(heap.kind(value)?, Kind::Tuple | Kind::FrozenSet))
+/// Whether only a frame can look this key up: a tuple or a `frozenset`, which
+/// compare what they hold, and an instance whose class or built-in base says
+/// how it compares.
+pub(crate) fn needs_frame(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if class::is_instance(cx.heap, value)? {
+        return Ok(!matches!(class::key_rule(cx, value)?, KeyRule::Identity));
+    }
+    Ok(value.is_reference() && matches!(cx.heap.kind(value)?, Kind::Tuple | Kind::FrozenSet))
+}
+
+/// Whether `value` can be a key that [`needs_frame`], found without a look
+/// through a class.
+pub(crate) fn may_need_frame(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(class::is_instance(heap, value)?
+        || value.is_reference() && matches!(heap.kind(value)?, Kind::Tuple | Kind::FrozenSet))
 }
 
 /// Whether a value is an iterator already.
