@@ -101,7 +101,7 @@ def save(text):
 
 `with` prevents the late overwrite, not a half-written file after a forced stop.
 
-On the CTF image, [more rules apply](ctf-event-hour.md#if-your-own-app-or-worker-uses-files): there a worker must not use files.
+Use full paths, such as `/notes.txt`, and not `os.chdir()`. The badge has one current directory, so `os.chdir()` in an app also moves the plain names of its worker ([what the cores share](file-access.md#above-the-lock)).
 
 ### Local time (`zeniba_time`)
 

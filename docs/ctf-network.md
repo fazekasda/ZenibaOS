@@ -13,11 +13,11 @@ Nothing here was measured on a badge.
 
 ## Answer
 
-- **Flash: it fits.** The image leaves 424,280 bytes free, 31,064 more than its
+- **Flash: it fits.** The image leaves 421,920 bytes free, 28,704 more than its
   reserve of 393,216 bytes (384 KiB). As CTF11 delivered it, without the access
   point, it was 55,140 bytes short of the 320 KiB of that time. The store and the
   mailbox of CTF19 take 16,360 bytes. See [ctf-flash.md](ctf-flash.md#result).
-- **SRAM: 123,732 bytes are not taken by static data,** 62,240 fewer than in the
+- **SRAM: 123,720 bytes are not taken by static data,** 62,252 fewer than in the
   networking candidate. The linker calls this range the GC heap. On a badge with
   PSRAM the Python heap is in PSRAM instead and this range is only the fallback,
   so apps do not lose these bytes. The runtime heap has not been measured.
@@ -33,30 +33,34 @@ pins each value in `CTF_PINS`. A different value fails the check.
 
 | Figure | `tufty2350-ctf` | `tufty2350-netnative` | Difference |
 | --- | --- | --- | --- |
-| Firmware use | 1,672,872 B | 1,741,328 B | -68,456 B |
-| Free in the 2 MiB partition | 424,280 B | 355,824 B | +68,456 B |
-| Above its own reserve (393,216 B and 327,680 B) | +31,064 B | +28,144 B | +2,920 B |
-| Static SRAM | 373,928 B | 311,688 B | +62,240 B |
-| SRAM GC heap range (linker symbols) | 123,732 B | 185,972 B | -62,240 B |
+| Firmware use | 1,675,232 B | 1,741,328 B | -66,096 B |
+| Free in the 2 MiB partition | 421,920 B | 355,824 B | +66,096 B |
+| Above its own reserve (393,216 B and 327,680 B) | +28,704 B | +28,144 B | +560 B |
+| Static SRAM | 373,940 B | 311,688 B | +62,252 B |
+| SRAM GC heap range (linker symbols) | 123,720 B | 185,972 B | -62,252 B |
 | HTTP server static SRAM | 43,909 B | 0 | +43,909 B |
 | HTTP transport static SRAM | 3,668 B | 0 | +3,668 B |
 
 UF2 SHA-256:
-`42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc`. The image audit
-stops at any other digest (`CTF_UF2_SHA256` in `experiment/netnative/audit.py`), as
-long as the image goes without the fixes below.
+`94d08e39c190deeef61cae424056ca42d62335cf90cd91e5ef894ecd6da556ec`. The image audit
+stops at any other digest (`CTF_UF2_SHA256` in `experiment/netnative/audit.py`).
+**No badge has run this image.**
 
-This image does not have the native image's fix of 26 December 2026 for [a scan or a
-soft reset while the network service does not
-run](network-native-reference.md#a-scan-while-the-service-does-not-run), so that its
-bytes stay the same until 40C3 is over. With the old code a saved app that scans in
-`start()` halts its core at boot in the emulator. On wake from Sleep the same app can
-leave every later scan busy, or halt its core.
+Until 40C3 was over the image stayed as it was tested for the event, UF2
+`42460fca61a1ab1d380f10dc8f20f4ac0b2a1c26a3f3615bae1abca5ba119cdc`, version
+`zenibaos-ctf-20261223.1`. Since 31 December 2026 it has three fixes that the native
+image got on 26 December:
 
-It also does not have the [lock around FatFs and littlefs](file-access.md) of the same
-day. HOME while a worker loads can make the load fail here, and can damage memory.
-Nor does it have the [change to the two formats](file-access.md#files-that-a-stopped-app-left-open):
-a file that a stopped app left open can damage the volume after a format.
+- A [scan while the network service does not
+  run](network-native-reference.md#a-scan-while-the-service-does-not-run) is refused.
+  Before, a saved app that scans in `start()` halted its core at boot in the emulator.
+  `Service.shutdown()` now refuses beside a worker.
+- The [lock around FatFs and littlefs](file-access.md). Before, HOME while a worker
+  loads could make the load fail, and could damage memory.
+- The [change to the two formats](file-access.md#files-that-a-stopped-app-left-open).
+  Before, a file that a stopped app left open could damage the volume after a format.
+
+Together they take 2,360 bytes of flash and 12 bytes of static SRAM.
 
 Without the access point the image had 487,776 bytes free and 338,320 bytes of static
 SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
@@ -64,7 +68,7 @@ SRAM. So CTF12 took 21,304 bytes of flash and 26,704 bytes of SRAM. Of the SRAM,
 network](ctf-radio.md#memory-of-the-network).
 
 The image names itself `Pimoroni Tufty 2350 (ZenibaOS CTF)`, version
-`bw-1.29.0-gc-zenibaos-ctf-20261223.1`, and its files are `zenibaos-ctf.*`. The V1
+`bw-1.29.0-gc-zenibaos-ctf-20261231.1`, and its files are `zenibaos-ctf.*`. The V1
 candidate, the networking candidate and the full image keep the digests in
 [network-native-reference.md](network-native-reference.md#images).
 

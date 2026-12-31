@@ -1,7 +1,7 @@
 ZenibaOS: a format stops the apps and leaves none of their files to close later.
 
 The native network images, after launch-pending-shell.patch. The V1 shell does
-not have it, and the CTF image takes it out again until after 40C3.
+not have it.
 
 --- a/zeniba_shell.py
 +++ b/zeniba_shell.py
