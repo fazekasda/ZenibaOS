@@ -354,7 +354,7 @@ impl Vm<'_> {
 
     /// The frame of a call that a load or a store needs, in place of the
     /// `operands` on top.
-    fn start_access(
+    pub(super) fn start_access(
         &mut self,
         invoke: &Invoke,
         operands: usize,
@@ -364,7 +364,7 @@ impl Vm<'_> {
     }
 
     /// A method bound to the object that it was taken from.
-    fn bind(&mut self, method: Value, object: Value) -> Result<Value, Fault> {
+    pub(super) fn bind(&mut self, method: Value, object: Value) -> Result<Value, Fault> {
         ops::bind(&mut self.heap, method, object)
     }
 

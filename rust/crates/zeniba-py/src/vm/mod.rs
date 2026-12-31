@@ -40,7 +40,7 @@ mod generator_tests;
 mod handle_tests;
 #[cfg(test)]
 mod handler_tests;
-mod import;
+pub(crate) mod import;
 #[cfg(test)]
 mod import_tests;
 mod names;
@@ -65,6 +65,9 @@ mod step;
 pub(crate) mod stepped;
 #[cfg(test)]
 mod stepped_tests;
+pub(crate) mod system;
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
@@ -102,7 +105,7 @@ use crate::loader::{Load, load_step, new_loader};
 use crate::module::{ModuleList, Modules};
 use crate::names::{__MAIN__, __NAME__, Names};
 use crate::string::{self, new_bytes};
-use crate::{Context, Error, Fault, Host, Value, dict, exception, object};
+use crate::{Context, Error, Fault, Host, Value, dict, exception, list, object};
 use frame::HANDLER_SLOTS;
 use outside::CALL_VALUES;
 use report::Report;
@@ -248,7 +251,7 @@ impl<'m> Vm<'m> {
     /// [`Vm::start`].
     #[must_use]
     pub fn with_modules(mut self, modules: &ModuleList) -> Self {
-        self.modules = Modules::new(modules);
+        self.modules.give(modules);
         self
     }
 
@@ -306,7 +309,7 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// A whole collection, between two programs.
+    /// A whole collection at once.
     fn collect_all(&mut self) -> Result<(), Fault> {
         let fuel = self.fuel;
         if self.collection == Collection::Off {
@@ -336,6 +339,8 @@ impl<'m> Vm<'m> {
         if self.state != State::Idle {
             return Err(Fault::Corrupt);
         }
+        self.modules
+            .set_state(crate::system::new_state(&mut self.heap)?);
         self.memory_error = exception::new_error(&mut self.heap, Error::MemoryError)?;
         trace::reserve(&mut self.heap, self.memory_error, RESERVED_ENTRIES)?;
         let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
@@ -453,7 +458,7 @@ impl<'m> Vm<'m> {
     /// Python can see, so after [`Fault::NoSpace`] it runs again.
     fn fail(&mut self, fault: Fault) {
         match fault {
-            Fault::NoSpace if !self.collected => {
+            Fault::NoSpace if !self.collected && self.collects() => {
                 self.collected = true;
                 if self.start_collection().is_err() {
                     self.state = State::Corrupt;
@@ -472,6 +477,38 @@ impl<'m> Vm<'m> {
             Fault::Raise => self.collected = false,
             Fault::Corrupt => self.state = State::Corrupt,
         }
+    }
+
+    /// Whether a heap that is full collects, which `gc.disable` turns off.
+    fn collects(&self) -> bool {
+        let state = self.modules.state();
+        crate::system::get(&self.heap, state, crate::system::GC_ENABLED) != Ok(Value::FALSE)
+    }
+
+    /// A whole collection between two runs of a program under way, in one go.
+    /// It lets an owner test that a program keeps what it needs whenever it is
+    /// collected.
+    pub fn collect_garbage(&mut self) -> Result<(), Fault> {
+        match self.state {
+            State::Running => self.collect_all(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fills `sys.argv` and `sys.path`, after [`Vm::start`] or
+    /// [`Vm::start_source`] and before the first run.
+    pub fn set_arguments(&mut self, argv: &[&str], path: &[&str]) -> Result<(), Fault> {
+        if !matches!(self.state, State::Compiling | State::Loading) {
+            return Err(Fault::Corrupt);
+        }
+        for (at, given) in [(crate::system::ARGV, argv), (crate::system::PATH, path)] {
+            let list = crate::system::get(&self.heap, self.modules.state(), at)?;
+            for text in given {
+                let text = string::new_str(&mut self.heap, text.as_bytes())?;
+                list::append(&mut self.heap, list, text.ok_or(Fault::Corrupt)?)?;
+            }
+        }
+        Ok(())
     }
 
     /// A piece of the compilation of the program.
@@ -607,6 +644,7 @@ impl<'m> Vm<'m> {
         for value in exceptions {
             self.heap.mark_root(value)?;
         }
+        self.heap.mark_root(self.modules.state())?;
         self.heap.mark_root(self.interrupted)?;
         for value in self.callbacks.roots().chain(self.call) {
             self.heap.mark_root(value)?;

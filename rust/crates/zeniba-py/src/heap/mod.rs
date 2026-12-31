@@ -475,6 +475,13 @@ impl<'m> Heap<'m> {
         part(start as usize * 4, len as u32, index, count)
     }
 
+    /// The used and the free words, which the heap counts as it goes.
+    /// [`Heap::stats`] also looks for the largest block, which takes a walk.
+    pub fn usage(&self) -> (u32, u32) {
+        let capacity = self.words.len() as u32 - self.first;
+        (capacity.saturating_sub(self.free_words), self.free_words)
+    }
+
     pub fn stats(&self) -> Stats {
         let capacity = self.words.len() as u32 - self.first;
         Stats {
