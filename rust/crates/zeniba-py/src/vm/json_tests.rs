@@ -338,3 +338,23 @@ fn a_call_or_a_stop_at_any_step_does_no_harm() {
         disturbed_at_every_step(&format!("import json\n{source}"));
     }
 }
+
+/// An empty text that comes first in a new piece of the output.
+#[test]
+fn an_empty_text_is_written_at_the_start_of_a_piece() {
+    writes(
+        "class R:\n\
+         \x20   def __repr__(self): return ''\n\
+         bad = 0\n\
+         for n in range(4086, 4100):\n\
+         \x20   s = 'a' * n\n\
+         \x20   for v, sep in (([s, ''], None), ([s, b''], None), ([s, R()], None), ([s, 1], ('', ':'))):\n\
+         \x20       t = json.dumps(v, separators=sep)\n\
+         \x20       bad += len(t) not in (n + 6, n + 8, n + 3 + 1 * 2)\n\
+         print(bad, repr(json.dumps(R())))\n\
+         v = [{'name': 'n%d' % i, 'note': ''} for i in range(300)]\n\
+         print(json.loads(json.dumps(v)) == v)\n\
+         print(len(json.dumps([1] * 5000, separators=('', ':'))))\n",
+        "0 ''\nTrue\n5002\n",
+    );
+}

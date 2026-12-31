@@ -293,6 +293,9 @@ fn join(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             total += bytearray::len(cx.heap, piece)?;
         }
         cx.charge(count * 4);
+        if total == 0 {
+            return Ok(Step::Done(names::EMPTY));
+        }
         let text = cx.heap.alloc_bytes_uninit(Kind::Str, total)?;
         frame.set_slot(MADE, text)?;
         for slot in [PIECE_AT, OFFSET, COPIED] {
@@ -969,7 +972,6 @@ fn number(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return Ok(Step::More(ATTACH));
     }
     let number = all.get(at..end).ok_or(Fault::Corrupt)?;
-    let float = number.iter().any(|byte| matches!(byte, b'.' | b'e' | b'E'));
     let mut piece = [0; MAX_NUMBER];
     piece
         .get_mut(..len)
