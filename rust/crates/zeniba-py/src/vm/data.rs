@@ -5,6 +5,7 @@ use super::Vm;
 use super::call::After;
 use super::fill::{Fill, Filling};
 use super::native::Sent;
+use super::special::{self, Gives};
 use super::step::Flow;
 use crate::attribute::{self, Invoke, Loaded, Stored};
 use crate::class;
@@ -13,7 +14,7 @@ use crate::heap::Kind;
 use crate::object;
 use crate::opcode::{self, Arg, Instruction};
 use crate::ops::{self, Access, BinaryOp, Item, Keyed, Outcome, Reply, UnaryOp, types};
-use crate::{Error, Fault, Value, dict, list, seq};
+use crate::{Error, Fault, Later, Value, dict, list, names, seq};
 
 /// The slots of an iterator that `GET_ITER_STACK` lays out on the stack.
 const ITER_SLOTS: usize = 4;
@@ -39,6 +40,11 @@ impl Vm<'_> {
             (opcode::UNARY_OP_MULTI, Arg::Uint(n)) => {
                 let op = UnaryOp::from_code(n).ok_or(Fault::Corrupt)?;
                 let operand = self.operand(0)?;
+                if op == UnaryOp::Not
+                    && let Some(slots) = special::truth(&mut self.context(), operand)?
+                {
+                    return self.start_special(&slots, 1, After::Resume(0));
+                }
                 let result = ops::unary(&mut self.context(), op, operand)?;
                 self.set_operand(0, result)?;
                 Ok(Flow::Next)
@@ -149,6 +155,11 @@ impl Vm<'_> {
             }
             (opcode::LOAD_SUBSCR, _) => {
                 let (object, index) = (self.operand(1)?, self.operand(0)?);
+                let (name, gives) = (names::__GETITEM__, Gives::Itself);
+                let found = special::method(&mut self.context(), object, name, &[index], gives)?;
+                if let Some(slots) = found {
+                    return self.start_special(&slots, 2, After::Next(instruction.len));
+                }
                 match ops::item(&mut self.context(), object, index, Item::Load)? {
                     Reply::Value(value) => {
                         self.drop_operands(1)?;
@@ -170,6 +181,20 @@ impl Vm<'_> {
                     Value::NULL => Item::Delete,
                     value => Item::Store(value),
                 };
+                let gives = Gives::Nothing;
+                let found = match action {
+                    Item::Store(value) => {
+                        let (name, args) = (names::__SETITEM__, [index, value]);
+                        special::method(&mut self.context(), object, name, &args, gives)?
+                    }
+                    _ => {
+                        let (name, args) = (names::__DELITEM__, [index]);
+                        special::method(&mut self.context(), object, name, &args, gives)?
+                    }
+                };
+                if let Some(slots) = found {
+                    return self.start_special(&slots, 3, After::Resume(STORED));
+                }
                 let reply = ops::item(&mut self.context(), object, index, action)?;
                 match reply {
                     Reply::Text(job) => self.start_text(&job, 3, After::Resume(STORED)),
@@ -274,6 +299,9 @@ impl Vm<'_> {
             }
 
             (opcode::GET_ITER, _) => {
+                if let Some(flow) = self.iter_special()? {
+                    return Ok(flow);
+                }
                 let value = self.operand(0)?;
                 let iterator = ops::get_iter(&mut self.context(), value)?;
                 self.set_operand(0, iterator)?;
@@ -289,6 +317,9 @@ impl Vm<'_> {
 
     fn pop_jump(&mut self, target: u32, when: bool) -> Result<Flow, Fault> {
         let value = self.operand(0)?;
+        if let Some(slots) = special::truth(&mut self.context(), value)? {
+            return self.start_special(&slots, 1, After::Resume(0));
+        }
         let truth = ops::truth(&mut self.context(), value)?;
         self.drop_operands(1)?;
         Ok(match truth == when {
@@ -299,6 +330,10 @@ impl Vm<'_> {
 
     fn jump_or_pop(&mut self, target: u32, when: bool) -> Result<Flow, Fault> {
         let value = self.operand(0)?;
+        // The value stays for a jump, so its truth is asked on a copy.
+        if special::truth(&mut self.context(), value)?.is_some() {
+            return ops::not_yet(&mut self.context(), Later::Rs13);
+        }
         if ops::truth(&mut self.context(), value)? == when {
             return Ok(Flow::Jump(target));
         }
@@ -502,6 +537,9 @@ impl Vm<'_> {
     }
 
     fn get_iter_stack(&mut self) -> Result<Flow, Fault> {
+        if let Some(flow) = self.iter_special()? {
+            return Ok(flow);
+        }
         // A loop over an instance with a built-in base goes over that.
         let value = class::native_part(&self.heap, self.operand(0)?)?;
         let zero = Value::int(IN_SLOTS).ok_or(Fault::Corrupt)?;

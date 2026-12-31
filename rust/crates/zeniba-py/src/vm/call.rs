@@ -16,6 +16,7 @@ use super::fill::Fill;
 use super::format_stepped;
 use super::number_stepped::{PRINT_END, PRINT_SEP, PRINT_SLOTS};
 use super::order;
+use super::special::{self, Gives};
 use super::step::Flow;
 use super::{Frame, HANDLER_SLOTS, Vm};
 use crate::attribute;
@@ -277,7 +278,7 @@ impl Vm<'_> {
                 {
                     return Ok(flow);
                 }
-                self.call_builtin(builtin, &callee, site)?
+                self.call_builtin(builtin, &callee, site, after)?
             }
             Target::Module(function) if function.waits() => {
                 return self.call_waiting(function, &callee, site, after);
@@ -291,6 +292,19 @@ impl Vm<'_> {
                 }
                 let start = self.frame()?.end();
                 let args = self.gather(&callee, site, start)?;
+                // `len` of an instance calls its method.
+                if args.positional == 1
+                    && args.keywords == 0
+                    && core::ptr::eq(function, &text_builtins::LEN)
+                {
+                    let value = self.at(args.start)?;
+                    let (name, gives) = (names::__LEN__, Gives::Length);
+                    let found = special::method(&mut self.context(), value, name, &[], gives)?;
+                    if let Some(slots) = found {
+                        self.clear(args)?;
+                        return self.start_special(&slots, site.operands(), after);
+                    }
+                }
                 let named;
                 let slice = if args.keywords == 1 && text_builtins::takes_keepends(function) {
                     named = self.keepends_arguments(args, function.owner)?;
@@ -420,9 +434,21 @@ impl Vm<'_> {
         builtin: &'static Builtin,
         callee: &Callee,
         site: Site,
+        after: After,
     ) -> Result<Flow, Fault> {
         let start = self.frame()?.end();
         let args = self.gather(callee, site, start)?;
+        // `bool` of an instance calls its method.
+        if args.positional == 1
+            && args.keywords == 0
+            && core::ptr::eq(builtin, &number_builtins::BOOL)
+        {
+            let value = self.at(args.start)?;
+            if let Some(slots) = special::truth(&mut self.context(), value)? {
+                self.clear(args)?;
+                return self.start_special(&slots, site.operands(), after);
+            }
+        }
         let named;
         let named_pair;
         let slice = if core::ptr::eq(builtin, &number_builtins::TO_BYTES) {

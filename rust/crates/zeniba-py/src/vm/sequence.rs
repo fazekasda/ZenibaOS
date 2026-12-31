@@ -23,7 +23,7 @@ use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
-use crate::{Fault, Value, int, list, names, seq};
+use crate::{Fault, Value, class, int, list, names, seq};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -265,6 +265,18 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let which = adapter::which(frame.context().heap, this)?;
     let [first, second] = adapter::values(frame.context().heap, this)?;
     Ok(match (frame.step()?, which) {
+        (0, adapter::NEXT) => {
+            let found = class::special(&mut frame.context(), first, names::__NEXT__)?;
+            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            frame.set_slot(CURRENT, function)?;
+            frame.set_slot(SECOND, receiver)?;
+            Step::More(6)
+        }
+        (6, adapter::NEXT) => Step::Call {
+            arguments: usize::from(!frame.slot(SECOND)?.is_null()),
+            then: 7,
+        },
+        (7, adapter::NEXT) => Step::Done(frame.top()?),
         (0, adapter::ENUMERATE) => ask(frame, first)?,
         (0, adapter::FILTER) => ask(frame, second)?,
         (0, adapter::REVERSED) => {

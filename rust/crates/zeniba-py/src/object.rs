@@ -13,7 +13,7 @@ use crate::seq_builtins;
 use crate::set_methods;
 use crate::text_builtins;
 use crate::vm::{
-    Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order,
+    Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order, special,
     sequence, stepped, text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
@@ -267,6 +267,7 @@ objects! {
     WRITE = Object::Stepped(&display::WRITE),
     WRITE_STR = Object::Stepped(&display::WRITE_STR),
     TEXT_CALL = Object::Stepped(&display::TEXT_CALL),
+    SPECIAL = Object::Stepped(&special::SPECIAL),
     SORT = Object::Stepped(&order::SORT),
     SORTED = Object::Stepped(&order::SORTED),
     MIN = Object::Stepped(&order::MIN),

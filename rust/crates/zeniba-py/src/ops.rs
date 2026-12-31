@@ -23,7 +23,7 @@ use crate::text;
 use crate::vm::fill::Fill;
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview,
-    module, number_builtins, object, seq, set_methods, string,
+    module, names, number_builtins, object, seq, set_methods, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -365,6 +365,7 @@ pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         Value::TRUE => return Ok(true),
         _ => {}
     }
+    class::refuse(cx, value, &[names::__BOOL__, names::__LEN__])?;
     if let Reply::Value(truth) = unary_slot(cx, UnaryOp::Bool, value)? {
         return Ok(truth == Value::TRUE);
     }
@@ -376,6 +377,7 @@ pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 
 /// `len(value)`.
 pub fn length(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    class::refuse(cx, value, &[names::__LEN__])?;
     match unary_slot(cx, UnaryOp::Len, value)? {
         Reply::Value(len) => Ok(len),
         _ => {
@@ -589,6 +591,11 @@ fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<O
     if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
     }
+    class::refuse(
+        cx,
+        container,
+        &[names::__CONTAINS__, names::__ITER__, names::__GETITEM__],
+    )?;
     match type_of(cx, container)?.iterate {
         // As MicroPython, which walks the iterator.
         Some(_) => Ok(Outcome::Frame(object::CONTAINS, container, item)),
@@ -725,6 +732,15 @@ pub fn item(
     index: Value,
     action: Item,
 ) -> Result<Reply, Fault> {
+    class::refuse(
+        cx,
+        object,
+        &[match action {
+            Item::Load => names::__GETITEM__,
+            Item::Store(_) => names::__SETITEM__,
+            Item::Delete => names::__DELITEM__,
+        }],
+    )?;
     let object = class::native_part(cx.heap, object)?;
     let reply = match type_of(cx, object)?.item {
         Some(slot) => slot(cx, object, index, action)?,
@@ -835,6 +851,7 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fa
 
 /// An iterator over a value, which an iterator is itself.
 pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    class::refuse(cx, value, &[names::__ITER__])?;
     let value = class::native_part(cx.heap, value)?;
     if is_iterator(cx.heap, value)? {
         return Ok(value);
@@ -866,6 +883,7 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
 
 /// Fails for a value that cannot be iterated.
 pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    class::refuse(cx, value, &[names::__ITER__, names::__GETITEM__])?;
     let value = class::native_part(cx.heap, value)?;
     match type_of(cx, value)?.iterate {
         Some(_) => Ok(()),
@@ -1099,15 +1117,32 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
     let mut value = called;
     let mut bound = Value::NULL;
     let mut closure = Value::NULL;
-    // A method can be bound again, as a `classmethod` of a bound method is.
+    // A method can be bound again, as a `classmethod` of a bound method is, and
+    // the `__call__` of a class stands for its instance, as
+    // `mp_obj_instance_call`.
     let mut depth = 0;
-    while value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+    loop {
+        if value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+            if bound.is_null() {
+                bound = value;
+            }
+            value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+        } else if let Some((function, receiver)) = call_method(cx, value)? {
+            // A method bound to a callable instance would need two chains.
+            if !receiver.is_null() {
+                if !bound.is_null() {
+                    return not_yet(cx, Later::Rs13);
+                }
+                bound = bind(cx.heap, function, receiver)?;
+            }
+            value = function;
+        } else {
+            break;
+        }
         if depth == MAX_BOUND {
             return Err(cx.raise(Error::Recursion));
         }
         depth += 1;
-        bound = called;
-        value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
     }
     if value.is_reference() && cx.heap.kind(value)? == Kind::Closure {
         closure = value;
@@ -1153,6 +1188,21 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
         closure,
         bound,
     })
+}
+
+/// The function and receiver of the `__call__` of the class of an instance.
+fn call_method(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<(Value, Value)>, Fault> {
+    if !class::is_instance(cx.heap, value)? {
+        return Ok(None);
+    }
+    let class = class::of(cx.heap, value)?;
+    if class == object::OBJECT_TYPE {
+        return Ok(None);
+    }
+    match class::lookup(cx, class, names::__CALL__)? {
+        Some(member) => attribute::convert(cx, member, value, class).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Whether a value is a function of Python that runs when it is called, as the

@@ -44,6 +44,8 @@ pub(crate) mod adapter {
     pub(crate) const FILTER: u32 = 3;
     /// Values: the sequence and the number of items that are left.
     pub(crate) const REVERSED: u32 = 4;
+    /// Values: an instance with `__next__` and `None`.
+    pub(crate) const NEXT: u32 = 5;
 
     pub(crate) fn new(
         heap: &mut Heap<'_>,

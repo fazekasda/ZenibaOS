@@ -53,17 +53,13 @@ const NOT_YET: &[&[u8]] = &[
     b"__abs__",
     b"__add__",
     b"__and__",
-    b"__bool__",
     b"__bytes__",
-    b"__call__",
     b"__contains__",
-    b"__delitem__",
     b"__divmod__",
     b"__eq__",
     b"__float__",
     b"__floordiv__",
     b"__ge__",
-    b"__getitem__",
     b"__gt__",
     b"__hash__",
     b"__iadd__",
@@ -79,11 +75,9 @@ const NOT_YET: &[&[u8]] = &[
     b"__ipow__",
     b"__irshift__",
     b"__isub__",
-    b"__iter__",
     b"__itruediv__",
     b"__ixor__",
     b"__le__",
-    b"__len__",
     b"__lshift__",
     b"__lt__",
     b"__matmul__",
@@ -91,7 +85,6 @@ const NOT_YET: &[&[u8]] = &[
     b"__mul__",
     b"__ne__",
     b"__neg__",
-    b"__next__",
     b"__or__",
     b"__pos__",
     b"__pow__",
@@ -110,7 +103,6 @@ const NOT_YET: &[&[u8]] = &[
     b"__rsub__",
     b"__rtruediv__",
     b"__rxor__",
-    b"__setitem__",
     b"__sub__",
     b"__truediv__",
     b"__xor__",
@@ -598,6 +590,42 @@ pub(crate) fn text_method(
         Some(member) => attribute::convert(cx, member, value, class).map(Some),
         None => Ok(None),
     }
+}
+
+/// The function and receiver of a special method of the class of an instance,
+/// which is not looked for in the instance. `None` for any other value.
+pub(crate) fn special(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+    name: Value,
+) -> Result<Option<(Value, Value)>, Fault> {
+    if !is_instance(cx.heap, value)? {
+        return Ok(None);
+    }
+    let class = of(cx.heap, value)?;
+    if class == object::OBJECT_TYPE {
+        return Ok(None);
+    }
+    match lookup(cx, class, name)? {
+        Some(member) => attribute::convert(cx, member, value, class).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Whether [`special`] has a method of this name.
+pub(crate) fn has(cx: &mut Context<'_, '_>, value: Value, name: Value) -> Result<bool, Fault> {
+    Ok(special(cx, value, name)?.is_some())
+}
+
+/// Refuses an instance whose class has one of these methods, for an operation
+/// that does not call them.
+pub(crate) fn refuse(cx: &mut Context<'_, '_>, value: Value, names: &[Value]) -> Result<(), Fault> {
+    for &name in names {
+        if has(cx, value, name)? {
+            return ops::not_yet(cx, Later::Rs13);
+        }
+    }
+    Ok(())
 }
 
 /// As [`lookup`], but without `class` itself, which is where `super` searches.
