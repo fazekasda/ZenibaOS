@@ -204,6 +204,8 @@ pub struct Vm<'m> {
     interrupted: Value,
     /// Counts the frames that walks ask for.
     walked: u32,
+    /// The nested values that the report in hand has asked frames for.
+    reported: u32,
     /// The function and arguments of a call that [`Vm::interrupt`] has asked
     /// for and that has no frame yet. The function is `NULL` without one.
     call: [Value; CALL_VALUES],
@@ -247,6 +249,7 @@ impl<'m> Vm<'m> {
             keyboard_interrupt: Value::NULL,
             interrupted: Value::NULL,
             walked: 0,
+            reported: 0,
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
             calling: false,

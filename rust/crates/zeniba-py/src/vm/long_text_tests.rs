@@ -235,3 +235,60 @@ fn growth_in_steps_takes_no_more_memory() {
     // A text near the largest that an arena of 2 MiB holds.
     assert!(compare(512 * 1024, 480_000, "R()"));
 }
+
+/// Runs `source`, which writes `go`, until `written` bytes of its report are
+/// out, stops it, and returns the bytes that came out in all. `None` if it
+/// goes on for long after the stop.
+fn stopped_after(source: &str, written: usize) -> Option<usize> {
+    // The lists of one test nest deeper than the frames of the others allow.
+    let room = Room {
+        stack: 4096,
+        frames: 128,
+        ..Room::default()
+    };
+    let mut arena = std::vec![0; 512 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    let out = |vm: &Vm<'_>| {
+        vm.host
+            .as_any_ref()
+            .downcast_ref::<Output>()
+            .unwrap()
+            .0
+            .len()
+    };
+    while out(&vm) < "go\n".len() + written {
+        assert_eq!(vm.run(16), Status::Spent);
+    }
+    vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
+    let ended = (0..1000).any(|_| vm.run(1000) != Status::Spent);
+    ended.then(|| out(&vm) - "go\n".len())
+}
+
+#[test]
+fn a_report_without_end_is_stopped() {
+    let source = "import sys\n\
+                  a = []\n\
+                  for i in range(40):\n\
+                  \x20   a = [a, a]\n\
+                  print('go')\n\
+                  sys.print_exception(ValueError(a))\n";
+    let all = stopped_after(source, 100).expect("the report goes on");
+    assert!(all < 1024 * 1024, "{all}");
+}
+
+#[test]
+fn each_report_has_its_own_limit() {
+    let source = "import sys\n\
+                  e = ValueError([[]] * 20000)\n\
+                  print('go')\n\
+                  sys.print_exception(e)\n\
+                  sys.print_exception(e)\n";
+    let report = "ValueError: \n".len() + 20000 * "[], ".len();
+    // In the second one, after both have asked for more than one limit.
+    assert_eq!(stopped_after(source, report + 60_000), Some(2 * report));
+}

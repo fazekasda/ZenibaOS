@@ -812,11 +812,15 @@ fn before_item(
     if let Some(keys) = keys {
         let mut cx = frame.context();
         let end = position.saturating_add(PASSED);
-        if dict::next_entry_before(cx.heap, keys, position, end)?.is_none()
-            && end < dict::used(cx.heap, keys)?
-        {
-            // Three words of each entry.
-            cx.charge(PASSED * 3);
+        let found = dict::next_entry_before(cx.heap, keys, position, end)?;
+        let used = dict::used(cx.heap, keys)?;
+        let passed = match found {
+            Some((after, ..)) => after.saturating_sub(position + 1),
+            None => end.min(used).saturating_sub(position),
+        };
+        // Three words of each entry.
+        cx.charge(passed * 3);
+        if found.is_none() && end < used {
             frame.set_slot(POSITION, small(end)?)?;
             return Ok(Step::More(1));
         }
