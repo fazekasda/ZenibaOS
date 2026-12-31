@@ -864,3 +864,22 @@ except TypeError:
         "[2, 1, 3]\nTypeError\n",
     );
 }
+
+#[test]
+fn keys_hashed_without_room_for_the_call() {
+    tight(
+        "class K:
+    def __hash__(*a):
+        return 7
+    def __eq__(*a):
+        return True
+k = K()
+d = {}
+for i in range(100):
+    d[k] = i
+    r = d[k], k in d, hash(k), hash((k, 1)) == hash((k, 1))
+print(r)
+",
+        "(99, True, 7, True)\n",
+    );
+}

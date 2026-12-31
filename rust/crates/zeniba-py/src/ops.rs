@@ -638,13 +638,13 @@ fn has_items(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
     Ok(part != value && type_of(cx, part)?.iterate.is_some())
 }
 
-/// Whether `in` this container asks `==` of its items, as a list and a
-/// `range` do, not a table or a string.
+/// Whether `in` this container asks `==` of its items, as a list, a `range`
+/// and a table do, not a string.
 fn compares_items(cx: &mut Context<'_, '_>, container: Value) -> Result<bool, Fault> {
     let part = class::native_part(cx.heap, container)?;
     Ok(!matches!(
         type_name(cx, part)?,
-        names::STR | names::BYTES | names::BYTEARRAY | names::DICT | names::SET | names::FROZENSET
+        names::STR | names::BYTES | names::BYTEARRAY
     ))
 }
 

@@ -470,8 +470,8 @@ fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     };
                     frame.set_slot(0, function)?;
                     frame.set_slot(1, receiver)?;
-                    let arguments = usize::from(!receiver.is_null());
-                    return Ok(Step::Call { arguments, then: 1 });
+                    // Asked for in a later step: the value is no longer in slot 0.
+                    return Ok(Step::More(3));
                 }
                 KeyRule::Part(part) if ops::needs_frame(cx, part)? => {
                     return Ok(operator(Operation::Hash, part, Value::NULL, 2));
@@ -493,6 +493,10 @@ fn key_hash(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             };
             Step::Done(small(dict::fold_hash(hash) as usize)?)
         }
+        3 => Step::Call {
+            arguments: usize::from(!frame.slot(1)?.is_null()),
+            then: 1,
+        },
         _ => Step::Done(frame.top()?),
     })
 }
