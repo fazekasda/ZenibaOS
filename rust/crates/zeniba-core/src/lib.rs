@@ -21,6 +21,7 @@ mod pool;
 pub mod power;
 mod requests;
 mod streams;
+pub mod supervisor;
 mod table;
 mod timers;
 mod topics;
