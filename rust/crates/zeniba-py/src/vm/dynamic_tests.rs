@@ -160,7 +160,10 @@ fn a_code_object_runs_as_often_as_it_is_given() {
          print(c, repr(c), [c])\nprint(eval(c), eval(c, {'x': 10}), eval(c))\n",
         "<code> <code> [<code>]\n7 11 7\n",
     );
-    writes("print(exec(compile('z = 3', 'f', 'exec')), z)\n", "None 3\n");
+    writes(
+        "print(exec(compile('z = 3', 'f', 'exec')), z)\n",
+        "None 3\n",
+    );
     writes("print(eval(compile(b'2 + 2', b'f', b'eval')))\n", "4\n");
 }
 
@@ -263,7 +266,10 @@ fn what_is_wrong_in_eval_exec_or_compile_can_be_caught() {
         ("eval(1)", "TypeError: object with buffer protocol required"),
         ("eval('1', 1)", "TypeError: "),
         ("exec('1', {}, [])", "TypeError: "),
-        ("execfile('a.py')", "NotImplementedError: not supported yet (RS32)"),
+        (
+            "execfile('a.py')",
+            "NotImplementedError: not supported yet (RS32)",
+        ),
     ];
     for (call, last) in cases {
         let got = session(roomy(), AT_ONCE, Input::File, &[call.as_bytes()]);
