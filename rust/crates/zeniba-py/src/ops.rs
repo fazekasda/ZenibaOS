@@ -21,6 +21,7 @@ use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::seq_builtins::{self, adapter};
 use crate::text;
 use crate::vm::fill::Fill;
+use crate::vm::special;
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview,
     module, names, number_builtins, object, seq, set_methods, string,
@@ -250,6 +251,8 @@ pub(crate) enum Operation {
     ShowStr,
     /// Calls the function left, with right unless it is `NULL`.
     Invoke,
+    /// Whether left is true, which a method of its class may say.
+    Truth,
     /// The hash of the tuple left.
     Hash,
     /// [`table`] with the dictionary left, the key right and the value third.
@@ -543,6 +546,10 @@ pub(crate) fn operate(
         Operation::Show => Reply::Frame(object::WRITE, left, right),
         Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
         Operation::Invoke => Reply::Frame(object::TEXT_CALL, left, right),
+        Operation::Truth => match special::truth(cx, left)? {
+            Some(_) => Reply::Frame(object::TRUTH_OF, left, Value::NULL),
+            None => Reply::Value(Value::bool(truth(cx, left)?)),
+        },
         // The hash of a `frozenset` is made of the hashes that it stores.
         Operation::Hash if set_methods::is_set(cx.heap, left)? => {
             Reply::Value(number_builtins::hash(cx, left)?)
@@ -911,7 +918,15 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
 /// Whether the class of an instance says how to walk it, as
 /// `mp_obj_instance_getiter` and the `__getitem__` of `mp_getiter` do.
 pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
-    Ok(class::has(cx, value, names::__ITER__)? || class::has(cx, value, names::__GETITEM__)?)
+    if class::has(cx, value, names::__ITER__)? {
+        return Ok(true);
+    }
+    // A built-in base with an iterator of its own comes before `__getitem__`.
+    let part = class::native_part(cx.heap, value)?;
+    if part != value && type_of(cx, part)?.iterate.is_some() {
+        return Ok(false);
+    }
+    class::has(cx, value, names::__GETITEM__)
 }
 
 /// The iterator of such an instance. Its methods are called when the first item
@@ -920,14 +935,21 @@ pub(crate) fn instance_iterator(
     cx: &mut Context<'_, '_>,
     value: Value,
 ) -> Result<Option<Value>, Fault> {
-    let (which, second) = if class::has(cx, value, names::__ITER__)? {
-        (adapter::ITER, Value::NONE)
-    } else if class::has(cx, value, names::__GETITEM__)? {
-        (adapter::GETITEM, Value::int(0).ok_or(Fault::Corrupt)?)
-    } else {
+    if class::has(cx, value, names::__ITER__)? {
+        return adapter::new(cx.heap, adapter::ITER, value, Value::NONE).map(Some);
+    }
+    if !walks_by_method(cx, value)? {
         return Ok(None);
+    }
+    // The method is taken now, as `mp_getiter` does, and kept for the walk.
+    let found = class::special(cx, value, names::__GETITEM__)?;
+    let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+    let function = match receiver.is_null() {
+        true => function,
+        false => bind(cx.heap, function, receiver)?,
     };
-    adapter::new(cx.heap, which, value, second).map(Some)
+    let first = Value::int(0).ok_or(Fault::Corrupt)?;
+    adapter::new(cx.heap, adapter::GETITEM, function, first).map(Some)
 }
 
 /// Fails for a value that cannot be iterated.

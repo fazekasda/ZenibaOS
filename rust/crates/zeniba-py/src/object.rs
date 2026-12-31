@@ -275,6 +275,8 @@ objects! {
     WRITE_STR = Object::Stepped(&display::WRITE_STR),
     TEXT_CALL = Object::Stepped(&display::TEXT_CALL),
     SPECIAL = Object::Stepped(&special::SPECIAL),
+    TRUTH_OF = Object::Stepped(&special::TRUTH_OF),
+    START_ITERS = Object::Stepped(&special::START_ITERS),
     EQUAL_METHOD = Object::Stepped(&special::EQUAL_METHOD),
     NOT_EQUAL_METHOD = Object::Stepped(&special::NOT_EQUAL_METHOD),
     LESS_METHOD = Object::Stepped(&special::LESS_METHOD),

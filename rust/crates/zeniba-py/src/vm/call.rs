@@ -313,7 +313,10 @@ impl Vm<'_> {
                         let name = ops::type_name(&self.context(), value)?;
                         return Err(self.context().raise(Error::Unhashable(name)));
                     }
-                    let gives = Gives::Length;
+                    let gives = match name == names::__HASH__ {
+                        true => Gives::Hash,
+                        false => Gives::Length,
+                    };
                     let found = special::method(&mut self.context(), value, name, &[], gives)?;
                     if let Some(slots) = found {
                         self.clear(args)?;
@@ -457,7 +460,7 @@ impl Vm<'_> {
         if args.positional == 1 && args.keywords == 0 && core::ptr::eq(builtin, &seq_builtins::ITER)
         {
             let value = self.at(args.start)?;
-            let (name, gives) = (names::__ITER__, Gives::Iterator);
+            let (name, gives) = (names::__ITER__, Gives::Itself);
             if let Some(slots) = special::method(&mut self.context(), value, name, &[], gives)? {
                 self.clear(args)?;
                 return self.start_special(&slots, site.operands(), after);
@@ -501,6 +504,9 @@ impl Vm<'_> {
         };
         let result = (builtin.function)(&mut context, slice)?;
         self.clear(args)?;
+        if special::unstarted(&self.heap, result)?.is_some() {
+            return self.push_operation(object::START_ITERS, &[result], site.operands(), after);
+        }
         self.drop_operands(site.operands())?;
         self.load(result)
     }

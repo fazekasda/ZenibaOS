@@ -331,21 +331,21 @@ impl Vm<'_> {
     }
 
     fn jump_or_pop(&mut self, target: u32, when: bool) -> Result<Flow, Fault> {
-        // The value stays for a jump: what its method says is on top of it
-        // when the instruction runs again.
-        let truth = if self.frame()?.phase == TRUTHED {
-            let truth = self.operand(0)? == Value::TRUE;
-            self.drop_operands(1)?;
+        // A method that says the truth takes the value along, and leaves it in
+        // its place for a jump, and `None` to go on. So the stack is no deeper
+        // than the compiler counted.
+        let jumps = if self.frame()?.phase == TRUTHED {
             self.frame_mut()?.phase = 0;
-            truth
+            self.operand(0)? != Value::NONE
         } else {
             let value = self.operand(0)?;
-            if let Some(slots) = special::truth(&mut self.context(), value)? {
-                return self.start_special(&slots, 0, After::Resume(TRUTHED));
+            if let Some(mut slots) = special::truth(&mut self.context(), value)? {
+                special::keep_if(&mut slots, value, when)?;
+                return self.start_special(&slots, 1, After::Resume(TRUTHED));
             }
-            ops::truth(&mut self.context(), value)?
+            ops::truth(&mut self.context(), value)? == when
         };
-        if truth == when {
+        if jumps {
             return Ok(Flow::Jump(target));
         }
         self.drop_operands(1)?;

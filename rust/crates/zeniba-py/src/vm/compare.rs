@@ -90,6 +90,13 @@ fn operator(operation: Operation, left: Value, right: Value, then: u8) -> Step {
     }
 }
 
+/// Asks for the truth of what `==` gave, which is on top.
+pub(super) fn truth_of_top(frame: &mut Native<'_, '_>, then: u8) -> Result<Step, Fault> {
+    let value = frame.top()?;
+    frame.pop()?;
+    Ok(operator(Operation::Truth, value, Value::NULL, then))
+}
+
 fn equals(left: Value, right: Value, then: u8) -> Step {
     operator(Operation::Binary(BinaryOp::Equal), left, right, then)
 }
@@ -143,6 +150,7 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             reserve(frame, COMPARE)?;
             walk(frame, op)?
         }
+        5 => truth_of_top(frame, 2)?,
         // The items in hand have been compared by a frame.
         2 => match frame.top()? == Value::TRUE {
             true => {
@@ -165,7 +173,7 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
                     Step::More(1)
                 }
                 Some(false) => differs,
-                None => equals(value, found, 2),
+                None => equals(value, found, 5),
             }
         }
         _ => Step::Done(frame.top()?),
@@ -214,7 +222,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             match ops::equality(&mut frame.context(), x, y)? {
                 Some(true) => frame.set_slot(PAIR, small(pair + 1)?)?,
                 Some(false) => return mismatch(frame, op),
-                None => return Ok(equals(x, y, 2)),
+                None => return Ok(equals(x, y, 5)),
             }
             continue;
         }
@@ -247,7 +255,7 @@ fn walk(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
         match ops::equality(cx, value, found)? {
             Some(true) => advance(frame)?,
             Some(false) => return Ok(differs),
-            None => return Ok(equals(value, found, 2)),
+            None => return Ok(equals(value, found, 5)),
         }
     }
     Ok(Step::More(1))
@@ -360,12 +368,13 @@ fn search(frame: &mut Native<'_, '_>, sought: Sought) -> Result<Step, Fault> {
                     Some(false) => frame.set_slot(AT, small(at + 1)?)?,
                     None => {
                         frame.set_slot(ASKED, next)?;
-                        return Ok(equals(next, wanted, 2));
+                        return Ok(equals(next, wanted, 4));
                     }
                 }
             }
             Step::More(1)
         }
+        4 => truth_of_top(frame, 2)?,
         2 if frame.top()? == Value::TRUE => {
             // What ran since the question may have moved the item. A removal
             // then looks for it again from the start.
@@ -476,6 +485,7 @@ fn keyed(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             save(frame, &Search::new(hash))?;
             Step::More(2)
         }
+        5 => truth_of_top(frame, 3)?,
         // The answer of `==` goes to a slot, so that the stack is clear when
         // the search asks again.
         3 => {
@@ -508,7 +518,7 @@ fn keyed(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     let (stored, _) = dict::entry_at(frame.context().heap, dict, entry)?;
                     frame.set_slot(STORED, stored)?;
                     save(frame, &search)?;
-                    equals(stored, key, 3)
+                    equals(stored, key, 5)
                 }
                 Probe::More => {
                     save(frame, &search)?;

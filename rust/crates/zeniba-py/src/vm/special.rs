@@ -4,8 +4,10 @@
 
 use super::Vm;
 use super::call::After;
+use super::compare::reserve;
 use super::native::{Native, Step};
 use super::step::Flow;
+use crate::heap::{Heap, Kind};
 use crate::object::{self, Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
@@ -18,6 +20,8 @@ pub(crate) enum Gives {
     Itself,
     /// `None`, as a store and a `del` give.
     Nothing,
+    /// The integer of a `__hash__`, cut to a word.
+    Hash,
     /// Whether it is a number that is not zero, as a length.
     Truth,
     /// Whether it is `True`, which is all that `__bool__` can say truly.
@@ -29,16 +33,28 @@ pub(crate) enum Gives {
 }
 
 /// The function and at most three arguments, then [`Gives`].
-pub(crate) const SLOTS: usize = 5;
+/// For `and` and `or` two more follow, the value that is judged and the truth
+/// that jumps.
+pub(crate) const SLOTS: usize = 7;
 const GIVES: usize = 4;
+const KEPT: usize = 5;
+const WHEN: usize = 6;
+
+/// Has the frame give `value`, which is an instance, if the truth of it is
+/// `when`, else `None`.
+pub(crate) fn keep_if(slots: &mut [Value; SLOTS], value: Value, when: bool) -> Result<(), Fault> {
+    *slots.get_mut(KEPT).ok_or(Fault::Corrupt)? = value;
+    *slots.get_mut(WHEN).ok_or(Fault::Corrupt)? = Value::bool(when);
+    Ok(())
+}
 
 pub(crate) static SPECIAL: Stepped = Stepped {
     name: Value::NULL,
     owner: Value::NULL,
     min: 0,
     max: 0,
-    // The five, what the call copies on top and its value.
-    slots: 10,
+    // The seven, what the call copies on top and its value.
+    slots: 12,
     step: special,
     catch: None,
     calls: Calls::NEVER,
@@ -56,11 +72,27 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         _ => {
             let value = frame.top()?;
             let gives = frame.slot(GIVES)?.as_int().ok_or(Fault::Corrupt)?;
+            let (kept, when) = (frame.slot(KEPT)?, frame.slot(WHEN)?);
             let mut cx = frame.context();
-            Step::Done(match gives {
+            let result = match gives {
                 n if n == Gives::Itself as i32 => value,
                 n if n == Gives::Nothing as i32 => Value::NONE,
-                n if n == Gives::Truth as i32 => Value::bool(ops::truth(&mut cx, value)?),
+                n if n == Gives::Truth as i32 => {
+                    if !int::is_int(cx.heap, ops::as_number(value))? {
+                        return Err(cx.raise(Error::BadType));
+                    }
+                    Value::bool(ops::truth(&mut cx, value)?)
+                }
+                n if n == Gives::Hash as i32 => {
+                    let value = ops::as_number(value);
+                    if !int::is_int(cx.heap, value)? {
+                        return Err(cx.raise(Error::BadType));
+                    }
+                    match value.as_int() {
+                        Some(_) => value,
+                        None => int::from_i64(cx.heap, i64::from(int::hash(cx.heap, value)?))?,
+                    }
+                }
                 n if n == Gives::Bool as i32 => Value::bool(value == Value::TRUE),
                 n if n == Gives::Length as i32 => {
                     if !int::is_int(cx.heap, value)? {
@@ -69,9 +101,34 @@ fn special(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     value
                 }
                 _ => iterator(&mut cx, value)?,
+            };
+            Step::Done(match when.is_null() {
+                true => result,
+                false if result == when => kept,
+                false => Value::NONE,
             })
         }
     })
+}
+
+/// The truth of a value that a method says, as a frame of its own. The argument
+/// is the value.
+pub(crate) static TRUTH_OF: Stepped = Stepped {
+    step: truth_of,
+    ..SPECIAL
+};
+
+fn truth_of(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    if frame.step()? != 0 {
+        return special(frame);
+    }
+    reserve(frame, SLOTS)?;
+    let value = frame.slot(0)?;
+    let found = truth(&mut frame.context(), value)?.ok_or(Fault::Corrupt)?;
+    for (at, value) in found.into_iter().enumerate() {
+        frame.set_slot(at, value)?;
+    }
+    special(frame)
 }
 
 /// What a loop walks for what `__iter__` gave.
@@ -306,11 +363,16 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             Step::Call { arguments, then: 2 }
         }
         3 => Step::Done(frame.top()?),
+        4 => Step::Done(Value::bool(frame.top()? != Value::TRUE)),
         _ => {
             let answer = frame.top()?;
             if frame.slot(TURNED)? == Value::TRUE {
-                let truth = ops::truth(&mut frame.context(), answer)?;
-                return Ok(Step::Done(Value::bool(!truth)));
+                frame.pop()?;
+                return Ok(Step::Operator {
+                    operation: Operation::Truth,
+                    operands: [answer, Value::NULL, Value::NULL],
+                    then: 4,
+                });
             }
             Step::Done(answer)
         }
@@ -340,9 +402,107 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 then: 2,
             }
         }
-        _ => {
+        2 => {
             let answer = frame.top()?;
-            Step::Done(Value::bool(ops::truth(&mut frame.context(), answer)?))
+            frame.pop()?;
+            Step::Operator {
+                operation: Operation::Truth,
+                operands: [answer, Value::NULL, Value::NULL],
+                then: 3,
+            }
+        }
+        _ => Step::Done(frame.top()?),
+    })
+}
+
+/// The iterator of `zip`, `map`, `filter` or `enumerate` once every source of
+/// it has been asked for its own, as these call `__iter__` at once. The
+/// argument is that iterator. Slots: the method and what it is called with,
+/// then the iterator.
+pub(crate) static START_ITERS: Stepped = Stepped {
+    step: start_iters,
+    slots: 8,
+    ..SPECIAL
+};
+
+/// Where the iterator is in [`START_ITERS`].
+const MADE: usize = 2;
+
+/// The first source of `made` whose `__iter__` has not been called.
+pub(crate) fn unstarted(heap: &Heap<'_>, made: Value) -> Result<Option<Value>, Fault> {
+    if !(made.is_reference() && heap.kind(made)? == Kind::Adapter) {
+        return Ok(None);
+    }
+    let [first, second] = adapter::values(heap, made)?;
+    let (tuple, single) = match adapter::which(heap, made)? {
+        adapter::ZIP => (first, Value::NULL),
+        adapter::MAP => (second, Value::NULL),
+        adapter::FILTER => (Value::NULL, second),
+        adapter::ENUMERATE => (Value::NULL, first),
+        _ => return Ok(None),
+    };
+    let waits = |source: Value| -> Result<bool, Fault> {
+        Ok(source.is_reference()
+            && heap.kind(source)? == Kind::Adapter
+            && adapter::which(heap, source)? == adapter::ITER
+            && adapter::values(heap, source)?[1] == Value::NONE)
+    };
+    if !single.is_null() {
+        return Ok(waits(single)?.then_some(single));
+    }
+    // `zip()` has none.
+    if tuple == Value::EMPTY_TUPLE {
+        return Ok(None);
+    }
+    let sources = heap.values(tuple)?;
+    for at in 0..sources.len() {
+        let source = sources.get(at).ok_or(Fault::Corrupt)?;
+        if waits(source)? {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
+}
+
+fn start_iters(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let step = frame.step()?;
+    if step == 0 {
+        reserve(frame, MADE + 1)?;
+    }
+    // The arguments lie in the first slot when the frame begins.
+    let made = match step == 0 && frame.slot(MADE)?.is_null() {
+        true => {
+            let made = frame.slot(0)?;
+            frame.set_slot(MADE, made)?;
+            made
+        }
+        false => frame.slot(MADE)?,
+    };
+    let Some(source) = unstarted(frame.context().heap, made)? else {
+        return Ok(Step::Done(made));
+    };
+    Ok(match step {
+        0 => {
+            let [instance, _] = adapter::values(frame.context().heap, source)?;
+            let found = class::special(&mut frame.context(), instance, names::__ITER__)?;
+            let Some((function, receiver)) = found else {
+                let mut cx = frame.context();
+                let name = ops::type_name(&cx, instance)?;
+                return Err(cx.raise(Error::NotIterable(name)));
+            };
+            frame.set_slot(0, function)?;
+            frame.set_slot(1, receiver)?;
+            Step::Call {
+                arguments: usize::from(!receiver.is_null()),
+                then: 1,
+            }
+        }
+        _ => {
+            let given = frame.top()?;
+            let iterator = iterator(&mut frame.context(), given)?;
+            adapter::set(frame.context().heap, source, 1, iterator)?;
+            frame.pop()?;
+            Step::More(0)
         }
     })
 }

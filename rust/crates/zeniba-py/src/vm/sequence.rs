@@ -24,7 +24,7 @@ use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
-use crate::{Fault, Value, class, int, list, names, seq};
+use crate::{Error, Fault, Value, class, int, list, names, seq};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -89,6 +89,7 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(1)
         }
         1 => Step::Item { then: 2 },
+        4 => super::compare::truth_of_top(frame, 3)?,
         3 => match frame.top()? == Value::TRUE {
             true => Step::Done(Value::TRUE),
             false => {
@@ -109,7 +110,7 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 None => Step::Operator {
                     operation: Operation::Binary(BinaryOp::Equal),
                     operands: [item, wanted, Value::NULL],
-                    then: 3,
+                    then: 4,
                 },
             }
         }
@@ -268,7 +269,12 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match (frame.step()?, which) {
         (0, adapter::NEXT) => {
             let found = class::special(&mut frame.context(), first, names::__NEXT__)?;
-            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            // The program may have taken the method away.
+            let Some((function, receiver)) = found else {
+                let mut cx = frame.context();
+                let name = ops::type_name(&cx, first)?;
+                return Err(cx.raise(Error::NotIterator(name)));
+            };
             frame.set_slot(CURRENT, function)?;
             frame.set_slot(SECOND, receiver)?;
             Step::More(6)
@@ -280,7 +286,11 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         (7, adapter::NEXT) => Step::Done(frame.top()?),
         (0, adapter::ITER) if second == Value::NONE => {
             let found = class::special(&mut frame.context(), first, names::__ITER__)?;
-            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            let Some((function, receiver)) = found else {
+                let mut cx = frame.context();
+                let name = ops::type_name(&cx, first)?;
+                return Err(cx.raise(Error::NotIterable(name)));
+            };
             frame.set_slot(CURRENT, function)?;
             frame.set_slot(SECOND, receiver)?;
             Step::More(8)
@@ -298,19 +308,9 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         (0, adapter::ITER) => ask(frame, second)?,
         (0, adapter::GETITEM) => {
-            let found = class::special(&mut frame.context(), first, names::__GETITEM__)?;
-            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
-            let heap = frame.context().heap;
-            let arguments = if receiver.is_null() {
-                let tuple = heap.alloc_filling(Kind::Tuple, 1)?;
-                heap.fill(tuple, &[second])?;
-                tuple
-            } else {
-                let tuple = heap.alloc_filling(Kind::Tuple, 2)?;
-                heap.fill(tuple, &[receiver, second])?;
-                tuple
-            };
-            frame.set_slot(CURRENT, function)?;
+            let arguments = frame.context().heap.alloc_filling(Kind::Tuple, 1)?;
+            frame.context().heap.fill(arguments, &[second])?;
+            frame.set_slot(CURRENT, first)?;
             frame.set_slot(SECOND, arguments)?;
             Step::More(10)
         }
