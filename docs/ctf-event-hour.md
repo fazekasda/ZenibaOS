@@ -6,39 +6,32 @@ A short list for the wearer. The full run is in [the rehearsal guide](ctf-rehear
 
 This holds for every restart with the slots of [step 6](ctf-rehearsal.md#6-boot-with-citizen-and-the-ctf-worker), also after ejecting the USB drive. It also holds after waking from **Sleep**, which starts the saved apps again.
 
-1. **Do not press HOME yet.** Do not delete files or save Wi-Fi settings either. The CTF worker is still loading, and HOME at that moment can break it.
-2. In Citizen press B, then DOWN until **Capture the flag** shows, then B.
-3. Wait for `NO GAME YET`. Then the worker is ready and HOME is safe. `SETTINGS` also means ready, but the settings file is missing or bad.
-4. `NOT READY`: it asks again by itself for a few seconds only. After that press B. `NO CTF RUNS` or `NO REPLY`: wait, then press B to ask again. The worker may still be loading.
-5. Not ready after 1 minute: do not press HOME. Press RESET and wait again. If that does not help either, [take the apps away](#when-it-freezes-at-every-start) and copy them again.
-6. HOME pressed too early: press RESET and wait, even if all looks fine.
-7. The launcher already shows `Worker: CTF Controls failed to start` or `raised`: select **CTF Controls**, press B and [wait until the worker runs](#after-b-on-ctf-controls).
+1. In Citizen press B, then DOWN until **Capture the flag** shows, then B.
+2. Wait for `NO GAME YET`. Then the worker is ready. `SETTINGS` also means ready, but the settings file is missing or bad.
+3. `NOT READY`: it asks again by itself for a few seconds only. After that press B. `NO CTF RUNS` or `NO REPLY`: wait, then press B to ask again. The worker may still be loading.
+4. Not ready after 1 minute: press RESET and wait again. If that does not help either, [take the apps away](#when-it-freezes-at-every-start) and copy them again.
+5. The launcher shows `Worker: CTF Controls failed to start` or `raised`: select **CTF Controls**, press B and [wait until the worker runs](#after-b-on-ctf-controls).
 
-The minute is a guess. Nobody has measured the load on a badge. The fault was seen in the emulator only ([what was seen](ctf-stability-performance.md#boot-freeze)). With both slots at `none` no worker loads at a restart, and you can press HOME at once.
+The minute is a guess. Nobody has measured the load on a badge. You may press HOME while the worker loads. In the build for 40C3 (UF2 `42460fca…`) that could break the load. The present image has [the fix](file-access.md). It was tried [in the emulator only](ctf-stability-performance.md#boot-freeze).
 
 ### After B on CTF Controls
 
-The worker loads now, too. Where this guide or the rehearsal says B and A on CTF Controls, **wait between the two**:
+The worker loads now, too, and Controls gets no answer before it runs. Where this guide or the rehearsal says B and A on CTF Controls, wait between the two:
 
-1. Press nothing until `Worker CTF Controls running` shows. It comes only if the load ends within 1 second.
-2. If it does not come, wait 1 minute. Then press DOWN until **Processes** is selected, and press A. Do not use UP. **With more than five folders in `apps` do not go there**: Processes is on another page, and the change reads the drive. Press RESET instead. With the slots of step 6, [wait for the worker](#after-every-reset) first; with `none` go on at once. Then take the extra folders off in **USB disk mode**, eject and start again.
-3. Wait until `WK` shows `running`. Only then leave the page or press anything else. If `WK` shows `free`, the worker has failed: go back and press B on CTF Controls again.
-
-A and C in the launcher read the drive, and so can a change to another page of icons. **Processes** itself does not, but leaving it does. This comes from the source and was not run.
+1. `Worker CTF Controls running` shows if the load ends within 1 second.
+2. If it does not come, open **Processes** and wait until `WK` shows `running`, up to 1 minute. If `WK` shows `free`, the worker has failed: go back and press B on CTF Controls again.
 
 ### If your own app or worker uses files
 
-1. **Use files only in the app, not in a worker.** A worker may read its own package with `_zeniba.read()` until its `start()` has returned, and nothing after that. The app and the worker run on two cores, and the file systems have no lock. If both use files at the same moment, reads can be wrong and data can be lost, **also with full paths**.
+1. **Use full paths, such as `/notes.txt`, not plain names such as `notes.txt`, and do not use `os.chdir()`.** Both cores share one current directory, so `os.chdir()` in the app also moves the plain names of the worker. Names for `_zeniba.read()` stay as they are.
+2. **Save with `with open(...)`. If you keep a file open, call `flush()` right after `open()` and after each write, in the same callback.** Save to the settings volume, for example `/notes.txt`. An app can be stopped at any time, also by Sleep, and its file stays open. The old file can later overwrite what the app saved after its restart, with no error ([example](author-guide.md#saving-files), there with a file on the drive).
 
-   An import is file use, too: the loader looks in the package before it takes a built-in module such as `json`. So import every module the worker needs at the top of its file, not later in an event handler. The exceptions are the objects that the system hands over, `zeniba_net`, `zeniba_wearer` and, for the CTF worker only, `zeniba_ctfstore`. Import each once its event has arrived ([Frozen services](ctf-interfaces.md#frozen-services)).
-2. **Use full paths, such as `/notes.txt`, not plain names such as `notes.txt`.** This holds for every call that takes a file or folder name. It prevents one more fault: both cores build a plain name's path in the same memory, so a call can open, change or delete the wrong file, with no error ([what was seen](ctf-stability-performance.md#plain-file-names)). Do not use `os.chdir()`: it also moves the plain names of the other core. Names for `_zeniba.read()` stay as they are.
-3. **Leave the drive (`/system`) alone until your worker answers.** Workers load from there. `/notes.txt` is on the settings volume, which loading does not use. No answer after 1 minute: do not press HOME, because the launcher reads the drive. Press RESET and wait again.
-4. **Save with `with open(...)`. If you keep a file open, call `flush()` right after `open()` and after each write, in the same callback.** Save to the settings volume, for example `/notes.txt`. An app can be stopped at any time, also by Sleep, and its file stays open. The old file can later overwrite what the app saved after its restart, with no error ([example](author-guide.md#saving-files), there with a file on the drive).
+A worker may use files too. Each call is safe beside the other core, a sequence of calls is not ([what one call covers](file-access.md#what-one-call-covers)). In the build for 40C3 a worker must not use files.
 
 ## Checklist
 
 1. Battery charged. Cable and a power bank with you.
-2. At most five folders in `apps` on the drive. Citizen and CTF Controls are two of them. Then **Processes** is on the first page ([why](#after-b-on-ctf-controls)).
+2. Citizen and CTF Controls are in `apps` on the drive.
 3. `apps/ctf/settings.json`: the event `season`, `mode`, `channel` and, for phone mode, your real `site`. It must not be a rehearsal season.
 4. Season: a new one, or **Reset season** if it has old test scores.
 5. **Settings**, **Boot apps**: as tested in [step 6](ctf-rehearsal.md#6-boot-with-citizen-and-the-ctf-worker), or `none`.

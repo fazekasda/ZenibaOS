@@ -1,6 +1,6 @@
 # CTF store (CTF05)
 
-An app should save CTF data through the shell extensions and not write files itself: nothing stops `open()`, but the file systems have no lock. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image [`tufty2350-ctf`](ctf-network.md) together with the [mailbox](ctf-mailbox.md). V1 does not contain it.
+An app should save CTF data through the shell extensions and not write files itself. Nothing stops `open()`, but the extensions check sizes, names and limits. [`zeniba_ctfstore`](../experiment/ctf/zeniba_ctfstore.py) is a shell extension that saves the settings and the scores of the [Model Citizens CTF](ctf.md) for the package `ctf`, and reads its web pages. It is frozen into the image [`tufty2350-ctf`](ctf-network.md) together with the [mailbox](ctf-mailbox.md). V1 does not contain it.
 
 The [CTF interfaces](ctf-interfaces.md#frozen-services) are the contract. This page describes how the module meets it, what the tests show and what still needs a badge. The mail calls and the module `zeniba_mailbox` have [their own page](ctf-mailbox.md).
 

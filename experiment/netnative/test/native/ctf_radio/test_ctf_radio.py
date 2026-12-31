@@ -24,6 +24,7 @@ import _zpvtest as zp
 import znet
 import zeniba_netsvc as zn
 import zeniba_wifi as w
+import zeniba_wifiscan as ws
 
 WIFI_JSON = b'{"v":1,"selected":"lab-net","networks":[{"ssid":"lab-net","key":"synthetic-key-1"}]}'
 EPERM, EIO, ENODEV, EBUSY, EINVAL, ENOTSUP = 1, 5, 19, 16, 22, 95
@@ -449,7 +450,12 @@ def end_sleep(app):
 
 
 def end_shutdown(app):
-    """The service ends with the instance still there."""
+    """The service refuses to stop beside a worker and changes nothing. It stops when
+    the worker is gone."""
+    before = c.radio(), c.chip()[CALLS], c.stack(), info()
+    check(errno(svc.shutdown) == EBUSY, "shutdown() raises EBUSY beside a worker")
+    check((c.radio(), c.chip()[CALLS], c.stack(), info()) == before, "and changes nothing")
+    app.end()
     svc.shutdown()
 
 
@@ -814,8 +820,27 @@ def key_is_nowhere():
 @scenario()
 def only_wpa2_at_the_driver():
     """The driver refuses an open access point, whoever asks for it."""
+    c.instance(1, 0, 0, "")  # shutdown() refuses beside a worker
     svc.shutdown()
     check(c.drive() is False and c.chip()[AP_UPS] == 0, "no open access point")
+
+
+@scenario()
+def scan_without_the_service():
+    """On wake from Sleep a saved worker starts before the network does. Its scan is
+    refused and leaves the radio and the next scan alone."""
+    global svc
+    c.instance(1, 0, 0, "")
+    svc.shutdown()
+    svc = None
+    calls, commands = c.chip()[CALLS], c.commands()
+    early = ws.Scanner()
+    check(early.start() is False and early.reason == "busy", "a scan is refused as busy while the service is stopped")
+    early.cancel()
+    check(c.chip()[CALLS] == calls and c.commands() == "", "and does not touch the radio")
+    svc = zn.start(object())
+    join_again()
+    check(ws.Scanner().start() is True, "the next scan starts")
 
 
 # ---- the guard: core 0 makes no more steps ----------------------------------------

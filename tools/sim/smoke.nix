@@ -34,7 +34,7 @@ let
   # that. So the evaluation stops when what it adds is not what a person last
   # looked at: the end of postUnpack and every other attribute that differs.
   # The hashes in store paths do not count.
-  nativeBuildDigest = "d1aea32e204323adb6d204991ea45fb43aed05c8e24906d594f22b0fe2379e3a";
+  nativeBuildDigest = "7f7b846fcd36f8c6e90cea70ce6d8910043e10d1c8268d0501700b2a301417b0";
   patchNativeShell =
     let
       native = images.netnative.drvAttrs;
@@ -161,6 +161,7 @@ let
         ../../experiment/netnative/patches/k09-power-message.patch
         ../../experiment/netnative/patches/k16-shell-stuck.patch
         ../../experiment/netnative/patches/launch-pending-shell.patch
+        ../../experiment/netnative/patches/format-stops-apps.patch
         ../../experiment/netnative/test/shell/k16_fake.py
         ../../experiment/packages/zeniba_packages.py
         ../../experiment/netconfig/zeniba_wifi.py
@@ -192,7 +193,7 @@ let
         experiment/packages/zeniba_packages.py experiment/netconfig/zeniba_wifi.py experiment/network-service/*.py \
         experiment/launcher/*.py experiment/setup/*.py experiment/procman/zeniba_procman.py \
         experiment/refapps/*.py experiment/ctf/zeniba_*.py "$src/"
-      for p in n45-shell-native-service k09-shell-tick k16-shell-stuck launch-pending-shell; do
+      for p in n45-shell-native-service k09-shell-tick k16-shell-stuck launch-pending-shell format-stops-apps; do
         patch -s --no-backup-if-mismatch "$src/zeniba_shell.py" < experiment/netnative/patches/$p.patch
       done
       patch -s --fuzz=0 --no-backup-if-mismatch "$src/zeniba_power.py" < experiment/netnative/patches/k09-power-message.patch

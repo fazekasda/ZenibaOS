@@ -92,7 +92,7 @@ If a slot is still occupied after 3,000 ms, for example because a callback never
 
 Without a runtime, for example in recovery reached at boot or after a boot with no saved apps, no guest can run. The stop then only shuts down a network service that the boot started, and the format or disk mode goes ahead. In V1 the settings format does not stop the apps.
 
-The native network images, except the CTF image until after 40C3, add two things:
+The native network images, the CTF image among them, add two things:
 
 - The settings format stops both slots too (`Shell.stop_apps()`), and is refused with the same text if one does not stop. The apps are not started again, also when the format fails. The network stays on, because the saved networks are on the app volume.
 - Both formats close the files that the stopped apps left open before they erase (`Shell.drop_files()`). Without that, a late close writes into the new volume or erases a part of it, see [Files that a stopped app left open](file-access.md#files-that-a-stopped-app-left-open).

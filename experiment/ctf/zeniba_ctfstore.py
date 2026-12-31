@@ -21,9 +21,9 @@
 #               message (docs/ctf-mailbox.md). The worker can only append.
 #               zeniba_mailbox gives the package citizen the rest.
 #
-# Both cores run Python at once and the file systems have no lock, while the
-# shell uses them on core 0. So the worker's calls on core 1 only queue a
-# request, and the "step" hook does all file work on core 0, one request a
+# Both cores run Python at once, and a file call on one can make the other wait.
+# So the worker's calls on core 1 only queue a request, and the "step" hook
+# does all file work on core 0, where the shell's is too, one request a
 # step. The supervisor is also called on core 0 only: controls() reads a
 # value the hooks keep and never asks _zeniba.
 #
