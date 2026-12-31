@@ -9,6 +9,7 @@ use std::vec::Vec;
 
 use super::testing::{Output, Room};
 use super::*;
+use crate::bytearray::at_once;
 use crate::compile::parser::Input;
 use crate::host::largest;
 
@@ -17,12 +18,15 @@ const SETUP: &str = "b = bytearray(b'x' * 100000)\n\
 s = 'x' * 100000\n\
 numbers = list(range(20000))\n\
 keys = {s}\n\
+gone = {i: i for i in range(2000)}\n\
+for i in range(1999):\n\
+\x20   del gone[i]\n\
 class R:\n\
 \x20   def __repr__(self): return s\n\
 r = R()\n";
 
 /// Runs `statement` behind [`SETUP`], and stops it after `stop` further units
-/// of fuel. Returns the largest charge and the bytes written.
+/// of fuel. Returns the largest sum of charges of one step and the bytes written.
 fn drive(statement: &str, stop: Option<u32>) -> (usize, usize) {
     let source: String = format!("{SETUP}print('go')\n{statement}\n");
     let room = Room::default();
@@ -42,7 +46,7 @@ fn drive(statement: &str, stop: Option<u32>) -> (usize, usize) {
             .len()
     };
     while written(&vm) < "go\n".len() {
-        assert_eq!(vm.run(16), Status::Spent);
+        assert_eq!(vm.run(1), Status::Spent);
     }
     largest::take();
     if let Some(fuel) = stop {
@@ -64,6 +68,8 @@ fn a_long_text_is_written_in_short_steps() {
         "repr(r)",
         "repr([r])",
         "repr(keys)",
+        "repr(gone)",
+        "repr(gone.items())",
         "repr(numbers)",
         "'{}'.format([b])",
         "'%r' % [b]",
@@ -76,7 +82,8 @@ fn a_long_text_is_written_in_short_steps() {
     ]
     .map(|statement| (statement, drive(statement, None).0))
     .into_iter()
-    .filter(|&(_, words)| words > 4096)
+    // A copy of 4,096 words, and what a dictionary read.
+    .filter(|&(_, words)| words > 4096 + 64)
     .collect();
     assert!(long.is_empty(), "charges in words: {long:?}");
 }
@@ -110,6 +117,8 @@ fn a_report_comes_out_whole() {
     for statement in [
         "import sys\nsys.print_exception(ValueError(b))",
         "import sys\nsys.print_exception(ValueError([s], 1))",
+        // A walk long enough to look for a stop on the way.
+        "import sys\nsys.print_exception(ValueError([[]] * 1100))",
     ] {
         let (_, all) = drive(statement, None);
         let source: String = format!("{SETUP}print('go')\n{statement}\n");
@@ -169,4 +178,60 @@ fn a_text_that_grows_between_collections_is_whole() {
     }
     // Both ends of the range are reached.
     assert!(whole > 0 && full > 0, "{whole} {full}");
+}
+
+/// Runs a program in an arena of `words`, and returns how it ends and what it
+/// writes.
+fn fits(words: usize, source: &str) -> (bool, Vec<u8>) {
+    let room = Room::default();
+    let mut arena = std::vec![0; words];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut output = Output::default();
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut output).unwrap();
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    while vm.run(u32::MAX) == Status::Spent {}
+    let done = vm.exception().is_none();
+    let output = vm.host.as_any_ref().downcast_ref::<Output>().unwrap();
+    (done, output.0.clone())
+}
+
+#[test]
+fn growth_in_steps_takes_no_more_memory() {
+    let compare = |words: usize, length: usize, shown: &str| {
+        // The `bytearray` only where it is shown, as it takes memory too.
+        let b = match shown {
+            "[b]" => length,
+            _ => 0,
+        };
+        let source = format!(
+            "s = 'x' * {length}\n\
+             b = bytearray(b'x' * {b})\n\
+             class R:\n\
+             \x20   def __repr__(self): return s\n\
+             print(len(repr({shown})))\n"
+        );
+        at_once::set(true);
+        let before = fits(words, &source);
+        at_once::set(false);
+        assert_eq!(fits(words, &source), before, "{words} {length} {shown}");
+        before.0
+    };
+    let (mut whole, mut full) = (0, 0);
+    for length in [
+        6_000, 7_000, 12_500, 15_000, 20_000, 24_000, 33_000, 50_000, 66_000,
+    ] {
+        for words in (16..96).step_by(1).map(|n| n * 1024) {
+            for shown in ["R()", "[s, 1]", "[b]"] {
+                match compare(words, length, shown) {
+                    true => whole += 1,
+                    false => full += 1,
+                }
+            }
+        }
+    }
+    assert!(whole > 0 && full > 0, "{whole} {full}");
+    // A text near the largest that an arena of 2 MiB holds.
+    assert!(compare(512 * 1024, 480_000, "R()"));
 }

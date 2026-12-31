@@ -438,7 +438,13 @@ impl<'m> Vm<'m> {
                         // Frames that ask for each other make no jump, so
                         // this is where a long walk is stopped.
                         self.walked = self.walked.wrapping_add(1);
-                        if self.walked.is_multiple_of(ITEMS_PER_LOOK) && !self.interrupted.is_null()
+                        // A report of an exception, which writes to the host
+                        // with no sink, comes out whole.
+                        let report =
+                            b.is_null() && (object == object::WRITE || object == object::WRITE_STR);
+                        if self.walked.is_multiple_of(ITEMS_PER_LOOK)
+                            && !self.interrupted.is_null()
+                            && !report
                         {
                             self.take_interrupt()?;
                             return Err(Fault::Raise);

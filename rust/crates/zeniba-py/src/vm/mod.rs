@@ -397,6 +397,8 @@ impl<'m> Vm<'m> {
             // make many.
             let read = self.heap.take_read(crate::host::WORDS_PER_FUEL);
             self.context().charge(read);
+            #[cfg(test)]
+            crate::host::largest::end_step();
         }
     }
 
@@ -483,7 +485,7 @@ impl<'m> Vm<'m> {
             // The next step passes the exception on. It is another step than
             // one that was repeated, so it may collect again.
             Fault::Raise => self.collected = false,
-            Fault::Corrupt => self.state = State::Corrupt,
+            Fault::Corrupt | Fault::Grow(_) => self.state = State::Corrupt,
         }
     }
 

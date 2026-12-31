@@ -111,21 +111,28 @@ impl Context<'_, '_> {
     }
 }
 
-/// The largest single charge of a test's thread, which shows how long its
-/// longest step was.
+/// The most that one step of the VM was charged in a test's thread, the sum of
+/// its charges.
 #[cfg(test)]
 pub(crate) mod largest {
     extern crate std;
 
     std::thread_local! {
+        static STEP: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static WORDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
     pub(super) fn note(words: usize) {
-        WORDS.with(|largest| largest.set(largest.get().max(words)));
+        STEP.with(|step| step.set(step.get().saturating_add(words)));
     }
 
-    /// The largest since the last call of this.
+    /// Ends a step.
+    pub(crate) fn end_step() {
+        let step = STEP.with(|step| step.replace(0));
+        WORDS.with(|largest| largest.set(largest.get().max(step)));
+    }
+
+    /// The largest step since the last call of this.
     pub(crate) fn take() -> usize {
         WORDS.with(|largest| largest.replace(0))
     }

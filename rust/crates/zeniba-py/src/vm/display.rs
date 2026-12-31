@@ -42,11 +42,16 @@ const OFFSET: usize = 6;
 const QUOTE: usize = 7;
 const JOB: usize = 8;
 const TEXT: usize = JOB + TO_STR_SLOTS;
+const SLOTS: usize = TEXT + 1;
 /// The block that the `bytearray` moves into and how much of it is filled,
-/// while it grows (see [`bytearray::grow`](crate::bytearray::grow)).
-const LARGER: usize = TEXT + 1;
-const MOVED: usize = TEXT + 2;
-const SLOTS: usize = TEXT + 3;
+/// while it grows (see [`bytearray::grow`](crate::bytearray::grow)). The job
+/// of a long integer is over when anything is written.
+const LARGER: usize = JOB;
+const MOVED: usize = JOB + 1;
+const _: () = assert!(TO_STR_SLOTS >= 2);
+/// Added to the number of a step while the `bytearray` grows before it runs
+/// again.
+const GROWING: u8 = 16;
 
 /// The sink of what `print` writes to the host. Unlike a report, it can be
 /// stopped in the middle.
@@ -56,34 +61,49 @@ fn to_host(sink: Value) -> bool {
     sink.is_null() || sink == PRINTED
 }
 
-/// What a step of a writer does before it writes: it takes a stop, and it
-/// makes room in the `bytearray`, for which the step is asked for again.
-fn prepare(frame: &mut Native<'_, '_>, step: u8) -> Result<Option<Step>, Fault> {
+/// Runs a step of a writer. It takes a stop first, and it makes room in a
+/// long `bytearray` over several steps.
+///
+/// A step that writes changes nothing before the writing, so it can run again
+/// after the growth, as after [`Fault::NoSpace`].
+fn writing(
+    frame: &mut Native<'_, '_>,
+    body: fn(&mut Native<'_, '_>, u8) -> Result<Step, Fault>,
+) -> Result<Step, Fault> {
+    let step = frame.step()?;
     if step == 0 {
-        return Ok(None);
+        return body(frame, step);
     }
     let sink = frame.slot(SINK)?;
-    // A report has to come out whole.
-    if sink.is_null() {
-        return Ok(None);
+    // A long text takes many steps and no jump, so a stop is taken here. Not
+    // for a report, which has to come out whole.
+    if !sink.is_null() {
+        frame.interruptible()?;
     }
-    // A long text takes many steps and no jump, so a stop is taken here.
-    frame.interruptible()?;
-    if to_host(sink) {
-        return Ok(None);
+    if let Some(again) = step.checked_sub(GROWING) {
+        let (larger, done) = (frame.slot(LARGER)?, read(frame.slot(MOVED)?)?);
+        return Ok(
+            match crate::bytearray::grow(&mut frame.context(), sink, larger, done)? {
+                Some(done) => {
+                    frame.set_slot(MOVED, small(done)?)?;
+                    Step::More(step)
+                }
+                None => {
+                    frame.set_slot(LARGER, Value::NULL)?;
+                    Step::More(again)
+                }
+            },
+        );
     }
-    let larger = frame.slot(LARGER)?;
-    let done = match larger.is_null() {
-        true => 0,
-        false => read(frame.slot(MOVED)?)?,
-    };
-    let grown = crate::bytearray::grow(&mut frame.context(), sink, larger, done)?;
-    let Some((larger, done)) = grown else {
-        return Ok(None);
-    };
-    frame.set_slot(LARGER, larger)?;
-    frame.set_slot(MOVED, small(done)?)?;
-    Ok(Some(Step::More(step)))
+    match body(frame, step) {
+        Err(Fault::Grow(end)) => {
+            let larger = crate::bytearray::larger(&mut frame.context(), end as usize)?;
+            frame.set_slot(LARGER, larger)?;
+            frame.set_slot(MOVED, small(0)?)?;
+            Ok(Step::More(step + GROWING))
+        }
+        done => done,
+    }
 }
 
 pub(crate) static WRITE: Stepped = Stepped {
@@ -373,10 +393,10 @@ const IN_PIECES: usize = ERRNO_PARTS + 1;
 const IN_MESSAGE: usize = IN_PIECES + 1;
 
 fn write_str(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let step = frame.step()?;
-    if let Some(again) = prepare(frame, step)? {
-        return Ok(again);
-    }
+    writing(frame, write_str_step)
+}
+
+fn write_str_step(frame: &mut Native<'_, '_>, step: u8) -> Result<Step, Fault> {
     Ok(match step {
         0 => {
             reserve(frame, SLOTS)?;
@@ -531,7 +551,7 @@ pub(crate) fn emit(cx: &mut Context<'_, '_>, sink: Value, bytes: &[u8]) -> Resul
         cx.host.write(bytes);
         return Ok(());
     }
-    crate::bytearray::extend_bytes(cx, sink, bytes)
+    crate::bytearray::extend_in_steps(cx, sink, bytes)
 }
 
 /// Writes the next piece of a part, with the cursor in the slots. `true`
@@ -621,10 +641,10 @@ fn show_str(frame: &mut Native<'_, '_>, value: Value, then: u8) -> Result<Step, 
 }
 
 fn write(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    let step = frame.step()?;
-    if let Some(again) = prepare(frame, step)? {
-        return Ok(again);
-    }
+    writing(frame, write_step)
+}
+
+fn write_step(frame: &mut Native<'_, '_>, step: u8) -> Result<Step, Fault> {
     Ok(match step {
         0 => {
             reserve(frame, SLOTS)?;
@@ -766,6 +786,9 @@ fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(Step::More(1))
 }
 
+/// The entries of a dictionary that one step passes over to find the next one.
+const PASSED: usize = 1024;
+
 /// Fetches item `n` and writes what stands before it, or writes the closing
 /// if there is none.
 fn before_item(
@@ -778,6 +801,26 @@ fn before_item(
     let mut position = read(frame.slot(POSITION)?)?;
     let mut paired = frame.slot(PAIRED)?;
     let mut separator = comma;
+    // A dictionary can have any number of deleted entries, so one step passes
+    // over some and then comes again.
+    let keys = match kind {
+        Kind::Set | Kind::FrozenSet => Some(ops::types::set_keys(&frame.context(), value)?),
+        Kind::Dict if n % 2 == 0 => Some(value),
+        Kind::View => Some(view::dictionary(frame.context().heap, value)?),
+        _ => None,
+    };
+    if let Some(keys) = keys {
+        let mut cx = frame.context();
+        let end = position.saturating_add(PASSED);
+        if dict::next_entry_before(cx.heap, keys, position, end)?.is_none()
+            && end < dict::used(cx.heap, keys)?
+        {
+            // Three words of each entry.
+            cx.charge(PASSED * 3);
+            frame.set_slot(POSITION, small(end)?)?;
+            return Ok(Step::More(1));
+        }
+    }
     let next = match kind {
         Kind::List | Kind::Tuple => item(frame, value, n)?,
         Kind::View => {
