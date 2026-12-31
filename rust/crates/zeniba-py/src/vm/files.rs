@@ -61,6 +61,9 @@ const PART: usize = 20;
 const GLOBALS: usize = 21;
 const LOCALS: usize = 22;
 const SLOTS: usize = 23;
+/// Slots on top of them: a call is made from copies of the callee and its
+/// three arguments at most, and leaves its result there.
+const SPARE: u16 = 4;
 
 /// Bytes that one step reads from a file.
 const PIECE: usize = 4096;
@@ -76,7 +79,7 @@ pub(crate) static IMPORT: Stepped = Stepped {
     owner: Value::NULL,
     min: 1,
     max: ARGUMENTS as u16,
-    slots: SLOTS as u16,
+    slots: SLOTS as u16 + SPARE,
     step: run,
     catch: Some(forget),
     // Reading and building a file take long.
@@ -88,7 +91,7 @@ pub(crate) static EXECFILE: Stepped = Stepped {
     owner: Value::NULL,
     min: 1,
     max: 3,
-    slots: SLOTS as u16,
+    slots: SLOTS as u16 + SPARE,
     step: execfile,
     catch: None,
     calls: Calls::at(&[READ, BUILD]),
@@ -340,19 +343,14 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         READ => read(frame),
         BUILD => build(frame),
         EXECUTE => execute(frame),
-        EXECUTED => {
-            frame.pop()?;
-            Ok(if frame.slot(GLOBALS)?.is_null() {
+        // What the code of the module gives has been taken off above.
+        EXECUTED => Ok(if frame.slot(GLOBALS)?.is_null() {
                 Step::More(ADOPT)
             } else {
                 Step::Done(Value::NONE)
-            })
-        }
+            }),
         ADOPT => adopt(frame),
-        ADOPTED => {
-            frame.pop()?;
-            advance(frame)
-        }
+        ADOPTED => advance(frame),
         SIZE_OF_FILE => size_of_file(frame),
         _ => Err(Fault::Corrupt),
     }
@@ -517,6 +515,10 @@ fn look_up(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let text = copy_of(frame, KEY)?;
     let part = find_static(last_part(text.bytes()));
     let outer = frame.slot(OUTER)?;
+    if key == names::__MAIN__ {
+        let main = frame.main_module()?;
+        return take(frame, main);
+    }
     if outer.is_null() {
         let context = frame.context();
         if let Some(name) = part

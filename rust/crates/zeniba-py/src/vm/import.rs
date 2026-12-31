@@ -161,7 +161,8 @@ pub(crate) static IMPORT_STAR: Stepped = Stepped {
     owner: Value::NULL,
     min: 0,
     max: 0,
-    slots: STAR_SLOTS as u16,
+    // More for the copies of `getattr` and its two arguments.
+    slots: STAR_SLOTS as u16 + 3,
     step: star,
     catch: None,
     calls: Calls::NEVER,

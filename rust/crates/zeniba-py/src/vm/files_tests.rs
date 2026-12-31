@@ -1,0 +1,413 @@
+//! Tests of `import` of files and of `execfile`, with files that the test host
+//! holds.
+
+extern crate std;
+
+use std::any::Any;
+use std::format;
+use std::string::String;
+use std::vec::Vec;
+
+use super::testing::Room;
+use super::*;
+use crate::compile::parser::Input;
+use crate::{Answer, Files, Host, Stat};
+
+/// Files in memory. A path that ends in `/` is a folder.
+#[derive(Default)]
+struct Drive {
+    output: Vec<u8>,
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// Every other call answers `Later`.
+    later: bool,
+    calls: u32,
+    /// The operations that are still to be delivered.
+    operations: Vec<u32>,
+    /// The size that `stat` says for a file, when it is not the true one.
+    claimed: Option<(&'static str, u32)>,
+}
+
+impl Drive {
+    fn wait(&mut self) -> Option<u32> {
+        self.calls += 1;
+        (self.later && self.calls % 2 == 1).then(|| {
+            self.operations.push(self.calls);
+            self.calls
+        })
+    }
+
+    fn file(&self, path: &[u8]) -> Option<&Vec<u8>> {
+        let found = self.files.iter().find(|file| file.0.as_bytes() == path);
+        found.map(|file| &file.1)
+    }
+}
+
+impl Files for Drive {
+    fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
+        if let Some(operation) = self.wait() {
+            return Answer::Later(operation);
+        }
+        let mut folder = path.to_vec();
+        folder.push(b'/');
+        let inside = self
+            .files
+            .iter()
+            .any(|file| file.0.as_bytes().starts_with(&folder));
+        Answer::Now(match (self.file(path), inside) {
+            (Some(content), _) => {
+                let claimed = self.claimed.filter(|c| c.0.as_bytes() == path);
+                Stat::File(claimed.map_or(content.len() as u32, |c| c.1))
+            }
+            (None, true) => Stat::Folder,
+            (None, false) => Stat::Missing,
+        })
+    }
+
+    fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize> {
+        if let Some(operation) = self.wait() {
+            return Answer::Later(operation);
+        }
+        let Some(content) = self.file(path) else {
+            return Answer::Failed(2);
+        };
+        let rest = content.get(offset as usize..).unwrap_or_default();
+        let count = rest.len().min(into.len());
+        into[..count].copy_from_slice(&rest[..count]);
+        Answer::Now(count)
+    }
+}
+
+impl Host for Drive {
+    fn write(&mut self, bytes: &[u8]) {
+        self.output.extend(bytes);
+    }
+
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        Some(self)
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn drive(files: &[(&'static str, &str)]) -> Drive {
+    Drive {
+        files: files
+            .iter()
+            .map(|&(path, text)| (path, text.as_bytes().to_vec()))
+            .collect(),
+        ..Drive::default()
+    }
+}
+
+/// How a test drives the VM.
+#[derive(Clone, Copy)]
+struct How {
+    fuel: u32,
+    collect: bool,
+    later: bool,
+}
+
+const AT_ONCE: How = How {
+    fuel: u32::MAX,
+    collect: false,
+    later: false,
+};
+const HOWS: [How; 4] = [
+    AT_ONCE,
+    How {
+        fuel: 1,
+        collect: false,
+        later: false,
+    },
+    How {
+        fuel: 1,
+        collect: true,
+        later: false,
+    },
+    How {
+        fuel: 1,
+        collect: false,
+        later: true,
+    },
+];
+
+fn finish(vm: &mut Vm<'_>, how: How) -> Status {
+    loop {
+        if how.collect {
+            vm.collect_garbage().unwrap();
+        }
+        match vm.run(how.fuel) {
+            Status::Spent => {}
+            Status::Waiting(operation) => {
+                let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+                let at = drive.operations.iter().position(|&n| n == operation);
+                drive.operations.remove(at.expect("an operation of the host"));
+                assert!(vm.deliver(operation, Value::NONE));
+            }
+            status => return status,
+        }
+    }
+}
+
+/// What the program writes, with the report of an uncaught exception.
+fn ran(files: &mut Drive, how: How, program: &str) -> String {
+    let room = Room::default();
+    let mut arena = std::vec![0; 256 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    files.later = how.later;
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, files).unwrap();
+    vm.start_source(program.as_bytes(), "main.py", Input::File)
+        .unwrap();
+    vm.set_arguments(&["main.py"], &[""]).unwrap();
+    match finish(&mut vm, how) {
+        Status::Finished => {}
+        Status::Failed => while !vm.print_exception(u32::MAX).unwrap() {},
+        status => panic!("{status:?} {:?}", vm.error()),
+    }
+    let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+    String::from_utf8(drive.output.clone()).unwrap()
+}
+
+/// The program writes this however it is driven.
+#[track_caller]
+fn writes(files: &[(&'static str, &str)], program: &str, expected: &str) {
+    for how in HOWS {
+        let got = ran(&mut drive(files), how, program);
+        assert_eq!(
+            got, expected,
+            "fuel {} collect {} later {}",
+            how.fuel, how.collect, how.later
+        );
+    }
+}
+
+#[test]
+fn a_module_of_a_file() {
+    writes(
+        &[("mod.py", "x = 1\n")],
+        "import sys, mod\nprint(mod.x, mod.__name__, mod.__file__, mod is sys.modules['mod'])\nprint(mod)\n",
+        "1 mod mod.py True\n<module 'mod' from 'mod.py'>\n",
+    );
+}
+
+/// Stock MicroPython writes the same for these.
+#[test]
+fn packages_and_relative_imports() {
+    let files = [
+        ("pkg/__init__.py", "from . import other as o\nfrom .other import v as rel\n"),
+        ("pkg/other.py", "v = 3\n"),
+        (
+            "pkg/sub/__init__.py",
+            "from .. import other\nfrom ..other import v as up\nfrom . import leaf\n",
+        ),
+        ("pkg/sub/leaf.py", "v = 4\n"),
+        ("ns/inner.py", "v = 5\n"),
+    ];
+    writes(
+        &files,
+        "import pkg.sub.leaf\n\
+         print(pkg.sub.leaf.v, pkg.__name__, pkg.__path__, pkg.__file__)\n\
+         from pkg import other\n\
+         print(other.v, pkg.other is other, pkg.rel, pkg.sub.up)\n\
+         from pkg.sub import leaf as l2\n\
+         print(l2 is pkg.sub.leaf)\n\
+         import ns.inner\n\
+         print(ns.inner.v, hasattr(ns, '__file__'), ns.__path__)\n\
+         m = __import__('pkg.sub.leaf')\n\
+         print(m.__name__, __import__('pkg.sub.leaf', None, None, ('v',)).__name__)\n",
+        "4 pkg pkg pkg/__init__.py\n3 True 3 3\nTrue\n5 False ns\npkg pkg.sub.leaf\n",
+    );
+}
+
+#[test]
+fn a_circle_of_imports_sees_the_module_as_far_as_it_is() {
+    let files = [
+        ("a.py", "before = 1\nimport b\nafter = 2\n"),
+        ("b.py", "import a\nseen = (hasattr(a, 'before'), hasattr(a, 'after'))\n"),
+    ];
+    writes(&files, "import a\nprint(a.after, a.b.seen)\n", "2 (True, False)\n");
+}
+
+#[test]
+fn a_module_that_fails_is_not_kept() {
+    let files = [
+        ("bad.py", "raise ValueError('x')\n"),
+        ("outer/__init__.py", "ran = 1\n"),
+        ("outer/boom.py", "raise ValueError('y')\n"),
+        ("wrong.py", "x = (\n"),
+    ];
+    writes(
+        &files,
+        "import sys\n\
+         for name in ('bad', 'outer.boom', 'wrong'):\n\
+         \x20   try:\n\
+         \x20       __import__(name)\n\
+         \x20   except (ValueError, SyntaxError) as e:\n\
+         \x20       print(type(e).__name__, name in sys.modules, 'outer' in sys.modules)\n",
+        "ValueError False False\nValueError False True\nSyntaxError False True\n",
+    );
+}
+
+#[test]
+fn what_a_module_says_of_itself_counts() {
+    let files = [
+        ("swap.py", "import sys\nsys.modules['swap'] = 42\n"),
+        ("lazy.py", "hello = 'h'\ndef __getattr__(n):\n    return 'got ' + n\n"),
+        ("allmod.py", "__all__ = ('one', 'two')\none = 1\ntwo = 2\nthree = 3\n"),
+        ("star.py", "pub = 1\n_hidden = 2\n"),
+    ];
+    writes(
+        &files,
+        "import sys, swap, lazy\n\
+         print(type(swap).__name__, sys.modules['swap'])\n\
+         print(lazy.hello, lazy.z)\n\
+         from lazy import q\n\
+         print(q)\n\
+         from allmod import *\n\
+         try:\n    three\nexcept NameError:\n    print(one, two)\n\
+         from star import *\n\
+         try:\n    _hidden\nexcept NameError:\n    print(pub)\n",
+        "module 42\nh got z\ngot q\n1 2\n1\n",
+    );
+}
+
+#[test]
+fn the_main_module_can_be_imported() {
+    writes(
+        &[],
+        "x = 1\nimport __main__\nprint(__main__.__name__, __main__.x, __main__ is __import__('__main__'))\n",
+        "__main__ 1 True\n",
+    );
+}
+
+#[test]
+fn what_cannot_be_imported() {
+    writes(
+        &[("pkg/__init__.py", "")],
+        "def tried(f):\n\
+         \x20   try:\n\
+         \x20       f()\n\
+         \x20   except Exception as e:\n\
+         \x20       print(type(e).__name__, e)\n\
+         tried(lambda: __import__(''))\n\
+         tried(lambda: __import__(1))\n\
+         tried(lambda: __import__('x', None, None, None, -1))\n\
+         tried(lambda: __import__('nothing.here'))\n\
+         tried(lambda: __import__('pkg.nothing'))\n\
+         try:\n\
+         \x20   from pkg import nothing\n\
+         except ImportError as e:\n\
+         \x20   print(e)\n\
+         try:\n\
+         \x20   from . import x\n\
+         except Exception as e:\n\
+         \x20   print(type(e).__name__)\n",
+        "ValueError \nTypeError can't convert 'int' object to str implicitly\nValueError \n\
+         ImportError no module named 'nothing'\nImportError no module named 'pkg.nothing'\n\
+         no module named 'pkg.nothing'\nImportError\n",
+    );
+}
+
+#[test]
+fn a_file_comes_before_an_extensible_built_in() {
+    writes(
+        &[("struct.py", "mine = 1\n"), ("gc.py", "mine = 1\n")],
+        "import struct, gc, json\nprint(hasattr(struct, 'mine'), hasattr(gc, 'mine'), json.dumps(1))\n",
+        "True False 1\n",
+    );
+}
+
+#[test]
+fn execfile_runs_a_file_in_namespaces() {
+    writes(
+        &[("run.py", "y = x + 1\n")],
+        "x = 1\nexecfile('run.py')\nprint(y)\ng = {'x': 5}\nexecfile('run.py', g)\nprint(g['y'])\n\
+         try:\n    execfile('none.py')\nexcept OSError as e:\n    print(e)\n",
+        "2\n6\n[Errno 2] ENOENT\n",
+    );
+}
+
+#[test]
+fn a_long_file_is_read_in_pieces() {
+    let long = format!("#{}\nv = 7\n", "#".repeat(20_000));
+    let mut files = drive(&[]);
+    files.files.push(("long.py", long.into_bytes()));
+    let got = ran(&mut files, HOWS[3], "import long\nprint(long.v)\n");
+    assert_eq!(got, "7\n");
+}
+
+#[test]
+fn a_file_that_is_shorter_than_it_was_is_an_error() {
+    let mut files = drive(&[("short.py", "x = 1\n")]);
+    files.claimed = Some(("short.py", 5000));
+    let got = ran(
+        &mut files,
+        AT_ONCE,
+        "import sys\ntry:\n    import short\nexcept OSError as e:\n    print(e, 'short' in sys.modules)\n",
+    );
+    assert_eq!(got, "[Errno 5] EIO False\n");
+}
+
+#[test]
+fn a_file_too_large_for_the_arena_is_a_memory_error() {
+    let mut files = drive(&[("big.py", "x = 1\n")]);
+    files.claimed = Some(("big.py", 4_000_000));
+    let got = ran(
+        &mut files,
+        AT_ONCE,
+        "try:\n    import big\nexcept MemoryError:\n    print('memory')\n",
+    );
+    assert_eq!(got, "memory\n");
+}
+
+#[test]
+fn stop_ends_an_import_in_every_phase() {
+    let source = format!("v = [{}]\n", "1,".repeat(60));
+    for steps in (0..100_000).step_by(37) {
+        let mut files = drive(&[]);
+        files.files.push(("m.py", source.clone().into_bytes()));
+        files.later = true;
+        let room = Room::default();
+        let mut arena = std::vec![0; 256 * 1024];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+        vm.start_source(b"import m\nprint('done')\n", "main.py", Input::File)
+            .unwrap();
+        vm.set_arguments(&["main.py"], &[""]).unwrap();
+        let mut status = Status::Spent;
+        for _ in 0..steps {
+            status = vm.run(1);
+            if let Status::Waiting(operation) = status {
+                assert!(vm.deliver(operation, Value::NONE));
+            } else if status != Status::Spent {
+                break;
+            }
+        }
+        if status == Status::Finished {
+            return;
+        }
+        vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
+        // It ends before long, and not with a corrupt VM.
+        let how = How { later: true, ..AT_ONCE };
+        let status = loop {
+            match vm.run(how.fuel) {
+                Status::Spent => {}
+                Status::Waiting(operation) => assert!(vm.deliver(operation, Value::NONE)),
+                status => break status,
+            }
+        };
+        assert!(
+            matches!(status, Status::Failed | Status::Finished),
+            "after {steps}: {status:?}"
+        );
+    }
+    panic!("the import takes more steps than the test makes");
+}

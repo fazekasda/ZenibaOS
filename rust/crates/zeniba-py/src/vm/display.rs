@@ -102,6 +102,7 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         && matches!(
             cx.heap.kind(value)?,
             Kind::List
+                | Kind::Module
                 | Kind::Property
                 | Kind::StaticMethod
                 | Kind::ClassMethod

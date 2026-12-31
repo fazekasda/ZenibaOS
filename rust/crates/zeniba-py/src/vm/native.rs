@@ -152,6 +152,11 @@ impl<'m> Native<'_, 'm> {
         self.vm.context()
     }
 
+    /// The module of `__main__`.
+    pub(super) fn main_module(&mut self) -> Result<Value, Fault> {
+        self.vm.main_module()
+    }
+
     /// The value that `_` stands for from now on, see [`Vm::underscore`].
     pub(super) fn keep_underscore(&mut self, value: Value) {
         self.vm.underscore = value;
