@@ -21,9 +21,10 @@ use crate::object::{Builtin, Object, Stepped, TextFn, Type, static_object};
 use crate::seq_builtins::{self, adapter};
 use crate::text;
 use crate::vm::fill::Fill;
+use crate::vm::special;
 use crate::{
     Class, Constant, Context, Error, Fault, Later, Value, bytearray, class, dict, memoryview,
-    module, number_builtins, object, seq, set_methods, string,
+    module, names, number_builtins, object, seq, set_methods, string,
 };
 
 /// A unary operator. The first four have their numbers in the bytecode.
@@ -250,6 +251,8 @@ pub(crate) enum Operation {
     ShowStr,
     /// Calls the function left, with right unless it is `NULL`.
     Invoke,
+    /// Whether left is true, which a method of its class may say.
+    Truth,
     /// The hash of the tuple left.
     Hash,
     /// [`table`] with the dictionary left, the key right and the value third.
@@ -367,6 +370,7 @@ pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         Value::TRUE => return Ok(true),
         _ => {}
     }
+    class::refuse(cx, value, &[names::__BOOL__, names::__LEN__])?;
     if let Reply::Value(truth) = unary_slot(cx, UnaryOp::Bool, value)? {
         return Ok(truth == Value::TRUE);
     }
@@ -378,6 +382,7 @@ pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
 
 /// `len(value)`.
 pub fn length(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    class::refuse(cx, value, &[names::__LEN__])?;
     match unary_slot(cx, UnaryOp::Len, value)? {
         Reply::Value(len) => Ok(len),
         _ => {
@@ -434,13 +439,31 @@ pub fn binary(
     if op == BinaryOp::Is {
         return value(Value::bool(left == right));
     }
+    if let Some(frame) = class::comparison(cx, op, left, right)? {
+        return Ok(Outcome::Frame(frame, left, right));
+    }
+    // What the class of the container says comes before its built-in base,
+    // but a base with items of its own also answers `in` itself, whatever
+    // `__iter__` and `__getitem__` say.
+    if op == BinaryOp::In
+        && (class::has(cx, right, names::__CONTAINS__)?
+            || walks_by_method(cx, right)? && !has_items(cx, right)?)
+    {
+        return contains(cx, right, left);
+    }
     // An instance of a class with a built-in base counts as one of it, on either
     // side. What `except` matches is the value itself, and so is the argument of
     // a format, which may have its own `__str__`.
     let (left, right) = match op {
         BinaryOp::ExceptionMatch => (left, right),
         _ => {
-            let left = class::native_part(cx.heap, left)?;
+            // The container may ask this item how it compares and hashes,
+            // so its class has to be there.
+            let own = op == BinaryOp::In && asks_item(cx, right, left)?;
+            let left = match own {
+                true => left,
+                false => class::native_part(cx.heap, left)?,
+            };
             let format = op.plain() == BinaryOp::Modulo && string::text(cx.heap, left)?.is_some();
             let right = match format {
                 true => right,
@@ -532,6 +555,10 @@ pub(crate) fn operate(
         Operation::Show => Reply::Frame(object::WRITE, left, right),
         Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
         Operation::Invoke => Reply::Frame(object::TEXT_CALL, left, right),
+        Operation::Truth => match special::truth(cx, left)? {
+            Some(_) => Reply::Frame(object::TRUTH_OF, left, Value::NULL),
+            None => Reply::Value(Value::bool(truth(cx, left)?)),
+        },
         // The hash of a `frozenset` is made of the hashes that it stores.
         Operation::Hash if set_methods::is_set(cx.heap, left)? => {
             Reply::Value(number_builtins::hash(cx, left)?)
@@ -544,7 +571,7 @@ pub(crate) fn operate(
             let at = at.ok_or(Fault::Corrupt)?;
             // The program can change a list, so no position is taken on trust.
             if at >= crate::list::len(cx.heap, left)? {
-                return Err(cx.raise(Error::NotInSequence));
+                return Err(cx.raise(Error::IndexRange(names::LIST)));
             }
             let none = seq::New::Items(Value::EMPTY_TUPLE);
             seq::splice(cx, left, at, at + 1, none, Value::NONE)?
@@ -592,10 +619,50 @@ fn exception_match(cx: &mut Context<'_, '_>, left: Value, right: Value) -> Resul
     }
 }
 
+/// Whether a value is an instance of a class with a built-in base that answers
+/// `in` itself. The built-in iterators have no such answer.
+fn has_items(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    let part = class::native_part(cx.heap, value)?;
+    Ok(part != value
+        && matches!(
+            type_name(cx, part)?,
+            names::LIST
+                | names::TUPLE
+                | names::STR
+                | names::BYTES
+                | names::BYTEARRAY
+                | names::DICT
+                | names::SET
+                | names::FROZENSET
+                | names::RANGE
+        ))
+}
+
+/// Whether `item in container` asks the class of the item. A list or a `range`
+/// asks `__eq__`, a table and its views ask `__hash__` too, a string neither.
+fn asks_item(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<bool, Fault> {
+    if !class::is_instance(cx.heap, item)? {
+        return Ok(false);
+    }
+    let part = class::native_part(cx.heap, container)?;
+    Ok(match type_name(cx, part)? {
+        names::STR | names::BYTES | names::BYTEARRAY => false,
+        names::LIST | names::TUPLE | names::RANGE => class::has(cx, item, names::__EQ__)?,
+        _ => class::has(cx, item, names::__EQ__)? || class::has(cx, item, names::__HASH__)?,
+    })
+}
+
 /// `item in container`.
 fn contains(cx: &mut Context<'_, '_>, container: Value, item: Value) -> Result<Outcome, Fault> {
     if let Some(found) = outcome(binary_slot(cx, BinaryOp::In, container, item)?) {
         return Ok(found);
+    }
+    if class::has(cx, container, names::__CONTAINS__)? {
+        let frame = object::CONTAINS_METHOD;
+        return Ok(Outcome::Frame(frame, container, item));
+    }
+    if walks_by_method(cx, container)? {
+        return Ok(Outcome::Frame(object::CONTAINS, container, item));
     }
     match type_of(cx, container)?.iterate {
         // As MicroPython, which walks the iterator.
@@ -656,6 +723,9 @@ pub fn equality(
     left: Value,
     right: Value,
 ) -> Result<Option<bool>, Fault> {
+    if class::has(cx, left, names::__EQ__)? || class::has(cx, right, names::__EQ__)? {
+        return Ok(None);
+    }
     // A NaN is not equal to itself, so a float is compared by its number, also
     // that of an instance.
     if left == right && !crate::float::is_float(cx.heap, class::native_part(cx.heap, left)?)? {
@@ -734,6 +804,15 @@ pub fn item(
     index: Value,
     action: Item,
 ) -> Result<Reply, Fault> {
+    class::refuse(
+        cx,
+        object,
+        &[match action {
+            Item::Load => names::__GETITEM__,
+            Item::Store(_) => names::__SETITEM__,
+            Item::Delete => names::__DELITEM__,
+        }],
+    )?;
     let object = class::native_part(cx.heap, object)?;
     let reply = match type_of(cx, object)?.item {
         Some(slot) => slot(cx, object, index, action)?,
@@ -796,6 +875,8 @@ pub(crate) fn table(cx: &mut Context<'_, '_>, keyed: Keyed) -> Result<Reply, Fau
 /// Fails for a value that no dictionary or set can hold. `true` for a key that
 /// [`needs_frame`].
 pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fault> {
+    // A class with its own equality or hash takes a search that asks it.
+    class::refuse(cx, key, &[names::__EQ__, names::__HASH__])?;
     let part = class::native_part(cx.heap, key)?;
     if part != key {
         // A key hashes and compares as its built-in part, which the tables do
@@ -844,6 +925,9 @@ pub(crate) fn check_key(cx: &mut Context<'_, '_>, key: Value) -> Result<bool, Fa
 
 /// An iterator over a value, which an iterator is itself.
 pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Fault> {
+    if let Some(walk) = instance_iterator(cx, value)? {
+        return Ok(walk);
+    }
     let value = class::native_part(cx.heap, value)?;
     if is_iterator(cx.heap, value)? {
         return Ok(value);
@@ -873,8 +957,48 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
         ))
 }
 
+/// Whether the class of an instance says how to walk it, as
+/// `mp_obj_instance_getiter` and the `__getitem__` of `mp_getiter` do.
+pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if class::has(cx, value, names::__ITER__)? {
+        return Ok(true);
+    }
+    // A built-in base with an iterator of its own comes before `__getitem__`.
+    let part = class::native_part(cx.heap, value)?;
+    if part != value && type_of(cx, part)?.iterate.is_some() {
+        return Ok(false);
+    }
+    class::has(cx, value, names::__GETITEM__)
+}
+
+/// The iterator of such an instance. Its methods are called when the first item
+/// is asked for.
+pub(crate) fn instance_iterator(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<Value>, Fault> {
+    if class::has(cx, value, names::__ITER__)? {
+        return adapter::new(cx.heap, adapter::ITER, value, Value::NONE).map(Some);
+    }
+    if !walks_by_method(cx, value)? {
+        return Ok(None);
+    }
+    // The method is taken now, as `mp_getiter` does, and kept for the walk.
+    let found = class::special(cx, value, names::__GETITEM__)?;
+    let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+    let function = match receiver.is_null() {
+        true => function,
+        false => bind(cx.heap, function, receiver)?,
+    };
+    let first = Value::int(0).ok_or(Fault::Corrupt)?;
+    adapter::new(cx.heap, adapter::GETITEM, function, first).map(Some)
+}
+
 /// Fails for a value that cannot be iterated.
 pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Fault> {
+    if walks_by_method(cx, value)? {
+        return Ok(());
+    }
     let value = class::native_part(cx.heap, value)?;
     match type_of(cx, value)?.iterate {
         Some(_) => Ok(()),
@@ -1108,15 +1232,32 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
     let mut value = called;
     let mut bound = Value::NULL;
     let mut closure = Value::NULL;
-    // A method can be bound again, as a `classmethod` of a bound method is.
+    // A method can be bound again, as a `classmethod` of a bound method is, and
+    // the `__call__` of a class stands for its instance, as
+    // `mp_obj_instance_call`.
     let mut depth = 0;
-    while value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+    loop {
+        if value.is_reference() && cx.heap.kind(value)? == Kind::BoundMethod {
+            if bound.is_null() {
+                bound = value;
+            }
+            value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
+        } else if let Some((function, receiver)) = call_method(cx, value)? {
+            // A method bound to a callable instance would need two chains.
+            if !receiver.is_null() {
+                if !bound.is_null() {
+                    return not_yet(cx, Later::Rs13);
+                }
+                bound = bind(cx.heap, function, receiver)?;
+            }
+            value = function;
+        } else {
+            break;
+        }
         if depth == MAX_BOUND {
             return Err(cx.raise(Error::Recursion));
         }
         depth += 1;
-        bound = called;
-        value = cx.heap.values(value)?.get(0).ok_or(Fault::Corrupt)?;
     }
     if value.is_reference() && cx.heap.kind(value)? == Kind::Closure {
         closure = value;
@@ -1162,6 +1303,21 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
         closure,
         bound,
     })
+}
+
+/// The function and receiver of the `__call__` of the class of an instance.
+fn call_method(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<(Value, Value)>, Fault> {
+    if !class::is_instance(cx.heap, value)? {
+        return Ok(None);
+    }
+    let class = class::of(cx.heap, value)?;
+    if class == object::OBJECT_TYPE {
+        return Ok(None);
+    }
+    match class::lookup(cx, class, names::__CALL__)? {
+        Some(member) => attribute::convert(cx, member, value, class).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Whether a value is a function of Python that runs when it is called, as the

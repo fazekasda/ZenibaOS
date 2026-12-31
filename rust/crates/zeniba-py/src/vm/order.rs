@@ -165,8 +165,8 @@ fn sort(frame: &mut Native<'_, '_>, fresh: bool) -> Result<Step, Fault> {
         }
         // What `<` said about the items in hand.
         7 => {
-            let truth = frame.top()?;
-            let less = ops::truth(&mut frame.context(), truth)?;
+            // As `min` and `max`, only `True` counts.
+            let less = frame.top()? == Value::TRUE;
             take(frame, less)?;
             Step::More(6)
         }
@@ -345,7 +345,10 @@ fn extreme(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             ops::check_iterable(&mut frame.context(), source)?;
             // The value of a built-in base is taken once, as the position in it
             // is kept here.
-            let walked = class::native_part(frame.context().heap, source)?;
+            let walked = match ops::instance_iterator(&mut frame.context(), source)? {
+                Some(walk) => walk,
+                None => class::native_part(frame.context().heap, source)?,
+            };
             frame.set_slot(WALKED, walked)?;
             frame.set_slot(POSITION, small(0)?)?;
             Step::More(1)

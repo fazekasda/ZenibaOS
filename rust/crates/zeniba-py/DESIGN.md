@@ -579,7 +579,7 @@ What a native frame does after a call reads lengths and items again: a function 
 
 ## Containers
 
-**Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. After an `==` that took a frame, `remove` checks that the item is still at its place and looks again from the start if not, so it never takes away an unequal item. A search over a list that shrinks can pass over an item, in CPython and MicroPython too. `remove` then raises `ValueError` although an equal one is there, as CPython does. MicroPython goes on with the old length and reads slots that `list_pop` has cleared, so what it does then is not sure. `index` gives the position that it compared.
+**Walks.** `==`, the orderings, `in`, `count`, `index`, `remove`, the hash of a tuple and `repr` walk containers in native frames (`vm::compare`, `vm::display`). A frame keeps the containers, positions and counts, and reads every length and item again after each step. A nested value gets a frame of its own, so there is no recursion in Rust, and a structure that is too deep raises the recursion error. One step compares at most 32 pairs of simple values. `remove` takes away the item at the position that compared equal, as MicroPython does, also if the `==` has moved the items meanwhile, and raises `IndexError` if the list has become too short. A search over a list that shrinks can pass over an item, in CPython and MicroPython too. `remove` then raises `ValueError` although an equal one is there, as CPython does. MicroPython goes on with the old length and reads slots that `list_pop` has cleared, so what it does then is not sure. `index` gives the position that it compared.
 
 **Dictionaries from Python.** `ops::table` is the door to a table for a key that a program gives: `in`, a method, a frame, and a subscript that loads or deletes. A store of a subscript whose key needs no frame goes to `ops::types::store`, which grows the table in steps. `ops::table` checks the key and answers at once, or with `Reply::Keyed` for a key that only a frame can look up. `dict` of a source, `update`, `|`, `|=` and `fromkeys` are the frame `FILL` (`vm::fill`). It takes one item at a time, so a source may be any iterable, and it stores each pair through that door. A dictionary source is read by position. What was stored before an error stays stored.
 
@@ -613,6 +613,8 @@ These are on purpose and stay.
 - An instance with a built-in base counts as the value of the base on either side of an operator, in an unbound method, as the number of a format, in `+=` and as an index. MicroPython takes it only on the left of an operator, and raises `TypeError` in many of the other places.
 - A function that reads its argument by its kind and does not ask for the value of the base refuses the instance, for example `"".join` of a list that holds one. An instance with a built-in base is not stored as a key of a `dict` or a `set`: a store and a subscript raise `NotImplementedError`. `x in d` compares it with the keys as an object, so `S("a") in {"a": 1}` is `True` for a `str` subclass `S`.
 - The argument of `%` is not replaced by its value, so that `%s` and `%r` call the `__str__` and `__repr__` of its class. As in MicroPython, an instance of a `tuple` subclass there is one argument.
+- A `__call__` that is a built-in function or a `staticmethod` is called. MicroPython refuses some of these.
+- The traceback of a `StopIteration` that a `__next__` raised to `next` has no line for `__next__`.
 - `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
 - Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
 - A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
@@ -667,6 +669,18 @@ These are on purpose and stay.
 Still open, for part e or f of RS13:
 
 - `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
+- An instance of a class with `__eq__` or `__hash__` is not taken as a key of a `dict` or a `set`.
+- `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
+- The arithmetic and bit operators, `__int__`, `__float__`, `__abs__`, `__bytes__` and `__divmod__` are refused at `class`. There is no `NotImplemented`.
+- `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
+- A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
+- An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
+- `yield from` over an iterator of a class of the program passes on neither `send`, `throw` nor `close`, so its `close` is not called.
+- A `__next__` or `__getitem__` that is stored on the instance, or given by `__getattr__`, is not found.
+- `!=` and the truth of an instance of a subclass of `zip` or a like built-in that has no such operation are not as in MicroPython.
+- A subclass of `IndexError` that `__getitem__` raises ends a walk.
+- A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
+- `__len__`, `__bool__` and `__hash__` that are static methods are not supported.
 
 ## Classes
 
@@ -685,7 +699,15 @@ A type value is a static object of the VM, a type of handles, or a class of the 
 
 **Making a class.** A `__new__` in the new namespace that is a function becomes a `staticmethod`. Then a frame (`SET_NAMES`) collects the `__set_name__` calls into a list, three names a step, and only then runs them, one a step. So a call that changes the namespace changes no call.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format` and inside a container. Until the doors ask, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it.
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. Until a door asks, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list, and part e takes names off it. A member that a class only inherits from its built-in base is not a special method of the class. Neither is one of a class after the base in the order, when the type of the base has the slot of MicroPython for that operation (`class::has_slot`). So a mixin after `list` does not say what `==` or `len` do.
+
+**A door that needs one value** of a method starts the frame `SPECIAL` (`vm/special.rs`): items, `len`, `hash`, `bool`, truth and `in`. The frame calls the method and turns the result into what the door gives, such as the number of `__len__` or the truth of the result of `__bool__`, which is true only for `True`. A `__call__` is the function of the call itself and needs no frame.
+
+**Truth** that a method says goes through the same frame. `and` and `or` give it the value too, so that the value stack gets no deeper than the compiler counted. A frame that compares containers asks `Operation::Truth` for what `==` gave.
+
+**A comparison** of an instance is one of six frames, one for each operator. A frame asks the methods in the order of MicroPython and each step takes one result. `==` asks `__eq__` of the left side and then of the right. `!=` asks `__ne__`, or takes the opposite of `__eq__`. The orderings ask the left side only. When no method answers, the values of the built-in bases are compared, and without them identity decides or the operator is refused.
+
+**Iteration** of an instance with `__iter__`, `__getitem__` or `__next__` goes through an adapter, the block that `map` and `zip` use, so every loop and every function that walks a value takes it without a frame of its own. `for`, `iter`, `zip`, `map`, `filter` and `enumerate` call `__iter__` at once, the last four with the frame `START_ITERS`. The other users call it when they ask for the first item. `iter` gives what `__iter__` gave. A built-in base with an iterator comes before `__getitem__`. The `__getitem__` of a walk is taken when the walk begins, and `__next__` is looked up for each item. An adapter of `__getitem__` ends at `IndexError` or `StopIteration`, one of `__next__` at `StopIteration`.
 
 **A built-in base** is an entry of the order like any class. A look-up that reaches it takes the methods of the type and binds them to the value of the base. A class has at most one. `super(C, x)` searches the order of `C` without `C`. The exception types are built-in bases, and so are `bool`, `bytearray`, `bytes`, `dict`, `enumerate`, `filter`, `float`, `frozenset`, `int`, `list`, `map`, `reversed`, `set`, `str`, `tuple` and `zip`. Another built-in type with a constructor raises `NotImplementedError`, among them `range` and `memoryview`, which MicroPython takes as bases. One without a constructor raises `TypeError`, as in MicroPython.
 
