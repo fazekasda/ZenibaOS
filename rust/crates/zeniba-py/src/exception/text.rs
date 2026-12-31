@@ -714,6 +714,10 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::StructTooLarge => one(b"format too large"),
         Error::TicksOverflow => one(b"ticks interval overflow"),
         Error::MktimeLength => one(b"mktime needs a tuple of length 8 or 9"),
+        Error::JsonSyntax => one(b"syntax error in JSON"),
+        Error::SeparatorsLength(n) => {
+            around(b"requested length 2 but object has length ", Num(n), b"")
+        }
         Error::DictEmpty => one(b"popitem(): dictionary is empty"),
         Error::SetEmpty => one(b"pop from an empty set"),
         Error::BaseType(name) => around(b"type '", Text(name), b"' isn't an acceptable base type"),

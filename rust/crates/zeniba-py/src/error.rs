@@ -317,6 +317,11 @@ pub enum Error {
     TicksOverflow,
     /// `TypeError: mktime needs a tuple of length 8 or 9`.
     MktimeLength,
+    /// `ValueError: syntax error in JSON`.
+    JsonSyntax,
+    /// `ValueError: requested length 2 but object has length n`, of the
+    /// separators of `json.dumps`.
+    SeparatorsLength(u32),
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -437,7 +442,9 @@ impl Error {
             | Self::TooManyBits
             | Self::BufferTooSmall
             | Self::BadTypecode
-            | Self::StructTooLarge => object::VALUE_ERROR,
+            | Self::StructTooLarge
+            | Self::JsonSyntax
+            | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
@@ -669,6 +676,8 @@ impl Error {
             Self::StructTooLarge => none(126),
             Self::TicksOverflow => none(127),
             Self::MktimeLength => none(128),
+            Self::JsonSyntax => none(129),
+            Self::SeparatorsLength(n) => count(130, n, 0),
         }
     }
 
@@ -837,6 +846,8 @@ impl Error {
             126 => Self::StructTooLarge,
             127 => Self::TicksOverflow,
             128 => Self::MktimeLength,
+            129 => Self::JsonSyntax,
+            130 => Self::SeparatorsLength(a),
             _ => return None,
         })
     }
