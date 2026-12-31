@@ -40,15 +40,9 @@ basics/bytes_construct_array.py  RS13 RS32 RS83: list, dict or set, module array
 basics/bytes_construct_endian.py  RS13 RS32 RS83: list, dict or set, module array, import
 basics/bytes_strip.py  RS13: built-ins
 basics/class_dict.py  RS13: built-ins, classes, list, dict or set
-basics/class_getattr.py  RS13: classes
-basics/class_inplace_op.py  RS12c RS13: formatting, classes, list, dict or set
 basics/class_inplace_op2.py  RS13: classes
-basics/class_notimpl.py  RS12c RS13: formatting, classes
-basics/class_number.py  RS13: classes
 basics/class_ordereddict.py  RS13 RS32 RS83: built-ins, list, dict or set, container methods, module collections, import
-basics/class_reverse_op.py  RS12c RS13: formatting, classes, built-ins
 basics/class_setname_hazard_rand.py  RS13 RS32 RS83: classes, built-ins, list, dict or set, container methods, module re, import
-basics/class_staticclassmethod.py  RS13: classes, built-ins, list, dict or set
 basics/class_store_class.py  RS13 RS32 RS83: list, dict or set, classes, built-ins, module collections, import
 basics/class_super.py  RS13: the text of a `super` object
 basics/deque1.py  RS13 RS32 RS83: container methods, module collections, import
@@ -93,9 +87,7 @@ basics/ordereddict_fromkeys.py  RS13 RS32 RS83: container methods, list, dict or
 basics/slice_attrs.py  RS13: classes, list, dict or set
 basics/slice_indices.py  RS13: classes, list, dict or set
 basics/slice_optimise.py  RS13 RS32 RS83: list, dict or set, container methods, module collections, import
-basics/special_methods.py  RS13: classes
 basics/special_methods2.py  RS13: classes, list, dict or set, built-ins
-basics/special_methods_intbig.py  RS13: classes
 basics/stopiteration.py  RS13: built-ins, classes
 basics/string_format_modulo.py  RS12c RS13: formatting, list, dict or set, classes
 basics/string_strip.py  RS13: built-ins
