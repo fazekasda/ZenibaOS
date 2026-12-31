@@ -110,6 +110,11 @@ basics/tuple_subclass.py  RS13 RS32 RS83: classes, module collections, import
 basics/unary_op.py  RS13: list, dict or set, classes
 cmdline/cmd_file_variable.py  RS32: __file__
 cmdline/cmd_optimise.py  RS15: optimisation levels of our compiler
+extmod/json_dump.py  RS82: module io
+extmod/json_dump_iobase.py  RS82: module io
+extmod/json_dump_separators.py  RS82: module io
+extmod/json_dumps_ordereddict.py  RS83: module collections
+extmod/json_load.py  RS82: module io
 extmod/time_res.py  RS13: built-in globals
 float/array_construct.py  RS13 RS32 RS83: list, dict or set, module array, import
 float/bytearray_construct_endian.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
@@ -158,7 +163,7 @@ micropython/import_mpy_invalid.py  RS12c RS13 RS32 RS82: bytearray or memoryview
 micropython/import_mpy_native.py  RS12c RS13 RS32 RS82: bytearray or memoryview, formatting, classes, built-ins, list, dict or set, container methods, module sys, import, module io, module vfs, files
 micropython/import_mpy_native_gc.py  RS12c RS13 RS32 RS82: bytearray or memoryview, classes, built-ins, list, dict or set, container methods, module gc, module sys, import, module io, module vfs, files
 micropython/incomplete_exc.py  RS13: classes
-micropython/io_badlength.py  RS12c RS13 RS82: bytearray or memoryview, classes, module json, module io
+micropython/io_badlength.py  RS82: module io
 misc/cexample_class.py  RS32: import
 misc/cexample_module.py  RS13 RS32: built-ins, import
 misc/cexample_subclass.py  RS13 RS32: classes, built-ins, import

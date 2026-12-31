@@ -110,9 +110,10 @@ const BEYOND: f32 = 18_446_744_073_709_551_616.0;
 fn sleep(cx: &mut Context<'_, '_>, seconds: Value) -> Result<Started, Fault> {
     let number = class::native_part(cx.heap, seconds)?;
     let us = if float::is_float(cx.heap, seconds)? {
-        let us = float::get(cx.heap, seconds)? * 1e6;
+        // Whole microseconds first, as the reference: -1e-8 is 0.
+        let us = libm::roundf(float::get(cx.heap, seconds)? * 1e6);
         // Not a number is in no range.
-        (0.0..BEYOND).contains(&us).then(|| libm::rintf(us) as u64)
+        (0.0..BEYOND).contains(&us).then_some(us as u64)
     } else if int::is_int(cx.heap, ops::as_number(number))? {
         // An `int` is exact.
         int::to_u64(cx.heap, ops::as_number(number))?

@@ -175,6 +175,7 @@ const OWN: &[&Module] = &[
     &system::MICROPYTHON,
     &math::MATH,
     &structs::STRUCT,
+    &crate::vm::json::MODULE,
     &random::MODULE,
     &time::TIME_MODULE,
 ];
