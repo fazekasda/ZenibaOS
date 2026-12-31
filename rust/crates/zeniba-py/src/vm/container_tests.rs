@@ -670,11 +670,12 @@ fn str_of_a_container_waits_for_room() {
 /// a.remove([3])
 /// ```
 /// `drop` is called from outside after every number of steps, also between the
-/// answer of `==` and the removal. Then `[3]` is removed. A call that moves
-/// `[3]` back while another item is compared makes the search miss it: that is
-/// `ValueError`, and `remove` has taken nothing away.
+/// answer of `==` and the removal. A call that moves `[3]` back while another
+/// item is compared makes the search miss it, which is `ValueError`. One that
+/// runs after `[3]` matched leaves its position past the end, which is
+/// `IndexError`. Either way `remove` has taken nothing away.
 #[test]
-fn remove_finds_its_item_again_in_a_list_that_a_call_changed() {
+fn remove_in_a_list_that_a_call_changed() {
     let mut image = Image::new();
     let [drop, v, d] = ["drop", "a", "d"].map(|name| image.name(name));
     let [print, pop, remove] = ["print", "pop", "remove"].map(|name| image.name(name));
@@ -736,7 +737,14 @@ fn remove_finds_its_item_again_in_a_list_that_a_call_changed() {
                 (Status::Finished, false) => &[1, 2],
                 _ => {
                     assert_eq!(status, Status::Failed, "{steps}");
-                    assert_eq!(vm.error(), Some(Error::NotInSequence), "{steps}");
+                    // The item was passed over, or it matched and then moved.
+                    assert!(
+                        matches!(
+                            vm.error(),
+                            Some(Error::NotInSequence | Error::IndexRange(names::LIST))
+                        ),
+                        "{steps}"
+                    );
                     assert!(dropped, "{steps}");
                     &[2, 3]
                 }

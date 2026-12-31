@@ -18,7 +18,7 @@ use crate::names::Names;
 use crate::string;
 
 /// The image of a source.
-fn compile(source: &str) -> Vec<u8> {
+pub(super) fn compile(source: &str) -> Vec<u8> {
     let mut arena = std::vec![0; 1 << 17];
     let mut heap = Heap::new(&mut arena).unwrap();
     let mut names = Names::new();
@@ -44,7 +44,7 @@ fn compile(source: &str) -> Vec<u8> {
 
 /// Runs a source with all the fuel, with one unit at a time, and with a
 /// collection between all steps.
-fn check(source: &str, expected: &str) {
+pub(super) fn check(source: &str, expected: &str) {
     let image = compile(source);
     prints(32 * 1024, &image, expected);
     collecting(&image, expected);
