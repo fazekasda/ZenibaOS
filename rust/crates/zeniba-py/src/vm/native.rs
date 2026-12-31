@@ -16,6 +16,7 @@ use crate::int::Job;
 use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Keyed, Operation, Outcome};
 use crate::seq;
+use crate::seq_builtins::adapter as adapters;
 use crate::vm::stepped::INTERRUPT;
 use crate::{Context, Error, Fault, Value, exception, text};
 
@@ -563,6 +564,15 @@ impl<'m> Vm<'m> {
     fn request_item(&mut self, then: u8) -> Result<(), Fault> {
         let native = Native { vm: self };
         let (container, position) = (native.slot(0)?, native.slot(1)?);
+        // An instance whose class says how to walk it gets an iterator that
+        // calls its methods.
+        let container = match ops::instance_iterator(&mut self.context(), container)? {
+            Some(walk) => {
+                Native { vm: self }.set_slot(0, walk)?;
+                walk
+            }
+            None => container,
+        };
         // What an instance with a built-in base is walked as. It takes the place
         // of the instance, whose base the program may make again meanwhile: a
         // position in one value means nothing in another. A dictionary is the
@@ -619,6 +629,11 @@ impl<'m> Vm<'m> {
             // The exception ends the program: nothing below can catch it.
             return self.drop_frames();
         }
+        // Which exceptions of a method of an instance end its walk.
+        let ends = match adapter {
+            true => adapters::ends_with(&self.heap, self.frame()?.generator)?,
+            false => &[],
+        };
         if core::ptr::eq(operation, &INTERRUPT) {
             // Its exception goes into what was interrupted.
             if self.interrupted.is_null() {
@@ -639,7 +654,14 @@ impl<'m> Vm<'m> {
             let class = exception::base_class_of(&self.heap, self.raised)?;
             // As `vm.c`, which ends a `for` loop, and a `yield from` with the
             // value.
-            if exception::is_subclass(class, object::STOP_ITERATION) {
+            if ends.iter().any(|&end| exception::is_subclass(class, end)) {
+                let value = match exception::is_subclass(class, object::STOP_ITERATION) {
+                    true => exception::stop_value(&self.heap, self.raised)?,
+                    false => Value::NONE,
+                };
+                self.raised = Value::NULL;
+                self.deliver_end(value)?;
+            } else if exception::is_subclass(class, object::STOP_ITERATION) {
                 if self.in_for_loop()? {
                     self.raised = Value::NULL;
                     self.deliver_end(Value::NONE)?;

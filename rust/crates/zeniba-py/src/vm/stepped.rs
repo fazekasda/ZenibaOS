@@ -17,6 +17,7 @@ use crate::int::{Budget, Job, SLOTS};
 use crate::object::{self, Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation};
+use crate::seq_builtins::adapter;
 use crate::{Error, Fault, Later, Value, class, exception, list, names};
 
 fn zero() -> Result<Value, Fault> {
@@ -205,7 +206,12 @@ pub(crate) static NEXT: Stepped = Stepped {
 fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
-            let iterator = frame.slot(0)?;
+            let mut iterator = frame.slot(0)?;
+            if class::has(&mut frame.context(), iterator, names::__NEXT__)? {
+                let heap = frame.context().heap;
+                iterator = adapter::new(heap, adapter::NEXT, iterator, Value::NONE)?;
+                frame.set_slot(0, iterator)?;
+            }
             if !frame.is_iterator(iterator)? {
                 let mut context = frame.context();
                 let class = ops::type_name(&context, iterator)?;

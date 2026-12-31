@@ -491,11 +491,13 @@ fn repl_print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.push(value)?;
             frame.push(value)?;
             frame.set_slot(0, object::REPR)?;
-            Step::Call {
-                arguments: 1,
-                then: 1,
-            }
+            Step::More(3)
         }
+        // In a step of its own, so that it can run again.
+        3 => Step::Call {
+            arguments: 1,
+            then: 1,
+        },
         1 => {
             // From here on the slot of `repr` counts the bytes written.
             frame.set_slot(0, small(0)?)?;

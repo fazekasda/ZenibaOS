@@ -19,11 +19,12 @@
 // Copyright (c) 2014 Damien P. George
 
 use super::native::{Native, Step};
+use super::special;
 use crate::heap::Kind;
 use crate::object::{Calls, Stepped};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
-use crate::{Fault, Value, int, list, names, seq};
+use crate::{Error, Fault, Value, class, int, list, names, seq};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -88,11 +89,11 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(1)
         }
         1 => Step::Item { then: 2 },
+        4 => super::compare::truth_of_top(frame, 3)?,
         3 => match frame.top()? == Value::TRUE {
             true => Step::Done(Value::TRUE),
             false => {
-                frame.pop()?;
-                frame.pop()?;
+                super::compare::reserve(frame, 3)?;
                 Step::More(1)
             }
         },
@@ -108,7 +109,7 @@ fn contains(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 None => Step::Operator {
                     operation: Operation::Binary(BinaryOp::Equal),
                     operands: [item, wanted, Value::NULL],
-                    then: 3,
+                    then: 4,
                 },
             }
         }
@@ -265,6 +266,62 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let which = adapter::which(frame.context().heap, this)?;
     let [first, second] = adapter::values(frame.context().heap, this)?;
     Ok(match (frame.step()?, which) {
+        (0, adapter::NEXT) => {
+            let found = class::special(&mut frame.context(), first, names::__NEXT__)?;
+            // The program may have taken the method away.
+            let Some((function, receiver)) = found else {
+                let mut cx = frame.context();
+                let name = ops::type_name(&cx, first)?;
+                return Err(cx.raise(Error::NotIterator(name)));
+            };
+            frame.set_slot(CURRENT, function)?;
+            frame.set_slot(SECOND, receiver)?;
+            Step::More(6)
+        }
+        (6, adapter::NEXT) => Step::Call {
+            arguments: usize::from(!frame.slot(SECOND)?.is_null()),
+            then: 7,
+        },
+        (7, adapter::NEXT) => Step::Done(frame.top()?),
+        (0, adapter::ITER) if second == Value::NONE => {
+            let found = class::special(&mut frame.context(), first, names::__ITER__)?;
+            let Some((function, receiver)) = found else {
+                let mut cx = frame.context();
+                let name = ops::type_name(&cx, first)?;
+                return Err(cx.raise(Error::NotIterable(name)));
+            };
+            frame.set_slot(CURRENT, function)?;
+            frame.set_slot(SECOND, receiver)?;
+            Step::More(8)
+        }
+        (8, adapter::ITER) => Step::Call {
+            arguments: usize::from(!frame.slot(SECOND)?.is_null()),
+            then: 9,
+        },
+        (9, adapter::ITER) => {
+            let given = frame.top()?;
+            let iterator = special::iterator(&mut frame.context(), given)?;
+            adapter::set(frame.context().heap, this, 1, iterator)?;
+            frame.pop()?;
+            Step::More(0)
+        }
+        (0, adapter::ITER) => ask(frame, second)?,
+        (0, adapter::GETITEM) => {
+            let arguments = frame.context().heap.alloc_filling(Kind::Tuple, 1)?;
+            frame.context().heap.fill(arguments, &[second])?;
+            frame.set_slot(CURRENT, first)?;
+            frame.set_slot(SECOND, arguments)?;
+            Step::More(10)
+        }
+        (10, adapter::GETITEM) => Step::CallStar { then: 11 },
+        (11, adapter::GETITEM) => {
+            let item = frame.top()?;
+            let index = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
+            let next = index.checked_add(1).ok_or(Fault::Corrupt)?;
+            let next = int::from_i64(frame.context().heap, next)?;
+            adapter::set(frame.context().heap, this, 1, next)?;
+            Step::Done(item)
+        }
         (0, adapter::ENUMERATE) => ask(frame, first)?,
         (0, adapter::FILTER) => ask(frame, second)?,
         (0, adapter::REVERSED) => {
@@ -301,6 +358,7 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         // With what the iterator returned.
         (1, _) if frame.exhausted()? => Step::Exhausted(frame.top()?),
+        (1, adapter::ITER) => Step::Done(frame.top()?),
         (1, adapter::ENUMERATE) => {
             let item = frame.top()?;
             let count = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;

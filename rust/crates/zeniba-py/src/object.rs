@@ -15,7 +15,7 @@ use crate::system;
 use crate::text_builtins;
 use crate::vm::{
     Native, Step, access, compare, construct, display, fill, format_stepped, number_stepped, order,
-    sequence, stepped, text_stepped, waiting,
+    sequence, special, stepped, text_stepped, waiting,
 };
 use crate::{BinaryOp, Class, Context, Fault, Item, Later, Reply, UnaryOp, Value};
 
@@ -274,6 +274,16 @@ objects! {
     WRITE = Object::Stepped(&display::WRITE),
     WRITE_STR = Object::Stepped(&display::WRITE_STR),
     TEXT_CALL = Object::Stepped(&display::TEXT_CALL),
+    SPECIAL = Object::Stepped(&special::SPECIAL),
+    TRUTH_OF = Object::Stepped(&special::TRUTH_OF),
+    START_ITERS = Object::Stepped(&special::START_ITERS),
+    EQUAL_METHOD = Object::Stepped(&special::EQUAL_METHOD),
+    NOT_EQUAL_METHOD = Object::Stepped(&special::NOT_EQUAL_METHOD),
+    LESS_METHOD = Object::Stepped(&special::LESS_METHOD),
+    MORE_METHOD = Object::Stepped(&special::MORE_METHOD),
+    LESS_EQUAL_METHOD = Object::Stepped(&special::LESS_EQUAL_METHOD),
+    MORE_EQUAL_METHOD = Object::Stepped(&special::MORE_EQUAL_METHOD),
+    CONTAINS_METHOD = Object::Stepped(&special::CONTAINS_METHOD),
     SORT = Object::Stepped(&order::SORT),
     SORTED = Object::Stepped(&order::SORTED),
     MIN = Object::Stepped(&order::MIN),
