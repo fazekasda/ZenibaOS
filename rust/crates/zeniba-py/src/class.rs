@@ -116,6 +116,15 @@ pub(crate) fn native_part(heap: &Heap<'_>, value: Value) -> Result<Value, Fault>
     Ok(value)
 }
 
+/// What stands for `value` in a binary operator: [`native_part`], but the
+/// instance itself where the type of the base has none in MicroPython, which
+/// is `map`, `filter`, `zip`, `enumerate` and `reversed`.
+pub(crate) fn operand_part(heap: &Heap<'_>, value: Value) -> Result<Value, Fault> {
+    let part = native_part(heap, value)?;
+    let adapter = part.is_reference() && heap.kind(part)? == Kind::Adapter;
+    Ok(if adapter { value } else { part })
+}
+
 /// Keeps what the constructor of the built-in base made.
 pub(crate) fn set_native_part(
     heap: &mut Heap<'_>,

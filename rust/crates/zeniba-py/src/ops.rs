@@ -416,6 +416,15 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
     }
 }
 
+/// An operand of `op` as the built-in types take it. `in` walks its container,
+/// which every built-in base can.
+fn with_base(cx: &mut Context<'_, '_>, op: BinaryOp, value: Value) -> Result<Value, Fault> {
+    match op {
+        BinaryOp::In => class::native_part(cx.heap, value),
+        _ => class::operand_part(cx.heap, value),
+    }
+}
+
 /// `False` and `True` as the integers that they are in arithmetic.
 pub(crate) fn as_number(value: Value) -> Value {
     let int = |n| Value::int(n).unwrap_or(value);
@@ -483,12 +492,12 @@ pub fn binary(
             let own = op == BinaryOp::In && asks_item(cx, right, left)?;
             let left = match own {
                 true => left,
-                false => class::native_part(cx.heap, left)?,
+                false => with_base(cx, op, left)?,
             };
             let format = op.plain() == BinaryOp::Modulo && string::text(cx.heap, left)?.is_some();
             let right = match format {
                 true => right,
-                false => class::native_part(cx.heap, right)?,
+                false => with_base(cx, op, right)?,
             };
             (left, right)
         }
@@ -552,7 +561,7 @@ pub fn binary(
         None => {
             // For a small integer and a float MicroPython names the operator
             // as it stands, also in place (`mp_binary_op`).
-            let as_given = left.as_int().is_some() && crate::float::is_float(cx.heap, right)?;
+            let as_given = left.as_int().is_some() && crate::float::is_float(cx.heap, given)?;
             let op = if as_given { op } else { plain };
             let right = match !settled && class::is_instance(cx.heap, given)? {
                 true => given,
@@ -575,9 +584,9 @@ pub(crate) fn operate(
     let reply = match operation {
         Operation::Binary(op) => return binary(cx, op, left, right),
         Operation::PowMod => {
-            let left = class::native_part(cx.heap, left)?;
-            let right = class::native_part(cx.heap, right)?;
-            let third = class::native_part(cx.heap, third)?;
+            let left = class::operand_part(cx.heap, left)?;
+            let right = class::operand_part(cx.heap, right)?;
+            let third = class::operand_part(cx.heap, third)?;
             number::pow_mod(cx, left, right, third)?
         }
         // The `__getitem__` of a class gets a frame, the one that calls a
@@ -630,8 +639,8 @@ pub(crate) fn operate(
             return Ok(Outcome::Arithmetic(special::DIVMOD, left, right));
         }
         Operation::DivMod => {
-            let left = as_number(class::native_part(cx.heap, left)?);
-            let right = as_number(class::native_part(cx.heap, right)?);
+            let left = as_number(class::operand_part(cx.heap, left)?);
+            let right = as_number(class::operand_part(cx.heap, right)?);
             match number::divmod(cx, left, right)? {
                 Some(reply) => reply,
                 None => {

@@ -387,6 +387,12 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             frame.set_slot(RIGHT, right)?;
             frame.set_slot(AT, small(0)?)?;
             frame.set_slot(NEGATE, Value::FALSE)?;
+            // MicroPython compares a `False` or `True` on the left as its
+            // integer, with `==`, which a `!=` turns round.
+            if equality && matches!(left, Value::FALSE | Value::TRUE) {
+                frame.set_slot(LEFT, ops::as_number(left))?;
+                frame.set_slot(NEGATE, Value::bool(op == BinaryOp::NotEqual))?;
+            }
             Step::More(1)
         }
         1 => {
@@ -429,7 +435,7 @@ fn compare(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             else {
                 // A built-in base compares for a class without the method, and
                 // what it says stands.
-                let part = class::native_part(frame.context().heap, value)?;
+                let part = class::operand_part(frame.context().heap, value)?;
                 if part == value {
                     if !equality {
                         return built_in(frame, op, left, right);
@@ -510,8 +516,8 @@ fn built_in(
     right: Value,
 ) -> Result<Step, Fault> {
     let parts = [
-        class::native_part(frame.context().heap, left)?,
-        class::native_part(frame.context().heap, right)?,
+        class::operand_part(frame.context().heap, left)?,
+        class::operand_part(frame.context().heap, right)?,
     ];
     if parts == [left, right] {
         return refused(frame, op);
@@ -625,7 +631,7 @@ pub(crate) fn arithmetic(
             }
             // A built-in base does the operator in place, before the plain
             // method of the class. Without a base there is no method in place.
-            let part = class::native_part(cx.heap, left)?;
+            let part = class::operand_part(cx.heap, left)?;
             match part == left {
                 true => op = op.plain(),
                 false => left = part,
@@ -635,7 +641,7 @@ pub(crate) fn arithmetic(
             if class::has(cx, left, plain)? {
                 return Ok(Some(Order::Frame(i32::from(op.code()), left, right)));
             }
-            left = class::native_part(cx.heap, left)?;
+            left = class::operand_part(cx.heap, left)?;
         }
     }
     // The left side has no method of its own here.
@@ -649,7 +655,7 @@ pub(crate) fn arithmetic(
         let code = i32::from(op.plain().code());
         return Ok(Some(Order::Frame(code, left, right)));
     }
-    let part = class::native_part(cx.heap, right)?;
+    let part = class::operand_part(cx.heap, right)?;
     Ok(Some(Order::Builtin(op, left, part)))
 }
 
@@ -665,7 +671,7 @@ fn builtin_takes(
     if class::is_instance(cx.heap, left)? {
         return Ok(None);
     }
-    let part = class::native_part(cx.heap, right)?;
+    let part = class::operand_part(cx.heap, right)?;
     let plain = op.plain();
     // Only a count of repeats is read as a number.
     let count = plain == BinaryOp::Multiply && int::is_int(cx.heap, ops::as_number(part))?;
@@ -748,16 +754,18 @@ fn arithmetic_step(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let at = usize::try_from(number(frame.slot(AT)?)?).map_err(|_| Fault::Corrupt)?;
             let Some(&name) = names.get(at) else {
                 let mut cx = frame.context();
-                // `divmod` has no name among the operators.
+                // `divmod` has no name among the operators, and its own error.
                 let Some(op) = u32::try_from(code).ok().and_then(BinaryOp::from_code) else {
-                    return Err(cx.raise(Error::BadType));
+                    let left = ops::type_name(&cx, left)?;
+                    let right = ops::type_name(&cx, right)?;
+                    return Err(cx.raise(Error::UnsupportedDivmod { left, right }));
                 };
                 // A right side without the reflected method is asked by the
                 // value of its base, which the error then names.
                 let [_, _, reverse] = names;
                 let right = match class::has(&mut cx, right, reverse)? {
                     true => right,
-                    false => class::native_part(cx.heap, right)?,
+                    false => class::operand_part(cx.heap, right)?,
                 };
                 let left = ops::type_name(&cx, left)?;
                 let right = ops::type_name(&cx, right)?;

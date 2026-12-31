@@ -1609,3 +1609,286 @@ unsupported types for __divmod__: 'str', 'int'
 "#,
     );
 }
+
+// A built-in base without binary operators in MicroPython does not stand for
+// its instance, and a declined `__divmod__` names both sides.
+#[test]
+fn operators_of_subclasses_of_built_in_iterators() {
+    check(
+        r#"class R:
+    def __radd__(s, o):
+        return 'radd', type(o).__name__
+    def __eq__(s, o):
+        print('eq', type(o).__name__)
+        return NotImplemented
+ARGS = {'map': (str, []), 'filter': (None, []), 'zip': ([],), 'enumerate': ([],), 'reversed': ([1],)}
+def t(f):
+    try:
+        print(f())
+    except TypeError as e:
+        print(e)
+for base in (map, filter, zip, enumerate, reversed):
+    class A(base):
+        def __add__(s, o):
+            return 42
+        def __radd__(s, o):
+            return 'r', type(o).__name__
+    class B(base):
+        pass
+    class E(base):
+        def __eq__(s, o):
+            print('E', type(o).__name__)
+            return NotImplemented
+        def __lt__(s, o):
+            return NotImplemented
+    args = ARGS[base.__name__]
+    def iadd(a, x):
+        a += x
+        return a
+    t(lambda: iadd(A(*args), 1))
+    t(lambda: 1 + A(*args))
+    t(lambda: [1] + A(*args))
+    t(lambda: 'x' % A(*args) == '')
+    t(lambda: B(*args) + R())
+    t(lambda: R() + B(*args))
+    t(lambda: iadd(B(*args), R()))
+    t(lambda: B(*args) == R())
+    t(lambda: R() == B(*args))
+    t(lambda: E(*args) == E(*args))
+    t(lambda: E(*args) != 1)
+    b = B(*args)
+    t(lambda: (b == b, b != b, b == B(*args), [b] == [b]))
+    t(lambda: B(*args) + 1)
+    t(lambda: 1 + B(*args))
+    t(lambda: B(*args) < B(*args))
+    t(lambda: E(*args) < 1)
+    t(lambda: divmod(B(*args), 1))
+    t(lambda: divmod(1, B(*args)))
+    t(lambda: [] + B(*args))
+    t(lambda: 1 in B(*args))
+class X:
+    def __divmod__(s, o):
+        return NotImplemented
+class Y(int):
+    def __divmod__(s, o):
+        return NotImplemented
+t(lambda: divmod(X(), 1))
+t(lambda: divmod(1, X()))
+t(lambda: divmod(Y(3), 2))
+t(lambda: divmod(X(), X()))
+"#,
+        r#"42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+True
+unsupported types for __divmod__: 'X', 'int'
+unsupported types for __divmod__: 'int', 'X'
+unsupported types for __divmod__: 'Y', 'int'
+unsupported types for __divmod__: 'X', 'X'
+"#,
+    );
+}
+
+// `True` and `False` in a comparison, and the name of the operator that a
+// `float` subclass refuses.
+#[test]
+fn comparisons_with_booleans_and_refused_floats() {
+    check(
+        r#"class M(int):
+    def __eq__(s, o):
+        print('eq', repr(o))
+        return NotImplemented if o == 'n' else True
+class P:
+    def __eq__(s, o):
+        print('eq', repr(o))
+        return False
+    def __ne__(s, o):
+        print('ne', repr(o))
+        return NotImplemented
+class N(int):
+    def __ne__(s, o):
+        print('ne', repr(o))
+        return False
+for x in (M(1), P(), N(1), N(0)):
+    for b in (True, False):
+        print(b == x, b != x, x == b, x != b)
+class F(float):
+    pass
+for f in (lambda: 2 | F(1.5), lambda: 2 & F(1.5)):
+    try:
+        f()
+    except TypeError as e:
+        print(e)
+x = 2
+try:
+    x |= F(1.5)
+except TypeError as e:
+    print(e)
+x = 2
+try:
+    x |= 1.5
+except TypeError as e:
+    print(e)
+x = True
+try:
+    x ^= F(1.5)
+except TypeError as e:
+    print(e)
+"#,
+        r#"eq 1
+eq 1
+eq True
+True False True False
+eq 0
+eq 0
+eq False
+True False True True
+eq 1
+eq 1
+eq True
+ne True
+eq True
+False True False True
+eq 0
+eq 0
+eq False
+ne False
+eq False
+False True False True
+ne True
+True False True False
+ne False
+False True False False
+ne True
+False True False False
+ne False
+True False True False
+unsupported types for __or__: 'int', 'float'
+unsupported types for __and__: 'int', 'float'
+unsupported types for __or__: 'int', 'float'
+unsupported types for : 'int', 'float'
+unsupported types for __xor__: 'int', 'float'
+"#,
+    );
+}
