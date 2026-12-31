@@ -10,5 +10,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+zeniba-core = { path = "../zeniba-core" }
 zeniba-macros = { path = "../zeniba-macros" }
 zeniba-py = { path = "../zeniba-py" }

@@ -202,6 +202,8 @@ pub struct Vm<'m> {
     call_arguments: usize,
     /// An interrupting call has a frame.
     calling: bool,
+    /// The pending call ends the program, see [`Vm::end_with`].
+    last: bool,
     /// The functions that the host keeps to call later.
     callbacks: Callbacks,
     report: Option<Report>,
@@ -242,6 +244,7 @@ impl<'m> Vm<'m> {
             call: [Value::NULL; CALL_VALUES],
             call_arguments: 0,
             calling: false,
+            last: false,
             callbacks: Callbacks::default(),
             report: None,
         })
@@ -347,6 +350,20 @@ impl<'m> Vm<'m> {
         self.keyboard_interrupt = exception::new_error(&mut self.heap, interrupt)?;
         trace::reserve(&mut self.heap, self.keyboard_interrupt, RESERVED_ENTRIES)?;
         Ok(())
+    }
+
+    /// Whether the program is still compiled or loaded, so that none of it has
+    /// run.
+    pub fn is_loading(&self) -> bool {
+        matches!(
+            self.state,
+            State::Compiling | State::Loading | State::Entering
+        )
+    }
+
+    /// The owner's host.
+    pub fn host(&mut self) -> &mut dyn Host {
+        &mut *self.host
     }
 
     /// The error of the exception that ended the program. `None` while it runs,

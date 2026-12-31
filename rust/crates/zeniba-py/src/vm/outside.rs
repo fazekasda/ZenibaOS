@@ -4,7 +4,7 @@
 use super::{Collection, Frame, State, Vm};
 use crate::object::{self, Object, static_object};
 use crate::text::{self, SLOTS};
-use crate::vm::stepped::INTERRUPT;
+use crate::vm::stepped::{INTERRUPT, LAST_CALL};
 use crate::{Fault, Value};
 
 /// Arguments that [`Vm::interrupt`] takes at most.
@@ -106,6 +106,37 @@ impl Vm<'_> {
         true
     }
 
+    /// Ends the program with a call of `function`, which the program must
+    /// still hold, without arguments. It is for a function that runs when a
+    /// process ends. The call starts as one of [`Vm::interrupt`] does, also
+    /// while another such call runs, and also after the program has ended.
+    /// Nothing below it goes on: when it returns, [`Vm::run`] says `Finished`,
+    /// and an exception that leaves it is the program's end. It takes the
+    /// place of a pending call and of an exception from outside. `false`
+    /// while the program loads, and after it could not.
+    pub fn end_with(&mut self, function: Value) -> bool {
+        if function.is_null() {
+            return false;
+        }
+        match self.state {
+            State::Running => {}
+            // Nothing has a frame any more.
+            State::Finished | State::Failed if self.depth == 0 => {
+                self.raised = Value::NULL;
+                self.error = None;
+                self.report = None;
+                self.calling = false;
+                self.state = State::Running;
+            }
+            _ => return false,
+        }
+        self.drop_call();
+        self.interrupted = Value::NULL;
+        self.call[0] = function;
+        self.last = true;
+        true
+    }
+
     /// Whether a call of [`Vm::interrupt`] has no frame yet. That is normal
     /// while an earlier call still runs or waits: this one starts after it.
     /// It also stays so while there is no room for a frame, also when the
@@ -115,11 +146,43 @@ impl Vm<'_> {
         !self.call[0].is_null()
     }
 
+    /// Whether a call of [`Vm::interrupt`] has a frame and has not returned.
+    pub fn in_call(&self) -> bool {
+        self.calling
+    }
+
+    /// Removes all frames, which ends what they did.
+    pub(super) fn drop_frames(&mut self) -> Result<(), Fault> {
+        while self.depth > 0 {
+            self.pop_frame()?;
+        }
+        self.calling = false;
+        Ok(())
+    }
+
+    /// Whether the frame on top is that of [`Vm::end_with`].
+    pub(super) fn in_last_call(&self) -> Result<bool, Fault> {
+        Ok(core::ptr::eq(self.operation()?, &LAST_CALL))
+    }
+
+    /// Whether a pending call can never start: the program waits, no other call
+    /// runs that it would come after, and there is no room for it. The owner
+    /// then ends the wait, or raises with [`Vm::raise`].
+    pub fn call_stuck(&self) -> bool {
+        let top = self.depth.checked_sub(1).and_then(|n| self.frames.get(n));
+        self.call_pending()
+            && !self.calling
+            && top.is_some_and(|frame| frame.waiting)
+            && !self.call_can_start()
+            && self.interrupted.is_null()
+    }
+
     /// Forgets a pending call when its program ends, so that it does not run
     /// in the next one.
     pub(super) fn drop_call(&mut self) {
         self.call = [Value::NULL; CALL_VALUES];
         self.call_arguments = 0;
+        self.last = false;
     }
 
     /// The function that the host keeps under this number, for
@@ -155,6 +218,10 @@ impl Vm<'_> {
     /// ([`Calls`](crate::object::Calls)). The frame table has to hold the
     /// frame of the call as well.
     pub(super) fn call_can_start(&self) -> bool {
+        // The last call of a program that has ended.
+        if self.depth == 0 {
+            return self.last && !self.call[0].is_null();
+        }
         let Some(top) = self.depth.checked_sub(1).and_then(|n| self.frames.get(n)) else {
             return false;
         };
@@ -170,7 +237,7 @@ impl Vm<'_> {
         between
             && !self.call[0].is_null()
             && self.interrupted.is_null()
-            && !self.calling
+            && (!self.calling || self.last)
             && self.depth + 1 < self.frames.len()
             && top.end() + usize::from(INTERRUPT.slots) <= self.stack.len()
     }
@@ -187,7 +254,10 @@ impl Vm<'_> {
     /// Puts the frame of the pending call on top.
     pub(super) fn push_call(&mut self) -> Result<(), Fault> {
         self.fuel = self.fuel.saturating_sub(1);
-        let base = self.frame()?.end();
+        let base = match self.depth {
+            0 => 0,
+            _ => self.frame()?.end(),
+        };
         let size = usize::from(INTERRUPT.slots);
         let used = self.call_arguments + 1;
         let region = self
@@ -200,7 +270,10 @@ impl Vm<'_> {
             .ok_or(Fault::Corrupt)?
             .copy_from_slice(self.call.get(..used).ok_or(Fault::Corrupt)?);
         self.push_frame(Frame {
-            function: object::INTERRUPT,
+            function: match self.last {
+                true => object::LAST_CALL,
+                false => object::INTERRUPT,
+            },
             base: u32::try_from(base).map_err(|_| Fault::Corrupt)?,
             size: u32::from(INTERRUPT.slots),
             n_state: INTERRUPT.slots,

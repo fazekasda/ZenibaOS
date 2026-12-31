@@ -98,3 +98,37 @@ pub mod example {
 - **A getter only reads.**
 - **A class of another module** is named with `#[py_class(module = "m", name = "x")] use super::m::X;`.
 - **Errors** are `Error` values: return `Err` or `Result`, and never panic.
+
+## A process
+
+`runner::Runner` owns the VM of one process and says what each slice showed. The owner of the runners holds the supervisor of `zeniba-core` and carries out its orders.
+
+| Order | Owner |
+|---|---|
+| `Load` | A new arena, stack, frames and `ProcessHost`, then `Runner::new`. An error goes to `finished`. |
+| `Pause`, `Resume` | Calls `slice` or does not. |
+| `Exit` | `Runner::exit`. After `false` it says `exited`, else it slices until `Turn::Exited`. |
+| `Drop` | Drops the runner, then says `dropped`. |
+
+| Turn | Supervisor |
+|---|---|
+| `Loaded` | `loaded` |
+| `Ran` | `slice` |
+| `Waits` | `slice` with `Slice::Alive` |
+| `Finished` | `finished` |
+| `Exited` | `exited` |
+
+`slice` runs the program for the fuel it is given, so a stop takes effect between two slices wherever the program is. Loading goes one step at a time, so that a failed load is `Broken` and not `Exception`. The traceback of a failure is written in slices before the failure is told, and its last 512 bytes stay for the error page.
+
+**`on_exit`** is the last call of the VM (`Vm::end_with`). Nothing of the program goes on below it, so a program that catches everything cannot keep it from running, and it does not wake again. The supervisor's time limit ends an `on_exit` that does not end.
+
+**Calls.** Up to 8 calls of kept functions wait in the runner. It gives the VM one at a time, and leaves a slice to the program between two, so that calls that keep coming do not starve it. A program that waits with no room for the call gets a `RuntimeError`.
+
+**Sleeps** are timers of `Ipc`. The host notes a sleep, and the runner makes its timer after the run and cancels it when the wait has ended.
+
+What the next tasks use:
+
+- **Executors and jobs (RS80).** `Runner::slice` is what an executor runs, and `Turn::Waits` lets it sleep until the next deadline of `Ipc` or a result. The system is a `Platform`. Jobs of the hardware are cancelled on `Drop`.
+- **Loading from the drive (RS32).** It reads the file, then passes `Program::Source` or `Program::Image`. The bytes are only read in `Runner::new`.
+- **Modules `zeniba` and `ipc` (RS33).** They take `ProcessHost<P>` as their host. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
+- **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.

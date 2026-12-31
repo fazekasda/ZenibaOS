@@ -324,11 +324,14 @@ A function that the host keeps to call later has to be a root, see [Kept functio
 Vm::run(fuel) -> Spent | Waiting(operation) | Finished | Failed | Corrupt
 Vm::deliver(operation, result)
 Vm::interrupt(function, arguments)
+Vm::end_with(function)
 Vm::raise(exception_type)
 Vm::print_exception(fuel)
 ```
 
-`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
+`run` is the only way to make progress. It is either in the program or in a collection, and both use fuel. It loads the program first, one piece of the loader per step, then gives the module its frame. A step is one piece of the loader, one instruction or one piece of a collection, so with a fuel of 1 the VM does one of them. `end_with` is a last call, for what runs when a process ends: nothing below it goes on, its return ends the program and so does an exception that leaves it, and it also runs after the program has ended. `is_loading`, `host`, `call_pending`, `in_call` and `call_stuck` tell the owner where the VM stands.
+
+Dropping the VM is the forced stop. It runs no Python code. System objects are closed by the owner of the handles, by process.
 
 ## Modules
 
