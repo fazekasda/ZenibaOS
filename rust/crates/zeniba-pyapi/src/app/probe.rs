@@ -67,10 +67,12 @@ impl Probe {
         }
     }
 
-    /// `true` when this was the operation that it waits for. The wait ends at
-    /// `now`, however late the next step comes.
+    /// `true` when this was the operation that it waits for, and in time. The
+    /// wait ends at `now`, however late the next step comes. An answer at the
+    /// deadline or later is not taken: the next step gives the probe up.
     pub fn deliver(&mut self, operation: u32, now: Time) -> bool {
-        let mine = self.waiting == Some(operation);
+        let in_time = self.wait.deadline().is_none_or(|end| now < end);
+        let mine = in_time && self.waiting == Some(operation);
         if mine {
             self.waiting = None;
             self.wait.went_on(now);

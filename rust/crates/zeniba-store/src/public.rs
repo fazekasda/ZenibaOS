@@ -5,6 +5,7 @@
 //! No handle of the driver outlives a call: [`Public::session`] mounts, runs
 //! and writes everything back.
 
+use core::cell::Cell;
 use core::fmt;
 
 use hadris_fat::embedded::{MountToken, Options};
@@ -37,6 +38,8 @@ const NAMES: usize = 512;
 pub struct Memory {
     sector: [u8; SECTOR as usize],
     names: [u32; NAMES],
+    /// The block that the driver read last.
+    last: Cell<u32>,
 }
 
 impl Memory {
@@ -44,6 +47,7 @@ impl Memory {
         Self {
             sector: [0; SECTOR as usize],
             names: [0; NAMES],
+            last: Cell::new(0),
         }
     }
 }
@@ -167,6 +171,7 @@ impl From<hadris_fs::Error<DeviceError>> for Error {
 pub struct Public<'m, F> {
     cache: Cache<'m, F>,
     names: &'m mut [u32; NAMES],
+    last: &'m Cell<u32>,
     state: State,
 }
 
@@ -175,8 +180,9 @@ impl<'m, F: Flash> Public<'m, F> {
     pub fn new(memory: &'m mut Memory, flash: F) -> Self {
         let part = PartDevice::new(flash, Part::Public);
         Self {
-            cache: Cache::new(part, &mut memory.sector),
+            cache: Cache::new(part, &mut memory.sector, &memory.last),
             names: &mut memory.names,
+            last: &memory.last,
             state: State::Unmounted,
         }
     }
@@ -240,7 +246,7 @@ impl<'m, F: Flash> Public<'m, F> {
         let options = Options::new().with_fold(fold_unicode);
         let fat = Driver::mount_with(device, &mut token, options)
             .map_err(|failed| Error::from(failed.into_error()))?;
-        let mut session = Session::new(fat);
+        let mut session = Session::new(fat, self.last);
         let value = calls(&mut session);
         // Also after a failed call: it finishes what that call left behind.
         let synced = session.finish();

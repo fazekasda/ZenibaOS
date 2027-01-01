@@ -476,6 +476,97 @@ fn a_drive_that_never_answers_ends_the_probe_and_the_load() {
 }
 
 #[test]
+fn an_answer_at_the_deadline_or_later_does_not_start_the_app() {
+    let files: &[(&str, &[u8])] = &[("rust-apps/a/main.py", b"print(1)\n")];
+    for late in [DRIVE_MS, 3 * DRIVE_MS] {
+        let (mut app, _) = self::app(files);
+        app.drive.later = true;
+        let mut probe = Probe::new();
+        let Probed::Waits(operation) = probe.step(&mut app, Time(100)) else {
+            panic!("no wait");
+        };
+        assert!(!probe.deliver(operation, Time(100 + late)));
+        let over = probe.step(&mut app, Time(100 + late));
+        assert_eq!(over, Probed::Done(Err(Refused::NoAnswer)));
+
+        let mut running = start(files, true);
+        assert_eq!(running.slice_at(100), Turn::Waits);
+        let operation = running.drive().asked.unwrap();
+        let now = Time(100 + late);
+        assert!(!running.runner.deliver(operation, Value::NONE, now));
+        let end = running.slice_at(now.0);
+        assert_eq!(end, Turn::Finished(Err(Cause::Broken)));
+        running.fail(Cause::Broken);
+    }
+}
+
+#[test]
+fn a_second_app_starts_in_the_memory_of_a_failed_one() {
+    let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
+    let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
+    let mut ipc = Ipc::new(requests, topics, leak(0, 256 * PAGE));
+    let mut supervisor = Supervisor::new(4096);
+    let mut arena = vec![0xA5A5_A5A5; 16 * 1024];
+    let mut stack = vec![Value::NULL; 512];
+    let mut frames = vec![Frame::EMPTY; 32];
+    let (mut files, _) = app(&[("rust-apps/a/main.py", b"kept = [0] * 100\n1/0\n")]);
+    for (program, wanted) in [
+        (None, Err(Cause::Exception)),
+        (Some(&b"print('second')\n"[..]), Ok(())),
+    ] {
+        if let Some(program) = program {
+            files.drive.write("rust-apps/a/main.py", program);
+        }
+        let orders = supervisor
+            .start(
+                &mut ipc,
+                Place::Foreground,
+                App(1),
+                4096,
+                Starter::Wearer,
+                Time(0),
+            )
+            .unwrap();
+        let id = loading(orders);
+        let mut host = ProcessHost::new(Board {
+            files,
+            written: Vec::new(),
+            now_us: 0,
+        });
+        let mut runner = Runner::new(
+            id,
+            &mut arena,
+            &mut stack,
+            &mut frames,
+            &mut host,
+            &MODULES,
+            Program::File("main.py"),
+        )
+        .unwrap();
+        let end = (0..10_000)
+            .map(|now| runner.slice(&mut ipc, Time(now), 64))
+            .find(|turn| matches!(turn, Turn::Finished(_)));
+        assert_eq!(end, Some(Turn::Finished(wanted)));
+        let _ = orders_of(&mut supervisor, id, wanted);
+        let _ = supervisor.dropped(&mut ipc, id).unwrap();
+        assert_eq!(ipc.next_deadline(), None);
+        // The runner has no `Drop`: its borrows end here, and the drive goes
+        // on to the next process.
+        files = host.platform.files;
+    }
+}
+
+/// Tells the supervisor that the program has ended.
+fn orders_of(supervisor: &mut Supervisor, id: ProcessId, end: Result<(), Cause>) -> Orders {
+    let mut orders = supervisor.finished(id, end, Time(0)).unwrap();
+    if orders.iter().any(|order| order == Order::Exit(id)) {
+        orders = supervisor.exited(id).unwrap();
+    }
+    assert!(orders.iter().any(|order| order == Order::Drop(id)));
+    orders
+}
+
+#[test]
 fn the_waits_of_one_load_count_together() {
     let files: &[(&str, &[u8])] = &[("rust-apps/a/main.py", b"print(1)\n")];
     // Each answer is long in coming, and one that is there at once counts too.
@@ -492,7 +583,8 @@ fn the_waits_of_one_load_count_together() {
                 Probed::Waits(operation) => {
                     now += late;
                     app.drive.asked = None;
-                    assert!(probe.deliver(operation, Time(now)));
+                    // Late ones are not taken.
+                    probe.deliver(operation, Time(now));
                     seen += 1;
                 }
                 Probed::Done(result) => {

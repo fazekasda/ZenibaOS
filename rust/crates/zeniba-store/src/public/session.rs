@@ -1,10 +1,11 @@
 //! The file operations, on one mounted volume.
 
+use core::cell::Cell;
 use core::ops::ControlFlow;
 
 use hadris_fat::embedded::{Dir, File};
 use hadris_fat_raw::fold_unicode;
-use hadris_fs::{DirCursor, ErrorKind, Extent, FileType, OpenOptions, SeekFrom};
+use hadris_fs::{DirCursor, ErrorKind, FileType, OpenOptions, SeekFrom};
 
 use super::cache::Driver;
 use super::{Error, LAYOUT};
@@ -33,6 +34,7 @@ pub enum Marked<'s> {
 /// case.
 pub struct Session<'s> {
     fat: Driver<'s>,
+    last: &'s Cell<u32>,
 }
 
 /// Whether every name of `path` can be one.
@@ -63,8 +65,8 @@ fn split(path: &str) -> Result<(&str, &str), Error> {
 }
 
 impl<'s> Session<'s> {
-    pub(super) fn new(fat: Driver<'s>) -> Self {
-        Self { fat }
+    pub(super) fn new(fat: Driver<'s>, last: &'s Cell<u32>) -> Self {
+        Self { fat, last }
     }
 
     pub(super) fn finish(mut self) -> Result<(), Error> {
@@ -145,13 +147,21 @@ impl<'s> Session<'s> {
         let size = u32::try_from(found.len()).map_err(|_| Error::Other)?;
         let time = found.modified().map_or(0, |time| time.unix_seconds());
         let file = self.fat.open(dir, name, OpenOptions::new().read())?;
-        let mut first = [Extent::new(0, 0)];
-        let start = match self.fat.extents(&file, 0, &mut first) {
-            Ok(0) => 0,
-            Ok(_) => first[0].offset(),
-            Err(error) => {
-                self.close(file)?;
-                return Err(error.into());
+        // The driver does not say where a file begins, and its `extents` walks
+        // a whole run of clusters. A read of one byte asks the device for the
+        // first block: after the open, the driver holds a block of the folder.
+        let start = match size {
+            0 => 0,
+            _ => {
+                let read = self
+                    .fat
+                    .read(&file, &mut [0])
+                    .and_then(|_| self.fat.seek(&file, SeekFrom::Start(0)));
+                if let Err(error) = read {
+                    self.close(file)?;
+                    return Err(error.into());
+                }
+                self.last.get()
             }
         };
         // FNV-1a.
