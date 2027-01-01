@@ -784,3 +784,18 @@ fn a_name_is_asked_for_if_it_fits_in_a_path() {
     let program = "import sys\nsys.path = ('d' * 600, '')\nimport n\nprint(n.x)\n";
     writes(&[("n.py", "x = 2\n")], program, "2\n");
 }
+
+#[test]
+fn dir_of_a_module_of_a_file_lists_its_globals() {
+    writes(
+        &[
+            ("m.py", "x = 1\ndef f():\n    pass\n"),
+            ("p/__init__.py", "y = 2\n"),
+            ("p/sub.py", "z = 3\n"),
+        ],
+        "import m, p, p.sub\nprint(sorted(dir(m)))\nprint(sorted(dir(p)))\nprint(sorted(dir(p.sub)))\n",
+        "['__class__', '__dict__', '__file__', '__name__', 'f', 'x']\n\
+         ['__class__', '__dict__', '__file__', '__name__', '__path__', 'sub', 'y']\n\
+         ['__class__', '__dict__', '__file__', '__name__', 'z']\n",
+    );
+}

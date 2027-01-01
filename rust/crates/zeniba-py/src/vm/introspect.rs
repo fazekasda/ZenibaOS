@@ -95,6 +95,15 @@ fn table(cx: &mut Context<'_, '_>, object: Value, at: usize) -> Result<Option<Ta
     if module::is_module(object) {
         return Ok((at == 0).then_some(Table::Module(object)));
     }
+    // A module that was imported from a file has its globals.
+    if let Some(globals) = module::globals_of(cx.heap, object)? {
+        return Ok(match at {
+            0 => Some(Table::Dict(globals)),
+            1 => Some(Table::One(names::__CLASS__)),
+            2 => Some(Table::One(names::__DICT__)),
+            _ => None,
+        });
+    }
     let kind = match static_object(object) {
         Some(Object::Type(kind)) => kind,
         _ => ops::type_of(cx, object)?,
@@ -126,7 +135,11 @@ fn common(at: usize, instance: bool) -> Option<Table> {
 /// without a search. Only `dir()` lists such a key, and it reads one table.
 fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
     let found = frame.slot(NAMES)?;
-    let heap = frame.context().heap;
+    let mut context = frame.context();
+    // As for a new key, since a piece of a rebuild is done whatever the name.
+    let cost = dict::store_cost(context.heap, found, Value::NONE)?;
+    context.charge(cost);
+    let heap = context.heap;
     // Room first, so that no rebuild is ever completed in one go.
     if !dict::reserve_step(heap, found)? {
         return Ok(false);

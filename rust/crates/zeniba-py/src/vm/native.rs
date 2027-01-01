@@ -675,6 +675,11 @@ impl<'m> Vm<'m> {
         let generator = frame.slot(1)?;
         frame.set_slot(0, generator)?;
         frame.set_slot(1, raised)?;
+        // The other arguments, and at step 3 what the class made, would take
+        // the room of the outcome.
+        while frame.len()? > 2 {
+            frame.pop()?;
+        }
         self.frame_mut()?.phase = 1;
         Ok(true)
     }

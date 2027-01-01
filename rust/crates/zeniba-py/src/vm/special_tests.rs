@@ -2630,3 +2630,45 @@ f(**m)
 ",
     );
 }
+
+/// The object that the class made is still on the frame when there is no room
+/// for the `TypeError`.
+#[test]
+fn a_throw_whose_class_gives_no_exception_without_room() {
+    let image = compile(
+        "class NO(Exception):
+    def __new__(c):
+        return 5
+def g():
+    while True:
+        try:
+            yield 1
+        except BaseException:
+            pass
+x = g()
+next(x)
+def fill():
+    l = None
+    try:
+        while True:
+            l = [l]
+    except MemoryError:
+        x.throw(ValueError, NO, None)
+fill()
+",
+    );
+    // Small arenas may be too small for the program, nothing else may happen.
+    for arena in (2 * 1024..6 * 1024).step_by(4) {
+        let room = Room {
+            arena,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert!(
+                matches!(status, Status::Finished | Status::Failed),
+                "arena {arena}: {status:?} {:?}",
+                vm.error()
+            );
+        });
+    }
+}
