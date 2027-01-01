@@ -1054,3 +1054,31 @@ def g(a):
     let [sparse, small] = ["s", "e"].map(|name| steps(&std::format!("{SPARSE}list({name})\n")));
     assert!(sparse >= small + 4, "set: {small} {sparse}");
 }
+
+/// `**` of a dictionary or of a view with many deleted keys walks it in steps.
+#[test]
+fn keywords_of_a_sparse_dictionary_are_collected_in_several_steps() {
+    const SPARSE: &str = "d = {}
+for i in range(5000):
+    d['k%d' % i] = i
+for i in range(4998):
+    del d['k%d' % i]
+e = {'k4998': 4998, 'k4999': 4999}
+def f(**k):
+    assert len(k) == 2
+class M:
+    def __init__(self, d):
+        self.d = d
+    def keys(self):
+        return self.d.keys()
+    def __getitem__(self, k):
+        return 0
+";
+    for given in ["X", "M(X)"] {
+        let [sparse, small] = ["d", "e"].map(|name| {
+            let given = given.replace('X', name);
+            steps(&std::format!("{SPARSE}f(**{given})\n"))
+        });
+        assert!(sparse >= small + 4, "{given}: {small} {sparse}");
+    }
+}

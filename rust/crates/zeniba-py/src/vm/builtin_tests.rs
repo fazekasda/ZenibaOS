@@ -431,3 +431,117 @@ out KeyError
 "#,
     );
 }
+
+/// A dictionary is taken before a later mapping is asked for its keys, and a
+/// key of a mapping is looked at before `__getitem__`.
+#[test]
+fn the_order_and_the_keys_of_mappings_as_keywords() {
+    check(
+        r#"def f(**k):
+    print(sorted(k.items()))
+d = {'a': 1}
+class M:
+    def keys(s):
+        d['a'] = 2
+        return ['b']
+    def __getitem__(s, k):
+        return 3
+f(**d, **M())
+d['a'] = 1
+f(**d, **{'c': 4}, **M())
+class N:
+    def keys(s):
+        print('keys')
+        return []
+    def __getitem__(s, k):
+        return 0
+for first in ({1: 2}, {'x' * 300: 1}):
+    try:
+        f(**first, **N())
+    except (TypeError, RuntimeError) as e:
+        print(e)
+class S(str):
+    pass
+class G:
+    def __init__(s, k):
+        s.k = k
+    def keys(s):
+        return [s.k]
+    def __getitem__(s, k):
+        print('getitem', len(k))
+        return 1
+def g(**k):
+    print(len(list(k)[0]))
+for key in (S('z'), 'x' * 255, 'x' * 256, S('y' * 300)):
+    for given in (lambda: G(key), lambda: {key: 1}):
+        try:
+            g(**given())
+        except (TypeError, RuntimeError) as e:
+            print(e)
+class I:
+    def keys(s):
+        return ['a']
+    def __getitem__(s, k):
+        return 'class'
+i = I()
+i.__getitem__ = lambda k: 'own ' + k
+f(**i)
+"#,
+        r#"[('a', 1), ('b', 3)]
+[('a', 1), ('b', 3), ('c', 4)]
+can't convert 'int' object to str implicitly
+name too long
+can't convert 'S' object to str implicitly
+can't convert 'S' object to str implicitly
+getitem 255
+255
+255
+name too long
+name too long
+can't convert 'S' object to str implicitly
+can't convert 'S' object to str implicitly
+[('a', 'own a')]
+"#,
+    );
+}
+
+/// `dir` lists the names that only an object of some kind has.
+#[test]
+fn dir_of_functions_classes_and_instances() {
+    check(
+        r#"def f():
+    pass
+def outer():
+    x = 1
+    def inner():
+        return x
+    return inner
+def gen():
+    yield
+class C:
+    def m(self):
+        pass
+def own(v):
+    names = dir(v)
+    print([n for n in ('__name__', '__globals__', '__dict__') if n in names])
+for v in (f, outer(), gen, C().m, lambda: 0, C, C(), gen(), print, [].append, object(), []):
+    own(v)
+import sys
+own(sys)
+"#,
+        r#"['__name__', '__globals__']
+['__name__', '__globals__']
+['__name__', '__globals__']
+['__name__', '__globals__']
+['__name__', '__globals__']
+['__name__', '__dict__']
+['__dict__']
+[]
+[]
+[]
+[]
+[]
+['__name__']
+"#,
+    );
+}

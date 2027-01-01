@@ -659,6 +659,21 @@ fn generator_next(
     not_yet(cx, Later::Rs13)
 }
 
+/// Whether `value` has `__name__` and `__globals__`, as a function of the
+/// program, a closure of one and a method bound to one have.
+pub(crate) fn has_function_names(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if !value.is_reference() {
+        return Ok(false);
+    }
+    let found = match cx.heap.kind(value)? {
+        Kind::Function => function_attribute(cx, value, names::__NAME__)?,
+        Kind::Closure => closure_attribute(cx, value, names::__NAME__)?,
+        Kind::BoundMethod => bound_attribute(cx, value, names::__NAME__)?,
+        _ => None,
+    };
+    Ok(found.is_some())
+}
+
 /// A closure has the attributes of its function.
 fn closure_attribute(
     cx: &mut Context<'_, '_>,

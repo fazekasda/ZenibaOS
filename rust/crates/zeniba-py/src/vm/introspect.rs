@@ -89,11 +89,22 @@ fn table(cx: &mut Context<'_, '_>, object: Value, at: usize) -> Result<Option<Ta
                     _ => Table::Dict(class::namespace(cx.heap, entry)?),
                 })
             }
-            n => common(n - entries - 1, instance),
+            // Only a class of the program is a block, and `object()` is an
+            // instance of no such class.
+            n if n == entries + 1 => Some(match class.is_reference() {
+                true => Table::One(names::__DICT__),
+                false => Table::Nothing,
+            }),
+            n => common(n - entries - 2, instance),
         });
     }
     if module::is_module(object) {
-        return Ok((at == 0).then_some(Table::Module(object)));
+        return Ok(match at {
+            0 => Some(Table::Module(object)),
+            1 => Some(Table::One(names::__CLASS__)),
+            2 => Some(Table::One(names::__NAME__)),
+            _ => None,
+        });
     }
     // A module that was imported from a file has its globals.
     if let Some(globals) = module::globals_of(cx.heap, object)? {
@@ -104,6 +115,14 @@ fn table(cx: &mut Context<'_, '_>, object: Value, at: usize) -> Result<Option<Ta
             _ => None,
         });
     }
+    let at = match ops::types::has_function_names(cx, object)? {
+        true => match at {
+            0 => return Ok(Some(Table::One(names::__NAME__))),
+            1 => return Ok(Some(Table::One(names::__GLOBALS__))),
+            n => n - 2,
+        },
+        false => at,
+    };
     let kind = match static_object(object) {
         Some(Object::Type(kind)) => kind,
         _ => ops::type_of(cx, object)?,
@@ -139,21 +158,27 @@ fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
     // As for a new key, since a piece of a rebuild is done whatever the name.
     let cost = dict::store_cost(context.heap, found, Value::NONE)?;
     context.charge(cost);
-    let heap = context.heap;
     // Room first, so that no rebuild is ever completed in one go.
-    if !dict::reserve_step(heap, found)? {
+    if !dict::reserve_step(context.heap, found)? {
         return Ok(false);
     }
-    match dict::direct_hash(heap, name)? {
-        Some(_) => dict::set_step(heap, found, name, Value::NONE),
-        None => {
-            let address = name.bits() & string::HASH_MASK;
-            if !dict::insert_new(heap, found, name, address, Value::NONE)? {
-                return Err(Fault::Corrupt);
-            }
-            Ok(true)
-        }
+    // Hashing reads all of the text of a key, so it is done once.
+    let len = match string::text(context.heap, name)? {
+        Some(string::Text::Str(text)) => text.len(),
+        Some(string::Text::Bytes(bytes)) => bytes.len(),
+        None => 0,
+    };
+    context.charge(len / 4);
+    let heap = context.heap;
+    let hash = match dict::direct_hash(heap, name)? {
+        Some(hash) if dict::get_hashed(heap, found, name, hash)?.is_some() => return Ok(true),
+        Some(hash) => hash,
+        None => name.bits() & string::HASH_MASK,
+    };
+    if !dict::insert_new(heap, found, name, hash, Value::NONE)? {
+        return Err(Fault::Corrupt);
     }
+    Ok(true)
 }
 
 /// `dir` of a value lists only the names that are a `str`, as MicroPython

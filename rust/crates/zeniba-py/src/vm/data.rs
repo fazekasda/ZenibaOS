@@ -509,6 +509,8 @@ impl Vm<'_> {
             n.ok_or(Fault::Corrupt)
         };
         let slots = [method, number(0)?, source, number(at)?];
+        // `None` for the key: the entries are taken.
+        self.set_operand(from_top + 1, Value::NONE)?;
         self.push_operation(object::MAPPING, &slots, 0, After::Resume(0))
     }
 

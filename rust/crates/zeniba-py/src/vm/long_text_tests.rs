@@ -28,8 +28,12 @@ r = R()\n";
 /// Runs `statement` behind [`SETUP`], and stops it after `stop` further units
 /// of fuel. Returns the largest sum of charges of one step and the bytes written.
 fn drive(statement: &str, stop: Option<u32>) -> (usize, usize) {
-    let source: String = format!("{SETUP}print('go')\n{statement}\n");
-    let room = Room::default();
+    drive_in(Room::default(), "", statement, stop)
+}
+
+/// [`drive`] with this room, and with `before` behind the setup.
+fn drive_in(room: Room, before: &str, statement: &str, stop: Option<u32>) -> (usize, usize) {
+    let source: String = format!("{SETUP}{before}print('go')\n{statement}\n");
     let mut arena = std::vec![0; 512 * 1024];
     let mut stack = std::vec![Value::NULL; room.stack];
     let mut frames = std::vec![Frame::EMPTY; room.frames];
@@ -345,4 +349,40 @@ assert len(dir(c)) > 6999";
     // dozens.
     let pieces = largest::take_pieces();
     assert!((1..=8).contains(&pieces), "{pieces}");
+}
+
+/// The names of many long keys of `**` are looked up one in a step, from a
+/// dictionary and from a mapping. `dict` takes them without a `**k`.
+#[test]
+fn many_long_keyword_names_are_looked_up_in_several_steps() {
+    for given in ["d", "M()"] {
+        let statement = format!(
+            "d = {{}}
+for i in range(220):
+    d['%03d' % i + 'x' * 237] = i
+class M:
+    def keys(self):
+        return d.keys()
+    def __getitem__(self, k):
+        return d[k]
+print(len(dict(**{given})))"
+        );
+        // 220 keywords take 440 slots.
+        let room = Room {
+            stack: 1024,
+            ..Room::default()
+        };
+        let (longest, written) = drive_in(room, "", &statement, None);
+        assert!(longest <= 8192, "{given}: {longest}");
+        assert_eq!(written, "220\n".len(), "{given}");
+    }
+}
+
+/// `dir` hashes a long key of the globals once, and pays for it.
+#[test]
+fn dir_of_a_long_global_name_hashes_it_once_and_charges() {
+    let before = "globals()[s] = 1\n";
+    let (longest, _) = drive_in(Room::default(), before, "x = dir()", None);
+    // The text has 100,000 bytes.
+    assert!((25_000..50_000).contains(&longest), "{longest}");
 }
