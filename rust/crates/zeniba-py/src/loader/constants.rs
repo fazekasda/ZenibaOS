@@ -43,7 +43,9 @@ pub(super) fn float(
     end: usize,
 ) -> Result<Value, Stop> {
     let text = heap.bytes(image)?.get(start..end).ok_or(Fault::Corrupt)?;
+    let words = text.len().div_ceil(4);
     let number = float::parse(text).map_err(|_| LoadError::BadConstant)?;
+    heap.note_read(words);
     Ok(float::new(heap, number)?)
 }
 

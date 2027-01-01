@@ -858,3 +858,23 @@ fn a_program_of_a_module() {
         "init pkg\nother pkg.other\nmain __main__ pkg.other\n",
     );
 }
+
+#[test]
+fn loading_an_image_charges_the_words_it_copies() {
+    // 30,000 bytes are 15,000 words to read and write, about 940 of fuel.
+    let source = format!("x = b'{}'\n", "a".repeat(30_000));
+    let image = super::unwrap_tests::compile(&source);
+    let mut files = drive(&[]);
+    let room = Room::default();
+    let mut arena = std::vec![0; 1024 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+    vm.start(&image).unwrap();
+    let mut slices = 0;
+    while vm.is_loading() {
+        assert_eq!(vm.run_load(100), Status::Spent);
+        slices += 1;
+    }
+    assert!(slices >= 9, "{slices}");
+}
