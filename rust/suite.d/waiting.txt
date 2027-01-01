@@ -87,7 +87,6 @@ float/math_constants.py  RS13 RS32 RS83: list, dict or set, module sys, module a
 float/math_dunder.py  RS13: a __float__ of a class of the program
 import/builtin_ext.py  difference: a built-in module has no __dict__, see DESIGN.md of zeniba-py
 import/builtin_import.py  RS32: the module builtins
-import/import_file.py  RS13 RS32: built-ins, import
 import/import_override.py  RS32: the module builtins and storing into it
 import/import_override2.py  RS32: the module builtins and storing into it
 import/module_dict.py  difference: a built-in module has no __dict__, see DESIGN.md of zeniba-py
