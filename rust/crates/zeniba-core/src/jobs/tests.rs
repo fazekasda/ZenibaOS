@@ -138,7 +138,7 @@ impl<'m> System<'m> {
 
     fn orders(&mut self, orders: crate::supervisor::Orders) {
         for order in orders.iter() {
-            match self.custody.order(order) {
+            match self.custody.order(order, Time(self.now)) {
                 Do::Now => self.carry(order),
                 Do::Later => {}
                 send => self.to_worker.push_back(send),
@@ -202,19 +202,20 @@ impl<'m> System<'m> {
             return;
         };
         self.here = Some(back.process);
-        let returned = self.custody.returned(back.op).unwrap();
+        let now = Time(self.now);
+        let returned = self.custody.returned(back.op, back.result, now).unwrap();
         self.paused = returned.paused;
-        match returned.owed {
-            Owed::Nothing => {
-                let result = back.result.unwrap();
-                let _ = self.ipc.operations.complete(back.op, result).unwrap();
-                let _ = self
-                    .supervisor
-                    .slice(self.id, Slice::Alive, Time(self.now))
-                    .unwrap();
+        match returned.then {
+            Then::Result(result) => {
+                // `Stale` would say that the operation has gone, and the
+                // result with it.
+                if self.ipc.operations.complete(back.op, result).is_ok() {
+                    let _ = self.supervisor.slice(self.id, Slice::Alive, now).unwrap();
+                }
             }
-            Owed::Exit => self.carry(Order::Exit(self.id)),
-            Owed::Drop => self.carry(Order::Drop(self.id)),
+            Then::Exit => self.carry(Order::Exit(self.id)),
+            Then::AwaitDrop => self.time_passes(0),
+            Then::Drop => self.carry(Order::Drop(self.id)),
         }
     }
 
@@ -251,10 +252,10 @@ fn a_job_ends_and_its_result_is_the_operations() {
     assert_eq!(system.custody.away(system.id), Some(system.op));
     assert_eq!(system.custody.lend(system.op), Err(Error::Busy));
     system.settle();
-    assert_eq!(system.here.as_ref().map(|p| p.work), Some(3 * 256));
+    assert_eq!(system.here.as_ref().map(|p| p.work), Some(3 * 200));
     assert_eq!(system.ipc.operations.take(system.op), Ok(Some(RESULT)));
     assert_eq!(system.custody.away(system.id), None);
-    assert_eq!(system.custody.returned(system.op), None);
+    assert_eq!(system.custody.returned(system.op, None, Time(0)), None);
 }
 
 #[test]
@@ -524,7 +525,48 @@ fn each_job_learns_its_own_fuel() {
     let mut times = [0, 25_000].into_iter();
     assert_eq!(worker.step(|| times.next().unwrap()), None);
     let back = worker.step(|| 0).unwrap();
-    assert_eq!(back.process.work, 256 + 32);
+    assert_eq!(back.process.work, 200 + 16);
     assert_eq!(worker.step(|| 0), None);
-    assert_eq!(worker.step(|| 0).unwrap().process.work, 2 * 256);
+    assert_eq!(worker.step(|| 0).unwrap().process.work, 2 * 200);
+}
+
+/// The time for `on_exit` is over when the process comes back, and the drop of
+/// the supervisor is not there yet.
+#[test]
+fn a_process_that_comes_back_late_runs_no_on_exit() {
+    for (back_at, exits) in [(499, 1), (500, 0), (501, 0)] {
+        let mut memory = Memory::new();
+        let mut system = System::new(&mut memory);
+        system.lend(3, 0);
+        system.stop();
+        system.now = back_at;
+        system.settle();
+        system.time_passes(500);
+        assert_eq!((system.exits, system.dropped), (exits, 1), "{back_at}");
+    }
+}
+
+/// An operation can go while a job runs for it only if Rust ends it. The
+/// process goes on either way.
+#[test]
+fn a_process_goes_on_when_its_job_or_its_operation_is_gone() {
+    // The job is cancelled with no order.
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    system.lend(3, 0);
+    system.step();
+    assert_eq!(system.worker.cancel(system.op), None);
+    system.settle();
+    assert!(system.here.is_some());
+    let failed = system.ipc.operations.take(system.op).unwrap().unwrap();
+    assert_eq!(failed.status, Err(Error::Stale));
+
+    // The operation is cancelled before the job ends: the result is stale.
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    system.lend(1, 0);
+    assert_eq!(system.ipc.operations.cancel(system.op), Ok(None));
+    system.settle();
+    assert!(system.here.is_some());
+    assert_eq!(system.custody.away(system.id), None);
 }

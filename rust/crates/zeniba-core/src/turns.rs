@@ -15,22 +15,26 @@ use crate::Time;
 pub const SLICE_US: u64 = 5_000;
 /// What one chunk of fuel is meant to take.
 pub const CHUNK_US: u64 = 250;
-/// No chunk starts once the slice has run this long. A chunk ten times slower
-/// than meant then still ends the slice in [`SLICE_US`], with room for a clock
-/// that counts whole microseconds.
-pub const LAST_START_US: u64 = SLICE_US - 10 * CHUNK_US - 100;
+/// No chunk starts once the slice has run this long, however fast the code.
+pub const LAST_START_US: u64 = SLICE_US - SLOWDOWN * CHUNK_US - CLOCK_MARGIN_US;
+/// How much slower than the chunk before a chunk may get, and the slice still
+/// ends in [`SLICE_US`].
+const SLOWDOWN: u64 = 10;
+/// For a clock that counts whole microseconds.
+const CLOCK_MARGIN_US: u64 = 100;
 /// How long the processes leave the core after a slice while something below
 /// them waits for it.
 pub const GIVE_WAY_US: u64 = 5_000;
 /// How long a process that can only look again waits before it does.
 pub const POLL_PAUSE_US: u64 = 1_000;
 /// Chunks of one slice at most, which ends a slice when the clock stands still.
-const CHUNKS: u32 = 512;
+const CHUNKS: u32 = 1024;
 
-const FUEL_MIN: u32 = 32;
-/// Small, so that the last chunk of a slice stays short however much slower the
-/// code has become.
-const FUEL_MAX: u32 = 256;
+/// 16 units take [`CHUNK_US`] of code that takes 15 µs for a unit.
+const FUEL_MIN: u32 = 16;
+/// A last chunk of this many units that take under 13 µs each ends the slice in
+/// [`SLICE_US`], however fast the code was before.
+const FUEL_MAX: u32 = 200;
 
 /// The fuel of a chunk, learned from what the last chunks took.
 #[derive(Clone, Copy, Debug)]
@@ -72,12 +76,18 @@ pub fn slice<T>(
     let start = clock_us();
     let mut before = start;
     for _ in 0..CHUNKS {
-        if let ControlFlow::Break(why) = run(fuel.units()) {
+        let units = fuel.units();
+        if let ControlFlow::Break(why) = run(units) {
             return Some(why);
         }
         let after = clock_us();
-        fuel.learn(after.wrapping_sub(before));
-        if after.wrapping_sub(start) >= LAST_START_US {
+        let took = after.wrapping_sub(before);
+        fuel.learn(took);
+        // The next chunk at the speed of this one, and then ten times slower.
+        let next = took.saturating_mul(u64::from(fuel.units())) / u64::from(units.max(1));
+        let elapsed = after.wrapping_sub(start);
+        let worst = elapsed.saturating_add(next.saturating_mul(SLOWDOWN));
+        if elapsed >= LAST_START_US || worst > SLICE_US - CLOCK_MARGIN_US {
             break;
         }
         before = after;
@@ -120,11 +130,21 @@ impl<const N: usize> Turns<N> {
         }
     }
 
-    /// `ready` says which processes have something to do. `wake_us` is the
-    /// earliest deadline of the supervisor, of `Ipc` and of a load, which the
-    /// task has to see to while it rests, also while it gives way. It sees to
-    /// what is due before it asks again.
-    pub fn next(&self, ready: [bool; N], now_us: u64, wake_us: Option<u64>) -> Next {
+    /// `ready` says which processes have something to do.
+    ///
+    /// `wake_us` is the earliest deadline that the task sees to without a slice,
+    /// of the supervisor and of `Ipc`. It ends a rest also while the task gives
+    /// way, and the task sees to what is due before it asks again. `load_us` is
+    /// the earliest deadline of a load of a process, which only a slice can see
+    /// to: one that is due makes its process ready, and it waits for the end of
+    /// giving way.
+    pub fn next(
+        &self,
+        ready: [bool; N],
+        now_us: u64,
+        wake_us: Option<u64>,
+        load_us: Option<u64>,
+    ) -> Next {
         if now_us < self.give_way_until {
             return Next::Rest {
                 until_us: Some(
@@ -133,7 +153,8 @@ impl<const N: usize> Turns<N> {
             };
         }
         let after = self.last.saturating_add(1);
-        let mut until_us = wake_us;
+        let load_us = load_us.filter(|&load| load > now_us);
+        let mut until_us = [wake_us, load_us].into_iter().flatten().min();
         for at in (after..N).chain(0..after.min(N)) {
             let (Some(true), Some(&from)) = (ready.get(at), self.not_before.get(at)) else {
                 continue;

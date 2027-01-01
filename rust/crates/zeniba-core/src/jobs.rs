@@ -6,9 +6,9 @@
 //! owner's side: what to do with an order about a process that is away.
 
 use crate::id::{PROCESSES, ProcessId};
-use crate::supervisor::Order;
+use crate::supervisor::{ON_EXIT_MS, Order};
 use crate::turns::Fuel;
-use crate::{Completion, Error, OpId};
+use crate::{Completion, Error, OpId, Time};
 
 /// What a step of a job says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum Step {
 pub trait Job<P> {
     /// Does about `units` of work, which is meant to take
     /// [`crate::turns::CHUNK_US`]. What a unit is, the job chooses: a step gets
-    /// 32 to 256 of them, as its earlier steps took.
+    /// 16 to 200 of them, as its earlier steps took.
     fn step(&mut self, process: &mut P, units: u32) -> Step;
 
     /// The job is cancelled. `true` once nothing it started still uses the
@@ -178,21 +178,39 @@ pub enum Do {
 
 /// What is left to do when a process has come back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owed {
-    /// Give the result of the job to the operation.
-    Nothing,
-    /// Carry out `Order::Exit`, which is still running out its time.
+pub enum Then {
+    /// Give this result to the operation that the process waits for, and
+    /// release what it refers to if the operation has gone.
+    Result(Completion),
+    /// Carry out `Order::Exit`.
     Exit,
+    /// Nothing: the time for `on_exit` is over and `Order::Drop` is coming.
+    AwaitDrop,
     /// Carry out `Order::Drop`.
     Drop,
 }
 
+/// What a job that ended without a result gives the process. Only an order
+/// cancels a job, and then the result is not given.
+const LOST: Completion = Completion {
+    status: Err(Error::Stale),
+    words: [0; 2],
+};
+
 /// A process that has come back from the worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
-    pub owed: Owed,
+    pub then: Then,
     /// A page covers its screen, so it gets no turn until `Order::Resume`.
     pub paused: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Owed {
+    Nothing,
+    /// `on_exit`, if the process is back before this time.
+    Exit(Time),
+    Drop,
 }
 
 #[derive(Clone, Copy)]
@@ -242,11 +260,15 @@ impl Custody {
         (away.op.process() == process).then_some(away.op)
     }
 
-    /// What to do with an order of the supervisor.
-    pub fn order(&mut self, order: Order) -> Do {
+    /// What to do with an order of the supervisor, which the owner has at
+    /// `now`.
+    pub fn order(&mut self, order: Order, now: Time) -> Do {
         let (id, owed) = match order {
             Order::Pause(id) | Order::Resume(id) => (id, Owed::Nothing),
-            Order::Exit(id) => (id, Owed::Exit),
+            Order::Exit(id) => {
+                let until = Time(now.0.saturating_add(ON_EXIT_MS));
+                (id, Owed::Exit(until))
+            }
             Order::Drop(id) => (id, Owed::Drop),
             _ => return Do::Now,
         };
@@ -265,9 +287,9 @@ impl Custody {
             Order::Pause(_) => Do::Hold(away.op),
             Order::Resume(_) => Do::Release(away.op),
             _ => {
-                let cancelled = away.owed != Owed::Nothing;
+                let cancelled = !matches!(away.owed, Owed::Nothing);
                 // A drop takes the place of an `on_exit` that has no time left.
-                if away.owed != Owed::Drop {
+                if !matches!(away.owed, Owed::Drop) {
                     away.owed = owed;
                 }
                 match cancelled {
@@ -278,14 +300,25 @@ impl Custody {
         }
     }
 
-    /// The worker has given the process of `op` back. `None` for a process that
-    /// was not lent for it.
-    pub fn returned(&mut self, op: OpId) -> Option<Returned> {
+    /// The worker has given the process of `op` back at `now`, with the result
+    /// of [`Back`]. `None` for a process that was not lent for it.
+    pub fn returned(
+        &mut self,
+        op: OpId,
+        result: Option<Completion>,
+        now: Time,
+    ) -> Option<Returned> {
         let place = op.process().slot().of_mut(&mut self.away);
         let away = place.filter(|away| away.op == op)?;
         *place = None;
+        let then = match away.owed {
+            Owed::Nothing => Then::Result(result.unwrap_or(LOST)),
+            Owed::Exit(until) if now < until => Then::Exit,
+            Owed::Exit(_) => Then::AwaitDrop,
+            Owed::Drop => Then::Drop,
+        };
         Some(Returned {
-            owed: away.owed,
+            then,
             paused: self.paused(op.process()),
         })
     }

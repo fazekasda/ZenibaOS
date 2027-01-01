@@ -52,17 +52,17 @@ impl Code {
 fn fuel_falls_at_once_and_rises_slowly() {
     let mut fuel = Fuel::new();
     fuel.learn(CHUNK_US);
-    assert_eq!(fuel.units(), 256);
+    assert_eq!(fuel.units(), 200);
     fuel.learn(CHUNK_US * 4);
-    assert_eq!(fuel.units(), 64);
+    assert_eq!(fuel.units(), 50);
     fuel.learn(1);
-    assert_eq!(fuel.units(), 128);
+    assert_eq!(fuel.units(), 100);
     fuel.learn(u64::MAX);
-    assert_eq!(fuel.units(), 32);
+    assert_eq!(fuel.units(), 16);
     for _ in 0..40 {
         fuel.learn(0);
     }
-    assert_eq!(fuel.units(), 256);
+    assert_eq!(fuel.units(), 200);
 }
 
 #[test]
@@ -84,7 +84,9 @@ fn a_slice_of_steady_code_takes_half_the_limit() {
 
 #[test]
 fn code_that_gets_ten_times_slower_keeps_the_limit() {
-    for cost in [20, 100, 500, 2_000] {
+    // Up to the 12 µs for a unit that are estimated for code in PSRAM, and
+    // beyond.
+    for cost in [20, 100, 500, 2_000, 5_000, 9_000, 12_000, 15_000, 30_000] {
         let mut worst = 0;
         // The slowdown starts at every 10 µs of a slice, also inside a chunk.
         for after_us in (0..SLICE_US).step_by(10) {
@@ -104,9 +106,12 @@ fn code_that_gets_ten_times_slower_keeps_the_limit() {
 
 #[test]
 fn the_last_chunk_is_short_however_much_slower_the_code_gets() {
-    // 20 ns a unit, then 9 µs: 450 times slower.
-    for after_us in (0..SLICE_US).step_by(10) {
-        let code = Code::new(20);
+    // Fast code, then 12.9 µs a unit: up to 600 times slower.
+    for (fast, after_us) in [20, 300, 1_000]
+        .into_iter()
+        .flat_map(|fast| (0..SLICE_US).step_by(10).map(move |at| (fast, at)))
+    {
+        let code = Code::new(fast);
         let mut fuel = Fuel::new();
         code.slice(&mut fuel);
         let from = code.now_ns.get() + after_us * 1_000;
@@ -115,7 +120,11 @@ fn the_last_chunk_is_short_however_much_slower_the_code_gets() {
             &mut fuel,
             || code.now_ns.get() / 1_000,
             |units| {
-                let cost = if code.now_ns.get() >= from { 9_000 } else { 20 };
+                let cost = if code.now_ns.get() >= from {
+                    12_900
+                } else {
+                    fast
+                };
                 code.now_ns.set(code.now_ns.get() + u64::from(units) * cost);
                 ControlFlow::Continue(())
             },
@@ -150,7 +159,7 @@ fn a_slice_ends_when_the_process_does_or_the_clock_stands() {
             ControlFlow::Continue(())
         },
     );
-    assert_eq!((stopped, runs), (None, 512));
+    assert_eq!((stopped, runs), (None, 1024));
 }
 
 /// The core of the background processes: `busy` processes that never stop, and
@@ -176,7 +185,7 @@ fn core(busy: usize, jobs: u32, from: u64, for_us: u64) -> Core {
     let mut left = u64::from(jobs) * (for_us / 3);
     while now - from < for_us {
         let ready = core::array::from_fn(|at| at < busy);
-        match turns.next(ready, now, None) {
+        match turns.next(ready, now, None, None) {
             Next::Run(at) => {
                 if let Some(before) = started[at].replace(now) {
                     out.longest_us = out.longest_us.max(now - before);
@@ -227,31 +236,68 @@ fn turns_go_on_near_the_end_of_time() {
     let rest = Next::Rest {
         until_us: Some(u64::MAX),
     };
-    assert_eq!(turns.next([true, true], u64::MAX - 1, None), rest);
+    assert_eq!(turns.next([true, true], u64::MAX - 1, None, None), rest);
     // A deadline is seen to, also while the task gives way.
     let earlier = Next::Rest { until_us: Some(7) };
-    assert_eq!(turns.next([true, true], u64::MAX - 1, Some(7)), earlier);
-    assert_eq!(turns.next([true, true], u64::MAX, None), Next::Run(1));
+    assert_eq!(
+        turns.next([true, true], u64::MAX - 1, Some(7), None),
+        earlier
+    );
+    assert_eq!(turns.next([true, true], u64::MAX, None, None), Next::Run(1));
     assert_eq!(micros(Time(u64::MAX)), u64::MAX);
 }
 
 #[test]
 fn a_process_that_polls_waits_and_the_task_sleeps_to_the_earliest_time() {
     let mut turns = Turns::<2>::new();
-    assert_eq!(turns.next([true, true], 0, None), Next::Run(0));
+    assert_eq!(turns.next([true, true], 0, None, None), Next::Run(0));
     turns.ran(0, true, false, 100);
     // The other one goes on meanwhile.
-    assert_eq!(turns.next([true, true], 100, None), Next::Run(1));
+    assert_eq!(turns.next([true, true], 100, None, None), Next::Run(1));
     turns.ran(1, false, false, 200);
     let mut seen = Vec::new();
     for wake in [None, Some(500), Some(5_000)] {
-        seen.push(turns.next([true, false], 200, wake));
+        seen.push(turns.next([true, false], 200, wake, None));
     }
     let until = |us| Next::Rest { until_us: Some(us) };
     assert_eq!(seen, [until(1_100), until(500), until(1_100)]);
-    assert_eq!(turns.next([true, false], 1_100, None), Next::Run(0));
+    assert_eq!(turns.next([true, false], 1_100, None, None), Next::Run(0));
     assert_eq!(
-        turns.next([false, false], 1_100, None),
+        turns.next([false, false], 1_100, None, None),
         Next::Rest { until_us: None }
     );
+}
+
+#[test]
+fn the_task_gets_a_past_time_only_for_what_it_sees_to_without_a_slice() {
+    let times = [
+        None,
+        Some(0),
+        Some(999),
+        Some(1_000),
+        Some(2_000),
+        Some(9_000),
+    ];
+    for (others_wait, polls, ready, now) in [false, true]
+        .into_iter()
+        .flat_map(|o| [false, true].map(|p| (o, p)))
+        .flat_map(|(o, p)| [false, true].map(|r| (o, p, r)))
+        .flat_map(|(o, p, r)| [1_000, 1_500, 2_000, 6_000, 7_000].map(|n| (o, p, r, n)))
+    {
+        let mut turns = Turns::<1>::new();
+        turns.ran(0, polls, others_wait, 1_000);
+        for wake in times {
+            for load in times {
+                if let Next::Rest {
+                    until_us: Some(until),
+                } = turns.next([ready], now, wake, load)
+                {
+                    assert!(
+                        until > now || wake == Some(until),
+                        "{wake:?} {load:?} {now}"
+                    );
+                }
+            }
+        }
+    }
 }
