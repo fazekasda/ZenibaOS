@@ -352,7 +352,7 @@ A built-in module is a `static` table (`module::Module`) of static names and mem
 
 **Files come in pieces.** `stat` gives the size, one allocation takes it without clearing it, and each step reads 4 KiB into it. Nothing reads a byte before the host has written it: a read that ends early, or fails, raises `OSError` and the block is dropped. A file that has grown is read to its old size. The content then goes through the build of `exec`, or through the loader, in their steps. A stop works in every step, and a call of `Vm::interrupt` can start while a file is read or built.
 
-**Differences.** `builtins.__import__` cannot be replaced, as no name of `builtins` can be stored. A built-in module has no `__dict__`: its members are a table in flash, not a dictionary. There are no frozen modules. A path longer than 512 bytes is `RuntimeError`, as in MicroPython. The main program is not read this way yet: `Vm::start_source` takes it whole.
+**Differences.** `builtins.__import__` cannot be replaced, as no name of `builtins` can be stored. A built-in module has no `__dict__`: its members are a table in flash, not a dictionary. There are no frozen modules. No part of a dotted name may be empty: `a..b` and `a.` raise `ImportError`, where MicroPython imports `a`. `__import__` takes no `bytes` as the name. A source file that is not UTF-8 raises `SyntaxError`, where MicroPython takes its bytes. A path longer than 512 bytes is `RuntimeError`, as in MicroPython. The main program is not read this way yet: `Vm::start_source` takes it whole.
 
 ### The modules of the VM
 

@@ -181,9 +181,17 @@ fn append(frame: &mut Native<'_, '_>, path: &mut Path, text: &[u8]) -> Result<()
 /// Gives a text that did not fit into a [`Path`] its exception.
 fn fitted(frame: &mut Native<'_, '_>, pushed: Result<(), Fault>) -> Result<(), Fault> {
     match pushed {
-        Err(Fault::Raise) => Err(frame.context().raise(Error::Recursion)),
+        Err(Fault::Raise) => Err(too_long(frame)?),
         other => other,
     }
+}
+
+/// The `RuntimeError` without a text that MicroPython raises for a path that
+/// is longer than it holds.
+fn too_long(frame: &mut Native<'_, '_>) -> Result<Fault, Fault> {
+    let context = frame.context();
+    let error = exception::new(context.heap, object::RUNTIME_ERROR, Value::EMPTY_TUPLE)?;
+    Ok(frame.throw(error))
 }
 
 fn new_str(heap: &mut Heap<'_>, text: &[u8]) -> Result<Value, Fault> {
@@ -284,9 +292,9 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         frame.pop()?;
     }
     let step = frame.step()?;
-    if matches!(step, READ | BUILD) {
-        frame.interruptible()?;
-    }
+    // A stop is taken in every step: a long `sys.path` makes many without a
+    // branch of the program.
+    frame.interruptible()?;
     match step {
         SETUP => setup(frame),
         NEXT_PART => next_part(frame),
@@ -353,7 +361,12 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::Done(Value::NONE)
         }),
         ADOPT => adopt(frame),
-        ADOPTED => advance(frame),
+        // The parent has the submodule only now: a `__setattr__` that raises
+        // leaves it to `forget`.
+        ADOPTED => {
+            frame.set_slot(ADDED, Value::NULL)?;
+            advance(frame)
+        }
         SIZE_OF_FILE => size_of_file(frame),
         _ => Err(Fault::Corrupt),
     }
@@ -421,17 +434,22 @@ fn setup(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         let package = dict::get(context.heap, globals, names::__PATH__)?.is_some();
         // A package counts as one level of its own.
         level -= usize::from(package);
-        let current = dict::get(context.heap, globals, names::__NAME__)?;
-        let current = match current {
-            Some(current) => string::text(context.heap, current)?,
-            None => None,
+        let Some(current) = dict::get(context.heap, globals, names::__NAME__)? else {
+            let args = context.heap.alloc_filling(Kind::Tuple, 1)?;
+            context.heap.fill(args, &[names::__NAME__])?;
+            let error = exception::new(context.heap, object::KEY_ERROR, args)?;
+            return Err(frame.throw(error));
         };
         let mut own = Path::new();
-        if let Some(Text::Str(text)) = current
-            && own.push(text).is_err()
-        {
-            return Err(context.raise(Error::Recursion));
-        }
+        let pushed = match string::text(context.heap, current)? {
+            Some(Text::Str(text) | Text::Bytes(text)) => own.push(text),
+            None => {
+                let class = ops::type_name(&context, current)?;
+                return Err(context.raise(Error::NotStr(class)));
+            }
+        };
+        fitted(frame, pushed)?;
+        let mut context = frame.context();
         let current = own.bytes();
         let mut at = own.len;
         while level != 0 && at > 0 {
@@ -491,10 +509,18 @@ fn next_part(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         let which = if from == Value::NONE { TOP } else { OUTER };
         return Ok(Step::Done(frame.slot(which)?));
     }
+    // A part has at least one byte, so each round gets on. A dot at the start
+    // of the name belongs to the first part, as in the reference.
     let start = if done == 0 { 0 } else { done + 1 };
-    let rest = full.bytes().get(start..).ok_or(Fault::Corrupt)?;
-    let end = start + rest.iter().position(|&b| b == b'.').unwrap_or(rest.len());
-    let prefix = full.bytes().get(..end).ok_or(Fault::Corrupt)?;
+    let from = if done == 0 { 1 } else { start };
+    let rest = full.bytes().get(from..).unwrap_or_default();
+    let dot = rest.iter().position(|&b| b == b'.');
+    let end = dot.map_or(full.len, |at| from + at);
+    let empty = start == full.len || (done != 0 && full.bytes().get(start) == Some(&b'.'));
+    let prefix = full
+        .bytes()
+        .get(..if empty { start } else { end })
+        .ok_or(Fault::Corrupt)?;
     let mut context = frame.context();
     // Each prefix is hashed and looked up.
     context.charge(end / 4);
@@ -505,6 +531,9 @@ fn next_part(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             .intern(context.heap, prefix)?
             .map_err(|_| Fault::Corrupt)?,
     };
+    if empty {
+        return Err(context.raise(Error::NoModule(key)));
+    }
     frame.set_slot(KEY, key)?;
     Ok(Step::More(LOOK_UP))
 }
@@ -521,8 +550,12 @@ fn look_up(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return take(frame, value);
     }
     let text = copy_of(frame, KEY)?;
-    let part = find_static(last_part(text.bytes()));
     let outer = frame.slot(OUTER)?;
+    // The first part may begin with a dot, so it is all of the key.
+    let part = match outer.is_null() {
+        true => find_static(text.bytes()),
+        false => find_static(last_part(text.bytes())),
+    };
     if key == names::__MAIN__ {
         let main = frame.main_module()?;
         return take(frame, main);
@@ -597,11 +630,9 @@ fn path_of_package(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return Err(context.raise(Error::NotStr(class)));
     };
     let mut joined = Path::new();
-    let fits = joined.push(text).is_ok();
+    let pushed = joined.push(text);
     let key = copy_of(frame, KEY)?;
-    if !fits {
-        return Err(frame.context().raise(Error::Recursion));
-    }
+    fitted(frame, pushed)?;
     append(frame, &mut joined, b"/")?;
     append(frame, &mut joined, last_part(key.bytes()))?;
     let joined = new_str(frame.context().heap, joined.bytes())?;
@@ -630,7 +661,7 @@ fn candidate(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     fits &= joined.push(key.bytes()).is_ok();
     if !fits {
-        return Err(context.raise(Error::Recursion));
+        return Err(too_long(frame)?);
     }
     let joined = new_str(context.heap, joined.bytes())?;
     frame.set_slot(PATH, joined)?;
@@ -673,6 +704,12 @@ fn new_module(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn register(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let loaded = modules(frame)?;
     let (key, module) = (frame.slot(KEY)?, frame.slot(MODULE)?);
+    // While the host was asked, a call from outside may have imported it. Then
+    // that one is the module, and the parent gets it.
+    if let Some(there) = dict::get(frame.context().heap, loaded, key)? {
+        frame.set_slot(MODULE, there)?;
+        return Ok(Step::More(ADOPT));
+    }
     let mut context = frame.context();
     context.charge(dict::store_cost(context.heap, loaded, key)?);
     if !dict::set_step(context.heap, loaded, key, module)? {
@@ -722,8 +759,10 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     context.charge((end - done) / 2);
     let target = context.heap.bytes_mut(data)?;
     let into = target.get_mut(done..end).ok_or(Fault::Corrupt)?;
+    // A host that takes its files back, and an error number that is none, are
+    // mistakes of the host: the read fails.
     let Some(files) = context.host.files() else {
-        return Err(Fault::Corrupt);
+        return Err(os_error(frame, EIO)?);
     };
     let offset = u32::try_from(done).map_err(|_| Fault::Corrupt)?;
     let count = match files.read(path.bytes(), offset, into) {
@@ -735,6 +774,7 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             });
         }
         Answer::Failed(errno) => {
+            let errno = Value::int(errno).map_or(EIO, |_| errno);
             return Err(os_error(frame, errno)?);
         }
     };
@@ -756,10 +796,13 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn build(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let work = frame.slot(WORK)?;
     if work.is_null() {
+        let frame_is_import = frame.slot(GLOBALS)?.is_null();
         let (data, file) = (frame.slot(DATA)?, frame.slot(FILE)?);
         let path = copy_of(frame, FILE)?;
         let heap = frame.context().heap;
-        let work = match path.bytes().ends_with(b".mpy") {
+        // `execfile` takes every file for a source.
+        let image = path.bytes().ends_with(b".mpy") && frame_is_import;
+        let work = match image {
             true => dynamic::new_image_build(heap, data, file)?,
             false => dynamic::new_build(heap, data, file, crate::compile::parser::Input::File)?,
         };
@@ -833,7 +876,6 @@ fn adopt(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     frame.set_slot(1, outer)?;
     frame.set_slot(2, part)?;
     frame.set_slot(3, module)?;
-    frame.set_slot(ADDED, Value::NULL)?;
     Ok(Step::Call {
         arguments: 3,
         then: ADOPTED,
@@ -898,8 +940,9 @@ fn execfile(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn size_of_file(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match stat(frame)? {
         Ok(Stat::File(size)) => found(frame, size, OPEN)?,
-        // `ENOENT`.
-        Ok(_) => return Err(os_error(frame, 2)?),
+        // `EISDIR` and `ENOENT`.
+        Ok(Stat::Folder) => return Err(os_error(frame, 21)?),
+        Ok(Stat::Missing) => return Err(os_error(frame, 2)?),
         Err(operation) => Step::Wait {
             operation,
             then: SIZE_OF_FILE,

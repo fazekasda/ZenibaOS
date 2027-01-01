@@ -464,3 +464,146 @@ fn texts_that_are_longer_than_a_path_raise() {
         "path\nname\njoined\n",
     );
 }
+
+#[test]
+fn dots_make_no_empty_part() {
+    let program = "def t(name):\n    try:\n        __import__(name)\n    except ImportError as e:\n        print(e)\nfor name in ('.a', '..', '...', 'a..b', 'a.', '.a.b', '.gc'):\n    t(name)\n";
+    writes(
+        &[("a/__init__.py", ""), ("./__init__.py", "")],
+        program,
+        "no module named '.a'\nno module named '..'\nno module named '..'\nno module named 'a.'\nno module named 'a.'\nno module named '.a'\nno module named '.gc'\n",
+    );
+}
+
+#[test]
+fn odd_globals_and_paths() {
+    writes(
+        &[("d/x.py", ""), ("bad.mpy", "x = 1\nprint('source', x)\n")],
+        "def t(f, *a):\n    try:\n        f(*a)\n    except (KeyError, TypeError, OSError) as e:\n        print(type(e).__name__, e)\nt(__import__, 'x', {}, None, None, 1)\nt(__import__, 'x', {'__name__': 1}, None, None, 1)\nt(execfile, 'd')\nt(execfile, 'bad.mpy')\n",
+        "KeyError __name__\nTypeError can't convert 'int' object to str implicitly\nOSError [Errno 21] EISDIR\nsource 1\n",
+    );
+}
+
+#[test]
+fn a_submodule_that_its_parent_does_not_take_is_not_kept() {
+    writes(
+        &[("p/s.py", "")],
+        "import sys\nclass P:\n    __path__ = 'p'\n    def __setattr__(self, name, value):\n        raise ValueError\nsys.modules['p'] = P()\ntry:\n    import p.s\nexcept ValueError:\n    print('p.s' in sys.modules)\n",
+        "False\n",
+    );
+}
+
+/// The output of `program`, whose function `h` is called from outside once,
+/// after `steps` runs of one unit of fuel or as soon after them as the VM
+/// takes it. The host answers every other call later. `None` when the program
+/// ended before the call.
+fn with_a_call(files: &[(&'static str, &str)], program: &str, steps: usize) -> Option<String> {
+    let mut files = drive(files);
+    files.later = true;
+    let room = Room::default();
+    let mut arena = std::vec![0; 256 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+    vm.start_source(program.as_bytes(), "main.py", Input::File)
+        .unwrap();
+    vm.set_arguments(&["main.py"], &[""]).unwrap();
+    let mut called = false;
+    for run in 0.. {
+        if !called
+            && run >= steps
+            && !vm.globals.is_null()
+            && let Some(function) = vm.global(vm.globals, "h")
+        {
+            called = vm.interrupt(function, &[]);
+        }
+        match vm.run(1) {
+            Status::Spent => {}
+            Status::Waiting(operation) => assert!(vm.deliver(operation, Value::NONE)),
+            Status::Finished => break,
+            status => {
+                while !vm.print_exception(u32::MAX).unwrap() {}
+                let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+                panic!("{status:?} {}", String::from_utf8_lossy(&drive.output));
+            }
+        }
+    }
+    let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+    called.then(|| String::from_utf8(drive.output.clone()).unwrap())
+}
+
+/// Wherever the call comes, each body runs once.
+#[track_caller]
+fn runs_once(
+    files: &[(&'static str, &str)],
+    program: &str,
+    stride: usize,
+    expected: &[&str],
+) {
+    for steps in (0..).step_by(stride) {
+        let Some(output) = with_a_call(files, program, steps) else {
+            assert!(steps > 20, "no call was made");
+            return;
+        };
+        let mut lines: Vec<&str> = output.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "call after {steps}: {output}");
+    }
+}
+
+#[test]
+fn two_imports_at_once_make_one_module() {
+    runs_once(
+        &[("m.py", "print('body')\n")],
+        "def h():\n    import m\nimport sys\nimport m\nfor x in (1, 2, 3):\n    pass\nprint(m is sys.modules['m'])\n",
+        1,
+        &["True", "body"],
+    );
+    runs_once(
+        &[
+            ("pkg/__init__.py", "print('pkg')\n"),
+            ("pkg/sub/__init__.py", "print('sub')\n"),
+            ("pkg/sub/leaf.py", "print('leaf')\n"),
+        ],
+        "def h():\n    import pkg.sub.leaf\nimport sys\nimport pkg.sub.leaf\nfor x in (1, 2, 3):\n    pass\nprint(pkg.sub is sys.modules['pkg.sub'], pkg.sub.leaf is sys.modules['pkg.sub.leaf'])\n",
+        7,
+        &["True True", "leaf", "pkg", "sub"],
+    );
+}
+
+#[test]
+fn stop_ends_an_import_of_a_long_text() {
+    let program = "try:\n    execfile('a' * 600)\nexcept RuntimeError:\n    pass\ntry:\n    __import__('x', {'__name__': 'a.' * 300}, None, None, 1)\nexcept RuntimeError:\n    pass\ntry:\n    __import__('b' * 200, {'__name__': 'a' * 400 + '.m'}, None, None, 1)\nexcept RuntimeError:\n    pass\n";
+    for steps in (0..100_000).step_by(97) {
+        let mut files = drive(&[]);
+        let room = Room::default();
+        let mut arena = std::vec![0; 256 * 1024];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+        vm.start_source(program.as_bytes(), "main.py", Input::File)
+            .unwrap();
+        let mut status = Status::Spent;
+        for _ in 0..steps {
+            status = vm.run(1);
+            if status != Status::Spent {
+                break;
+            }
+        }
+        if status == Status::Finished {
+            return;
+        }
+        vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
+        for _ in 0..10_000 {
+            status = vm.run(1);
+            if status != Status::Spent {
+                break;
+            }
+        }
+        assert!(
+            matches!(status, Status::Failed | Status::Finished),
+            "stop after {steps}: {status:?}"
+        );
+    }
+    panic!("the program did not end");
+}
