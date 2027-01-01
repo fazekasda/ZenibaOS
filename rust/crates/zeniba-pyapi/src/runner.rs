@@ -423,36 +423,32 @@ impl<'m, P: Platform> Runner<'m, P> {
         true
     }
 
-    /// One step at a time until the program is loaded, so that a failure of
+    /// Runs until the program is loaded and no further, so that a failure of
     /// the load is told from one of the program.
-    fn load(&mut self, mut fuel: u32) -> Turn {
-        while fuel > 0 {
-            fuel -= 1;
-            let status = self.vm.run(1);
-            if self.vm.is_loading() {
-                // The file has not come yet.
-                if matches!(status, Status::Waiting(_)) {
-                    return Turn::Waits;
-                }
-                continue;
-            }
+    fn load(&mut self, fuel: u32) -> Turn {
+        let status = self.vm.run_load(fuel);
+        if self.vm.is_loading() {
             return match status {
-                // A broken VM is not asked for a traceback.
-                Status::Corrupt => {
-                    self.stage = Stage::Over;
-                    Turn::Finished(Err(Cause::Broken))
-                }
-                Status::Failed => {
-                    let cause = self.failure(Cause::Broken);
-                    self.fail(cause)
-                }
-                _ => {
-                    self.stage = Stage::Running;
-                    Turn::Loaded
-                }
+                // The file has not come yet.
+                Status::Waiting(_) => Turn::Waits,
+                _ => Turn::Ran(Slice::Busy),
             };
         }
-        Turn::Ran(Slice::Busy)
+        match status {
+            // A broken VM is not asked for a traceback.
+            Status::Corrupt => {
+                self.stage = Stage::Over;
+                Turn::Finished(Err(Cause::Broken))
+            }
+            Status::Failed => {
+                let cause = self.failure(Cause::Broken);
+                self.fail(cause)
+            }
+            _ => {
+                self.stage = Stage::Running;
+                Turn::Loaded
+            }
+        }
     }
 
     fn failure(&self, otherwise: Cause) -> Cause {

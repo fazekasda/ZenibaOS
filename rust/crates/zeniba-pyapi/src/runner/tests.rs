@@ -72,6 +72,7 @@ struct Board {
     /// Every answer of the drive comes later, as the operation after the last.
     slow: bool,
     asked: Option<u32>,
+    bytes_read: usize,
 }
 
 /// The first operation of the drive.
@@ -116,6 +117,7 @@ impl Files for Board {
         let rest = content.get(offset as usize..).unwrap_or_default();
         let count = rest.len().min(into.len());
         into[..count].copy_from_slice(&rest[..count]);
+        self.bytes_read += count;
         Answer::Now(count)
     }
 }
@@ -335,6 +337,7 @@ fn an_exit_takes_effect_wherever_the_program_is() {
             std::format!("import net\ndef bye():\n    print('bye')\nnet.set(bye)\n{program}");
         for slices in [40, 41, 45, 200] {
             let mut one = One::new(&source);
+            assert_eq!(one.until(64, |turn| turn == Turn::Loaded), Turn::Loaded);
             one.run(slices);
             assert!(one.exit(), "{program}");
             assert_eq!(one.end(), Turn::Exited, "{program}");
@@ -795,12 +798,38 @@ fn of_file(content: Option<&str>, slow: bool, words: usize) -> One {
 fn runs_a_file_that_comes_in_pieces() {
     let source = std::format!("{}print('file', __name__, __file__)\n", "#\n".repeat(5000));
     let mut one = of_file(Some(&source), false, ARENA_WORDS);
-    // One piece of the file at a time, so the load takes many slices.
-    assert_eq!(one.slice(8), Turn::Ran(Slice::Busy));
-    assert_eq!(one.until(8, |turn| turn == Turn::Loaded), Turn::Loaded);
+    // A piece takes more than the fuel of one slice.
+    assert_eq!(loads_by_pieces(&mut one, 64, 1), source.len());
     assert_eq!(one.written(), "");
     assert_eq!(one.end(), Turn::Finished(Ok(())));
     assert_eq!(one.written(), "file __main__ app/main.py\n");
+}
+
+/// Slices `one` until it is loaded, and says how many bytes it has read. No
+/// slice reads more than `pieces` of them.
+fn loads_by_pieces(one: &mut One, fuel: u32, pieces: usize) -> usize {
+    let mut read = 0;
+    loop {
+        let turn = one.slice(fuel);
+        let now = one.runner.host().unwrap().platform.bytes_read;
+        assert!(now - read <= pieces * 4096, "{}", now - read);
+        read = now;
+        match turn {
+            Turn::Ran(Slice::Busy) => {}
+            turn => {
+                assert_eq!(turn, Turn::Loaded);
+                return read;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_file_of_a_fast_drive_comes_in_many_slices() {
+    let source = "#\n".repeat(500_000);
+    let mut one = of_file(Some(&source), false, 1024 * 1024);
+    // A piece is 128 of the fuel, so 400 of it are four pieces.
+    assert_eq!(loads_by_pieces(&mut one, 400, 4), source.len());
 }
 
 #[test]

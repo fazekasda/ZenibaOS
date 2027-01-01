@@ -64,6 +64,9 @@ pub const MARK_MASK: u32 = 0x3FFF_FFFF;
 /// it is now and answer `Failed` if the file has changed, also grown. The VM
 /// cannot tell. As the mark travels with the load, a host keeps nothing for a
 /// path, and two loads of one file do not disturb each other.
+///
+/// A mark of 30 bits is a fingerprint, not a version: two contents can have
+/// the same one, and then the change goes unnoticed.
 pub trait Files {
     fn stat(&mut self, path: &[u8]) -> Answer<Stat>;
     /// Copies bytes of the file from `offset` on into `into` and says how

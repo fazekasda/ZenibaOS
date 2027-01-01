@@ -241,8 +241,11 @@ fn program(options: &Options, errors: &Cell<bool>) -> Result<Program, ExitCode> 
             say(&format!("can't open file '{}'", path.display()));
             Err(ExitCode::from(2))
         }
-        // A module is imported, as any other: `-X compiler` is about a file
-        // and a command.
+        // The VM reads and compiles a module itself.
+        Source::Module(_) if theirs => {
+            say("-X compiler=mpy-cross does not go with -m");
+            Err(ExitCode::FAILURE)
+        }
         Source::Module(name) if options.write_mpy.is_none() => Ok(Program::Module(name.clone())),
         Source::Module(_) => {
             say("-X write-mpy does not go with -m");

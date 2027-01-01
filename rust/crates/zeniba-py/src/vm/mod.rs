@@ -185,6 +185,8 @@ pub struct Vm<'m> {
     collected: bool,
     /// The program is a file or a module of which no code has run yet.
     reading: bool,
+    /// `run` returns when `is_loading` ends, as [`Vm::run_load`] asks.
+    until_loaded: bool,
     /// The loader and the loaded module, until the module has its frame.
     loader: Value,
     module: Value,
@@ -251,6 +253,7 @@ impl<'m> Vm<'m> {
             collection: Collection::Off,
             collected: false,
             reading: false,
+            until_loaded: false,
             loader: Value::NULL,
             module: Value::NULL,
             globals: Value::NULL,
@@ -394,6 +397,17 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// As [`Vm::run`], and returns `Spent` as soon as [`Vm::is_loading`] is
+    /// false, before the first code of the program. An owner that tells a
+    /// failure of the load from one of the program calls it with all the fuel
+    /// it has: fuel for one step loses what the step charges beyond that.
+    pub fn run_load(&mut self, fuel: u32) -> Status {
+        self.until_loaded = true;
+        let status = self.run(fuel);
+        self.until_loaded = false;
+        status
+    }
+
     /// The owner's host.
     pub fn host(&mut self) -> &mut dyn Host {
         &mut *self.host
@@ -425,6 +439,9 @@ impl<'m> Vm<'m> {
                 | State::Loading
                 | State::Entering
                 | State::Running => {}
+            }
+            if self.until_loaded && !self.is_loading() {
+                return Status::Spent;
             }
             if let Some(operation) = self.blocked() {
                 return Status::Waiting(operation);
