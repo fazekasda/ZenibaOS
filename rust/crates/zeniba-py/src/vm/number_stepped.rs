@@ -85,14 +85,36 @@ fn longest_text(base: u32) -> usize {
 }
 
 fn int_new(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    if frame.step()? != 0 {
-        return int_parse(frame);
+    match frame.step()? {
+        0 => {}
+        // `__int__` of an instance, which the slots have.
+        2 => {
+            let arguments = usize::from(!frame.slot(1)?.is_null());
+            return Ok(Step::Call { arguments, then: 3 });
+        }
+        3 => {
+            let value = frame.top()?;
+            let mut cx = frame.context();
+            return match int::is_int(cx.heap, value)? {
+                true => Ok(Step::Done(value)),
+                false => Err(cx.raise(Error::BadType)),
+            };
+        }
+        _ => return int_parse(frame),
     }
     let given = frame.len()?;
     if given == 0 {
         return Ok(Step::Done(Value::int(0).ok_or(Fault::Corrupt)?));
     }
     let value = frame.slot(0)?;
+    if given == 1 {
+        let found = class::special(&mut frame.context(), value, names::__INT__)?;
+        if let Some((function, receiver)) = found {
+            frame.push(receiver)?;
+            frame.set_slot(0, function)?;
+            return Ok(Step::More(2));
+        }
+    }
     let base = match given {
         1 => None,
         _ => {
@@ -228,6 +250,8 @@ fn written(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
         Value::NONE => return new_str(cx, b"None"),
         Value::FALSE => return new_str(cx, b"False"),
         Value::TRUE => return new_str(cx, b"True"),
+        Value::ELLIPSIS => return new_str(cx, b"Ellipsis"),
+        Value::NOT_IMPLEMENTED => return new_str(cx, b"NotImplemented"),
         _ => {}
     }
     if float::is_float(cx.heap, value)? {
@@ -637,6 +661,8 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         return Ok(Step::More(1));
     }
+    // A long value takes many steps and no jump.
+    frame.interruptible()?;
     if step == 2 {
         return Ok(match step_to_str(frame, JOB)? {
             Some(text) => {
@@ -679,7 +705,7 @@ fn print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     if let Some((operation, target)) = display::str_target(cx, value)? {
         return Ok(Step::Operator {
             operation,
-            operands: [target, Value::NULL, Value::NULL],
+            operands: [target, display::PRINTED, Value::NULL],
             then: 4,
         });
     }

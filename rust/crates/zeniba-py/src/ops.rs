@@ -77,6 +77,12 @@ impl BinaryOp {
         BINARY.get(code as usize).copied()
     }
 
+    /// The number of [`Self::from_code`].
+    pub(crate) fn code(self) -> u8 {
+        let at = BINARY.iter().position(|&op| op == self);
+        at.and_then(|at| u8::try_from(at).ok()).unwrap_or(u8::MAX)
+    }
+
     pub fn is_inplace(self) -> bool {
         (Self::InplaceOr as usize..Self::Or as usize).contains(&(self as usize))
     }
@@ -208,6 +214,9 @@ pub enum Outcome {
     Seq(seq::Job),
     /// As [`Reply::Frame`].
     Frame(Value, Value, Value),
+    /// A frame that calls the methods of the operands, with the code of the
+    /// operator (`special::ARITHMETIC`).
+    Arithmetic(i32, Value, Value),
     Keyed(Keyed),
     /// As [`Reply::Fill`].
     Fill(Fill),
@@ -408,6 +417,15 @@ pub fn unary(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Valu
     }
 }
 
+/// An operand of `op` as the built-in types take it. `in` walks its container,
+/// which every built-in base can.
+fn with_base(cx: &mut Context<'_, '_>, op: BinaryOp, value: Value) -> Result<Value, Fault> {
+    match op {
+        BinaryOp::In => class::native_part(cx.heap, value),
+        _ => class::operand_part(cx.heap, value),
+    }
+}
+
 /// `False` and `True` as the integers that they are in arithmetic.
 pub(crate) fn as_number(value: Value) -> Value {
     let int = |n| Value::int(n).unwrap_or(value);
@@ -444,6 +462,16 @@ pub fn binary(
     if let Some(frame) = class::comparison(cx, op, left, right)? {
         return Ok(Outcome::Frame(frame, left, right));
     }
+    // An error names the right operand as it was given, as MicroPython does,
+    // which never takes its base.
+    let given = right;
+    // An arithmetic operator on an instance: a method, or the built-in types
+    // with the operands that the order settles on.
+    let (op, left, right, settled) = match special::arithmetic(cx, op, left, right)? {
+        Some(special::Order::Frame(code, a, b)) => return Ok(Outcome::Arithmetic(code, a, b)),
+        Some(special::Order::Builtin(op, a, b)) => (op, a, b, true),
+        None => (op, left, right, false),
+    };
     // What the class of the container says comes before its built-in base,
     // but a base with items of its own also answers `in` itself, whatever
     // `__iter__` and `__getitem__` say.
@@ -458,18 +486,19 @@ pub fn binary(
     // a format, which may have its own `__str__`.
     let (left, right) = match op {
         BinaryOp::ExceptionMatch => (left, right),
+        _ if settled => (left, right),
         _ => {
             // The container may ask this item how it compares and hashes,
             // so its class has to be there.
             let own = op == BinaryOp::In && asks_item(cx, right, left)?;
             let left = match own {
                 true => left,
-                false => class::native_part(cx.heap, left)?,
+                false => with_base(cx, op, left)?,
             };
             let format = op.plain() == BinaryOp::Modulo && string::text(cx.heap, left)?.is_some();
             let right = match format {
                 true => right,
-                false => class::native_part(cx.heap, right)?,
+                false => with_base(cx, op, right)?,
             };
             (left, right)
         }
@@ -533,8 +562,12 @@ pub fn binary(
         None => {
             // For a small integer and a float MicroPython names the operator
             // as it stands, also in place (`mp_binary_op`).
-            let as_given = left.as_int().is_some() && crate::float::is_float(cx.heap, right)?;
+            let as_given = left.as_int().is_some() && crate::float::is_float(cx.heap, given)?;
             let op = if as_given { op } else { plain };
+            let right = match !settled && class::is_instance(cx.heap, given)? {
+                true => given,
+                false => right,
+            };
             let (left, right) = (type_name(cx, left)?, type_name(cx, right)?);
             Err(cx.raise(Error::UnsupportedBinary { op, left, right }))
         }
@@ -551,7 +584,12 @@ pub(crate) fn operate(
 ) -> Result<Outcome, Fault> {
     let reply = match operation {
         Operation::Binary(op) => return binary(cx, op, left, right),
-        Operation::PowMod => number::pow_mod(cx, left, right, third)?,
+        Operation::PowMod => {
+            let left = class::operand_part(cx.heap, left)?;
+            let right = class::operand_part(cx.heap, right)?;
+            let third = class::operand_part(cx.heap, third)?;
+            number::pow_mod(cx, left, right, third)?
+        }
         Operation::Item => item(cx, left, right, Item::Load)?,
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
@@ -587,8 +625,12 @@ pub(crate) fn operate(
             let none = seq::New::Items(Value::EMPTY_TUPLE);
             seq::splice(cx, left, at, at + 1, none, Value::NONE)?
         }
+        Operation::DivMod if class::has(cx, left, names::__DIVMOD__)? => {
+            return Ok(Outcome::Arithmetic(special::DIVMOD, left, right));
+        }
         Operation::DivMod => {
-            let (left, right) = (as_number(left), as_number(right));
+            let left = as_number(class::operand_part(cx.heap, left)?);
+            let right = as_number(class::operand_part(cx.heap, right)?);
             match number::divmod(cx, left, right)? {
                 Some(reply) => reply,
                 None => {

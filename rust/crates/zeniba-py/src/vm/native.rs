@@ -34,6 +34,9 @@ pub(crate) enum Sent {
 /// over a long iterator can still be stopped. It divides `2^32`, so a count
 /// that wraps keeps the distance.
 const ITEMS_PER_LOOK: u32 = 1024;
+/// The nested values that a report of an exception writes before a stop can
+/// end it. A few lists can hold one another so that the text has no end.
+const REPORT_WHOLE: u32 = 32 * ITEMS_PER_LOOK;
 
 /// How a step of an operation ends.
 #[derive(Clone, Copy)]
@@ -439,12 +442,30 @@ impl<'m> Vm<'m> {
                         // Frames that ask for each other make no jump, so
                         // this is where a long walk is stopped.
                         self.walked = self.walked.wrapping_add(1);
-                        if self.walked.is_multiple_of(ITEMS_PER_LOOK) && !self.interrupted.is_null()
-                        {
+                        // A report of an exception, which writes to the host
+                        // with no sink, comes out whole up to a length. The
+                        // first frame of one is asked for by another.
+                        let writes =
+                            |function| function == object::WRITE || function == object::WRITE_STR;
+                        let look = if b.is_null() && writes(object) {
+                            self.reported = match writes(self.frame()?.function) {
+                                true => self.reported.saturating_add(1),
+                                false => 0,
+                            };
+                            self.reported > REPORT_WHOLE
+                        } else {
+                            self.walked.is_multiple_of(ITEMS_PER_LOOK)
+                        };
+                        if look && !self.interrupted.is_null() {
                             self.take_interrupt()?;
                             return Err(Fault::Raise);
                         }
                         self.push_operation(object, &[a, b], 0, After::Resume(then))?;
+                    }
+                    Outcome::Arithmetic(code, a, b) => {
+                        let code = Value::int(code).ok_or(Fault::Corrupt)?;
+                        let args = [a, b, code];
+                        self.push_operation(object::ARITHMETIC, &args, 0, After::Resume(then))?;
                     }
                     Outcome::Keyed(keyed) => {
                         self.start_keyed(keyed, 0, After::Resume(then))?;

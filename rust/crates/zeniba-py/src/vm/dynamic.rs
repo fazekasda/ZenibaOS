@@ -523,6 +523,8 @@ fn repl_print(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             Step::More(2)
         }
         2 => {
+            // A long text takes many steps and no jump.
+            frame.interruptible()?;
             let text = frame.top()?;
             let done = frame.slot(0)?.as_int().ok_or(Fault::Corrupt)?;
             let done = usize::try_from(done).map_err(|_| Fault::Corrupt)?;

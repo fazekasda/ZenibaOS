@@ -122,6 +122,70 @@ pub(crate) fn set(heap: &mut Heap<'_>, array: Value, at: usize, byte: u8) -> Res
     Ok(())
 }
 
+/// A writer's `bytearray` with this many bytes does not grow in one step.
+/// The pieces of `json.dumps` and the messages that are written at once stay
+/// shorter.
+const GROWN_AT_ONCE: usize = 6 * 1024;
+/// The bytes that one step of [`grow`] copies or clears.
+const GROWTH_PIECE: usize = 8 * 1024;
+
+/// [`extend_bytes`] for a writer that alone can reach the `bytearray`. A long
+/// one that is full gives [`Fault::Grow`] instead, at the same moment at which
+/// it would grow here. The writer makes the block with [`larger`] and fills it
+/// with [`grow`], so it takes no more memory than in one step.
+pub(crate) fn extend_in_steps(
+    cx: &mut Context<'_, '_>,
+    array: Value,
+    bytes: &[u8],
+) -> Result<(), Fault> {
+    let len = len(cx.heap, array)?;
+    let end = len.checked_add(bytes.len()).ok_or(Fault::NoSpace)?;
+    let full = len >= GROWN_AT_ONCE && end > room(cx.heap, array)?;
+    #[cfg(test)]
+    let full = full && !at_once::get();
+    if full {
+        return Err(Fault::Grow(u32::try_from(end).map_err(|_| Fault::NoSpace)?));
+    }
+    extend_bytes(cx, array, bytes)
+}
+
+/// The block for a `bytearray` that has to hold `end` bytes, not filled yet.
+pub(crate) fn larger(cx: &mut Context<'_, '_>, end: usize) -> Result<Value, Fault> {
+    let size = end.saturating_mul(2).max(MIN_ROOM);
+    cx.heap.alloc_bytes_uninit(Kind::Bytes, size)
+}
+
+/// One step that fills `larger`, of which `done` bytes are filled. `None` when
+/// it has become the data of the `bytearray`. It allocates nothing.
+pub(crate) fn grow(
+    cx: &mut Context<'_, '_>,
+    array: Value,
+    larger: Value,
+    done: usize,
+) -> Result<Option<usize>, Fault> {
+    let len = len(cx.heap, array)?;
+    let size = cx.heap.bytes(larger)?.len();
+    let old = data(cx.heap, array)?;
+    let end = if done < len { len } else { size };
+    let count = end.saturating_sub(done).min(GROWTH_PIECE);
+    if done < len {
+        // Read and written.
+        cx.charge(count / 2);
+        cx.heap.copy_bytes(old, done, larger, done, count)?;
+    } else {
+        // The rest is read by nothing, but has to hold bytes.
+        cx.charge(count / 4);
+        let rest = cx.heap.bytes_mut(larger)?.get_mut(done..done + count);
+        rest.ok_or(Fault::Corrupt)?.fill(0);
+    }
+    if done + count < size {
+        return Ok(Some(done + count));
+    }
+    set_data(cx.heap, array, larger)?;
+    cx.heap.free(old)?;
+    Ok(None)
+}
+
 /// Adds a byte at the end. Data that is full moves to a block twice as large
 /// in one go, as a list does.
 pub(crate) fn append(cx: &mut Context<'_, '_>, array: Value, byte: u8) -> Result<(), Fault> {
@@ -296,6 +360,10 @@ pub(crate) fn extend_bytes(
     array: Value,
     bytes: &[u8],
 ) -> Result<(), Fault> {
+    // A `bytearray` that never held a byte has no block to write into.
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let len = len(cx.heap, array)?;
     // Without data there is no block to write nothing into.
     if bytes.is_empty() {
@@ -321,4 +389,22 @@ pub(crate) fn extend_bytes(
     let target = cx.heap.bytes_mut(block)?.get_mut(len..end);
     target.ok_or(Fault::Corrupt)?.copy_from_slice(bytes);
     set_len(cx.heap, array, end)
+}
+
+/// Lets a test grow in one step, to compare what fits.
+#[cfg(test)]
+pub(crate) mod at_once {
+    extern crate std;
+
+    std::thread_local! {
+        static SET: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    pub(super) fn get() -> bool {
+        SET.with(core::cell::Cell::get)
+    }
+
+    pub(crate) fn set(value: bool) {
+        SET.with(|set| set.set(value));
+    }
 }

@@ -285,6 +285,7 @@ objects! {
     LESS_EQUAL_METHOD = Object::Stepped(&special::LESS_EQUAL_METHOD),
     MORE_EQUAL_METHOD = Object::Stepped(&special::MORE_EQUAL_METHOD),
     CONTAINS_METHOD = Object::Stepped(&special::CONTAINS_METHOD),
+    ARITHMETIC = Object::Stepped(&special::ARITHMETIC),
     SORT = Object::Stepped(&order::SORT),
     SORTED = Object::Stepped(&order::SORTED),
     MIN = Object::Stepped(&order::MIN),
