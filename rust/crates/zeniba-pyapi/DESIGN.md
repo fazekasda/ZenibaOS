@@ -142,15 +142,17 @@ An app is a folder directly under `rust-apps/` on the drive with a `main.py` or 
 
 **Folder names** are 1 to 51 bytes of ASCII letters, digits, `-`, `_` and `.`, with no dot at either end. FAT drops a dot at the end, and hosts hide what starts with one.
 
-**App numbers.** `Apps` gives each folder the `App` of the supervisor, from 1 up, because 0 is the REPL. Names are compared without ASCII case, as FAT does. A number is never freed, so that the failures of an app stay with it while the system runs. The table has 64 places. A badge in development can fill it by renaming folders. Then no new folder starts until a restart, and the reason says so.
+**App numbers.** `Apps` gives each folder the `App` of the supervisor, from 1 up, because 0 is the REPL. Names are compared without ASCII case, as FAT does. A number is never freed, so that the failures of an app stay with it while the system runs. The table has 64 places. A badge in development can fill it by renaming folders. Then no new folder starts until a restart, and the reason says so. A list of folders (RS61) must not call `Apps::number`, as that uses up the places.
 
 **`app.json`** is at most 1,024 bytes of UTF-8 and one JSON object. A byte order mark at the start is accepted. Objects and lists go 8 deep, the outer object included.
 
 | Key | Value | Absent |
 | --- | --- | --- |
-| `name` | 1 to 32 bytes, no control characters | The owner shows the folder name |
-| `memory` | A whole number from 16 to 8192, in KB, without sign, fraction or exponent. So `1e3` and `2048.0` are refused | 2,048 in the foreground, 1,024 in the background |
-| `background` | A file of the folder: a Python name and `.py` or `.mpy`, at most 32 bytes | No second program |
+| `name` | 1 to 32 bytes, not only spaces, no control characters and none that change the direction of text | The owner shows the folder name |
+| `memory` | The arena of `main.py` in KB: a whole number from 16 to 8192, without sign, leading zero, fraction or exponent. So `1e3` and `2048.0` are refused | 2,048 |
+| `background` | A file of the folder: a Python name and `.py` or `.mpy`, at most 32 bytes. Not `main.py` or `main.mpy` in any case, which would run one program twice | No second program |
 | `needs` | A list of `"ethernet"`, `"ip"` and `"monitor"` | Nothing |
 
-Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. The supervisor decides whether the memory is free.
+Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. A file that is no JSON is refused with its line.
+
+The background program gets 1,024 KB for now, whatever `memory` says. The supervisor decides whether the memory is free.

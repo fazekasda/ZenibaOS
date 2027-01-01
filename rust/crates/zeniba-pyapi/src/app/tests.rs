@@ -46,6 +46,20 @@ fn refuses_wrong_values() {
         ("{\"name\": \"a\\nb\"}".into(), Refused::Name),
         ("{\"name\": 1}".into(), Refused::Name),
         ("{\"name\": null}".into(), Refused::Name),
+        ("{\"memory\": 0512}".into(), Refused::Memory),
+        ("{\"memory\": 000064}".into(), Refused::Memory),
+        ("{\"name\": \"   \"}".into(), Refused::Name),
+        ("{\"name\": \"a\u{202E}b\"}".into(), Refused::Name),
+        ("{\"name\": \"\\u200f\"}".into(), Refused::Name),
+        ("{\"name\": \"a\u{2066}\"}".into(), Refused::Name),
+        (
+            "{\"background\": \"main.py\"}".into(),
+            Refused::BackgroundIsMain,
+        ),
+        (
+            "{\"background\": \"Main.MPY\"}".into(),
+            Refused::BackgroundIsMain,
+        ),
         ("{\"memory\": 15}".into(), Refused::Memory),
         ("{\"memory\": 8193}".into(), Refused::Memory),
         ("{\"memory\": 99999999999999}".into(), Refused::Memory),
@@ -69,11 +83,19 @@ fn refuses_wrong_values() {
 
 #[test]
 fn refuses_what_is_not_json() {
+    for text in ["[]", "1", "\"x\"", " null ", "[{\"a\": 1}]"] {
+        assert_eq!(parse(text), Err(Refused::ManifestNotObject), "{text}");
+    }
     for text in [
         "",
-        "[]",
-        "1",
+        "[",
+        "[1,]",
+        "1 2",
         "{",
+        "{\"needs\": [\"ip\",]}",
+        "{\"needs\": [,]}",
+        "{\"name\": }",
+        "{\"memory\": ,}",
         "{}{}",
         "{} x",
         "{\"a\"}",
@@ -96,12 +118,44 @@ fn refuses_what_is_not_json() {
         "{\"a\": \"\\u12g4\"}",
         "{\"a\": \"",
     ] {
-        assert_eq!(parse(text), Err(Refused::ManifestSyntax), "{text}");
+        assert!(
+            matches!(parse(text), Err(Refused::ManifestSyntax { .. })),
+            "{text}"
+        );
     }
-    assert_eq!(
-        Manifest::parse(b"{\"a\": \"\xFF\"}"),
-        Err(Refused::ManifestSyntax)
-    );
+}
+
+#[test]
+fn says_the_line_of_a_mistake() {
+    for (bytes, line) in [
+        (&b""[..], 1),
+        (b"{\"a\": 1,}", 1),
+        (b"{\n  \"a\": 1,\n}", 3),
+        (b"{\n  \"name\": \"no end,\n  \"a\": 1\n}", 2),
+        (b"{\n\n \"a\": \"\xFF\"}", 3),
+        (b"[\n1,\n]", 3),
+    ] {
+        let refused = Manifest::parse(bytes).unwrap_err();
+        assert_eq!(refused, Refused::ManifestSyntax { line }, "{bytes:?}");
+        let text = format!("app.json is not valid JSON, line {line}");
+        assert_eq!(format!("{refused}"), text);
+    }
+}
+
+#[test]
+fn takes_values_up_to_their_limits() {
+    for (memory, kb) in [("16", 16), ("8192", 8192)] {
+        let manifest = parse(&format!("{{\"memory\": {memory}}}")).unwrap();
+        assert_eq!(manifest.memory_kb, Some(kb));
+    }
+    for (len, good) in [(32, true), (33, false)] {
+        let name = "n".repeat(len);
+        let found = parse(&format!("{{\"name\": \"{name}\"}}"));
+        assert_eq!(found.is_ok(), good, "{len}: {found:?}");
+        let file = format!("{}.py", "f".repeat(len - 3));
+        let found = parse(&format!("{{\"background\": \"{file}\"}}"));
+        assert_eq!(found.is_ok(), good, "{len}: {found:?}");
+    }
 }
 
 #[test]
