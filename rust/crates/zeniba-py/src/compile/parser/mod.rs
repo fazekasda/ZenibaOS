@@ -159,6 +159,7 @@ impl State {
             self.phase,
             Phase::Grammar
                 | Phase::Leaf
+                | Phase::Copy
                 | Phase::Wrap
                 | Phase::Arithmetic
                 | Phase::Tuple
@@ -198,6 +199,7 @@ impl State {
                 self.rule(heap)?;
             }
             Phase::Leaf => self.leaf(heap, names, fuel)?,
+            Phase::Copy => self.copy_literal(heap, fuel)?,
             Phase::Integer => self.integer(heap, fuel)?,
             Phase::Wrap => self.wrap(heap)?,
             Phase::Reduce => self.reduce(heap)?,
@@ -258,6 +260,8 @@ impl State {
 
 /// Takes the fuel of work on `words` words.
 fn charge(fuel: &mut u32, words: usize) {
+    #[cfg(test)]
+    crate::host::largest::note(words);
     let cost = u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX);
     *fuel = fuel.saturating_sub(cost);
 }
