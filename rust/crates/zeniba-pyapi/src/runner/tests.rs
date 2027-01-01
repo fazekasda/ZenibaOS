@@ -41,7 +41,7 @@ mod net {
     #[py_fn]
     pub fn set(py: Py, function: Callable) -> Result<(), Fault> {
         py.commit_callback(function, (), |host: &mut ProcessHost<Board>, number, ()| {
-            Ok(host.on_exit.replace(number))
+            Ok(host.state.on_exit.replace(number))
         })
     }
 
@@ -1216,7 +1216,7 @@ fn exit_after(source: &str, steps: usize) -> Option<std::string::String> {
             return None;
         }
     }
-    if one.runner.host().unwrap().on_exit.is_none() {
+    if one.runner.host().unwrap().state.on_exit.is_none() {
         return Some("unset".into());
     }
     assert!(one.exit(), "{steps}");

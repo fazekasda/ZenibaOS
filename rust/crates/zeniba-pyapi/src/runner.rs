@@ -11,12 +11,15 @@ use core::any::Any;
 use core::num::NonZeroU64;
 
 use zeniba_core::supervisor::{Cause, Slice};
-use zeniba_core::{Ipc, ProcessId, Time, TimerId};
+use zeniba_core::{Ipc, ProcessId, Slot, Time, TimerId};
 use zeniba_py::compile::parser::Input;
+use zeniba_py::handle::PyClass;
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, object};
 
 use crate::app::DriveWait;
+use crate::process::{ProcessState, Short, WAITS, Wait};
+use crate::badge::zeniba::Events;
 
 /// What stands in place of a traceback when a load is given up.
 const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";
@@ -53,6 +56,16 @@ pub trait Platform: Any + Send {
     /// unlocks. Everyone waits meanwhile, so `with` is short: `DESIGN.md` says
     /// how short.
     fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R;
+    /// The folder name of the app of this process.
+    fn app_name(&self) -> &str {
+        ""
+    }
+    /// Shows a notice of this background process. `false` when one may not
+    /// be shown now.
+    fn notify(&mut self, title: &str, text: &str) -> bool {
+        let _ = (title, text);
+        false
+    }
 }
 
 /// What the VM of one process reaches, and what its modules leave for the
@@ -60,11 +73,8 @@ pub trait Platform: Any + Send {
 /// start again in each VM.
 pub struct ProcessHost<P> {
     pub platform: P,
-    /// The number of the function that runs when the process ends.
-    pub on_exit: Option<u32>,
-    /// The process has called `present` or taken an event.
-    pub alive: bool,
-    operations: u32,
+    /// What the modules reach.
+    pub state: ProcessState,
     /// Sleeps that have no timer yet.
     sleeps: [Option<Sleep>; SLEEPS],
     /// The end of the last traceback, as a ring from `error_from`.
@@ -80,9 +90,7 @@ impl<P: Platform> ProcessHost<P> {
     pub const fn new(platform: P) -> Self {
         Self {
             platform,
-            on_exit: None,
-            alive: false,
-            operations: 0,
+            state: ProcessState::new(),
             sleeps: [None; SLEEPS],
             error: [0; ERROR_TEXT],
             error_from: 0,
@@ -90,13 +98,6 @@ impl<P: Platform> ProcessHost<P> {
             error_cut: false,
             reporting: false,
         }
-    }
-
-    /// The number of a new operation that a function waits for.
-    pub fn new_operation(&mut self) -> u32 {
-        // The numbers of the files of the platform are above.
-        self.operations = self.operations.wrapping_add(1) & 0x7FFF_FFFF;
-        self.operations
     }
 
     /// The work goes with the piece, however long the traceback is.
@@ -144,7 +145,10 @@ impl<P: Platform> Host for ProcessHost<P> {
     }
 
     fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
-        self.platform.close_handle(kind, number);
+        match kind {
+            <Events as PyClass>::KIND => self.state.close_events(number),
+            _ => self.platform.close_handle(kind, number),
+        }
     }
 
     fn clock(&mut self) -> Option<&mut dyn Clock> {
@@ -166,6 +170,14 @@ impl<P: Platform> Host for ProcessHost<P> {
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
+
+    fn module_state(&mut self) -> Option<&mut dyn Any> {
+        Some(&mut self.state)
+    }
+
+    fn module_state_ref(&self) -> Option<&dyn Any> {
+        Some(&self.state)
+    }
 }
 
 impl<P: Platform> Clock for ProcessHost<P> {
@@ -178,7 +190,7 @@ impl<P: Platform> Clock for ProcessHost<P> {
     }
 
     fn sleep(&mut self, us: u64) -> u32 {
-        let number = self.new_operation();
+        let number = self.state.new_operation();
         let from = self.platform.ticks_us();
         // The runner takes them after each run, so one is always free.
         if let Some(free) = self.sleeps.iter_mut().find(|sleep| sleep.is_none()) {
@@ -288,6 +300,8 @@ impl<'m, P: Platform> Runner<'m, P> {
         modules: &ModuleList,
         program: Program<'_>,
     ) -> Result<Self, Cause> {
+        host.state.foreground = !matches!(id.slot(), Slot::Background0 | Slot::Background1);
+        host.state.name = Short::new(host.platform.app_name());
         let vm = Vm::new(arena, stack, frames, host).map_err(|_| Cause::NoArena)?;
         let mut vm = vm.with_modules(modules);
         let started = match program {
@@ -405,12 +419,20 @@ impl<'m, P: Platform> Runner<'m, P> {
             Stage::Running | Stage::Exiting => {}
         }
         self.wake();
+        let before = self.serve();
         if self.stage == Stage::Running {
             self.next_call();
         }
         let status = self.vm.run(fuel);
         self.ran = self.vm.fuel_left() < fuel;
         self.sleep();
+        // Also what was asked for in this run, which nothing else may wake.
+        let served = self.serve();
+        if (before || served)
+            && let Some(host) = self.host()
+        {
+            host.state.alive = true;
+        }
         // Without a timer only the next slice can end a sleep.
         let polls = self.sleeping.iter().flatten().any(|(_, t)| t.is_none());
         let exiting = self.stage == Stage::Exiting;
@@ -419,7 +441,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                 self.spent = true;
                 let alive = self
                     .host()
-                    .is_some_and(|host| core::mem::take(&mut host.alive));
+                    .is_some_and(|host| core::mem::take(&mut host.state.alive));
                 Turn::Ran(if alive { Slice::Alive } else { Slice::Busy })
             }
             Status::Waiting(_) => {
@@ -431,8 +453,8 @@ impl<'m, P: Platform> Runner<'m, P> {
                 }
                 // A queued call that has had to stand back comes next.
                 let next = !self.vm.in_call() && self.calls.first().is_some_and(Option::is_some);
-                self.polls = polls && !next;
-                if polls || next {
+                self.polls = polls && !next && !served;
+                if polls || next || served {
                     Turn::Ran(Slice::Alive)
                 } else {
                     Turn::Waits
@@ -471,7 +493,7 @@ impl<'m, P: Platform> Runner<'m, P> {
         if !matches!(self.stage, Stage::Running | Stage::Ended) {
             return false;
         }
-        let function = self.host().and_then(|host| host.on_exit);
+        let function = self.host().and_then(|host| host.state.on_exit);
         let function = function.and_then(|number| self.vm.callback(number));
         if !function.is_some_and(|function| self.vm.end_with(function)) {
             return false;
@@ -483,6 +505,11 @@ impl<'m, P: Platform> Runner<'m, P> {
             .map(|sleep| sleep.and_then(|(_, timer)| timer));
         self.sleeping = [None; SLEEPS];
         self.cancel(timers);
+        if let Some(host) = self.host() {
+            host.state.waits = [None; WAITS];
+            let state = &mut host.state;
+            host.platform.ipc(|ipc, _| state.drop_ticks(ipc));
+        }
         self.stage = Stage::Exiting;
         true
     }
@@ -615,7 +642,60 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
     }
 
-    /// Takes up new sleeps, and drops those whose wait has ended.
+    /// Ends the waits of the modules that can end. `true` when one did.
+    fn serve(&mut self) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let waits = host.state.waits;
+        if waits.iter().all(Option::is_none) && !host.state.has_closed() {
+            return false;
+        }
+        let waited = waits.map(|wait| wait.filter(|wait| self.vm.waits_for(wait.operation())));
+        let id = self.id;
+        let Some(host) = self.vm.host().as_any().downcast_mut::<ProcessHost<P>>() else {
+            return false;
+        };
+        host.state.waits = waited;
+        let mut over = [None; WAITS];
+        // A notice goes out without the lock of `Ipc`.
+        for (wait, over) in host.state.waits.iter_mut().zip(&mut over) {
+            if let Some(Wait::Notify {
+                operation,
+                title,
+                text,
+            }) = wait
+            {
+                let shown = host.platform.notify(title.as_str(), text.as_str());
+                *over = Some((*operation, Value::bool(shown)));
+                *wait = None;
+            }
+        }
+        let state = &mut host.state;
+        host.platform.ipc(|ipc, now| {
+            state.drop_closed(ipc);
+            for (at, over) in over.iter_mut().enumerate() {
+                let Some(Some(Wait::Next { operation, number })) = state.waits.get(at).copied()
+                else {
+                    continue;
+                };
+                let Some((kind, button)) = state.next_event(ipc, id, now, number) else {
+                    continue;
+                };
+                let code = i32::from(kind) << 8 | i32::from(button as u8);
+                *over = Value::int(code).map(|code| (operation, code));
+                if let Some(wait) = state.waits.get_mut(at) {
+                    *wait = None;
+                }
+            }
+        });
+        let mut served = false;
+        for (operation, value) in over.into_iter().flatten() {
+            served |= self.vm.deliver(operation, value);
+        }
+        served
+    }
+
     fn sleep(&mut self) {
         let mut ended = [None; SLEEPS];
         for (entry, ended) in self.sleeping.iter_mut().zip(&mut ended) {

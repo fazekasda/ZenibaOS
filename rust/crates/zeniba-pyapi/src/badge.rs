@@ -1,0 +1,137 @@
+//! The module `zeniba`: the events of an app, its name, notices and what runs
+//! at its end.
+
+use zeniba_py::Value;
+
+use crate::py_module;
+
+#[py_module(name = "zeniba")]
+pub mod zeniba {
+    //! What an app hears of the badge.
+
+
+    use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
+    use zeniba_core::input::AppButton;
+    use zeniba_py::bind::{Callable, Py, Str, Waits};
+    use zeniba_py::handle::{Handle, NewHandle};
+    use zeniba_py::{Error, Fault};
+
+    use super::Value;
+    use crate::process::{NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait};
+
+    /// A button went down.
+    #[py_const]
+    pub const PRESS: i32 = BUTTON_PRESS as i32;
+    /// A button went up.
+    #[py_const]
+    pub const RELEASE: i32 = BUTTON_RELEASE as i32;
+    /// The time of `every` has passed.
+    #[py_const]
+    pub const TICK: i32 = TICK_KIND as i32;
+
+    #[py_const]
+    pub const A: i32 = AppButton::A as i32;
+    #[py_const]
+    pub const B: i32 = AppButton::B as i32;
+    #[py_const]
+    pub const C: i32 = AppButton::C as i32;
+    #[py_const]
+    pub const UP: i32 = AppButton::Up as i32;
+    #[py_const]
+    pub const DOWN: i32 = AppButton::Down as i32;
+
+    /// What `events` gives: an endless iterator of `(kind, what)`.
+    #[py_class(kind = 16, name = "Events")]
+    pub struct Events;
+
+    /// The events of the app, one loop for everything: `(PRESS, button)`,
+    /// `(RELEASE, button)` and, every `every` ms, `(TICK, None)`, the first at
+    /// once.
+    #[py_fn]
+    pub fn events(
+        mut py: Py,
+        #[py(default = None)] every: Option<u32>,
+    ) -> Result<NewHandle<Events>, Fault> {
+        if every == Some(0) {
+            return Err(py.raise(Error::InvalidArgument));
+        }
+        let every = every.unwrap_or(0);
+        let handle = py.new_handle::<Events>()?;
+        py.commit_open(handle, (), |state: &mut ProcessState, ()| {
+            Ok(state.new_events(every))
+        })
+    }
+
+    #[py_method(Events, name = "__next__", finish = next_done)]
+    pub fn next(py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
+        let state = py.commit::<ProcessState>()?;
+        let operation = state.new_operation();
+        state.wait(Wait::Next {
+            operation,
+            number: this.number(),
+        });
+        Ok(Waits::new(operation, (this,)))
+    }
+
+    /// The runner gives the kind and the button in one small number.
+    #[py_finish]
+    pub fn next_done(
+        mut py: Py,
+        outcome: Value,
+        _this: Handle<Events>,
+    ) -> Result<Value, Fault> {
+        let code = outcome.as_int().ok_or(Fault::Corrupt)?;
+        let (kind, button) = (code >> 8, code & 0xFF);
+        let what = (kind != TICK).then_some(button);
+        py.value((kind, what))
+    }
+
+    /// The name of the folder of the app.
+    #[py_fn]
+    pub fn name(mut py: Py) -> Result<Value, Fault> {
+        let name = py.ask_as::<ProcessState>()?.name;
+        py.new_str(name.as_str())
+    }
+
+    /// Asks the wearer to look, from a background program. `title` and `text`
+    /// are cut to 50 bytes. `OSError(EPERM)` in the foreground,
+    /// `OSError(EBUSY)` within 10 s of the last notice or while one waits.
+    #[py_fn(finish = notified)]
+    pub fn notify(mut py: Py, title: Str, text: Str) -> Result<Waits<()>, Fault> {
+        if py.ask_as::<ProcessState>()?.foreground {
+            return Err(py.raise(Error::NotPermitted));
+        }
+        let (state, (title, text)) = py.commit_with::<ProcessState, _>((title, text))?;
+        let operation = state.new_operation();
+        state.wait(Wait::Notify {
+            operation,
+            title: Short::<NOTICE_TEXT>::new(title),
+            text: Short::<NOTICE_TEXT>::new(text),
+        });
+        Ok(Waits::new(operation, ()))
+    }
+
+    #[py_finish]
+    pub fn notified(mut py: Py, outcome: Value) -> Result<(), Fault> {
+        match outcome == Value::TRUE {
+            true => Ok(()),
+            false => Err(py.raise(Error::Busy)),
+        }
+    }
+
+    /// Runs `function` when the app is stopped or ends, in place of the one
+    /// given before. `None` takes it away.
+    #[py_fn]
+    pub fn on_exit(mut py: Py, function: Option<Callable>) -> Result<(), Fault> {
+        let Some(function) = function else {
+            let Some(old) = py.ask_as::<ProcessState>()?.on_exit else {
+                return Ok(());
+            };
+            py.commit_release::<ProcessState>(old)?.on_exit = None;
+            return Ok(());
+        };
+        py.commit_callback(function, (), |state: &mut ProcessState, number, ()| {
+            Ok(state.on_exit.replace(number))
+        })
+    }
+}
