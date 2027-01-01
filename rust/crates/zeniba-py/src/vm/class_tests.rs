@@ -234,9 +234,8 @@ pub(super) fn last_line(image: &[u8]) -> String {
     line
 }
 
-/// What a class and an instance do not have, a base that will not do, an
-/// `__init__` that returns a value and a special method that no operation
-/// calls yet.
+/// What a class and an instance do not have, a base that will not do and an
+/// `__init__` that returns a value.
 #[test]
 fn errors_name_the_class() {
     let mut image = Image::new();
@@ -247,11 +246,9 @@ fn errors_name_the_class() {
         &["self"],
         a().small(1).op(RETURN_VALUE),
     );
-    let repr = method(&mut image, "__reversed__", &["self"], a().end());
     let children = std::vec![
         body(&mut image, "C", Vec::new(), a()),
         body(&mut image, "D", std::vec![init], a()),
-        body(&mut image, "E", std::vec![repr], a()),
     ];
     let made = |image: &mut Image| class(image, a(), "C", 0, &[]);
     let mut cases: Vec<(Asm, &str)> = Vec::new();
@@ -272,8 +269,6 @@ fn errors_name_the_class() {
     let d = image.name("D");
     let code = code.with(LOAD_NAME, d).with(CALL_FUNCTION, 0);
     cases.push((code, "TypeError: __init__() should return None, not 'int'"));
-    let code = class(&mut image, a(), "E", 2, &[]);
-    cases.push((code, "NotImplementedError: not supported yet (RS13)"));
     // A base that is an instance.
     let c = image.name("c");
     let code = new(made(&mut image)).with(STORE_NAME, c);

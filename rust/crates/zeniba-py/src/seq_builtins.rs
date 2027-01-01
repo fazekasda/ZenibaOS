@@ -51,6 +51,9 @@ pub(crate) mod adapter {
     pub(crate) const ITER: u32 = 6;
     /// Values: an instance with `__getitem__` and the next index.
     pub(crate) const GETITEM: u32 = 7;
+    /// Values: the bound `__getattr__` of an instance and the next index,
+    /// before it is asked for `__getitem__`.
+    pub(crate) const GETATTR_ITEM: u32 = 8;
 
     /// Whether a value is the iterator of an instance whose `__iter__` has
     /// not been called.
@@ -59,6 +62,17 @@ pub(crate) mod adapter {
             && heap.kind(value)? == Kind::Adapter
             && which(heap, value)? == ITER
             && values(heap, value)?[1] == Value::NONE)
+    }
+
+    /// Makes an iterator of [`GETATTR_ITEM`] one of [`GETITEM`].
+    pub(crate) fn become_getitem(
+        heap: &mut Heap<'_>,
+        iterator: Value,
+        function: Value,
+    ) -> Result<(), Fault> {
+        set(heap, iterator, 0, function)?;
+        *heap.raw_mut(iterator)?.first_mut().ok_or(Fault::Corrupt)? = GETITEM;
+        Ok(())
     }
 
     pub(crate) fn new(
@@ -124,7 +138,7 @@ pub(crate) mod adapter {
             MAP => &types::MAP,
             FILTER => &types::FILTER,
             REVERSED => &types::REVERSED,
-            NEXT | ITER | GETITEM => &types::ITERATOR,
+            NEXT | ITER | GETITEM | GETATTR_ITEM => &types::ITERATOR,
             _ => return Err(Fault::Corrupt),
         })
     }
@@ -335,6 +349,8 @@ fn reversed(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
     let &[source] = args else {
         return Err(Fault::Corrupt);
     };
-    let len = ops::length(cx, source)?;
+    // The length of a built-in base, whose items the class may give its own way.
+    let part = crate::class::native_part(cx.heap, source)?;
+    let len = ops::length(cx, part)?;
     adapter::new(cx.heap, adapter::REVERSED, source, len)
 }

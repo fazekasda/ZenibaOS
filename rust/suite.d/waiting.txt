@@ -30,7 +30,6 @@ basics/builtin_id.py  RS13: built-ins, list, dict or set
 basics/builtin_locals.py  RS13: built-ins, list, dict or set, classes
 basics/builtin_override.py  RS13 RS32: classes, built-ins, import
 basics/builtin_range_binop.py  RS13: built-ins
-basics/builtin_reversed.py  RS13: built-ins, list, dict or set, classes
 basics/bytearray_construct_array.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/bytearray_construct_endian.py  RS12c RS13 RS32 RS83: bytearray or memoryview, list, dict or set, module array, import
 basics/bytes_add_array.py  RS13 RS32 RS83: list, dict or set, module array, import
@@ -58,8 +57,6 @@ basics/fun_code.py  RS13: list, dict or set
 basics/fun_code_colines.py  RS12c: formatting
 basics/fun_code_full.py  RS13: list, dict or set, built-ins
 basics/fun_globals.py  RS13: built-ins, list, dict or set
-basics/gen_yield_from_close.py  RS13: writing tuples, built-ins, classes
-basics/gen_yield_from_ducktype.py  RS13: classes
 basics/gen_yield_from_throw3.py  RS13: classes
 basics/generator_pend_throw.py  RS12c RS13: formatting, classes, built-ins
 basics/io_buffered_writer.py  RS13 RS32 RS82: classes, built-ins, module io, import

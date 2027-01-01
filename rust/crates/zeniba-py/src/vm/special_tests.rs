@@ -1003,8 +1003,13 @@ fn poked(source: &str) {
             }
         };
         run_with(Room::default(), &image, ask, |vm, status| {
+            // A change from outside may end in `TypeError` and nothing else.
+            let refused = vm.exception().is_some_and(|raised| {
+                let class = crate::exception::base_class_of(&vm.heap, raised);
+                class.is_ok_and(|class| class == crate::object::TYPE_ERROR)
+            });
             assert!(
-                matches!(status, Status::Finished | Status::Failed),
+                status == Status::Finished || refused,
                 "{source}\nstep {steps}: {status:?} {:?}",
                 vm.error()
             );
@@ -1319,6 +1324,64 @@ s = {N(), N(), N(), 1, \"a\", (1, 2), frozenset([3]), N()}
 print(len(s), (1, 2) in s)
 ",
         "7\nTrue\nTrue\nTrue\nv w\nmiss False False p False\nKeyError\nasked\nasked\nasked\ncleared\n8 True\n",
+    );
+}
+
+// `any`, `all`, `filter` and the `reverse` of a sort ask the method.
+#[test]
+fn built_ins_ask_an_instance_whether_it_is_true() {
+    check(
+        "class B:
+    def __init__(s, n):
+        s.n = n
+    def __bool__(s):
+        return s.n > 1
+class L:
+    def __init__(s, n):
+        s.n = n
+    def __len__(s):
+        return s.n
+items = [B(0), B(2), L(0), L(3)]
+print(any(items), all(items), any([B(0), L(0)]), all([B(2), L(1)]))
+print([v.n for v in filter(None, items)])
+print([v.n for v in filter(lambda v: v, items)])
+a = [2, 1, 3]
+a.sort(reverse=B(2))
+print(a, sorted(a, reverse=L(0)))
+",
+        "True False False True\n[2, 3]\n[2, 3]\n[3, 2, 1] [1, 2, 3]\n",
+    );
+}
+
+#[test]
+fn reversed_of_an_instance() {
+    check(
+        "class R:
+    def __reversed__(s):
+        return iter('zy')
+class S:
+    def __len__(s):
+        return 3
+    def __getitem__(s, i):
+        return i * 10
+class U:
+    pass
+u = U()
+u.__reversed__ = lambda: iter([7])
+class L(list):
+    def __getitem__(s, i):
+        return -i
+print(list(reversed(R())), list(reversed(S())), list(reversed(u)))
+print(list(reversed(L([1, 2]))))
+class B:
+    def __len__(s):
+        return 1 << 100
+try:
+    reversed(B())
+except OverflowError:
+    print('over')
+",
+        "['z', 'y'] [20, 10, 0] [7]\n[-1, 0]\nover\n",
     );
 }
 
@@ -1832,5 +1895,690 @@ unsupported types for __or__: 'int', 'float'
 unsupported types for : 'int', 'float'
 unsupported types for __xor__: 'int', 'float'
 "#,
+    );
+}
+
+// `yield from` passes `send`, `throw` and `close` on to an iterator of a class,
+// and `__next__` and `__getitem__` may be on the instance or come from
+// `__getattr__`.
+#[test]
+fn delegation_to_iterators_of_classes() {
+    check(
+        r#"class It:
+    def __init__(s):
+        s.n = 0
+    def __iter__(s):
+        return s
+    def __next__(s):
+        s.n += 1
+        if s.n > 3:
+            raise StopIteration(s.n)
+        return s.n
+    def send(s, v):
+        print('send', v)
+        return 10
+    def throw(s, e):
+        print('throw', type(e).__name__)
+        return 20
+    def close(s):
+        print('close')
+def g():
+    r = yield from It()
+    print('r', r)
+x = g()
+print(next(x), x.send('a'), x.send(None))
+print(x.throw(ValueError()))
+x.close()
+x = g()
+next(x)
+try:
+    x.throw(GeneratorExit())
+except GeneratorExit:
+    print('exit')
+print(list(g()))
+class Bare:
+    def __iter__(s):
+        return iter([5])
+def h():
+    yield from Bare()
+x = h()
+next(x)
+try:
+    x.throw(KeyError(1))
+except KeyError as e:
+    print('raised', e)
+class A:
+    pass
+a = A()
+A.__iter__ = lambda s: s
+def end():
+    raise StopIteration
+a.__next__ = end
+print(list(a))
+class B:
+    def __getattr__(s, n):
+        print('ga', n)
+        if n == '__getitem__':
+            return lambda i: [1, 2][i]
+        raise AttributeError(n)
+print([v for v in (7, 8)], B().__getitem__(1))
+c = A()
+c.__getitem__ = lambda i: [3, 4][i]
+A.__getitem__ = lambda s, i: -i
+print(c[1])
+class N:
+    def __init__(s):
+        s.n = 0
+    def __iter__(s):
+        return s
+    def __getattr__(s, n):
+        if n != '__next__':
+            raise AttributeError(n)
+        def step():
+            s.n += 1
+            if s.n > 2:
+                raise StopIteration
+            return s.n
+        return step
+print(list(N()), tuple(N()), sum(N()))
+"#,
+        r#"send a
+1 10 2
+throw ValueError
+20
+close
+close
+exit
+r 4
+[1, 2, 3]
+raised 1
+[]
+ga __getitem__
+[7, 8] 2
+-1
+[1, 2] (1, 2) 3
+"#,
+    );
+}
+
+// What the built-ins ask an instance with a built-in base for.
+#[test]
+fn built_ins_and_methods_of_a_built_in_base() {
+    check(
+        r#"def t(n, f):
+    try:
+        print(n, f())
+    except (TypeError, ValueError) as e:
+        print(n, type(e).__name__)
+def it(s):
+    return iter([7, 8])
+def rv(s):
+    return iter('mn')
+def ln(s):
+    return 1
+def gi(s, i):
+    return [30, 40][i]
+VALUES = {list: [1, 2], tuple: (1, 2), str: 'ab', dict: {0: 'a', 1: 'b'}, bytes: b'ab'}
+METHODS = {'__iter__': it, '__reversed__': rv, '__len__': ln, '__getitem__': gi}
+for base in (list, tuple, str, dict, bytes):
+    for name in sorted(METHODS):
+        if base is bytes and name != '__iter__':
+            continue
+        C = type('C', (base,), {name: METHODS[name]})
+        x = lambda: C(VALUES[base])
+        b = base.__name__ + ' ' + name
+        t(b + ' list', lambda: list(x()))
+        t(b + ' reversed', lambda: list(reversed(x())))
+        t(b + ' bytes', lambda: bytes(x()))
+        if base is not dict:
+            t(b + ' dict', lambda: dict(x()))
+u = type('L', (list,), {})([1, 2])
+u.__reversed__ = lambda: iter('u')
+print(list(reversed(u)))
+F = type('F', (str,), {'__float__': lambda s: 2.5, '__int__': lambda s: 9})
+t('str int', lambda: int(F('1')))
+t('str float', lambda: float(F('1.5')))
+t('int float', lambda: float(type('I', (int,), {})(3)))
+t('float int', lambda: int(type('G', (float,), {})(3.5)))
+"#,
+        r#"list __getitem__ list [1, 2]
+list __getitem__ reversed [40, 30]
+list __getitem__ bytes b'\x01\x02'
+list __getitem__ dict TypeError
+list __iter__ list [7, 8]
+list __iter__ reversed [2, 1]
+list __iter__ bytes b'\x07\x08'
+list __iter__ dict TypeError
+list __len__ list [1, 2]
+list __len__ reversed [1]
+list __len__ bytes b'\x01\x02'
+list __len__ dict TypeError
+list __reversed__ list [1, 2]
+list __reversed__ reversed ['m', 'n']
+list __reversed__ bytes b'\x01\x02'
+list __reversed__ dict TypeError
+tuple __getitem__ list [1, 2]
+tuple __getitem__ reversed [40, 30]
+tuple __getitem__ bytes b'\x01\x02'
+tuple __getitem__ dict TypeError
+tuple __iter__ list [7, 8]
+tuple __iter__ reversed [2, 1]
+tuple __iter__ bytes b'\x07\x08'
+tuple __iter__ dict TypeError
+tuple __len__ list [1, 2]
+tuple __len__ reversed [1]
+tuple __len__ bytes b'\x01\x02'
+tuple __len__ dict TypeError
+tuple __reversed__ list [1, 2]
+tuple __reversed__ reversed ['m', 'n']
+tuple __reversed__ bytes b'\x01\x02'
+tuple __reversed__ dict TypeError
+str __getitem__ list ['a', 'b']
+str __getitem__ reversed [40, 30]
+str __getitem__ bytes TypeError
+str __getitem__ dict ValueError
+str __iter__ list [7, 8]
+str __iter__ reversed ['b', 'a']
+str __iter__ bytes TypeError
+str __iter__ dict TypeError
+str __len__ list ['a', 'b']
+str __len__ reversed ['a']
+str __len__ bytes TypeError
+str __len__ dict ValueError
+str __reversed__ list ['a', 'b']
+str __reversed__ reversed ['m', 'n']
+str __reversed__ bytes TypeError
+str __reversed__ dict ValueError
+dict __getitem__ list [0, 1]
+dict __getitem__ reversed [40, 30]
+dict __getitem__ bytes b'\x00\x01'
+dict __iter__ list [7, 8]
+dict __iter__ reversed ['b', 'a']
+dict __iter__ bytes b'\x07\x08'
+dict __len__ list [0, 1]
+dict __len__ reversed ['a']
+dict __len__ bytes b'\x00\x01'
+dict __reversed__ list [0, 1]
+dict __reversed__ reversed ['m', 'n']
+dict __reversed__ bytes b'\x00\x01'
+bytes __iter__ list [7, 8]
+bytes __iter__ reversed [98, 97]
+bytes __iter__ bytes b'ab'
+bytes __iter__ dict TypeError
+['u']
+str int 9
+str float 1.5
+int float TypeError
+float int TypeError
+"#,
+    );
+}
+
+// An iterator asks `__getattr__` for `__getitem__` before the program has it,
+// so a walk inside that call finds no block that changes under it.
+#[test]
+fn iterators_that_getattr_gives() {
+    check(
+        r#"depth = 0
+class H:
+    def __getattr__(s, n):
+        global depth
+        if n != '__getitem__':
+            raise AttributeError(n)
+        if depth == 0:
+            depth = 1
+            try:
+                print('inner', next(it))
+            except NameError:
+                print('not yet')
+        return lambda i: [10, 20, 30][i]
+it = iter(H())
+print('outer', next(it))
+class B:
+    def __getattr__(s, n):
+        raise AttributeError(n)
+for f in (lambda: iter(B()), lambda: zip(B()), lambda: map(str, B()), lambda: enumerate(B()), lambda: filter(None, B()), lambda: list(B())):
+    try:
+        f()
+        print('made')
+    except AttributeError as e:
+        print('AttributeError', e)
+    except TypeError as e:
+        print('TypeError', e)
+class K:
+    def __getattr__(s, n):
+        print('ga', n)
+        return lambda i: [1, 2][i]
+x = iter(K())
+print('made')
+print(next(x), list(x))
+print(list(zip(K(), K())), list(map(str, K())), [v for v in K()], max(K()))
+"#,
+        r#"not yet
+outer 10
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+ga __getitem__
+made
+1 [2]
+ga __getitem__
+ga __getitem__
+ga __getitem__
+ga __getitem__
+ga __getitem__
+[(1, 1), (2, 2)] ['1', '2'] [1, 2] 2
+"#,
+    );
+}
+
+// A `StopIteration` from `throw` or `close` ends a delegation with its value.
+#[test]
+fn stop_iteration_from_throw_and_close() {
+    check(
+        r#"class It:
+    def __iter__(s):
+        return s
+    def __next__(s):
+        return 1
+    def close(s):
+        raise StopIteration(5)
+    def throw(s, e):
+        raise StopIteration(8)
+def g():
+    r = yield from It()
+    print('r', r)
+    yield 2
+def run(f):
+    x = g()
+    next(x)
+    try:
+        print(f(x))
+    except StopIteration:
+        print('stop')
+    except RuntimeError as e:
+        print(e)
+run(lambda x: x.close())
+run(lambda x: x.throw(KeyError(1)))
+run(lambda x: x.throw(GeneratorExit()))
+"#,
+        r#"r 5
+generator ignored GeneratorExit
+r 8
+2
+r 5
+2
+"#,
+    );
+}
+
+#[test]
+fn an_iterator_that_getattr_gives_walked_from_outside() {
+    poked(
+        "class H:
+    def __getattr__(s, n):
+        return lambda i: [10, 20, 30][i]
+def drop():
+    try:
+        next(it, 0)
+    except NameError:
+        pass
+it = iter(H())
+print(list(it))
+for x in H():
+    print(x)
+",
+    );
+}
+
+// A call from outside takes the method away after `check_iterable` took the
+// instance, which ends in `TypeError` and no fault of the VM.
+#[test]
+fn a_method_of_a_walk_taken_away_from_outside() {
+    for (method, body) in [
+        ("__iter__", "def __iter__(s):\n        return iter([1, 2])"),
+        (
+            "__getitem__",
+            "def __getitem__(s, i):\n        return [1, 2][i]",
+        ),
+        (
+            "__getattr__",
+            "def __getattr__(s, n):\n        return lambda i: [1, 2][i]",
+        ),
+    ] {
+        poked(&std::format!(
+            "class S:
+    {body}
+def drop():
+    try:
+        del S.{method}
+    except AttributeError:
+        pass
+x = S()
+try:
+    print(list(x), tuple(x), sum(x), any(x), sorted(x))
+    l = []
+    l.extend(x)
+    for v in x:
+        print(v)
+except TypeError:
+    print('TypeError')
+"
+        ));
+    }
+}
+
+#[test]
+fn a_stop_iteration_of_the_getattr_that_says_how_to_walk() {
+    check(
+        r#"class S:
+    def __getattr__(s, n):
+        raise StopIteration(3)
+def loop():
+    for x in S():
+        print(x)
+def gen():
+    yield from S()
+for f in (lambda: [x for x in S()], loop, lambda: list(S()), lambda: next(gen()), lambda: list(zip(S()))):
+    try:
+        f()
+        print('made')
+    except StopIteration:
+        print('StopIteration')
+    except RuntimeError:
+        print('RuntimeError')
+for base in (int, float):
+    C = type('C', (base,), {'__getitem__': lambda s, i: [1, 2][i]})
+    c = C(5)
+    print(list(c), tuple(c), next(iter(c)), list(zip(c)), list(map(str, c)), list(enumerate(c)), list(filter(None, c)), sorted(set(c)), c + 1)
+"#,
+        "StopIteration
+StopIteration
+StopIteration
+RuntimeError
+StopIteration
+[1, 2] (1, 2) 1 [(1,), (2,)] ['1', '2'] [(0, 1), (1, 2)] [1, 2] [1, 2] 6
+[1, 2] (1, 2) 1 [(1,), (2,)] ['1', '2'] [(0, 1), (1, 2)] [1, 2] [1, 2] 6.0
+",
+    );
+}
+
+#[test]
+fn reversed_moves_its_index_before_the_item() {
+    check(
+        r#"a = [10, 20]
+it = reversed(a)
+a.pop()
+for n in range(3):
+    try:
+        print(next(it, 'end'))
+    except IndexError:
+        print('IndexError')
+class G:
+    def __len__(s):
+        return 3
+    def __getitem__(s, i):
+        global asked
+        asked += 1
+        if asked == 1:
+            print('inner', next(g))
+        return i
+asked = 0
+g = reversed(G())
+print(next(g), next(g), next(g, 'end'))
+"#,
+        "IndexError
+10
+end
+inner 1
+2 0 end
+",
+    );
+}
+
+#[test]
+fn sorted_reads_its_input_before_it_asks_reverse() {
+    check(
+        r#"class F:
+    def __bool__(s):
+        print('bool')
+        return True
+def source():
+    print('read')
+    yield 1
+    yield 2
+print(sorted(source(), reverse=F()))
+try:
+    sorted(1, reverse=F())
+except TypeError:
+    print('TypeError')
+l = [1, 2]
+l.sort(reverse=F())
+print(l)
+"#,
+        "read
+bool
+[2, 1]
+TypeError
+bool
+[2, 1]
+",
+    );
+}
+
+#[test]
+fn a_stop_iteration_while_next_is_looked_up_is_no_end() {
+    check(
+        r#"class L:
+    def __getattr__(s, n):
+        if n == '__next__':
+            raise StopIteration(7)
+        raise AttributeError(n)
+class I:
+    def __iter__(s):
+        return L()
+def loop():
+    for x in I():
+        pass
+    return 'end'
+def gen():
+    yield from I()
+for f in (lambda: next(L(), 99), lambda: any(I()), lambda: list(I()), lambda: sum(I()), lambda: tuple(zip(I())), lambda: list(map(str, I())), loop, lambda: list(gen())):
+    try:
+        print(f())
+    except StopIteration:
+        print('StopIteration')
+"#,
+        "StopIteration
+StopIteration
+StopIteration
+StopIteration
+StopIteration
+StopIteration
+end
+[]
+",
+    );
+}
+
+#[test]
+fn a_base_without_truth_leaves_it_to_len() {
+    check(
+        r#"for base, value in ((zip, [1]), (enumerate, [1]), (reversed, [1]), (bytes, b'x'), (bytes, b'')):
+    for length in (None, 0, 1):
+        names = {} if length is None else {'__len__': lambda s: length}
+        x = type('C', (base,), names)(value)
+        print(bool(x), not x, 1 if x else 0, any([x]), len(list(filter(None, [x]))), sorted([1, 2], reverse=x)[0])
+"#,
+        &"True False 1 True 1 2
+False True 0 False 0 1
+True False 1 True 1 2
+"
+        .repeat(5),
+    );
+}
+
+#[test]
+fn next_and_the_walks_take_what_the_instance_gives() {
+    check(
+        r#"for base, value in ((list, [1]), (str, 'a'), (int, 5), (zip, [1])):
+    x = type('C', (base,), {})(value)
+    x.__next__ = lambda: 9
+    print(next(x), next(x, 0))
+class N:
+    pass
+x = N()
+x.__getattr__ = lambda n: lambda: 9
+print(next(x))
+y = N()
+y.__getattr__ = lambda n: lambda i: [4, 5][i]
+print(list(y), next(iter(y)))
+P = type('P', (int,), {})
+for f in (list, iter, lambda p: [v for v in p]):
+    try:
+        f(P(5))
+    except TypeError as e:
+        print(e)
+"#,
+        "9 9
+9 9
+9 9
+9 9
+9
+[4, 5] 4
+'P' object isn't iterable
+'P' object isn't iterable
+'P' object isn't iterable
+",
+    );
+}
+
+/// `next`, `__next__()`, `for` and `yield from` of an instance of each kind of
+/// base, with each way a program can reach for `__next__`. The output is that of
+/// MicroPython.
+#[test]
+fn the_next_of_an_instance_of_each_base() {
+    check(
+        r#"def miss(s, n):
+    raise AttributeError(n)
+def inst_miss(n):
+    raise AttributeError(n)
+def show(f):
+    try:
+        print(f(), end=';')
+    except (TypeError, AttributeError, StopIteration) as e:
+        print(type(e).__name__, end=';')
+def yf(x):
+    yield from x
+def loop(x):
+    r = []
+    for v in x:
+        r.append(v)
+        if len(r) > 2:
+            break
+    return r
+def two(x):
+    return (next(x), next(x))
+def yfl(x):
+    r = []
+    for v in yf(x):
+        r.append(v)
+        if len(r) > 2:
+            break
+    return r
+for base, args in ((zip, ([1, 2],)), (map, (str, [1, 2])), (filter, (None, [1, 2])), (enumerate, ([1, 2],)), (reversed, ([1, 2],)), (list, ([1, 2],)), (dict, ({1: 2, 3: 4},)), (int, (5,)), (object, ())):
+    for hook in ('none', 'gac', 'gai', 'nc', 'ni'):
+        ns = {}
+        if hook == 'gac':
+            ns['__getattr__'] = miss
+        if hook == 'nc':
+            ns['__next__'] = lambda s: 7
+        C = type('C', () if base is object else (base,), ns)
+        def make():
+            x = C(*args)
+            if hook == 'gai':
+                x.__getattr__ = inst_miss
+            if hook == 'ni':
+                x.__next__ = lambda: 8
+            return x
+        print(base.__name__, hook, end=': ')
+        show(lambda: two(make()))
+        show(lambda: next(make(), 'd'))
+        show(lambda: make().__next__())
+        show(lambda: loop(make()))
+        show(lambda: yfl(make()))
+        print()
+for base, v in ((list, [1]), (int, 5), (str, 'a'), (dict, {}), (zip, [1])):
+    P = type('P', (base,), {'__getitem__': lambda s, i: 1})
+    for f in (lambda: next(P(v)), lambda: next(P(v), 0), lambda: next(type('Q', (base,), {})(v))):
+        try:
+            print(f())
+        except TypeError as e:
+            print(e)
+"#,
+        "zip none: ((1,), (2,));(1,);(1,);[(1,), (2,)];[(1,), (2,)];
+zip gac: ((1,), (2,));(1,);(1,);[(1,), (2,)];[(1,), (2,)];
+zip gai: ((1,), (2,));(1,);(1,);[(1,), (2,)];[(1,), (2,)];
+zip nc: (7, 7);7;7;[(1,), (2,)];[(1,), (2,)];
+zip ni: (8, 8);8;8;[(1,), (2,)];[(1,), (2,)];
+map none: ('1', '2');1;1;['1', '2'];['1', '2'];
+map gac: ('1', '2');1;1;['1', '2'];['1', '2'];
+map gai: ('1', '2');1;1;['1', '2'];['1', '2'];
+map nc: (7, 7);7;7;['1', '2'];['1', '2'];
+map ni: (8, 8);8;8;['1', '2'];['1', '2'];
+filter none: (1, 2);1;1;[1, 2];[1, 2];
+filter gac: (1, 2);1;1;[1, 2];[1, 2];
+filter gai: (1, 2);1;1;[1, 2];[1, 2];
+filter nc: (7, 7);7;7;[1, 2];[1, 2];
+filter ni: (8, 8);8;8;[1, 2];[1, 2];
+enumerate none: ((0, 1), (1, 2));(0, 1);(0, 1);[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate gac: ((0, 1), (1, 2));(0, 1);(0, 1);[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate gai: ((0, 1), (1, 2));(0, 1);(0, 1);[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate nc: (7, 7);7;7;[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate ni: (8, 8);8;8;[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+reversed none: (2, 1);2;2;[2, 1];[2, 1];
+reversed gac: (2, 1);2;2;[2, 1];[2, 1];
+reversed gai: (2, 1);2;2;[2, 1];[2, 1];
+reversed nc: (7, 7);7;7;[2, 1];[2, 1];
+reversed ni: (8, 8);8;8;[2, 1];[2, 1];
+list none: TypeError;TypeError;AttributeError;[1, 2];[1, 2];
+list gac: AttributeError;AttributeError;AttributeError;[1, 2];[1, 2];
+list gai: AttributeError;AttributeError;AttributeError;[1, 2];[1, 2];
+list nc: (7, 7);7;7;[1, 2];[1, 2];
+list ni: (8, 8);8;8;[1, 2];[1, 2];
+dict none: TypeError;TypeError;AttributeError;[1, 3];[1, 3];
+dict gac: AttributeError;AttributeError;AttributeError;[1, 3];[1, 3];
+dict gai: AttributeError;AttributeError;AttributeError;[1, 3];[1, 3];
+dict nc: (7, 7);7;7;[1, 3];[1, 3];
+dict ni: (8, 8);8;8;[1, 3];[1, 3];
+int none: TypeError;TypeError;AttributeError;TypeError;TypeError;
+int gac: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+int gai: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+int nc: (7, 7);7;7;TypeError;TypeError;
+int ni: (8, 8);8;8;TypeError;TypeError;
+object none: TypeError;TypeError;AttributeError;TypeError;TypeError;
+object gac: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+object gai: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+object nc: (7, 7);7;7;TypeError;TypeError;
+object ni: (8, 8);8;8;TypeError;TypeError;
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+(1,)
+(1,)
+(1,)
+",
     );
 }

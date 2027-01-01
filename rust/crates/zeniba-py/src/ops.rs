@@ -375,6 +375,11 @@ fn unary_slot(cx: &mut Context<'_, '_>, op: UnaryOp, value: Value) -> Result<Rep
 
 /// Whether a value counts as true.
 pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    // Nothing of a `bytes` base says whether an instance of it is true, so it
+    // is, even when empty.
+    if base_without_truth(cx.heap, value)? {
+        return Ok(true);
+    }
     let value = class::native_part(cx.heap, value)?;
     match value {
         Value::FALSE | Value::NONE => return Ok(false),
@@ -389,6 +394,19 @@ pub fn truth(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         Reply::Value(len) => len.as_int() != Some(0),
         _ => true,
     })
+}
+
+/// Whether a value is an instance whose built-in base has no truth of its own
+/// in MicroPython: `bytes` and the iterators that a built-in makes.
+pub(crate) fn base_without_truth(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    let part = class::native_part(heap, value)?;
+    if part == value {
+        return Ok(false);
+    }
+    Ok(
+        matches!(string::text(heap, part)?, Some(string::Text::Bytes(_)))
+            || part.is_reference() && heap.kind(part)? == Kind::Adapter,
+    )
 }
 
 /// `len(value)`.
@@ -590,7 +608,18 @@ pub(crate) fn operate(
             let third = class::operand_part(cx.heap, third)?;
             number::pow_mod(cx, left, right, third)?
         }
-        Operation::Item => item(cx, left, right, Item::Load)?,
+        // The `__getitem__` of a class gets a frame, the one that calls a
+        // function with one argument.
+        Operation::Item => match class::special(cx, left, names::__GETITEM__)? {
+            Some((function, receiver)) => {
+                let function = match receiver.is_null() {
+                    true => function,
+                    false => bind(cx.heap, function, receiver)?,
+                };
+                Reply::Frame(object::TEXT_CALL, function, right)
+            }
+            None => item(cx, left, right, Item::Load)?,
+        },
         Operation::Tuple => seq_builtins::tuple_of(cx, left)?,
         Operation::Show => Reply::Frame(object::WRITE, left, right),
         Operation::ShowStr => Reply::Frame(object::WRITE_STR, left, right),
@@ -1013,11 +1042,12 @@ pub(crate) fn get_iter(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, 
     if let Some(walk) = instance_iterator(cx, value)? {
         return Ok(walk);
     }
+    let original = value;
     let value = class::native_part(cx.heap, value)?;
     if is_iterator(cx.heap, value)? {
         return Ok(value);
     }
-    check_iterable(cx, value)?;
+    check_iterable(cx, original)?;
     let iterator = cx.heap.alloc(Kind::Iterator, 2)?;
     let start = Value::int(0).ok_or(Fault::Corrupt)?;
     let mut values = cx.heap.values_mut(iterator)?;
@@ -1053,6 +1083,30 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
         ))
 }
 
+/// Whether an instance has `__next__`, itself or by its class, or a
+/// `__getattr__` that may give it.
+pub(crate) fn has_next(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(attribute::method(cx, value, names::__NEXT__)?.is_some() || has_getattr(cx, value)?)
+}
+
+/// Whether an instance has a `__getattr__`, by its class or on itself.
+pub(crate) fn has_getattr(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(class::has(cx, value, names::__GETATTR__)?
+        || attribute::method(cx, value, names::__GETATTR__)?.is_some())
+}
+
+/// The `__getattr__` of an instance and what it is called with: its own before
+/// the one of its classes.
+pub(crate) fn getattr_of(
+    cx: &mut Context<'_, '_>,
+    value: Value,
+) -> Result<Option<(Value, Value)>, Fault> {
+    match attribute::method(cx, value, names::__GETATTR__)? {
+        Some(found) => Ok(Some(found)),
+        None => class::special(cx, value, names::__GETATTR__),
+    }
+}
+
 /// Whether the class of an instance says how to walk it, as
 /// `mp_obj_instance_getiter` and the `__getitem__` of `mp_getiter` do.
 pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
@@ -1064,7 +1118,7 @@ pub(crate) fn walks_by_method(cx: &mut Context<'_, '_>, value: Value) -> Result<
     if part != value && type_of(cx, part)?.iterate.is_some() {
         return Ok(false);
     }
-    class::has(cx, value, names::__GETITEM__)
+    Ok(attribute::method(cx, value, names::__GETITEM__)?.is_some() || has_getattr(cx, value)?)
 }
 
 /// The iterator of such an instance. Its methods are called when the first item
@@ -1080,14 +1134,22 @@ pub(crate) fn instance_iterator(
         return Ok(None);
     }
     // The method is taken now, as `mp_getiter` does, and kept for the walk.
-    let found = class::special(cx, value, names::__GETITEM__)?;
-    let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+    let first = Value::int(0).ok_or(Fault::Corrupt)?;
+    let (which, function, receiver) = match attribute::method(cx, value, names::__GETITEM__)? {
+        Some((function, receiver)) => (adapter::GETITEM, function, receiver),
+        // Only a call says what `__getattr__` gives, so the walk makes it
+        // before its first item.
+        None => {
+            let found = getattr_of(cx, value)?;
+            let (function, receiver) = found.ok_or(Fault::Corrupt)?;
+            (adapter::GETATTR_ITEM, function, receiver)
+        }
+    };
     let function = match receiver.is_null() {
         true => function,
         false => bind(cx.heap, function, receiver)?,
     };
-    let first = Value::int(0).ok_or(Fault::Corrupt)?;
-    adapter::new(cx.heap, adapter::GETITEM, function, first).map(Some)
+    adapter::new(cx.heap, which, function, first).map(Some)
 }
 
 /// Fails for a value that cannot be iterated.
@@ -1095,8 +1157,8 @@ pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Faul
     if walks_by_method(cx, value)? {
         return Ok(());
     }
-    let value = class::native_part(cx.heap, value)?;
-    match type_of(cx, value)?.iterate {
+    let part = class::native_part(cx.heap, value)?;
+    match type_of(cx, part)?.iterate {
         Some(_) => Ok(()),
         None => {
             let name = type_name(cx, value)?;
@@ -1112,7 +1174,12 @@ pub fn next(
     position: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
     let container = class::native_part(cx.heap, container)?;
-    let slot = type_of(cx, container)?.iterate.ok_or(Fault::Corrupt)?;
+    // A walk that `check_iterable` took in an earlier step finds no slot when a
+    // call from outside has taken the method away since.
+    let Some(slot) = type_of(cx, container)?.iterate else {
+        let name = type_name(cx, container)?;
+        return Err(cx.raise(Error::NotIterable(name)));
+    };
     slot(cx, container, position)
 }
 

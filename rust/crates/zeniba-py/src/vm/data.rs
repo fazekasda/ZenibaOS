@@ -575,12 +575,13 @@ impl Vm<'_> {
             self.set_operand(0, walk)?;
         }
         // A loop over an instance with a built-in base goes over that.
-        let value = class::native_part(&self.heap, self.operand(0)?)?;
+        let original = self.operand(0)?;
+        let value = class::native_part(&self.heap, original)?;
         let zero = Value::int(IN_SLOTS).ok_or(Fault::Corrupt)?;
         let slots = if self.is_iterator(value)? {
             [Value::NULL, value, Value::NULL, Value::NULL]
         } else {
-            ops::check_iterable(&mut self.context(), value)?;
+            ops::check_iterable(&mut self.context(), original)?;
             [zero, value, zero, Value::NULL]
         };
         self.check_room(ITER_SLOTS - 1)?;

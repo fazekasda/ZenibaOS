@@ -134,7 +134,25 @@ fn sort(frame: &mut Native<'_, '_>, fresh: bool) -> Result<Step, Fault> {
             list::append(cx.heap, made, next)?;
             Step::More(1)
         }
-        3 => prepare(frame)?,
+        9 => {
+            let said = frame.top()?;
+            frame.set_slot(REVERSE, said)?;
+            frame.pop()?;
+            Step::More(3)
+        }
+        // A method says whether `reverse` is true, after `sorted` has read its
+        // input and before anything is sorted, as in MicroPython.
+        3 => {
+            let reverse = frame.slot(REVERSE)?;
+            match class::is_instance(frame.context().heap, reverse)? {
+                true => Step::Operator {
+                    operation: Operation::Truth,
+                    operands: [reverse, Value::NULL, Value::NULL],
+                    then: 9,
+                },
+                false => prepare(frame)?,
+            }
+        }
         // The keys, one call each.
         4 => {
             reserve(frame, SORT_SLOTS)?;

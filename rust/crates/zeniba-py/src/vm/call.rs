@@ -39,7 +39,7 @@ use crate::string::{self, Text, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{
-    Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, list, names,
+    Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, float, list, names,
 };
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
@@ -462,12 +462,24 @@ impl Vm<'_> {
                 return self.start_special(&slots, site.operands(), after);
             }
         }
+        if args.positional == 1
+            && args.keywords == 0
+            && core::ptr::eq(builtin, &seq_builtins::REVERSED)
+        {
+            let value = self.at(args.start)?;
+            if let Some(slots) = special::reversed(&mut self.context(), value)? {
+                self.clear(args)?;
+                return self.start_special(&slots, site.operands(), after);
+            }
+        }
         // So do `float` and `abs`.
         if args.positional == 1 && args.keywords == 0 {
             let value = self.at(args.start)?;
             let found = if core::ptr::eq(builtin, &number_builtins::ABS) {
                 special::unary(&mut self.context(), UnaryOp::Abs, value)?
-            } else if core::ptr::eq(builtin, &number_builtins::FLOAT) {
+            } else if core::ptr::eq(builtin, &number_builtins::FLOAT)
+                && string::buffer(&self.heap, class::native_part(&self.heap, value)?)?.is_none()
+            {
                 let (name, gives) = (names::__FLOAT__, Gives::Float);
                 special::method(&mut self.context(), value, name, &[], gives)?
             } else {
@@ -645,12 +657,14 @@ impl Vm<'_> {
             return Err(self.context().raise(Error::ExtraPositional));
         }
         let [key, reverse] = self.keywords(args, [names::KEY, names::REVERSE])?;
+        // An instance is kept for the frame, which can call its method.
         let reverse = match reverse.is_null() {
-            true => false,
-            false => ops::truth(&mut self.context(), reverse)?,
+            true => Value::FALSE,
+            false if class::is_instance(&self.heap, reverse)? => reverse,
+            false => Value::bool(ops::truth(&mut self.context(), reverse)?),
         };
         let key = if key == Value::NONE { Value::NULL } else { key };
-        let slots = [source, Value::NULL, key, Value::bool(reverse)];
+        let slots = [source, Value::NULL, key, reverse];
         self.clear(args)?;
         self.push_operation(object, &slots, site.operands(), after)
     }
@@ -798,6 +812,64 @@ impl Vm<'_> {
     /// Whether the class of an instance has its own method for what `called`
     /// does with it.
     fn overrides(&mut self, called: Value, value: Value) -> Result<bool, Fault> {
+        let part = class::native_part(&self.heap, value)?;
+        // A text is read as one, whatever the class says, except by `int`.
+        let text = part != value && string::buffer(&self.heap, part)?.is_some();
+        let buffers = [
+            object::FLOAT_TYPE,
+            object::BYTES_TYPE,
+            object::BYTEARRAY_TYPE,
+        ];
+        if text && buffers.contains(&called) {
+            return Ok(false);
+        }
+        // Only `__int__` and `__float__` make a number of the other kind out
+        // of an instance, so its built-in base does not.
+        let number = ops::as_number(part);
+        if part != value
+            && (called == object::INT_TYPE && float::is_float(&self.heap, number)?
+                || called == object::FLOAT_TYPE && int::is_int(&self.heap, number)?)
+        {
+            return Ok(true);
+        }
+        // `reversed` loads `__reversed__` as any attribute, also one of the
+        // instance.
+        if called == object::REVERSED_TYPE
+            && class::is_instance(&self.heap, value)?
+            && attribute::method(&mut self.context(), value, names::__REVERSED__)?.is_some()
+        {
+            return Ok(true);
+        }
+        // The walkers take `__getitem__` where the base has no iterator.
+        let walkers = [
+            object::ITER,
+            object::LIST_TYPE,
+            object::TUPLE_TYPE,
+            object::SET_TYPE,
+            object::FROZENSET_TYPE,
+            object::ENUMERATE_TYPE,
+            object::FILTER_TYPE,
+        ];
+        // Also an instance that no walk takes is left, so that the error names
+        // its class.
+        if walkers.contains(&called) {
+            return Ok(part != value
+                && (ops::type_of(&self.context(), part)?.iterate.is_none()
+                    || ops::walks_by_method(&mut self.context(), value)?));
+        }
+        // A `bytes` base or an iterator base leaves `bool` to the instance.
+        if called == object::BOOL_TYPE && ops::base_without_truth(&self.heap, value)? {
+            return Ok(true);
+        }
+        // `next` loads `__next__` as any attribute. The one that the instance
+        // has from its built-in base is not another. An instance with a base
+        // that is no iterator is left, so that the error names its class.
+        if called == object::NEXT {
+            return Ok(part != value
+                && (!ops::is_iterator(&self.heap, part)?
+                    || class::has(&mut self.context(), value, names::__NEXT__)?
+                    || attribute::holds(&mut self.context(), value, names::__NEXT__)?));
+        }
         let names: &[Value] = match called {
             object::LEN => &[names::__LEN__],
             object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
@@ -805,16 +877,8 @@ impl Vm<'_> {
             object::FLOAT_TYPE => &[names::__FLOAT__],
             object::ABS => &[names::__ABS__],
             object::HASH => &[names::__HASH__, names::__EQ__],
-            object::NEXT => &[names::__NEXT__],
-            object::ITER
-            | object::LIST_TYPE
-            | object::TUPLE_TYPE
-            | object::SET_TYPE
-            | object::FROZENSET_TYPE
-            | object::ENUMERATE_TYPE
-            | object::ZIP_TYPE
-            | object::MAP_TYPE
-            | object::FILTER_TYPE => &[names::__ITER__],
+            object::REVERSED_TYPE => &[names::__GETITEM__, names::__LEN__],
+            object::BYTES_TYPE | object::BYTEARRAY_TYPE | object::DICT_TYPE => &[names::__ITER__],
             _ => return Ok(false),
         };
         for &name in names {
@@ -1264,11 +1328,13 @@ impl Vm<'_> {
         if takes_base(called) || (called == object::STR_TYPE && positional > 1) {
             // Only what is read by its kind: a function that is kept and a
             // value that is given back stay as they are.
-            let skipped = usize::from(called == object::MAP_TYPE || called == object::FILTER_TYPE);
+            let skipped = usize::from(called == object::FILTER_TYPE);
+            // No built-in here reads more than three, and one that gets more
+            // refuses them, so the rest are not looked at in this step.
             let read = if called == object::NEXT {
                 1
             } else {
-                positional
+                positional.min(3)
             };
             for n in skipped..read.min(at - start) {
                 let value = self.at(start + n)?;
@@ -1526,6 +1592,8 @@ impl Vm<'_> {
 /// built-in base, the value of that base: the built-in types and functions that
 /// read their arguments by their kind. An argument that they keep or give back,
 /// such as the function of `map` or the default of `next`, is left as it is.
+/// `zip` and `map` are not here: their frames take one argument in each step,
+/// and a call takes any number of them.
 fn takes_base(called: Value) -> bool {
     [
         object::BOOL_TYPE,
@@ -1538,14 +1606,12 @@ fn takes_base(called: Value) -> bool {
         object::FROZENSET_TYPE,
         object::INT_TYPE,
         object::LIST_TYPE,
-        object::MAP_TYPE,
         object::MEMORYVIEW_TYPE,
         object::RANGE_TYPE,
         object::REVERSED_TYPE,
         object::SET_TYPE,
         object::SLICE_TYPE,
         object::TUPLE_TYPE,
-        object::ZIP_TYPE,
         object::ABS,
         object::CHR,
         object::HASH,
