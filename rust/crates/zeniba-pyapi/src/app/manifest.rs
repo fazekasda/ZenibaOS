@@ -67,7 +67,7 @@ impl Manifest {
         while !json.end_of(b'}', &mut first)? {
             let key = json.string()?;
             json.expect(b':')?;
-            json.value_there()?;
+            json.check_value()?;
             match key.as_ref().map(Text::as_str) {
                 Some("name") => manifest.name = Some(json.name()?),
                 Some("memory") => manifest.memory_kb = Some(json.memory()?),
@@ -96,10 +96,14 @@ impl Json<'_> {
         }
     }
 
-    /// The line of the next byte, from 1.
+    /// The line of the next byte, from 1. A line ends with LF, CR or both.
     fn line(&self) -> u32 {
-        let before = self.bytes.get(..self.at).unwrap_or(self.bytes);
-        before.iter().filter(|&&b| b == b'\n').count() as u32 + 1
+        let ends = (0..self.at).filter(|&at| match self.bytes.get(at) {
+            Some(b'\n') => true,
+            Some(b'\r') => self.bytes.get(at + 1) != Some(&b'\n'),
+            _ => false,
+        });
+        ends.count() as u32 + 1
     }
 
     fn end(&mut self) -> Result<(), Refused> {
@@ -109,18 +113,29 @@ impl Json<'_> {
         }
     }
 
-    /// A missing value is a fault of the JSON and not of the key.
-    fn value_there(&mut self) -> Result<(), Refused> {
-        match self.peek() {
-            Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => Ok(()),
-            _ => Err(SYNTAX),
+    /// Reads the value of a known key as JSON and what follows it, and goes
+    /// back. So a fault of the JSON is told as one, and what the key says of
+    /// its value is for values that are JSON.
+    fn check_value(&mut self) -> Result<(), Refused> {
+        let from = self.at;
+        self.skip(DEPTH - 1)?;
+        if !matches!(self.peek(), Some(b',' | b'}')) {
+            return Err(SYNTAX);
         }
+        self.at = from;
+        Ok(())
     }
 
-    fn take(&mut self) -> Option<u8> {
-        let byte = self.bytes.get(self.at).copied()?;
-        self.at += 1;
-        Some(byte)
+    /// A byte of a string. A control byte stays unread, so that a line that
+    /// ends inside a string counts as the line of the mistake.
+    fn string_byte(&mut self) -> Result<u8, Refused> {
+        match self.bytes.get(self.at) {
+            Some(&byte) if byte >= 0x20 => {
+                self.at += 1;
+                Ok(byte)
+            }
+            _ => Err(SYNTAX),
+        }
     }
 
     fn eat(&mut self, byte: u8) -> bool {
@@ -150,11 +165,13 @@ impl Json<'_> {
         Ok(false)
     }
 
-    /// A string, `None` if it is longer than any that is kept.
+    /// A string, `None` if it is longer than any that is kept or no text: a
+    /// `\u` can name half a pair, which JSON allows.
     fn string(&mut self) -> Result<Option<Text<STRING>>, Refused> {
         self.expect(b'"')?;
         let mut text = Text::<STRING>::EMPTY;
         let mut fits = true;
+        let mut lone = false;
         let mut push = |bytes: &[u8]| {
             let end = text.len + bytes.len();
             match text.bytes.get_mut(text.len..end) {
@@ -166,53 +183,53 @@ impl Json<'_> {
             }
         };
         loop {
-            match self.take() {
-                Some(b'"') => break,
-                Some(b'\\') => {
-                    let c = match self.take() {
-                        Some(b @ (b'"' | b'\\' | b'/')) => char::from(b),
-                        Some(b'b') => '\u{8}',
-                        Some(b'f') => '\u{c}',
-                        Some(b'n') => '\n',
-                        Some(b'r') => '\r',
-                        Some(b't') => '\t',
-                        Some(b'u') => self.unicode()?,
+            match self.string_byte()? {
+                b'"' => break,
+                b'\\' => {
+                    let c = match self.string_byte()? {
+                        b @ (b'"' | b'\\' | b'/') => Some(char::from(b)),
+                        b'b' => Some('\u{8}'),
+                        b'f' => Some('\u{c}'),
+                        b'n' => Some('\n'),
+                        b'r' => Some('\r'),
+                        b't' => Some('\t'),
+                        b'u' => self.unicode()?,
                         _ => return Err(SYNTAX),
                     };
-                    push(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    match c {
+                        Some(c) => push(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                        None => lone = true,
+                    }
                 }
-                Some(byte) if byte >= 0x20 => push(&[byte]),
-                Some(_) => {
-                    // A line end says that the quote is missing on its line.
-                    self.at -= 1;
-                    return Err(SYNTAX);
-                }
-                None => return Err(SYNTAX),
+                byte => push(&[byte]),
             }
         }
-        Ok(fits.then_some(text))
+        Ok((fits && !lone).then_some(text))
     }
 
-    /// What follows `\u`, with the second half of a pair.
-    fn unicode(&mut self) -> Result<char, Refused> {
+    /// What follows `\u`, with the second half of a pair. `None` for one half
+    /// alone.
+    fn unicode(&mut self) -> Result<Option<char>, Refused> {
         let mut code = self.hex()?;
-        if (0xD800..0xDC00).contains(&code) {
-            if self.take() != Some(b'\\') || self.take() != Some(b'u') {
-                return Err(SYNTAX);
-            }
+        let after = self.at;
+        let escape = self.bytes.get(after..).unwrap_or_default();
+        if (0xD800..0xDC00).contains(&code) && escape.starts_with(b"\\u") {
+            self.at += 2;
             let low = self.hex()?;
-            if !(0xDC00..0xE000).contains(&low) {
-                return Err(SYNTAX);
+            if (0xDC00..0xE000).contains(&low) {
+                code = 0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            } else {
+                // An escape of its own.
+                self.at = after;
             }
-            code = 0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00);
         }
-        char::from_u32(code).ok_or(SYNTAX)
+        Ok(char::from_u32(code))
     }
 
     fn hex(&mut self) -> Result<u32, Refused> {
         let mut code = 0;
         for _ in 0..4 {
-            let digit = self.take().and_then(|b| char::from(b).to_digit(16));
+            let digit = char::from(self.string_byte()?).to_digit(16);
             code = code * 16 + digit.ok_or(SYNTAX)?;
         }
         Ok(code)
@@ -229,9 +246,20 @@ impl Json<'_> {
     fn name(&mut self) -> Result<Text<NAME_MAX>, Refused> {
         let text = self.text(Refused::Name)?;
         let text = text.as_str();
-        // Marks and overrides of the direction would change the text around.
-        let turns = |c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-        if text.trim().is_empty() || text.chars().any(|c| c.is_control() || turns(c)) {
+        // Marks of the direction would change the text around, and characters
+        // of no width cannot be seen.
+        let unseen = |c| {
+            matches!(
+                c,
+                '\u{61C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        };
+        if text.trim().is_empty() || text.chars().any(|c| c.is_control() || unseen(c)) {
             return Err(Refused::Name);
         }
         Text::new(text).ok_or(Refused::Name)
@@ -259,7 +287,6 @@ impl Json<'_> {
     /// Digits only: no sign, fraction or exponent.
     fn memory(&mut self) -> Result<u32, Refused> {
         self.peek();
-        let from = self.at;
         let mut value = 0_u32;
         let mut digits = 0;
         while let Some(&byte @ b'0'..=b'9') = self.bytes.get(self.at) {
@@ -270,9 +297,7 @@ impl Json<'_> {
             self.at += 1;
         }
         let whole = !matches!(self.bytes.get(self.at), Some(b'.' | b'e' | b'E'));
-        // JSON has no number that starts with a zero.
-        let zero = self.bytes.get(from) == Some(&b'0');
-        match digits > 0 && whole && !zero && (16..=8192).contains(&value) {
+        match digits > 0 && whole && (16..=8192).contains(&value) {
             true => Ok(value),
             false => Err(Refused::Memory),
         }
@@ -285,7 +310,6 @@ impl Json<'_> {
         let mut needs = Needs::default();
         let mut first = true;
         while !self.end_of(b']', &mut first)? {
-            self.value_there()?;
             match self.text(Refused::Needs)?.as_str() {
                 "ethernet" => needs.ethernet = true,
                 "ip" => needs.ip = true,

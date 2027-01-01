@@ -46,8 +46,23 @@ fn refuses_wrong_values() {
         ("{\"name\": \"a\\nb\"}".into(), Refused::Name),
         ("{\"name\": 1}".into(), Refused::Name),
         ("{\"name\": null}".into(), Refused::Name),
-        ("{\"memory\": 0512}".into(), Refused::Memory),
-        ("{\"memory\": 000064}".into(), Refused::Memory),
+        ("{\"memory\": 0}".into(), Refused::Memory),
+        ("{\"memory\": true}".into(), Refused::Memory),
+        ("{\"name\": true}".into(), Refused::Name),
+        ("{\"name\": \"a\\udead\"}".into(), Refused::Name),
+        ("{\"name\": \"\\ud800\"}".into(), Refused::Name),
+        ("{\"name\": \"\\ud800\\u0041\"}".into(), Refused::Name),
+        ("{\"name\": \"a\u{61C}\"}".into(), Refused::Name),
+        ("{\"name\": \"\\u200b\"}".into(), Refused::Name),
+        ("{\"name\": \"a\\u200d\"}".into(), Refused::Name),
+        ("{\"name\": \"\\u2060\"}".into(), Refused::Name),
+        ("{\"name\": \"\\ufeff\"}".into(), Refused::Name),
+        (
+            "{\"background\": \"caf\u{e9}.py\"}".into(),
+            Refused::Background,
+        ),
+        ("{\"background\": \"a-b.py\"}".into(), Refused::Background),
+        ("{\"background\": \"w.PY\"}".into(), Refused::Background),
         ("{\"name\": \"   \"}".into(), Refused::Name),
         ("{\"name\": \"a\u{202E}b\"}".into(), Refused::Name),
         ("{\"name\": \"\\u200f\"}".into(), Refused::Name),
@@ -113,8 +128,16 @@ fn refuses_what_is_not_json() {
         "{\"a\": {1: 2}}",
         "{\"a\": \"\u{1}\"}",
         "{\"a\": \"\\x\"}",
-        "{\"a\": \"\\ud800\"}",
-        "{\"a\": \"\\udc00\"}",
+        "{\"name\":tru}",
+        "{\"name\": 1 2}",
+        "{\"memory\":64e}",
+        "{\"memory\":064}",
+        "{\"memory\":0512}",
+        "{\"memory\": 15x}",
+        "{\"memory\": -}",
+        "{\"needs\": [\"ip\" \"ip\"]}",
+        "{\"background\": nul}",
+        "{\"a\": \"\\ud800\\u12\"}",
         "{\"a\": \"\\u12g4\"}",
         "{\"a\": \"",
     ] {
@@ -122,6 +145,17 @@ fn refuses_what_is_not_json() {
             matches!(parse(text), Err(Refused::ManifestSyntax { .. })),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn skips_half_a_pair_under_an_unknown_key() {
+    for text in [
+        "{\"extra\": \"\\uDEAD\"}",
+        "{\"extra\": \"\\ud800x\\ud800\\u0041\"}",
+        "{\"\\udc00\": 1}",
+    ] {
+        assert_eq!(parse(text), Ok(Manifest::default()), "{text}");
     }
 }
 
@@ -134,6 +168,11 @@ fn says_the_line_of_a_mistake() {
         (b"{\n  \"name\": \"no end,\n  \"a\": 1\n}", 2),
         (b"{\n\n \"a\": \"\xFF\"}", 3),
         (b"[\n1,\n]", 3),
+        (b"{\r\"x\":1,\r}", 3),
+        (b"{\r\n\"x\":1,\r\n}", 3),
+        (b"{\n\"x\": \"\\\n\"}", 2),
+        (b"{\n\"x\": \"\\u12\n\"}", 2),
+        (b"{\r\"x\": \"\\\r\n\"}", 2),
     ] {
         let refused = Manifest::parse(bytes).unwrap_err();
         assert_eq!(refused, Refused::ManifestSyntax { line }, "{bytes:?}");

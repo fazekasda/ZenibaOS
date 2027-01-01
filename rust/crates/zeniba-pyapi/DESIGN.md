@@ -150,10 +150,10 @@ An app is a folder directly under `rust-apps/` on the drive with a `main.py` or 
 | --- | --- | --- |
 | `name` | 1 to 32 bytes, not only spaces, no control characters and none that change the direction of text | The owner shows the folder name |
 | `memory` | The arena of `main.py` in KB: a whole number from 16 to 8192, without sign, leading zero, fraction or exponent. So `1e3` and `2048.0` are refused | 2,048 |
-| `background` | A file of the folder: a Python name and `.py` or `.mpy`, at most 32 bytes. Not `main.py` or `main.mpy` in any case, which would run one program twice | No second program |
+| `background` | A file of the folder, at most 32 bytes: letters, digits and `_` of ASCII, not starting with a digit, and `.py` or `.mpy` in lower case. Not `main.py` or `main.mpy` in any case, which would run one program twice | No second program |
 | `needs` | A list of `"ethernet"`, `"ip"` and `"monitor"` | Nothing |
 
-Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. A file that is no JSON is refused with its line.
+Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. A file that is no JSON is refused with its line, also when the fault is in the value of a known key. A `\u` that names half a pair is JSON, so it is skipped under an unknown key, and `name` refuses it. `name` refuses the characters that change the direction of text, those of Unicode's `Bidi_Control`, and those of no width: U+200B to U+200D, U+2060 and U+FEFF.
 
 The background program gets 1,024 KB for now, whatever `memory` says. The supervisor decides whether the memory is free.
 
