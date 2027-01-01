@@ -186,6 +186,19 @@ pub(crate) mod largest {
     std::thread_local! {
         static STEP: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static WORDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static PIECES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static MOST_PIECES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Counts a piece of a rebuild of a dictionary. A rebuild that is
+    /// completed in one step does many of them and charges none.
+    pub(crate) fn piece() {
+        PIECES.with(|pieces| pieces.set(pieces.get().saturating_add(1)));
+    }
+
+    /// The most pieces in one step since the last call of this.
+    pub(crate) fn take_pieces() -> usize {
+        MOST_PIECES.with(|most| most.replace(0))
     }
 
     pub(super) fn note(words: usize) {
@@ -196,6 +209,8 @@ pub(crate) mod largest {
     pub(crate) fn end_step() {
         let step = STEP.with(|step| step.replace(0));
         WORDS.with(|largest| largest.set(largest.get().max(step)));
+        let pieces = PIECES.with(|pieces| pieces.replace(0));
+        MOST_PIECES.with(|most| most.set(most.get().max(pieces)));
     }
 
     /// The largest step since the last call of this.

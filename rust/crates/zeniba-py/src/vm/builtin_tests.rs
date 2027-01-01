@@ -266,3 +266,168 @@ v None
 "#,
     );
 }
+
+#[test]
+fn dir_of_keys_that_are_no_names() {
+    check(
+        r#"def show(r):
+    print(sorted(repr(x) for x in r if not (type(x) is str and x.startswith('__'))))
+globals()[(1,2)] = 6
+show(dir())
+globals()[frozenset([1])] = 1
+show(dir())
+class B:
+    locals()[(1,2)] = 1
+show(dir(B()))
+show(dir(type("C", (), {(1,2): 3})))
+print(eval("len(dir())", {(1,2): 3}))
+class D:
+    locals()[(1,2)] = 1
+d = D()
+d.a = 1
+print(len(dir(d)) - len(dir(D())))
+class E2:
+    locals()[(1,2)] = 1
+class F(E2):
+    locals()[(1,2)] = 2
+print(sum(1 for x in dir(F) if type(x) is tuple))
+"#,
+        r#"["'show'", '(1, 2)']
+["'show'", '(1, 2)', 'frozenset({1})']
+[]
+[]
+1
+1
+0
+"#,
+    );
+}
+
+#[test]
+fn a_dict_subclass_as_keywords() {
+    check(
+        r#"def f(**k):
+    return sorted(k.items())
+class A(dict):
+    def keys(s):
+        return ['z']
+    def __getitem__(s, k):
+        return 'got ' + k
+class B(dict):
+    pass
+class C(dict):
+    def __getitem__(s, k):
+        return 7
+print(f(**A()), f(**B(a=1, b=2)), f(**C(a=1)), f(x=0, **B()))
+try:
+    f(a=1, **B(a=2))
+except TypeError as e:
+    print(e)
+try:
+    f(**B({1: 2}))
+except TypeError as e:
+    print(e)
+def g(a, b=0):
+    return a, b
+print(g(**B(a=3)), print(**B(sep='')))
+"#,
+        r#"[('z', 'got z')] [('a', 1), ('b', 2)] [('a', 7)] [('x', 0)]
+function got multiple values for argument 'a'
+can't convert 'int' object to str implicitly
+
+(3, 0) None
+"#,
+    );
+}
+
+#[test]
+fn throw_of_a_class_whose_constructor_fails() {
+    check(
+        r#"def g():
+    try:
+        yield 1
+    except Exception as e:
+        print('caught', type(e).__name__, e)
+        yield 2
+class E1(Exception):
+    def __init__(s):
+        raise KeyError('in init')
+class E2(Exception):
+    def __init__(s):
+        return 5
+class E3(Exception):
+    def __new__(cls):
+        raise ValueError('in new')
+class E4(Exception):
+    def __init__(s, *a):
+        print('made', a)
+def th(E, *a):
+    x = g()
+    next(x)
+    try:
+        r = x.throw(E, *a)
+        print('got', r, next(x, 'end'))
+    except Exception as e:
+        print('raised', type(e).__name__, e)
+        print('after', next(x, 'end'))
+for E in (E1, E2, E3):
+    th(E)
+def done():
+    x = g()
+    list(x)
+    return x
+for E in (E1, E4, KeyError):
+    try:
+        done().throw(E)
+    except Exception as e:
+        print('done', type(e).__name__, e, sep=':')
+def unstarted(E):
+    x = g()
+    try:
+        x.throw(E)
+    except Exception as e:
+        print('un', type(e).__name__, e, sep=':')
+    print(next(x, 'end'))
+unstarted(E1)
+unstarted(E4)
+def d():
+    yield from g()
+x = d()
+next(x)
+try:
+    print(x.throw(E1))
+except Exception as e:
+    print('yf', type(e).__name__, e)
+def gg():
+    try:
+        yield 1
+    finally:
+        print('fin')
+x = gg()
+next(x)
+try:
+    x.throw(E1)
+except Exception as e:
+    print('out', type(e).__name__)
+"#,
+        r#"caught KeyError in init
+got 2 end
+caught TypeError __init__() should return None, not 'int'
+got 2 end
+caught ValueError in new
+got 2 end
+done:StopIteration:
+done:StopIteration:
+done:StopIteration:
+un:KeyError:in init
+end
+made ()
+un:E4:
+end
+caught KeyError in init
+2
+fin
+out KeyError
+"#,
+    );
+}

@@ -328,3 +328,21 @@ print(len(list(zip(*many))))";
     assert!(longest <= 8192, "{longest}");
     assert_eq!(written, "1\n".len());
 }
+
+/// A store of `dir` may begin a rebuild of its table of names. The step ends
+/// there and goes on at that name, so no rebuild is done in one go.
+#[test]
+fn dir_of_many_names_grows_its_table_in_steps() {
+    let statement = "class C: pass
+c = C()
+for i in range(7000):
+    setattr(c, 'a%d' % i, i)
+del c.a0
+assert len(dir(c)) > 6999";
+    largest::take_pieces();
+    drive(statement, None);
+    // A few, also of the steps that store the names. A rebuild in one go is
+    // dozens.
+    let pieces = largest::take_pieces();
+    assert!((1..=8).contains(&pieces), "{pieces}");
+}

@@ -4,6 +4,7 @@
 use super::compare::{read, small};
 use super::native::{Native, Step};
 use crate::object::{self, Calls, Object, Stepped, static_object};
+use crate::string;
 use crate::{Context, Fault, Value, class, dict, module, names, ops};
 
 pub(crate) static GLOBALS: Stepped = stepped(names::GLOBALS, 0, globals);
@@ -117,10 +118,39 @@ fn common(at: usize, instance: bool) -> Option<Table> {
     }
 }
 
-/// Puts `name` among the names. `false` if the step has to run again.
+/// Puts `name` among the names. `false` if the step has to run again: the place
+/// in the table is then still that of `name`, as the caller records it after
+/// each name that is in.
+///
+/// A key that cannot be hashed here, such as a tuple in the globals, is added
+/// without a search. Only `dir()` lists such a key, and it reads one table.
 fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
     let found = frame.slot(NAMES)?;
-    dict::set_step(frame.context().heap, found, name, Value::NONE)
+    let heap = frame.context().heap;
+    // Room first, so that no rebuild is ever completed in one go.
+    if !dict::reserve_step(heap, found)? {
+        return Ok(false);
+    }
+    match dict::direct_hash(heap, name)? {
+        Some(_) => dict::set_step(heap, found, name, Value::NONE),
+        None => {
+            let address = name.bits() & string::HASH_MASK;
+            if !dict::insert_new(heap, found, name, address, Value::NONE)? {
+                return Err(Fault::Corrupt);
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// `dir` of a value lists only the names that are a `str`, as MicroPython
+/// looks for names that are interned. Without a value it lists every key.
+fn listed(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
+    if frame.slot(OBJECT)?.is_null() {
+        return Ok(true);
+    }
+    let text = string::text(frame.context().heap, name)?;
+    Ok(matches!(text, Some(string::Text::Str(_))))
 }
 
 fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -174,24 +204,33 @@ fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 Table::Dict(dictionary) => {
                     let end = place.saturating_add(PER_STEP);
                     let mut place = place;
-                    while let Some((after, key, _)) =
-                        dict::next_entry_before(frame.context().heap, dictionary, place, end)?
-                    {
-                        if !add(frame, key)? {
+                    loop {
+                        let mut context = frame.context();
+                        let left = end.saturating_sub(place);
+                        let (found, read) =
+                            dict::next_entry_within(context.heap, dictionary, place, left)?;
+                        context.charge(read);
+                        let (after, key) = match found {
+                            dict::Stretch::Entry(after, key, _) => (after, key),
+                            dict::Stretch::More(after) => break Some(after),
+                            dict::Stretch::End => break None,
+                        };
+                        if listed(frame, key)? && !add(frame, key)? {
                             return Ok(Step::More(2));
                         }
                         place = after;
+                        frame.set_slot(PLACE, small(place)?)?;
                     }
-                    frame.context().charge(PER_STEP);
-                    (end < dict::used(frame.context().heap, dictionary)?).then_some(end)
                 }
                 Table::Members(members) => {
-                    for &(name, _) in members.iter().skip(place).take(PER_STEP) {
+                    let end = place.saturating_add(PER_STEP).min(members.len());
+                    for at in place..end {
+                        let &(name, _) = members.get(at).ok_or(Fault::Corrupt)?;
                         if !add(frame, name)? {
                             return Ok(Step::More(2));
                         }
+                        frame.set_slot(PLACE, small(at + 1)?)?;
                     }
-                    let end = place.saturating_add(PER_STEP);
                     (end < members.len()).then_some(end)
                 }
                 Table::Module(value) => {
@@ -208,6 +247,7 @@ fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                             return Ok(Step::More(2));
                         }
                         at += 1;
+                        frame.set_slot(PLACE, small(at)?)?;
                     }
                     more.then_some(end)
                 }

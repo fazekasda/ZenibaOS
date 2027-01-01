@@ -17,7 +17,7 @@ use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Keyed, Operation, Outcome};
 use crate::seq;
 use crate::seq_builtins::adapter as adapters;
-use crate::vm::stepped::INTERRUPT;
+use crate::vm::stepped::{CONSTRUCT_RAISED, INTERRUPT, THROW};
 use crate::{Context, Error, Fault, Value, exception, text};
 
 /// What is sent to a generator.
@@ -97,6 +97,11 @@ pub(crate) struct Native<'v, 'm> {
 }
 
 impl<'m> Native<'_, 'm> {
+    /// Whether a generator has run to its end.
+    pub(super) fn ended(&mut self, generator: Value) -> Result<bool, Fault> {
+        self.vm.is_ended(generator)
+    }
+
     /// The number of the step.
     pub(crate) fn step(&self) -> Result<u8, Fault> {
         Ok(self.vm.frame()?.phase)
@@ -657,6 +662,23 @@ impl<'m> Vm<'m> {
         Ok(frame.phase == 9 && adapters::which(&self.heap, frame.generator)? == adapters::NEXT)
     }
 
+    /// Whether the native frame on top is [`THROW`] while it makes its
+    /// exception. If so, what was raised is what it throws.
+    fn throw_constructor(&mut self) -> Result<bool, Fault> {
+        if !core::ptr::eq(self.operation()?, &THROW)
+            || !matches!(self.frame()?.phase, 3 | CONSTRUCT_RAISED)
+        {
+            return Ok(false);
+        }
+        let raised = core::mem::replace(&mut self.raised, Value::NULL);
+        let mut frame = Native { vm: self };
+        let generator = frame.slot(1)?;
+        frame.set_slot(0, generator)?;
+        frame.set_slot(1, raised)?;
+        self.frame_mut()?.phase = 1;
+        Ok(true)
+    }
+
     /// Passes the raised exception through the native frame on top, which may
     /// end with a value instead.
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
@@ -665,6 +687,9 @@ impl<'m> Vm<'m> {
         if self.in_last_call()? {
             // The exception ends the program: nothing below can catch it.
             return self.drop_frames();
+        }
+        if !adapter && !self.in_last_call()? && self.throw_constructor()? {
+            return Ok(());
         }
         // Which exceptions of a method of an instance end its walk.
         let ends = match adapter {

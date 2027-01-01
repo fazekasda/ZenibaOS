@@ -1059,8 +1059,9 @@ impl Vm<'_> {
             }
             let from_top = total - 1 - (pair + 1);
             let value = self.operand(from_top)?;
-            let part = class::native_part(&self.heap, value)?;
-            if !part.is_reference() || self.heap.kind(part)? != Kind::Dict {
+            // As MicroPython, also an instance of a subclass of `dict` is
+            // asked for its keys and items.
+            if !value.is_reference() || self.heap.kind(value)? != Kind::Dict {
                 return self.collect_mapping(value, from_top).map(Some);
             }
         }

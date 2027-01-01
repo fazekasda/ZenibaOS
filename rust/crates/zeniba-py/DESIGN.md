@@ -704,7 +704,11 @@ Still open, for part e or f of RS13:
 - `in` walks an instance of a subclass of `int` or `float` with `__getitem__`, where MicroPython raises `TypeError`.
 - `bytes` of an instance of a subclass of `int` makes that many zero bytes, where MicroPython raises `MemoryError`.
 - A subclass of `zip`, `map`, `enumerate`, `reversed` or `filter` is printed as its base, where MicroPython prints the object of the class.
-- A subclass of `IndexError` that `__getitem__` raises ends a walk.
+- A subclass of `IndexError` or `StopIteration` that `__getitem__` raises ends a walk.
+- A `**` argument that is a mapping has a repeated key or a key that is no `str` refused before `__getitem__` runs. A `bytes` key is refused, and a mapping without `__getitem__` raises `TypeError`, where MicroPython raises `AttributeError`.
+- `indices` of a slice raises `OverflowError` for a length from 2^31 up, and for -2^31, where MicroPython computes.
+- `throw` of an exception class whose `__new__` returns `super().__new__(cls)` throws that instance, where MicroPython raises `TypeError`. A constructor that runs the generator it is thrown into moves it, where MicroPython raises `ValueError`.
+- `dir` does not run properties, which MicroPython does. It leaves out `fromkeys`, `args`, `errno`, `value`, `start`, `stop` and `step` of a `range`, `itemsize` and what a `super` object reaches.
 - `type` of a generator function is `function`, where MicroPython says `generator`.
 - An instance of a `bool` subclass on the left of `==` or `!=` asks `__ne__` or `__eq__` of the right side with `True`, where MicroPython asks `__eq__` with 1. Some error texts name `bool` where MicroPython says `int`, and `divmod` names the base of the right side instead of its class.
 - Not there: `help`, `ViperTypeError`, `__build_class__`, the `__dict__` of a built-in type, `type` as a base class and `generator.pend_throw`.
