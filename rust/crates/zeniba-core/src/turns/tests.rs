@@ -53,16 +53,16 @@ fn fuel_falls_at_once_and_rises_slowly() {
     let mut fuel = Fuel::new();
     fuel.learn(CHUNK_US);
     assert_eq!(fuel.units(), 256);
-    fuel.learn(1);
-    assert_eq!(fuel.units(), 512);
     fuel.learn(CHUNK_US * 4);
+    assert_eq!(fuel.units(), 64);
+    fuel.learn(1);
     assert_eq!(fuel.units(), 128);
     fuel.learn(u64::MAX);
     assert_eq!(fuel.units(), 32);
     for _ in 0..40 {
         fuel.learn(0);
     }
-    assert_eq!(fuel.units(), 1 << 20);
+    assert_eq!(fuel.units(), 256);
 }
 
 #[test]
@@ -103,6 +103,28 @@ fn code_that_gets_ten_times_slower_keeps_the_limit() {
 }
 
 #[test]
+fn the_last_chunk_is_short_however_much_slower_the_code_gets() {
+    // 20 ns a unit, then 9 µs: 450 times slower.
+    for after_us in (0..SLICE_US).step_by(10) {
+        let code = Code::new(20);
+        let mut fuel = Fuel::new();
+        code.slice(&mut fuel);
+        let from = code.now_ns.get() + after_us * 1_000;
+        let start = code.now_ns.get();
+        let _: Option<()> = slice(
+            &mut fuel,
+            || code.now_ns.get() / 1_000,
+            |units| {
+                let cost = if code.now_ns.get() >= from { 9_000 } else { 20 };
+                code.now_ns.set(code.now_ns.get() + u64::from(units) * cost);
+                ControlFlow::Continue(())
+            },
+        );
+        assert!((code.now_ns.get() - start) / 1_000 <= SLICE_US);
+    }
+}
+
+#[test]
 fn a_slice_ends_when_the_process_does_or_the_clock_stands() {
     let mut fuel = Fuel::new();
     let mut runs = 0;
@@ -128,7 +150,7 @@ fn a_slice_ends_when_the_process_does_or_the_clock_stands() {
             ControlFlow::Continue(())
         },
     );
-    assert_eq!((stopped, runs), (None, 64));
+    assert_eq!((stopped, runs), (None, 512));
 }
 
 /// The core of the background processes: `busy` processes that never stop, and
@@ -206,6 +228,9 @@ fn turns_go_on_near_the_end_of_time() {
         until_us: Some(u64::MAX),
     };
     assert_eq!(turns.next([true, true], u64::MAX - 1, None), rest);
+    // A deadline is seen to, also while the task gives way.
+    let earlier = Next::Rest { until_us: Some(7) };
+    assert_eq!(turns.next([true, true], u64::MAX - 1, Some(7)), earlier);
     assert_eq!(turns.next([true, true], u64::MAX, None), Next::Run(1));
     assert_eq!(micros(Time(u64::MAX)), u64::MAX);
 }

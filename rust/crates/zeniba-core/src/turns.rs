@@ -25,11 +25,12 @@ pub const GIVE_WAY_US: u64 = 5_000;
 /// How long a process that can only look again waits before it does.
 pub const POLL_PAUSE_US: u64 = 1_000;
 /// Chunks of one slice at most, which ends a slice when the clock stands still.
-const CHUNKS: u32 = 64;
+const CHUNKS: u32 = 512;
 
-const FUEL_FIRST: u32 = 256;
 const FUEL_MIN: u32 = 32;
-const FUEL_MAX: u32 = 1 << 20;
+/// Small, so that the last chunk of a slice stays short however much slower the
+/// code has become.
+const FUEL_MAX: u32 = 256;
 
 /// The fuel of a chunk, learned from what the last chunks took.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +38,7 @@ pub struct Fuel(u32);
 
 impl Fuel {
     pub const fn new() -> Self {
-        Self(FUEL_FIRST)
+        Self(FUEL_MAX)
     }
 
     pub const fn units(self) -> u32 {
@@ -121,11 +122,14 @@ impl<const N: usize> Turns<N> {
 
     /// `ready` says which processes have something to do. `wake_us` is the
     /// earliest deadline of the supervisor, of `Ipc` and of a load, which the
-    /// task has to see to while it rests.
+    /// task has to see to while it rests, also while it gives way. It sees to
+    /// what is due before it asks again.
     pub fn next(&self, ready: [bool; N], now_us: u64, wake_us: Option<u64>) -> Next {
         if now_us < self.give_way_until {
             return Next::Rest {
-                until_us: Some(self.give_way_until),
+                until_us: Some(
+                    wake_us.map_or(self.give_way_until, |wake| wake.min(self.give_way_until)),
+                ),
             };
         }
         let after = self.last.saturating_add(1);

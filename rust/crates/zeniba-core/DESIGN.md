@@ -157,12 +157,12 @@ One task owns each runner. Only the owner of the supervisor gives orders, and th
 
 ### Turns
 
-- A slice is one turn of one process. The owner runs it as chunks of fuel and reads a clock of microseconds between them (`turns::slice`). A chunk is meant to take 250 µs. No chunk starts once the slice has run 2.4 ms. So a slice of steady code takes about 2.5 ms, and one whose code gets ten times slower at any moment still ends within 5 ms.
-- The fuel of the next chunk comes from the time of the last one. It goes down at once and up by a factor of two at most.
+- A slice is one turn of one process. The owner runs it as chunks of fuel and reads a clock of microseconds between them (`turns::slice`). A chunk is meant to take 250 µs. No chunk starts once the slice has run 2.4 ms. So a slice of steady code takes about 2.5 ms, and one whose code gets ten times slower at any moment still ends within 5 ms. The owner counts a slice as a sign of life if any of its chunks was one.
+- The fuel of the next chunk comes from the time of the last one. It goes down at once and up by a factor of two at most, and stays between 32 and 256. So a chunk of fast code is shorter than 250 µs, and however much slower the code gets, the last chunk takes no more than 256 units of it. The price is a lock, two readings of the clock and an entry into the VM for each 256 units, which is meant to be under a tenth of the slice. It has not been measured. A slice has 512 chunks at most, which ends it when the clock stands still.
 - This bounds nothing that does not count fuel. One step of the VM that takes long makes its chunk long (`DESIGN.md` of `zeniba-py`, its known gaps).
 - After a slice, while TLS or a job waits for the core, the background processes leave it for 5 ms. So that work gets at least half. With two busy processes one waits about 15 ms for its next slice, which is how late its timer can be.
 - A process whose slice could only look again, because a sleep has no timer, waits 1 ms.
-- The task rests until the earliest deadline of the supervisor, of `Ipc` and of a load, or until something wakes it.
+- The task rests until the earliest deadline of the supervisor, of `Ipc` and of a load, or until something wakes it. It wakes for them also while it gives way.
 
 ### Jobs
 
@@ -170,10 +170,12 @@ Long library work runs as a job, in steps, on core 1 below the background proces
 
 - **What a job borrows.** The whole process. The owner moves a handle of it, such as `&mut Runner`, into the worker, and gets it back when the job is over. No reference into the arena is kept anywhere else, so nothing can run the process, call into it or free its arena meanwhile. The process has to be `Send`.
 - **Custody.** `jobs::Custody` is the owner's note of what it has lent. It says what to do with each order of the supervisor. An order about a process that is away waits: `Exit` and `Drop` cancel the job first, `Pause` holds it.
+- **Pause.** `Custody` sees every order, also about a process that is at home, and remembers who is paused. `lend` says whether the job starts held, and `returned` whether the process is paused. So a pause or a resume that crosses the start or the end of a job is not lost.
 - **Worker.** One job runs at a time, the oldest first. A job that has not started gives its process back at once when it is cancelled. A cancelled job goes before all others. One that is held takes no step, and the next one runs.
-- **Steps.** A step is meant to take 250 µs. The worker reads its messages between steps. After a cancel it asks the job to stop until nothing the job started still uses the memory, such as a transfer of the hardware.
+- **Steps.** A step is meant to take 250 µs, and each job has its own fuel. The worker reads its messages between steps. After a cancel it asks the job to stop until nothing the job started still uses the memory, such as a transfer of the hardware.
 - **Stop during a job.** The 500 ms to end run on while the cancel is on its way. It takes one step and what `stop` needs, and twice that while the processes above run. `on_exit` has what is left. If nothing is left, the supervisor orders `Drop` and the owner carries it out when the process is back. `dropped` is then said late, once. A job that never returns from a step hangs its task, which the heartbeat and the watchdog handle. Nothing takes the process away by force.
-- **A job that ends as it is cancelled.** The process comes back once either way. The cancel finds no job and changes nothing. The owner does what it owes and gives no result to the operation, which `close_all` ends.
+- **A stop that does not end.** A cancelled job goes first, so one whose `stop` never says done holds all other jobs. The worker still runs, so no watchdog sees it. Each job has to bound its `stop`.
+- **A job that ends as it is cancelled.** The process comes back once either way. The cancel finds no job and changes nothing. `Back.result` is then `Some` although `Exit` or `Drop` is owed. The owner does what it owes, gives no result to the operation, which `close_all` ends, and releases whatever the words of the result refer to.
 - **Calls and events.** They wait in `Ipc`, whose queues are bounded as above: a request to a full service gets `Busy`, an event to a full queue is counted and dropped. A caller's time limit runs on and `expire` ends the request. The server does not get it afterwards.
 - **Not responding.** The owner reports `Slice::Alive` to the supervisor when it lends a process and when it gets it back. A job never makes a process "not responding", and the 5 s start again after it.
 

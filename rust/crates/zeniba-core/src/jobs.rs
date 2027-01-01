@@ -7,6 +7,7 @@
 
 use crate::id::{PROCESSES, ProcessId};
 use crate::supervisor::Order;
+use crate::turns::Fuel;
 use crate::{Completion, Error, OpId};
 
 /// What a step of a job says.
@@ -20,7 +21,8 @@ pub enum Step {
 /// Work on a process, in steps.
 pub trait Job<P> {
     /// Does about `units` of work, which is meant to take
-    /// [`crate::turns::CHUNK_US`].
+    /// [`crate::turns::CHUNK_US`]. What a unit is, the job chooses: a step gets
+    /// 32 to 256 of them, as its earlier steps took.
     fn step(&mut self, process: &mut P, units: u32) -> Step;
 
     /// The job is cancelled. `true` once nothing it started still uses the
@@ -42,6 +44,8 @@ struct Entry<P, J> {
     op: OpId,
     process: P,
     job: J,
+    /// Learned from the steps of this job alone.
+    fuel: Fuel,
     started: bool,
     cancelled: bool,
     held: bool,
@@ -62,7 +66,7 @@ impl<P, J: Job<P>> Worker<P, J> {
 
     /// Takes a job and its process. Gives both back if [`PROCESSES`] jobs are
     /// here.
-    pub fn start(&mut self, op: OpId, process: P, job: J) -> Result<(), (P, J)> {
+    pub fn start(&mut self, op: OpId, process: P, job: J, held: bool) -> Result<(), (P, J)> {
         let Some(free) = self.queue.iter_mut().find(|entry| entry.is_none()) else {
             return Err((process, job));
         };
@@ -70,9 +74,10 @@ impl<P, J: Job<P>> Worker<P, J> {
             op,
             process,
             job,
+            fuel: Fuel::new(),
             started: false,
             cancelled: false,
-            held: false,
+            held,
         });
         Ok(())
     }
@@ -105,15 +110,20 @@ impl<P, J: Job<P>> Worker<P, J> {
 
     /// One step: of a cancelled job if there is one, else of the oldest job
     /// that is not held. Gives the process back when the job is over.
-    pub fn step(&mut self, units: u32) -> Option<Back<P>> {
+    /// `clock_us` says what the step took.
+    pub fn step(&mut self, mut clock_us: impl FnMut() -> u64) -> Option<Back<P>> {
         let at = self.due()?;
         let entry = self.queue.get_mut(at)?.as_mut()?;
         entry.started = true;
         let result = if entry.cancelled {
             entry.job.stop(&mut entry.process).then_some(None)
         } else {
-            match entry.job.step(&mut entry.process, units) {
-                Step::More => None,
+            let before = clock_us();
+            match entry.job.step(&mut entry.process, entry.fuel.units()) {
+                Step::More => {
+                    entry.fuel.learn(clock_us().wrapping_sub(before));
+                    None
+                }
                 Step::Done(result) => Some(Some(result)),
             }
         };
@@ -177,28 +187,40 @@ pub enum Owed {
     Drop,
 }
 
+/// A process that has come back from the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Returned {
+    pub owed: Owed,
+    /// A page covers its screen, so it gets no turn until `Order::Resume`.
+    pub paused: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Away {
     op: OpId,
     owed: Owed,
 }
 
-/// Which processes the owner has lent to the worker.
+/// Which processes the owner has lent to the worker, and which are paused. It
+/// sees every order about its processes, also while they are at home.
 #[derive(Default)]
 pub struct Custody {
     away: [Option<Away>; PROCESSES],
+    paused: [Option<ProcessId>; PROCESSES],
 }
 
 impl Custody {
     pub const fn new() -> Self {
         Self {
             away: [None; PROCESSES],
+            paused: [None; PROCESSES],
         }
     }
 
-    /// The owner moves the process of `op` into the worker now. `Busy` while it
+    /// The owner moves the process of `op` into the worker now. Says whether
+    /// its job starts held, as the process is paused. `Busy` while the process
     /// is there already.
-    pub fn lend(&mut self, op: OpId) -> Result<(), Error> {
+    pub fn lend(&mut self, op: OpId) -> Result<bool, Error> {
         let place = op.process().slot().of_mut(&mut self.away);
         if place.is_some() {
             return Err(Error::Busy);
@@ -207,7 +229,11 @@ impl Custody {
             op,
             owed: Owed::Nothing,
         });
-        Ok(())
+        Ok(self.paused(op.process()))
+    }
+
+    fn paused(&self, process: ProcessId) -> bool {
+        *process.slot().of(&self.paused) == Some(process)
     }
 
     /// The operation whose job has the process.
@@ -224,6 +250,13 @@ impl Custody {
             Order::Drop(id) => (id, Owed::Drop),
             _ => return Do::Now,
         };
+        // `Exit` and `Drop` end a pause too.
+        let paused = id.slot().of_mut(&mut self.paused);
+        match order {
+            Order::Pause(_) => *paused = Some(id),
+            _ if *paused == Some(id) => *paused = None,
+            _ => {}
+        }
         let place = id.slot().of_mut(&mut self.away).as_mut();
         let Some(away) = place.filter(|away| away.op.process() == id) else {
             return Do::Now;
@@ -247,11 +280,14 @@ impl Custody {
 
     /// The worker has given the process of `op` back. `None` for a process that
     /// was not lent for it.
-    pub fn returned(&mut self, op: OpId) -> Option<Owed> {
+    pub fn returned(&mut self, op: OpId) -> Option<Returned> {
         let place = op.process().slot().of_mut(&mut self.away);
         let away = place.filter(|away| away.op == op)?;
         *place = None;
-        Some(away.owed)
+        Some(Returned {
+            owed: away.owed,
+            paused: self.paused(op.process()),
+        })
     }
 }
 

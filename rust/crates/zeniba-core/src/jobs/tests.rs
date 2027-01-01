@@ -7,7 +7,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::arenas::Arenas;
-use crate::supervisor::{App, Place, Slice, Starter, Supervisor};
+use crate::supervisor::{App, Place, Slice, Starter, State, Supervisor};
 use crate::{
     Error, Ipc, MESSAGE, PAGE, RequestValues, TOPIC_VALUE, TOPICS, Target, Time, TopicValues,
 };
@@ -75,6 +75,8 @@ struct System<'m> {
     op: OpId,
     /// The process, while the owner has it.
     here: Option<Process>,
+    /// The owner gives the process no turn.
+    paused: bool,
     to_worker: VecDeque<Do>,
     to_owner: VecDeque<Back<Process>>,
     now: u64,
@@ -112,6 +114,7 @@ impl<'m> System<'m> {
             id,
             op,
             here: Some(Process { id, work: 0 }),
+            paused: false,
             to_worker: VecDeque::new(),
             to_owner: VecDeque::new(),
             now: 0,
@@ -125,10 +128,12 @@ impl<'m> System<'m> {
             .supervisor
             .slice(self.id, Slice::Alive, Time(self.now))
             .unwrap();
-        self.custody.lend(self.op).unwrap();
+        let _ = self.ipc.operations.cancel(self.op);
+        self.op = self.ipc.operations.open(self.id).unwrap();
+        let held = self.custody.lend(self.op).unwrap();
         let process = self.here.take().unwrap();
         let job = Count { steps, winding };
-        assert!(self.worker.start(self.op, process, job).is_ok());
+        assert!(self.worker.start(self.op, process, job, held).is_ok());
     }
 
     fn orders(&mut self, orders: crate::supervisor::Orders) {
@@ -143,7 +148,10 @@ impl<'m> System<'m> {
 
     fn carry(&mut self, order: Order) {
         match order {
+            Order::Pause(_) => self.paused = true,
+            Order::Resume(_) => self.paused = false,
             Order::Exit(id) => {
+                self.paused = false;
                 assert!(self.here.is_some(), "on_exit of a process that is away");
                 self.exits += 1;
                 let orders = self.supervisor.exited(id).unwrap();
@@ -186,7 +194,7 @@ impl<'m> System<'m> {
     }
 
     fn step(&mut self) {
-        self.to_owner.extend(self.worker.step(10));
+        self.to_owner.extend(self.worker.step(|| 0));
     }
 
     fn back(&mut self) {
@@ -194,8 +202,10 @@ impl<'m> System<'m> {
             return;
         };
         self.here = Some(back.process);
-        match self.custody.returned(back.op) {
-            Some(Owed::Nothing) => {
+        let returned = self.custody.returned(back.op).unwrap();
+        self.paused = returned.paused;
+        match returned.owed {
+            Owed::Nothing => {
                 let result = back.result.unwrap();
                 let _ = self.ipc.operations.complete(back.op, result).unwrap();
                 let _ = self
@@ -203,9 +213,23 @@ impl<'m> System<'m> {
                     .slice(self.id, Slice::Alive, Time(self.now))
                     .unwrap();
             }
-            Some(Owed::Exit) => self.carry(Order::Exit(self.id)),
-            Some(Owed::Drop) => self.carry(Order::Drop(self.id)),
-            None => panic!("a process that was not lent"),
+            Owed::Exit => self.carry(Order::Exit(self.id)),
+            Owed::Drop => self.carry(Order::Drop(self.id)),
+        }
+    }
+
+    /// The owner, or the worker that has the process, knows of a pause as the
+    /// supervisor does.
+    fn agrees(&self) {
+        let state = self.supervisor.info(self.id.slot()).state;
+        if !matches!(state, State::Running | State::Paused) {
+            return;
+        }
+        let paused = state == State::Paused;
+        if self.here.is_some() {
+            assert_eq!(self.paused, paused, "the owner");
+        } else if self.to_worker.is_empty() && self.to_owner.is_empty() {
+            assert_eq!(!self.worker.waits(), paused, "the worker");
         }
     }
 
@@ -227,7 +251,7 @@ fn a_job_ends_and_its_result_is_the_operations() {
     assert_eq!(system.custody.away(system.id), Some(system.op));
     assert_eq!(system.custody.lend(system.op), Err(Error::Busy));
     system.settle();
-    assert_eq!(system.here.as_ref().map(|p| p.work), Some(30));
+    assert_eq!(system.here.as_ref().map(|p| p.work), Some(3 * 256));
     assert_eq!(system.ipc.operations.take(system.op), Ok(Some(RESULT)));
     assert_eq!(system.custody.away(system.id), None);
     assert_eq!(system.custody.returned(system.op), None);
@@ -275,14 +299,21 @@ fn any_order_of_stop_time_job_and_messages_drops_once() {
         let mut memory = Memory::new();
         let mut system = System::new(&mut memory);
         system.lend(1 + below(5) as u32, below(3) as u32);
-        for _ in 0..40 {
-            match below(7) {
+        for _ in 0..60 {
+            system.agrees();
+            match below(8) {
                 0 => system.stop(),
                 1 => system.time_passes(100),
                 2 => system.message(),
                 3 | 4 => system.step(),
                 5 => system.back(),
-                _ if system.dropped == 0 => {
+                6 if system.here.is_some() && system.dropped == 0 => {
+                    let state = system.supervisor.info(system.id.slot()).state;
+                    if matches!(state, State::Running | State::Paused) {
+                        system.lend(1 + below(5) as u32, below(3) as u32);
+                    }
+                }
+                7 if system.dropped == 0 => {
                     let pause = match below(2) {
                         0 => system.supervisor.pause(system.id),
                         _ => system.supervisor.resume(system.id),
@@ -317,35 +348,36 @@ fn jobs_run_oldest_first_and_a_cancel_passes_the_queue() {
         work: 0,
     };
     let job = |steps| Count { steps, winding: 1 };
+    let clock = || 0;
     let mut worker: Worker<Process, Count> = Worker::new();
     for &op in &ops[..4] {
-        assert!(worker.start(op, process(), job(2)).is_ok());
+        assert!(worker.start(op, process(), job(2), false).is_ok());
     }
-    assert!(worker.start(ops[4], process(), job(2)).is_err());
+    assert!(worker.start(ops[4], process(), job(2), false).is_err());
 
     // Not started: back at once.
     assert_eq!(
         worker.cancel(ops[1]).map(|b| (b.op, b.result)),
         Some((ops[1], None))
     );
-    assert_eq!(worker.step(1), None);
+    assert_eq!(worker.step(clock), None);
     // Started: it winds down first, in two calls, before anything else goes on.
     worker.hold(ops[0], true);
-    assert_eq!(worker.step(1), None); // the third job starts
+    assert_eq!(worker.step(clock), None); // the third job starts
     assert_eq!(worker.cancel(ops[0]), None);
-    assert_eq!(worker.step(1), None);
+    assert_eq!(worker.step(clock), None);
     assert_eq!(
-        worker.step(1).map(|b| (b.op, b.result)),
+        worker.step(clock).map(|b| (b.op, b.result)),
         Some((ops[0], None))
     );
     assert_eq!(
-        worker.step(1).map(|b| (b.op, b.result)),
+        worker.step(clock).map(|b| (b.op, b.result)),
         Some((ops[2], Some(RESULT)))
     );
     // Held jobs wait.
     worker.hold(ops[3], true);
     assert!(!worker.waits());
-    assert_eq!(worker.step(1), None);
+    assert_eq!(worker.step(clock), None);
     worker.hold(ops[3], false);
     assert!(worker.waits());
     // An operation that is not here changes nothing.
@@ -425,4 +457,74 @@ fn a_job_is_a_sign_of_life_and_callers_keep_their_time_limit() {
     assert_eq!(busy(&mut system, 61_000), 0);
     assert_eq!(busy(&mut system, 65_999), 0);
     assert_eq!(busy(&mut system, 66_000), 1);
+}
+
+/// A pause or a resume that crosses the start or the end of a job.
+#[test]
+fn a_pause_is_not_lost_when_a_process_moves() {
+    let pause = |system: &mut System<'_>| {
+        let orders = system.supervisor.pause(system.id).unwrap();
+        system.orders(orders);
+    };
+    let resume = |system: &mut System<'_>| {
+        let orders = system.supervisor.resume(system.id).unwrap();
+        system.orders(orders);
+    };
+    // A pause while the process is on its way back.
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    system.lend(1, 0);
+    system.step();
+    pause(&mut system);
+    system.settle();
+    assert!(system.here.is_some() && system.paused);
+    system.agrees();
+
+    // A pause while it is here, then a job, then the resume.
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    pause(&mut system);
+    system.lend(2, 0);
+    resume(&mut system);
+    system.settle();
+    assert!(system.here.is_some() && !system.paused);
+    system.agrees();
+
+    // A job that starts under the page takes no step.
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    pause(&mut system);
+    system.lend(2, 0);
+    system.settle();
+    assert!(system.here.is_none() && !system.worker.waits());
+    system.agrees();
+    resume(&mut system);
+    system.settle();
+    assert!(system.here.is_some() && !system.paused);
+    system.agrees();
+}
+
+/// What a step of one job took does not size the steps of another.
+#[test]
+fn each_job_learns_its_own_fuel() {
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    let id = system.id;
+    let mut ops = || system.ipc.operations.open(id).unwrap();
+    let (first, second) = (ops(), ops());
+    let process = || Process { id, work: 0 };
+    let job = || Count {
+        steps: 2,
+        winding: 0,
+    };
+    let mut worker: Worker<Process, Count> = Worker::new();
+    assert!(worker.start(first, process(), job(), false).is_ok());
+    assert!(worker.start(second, process(), job(), false).is_ok());
+    // The first step of the first job takes a hundred times what it should.
+    let mut times = [0, 25_000].into_iter();
+    assert_eq!(worker.step(|| times.next().unwrap()), None);
+    let back = worker.step(|| 0).unwrap();
+    assert_eq!(back.process.work, 256 + 32);
+    assert_eq!(worker.step(|| 0), None);
+    assert_eq!(worker.step(|| 0).unwrap().process.work, 2 * 256);
 }
