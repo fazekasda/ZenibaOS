@@ -488,6 +488,32 @@ impl Vm<'_> {
         self.push_operation(object::COLLECT, &slots, 0, After::Resume(0))
     }
 
+    /// Makes a `dict` of a mapping, which takes its place in the operand
+    /// `from_top`, and runs the instruction again.
+    pub(super) fn collect_mapping(
+        &mut self,
+        source: Value,
+        from_top: usize,
+    ) -> Result<Flow, Fault> {
+        let (method, receiver) = ops::attribute(&mut self.context(), source, names::KEYS)?;
+        let method = match receiver.is_null() {
+            true => method,
+            false => ops::bind(&mut self.heap, method, receiver)?,
+        };
+        let frame = self.frame()?;
+        let at = (frame.base as usize + usize::from(frame.sp))
+            .checked_sub(from_top + 1)
+            .ok_or(Fault::Corrupt)?;
+        let number = |n: usize| {
+            let n = i32::try_from(n).ok().and_then(Value::int);
+            n.ok_or(Fault::Corrupt)
+        };
+        let slots = [method, number(0)?, source, number(at)?];
+        // `None` for the key: the entries are taken.
+        self.set_operand(from_top + 1, Value::NONE)?;
+        self.push_operation(object::MAPPING, &slots, 0, After::Resume(0))
+    }
+
     /// Whether `pushed` more operands than now fit the frame.
     pub(super) fn check_room(&self, pushed: usize) -> Result<(), Fault> {
         let frame = self.frame()?;
@@ -635,6 +661,9 @@ impl Vm<'_> {
                 .and_then(Value::int)
                 .ok_or(Fault::Corrupt)?;
             self.set_operand(1, after)?;
+        }
+        if item.is_null() {
+            return Ok(Flow::Stay);
         }
         self.load(item)
     }

@@ -10,7 +10,13 @@ basics/async_for2.py  async is after the experiment
 basics/async_with2.py  async is after the experiment
 basics/attrtuple1.py  sys.implementation is a module here, not an attribute tuple
 basics/builtin_help.py  help is not provided
+basics/builtin_range_binop.py  skips itself: range has no equality, as in MicroPython with these settings
+basics/class_dict.py  the __dict__ of a built-in type is not provided
+basics/class_inplace_op2.py  skips itself: no in-place special methods, as in MicroPython with these settings
+basics/fun_code.py  skips itself: a function has no __code__, as in MicroPython with these settings
+basics/fun_code_full.py  skips itself: a function has no __code__, as in MicroPython with these settings
 basics/fun_code_lnotab.py  unittest of micropython-lib is not fetched
+basics/generator_pend_throw.py  generator.pend_throw is not provided
 basics/int_big_to_small.py  micropython.heap_lock is not provided: the arena has no lock
 basics/int_big_to_small_int29.py  micropython.heap_lock is not provided: the arena has no lock
 basics/memoryview_slice_size.py  the module uctypes is in no step of the plan
@@ -27,7 +33,9 @@ basics/string_tstring_operations.py  no t-strings: docs/rust-port-plan.md
 basics/string_tstring_parser1.py  no t-strings: docs/rust-port-plan.md
 basics/string_tstring_whitespace.py  no t-strings: docs/rust-port-plan.md
 basics/struct_micropython.py  the module uctypes is in no step of the plan
+basics/subclass_native1.py  type as a base class is not provided
 basics/subclass_native_call.py  the module machine is in no step of the plan
+basics/unary_op.py  type as a base class is not provided
 basics/weakref_callback_exception.py  the module weakref is in no step of the plan
 basics/weakref_finalize_basic.py  the module weakref is in no step of the plan
 basics/weakref_finalize_collect.py  the module weakref is in no step of the plan

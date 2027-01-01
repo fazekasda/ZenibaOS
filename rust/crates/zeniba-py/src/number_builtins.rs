@@ -123,7 +123,7 @@ pub(crate) fn hash(cx: &mut Context<'_, '_>, value: Value) -> Result<Value, Faul
                 return Err(cx.raise(Error::Unhashable(name)));
             }
         }
-    } else if is_key_view(cx, value)? {
+    } else if is_key_view(cx, value)? || has_no_hash(cx, value)? {
         // A view of keys or items compares by content and has no hash.
         let name = ops::type_name(cx, value)?;
         return Err(cx.raise(Error::Unhashable(name)));
@@ -146,6 +146,15 @@ fn is_key_view(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference()
         && cx.heap.kind(value)? == Kind::View
         && view::which(cx.heap, value)? != view::VALUES)
+}
+
+/// Whether MicroPython refuses to hash a value of this kind.
+fn has_no_hash(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference()
+        && matches!(
+            cx.heap.kind(value)?,
+            Kind::Range | Kind::Slice | Kind::MemoryView | Kind::ByteArray
+        ))
 }
 
 /// Whether the argument asks for the lowest byte first. MicroPython takes any

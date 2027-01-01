@@ -548,7 +548,9 @@ pub(crate) fn indices(
             value => {
                 let n = i64::from(word(cx, value)?);
                 let n = if n < 0 { n + len } else { n };
-                n.clamp(low, high)
+                // `high` is below `low` for a length below zero, which
+                // `slice.indices` takes.
+                n.max(low).min(high)
             }
         })
     };

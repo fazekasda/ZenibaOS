@@ -136,6 +136,11 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// Whether a generator has run to its end.
+    pub(super) fn is_ended(&self, generator: Value) -> Result<bool, Fault> {
+        Ok(self.generator_word(generator, STATE)? == DONE)
+    }
+
     /// Puts the frame of a generator on top and gives it what is sent to the
     /// `yield` that it stopped at. `false` for a generator that has ended,
     /// which gets no frame and ignores what is sent. The caller has made sure
@@ -318,6 +323,7 @@ impl Vm<'_> {
             return Err(self.context().raise(Error::NoAttribute { class, name }));
         }
         match ops::next(&mut self.context(), iterator, 0)? {
+            Some((item, _)) if item.is_null() => Ok(Flow::Stay),
             Some((item, _)) => {
                 self.set_operand(0, item)?;
                 self.frame_mut()?.phase = PASS_ON;

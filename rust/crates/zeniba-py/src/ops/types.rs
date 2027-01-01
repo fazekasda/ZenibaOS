@@ -460,12 +460,57 @@ pub static FROZENSET: Type = Type {
 pub static SLICE: Type = Type {
     name: names::SLICE,
     object: object::SLICE_TYPE,
-    later: Some((
-        Later::Rs13,
-        &[names::START, names::STOP, names::STEP, names::INDICES],
-    )),
+    attribute: Some(slice_attribute),
     ..EMPTY_SLOTS
 };
+
+/// `start`, `stop`, `step` and `indices`. The type itself has none of them.
+fn slice_attribute(
+    cx: &mut Context<'_, '_>,
+    target: Value,
+    name: Value,
+) -> Result<Option<Value>, Fault> {
+    let n = match name {
+        names::START => 0,
+        names::STOP => 1,
+        names::STEP => 2,
+        names::INDICES => {
+            return super::bind(cx.heap, object::SLICE_INDICES, target).map(Some);
+        }
+        _ => return Ok(None),
+    };
+    cx.heap
+        .values(target)?
+        .get(n)
+        .ok_or(Fault::Corrupt)
+        .map(Some)
+}
+
+pub static SLICE_INDICES: Builtin = Builtin {
+    name: names::INDICES,
+    owner: object::SLICE_TYPE,
+    min: 2,
+    max: 2,
+    function: slice_indices,
+};
+
+fn slice_indices(cx: &mut Context<'_, '_>, args: &[Value]) -> Result<Value, Fault> {
+    let &[slice, length] = args else {
+        return Err(Fault::Corrupt);
+    };
+    let length = crate::number_builtins::word(cx, length)?;
+    let (start, stop, step) = seq::indices(cx, slice, i64::from(length))?;
+    // All are between -1 and the length, or the step of the slice.
+    let part = |n: i64| i32::try_from(n).map_err(|_| Fault::Corrupt);
+    let (start, stop) = (part(start)?, part(stop)?);
+    let mut parts = [Value::NONE; 3];
+    for (slot, n) in parts.iter_mut().zip([start, stop, step]) {
+        *slot = crate::int::from_i32(cx.heap, n)?;
+    }
+    let tuple = cx.heap.alloc_filling(Kind::Tuple, parts.len())?;
+    cx.heap.fill(tuple, &parts)?;
+    Ok(tuple)
+}
 
 pub static RANGE: Type = Type {
     name: names::RANGE,
@@ -565,7 +610,6 @@ fn range_attribute(
 pub static FUNCTION: Type = Type {
     name: names::FUNCTION,
     object: object::FUNCTION_TYPE,
-    later: Some((Later::Rs13, &[names::__GLOBALS__])),
     attribute: Some(function_attribute),
     ..EMPTY_SLOTS
 };
@@ -573,7 +617,6 @@ pub static FUNCTION: Type = Type {
 pub static CLOSURE: Type = Type {
     name: names::CLOSURE,
     object: object::CLOSURE_TYPE,
-    later: Some((Later::Rs13, &[names::__GLOBALS__])),
     attribute: Some(closure_attribute),
     ..EMPTY_SLOTS
 };
@@ -616,6 +659,21 @@ fn generator_next(
     not_yet(cx, Later::Rs13)
 }
 
+/// Whether `value` has `__name__` and `__globals__`, as a function of the
+/// program, a closure of one and a method bound to one have.
+pub(crate) fn has_function_names(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if !value.is_reference() {
+        return Ok(false);
+    }
+    let found = match cx.heap.kind(value)? {
+        Kind::Function => function_attribute(cx, value, names::__NAME__)?,
+        Kind::Closure => closure_attribute(cx, value, names::__NAME__)?,
+        Kind::BoundMethod => bound_attribute(cx, value, names::__NAME__)?,
+        _ => None,
+    };
+    Ok(found.is_some())
+}
+
 /// A closure has the attributes of its function.
 fn closure_attribute(
     cx: &mut Context<'_, '_>,
@@ -647,17 +705,21 @@ fn function_attribute(
     function: Value,
     name: Value,
 ) -> Result<Option<Value>, Fault> {
-    if name != names::__NAME__ {
+    if name != names::__NAME__ && name != names::__GLOBALS__ {
         return Ok(None);
     }
-    // Only a function of Python has a name (`py/objfun.c`).
+    // Only a function of Python has them (`py/objfun.c`).
     if let Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_)) =
         static_object(function)
     {
         return Ok(None);
     }
     let code = cx.heap.values(function)?.get(0).ok_or(Fault::Corrupt)?;
-    code::read(cx.heap, code)?.name(cx.heap).map(Some)
+    let code = code::read(cx.heap, code)?;
+    match name {
+        names::__NAME__ => code.name(cx.heap).map(Some),
+        _ => Ok(Some(code::context(cx.heap, code.context)?.globals)),
+    }
 }
 
 pub static LIST_APPEND: Builtin = Builtin {
@@ -1311,13 +1373,8 @@ fn view_next(
     target: Value,
     at: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
-    let found = view::next(cx.heap, target, at as usize)?;
-    // The search walks over every deleted entry in front of the next one.
-    let end = match found {
-        Some((_, next)) => next,
-        None => dict::used(cx.heap, view::dictionary(cx.heap, target)?)?,
-    };
-    cx.charge(end.saturating_sub(at as usize).saturating_mul(3));
+    let (found, read) = view::next_within(cx.heap, target, at as usize, PASSED)?;
+    cx.charge(read);
     Ok(found.map(|(item, next)| (item, next as u32)))
 }
 
@@ -1394,15 +1451,17 @@ fn dict_next(
     target: Value,
     at: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
-    let entry = dict::next_entry(cx.heap, target, at as usize)?;
-    // The search walks over every deleted entry in front of the next one.
-    let end = match entry {
-        Some((next, _, _)) => next,
-        None => dict::used(cx.heap, target)?,
-    };
-    cx.charge(end.saturating_sub(at as usize).saturating_mul(3));
-    Ok(entry.map(|(next, key, _)| (key, next as u32)))
+    let (found, read) = dict::next_entry_within(cx.heap, target, at as usize, PASSED)?;
+    cx.charge(read);
+    Ok(match found {
+        dict::Stretch::Entry(next, key, _) => Some((key, next as u32)),
+        dict::Stretch::More(next) => Some((Value::NULL, next as u32)),
+        dict::Stretch::End => None,
+    })
 }
+
+/// The deleted entries of a dictionary that a walk passes over in one step.
+const PASSED: usize = 1024;
 
 fn set_next(cx: &mut Context<'_, '_>, set: Value, at: u32) -> Result<Option<(Value, u32)>, Fault> {
     let keys = set_keys(cx, set)?;

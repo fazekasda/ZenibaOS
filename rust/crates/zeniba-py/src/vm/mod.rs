@@ -9,6 +9,8 @@ pub(crate) mod access;
 mod attribute_tests;
 #[cfg(test)]
 mod base_tests;
+#[cfg(test)]
+mod builtin_tests;
 mod call;
 #[cfg(test)]
 mod call_tests;
@@ -46,6 +48,7 @@ mod handler_tests;
 pub(crate) mod import;
 #[cfg(test)]
 mod import_tests;
+pub(crate) mod introspect;
 pub(crate) mod json;
 #[cfg(test)]
 mod json_tests;
