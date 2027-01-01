@@ -11,6 +11,7 @@ use std::vec::Vec;
 
 use super::testing::*;
 use super::*;
+use crate::compile::parser::Input;
 use crate::module::ModuleList;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
@@ -187,6 +188,40 @@ mod sample {
     #[py_finish]
     pub fn next_done(_py: Py, outcome: Value, _this: Handle<Other>) -> Option<Value> {
         (outcome != Value::NONE).then_some(outcome)
+    }
+
+    /// A second iterator, whose second part can raise, and whose two parts
+    /// take much memory.
+    #[py_class(kind = 3, name = "zip")]
+    pub struct Third;
+
+    #[py_fn(name = "filter")]
+    pub fn third(mut py: Py) -> Result<NewHandle<Third>, Fault> {
+        let handle = py.new_handle::<Third>()?;
+        py.commit_open(handle, (), |host: &mut Board, ()| host.open())
+    }
+
+    #[py_method(Third, name = "__next__", finish = third_done)]
+    pub fn third_next(mut py: Py, this: Handle<Third>) -> Result<Waits<(Handle<Third>,)>, Fault> {
+        let tries = &py.ask_as::<Board>()?.starts;
+        tries.set(tries.get() + 1);
+        py.zeroed_bytes(12_000)?;
+        py.zeroed_bytes(10_000)?;
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (this,)))
+    }
+
+    #[py_finish]
+    pub fn third_done(
+        mut py: Py,
+        outcome: Value,
+        _this: Handle<Third>,
+    ) -> Result<Option<Value>, Fault> {
+        let tries = &py.ask_as::<Board>()?.finishes;
+        tries.set(tries.get() + 1);
+        py.zeroed_bytes(12_000)?;
+        Ok((outcome != Value::NONE).then_some(outcome))
     }
 
     /// Keeps a function for the host, which gets its number.
@@ -1181,4 +1216,170 @@ fn module_with_handlers(code: Asm) -> Func {
         n_exc_stack: 2,
         ..Image::module(16, code)
     }
+}
+
+/// The host after `drive` has had the VM with the program of `source`.
+fn sourced(
+    source: &str,
+    drive: impl FnOnce(&mut Vm<'_>, &mut dyn FnMut(&mut Vm<'_>) -> Status),
+) -> (Board, String) {
+    let mut memory = std::vec![0; 8 * 1024];
+    let mut stack = std::vec![Value::NULL; 256];
+    let mut frames = std::vec![Frame::EMPTY; 16];
+    let mut board = Board::default();
+    let mut vm = Vm::new(&mut memory, &mut stack, &mut frames, &mut board).unwrap();
+    vm.modules.give(&MODULES);
+    vm.start_source(source.as_bytes(), "t.py", Input::File)
+        .unwrap();
+    drive(&mut vm, &mut |vm| {
+        for _ in 0..1_000_000 {
+            let status = vm.run(1000);
+            if status != Status::Spent {
+                return status;
+            }
+        }
+        panic!("the program does not end");
+    });
+    let written = String::from_utf8(board.written.clone()).unwrap();
+    (board, written)
+}
+
+/// What a program of `source` writes when its waits get `results` in turn.
+fn walked(source: &str, results: &[Value]) -> String {
+    let (_, written) = sourced(source, |vm, run| {
+        for (n, &result) in results.iter().enumerate() {
+            let operation = u32::try_from(n).unwrap() + 1;
+            assert_eq!(run(vm), Status::Waiting(operation), "{:?}", vm.error());
+            assert!(vm.deliver(operation, result));
+        }
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    written
+}
+
+#[test]
+fn a_delegation_to_an_iterable_handle_can_be_thrown_into_and_closed() {
+    let source = "
+import sample
+def g():
+    try:
+        yield from sample.start()
+    except ValueError:
+        print('caught')
+        yield 9
+f = g()
+print(next(f))
+try:
+    f.send(1)
+except AttributeError:
+    print('no send')
+f = g()
+print(next(f))
+print(f.throw(ValueError))
+f = g()
+print(next(f))
+f.close()
+print('closed')
+";
+    let results = [number(1), number(2), number(3)];
+    assert_eq!(
+        walked(source, &results),
+        "1\nno send\n2\ncaught\n9\n3\nclosed\n"
+    );
+}
+
+#[test]
+fn a_class_can_give_an_iterable_handle_as_its_iterator() {
+    let source = "
+import sample
+class C:
+    def __iter__(self):
+        return sample.start()
+for x in C():
+    print(x)
+print(list(C()))
+";
+    let results = [number(1), Value::NONE, number(2), Value::NONE];
+    assert_eq!(walked(source, &results), "1\n[2]\n");
+}
+
+/// A kept function asks the handle while the loop waits for it.
+#[test]
+fn a_callback_can_walk_a_handle_that_a_loop_waits_for() {
+    let source = "
+import sample
+f = sample.start()
+def again():
+    print(next(f))
+sample.set(again)
+for x in f:
+    print(x)
+";
+    let (_, written) = sourced(source, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        let function = vm.callback(16).unwrap();
+        assert!(vm.interrupt(function, &[]));
+        assert_eq!(run(vm), Status::Waiting(2), "{:?}", vm.error());
+        assert!(vm.deliver(2, number(20)));
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, number(10)));
+        assert_eq!(run(vm), Status::Waiting(3), "{:?}", vm.error());
+        assert!(vm.deliver(3, Value::NONE));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(written, "20\n10\n");
+}
+
+#[test]
+fn both_parts_of_next_run_again_after_a_collection() {
+    let source = "
+import sample
+sample.sum()
+for x in sample.filter():
+    print(x)
+    break
+";
+    let (board, written) = sourced(source, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, number(5)));
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(written, "5\n");
+    assert_eq!((board.starts.get(), board.finishes.get()), (2, 2));
+    assert_eq!(board.started, 1);
+}
+
+#[test]
+fn a_loop_without_a_free_frame_starts_no_operation() {
+    let source = "
+import sample
+for x in sample.start():
+    print(x)
+";
+    let (board, _) = sourced(source, |vm, run| {
+        let frames = core::mem::take(&mut vm.frames);
+        vm.frames = &mut frames[..1];
+        assert_eq!(run(vm), Status::Failed);
+        assert_eq!(vm.error(), Some(Error::Recursion));
+    });
+    assert_eq!(board.started, 0);
+}
+
+/// The stubs of the iterators, with a second part that can raise and one that
+/// cannot.
+#[test]
+fn the_stub_of_an_iterator_says_what_it_gives() {
+    for name in ["map", "zip"] {
+        let from = sample::STUB.find(&std::format!("class {name}:")).unwrap();
+        let class = sample::STUB.get(from..).unwrap();
+        let class = class.get(..class[1..].find("\nclass ").map_or(class.len(), |n| n + 1));
+        let class = class.unwrap();
+        let iter = std::format!("def __iter__(self) -> {name}: ...");
+        assert!(class.contains(&iter), "{class}");
+        assert!(
+            class.contains("def __next__(self, /) -> object:"),
+            "{class}"
+        );
+    }
+    assert_eq!(sample::STUB.matches("def __iter__").count(), 2);
 }

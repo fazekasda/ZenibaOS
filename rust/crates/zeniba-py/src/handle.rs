@@ -123,6 +123,12 @@ impl PyType {
                     matches!(methods[at].1.call, Call::Waits { .. }),
                     "`__next__` is a function that waits"
                 );
+                let params = methods[at].1.params;
+                let mut other = 1;
+                while other < params.len() {
+                    assert!(!params[other].required, "`next` gives the handle alone");
+                    other += 1;
+                }
                 next = Some(methods[at].1);
             }
             at += 1;
