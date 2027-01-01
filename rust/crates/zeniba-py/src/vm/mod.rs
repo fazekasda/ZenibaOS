@@ -482,6 +482,10 @@ impl<'m> Vm<'m> {
                     self.state = State::Corrupt;
                 }
             }
+            // A `Raise` that names nothing would come back for ever.
+            Fault::Raise if self.error.is_none() && self.raised.is_null() => {
+                self.state = State::Corrupt;
+            }
             // The next step passes the exception on. It is another step than
             // one that was repeated, so it may collect again.
             Fault::Raise => self.collected = false,
