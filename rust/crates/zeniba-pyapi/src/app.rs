@@ -59,8 +59,7 @@ impl core::fmt::Display for Refused {
             Self::Name => "app.json: name must be 1 to 32 bytes of text",
             Self::Memory => "app.json: memory must be 16 to 8192 (KB)",
             Self::Background => {
-                "app.json: background must be letters, digits and _ of ASCII, not starting \
-                 with a digit, and .py or .mpy in lower case"
+                "app.json: background must be a file like service.py, ASCII, 32 bytes at most"
             }
             Self::Needs => "app.json: needs can list ethernet, ip and monitor",
             Self::BackgroundIsMain => "app.json: background cannot be main.py or main.mpy",
