@@ -1379,3 +1379,29 @@ print('fits')
     assert_eq!(one.end(), Turn::Finished(Ok(())), "{}", one.text());
     assert_eq!(one.written(), "fits\n");
 }
+
+/// A job takes a process to the other core.
+#[test]
+fn a_process_can_move_between_the_cores() {
+    fn send<T: Send>() {}
+    send::<Runner<'static, Board>>();
+    send::<&mut Runner<'static, Board>>();
+}
+
+#[test]
+fn a_slice_tells_whether_it_used_its_fuel_or_only_looked() {
+    let mut one = One::new("while True:\n    pass\n");
+    one.run(20);
+    assert!(one.runner.used_its_fuel() && !one.runner.polls());
+
+    let source = "import time\ntime.sleep(100)\n";
+    for full in [false, true] {
+        let mut one = One::new(source);
+        if full {
+            use_up_timers(&mut one);
+        }
+        one.run(40);
+        assert!(!one.runner.used_its_fuel());
+        assert_eq!(one.runner.polls(), full);
+    }
+}

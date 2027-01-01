@@ -141,3 +141,44 @@ The owner keeps the VM, the arena, the text of the last error and the names of t
 | RS33, the modules | `slice` for `present`, events and waits, `start` with `Place::Background` for a manifest, `stop` |
 | RS38, leases | `Order::Drop` and `dropped` to take devices back |
 | RS80, the executors | All orders, `exited`, `slice` also during a job, `pause`, `resume`, `answer`, `home`, `expire` |
+
+## Executors
+
+`turns`, `jobs` and `arenas` are the parts of the executors that can be tested on a host. The tasks themselves belong to the board.
+
+**Tasks.** Each core has two levels, the higher one first.
+
+| Core | Interrupt executor | Thread executor |
+| --- | --- | --- |
+| 0 | Radio, IP, buttons, display transfer, USB | Supervisor, shell, foreground process, REPL |
+| 1 | The background processes, in turn | TLS and the job worker |
+
+One task owns each runner. Only the owner of the supervisor gives orders, and the task that owns the process carries them out.
+
+### Turns
+
+- A slice is one turn of one process. The owner runs it as chunks of fuel and reads a clock of microseconds between them (`turns::slice`). A chunk is meant to take 250 µs. No chunk starts once the slice has run 2.4 ms. So a slice of steady code takes about 2.5 ms, and one whose code gets ten times slower at any moment still ends within 5 ms.
+- The fuel of the next chunk comes from the time of the last one. It goes down at once and up by a factor of two at most.
+- This bounds nothing that does not count fuel. One step of the VM that takes long makes its chunk long (`DESIGN.md` of `zeniba-py`, its known gaps).
+- After a slice, while TLS or a job waits for the core, the background processes leave it for 5 ms. So that work gets at least half. With two busy processes one waits about 15 ms for its next slice, which is how late its timer can be.
+- A process whose slice could only look again, because a sleep has no timer, waits 1 ms.
+- The task rests until the earliest deadline of the supervisor, of `Ipc` and of a load, or until something wakes it.
+
+### Jobs
+
+Long library work runs as a job, in steps, on core 1 below the background processes.
+
+- **What a job borrows.** The whole process. The owner moves a handle of it, such as `&mut Runner`, into the worker, and gets it back when the job is over. No reference into the arena is kept anywhere else, so nothing can run the process, call into it or free its arena meanwhile. The process has to be `Send`.
+- **Custody.** `jobs::Custody` is the owner's note of what it has lent. It says what to do with each order of the supervisor. An order about a process that is away waits: `Exit` and `Drop` cancel the job first, `Pause` holds it.
+- **Worker.** One job runs at a time, the oldest first. A job that has not started gives its process back at once when it is cancelled. A cancelled job goes before all others. One that is held takes no step, and the next one runs.
+- **Steps.** A step is meant to take 250 µs. The worker reads its messages between steps. After a cancel it asks the job to stop until nothing the job started still uses the memory, such as a transfer of the hardware.
+- **Stop during a job.** The 500 ms to end run on while the cancel is on its way. It takes one step and what `stop` needs, and twice that while the processes above run. `on_exit` has what is left. If nothing is left, the supervisor orders `Drop` and the owner carries it out when the process is back. `dropped` is then said late, once. A job that never returns from a step hangs its task, which the heartbeat and the watchdog handle. Nothing takes the process away by force.
+- **A job that ends as it is cancelled.** The process comes back once either way. The cancel finds no job and changes nothing. The owner does what it owes and gives no result to the operation, which `close_all` ends.
+- **Calls and events.** They wait in `Ipc`, whose queues are bounded as above: a request to a full service gets `Busy`, an event to a full queue is counted and dropped. A caller's time limit runs on and `expire` ends the request. The server does not get it afterwards.
+- **Not responding.** The owner reports `Slice::Alive` to the supervisor when it lends a process and when it gets it back. A job never makes a process "not responding", and the 5 s start again after it.
+
+### Arenas
+
+The room for arenas is the 512 KB of the REPL, at its start, and then what `Supervisor::new` takes.
+
+In the room for apps one background arena lies at the start, one at the end, and the foreground arena between them. It starts 1 MB in, or further down when an arena at the end needs that. Then every app that fits by the sum, which the supervisor checks, fits in one piece, whatever order apps start and end in. This holds because all background arenas have 1 MB. `place` refuses another size. A manifest cannot ask for one now.
