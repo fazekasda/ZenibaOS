@@ -64,19 +64,29 @@ impl Manifest {
             return json.end().and(Err(Refused::ManifestNotObject));
         }
         let mut first = true;
+        // The first wrong value. A fault of the JSON further on goes before
+        // it, so the file is read to its end.
+        let mut wrong = Ok(());
         while !json.end_of(b'}', &mut first)? {
             let key = json.string()?;
             json.expect(b':')?;
             json.check_value()?;
-            match key.as_ref().map(Text::as_str) {
-                Some("name") => manifest.name = Some(json.name()?),
-                Some("memory") => manifest.memory_kb = Some(json.memory()?),
-                Some("background") => manifest.background = Some(json.file()?),
-                Some("needs") => manifest.needs = json.needs()?,
-                _ => json.skip(DEPTH - 1)?,
+            let value = json.at;
+            let taken = match key.as_ref().map(Text::as_str) {
+                Some("name") => json.name().map(|name| manifest.name = Some(name)),
+                Some("memory") => json.memory().map(|kb| manifest.memory_kb = Some(kb)),
+                Some("background") => json.file().map(|file| manifest.background = Some(file)),
+                Some("needs") => json.needs().map(|needs| manifest.needs = needs),
+                _ => json.skip(DEPTH - 1),
+            };
+            if let Err(refused) = taken {
+                wrong = wrong.and(Err(refused));
+                json.at = value;
+                json.skip(DEPTH - 1)?;
             }
         }
-        json.end().map(|()| manifest)
+        json.end()?;
+        wrong.map(|()| manifest)
     }
 }
 

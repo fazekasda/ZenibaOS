@@ -160,6 +160,21 @@ fn skips_half_a_pair_under_an_unknown_key() {
 }
 
 #[test]
+fn tells_broken_json_before_a_wrong_value() {
+    for (text, line) in [
+        ("{\"name\":1,\n}", 2),
+        ("{\"background\":false} garbage", 1),
+        ("{\"name\": 1,\n\"memory\": 2,\n", 3),
+        ("{\"memory\": 1,\n\"name\": \"a", 2),
+    ] {
+        assert_eq!(parse(text), Err(Refused::ManifestSyntax { line }), "{text}");
+    }
+    // Of wrong values in a good file the first counts.
+    let both = parse("{\"memory\": 1, \"name\": 2}");
+    assert_eq!(both, Err(Refused::Memory));
+}
+
+#[test]
 fn says_the_line_of_a_mistake() {
     for (bytes, line) in [
         (&b""[..], 1),
