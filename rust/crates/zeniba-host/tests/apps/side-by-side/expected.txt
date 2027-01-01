@@ -1,0 +1,9 @@
+front: tick 0
+back: tock 0
+front: tick 1
+back: tock 1
+front: tick 2
+back: tock 2
+system: front ended: Exited
+back: no end of line
+system: back ended: Exited
