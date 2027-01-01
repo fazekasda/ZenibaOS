@@ -17,7 +17,7 @@ use crate::object::{self, Object, Stepped, static_object};
 use crate::ops::{self, Callee, Keyed, Operation, Outcome};
 use crate::seq;
 use crate::seq_builtins::adapter as adapters;
-use crate::vm::stepped::INTERRUPT;
+use crate::vm::stepped::{CONSTRUCT_RAISED, INTERRUPT, THROW};
 use crate::{Context, Error, Fault, Value, exception, text};
 
 /// What is sent to a generator.
@@ -97,6 +97,11 @@ pub(crate) struct Native<'v, 'm> {
 }
 
 impl<'m> Native<'_, 'm> {
+    /// Whether a generator has run to its end.
+    pub(super) fn ended(&mut self, generator: Value) -> Result<bool, Fault> {
+        self.vm.is_ended(generator)
+    }
+
     /// The number of the step.
     pub(crate) fn step(&self) -> Result<u8, Fault> {
         Ok(self.vm.frame()?.phase)
@@ -623,6 +628,10 @@ impl<'m> Vm<'m> {
             Some((item, after)) => {
                 let after = i32::try_from(after).ok().and_then(Value::int);
                 Native { vm: self }.set_slot(1, after.ok_or(Fault::Corrupt)?)?;
+                // The step runs again and asks for the item again.
+                if item.is_null() {
+                    return Ok(());
+                }
                 self.receive(item, false, then)
             }
             None => self.receive(Value::NONE, true, then),
@@ -665,6 +674,28 @@ impl<'m> Vm<'m> {
         Ok(frame.phase == 9 && adapters::which(&self.heap, frame.generator)? == adapters::NEXT)
     }
 
+    /// Whether the native frame on top is [`THROW`] while it makes its
+    /// exception. If so, what was raised is what it throws.
+    fn throw_constructor(&mut self) -> Result<bool, Fault> {
+        if !core::ptr::eq(self.operation()?, &THROW)
+            || !matches!(self.frame()?.phase, 3 | CONSTRUCT_RAISED)
+        {
+            return Ok(false);
+        }
+        let raised = core::mem::replace(&mut self.raised, Value::NULL);
+        let mut frame = Native { vm: self };
+        let generator = frame.slot(1)?;
+        frame.set_slot(0, generator)?;
+        frame.set_slot(1, raised)?;
+        // The other arguments, and at step 3 what the class made, would take
+        // the room of the outcome.
+        while frame.len()? > 2 {
+            frame.pop()?;
+        }
+        self.frame_mut()?.phase = 1;
+        Ok(true)
+    }
+
     /// Passes the raised exception through the native frame on top, which may
     /// end with a value instead.
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
@@ -673,6 +704,9 @@ impl<'m> Vm<'m> {
         if self.in_last_call()? {
             // The exception ends the program: nothing below can catch it.
             return self.drop_frames();
+        }
+        if !adapter && !self.in_last_call()? && self.throw_constructor()? {
+            return Ok(());
         }
         // Which exceptions of a method of an instance end its walk.
         let ends = match adapter {
@@ -702,6 +736,7 @@ impl<'m> Vm<'m> {
         // iterator. A `for` loop and `yield from` still end at it.
         let looking_up = adapter && self.looks_up_next()?;
         let ends = if looking_up { &[] } else { ends };
+        let by_item = ends.contains(&object::INDEX_ERROR);
         self.pop_frame()?;
         if adapter && !asking {
             let class = exception::base_class_of(&self.heap, self.raised)?;
@@ -713,7 +748,10 @@ impl<'m> Vm<'m> {
             // As `vm.c`, which ends a `for` loop, and a `yield from` with the
             // value.
             if ends.iter().any(|&end| exception::is_subclass(class, end)) {
-                let value = match exception::is_subclass(class, object::STOP_ITERATION) {
+                // A walk by `__getitem__` ends without a value, as
+                // `mp_obj_new_getitem_iter` does.
+                let value = match !by_item && exception::is_subclass(class, object::STOP_ITERATION)
+                {
                     true => exception::stop_value(&self.heap, self.raised)?,
                     false => Value::NONE,
                 };

@@ -21,10 +21,14 @@
 use super::native::{Native, Step};
 use super::special;
 use crate::heap::Kind;
+use crate::loader::MAX_NAME_LEN;
 use crate::object::{Calls, Stepped};
-use crate::ops::{self, BinaryOp, Operation};
+use crate::ops::{self, Access, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
-use crate::{Error, Fault, Value, attribute, class, exception, int, list, names, object, seq};
+use crate::string::{self, Text};
+use crate::{
+    Class, Error, Fault, Value, attribute, class, dict, exception, int, list, names, object, seq,
+};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -154,6 +158,107 @@ fn collect(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 at: at.ok_or(Fault::Corrupt)? as usize,
                 value: frame.slot(2)?,
             }
+        }
+    })
+}
+
+/// Makes a `dict` of a `**` argument with `keys`, as MicroPython does for one
+/// that is no `dict`. The arguments are that method, a position 0, the mapping
+/// and the slot of the value stack. Slots: what `keys` gave, the position, the
+/// mapping, the slot, the dictionary, a key, its value and what the store
+/// gives.
+pub(crate) static MAPPING: Stepped = Stepped {
+    calls: Calls::at(&[1, 2, 4, 5]),
+    ..frame(8, mapping)
+};
+
+fn mapping(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match frame.step()? {
+        0 => Step::Call {
+            arguments: 0,
+            then: 1,
+        },
+        1 => {
+            let keys = frame.top()?;
+            ops::check_iterable(&mut frame.context(), keys)?;
+            let made = dict::new_dict(frame.context().heap)?;
+            frame.set_slot(0, keys)?;
+            frame.pop()?;
+            frame.push(made)?;
+            Step::More(2)
+        }
+        2 => Step::Item { then: 3 },
+        3 if frame.exhausted()? => {
+            let at = frame
+                .slot(3)?
+                .as_int()
+                .and_then(|at| u32::try_from(at).ok());
+            Step::Store {
+                at: at.ok_or(Fault::Corrupt)? as usize,
+                value: frame.slot(4)?,
+            }
+        }
+        3 => {
+            let (made, key) = (frame.slot(4)?, frame.top()?);
+            let mut context = frame.context();
+            // As MicroPython, which takes no subclass of `str`.
+            let len = match string::text(context.heap, key)? {
+                Some(Text::Str(text)) => text.len(),
+                _ => {
+                    let name = ops::type_name(&context, key)?;
+                    return Err(context.raise(Error::NotStr(name)));
+                }
+            };
+            if len > MAX_NAME_LEN {
+                return Err(context.raise(Error::NameTooLong));
+            }
+            // One key in a step: looking its name up hashes all of it.
+            context.charge(1 + len / 4);
+            let name = match key.class() {
+                Class::Name(_) => key,
+                _ => context
+                    .names
+                    .intern_value(context.heap, key)?
+                    .map_err(|_| Fault::Corrupt)?,
+            };
+            if dict::get(context.heap, made, name)?.is_some() {
+                return Err(context.raise(Error::MultipleValues(name)));
+            }
+            let source = frame.slot(2)?;
+            let mut context = frame.context();
+            if source.is_reference() && context.heap.kind(source)? == Kind::Dict {
+                frame.set_slot(5, name)?;
+                Step::Operator {
+                    operation: Operation::Item,
+                    operands: [source, name, Value::NULL],
+                    then: 4,
+                }
+            } else {
+                // As MicroPython, which looks the method up on the mapping.
+                let (method, receiver) = ops::attribute(&mut context, source, names::__GETITEM__)?;
+                let method = match receiver.is_null() {
+                    true => method,
+                    false => ops::bind(context.heap, method, receiver)?,
+                };
+                frame.set_slot(5, name)?;
+                Step::Operator {
+                    operation: Operation::Invoke,
+                    operands: [method, name, Value::NULL],
+                    then: 4,
+                }
+            }
+        }
+        4 => Step::Operator {
+            operation: Operation::Table(Access::Store),
+            operands: [frame.slot(4)?, frame.slot(5)?, frame.slot(6)?],
+            then: 5,
+        },
+        _ => {
+            // The answer of the store, the value and the key.
+            frame.pop()?;
+            frame.pop()?;
+            frame.pop()?;
+            Step::More(2)
         }
     })
 }

@@ -1167,7 +1167,9 @@ pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Faul
     }
 }
 
-/// The item of `container` at a position, and the next position.
+/// The item of `container` at a position, and the next position. A `NULL` item
+/// is none yet: the walk has passed over deleted entries of a dictionary, and
+/// is asked again from the next position, in a later step.
 pub fn next(
     cx: &mut Context<'_, '_>,
     container: Value,
@@ -1448,7 +1450,7 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
                     }
                 }
                 None if exception::is_exception_type(value) => Target::Exception(value),
-                None => return not_yet(cx, Later::Rs13),
+                None => return Err(cx.raise(Error::CannotMake(class.name))),
             },
         },
         Class::Module(_) if !module::is_module(value) => {
@@ -1471,6 +1473,31 @@ pub fn callee(cx: &mut Context<'_, '_>, called: Value) -> Result<Callee, Fault> 
         target,
         closure,
         bound,
+    })
+}
+
+/// Whether a value can be called, as `mp_obj_is_callable` says. Every type can.
+pub(crate) fn callable(cx: &mut Context<'_, '_>, value: Value) -> Result<bool, Fault> {
+    if class::is_instance(cx.heap, value)? {
+        let class = class::of(cx.heap, value)?;
+        return Ok(
+            class != object::OBJECT_TYPE && class::lookup(cx, class, names::__CALL__)?.is_some()
+        );
+    }
+    Ok(match value.class() {
+        Class::Object(_) => matches!(
+            static_object(value),
+            Some(Object::Function(_) | Object::Stepped(_) | Object::Text(_) | Object::Type(_))
+        ),
+        Class::Module(_) if !module::is_module(value) => matches!(
+            module::resolve(cx.modules, value),
+            Some(Resolved::Function(_) | Resolved::Class(_))
+        ),
+        Class::Ref(_) => matches!(
+            cx.heap.kind(value)?,
+            Kind::Function | Kind::Closure | Kind::Class | Kind::BoundMethod
+        ),
+        _ => false,
     })
 }
 

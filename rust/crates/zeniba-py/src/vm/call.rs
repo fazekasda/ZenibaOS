@@ -28,6 +28,7 @@ use crate::dict_methods;
 use crate::exception::text::Spent;
 use crate::heap::Kind;
 use crate::int;
+use crate::loader::MAX_NAME_LEN;
 use crate::number_builtins;
 use crate::object;
 use crate::object::{Builtin, Stepped, TextFn};
@@ -35,7 +36,7 @@ use crate::opcode::{self, Instruction};
 use crate::ops::{self, Callee, Target, UnaryOp};
 use crate::seq;
 use crate::seq_builtins;
-use crate::string::{self, Text, buffer, str_bytes};
+use crate::string::{self, INTERNED, Text, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{
@@ -44,6 +45,12 @@ use crate::{
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
 const STAR_BITS: usize = 30;
+
+/// The entries, with the deleted ones, and the bytes of `str` keys that a
+/// call reads from its `**` dictionaries in one step. More than that goes to a
+/// frame that takes one key in each step.
+const STAR_ENTRIES: usize = 256;
+const STAR_TEXT: usize = 4096;
 
 /// The values of a function block.
 const CODE: usize = 0;
@@ -425,13 +432,23 @@ impl Vm<'_> {
         };
         let mut rest = Value::NULL;
         if args.keywords != 0 {
-            let named = dict::new_dict(&mut self.heap)?;
-            for n in 0..args.keywords {
-                let at = args.start + args.positional + 2 * n;
-                let (name, value) = (self.at(at)?, self.at(at + 1)?);
-                self.context().charge(8);
-                dict::set(&mut self.heap, named, name, value)?;
-            }
+            // So few keywords that their number says it have little text.
+            let long =
+                args.keywords > STAR_TEXT / MAX_NAME_LEN && self.names_text(args)? > STAR_TEXT;
+            let named = if long {
+                // A dictionary would hash all of the names in this step. The
+                // frame takes one pair in each.
+                self.keyword_pairs(args)?
+            } else {
+                let named = dict::new_dict(&mut self.heap)?;
+                for n in 0..args.keywords {
+                    let at = args.start + args.positional + 2 * n;
+                    let (name, value) = (self.at(at)?, self.at(at + 1)?);
+                    self.context().charge(8);
+                    dict::set(&mut self.heap, named, name, value)?;
+                }
+                named
+            };
             rest = self.heap.alloc_filling(Kind::Tuple, 1)?;
             self.heap.fill(rest, &[named])?;
         }
@@ -441,6 +458,37 @@ impl Vm<'_> {
             ..Fill::pairs(source, table, result)
         };
         self.start_fill(fill, site.operands(), after)
+    }
+
+    /// The bytes of the names of the keyword arguments.
+    fn names_text(&self, args: Args) -> Result<usize, Fault> {
+        let mut text: usize = 0;
+        for n in 0..args.keywords {
+            let key = self.at(args.start + args.positional + 2 * n)?;
+            let name = string::text(&self.heap, key)?;
+            text = text.saturating_add(name.map_or(0, |name| match name {
+                Text::Str(bytes) | Text::Bytes(bytes) => bytes.len(),
+            }));
+        }
+        Ok(text)
+    }
+
+    /// A tuple of the keyword arguments as pairs of a name and a value. It
+    /// takes the places of the arguments.
+    fn keyword_pairs(&mut self, args: Args) -> Result<Value, Fault> {
+        let first = args.start + args.positional;
+        for n in 0..args.keywords {
+            let pair = self.heap.alloc_filling(Kind::Tuple, 2)?;
+            let at = first + 2 * n;
+            let items = self.stack.get(at..at + 2).ok_or(Fault::Corrupt)?;
+            self.heap.fill(pair, items)?;
+            self.set_at(first + n, pair)?;
+            self.context().charge(8);
+        }
+        let pairs = self.heap.alloc_filling(Kind::Tuple, args.keywords)?;
+        let items = self.stack.get(first..first + args.keywords);
+        self.heap.fill(pairs, items.ok_or(Fault::Corrupt)?)?;
+        Ok(pairs)
     }
 
     fn call_builtin(
@@ -1035,7 +1083,8 @@ impl Vm<'_> {
 
     /// The `*` arguments of a call have to be tuples or lists. Any other
     /// iterable is made a list first, in its place, and the instruction runs
-    /// again. `None` if there is none left.
+    /// again. So is a `**` argument that is no `dict`, which is made one.
+    /// `None` if there is none left.
     fn collect_stars(&mut self, site: Site) -> Result<Option<Flow>, Fault> {
         let stars = self.operand(0)?.as_int().ok_or(Fault::Corrupt)?;
         for n in 0..site.n_pos.min(STAR_BITS) {
@@ -1050,7 +1099,75 @@ impl Vm<'_> {
                     .map(Some);
             }
         }
+        // What the walks and the hashes of the dictionaries cost together.
+        let (mut walked, mut text) = (0, 0);
+        let from_top = |n: usize| site.operands() - 1 - (site.first() + site.n_pos + 2 * n + 1);
+        for n in 0..site.n_kw {
+            if !self.peek_value(from_top(n) + 1)?.is_null() {
+                continue;
+            }
+            let value = self.operand(from_top(n))?;
+            if self.fits_one_step(value, &mut walked, &mut text)? {
+                continue;
+            }
+            // As MicroPython, which takes the entries of the dictionaries
+            // before this one before it calls anything.
+            for before in 0..n {
+                if self.peek_value(from_top(before) + 1)?.is_null() {
+                    self.copy_entries(from_top(before))?;
+                }
+            }
+            return self.collect_mapping(value, from_top(n)).map(Some);
+        }
         Ok(None)
+    }
+
+    /// Whether the step of the call can take the entries of a `**` argument.
+    /// It cannot for what is no `dict`, as MicroPython also not for a
+    /// subclass, nor for one with many entries or much text in its keys.
+    fn fits_one_step(
+        &self,
+        value: Value,
+        walked: &mut usize,
+        text: &mut usize,
+    ) -> Result<bool, Fault> {
+        if !value.is_reference() || self.heap.kind(value)? != Kind::Dict {
+            return Ok(false);
+        }
+        *walked = walked.saturating_add(dict::used(&self.heap, value)?);
+        if *walked > STAR_ENTRIES {
+            return Ok(false);
+        }
+        let mut position = 0;
+        while let Some((next, key, _)) = dict::next_entry(&self.heap, value, position)? {
+            if key.is_reference()
+                && self.heap.kind(key)? == Kind::Str
+                && self.heap.flags(key)? & INTERNED == 0
+            {
+                *text = text.saturating_add(str_bytes(&self.heap, key)?.len());
+            }
+            position = next;
+        }
+        Ok(*text <= STAR_TEXT)
+    }
+
+    /// Puts a copy of a small `**` dictionary, whose keys are checked and
+    /// looked up as names, in its place.
+    fn copy_entries(&mut self, from_top: usize) -> Result<(), Fault> {
+        let source = self.operand(from_top)?;
+        let mut position = 0;
+        while let Some((next, key, _)) = dict::next_entry(&self.heap, source, position)? {
+            self.keyword(key)?;
+            position = next;
+        }
+        // The copy takes the hashes that the dictionary has, and hashes none
+        // of the names.
+        let walked = dict::used(&self.heap, source)?;
+        self.context().charge(walked.saturating_mul(3));
+        let made = dict::copy(&mut self.heap, source)?;
+        self.set_operand(from_top, made)?;
+        // `None` for the key: the entries are taken.
+        self.set_operand(from_top + 1, Value::NONE)
     }
 
     /// Starts the frame that prints, if there is a keyword or something that
@@ -1351,7 +1468,7 @@ impl Vm<'_> {
             let pair = site.first() + site.n_pos + 2 * n;
             let key = self.peek_value(from_top(pair))?;
             let value = self.operand(from_top(pair + 1))?;
-            if !key.is_null() {
+            if !key.is_null() && key != Value::NONE {
                 let key = self.keyword(key)?;
                 self.put(&mut at, key)?;
                 self.put(&mut at, value)?;
@@ -1426,14 +1543,21 @@ impl Vm<'_> {
     fn keyword(&mut self, key: Value) -> Result<Value, Fault> {
         match key.class() {
             Class::Name(_) => Ok(key),
-            Class::Ref(_) if self.heap.kind(key)? == Kind::Str => {
+            // A block that is a name already is not looked up again.
+            Class::Ref(_)
+                if self.heap.kind(key)? == Kind::Str && self.heap.flags(key)? & INTERNED == 0 =>
+            {
                 // Looking the name up hashes all of it.
                 let len = str_bytes(&self.heap, key)?.len();
+                if len > MAX_NAME_LEN {
+                    return Err(self.context().raise(Error::NameTooLong));
+                }
                 self.context().charge(len / 4);
                 self.names
                     .intern_value(&mut self.heap, key)?
                     .map_err(|_| Fault::Corrupt)
             }
+            Class::Ref(_) if self.heap.kind(key)? == Kind::Str => Ok(key),
             _ => {
                 let name = ops::type_name(&self.context(), key)?;
                 Err(self.context().raise(Error::NotStr(name)))
@@ -1529,12 +1653,21 @@ impl Vm<'_> {
                 self.set_at(slot, value)?;
             } else if kwargs.is_null() {
                 return Err(self.context().raise(Error::UnexpectedKeyword(key)));
-            } else if dict::get(&self.heap, kwargs, key)?.is_some() {
-                return Err(self.context().raise(Error::MultipleValues(key)));
             } else {
+                // All of the names are hashed in this one step, each once.
+                let len = string::text(&self.heap, key)?.map_or(0, |text| match text {
+                    Text::Str(text) | Text::Bytes(text) => text.len(),
+                });
                 let cost = dict::rebuild_cost(&self.heap, kwargs)?;
-                self.context().charge(cost);
-                dict::set(&mut self.heap, kwargs, key, value)?;
+                self.context().charge(cost.saturating_add(len / 4));
+                let hash = dict::direct_hash(&self.heap, key)?.ok_or(Fault::Corrupt)?;
+                if dict::get_hashed(&self.heap, kwargs, key, hash)?.is_some() {
+                    return Err(self.context().raise(Error::MultipleValues(key)));
+                }
+                while !dict::reserve_step(&mut self.heap, kwargs)? {}
+                if !dict::insert_new(&mut self.heap, kwargs, key, hash, value)? {
+                    return Err(Fault::Corrupt);
+                }
             }
         }
 

@@ -28,8 +28,12 @@ r = R()\n";
 /// Runs `statement` behind [`SETUP`], and stops it after `stop` further units
 /// of fuel. Returns the largest sum of charges of one step and the bytes written.
 fn drive(statement: &str, stop: Option<u32>) -> (usize, usize) {
-    let source: String = format!("{SETUP}print('go')\n{statement}\n");
-    let room = Room::default();
+    drive_in(Room::default(), "", statement, stop)
+}
+
+/// [`drive`] with this room, and with `before` behind the setup.
+fn drive_in(room: Room, before: &str, statement: &str, stop: Option<u32>) -> (usize, usize) {
+    let source: String = format!("{SETUP}{before}print('go')\n{statement}\n");
     let mut arena = std::vec![0; 512 * 1024];
     let mut stack = std::vec![Value::NULL; room.stack];
     let mut frames = std::vec![Frame::EMPTY; room.frames];
@@ -49,6 +53,7 @@ fn drive(statement: &str, stop: Option<u32>) -> (usize, usize) {
         assert_eq!(vm.run(1), Status::Spent);
     }
     largest::take();
+    largest::take_hashed();
     if let Some(fuel) = stop {
         assert_eq!(vm.run(fuel), Status::Spent, "{statement}");
         vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
@@ -327,4 +332,96 @@ print(len(list(zip(*many))))";
     let (longest, written) = drive(statement, None);
     assert!(longest <= 8192, "{longest}");
     assert_eq!(written, "1\n".len());
+}
+
+/// A store of `dir` may begin a rebuild of its table of names. The step ends
+/// there and goes on at that name, so no rebuild is done in one go.
+#[test]
+fn dir_of_many_names_grows_its_table_in_steps() {
+    let statement = "class C: pass
+c = C()
+for i in range(7000):
+    setattr(c, 'a%d' % i, i)
+del c.a0
+assert len(dir(c)) > 6999";
+    largest::take_pieces();
+    drive(statement, None);
+    // A few, also of the steps that store the names. A rebuild in one go is
+    // dozens.
+    let pieces = largest::take_pieces();
+    assert!((1..=8).contains(&pieces), "{pieces}");
+}
+
+/// The names of many long keys of `**` are looked up one in a step, from a
+/// dictionary and from a mapping. `dict` takes them without a `**k`.
+#[test]
+fn many_long_keyword_names_are_looked_up_in_several_steps() {
+    for given in ["d", "M()"] {
+        let statement = format!(
+            "d = {{}}
+for i in range(220):
+    d['%03d' % i + 'x' * 237] = i
+class M:
+    def keys(self):
+        return d.keys()
+    def __getitem__(self, k):
+        return d[k]
+print(len(dict(**{given})))"
+        );
+        // 220 keywords take 440 slots.
+        let room = Room {
+            stack: 1024,
+            ..Room::default()
+        };
+        let (longest, written) = drive_in(room, "", &statement, None);
+        assert!(longest <= 8192, "{given}: {longest}");
+        assert_eq!(written, "220\n".len(), "{given}");
+    }
+}
+
+/// A step that copies a `**` dictionary hashes no more than others, also when
+/// its keys are names already.
+#[test]
+fn a_dictionary_of_many_long_names_is_copied_without_hashing_them() {
+    let before = "d = {}
+for i in range(220):
+    d['%03d' % i + 'x' * 237] = i
+assert len(dict(**d)) == 220
+class Empty:
+    def keys(self):
+        return ()
+    def __getitem__(self, k):
+        return 0
+";
+    let room = Room {
+        stack: 1024,
+        ..Room::default()
+    };
+    let (longest, _) = drive_in(room, before, "x = dict(**d, **Empty())", None);
+    let hashed = largest::take_hashed();
+    assert!(longest <= 8192 && hashed <= 8192, "{longest} {hashed}");
+}
+
+/// A step of `dir` ends once it has hashed enough, however few keys that took.
+#[test]
+fn dir_of_many_long_global_names_hashes_a_little_in_each_step() {
+    let before = "g = globals()
+for i in range(96):
+    g['%03d' % i + 'x' * 2045] = i
+";
+    let (longest, _) = drive_in(Room::default(), before, "x = dir()", None);
+    let hashed = largest::take_hashed();
+    assert!(longest <= 8192 && hashed <= 8192, "{longest} {hashed}");
+}
+
+/// `dir` hashes a long key of the globals once, and pays for it.
+#[test]
+fn dir_of_a_long_global_name_hashes_it_once_and_charges() {
+    let before = "globals()[s] = 1\n";
+    largest::take_hashed();
+    let (longest, _) = drive_in(Room::default(), before, "x = dir()", None);
+    let hashed = largest::take_hashed();
+    // The text has 100,000 bytes.
+    assert!((25_000..50_000).contains(&longest), "{longest}");
+    assert!((25_000..50_000).contains(&hashed), "{hashed}");
 }

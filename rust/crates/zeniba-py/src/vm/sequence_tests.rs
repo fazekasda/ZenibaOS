@@ -1002,3 +1002,83 @@ fn a_star_argument_with_too_many_items_is_not_cut_off() {
         assert_eq!(output(vm), b"");
     });
 }
+
+/// The steps that a program takes.
+fn steps(source: &str) -> usize {
+    let image = super::unwrap_tests::compile(source);
+    let mut steps = 0;
+    super::testing::run_with(
+        super::testing::Room {
+            arena: 256 * 1024,
+            ..super::testing::Room::default()
+        },
+        &image,
+        |vm| {
+            while vm.run(1) == crate::Status::Spent {
+                steps += 1;
+            }
+        },
+        |_, status| assert_eq!(status, crate::Status::Finished, "{source}"),
+    );
+    steps
+}
+
+/// A walk passes over 1,024 deleted entries in a step, in a `for` loop, in a
+/// built-in and in `yield from`, and in views and sets.
+#[test]
+fn a_walk_passes_over_deleted_entries_in_several_steps() {
+    const SPARSE: &str = "d = {}
+for i in range(5000):
+    d[i] = i
+s = set(d)
+for i in range(4998):
+    del d[i]
+    s.remove(i)
+e = {4998: 4998, 4999: 4999}
+def g(a):
+    yield from a
+";
+    for walk in [
+        "for k in X:\n    pass",
+        "list(X.items())",
+        "max(X.values())",
+        "list(g(X))",
+        "for k in set(()) if 0 else X:\n    pass",
+    ] {
+        let [sparse, small] = ["d", "e"].map(|name| {
+            let walk = walk.replace('X', name);
+            steps(&std::format!("{SPARSE}{walk}\n"))
+        });
+        assert!(sparse >= small + 4, "{walk}: {small} {sparse}");
+    }
+    let [sparse, small] = ["s", "e"].map(|name| steps(&std::format!("{SPARSE}list({name})\n")));
+    assert!(sparse >= small + 4, "set: {small} {sparse}");
+}
+
+/// `**` of a dictionary or of a view with many deleted keys walks it in steps.
+#[test]
+fn keywords_of_a_sparse_dictionary_are_collected_in_several_steps() {
+    const SPARSE: &str = "d = {}
+for i in range(5000):
+    d['k%d' % i] = i
+for i in range(4998):
+    del d['k%d' % i]
+e = {'k4998': 4998, 'k4999': 4999}
+def f(**k):
+    assert len(k) == 2
+class M:
+    def __init__(self, d):
+        self.d = d
+    def keys(self):
+        return self.d.keys()
+    def __getitem__(self, k):
+        return 0
+";
+    for given in ["X", "M(X)"] {
+        let [sparse, small] = ["d", "e"].map(|name| {
+            let given = given.replace('X', name);
+            steps(&std::format!("{SPARSE}f(**{given})\n"))
+        });
+        assert!(sparse >= small + 4, "{given}: {small} {sparse}");
+    }
+}

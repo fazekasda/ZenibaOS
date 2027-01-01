@@ -475,6 +475,8 @@ fn begin(heap: &mut Heap<'_>, dict: Value) -> Result<(), Fault> {
 
 /// One step of a rebuild. `true` when the new blocks are in place.
 fn advance(heap: &mut Heap<'_>, dict: Value) -> Result<bool, Fault> {
+    #[cfg(test)]
+    crate::host::largest::piece();
     let mut budget = STEP_WORDS;
     let new_entries = block(heap, dict, NEXT_ENTRIES)?;
     let new_index = block(heap, dict, NEXT_INDEX)?;

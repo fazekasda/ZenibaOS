@@ -586,7 +586,7 @@ A position in a `str` is found by walking its bytes, as MicroPython does. So `s[
 - A function of a module that takes a buffer (`bind::Buffer`) takes a view and raises for one that it cannot read, as above. One that writes (`bind::Writable`) takes a view of a `bytearray` and writes its bytes.
 - A view is not hashable and prints as `<memoryview>`. It has the method `hex` and the attribute `itemsize`.
 
-**Still in one step:** the hash of a key that a dictionary looks up, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, `float()` and `int()` of a text, and the `str` that `args` makes of a message with a long name. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, the look of `set.pop` for the first key behind those that are gone, and the look-up of a name in a dictionary whose names a program chose to have one hash. With keys that a program chose to collide, one look-up, insertion, placement of a rebuild or copy of a dictionary is one step that reads many places. A dictionary counts what it reads past the first few places, and the bytes of the keys that it compares, and the step that did it pays. In the compiler, a block that grows, such as the image, the table of constants, the work stack or the list of scopes, is made, cleared and copied in one step, which is charged, and so is the clearing of the block of labels. In the compiler these are the growth of the buffer of the lexer and of the image, which double, and the reading of a float literal, each in proportion to its length.
+**Still in one step:** the hash of a key that a dictionary looks up, the hashes of the names of all keywords that a function takes into `**k`, the growth of a list, such as the one that `join` and `split` fill, and of the block that `bytes()` or `bytearray()` collects an iterable in, the growth of a `bytearray` by `append`, the copy of a `bytearray` that `format` walks, the name, the specification or the flags of one field of a format string, `float()` and `int()` of a text, and the `str` that `args` makes of a message with a long name. So are the copies that `__dict__` and `type(name, bases, dict)` make, with the look at every name of a new namespace, the look-up of a name in a dictionary with very many deleted keys, the copy that `dict.copy`, `set.copy`, `|` of dictionaries and the operators and methods of sets begin with, the hash of a `frozenset`, the look of `set.pop` for the first key behind those that are gone, and the look-up of a name in a dictionary whose names a program chose to have one hash. With keys that a program chose to collide, one look-up, insertion, placement of a rebuild or copy of a dictionary is one step that reads many places. A dictionary counts what it reads past the first few places, and the bytes of the keys that it compares, and the step that did it pays. In the compiler, a block that grows, such as the image, the table of constants, the work stack or the list of scopes, is made, cleared and copied in one step, which is charged, and so is the clearing of the block of labels. In the compiler these are the growth of the buffer of the lexer and of the image, which double, and the reading of a float literal, each in proportion to its length.
 
 ## Sequences and iterators
 
@@ -643,7 +643,6 @@ These are on purpose and stay.
 - A set display of more than eight items is filled by a frame.
 - A `__call__` that is a built-in function or a `staticmethod` is called. MicroPython refuses some of these.
 - The traceback of a `StopIteration` that a `__next__` raised to `next` has no line for `__next__`.
-- `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
 - Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
 - A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
 - A class that is a class attribute and defines `__get__` in its own body is given as it is.
@@ -696,11 +695,8 @@ These are on purpose and stay.
 
 Still open, for part e or f of RS13:
 
-- `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
 - Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`. It uses them in operators too, as in `1.5 + x`, `'%d' % x` and `[0] * x`. There ours asks `__radd__` or `__rmul__` of `x`, or refuses the operator.
-- `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
-- A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
-- An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
+- A `**` argument whose `keys` only `__getattr__` gives, or is a property, raises `NotImplementedError`.
 - `yield from` gives the `throw` of an iterator of a class the exception instance, where MicroPython passes on what `throw` of the generator got, which can be the class. A thrown `GeneratorExit` calls `close` also when it was given as the class, as in CPython.
 - `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found.
 - `reversed` of a class whose `__len__` gives `True` walks one item, where MicroPython raises `TypeError`. A negative length walks none, where MicroPython asks `__getitem__` for the indices below it.
@@ -712,8 +708,20 @@ Still open, for part e or f of RS13:
 - `in` walks an instance of a subclass of `int` or `float` with `__getitem__`, where MicroPython raises `TypeError`.
 - `bytes` of an instance of a subclass of `int` makes that many zero bytes, where MicroPython raises `MemoryError`.
 - A subclass of `zip`, `map`, `enumerate`, `reversed` or `filter` is printed as its base, where MicroPython prints the object of the class.
-- A subclass of `IndexError` that `__getitem__` raises ends a walk.
-- A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
+- A subclass of `IndexError` or `StopIteration` that `__getitem__` raises ends a walk.
+- A `**` argument that is a mapping has a repeated key refused before `__getitem__` runs. A `bytes` key of a `**` argument is refused, where MicroPython takes it as a name.
+- A key of a subclass of `str` that is stored in `globals()` is found by `globals()[...]` and not by the name, where MicroPython finds it both ways.
+- A `__dir__` that is a static method is called, where MicroPython does not call it.
+- In `f(*l, **m)`, a `keys` of `m` that changes the list `l` changes the arguments, where MicroPython has taken the items of `l` already.
+- A `**` argument whose `__getitem__` is a property, or comes from `__getattr__`, raises `NotImplementedError`.
+- `dir` of a class leaves out `__bases__`, and `dir` of a built-in type or module leaves out `__dict__`.
+- `indices` of a slice raises `OverflowError` for a length from 2^31 up, and for -2^31, where MicroPython computes.
+- `throw` of an exception class whose `__new__` returns `super().__new__(cls)` throws that instance, where MicroPython raises `TypeError`. A constructor that runs the generator it is thrown into moves it, where MicroPython raises `ValueError`.
+- `dir` of a module with `__getattr__` or `__dir__` lists its globals, where MicroPython asks for every name it has interned.
+- `dir` does not run properties, which MicroPython does. It leaves out `fromkeys`, `args`, `errno`, `value`, `start`, `stop` and `step` of a `range`, `itemsize` and what a `super` object reaches.
+- `type` of a generator function is `function`, where MicroPython says `generator`.
+- An instance of a `bool` subclass on the left of `==` or `!=` asks `__ne__` or `__eq__` of the right side with `True`, where MicroPython asks `__eq__` with 1. Some error texts name `bool` where MicroPython says `int`, and `divmod` names the base of the right side instead of its class.
+- Not there: `help`, `ViperTypeError`, `__build_class__`, the `__dict__` of a built-in type, `type` as a base class and `generator.pend_throw`.
 - `__len__` and `__bool__` that are static methods are not supported. A static method of an operator, such as `__neg__`, is called without the instance, where MicroPython passes it.
 
 ## Classes
