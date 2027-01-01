@@ -1138,7 +1138,12 @@ pub fn next(
     position: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
     let container = class::native_part(cx.heap, container)?;
-    let slot = type_of(cx, container)?.iterate.ok_or(Fault::Corrupt)?;
+    // A walk that `check_iterable` took in an earlier step finds no slot when a
+    // call from outside has taken the method away since.
+    let Some(slot) = type_of(cx, container)?.iterate else {
+        let name = type_name(cx, container)?;
+        return Err(cx.raise(Error::NotIterable(name)));
+    };
     slot(cx, container, position)
 }
 

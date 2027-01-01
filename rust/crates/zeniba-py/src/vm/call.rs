@@ -840,6 +840,21 @@ impl Vm<'_> {
         {
             return Ok(true);
         }
+        // The walkers take `__getitem__` where the base has no iterator.
+        let walkers = [
+            object::ITER,
+            object::LIST_TYPE,
+            object::TUPLE_TYPE,
+            object::SET_TYPE,
+            object::FROZENSET_TYPE,
+            object::ENUMERATE_TYPE,
+            object::ZIP_TYPE,
+            object::MAP_TYPE,
+            object::FILTER_TYPE,
+        ];
+        if walkers.contains(&called) {
+            return Ok(part != value && ops::walks_by_method(&mut self.context(), value)?);
+        }
         let names: &[Value] = match called {
             object::LEN => &[names::__LEN__],
             object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
@@ -849,18 +864,7 @@ impl Vm<'_> {
             object::HASH => &[names::__HASH__, names::__EQ__],
             object::NEXT => &[names::__NEXT__],
             object::REVERSED_TYPE => &[names::__GETITEM__, names::__LEN__],
-            object::ITER
-            | object::BYTES_TYPE
-            | object::BYTEARRAY_TYPE
-            | object::DICT_TYPE
-            | object::LIST_TYPE
-            | object::TUPLE_TYPE
-            | object::SET_TYPE
-            | object::FROZENSET_TYPE
-            | object::ENUMERATE_TYPE
-            | object::ZIP_TYPE
-            | object::MAP_TYPE
-            | object::FILTER_TYPE => &[names::__ITER__],
+            object::BYTES_TYPE | object::BYTEARRAY_TYPE | object::DICT_TYPE => &[names::__ITER__],
             _ => return Ok(false),
         };
         for &name in names {

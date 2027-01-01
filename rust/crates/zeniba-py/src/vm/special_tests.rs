@@ -2225,3 +2225,75 @@ for x in H():
 ",
     );
 }
+
+// A call from outside takes the method away after `check_iterable` took the
+// instance, which ends in `TypeError` and no fault of the VM.
+#[test]
+fn a_method_of_a_walk_taken_away_from_outside() {
+    for (method, body) in [
+        ("__iter__", "def __iter__(s):\n        return iter([1, 2])"),
+        (
+            "__getitem__",
+            "def __getitem__(s, i):\n        return [1, 2][i]",
+        ),
+        (
+            "__getattr__",
+            "def __getattr__(s, n):\n        return lambda i: [1, 2][i]",
+        ),
+    ] {
+        poked(&std::format!(
+            "class S:
+    {body}
+def drop():
+    try:
+        del S.{method}
+    except AttributeError:
+        pass
+x = S()
+try:
+    print(list(x), tuple(x), sum(x), any(x), sorted(x))
+    l = []
+    l.extend(x)
+    for v in x:
+        print(v)
+except TypeError:
+    print('TypeError')
+"
+        ));
+    }
+}
+
+#[test]
+fn a_stop_iteration_of_the_getattr_that_says_how_to_walk() {
+    check(
+        r#"class S:
+    def __getattr__(s, n):
+        raise StopIteration(3)
+def loop():
+    for x in S():
+        print(x)
+def gen():
+    yield from S()
+for f in (lambda: [x for x in S()], loop, lambda: list(S()), lambda: next(gen()), lambda: list(zip(S()))):
+    try:
+        f()
+        print('made')
+    except StopIteration:
+        print('StopIteration')
+    except RuntimeError:
+        print('RuntimeError')
+for base in (int, float):
+    C = type('C', (base,), {'__getitem__': lambda s, i: [1, 2][i]})
+    c = C(5)
+    print(list(c), tuple(c), next(iter(c)), list(zip(c)), list(map(str, c)), list(enumerate(c)), list(filter(None, c)), sorted(set(c)), c + 1)
+"#,
+        "StopIteration
+StopIteration
+StopIteration
+RuntimeError
+StopIteration
+[1, 2] (1, 2) 1 [(1,), (2,)] ['1', '2'] [(0, 1), (1, 2)] [1, 2] [1, 2] 6
+[1, 2] (1, 2) 1 [(1,), (2,)] ['1', '2'] [(0, 1), (1, 2)] [1, 2] [1, 2] 6.0
+",
+    );
+}
