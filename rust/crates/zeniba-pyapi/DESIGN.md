@@ -135,3 +135,22 @@ What the next tasks use:
 - **Loading from the drive (RS32).** It reads the file, then passes `Program::Source` or `Program::Image`. The bytes are only read in `Runner::new`, which copies them into the arena in one step. For a large file the bytes have to come into the arena in pieces, which needs a way into the VM that `Runner::new` does not have: reading the file in pieces and passing one long slice keeps the long copy.
 - **Modules `zeniba` and `ipc` (RS33).** They take `ProcessHost<P>` as their host. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
 - **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.
+
+## Apps
+
+An app is a folder directly under `rust-apps/` on the drive with a `main.py` or a `main.mpy`, and an optional `app.json`. `app` holds what is pure and of a fixed size, so the launcher (RS61) and the loader can use it without a process.
+
+**Folder names** are 1 to 51 bytes of ASCII letters, digits, `-`, `_` and `.`, with no dot at either end. FAT drops a dot at the end, and hosts hide what starts with one.
+
+**App numbers.** `Apps` gives each folder the `App` of the supervisor, from 1 up, because 0 is the REPL. Names are compared without ASCII case, as FAT does. A number is never freed, so that the failures of an app stay with it while the system runs. The table has 64 places. A badge in development can fill it by renaming folders. Then no new folder starts until a restart, and the reason says so.
+
+**`app.json`** is at most 1,024 bytes of UTF-8 and one JSON object. A byte order mark at the start is accepted. Objects and lists go 8 deep, the outer object included.
+
+| Key | Value | Absent |
+| --- | --- | --- |
+| `name` | 1 to 32 bytes, no control characters | The owner shows the folder name |
+| `memory` | A whole number from 16 to 8192, in KB, without sign, fraction or exponent. So `1e3` and `2048.0` are refused | 2,048 in the foreground, 1,024 in the background |
+| `background` | A file of the folder: a Python name and `.py` or `.mpy`, at most 32 bytes | No second program |
+| `needs` | A list of `"ethernet"`, `"ip"` and `"monitor"` | Nothing |
+
+Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. The supervisor decides whether the memory is free.

@@ -1,0 +1,178 @@
+extern crate std;
+
+use std::format;
+use std::string::String;
+
+use super::*;
+
+fn parse(text: &str) -> Result<Manifest, Refused> {
+    Manifest::parse(text.as_bytes())
+}
+
+#[test]
+fn reads_the_known_keys_and_skips_others() {
+    assert_eq!(parse("{}"), Ok(Manifest::default()));
+    let manifest = parse(
+        "\u{FEFF} {\"name\": \"My \\u0063lock\", \"memory\": 512,\n\t\"x\": [1, -0.5e+3, \
+         true, false, null, \"}\", {\"name\": 1}, []], \"background\": \"w.mpy\",\r\n\
+         \"needs\": [\"ip\", \"monitor\"]} ",
+    )
+    .unwrap();
+    assert_eq!(manifest.name.unwrap().as_str(), "My clock");
+    assert_eq!(manifest.memory_kb, Some(512));
+    assert_eq!(manifest.background.unwrap().as_str(), "w.mpy");
+    let needs = Needs {
+        ip: true,
+        monitor: true,
+        ethernet: false,
+    };
+    assert_eq!(manifest.needs, needs);
+    // A key that is too long to be a known one.
+    let long = "k".repeat(200);
+    assert_eq!(parse(&format!("{{\"{long}\": \"{long}\"}}")), parse("{}"));
+    // The last of two counts.
+    let twice = parse("{\"memory\": 16, \"memory\": 8192}").unwrap();
+    assert_eq!(twice.memory_kb, Some(8192));
+    let pair = parse("{\"name\": \"\\ud83d\\ude00\"}").unwrap();
+    assert_eq!(pair.name.unwrap().as_str(), "\u{1F600}");
+}
+
+#[test]
+fn refuses_wrong_values() {
+    let long = "n".repeat(33);
+    for (text, why) in [
+        (format!("{{\"name\": \"{long}\"}}"), Refused::Name),
+        ("{\"name\": \"\"}".into(), Refused::Name),
+        ("{\"name\": \"a\\nb\"}".into(), Refused::Name),
+        ("{\"name\": 1}".into(), Refused::Name),
+        ("{\"name\": null}".into(), Refused::Name),
+        ("{\"memory\": 15}".into(), Refused::Memory),
+        ("{\"memory\": 8193}".into(), Refused::Memory),
+        ("{\"memory\": 99999999999999}".into(), Refused::Memory),
+        ("{\"memory\": -64}".into(), Refused::Memory),
+        ("{\"memory\": 64.5}".into(), Refused::Memory),
+        ("{\"memory\": 1e3}".into(), Refused::Memory),
+        ("{\"memory\": 2048.0}".into(), Refused::Memory),
+        ("{\"memory\": \"64\"}".into(), Refused::Memory),
+        ("{\"background\": \"../w.py\"}".into(), Refused::Background),
+        ("{\"background\": \"lib/w.py\"}".into(), Refused::Background),
+        ("{\"background\": \"w.txt\"}".into(), Refused::Background),
+        ("{\"background\": \".py\"}".into(), Refused::Background),
+        ("{\"background\": \"1.py\"}".into(), Refused::Background),
+        ("{\"needs\": \"ip\"}".into(), Refused::Needs),
+        ("{\"needs\": [\"usb\"]}".into(), Refused::Needs),
+        ("{\"needs\": [1]}".into(), Refused::Needs),
+    ] {
+        assert_eq!(parse(&text), Err(why), "{text}");
+    }
+}
+
+#[test]
+fn refuses_what_is_not_json() {
+    for text in [
+        "",
+        "[]",
+        "1",
+        "{",
+        "{}{}",
+        "{} x",
+        "{\"a\"}",
+        "{\"a\":}",
+        "{\"a\": 1,}",
+        "{,}",
+        "{a: 1}",
+        "{\"a\": 01}",
+        "{\"a\": 1.}",
+        "{\"a\": -}",
+        "{\"a\": +1}",
+        "{\"a\": tru}",
+        "{\"a\": [1,]}",
+        "{\"a\": [1}",
+        "{\"a\": {1: 2}}",
+        "{\"a\": \"\u{1}\"}",
+        "{\"a\": \"\\x\"}",
+        "{\"a\": \"\\ud800\"}",
+        "{\"a\": \"\\udc00\"}",
+        "{\"a\": \"\\u12g4\"}",
+        "{\"a\": \"",
+    ] {
+        assert_eq!(parse(text), Err(Refused::ManifestSyntax), "{text}");
+    }
+    assert_eq!(
+        Manifest::parse(b"{\"a\": \"\xFF\"}"),
+        Err(Refused::ManifestSyntax)
+    );
+}
+
+#[test]
+fn has_limits_of_size_and_depth() {
+    let nested = |n: usize| format!("{{\"a\": {}{}}}", "[".repeat(n), "]".repeat(n));
+    // The outer object is one of the 8.
+    assert!(parse(&nested(7)).is_ok());
+    assert_eq!(parse(&nested(8)), Err(Refused::ManifestDepth));
+    assert_eq!(parse(&nested(400)), Err(Refused::ManifestDepth));
+    let padded = |n: usize| format!("{{{}}}", " ".repeat(n - 2));
+    assert!(parse(&padded(MANIFEST_MAX)).is_ok());
+    assert_eq!(parse(&padded(MANIFEST_MAX + 1)), Err(Refused::ManifestSize));
+}
+
+#[test]
+fn any_bytes_end_in_an_answer() {
+    let mut state = 0x9E37_79B9_u32;
+    let mut random = move |n: u32| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state % n
+    };
+    const PIECES: &[u8] = b"{}[]\":,\\ un0123e.-+tfaname\xff\x01";
+    for _ in 0..20_000 {
+        let len = random(64);
+        let mut bytes: std::vec::Vec<u8> = (0..len)
+            .map(|_| PIECES[random(PIECES.len() as u32) as usize])
+            .collect();
+        if random(2) == 0 {
+            bytes.insert(0, b'{');
+        }
+        let _ = Manifest::parse(&bytes);
+    }
+}
+
+#[test]
+fn names_folders_and_numbers_them() {
+    let good = ["a", "Clock", "my-app_2.0", &"f".repeat(FOLDER_MAX)];
+    for name in good {
+        assert!(is_folder_name(name), "{name}");
+    }
+    let long = "f".repeat(FOLDER_MAX + 1);
+    for name in [
+        "",
+        ".",
+        "..",
+        ".git",
+        "a.",
+        "a ",
+        "a/b",
+        "a\\b",
+        "caf\u{e9}",
+        &long,
+    ] {
+        assert!(!is_folder_name(name), "{name}");
+    }
+
+    let mut apps = Apps::new();
+    let clock = apps.number("Clock").unwrap();
+    assert_eq!(clock, App(1));
+    assert_eq!(apps.number("CLOCK"), Ok(clock));
+    assert_eq!(apps.folder(clock), Some("Clock"));
+    assert_eq!(apps.folder(App(0)), None);
+    assert_eq!(apps.folder(App(2)), None);
+    assert_eq!(apps.folder(App(u32::MAX)), None);
+    assert_eq!(apps.number("a/b"), Err(Refused::FolderName));
+    for n in 1..APPS {
+        let name: String = format!("app{n}");
+        assert_eq!(apps.number(&name), Ok(App(n as u32 + 1)));
+    }
+    assert_eq!(apps.number("one-more"), Err(Refused::TooManyApps));
+    assert_eq!(apps.number("clock"), Ok(clock));
+}
