@@ -29,7 +29,7 @@ pub const ERROR_TEXT: usize = 512;
 const SLEEPS: usize = 2;
 
 /// The system around all processes.
-pub trait Platform: Any {
+pub trait Platform: Any + Send {
     /// Output of the program.
     fn write(&mut self, bytes: &[u8]);
     /// As [`Host::close_handle`].

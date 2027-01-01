@@ -1,6 +1,6 @@
 //! The file operations, on one mounted volume.
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::ops::ControlFlow;
 
 use hadris_fat::embedded::{Dir, File};
@@ -34,7 +34,7 @@ pub enum Marked<'s> {
 /// case.
 pub struct Session<'s> {
     fat: Driver<'s>,
-    last: &'s Cell<u32>,
+    last: &'s AtomicU32,
 }
 
 /// Whether every name of `path` can be one.
@@ -65,7 +65,7 @@ fn split(path: &str) -> Result<(&str, &str), Error> {
 }
 
 impl<'s> Session<'s> {
-    pub(super) fn new(fat: Driver<'s>, last: &'s Cell<u32>) -> Self {
+    pub(super) fn new(fat: Driver<'s>, last: &'s AtomicU32) -> Self {
         Self { fat, last }
     }
 
@@ -161,7 +161,7 @@ impl<'s> Session<'s> {
                     self.close(file)?;
                     return Err(error.into());
                 }
-                self.last.get()
+                self.last.load(Ordering::Relaxed)
             }
         };
         // FNV-1a.

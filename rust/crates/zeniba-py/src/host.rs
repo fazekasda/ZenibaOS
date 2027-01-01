@@ -75,7 +75,7 @@ pub trait Files {
 }
 
 /// The system around one process.
-pub trait Host {
+pub trait Host: Send {
     /// The files of this process, `None` for a host that has none.
     fn files(&mut self) -> Option<&mut dyn Files> {
         None

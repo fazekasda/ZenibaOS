@@ -7,7 +7,7 @@
 //! is all a flush inside a call could add. `flush` therefore does nothing, and
 //! a change to two entries of one sector is one erase.
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::fmt;
 
 use hadris_fat::embedded::sync::Fat;
@@ -57,14 +57,14 @@ pub(super) struct Cache<'m, F> {
     boot: [u8; BLOCK],
     /// The block that the driver read last: how a [`super::Session`] learns
     /// where a file begins, which the driver does not say.
-    last: &'m Cell<u32>,
+    last: &'m AtomicU32,
 }
 
 impl<'m, F: Flash> Cache<'m, F> {
     pub(super) fn new(
         part: PartDevice<F>,
         sector: &'m mut [u8; SECTOR_BYTES],
-        last: &'m Cell<u32>,
+        last: &'m AtomicU32,
     ) -> Self {
         Self {
             part,
@@ -223,7 +223,7 @@ impl<F: Flash> BlockDevice for Cache<'_, F> {
             let block = block.ok_or(flash::Error::Range).map_err(failed)?;
             self.read_one(block, out).map_err(failed)?;
             // The volume has far fewer blocks.
-            self.last.set(block as u32);
+            self.last.store(block as u32, Ordering::Relaxed);
         }
         Ok(())
     }

@@ -16,12 +16,12 @@
 mod compile;
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use compile::{CompileError, Input, compile};
@@ -42,20 +42,20 @@ const EXIT_CORRUPT: u8 = 70;
 const EXIT_STUCK: u8 = 71;
 
 /// The sleeps that the VM has started: their numbers and when they end.
-type Sleeps = Rc<RefCell<Vec<(u32, Instant)>>>;
+type Sleeps = Arc<Mutex<Vec<(u32, Instant)>>>;
 
 struct Terminal {
     started: Instant,
     sleeps: Sleeps,
     operations: u32,
     /// Whether output goes to standard error, which the VM cannot reach.
-    errors: Rc<Cell<bool>>,
+    errors: Arc<AtomicBool>,
     files: DiskFiles,
 }
 
 impl Host for Terminal {
     fn write(&mut self, bytes: &[u8]) {
-        if self.errors.get() {
+        if self.errors.load(Ordering::Relaxed) {
             write_to(io::stderr().lock(), bytes);
         } else {
             write_to(io::stdout().lock(), bytes);
@@ -120,7 +120,7 @@ impl Clock for Terminal {
         let end = now
             .checked_add(length)
             .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
-        self.sleeps.borrow_mut().push((self.operations, end));
+        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner).push((self.operations, end));
         self.operations
     }
 }
@@ -128,7 +128,7 @@ impl Clock for Terminal {
 /// Waits for the sleep with this number and delivers it. `false` if there is
 /// none.
 fn wake(vm: &mut Vm<'_>, sleeps: &Sleeps, operation: u32) -> bool {
-    let mut sleeps = sleeps.borrow_mut();
+    let mut sleeps = sleeps.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(at) = sleeps.iter().position(|sleep| sleep.0 == operation) else {
         return false;
     };
@@ -204,7 +204,7 @@ enum Program {
 }
 
 /// The program, or the exit code after saying why there is none.
-fn program(options: &Options, errors: &Cell<bool>) -> Result<Program, ExitCode> {
+fn program(options: &Options, errors: &AtomicBool) -> Result<Program, ExitCode> {
     let read = |path: &Path| {
         fs::read(path).map_err(|e| {
             say(&format!("cannot read {}: {e}", path.display()));
@@ -273,14 +273,14 @@ fn written(program: Program, path: &Path) -> Result<Program, ExitCode> {
     Ok(Program::Image(image))
 }
 
-fn compiled(input: Input<'_>, optimise: u8, errors: &Cell<bool>) -> Result<Vec<u8>, ExitCode> {
+fn compiled(input: Input<'_>, optimise: u8, errors: &AtomicBool) -> Result<Vec<u8>, ExitCode> {
     compile(input, optimise).map_err(|error| {
         match error {
             CompileError::NoCompiler => {
                 say("mpy-cross is asked for: set MICROPY_MPYCROSS to it");
             }
             CompileError::Refused(text) => {
-                if errors.get() {
+                if errors.load(Ordering::Relaxed) {
                     write_to(io::stderr().lock(), &text);
                 } else {
                     write_to(io::stdout().lock(), &text);
@@ -293,7 +293,7 @@ fn compiled(input: Input<'_>, optimise: u8, errors: &Cell<bool>) -> Result<Vec<u
 }
 
 fn run(options: &Options) -> ExitCode {
-    let errors = Rc::new(Cell::new(matches!(options.source, Source::Module(_))));
+    let errors = Arc::new(AtomicBool::new(matches!(options.source, Source::Module(_))));
     let program = program(options, &errors).and_then(|program| match &options.write_mpy {
         Some(path) => written(program, path),
         None => Ok(program),
@@ -312,14 +312,14 @@ fn run(options: &Options) -> ExitCode {
     arena.resize(words, 0);
     let mut stack = vec![Value::NULL; STACK_VALUES];
     let mut frames = vec![Frame::EMPTY; FRAMES];
-    let traceback_errors = errors.get();
-    errors.set(false);
+    let traceback_errors = errors.load(Ordering::Relaxed);
+    errors.store(false, Ordering::Relaxed);
     let sleeps = Sleeps::default();
     let mut host = Terminal {
         started: Instant::now(),
-        sleeps: Rc::clone(&sleeps),
+        sleeps: Arc::clone(&sleeps),
         operations: 0,
-        errors: Rc::clone(&errors),
+        errors: Arc::clone(&errors),
         files: DiskFiles,
     };
     let Ok(mut vm) = Vm::new(&mut arena, &mut stack, &mut frames, &mut host) else {
@@ -430,13 +430,13 @@ fn arguments(options: &Options) -> (Vec<String>, Vec<String>) {
 fn finish(
     vm: &mut Vm<'_>,
     options: &Options,
-    errors: &Cell<bool>,
+    errors: &AtomicBool,
     traceback_errors: bool,
 ) -> Result<ExitCode, Fault> {
     let module = matches!(options.source, Source::Module(_));
     Ok(match vm.system_exit()? {
         None => {
-            errors.set(traceback_errors);
+            errors.store(traceback_errors, Ordering::Relaxed);
             while !vm.print_exception(options.fuel)? {}
             ExitCode::FAILURE
         }
@@ -445,7 +445,7 @@ fn finish(
         Some(SystemExit::Bool(value)) if module => ExitCode::from(u8::from(value)),
         Some(SystemExit::Bool(_) | SystemExit::Other) => {
             if !module {
-                errors.set(true);
+                errors.store(true, Ordering::Relaxed);
                 vm.print_system_exit()?;
             }
             ExitCode::FAILURE
