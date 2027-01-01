@@ -24,6 +24,22 @@ enable one passes here. Patch 0022 gives a device the 10 ms after a USB bus
 reset that the specification gives it. Without them the Rust image did not
 enumerate again after a watchdog reset.
 
+With the 10 ms, the first USB request of a start reaches the native image while it
+sleeps 250 ms for its display, and the image answers after that sleep. The
+emulator skips idle time in the 10 ms and while such a request is unanswered.
+The first request keeps its cycle. The host polls on the same cycles as without
+skipping, and takes a packet that the firmware or a DMA channel arms at a given
+cycle at the same cycle. The firmware itself can answer a few cycles later or
+earlier: a core that a skip wakes starts one cycle late, as after every skip.
+If the firmware turns the start-of-frame interrupt on, both waits run cycle by
+cycle, which is slow but exact. See
+[issue 409](https://github.com/fazekasda/ZenibaOS/issues/409).
+
+One older limit stays. While the fused display engine runs, it raises no
+start-of-frame interrupt of its own once the device is enumerated. The frame
+number and the raw status are right when the firmware reads them. The Tufty
+board does not use that engine.
+
 ## Clock and speed
 
 The emulated clk_sys is 250 MHz, as on the badge. It is a constant: the
