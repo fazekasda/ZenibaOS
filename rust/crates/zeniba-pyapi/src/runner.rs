@@ -443,40 +443,36 @@ impl<'m, P: Platform> Runner<'m, P> {
         true
     }
 
-    /// One step at a time until the program is loaded, so that a failure of
+    /// Runs until the program is loaded and no further, so that a failure of
     /// the load is told from one of the program.
-    fn load(&mut self, now: Time, mut fuel: u32) -> Turn {
-        while fuel > 0 {
-            fuel -= 1;
-            let status = self.vm.run(1);
-            // The file has not come yet.
-            if self.vm.is_loading() && matches!(status, Status::Waiting(_)) {
-                if self.drive.waits(now) {
-                    return self.give_up();
-                }
-                return Turn::Waits;
+    fn load(&mut self, now: Time, fuel: u32) -> Turn {
+        let status = self.vm.run_load(fuel);
+        // The file has not come yet.
+        if self.vm.is_loading() && matches!(status, Status::Waiting(_)) {
+            if self.drive.waits(now) {
+                return self.give_up();
             }
-            self.drive.went_on(now);
-            if self.vm.is_loading() {
-                continue;
-            }
-            return match status {
-                // A broken VM is not asked for a traceback.
-                Status::Corrupt => {
-                    self.stage = Stage::Over;
-                    Turn::Finished(Err(Cause::Broken))
-                }
-                Status::Failed => {
-                    let cause = self.failure(Cause::Broken);
-                    self.fail(cause)
-                }
-                _ => {
-                    self.stage = Stage::Running;
-                    Turn::Loaded
-                }
-            };
+            return Turn::Waits;
         }
-        Turn::Ran(Slice::Busy)
+        self.drive.went_on(now);
+        if self.vm.is_loading() {
+            return Turn::Ran(Slice::Busy);
+        }
+        match status {
+            // A broken VM is not asked for a traceback.
+            Status::Corrupt => {
+                self.stage = Stage::Over;
+                Turn::Finished(Err(Cause::Broken))
+            }
+            Status::Failed => {
+                let cause = self.failure(Cause::Broken);
+                self.fail(cause)
+            }
+            _ => {
+                self.stage = Stage::Running;
+                Turn::Loaded
+            }
+        }
     }
 
     /// Ends a load whose file does not come. No step of the VM follows.

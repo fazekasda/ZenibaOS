@@ -442,6 +442,7 @@ fn a_drive_that_never_answers_ends_the_probe_and_the_load() {
     assert_eq!(still, Probed::Waits(operation));
     let over = probe.step(&mut app, Time(100 + DRIVE_MS));
     assert_eq!(over, Probed::Done(Err(Refused::NoAnswer)));
+    assert_eq!(probe.deadline(), None);
     // A late answer finds nothing.
     assert!(!probe.deliver(operation));
 

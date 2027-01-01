@@ -77,8 +77,9 @@ impl Probe {
         mine
     }
 
+    /// When the probe is given up if the drive does not answer: step then.
     pub fn deadline(&self) -> Option<Time> {
-        self.wait.deadline()
+        self.waiting.and(self.wait.deadline())
     }
 
     /// Goes on as far as the drive answers.
