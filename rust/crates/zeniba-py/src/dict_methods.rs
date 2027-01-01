@@ -61,6 +61,26 @@ pub(crate) mod view {
         })
     }
 
+    /// [`next`] that passes over no more than `count` entries, with the words
+    /// it has read. Where it finds only deleted ones the item is `NULL`.
+    pub(crate) fn next_within(
+        heap: &mut Heap<'_>,
+        view: Value,
+        position: usize,
+        count: usize,
+    ) -> Result<(Option<(Value, usize)>, usize), Fault> {
+        let source = dictionary(heap, view)?;
+        let (found, read) = dict::next_entry_within(heap, source, position, count)?;
+        Ok(match found {
+            dict::Stretch::Entry(after, key, value) => {
+                let which = which(heap, view)?;
+                (Some((item(heap, which, key, value)?, after)), read)
+            }
+            dict::Stretch::More(after) => (Some((Value::NULL, after)), read),
+            dict::Stretch::End => (None, read),
+        })
+    }
+
     /// The item of a view at a position of its dictionary, and the next
     /// position.
     pub(crate) fn next(

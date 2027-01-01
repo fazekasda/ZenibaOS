@@ -521,8 +521,12 @@ False False True 1
 /// Runs a program in arenas from small to large. A step that finds no room for
 /// a call runs again, so only a lack of memory may end the program early.
 fn tight(source: &str, expected: &str) {
+    tight_in((4 * 1024..40 * 1024).step_by(60), source, expected);
+}
+
+fn tight_in(arenas: impl Iterator<Item = usize>, source: &str, expected: &str) {
     let image = compile(source);
-    for arena in (4 * 1024..40 * 1024).step_by(60) {
+    for arena in arenas {
         let room = Room {
             arena,
             ..Room::default()
@@ -539,10 +543,13 @@ fn tight(source: &str, expected: &str) {
 
 #[test]
 fn truth_of_a_method_without_room_for_the_call() {
-    tight(
+    // Small arenas, so that many collections fall into the calls. The method
+    // says no, as a step that finds no method takes the instance for true.
+    tight_in(
+        (1024..4 * 1024).step_by(8),
         "class T:
     def __len__(*a):
-        return 1
+        return 0
 class E:
     def __eq__(self, o):
         return T()
@@ -550,11 +557,11 @@ class E:
         return T()
 l = [E()]
 n = 0
-for i in range(200):
+for i in range(30):
     n += (3 in l) + ([E()] == [1]) + (not E() != 1) + (1 in E())
 print(n)
 ",
-        "800\n",
+        "0\n",
     );
 }
 
@@ -2581,4 +2588,87 @@ object ni: (8, 8);8;8;TypeError;TypeError;
 (1,)
 ",
     );
+}
+
+#[test]
+fn a_mapping_as_keywords_without_room() {
+    tight(
+        "class M:
+    def keys(s):
+        return iter(['a' + str(i) for i in range(12)])
+    def __getitem__(s, k):
+        return k * 3
+def f(**k):
+    return len(k), k['a11']
+for i in range(20):
+    assert f(**M()) == (12, 'a11a11a11')
+print('ok')
+",
+        "ok\n",
+    );
+}
+
+#[test]
+fn a_mapping_that_changes_from_outside() {
+    poked(
+        "class M:
+    def __init__(s):
+        s.k = ['a', 'b', 'c', 'd']
+    def keys(s):
+        return s.k
+    def __getitem__(s, n):
+        return len(s.k)
+m = M()
+def drop():
+    try:
+        del m.k[:]
+    except NameError:
+        pass
+def f(**k):
+    return k
+f(**m)
+",
+    );
+}
+
+/// The object that the class made is still on the frame when there is no room
+/// for the `TypeError`.
+#[test]
+fn a_throw_whose_class_gives_no_exception_without_room() {
+    let image = compile(
+        "class NO(Exception):
+    def __new__(c):
+        return 5
+def g():
+    while True:
+        try:
+            yield 1
+        except BaseException:
+            pass
+x = g()
+next(x)
+def fill():
+    l = None
+    try:
+        while True:
+            l = [l]
+    except MemoryError:
+        x.throw(ValueError, NO, None)
+fill()
+",
+    );
+    // Small arenas may be too small for the program, nothing else may happen.
+    for arena in (2 * 1024..6 * 1024).step_by(4) {
+        let room = Room {
+            arena,
+            ..Room::default()
+        };
+        run(room, &image, |vm, status| {
+            assert!(
+                matches!(status, Status::Finished | Status::Failed),
+                "arena {arena}: {status:?} {:?}",
+                vm.error()
+            );
+        });
+    }
 }

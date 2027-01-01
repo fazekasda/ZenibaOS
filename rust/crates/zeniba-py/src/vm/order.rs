@@ -355,6 +355,9 @@ fn max(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     extreme(frame, BinaryOp::More)
 }
 
+/// The step of [`extreme`] that asks for the next item.
+const ASK: u8 = 7;
+
 fn extreme(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
@@ -376,8 +379,11 @@ fn extreme(frame: &mut Native<'_, '_>, op: BinaryOp) -> Result<Step, Fault> {
             let (walked, position) = (frame.slot(WALKED)?, frame.slot(POSITION)?);
             frame.set_slot(0, walked)?;
             frame.set_slot(1, position)?;
-            Step::Item { then: 2 }
+            Step::More(ASK)
         }
+        // A step of its own, as it runs again with the position that the walk
+        // has reached after deleted entries.
+        ASK => Step::Item { then: 2 },
         2 if frame.exhausted()? => {
             let (best, default) = (frame.slot(BEST)?, frame.slot(DEFAULT)?);
             match (best.is_null(), default.is_null()) {

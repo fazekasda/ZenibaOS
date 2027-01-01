@@ -432,6 +432,16 @@ pub(crate) fn get_charged(
     dict::get_hashed(cx.heap, dict, name, hash)
 }
 
+/// The number of classes and types in the order of `class`.
+pub(crate) fn order_len(heap: &Heap<'_>, class: Value) -> Result<usize, Fault> {
+    count(heap, field(heap, class, Kind::Class, ORDER)?)
+}
+
+/// Entry `at` of the order of `class`.
+pub(crate) fn order_entry(heap: &Heap<'_>, class: Value, at: usize) -> Result<Value, Fault> {
+    item(heap, field(heap, class, Kind::Class, ORDER)?, at)
+}
+
 /// What one [`lookup`] in `class` is charged, `0` for a built-in type.
 pub(crate) fn look_words(heap: &Heap<'_>, class: Value) -> Result<usize, Fault> {
     if !is_class(heap, class)? {

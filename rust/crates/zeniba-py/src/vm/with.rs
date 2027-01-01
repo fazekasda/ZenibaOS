@@ -11,6 +11,7 @@
 
 use super::Vm;
 use super::call::{After, Site};
+use super::special;
 use super::step::Flow;
 use crate::attribute::{Invoke, Loaded};
 use crate::{Fault, Value, exception, names, object, ops};
@@ -144,6 +145,11 @@ impl Vm<'_> {
                 self.push(Value::MARKER)?;
             }
             RAISED => {
+                // A method says whether an instance is true, and its answer
+                // takes the place of the instance.
+                if let Some(slots) = special::truth(&mut self.context(), result)? {
+                    return self.start_special(&slots, 1, After::Resume(phase + RETURNED));
+                }
                 let silence = ops::truth(&mut self.context(), result)?;
                 let at = self.running_finally()?;
                 let exception = self.handler_data(at)?;

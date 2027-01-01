@@ -249,6 +249,9 @@ pub enum Error {
     ArgumentRequired(Value),
     /// `TypeError: cannot create 'x' instances`, of a type of handles.
     CannotCreate(Value),
+    /// `TypeError: can't create 'x' instances`, of a built-in type without a
+    /// constructor.
+    CannotMake(Value),
     /// `ValueError: the shared buffer is gone`.
     StaleShared,
     /// `NotImplementedError: copy a shared buffer with bytes() first`.
@@ -522,6 +525,7 @@ impl Error {
             | Self::Unhashable(_)
             | Self::SuperNotClass
             | Self::NotCallable(_)
+            | Self::CannotMake(_)
             | Self::ArgumentCount { .. }
             | Self::ArgumentsMissing(_)
             | Self::ArgumentsExcess { .. }
@@ -670,6 +674,7 @@ impl Error {
             Self::InitNotNone(class) => one(111, class),
             Self::TypeArguments => none(112),
             Self::UserType => none(113),
+            Self::CannotMake(name) => one(134, name),
             Self::NotClass => none(114),
             Self::NotClassInfo => none(115),
             Self::BadType => none(116),
@@ -863,6 +868,7 @@ impl Error {
             131 => Self::InvalidArgument,
             132 => Self::NumberTooLong,
             133 => Self::SeparatorTooLong,
+            134 => Self::CannotMake(first),
             _ => return None,
         })
     }
@@ -903,6 +909,7 @@ mod tests {
             Error::InitNotNone(Value::TRUE),
             Error::TypeArguments,
             Error::UserType,
+            Error::CannotMake(Value::NONE),
             Error::NotClass,
             Error::NotClassInfo,
             Error::BadType,

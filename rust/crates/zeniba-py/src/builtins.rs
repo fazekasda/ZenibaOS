@@ -2,14 +2,20 @@
 //! the rest.
 
 use crate::exception;
-use crate::object::{self, Builtin};
-use crate::ops::{self, types};
+use crate::object::{self, Builtin, TextFn};
+use crate::ops::{self, Reply, types};
 use crate::string::str_bytes;
-use crate::{Context, Error, Fault, Later, Value, names};
+use crate::{Context, Error, Fault, Later, Value, int, names};
 
 /// What a name that no namespace of the module has stands for.
 const BUILTINS: &[(Value, Value)] = &[
     (names::PRINT, object::PRINT),
+    (names::CALLABLE, object::CALLABLE),
+    (names::ID, object::ID),
+    (names::GLOBALS, object::GLOBALS),
+    (names::LOCALS, object::LOCALS),
+    (names::DIR, object::DIR),
+    (names::ELLIPSIS, Value::ELLIPSIS),
     (names::LEN, object::LEN),
     (names::ALL, object::ALL),
     (names::ANY, object::ANY),
@@ -72,6 +78,35 @@ const BUILTINS: &[(Value, Value)] = &[
     // globals have none.
     (names::__NAME__, names::BUILTINS),
 ];
+
+pub(crate) static CALLABLE: TextFn = TextFn {
+    name: names::CALLABLE,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    function: |cx, args| {
+        let &[value] = args else {
+            return Err(Fault::Corrupt);
+        };
+        Ok(Reply::Value(Value::bool(ops::callable(cx, value)?)))
+    },
+};
+
+/// The address of a value, which no two values that live have in common, as
+/// nothing moves.
+pub(crate) static ID: TextFn = TextFn {
+    name: names::ID,
+    owner: Value::NULL,
+    min: 1,
+    max: 1,
+    function: |cx, args| {
+        let &[value] = args else {
+            return Err(Fault::Corrupt);
+        };
+        let id = int::from_u32(cx.heap, value.bits())?;
+        Ok(Reply::Value(id))
+    },
+};
 
 /// The built-in of this name.
 pub(crate) fn lookup(name: Value) -> Option<Value> {
