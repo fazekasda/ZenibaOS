@@ -2,6 +2,7 @@
 //! before there is an arena.
 
 use zeniba_core::Time;
+use zeniba_core::arenas::BACKGROUND_ARENA_KB;
 use zeniba_core::supervisor::Place;
 use zeniba_py::{Answer, Files, Stat};
 
@@ -24,7 +25,7 @@ impl Found {
     pub fn memory_kb(&self, place: Place) -> u32 {
         match place {
             Place::Foreground => self.manifest.memory_kb.unwrap_or(2048),
-            Place::Background => 1024,
+            Place::Background => BACKGROUND_ARENA_KB,
         }
     }
 }

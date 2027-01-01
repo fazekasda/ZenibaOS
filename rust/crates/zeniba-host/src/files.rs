@@ -79,7 +79,7 @@ mod tests {
     /// The files of the computer, with a change after the first piece.
     struct Changing {
         files: DiskFiles,
-        change: Option<Box<dyn FnOnce()>>,
+        change: Option<Box<dyn FnOnce() + Send>>,
         output: Vec<u8>,
     }
 
@@ -144,7 +144,7 @@ mod tests {
         format!("{}value = {value}\n", "# padding\n".repeat(1000))
     }
 
-    fn import_while(name: &str, change: impl FnOnce(&Path) + 'static) -> String {
+    fn import_while(name: &str, change: impl FnOnce(&Path) + Send + 'static) -> String {
         let folder = Folder::new(name);
         let file = folder.0.join("m.py");
         fs::write(&file, module(1)).unwrap();

@@ -29,7 +29,7 @@ pub const ERROR_TEXT: usize = 512;
 const SLEEPS: usize = 2;
 
 /// The system around all processes.
-pub trait Platform: Any {
+pub trait Platform: Any + Send {
     /// Output of the program.
     fn write(&mut self, bytes: &[u8]);
     /// As [`Host::close_handle`].
@@ -270,6 +270,10 @@ pub struct Runner<'m, P> {
     calling: bool,
     /// The last slice ran some of the program.
     ran: bool,
+    /// The last slice used all its fuel.
+    spent: bool,
+    /// The last slice ended with nothing to do but look again.
+    polls: bool,
     platform: core::marker::PhantomData<P>,
 }
 
@@ -312,6 +316,8 @@ impl<'m, P: Platform> Runner<'m, P> {
             calls: [None; CALL_QUEUE],
             calling: false,
             ran: false,
+            spent: false,
+            polls: false,
             platform: core::marker::PhantomData,
         })
     }
@@ -373,10 +379,22 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
     }
 
+    /// The last slice used all its fuel, so the process can go on at once. The
+    /// owner runs the chunks of a slice while it does.
+    pub fn used_its_fuel(&self) -> bool {
+        self.spent
+    }
+
+    /// The last slice gave `Ran` only because a sleep that has no timer can be
+    /// seen to end by a later slice alone. The owner waits a moment before it.
+    pub fn polls(&self) -> bool {
+        self.polls
+    }
+
     /// Runs the process for `fuel`, and moves timers and calls between it and
     /// [`Platform::ipc`] before and after. No lock is held while it runs.
     pub fn slice(&mut self, fuel: u32) -> Turn {
-        self.ran = false;
+        (self.ran, self.spent, self.polls) = (false, false, false);
         match self.stage {
             Stage::Loading => {
                 let now = self.now();
@@ -398,6 +416,7 @@ impl<'m, P: Platform> Runner<'m, P> {
         let exiting = self.stage == Stage::Exiting;
         match status {
             Status::Spent => {
+                self.spent = true;
                 let alive = self
                     .host()
                     .is_some_and(|host| core::mem::take(&mut host.alive));
@@ -412,6 +431,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                 }
                 // A queued call that has had to stand back comes next.
                 let next = !self.vm.in_call() && self.calls.first().is_some_and(Option::is_some);
+                self.polls = polls && !next;
                 if polls || next {
                     Turn::Ran(Slice::Alive)
                 } else {
@@ -471,6 +491,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// the load is told from one of the program.
     fn load(&mut self, now: Time, fuel: u32) -> Turn {
         let status = self.vm.run_load(fuel);
+        self.spent = matches!(status, Status::Spent);
         // The file has not come yet.
         if self.vm.is_loading() && matches!(status, Status::Waiting(_)) {
             if self.drive.waits(now) {
@@ -533,6 +554,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// The end is told when the text of the failure is there.
     fn report(&mut self, cause: Cause, fuel: u32) -> Turn {
         if let Ok(false) = self.vm.print_exception(fuel) {
+            self.spent = true;
             return Turn::Ran(Slice::Alive);
         }
         if let Some(host) = self.host() {

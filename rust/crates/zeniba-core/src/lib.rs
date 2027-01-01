@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod arenas;
 mod buffers;
 pub mod calendar;
 pub mod codec;
@@ -14,6 +15,7 @@ pub mod i2c;
 mod id;
 pub mod input;
 mod ipc;
+pub mod jobs;
 mod name;
 mod ops;
 pub mod pcf85063a;
@@ -25,6 +27,7 @@ pub mod supervisor;
 mod table;
 mod timers;
 mod topics;
+pub mod turns;
 
 #[cfg(test)]
 mod model_tests;
