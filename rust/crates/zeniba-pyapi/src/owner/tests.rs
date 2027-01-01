@@ -7,20 +7,63 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use zeniba_core::supervisor::{App, Place, Starter, State};
-use zeniba_core::{MESSAGE, PAGE, RequestValues, TOPIC_VALUE, TOPICS, TopicValues};
-use zeniba_py::{Frame, Value};
+use zeniba_core::supervisor::{App, Cause, Place, Starter, State};
+use zeniba_core::{Event, MESSAGE, PAGE, RequestValues, TOPIC_VALUE, TOPICS, TopicValues};
+use zeniba_py::module::ModuleList;
+use zeniba_py::{Answer, Files, Frame, Stat, Value};
 
 use super::*;
-use crate::MODULES;
 use crate::runner::{ProcessHost, Program};
 
+#[crate::py_module(name = "net")]
+mod net {
+    use super::Out;
+    use crate::runner::ProcessHost;
+    use zeniba_py::Fault;
+    use zeniba_py::bind::{Callable, Py};
+
+    /// Sets `on_exit`.
+    #[py_fn]
+    pub fn set(py: Py, function: Callable) -> Result<(), Fault> {
+        py.commit_callback(function, (), |host: &mut ProcessHost<Out>, number, ()| {
+            Ok(host.on_exit.replace(number))
+        })
+    }
+}
+
+static MODULES: ModuleList = ModuleList::new(&[&net::MODULE]);
+
+type Written = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
 /// A platform whose output is kept where the test can read it.
-struct Out(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+struct Out {
+    written: Written,
+    /// The drive answers every question with "later", and then never.
+    silent: bool,
+}
+
+impl Out {
+    fn new(written: &Written) -> Self {
+        Self {
+            written: written.clone(),
+            silent: false,
+        }
+    }
+}
+
+impl Files for Out {
+    fn stat(&mut self, _: &[u8]) -> Answer<Stat> {
+        Answer::Later(1 << 31)
+    }
+
+    fn read(&mut self, _: &[u8], _: u32, _: u32, _: &mut [u8]) -> Answer<usize> {
+        Answer::Later(1 << 31)
+    }
+}
 
 impl Platform for Out {
     fn write(&mut self, bytes: &[u8]) {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        self.written.lock().unwrap().extend_from_slice(bytes);
     }
 
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
@@ -32,6 +75,25 @@ impl Platform for Out {
     fn unix_ns(&mut self) -> u64 {
         0
     }
+
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        match self.silent {
+            true => Some(self),
+            false => None,
+        }
+    }
+}
+
+fn runner(id: ProcessId, out: Out, program: Program<'_>) -> Result<Runner<'static, Out>, Cause> {
+    Runner::new(
+        id,
+        leak(0, 16 * 1024),
+        leak(Value::NULL, 512),
+        leak(Frame::EMPTY, 32),
+        Box::leak(Box::new(ProcessHost::new(out))),
+        &MODULES,
+        program,
+    )
 }
 
 std::thread_local! {
@@ -74,7 +136,10 @@ struct System {
     front: Owner<'static, Out, 2>,
     back: Owner<'static, Out, 2>,
     orders: VecDeque<Order>,
-    written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    reports: VecDeque<Report>,
+    written: Written,
+    /// What each process has written, and how much when it was over.
+    outputs: Vec<(ProcessId, Written, Option<usize>)>,
     /// The source of the app of each number.
     sources: Vec<&'static str>,
     seen: Vec<Order>,
@@ -93,7 +158,9 @@ impl System {
             front: Owner::new(),
             back: Owner::new(),
             orders: VecDeque::new(),
+            reports: VecDeque::new(),
             written: Default::default(),
+            outputs: Vec::new(),
             sources: sources.to_vec(),
             seen: Vec::new(),
             dropped: Vec::new(),
@@ -127,7 +194,23 @@ impl System {
         id.unwrap()
     }
 
-    fn tell(&mut self, said: Report) {
+    /// A task says something. The supervisor gets it later.
+    fn say(&mut self, said: Report) {
+        if let Report::Exited(id) = said {
+            for (of, written, over) in &mut self.outputs {
+                if *of == id && over.is_none() {
+                    *over = Some(written.lock().unwrap().len());
+                }
+            }
+        }
+        self.reports.push_back(said);
+    }
+
+    /// The supervisor takes the oldest report.
+    fn hear(&mut self) {
+        let Some(said) = self.reports.pop_front() else {
+            return;
+        };
         if let Report::Dropped(id) = said {
             self.dropped.push(id);
         }
@@ -150,17 +233,13 @@ impl System {
         };
         let said = if let Order::Load { process, app, .. } = order {
             let source = self.sources[app.0 as usize].as_bytes();
-            let host = ProcessHost::new(Out(self.written.clone()));
-            let runner = Runner::new(
+            let written = Written::default();
+            self.outputs.push((process, written.clone(), None));
+            match runner(
                 process,
-                leak(0, 16 * 1024),
-                leak(Value::NULL, 512),
-                leak(Frame::EMPTY, 32),
-                Box::leak(Box::new(host)),
-                &MODULES,
+                Out::new(&written),
                 Program::Source(source, "app.py"),
-            );
-            match runner {
+            ) {
                 Ok(runner) => {
                     assert!(owner.take(runner).is_ok());
                     None
@@ -171,15 +250,12 @@ impl System {
             owner.order(order, &mut self.lock)
         };
         if let Some(said) = said {
-            self.tell(said);
+            self.say(said);
         }
     }
 
-    /// One turn of each task, with a pause of 100 µs, and the time that passes.
-    fn turn(&mut self) {
-        while !self.orders.is_empty() {
-            self.order();
-        }
+    /// One turn of one task.
+    fn step(&mut self, front: bool) {
         let now = self.now();
         let woken = self.lock.ipc.expire(now);
         for slot in Slot::ALL {
@@ -188,19 +264,35 @@ impl System {
                 self.back.wake(slot);
             }
         }
-        for front in [true, false] {
-            let owner = match front {
-                true => &mut self.front,
-                false => &mut self.back,
-            };
-            if let Did::Ran(Some(said)) = owner.turn(&mut self.lock, None) {
-                self.tell(said);
-            }
+        let owner = match front {
+            true => &mut self.front,
+            false => &mut self.back,
+        };
+        if let Did::Ran(Some(said)) = owner.turn(&mut self.lock, None) {
+            self.say(said);
         }
+    }
+
+    fn supervise(&mut self) {
         NOW.with(|now| now.set(now.get() + 100));
         let now = self.now();
         let orders = self.supervisor.expire(now);
         self.give(orders);
+    }
+
+    /// One turn of each task and of the supervisor, every message taken at
+    /// once.
+    fn turn(&mut self) {
+        for front in [true, false] {
+            while !self.orders.is_empty() {
+                self.order();
+            }
+            self.step(front);
+            while !self.reports.is_empty() {
+                self.hear();
+            }
+        }
+        self.supervise();
     }
 
     fn turns(&mut self, count: u32) {
@@ -209,8 +301,23 @@ impl System {
         }
     }
 
+    /// All output, of one process after the other.
     fn written(&self) -> String {
-        String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
+        let mut all = self.written.lock().unwrap().clone();
+        for (_, written, _) in &self.outputs {
+            all.extend_from_slice(&written.lock().unwrap());
+        }
+        String::from_utf8(all).unwrap()
+    }
+
+    /// No process has written anything after its owner said `Exited`.
+    fn assert_over_is_over(&self, context: &str) {
+        for (id, written, over) in &self.outputs {
+            let length = written.lock().unwrap().len();
+            if let Some(over) = over {
+                assert_eq!(length, *over, "{context}: {id:?} wrote after Exited");
+            }
+        }
     }
 
     fn state(&self, slot: Slot) -> State {
@@ -307,22 +414,157 @@ fn two_background_processes_take_turns_in_slices_of_chunks() {
     assert_ne!(first, second);
 }
 
-/// A stop at every turn of a program that has an `on_exit`.
+const ON_EXIT: &str = "import net, time\ndef bye():\n    print('bye')\nnet.set(bye)\n\
+                       print('a')\ntime.sleep_ms(3)\nprint('b')\n";
+const TICKS: &str = "import time\nwhile True:\n    time.sleep_ms(2)\n    print('t')\n";
+
 #[test]
 fn a_stop_at_any_turn_drops_once() {
-    let source = "import time\nprint('a')\ntime.sleep_ms(3)\nprint('b')\n";
-    for after in 0..60 {
-        let mut system = System::new(&[source]);
-        let id = system.start(Place::Foreground, 0);
-        system.turns(after);
-        let now = system.now();
-        if let Ok(orders) = system.supervisor.stop(id, now) {
-            system.give(orders);
+    let plain = "import time\nprint('a')\ntime.sleep_ms(3)\nprint('b')\n";
+    for source in [plain, ON_EXIT] {
+        let mut said_bye = 0;
+        for after in 0..60 {
+            let mut system = System::new(&[source]);
+            let id = system.start(Place::Foreground, 0);
+            system.turns(after);
+            let now = system.now();
+            if let Ok(orders) = system.supervisor.stop(id, now) {
+                system.give(orders);
+            }
+            system.turns(100);
+            assert_eq!(system.state(FG), State::Empty, "{after}");
+            assert_eq!(system.dropped, [id], "{after}");
+            system.assert_over_is_over("stop");
+            said_bye += u32::from(system.written().contains("bye"));
         }
-        system.turns(100);
-        assert_eq!(system.state(FG), State::Empty, "{after}");
-        assert_eq!(system.dropped, [id], "{after}");
+        assert_eq!(said_bye > 0, source == ON_EXIT, "{said_bye}");
     }
+}
+
+/// xorshift, so that a failure comes again.
+fn random(state: &mut u64, below: u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state % below
+}
+
+/// Orders and reports are on their way while the other side goes on.
+#[test]
+fn messages_in_any_order_drop_every_process_once() {
+    let sources = [TICKS, ON_EXIT, "raise ValueError\n", SPIN];
+    for seed in 1..300_u64 {
+        let state = &mut (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut system = System::new(&sources);
+        let mut ids = vec![
+            system.start(Place::Foreground, random(state, 4) as u32),
+            system.start(Place::Background, random(state, 4) as u32),
+        ];
+        for _ in 0..400 {
+            match random(state, 16) {
+                0..=2 => system.order(),
+                3..=5 => system.hear(),
+                6..=9 => system.step(true),
+                10..=13 => system.step(false),
+                14 => system.supervise(),
+                _ if random(state, 4) == 0 => {
+                    let now = system.now();
+                    let id = ids[random(state, 2) as usize];
+                    if let Ok(orders) = system.supervisor.stop(id, now) {
+                        system.give(orders);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &id in &ids {
+            let now = system.now();
+            if let Ok(orders) = system.supervisor.stop(id, now) {
+                system.give(orders);
+            }
+        }
+        system.turns(200);
+        ids.sort_by_key(|id| id.slot() as u8);
+        system.dropped.sort_by_key(|id| id.slot() as u8);
+        assert_eq!(system.dropped, ids, "seed {seed}");
+        system.assert_over_is_over(&std::format!("seed {seed}"));
+    }
+}
+
+/// Between `Exited` and `Drop` nothing brings the program back.
+#[test]
+fn a_process_that_is_over_gets_no_turn() {
+    let mut system = System::new(&[TICKS]);
+    let id = system.start(Place::Foreground, 0);
+    while !system.written().contains('t') {
+        system.turn();
+    }
+    let said = system.front.order(Order::Exit(id), &mut system.lock);
+    assert_eq!(said, Some(Report::Exited(id)));
+    let written = system.written();
+    // The timer of the sleep fires, an event comes and a result.
+    NOW.with(|now| now.set(now.get() + 10_000));
+    let now = system.now();
+    let woken = system.lock.ipc.expire(now);
+    assert!(woken.contains(FG));
+    system.front.wake(FG);
+    let event = Event { kind: 1, arg: 0 };
+    assert!(system.lock.ipc.events.post(id, event).unwrap().contains(FG));
+    system.front.wake(FG);
+    assert!(!system.front.deliver(id, 1, Value::NONE, now));
+    let locks = system.lock.locks;
+    for _ in 0..5 {
+        let did = system.front.turn(&mut system.lock, None);
+        assert_eq!(did, Did::Rest { until_us: None });
+    }
+    assert_eq!(system.lock.locks, locks);
+    assert_eq!(system.written(), written);
+}
+
+#[test]
+fn a_sign_of_life_in_one_chunk_counts_for_the_slice() {
+    let mut system = System::new(&[SPIN]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(5);
+    let busy = Did::Ran(Some(Report::Slice(id, Slice::Busy)));
+    assert_eq!(system.front.turn(&mut system.lock, None), busy);
+    system.front.runner(id).unwrap().host().unwrap().alive = true;
+    let locks = system.lock.locks;
+    let alive = Did::Ran(Some(Report::Slice(id, Slice::Alive)));
+    assert_eq!(system.front.turn(&mut system.lock, None), alive);
+    assert!(system.lock.locks - locks > 1, "the later chunks are busy");
+    assert_eq!(system.front.turn(&mut system.lock, None), busy);
+}
+
+#[test]
+fn a_load_that_the_drive_never_answers_is_given_up() {
+    let mut system = System::new(&[]);
+    let id = system.start(Place::Foreground, 0);
+    let written = Written::default();
+    let mut out = Out::new(&written);
+    out.silent = true;
+    let made = runner(id, out, Program::File("/app.py")).unwrap();
+    assert!(system.front.take(made).is_ok());
+    let until_us = loop {
+        match system.front.turn(&mut system.lock, None) {
+            Did::Rest { until_us } => break until_us.unwrap(),
+            Did::Ran(said) => assert!(matches!(said, None | Some(Report::Slice(..)))),
+        }
+    };
+    let locks = system.lock.locks;
+    NOW.with(|now| now.set(until_us - 1_000));
+    let rest = Did::Rest {
+        until_us: Some(until_us),
+    };
+    assert_eq!(system.front.turn(&mut system.lock, None), rest);
+    assert_eq!(system.lock.locks, locks);
+    NOW.with(|now| now.set(until_us));
+    let failed = Did::Ran(Some(Report::Finished(id, Err(Cause::Broken))));
+    assert_eq!(system.front.turn(&mut system.lock, None), failed);
+    assert_eq!(
+        written.lock().unwrap().as_slice(),
+        b"OSError: the drive did not answer\n"
+    );
 }
 
 #[test]

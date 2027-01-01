@@ -56,11 +56,13 @@ struct Held<'m, P> {
     paused: bool,
     /// It writes its traceback or runs `on_exit`, which no pause stops.
     ending: bool,
+    /// `Exited` has been said. Nothing runs it again: only `Drop` is to come.
+    over: bool,
 }
 
 impl<P: Platform> Held<'_, P> {
     fn runs(&self) -> bool {
-        self.ready && (!self.paused || self.ending)
+        !self.over && self.ready && (!self.paused || self.ending)
     }
 }
 
@@ -92,6 +94,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
             ready: true,
             paused: false,
             ending: false,
+            over: false,
         });
         Ok(())
     }
@@ -104,6 +107,10 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
     /// Carries out an order about one of the processes. Other orders change
     /// nothing. `Order::Load` is the task's own, as it makes the process; if it
     /// cannot, it reports `Finished` with the cause.
+    ///
+    /// `Order::Drop` takes the runner away with all it holds: handles, the
+    /// frame, leases and transfers are given back before the task sends
+    /// `Dropped` on.
     pub fn order(&mut self, order: Order, shared: &mut impl Shared) -> Option<Report> {
         match order {
             Order::Pause(id) => self.held_mut(id)?.paused = true,
@@ -113,6 +120,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
                     let exits = shared.ipc(|ipc, _| held.runner.exit(ipc));
                     held.ready = exits;
                     held.ending = exits;
+                    held.over = !exits;
                     exits
                 });
                 return (!exits).then_some(Report::Exited(id));
@@ -143,7 +151,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
 
     /// Gives the result of an operation to its process, as [`Runner::deliver`].
     pub fn deliver(&mut self, id: ProcessId, operation: u32, value: Value, now: Time) -> bool {
-        let Some(held) = self.held_mut(id) else {
+        let Some(held) = self.held_mut(id).filter(|held| !held.over) else {
             return false;
         };
         let taken = held.runner.deliver(operation, value, now);
@@ -152,11 +160,13 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
     }
 
     /// Gives the process whose turn it is a slice. `wake_us` is the earliest
-    /// deadline of the supervisor and of `Ipc`.
+    /// deadline that the task of this owner sees to itself, such as that of
+    /// `Ipc` when it calls `expire`. With one that another task sees to, its
+    /// core would spin until that task has dealt with it.
     pub fn turn(&mut self, shared: &mut impl Shared, wake_us: Option<u64>) -> Did {
         let now = shared.clock_us();
         let mut load_us: Option<u64> = None;
-        for held in self.held.iter_mut().flatten() {
+        for held in self.held.iter_mut().flatten().filter(|held| !held.over) {
             // A load that the drive does not answer has to be given up.
             if let Some(end) = held.runner.load_deadline() {
                 let end = turns::micros(end);
@@ -225,7 +235,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
                 Some(Report::Finished(id, outcome))
             }
             Some(Turn::Exited) => {
-                held.ready = false;
+                held.over = true;
                 Some(Report::Exited(id))
             }
         };

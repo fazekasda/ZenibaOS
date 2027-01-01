@@ -188,7 +188,11 @@ Each task that runs processes has one `owner::Owner`: on core 0 one for the fore
 - **Load.** The task makes the arena and the runner itself and hands the runner to `take`. If it cannot, it reports `Finished` with the cause.
 - **Turns.** `turn` runs one slice as `zeniba_core::turns` says. A process that waits gets no turn until `wake` or `deliver`. One whose drive does not answer gets one when its load deadline has come.
 - **Pause.** A paused process gets no turn. One that writes its traceback or runs `on_exit` does.
+- **Over.** A process whose owner has said `Exited` gets no turn again, whatever wakes it. Only `Drop` is to come.
+- **Drop.** The runner goes with all it holds. Handles, the frame, leases and transfers are given back before the task sends `Dropped` on.
+- **Deadlines.** An owner rests until a deadline that its own task sees to. With one of another task, such as the supervisor's, its core would spin until that task has dealt with it.
 - **A sleep without a timer.** Its slices only look at the clock. The owner waits 1 ms between two of them, else the core is busy for the whole sleep.
 - **Reports of slices.** Only the foreground process sends them, one for each slice.
-- **The lock.** `Shared::ipc` holds the lock on `Ipc` for one chunk now, 250 µs. The one place that runs a process is the function `chunk`.
+- **The lock.** `Shared::ipc` holds the lock on `Ipc` for one chunk now, which is meant to be 250 µs. The one place that runs a process is the function `chunk`.
+- **For the tasks.** A wake-up that comes between `Did::Rest` and the sleep has to stay pending. The other core can set an earlier `Ipc` deadline while this one sleeps. The `WakeSet` of `expire` and `Closed` can name slots of the other owner and has to reach both. A full queue must neither drop nor reorder orders and reports.
 - **Jobs.** No library work runs as a job yet, so an owner lends no process. `zeniba_core::jobs` has both sides for when it does.
