@@ -47,6 +47,8 @@ impl Hasher {
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> u32 {
+    #[cfg(test)]
+    crate::host::largest::hashed(bytes.len() / 4);
     let mut hasher = Hasher::default();
     hasher.update(bytes);
     hasher.finish()

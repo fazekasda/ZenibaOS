@@ -50,6 +50,10 @@ const PLACE: usize = 5;
 /// The names that one step takes.
 const PER_STEP: usize = 32;
 
+/// The words of keys that one step hashes, after which it ends. A single key
+/// can have more.
+const HASHED_PER_STEP: usize = 4096;
+
 /// One table of names.
 enum Table {
     Dict(Value),
@@ -146,13 +150,13 @@ fn common(at: usize, instance: bool) -> Option<Table> {
     }
 }
 
-/// Puts `name` among the names. `false` if the step has to run again: the place
-/// in the table is then still that of `name`, as the caller records it after
-/// each name that is in.
+/// Puts `name` among the names and gives the words that it hashed. `None` if
+/// the step has to run again: the place in the table is then still that of
+/// `name`, as the caller records it after each name that is in.
 ///
 /// A key that cannot be hashed here, such as a tuple in the globals, is added
 /// without a search. Only `dir()` lists such a key, and it reads one table.
-fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
+fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<Option<usize>, Fault> {
     let found = frame.slot(NAMES)?;
     let mut context = frame.context();
     // As for a new key, since a piece of a rebuild is done whatever the name.
@@ -160,7 +164,7 @@ fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
     context.charge(cost);
     // Room first, so that no rebuild is ever completed in one go.
     if !dict::reserve_step(context.heap, found)? {
-        return Ok(false);
+        return Ok(None);
     }
     // Hashing reads all of the text of a key, so it is done once.
     let len = match string::text(context.heap, name)? {
@@ -171,14 +175,16 @@ fn add(frame: &mut Native<'_, '_>, name: Value) -> Result<bool, Fault> {
     context.charge(len / 4);
     let heap = context.heap;
     let hash = match dict::direct_hash(heap, name)? {
-        Some(hash) if dict::get_hashed(heap, found, name, hash)?.is_some() => return Ok(true),
+        Some(hash) if dict::get_hashed(heap, found, name, hash)?.is_some() => {
+            return Ok(Some(len / 4));
+        }
         Some(hash) => hash,
         None => name.bits() & string::HASH_MASK,
     };
     if !dict::insert_new(heap, found, name, hash, Value::NONE)? {
         return Err(Fault::Corrupt);
     }
-    Ok(true)
+    Ok(Some(len / 4))
 }
 
 /// `dir` of a value lists only the names that are a `str`, as MicroPython
@@ -242,6 +248,7 @@ fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 Table::Dict(dictionary) => {
                     let end = place.saturating_add(PER_STEP);
                     let mut place = place;
+                    let mut hashed: usize = 0;
                     loop {
                         let mut context = frame.context();
                         let left = end.saturating_sub(place);
@@ -253,18 +260,25 @@ fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                             dict::Stretch::More(after) => break Some(after),
                             dict::Stretch::End => break None,
                         };
-                        if listed(frame, key)? && !add(frame, key)? {
-                            return Ok(Step::More(2));
+                        if listed(frame, key)? {
+                            let Some(words) = add(frame, key)? else {
+                                return Ok(Step::More(2));
+                            };
+                            hashed = hashed.saturating_add(words);
                         }
                         place = after;
                         frame.set_slot(PLACE, small(place)?)?;
+                        if hashed >= HASHED_PER_STEP {
+                            break Some(place);
+                        }
                     }
                 }
                 Table::Members(members) => {
                     let end = place.saturating_add(PER_STEP).min(members.len());
                     for at in place..end {
                         let &(name, _) = members.get(at).ok_or(Fault::Corrupt)?;
-                        if !add(frame, name)? {
+                        // The names of the tables of the VM are short.
+                        if add(frame, name)?.is_none() {
                             return Ok(Step::More(2));
                         }
                         frame.set_slot(PLACE, small(at + 1)?)?;
@@ -281,7 +295,7 @@ fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                             more = false;
                             break;
                         };
-                        if !add(frame, name)? {
+                        if add(frame, name)?.is_none() {
                             return Ok(Step::More(2));
                         }
                         at += 1;
@@ -290,7 +304,7 @@ fn dir(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     more.then_some(end)
                 }
                 Table::One(name) => {
-                    if !add(frame, name)? {
+                    if add(frame, name)?.is_none() {
                         return Ok(Step::More(2));
                     }
                     None

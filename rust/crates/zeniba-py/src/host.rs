@@ -191,6 +191,18 @@ pub(crate) mod largest {
         static WORDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static PIECES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static MOST_PIECES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static MOST_HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Counts the words of a text that is hashed, charged or not.
+    pub(crate) fn hashed(words: usize) {
+        HASHED.with(|hashed| hashed.set(hashed.get().saturating_add(words)));
+    }
+
+    /// The most words hashed in one step since the last call of this.
+    pub(crate) fn take_hashed() -> usize {
+        MOST_HASHED.with(|most| most.replace(0))
     }
 
     /// Counts a piece of a rebuild of a dictionary. A rebuild that is
@@ -214,6 +226,8 @@ pub(crate) mod largest {
         WORDS.with(|largest| largest.set(largest.get().max(step)));
         let pieces = PIECES.with(|pieces| pieces.replace(0));
         MOST_PIECES.with(|most| most.set(most.get().max(pieces)));
+        let hashed = HASHED.with(|hashed| hashed.replace(0));
+        MOST_HASHED.with(|most| most.set(most.get().max(hashed)));
     }
 
     /// The largest step since the last call of this.

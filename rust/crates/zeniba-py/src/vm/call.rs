@@ -432,13 +432,23 @@ impl Vm<'_> {
         };
         let mut rest = Value::NULL;
         if args.keywords != 0 {
-            let named = dict::new_dict(&mut self.heap)?;
-            for n in 0..args.keywords {
-                let at = args.start + args.positional + 2 * n;
-                let (name, value) = (self.at(at)?, self.at(at + 1)?);
-                self.context().charge(8);
-                dict::set(&mut self.heap, named, name, value)?;
-            }
+            // So few keywords that their number says it have little text.
+            let long =
+                args.keywords > STAR_TEXT / MAX_NAME_LEN && self.names_text(args)? > STAR_TEXT;
+            let named = if long {
+                // A dictionary would hash all of the names in this step. The
+                // frame takes one pair in each.
+                self.keyword_pairs(args)?
+            } else {
+                let named = dict::new_dict(&mut self.heap)?;
+                for n in 0..args.keywords {
+                    let at = args.start + args.positional + 2 * n;
+                    let (name, value) = (self.at(at)?, self.at(at + 1)?);
+                    self.context().charge(8);
+                    dict::set(&mut self.heap, named, name, value)?;
+                }
+                named
+            };
             rest = self.heap.alloc_filling(Kind::Tuple, 1)?;
             self.heap.fill(rest, &[named])?;
         }
@@ -448,6 +458,37 @@ impl Vm<'_> {
             ..Fill::pairs(source, table, result)
         };
         self.start_fill(fill, site.operands(), after)
+    }
+
+    /// The bytes of the names of the keyword arguments.
+    fn names_text(&self, args: Args) -> Result<usize, Fault> {
+        let mut text: usize = 0;
+        for n in 0..args.keywords {
+            let key = self.at(args.start + args.positional + 2 * n)?;
+            let name = string::text(&self.heap, key)?;
+            text = text.saturating_add(name.map_or(0, |name| match name {
+                Text::Str(bytes) | Text::Bytes(bytes) => bytes.len(),
+            }));
+        }
+        Ok(text)
+    }
+
+    /// A tuple of the keyword arguments as pairs of a name and a value. It
+    /// takes the places of the arguments.
+    fn keyword_pairs(&mut self, args: Args) -> Result<Value, Fault> {
+        let first = args.start + args.positional;
+        for n in 0..args.keywords {
+            let pair = self.heap.alloc_filling(Kind::Tuple, 2)?;
+            let at = first + 2 * n;
+            let items = self.stack.get(at..at + 2).ok_or(Fault::Corrupt)?;
+            self.heap.fill(pair, items)?;
+            self.set_at(first + n, pair)?;
+            self.context().charge(8);
+        }
+        let pairs = self.heap.alloc_filling(Kind::Tuple, args.keywords)?;
+        let items = self.stack.get(first..first + args.keywords);
+        self.heap.fill(pairs, items.ok_or(Fault::Corrupt)?)?;
+        Ok(pairs)
     }
 
     fn call_builtin(
@@ -1110,17 +1151,20 @@ impl Vm<'_> {
         Ok(*text <= STAR_TEXT)
     }
 
-    /// Puts a copy of a small `**` dictionary, with its keys as names, in its
-    /// place.
+    /// Puts a copy of a small `**` dictionary, whose keys are checked and
+    /// looked up as names, in its place.
     fn copy_entries(&mut self, from_top: usize) -> Result<(), Fault> {
         let source = self.operand(from_top)?;
-        let made = dict::new_dict(&mut self.heap)?;
         let mut position = 0;
-        while let Some((next, key, value)) = dict::next_entry(&self.heap, source, position)? {
-            let name = self.keyword(key)?;
-            dict::set(&mut self.heap, made, name, value)?;
+        while let Some((next, key, _)) = dict::next_entry(&self.heap, source, position)? {
+            self.keyword(key)?;
             position = next;
         }
+        // The copy takes the hashes that the dictionary has, and hashes none
+        // of the names.
+        let walked = dict::used(&self.heap, source)?;
+        self.context().charge(walked.saturating_mul(3));
+        let made = dict::copy(&mut self.heap, source)?;
         self.set_operand(from_top, made)?;
         // `None` for the key: the entries are taken.
         self.set_operand(from_top + 1, Value::NONE)

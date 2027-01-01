@@ -53,6 +53,7 @@ fn drive_in(room: Room, before: &str, statement: &str, stop: Option<u32>) -> (us
         assert_eq!(vm.run(1), Status::Spent);
     }
     largest::take();
+    largest::take_hashed();
     if let Some(fuel) = stop {
         assert_eq!(vm.run(fuel), Status::Spent, "{statement}");
         vm.raise(crate::object::KEYBOARD_INTERRUPT).unwrap();
@@ -376,6 +377,41 @@ print(len(dict(**{given})))"
         assert!(longest <= 8192, "{given}: {longest}");
         assert_eq!(written, "220\n".len(), "{given}");
     }
+}
+
+/// A step that copies a `**` dictionary hashes no more than others, also when
+/// its keys are names already.
+#[test]
+fn a_dictionary_of_many_long_names_is_copied_without_hashing_them() {
+    let before = "d = {}
+for i in range(220):
+    d['%03d' % i + 'x' * 237] = i
+assert len(dict(**d)) == 220
+class Empty:
+    def keys(self):
+        return ()
+    def __getitem__(self, k):
+        return 0
+";
+    let room = Room {
+        stack: 1024,
+        ..Room::default()
+    };
+    let (longest, _) = drive_in(room, before, "x = dict(**d, **Empty())", None);
+    let hashed = largest::take_hashed();
+    assert!(longest <= 8192 && hashed <= 8192, "{longest} {hashed}");
+}
+
+/// A step of `dir` ends once it has hashed enough, however few keys that took.
+#[test]
+fn dir_of_many_long_global_names_hashes_a_little_in_each_step() {
+    let before = "g = globals()
+for i in range(96):
+    g['%03d' % i + 'x' * 2045] = i
+";
+    let (longest, _) = drive_in(Room::default(), before, "x = dir()", None);
+    let hashed = largest::take_hashed();
+    assert!(longest <= 8192 && hashed <= 8192, "{longest} {hashed}");
 }
 
 /// `dir` hashes a long key of the globals once, and pays for it.
