@@ -390,6 +390,40 @@ pub(crate) fn next_entry_before(
     Ok(None)
 }
 
+/// What [`next_entry_within`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stretch {
+    /// The position to go on from, the key and the value.
+    Entry(usize, Value, Value),
+    /// Only deleted entries: go on from here, in a later step.
+    More(usize),
+    End,
+}
+
+/// [`next_entry`] that looks at no more than `count` entries, for a walk whose
+/// steps have a bound however many keys were deleted. With it, the words it
+/// has read, which the step charges.
+///
+/// The count is meant for a whole step: a caller that asks again in the same
+/// step gives what is left of it.
+pub(crate) fn next_entry_within(
+    heap: &Heap<'_>,
+    dict: Value,
+    position: usize,
+    count: usize,
+) -> Result<(Stretch, usize), Fault> {
+    let used = field(heap, dict, USED)? as usize;
+    let end = position.saturating_add(count).min(used);
+    let found = next_entry_before(heap, dict, position, end)?;
+    let (stretch, next) = match found {
+        Some((next, key, value)) => (Stretch::Entry(next, key, value), next),
+        None if end < used => (Stretch::More(end), end),
+        None => (Stretch::End, used),
+    };
+    let looked = next.saturating_sub(position);
+    Ok((stretch, looked.saturating_mul(ENTRY_WORDS)))
+}
+
 /// Makes room for one more key. `false` means call again. `NoSpace` comes
 /// from the first call of a rebuild and changes nothing. Do not search
 /// between the calls: a search finishes the rebuild at once.

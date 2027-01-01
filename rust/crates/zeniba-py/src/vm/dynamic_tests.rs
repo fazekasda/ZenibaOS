@@ -276,10 +276,7 @@ fn what_is_wrong_in_eval_exec_or_compile_can_be_caught() {
         ),
         ("eval('1', 1)", "TypeError: "),
         ("exec('1', {}, [])", "TypeError: "),
-        (
-            "execfile('a.py')",
-            "NotImplementedError: not supported yet (RS32)",
-        ),
+        ("execfile('a.py')", "OSError: [Errno 2] ENOENT"),
     ];
     for (call, last) in cases {
         let got = session(roomy(), AT_ONCE, Input::File, &[call.as_bytes()]);

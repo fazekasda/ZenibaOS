@@ -58,10 +58,6 @@ pub(crate) enum Step {
     /// pushed.
     Call { arguments: usize, then: u8 },
     /// Wait for the result of an operation, which is pushed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no operation of the product waits yet")
-    )]
     Wait { operation: u32, then: u8 },
     /// An operator, or one of the other [`Operation`]s, on values that the
     /// slots of this frame keep. The result is pushed. The third operand is
@@ -157,6 +153,11 @@ impl<'m> Native<'_, 'm> {
 
     pub(crate) fn context(&mut self) -> Context<'_, 'm> {
         self.vm.context()
+    }
+
+    /// The module of `__main__`.
+    pub(super) fn main_module(&mut self) -> Result<Value, Fault> {
+        self.vm.main_module()
     }
 
     /// The value that `_` stands for from now on, see [`Vm::underscore`].

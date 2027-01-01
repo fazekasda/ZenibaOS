@@ -295,11 +295,10 @@ fn import_looks_into_sys_modules_first() {
          \x20   from mod import gone\n\
          except ImportError as e:\n\
          \x20   print(e)\n\
-         try:\n\
-         \x20   from mod import *\n\
-         except NotImplementedError:\n\
-         \x20   print('later')\n",
-        "{}\n1 1 2 p\n1\nno b\n3\ncan't import name gone\nlater\n",
+         del x\n\
+         from mod import *\n\
+         print(x)\n",
+        "{}\n1 1 2 p\n1\nno b\n3\ncan't import name gone\n1\n",
     );
 }
 

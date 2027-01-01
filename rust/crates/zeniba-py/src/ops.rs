@@ -321,6 +321,7 @@ pub fn type_of(cx: &Context<'_, '_>, value: Value) -> Result<&'static Type, Faul
             Kind::ClassMethod => &types::CLASSMETHOD,
             Kind::Super => &types::SUPER,
             Kind::CodeObject => &types::CODE,
+            Kind::Module => &module::FILE_MODULE,
             _ => return Err(Fault::Corrupt),
         },
         Class::Null | Class::Invalid => return Err(Fault::Corrupt),
@@ -1202,6 +1203,12 @@ pub fn attribute(
 pub(crate) fn load(cx: &mut Context<'_, '_>, object: Value, name: Value) -> Result<Loaded, Fault> {
     if class::is_instance(cx.heap, object)? && name != crate::names::__CLASS__ {
         return attribute::of_instance(cx, object, name);
+    }
+    if object.is_reference()
+        && cx.heap.kind(object)? == Kind::Module
+        && name != crate::names::__CLASS__
+    {
+        return module::file_attribute(cx, object, name);
     }
     if attribute::is_super(cx.heap, object)? {
         let (of, instance) = attribute::super_parts(cx.heap, object)?;
