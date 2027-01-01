@@ -411,6 +411,10 @@ fn a_job_is_a_sign_of_life_and_callers_keep_their_time_limit() {
         assert_eq!(reply, Ok(Some(Err(Error::Timeout))));
     }
 
+    // The supervisor waits for nothing meanwhile, well after its 5 s.
+    assert_eq!(system.supervisor.next_deadline(), None);
+    assert_eq!(system.supervisor.expire(Time(60_000)).iter().count(), 0);
+
     // A minute in a job is not "not responding", and the count starts anew.
     for _ in 0..1000 {
         system.step();
