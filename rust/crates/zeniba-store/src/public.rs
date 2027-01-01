@@ -5,8 +5,8 @@
 //! No handle of the driver outlives a call: [`Public::session`] mounts, runs
 //! and writes everything back.
 
-use core::cell::Cell;
 use core::fmt;
+use core::sync::atomic::AtomicU32;
 
 use hadris_fat::embedded::{MountToken, Options};
 use hadris_fat::{FatKind, FatOptions};
@@ -39,7 +39,7 @@ pub struct Memory {
     sector: [u8; SECTOR as usize],
     names: [u32; NAMES],
     /// The block that the driver read last.
-    last: Cell<u32>,
+    last: AtomicU32,
 }
 
 impl Memory {
@@ -47,7 +47,7 @@ impl Memory {
         Self {
             sector: [0; SECTOR as usize],
             names: [0; NAMES],
-            last: Cell::new(0),
+            last: AtomicU32::new(0),
         }
     }
 }
@@ -171,7 +171,7 @@ impl From<hadris_fs::Error<DeviceError>> for Error {
 pub struct Public<'m, F> {
     cache: Cache<'m, F>,
     names: &'m mut [u32; NAMES],
-    last: &'m Cell<u32>,
+    last: &'m AtomicU32,
     state: State,
 }
 
