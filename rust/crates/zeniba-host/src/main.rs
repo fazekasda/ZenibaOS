@@ -16,11 +16,11 @@
 mod compile;
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -120,7 +120,10 @@ impl Clock for Terminal {
         let end = now
             .checked_add(length)
             .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86_400));
-        self.sleeps.lock().unwrap_or_else(PoisonError::into_inner).push((self.operations, end));
+        self.sleeps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((self.operations, end));
         self.operations
     }
 }

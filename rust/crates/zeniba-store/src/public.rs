@@ -5,8 +5,8 @@
 //! No handle of the driver outlives a call: [`Public::session`] mounts, runs
 //! and writes everything back.
 
-use core::sync::atomic::AtomicU32;
 use core::fmt;
+use core::sync::atomic::AtomicU32;
 
 use hadris_fat::embedded::{MountToken, Options};
 use hadris_fat::{FatKind, FatOptions};

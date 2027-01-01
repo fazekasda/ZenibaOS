@@ -1,7 +1,7 @@
 //! The file operations, on one mounted volume.
 
-use core::sync::atomic::{AtomicU32, Ordering};
 use core::ops::ControlFlow;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use hadris_fat::embedded::{Dir, File};
 use hadris_fat_raw::fold_unicode;

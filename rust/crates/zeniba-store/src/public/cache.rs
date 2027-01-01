@@ -7,8 +7,8 @@
 //! is all a flush inside a call could add. `flush` therefore does nothing, and
 //! a change to two entries of one sector is one erase.
 
-use core::sync::atomic::{AtomicU32, Ordering};
 use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use hadris_fat::embedded::sync::Fat;
 use hadris_io::{Error, ErrorKind, ErrorType};
