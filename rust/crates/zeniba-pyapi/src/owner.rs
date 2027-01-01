@@ -16,15 +16,18 @@ use zeniba_py::Value;
 
 use crate::runner::{Platform, Runner, Turn};
 
-/// What the task shares with the rest of the system.
+/// What the task shares with the rest of the system. `Ipc` is not here: each
+/// runner takes its lock through [`Platform::ipc`], for a moment at a time.
 pub trait Shared {
-    /// Runs `f` on the `Ipc`, under a lock that is held no longer than that,
-    /// with the time of now.
-    fn ipc<R>(&mut self, f: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R;
-    /// A clock of microseconds that starts with the [`Time`] of [`Self::ipc`].
+    /// A clock of microseconds that starts with the [`Time`] of
+    /// [`Platform::ipc`].
     fn clock_us(&mut self) -> u64;
     /// TLS or a job waits for this core.
     fn others_wait(&mut self) -> bool;
+}
+
+fn time(us: u64) -> Time {
+    Time(us / 1000)
 }
 
 /// What the owner tells the supervisor.
@@ -34,7 +37,8 @@ pub enum Report {
     Failing(ProcessId, Cause),
     Finished(ProcessId, Result<(), Cause>),
     /// Only for the foreground process, as only it can be "not responding".
-    Slice(ProcessId, Slice),
+    /// The `Time` is that of the slice.
+    Slice(ProcessId, Slice, Time),
     Exited(ProcessId),
     Dropped(ProcessId),
 }
@@ -115,9 +119,10 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         match order {
             Order::Pause(id) => self.held_mut(id)?.paused = true,
             Order::Resume(id) => self.held_mut(id)?.paused = false,
-            Order::Exit(id) => {
+            Order::Exit(id, until) => {
+                let late = time(shared.clock_us()) >= until;
                 let exits = self.held_mut(id).is_some_and(|held| {
-                    let exits = shared.ipc(|ipc, _| held.runner.exit(ipc));
+                    let exits = !late && held.runner.exit();
                     held.ready = exits;
                     held.ending = exits;
                     held.over = !exits;
@@ -192,12 +197,11 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         };
         let runner = &mut held.runner;
         let mut alive = false;
-        // The clock and the lock are one `Shared`, and not at the same time.
-        let shared = core::cell::RefCell::new(shared);
+        // The only place that runs a process.
         let turn = turns::slice(
-            || shared.borrow_mut().clock_us(),
+            || shared.clock_us(),
             |units| {
-                let turn = chunk(runner, &mut **shared.borrow_mut(), units);
+                let turn = runner.slice(units);
                 alive |= turn == Turn::Ran(Slice::Alive);
                 match turn {
                     Turn::Ran(_) if runner.used_its_fuel() => ControlFlow::Continue(()),
@@ -205,10 +209,10 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
                 }
             },
         );
-        let shared = shared.into_inner();
         let polls = runner.polls();
         let (others_wait, now) = (shared.others_wait(), shared.clock_us());
         self.turns.ran(at, polls, others_wait, now);
+        let sliced = time(now);
 
         let id = runner.id();
         let slice = |alive| {
@@ -216,7 +220,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
                 true => Slice::Alive,
                 false => Slice::Busy,
             };
-            (id.slot() == Slot::Foreground).then_some(Report::Slice(id, slice))
+            (id.slot() == Slot::Foreground).then_some(Report::Slice(id, slice, sliced))
         };
         let report = match turn {
             None | Some(Turn::Ran(_)) => slice(alive),
@@ -256,11 +260,6 @@ impl<P: Platform, const N: usize> Default for Owner<'_, P, N> {
     }
 }
 
-/// One chunk of a slice. The only place that runs a process.
-fn chunk<P: Platform>(runner: &mut Runner<'_, P>, shared: &mut impl Shared, units: u32) -> Turn {
-    shared.ipc(|ipc, now| runner.slice(ipc, now, units))
-}
-
 /// Tells the supervisor what an owner reports. A report about a process that
 /// has gone changes nothing. After `Dropped` the caller releases the results of
 /// [`Closed`] and wakes its processes, before it carries out the orders.
@@ -274,7 +273,7 @@ pub fn report(
         Report::Loaded(id) => supervisor.loaded(id),
         Report::Failing(id, cause) => supervisor.failing(id, cause, now),
         Report::Finished(id, outcome) => supervisor.finished(id, outcome, now),
-        Report::Slice(id, slice) => supervisor.slice(id, slice, now),
+        Report::Slice(id, slice, at) => supervisor.slice(id, slice, at),
         Report::Exited(id) => supervisor.exited(id),
         Report::Dropped(id) => match supervisor.dropped(ipc, id) {
             Ok((closed, orders)) => return (orders, Some(closed)),
@@ -298,7 +297,7 @@ pub enum To {
 pub fn to(order: Order) -> To {
     let slot = match order {
         Order::Load { process, .. } => process.slot(),
-        Order::Pause(id) | Order::Resume(id) | Order::Exit(id) | Order::Drop(id) => id.slot(),
+        Order::Pause(id) | Order::Resume(id) | Order::Exit(id, _) | Order::Drop(id) => id.slot(),
         Order::ShowError { .. }
         | Order::ShowNotResponding { .. }
         | Order::WithdrawError

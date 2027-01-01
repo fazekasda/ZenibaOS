@@ -135,8 +135,9 @@ pub enum Order {
     Pause(ProcessId),
     Resume(ProcessId),
     /// Run it, also out of a pause, and call its `on_exit` if it has one, also
-    /// when its program has ended. Call `exited` when that is done.
-    Exit(ProcessId),
+    /// when its program has ended. Call `exited` when that is done. The `Time`
+    /// is when the supervisor gives up: no `on_exit` starts then or later.
+    Exit(ProcessId, Time),
     /// Stop the VM, cancel what the hardware does for it, forget its kept
     /// functions and drop its arena. For the foreground, end it on the display,
     /// which takes its pages away. Then call `dropped`.
@@ -512,6 +513,8 @@ impl Supervisor {
 
     /// A process has run. Only the foreground process can be "not
     /// responding": a background process may compute as long as it likes.
+    ///
+    /// `now` is the time of the slice, however long the report of it has waited.
     pub fn slice(&mut self, id: ProcessId, slice: Slice, now: Time) -> Result<Orders, Error> {
         let mut orders = Orders::default();
         let serial = following(self.serial).get();
@@ -674,7 +677,7 @@ impl Supervisor {
             Phase::Running if process.asked.is_none() => {
                 let deadline = Time(now.0.saturating_add(ON_EXIT_MS));
                 process.phase = Phase::Stopping { end, deadline };
-                orders.push(Order::Exit(process.id));
+                orders.push(Order::Exit(process.id, deadline));
             }
             Phase::Starting | Phase::Running => self.drop_now(slot, end, orders),
             Phase::Stopping { .. } | Phase::Ending(_) => {}

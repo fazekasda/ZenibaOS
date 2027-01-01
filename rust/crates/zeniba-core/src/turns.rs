@@ -137,9 +137,9 @@ impl<const N: usize> Turns<N> {
 
     /// `ready` says which processes have something to do.
     ///
-    /// `wake_us` is the earliest deadline that the task sees to without a slice,
-    /// of the supervisor and of `Ipc`. It ends a rest also while the task gives
-    /// way, and the task sees to what is due before it asks again. `load_us` is
+    /// `wake_us` is the earliest deadline that the task sees to itself without a
+    /// slice, such as that of `Ipc` when it calls `expire`, and none that another
+    /// task sees to. It ends a rest also while the task gives way, and the task sees to what is due before it asks again. `load_us` is
     /// the earliest deadline of a load of a process, which only a slice can see
     /// to: one that is due makes its process ready, and it waits for the end of
     /// giving way.

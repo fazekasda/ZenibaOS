@@ -498,7 +498,7 @@ fn a_replaced_process_ends_fully_before_the_new_one_starts() {
     let old = run.running(Place::Foreground, APP);
     assert_eq!(
         run.start(Place::Foreground, OTHER, 100),
-        Ok(vec![Order::Exit(old)])
+        Ok(vec![Order::Exit(old, Time(600))])
     );
     // A later start takes the place of the one that waits.
     assert_eq!(run.start(Place::Foreground, App(3), 110), Ok(vec![]));
@@ -893,7 +893,7 @@ fn kind(order: &Order) -> usize {
     match order {
         Order::Load { .. } => 0,
         Order::Drop(_) => 1,
-        Order::Exit(_) => 2,
+        Order::Exit(..) => 2,
         Order::Pause(_) | Order::Resume(_) => 3,
         Order::ShowError { .. } => 4,
         Order::ShowNotResponding { .. } => 5,
@@ -1065,7 +1065,7 @@ fn on_exit_still_runs_after_the_program_has_ended() {
     let mut memory = Memory::new();
     let mut run = Run::new(&mut memory);
     let id = run.running(Place::Foreground, APP);
-    assert_eq!(run.finished(id, Ok(()), 0), [Order::Exit(id)]);
+    assert_eq!(run.finished(id, Ok(()), 0), [Order::Exit(id, Time(500))]);
     assert!(list(run.supervisor.home(Time(1))).is_empty());
     assert!(run.finished(id, Ok(()), 2).is_empty());
     assert_eq!(run.exited(id), [Order::Drop(id)]);

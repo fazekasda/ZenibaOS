@@ -7,13 +7,14 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use zeniba_core::Event;
 use zeniba_core::supervisor::{App, Cause, Place, Starter, State};
-use zeniba_core::{Event, MESSAGE, PAGE, RequestValues, TOPIC_VALUE, TOPICS, TopicValues};
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
 
 use super::*;
 use crate::runner::{ProcessHost, Program};
+use crate::testing;
 
 #[crate::py_module(name = "net")]
 mod net {
@@ -40,29 +41,39 @@ struct Out {
     written: Written,
     /// The drive answers every question with "later", and then never.
     silent: bool,
+    ipc: testing::Shared,
 }
 
 impl Out {
-    fn new(written: &Written) -> Self {
+    fn new(written: &Written, ipc: &testing::Shared) -> Self {
         Self {
             written: written.clone(),
             silent: false,
+            ipc: ipc.clone(),
         }
+    }
+
+    /// No output and no file is under the lock on `Ipc`, which all wait for.
+    fn unlocked(&self) {
+        drop(self.ipc.lock());
     }
 }
 
 impl Files for Out {
     fn stat(&mut self, _: &[u8]) -> Answer<Stat> {
+        self.unlocked();
         Answer::Later(1 << 31)
     }
 
     fn read(&mut self, _: &[u8], _: u32, _: u32, _: &mut [u8]) -> Answer<usize> {
+        self.unlocked();
         Answer::Later(1 << 31)
     }
 }
 
 impl Platform for Out {
     fn write(&mut self, bytes: &[u8]) {
+        self.unlocked();
         self.written.lock().unwrap().extend_from_slice(bytes);
     }
 
@@ -74,6 +85,11 @@ impl Platform for Out {
 
     fn unix_ns(&mut self) -> u64 {
         0
+    }
+
+    fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
+        self.ipc.set(Time(NOW.with(|now| now.get()) / 1000));
+        self.ipc.with(with)
     }
 
     fn files(&mut self) -> Option<&mut dyn Files> {
@@ -100,24 +116,20 @@ std::thread_local! {
     static NOW: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
-/// Every chunk takes the 250 µs that it is meant to, so the fuel stays.
-struct Lock {
-    ipc: Ipc<'static>,
-    locks: u32,
+/// A clock that has gone 250 µs on at each reading. So every chunk takes what
+/// it is meant to, and the fuel stays.
+#[derive(Default)]
+struct Clock {
+    readings: u32,
 }
 
-impl Shared for Lock {
-    fn ipc<R>(&mut self, f: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
-        self.locks += 1;
-        let now = NOW.with(|now| {
+impl Shared for Clock {
+    fn clock_us(&mut self) -> u64 {
+        self.readings += 1;
+        NOW.with(|now| {
             now.set(now.get() + 250);
             now.get()
-        });
-        f(&mut self.ipc, Time(now / 1000))
-    }
-
-    fn clock_us(&mut self) -> u64 {
-        NOW.with(|now| now.get())
+        })
     }
 
     fn others_wait(&mut self) -> bool {
@@ -132,7 +144,10 @@ fn leak<T: Clone>(value: T, len: usize) -> &'static mut [T] {
 /// The supervisor task and the two tasks that own processes.
 struct System {
     supervisor: Supervisor,
-    lock: Lock,
+    ipc: testing::Shared,
+    clock: Clock,
+    /// The slices that both tasks have run.
+    ran: u32,
     front: Owner<'static, Out, 2>,
     back: Owner<'static, Out, 2>,
     orders: VecDeque<Order>,
@@ -140,6 +155,8 @@ struct System {
     written: Written,
     /// What each process has written, and how much when it was over.
     outputs: Vec<(ProcessId, Written, Option<usize>)>,
+    /// Every `Exited` that an owner has said.
+    exited: Vec<ProcessId>,
     /// The source of the app of each number.
     sources: Vec<&'static str>,
     seen: Vec<Order>,
@@ -149,18 +166,18 @@ struct System {
 impl System {
     fn new(sources: &[&'static str]) -> Self {
         NOW.with(|now| now.set(0));
-        let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
-        let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
-        let ipc = Ipc::new(requests, topics, leak(0, 16 * PAGE));
         Self {
             supervisor: Supervisor::new(4096),
-            lock: Lock { ipc, locks: 0 },
+            ipc: testing::Shared::default(),
+            clock: Clock::default(),
+            ran: 0,
             front: Owner::new(),
             back: Owner::new(),
             orders: VecDeque::new(),
             reports: VecDeque::new(),
             written: Default::default(),
             outputs: Vec::new(),
+            exited: Vec::new(),
             sources: sources.to_vec(),
             seen: Vec::new(),
             dropped: Vec::new(),
@@ -168,7 +185,7 @@ impl System {
     }
 
     fn now(&mut self) -> Time {
-        Time(self.lock.clock_us() / 1000)
+        Time(NOW.with(|now| now.get()) / 1000)
     }
 
     fn give(&mut self, orders: Orders) {
@@ -178,7 +195,7 @@ impl System {
     fn start(&mut self, place: Place, app: u32) -> ProcessId {
         let now = self.now();
         let orders = self.supervisor.start(
-            &mut self.lock.ipc,
+            &mut self.ipc.lock(),
             place,
             App(app),
             1024,
@@ -197,6 +214,7 @@ impl System {
     /// A task says something. The supervisor gets it later.
     fn say(&mut self, said: Report) {
         if let Report::Exited(id) = said {
+            self.exited.push(id);
             for (of, written, over) in &mut self.outputs {
                 if *of == id && over.is_none() {
                     *over = Some(written.lock().unwrap().len());
@@ -215,7 +233,7 @@ impl System {
             self.dropped.push(id);
         }
         let now = self.now();
-        let (orders, closed) = report(&mut self.supervisor, &mut self.lock.ipc, said, now);
+        let (orders, closed) = report(&mut self.supervisor, &mut self.ipc.lock(), said, now);
         assert_eq!(closed.is_some(), matches!(said, Report::Dropped(_)));
         self.give(orders);
     }
@@ -237,7 +255,7 @@ impl System {
             self.outputs.push((process, written.clone(), None));
             match runner(
                 process,
-                Out::new(&written),
+                Out::new(&written, &self.ipc),
                 Program::Source(source, "app.py"),
             ) {
                 Ok(runner) => {
@@ -247,7 +265,7 @@ impl System {
                 Err(cause) => Some(Report::Finished(process, Err(cause))),
             }
         } else {
-            owner.order(order, &mut self.lock)
+            owner.order(order, &mut self.clock)
         };
         if let Some(said) = said {
             self.say(said);
@@ -257,7 +275,7 @@ impl System {
     /// One turn of one task.
     fn step(&mut self, front: bool) {
         let now = self.now();
-        let woken = self.lock.ipc.expire(now);
+        let woken = self.ipc.lock().expire(now);
         for slot in Slot::ALL {
             if woken.contains(slot) {
                 self.front.wake(slot);
@@ -268,8 +286,11 @@ impl System {
             true => &mut self.front,
             false => &mut self.back,
         };
-        if let Did::Ran(Some(said)) = owner.turn(&mut self.lock, None) {
-            self.say(said);
+        if let Did::Ran(said) = owner.turn(&mut self.clock, None) {
+            self.ran += 1;
+            if let Some(said) = said {
+                self.say(said);
+            }
         }
     }
 
@@ -313,6 +334,8 @@ impl System {
     /// No process has written anything after its owner said `Exited`.
     fn assert_over_is_over(&self, context: &str) {
         for (id, written, over) in &self.outputs {
+            let exited = self.exited.iter().filter(|&of| of == id).count();
+            assert!(exited <= 1, "{context}: {id:?} exited {exited} times");
             let length = written.lock().unwrap().len();
             if let Some(over) = over {
                 assert_eq!(length, *over, "{context}: {id:?} wrote after Exited");
@@ -385,13 +408,13 @@ fn a_pause_stops_the_turns_and_a_resume_brings_them_back() {
     let orders = system.supervisor.pause(id).unwrap();
     system.give(orders);
     system.turn();
-    let locks = system.lock.locks;
+    let ran = system.ran;
     system.turns(10);
-    assert_eq!(system.lock.locks, locks);
+    assert_eq!(system.ran, ran);
     let orders = system.supervisor.resume(id).unwrap();
     system.give(orders);
     system.turns(2);
-    assert!(system.lock.locks > locks);
+    assert!(system.ran > ran);
 }
 
 #[test]
@@ -400,17 +423,18 @@ fn two_background_processes_take_turns_in_slices_of_chunks() {
     let first = system.start(Place::Background, 0);
     let second = system.start(Place::Background, 0);
     system.turns(2);
-    let mut locks = Vec::new();
+    let mut readings = Vec::new();
     for _ in 0..4 {
-        let before = system.lock.locks;
+        let before = system.clock.readings;
         assert!(matches!(
-            system.back.turn(&mut system.lock, None),
+            system.back.turn(&mut system.clock, None),
             Did::Ran(None)
         ));
-        locks.push(system.lock.locks - before);
+        readings.push(system.clock.readings - before);
     }
-    // Chunks of 250 µs until 2.4 ms have passed.
-    assert_eq!(locks, [10, 10, 10, 10]);
+    // Chunks of 250 µs until 2.4 ms have passed, and a reading before the turn,
+    // one before the first chunk and one after the slice.
+    assert_eq!(readings, [13, 13, 13, 13]);
     assert_ne!(first, second);
 }
 
@@ -499,25 +523,26 @@ fn a_process_that_is_over_gets_no_turn() {
     while !system.written().contains('t') {
         system.turn();
     }
-    let said = system.front.order(Order::Exit(id), &mut system.lock);
+    let until = Time(system.now().0 + 500);
+    let exit = Order::Exit(id, until);
+    let said = system.front.order(exit, &mut system.clock);
     assert_eq!(said, Some(Report::Exited(id)));
     let written = system.written();
     // The timer of the sleep fires, an event comes and a result.
     NOW.with(|now| now.set(now.get() + 10_000));
     let now = system.now();
-    let woken = system.lock.ipc.expire(now);
+    let woken = system.ipc.lock().expire(now);
     assert!(woken.contains(FG));
     system.front.wake(FG);
     let event = Event { kind: 1, arg: 0 };
-    assert!(system.lock.ipc.events.post(id, event).unwrap().contains(FG));
+    let posted = system.ipc.lock().events.post(id, event).unwrap();
+    assert!(posted.contains(FG));
     system.front.wake(FG);
     assert!(!system.front.deliver(id, 1, Value::NONE, now));
-    let locks = system.lock.locks;
     for _ in 0..5 {
-        let did = system.front.turn(&mut system.lock, None);
+        let did = system.front.turn(&mut system.clock, None);
         assert_eq!(did, Did::Rest { until_us: None });
     }
-    assert_eq!(system.lock.locks, locks);
     assert_eq!(system.written(), written);
 }
 
@@ -526,14 +551,17 @@ fn a_sign_of_life_in_one_chunk_counts_for_the_slice() {
     let mut system = System::new(&[SPIN]);
     let id = system.start(Place::Foreground, 0);
     system.turns(5);
-    let busy = Did::Ran(Some(Report::Slice(id, Slice::Busy)));
-    assert_eq!(system.front.turn(&mut system.lock, None), busy);
+    let turn = |system: &mut System| match system.front.turn(&mut system.clock, None) {
+        Did::Ran(Some(Report::Slice(of, slice, _))) if of == id => slice,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(turn(&mut system), Slice::Busy);
     system.front.runner(id).unwrap().host().unwrap().alive = true;
-    let locks = system.lock.locks;
-    let alive = Did::Ran(Some(Report::Slice(id, Slice::Alive)));
-    assert_eq!(system.front.turn(&mut system.lock, None), alive);
-    assert!(system.lock.locks - locks > 1, "the later chunks are busy");
-    assert_eq!(system.front.turn(&mut system.lock, None), busy);
+    let readings = system.clock.readings;
+    assert_eq!(turn(&mut system), Slice::Alive);
+    let chunks = system.clock.readings - readings - 3;
+    assert!(chunks > 1, "the later chunks are busy");
+    assert_eq!(turn(&mut system), Slice::Busy);
 }
 
 #[test]
@@ -541,26 +569,24 @@ fn a_load_that_the_drive_never_answers_is_given_up() {
     let mut system = System::new(&[]);
     let id = system.start(Place::Foreground, 0);
     let written = Written::default();
-    let mut out = Out::new(&written);
+    let mut out = Out::new(&written, &system.ipc);
     out.silent = true;
     let made = runner(id, out, Program::File("/app.py")).unwrap();
     assert!(system.front.take(made).is_ok());
     let until_us = loop {
-        match system.front.turn(&mut system.lock, None) {
+        match system.front.turn(&mut system.clock, None) {
             Did::Rest { until_us } => break until_us.unwrap(),
             Did::Ran(said) => assert!(matches!(said, None | Some(Report::Slice(..)))),
         }
     };
-    let locks = system.lock.locks;
     NOW.with(|now| now.set(until_us - 1_000));
     let rest = Did::Rest {
         until_us: Some(until_us),
     };
-    assert_eq!(system.front.turn(&mut system.lock, None), rest);
-    assert_eq!(system.lock.locks, locks);
+    assert_eq!(system.front.turn(&mut system.clock, None), rest);
     NOW.with(|now| now.set(until_us));
     let failed = Did::Ran(Some(Report::Finished(id, Err(Cause::Broken))));
-    assert_eq!(system.front.turn(&mut system.lock, None), failed);
+    assert_eq!(system.front.turn(&mut system.clock, None), failed);
     assert_eq!(
         written.lock().unwrap().as_slice(),
         b"OSError: the drive did not answer\n"
@@ -572,16 +598,16 @@ fn a_process_that_sleeps_rests_until_its_timer() {
     let mut system = System::new(&["import time\ntime.sleep_ms(50)\nprint('up')\n"]);
     system.start(Place::Background, 0);
     // Until it has loaded and reached the sleep.
-    let mut locks = 0;
+    let mut ran = 0;
     for _ in 0..20 {
-        locks = system.lock.locks;
+        ran = system.ran;
         system.turn();
-        if system.lock.locks == locks {
+        if system.ran == ran {
             break;
         }
     }
     system.turns(5);
-    assert_eq!(system.lock.locks, locks);
+    assert_eq!(system.ran, ran);
     assert!(system.now().0 < 50);
     assert_eq!(system.written(), "");
     while system.now().0 < 100 {
@@ -597,9 +623,57 @@ fn orders_go_to_the_task_that_has_the_process() {
     let foreground = system.start(Place::Foreground, 0);
     let background = system.start(Place::Background, 0);
     assert_eq!(to(Order::Drop(foreground)), To::Front);
-    assert_eq!(to(Order::Exit(background)), To::Back);
+    assert_eq!(to(Order::Exit(background, Time(0))), To::Back);
     assert_eq!(to(Order::WithdrawError), To::Screen);
     // A drop of a process that was never made is answered all the same.
-    let said = system.back.order(Order::Drop(foreground), &mut system.lock);
+    let said = system
+        .back
+        .order(Order::Drop(foreground), &mut system.clock);
     assert_eq!(said, Some(Report::Dropped(foreground)));
+}
+
+/// An `Exit` that comes after the supervisor has given up.
+#[test]
+fn an_exit_that_comes_too_late_starts_no_on_exit() {
+    for late in [false, true] {
+        let mut system = System::new(&[ON_EXIT]);
+        let id = system.start(Place::Foreground, 0);
+        while !system.written().contains('a') {
+            system.turn();
+        }
+        let until = Time(system.now().0 + 500);
+        if late {
+            NOW.with(|now| now.set(until.0 * 1000));
+        }
+        let said = system
+            .front
+            .order(Order::Exit(id, until), &mut system.clock);
+        assert_eq!(said, late.then_some(Report::Exited(id)), "{late}");
+        for _ in 0..20 {
+            let _ = system.front.turn(&mut system.clock, None);
+        }
+        assert_eq!(system.written().contains("bye"), !late);
+    }
+}
+
+/// The 5 s of "not responding" are counted between the slices, not between the
+/// times at which the supervisor hears of them.
+#[test]
+fn reports_that_wait_keep_the_time_of_their_slice() {
+    for apart in [1_000, 6_000] {
+        let mut system = System::new(&[SPIN]);
+        system.start(Place::Foreground, 0);
+        system.turns(5);
+        system.step(true);
+        NOW.with(|now| now.set(now.get() + apart * 1000));
+        system.step(true);
+        // Both are heard now, and long after.
+        NOW.with(|now| now.set(now.get() + 20_000_000));
+        while !system.reports.is_empty() {
+            system.hear();
+        }
+        let mut orders = system.orders.iter();
+        let asked = orders.any(|order| matches!(order, Order::ShowNotResponding { .. }));
+        assert_eq!(asked, apart == 6_000, "{apart}");
+    }
 }

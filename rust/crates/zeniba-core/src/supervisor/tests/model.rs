@@ -167,8 +167,9 @@ impl Model {
         };
         match process.life {
             Life::Live if process.asked.is_none() => {
-                self.proc(slot).life = Life::Leaving(why, now.saturating_add(ON_EXIT_MS));
-                out.push(Order::Exit(process.id));
+                let until = now.saturating_add(ON_EXIT_MS);
+                self.proc(slot).life = Life::Leaving(why, until);
+                out.push(Order::Exit(process.id, Time(until)));
             }
             Life::Live | Life::Loading => self.kill(slot, why, out),
             Life::Leaving(..) | Life::Gone(_) => {}

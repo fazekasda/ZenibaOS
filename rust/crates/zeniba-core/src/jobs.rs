@@ -6,7 +6,7 @@
 //! owner's side: what to do with an order about a process that is away.
 
 use crate::id::{PROCESSES, ProcessId};
-use crate::supervisor::{ON_EXIT_MS, Order};
+use crate::supervisor::Order;
 use crate::turns::Fuel;
 use crate::{Completion, Error, OpId, Time};
 
@@ -265,15 +265,12 @@ impl Custody {
         (away.op.process() == process).then_some(away.op)
     }
 
-    /// What to do with an order of the supervisor, which the owner has at
-    /// `now`.
-    pub fn order(&mut self, order: Order, now: Time) -> Do {
+    /// What to do with an order of the supervisor. The owner that does it at
+    /// once starts no `on_exit` at the time of `Order::Exit` or later.
+    pub fn order(&mut self, order: Order) -> Do {
         let (id, owed) = match order {
             Order::Pause(id) | Order::Resume(id) => (id, Owed::Nothing),
-            Order::Exit(id) => {
-                let until = Time(now.0.saturating_add(ON_EXIT_MS));
-                (id, Owed::Exit(until))
-            }
+            Order::Exit(id, until) => (id, Owed::Exit(until)),
             Order::Drop(id) => (id, Owed::Drop),
             _ => return Do::Now,
         };

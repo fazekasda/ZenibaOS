@@ -281,7 +281,10 @@ impl Running {
 
     fn home(mut self) {
         let mut orders = self.supervisor.home(Time(self.now));
-        if orders.iter().any(|order| order == Order::Exit(self.id)) {
+        if orders
+            .iter()
+            .any(|order| matches!(order, Order::Exit(id, _) if id == self.id))
+        {
             assert!(!self.runner.exit());
             orders = self.supervisor.exited(self.id).unwrap();
         }
@@ -564,7 +567,10 @@ fn a_second_app_starts_in_the_memory_of_a_failed_one() {
 /// Tells the supervisor that the program has ended.
 fn orders_of(supervisor: &mut Supervisor, id: ProcessId, end: Result<(), Cause>) -> Orders {
     let mut orders = supervisor.finished(id, end, Time(0)).unwrap();
-    if orders.iter().any(|order| order == Order::Exit(id)) {
+    if orders
+        .iter()
+        .any(|order| matches!(order, Order::Exit(of, _) if of == id))
+    {
         orders = supervisor.exited(id).unwrap();
     }
     assert!(orders.iter().any(|order| order == Order::Drop(id)));
