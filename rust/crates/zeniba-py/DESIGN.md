@@ -712,6 +712,9 @@ Still open, for part e or f of RS13:
 - A `**` argument that is a mapping has a repeated key refused before `__getitem__` runs. A `bytes` key of a `**` argument is refused, where MicroPython takes it as a name.
 - A key of a subclass of `str` that is stored in `globals()` is found by `globals()[...]` and not by the name, where MicroPython finds it both ways.
 - A `__dir__` that is a static method is called, where MicroPython does not call it.
+- In `f(*l, **m)`, a `keys` of `m` that changes the list `l` changes the arguments, where MicroPython has taken the items of `l` already.
+- A `**` argument whose `__getitem__` is a property, or comes from `__getattr__`, raises `NotImplementedError`.
+- `dir` of a class leaves out `__bases__`, and `dir` of a built-in type or module leaves out `__dict__`.
 - `indices` of a slice raises `OverflowError` for a length from 2^31 up, and for -2^31, where MicroPython computes.
 - `throw` of an exception class whose `__new__` returns `super().__new__(cls)` throws that instance, where MicroPython raises `TypeError`. A constructor that runs the generator it is thrown into moves it, where MicroPython raises `ValueError`.
 - `dir` of a module with `__getattr__` or `__dir__` lists its globals, where MicroPython asks for every name it has interned.

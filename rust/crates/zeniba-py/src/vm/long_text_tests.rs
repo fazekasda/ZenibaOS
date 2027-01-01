@@ -418,7 +418,10 @@ for i in range(96):
 #[test]
 fn dir_of_a_long_global_name_hashes_it_once_and_charges() {
     let before = "globals()[s] = 1\n";
+    largest::take_hashed();
     let (longest, _) = drive_in(Room::default(), before, "x = dir()", None);
+    let hashed = largest::take_hashed();
     // The text has 100,000 bytes.
     assert!((25_000..50_000).contains(&longest), "{longest}");
+    assert!((25_000..50_000).contains(&hashed), "{hashed}");
 }
