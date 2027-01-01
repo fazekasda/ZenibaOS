@@ -1117,6 +1117,166 @@ can't convert float to int
     );
 }
 
+#[test]
+fn operators_of_a_class() {
+    check(
+        "class V:
+    def __init__(s, n):
+        s.n = n
+    def __add__(s, o):
+        return 'add', o
+    def __radd__(s, o):
+        return 'radd', o
+    def __iadd__(s, o):
+        return 'iadd', o
+    def __mul__(s, o):
+        return 'mul', o
+    def __divmod__(s, o):
+        return 'divmod', o
+    def __neg__(s):
+        return 'neg'
+    def __abs__(s):
+        return 'abs'
+a = V(1)
+print(a + 1, 1 + a, True + a, a * 2, divmod(a, 3), -a, abs(a))
+a += 1
+print(a)
+a = V(2)
+a *= 3
+print(a, sum([V(3)]))
+",
+        "('add', 1) ('radd', 1) ('radd', 1) ('mul', 2) ('divmod', 3) neg abs
+('iadd', 1)
+('mul', 3) ('radd', 0)
+",
+    );
+}
+
+#[test]
+fn not_implemented_asks_the_next_method() {
+    check(
+        "class N:
+    def __add__(s, o):
+        return NotImplemented
+    def __iadd__(s, o):
+        return NotImplemented
+    def __eq__(s, o):
+        return NotImplemented
+    def __ne__(s, o):
+        return NotImplemented
+class F:
+    def __radd__(s, o):
+        return 'radd'
+    def __eq__(s, o):
+        return 'F'
+x = N()
+x += F()
+print(x, N() + F(), N() == F(), F() == N(), N() != F(), N() == N())
+try:
+    N() + 1
+except TypeError:
+    print('TypeError')
+print(NotImplemented, repr(NotImplemented), [NotImplemented], ...)
+",
+        "radd radd F F False False
+TypeError
+NotImplemented NotImplemented [NotImplemented] Ellipsis
+",
+    );
+}
+
+#[test]
+fn a_built_in_base_and_the_operators() {
+    check(
+        "class M(int):
+    def __add__(s, o):
+        return 'madd'
+class I(int):
+    pass
+class L(list):
+    pass
+class R:
+    def __radd__(s, o):
+        return o
+    def __rmul__(s, o):
+        return 'rmul'
+a = L([1])
+a += [2]
+print(M(1) + 2, M(3) - 1, I(2) + R(), L() + R(), [1] * R(), 'ab' * R(), a)
+",
+        "madd 2 2 [] rmul rmul [1, 2]\n",
+    );
+}
+
+#[test]
+fn int_and_float_of_an_instance() {
+    check(
+        "class U:
+    def __int__(s):
+        return 7
+    def __float__(s):
+        return 2.5
+class V:
+    def __int__(s):
+        return 2.5
+    def __float__(s):
+        return 1
+print(int(U()), float(U()))
+for f in (int, float):
+    try:
+        f(V())
+    except TypeError:
+        print('TypeError')
+",
+        "7 2.5\nTypeError\nTypeError\n",
+    );
+}
+
+#[test]
+fn operators_without_room_for_the_call() {
+    tight(
+        "class N:
+    def __add__(s, o):
+        return NotImplemented
+    def __neg__(s):
+        return 1
+    def __int__(s):
+        return 2
+    def __eq__(s, o):
+        return NotImplemented
+class F:
+    def __radd__(s, o):
+        return 3
+    def __eq__(s, o):
+        return True
+n, f = N(), F()
+for i in range(100):
+    r = n + f, -n, int(n), n == f, abs(-5)
+print(r)
+",
+        "(3, 1, 2, True, 5)\n",
+    );
+}
+
+// The text of an instance is collected in a `bytearray`, which has no block
+// until a byte comes.
+#[test]
+fn an_instance_whose_text_is_empty() {
+    check(
+        "class C:
+    def __repr__(s):
+        return ''
+class D:
+    def __str__(s):
+        return ''
+for v in C(), D(), Exception(C()):
+    print(len(str(v)), len('%s' % v), len('{}'.format(v)))
+print(repr(C()) == '', '%r|%r' % (C(), C()))
+",
+        "0 0 0\n0 0 0\n0 0 0\nTrue |\n",
+    );
+}
+
 // The `int` part of a `__hash__` result counts, and a table that never had an
 // entry asks for no hash.
 #[test]
@@ -1159,5 +1319,518 @@ s = {N(), N(), N(), 1, \"a\", (1, 2), frozenset([3]), N()}
 print(len(s), (1, 2) in s)
 ",
         "7\nTrue\nTrue\nTrue\nv w\nmiss False False p False\nKeyError\nasked\nasked\nasked\ncleared\n8 True\n",
+    );
+}
+
+// The order in which the sides of an operator are asked, for each built-in
+// base: methods that answer and that decline, with what was called. The output
+// is that of MicroPython.
+const ORDER: &str = r#"log = []
+def method(name, how):
+    def f(s, o):
+        log.append(name)
+        return name if how else NotImplemented
+    return f
+def make(base, names, how):
+    d = {}
+    for n in names:
+        d['__' + n + '__'] = method(n, how)
+    return type('C', (base,), d)(VALUES[base])
+VALUES = {int: 3, float: 1.5, str: 'a', bytes: b'a', tuple: (1,), list: [1], dict: {1: 1}, set: {1}}
+def run(op, a, b):
+    del log[:]
+    first = a
+    try:
+        if op == '+': r = a + b
+        elif op == '*': r = a * b
+        elif op == '|': r = a | b
+        elif op == '==': r = a == b
+        elif op == '!=': r = a != b
+        elif op == '<': r = a < b
+        elif op == '+=':
+            a += b
+            r = a
+        elif op == '-=':
+            a -= b
+            r = a
+        elif op == '*=':
+            a *= b
+            r = a
+        else:
+            a |= b
+            r = a
+        if type(r) is bool:
+            r = 'ny'[r]
+        elif type(r) in (dict, set):
+            r = len(r)
+        r = str(r)
+        if r[:1] == '<' or len(r) > 12:
+            r = 'obj'
+        if first is a and r == 'obj':
+            r = 'self'
+    except TypeError:
+        r = 'T'
+    return r + ':' + ','.join(log) if log else r
+ALL = ('add', 'radd', 'iadd', 'isub', 'mul', 'rmul', 'or', 'ror', 'eq', 'ne', 'lt', 'gt')
+BACK = ('radd', 'rmul', 'ror', 'eq', 'gt')
+OPS = ('+', '*', '|', '==', '!=', '<', '+=', '-=', '*=', '|=')
+"#;
+
+fn order_of(bases: &str, expected: &str) {
+    let loops = r#"for base in BASES:
+    for names, how in ((ALL, 1), (ALL, 0), (BACK, 1)):
+        for side in 'LR':
+            out = []
+            for op in OPS:
+                if side == 'R' and op in ('<', '-='):
+                    continue
+                a, b = make(base, names, how), VALUES[base]
+                if type(b) in (list, dict, set):
+                    b = base(b)
+                if side == 'R':
+                    a, b = b, a
+                out.append(run(op, a, b))
+            print(base.__name__[:2], 'all' if names is ALL else 'back', how, side, ' '.join(out))
+"#;
+    check(&format!("{ORDER}BASES = {bases}\n{loops}"), expected);
+}
+
+#[test]
+fn who_is_asked_about_an_operator_of_int_and_float() {
+    order_of(
+        "(int, float)",
+        r#"in all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub 9 3
+in all 1 R radd:radd rmul:rmul ror:ror eq:eq ne:ne radd:radd rmul:rmul ror:ror
+in all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add 0:isub 9 3
+in all 0 R T:radd T:rmul T:ror n:eq y:ne,eq T:radd T:rmul T:ror
+in back 1 L 6 9 3 eq:eq n n 6 0 9 3
+in back 1 R radd:radd rmul:rmul ror:ror eq:eq n radd:radd rmul:rmul ror:ror
+fl all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub 2.25 T
+fl all 1 R radd:radd rmul:rmul ror:ror eq:eq ne:ne radd:radd rmul:rmul ror:ror
+fl all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add 0.0:isub 2.25 T
+fl all 0 R T:radd T:rmul T:ror n:eq y:ne,eq T:radd T:rmul T:ror
+fl back 1 L 3.0 2.25 T eq:eq n n 3.0 0.0 2.25 T
+fl back 1 R radd:radd rmul:rmul ror:ror eq:eq n radd:radd rmul:rmul ror:ror
+"#,
+    );
+}
+
+#[test]
+fn who_is_asked_about_an_operator_of_str_and_bytes() {
+    order_of(
+        "(str, bytes)",
+        r#"st all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub T T
+st all 1 R radd:radd rmul:rmul ror:ror eq:eq ne:ne radd:radd rmul:rmul ror:ror
+st all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add T:isub T T
+st all 0 R T:radd T:rmul T:ror n:eq y:ne,eq T:radd T:rmul T:ror
+st back 1 L aa T T eq:eq n n aa T T T
+st back 1 R radd:radd rmul:rmul ror:ror eq:eq n radd:radd rmul:rmul ror:ror
+by all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub T T
+by all 1 R b'aa' rmul:rmul ror:ror eq:eq ne:ne b'aa' rmul:rmul ror:ror
+by all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add T:isub T T
+by all 0 R b'aa' T:rmul T:ror n:eq y:ne,eq b'aa' T:rmul T:ror
+by back 1 L b'aa' T T eq:eq n n b'aa' T T T
+by back 1 R b'aa' rmul:rmul ror:ror eq:eq n b'aa' rmul:rmul ror:ror
+"#,
+    );
+}
+
+#[test]
+fn who_is_asked_about_an_operator_of_tuple_and_list() {
+    order_of(
+        "(tuple, list)",
+        r#"tu all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub T T
+tu all 1 R (1, 1) rmul:rmul ror:ror eq:eq ne:ne (1, 1) rmul:rmul ror:ror
+tu all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add T:isub T T
+tu all 0 R (1, 1) T:rmul T:ror n:eq y:ne,eq (1, 1) T:rmul T:ror
+tu back 1 L (1, 1) T T eq:eq n n (1, 1) T T T
+tu back 1 R (1, 1) rmul:rmul ror:ror eq:eq n (1, 1) rmul:rmul ror:ror
+li all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub T T
+li all 1 R radd:radd rmul:rmul ror:ror eq:eq ne:ne [1, 1] rmul:rmul ror:ror
+li all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add T:isub T T
+li all 0 R T:radd T:rmul T:ror n:eq y:ne,eq [1, 1] T:rmul T:ror
+li back 1 L [1, 1] T T eq:eq n n [1, 1] T T T
+li back 1 R radd:radd rmul:rmul ror:ror eq:eq n [1, 1] rmul:rmul ror:ror
+"#,
+    );
+}
+
+#[test]
+fn who_is_asked_about_an_operator_of_dict_and_set() {
+    order_of(
+        "(dict, set)",
+        r#"di all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub T 1
+di all 1 R radd:radd rmul:rmul T eq:eq ne:ne radd:radd rmul:rmul T
+di all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add T:isub T 1
+di all 0 R T:radd T:rmul T n:eq y:ne,eq T:radd T:rmul T
+di back 1 L T T 1 eq:eq n T T T T 1
+di back 1 R radd:radd rmul:rmul T eq:eq n radd:radd rmul:rmul T
+se all 1 L add:add mul:mul or:or eq:eq ne:ne lt:lt iadd:iadd isub:isub T 1
+se all 1 R radd:radd rmul:rmul ror:ror eq:eq ne:ne radd:radd rmul:rmul ror:ror
+se all 0 L T:add T:mul T:or n:eq y:ne,eq T:lt T:iadd,add 0:isub T 1
+se all 0 R T:radd T:rmul T:ror n:eq y:ne,eq T:radd T:rmul T:ror
+se back 1 L T T 1 eq:eq n n T 0 T 1
+se back 1 R radd:radd rmul:rmul ror:ror eq:eq n radd:radd rmul:rmul ror:ror
+"#,
+    );
+}
+
+#[test]
+fn operators_of_subclasses_of_built_in_types() {
+    check(
+        r#"class I(int):
+    def __iadd__(s, o):
+        return NotImplemented
+class R:
+    def __radd__(s, o):
+        return 'radd', type(o).__name__
+a = I(3)
+a += 2
+b = I(3)
+b += R()
+print(a, type(a).__name__, b)
+class X(int):
+    def __lt__(s, o):
+        print('lt')
+        return NotImplemented if isinstance(o, X) else True
+try:
+    X(1) < X(3)
+except TypeError:
+    print('refused')
+class M(int):
+    def __abs__(s):
+        return 'abs'
+    def __divmod__(s, o):
+        return 'divmod', type(o).__name__
+class J(int):
+    pass
+class V:
+    def __divmod__(s, o):
+        return type(o).__name__
+print(abs(M(-3)), divmod(M(1), 2), divmod(V(), J(1)))
+class T(tuple):
+    def __radd__(s, o):
+        return 'radd'
+class C(int):
+    def __rmul__(s, o):
+        return 'rmul'
+class B(bytes):
+    def __radd__(s, o):
+        return 'radd'
+print((1, 2) + T((3, 4)), [0] * C(3), '-' * C(3), b'a' + B(b'b'))
+class L(list):
+    def __add__(s, o):
+        return 'add'
+    def __radd__(s, o):
+        return 'radd'
+    def __mul__(s, o):
+        return 'mul'
+v = w = L([1])
+v += L([3])
+v *= 2
+print(v, v is w)
+class F:
+    def __float__(s):
+        return 1
+for f in (lambda: float(F()), lambda: divmod(F(), 1), lambda: divmod(1, F()), lambda: divmod('a', 1)):
+    try:
+        f()
+    except TypeError as e:
+        print(e)
+"#,
+        r#"5 int ('radd', 'int')
+lt
+refused
+abs ('divmod', 'int') J
+(1, 2, 3, 4) [0, 0, 0] --- b'ab'
+[1, 3, 1, 3] False
+can't convert F to float
+unsupported types for __divmod__: 'F', 'int'
+unsupported types for __divmod__: 'int', 'F'
+unsupported types for __divmod__: 'str', 'int'
+"#,
+    );
+}
+
+// A built-in base without binary operators in MicroPython does not stand for
+// its instance, and a declined `__divmod__` names both sides.
+#[test]
+fn operators_of_subclasses_of_built_in_iterators() {
+    check(
+        r#"class R:
+    def __radd__(s, o):
+        return 'radd', type(o).__name__
+    def __eq__(s, o):
+        print('eq', type(o).__name__)
+        return NotImplemented
+ARGS = {'map': (str, []), 'filter': (None, []), 'zip': ([],), 'enumerate': ([],), 'reversed': ([1],)}
+def t(f):
+    try:
+        print(f())
+    except TypeError as e:
+        print(e)
+for base in (map, filter, zip, enumerate, reversed):
+    class A(base):
+        def __add__(s, o):
+            return 42
+        def __radd__(s, o):
+            return 'r', type(o).__name__
+    class B(base):
+        pass
+    class E(base):
+        def __eq__(s, o):
+            print('E', type(o).__name__)
+            return NotImplemented
+        def __lt__(s, o):
+            return NotImplemented
+    args = ARGS[base.__name__]
+    def iadd(a, x):
+        a += x
+        return a
+    t(lambda: iadd(A(*args), 1))
+    t(lambda: 1 + A(*args))
+    t(lambda: [1] + A(*args))
+    t(lambda: 'x' % A(*args) == '')
+    t(lambda: B(*args) + R())
+    t(lambda: R() + B(*args))
+    t(lambda: iadd(B(*args), R()))
+    t(lambda: B(*args) == R())
+    t(lambda: R() == B(*args))
+    t(lambda: E(*args) == E(*args))
+    t(lambda: E(*args) != 1)
+    b = B(*args)
+    t(lambda: (b == b, b != b, b == B(*args), [b] == [b]))
+    t(lambda: B(*args) + 1)
+    t(lambda: 1 + B(*args))
+    t(lambda: B(*args) < B(*args))
+    t(lambda: E(*args) < 1)
+    t(lambda: divmod(B(*args), 1))
+    t(lambda: divmod(1, B(*args)))
+    t(lambda: [] + B(*args))
+    t(lambda: 1 in B(*args))
+class X:
+    def __divmod__(s, o):
+        return NotImplemented
+class Y(int):
+    def __divmod__(s, o):
+        return NotImplemented
+t(lambda: divmod(X(), 1))
+t(lambda: divmod(1, X()))
+t(lambda: divmod(Y(3), 2))
+t(lambda: divmod(X(), X()))
+"#,
+        r#"42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+False
+42
+('r', 'int')
+('r', 'list')
+format string didn't convert all arguments
+('radd', 'B')
+unsupported types for __add__: 'R', 'B'
+('radd', 'B')
+eq B
+False
+eq B
+False
+E E
+E E
+False
+E int
+True
+(True, False, False, True)
+unsupported types for __add__: 'B', 'int'
+unsupported types for __add__: 'int', 'B'
+unsupported types for __lt__: 'B', 'B'
+unsupported types for __lt__: 'E', 'int'
+unsupported types for __divmod__: 'B', 'int'
+unsupported types for __divmod__: 'int', 'B'
+unsupported types for __add__: 'list', 'B'
+True
+unsupported types for __divmod__: 'X', 'int'
+unsupported types for __divmod__: 'int', 'X'
+unsupported types for __divmod__: 'Y', 'int'
+unsupported types for __divmod__: 'X', 'X'
+"#,
+    );
+}
+
+// `True` and `False` in a comparison, and the name of the operator that a
+// `float` subclass refuses.
+#[test]
+fn comparisons_with_booleans_and_refused_floats() {
+    check(
+        r#"class M(int):
+    def __eq__(s, o):
+        print('eq', repr(o))
+        return NotImplemented if o == 'n' else True
+class P:
+    def __eq__(s, o):
+        print('eq', repr(o))
+        return False
+    def __ne__(s, o):
+        print('ne', repr(o))
+        return NotImplemented
+class N(int):
+    def __ne__(s, o):
+        print('ne', repr(o))
+        return False
+for x in (M(1), P(), N(1), N(0)):
+    for b in (True, False):
+        print(b == x, b != x, x == b, x != b)
+class F(float):
+    pass
+for f in (lambda: 2 | F(1.5), lambda: 2 & F(1.5)):
+    try:
+        f()
+    except TypeError as e:
+        print(e)
+x = 2
+try:
+    x |= F(1.5)
+except TypeError as e:
+    print(e)
+x = 2
+try:
+    x |= 1.5
+except TypeError as e:
+    print(e)
+x = True
+try:
+    x ^= F(1.5)
+except TypeError as e:
+    print(e)
+"#,
+        r#"eq 1
+eq 1
+eq True
+True False True False
+eq 0
+eq 0
+eq False
+True False True True
+eq 1
+eq 1
+eq True
+ne True
+eq True
+False True False True
+eq 0
+eq 0
+eq False
+ne False
+eq False
+False True False True
+ne True
+True False True False
+ne False
+False True False False
+ne True
+False True False False
+ne False
+True False True False
+unsupported types for __or__: 'int', 'float'
+unsupported types for __and__: 'int', 'float'
+unsupported types for __or__: 'int', 'float'
+unsupported types for : 'int', 'float'
+unsupported types for __xor__: 'int', 'float'
+"#,
     );
 }

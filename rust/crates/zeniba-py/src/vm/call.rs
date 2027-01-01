@@ -32,7 +32,7 @@ use crate::number_builtins;
 use crate::object;
 use crate::object::{Builtin, Stepped, TextFn};
 use crate::opcode::{self, Instruction};
-use crate::ops::{self, Callee, Target};
+use crate::ops::{self, Callee, Target, UnaryOp};
 use crate::seq;
 use crate::seq_builtins;
 use crate::string::{self, Text, buffer, str_bytes};
@@ -462,6 +462,22 @@ impl Vm<'_> {
                 return self.start_special(&slots, site.operands(), after);
             }
         }
+        // So do `float` and `abs`.
+        if args.positional == 1 && args.keywords == 0 {
+            let value = self.at(args.start)?;
+            let found = if core::ptr::eq(builtin, &number_builtins::ABS) {
+                special::unary(&mut self.context(), UnaryOp::Abs, value)?
+            } else if core::ptr::eq(builtin, &number_builtins::FLOAT) {
+                let (name, gives) = (names::__FLOAT__, Gives::Float);
+                special::method(&mut self.context(), value, name, &[], gives)?
+            } else {
+                None
+            };
+            if let Some(slots) = found {
+                self.clear(args)?;
+                return self.start_special(&slots, site.operands(), after);
+            }
+        }
         // `bool` of an instance calls its method.
         if args.positional == 1
             && args.keywords == 0
@@ -785,6 +801,9 @@ impl Vm<'_> {
         let names: &[Value] = match called {
             object::LEN => &[names::__LEN__],
             object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
+            object::INT_TYPE => &[names::__INT__],
+            object::FLOAT_TYPE => &[names::__FLOAT__],
+            object::ABS => &[names::__ABS__],
             object::HASH => &[names::__HASH__, names::__EQ__],
             object::NEXT => &[names::__NEXT__],
             object::ITER
@@ -1529,7 +1548,6 @@ fn takes_base(called: Value) -> bool {
         object::ZIP_TYPE,
         object::ABS,
         object::CHR,
-        object::DIVMOD,
         object::HASH,
         object::HEX,
         object::ITER,

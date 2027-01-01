@@ -296,6 +296,10 @@ pub(crate) fn extend_bytes(
     array: Value,
     bytes: &[u8],
 ) -> Result<(), Fault> {
+    // A `bytearray` that never held a byte has no block to write into.
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let len = len(cx.heap, array)?;
     // Without data there is no block to write nothing into.
     if bytes.is_empty() {

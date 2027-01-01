@@ -445,6 +445,11 @@ impl<'m> Vm<'m> {
                         }
                         self.push_operation(object, &[a, b], 0, After::Resume(then))?;
                     }
+                    Outcome::Arithmetic(code, a, b) => {
+                        let code = Value::int(code).ok_or(Fault::Corrupt)?;
+                        let args = [a, b, code];
+                        self.push_operation(object::ARITHMETIC, &args, 0, After::Resume(then))?;
+                    }
                     Outcome::Keyed(keyed) => {
                         self.start_keyed(keyed, 0, After::Resume(then))?;
                     }

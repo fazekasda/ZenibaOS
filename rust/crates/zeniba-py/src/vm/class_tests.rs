@@ -247,7 +247,7 @@ fn errors_name_the_class() {
         &["self"],
         a().small(1).op(RETURN_VALUE),
     );
-    let repr = method(&mut image, "__add__", &["self"], a().end());
+    let repr = method(&mut image, "__reversed__", &["self"], a().end());
     let children = std::vec![
         body(&mut image, "C", Vec::new(), a()),
         body(&mut image, "D", std::vec![init], a()),
