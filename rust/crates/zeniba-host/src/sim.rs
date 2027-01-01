@@ -47,6 +47,8 @@ const SLOTS: [Slot; 3] = [Slot::Foreground, Slot::Background0, Slot::Background1
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Home,
+    /// A system page covers the screen of the foreground program.
+    Pause,
     /// As from the process list.
     StopFront,
     StopBack,
@@ -56,7 +58,7 @@ pub enum Action {
 pub type Step = (u64, Action);
 
 /// A script has one step in a line, such as `500 stop back`, `600 home` or
-/// `700 stop front`, in the order of their times. Empty lines and `#` are
+/// `700 stop front` or `800 pause`, in the order of their times. Empty lines and `#` are
 /// skipped. The error is the line that is none of these, or goes back in time.
 pub fn script(text: &str) -> Result<Vec<Step>, String> {
     let lines = text.lines().map(str::trim);
@@ -67,6 +69,7 @@ pub fn script(text: &str) -> Result<Vec<Step>, String> {
             let step = line.split_once(' ').and_then(|(at, what)| {
                 let action = match what.trim() {
                     "home" => Action::Home,
+                    "pause" => Action::Pause,
                     "stop front" => Action::StopFront,
                     "stop back" => Action::StopBack,
                     _ => return None,
@@ -233,6 +236,8 @@ pub struct Run {
 pub struct Sim {
     shared: Shared,
     supervisor: Supervisor,
+    /// The error page of a failed program is up.
+    error_page: bool,
     processes: Vec<Process>,
     apps: PathBuf,
     folder: String,
@@ -262,6 +267,7 @@ impl Sim {
         let mut sim = Self {
             shared,
             supervisor: Supervisor::new(APPS_KB),
+            error_page: false,
             processes: Vec::new(),
             apps: apps.to_owned(),
             folder: name.to_owned(),
@@ -379,10 +385,12 @@ impl Sim {
     fn act(&mut self, action: Action) {
         let now = self.shared.now();
         let slots: &[Slot] = match action {
-            Action::Home | Action::StopFront => &[Slot::Foreground],
+            Action::Home | Action::Pause | Action::StopFront => &[Slot::Foreground],
             Action::StopBack => &[Slot::Background0, Slot::Background1],
         };
-        if !slots.iter().any(|&slot| self.live(slot).is_some()) {
+        // HOME also closes the error page of a program that has gone.
+        let closes = action == Action::Home && self.error_page;
+        if !closes && !slots.iter().any(|&slot| self.live(slot).is_some()) {
             let text = format!("no program for {action:?} at {} ms", now.0);
             self.shared.log.line("system", &text);
             return;
@@ -393,7 +401,10 @@ impl Sim {
         }
         for &slot in slots {
             if let Some(id) = self.live(slot) {
-                let orders = self.supervisor.stop(id, now);
+                let orders = match action {
+                    Action::Pause => self.supervisor.pause(id),
+                    _ => self.supervisor.stop(id, now),
+                };
                 self.carry_out(orders.unwrap_or_default());
             }
         }
@@ -422,7 +433,9 @@ impl Sim {
         process.ran |= process.runner.ran();
         match turn {
             Turn::Failing(_) => process.ending = true,
-            Turn::Waits | Turn::Finished(_) | Turn::Exited => {
+            // An `on_exit` that waits is still ending.
+            Turn::Waits => process.ready = false,
+            Turn::Finished(_) | Turn::Exited => {
                 process.ready = false;
                 process.ending = false;
             }
@@ -467,6 +480,7 @@ impl Sim {
                 }
                 Order::Drop(id) => self.drop_process(id),
                 Order::ShowError { cause, .. } => {
+                    self.error_page = true;
                     let text = format!("error page: {cause:?}");
                     self.shared.log.line("system", &text);
                 }
@@ -485,7 +499,11 @@ impl Sim {
                     let text = "notice: the app is not started any more";
                     self.shared.log.line("system", text);
                 }
-                Order::WithdrawError | Order::WithdrawNotResponding => {}
+                Order::WithdrawError => {
+                    self.error_page = false;
+                    self.shared.log.line("system", "error page closed");
+                }
+                Order::WithdrawNotResponding => {}
             }
         }
     }

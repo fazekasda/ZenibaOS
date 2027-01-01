@@ -1,0 +1,2 @@
+30 pause
+50 home
