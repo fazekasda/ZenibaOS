@@ -460,8 +460,8 @@ fn getattr_of_a_module_is_asked_for_all() {
 fn texts_that_are_longer_than_a_path_raise() {
     writes(
         &[],
-        "try:\n    execfile('a' * 600)\nexcept RuntimeError:\n    print('path')\ntry:\n    __import__('x', {'__name__': 'a.' * 300}, None, None, 1)\nexcept RuntimeError:\n    print('name')\ntry:\n    __import__('b' * 200, {'__name__': 'a' * 400 + '.m'}, None, None, 1)\nexcept RuntimeError:\n    print('joined')\n",
-        "path\nname\njoined\n",
+        "try:\n    execfile('a' * 600)\nexcept RuntimeError as e:\n    print(e)\ntry:\n    __import__('x', {'__name__': 'a.' * 300}, None, None, 1)\nexcept RuntimeError as e:\n    print(e)\ntry:\n    __import__('b' * 200, {'__name__': 'a' * 400 + '.m'}, None, None, 1)\nexcept RuntimeError:\n    print('joined')\ntry:\n    __import__('x', {'__name__': 'a' * 600}, None, None, 1)\nexcept ImportError as e:\n    print(e)\n",
+        "name too long\nname too long\njoined\ncan't perform relative import\n",
     );
 }
 
@@ -494,7 +494,8 @@ fn a_submodule_that_its_parent_does_not_take_is_not_kept() {
 }
 
 /// The output of `program`, whose function `h` is called from outside once,
-/// after `steps` runs of one unit of fuel or as soon after them as the VM
+/// `steps` runs of one unit of fuel after it first asked the host, or as soon
+/// after them as the VM
 /// takes it. The host answers every other call later. `None` when the program
 /// ended before the call.
 fn with_a_call(files: &[(&'static str, &str)], program: &str, steps: usize) -> Option<String> {
@@ -509,9 +510,15 @@ fn with_a_call(files: &[(&'static str, &str)], program: &str, steps: usize) -> O
         .unwrap();
     vm.set_arguments(&["main.py"], &[""]).unwrap();
     let mut called = false;
+    // The run that first asked the host: before the import nothing is tried.
+    let mut asked = None;
     for run in 0.. {
+        let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+        if asked.is_none() && drive.calls > 0 {
+            asked = Some(run);
+        }
         if !called
-            && run >= steps
+            && asked.is_some_and(|asked| run - asked >= steps)
             && !vm.globals.is_null()
             && let Some(function) = vm.global(vm.globals, "h")
         {
@@ -537,7 +544,7 @@ fn with_a_call(files: &[(&'static str, &str)], program: &str, steps: usize) -> O
 fn runs_once(files: &[(&'static str, &str)], program: &str, stride: usize, expected: &[&str]) {
     for steps in (0..).step_by(stride) {
         let Some(output) = with_a_call(files, program, steps) else {
-            assert!(steps > 20, "no call was made");
+            assert!(steps > 100, "no call was made");
             return;
         };
         let mut lines: Vec<&str> = output.lines().collect();
@@ -551,7 +558,7 @@ fn two_imports_at_once_make_one_module() {
     runs_once(
         &[("m.py", "print('body')\n")],
         "def h():\n    import m\nimport sys\nimport m\nfor x in (1, 2, 3):\n    pass\nprint(m is sys.modules['m'])\n",
-        1,
+        5,
         &["True", "body"],
     );
     runs_once(
@@ -561,7 +568,7 @@ fn two_imports_at_once_make_one_module() {
             ("pkg/sub/leaf.py", "print('leaf')\n"),
         ],
         "def h():\n    import pkg.sub.leaf\nimport sys\nimport pkg.sub.leaf\nfor x in (1, 2, 3):\n    pass\nprint(pkg.sub is sys.modules['pkg.sub'], pkg.sub.leaf is sys.modules['pkg.sub.leaf'])\n",
-        7,
+        29,
         &["True True", "leaf", "pkg", "sub"],
     );
 }

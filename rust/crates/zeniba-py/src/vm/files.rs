@@ -162,14 +162,15 @@ impl Path {
     }
 }
 
-/// The text of a slot that holds a `str`. A program can give one that is
-/// longer than a path, which raises as a path that grows too long.
+/// The text of a slot that holds a `str`. A program can give `execfile` one
+/// that is longer than a path, which MicroPython refuses as a name.
 fn copy_of(frame: &mut Native<'_, '_>, slot: usize) -> Result<Path, Fault> {
     let value = frame.slot(slot)?;
     let mut path = Path::new();
-    let pushed = path.push(string::str_bytes(frame.context().heap, value)?);
-    fitted(frame, pushed)?;
-    Ok(path)
+    match path.push(string::str_bytes(frame.context().heap, value)?) {
+        Err(Fault::Raise) => Err(frame.context().raise(Error::NameTooLong)),
+        other => other.map(|()| path),
+    }
 }
 
 /// Appends and reports a path that is too long as MicroPython does.
@@ -440,34 +441,30 @@ fn setup(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let error = exception::new(context.heap, object::KEY_ERROR, args)?;
             return Err(frame.throw(error));
         };
-        let mut own = Path::new();
-        let pushed = match string::text(context.heap, current)? {
-            Some(Text::Str(text) | Text::Bytes(text)) => own.push(text),
-            None => {
-                let class = ops::type_name(&context, current)?;
-                return Err(context.raise(Error::NotStr(class)));
-            }
+        // Read where it is: it may be longer than any name that comes of it.
+        let Some(Text::Str(current) | Text::Bytes(current)) = string::text(context.heap, current)?
+        else {
+            let class = ops::type_name(&context, current)?;
+            return Err(context.raise(Error::NotStr(class)));
         };
-        fitted(frame, pushed)?;
-        let mut context = frame.context();
-        let current = own.bytes();
-        let mut at = own.len;
+        let mut at = current.len();
         while level != 0 && at > 0 {
             at -= 1;
             if current.get(at) == Some(&b'.') {
                 level -= 1;
             }
         }
-        context.charge(current.len() / 4);
+        let walked = current.len();
+        let mut joined = Path::new();
+        let mut fits = joined
+            .push(current.get(..at).ok_or(Fault::Corrupt)?)
+            .is_ok();
+        context.charge(walked / 4);
         if at == 0 {
             let message = format_args!("can't perform relative import");
             let error = new_message(context.heap, object::IMPORT_ERROR, message)?;
             return Err(frame.throw(error));
         }
-        let mut joined = Path::new();
-        let mut fits = joined
-            .push(current.get(..at).ok_or(Fault::Corrupt)?)
-            .is_ok();
         if full.len != 0 {
             fits &= joined.push(b".").is_ok();
             fits &= joined.push(full.bytes()).is_ok();
