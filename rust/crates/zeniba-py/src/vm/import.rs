@@ -280,10 +280,13 @@ fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }
         2 => {
             let (names, mut at) = (frame.slot(SOURCE)?, position(frame)?);
-            for _ in 0..SCAN {
+            // One allowance for the entries that this step looks at, deleted
+            // ones too.
+            let mut left = SCAN;
+            while left > 0 {
                 let mut cx = frame.context();
                 cx.charge(8);
-                let (found, read) = dict::next_entry_within(cx.heap, names, at, SCAN)?;
+                let (found, read) = dict::next_entry_within(cx.heap, names, at, left)?;
                 cx.charge(read);
                 let (next, name, value) = match found {
                     dict::Stretch::Entry(next, name, value) => (next, name, value),
@@ -293,6 +296,7 @@ fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                     }
                     dict::Stretch::End => return Ok(Step::Pass),
                 };
+                left = left.saturating_sub(next - at);
                 let public = match string::text(cx.heap, name)? {
                     Some(Text::Str(text)) => !text.starts_with(b"_"),
                     _ => false,

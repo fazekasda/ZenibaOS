@@ -1,49 +1,33 @@
 //! The files of the computer for the VM, with what the user of the program may
 //! reach.
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
-use zeniba_py::{Answer, Files, Stat};
+use zeniba_py::{Answer, Files, MARK_MASK, Stat};
 
 /// `EIO`, for a file that changed and where the system gives no number.
 const EIO: i32 = 5;
 
 /// What tells one content of a path from the next one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    fn of(found: &Metadata) -> Self {
-        Self {
-            device: found.dev(),
-            inode: found.ino(),
-            size: found.len(),
-            modified: (found.mtime(), found.mtime_nsec()),
-            changed: (found.ctime(), found.ctime_nsec()),
-        }
-    }
+fn mark(found: &Metadata) -> u32 {
+    let mut hasher = DefaultHasher::new();
+    (found.dev(), found.ino(), found.len()).hash(&mut hasher);
+    (found.mtime(), found.mtime_nsec()).hash(&mut hasher);
+    (found.ctime(), found.ctime_nsec()).hash(&mut hasher);
+    // The low bits are those that the VM keeps.
+    u32::try_from(hasher.finish() & u64::from(MARK_MASK)).unwrap_or_default()
 }
 
 /// The VM asks for the size of a file and then for its pieces. A file that
 /// changes in between would be compiled as a mixture, or cut off at its old
 /// size, so the read of such a piece fails.
 #[derive(Default)]
-pub struct DiskFiles {
-    /// Each file as `stat` last saw it. A program names few files, so nothing
-    /// is taken out.
-    seen: HashMap<Vec<u8>, Stamp>,
-}
+pub struct DiskFiles;
 
 fn failed<T>(error: &io::Error) -> Answer<T> {
     Answer::Failed(error.raw_os_error().unwrap_or(EIO))
@@ -54,10 +38,12 @@ impl Files for DiskFiles {
         match fs::metadata(OsStr::from_bytes(path)) {
             Ok(found) if found.is_dir() => Answer::Now(Stat::Folder),
             Ok(found) if found.is_file() => {
-                self.seen.insert(path.to_vec(), Stamp::of(&found));
                 // A size that no arena holds is one that is too large.
                 let size = u32::try_from(found.len()).unwrap_or(u32::MAX);
-                Answer::Now(Stat::File(size))
+                Answer::Now(Stat::File {
+                    size,
+                    mark: mark(&found),
+                })
             }
             Ok(_) => Answer::Now(Stat::Missing),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Answer::Now(Stat::Missing),
@@ -65,17 +51,15 @@ impl Files for DiskFiles {
         }
     }
 
-    fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize> {
+    fn read(&mut self, path: &[u8], given: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
         let read = File::open(OsStr::from_bytes(path)).and_then(|mut file| {
             file.seek(SeekFrom::Start(offset.into()))?;
             let count = file.read(into)?;
             // Asked after the read, so that a change during it counts too.
-            Ok((count, Stamp::of(&file.metadata()?)))
+            Ok((count, mark(&file.metadata()?)))
         });
         match read {
-            Ok((count, now)) if self.seen.get(path).is_none_or(|seen| *seen == now) => {
-                Answer::Now(count)
-            }
+            Ok((count, now)) if now == given => Answer::Now(count),
             Ok(_) => Answer::Failed(EIO),
             Err(error) => failed(&error),
         }
@@ -104,10 +88,12 @@ mod tests {
             self.files.stat(path)
         }
 
-        fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize> {
-            let answer = self.files.read(path, offset, into);
+        fn read(&mut self, path: &[u8], given: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
+            let answer = self.files.read(path, given, offset, into);
             if let Some(change) = self.change.take() {
                 change();
+                // Another load of the file begins: this one must still fail.
+                self.files.stat(path);
             }
             answer
         }
@@ -163,7 +149,7 @@ mod tests {
         let file = folder.0.join("m.py");
         fs::write(&file, module(1)).unwrap();
         let mut host = Changing {
-            files: DiskFiles::default(),
+            files: DiskFiles,
             change: Some(Box::new(move || change(&file))),
             output: Vec::new(),
         };

@@ -38,9 +38,16 @@ pub enum Answer<T> {
 pub enum Stat {
     Missing,
     Folder,
-    /// A file of this many bytes.
-    File(u32),
+    /// A file of `size` bytes. The mark is a number of the host for what the
+    /// file holds now, at most [`MARK_MASK`], and `read` gets it back.
+    File {
+        size: u32,
+        mark: u32,
+    },
 }
+
+/// The bits of a mark that the VM keeps.
+pub const MARK_MASK: u32 = 0x3FFF_FFFF;
 
 /// The files that `import` and `execfile` read. The host decides what a path
 /// may reach: this trait knows no folders of apps and no rights.
@@ -52,14 +59,16 @@ pub enum Stat {
 /// the second. A host must get on by itself then. A wait can also be given up,
 /// by Stop or at the end of the process, so no one may ever ask for a result.
 ///
-/// The VM asks for the size once and then for the pieces. A host must notice a
-/// file that changes in between, also one that grows, and answer `Failed` to
-/// `read`. The VM cannot tell.
+/// The VM asks for the size once and then for the pieces, each time with the
+/// mark that came with that size. A host must compare the mark with the file as
+/// it is now and answer `Failed` if the file has changed, also grown. The VM
+/// cannot tell. As the mark travels with the load, a host keeps nothing for a
+/// path, and two loads of one file do not disturb each other.
 pub trait Files {
     fn stat(&mut self, path: &[u8]) -> Answer<Stat>;
     /// Copies bytes of the file from `offset` on into `into` and says how
     /// many, 0 behind the end. A failed call may have written to `into`.
-    fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize>;
+    fn read(&mut self, path: &[u8], mark: u32, offset: u32, into: &mut [u8]) -> Answer<usize>;
 }
 
 /// The system around one process.

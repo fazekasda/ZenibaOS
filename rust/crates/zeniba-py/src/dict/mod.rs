@@ -403,6 +403,9 @@ pub(crate) enum Stretch {
 /// [`next_entry`] that looks at no more than `count` entries, for a walk whose
 /// steps have a bound however many keys were deleted. With it, the words it
 /// has read, which the step charges.
+///
+/// The count is meant for a whole step: a caller that asks again in the same
+/// step gives what is left of it.
 pub(crate) fn next_entry_within(
     heap: &Heap<'_>,
     dict: Value,

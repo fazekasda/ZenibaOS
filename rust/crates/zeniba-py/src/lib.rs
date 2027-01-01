@@ -54,7 +54,7 @@ pub mod vm;
 
 pub use error::{Error, FormatText, Later};
 pub use fault::Fault;
-pub use host::{Answer, Clock, Context, Files, Host, Stat};
+pub use host::{Answer, Clock, Context, Files, Host, MARK_MASK, Stat};
 pub use memoryview::new_shared as new_shared_view;
 pub use ops::{BinaryOp, Item, Reply, UnaryOp};
 pub use value::{Class, Constant, Value};

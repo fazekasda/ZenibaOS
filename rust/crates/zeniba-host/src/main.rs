@@ -311,7 +311,7 @@ fn run(options: &Options) -> ExitCode {
         sleeps: Rc::clone(&sleeps),
         operations: 0,
         errors: Rc::clone(&errors),
-        files: DiskFiles::default(),
+        files: DiskFiles,
     };
     let Ok(mut vm) = Vm::new(&mut arena, &mut stack, &mut frames, &mut host) else {
         say("the heap size is outside what the VM takes, 4 KiB to 8 MiB");

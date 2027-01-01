@@ -13,7 +13,7 @@ use super::dynamic::{self, Progress, new_message};
 use super::native::{Native, Step};
 use crate::attribute::Loaded;
 use crate::heap::{Heap, Kind};
-use crate::host::{Answer, Stat};
+use crate::host::{Answer, MARK_MASK, Stat};
 use crate::module;
 use crate::names::{self, find_static};
 use crate::object::{self, Calls, Stepped};
@@ -60,7 +60,9 @@ const PART: usize = 20;
 /// The globals that `execfile` gives the code, `NULL` for `import`.
 const GLOBALS: usize = 21;
 const LOCALS: usize = 22;
-const SLOTS: usize = 23;
+/// The mark that `stat` gave for `FILE`.
+const MARK: usize = 23;
+const SLOTS: usize = 24;
 /// Slots on top of them: a call is made from copies of the callee and its
 /// three arguments at most, and leaves its result there.
 const SPARE: u16 = 4;
@@ -69,8 +71,6 @@ const SPARE: u16 = 4;
 const PIECE: usize = 4096;
 /// The longest path. MicroPython takes the number from its port.
 const PATH_MAX: usize = 512;
-/// What is added to the path of a module at most.
-const LONGEST_END: usize = "/__init__.mpy".len();
 /// The longest name of a module, as that of any name.
 const NAME_MAX: usize = 255;
 /// The longest `__name__` that a relative import walks, so that its one step
@@ -248,6 +248,12 @@ fn failed(frame: &mut Native<'_, '_>, errno: i32) -> Result<Step, Fault> {
 fn look(frame: &mut Native<'_, '_>, suffix: &[u8], again: u8) -> Result<Result<Stat, Step>, Fault> {
     if frame.slot(FILE)?.is_null() {
         let mut path = copy_of(frame, PATH)?;
+        // A module that has no room for its suffix is not asked for, and the
+        // search goes on. A folder that was found without room for the name of
+        // its `__init__` raises.
+        if suffix.starts_with(b".") && path.len + suffix.len() > PATH_MAX {
+            return Ok(Ok(Stat::Missing));
+        }
         append(frame, &mut path, suffix)?;
         let file = new_str(frame.context().heap, path.bytes())?;
         frame.set_slot(FILE, file)?;
@@ -331,7 +337,7 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }),
         STAT_PY => Ok(match look(frame, b".py", STAT_PY)? {
             Err(step) => step,
-            Ok(Stat::File(size)) => found(frame, size, NEW_MODULE)?,
+            Ok(Stat::File { size, mark }) => found(frame, size, mark, NEW_MODULE)?,
             Ok(_) => {
                 frame.set_slot(FILE, Value::NULL)?;
                 Step::More(STAT_MPY)
@@ -339,7 +345,7 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }),
         STAT_MPY => match look(frame, b".mpy", STAT_MPY)? {
             Err(step) => Ok(step),
-            Ok(Stat::File(size)) => found(frame, size, NEW_MODULE),
+            Ok(Stat::File { size, mark }) => found(frame, size, mark, NEW_MODULE),
             Ok(_) => {
                 frame.set_slot(FILE, Value::NULL)?;
                 let entry = frame.slot(ENTRY)?;
@@ -354,7 +360,7 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         REGISTER => register(frame),
         STAT_INIT_PY => Ok(match look(frame, b"/__init__.py", STAT_INIT_PY)? {
             Err(step) => step,
-            Ok(Stat::File(size)) => found(frame, size, SET_FILE)?,
+            Ok(Stat::File { size, mark }) => found(frame, size, mark, SET_FILE)?,
             Ok(_) => {
                 frame.set_slot(FILE, Value::NULL)?;
                 Step::More(STAT_INIT_MPY)
@@ -362,7 +368,7 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         }),
         STAT_INIT_MPY => Ok(match look(frame, b"/__init__.mpy", STAT_INIT_MPY)? {
             Err(step) => step,
-            Ok(Stat::File(size)) => found(frame, size, SET_FILE)?,
+            Ok(Stat::File { size, mark }) => found(frame, size, mark, SET_FILE)?,
             // A folder without one has nothing to run.
             Ok(_) => Step::More(ADOPT),
         }),
@@ -394,7 +400,9 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 }
 
 /// A file of `size` bytes is at `FILE`.
-fn found(frame: &mut Native<'_, '_>, size: u32, then: u8) -> Result<Step, Fault> {
+fn found(frame: &mut Native<'_, '_>, size: u32, mark: u32, then: u8) -> Result<Step, Fault> {
+    let mark = i32::try_from(mark & MARK_MASK).map_err(|_| Fault::Corrupt)?;
+    frame.set_slot(MARK, Value::int(mark).ok_or(Fault::Corrupt)?)?;
     // A larger one does not fit in any arena.
     let size = match i32::try_from(size).ok().and_then(Value::int) {
         Some(size) => size,
@@ -680,9 +688,8 @@ fn candidate(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         fits &= joined.push(b"/").is_ok();
     }
     fits &= joined.push(key.bytes()).is_ok();
-    // An entry under which not every file of the module has a path is passed
-    // over.
-    if !fits || joined.len + LONGEST_END > PATH_MAX {
+    // An entry under which the module has no path is passed over.
+    if !fits {
         frame.set_slot(ENTRY, small(n + 1)?)?;
         return Ok(Step::More(CANDIDATE));
     }
@@ -786,6 +793,7 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let data = frame.slot(DATA)?;
     let size = number(frame.slot(SIZE)?)?;
     let done = number(frame.slot(DONE)?)?;
+    let mark = u32::try_from(number(frame.slot(MARK)?)?).map_err(|_| Fault::Corrupt)?;
     let end = size.min(done.saturating_add(PIECE));
     let mut context = frame.context();
     context.charge((end - done) / 2);
@@ -797,7 +805,7 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return failed(frame, EIO);
     };
     let offset = u32::try_from(done).map_err(|_| Fault::Corrupt)?;
-    let count = match files.read(path.bytes(), offset, into) {
+    let count = match files.read(path.bytes(), mark, offset, into) {
         Answer::Now(count) => count,
         Answer::Later(operation) => {
             return Ok(Step::Wait {
@@ -968,7 +976,7 @@ fn execfile(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 /// The size of the file of `execfile`.
 fn size_of_file(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     match stat(frame)? {
-        Answer::Now(Stat::File(size)) => found(frame, size, OPEN),
+        Answer::Now(Stat::File { size, mark }) => found(frame, size, mark, OPEN),
         // `EISDIR` and `ENOENT`.
         Answer::Now(Stat::Folder) => failed(frame, 21),
         Answer::Now(Stat::Missing) => failed(frame, 2),

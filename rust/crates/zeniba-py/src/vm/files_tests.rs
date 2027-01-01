@@ -46,6 +46,11 @@ impl Drive {
     }
 }
 
+fn mark(content: &[u8]) -> u32 {
+    let mix = |sum: u32, &byte: &u8| sum.wrapping_mul(31).wrapping_add(byte.into());
+    content.iter().fold(7, mix) & crate::MARK_MASK
+}
+
 impl Files for Drive {
     fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
         if let Some(operation) = self.wait() {
@@ -63,14 +68,17 @@ impl Files for Drive {
         Answer::Now(match (self.file(path), inside) {
             (Some(content), _) => {
                 let claimed = self.claimed.filter(|c| c.0.as_bytes() == path);
-                Stat::File(claimed.map_or(content.len() as u32, |c| c.1))
+                Stat::File {
+                    size: claimed.map_or(content.len() as u32, |c| c.1),
+                    mark: mark(content),
+                }
             }
             (None, true) => Stat::Folder,
             (None, false) => Stat::Missing,
         })
     }
 
-    fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize> {
+    fn read(&mut self, path: &[u8], given: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
         if let Some(operation) = self.wait() {
             return Answer::Later(operation);
         }
@@ -80,6 +88,9 @@ impl Files for Drive {
         let Some(content) = self.file(path) else {
             return Answer::Failed(2);
         };
+        if given != mark(content) {
+            return Answer::Failed(5);
+        }
         let rest = content.get(offset as usize..).unwrap_or_default();
         let count = rest.len().min(into.len());
         into[..count].copy_from_slice(&rest[..count]);
@@ -747,4 +758,29 @@ fn a_module_that_a_call_imported_is_found_by_the_search_it_broke() {
     // A later call can find that the import has already failed.
     let output = with_a_call(&[("c/m.py", "print('body')\n")], program, 0);
     assert_eq!(output.unwrap(), "body\nfound\n");
+}
+
+#[test]
+fn a_star_import_has_one_allowance_for_a_step() {
+    // Every 64th key stays, so no stretch of 64 entries is without one.
+    let plain = steps_of_a_star("y = 2\n");
+    let sparse = steps_of_a_star(
+        "import m\nd = m.__dict__\nfor i in range(4096):\n    d['_%d' % i] = 1\nfor i in range(4096):\n    if i % 64:\n        del d['_%d' % i]\ny = 2\n",
+    );
+    assert!(sparse >= plain + 60, "{plain} {sparse}");
+}
+
+#[test]
+fn a_name_is_asked_for_if_it_fits_in_a_path() {
+    // A path of 508 bytes. The name of an `__init__.mpy` would not fit beside
+    // it, and a source could not be compiled under a name so long.
+    let folder = "d".repeat(502);
+    let mut files = drive(&[]);
+    let image = super::unwrap_tests::compile("x = 1\n");
+    files.files.push((format!("{folder}/m.mpy").leak(), image));
+    let program = format!("import sys\nsys.path = ('{folder}',)\nimport m\nprint(m.x)\n");
+    assert_eq!(ran(&mut files, AT_ONCE, &program), "1\n");
+
+    let program = "import sys\nsys.path = ('d' * 600, '')\nimport n\nprint(n.x)\n";
+    writes(&[("n.py", "x = 2\n")], program, "2\n");
 }
