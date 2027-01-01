@@ -127,25 +127,27 @@ impl State {
         heap.copy_bytes(self.token.block, from, self.pending, done, end - done)?;
         // Read, and written.
         charge(fuel, (end - done) / 2);
+        let mut next = end;
         if self.token.kind == TokenKind::String {
-            let bytes = heap.bytes(self.pending)?;
-            // A character that the last piece has cut is checked from its start.
-            let mut first = done;
-            while done - first < 3 && bytes.get(first).is_some_and(|b| b & 0xc0 == 0x80) {
-                first = first.saturating_sub(1);
-            }
-            match core::str::from_utf8(bytes.get(first..end).ok_or(Fault::Corrupt)?) {
-                Ok(_) => {}
-                Err(error) if error.error_len().is_none() && end < len => {}
-                Err(_) => return Err(ParseError::NotUtf8.into()),
+            let piece = heap.bytes(self.pending)?.get(done..end);
+            if let Err(error) = core::str::from_utf8(piece.ok_or(Fault::Corrupt)?) {
+                // A character that the end of the piece cuts, three bytes at
+                // most, is copied and checked again with the next piece.
+                if error.error_len().is_some() || end == len {
+                    return Err(ParseError::NotUtf8.into());
+                }
+                next = done + error.valid_up_to();
             }
         }
-        if end < len {
-            self.fold_index = end;
+        // The number is read in a step after the last piece, so that a step
+        // that repeats for lack of memory copies nothing again.
+        let integer = self.token.kind == TokenKind::Integer;
+        if end < len || (integer && done < len) {
+            self.fold_index = next;
             return Ok(());
         }
         self.fold_index = 0;
-        if self.token.kind == TokenKind::Integer {
+        if integer {
             let digits = core::mem::replace(&mut self.pending, Value::NULL);
             self.begin_integer(heap, digits)
         } else {
