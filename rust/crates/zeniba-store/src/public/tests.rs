@@ -549,3 +549,80 @@ fn cuts_with_entries_in_two_sectors_leave_one_of_each_name() {
         }
     }
 }
+
+/// The flash, which counts the reads that reach it.
+struct Counted<'a, 'b> {
+    flash: &'a mut SimFlash<'b>,
+    reads: &'a core::cell::Cell<u32>,
+}
+
+impl Flash for Counted<'_, '_> {
+    fn read(&mut self, part: Part, offset: u32, out: &mut [u8]) -> Result<(), flash::Error> {
+        self.reads.set(self.reads.get() + 1);
+        Flash::read(&mut self.flash, part, offset, out)
+    }
+
+    fn program(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), flash::Error> {
+        Flash::program(&mut self.flash, part, offset, data)
+    }
+
+    fn erase(&mut self, part: Part, offset: u32, len: u32) -> Result<(), flash::Error> {
+        Flash::erase(&mut self.flash, part, offset, len)
+    }
+
+    fn write(&mut self, part: Part, offset: u32, data: &[u8]) -> Result<(), flash::Error> {
+        Flash::write(&mut self.flash, part, offset, data)
+    }
+}
+
+fn mark_of(volume: &mut Session<'_>, path: &str) -> Result<u32, Error> {
+    let Marked::File { file, mark, .. } = volume.open_marked(path)? else {
+        return Err(Error::IsADirectory);
+    };
+    volume.close(file)?;
+    Ok(mark)
+}
+
+#[test]
+fn a_mark_costs_the_same_for_a_long_file_and_tells_files_apart() {
+    let mut cells = erased(Part::Public);
+    let mut flash = SimFlash::new(&mut cells, Part::Public);
+    let reads = core::cell::Cell::new(0);
+    let mut memory = memory();
+    let flash = Counted {
+        flash: &mut flash,
+        reads: &reads,
+    };
+    let mut public = Public::new(&mut memory, flash);
+    public.format(1).unwrap();
+    // One cluster, less than a block, 4 MiB and empty.
+    let files = [("a", 16 * 1024), ("b", 100), ("c", 4 << 20), ("d", 0)];
+    for (name, len) in files {
+        let data = vec![7; len];
+        public
+            .session(|volume| volume.replace(name, &data))
+            .unwrap();
+    }
+    let mut cost = |name: &str| {
+        reads.set(0);
+        public.session(|volume| mark_of(volume, name)).unwrap();
+        reads.get()
+    };
+    let costs = [cost("a"), cost("c")];
+    assert_eq!(costs[0], costs[1]);
+    // The same size and time in other clusters is another mark, and a second
+    // call in one session gives the same one.
+    public
+        .session(|volume| volume.replace("e", &[7; 100]))
+        .unwrap();
+    public
+        .session(|volume| {
+            let b = mark_of(volume, "b")?;
+            assert_eq!(mark_of(volume, "b")?, b);
+            assert_ne!(mark_of(volume, "e")?, b);
+            assert_eq!(mark_of(volume, "b")?, b);
+            mark_of(volume, "d")?;
+            Ok(())
+        })
+        .unwrap();
+}
