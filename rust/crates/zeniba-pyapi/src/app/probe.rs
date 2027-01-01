@@ -125,7 +125,7 @@ impl Probe {
         match self.stage {
             Stage::Manifest => match answer!(files.stat(MANIFEST)) {
                 Stat::Missing => self.stage = Stage::Entry(0),
-                Stat::Folder => return Err(Refused::ManifestSyntax),
+                Stat::Folder => return Err(Refused::ManifestNotObject),
                 Stat::File { size, mark } => {
                     let size = size as usize;
                     if size > MANIFEST_MAX {

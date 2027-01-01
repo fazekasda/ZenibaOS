@@ -1,7 +1,10 @@
 //! `app.json`. It is read before an app has an arena, so the parser has a
 //! fixed size and no recursion. Unknown keys are skipped.
 
-use super::{FILE_MAX, NAME_MAX, Refused, Text};
+use super::{ENTRIES, FILE_MAX, NAME_MAX, Refused, Text};
+
+/// The line is put in when the error leaves the parser.
+const SYNTAX: Refused = Refused::ManifestSyntax { line: 0 };
 
 /// Bytes of `app.json`.
 pub const MANIFEST_MAX: usize = 1024;
@@ -39,16 +42,32 @@ impl Manifest {
         }
         // Windows Notepad writes a byte order mark.
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-        if core::str::from_utf8(bytes).is_err() {
-            return Err(Refused::ManifestSyntax);
-        }
         let mut json = Json { bytes, at: 0 };
+        let manifest = match core::str::from_utf8(bytes) {
+            Ok(_) => Self::read(&mut json),
+            Err(error) => {
+                json.at = error.valid_up_to();
+                Err(SYNTAX)
+            }
+        };
+        manifest.map_err(|refused| match refused {
+            Refused::ManifestSyntax { .. } => Refused::ManifestSyntax { line: json.line() },
+            other => other,
+        })
+    }
+
+    fn read(json: &mut Json<'_>) -> Result<Self, Refused> {
         let mut manifest = Self::default();
-        json.expect(b'{')?;
+        if !json.eat(b'{') {
+            // Another value, or no JSON at all.
+            json.skip(DEPTH)?;
+            return json.end().and(Err(Refused::ManifestNotObject));
+        }
         let mut first = true;
         while !json.end_of(b'}', &mut first)? {
             let key = json.string()?;
             json.expect(b':')?;
+            json.value_there()?;
             match key.as_ref().map(Text::as_str) {
                 Some("name") => manifest.name = Some(json.name()?),
                 Some("memory") => manifest.memory_kb = Some(json.memory()?),
@@ -57,10 +76,7 @@ impl Manifest {
                 _ => json.skip(DEPTH - 1)?,
             }
         }
-        match json.peek() {
-            None => Ok(manifest),
-            Some(_) => Err(Refused::ManifestSyntax),
-        }
+        json.end().map(|()| manifest)
     }
 }
 
@@ -77,6 +93,27 @@ impl Json<'_> {
                 Some(b' ' | b'\t' | b'\r' | b'\n') => self.at += 1,
                 other => return other.copied(),
             }
+        }
+    }
+
+    /// The line of the next byte, from 1.
+    fn line(&self) -> u32 {
+        let before = self.bytes.get(..self.at).unwrap_or(self.bytes);
+        before.iter().filter(|&&b| b == b'\n').count() as u32 + 1
+    }
+
+    fn end(&mut self) -> Result<(), Refused> {
+        match self.peek() {
+            None => Ok(()),
+            Some(_) => Err(SYNTAX),
+        }
+    }
+
+    /// A missing value is a fault of the JSON and not of the key.
+    fn value_there(&mut self) -> Result<(), Refused> {
+        match self.peek() {
+            Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => Ok(()),
+            _ => Err(SYNTAX),
         }
     }
 
@@ -97,7 +134,7 @@ impl Json<'_> {
     fn expect(&mut self, byte: u8) -> Result<(), Refused> {
         match self.eat(byte) {
             true => Ok(()),
-            false => Err(Refused::ManifestSyntax),
+            false => Err(SYNTAX),
         }
     }
 
@@ -140,12 +177,17 @@ impl Json<'_> {
                         Some(b'r') => '\r',
                         Some(b't') => '\t',
                         Some(b'u') => self.unicode()?,
-                        _ => return Err(Refused::ManifestSyntax),
+                        _ => return Err(SYNTAX),
                     };
                     push(c.encode_utf8(&mut [0; 4]).as_bytes());
                 }
                 Some(byte) if byte >= 0x20 => push(&[byte]),
-                _ => return Err(Refused::ManifestSyntax),
+                Some(_) => {
+                    // A line end says that the quote is missing on its line.
+                    self.at -= 1;
+                    return Err(SYNTAX);
+                }
+                None => return Err(SYNTAX),
             }
         }
         Ok(fits.then_some(text))
@@ -156,22 +198,22 @@ impl Json<'_> {
         let mut code = self.hex()?;
         if (0xD800..0xDC00).contains(&code) {
             if self.take() != Some(b'\\') || self.take() != Some(b'u') {
-                return Err(Refused::ManifestSyntax);
+                return Err(SYNTAX);
             }
             let low = self.hex()?;
             if !(0xDC00..0xE000).contains(&low) {
-                return Err(Refused::ManifestSyntax);
+                return Err(SYNTAX);
             }
             code = 0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00);
         }
-        char::from_u32(code).ok_or(Refused::ManifestSyntax)
+        char::from_u32(code).ok_or(SYNTAX)
     }
 
     fn hex(&mut self) -> Result<u32, Refused> {
         let mut code = 0;
         for _ in 0..4 {
             let digit = self.take().and_then(|b| char::from(b).to_digit(16));
-            code = code * 16 + digit.ok_or(Refused::ManifestSyntax)?;
+            code = code * 16 + digit.ok_or(SYNTAX)?;
         }
         Ok(code)
     }
@@ -187,7 +229,9 @@ impl Json<'_> {
     fn name(&mut self) -> Result<Text<NAME_MAX>, Refused> {
         let text = self.text(Refused::Name)?;
         let text = text.as_str();
-        if text.is_empty() || text.chars().any(char::is_control) {
+        // Marks and overrides of the direction would change the text around.
+        let turns = |c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if text.trim().is_empty() || text.chars().any(|c| c.is_control() || turns(c)) {
             return Err(Refused::Name);
         }
         Text::new(text).ok_or(Refused::Name)
@@ -197,6 +241,9 @@ impl Json<'_> {
     fn file(&mut self) -> Result<Text<FILE_MAX>, Refused> {
         let text = self.text(Refused::Background)?;
         let text = text.as_str();
+        if ENTRIES.iter().any(|entry| text.eq_ignore_ascii_case(entry)) {
+            return Err(Refused::BackgroundIsMain);
+        }
         let stem = text
             .strip_suffix(".py")
             .or_else(|| text.strip_suffix(".mpy"))
@@ -212,6 +259,7 @@ impl Json<'_> {
     /// Digits only: no sign, fraction or exponent.
     fn memory(&mut self) -> Result<u32, Refused> {
         self.peek();
+        let from = self.at;
         let mut value = 0_u32;
         let mut digits = 0;
         while let Some(&byte @ b'0'..=b'9') = self.bytes.get(self.at) {
@@ -222,7 +270,9 @@ impl Json<'_> {
             self.at += 1;
         }
         let whole = !matches!(self.bytes.get(self.at), Some(b'.' | b'e' | b'E'));
-        match digits > 0 && whole && (16..=8192).contains(&value) {
+        // JSON has no number that starts with a zero.
+        let zero = self.bytes.get(from) == Some(&b'0');
+        match digits > 0 && whole && !zero && (16..=8192).contains(&value) {
             true => Ok(value),
             false => Err(Refused::Memory),
         }
@@ -235,6 +285,7 @@ impl Json<'_> {
         let mut needs = Needs::default();
         let mut first = true;
         while !self.end_of(b']', &mut first)? {
+            self.value_there()?;
             match self.text(Refused::Needs)?.as_str() {
                 "ethernet" => needs.ethernet = true,
                 "ip" => needs.ip = true,
@@ -294,7 +345,7 @@ impl Json<'_> {
                 self.at += word.len();
                 Ok(())
             }
-            false => Err(Refused::ManifestSyntax),
+            false => Err(SYNTAX),
         }
     }
 
@@ -324,7 +375,7 @@ impl Json<'_> {
         }
         match good {
             true => Ok(()),
-            false => Err(Refused::ManifestSyntax),
+            false => Err(SYNTAX),
         }
     }
 }

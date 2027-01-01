@@ -132,7 +132,7 @@ pub mod example {
 What the next tasks use:
 
 - **Executors and jobs (RS80).** `Runner::slice` is what an executor runs, and `Turn::Waits` lets it sleep until the next deadline of `Ipc` or a result. A slice that says `Ran(Alive)` only because of a sleep without a timer uses almost no fuel, so the executor pauses about 1 ms between such slices. The system is a `Platform`. Jobs of the hardware are cancelled on `Drop`.
-- **Loading from the drive (RS32).** `Program::File` names a file that `Platform::files` gives, and the VM reads it in pieces while the process loads. `Turn::Waits` before `Loaded` says that the drive has not answered yet. `Program::Source` and `Program::Image` copy their bytes in `Runner::new`, in one step, so they are for what is short or already in memory. Who ends a load whose file never comes is open. A program of a file has the folder of that file as its `sys.path`. A program of a source or an image has an empty one until the app loader (RS32, part b) sets it, so its `import` finds only the built-in modules, also for a name that the program has put into `sys.modules`.
+- **Loading from the drive (RS32).** `Program::File` names a file that `Platform::files` gives, and the VM reads it in pieces while the process loads. `Turn::Waits` before `Loaded` says that the drive has not answered yet. `Program::Source` and `Program::Image` copy their bytes in `Runner::new`, in one step, so they are for what is short or already in memory. The runner ends a load whose file does not come ("Apps"). A program of a file has the folder of that file as its `sys.path`. A program of a source or an image has an empty one, so its `import` finds only the built-in modules, also for a name that the program has put into `sys.modules`.
 - **Modules `zeniba` and `ipc` (RS33).** They take `ProcessHost<P>` as their host. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
 - **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.
 
@@ -142,15 +142,38 @@ An app is a folder directly under `rust-apps/` on the drive with a `main.py` or 
 
 **Folder names** are 1 to 51 bytes of ASCII letters, digits, `-`, `_` and `.`, with no dot at either end. FAT drops a dot at the end, and hosts hide what starts with one.
 
-**App numbers.** `Apps` gives each folder the `App` of the supervisor, from 1 up, because 0 is the REPL. Names are compared without ASCII case, as FAT does. A number is never freed, so that the failures of an app stay with it while the system runs. The table has 64 places. A badge in development can fill it by renaming folders. Then no new folder starts until a restart, and the reason says so.
+**App numbers.** `Apps` gives each folder the `App` of the supervisor, from 1 up, because 0 is the REPL. Names are compared without ASCII case, as FAT does. A number is never freed, so that the failures of an app stay with it while the system runs. The table has 64 places. A badge in development can fill it by renaming folders. Then no new folder starts until a restart, and the reason says so. A list of folders (RS61) must not call `Apps::number`, as that uses up the places.
 
 **`app.json`** is at most 1,024 bytes of UTF-8 and one JSON object. A byte order mark at the start is accepted. Objects and lists go 8 deep, the outer object included.
 
 | Key | Value | Absent |
 | --- | --- | --- |
-| `name` | 1 to 32 bytes, no control characters | The owner shows the folder name |
-| `memory` | A whole number from 16 to 8192, in KB, without sign, fraction or exponent. So `1e3` and `2048.0` are refused | 2,048 in the foreground, 1,024 in the background |
-| `background` | A file of the folder: a Python name and `.py` or `.mpy`, at most 32 bytes | No second program |
+| `name` | 1 to 32 bytes, not only spaces, no control characters and none that change the direction of text | The owner shows the folder name |
+| `memory` | The arena of `main.py` in KB: a whole number from 16 to 8192, without sign, leading zero, fraction or exponent. So `1e3` and `2048.0` are refused | 2,048 |
+| `background` | A file of the folder: a Python name and `.py` or `.mpy`, at most 32 bytes. Not `main.py` or `main.mpy` in any case, which would run one program twice | No second program |
 | `needs` | A list of `"ethernet"`, `"ip"` and `"monitor"` | Nothing |
 
-Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. The supervisor decides whether the memory is free.
+Other keys are skipped, with any value. This differs from V1, which refuses them. A key that is given twice counts the last time, as with Python's `json`, and both values have to be good. A wrong value of a known key refuses the app with a reason for the wearer. A file that is no JSON is refused with its line.
+
+The background program gets 1,024 KB for now, whatever `memory` says. The supervisor decides whether the memory is free.
+
+### Starting an app
+
+A start has two halves, because the supervisor needs the memory size before there is an arena.
+
+| Step | Who | Ends in |
+| --- | --- | --- |
+| `Probe` reads `app.json` and looks for `main.py`, then `main.mpy`, then the background file | The owner, before `Supervisor::start` | `Found`, or `Refused` with a reason |
+| `Runner::new` with `Program::File(found.entry)`, on an `AppFiles` of the folder | The owner, at `Order::Load` | `Turn::Loaded` or `Turn::Finished` |
+
+Either may wait for the drive. `Found` is a hint: the folder can change before the load, and a file that is gone or another one ends the load as a broken program. To give a start up, drop the probe or the runner. What the drive delivers afterwards finds no one.
+
+**A load always ends.** A probe and a load each wait 5 s for the drive at most, all their waits together, and each wait counts 1 ms at least, so that a drive that puts off every answer cannot hold them. 5 s leave room for a dozen flash changes of 400 ms ahead, and are the time after which an app counts as not responding. The caller gives the time, and slices or steps again at `load_deadline` or `Probe::deadline`. Then the probe says `NoAnswer`, and the runner says `Finished(Err(Broken))` with `OSError: the drive did not answer` as its text.
+
+**While the app runs**, an `import` waits for the drive as long as it takes. That is no load, and the supervisor takes a wait as a sign of life. Home ends it in the foreground, and Stop or the end of the system elsewhere.
+
+**Paths.** A program sees its own folder as the current directory: `sys.path` is `[""]`, `sys.argv` is `["main.py"]`, and a traceback names `main.py` or `pkg/one.py`. `AppFiles` is the one place that says what a program may read, for `import` and `execfile`. It refuses absolute paths, `..`, `\`, `:`, control characters, text that is not UTF-8 and a part that ends in a dot or a space. `.` and empty parts say nothing. The plan also gives an app `/shared` and `/data`. They come with RS82, which adds them here.
+
+**Case.** FAT compares names without case. `main.py` is found as `MAIN.PY`, and `import Foo` finds `foo.py`. `import Foo, foo` then runs the file twice and gives two modules, where a system with case raises `ImportError` for one of them. No check of a path depends on the case: the rules above look at the shape of a part, and the folder of the app is put in front by the system.
+
+**The drive** is any `Files` that takes paths from its root. `FatDrive` is that for the public volume of `zeniba-store`. It answers at once, and opens the volume for each call, so it is for the task that owns the volume. Its mark of a file comes from the first cluster, the size and the time of the folder entry. The time has steps of 2 s, and a writer without a clock leaves it the same. So a file rewritten in place at its old size while it loads can go unseen, and what loads is then a mixture of both.

@@ -339,16 +339,16 @@ fn says_what_is_an_app() {
     let long = [b' '; MANIFEST_MAX + 1];
     for (manifest, why) in [
         (&b"{\"memory\": 1}"[..], Refused::Memory),
-        (b"\x8f\x00{", Refused::ManifestSyntax),
+        (b"\x8f\x00{", Refused::ManifestSyntax { line: 1 }),
         (&long, Refused::ManifestSize),
-        (b"", Refused::ManifestSyntax),
+        (b"", Refused::ManifestSyntax { line: 1 }),
         (b"{\"background\": \"w.py\"}", Refused::NoBackground),
     ] {
         let (_, found) = app(&[main, ("rust-apps/a/app.json", manifest)]);
         assert_eq!(found, Err(why));
     }
     let (_, found) = app(&[main, ("rust-apps/a/app.json/x", b"")]);
-    assert_eq!(found, Err(Refused::ManifestSyntax));
+    assert_eq!(found, Err(Refused::ManifestNotObject));
     for files in [
         &[][..],
         &[("rust-apps/a/other.py", &b""[..])],
@@ -512,7 +512,12 @@ fn home_ends_a_load_and_an_import_that_wait() {
     assert_eq!(app.slice_at(app.now + 100 * DRIVE_MS), Turn::Waits);
     assert_eq!(app.runner.load_deadline(), None);
     assert_eq!(app.written(), "");
+    let operation = app.drive().asked.unwrap();
     app.home();
+
+    // The process is gone, and the next one of the app takes no late answer.
+    let mut next = start(files, true);
+    assert!(!next.runner.deliver(operation + 100, Value::NONE));
 }
 
 #[test]

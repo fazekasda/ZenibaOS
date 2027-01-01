@@ -38,12 +38,18 @@ pub enum Refused {
     FolderName,
     TooManyApps,
     ManifestSize,
-    ManifestSyntax,
+    /// `app.json` is not JSON, from this line on.
+    ManifestSyntax {
+        line: u32,
+    },
+    ManifestNotObject,
     ManifestDepth,
     Name,
     Memory,
     Background,
     Needs,
+    /// `background` names the program of the foreground.
+    BackgroundIsMain,
     /// There is no `main.py` and no `main.mpy`.
     NoProgram,
     NoBackground,
@@ -53,24 +59,28 @@ pub enum Refused {
     NoAnswer,
 }
 
-impl Refused {
-    /// Text for the wearer.
-    pub fn reason(self) -> &'static str {
-        match self {
+/// The text for the wearer.
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
             Self::FolderName => "the folder name cannot be used",
             Self::TooManyApps => "too many app folders since the start, restart the badge",
             Self::ManifestSize => "app.json is longer than 1024 bytes",
-            Self::ManifestSyntax => "app.json is not a JSON object",
+            Self::ManifestSyntax { line } => {
+                return write!(f, "app.json is not valid JSON, line {line}");
+            }
+            Self::ManifestNotObject => "app.json is not a JSON object",
             Self::ManifestDepth => "app.json is nested too deeply",
             Self::Name => "app.json: name must be 1 to 32 bytes of text",
             Self::Memory => "app.json: memory must be 16 to 8192 (KB)",
             Self::Background => "app.json: background must be a .py or .mpy file of the folder",
             Self::Needs => "app.json: needs can list ethernet, ip and monitor",
+            Self::BackgroundIsMain => "app.json: background cannot be main.py or main.mpy",
             Self::NoProgram => "the folder has no main.py and no main.mpy",
             Self::NoBackground => "app.json: the background file is missing",
             Self::Drive => "the drive could not be read",
             Self::NoAnswer => "the drive did not answer",
-        }
+        })
     }
 }
 
