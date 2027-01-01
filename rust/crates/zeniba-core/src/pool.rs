@@ -233,6 +233,11 @@ impl<'m> Pool<'m> {
         }
     }
 
+    /// Bytes of the pages in use, of all processes.
+    pub fn used(&self) -> usize {
+        usize::from(self.used) * PAGE
+    }
+
     /// Pages in use, those of streams and those of buffers.
     #[cfg(test)]
     pub(crate) fn used_pages(&self) -> (u16, u16, u16) {

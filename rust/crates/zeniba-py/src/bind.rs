@@ -899,6 +899,9 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
         match keep(host, number, lent) {
             Ok(old) => {
+                // A host may still hold a number of an earlier VM, which this
+                // one can give to the new function.
+                let old = old.filter(|old| *old != number);
                 if let Some(old) = old {
                     cx.callbacks.release(old);
                 }

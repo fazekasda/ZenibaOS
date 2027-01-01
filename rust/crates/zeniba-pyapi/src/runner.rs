@@ -1,0 +1,540 @@
+//! One process: its VM, run in slices, and what the supervisor has to hear of
+//! it (`DESIGN.md` of this crate).
+//!
+//! The owner keeps the arena, the stack, the frames and the [`ProcessHost`] of
+//! each process, and makes all of them new for a new one. It calls
+//! [`Runner::slice`] while the process may run, and drops the runner to end it
+//! at once, whatever the program does. [`zeniba_core::Ipc`] then takes back what
+//! the process held, through the supervisor.
+
+use core::any::Any;
+use core::num::NonZeroU64;
+
+use zeniba_core::supervisor::{Cause, Slice};
+use zeniba_core::{Ipc, ProcessId, Time, TimerId};
+use zeniba_py::compile::parser::Input;
+use zeniba_py::module::ModuleList;
+use zeniba_py::{Clock, Error, Fault, Frame, Host, Status, Value, Vm, object};
+
+/// Calls that wait for the process to take them.
+pub const CALL_QUEUE: usize = 8;
+/// Bytes of the end of the last traceback that are kept.
+pub const ERROR_TEXT: usize = 512;
+/// Sleeps of one process at once: the program's and that of one call.
+const SLEEPS: usize = 2;
+
+/// The system around all processes.
+pub trait Platform: Any {
+    /// Output of the program.
+    fn write(&mut self, bytes: &[u8]);
+    /// As [`Host::close_handle`].
+    fn close_handle(&mut self, kind: u16, number: NonZeroU64);
+    /// As [`Clock::ticks_us`]. It has to go on as fast as the time of
+    /// [`Ipc`], from any zero.
+    fn ticks_us(&mut self) -> u64;
+    /// As [`Clock::unix_ns`].
+    fn unix_ns(&mut self) -> u64;
+    /// As [`Host::seed`].
+    fn seed(&mut self) -> u32 {
+        0
+    }
+}
+
+/// What the VM of one process reaches, and what its modules leave for the
+/// runner. A new process gets a new one, because the numbers of kept functions
+/// start again in each VM.
+pub struct ProcessHost<P> {
+    pub platform: P,
+    /// The number of the function that runs when the process ends.
+    pub on_exit: Option<u32>,
+    /// The process has called `present` or taken an event.
+    pub alive: bool,
+    operations: u32,
+    /// Sleeps that have no timer yet.
+    sleeps: [Option<Sleep>; SLEEPS],
+    /// The end of the last traceback, as a ring from `error_from`.
+    error: [u8; ERROR_TEXT],
+    error_from: usize,
+    error_len: usize,
+    /// The start of the text has been written over.
+    error_cut: bool,
+    reporting: bool,
+}
+
+impl<P: Platform> ProcessHost<P> {
+    pub const fn new(platform: P) -> Self {
+        Self {
+            platform,
+            on_exit: None,
+            alive: false,
+            operations: 0,
+            sleeps: [None; SLEEPS],
+            error: [0; ERROR_TEXT],
+            error_from: 0,
+            error_len: 0,
+            error_cut: false,
+            reporting: false,
+        }
+    }
+
+    /// The number of a new operation that a function waits for.
+    pub fn new_operation(&mut self) -> u32 {
+        self.operations = self.operations.wrapping_add(1);
+        self.operations
+    }
+
+    /// The work goes with the piece, however long the traceback is.
+    fn keep_error(&mut self, bytes: &[u8]) {
+        let skipped = bytes.len().saturating_sub(ERROR_TEXT);
+        for &byte in bytes.get(skipped..).unwrap_or_default() {
+            let at = (self.error_from + self.error_len) % ERROR_TEXT;
+            if let Some(to) = self.error.get_mut(at) {
+                *to = byte;
+            }
+            if self.error_len < ERROR_TEXT {
+                self.error_len += 1;
+            } else {
+                self.error_from = (self.error_from + 1) % ERROR_TEXT;
+                self.error_cut = true;
+            }
+        }
+        self.error_cut |= skipped > 0;
+    }
+
+    /// The text in one piece, from a whole character.
+    fn kept_error(&mut self) -> &[u8] {
+        self.error.rotate_left(self.error_from);
+        self.error_from = 0;
+        let text = self.error.get(..self.error_len).unwrap_or_default();
+        let cut = match self.error_cut {
+            // Bytes that only go on a UTF-8 character.
+            true => text
+                .iter()
+                .take(3)
+                .take_while(|&&b| b & 0xC0 == 0x80)
+                .count(),
+            false => 0,
+        };
+        text.get(cut..).unwrap_or_default()
+    }
+}
+
+impl<P: Platform> Host for ProcessHost<P> {
+    fn write(&mut self, bytes: &[u8]) {
+        if self.reporting {
+            self.keep_error(bytes);
+        }
+        self.platform.write(bytes);
+    }
+
+    fn close_handle(&mut self, kind: u16, number: NonZeroU64) {
+        self.platform.close_handle(kind, number);
+    }
+
+    fn clock(&mut self) -> Option<&mut dyn Clock> {
+        Some(self)
+    }
+
+    fn seed(&mut self) -> u32 {
+        self.platform.seed()
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl<P: Platform> Clock for ProcessHost<P> {
+    fn ticks_us(&mut self) -> u64 {
+        self.platform.ticks_us()
+    }
+
+    fn unix_ns(&mut self) -> u64 {
+        self.platform.unix_ns()
+    }
+
+    fn sleep(&mut self, us: u64) -> u32 {
+        let number = self.new_operation();
+        let from = self.platform.ticks_us();
+        // The runner takes them after each run, so one is always free.
+        if let Some(free) = self.sleeps.iter_mut().find(|sleep| sleep.is_none()) {
+            *free = Some(Sleep { number, from, us });
+        }
+        number
+    }
+}
+
+/// One wait of `sleep`. Its end is told by `ticks_us` alone: a timer only
+/// says when to look, and may say it early.
+#[derive(Clone, Copy)]
+struct Sleep {
+    number: u32,
+    /// `ticks_us` at the call.
+    from: u64,
+    us: u64,
+}
+
+impl Sleep {
+    /// What is left of it at `ticks`, `None` once it is over.
+    fn left(self, ticks: u64) -> Option<u64> {
+        let gone = ticks.wrapping_sub(self.from);
+        self.us.checked_sub(gone).filter(|&left| left > 0)
+    }
+}
+
+/// What a process runs.
+#[derive(Clone, Copy)]
+pub enum Program<'a> {
+    /// Source text, with the name of its file for tracebacks.
+    Source(&'a [u8], &'a str),
+    /// A `.mpy` file.
+    Image(&'a [u8]),
+}
+
+/// What a slice showed. The owner tells the supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// The program is loaded: `Supervisor::loaded`.
+    Loaded,
+    /// The program has failed: `Supervisor::failing`. Its traceback is still
+    /// to be written, so the owner slices on, also out of a pause, until
+    /// `Finished` or until it is told to drop the process.
+    Failing(Cause),
+    /// It ran and can go on: `Supervisor::slice`.
+    Ran(Slice),
+    /// Nothing to do until a timer, a result or a call. A sign of life.
+    Waits,
+    /// The program ended or failed: `Supervisor::finished`. Said once.
+    Finished(Result<(), Cause>),
+    /// `on_exit` is done: `Supervisor::exited`.
+    Exited,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Loading,
+    Running,
+    /// It has failed and its traceback is being written.
+    Reporting(Cause),
+    /// The program has ended. Only `on_exit` can still run.
+    Ended,
+    /// `on_exit` runs.
+    Exiting,
+    Over,
+}
+
+#[derive(Clone, Copy)]
+struct Call {
+    function: u32,
+    argument: Value,
+}
+
+pub struct Runner<'m, P> {
+    vm: Vm<'m>,
+    id: ProcessId,
+    stage: Stage,
+    /// The sleeps that go on, with no timer while none is free.
+    sleeping: [Option<(Sleep, Option<TimerId>)>; SLEEPS],
+    /// Oldest first, all `None` at the end.
+    calls: [Option<Call>; CALL_QUEUE],
+    /// The last slice began with a call under way.
+    calling: bool,
+    platform: core::marker::PhantomData<P>,
+}
+
+impl<'m, P: Platform> Runner<'m, P> {
+    /// A process that loads `program`. The memory may hold anything.
+    pub fn new(
+        id: ProcessId,
+        arena: &'m mut [u32],
+        stack: &'m mut [Value],
+        frames: &'m mut [Frame],
+        host: &'m mut ProcessHost<P>,
+        modules: &ModuleList,
+        program: Program<'_>,
+    ) -> Result<Self, Cause> {
+        let vm = Vm::new(arena, stack, frames, host).map_err(|_| Cause::NoArena)?;
+        let mut vm = vm.with_modules(modules);
+        let started = match program {
+            Program::Source(source, file) => vm.start_source(source, file, Input::File),
+            Program::Image(image) => vm.start(image),
+        };
+        started.map_err(|fault| match fault {
+            Fault::NoSpace => Cause::ArenaFull,
+            _ => Cause::Broken,
+        })?;
+        Ok(Self {
+            vm,
+            id,
+            stage: Stage::Loading,
+            sleeping: [None; SLEEPS],
+            calls: [None; CALL_QUEUE],
+            calling: false,
+            platform: core::marker::PhantomData,
+        })
+    }
+
+    pub fn id(&self) -> ProcessId {
+        self.id
+    }
+
+    pub fn host(&mut self) -> Option<&mut ProcessHost<P>> {
+        self.vm.host().as_any().downcast_mut()
+    }
+
+    /// The end of the traceback of the failure, for the error page and the
+    /// development channel. Empty without one.
+    pub fn error_text(&mut self) -> &[u8] {
+        match self.host() {
+            Some(host) => host.kept_error(),
+            None => &[],
+        }
+    }
+
+    /// Queues a call of the kept function with this number, which the process
+    /// takes between two of its steps. `false` when the queue is full. A
+    /// function that has been released by then is not called. `argument` is a
+    /// small integer, `None` or a `bool`.
+    pub fn call(&mut self, function: u32, argument: Value) -> bool {
+        let Some(free) = self.calls.iter_mut().find(|call| call.is_none()) else {
+            return false;
+        };
+        *free = Some(Call { function, argument });
+        true
+    }
+
+    /// Forgets a kept function, of a handle that has gone.
+    pub fn release(&mut self, function: u32) {
+        let _ = self.vm.release_callback(function);
+    }
+
+    /// Gives the result of an operation to the process. `false` when nothing
+    /// waits for it any more, so the caller releases what it refers to.
+    pub fn deliver(&mut self, operation: u32, value: Value) -> bool {
+        self.vm.deliver(operation, value)
+    }
+
+    /// Runs the process for `fuel`, and until then moves timers and calls
+    /// between it and `ipc`. `now` is the time of this call.
+    pub fn slice(&mut self, ipc: &mut Ipc<'_>, now: Time, fuel: u32) -> Turn {
+        match self.stage {
+            Stage::Loading => return self.load(fuel),
+            Stage::Reporting(cause) => return self.report(cause, fuel),
+            Stage::Ended | Stage::Over => return Turn::Waits,
+            Stage::Running | Stage::Exiting => {}
+        }
+        self.wake(ipc, now);
+        if self.stage == Stage::Running {
+            self.next_call();
+        }
+        let status = self.vm.run(fuel);
+        self.sleep(ipc, now);
+        // Without a timer only the next slice can end a sleep.
+        let polls = self.sleeping.iter().flatten().any(|(_, t)| t.is_none());
+        let exiting = self.stage == Stage::Exiting;
+        match status {
+            Status::Spent => {
+                let alive = self
+                    .host()
+                    .is_some_and(|host| core::mem::take(&mut host.alive));
+                Turn::Ran(if alive { Slice::Alive } else { Slice::Busy })
+            }
+            Status::Waiting(_) => {
+                // No room for a call: without this neither might move.
+                if self.vm.call_stuck() {
+                    // Only fails for a value that is no exception type.
+                    let _ = self.vm.raise(object::RUNTIME_ERROR);
+                    return Turn::Ran(Slice::Alive);
+                }
+                // A queued call that has had to stand back comes next.
+                let next = !self.vm.in_call() && self.calls.first().is_some_and(Option::is_some);
+                if polls || next {
+                    Turn::Ran(Slice::Alive)
+                } else {
+                    Turn::Waits
+                }
+            }
+            _ if exiting => {
+                self.stage = Stage::Over;
+                Turn::Exited
+            }
+            Status::Finished => self.end(),
+            Status::Failed => match self.vm.system_exit() {
+                Ok(Some(_)) => self.end(),
+                _ => {
+                    let cause = self.failure(Cause::Exception);
+                    self.fail(cause)
+                }
+            },
+            Status::Corrupt => {
+                self.stage = Stage::Over;
+                Turn::Finished(Err(Cause::Exception))
+            }
+        }
+    }
+
+    /// Runs `on_exit`, out of whatever the program does. `false` when there is
+    /// none, or none may run, so the owner says `exited` at once. Else it
+    /// slices until [`Turn::Exited`].
+    pub fn exit(&mut self, ipc: &mut Ipc<'_>) -> bool {
+        if !matches!(self.stage, Stage::Running | Stage::Ended) {
+            return false;
+        }
+        let function = self.host().and_then(|host| host.on_exit);
+        let function = function.and_then(|number| self.vm.callback(number));
+        if !function.is_some_and(|function| self.vm.end_with(function)) {
+            return false;
+        }
+        // Nothing below goes on, so nothing of it may wake the process.
+        self.calls = [None; CALL_QUEUE];
+        for (_, timer) in self.sleeping.iter_mut().filter_map(Option::take) {
+            if let Some(timer) = timer {
+                let _ = ipc.timers.cancel(timer);
+            }
+        }
+        self.stage = Stage::Exiting;
+        true
+    }
+
+    /// One step at a time until the program is loaded, so that a failure of
+    /// the load is told from one of the program.
+    fn load(&mut self, mut fuel: u32) -> Turn {
+        while fuel > 0 {
+            fuel -= 1;
+            let status = self.vm.run(1);
+            if self.vm.is_loading() {
+                continue;
+            }
+            return match status {
+                // A broken VM is not asked for a traceback.
+                Status::Corrupt => {
+                    self.stage = Stage::Over;
+                    Turn::Finished(Err(Cause::Broken))
+                }
+                Status::Failed => {
+                    let cause = self.failure(Cause::Broken);
+                    self.fail(cause)
+                }
+                _ => {
+                    self.stage = Stage::Running;
+                    Turn::Loaded
+                }
+            };
+        }
+        Turn::Ran(Slice::Busy)
+    }
+
+    fn failure(&self, otherwise: Cause) -> Cause {
+        match self.vm.error() {
+            Some(Error::MemoryError) => Cause::ArenaFull,
+            _ => otherwise,
+        }
+    }
+
+    fn fail(&mut self, cause: Cause) -> Turn {
+        if let Some(host) = self.host() {
+            host.error_from = 0;
+            host.error_len = 0;
+            host.error_cut = false;
+            host.reporting = true;
+        }
+        self.stage = Stage::Reporting(cause);
+        Turn::Failing(cause)
+    }
+
+    /// The end is told when the text of the failure is there.
+    fn report(&mut self, cause: Cause, fuel: u32) -> Turn {
+        if let Ok(false) = self.vm.print_exception(fuel) {
+            return Turn::Ran(Slice::Alive);
+        }
+        if let Some(host) = self.host() {
+            host.reporting = false;
+        }
+        self.stage = Stage::Over;
+        Turn::Finished(Err(cause))
+    }
+
+    fn end(&mut self) -> Turn {
+        self.stage = Stage::Ended;
+        Turn::Finished(Ok(()))
+    }
+
+    /// Delivers the sleeps that are over. One whose timer has fired too early,
+    /// or that has none, asks for one for the rest.
+    fn wake(&mut self, ipc: &mut Ipc<'_>, now: Time) {
+        let Some(ticks) = self.host().map(|host| host.platform.ticks_us()) else {
+            return;
+        };
+        for entry in &mut self.sleeping {
+            let Some((sleep, timer)) = *entry else {
+                continue;
+            };
+            // Only its own: the other marks are for who made the timer.
+            if timer.is_some_and(|timer| ipc.timers.take(timer) != Ok(true)) {
+                continue;
+            }
+            *entry = match sleep.left(ticks) {
+                Some(left) => {
+                    let timer = ipc.timers.once(self.id, now, left.div_ceil(1000));
+                    Some((sleep, timer.ok()))
+                }
+                None => {
+                    self.vm.deliver(sleep.number, Value::NONE);
+                    None
+                }
+            };
+        }
+    }
+
+    /// Takes up new sleeps, and drops those whose wait has ended.
+    fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) {
+        for entry in &mut self.sleeping {
+            if let Some((sleep, timer)) = *entry
+                && !self.vm.waits_for(sleep.number)
+            {
+                if let Some(timer) = timer {
+                    let _ = ipc.timers.cancel(timer);
+                }
+                *entry = None;
+            }
+        }
+        let sleeps = self.host().map(|host| core::mem::take(&mut host.sleeps));
+        for sleep in sleeps.into_iter().flatten().flatten() {
+            // The program and one call can sleep at once, so one is free.
+            let free = self.sleeping.iter_mut().find(|entry| entry.is_none());
+            if let Some(free) = free
+                && self.vm.waits_for(sleep.number)
+            {
+                let timer = ipc.timers.once(self.id, now, sleep.us.div_ceil(1000));
+                *free = Some((sleep, timer.ok()));
+            }
+        }
+    }
+
+    /// Asks the VM for the oldest queued call, one at a time. A slice goes to
+    /// the program between two, or calls that keep coming would be all that
+    /// runs.
+    fn next_call(&mut self) {
+        let calling = self.vm.in_call() || self.vm.call_pending();
+        if core::mem::replace(&mut self.calling, calling) || calling {
+            return;
+        }
+        loop {
+            let Some(call) = self.calls.first_mut().and_then(Option::take) else {
+                return;
+            };
+            self.calls.rotate_left(1);
+            if self.vm.interrupt_kept(call.function, &[call.argument]) {
+                self.calling = true;
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -354,7 +354,7 @@ impl<'m> Vm<'m> {
         Ok(Flow::Switched)
     }
 
-    fn operation(&self) -> Result<&'static Stepped, Fault> {
+    pub(super) fn operation(&self) -> Result<&'static Stepped, Fault> {
         match static_object(self.frame()?.function) {
             Some(Object::Stepped(operation)) => Ok(operation),
             _ => Err(Fault::Corrupt),
@@ -482,6 +482,12 @@ impl<'m> Vm<'m> {
                 frame.phase = 0;
             }
             // Only the frame of an interrupting call ends so.
+            Step::Leave if self.in_last_call()? => {
+                self.drop_frames()?;
+                self.drop_call();
+                self.interrupted = Value::NULL;
+                self.state = super::State::Finished;
+            }
             Step::Leave => {
                 self.calling = false;
                 self.pop_frame()?;
@@ -648,6 +654,10 @@ impl<'m> Vm<'m> {
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
         let operation = self.operation()?;
         let adapter = !self.frame()?.generator.is_null();
+        if self.in_last_call()? {
+            // The exception ends the program: nothing below can catch it.
+            return self.drop_frames();
+        }
         // Which exceptions of a method of an instance end its walk.
         let ends = match adapter {
             true => adapters::ends_with(&self.heap, self.frame()?.generator)?,
