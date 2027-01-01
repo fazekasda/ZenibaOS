@@ -135,6 +135,10 @@ impl Class {
             "    def close(self) -> None: ...\n    def __enter__(self) -> {name}: ...\n    \
              def __exit__(self, *args: object) -> None: ...\n"
         ));
+        // A type with `__next__` is an iterator, which gives itself.
+        if self.stubs.contains("def __next__(") {
+            text.push_str(&format!("    def __iter__(self) -> {name}: ...\n"));
+        }
         text.push_str(&self.stubs);
         text
     }

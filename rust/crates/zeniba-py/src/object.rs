@@ -349,6 +349,7 @@ objects! {
     INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
     LAST_CALL = Object::Stepped(&stepped::LAST_CALL),
     WAIT_JOB = Object::Stepped(&waiting::FINISH),
+    NEXT_WAIT_JOB = Object::Stepped(&waiting::NEXT),
     SYS_EXIT = Object::Stepped(&crate::vm::system::EXIT),
     SYS_PRINT_EXCEPTION = Object::Stepped(&crate::vm::system::PRINT_EXCEPTION),
     GC_COLLECT = Object::Stepped(&crate::vm::system::COLLECT),

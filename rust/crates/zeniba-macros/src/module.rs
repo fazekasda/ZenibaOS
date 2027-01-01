@@ -589,6 +589,11 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
         (None, ReturnType::Default) => syn::parse_quote!(()),
         (None, ReturnType::Type(_, ty)) => (**ty).clone(),
     };
+    // `None` of `__next__` ends the iterator, so a caller never gets it.
+    let result = match name == "__next__" {
+        true => types::in_option(&result).cloned().unwrap_or(result),
+        false => result,
+    };
     let receiver = class.is_some();
     let line = match role {
         Role::Getter => {

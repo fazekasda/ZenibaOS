@@ -11,24 +11,31 @@
 //! The type is a member of a module of `#[py_module]`. The methods of a type
 //! and `close`, `with` and `repr`, which every handle has, are found from the
 //! value in the block without a search.
+//!
+//! A type with a `__next__` that waits makes its handles iterators: a loop and
+//! `next` call it, and its `None` ends them. The word of the kind has a bit for
+//! that, so this is known from the heap alone.
 
 use core::any::Any;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 
 use crate::bind::MAX_PARAMS;
-use crate::bind::{Arg, Done, Function, Kept, Lend, NewBytes, Param, Py, Ret, own};
+use crate::bind::{Arg, Call, Done, Function, Kept, Lend, NewBytes, Param, Py, Ret, own};
 use crate::heap::{Heap, Kind};
 use crate::memoryview;
 use crate::object::{self, Type};
+use crate::ops;
 use crate::ops::types::EMPTY_SLOTS;
-use crate::{Class, Context, Error, Fault, Value, module, names};
+use crate::{Class, Context, Error, Fault, Later, Value, module, names};
 
 /// The low and the high word of the number.
 const NUMBER: usize = 0;
 const CLASS: usize = 2;
 const KIND: usize = 3;
 const WORDS: usize = 4;
+/// In the word of the kind: the handle is an iterator.
+const ITERATOR: u32 = 1 << 16;
 
 /// The methods per type that a value has room for. The three method numbers
 /// behind them are those of `close`, `__enter__` and `__exit__`.
@@ -45,6 +52,8 @@ pub struct PyType {
     getters: &'static [(Value, &'static Function)],
     /// `close`, `__enter__` and `__exit__`, which check the kind of this type.
     shared: [Function; 3],
+    /// The `__next__` that waits, of a type whose handles are iterators.
+    next: Option<&'static Function>,
     /// The type for the operators and in errors.
     slots: Type,
 }
@@ -106,8 +115,21 @@ impl PyType {
             }
             at += 1;
         }
+        let mut next = None;
+        let mut at = 0;
+        while at < methods.len() {
+            if methods[at].0.bits() == names::__NEXT__.bits() {
+                assert!(
+                    matches!(methods[at].1.call, Call::Waits { .. }),
+                    "`__next__` is a function that waits"
+                );
+                next = Some(methods[at].1);
+            }
+            at += 1;
+        }
         Self {
             name,
+            next,
             kind: T::KIND,
             methods,
             getters,
@@ -119,6 +141,11 @@ impl PyType {
             slots: Type {
                 name,
                 print: Some(print),
+                // A loop asks for this, and goes the way of `__next__`.
+                iterate: match next {
+                    Some(_) => Some(walk),
+                    None => None,
+                },
                 ..EMPTY_SLOTS
             },
         }
@@ -211,8 +238,34 @@ fn parts(heap: &Heap<'_>, value: Value) -> Result<Option<Block>, Fault> {
     Ok(Some(Block {
         number,
         class: Value::from_bits(class),
-        kind: u16::try_from(kind).map_err(|_| Fault::Corrupt)?,
+        kind: u16::try_from(kind & !ITERATOR).map_err(|_| Fault::Corrupt)?,
     }))
+}
+
+/// Whether a value is a handle that is an iterator.
+pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    if !is(heap, value)? {
+        return Ok(false);
+    }
+    let kind = heap.payload(value)?.get(KIND).ok_or(Fault::Corrupt)?;
+    Ok(kind & ITERATOR != 0)
+}
+
+/// What the next item of a handle is asked with: the method `__next__` of its
+/// type, as a value, and the function of it.
+pub(crate) fn next_of(
+    cx: &Context<'_, '_>,
+    handle: Value,
+) -> Result<(Value, &'static Function), Fault> {
+    let block = parts(cx.heap, handle)?.ok_or(Fault::Corrupt)?;
+    let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
+    let (at, function) = PyType::find(class.methods, names::__NEXT__).ok_or(Fault::Corrupt)?;
+    Ok((module::method(block.class, at)?, function))
+}
+
+/// The slot of a walk without a frame, which only a frame can do.
+fn walk(cx: &mut Context<'_, '_>, _: Value, _: u32) -> Result<Option<(Value, u32)>, Fault> {
+    ops::not_yet(cx, Later::Rs13)
 }
 
 fn block(cx: &mut Context<'_, '_>, value: Value) -> Result<Block, Fault> {
@@ -259,7 +312,7 @@ pub(crate) fn is(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
 /// The kind and number of a dead handle that the host has not closed yet.
 pub(crate) fn dead(payload: &[u32]) -> Option<(u16, NonZeroU64)> {
     let number = NonZeroU64::new(number_of(payload)?)?;
-    let kind = u16::try_from(*payload.get(KIND)?).ok()?;
+    let kind = u16::try_from(*payload.get(KIND)? & !ITERATOR).ok()?;
     Some((kind, number))
 }
 
@@ -293,6 +346,11 @@ pub(crate) fn attribute(
         return Ok((module::method(block.class, at)?, handle));
     }
     let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
+    // `__next__` of an iterator raises `StopIteration` at the end, as `next`
+    // does, which the method of the type does not.
+    if name == names::__NEXT__ && class.next.is_some() {
+        return Ok((object::NEXT, handle));
+    }
     if let Some((at, _)) = PyType::find(class.methods, name) {
         return Ok((module::method(block.class, at)?, handle));
     }
@@ -318,6 +376,9 @@ pub(crate) fn type_attribute(
     }
     if let Some(at) = shared(name) {
         return module::method(value, at);
+    }
+    if name == names::__NEXT__ && class.next.is_some() {
+        return Ok(object::NEXT);
     }
     if let Some((at, _)) = PyType::find(class.methods, name) {
         return module::method(value, at);
@@ -559,11 +620,16 @@ impl<'p> Py<'p, '_, '_> {
         let Some(class) = module::type_of_kind(cx.modules, T::KIND)? else {
             return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
         };
+        let of_class = module::class(cx.modules, class).ok_or(Fault::Corrupt)?;
+        let iterator = match of_class.next {
+            Some(_) => ITERATOR,
+            None => 0,
+        };
         let value = cx.heap.alloc(Kind::Handle, WORDS)?;
         let target = cx.heap.raw_mut(value)?.get_mut(CLASS..WORDS);
         target
             .ok_or(Fault::Corrupt)?
-            .copy_from_slice(&[class.bits(), u32::from(T::KIND)]);
+            .copy_from_slice(&[class.bits(), u32::from(T::KIND) | iterator]);
         Ok(NewHandle {
             value,
             class: PhantomData,
