@@ -684,14 +684,16 @@ Still open, for part e or f of RS13:
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
 - `yield from` gives the `throw` of an iterator of a class the exception instance, where MicroPython passes on what `throw` of the generator got, which can be the class. A thrown `GeneratorExit` calls `close` also when it was given as the class, as in CPython.
-- `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found, and neither is `__next__` of an instance with a built-in base by `next`.
-- `reversed` of a class whose `__len__` gives `True` walks one item, and a negative length walks none, where MicroPython raises.
+- `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found.
+- `reversed` of a class whose `__len__` gives `True` walks one item, where MicroPython raises `TypeError`. A negative length walks none, where MicroPython asks `__getitem__` for the indices below it.
 - A subclass of `StopIteration` that `__next__` raises reaches `next` as a `StopIteration`.
 - `dict` of an instance of a subclass of `dict` copies it, where MicroPython walks its keys and mostly raises `TypeError`.
 - `float` of an instance of a subclass of `float` without `__float__` gives its value, where MicroPython raises `TypeError`.
 - `bytearray` of an instance of a subclass of `str` raises `TypeError` without an encoding, where MicroPython takes its bytes. Of a subclass of `list`, `tuple`, `set` or `dict` it takes all items, where MicroPython takes as many as `__len__` says.
 - `reversed` of an instance of a subclass of `bytes` walks its bytes, where MicroPython raises `TypeError`.
 - `in` walks an instance of a subclass of `int` or `float` with `__getitem__`, where MicroPython raises `TypeError`.
+- `bytes` of an instance of a subclass of `int` makes that many zero bytes, where MicroPython raises `MemoryError`.
+- A subclass of `zip`, `map`, `enumerate`, `reversed` or `filter` is printed as its base, where MicroPython prints the object of the class.
 - A subclass of `IndexError` that `__getitem__` raises ends a walk.
 - A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
 - `__len__` and `__bool__` that are static methods are not supported. A static method of an operator, such as `__neg__`, is called without the instance, where MicroPython passes it.
@@ -731,7 +733,7 @@ A side without an instance skips the rows for it. Row 7 differs from MicroPython
 
 `divmod` asks `__divmod__` of the left operand only, as MicroPython has no reflected one, and then divides the values of the bases. `pow` with three arguments takes the values of the bases, so `pow(x, 3, 5)` with `x` of a subclass of `int` gives what CPython gives, where MicroPython raises `TypeError`. A unary operator, `abs` included, asks the method of the class and without it uses the value of the base.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. `__next__` and `__getitem__` are the exception: MicroPython loads them like any attribute, so the instance and `__getattr__` can give them. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. Until a door asks, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list. A member that a class only inherits from its built-in base is not a special method of the class. Neither is one of a class after the base in the order, when the type of the base has the slot of MicroPython for that operation (`class::has_slot`). So a mixin after `list` does not say what `==` or `len` do.
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. `__next__` and `__getitem__` are the exception: MicroPython loads them like any attribute, so the instance and `__getattr__` can give them. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. A member that a class only inherits from its built-in base is not a special method of the class. Neither is one of a class after the base in the order, when the type of the base has the slot of MicroPython for that operation (`class::has_slot`). So a mixin after `list` does not say what `==` or `len` do.
 
 **A door that needs one value** of a method starts the frame `SPECIAL` (`vm/special.rs`): items, `len`, `hash`, `bool`, truth and `in`. The frame calls the method and turns the result into what the door gives, such as the number of `__len__` or the truth of the result of `__bool__`, which is true only for `True`. A `__call__` is the function of the call itself and needs no frame.
 

@@ -848,12 +848,26 @@ impl Vm<'_> {
             object::SET_TYPE,
             object::FROZENSET_TYPE,
             object::ENUMERATE_TYPE,
-            object::ZIP_TYPE,
-            object::MAP_TYPE,
             object::FILTER_TYPE,
         ];
+        // Also an instance that no walk takes is left, so that the error names
+        // its class.
         if walkers.contains(&called) {
-            return Ok(part != value && ops::walks_by_method(&mut self.context(), value)?);
+            return Ok(part != value
+                && (ops::type_of(&self.context(), part)?.iterate.is_none()
+                    || ops::walks_by_method(&mut self.context(), value)?));
+        }
+        // A `bytes` base or an iterator base leaves `bool` to the instance.
+        if called == object::BOOL_TYPE && ops::base_without_truth(&self.heap, value)? {
+            return Ok(true);
+        }
+        // `next` loads `__next__` as any attribute. The one that the instance
+        // has from its built-in base is not another.
+        if called == object::NEXT {
+            return Ok(part != value
+                && (ops::has_getattr(&mut self.context(), value)?
+                    || class::has(&mut self.context(), value, names::__NEXT__)?
+                    || attribute::holds(&mut self.context(), value, names::__NEXT__)?));
         }
         let names: &[Value] = match called {
             object::LEN => &[names::__LEN__],
@@ -862,7 +876,6 @@ impl Vm<'_> {
             object::FLOAT_TYPE => &[names::__FLOAT__],
             object::ABS => &[names::__ABS__],
             object::HASH => &[names::__HASH__, names::__EQ__],
-            object::NEXT => &[names::__NEXT__],
             object::REVERSED_TYPE => &[names::__GETITEM__, names::__LEN__],
             object::BYTES_TYPE | object::BYTEARRAY_TYPE | object::DICT_TYPE => &[names::__ITER__],
             _ => return Ok(false),
@@ -1314,11 +1327,13 @@ impl Vm<'_> {
         if takes_base(called) || (called == object::STR_TYPE && positional > 1) {
             // Only what is read by its kind: a function that is kept and a
             // value that is given back stay as they are.
-            let skipped = usize::from(called == object::MAP_TYPE || called == object::FILTER_TYPE);
+            let skipped = usize::from(called == object::FILTER_TYPE);
+            // No built-in here reads more than three, and one that gets more
+            // refuses them, so the rest are not looked at in this step.
             let read = if called == object::NEXT {
                 1
             } else {
-                positional
+                positional.min(3)
             };
             for n in skipped..read.min(at - start) {
                 let value = self.at(start + n)?;
@@ -1576,6 +1591,8 @@ impl Vm<'_> {
 /// built-in base, the value of that base: the built-in types and functions that
 /// read their arguments by their kind. An argument that they keep or give back,
 /// such as the function of `map` or the default of `next`, is left as it is.
+/// `zip` and `map` are not here: their frames take one argument in each step,
+/// and a call takes any number of them.
 fn takes_base(called: Value) -> bool {
     [
         object::BOOL_TYPE,
@@ -1588,14 +1605,12 @@ fn takes_base(called: Value) -> bool {
         object::FROZENSET_TYPE,
         object::INT_TYPE,
         object::LIST_TYPE,
-        object::MAP_TYPE,
         object::MEMORYVIEW_TYPE,
         object::RANGE_TYPE,
         object::REVERSED_TYPE,
         object::SET_TYPE,
         object::SLICE_TYPE,
         object::TUPLE_TYPE,
-        object::ZIP_TYPE,
         object::ABS,
         object::CHR,
         object::HASH,

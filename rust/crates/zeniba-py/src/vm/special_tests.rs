@@ -1003,8 +1003,13 @@ fn poked(source: &str) {
             }
         };
         run_with(Room::default(), &image, ask, |vm, status| {
+            // A change from outside may end in `TypeError` and nothing else.
+            let refused = vm.exception().is_some_and(|raised| {
+                let class = crate::exception::base_class_of(&vm.heap, raised);
+                class.is_ok_and(|class| class == crate::object::TYPE_ERROR)
+            });
             assert!(
-                matches!(status, Status::Finished | Status::Failed),
+                status == Status::Finished || refused,
                 "{source}\nstep {steps}: {status:?} {:?}",
                 vm.error()
             );
@@ -2217,7 +2222,10 @@ fn an_iterator_that_getattr_gives_walked_from_outside() {
     def __getattr__(s, n):
         return lambda i: [10, 20, 30][i]
 def drop():
-    next(it, 0)
+    try:
+        next(it, 0)
+    except NameError:
+        pass
 it = iter(H())
 print(list(it))
 for x in H():
@@ -2294,6 +2302,156 @@ RuntimeError
 StopIteration
 [1, 2] (1, 2) 1 [(1,), (2,)] ['1', '2'] [(0, 1), (1, 2)] [1, 2] [1, 2] 6
 [1, 2] (1, 2) 1 [(1,), (2,)] ['1', '2'] [(0, 1), (1, 2)] [1, 2] [1, 2] 6.0
+",
+    );
+}
+
+#[test]
+fn reversed_moves_its_index_before_the_item() {
+    check(
+        r#"a = [10, 20]
+it = reversed(a)
+a.pop()
+for n in range(3):
+    try:
+        print(next(it, 'end'))
+    except IndexError:
+        print('IndexError')
+class G:
+    def __len__(s):
+        return 3
+    def __getitem__(s, i):
+        global asked
+        asked += 1
+        if asked == 1:
+            print('inner', next(g))
+        return i
+asked = 0
+g = reversed(G())
+print(next(g), next(g), next(g, 'end'))
+"#,
+        "IndexError
+10
+end
+inner 1
+2 0 end
+",
+    );
+}
+
+#[test]
+fn sorted_reads_its_input_before_it_asks_reverse() {
+    check(
+        r#"class F:
+    def __bool__(s):
+        print('bool')
+        return True
+def source():
+    print('read')
+    yield 1
+    yield 2
+print(sorted(source(), reverse=F()))
+try:
+    sorted(1, reverse=F())
+except TypeError:
+    print('TypeError')
+l = [1, 2]
+l.sort(reverse=F())
+print(l)
+"#,
+        "read
+bool
+[2, 1]
+TypeError
+bool
+[2, 1]
+",
+    );
+}
+
+#[test]
+fn a_stop_iteration_while_next_is_looked_up_is_no_end() {
+    check(
+        r#"class L:
+    def __getattr__(s, n):
+        if n == '__next__':
+            raise StopIteration(7)
+        raise AttributeError(n)
+class I:
+    def __iter__(s):
+        return L()
+def loop():
+    for x in I():
+        pass
+    return 'end'
+def gen():
+    yield from I()
+for f in (lambda: next(L(), 99), lambda: any(I()), lambda: list(I()), lambda: sum(I()), lambda: tuple(zip(I())), lambda: list(map(str, I())), loop, lambda: list(gen())):
+    try:
+        print(f())
+    except StopIteration:
+        print('StopIteration')
+"#,
+        "StopIteration
+StopIteration
+StopIteration
+StopIteration
+StopIteration
+StopIteration
+end
+[]
+",
+    );
+}
+
+#[test]
+fn a_base_without_truth_leaves_it_to_len() {
+    check(
+        r#"for base, value in ((zip, [1]), (enumerate, [1]), (reversed, [1]), (bytes, b'x'), (bytes, b'')):
+    for length in (None, 0, 1):
+        names = {} if length is None else {'__len__': lambda s: length}
+        x = type('C', (base,), names)(value)
+        print(bool(x), not x, 1 if x else 0, any([x]), len(list(filter(None, [x]))), sorted([1, 2], reverse=x)[0])
+"#,
+        &"True False 1 True 1 2
+False True 0 False 0 1
+True False 1 True 1 2
+"
+        .repeat(5),
+    );
+}
+
+#[test]
+fn next_and_the_walks_take_what_the_instance_gives() {
+    check(
+        r#"for base, value in ((list, [1]), (str, 'a'), (int, 5), (zip, [1])):
+    x = type('C', (base,), {})(value)
+    x.__next__ = lambda: 9
+    print(next(x), next(x, 0))
+class N:
+    pass
+x = N()
+x.__getattr__ = lambda n: lambda: 9
+print(next(x))
+y = N()
+y.__getattr__ = lambda n: lambda i: [4, 5][i]
+print(list(y), next(iter(y)))
+P = type('P', (int,), {})
+for f in (list, iter, lambda p: [v for v in p]):
+    try:
+        f(P(5))
+    except TypeError as e:
+        print(e)
+"#,
+        "9 9
+9 9
+9 9
+9 9
+9
+[4, 5] 4
+'P' object isn't iterable
+'P' object isn't iterable
+'P' object isn't iterable
 ",
     );
 }

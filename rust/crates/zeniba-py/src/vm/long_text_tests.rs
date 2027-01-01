@@ -292,3 +292,24 @@ fn each_report_has_its_own_limit() {
     // In the second one, after both have asked for more than one limit.
     assert_eq!(stopped_after(source, report + 60_000), Some(2 * report));
 }
+
+/// `zip` and `map` take any number of sources, and a look through the classes
+/// of each is long, so they take one source in each step. A built-in that reads
+/// a few arguments looks at no more of them.
+#[test]
+fn the_classes_of_many_arguments_are_looked_through_in_steps() {
+    for call in ["zip(*many)", "map(max, *many)", "list(*many)"] {
+        let statement = format!(
+            "C = list\n\
+for i in range(41):\n\
+\x20   C = type('C', (C,), {{}})\n\
+many = [C([1])] * 160\n\
+try:\n\
+\x20   {call}\n\
+except TypeError:\n\
+\x20   pass"
+        );
+        let (longest, _) = drive(&statement, None);
+        assert!(longest <= 8192, "{call}: {longest}");
+    }
+}

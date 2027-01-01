@@ -360,13 +360,20 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             if left <= 0 {
                 return Ok(Step::Exhausted(Value::NONE));
             }
+            // The index moves before the item is asked for, as in
+            // MicroPython: a walk inside that call, or the walk after its
+            // exception, goes on behind it. A step that runs again finds
+            // nothing changed, as nothing is allocated after the move.
             let index = int::from_i64(frame.context().heap, left - 1)?;
-            Step::Operator {
-                operation: Operation::Item,
-                operands: [first, index, Value::NULL],
-                then: 2,
-            }
+            frame.set_slot(SECOND, index)?;
+            adapter::set(frame.context().heap, this, 1, index)?;
+            Step::More(14)
         }
+        (14, adapter::REVERSED) => Step::Operator {
+            operation: Operation::Item,
+            operands: [first, frame.slot(SECOND)?, Value::NULL],
+            then: 2,
+        },
         (0, adapter::ZIP | adapter::MAP) => {
             let iterators = match which {
                 adapter::ZIP => first,
@@ -435,12 +442,7 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             frame.set_slot(WHICH, slot.ok_or(Fault::Corrupt)?)?;
             Step::More(if at < count { 0 } else { 3 })
         }
-        (2, adapter::REVERSED) => {
-            let left = int::to_i64(frame.context().heap, second)?.ok_or(Fault::Corrupt)?;
-            let left = int::from_i64(frame.context().heap, left - 1)?;
-            adapter::set(frame.context().heap, this, 1, left)?;
-            Step::Done(frame.top()?)
-        }
+        (2, adapter::REVERSED) => Step::Done(frame.top()?),
         (3, adapter::FILTER) => Step::Call {
             arguments: 1,
             then: 4,
@@ -498,9 +500,13 @@ fn ask_next(frame: &mut Native<'_, '_>, instance: Value) -> Result<Step, Fault> 
     let mut cx = frame.context();
     let (function, second) = match attribute::method(&mut cx, instance, names::__NEXT__)? {
         Some(found) => found,
-        None => match class::special(&mut cx, instance, names::__GETATTR__)? {
+        None => match ops::getattr_of(&mut cx, instance)? {
             Some((getattr, receiver)) => {
-                let getattr = ops::bind(cx.heap, getattr, receiver)?;
+                // One of the instance itself is called as it is.
+                let getattr = match receiver.is_null() {
+                    true => getattr,
+                    false => ops::bind(cx.heap, getattr, receiver)?,
+                };
                 (getattr, names::__NEXT__)
             }
             // The program may have taken the method away.

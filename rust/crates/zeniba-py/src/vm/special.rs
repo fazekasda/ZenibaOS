@@ -243,7 +243,12 @@ pub(crate) fn truth(
     match method(cx, value, names::__BOOL__, &[], Gives::Bool)? {
         Some(slots) => Ok(Some(slots)),
         // The truth of a built-in base is its own, not that of a `__len__`.
-        None if class::native_part(cx.heap, value)? != value => Ok(None),
+        // A base that has none leaves it to the `__len__`.
+        None if class::native_part(cx.heap, value)? != value
+            && !ops::base_without_truth(cx.heap, value)? =>
+        {
+            Ok(None)
+        }
         None => method(cx, value, names::__LEN__, &[], Gives::Truth),
     }
 }

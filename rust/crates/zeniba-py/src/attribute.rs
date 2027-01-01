@@ -127,6 +127,15 @@ pub(crate) fn method(
     }
 }
 
+/// Whether an instance holds an attribute of this name itself.
+pub(crate) fn holds(cx: &mut Context<'_, '_>, value: Value, name: Value) -> Result<bool, Fault> {
+    if !class::is_instance(cx.heap, value)? {
+        return Ok(false);
+    }
+    let members = class::members(cx.heap, value)?;
+    Ok(!members.is_null() && class::get_charged(cx, members, name)?.is_some())
+}
+
 /// A tuple of one value, or the empty one for `NULL`.
 pub(crate) fn one_or_none(cx: &mut Context<'_, '_>, item: Value) -> Result<Value, Fault> {
     if item.is_null() {
