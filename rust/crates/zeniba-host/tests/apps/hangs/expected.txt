@@ -1,0 +1,3 @@
+system: not responding: front
+system: nothing can happen any more
+front: half a line

@@ -430,6 +430,10 @@ time.sleep_ms(100000)
 ";
     let mut one = One::new(source);
     one.until(64, |turn| turn == Turn::Waits);
+    // The slice that began the wait ran the program, the next one does not.
+    assert!(one.runner.ran());
+    assert_eq!(one.slice(64), Turn::Waits);
+    assert!(!one.runner.ran());
     let number = one.kept();
     for i in 0..super::CALL_QUEUE {
         let i = i32::try_from(i).unwrap();

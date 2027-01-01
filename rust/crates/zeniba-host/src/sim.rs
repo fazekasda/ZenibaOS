@@ -54,11 +54,12 @@ pub enum Action {
 /// An [`Action`] at a virtual time in ms.
 pub type Step = (u64, Action);
 
-/// A script has one step in a line, such as `500 stop back`, `home` or `stop
-/// front`, in the order of their times. Empty lines and `#` are skipped. The
-/// error is the line that is none of these.
+/// A script has one step in a line, such as `500 stop back`, `600 home` or
+/// `700 stop front`, in the order of their times. Empty lines and `#` are
+/// skipped. The error is the line that is none of these, or goes back in time.
 pub fn script(text: &str) -> Result<Vec<Step>, String> {
     let lines = text.lines().map(str::trim);
+    let mut last = 0;
     lines
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| {
@@ -69,7 +70,9 @@ pub fn script(text: &str) -> Result<Vec<Step>, String> {
                     "stop back" => Action::StopBack,
                     _ => return None,
                 };
-                Some((at.parse().ok()?, action))
+                let at = at.parse().ok().filter(|&at| at >= last)?;
+                last = at;
+                Some((at, action))
             });
             step.ok_or_else(|| line.to_owned())
         })
@@ -261,8 +264,9 @@ impl Sim {
     }
 
     /// Runs until no process is left or nothing can happen any more, and says
-    /// what was written.
-    pub fn run(mut self, script: &[Step]) -> String {
+    /// what was written. The error has that too, and says that the script
+    /// still had a step.
+    pub fn run(mut self, script: &[Step]) -> Result<String, String> {
         let mut script: VecDeque<Step> = script.iter().copied().collect();
         while self.any_live() {
             let now = self.shared.now();
@@ -305,7 +309,22 @@ impl Sim {
             }
             self.shared.now.store(next, Ordering::Relaxed);
         }
-        self.shared.log.take()
+        // A run that is given up leaves processes, with what they began to
+        // write.
+        for process in &mut self.processes {
+            if let Some(host) = process.runner.host()
+                && !host.platform.line.is_empty()
+            {
+                host.platform.end_line();
+            }
+        }
+        let written = self.shared.log.take();
+        match script.front() {
+            None => Ok(written),
+            Some((at, _)) => Err(format!(
+                "{written}the step at {at} ms comes after the end of the run\n"
+            )),
+        }
     }
 
     fn any_live(&self) -> bool {
@@ -363,7 +382,8 @@ impl Sim {
         };
         // `Stale` for a process that an order of this round has ended.
         self.carry_out(orders.unwrap_or_default());
-        turn != Turn::Waits
+        // A program that ran and then waits may have left news for another.
+        turn != Turn::Waits || self.find(id).is_some_and(|p| p.runner.ran())
     }
 
     fn carry_out(&mut self, orders: Orders) {
@@ -396,11 +416,18 @@ impl Sim {
                     let text = format!("notice: background failed: {cause:?}");
                     self.shared.log.line("system", &text);
                 }
-                // There is no wearer who would see or answer a page.
-                Order::ShowNotResponding { .. }
-                | Order::WithdrawError
-                | Order::WithdrawNotResponding
-                | Order::NoticeGivenUp { .. } => {}
+                // The page covers the screen, and no wearer answers it.
+                Order::ShowNotResponding { process, .. } => {
+                    let text = format!("not responding: {}", name(process.slot()));
+                    self.shared.log.line("system", &text);
+                    let orders = self.supervisor.pause(process);
+                    self.carry_out(orders.unwrap_or_default());
+                }
+                Order::NoticeGivenUp { .. } => {
+                    let text = "notice: the app is not started any more";
+                    self.shared.log.line("system", text);
+                }
+                Order::WithdrawError | Order::WithdrawNotResponding => {}
             }
         }
     }
@@ -477,6 +504,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_step_after_the_end_of_the_run_is_an_error() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/dies");
+        let run = Sim::new(&folder).and_then(|sim| sim.run(&[(50_000, Action::Home)]));
+        let error = run.err().unwrap_or_default();
+        let end = "the step at 50000 ms comes after the end of the run\n";
+        assert!(error.ends_with(end), "{error}");
+    }
+
+    #[test]
     fn a_script_has_a_step_in_a_line() {
         let text = "# as a wearer\n\n5 home\n10 stop front\n 20  stop back\n";
         let steps = [
@@ -488,5 +524,6 @@ mod tests {
         for bad in ["home", "x home", "5 sleep", "5"] {
             assert_eq!(script(bad), Err(bad.to_owned()));
         }
+        assert_eq!(script("9 home\n5 home"), Err("5 home".to_owned()));
     }
 }

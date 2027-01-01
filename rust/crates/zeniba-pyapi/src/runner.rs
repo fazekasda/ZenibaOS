@@ -268,6 +268,8 @@ pub struct Runner<'m, P> {
     calls: [Option<Call>; CALL_QUEUE],
     /// The last slice began with a call under way.
     calling: bool,
+    /// The last slice ran some of the program.
+    ran: bool,
     platform: core::marker::PhantomData<P>,
 }
 
@@ -309,6 +311,7 @@ impl<'m, P: Platform> Runner<'m, P> {
             sleeping: [None; SLEEPS],
             calls: [None; CALL_QUEUE],
             calling: false,
+            ran: false,
             platform: core::marker::PhantomData,
         })
     }
@@ -373,6 +376,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// Runs the process for `fuel`, and moves timers and calls between it and
     /// [`Platform::ipc`] before and after. No lock is held while it runs.
     pub fn slice(&mut self, fuel: u32) -> Turn {
+        self.ran = false;
         match self.stage {
             Stage::Loading => {
                 let now = self.now();
@@ -387,6 +391,7 @@ impl<'m, P: Platform> Runner<'m, P> {
             self.next_call();
         }
         let status = self.vm.run(fuel);
+        self.ran = self.vm.fuel_left() < fuel;
         self.sleep();
         // Without a timer only the next slice can end a sleep.
         let polls = self.sleeping.iter().flatten().any(|(_, t)| t.is_none());
@@ -430,6 +435,12 @@ impl<'m, P: Platform> Runner<'m, P> {
                 Turn::Finished(Err(Cause::Exception))
             }
         }
+    }
+
+    /// Whether the last slice ran some of the program, also one that
+    /// [`Turn::Waits`] ended: what it did may have woken another process.
+    pub fn ran(&self) -> bool {
+        self.ran
     }
 
     /// Runs `on_exit`, out of whatever the program does. `false` when there is

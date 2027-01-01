@@ -21,7 +21,7 @@ fn every_app_writes_what_it_is_expected_to() {
     for folder in folders {
         let read = |name| fs::read_to_string(folder.join(name)).unwrap_or_default();
         let steps = script(&read("script.txt"));
-        let run = steps.and_then(|steps| Ok(Sim::new(&folder)?.run(&steps)));
+        let run = steps.and_then(|steps| Sim::new(&folder)?.run(&steps));
         let written = run.unwrap_or_else(|error| error);
         if written != read("expected.txt") {
             failed.push(format!("== {}\n{written}", folder.display()));

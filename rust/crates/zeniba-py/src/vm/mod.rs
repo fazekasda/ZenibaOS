@@ -426,6 +426,11 @@ impl<'m> Vm<'m> {
         Some(self.raised).filter(|raised| self.state == State::Failed && !raised.is_null())
     }
 
+    /// What the last [`Self::run`] has not used. All of it: nothing has run.
+    pub fn fuel_left(&self) -> u32 {
+        self.fuel
+    }
+
     /// Goes on until the fuel is used up or the program ends.
     pub fn run(&mut self, fuel: u32) -> Status {
         self.fuel = fuel;
