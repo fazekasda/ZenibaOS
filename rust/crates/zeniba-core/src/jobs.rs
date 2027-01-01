@@ -1,0 +1,259 @@
+//! Long library work that a process waits for (`DESIGN.md`).
+//!
+//! A job gets the whole process: the owner moves it into the [`Worker`] and
+//! gets it back with the end of the job. Nothing else can run the process or
+//! free its arena meanwhile, because nothing else has it. [`Custody`] is the
+//! owner's side: what to do with an order about a process that is away.
+
+use crate::id::{PROCESSES, ProcessId};
+use crate::supervisor::Order;
+use crate::{Completion, Error, OpId};
+
+/// What a step of a job says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    More,
+    /// The result of the operation that the process waits for.
+    Done(Completion),
+}
+
+/// Work on a process, in steps.
+pub trait Job<P> {
+    /// Does about `units` of work, which is meant to take
+    /// [`crate::turns::CHUNK_US`].
+    fn step(&mut self, process: &mut P, units: u32) -> Step;
+
+    /// The job is cancelled. `true` once nothing it started still uses the
+    /// memory of the process, such as a transfer of the hardware. It is asked
+    /// again until then.
+    fn stop(&mut self, process: &mut P) -> bool;
+}
+
+/// A process that comes back from the worker.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Back<P> {
+    pub op: OpId,
+    pub process: P,
+    /// `None` for a job that was cancelled.
+    pub result: Option<Completion>,
+}
+
+struct Entry<P, J> {
+    op: OpId,
+    process: P,
+    job: J,
+    started: bool,
+    cancelled: bool,
+    held: bool,
+}
+
+/// The jobs that wait for the one worker, oldest first. A process has one job
+/// at most, so there is always room.
+pub struct Worker<P, J> {
+    queue: [Option<Entry<P, J>>; PROCESSES],
+}
+
+impl<P, J: Job<P>> Worker<P, J> {
+    pub const fn new() -> Self {
+        Self {
+            queue: [const { None }; PROCESSES],
+        }
+    }
+
+    /// Takes a job and its process. Gives both back if [`PROCESSES`] jobs are
+    /// here.
+    pub fn start(&mut self, op: OpId, process: P, job: J) -> Result<(), (P, J)> {
+        let Some(free) = self.queue.iter_mut().find(|entry| entry.is_none()) else {
+            return Err((process, job));
+        };
+        *free = Some(Entry {
+            op,
+            process,
+            job,
+            started: false,
+            cancelled: false,
+            held: false,
+        });
+        Ok(())
+    }
+
+    /// Ends the job of `op`. A job that has not started gives its process back
+    /// at once. One that has is asked to stop by the next steps. An `op` that
+    /// has no job here, because it just ended, changes nothing.
+    pub fn cancel(&mut self, op: OpId) -> Option<Back<P>> {
+        let at = self.find(op)?;
+        let entry = self.queue.get_mut(at)?.as_mut()?;
+        entry.cancelled = true;
+        if entry.started {
+            return None;
+        }
+        self.remove(at, None)
+    }
+
+    /// A held job takes no step until it is released: its process is paused.
+    pub fn hold(&mut self, op: OpId, held: bool) {
+        let at = self.find(op);
+        if let Some(Some(entry)) = at.and_then(|at| self.queue.get_mut(at)) {
+            entry.held = held;
+        }
+    }
+
+    /// Whether [`Self::step`] has something to do.
+    pub fn waits(&self) -> bool {
+        self.due().is_some()
+    }
+
+    /// One step: of a cancelled job if there is one, else of the oldest job
+    /// that is not held. Gives the process back when the job is over.
+    pub fn step(&mut self, units: u32) -> Option<Back<P>> {
+        let at = self.due()?;
+        let entry = self.queue.get_mut(at)?.as_mut()?;
+        entry.started = true;
+        let result = if entry.cancelled {
+            entry.job.stop(&mut entry.process).then_some(None)
+        } else {
+            match entry.job.step(&mut entry.process, units) {
+                Step::More => None,
+                Step::Done(result) => Some(Some(result)),
+            }
+        };
+        self.remove(at, result?)
+    }
+
+    fn due(&self) -> Option<usize> {
+        let entries = || self.queue.iter().map(Option::as_ref);
+        entries()
+            .position(|entry| entry.is_some_and(|entry| entry.cancelled))
+            .or_else(|| entries().position(|entry| entry.is_some_and(|entry| !entry.held)))
+    }
+
+    fn find(&self, op: OpId) -> Option<usize> {
+        self.queue
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|entry| entry.op == op))
+    }
+
+    fn remove(&mut self, at: usize, result: Option<Completion>) -> Option<Back<P>> {
+        let rest = self.queue.get_mut(at..)?;
+        let entry = rest.first_mut()?.take()?;
+        rest.rotate_left(1);
+        Some(Back {
+            op: entry.op,
+            process: entry.process,
+            result,
+        })
+    }
+}
+
+impl<P, J: Job<P>> Default for Worker<P, J> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How the owner carries out an order while it may not have the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Do {
+    /// The process is here, or the order is not about one: carry it out.
+    Now,
+    /// Nothing now. [`Custody::returned`] says what is left to do.
+    Later,
+    /// Send the worker [`Worker::cancel`].
+    Cancel(OpId),
+    /// Send the worker [`Worker::hold`] with `true`.
+    Hold(OpId),
+    /// Send the worker [`Worker::hold`] with `false`.
+    Release(OpId),
+}
+
+/// What is left to do when a process has come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// Give the result of the job to the operation.
+    Nothing,
+    /// Carry out `Order::Exit`, which is still running out its time.
+    Exit,
+    /// Carry out `Order::Drop`.
+    Drop,
+}
+
+#[derive(Clone, Copy)]
+struct Away {
+    op: OpId,
+    owed: Owed,
+}
+
+/// Which processes the owner has lent to the worker.
+#[derive(Default)]
+pub struct Custody {
+    away: [Option<Away>; PROCESSES],
+}
+
+impl Custody {
+    pub const fn new() -> Self {
+        Self {
+            away: [None; PROCESSES],
+        }
+    }
+
+    /// The owner moves the process of `op` into the worker now. `Busy` while it
+    /// is there already.
+    pub fn lend(&mut self, op: OpId) -> Result<(), Error> {
+        let place = op.process().slot().of_mut(&mut self.away);
+        if place.is_some() {
+            return Err(Error::Busy);
+        }
+        *place = Some(Away {
+            op,
+            owed: Owed::Nothing,
+        });
+        Ok(())
+    }
+
+    /// The operation whose job has the process.
+    pub fn away(&self, process: ProcessId) -> Option<OpId> {
+        let away = (*process.slot().of(&self.away))?;
+        (away.op.process() == process).then_some(away.op)
+    }
+
+    /// What to do with an order of the supervisor.
+    pub fn order(&mut self, order: Order) -> Do {
+        let (id, owed) = match order {
+            Order::Pause(id) | Order::Resume(id) => (id, Owed::Nothing),
+            Order::Exit(id) => (id, Owed::Exit),
+            Order::Drop(id) => (id, Owed::Drop),
+            _ => return Do::Now,
+        };
+        let place = id.slot().of_mut(&mut self.away).as_mut();
+        let Some(away) = place.filter(|away| away.op.process() == id) else {
+            return Do::Now;
+        };
+        match order {
+            Order::Pause(_) => Do::Hold(away.op),
+            Order::Resume(_) => Do::Release(away.op),
+            _ => {
+                let cancelled = away.owed != Owed::Nothing;
+                // A drop takes the place of an `on_exit` that has no time left.
+                if away.owed != Owed::Drop {
+                    away.owed = owed;
+                }
+                match cancelled {
+                    true => Do::Later,
+                    false => Do::Cancel(away.op),
+                }
+            }
+        }
+    }
+
+    /// The worker has given the process of `op` back. `None` for a process that
+    /// was not lent for it.
+    pub fn returned(&mut self, op: OpId) -> Option<Owed> {
+        let place = op.process().slot().of_mut(&mut self.away);
+        let away = place.filter(|away| away.op == op)?;
+        *place = None;
+        Some(away.owed)
+    }
+}
+
+#[cfg(test)]
+mod tests;
