@@ -62,7 +62,9 @@ const GLOBALS: usize = 21;
 const LOCALS: usize = 22;
 /// The mark that `stat` gave for `FILE`.
 const MARK: usize = 23;
-const SLOTS: usize = 24;
+/// Not `NULL` once `-m` of a package has gone on to its `__main__`.
+const FALLBACK: usize = 24;
+const SLOTS: usize = 25;
 /// Slots on top of them: a call is made from copies of the callee and its
 /// three arguments at most, and leaves its result there.
 const SPARE: u16 = 4;
@@ -589,9 +591,8 @@ fn run_package(frame: &mut Native<'_, '_>, module: Value, mut full: Path) -> Res
     let Some(globals) = module::globals_of(heap, module)? else {
         return Ok(false);
     };
-    if dict::get(heap, globals, names::__PATH__)?.is_none()
-        || last_part(full.bytes()) == b"__main__"
-    {
+    let path = dict::get(heap, globals, names::__PATH__)?;
+    if path.is_none() || !frame.slot(FALLBACK)?.is_null() {
         return Ok(false);
     }
     append(frame, &mut full, b".__main__")?;
@@ -600,6 +601,7 @@ fn run_package(frame: &mut Native<'_, '_>, module: Value, mut full: Path) -> Res
     }
     let name = new_str(frame.context().heap, full.bytes())?;
     frame.set_slot(FULL, name)?;
+    frame.set_slot(FALLBACK, Value::TRUE)?;
     Ok(true)
 }
 
@@ -909,7 +911,10 @@ fn build(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         let (data, file) = (frame.slot(DATA)?, frame.slot(FILE)?);
         let path = copy_of(frame, FILE)?;
         let heap = frame.context().heap;
-        let image = path.bytes().ends_with(b".mpy") && by_suffix;
+        // A file whose whole name is `.mpy` has no suffix.
+        let stem = path.bytes().strip_suffix(b".mpy");
+        let named = stem.is_some_and(|stem| !stem.is_empty() && !stem.ends_with(b"/"));
+        let image = named && by_suffix;
         let work = match image {
             true => dynamic::new_image_build(heap, data, file)?,
             false => dynamic::new_build(heap, data, file, crate::compile::parser::Input::File)?,
