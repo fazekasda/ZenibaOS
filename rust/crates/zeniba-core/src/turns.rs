@@ -41,8 +41,10 @@ const FUEL_MAX: u32 = 200;
 pub struct Fuel(u32);
 
 impl Fuel {
+    /// The fewest units there are, because nothing says yet how fast the code
+    /// is.
     pub const fn new() -> Self {
-        Self(FUEL_MAX)
+        Self(FUEL_MIN)
     }
 
     pub const fn units(self) -> u32 {
@@ -68,11 +70,14 @@ impl Default for Fuel {
 /// Runs one slice. `run` runs the process for the fuel that it is given and
 /// says `Continue` if that was used up and the process can go on, or `Break`
 /// with why it stopped, which is returned.
+///
+/// The first chunk has the fewest units, whatever the slice before learned: a
+/// speed from before a rest or a pause says nothing about the code now.
 pub fn slice<T>(
-    fuel: &mut Fuel,
     mut clock_us: impl FnMut() -> u64,
     mut run: impl FnMut(u32) -> ControlFlow<T>,
 ) -> Option<T> {
+    let mut fuel = Fuel::new();
     let start = clock_us();
     let mut before = start;
     for _ in 0..CHUNKS {

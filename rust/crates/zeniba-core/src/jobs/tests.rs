@@ -252,7 +252,7 @@ fn a_job_ends_and_its_result_is_the_operations() {
     assert_eq!(system.custody.away(system.id), Some(system.op));
     assert_eq!(system.custody.lend(system.op), Err(Error::Busy));
     system.settle();
-    assert_eq!(system.here.as_ref().map(|p| p.work), Some(3 * 200));
+    assert_eq!(system.here.as_ref().map(|p| p.work), Some(16 + 32 + 64));
     assert_eq!(system.ipc.operations.take(system.op), Ok(Some(RESULT)));
     assert_eq!(system.custody.away(system.id), None);
     assert_eq!(system.custody.returned(system.op, None, Time(0)), None);
@@ -505,7 +505,8 @@ fn a_pause_is_not_lost_when_a_process_moves() {
     system.agrees();
 }
 
-/// What a step of one job took does not size the steps of another.
+/// What a step of one job took does not size the steps of another, and a pause
+/// forgets it.
 #[test]
 fn each_job_learns_its_own_fuel() {
     let mut memory = Memory::new();
@@ -515,19 +516,21 @@ fn each_job_learns_its_own_fuel() {
     let (first, second) = (ops(), ops());
     let process = || Process { id, work: 0 };
     let job = || Count {
-        steps: 2,
+        steps: 3,
         winding: 0,
     };
     let mut worker: Worker<Process, Count> = Worker::new();
     assert!(worker.start(first, process(), job(), false).is_ok());
     assert!(worker.start(second, process(), job(), false).is_ok());
-    // The first step of the first job takes a hundred times what it should.
-    let mut times = [0, 25_000].into_iter();
-    assert_eq!(worker.step(|| times.next().unwrap()), None);
-    let back = worker.step(|| 0).unwrap();
-    assert_eq!(back.process.work, 200 + 16);
+    // Quick steps: the fuel doubles.
     assert_eq!(worker.step(|| 0), None);
-    assert_eq!(worker.step(|| 0).unwrap().process.work, 2 * 200);
+    assert_eq!(worker.step(|| 0), None);
+    assert_eq!(worker.step(|| 0).unwrap().process.work, 16 + 32 + 64);
+    assert_eq!(worker.step(|| 0), None);
+    worker.hold(second, true);
+    worker.hold(second, false);
+    assert_eq!(worker.step(|| 0), None);
+    assert_eq!(worker.step(|| 0).unwrap().process.work, 16 + 16 + 32);
 }
 
 /// The time for `on_exit` is over when the process comes back, and the drop of
@@ -569,4 +572,18 @@ fn a_process_goes_on_when_its_job_or_its_operation_is_gone() {
     system.settle();
     assert!(system.here.is_some());
     assert_eq!(system.custody.away(system.id), None);
+}
+
+/// The supervisor orders `Exit` once. Were there a second one, the first time
+/// would still count.
+#[test]
+fn a_second_exit_keeps_the_time_of_the_first() {
+    let mut memory = Memory::new();
+    let mut system = System::new(&mut memory);
+    system.lend(3, 0);
+    let exit = Order::Exit(system.id);
+    assert_eq!(system.custody.order(exit, Time(0)), Do::Cancel(system.op));
+    assert_eq!(system.custody.order(exit, Time(400)), Do::Later);
+    let returned = system.custody.returned(system.op, None, Time(500));
+    assert_eq!(returned.map(|r| r.then), Some(Then::AwaitDrop));
 }

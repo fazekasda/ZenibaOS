@@ -22,7 +22,8 @@ pub enum Step {
 pub trait Job<P> {
     /// Does about `units` of work, which is meant to take
     /// [`crate::turns::CHUNK_US`]. What a unit is, the job chooses: a step gets
-    /// 16 to 200 of them, as its earlier steps took.
+    /// 16 to 200 of them, as its earlier steps took, and 16 in the first one
+    /// and after a pause.
     fn step(&mut self, process: &mut P, units: u32) -> Step;
 
     /// The job is cancelled. `true` once nothing it started still uses the
@@ -99,6 +100,10 @@ impl<P, J: Job<P>> Worker<P, J> {
     pub fn hold(&mut self, op: OpId, held: bool) {
         let at = self.find(op);
         if let Some(Some(entry)) = at.and_then(|at| self.queue.get_mut(at)) {
+            // A speed from before the rest says nothing about the step now.
+            if entry.held && !held {
+                entry.fuel = Fuel::new();
+            }
             entry.held = held;
         }
     }
@@ -272,7 +277,8 @@ impl Custody {
             Order::Drop(id) => (id, Owed::Drop),
             _ => return Do::Now,
         };
-        // `Exit` and `Drop` end a pause too.
+        // `Exit` and `Drop` end a pause too. A second `Exit` keeps the time of
+        // the first.
         let paused = id.slot().of_mut(&mut self.paused);
         match order {
             Order::Pause(_) => *paused = Some(id),
@@ -289,7 +295,9 @@ impl Custody {
             _ => {
                 let cancelled = !matches!(away.owed, Owed::Nothing);
                 // A drop takes the place of an `on_exit` that has no time left.
-                if !matches!(away.owed, Owed::Drop) {
+                if !matches!(away.owed, Owed::Drop)
+                    && !matches!((away.owed, owed), (Owed::Exit(_), Owed::Exit(_)))
+                {
                     away.owed = owed;
                 }
                 match cancelled {

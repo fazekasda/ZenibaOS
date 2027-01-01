@@ -33,10 +33,9 @@ impl Code {
     }
 
     /// One slice of a process that never stops, and how long it took in µs.
-    fn slice(&self, fuel: &mut Fuel) -> u64 {
+    fn slice(&self) -> u64 {
         let start = self.now_ns.get();
         let stopped: Option<()> = slice(
-            fuel,
             || self.now_ns.get() / 1_000,
             |units| {
                 self.run(units);
@@ -51,6 +50,11 @@ impl Code {
 #[test]
 fn fuel_falls_at_once_and_rises_slowly() {
     let mut fuel = Fuel::new();
+    assert_eq!(fuel.units(), 16);
+    for units in [32, 64, 128, 200] {
+        fuel.learn(0);
+        assert_eq!(fuel.units(), units);
+    }
     fuel.learn(CHUNK_US);
     assert_eq!(fuel.units(), 200);
     fuel.learn(CHUNK_US * 4);
@@ -70,11 +74,7 @@ fn a_slice_of_steady_code_takes_half_the_limit() {
     // From 20 ns to 2 µs for a unit.
     for cost in [20, 100, 500, 2_000] {
         let code = Code::new(cost);
-        let mut fuel = Fuel::new();
-        for _ in 0..8 {
-            code.slice(&mut fuel);
-        }
-        let took = code.slice(&mut fuel);
+        let took = code.slice();
         assert!(
             (LAST_START_US..=LAST_START_US + 2 * CHUNK_US).contains(&took),
             "{cost} ns: {took} µs"
@@ -88,20 +88,25 @@ fn code_that_gets_ten_times_slower_keeps_the_limit() {
     // beyond.
     for cost in [20, 100, 500, 2_000, 5_000, 9_000, 12_000, 15_000, 30_000] {
         let mut worst = 0;
-        // The slowdown starts at every 10 µs of a slice, also inside a chunk.
+        // The slowdown starts at every 10 µs of a slice, also inside its first
+        // chunk and inside any other. No earlier slice has run.
         for after_us in (0..SLICE_US).step_by(10) {
             let mut code = Code::new(cost);
-            let mut fuel = Fuel::new();
-            for _ in 0..8 {
-                code.slice(&mut fuel);
-            }
-            code.slow_from = code.now_ns.get() + after_us * 1_000;
-            worst = worst.max(code.slice(&mut fuel));
+            code.slow_from = after_us * 1_000;
+            worst = worst.max(code.slice());
             // And the next one, which is slow from its start.
-            worst = worst.max(code.slice(&mut fuel));
+            worst = worst.max(code.slice());
         }
         assert!(worst <= SLICE_US, "{cost} ns: {worst} µs");
     }
+}
+
+/// The first unit of all takes 3 µs and the others ten times that.
+#[test]
+fn a_slowdown_after_the_first_unit_keeps_the_limit() {
+    let mut code = Code::new(3_000);
+    code.slow_from = 1;
+    assert!(code.slice() <= SLICE_US);
 }
 
 #[test]
@@ -112,12 +117,10 @@ fn the_last_chunk_is_short_however_much_slower_the_code_gets() {
         .flat_map(|fast| (0..SLICE_US).step_by(10).map(move |at| (fast, at)))
     {
         let code = Code::new(fast);
-        let mut fuel = Fuel::new();
-        code.slice(&mut fuel);
+        code.slice();
         let from = code.now_ns.get() + after_us * 1_000;
         let start = code.now_ns.get();
         let _: Option<()> = slice(
-            &mut fuel,
             || code.now_ns.get() / 1_000,
             |units| {
                 let cost = if code.now_ns.get() >= from {
@@ -135,10 +138,8 @@ fn the_last_chunk_is_short_however_much_slower_the_code_gets() {
 
 #[test]
 fn a_slice_ends_when_the_process_does_or_the_clock_stands() {
-    let mut fuel = Fuel::new();
     let mut runs = 0;
     let stopped = slice(
-        &mut fuel,
         || 7,
         |_| {
             runs += 1;
@@ -152,7 +153,6 @@ fn a_slice_ends_when_the_process_does_or_the_clock_stands() {
 
     let mut runs = 0;
     let stopped: Option<()> = slice(
-        &mut fuel,
         || u64::MAX,
         |_| {
             runs += 1;
@@ -173,7 +173,6 @@ struct Core {
 
 fn core(busy: usize, jobs: u32, from: u64, for_us: u64) -> Core {
     let mut turns = Turns::<3>::new();
-    let mut fuel = [Fuel::new(); 3];
     let code = Code::new(100);
     let mut out = Core {
         job_us: 0,
@@ -191,7 +190,7 @@ fn core(busy: usize, jobs: u32, from: u64, for_us: u64) -> Core {
                     out.longest_us = out.longest_us.max(now - before);
                 }
                 out.slices[at] += 1;
-                now += code.slice(&mut fuel[at]);
+                now += code.slice();
                 turns.ran(at, false, left > 0, now);
             }
             Next::Rest { until_us } => {
