@@ -89,7 +89,9 @@ impl Vm<'_> {
         let Some(globals) = module::globals_of(&self.heap, module)? else {
             return Ok(None);
         };
-        if dict::get(&self.heap, globals, name)?.is_some()
+        // What every module has, and what is not in its globals.
+        if [names::__DICT__, names::__CLASS__].contains(&name)
+            || dict::get(&self.heap, globals, name)?.is_some()
             || dict::get(&self.heap, globals, names::__GETATTR__)?.is_some()
             || dict::get(&self.heap, globals, names::__PATH__)?.is_none()
         {
@@ -281,8 +283,15 @@ fn star(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             for _ in 0..SCAN {
                 let mut cx = frame.context();
                 cx.charge(8);
-                let Some((next, name, value)) = dict::next_entry(cx.heap, names, at)? else {
-                    return Ok(Step::Pass);
+                let (found, read) = dict::next_entry_within(cx.heap, names, at, SCAN)?;
+                cx.charge(read);
+                let (next, name, value) = match found {
+                    dict::Stretch::Entry(next, name, value) => (next, name, value),
+                    dict::Stretch::More(next) => {
+                        at = next;
+                        break;
+                    }
+                    dict::Stretch::End => return Ok(Step::Pass),
                 };
                 let public = match string::text(cx.heap, name)? {
                     Some(Text::Str(text)) => !text.starts_with(b"_"),

@@ -51,6 +51,10 @@ pub enum Stat {
 /// files at the same time and the host may have dropped the first result for
 /// the second. A host must get on by itself then. A wait can also be given up,
 /// by Stop or at the end of the process, so no one may ever ask for a result.
+///
+/// The VM asks for the size once and then for the pieces. A host must notice a
+/// file that changes in between, also one that grows, and answer `Failed` to
+/// `read`. The VM cannot tell.
 pub trait Files {
     fn stat(&mut self, path: &[u8]) -> Answer<Stat>;
     /// Copies bytes of the file from `offset` on into `into` and says how

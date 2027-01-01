@@ -67,8 +67,10 @@ const SPARE: u16 = 4;
 
 /// Bytes that one step reads from a file.
 const PIECE: usize = 4096;
-/// The longest path, as `MICROPY_ALLOC_PATH_MAX`.
+/// The longest path. MicroPython takes the number from its port.
 const PATH_MAX: usize = 512;
+/// What is added to the path of a module at most.
+const LONGEST_END: usize = "/__init__.mpy".len();
 /// The longest name of a module, as that of any name.
 const NAME_MAX: usize = 255;
 /// The longest `__name__` that a relative import walks, so that its one step
@@ -123,6 +125,8 @@ const EXECUTED: u8 = 17;
 const ADOPT: u8 = 18;
 const ADOPTED: u8 = 19;
 const SIZE_OF_FILE: u8 = 20;
+/// Raises the `OSError` of the number in `SIZE`.
+const FAILED: u8 = 21;
 
 fn small(n: usize) -> Result<Value, Fault> {
     i32::try_from(n)
@@ -217,19 +221,26 @@ fn value_error(frame: &mut Native<'_, '_>) -> Result<Fault, Fault> {
     Ok(frame.throw(error))
 }
 
-/// What the host says about the path in `FILE`, `None` to wait for it.
-fn stat(frame: &mut Native<'_, '_>) -> Result<Result<Stat, u32>, Fault> {
+/// What the host says about the path in `FILE`.
+fn stat(frame: &mut Native<'_, '_>) -> Result<Answer<Stat>, Fault> {
     let path = copy_of(frame, FILE)?;
     let context = frame.context();
-    let Some(files) = context.host.files() else {
-        return Ok(Ok(Stat::Missing));
-    };
-    // MicroPython takes a `stat` that fails for a path that is not there.
-    Ok(match files.stat(path.bytes()) {
-        Answer::Now(stat) => Ok(stat),
-        Answer::Later(operation) => Err(operation),
-        Answer::Failed(_) => Ok(Stat::Missing),
+    Ok(match context.host.files() {
+        Some(files) => files.stat(path.bytes()),
+        None => Answer::Now(Stat::Missing),
     })
+}
+
+/// The host has failed with this number. The next step raises it: a step that
+/// has asked the host must not need memory, or it would ask again.
+fn failed(frame: &mut Native<'_, '_>, errno: i32) -> Result<Step, Fault> {
+    // A number that is none is a mistake of the host.
+    let errno = match Value::int(errno) {
+        Some(errno) => errno,
+        None => Value::int(EIO).ok_or(Fault::Corrupt)?,
+    };
+    frame.set_slot(SIZE, errno)?;
+    Ok(Step::More(FAILED))
 }
 
 /// Makes `FILE` from `PATH` and a suffix, unless it is there, and asks what is
@@ -243,8 +254,10 @@ fn look(frame: &mut Native<'_, '_>, suffix: &[u8], again: u8) -> Result<Result<S
         return Ok(Err(Step::More(again)));
     }
     Ok(match stat(frame)? {
-        Ok(stat) => Ok(stat),
-        Err(operation) => Err(Step::Wait {
+        Answer::Now(stat) => Ok(stat),
+        // MicroPython takes a `stat` that fails for a path that is not there.
+        Answer::Failed(_) => Ok(Stat::Missing),
+        Answer::Later(operation) => Err(Step::Wait {
             operation,
             then: again,
         }),
@@ -372,6 +385,10 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             advance(frame)
         }
         SIZE_OF_FILE => size_of_file(frame),
+        FAILED => {
+            let errno = frame.slot(SIZE)?.as_int().ok_or(Fault::Corrupt)?;
+            Err(os_error(frame, errno)?)
+        }
         _ => Err(Fault::Corrupt),
     }
 }
@@ -663,8 +680,11 @@ fn candidate(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         fits &= joined.push(b"/").is_ok();
     }
     fits &= joined.push(key.bytes()).is_ok();
-    if !fits {
-        return Err(too_long(frame)?);
+    // An entry under which not every file of the module has a path is passed
+    // over.
+    if !fits || joined.len + LONGEST_END > PATH_MAX {
+        frame.set_slot(ENTRY, small(n + 1)?)?;
+        return Ok(Step::More(CANDIDATE));
     }
     let joined = new_str(context.heap, joined.bytes())?;
     frame.set_slot(PATH, joined)?;
@@ -674,6 +694,15 @@ fn candidate(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 /// Nothing has the name.
 fn missing(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let key = frame.slot(KEY)?;
+    // While the host was asked, a call from outside may have imported it, and
+    // changed `sys.path` so that this search did not find it.
+    let loaded = modules(frame)?;
+    let path = search_path(frame)?;
+    if item(frame, path, 0)?.is_some()
+        && let Some(there) = dict::get(frame.context().heap, loaded, key)?
+    {
+        return take(frame, there);
+    }
     let text = copy_of(frame, KEY)?;
     // An extensible built-in module stands behind the files.
     if frame.slot(OUTER)?.is_null()
@@ -765,7 +794,7 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     // A host that takes its files back, and an error number that is none, are
     // mistakes of the host: the read fails.
     let Some(files) = context.host.files() else {
-        return Err(os_error(frame, EIO)?);
+        return failed(frame, EIO);
     };
     let offset = u32::try_from(done).map_err(|_| Fault::Corrupt)?;
     let count = match files.read(path.bytes(), offset, into) {
@@ -776,14 +805,11 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 then: READ,
             });
         }
-        Answer::Failed(errno) => {
-            let errno = Value::int(errno).map_or(EIO, |_| errno);
-            return Err(os_error(frame, errno)?);
-        }
+        Answer::Failed(errno) => return failed(frame, errno),
     };
     // Shorter than `stat` said: what was not written must not be read.
     if count > into.len() || (count == 0 && done < size) {
-        return Err(os_error(frame, EIO)?);
+        return failed(frame, EIO);
     }
     let done = done + count;
     if done < size {
@@ -941,16 +967,17 @@ fn execfile(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 
 /// The size of the file of `execfile`.
 fn size_of_file(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
-    Ok(match stat(frame)? {
-        Ok(Stat::File(size)) => found(frame, size, OPEN)?,
+    match stat(frame)? {
+        Answer::Now(Stat::File(size)) => found(frame, size, OPEN),
         // `EISDIR` and `ENOENT`.
-        Ok(Stat::Folder) => return Err(os_error(frame, 21)?),
-        Ok(Stat::Missing) => return Err(os_error(frame, 2)?),
-        Err(operation) => Step::Wait {
+        Answer::Now(Stat::Folder) => failed(frame, 21),
+        Answer::Now(Stat::Missing) => failed(frame, 2),
+        Answer::Failed(errno) => failed(frame, errno),
+        Answer::Later(operation) => Ok(Step::Wait {
             operation,
             then: SIZE_OF_FILE,
-        },
-    })
+        }),
+    }
 }
 
 impl Vm<'_> {

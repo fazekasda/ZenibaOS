@@ -25,6 +25,10 @@ struct Drive {
     operations: Vec<u32>,
     /// The size that `stat` says for a file, when it is not the true one.
     claimed: Option<(&'static str, u32)>,
+    /// The next `read` fails with this number.
+    read_fails: Option<i32>,
+    /// The next `stat` of this path fails with this number.
+    stat_fails: Option<(&'static str, i32)>,
 }
 
 impl Drive {
@@ -47,6 +51,9 @@ impl Files for Drive {
         if let Some(operation) = self.wait() {
             return Answer::Later(operation);
         }
+        if let Some((_, errno)) = self.stat_fails.take_if(|f| f.0.as_bytes() == path) {
+            return Answer::Failed(errno);
+        }
         let mut folder = path.to_vec();
         folder.push(b'/');
         let inside = self
@@ -66,6 +73,9 @@ impl Files for Drive {
     fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize> {
         if let Some(operation) = self.wait() {
             return Answer::Later(operation);
+        }
+        if let Some(errno) = self.read_fails.take() {
+            return Answer::Failed(errno);
         }
         let Some(content) = self.file(path) else {
             return Answer::Failed(2);
@@ -608,4 +618,133 @@ fn stop_ends_an_import_of_a_long_text() {
         );
     }
     panic!("the program did not end");
+}
+
+#[test]
+fn what_a_module_has_is_not_a_submodule() {
+    writes(
+        &[
+            ("pkg/__init__.py", "x = 1\n"),
+            ("pkg/__dict__.py", "print('ran')\n"),
+            ("pkg/__class__.py", "print('ran')\n"),
+        ],
+        "from pkg import __dict__ as d, __class__ as c\nprint(d['x'], c.__name__)\n",
+        "1 module\n",
+    );
+}
+
+/// The steps that `from m import *` takes after `m` has run.
+fn steps_of_a_star(module: &'static str) -> usize {
+    let mut files = drive(&[("m.py", module)]);
+    let room = Room::default();
+    let mut arena = std::vec![0; 1024 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+    let program = "import m\nprint('go')\nfrom m import *\nprint(y)\n";
+    vm.start_source(program.as_bytes(), "main.py", Input::File)
+        .unwrap();
+    vm.set_arguments(&["main.py"], &[""]).unwrap();
+    let mut steps = 0;
+    loop {
+        let status = vm.run(1);
+        let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+        steps += usize::from(!drive.output.is_empty());
+        match status {
+            Status::Spent => {}
+            Status::Finished => break,
+            status => panic!("{status:?} {:?}", vm.error()),
+        }
+    }
+    let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+    assert_eq!(drive.output, b"go\n2\n");
+    steps
+}
+
+#[test]
+fn a_star_import_walks_deleted_keys_in_steps() {
+    let plain = steps_of_a_star("y = 2\n");
+    let deleted = steps_of_a_star(
+        "import m\nd = m.__dict__\nfor i in range(4096):\n    d[i] = 1\nfor i in range(4096):\n    del d[i]\ny = 2\n",
+    );
+    assert!(deleted >= plain + 60, "{plain} {deleted}");
+}
+
+/// The host fails once. Whatever the arena holds at that moment, the program
+/// gets that error or runs out of memory, and the host is not asked again.
+fn a_failure_is_not_lost(program: &str, files: fn() -> Drive) {
+    let mut seen = 0;
+    for garbage in 0..600 {
+        let mut files = files();
+        let room = Room::default();
+        let mut arena = std::vec![0; 12 * 1024 / 4];
+        let mut stack = std::vec![Value::NULL; room.stack];
+        let mut frames = std::vec![Frame::EMPTY; room.frames];
+        let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+        let program = program.replace("GARBAGE", &format!("{garbage}"));
+        vm.start_source(program.as_bytes(), "main.py", Input::File)
+            .unwrap();
+        vm.set_arguments(&["main.py"], &[""]).unwrap();
+        match finish(&mut vm, AT_ONCE) {
+            Status::Finished => {
+                let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+                let output = String::from_utf8_lossy(&drive.output);
+                assert_eq!(output, "5\n", "garbage {garbage}");
+                seen += 1;
+            }
+            _ => {
+                let error = format!("{:?}", vm.error());
+                assert!(error.contains("Memory"), "garbage {garbage}: {error}");
+            }
+        }
+    }
+    assert!(seen > 300, "{seen}");
+}
+
+#[test]
+fn a_failed_read_or_stat_is_asked_once() {
+    let program = "for i in range(GARBAGE):\n    [i]\ntry:\n    import m\n    print('lost')\nexcept OSError as e:\n    print(e.errno)\n";
+    a_failure_is_not_lost(program, || Drive {
+        read_fails: Some(5),
+        ..drive(&[("m.py", "")])
+    });
+    let program = "for i in range(GARBAGE):\n    [i]\ntry:\n    execfile('m.py')\n    print('lost')\nexcept OSError as e:\n    print(e.errno)\n";
+    a_failure_is_not_lost(program, || Drive {
+        stat_fails: Some(("m.py", 5)),
+        ..drive(&[("m.py", "")])
+    });
+}
+
+#[test]
+fn execfile_gives_the_number_of_a_failed_stat() {
+    let mut files = drive(&[("loop", "")]);
+    files.stat_fails = Some(("loop", 40));
+    let program = "try:\n    execfile('loop')\nexcept OSError as e:\n    print(e.errno)\n";
+    assert_eq!(ran(&mut files, AT_ONCE, program), "40\n");
+}
+
+#[test]
+fn an_entry_of_the_path_that_is_too_long_is_passed_over() {
+    writes(
+        &[("m.py", "x = 1\n")],
+        "import sys\nsys.path = ('x' * 600, '')\nimport m\nprint(m.x)\n",
+        "1\n",
+    );
+}
+
+#[test]
+fn an_empty_path_leaves_only_the_built_in_modules() {
+    writes(
+        &[("json.py", "x = 1\n")],
+        "import sys, json\nprint(json.x)\nsys.path.clear()\nimport json\nprint(hasattr(json, 'x'), json is __import__('json'))\n",
+        "1\nFalse True\n",
+    );
+}
+
+#[test]
+fn a_module_that_a_call_imported_is_found_by_the_search_it_broke() {
+    let program = "def h():\n    import sys\n    sys.path = ('c',)\n    import m\nimport sys\nsys.path = ('a', 'b')\ntry:\n    import m\n    print('found')\nexcept ImportError:\n    print('no')\nfor x in (1, 2, 3):\n    pass\n";
+    // A later call can find that the import has already failed.
+    let output = with_a_call(&[("c/m.py", "print('body')\n")], program, 0);
+    assert_eq!(output.unwrap(), "body\nfound\n");
 }

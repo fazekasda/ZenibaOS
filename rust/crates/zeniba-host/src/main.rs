@@ -14,10 +14,8 @@ mod compile;
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -25,9 +23,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use compile::{CompileError, Input, compile};
 use zeniba_host::args::{self, Compiler, Options, Source};
+use zeniba_host::files::DiskFiles;
 use zeniba_host::modules::{self, Found};
 use zeniba_py::compile::parser::Input as Parse;
-use zeniba_py::{Answer, Clock, Fault, Files, Frame, Host, Stat, Status, SystemExit, Value, Vm};
+use zeniba_py::{Clock, Fault, Files, Frame, Host, Status, SystemExit, Value, Vm};
 
 /// The value stack and frame table, about 10 KiB of SRAM: a quarter of the
 /// 40 KB that the plan has for the VMs.
@@ -49,6 +48,7 @@ struct Terminal {
     operations: u32,
     /// Whether output goes to standard error, which the VM cannot reach.
     errors: Rc<Cell<bool>>,
+    files: DiskFiles,
 }
 
 impl Host for Terminal {
@@ -73,7 +73,7 @@ impl Host for Terminal {
     }
 
     fn files(&mut self) -> Option<&mut dyn Files> {
-        Some(self)
+        Some(&mut self.files)
     }
 
     fn seed(&mut self) -> u32 {
@@ -88,32 +88,6 @@ impl Host for Terminal {
 
     fn as_any_ref(&self) -> &dyn Any {
         self
-    }
-}
-
-/// The files of the computer, with what the user of the program may reach.
-impl Files for Terminal {
-    fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
-        Answer::Now(match fs::metadata(OsStr::from_bytes(path)) {
-            Ok(found) if found.is_dir() => Stat::Folder,
-            // A size that no arena holds is one that is too large.
-            Ok(found) if found.is_file() => {
-                Stat::File(u32::try_from(found.len()).unwrap_or(u32::MAX))
-            }
-            _ => Stat::Missing,
-        })
-    }
-
-    fn read(&mut self, path: &[u8], offset: u32, into: &mut [u8]) -> Answer<usize> {
-        let read = File::open(OsStr::from_bytes(path)).and_then(|mut file| {
-            file.seek(SeekFrom::Start(offset.into()))?;
-            file.read(into)
-        });
-        match read {
-            Ok(count) => Answer::Now(count),
-            // `EIO` where the system gives no number.
-            Err(error) => Answer::Failed(error.raw_os_error().unwrap_or(5)),
-        }
     }
 }
 
@@ -337,6 +311,7 @@ fn run(options: &Options) -> ExitCode {
         sleeps: Rc::clone(&sleeps),
         operations: 0,
         errors: Rc::clone(&errors),
+        files: DiskFiles::default(),
     };
     let Ok(mut vm) = Vm::new(&mut arena, &mut stack, &mut frames, &mut host) else {
         say("the heap size is outside what the VM takes, 4 KiB to 8 MiB");

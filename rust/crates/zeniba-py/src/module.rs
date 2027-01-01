@@ -22,6 +22,7 @@ use crate::attribute::{Invoke, Loaded};
 use crate::bind::Function;
 use crate::handle::PyType;
 use crate::heap::{Heap, Kind};
+use crate::list;
 use crate::names::{self, find_static, required, static_text};
 use crate::object::{self, Object, Type, static_object};
 use crate::ops::types::EMPTY_SLOTS;
@@ -592,8 +593,17 @@ pub(crate) fn submodule(
     immediate(number, 0).map(Some)
 }
 
-/// What `sys.modules` has under this name.
+/// What `sys.modules` has under this name. With an empty `sys.path` only the
+/// built-in modules count, as in MicroPython.
 fn loaded(cx: &mut Context<'_, '_>, name: &[u8]) -> Result<Option<Value>, Fault> {
+    let path = system::get(cx.heap, cx.modules.state(), system::PATH)?;
+    let empty = path == Value::EMPTY_TUPLE
+        || (path.is_reference()
+            && cx.heap.kind(path)? == Kind::List
+            && list::get(cx.heap, path, 0)?.is_none());
+    if empty {
+        return Ok(None);
+    }
     let modules = system::get(cx.heap, cx.modules.state(), system::MODULES)?;
     if dict::used(cx.heap, modules)? == 0 {
         return Ok(None);
