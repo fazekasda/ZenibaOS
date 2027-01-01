@@ -98,3 +98,40 @@ pub mod example {
 - **A getter only reads.**
 - **A class of another module** is named with `#[py_class(module = "m", name = "x")] use super::m::X;`.
 - **Errors** are `Error` values: return `Err` or `Result`, and never panic.
+
+## A process
+
+`runner::Runner` owns the VM of one process and says what each slice showed. The owner of the runners holds the supervisor of `zeniba-core` and carries out its orders.
+
+| Order | Owner |
+|---|---|
+| `Load` | A new arena, stack, frames and `ProcessHost`, then `Runner::new`. An error goes to `finished`. |
+| `Pause`, `Resume` | Calls `slice` or does not. |
+| `Exit` | `Runner::exit`. After `false` it says `exited`, else it slices until `Turn::Exited`. |
+| `Drop` | Drops the runner, then says `dropped`. |
+
+| Turn | Supervisor |
+|---|---|
+| `Loaded` | `loaded` |
+| `Failing` | `failing`, then slices on, also out of a pause |
+| `Ran` | `slice` |
+| `Waits` | `slice` with `Slice::Alive` |
+| `Finished` | `finished` |
+| `Exited` | `exited` |
+
+`slice` runs the program for the fuel it is given, so a stop takes effect between two slices wherever the program is. Loading goes one step at a time, so that a failed load is `Broken` and not `Exception`. A failure is told twice. `Failing` comes first, so that it counts as a failure whatever asks the process to end from then on. The traceback is then written in slices, `Finished` follows it, and its last 512 bytes stay for the error page, from a whole character.
+
+**`on_exit`** is the last call of the VM (`Vm::end_with`). It starts as soon as the top frame lets a call in, also over a callback that hangs, then drops every frame and any exception that is not handled yet. So a program that catches everything cannot keep it from running, one that has used all its frames or its stack cannot either, and nothing wakes again. The supervisor's time limit ends an `on_exit` that does not end.
+
+**Calls.** Up to 8 calls of kept functions wait in the runner. It gives the VM one at a time, and leaves a slice to the program between two, so that calls that keep coming do not starve it. A program that waits with no room for the call gets a `RuntimeError`. A function that is released before its call has a frame is not called.
+
+**Sleeps** are timers of `Ipc`. The host notes `ticks_us` at the call, and the runner makes its timer after the run. The timer only says when to look: the wait ends when `ticks_us` says that the time has passed, and else the runner makes a timer for the rest. So a sleep never takes less than asked for, however late a slice runs after `now` was read. A sleep never fails: without a free timer it goes on without one, the runner looks at each slice and asks again, and `slice` says that it ran and not that it waits, so the owner comes back. It cancels the timer when the wait has ended. It takes the marks of its own timers only, with `Timers::take`.
+
+**Handles.** `Platform::close_handle` hears of each handle that the program or a collection closes. Dropping the runner closes none: the owner closes what the process still has open, by its id.
+
+What the next tasks use:
+
+- **Executors and jobs (RS80).** `Runner::slice` is what an executor runs, and `Turn::Waits` lets it sleep until the next deadline of `Ipc` or a result. A slice that says `Ran(Alive)` only because of a sleep without a timer uses almost no fuel, so the executor pauses about 1 ms between such slices. The system is a `Platform`. Jobs of the hardware are cancelled on `Drop`.
+- **Loading from the drive (RS32).** It reads the file, then passes `Program::Source` or `Program::Image`. The bytes are only read in `Runner::new`, which copies them into the arena in one step. For a large file the bytes have to come into the arena in pieces, which needs a way into the VM that `Runner::new` does not have: reading the file in pieces and passing one long slice keeps the long copy.
+- **Modules `zeniba` and `ipc` (RS33).** They take `ProcessHost<P>` as their host. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
+- **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.

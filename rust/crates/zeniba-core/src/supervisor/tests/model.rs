@@ -18,6 +18,7 @@ pub(super) enum Step {
     StartRepl,
     Loaded(ProcessId),
     Finished(ProcessId, Result<(), Cause>, u64),
+    Failing(ProcessId, Cause, u64),
     Exited(ProcessId),
     Dropped(ProcessId),
     Home(u64),
@@ -53,6 +54,8 @@ struct Proc {
     life: Life,
     paused: bool,
     dismissed: bool,
+    /// It was asked to end while it was still telling of its failure.
+    stop_waits: bool,
     busy_since: Option<u64>,
     asked: Option<u32>,
 }
@@ -137,6 +140,7 @@ impl Model {
             life: Life::Loading,
             paused: false,
             dismissed: false,
+            stop_waits: false,
             busy_since: None,
             asked: None,
         });
@@ -172,8 +176,12 @@ impl Model {
     }
 
     fn fail(&mut self, slot: Slot, cause: Cause, now: u64, out: &mut Vec<Order>) {
-        let app = self.proc(slot).app;
         self.kill(slot, End::Failed(cause), out);
+        self.count(slot, now);
+    }
+
+    fn count(&mut self, slot: Slot, now: u64) {
+        let app = self.proc(slot).app;
         if slot == Slot::Repl {
             return;
         }
@@ -352,6 +360,18 @@ impl Model {
                     (Life::Leaving(..), Ok(())) | (Life::Gone(_), _) => {}
                 }
             }
+            Step::Failing(id, cause, now) => {
+                let slot = self.slot_of(id)?;
+                let process = self.proc(slot);
+                if matches!(process.life, Life::Loading | Life::Live) {
+                    if process.asked.take().is_some() {
+                        out.push(Order::WithdrawNotResponding);
+                    }
+                    let until = now.saturating_add(ON_EXIT_MS);
+                    process.life = Life::Leaving(End::Failed(cause), until);
+                    self.count(slot, now);
+                }
+            }
             Step::Exited(id) => {
                 let slot = self.slot_of(id)?;
                 if let Life::Leaving(why, _) = self.proc(slot).life {
@@ -369,7 +389,14 @@ impl Model {
             }
             Step::Stop(id, now) => {
                 let slot = self.slot_of(id)?;
-                self.leave(slot, End::Stopped, now, &mut out);
+                let process = self.proc(slot);
+                match process.life {
+                    Life::Leaving(why @ End::Failed(_), _) if process.stop_waits => {
+                        self.kill(slot, why, &mut out);
+                    }
+                    Life::Leaving(End::Failed(_), _) => process.stop_waits = true,
+                    _ => self.leave(slot, End::Stopped, now, &mut out),
+                }
             }
             Step::Pause(id) | Step::Resume(id) => {
                 let pause = matches!(step, Step::Pause(_));
