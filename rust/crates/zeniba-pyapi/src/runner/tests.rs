@@ -11,7 +11,7 @@ use zeniba_core::{
     Ipc, MESSAGE, PAGE, ProcessId, RequestValues, TOPIC_VALUE, TOPICS, Time, TimerId, TopicValues,
 };
 use zeniba_py::module::ModuleList;
-use zeniba_py::{Frame, Status, Value, object};
+use zeniba_py::{Answer, Files, Frame, Stat, Status, Value, object};
 
 use super::{Platform, ProcessHost, Program, Runner, Turn};
 
@@ -67,6 +67,59 @@ struct Board {
     /// How many handles were made, and those that are open.
     opened: u64,
     open: Vec<u64>,
+    /// The files of the drive.
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// Every answer of the drive comes later, as the operation after the last.
+    slow: bool,
+    asked: Option<u32>,
+    bytes_read: usize,
+}
+
+/// The first operation of the drive.
+const DRIVE: u32 = 1 << 31;
+
+impl Board {
+    /// `Some` for an answer that has to be waited for: the call that asks
+    /// again after `asked` gets it.
+    fn later(&mut self) -> Option<u32> {
+        if !self.slow || self.asked.take().is_some() {
+            return None;
+        }
+        self.asked = Some(DRIVE);
+        self.asked
+    }
+
+    fn file(&self, path: &[u8]) -> Option<&[u8]> {
+        let found = self.files.iter().find(|file| file.0.as_bytes() == path);
+        found.map(|file| file.1.as_slice())
+    }
+}
+
+impl Files for Board {
+    fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
+        if let Some(operation) = self.later() {
+            return Answer::Later(operation);
+        }
+        Answer::Now(match self.file(path) {
+            Some(content) => Stat::File {
+                size: content.len() as u32,
+                mark: 0,
+            },
+            None => Stat::Missing,
+        })
+    }
+
+    fn read(&mut self, path: &[u8], _: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
+        if let Some(operation) = self.later() {
+            return Answer::Later(operation);
+        }
+        let content = self.file(path).unwrap_or_default();
+        let rest = content.get(offset as usize..).unwrap_or_default();
+        let count = rest.len().min(into.len());
+        into[..count].copy_from_slice(&rest[..count]);
+        self.bytes_read += count;
+        Answer::Now(count)
+    }
 }
 
 impl Board {
@@ -93,6 +146,10 @@ impl Platform for Board {
 
     fn unix_ns(&mut self) -> u64 {
         self.now_us * 1000
+    }
+
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        Some(self)
     }
 }
 
@@ -280,6 +337,7 @@ fn an_exit_takes_effect_wherever_the_program_is() {
             std::format!("import net\ndef bye():\n    print('bye')\nnet.set(bye)\n{program}");
         for slices in [40, 41, 45, 200] {
             let mut one = One::new(&source);
+            assert_eq!(one.until(64, |turn| turn == Turn::Loaded), Turn::Loaded);
             one.run(slices);
             assert!(one.exit(), "{program}");
             assert_eq!(one.end(), Turn::Exited, "{program}");
@@ -721,6 +779,110 @@ fn an_image_too_large_for_its_arena() {
         }
     }
     assert!(full > 0);
+}
+
+/// A process of the file `app/main.py` with this content.
+fn of_file(content: Option<&str>, slow: bool, words: usize) -> One {
+    let mut one = One::of(Program::File("app/main.py"), words).unwrap();
+    let drive = &mut one.runner.host().unwrap().platform;
+    drive.slow = slow;
+    if let Some(content) = content {
+        drive
+            .files
+            .push(("app/main.py", content.as_bytes().to_vec()));
+    }
+    one
+}
+
+#[test]
+fn runs_a_file_that_comes_in_pieces() {
+    let source = std::format!("{}print('file', __name__, __file__)\n", "#\n".repeat(5000));
+    let mut one = of_file(Some(&source), false, ARENA_WORDS);
+    // A piece takes more than the fuel of one slice.
+    assert_eq!(loads_by_pieces(&mut one, 64, 1), source.len());
+    assert_eq!(one.written(), "");
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "file __main__ app/main.py\n");
+}
+
+/// Slices `one` until it is loaded, and says how many bytes it has read. No
+/// slice reads more than `pieces` of them.
+fn loads_by_pieces(one: &mut One, fuel: u32, pieces: usize) -> usize {
+    let mut read = 0;
+    loop {
+        let turn = one.slice(fuel);
+        let now = one.runner.host().unwrap().platform.bytes_read;
+        assert!(now - read <= pieces * 4096, "{}", now - read);
+        read = now;
+        match turn {
+            Turn::Ran(Slice::Busy) => {}
+            turn => {
+                assert_eq!(turn, Turn::Loaded);
+                return read;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_large_file_of_a_fast_drive_comes_in_many_slices() {
+    let source = "#\n".repeat(500_000);
+    let mut one = of_file(Some(&source), false, 1024 * 1024);
+    // A piece is 128 of the fuel, so 400 of it are four pieces.
+    assert_eq!(loads_by_pieces(&mut one, 400, 4), source.len());
+}
+
+#[test]
+fn waits_for_a_file_of_a_slow_drive() {
+    let mut one = of_file(Some("print('slow')\n"), true, ARENA_WORDS);
+    let mut waits = 0;
+    loop {
+        match one.slice(64) {
+            Turn::Waits => {
+                waits += 1;
+                assert!(one.runner.deliver(DRIVE, Value::NONE));
+            }
+            Turn::Ran(_) => {}
+            turn => {
+                assert_eq!(turn, Turn::Loaded);
+                break;
+            }
+        }
+    }
+    // One `stat` and one read.
+    assert_eq!(waits, 2);
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "slow\n");
+}
+
+#[test]
+fn a_file_that_is_missing_or_no_python_is_broken() {
+    for content in [None, Some("def\n")] {
+        let mut one = of_file(content, false, ARENA_WORDS);
+        assert_eq!(one.end(), Turn::Finished(Err(Cause::Broken)), "{content:?}");
+        assert_eq!(one.written(), one.text());
+    }
+    // A failure of what it runs is one of the program.
+    let mut one = of_file(Some("raise ValueError\n"), false, ARENA_WORDS);
+    assert_eq!(one.until(64, |turn| turn == Turn::Loaded), Turn::Loaded);
+    assert_eq!(one.end(), Turn::Finished(Err(Cause::Exception)));
+}
+
+#[test]
+fn a_file_too_large_for_its_arena() {
+    let large = "#\n".repeat(20_000);
+    let mut one = of_file(Some(&large), false, 4096);
+    assert_eq!(one.end(), Turn::Finished(Err(Cause::ArenaFull)));
+}
+
+#[test]
+fn a_program_of_a_file_imports_what_lies_beside_it() {
+    let source = "import sys, helper\nprint(helper.x, sys.path, sys.argv)\n";
+    let mut one = of_file(Some(source), false, ARENA_WORDS);
+    let drive = &mut one.runner.host().unwrap().platform;
+    drive.files.push(("app/helper.py", b"x = 1\n".to_vec()));
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "1 ['app'] ['app/main.py']\n");
 }
 
 /// Where a process is when its VM breaks.

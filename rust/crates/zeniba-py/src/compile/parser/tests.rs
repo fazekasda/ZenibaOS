@@ -1015,3 +1015,40 @@ fn an_integer_literal_beyond_the_cap_is_refused() {
     let found = parse_in(1 << 17, Input::File, source.as_bytes(), 1000);
     assert_eq!(found, Err((ParseError::IntegerTooLarge, 1)));
 }
+
+/// The most words that one step of the parser copies and charges.
+fn longest_step(source: &str) -> usize {
+    let mut memory = std::vec![0; 1 << 17];
+    let mut heap = Heap::new(&mut memory).unwrap();
+    let mut names = Names::new();
+    let source = new_bytes(&mut heap, source.as_bytes()).unwrap();
+    let parser = new_parser(&mut heap, source, Input::File).unwrap();
+    crate::host::largest::end_step();
+    crate::host::largest::take();
+    loop {
+        // One piece of work for each call.
+        let found = parse_step(&mut heap, &mut names, parser, &mut 1).unwrap();
+        crate::host::largest::end_step();
+        match found {
+            Parsed::More => {}
+            Parsed::Done(_) => return crate::host::largest::take(),
+            Parsed::Failed { error, .. } => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
+fn a_long_literal_is_copied_in_pieces() {
+    let text = "a".repeat(40_000);
+    let digits = "0".repeat(40_000);
+    for literal in [
+        std::format!("b'{text}'"),
+        std::format!("'{text}'"),
+        std::format!("'{}' '{}'", &text[..20_000], &text[..20_000]),
+        std::format!("'''{text}'''"),
+        digits,
+    ] {
+        let words = longest_step(&std::format!("x = {literal}\n"));
+        assert!((256..=512).contains(&words), "{words}");
+    }
+}

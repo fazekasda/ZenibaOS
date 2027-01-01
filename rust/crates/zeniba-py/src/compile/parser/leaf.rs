@@ -18,6 +18,8 @@ const MAX_NAME_LEN: usize = 255;
 /// A `str` up to this length becomes a name, as in MicroPython. A longer one
 /// does only if it is a static name already.
 const INTERN_LEN: usize = 10;
+/// Bytes of a literal that one step copies.
+const LITERAL_PIECE: usize = 1024;
 
 impl State {
     /// Makes the leaf of the current token, whose text is valid until the next
@@ -48,16 +50,23 @@ impl State {
                     value => self.push_leaf(heap, value.unwrap_or(name))?,
                 }
             }
+            // Copied in pieces, and then read as a short one is.
+            kind @ (TokenKind::Integer | TokenKind::String | TokenKind::Bytes)
+                if text(heap, &token)?.len() > LITERAL_PIECE =>
+            {
+                let len = text(heap, &token)?.len();
+                let kind = match kind {
+                    TokenKind::String => Kind::Str,
+                    _ => Kind::Bytes,
+                };
+                self.pending = heap.alloc_bytes_uninit(kind, len)?;
+                self.fold_index = 0;
+                self.phase = Phase::Copy;
+            }
             TokenKind::Integer => {
                 let digits = copy_text(heap, &token, Kind::Bytes)?;
                 charge(fuel, heap.bytes(digits)?.len() / 4);
-                match int::parse(heap, digits, 0).map_err(integer_error)? {
-                    Begun::Done(number) => self.number(heap, number)?,
-                    Begun::Job(job) => {
-                        self.integer = job.save()?;
-                        self.phase = Phase::Integer;
-                    }
-                }
+                self.begin_integer(heap, digits)?;
             }
             TokenKind::FloatOrImag => {
                 let bytes = text(heap, &token)?;
@@ -95,6 +104,54 @@ impl State {
             kind => self.push_leaf(heap, node::token(kind))?,
         }
         Ok(())
+    }
+
+    fn begin_integer(&mut self, heap: &mut Heap<'_>, digits: Value) -> Result<(), Stop> {
+        match int::parse(heap, digits, 0).map_err(integer_error)? {
+            Begun::Done(number) => self.number(heap, number)?,
+            Begun::Job(job) => {
+                self.integer = job.save()?;
+                self.phase = Phase::Integer;
+            }
+        }
+        Ok(())
+    }
+
+    /// One piece of a long literal. `fold_index` counts the bytes that are
+    /// there.
+    pub(super) fn copy_literal(&mut self, heap: &mut Heap<'_>, fuel: &mut u32) -> Result<(), Stop> {
+        let len = text(heap, &self.token)?.len();
+        let done = self.fold_index;
+        let end = len.min(done.saturating_add(LITERAL_PIECE));
+        let from = self.token.start as usize + done;
+        heap.copy_bytes(self.token.block, from, self.pending, done, end - done)?;
+        // Read, and written.
+        charge(fuel, (end - done) / 2);
+        if self.token.kind == TokenKind::String {
+            let bytes = heap.bytes(self.pending)?;
+            // A character that the last piece has cut is checked from its start.
+            let mut first = done;
+            while done - first < 3 && bytes.get(first).is_some_and(|b| b & 0xc0 == 0x80) {
+                first = first.saturating_sub(1);
+            }
+            match core::str::from_utf8(bytes.get(first..end).ok_or(Fault::Corrupt)?) {
+                Ok(_) => {}
+                Err(error) if error.error_len().is_none() && end < len => {}
+                Err(_) => return Err(ParseError::NotUtf8.into()),
+            }
+        }
+        if end < len {
+            self.fold_index = end;
+            return Ok(());
+        }
+        self.fold_index = 0;
+        if self.token.kind == TokenKind::Integer {
+            let digits = core::mem::replace(&mut self.pending, Value::NULL);
+            self.begin_integer(heap, digits)
+        } else {
+            self.phase = Phase::Wrap;
+            Ok(())
+        }
     }
 
     /// One piece of a long integer literal.

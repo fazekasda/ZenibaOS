@@ -48,7 +48,7 @@ impl State {
             heap.copy_bytes(bytes, 0, new, 0, self.out_len)?;
             heap.free(bytes)?;
             set(heap, self.out, 0, new)?;
-            self.cost += (self.out_len / 64) as u32;
+            self.cost += (self.out_len / 32) as u32;
             bytes = new;
         }
         Ok(bytes)
@@ -209,7 +209,8 @@ impl State {
             let part = copy.get(from..from + count).ok_or(Fault::Corrupt)?;
             self.append(heap, part)?;
         }
-        self.cost += (count / 64) as u32;
+        // Read and written: a word of fuel for 32 bytes.
+        self.cost += (count / 32) as u32;
         if count < left {
             self.push(heap, Task::WriteBytes, source, from + count, 0)?;
         }

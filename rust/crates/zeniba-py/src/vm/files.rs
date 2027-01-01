@@ -8,9 +8,9 @@
 // Copyright (c) 2014 Paul Sokolovsky
 // Copyright (c) 2021 Jim Mussared
 
-use super::Vm;
 use super::dynamic::{self, Progress, new_message};
 use super::native::{Native, Step};
+use super::{Frame, State, Vm};
 use crate::attribute::Loaded;
 use crate::heap::{Heap, Kind};
 use crate::host::{Answer, MARK_MASK, Stat};
@@ -62,10 +62,16 @@ const GLOBALS: usize = 21;
 const LOCALS: usize = 22;
 /// The mark that `stat` gave for `FILE`.
 const MARK: usize = 23;
-const SLOTS: usize = 24;
+/// Not `NULL` once `-m` of a package has gone on to its `__main__`.
+const FALLBACK: usize = 24;
+const SLOTS: usize = 25;
 /// Slots on top of them: a call is made from copies of the callee and its
 /// three arguments at most, and leaves its result there.
 const SPARE: u16 = 4;
+
+/// `FROM` of the frame that runs the module of [`Vm::start_module`], which no
+/// program can give to `__import__`.
+const AS_MAIN: Value = Value::MARKER;
 
 /// Bytes that one step reads from a file.
 const PIECE: usize = 4096;
@@ -127,6 +133,7 @@ const ADOPTED: u8 = 19;
 const SIZE_OF_FILE: u8 = 20;
 /// Raises the `OSError` of the number in `SIZE`.
 const FAILED: u8 = 21;
+const REGISTER_MAIN: u8 = 22;
 
 fn small(n: usize) -> Result<Value, Fault> {
     i32::try_from(n)
@@ -358,6 +365,7 @@ fn run(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         },
         NEW_MODULE => new_module(frame),
         REGISTER => register(frame),
+        REGISTER_MAIN => register_main(frame),
         STAT_INIT_PY => Ok(match look(frame, b"/__init__.py", STAT_INIT_PY)? {
             Err(step) => step,
             Ok(Stat::File { size, mark }) => found(frame, size, mark, SET_FILE)?,
@@ -463,12 +471,19 @@ fn setup(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         let package = dict::get(context.heap, globals, names::__PATH__)?.is_some();
         // A package counts as one level of its own.
         level -= usize::from(package);
-        let Some(current) = dict::get(context.heap, globals, names::__NAME__)? else {
+        let Some(mut current) = dict::get(context.heap, globals, names::__NAME__)? else {
             let args = context.heap.alloc_filling(Kind::Tuple, 1)?;
             context.heap.fill(args, &[names::__NAME__])?;
             let error = exception::new(context.heap, object::KEY_ERROR, args)?;
             return Err(frame.throw(error));
         };
+        // The module of `-m` has its own name under `__main__`.
+        if current == names::__MAIN__
+            && let Some(own) = dict::get(context.heap, globals, names::__MAIN__)?
+            && matches!(string::text(context.heap, own)?, Some(Text::Str(_)))
+        {
+            current = own;
+        }
         // Read where it is: it may be longer than any name that comes of it.
         let Some(Text::Str(current) | Text::Bytes(current)) = string::text(context.heap, current)?
         else {
@@ -535,7 +550,11 @@ fn next_part(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     if done >= full.len {
         let from = frame.slot(FROM)?;
         let which = if from == Value::NONE { TOP } else { OUTER };
-        return Ok(Step::Done(frame.slot(which)?));
+        let module = frame.slot(which)?;
+        if from == AS_MAIN && run_package(frame, module, full)? {
+            return Ok(Step::More(NEXT_PART));
+        }
+        return Ok(Step::Done(module));
     }
     // A part has at least one byte, so each round gets on. A dot at the start
     // of the name belongs to the first part, as in the reference.
@@ -564,6 +583,26 @@ fn next_part(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     frame.set_slot(KEY, key)?;
     Ok(Step::More(LOOK_UP))
+}
+
+/// `-m` of a package goes on with its module `__main__`, once.
+fn run_package(frame: &mut Native<'_, '_>, module: Value, mut full: Path) -> Result<bool, Fault> {
+    let heap = frame.context().heap;
+    let Some(globals) = module::globals_of(heap, module)? else {
+        return Ok(false);
+    };
+    let path = dict::get(heap, globals, names::__PATH__)?;
+    if path.is_none() || !frame.slot(FALLBACK)?.is_null() {
+        return Ok(false);
+    }
+    append(frame, &mut full, b".__main__")?;
+    if full.len > NAME_MAX {
+        return Err(frame.context().raise(Error::NameTooLong));
+    }
+    let name = new_str(frame.context().heap, full.bytes())?;
+    frame.set_slot(FULL, name)?;
+    frame.set_slot(FALLBACK, Value::TRUE)?;
+    Ok(true)
 }
 
 /// Looks for the part in `sys.modules` and in the built-in modules.
@@ -734,8 +773,23 @@ fn new_module(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     dict::set(heap, globals, names::__NAME__, key)?;
     dict::set(heap, globals, name, value)?;
     let module = module::new_file_module(heap, globals)?;
+    // The last part of what `-m` names runs as `__main__`, unless it is a
+    // package, as with `MICROPY_MODULE_OVERRIDE_MAIN_IMPORT`. Its own name
+    // stays for the relative imports.
+    if !folder && frame.slot(FROM)? == AS_MAIN && is_last(frame)? {
+        let heap = frame.context().heap;
+        dict::set(heap, globals, names::__NAME__, names::__MAIN__)?;
+        dict::set(heap, globals, names::__MAIN__, key)?;
+    }
     frame.set_slot(MODULE, module)?;
     Ok(Step::More(REGISTER))
+}
+
+/// Whether the part in `KEY` is the last of the name.
+fn is_last(frame: &mut Native<'_, '_>) -> Result<bool, Fault> {
+    let (full, key) = (frame.slot(FULL)?, frame.slot(KEY)?);
+    let heap = frame.context().heap;
+    Ok(string::str_bytes(heap, full)?.len() == string::str_bytes(heap, key)?.len())
 }
 
 /// Puts the module into `sys.modules` before its code runs, so that a circular
@@ -755,12 +809,30 @@ fn register(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         return Ok(Step::More(REGISTER));
     }
     frame.set_slot(ADDED, Value::TRUE)?;
+    if frame.slot(FROM)? == AS_MAIN && frame.slot(SIZE)? != Value::NULL && is_last(frame)? {
+        // It is also `sys.modules["__main__"]`.
+        return Ok(Step::More(REGISTER_MAIN));
+    }
     Ok(if frame.slot(SIZE)?.is_null() {
         frame.set_slot(FILE, Value::NULL)?;
         Step::More(STAT_INIT_PY)
     } else {
         Step::More(OPEN)
     })
+}
+
+/// Puts the module of `-m` into `sys.modules` under `__main__` too.
+fn register_main(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    let loaded = modules(frame)?;
+    let module = frame.slot(MODULE)?;
+    let mut context = frame.context();
+    context.charge(dict::store_cost(context.heap, loaded, names::__MAIN__)?);
+    Ok(
+        match dict::set_step(context.heap, loaded, names::__MAIN__, module)? {
+            true => Step::More(OPEN),
+            false => Step::More(REGISTER_MAIN),
+        },
+    )
 }
 
 /// `__file__` of a package with an `__init__`.
@@ -833,12 +905,16 @@ fn read(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 fn build(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     let work = frame.slot(WORK)?;
     if work.is_null() {
-        let frame_is_import = frame.slot(GLOBALS)?.is_null();
+        // `execfile` takes every file for a source. An import and a program
+        // that is a file take the suffix.
+        let by_suffix = frame.slot(GLOBALS)?.is_null() || frame.slot(FROM)? == AS_MAIN;
         let (data, file) = (frame.slot(DATA)?, frame.slot(FILE)?);
         let path = copy_of(frame, FILE)?;
         let heap = frame.context().heap;
-        // `execfile` takes every file for a source.
-        let image = path.bytes().ends_with(b".mpy") && frame_is_import;
+        // A file whose whole name is `.mpy` has no suffix.
+        let stem = path.bytes().strip_suffix(b".mpy");
+        let named = stem.is_some_and(|stem| !stem.is_empty() && !stem.ends_with(b"/"));
+        let image = named && by_suffix;
         let work = match image {
             true => dynamic::new_image_build(heap, data, file)?,
             false => dynamic::new_build(heap, data, file, crate::compile::parser::Input::File)?,
@@ -877,6 +953,8 @@ fn execute(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     code::set_globals(context.heap, module_context, globals)?;
     frame.set_slot(0, function)?;
     frame.set_slot(WORK, Value::NULL)?;
+    // The first code of a program that is a file: it is loaded.
+    frame.note_code_of_program();
     Ok(Step::Execute {
         locals,
         then: EXECUTED,
@@ -989,6 +1067,85 @@ fn size_of_file(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
 }
 
 impl Vm<'_> {
+    /// Takes the Python file at this path of [`Host::files`] as the program:
+    /// [`Vm::run`] reads it in pieces, builds it and runs it as `__main__`. A
+    /// path that ends in `.mpy` is an image. A file that is not there raises
+    /// `OSError` in the program.
+    ///
+    /// [`Host::files`]: crate::Host::files
+    pub fn start_file(&mut self, path: &str) -> Result<(), Fault> {
+        self.start_program(path, false)
+    }
+
+    /// Takes a module as the program, as `-m` of MicroPython's Unix program
+    /// does: it is looked for as `import` does and runs as `__main__`. Of a
+    /// package, its module `__main__` runs after it.
+    pub fn start_module(&mut self, name: &str) -> Result<(), Fault> {
+        self.start_program(name, true)
+    }
+
+    fn start_program(&mut self, text: &str, module: bool) -> Result<(), Fault> {
+        self.prepare()?;
+        let globals = dict::new_dict(&mut self.heap)?;
+        dict::set(&mut self.heap, globals, names::__NAME__, names::__MAIN__)?;
+        let text = string::new_str(&mut self.heap, text.as_bytes())?.ok_or(Fault::Corrupt)?;
+        if !module {
+            dict::set(&mut self.heap, globals, names::__FILE__, text)?;
+        }
+        self.globals = globals;
+        self.loader = text;
+        self.module = Value::bool(module);
+        self.reading = true;
+        self.state = State::Opening;
+        Ok(())
+    }
+
+    /// The first step of [`Vm::start_file`] and [`Vm::start_module`]: gives the
+    /// program the frame of `__import__`, which ends the program when it is
+    /// done.
+    pub(super) fn open_program(&mut self) -> Result<(), Fault> {
+        self.fuel = self.fuel.saturating_sub(1);
+        let slots = SLOTS + usize::from(SPARE);
+        if self.frames.is_empty() || slots > self.stack.len() {
+            return Err(self.context().raise(Error::Recursion));
+        }
+        let module = self.module == Value::TRUE;
+        let (given, phase) = match module {
+            true => (ARGUMENTS, SETUP),
+            false => (SLOTS, SIZE_OF_FILE),
+        };
+        let region = self.stack.get_mut(..slots).ok_or(Fault::Corrupt)?;
+        region.fill(Value::NULL);
+        let mut set = |at: usize, value: Value| {
+            *region.get_mut(at).ok_or(Fault::Corrupt)? = value;
+            Ok::<(), Fault>(())
+        };
+        if module {
+            set(NAME_ARG, self.loader)?;
+            set(GLOBALS_ARG, Value::NONE)?;
+            set(GLOBALS_ARG + 1, Value::NONE)?;
+            set(FROM_ARG, AS_MAIN)?;
+            set(LEVEL_ARG, Value::int(0).ok_or(Fault::Corrupt)?)?;
+        } else {
+            set(FILE, self.loader)?;
+            set(GLOBALS, self.globals)?;
+            set(LOCALS, self.globals)?;
+            set(FROM, AS_MAIN)?;
+        }
+        self.push_frame(Frame {
+            function: object::IMPORT,
+            size: u32::try_from(slots).map_err(|_| Fault::Corrupt)?,
+            n_state: u16::try_from(slots).map_err(|_| Fault::Corrupt)?,
+            sp: u16::try_from(given).map_err(|_| Fault::Corrupt)?,
+            phase,
+            ..Frame::EMPTY
+        })?;
+        self.loader = Value::NULL;
+        self.module = Value::NULL;
+        self.state = State::Running;
+        Ok(())
+    }
+
     /// The module of `__main__`, which `import __main__` gives.
     pub(super) fn main_module(&mut self) -> Result<Value, Fault> {
         if self.main_module.is_null() {

@@ -180,14 +180,24 @@ fn finish(vm: &mut Vm<'_>, how: How) -> Status {
 
 /// What the program writes, with the report of an uncaught exception.
 fn ran(files: &mut Drive, how: How, program: &str) -> String {
+    outcome(files, how, |vm| {
+        vm.start_source(program.as_bytes(), "main.py", Input::File)
+    })
+}
+
+/// The output of the program that `start` gives the VM.
+fn outcome(
+    files: &mut Drive,
+    how: How,
+    start: impl FnOnce(&mut Vm<'_>) -> Result<(), Fault>,
+) -> String {
     let room = Room::default();
     let mut arena = std::vec![0; 256 * 1024];
     let mut stack = std::vec![Value::NULL; room.stack];
     let mut frames = std::vec![Frame::EMPTY; room.frames];
     files.later = how.later;
     let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, files).unwrap();
-    vm.start_source(program.as_bytes(), "main.py", Input::File)
-        .unwrap();
+    start(&mut vm).unwrap();
     vm.set_arguments(&["main.py"], &[""]).unwrap();
     match finish(&mut vm, how) {
         Status::Finished => {}
@@ -798,4 +808,128 @@ fn dir_of_a_module_of_a_file_lists_its_globals() {
          ['__class__', '__dict__', '__file__', '__name__', '__path__', 'sub', 'y']\n\
          ['__class__', '__dict__', '__file__', '__name__', 'z']\n",
     );
+}
+
+/// What a program that is a file or a module writes, however it is driven.
+#[track_caller]
+fn starts(files: &[(&'static str, &str)], module: bool, what: &str, expected: &str) {
+    for how in HOWS {
+        let got = outcome(&mut drive(files), how, |vm| match module {
+            true => vm.start_module(what),
+            false => vm.start_file(what),
+        });
+        assert_eq!(
+            got, expected,
+            "fuel {} collect {} later {}",
+            how.fuel, how.collect, how.later
+        );
+    }
+}
+
+#[test]
+fn a_program_of_a_file() {
+    starts(
+        &[(
+            "app/main.py",
+            "import sys, __main__\nx = 1\nprint(__name__, __file__, __main__.x, 'x' in sys.modules)\n",
+        )],
+        false,
+        "app/main.py",
+        "__main__ app/main.py 1 False\n",
+    );
+    starts(
+        &[("bad.py", "x = 1\n1 // 0\n")],
+        false,
+        "bad.py",
+        "Traceback (most recent call last):\n  File \"bad.py\", line 2, in <module>\nZeroDivisionError: divide by zero\n",
+    );
+    starts(&[], false, "gone.py", "OSError: [Errno 2] ENOENT\n");
+}
+
+#[test]
+fn a_program_of_a_module() {
+    let files = &[
+        ("pkg/__init__.py", "print('init', __name__)\n"),
+        (
+            "pkg/run.py",
+            "import sys\nfrom . import other\nprint(__name__, sys.modules['__main__'] is sys.modules['pkg.run'])\n",
+        ),
+        ("pkg/other.py", "print('other', __name__)\n"),
+        (
+            "pkg/__main__.py",
+            "from .other import __name__ as n\nprint('main', __name__, n)\n",
+        ),
+    ];
+    starts(
+        files,
+        true,
+        "pkg.run",
+        "init pkg\nother pkg.other\n__main__ True\n",
+    );
+    starts(
+        files,
+        true,
+        "pkg",
+        "init pkg\nother pkg.other\nmain __main__ pkg.other\n",
+    );
+}
+
+#[test]
+fn loading_an_image_charges_the_words_it_copies() {
+    // 30,000 bytes are 15,000 words to read and write, about 940 of fuel.
+    let source = format!("x = b'{}'\n", "a".repeat(30_000));
+    let image = super::unwrap_tests::compile(&source);
+    let mut files = drive(&[]);
+    let room = Room::default();
+    let mut arena = std::vec![0; 1024 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+    vm.start(&image).unwrap();
+    let mut slices = 0;
+    while vm.is_loading() {
+        assert_eq!(vm.run_load(100), Status::Spent);
+        slices += 1;
+    }
+    assert!(slices >= 9, "{slices}");
+}
+
+#[test]
+fn a_long_literal_keeps_its_characters() {
+    // Characters of two and three bytes lie across the ends of the pieces.
+    let source = format!("x = '{}'\n", "é€".repeat(1000));
+    writes(
+        &[("m.py", source.leak())],
+        "import m\nprint(len(m.x), m.x == 'é€' * 1000)\n",
+        "2000 True\n",
+    );
+    let mut files = drive(&[]);
+    let mut bad = format!("x = '{}", "a".repeat(2000)).into_bytes();
+    bad.extend(b"\xe2\x82'\n");
+    files.files.push(("bad.py", bad));
+    let output = ran(
+        &mut files,
+        AT_ONCE,
+        "try:\n    import bad\nexcept SyntaxError:\n    print('bad')\n",
+    );
+    assert_eq!(output, "bad\n");
+}
+
+#[test]
+fn a_program_of_a_module_goes_on_once() {
+    let files = &[
+        ("nested/__init__.py", ""),
+        ("nested/__main__/__init__.py", "print('init', __name__)\n"),
+        ("nested/__main__/__main__.py", "print('main', __name__)\n"),
+    ];
+    let expected = "init nested.__main__\nmain __main__\n";
+    starts(files, true, "nested.__main__", expected);
+    // From the package above, the `__main__` of `__main__` is not looked for.
+    starts(files, true, "nested", "init nested.__main__\n");
+}
+
+#[test]
+fn a_file_named_mpy_alone_is_a_source() {
+    starts(&[(".mpy", "print(1)\n")], false, ".mpy", "1\n");
+    starts(&[("d/.mpy", "print(2)\n")], false, "d/.mpy", "2\n");
 }

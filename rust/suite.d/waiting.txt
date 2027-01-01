@@ -66,7 +66,6 @@ basics/sys_stdio.py  RS82: sys.stdin, sys.stdout and sys.stderr
 basics/sys_stdio_buffer.py  RS82: sys.stdin, sys.stdout and sys.stderr
 basics/sys_tracebacklimit.py  RS82: module io; sys.tracebacklimit is not provided
 basics/tuple_subclass.py  RS13 RS32 RS83: classes, module collections, import
-cmdline/cmd_file_variable.py  RS32: __file__ of the main program, which comes with reading it from a file
 cmdline/cmd_optimise.py  RS15: optimisation levels of our compiler
 extmod/json_dump.py  RS82: module io
 extmod/json_dump_iobase.py  RS82: module io

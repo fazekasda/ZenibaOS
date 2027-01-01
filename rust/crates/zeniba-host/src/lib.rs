@@ -5,4 +5,3 @@
 pub mod args;
 pub mod files;
 pub mod lists;
-pub mod modules;

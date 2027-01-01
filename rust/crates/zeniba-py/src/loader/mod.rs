@@ -215,7 +215,8 @@ pub fn new_loader(heap: &mut Heap<'_>, image: Value) -> Result<Value, Fault> {
 }
 
 /// Does about `fuel` pieces of work, and at least one. A piece reads a name, a
-/// constant or a few bytes of a function, or copies 256 bytes.
+/// constant or a few bytes of a function, or copies 256 bytes. The words that
+/// it copies are counted in the heap, and the VM charges them after the step.
 pub fn load_step(
     heap: &mut Heap<'_>,
     names: &mut Names,
@@ -354,6 +355,8 @@ fn name(heap: &mut Heap<'_>, names: &mut Names, loader: Value) -> Result<(), Sto
             None => {
                 let text = heap.alloc_bytes_uninit(Kind::Str, len)?;
                 heap.copy_bytes(context.image, start, text, 0, len)?;
+                // Read, and written.
+                heap.note_read(2 * len.div_ceil(4));
                 names
                     .intern_value(heap, text)?
                     .map_err(|_| LoadError::NotUtf8)?
@@ -537,7 +540,9 @@ fn integer_piece(heap: &mut Heap<'_>, loader: Value, state: Value) -> Result<(),
     }
     let mut parse = Parse::load(&slots)?;
     let mut budget = Budget::new(INTEGER_PIECE);
-    let done = parse.step(heap, &mut budget).map_err(integer_failure)?;
+    let done = parse.step(heap, &mut budget);
+    heap.note_read(budget.used());
+    let done = done.map_err(integer_failure)?;
     // The step changed blocks, so its state is kept at once.
     save_parse(heap, state, &parse)?;
     if let Some(value) = done {
@@ -557,9 +562,13 @@ fn copy_piece(heap: &mut Heap<'_>, loader: Value) -> Result<(), Stop> {
     let len = heap.bytes(pending)?.len();
     let piece = len.saturating_sub(copied).min(COPY_PIECE);
     heap.copy_bytes(image, position + copied, pending, copied, piece)?;
+    // Read, and written.
+    heap.note_read(2 * piece.div_ceil(4));
     let copied = copied + piece;
     set_number(heap, loader, Field::Copied, copied as u32)?;
     if heap.kind(pending)? == Kind::Str {
+        // Read once more for the check.
+        heap.note_read(piece.div_ceil(4));
         let checked = number(heap, loader, Field::Checked)? as usize;
         let text = heap
             .bytes(pending)?
