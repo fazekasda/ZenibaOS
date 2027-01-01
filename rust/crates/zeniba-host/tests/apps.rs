@@ -1,5 +1,6 @@
 //! Runs each app of `tests/apps` as the badge would and compares what it
-//! writes with `expected.txt`. `script.txt` says what happens to it.
+//! writes with `expected.txt`. `script.txt` says what happens to it. Only a
+//! folder with `error.txt` may end with an error, which is that text.
 
 #![allow(clippy::panic, reason = "a test fails by panicking")]
 
@@ -21,10 +22,14 @@ fn every_app_writes_what_it_is_expected_to() {
     for folder in folders {
         let read = |name| fs::read_to_string(folder.join(name)).unwrap_or_default();
         let steps = script(&read("script.txt"));
-        let run = steps.and_then(|steps| Sim::new(&folder)?.run(&steps));
-        let written = run.unwrap_or_else(|error| error);
-        if written != read("expected.txt") {
-            failed.push(format!("== {}\n{written}", folder.display()));
+        let run = steps.and_then(|steps| Ok(Sim::new(&folder)?.run(&steps)));
+        let (written, error) = match run {
+            Ok(run) => (run.written, run.error.unwrap_or_default()),
+            Err(error) => (String::new(), error),
+        };
+        if written != read("expected.txt") || error != read("error.txt").trim_end() {
+            let folder = folder.display();
+            failed.push(format!("== {folder}\n{written}error: {error}\n"));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join(""));

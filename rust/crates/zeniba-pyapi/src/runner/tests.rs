@@ -61,6 +61,8 @@ struct Board {
     written: Vec<u8>,
     now_us: u64,
     kept: Option<u32>,
+    /// How far `ticks_us` goes on at each call.
+    ticks_step: u64,
     /// What `ticks_us` is ahead of the time of `Ipc`.
     ticks_from: u64,
     /// How many handles were made, and those that are open.
@@ -143,6 +145,7 @@ impl Platform for Board {
     }
 
     fn ticks_us(&mut self) -> u64 {
+        self.now_us += self.ticks_step;
         self.now_us
     }
 
@@ -1383,4 +1386,17 @@ print('fits')
     one.runner.release(number);
     assert_eq!(one.end(), Turn::Finished(Ok(())), "{}", one.text());
     assert_eq!(one.written(), "fits\n");
+}
+
+/// The clock goes on between the call of `sleep` and the making of its timer,
+/// which is then for what is left.
+#[test]
+fn a_sleep_counts_from_its_call() {
+    for (step_us, left) in [(3_000, 7), (20_000, 0)] {
+        let mut one = One::new("import time\ntime.sleep_ms(10)\n");
+        one.runner.host().unwrap().platform.ticks_step = step_us;
+        one.until(64, |turn| turn == Turn::Waits);
+        let due = one.ipc.lock().timers.next_deadline();
+        assert_eq!(due, Some(Time(one.now + left)), "{step_us}");
+    }
 }

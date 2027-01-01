@@ -1,5 +1,6 @@
 front: Traceback (most recent call last):
 front:   File "main.py", line 1
 front: SyntaxError: invalid syntax
+system: front ran no instruction
 system: front ended: Failed(Broken)
 system: error page: Broken

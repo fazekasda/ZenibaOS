@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zeniba_core::supervisor::{App, Order, Orders, Place, Starter, State, Supervisor};
 use zeniba_core::{
     Ipc, MESSAGE, POOL, ProcessId, RequestValues, Slot, TOPIC_VALUE, TOPICS, Time, TopicValues,
+    WakeSet,
 };
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
 use zeniba_pyapi::MODULES;
@@ -190,9 +191,23 @@ impl Platform for Machine {
     }
 }
 
+/// A process with what its owner keeps of it. It gets slices as `Owner` of
+/// `zeniba-pyapi` gives them: one that waits only when something wakes it.
 struct Process {
     runner: Runner<'static, Machine>,
+    /// It has something to do.
+    ready: bool,
     paused: bool,
+    /// It writes its traceback or runs `on_exit`, which no pause stops.
+    ending: bool,
+    /// It has run a Python instruction.
+    ran: bool,
+}
+
+impl Process {
+    fn runs(&self) -> bool {
+        self.ready && (!self.paused || self.ending)
+    }
 }
 
 fn name(slot: Slot) -> &'static str {
@@ -204,6 +219,14 @@ fn name(slot: Slot) -> &'static str {
 
 fn leak<T: Clone>(value: T, len: usize) -> &'static mut [T] {
     Box::leak(vec![value; len].into_boxed_slice())
+}
+
+/// What a run showed.
+pub struct Run {
+    /// The lines of the processes and of `system:`.
+    pub written: String,
+    /// What is wrong with the run itself.
+    pub error: Option<String>,
 }
 
 /// The app of one folder and its processes.
@@ -263,10 +286,8 @@ impl Sim {
         Ok(())
     }
 
-    /// Runs until no process is left or nothing can happen any more, and says
-    /// what was written. The error has that too, and says that the script
-    /// still had a step.
-    pub fn run(mut self, script: &[Step]) -> Result<String, String> {
+    /// Runs until no process is left or nothing can happen any more.
+    pub fn run(mut self, script: &[Step]) -> Run {
         let mut script: VecDeque<Step> = script.iter().copied().collect();
         while self.any_live() {
             let now = self.shared.now();
@@ -275,13 +296,14 @@ impl Sim {
                     self.act(action);
                 }
             }
-            let _ = self.shared.ipc(|ipc| ipc.expire(now));
+            let woken = self.shared.ipc(|ipc| ipc.expire(now));
+            self.wake(woken);
             let orders = self.supervisor.expire(now);
             self.carry_out(orders);
-            let mut ran = false;
             for slot in SLOTS {
-                ran |= self.slice(slot);
+                self.slice(slot);
             }
+            let runnable = self.processes.iter().any(Process::runs);
             // The next time at which something happens without a process.
             let deadlines = [
                 self.shared.ipc(|ipc| ipc.next_deadline()),
@@ -290,7 +312,7 @@ impl Sim {
             ];
             let loads = self.processes.iter().map(|p| p.runner.load_deadline());
             let next = deadlines.into_iter().chain(loads).flatten().min();
-            let next = match (ran, next) {
+            let next = match (runnable, next) {
                 (true, _) => now.0 + 1,
                 (false, Some(next)) => next.0.max(now.0 + 1),
                 (false, None) => {
@@ -309,21 +331,37 @@ impl Sim {
             }
             self.shared.now.store(next, Ordering::Relaxed);
         }
-        // A run that is given up leaves processes, with what they began to
-        // write.
-        for process in &mut self.processes {
-            if let Some(host) = process.runner.host()
-                && !host.platform.line.is_empty()
-            {
-                host.platform.end_line();
-            }
+        // A run that is given up leaves processes.
+        for process in std::mem::take(&mut self.processes) {
+            self.last_words(process);
         }
-        let written = self.shared.log.take();
-        match script.front() {
-            None => Ok(written),
-            Some((at, _)) => Err(format!(
-                "{written}the step at {at} ms comes after the end of the run\n"
-            )),
+        let error = script
+            .front()
+            .map(|(at, _)| format!("the step at {at} ms comes after the end of the run"));
+        Run {
+            written: self.shared.log.take(),
+            error,
+        }
+    }
+
+    /// What is left to say of a process that goes.
+    fn last_words(&self, mut process: Process) {
+        let slot = process.runner.id().slot();
+        if let Some(host) = process.runner.host()
+            && !host.platform.line.is_empty()
+        {
+            host.platform.end_line();
+        }
+        if !process.ran {
+            let text = format!("{} ran no instruction", name(slot));
+            self.shared.log.line("system", &text);
+        }
+    }
+
+    /// The processes that `set` names get a slice again.
+    fn wake(&mut self, set: WakeSet) {
+        for process in &mut self.processes {
+            process.ready |= set.contains(process.runner.id().slot());
         }
     }
 
@@ -341,13 +379,18 @@ impl Sim {
     fn act(&mut self, action: Action) {
         let now = self.shared.now();
         let slots: &[Slot] = match action {
-            Action::Home => {
-                let orders = self.supervisor.home(now);
-                return self.carry_out(orders);
-            }
-            Action::StopFront => &[Slot::Foreground],
+            Action::Home | Action::StopFront => &[Slot::Foreground],
             Action::StopBack => &[Slot::Background0, Slot::Background1],
         };
+        if !slots.iter().any(|&slot| self.live(slot).is_some()) {
+            let text = format!("no program for {action:?} at {} ms", now.0);
+            self.shared.log.line("system", &text);
+            return;
+        }
+        if action == Action::Home {
+            let orders = self.supervisor.home(now);
+            return self.carry_out(orders);
+        }
         for &slot in slots {
             if let Some(id) = self.live(slot) {
                 let orders = self.supervisor.stop(id, now);
@@ -360,16 +403,31 @@ impl Sim {
         self.processes.iter_mut().find(|p| p.runner.id() == id)
     }
 
-    /// One slice of the process in `slot`. `true` when it has done something,
-    /// so that it may have more to do at once.
-    fn slice(&mut self, slot: Slot) -> bool {
+    /// One slice of the process in `slot`, if it has something to do.
+    fn slice(&mut self, slot: Slot) {
         let Some(id) = self.live(slot) else {
-            return false;
+            return;
         };
-        let Some(process) = self.find(id).filter(|process| !process.paused) else {
-            return false;
+        let now = self.shared.now();
+        let Some(process) = self.find(id) else {
+            return;
         };
+        // A load that the drive does not answer has to be given up.
+        let given_up = process.runner.load_deadline();
+        process.ready |= given_up.is_some_and(|end| now >= end);
+        if !process.runs() {
+            return;
+        }
         let turn = process.runner.slice(FUEL);
+        process.ran |= process.runner.ran();
+        match turn {
+            Turn::Failing(_) => process.ending = true,
+            Turn::Waits | Turn::Finished(_) | Turn::Exited => {
+                process.ready = false;
+                process.ending = false;
+            }
+            Turn::Loaded | Turn::Ran(_) => {}
+        }
         let now = self.shared.now();
         let supervisor = &mut self.supervisor;
         let orders = match turn {
@@ -382,8 +440,6 @@ impl Sim {
         };
         // `Stale` for a process that an order of this round has ended.
         self.carry_out(orders.unwrap_or_default());
-        // A program that ran and then waits may have left news for another.
-        turn != Turn::Waits || self.find(id).is_some_and(|p| p.runner.ran())
     }
 
     fn carry_out(&mut self, orders: Orders) {
@@ -399,8 +455,10 @@ impl Sim {
                 }
                 Order::Exit(id) => {
                     let exits = self.find(id).is_some_and(|process| {
-                        process.paused = false;
-                        process.runner.exit()
+                        let exits = process.runner.exit();
+                        process.ready = exits;
+                        process.ending = exits;
+                        exits
                     });
                     if !exits {
                         let orders = self.supervisor.exited(id);
@@ -459,7 +517,10 @@ impl Sim {
         match runner {
             Some(runner) => self.processes.push(Process {
                 runner,
+                ready: true,
                 paused: false,
+                ending: false,
+                ran: false,
             }),
             None => {
                 let cause = zeniba_core::supervisor::Cause::NoArena;
@@ -471,18 +532,15 @@ impl Sim {
 
     fn drop_process(&mut self, id: ProcessId) {
         if let Some(at) = self.processes.iter().position(|p| p.runner.id() == id) {
-            let mut process = self.processes.swap_remove(at);
-            if let Some(host) = process.runner.host()
-                && !host.platform.line.is_empty()
-            {
-                host.platform.end_line();
-            }
+            let process = self.processes.swap_remove(at);
+            self.last_words(process);
         }
         let supervisor = &mut self.supervisor;
         let dropped = self.shared.ipc(|ipc| supervisor.dropped(ipc, id));
-        let Ok((_, orders)) = dropped else {
+        let Ok((closed, orders)) = dropped else {
             return;
         };
+        self.wake(closed.wake);
         if let Some(end) = self.supervisor.info(id.slot()).last {
             let text = format!("{} ended: {end:?}", name(id.slot()));
             self.shared.log.line("system", &text);
@@ -506,10 +564,10 @@ mod tests {
     #[test]
     fn a_step_after_the_end_of_the_run_is_an_error() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/dies");
-        let run = Sim::new(&folder).and_then(|sim| sim.run(&[(50_000, Action::Home)]));
-        let error = run.err().unwrap_or_default();
-        let end = "the step at 50000 ms comes after the end of the run\n";
-        assert!(error.ends_with(end), "{error}");
+        let run = Sim::new(&folder).map(|sim| sim.run(&[(50_000, Action::Home)]));
+        let error = run.ok().and_then(|run| run.error);
+        let end = "the step at 50000 ms comes after the end of the run";
+        assert_eq!(error.as_deref(), Some(end));
     }
 
     #[test]

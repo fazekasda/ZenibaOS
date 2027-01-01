@@ -438,7 +438,8 @@ impl<'m, P: Platform> Runner<'m, P> {
     }
 
     /// Whether the last slice ran some of the program, also one that
-    /// [`Turn::Waits`] ended: what it did may have woken another process.
+    /// [`Turn::Waits`] ended. That is work that used fuel, also the start of a
+    /// callback and a collection.
     pub fn ran(&self) -> bool {
         self.ran
     }
@@ -615,10 +616,13 @@ impl<'m, P: Platform> Runner<'m, P> {
                 let Some(host) = self.vm.host().as_any().downcast_mut::<ProcessHost<P>>() else {
                     return;
                 };
-                let us = sleep.us;
+                // The time counts from the call, not from here. A timer for
+                // nothing is due at once.
+                let ticks = host.platform.ticks_us();
+                let left = sleep.left(ticks).unwrap_or(0);
                 let timer = host
                     .platform
-                    .ipc(|ipc, now| ipc.timers.once(id, now, us.div_ceil(1000)));
+                    .ipc(|ipc, now| ipc.timers.once(id, now, left.div_ceil(1000)));
                 *free = Some((sleep, timer.ok()));
             }
         }
