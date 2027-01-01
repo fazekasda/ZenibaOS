@@ -340,6 +340,7 @@ objects! {
     GENERATOR_THROW = Object::Stepped(&stepped::THROW),
     GENERATOR_CLOSE = Object::Stepped(&stepped::CLOSE),
     INTERRUPT = Object::Stepped(&stepped::INTERRUPT),
+    LAST_CALL = Object::Stepped(&stepped::LAST_CALL),
     WAIT_JOB = Object::Stepped(&waiting::FINISH),
     SYS_EXIT = Object::Stepped(&crate::vm::system::EXIT),
     SYS_PRINT_EXCEPTION = Object::Stepped(&crate::vm::system::PRINT_EXCEPTION),

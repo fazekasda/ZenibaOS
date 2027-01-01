@@ -371,6 +371,19 @@ pub(crate) static INTERRUPT: Stepped = Stepped {
     calls: Calls::NEVER,
 };
 
+/// The frame of [`Vm::end_with`](super::Vm::end_with), which is that of an
+/// interrupting call that nothing goes on after.
+pub(crate) static LAST_CALL: Stepped = Stepped {
+    name: Value::NULL,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: 10,
+    step: interrupt,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
 fn interrupt(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => Step::Call {
