@@ -92,6 +92,7 @@ fn is_identity(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::CodeObject
+            | Kind::Module
             | Kind::Function
             | Kind::Closure
             | Kind::Iterator

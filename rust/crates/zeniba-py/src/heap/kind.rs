@@ -121,4 +121,6 @@ kinds! {
     Super = 34 => Layout::Values { prefix: 0 },
     /// What `compile` gives. Value: the code block of the module.
     CodeObject = 35 => Layout::Values { prefix: 0 },
+    /// A module of a file, and `__main__`. Value: its dictionary of globals.
+    Module = 36 => Layout::Values { prefix: 0 },
 }

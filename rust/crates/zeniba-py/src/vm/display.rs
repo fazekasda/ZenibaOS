@@ -164,6 +164,7 @@ pub(crate) fn needs(cx: &Context<'_, '_>, value: Value) -> Result<bool, Fault> {
         && matches!(
             cx.heap.kind(value)?,
             Kind::List
+                | Kind::Module
                 | Kind::Property
                 | Kind::StaticMethod
                 | Kind::ClassMethod
@@ -258,6 +259,7 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
             named(ops::type_name(cx, value)?)
         }
         Some(Kind::CodeObject) => named(names::CODE),
+        Some(Kind::Module) => module_description(cx, value)?,
         _ => match static_object(value) {
             Some(Object::Type(class)) => [
                 Some(Part::Lit(b"<class '")),
@@ -273,6 +275,29 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
         },
     };
     Ok(Some(parts))
+}
+
+/// `module_print`: the name and, for a module of a file, where it is from.
+fn module_description(cx: &mut Context<'_, '_>, value: Value) -> Result<Description, Fault> {
+    let globals = module::globals_of(cx.heap, value)?.ok_or(Fault::Corrupt)?;
+    let text = |name| match dict::get(cx.heap, globals, name)? {
+        Some(value) if string::text(cx.heap, value)?.is_some() => {
+            Ok::<_, Fault>(Some(Part::Text(value)))
+        }
+        _ => Ok(None),
+    };
+    let name = text(names::__NAME__)?.unwrap_or(Part::Lit(b""));
+    let start = Some(Part::Lit(b"<module '"));
+    Ok(match text(names::__FILE__)? {
+        Some(file) => [
+            start,
+            Some(name),
+            Some(Part::Lit(b"' from '")),
+            Some(file),
+            Some(Part::Lit(b"'>")),
+        ],
+        None => [start, Some(name), Some(Part::Lit(b"'>")), None, None],
+    })
 }
 
 fn named(name: Value) -> Description {

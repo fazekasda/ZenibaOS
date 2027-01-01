@@ -11,7 +11,7 @@ use crate::module::{Member, Module, ordered};
 use crate::names::required;
 use crate::opcode::*;
 use crate::ops::BinaryOp;
-use crate::{Context, Error, Fault, Later};
+use crate::{Context, Error, Fault};
 
 /// Gives back its argument.
 fn same(_: &mut Context<'_, '_>, args: &[Value; MAX_PARAMS], _: &[Value]) -> Result<Value, Fault> {
@@ -395,21 +395,17 @@ fn a_missing_name_or_submodule_is_an_import_error() {
 }
 
 #[test]
-fn what_is_not_built_in_waits_for_rs32() {
-    for (name, level) in [
-        ("zip", 0),
-        ("not_a_static_name", 0),
-        ("sample", 1),
+fn what_is_not_built_in_is_missing_without_files() {
+    for (name, level, line) in [
+        ("zip", 0, "ImportError: no module named 'zip'"),
+        ("sample", 1, "ImportError: can't perform relative import"),
         // The last part of a submodule's name is no module.
-        ("wifi", 0),
+        ("wifi", 0, "ImportError: no module named 'wifi'"),
     ] {
         let mut image = Image::new();
         let code = import(&mut image, Asm::default(), name, level, &[]).op(POP_TOP);
-        let image = image.build(Image::module(3, code.end()));
-        check(&image, |vm, status| {
-            assert_eq!(status, Status::Failed);
-            assert_eq!(vm.error(), Some(Error::NotImplemented(Later::Rs32)));
-        });
+        let built = image.build(Image::module(3, code.end()));
+        fails(&built, line);
     }
 }
 

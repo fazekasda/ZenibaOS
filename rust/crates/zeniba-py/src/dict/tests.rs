@@ -425,3 +425,29 @@ fn a_long_name_among_integers_of_its_hash_is_not_counted() {
     assert_eq!(get(heap, dict, sought), Ok(None));
     assert_eq!(heap.take_read(1), 0);
 }
+
+#[test]
+fn a_bounded_look_up_stops_among_deleted_entries() {
+    let mut words = std::vec![0; 128 * 1024];
+    let mut heap = Heap::new(&mut words).unwrap();
+    let dict = new_dict(&mut heap).unwrap();
+    for n in 0..4097 {
+        set(&mut heap, dict, int(n), int(n)).unwrap();
+    }
+    for n in 0..4096 {
+        assert!(delete(&mut heap, dict, int(n)).unwrap());
+    }
+    let mut position = 0;
+    let mut looked = 0;
+    let found = loop {
+        let (stretch, read) = next_entry_within(&heap, dict, position, 64).unwrap();
+        assert!(read <= 64 * ENTRY_WORDS, "{read}");
+        looked += read;
+        match stretch {
+            Stretch::More(next) => position = next,
+            other => break other,
+        }
+    };
+    assert!(matches!(found, Stretch::Entry(_, key, _) if key == int(4096)));
+    assert_eq!(looked, 4097 * ENTRY_WORDS);
+}

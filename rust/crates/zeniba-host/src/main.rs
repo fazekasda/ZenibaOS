@@ -23,9 +23,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use compile::{CompileError, Input, compile};
 use zeniba_host::args::{self, Compiler, Options, Source};
+use zeniba_host::files::DiskFiles;
 use zeniba_host::modules::{self, Found};
 use zeniba_py::compile::parser::Input as Parse;
-use zeniba_py::{Clock, Fault, Frame, Host, Status, SystemExit, Value, Vm};
+use zeniba_py::{Clock, Fault, Files, Frame, Host, Status, SystemExit, Value, Vm};
 
 /// The value stack and frame table, about 10 KiB of SRAM: a quarter of the
 /// 40 KB that the plan has for the VMs.
@@ -47,6 +48,7 @@ struct Terminal {
     operations: u32,
     /// Whether output goes to standard error, which the VM cannot reach.
     errors: Rc<Cell<bool>>,
+    files: DiskFiles,
 }
 
 impl Host for Terminal {
@@ -68,6 +70,10 @@ impl Host for Terminal {
 
     fn clock(&mut self) -> Option<&mut dyn Clock> {
         Some(self)
+    }
+
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        Some(&mut self.files)
     }
 
     fn seed(&mut self) -> u32 {
@@ -305,6 +311,7 @@ fn run(options: &Options) -> ExitCode {
         sleeps: Rc::clone(&sleeps),
         operations: 0,
         errors: Rc::clone(&errors),
+        files: DiskFiles,
     };
     let Ok(mut vm) = Vm::new(&mut arena, &mut stack, &mut frames, &mut host) else {
         say("the heap size is outside what the VM takes, 4 KiB to 8 MiB");
