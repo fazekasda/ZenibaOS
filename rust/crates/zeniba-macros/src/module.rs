@@ -583,6 +583,18 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
             Some(found.clone())
         }
     };
+    // The handle is kept, so the second part raises if a callback has closed
+    // it while the result waited.
+    let item_of = role == Role::Method && name == "__next__";
+    if let (true, Some(class), Some(finish)) = (item_of, &class_ident, &finish)
+        && !finish.kept.iter().any(|ty| is_receiver(ty, class))
+    {
+        return Err(Error::new(
+            params_span(&item.sig),
+            "`__next__` keeps its own handle for its second part, \
+             so that a closed iterator gives no item",
+        ));
+    }
     // A function that waits gives what its second part gives.
     let result: Type = match (&finish, &item.sig.output) {
         (Some(finish), _) => finish.result.clone(),
@@ -590,7 +602,7 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
         (None, ReturnType::Type(_, ty)) => (**ty).clone(),
     };
     // `None` of `__next__` ends the iterator, so a caller never gets it.
-    let result = match name == "__next__" {
+    let result = match item_of && finish.is_some() {
         true => types::in_option(&result).cloned().unwrap_or(result),
         false => result,
     };
@@ -676,7 +688,7 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
     let key = static_name(&name, span);
     match class.and_then(|at| output.classes.get_mut(at)) {
         Some(class) => {
-            class.iterator |= role == Role::Method && name == "__next__";
+            class.iterator |= item_of;
             let row = quote!((#key, &#table));
             match role {
                 Role::Getter => class.getters.push(row),

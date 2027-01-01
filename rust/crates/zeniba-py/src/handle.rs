@@ -37,9 +37,9 @@ const WORDS: usize = 4;
 /// In the word of the kind: the handle is an iterator.
 const ITERATOR: u32 = 1 << 16;
 
-/// The methods per type that a value has room for. The three method numbers
-/// behind them are those of `close`, `__enter__` and `__exit__`.
-pub(crate) const MAX_METHODS: usize = 252;
+/// The methods per type that a value has room for. The four method numbers
+/// behind them are those of `close`, `__enter__`, `__exit__` and `__iter__`.
+pub(crate) const MAX_METHODS: usize = 251;
 
 /// A type of handles, as `#[py_class]` writes it.
 pub struct PyType {
@@ -50,8 +50,9 @@ pub struct PyType {
     methods: &'static [(Value, &'static Function)],
     /// Attributes that are read by a function of the handle.
     getters: &'static [(Value, &'static Function)],
-    /// `close`, `__enter__` and `__exit__`, which check the kind of this type.
-    shared: [Function; 3],
+    /// `close`, `__enter__`, `__exit__` and, for an iterator, `__iter__`,
+    /// which check the kind of this type.
+    shared: [Function; 4],
     /// The `__next__` that waits, of a type whose handles are iterators.
     next: Option<&'static Function>,
     /// The type for the operators and in errors.
@@ -63,6 +64,7 @@ const fn reserved(name: Value) -> bool {
     name.bits() == names::CLOSE.bits()
         || name.bits() == names::__ENTER__.bits()
         || name.bits() == names::__EXIT__.bits()
+        || name.bits() == names::__ITER__.bits()
         || name.bits() == names::__CLASS__.bits()
 }
 
@@ -124,11 +126,7 @@ impl PyType {
                     "`__next__` is a function that waits"
                 );
                 let params = methods[at].1.params;
-                let mut other = 1;
-                while other < params.len() {
-                    assert!(!params[other].required, "`next` gives the handle alone");
-                    other += 1;
-                }
+                assert!(params.len() == 1, "`__next__` takes the handle alone");
                 next = Some(methods[at].1);
             }
             at += 1;
@@ -143,6 +141,8 @@ impl PyType {
                 Function::new(SELF, false, false, close_of::<T>),
                 Function::new(SELF, false, false, enter_of::<T>),
                 Function::new(EXIT_PARAMS, false, false, exit_of::<T>),
+                // `__iter__` gives the handle, as `__enter__` does.
+                Function::new(SELF, false, false, enter_of::<T>),
             ],
             slots: Type {
                 name,
@@ -269,6 +269,19 @@ pub(crate) fn next_of(
     Ok((module::method(block.class, at)?, function))
 }
 
+/// Whether `function` is the `__next__` of the type of `value`.
+pub(crate) fn is_next(
+    cx: &Context<'_, '_>,
+    value: Value,
+    function: &'static Function,
+) -> Result<bool, Fault> {
+    let Some(block) = parts(cx.heap, value)? else {
+        return Ok(false);
+    };
+    let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
+    Ok(class.next.is_some_and(|next| core::ptr::eq(next, function)))
+}
+
 /// The slot of a walk without a frame, which only a frame can do.
 fn walk(cx: &mut Context<'_, '_>, _: Value, _: u32) -> Result<Option<(Value, u32)>, Fault> {
     ops::not_yet(cx, Later::Rs13)
@@ -348,14 +361,9 @@ pub(crate) fn attribute(
     if name == names::__CLASS__ {
         return Ok((block.class, Value::NULL));
     }
-    if let Some(at) = shared(name) {
-        return Ok((module::method(block.class, at)?, handle));
-    }
     let class = module::class(cx.modules, block.class).ok_or(Fault::Corrupt)?;
-    // `__next__` of an iterator raises `StopIteration` at the end, as `next`
-    // does, which the method of the type does not.
-    if name == names::__NEXT__ && class.next.is_some() {
-        return Ok((object::NEXT, handle));
+    if let Some(at) = shared(class, name) {
+        return Ok((module::method(block.class, at)?, handle));
     }
     if let Some((at, _)) = PyType::find(class.methods, name) {
         return Ok((module::method(block.class, at)?, handle));
@@ -380,11 +388,8 @@ pub(crate) fn type_attribute(
     if name == names::__NAME__ {
         return Ok(class.name);
     }
-    if let Some(at) = shared(name) {
+    if let Some(at) = shared(class, name) {
         return module::method(value, at);
-    }
-    if name == names::__NEXT__ && class.next.is_some() {
-        return Ok(object::NEXT);
     }
     if let Some((at, _)) = PyType::find(class.methods, name) {
         return module::method(value, at);
@@ -395,12 +400,14 @@ pub(crate) fn type_attribute(
     }))
 }
 
-/// The method number of a name that every handle has.
-fn shared(name: Value) -> Option<usize> {
+/// The method number of a name that every handle of the type has.
+fn shared(class: &PyType, name: Value) -> Option<usize> {
     let at = match name {
         names::CLOSE => 0,
         names::__ENTER__ => 1,
         names::__EXIT__ => 2,
+        // An iterator gives itself, as `__enter__` does.
+        names::__ITER__ if class.next.is_some() => 3,
         _ => return None,
     };
     Some(MAX_METHODS + at)
