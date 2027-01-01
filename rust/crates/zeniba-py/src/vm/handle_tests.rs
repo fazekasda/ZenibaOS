@@ -224,6 +224,12 @@ mod sample {
         Ok((outcome != Value::NONE).then_some(outcome))
     }
 
+    /// No iterator: a function may have this name.
+    #[py_fn(name = "__next__")]
+    pub fn lone_next() -> Option<i32> {
+        None
+    }
+
     /// Keeps a function for the host, which gets its number.
     #[py_fn(name = "set")]
     pub fn keep(
@@ -1223,7 +1229,16 @@ fn sourced(
     source: &str,
     drive: impl FnOnce(&mut Vm<'_>, &mut dyn FnMut(&mut Vm<'_>) -> Status),
 ) -> (Board, String) {
-    let mut memory = std::vec![0; 8 * 1024];
+    sourced_in(8 * 1024, source, drive)
+}
+
+/// As [`sourced`], with an arena of `words`.
+fn sourced_in(
+    words: usize,
+    source: &str,
+    drive: impl FnOnce(&mut Vm<'_>, &mut dyn FnMut(&mut Vm<'_>) -> Status),
+) -> (Board, String) {
+    let mut memory = std::vec![0; words];
     let mut stack = std::vec![Value::NULL; 256];
     let mut frames = std::vec![Frame::EMPTY; 16];
     let mut board = Board::default();
@@ -1246,7 +1261,7 @@ fn sourced(
 
 /// What a program of `source` writes when its waits get `results` in turn.
 fn walked(source: &str, results: &[Value]) -> String {
-    let (_, written) = sourced(source, |vm, run| {
+    let (_, written) = sourced_in(32 * 1024, source, |vm, run| {
         for (n, &result) in results.iter().enumerate() {
             let operation = u32::try_from(n).unwrap() + 1;
             assert_eq!(run(vm), Status::Waiting(operation), "{:?}", vm.error());
@@ -1382,4 +1397,97 @@ fn the_stub_of_an_iterator_says_what_it_gives() {
         );
     }
     assert_eq!(sample::STUB.matches("def __iter__").count(), 2);
+    assert!(sample::STUB.contains("def __next__() -> int | None:"));
+}
+
+#[test]
+fn the_methods_of_an_iterator_are_methods_of_its_type() {
+    let source = "
+import sample
+def refused(f, *args):
+    try:
+        f(*args)
+    except TypeError:
+        print('TypeError')
+h = sample.start()
+refused(sample.map.__next__, sample.filter())
+refused(h.__next__, 7)
+refused(sample.map.__iter__, sample.filter())
+refused(h.__iter__, 7)
+print(h.__iter__() is h, sample.map.__iter__(h) is h)
+print(h.__next__())
+print(sample.map.__next__(h))
+try:
+    h.__next__()
+except StopIteration:
+    print('StopIteration')
+g = (x for x in [])
+print(g.__next__(8), hasattr(g, '__iter__'))
+";
+    let results = [number(1), number(2), Value::NONE];
+    assert_eq!(
+        walked(source, &results),
+        "TypeError\nTypeError\nTypeError\nTypeError\nTrue True\n1\n2\nStopIteration\n8 False\n"
+    );
+}
+
+#[test]
+fn an_iterable_handle_goes_where_an_iterator_goes() {
+    let source = "
+import sample
+def g():
+    yield from sample.start()
+    print('end')
+print(list(g()))
+a, b = sample.start()
+print(a, b)
+print([x for x in sample.start()], {x for x in sample.start()})
+print({x: 0 for x in sample.start()})
+print(sorted(sample.start()))
+for pair in zip(sample.start(), sample.filter()):
+    print(pair)
+print(5 in sample.start(), 5 in sample.filter())
+";
+    let none = Value::NONE;
+    let results = [
+        [number(1), none].as_slice(),
+        &[number(2), number(3), none],
+        &[number(4), none, number(4), none, number(4), none],
+        &[number(7), number(6), none],
+        // zip: one of each, then the first one ends.
+        &[number(8), number(9), none],
+        &[number(5), none],
+    ]
+    .concat();
+    assert_eq!(
+        walked(source, &results),
+        "end\n[1]\n2 3\n[4] {4}\n{4: 0}\n[6, 7]\n(8, 9)\nTrue False\n"
+    );
+}
+
+/// The loop alone refers to the handle, while a kept function makes more
+/// garbage than the arena holds.
+#[test]
+fn an_iterable_handle_stays_over_a_collection_in_its_wait() {
+    let source = "
+import sample
+def garbage():
+    for i in range(400):
+        bytearray(1000)
+sample.set(garbage)
+for x in sample.filter():
+    print(x)
+";
+    let (board, written) = sourced_in(16 * 1024, source, |vm, run| {
+        for (operation, result) in [(1, number(1)), (2, number(2)), (3, Value::NONE)] {
+            assert_eq!(run(vm), Status::Waiting(operation), "{:?}", vm.error());
+            let function = vm.callback(16).unwrap();
+            assert!(vm.interrupt(function, &[]));
+            assert_eq!(run(vm), Status::Waiting(operation), "{:?}", vm.error());
+            assert!(vm.deliver(operation, result));
+        }
+        assert_eq!(run(vm), Status::Finished, "{:?}", vm.error());
+    });
+    assert_eq!(written, "1\n2\n");
+    assert_eq!(board.closed, []);
 }

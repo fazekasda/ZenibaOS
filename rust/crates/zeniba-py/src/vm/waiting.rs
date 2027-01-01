@@ -46,6 +46,26 @@ pub(crate) static NEXT: Stepped = Stepped {
     calls: Calls::NEVER,
 };
 
+/// As [`FINISH`], of the `__next__` of a handle that the program calls: its
+/// end is a `StopIteration`.
+pub(crate) static CALLED_NEXT: Stepped = Stepped {
+    name: names::FUNCTION,
+    owner: Value::NULL,
+    min: 0,
+    max: 0,
+    slots: SLOTS as u16,
+    step: called_next,
+    catch: None,
+    calls: Calls::NEVER,
+};
+
+fn called_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
+    Ok(match outcome(frame)? {
+        Value::NONE => Step::Exhausted(Value::NONE),
+        item => Step::Done(item),
+    })
+}
+
 fn finish(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(Step::Done(outcome(frame)?))
 }
@@ -99,9 +119,18 @@ impl Vm<'_> {
             callbacks: &mut self.callbacks,
             error: &mut self.error,
         };
+        let first = positional.first().copied();
         let started = function.start(&mut context, positional, keywords)?;
+        let next = match first {
+            Some(first) => handle::is_next(&self.context(), first, function)?,
+            None => false,
+        };
+        let job = match next {
+            true => object::CALLED_NEXT_JOB,
+            false => object::WAIT_JOB,
+        };
         self.clear(args)?;
-        self.wait_for(object::WAIT_JOB, called, started, site.operands(), after)
+        self.wait_for(job, called, started, site.operands(), after)
     }
 
     /// Asks a handle for its next item.
