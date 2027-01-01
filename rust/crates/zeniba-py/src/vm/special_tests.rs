@@ -521,8 +521,12 @@ False False True 1
 /// Runs a program in arenas from small to large. A step that finds no room for
 /// a call runs again, so only a lack of memory may end the program early.
 fn tight(source: &str, expected: &str) {
+    tight_in((4 * 1024..40 * 1024).step_by(60), source, expected);
+}
+
+fn tight_in(arenas: impl Iterator<Item = usize>, source: &str, expected: &str) {
     let image = compile(source);
-    for arena in (4 * 1024..40 * 1024).step_by(60) {
+    for arena in arenas {
         let room = Room {
             arena,
             ..Room::default()
@@ -539,10 +543,13 @@ fn tight(source: &str, expected: &str) {
 
 #[test]
 fn truth_of_a_method_without_room_for_the_call() {
-    tight(
+    // Small arenas, so that many collections fall into the calls. The method
+    // says no, as a step that finds no method takes the instance for true.
+    tight_in(
+        (1024..4 * 1024).step_by(8),
         "class T:
     def __len__(*a):
-        return 1
+        return 0
 class E:
     def __eq__(self, o):
         return T()
@@ -550,11 +557,11 @@ class E:
         return T()
 l = [E()]
 n = 0
-for i in range(200):
+for i in range(30):
     n += (3 in l) + ([E()] == [1]) + (not E() != 1) + (1 in E())
 print(n)
 ",
-        "800\n",
+        "0\n",
     );
 }
 

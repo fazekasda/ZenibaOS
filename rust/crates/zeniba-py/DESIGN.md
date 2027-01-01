@@ -679,7 +679,6 @@ Still open, for part e or f of RS13:
 
 - Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`. It uses them in operators too, as in `1.5 + x`, `'%d' % x` and `[0] * x`. There ours asks `__radd__` or `__rmul__` of `x`, or refuses the operator.
 - A `**` argument whose `keys` only `__getattr__` gives raises `NotImplementedError`.
-- An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
 - `yield from` gives the `throw` of an iterator of a class the exception instance, where MicroPython passes on what `throw` of the generator got, which can be the class. A thrown `GeneratorExit` calls `close` also when it was given as the class, as in CPython.
 - `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found.
 - `reversed` of a class whose `__len__` gives `True` walks one item, where MicroPython raises `TypeError`. A negative length walks none, where MicroPython asks `__getitem__` for the indices below it.
