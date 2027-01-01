@@ -179,3 +179,16 @@ Either may wait for the drive. `Found` is a hint: the folder can change before t
 **Case.** FAT compares names without case. `main.py` is found as `MAIN.PY`, and `import Foo` finds `foo.py`. `import Foo, foo` then runs the file twice and gives two modules, where a system with case raises `ImportError` for one of them. No check of a path depends on the case: the rules above look at the shape of a part, and the folder of the app is put in front by the system.
 
 **The drive** is any `Files` that takes paths from its root. `FatDrive` is that for the public volume of `zeniba-store`. It answers at once, and opens the volume for each call, so it is for the task that owns the volume. Its mark of a file comes from the first cluster, the size and the time of the folder entry. The driver does not say where a file begins, so the mark reads its first block and no more of the chain. The time has steps of 2 s, and a writer without a clock leaves it the same. So a file rewritten in place at its old size while it loads can go unseen, and what loads is then a mixture of both.
+
+## Owners
+
+Each task that runs processes has one `owner::Owner`: on core 0 one for the foreground process and the REPL, on core 1 one for the two background processes. The supervisor is in a third place. Orders go to the owner that has the process, as `owner::to` says, and `Report`s come back, which `owner::report` gives to the supervisor.
+
+- **One thing at a time.** An owner carries out orders between two slices, never during one. A report can still be on its way when the supervisor gives an order. The supervisor then takes what fits the state of the process and drops the rest. So a failure that crosses an `Exit` is recorded as the stop.
+- **Load.** The task makes the arena and the runner itself and hands the runner to `take`. If it cannot, it reports `Finished` with the cause.
+- **Turns.** `turn` runs one slice as `zeniba_core::turns` says. A process that waits gets no turn until `wake` or `deliver`. One whose drive does not answer gets one when its load deadline has come.
+- **Pause.** A paused process gets no turn. One that writes its traceback or runs `on_exit` does.
+- **A sleep without a timer.** Its slices only look at the clock. The owner waits 1 ms between two of them, else the core is busy for the whole sleep.
+- **Reports of slices.** Only the foreground process sends them, one for each slice.
+- **The lock.** `Shared::ipc` holds the lock on `Ipc` for one chunk now, 250 µs. The one place that runs a process is the function `chunk`.
+- **Jobs.** No library work runs as a job yet, so an owner lends no process. `zeniba_core::jobs` has both sides for when it does.

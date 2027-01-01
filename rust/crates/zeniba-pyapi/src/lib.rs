@@ -18,6 +18,7 @@
 pub use zeniba_macros::py_module;
 
 pub mod app;
+pub mod owner;
 pub mod runner;
 
 /// `MODULES` and `STUBS` of a list of Rust modules with [`py_module`].
