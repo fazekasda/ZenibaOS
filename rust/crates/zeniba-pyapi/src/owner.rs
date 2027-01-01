@@ -60,8 +60,11 @@ struct Held<'m, P> {
     paused: bool,
     /// It writes its traceback or runs `on_exit`, which no pause stops.
     ending: bool,
-    /// `Exited` has been said. Nothing runs it again: only `Drop` is to come.
+    /// `Exited` has been said, or the time of `Exit` has come. Nothing runs it
+    /// again: only `Drop` is to come.
     over: bool,
+    /// From then on it gets no turn: the time of `Order::Exit`.
+    until: Option<Time>,
 }
 
 impl<P: Platform> Held<'_, P> {
@@ -99,6 +102,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
             paused: false,
             ending: false,
             over: false,
+            until: None,
         });
         Ok(())
     }
@@ -126,6 +130,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
                     held.ready = exits;
                     held.ending = exits;
                     held.over = !exits;
+                    held.until = Some(until);
                     exits
                 });
                 return (!exits).then_some(Report::Exited(id));
@@ -172,6 +177,11 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         let now = shared.clock_us();
         let mut load_us: Option<u64> = None;
         for held in self.held.iter_mut().flatten().filter(|held| !held.over) {
+            // `on_exit` has had its time, and the supervisor's `Drop` is due.
+            if held.until.is_some_and(|until| time(now) >= until) {
+                held.over = true;
+                continue;
+            }
             // A load that the drive does not answer has to be given up.
             if let Some(end) = held.runner.load_deadline() {
                 let end = turns::micros(end);

@@ -213,7 +213,7 @@ impl<'m> System<'m> {
                     let _ = self.supervisor.slice(self.id, Slice::Alive, now).unwrap();
                 }
             }
-            Then::Exit => self.carry(Order::Exit(self.id, now)),
+            Then::Exit(until) => self.carry(Order::Exit(self.id, until)),
             Then::AwaitDrop => self.time_passes(0),
             Then::Drop => self.carry(Order::Drop(self.id)),
         }
@@ -317,7 +317,7 @@ fn any_order_of_stop_time_job_and_messages_drops_once() {
                 7 if system.dropped == 0 => {
                     let pause = match below(2) {
                         0 => system.supervisor.pause(system.id),
-                        _ => system.supervisor.resume(system.id),
+                        _ => system.supervisor.resume(system.id, Time(system.now)),
                     };
                     system.orders(pause.unwrap());
                 }
@@ -326,7 +326,10 @@ fn any_order_of_stop_time_job_and_messages_drops_once() {
         }
         system.stop();
         if system.dropped == 0 {
-            let resume = system.supervisor.resume(system.id).unwrap();
+            let resume = system
+                .supervisor
+                .resume(system.id, Time(system.now))
+                .unwrap();
             system.orders(resume);
         }
         system.settle();
@@ -468,7 +471,10 @@ fn a_pause_is_not_lost_when_a_process_moves() {
         system.orders(orders);
     };
     let resume = |system: &mut System<'_>| {
-        let orders = system.supervisor.resume(system.id).unwrap();
+        let orders = system
+            .supervisor
+            .resume(system.id, Time(system.now))
+            .unwrap();
         system.orders(orders);
     };
     // A pause while the process is on its way back.

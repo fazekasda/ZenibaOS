@@ -192,7 +192,7 @@ Each task that runs processes has one `owner::Owner`: on core 0 one for the fore
 - **Load.** The task makes the arena and the runner itself and hands the runner to `take`. If it cannot, it reports `Finished` with the cause.
 - **Turns.** `turn` runs one slice as `zeniba_core::turns` says. A process that waits gets no turn until `wake` or `deliver`. One whose drive does not answer gets one when its load deadline has come.
 - **Pause.** A paused process gets no turn. One that writes its traceback or runs `on_exit` does. A pause asked for while a program loads is sent after `Loaded`, so the program may run until it arrives: while `Loaded` waits in its queue, then `Pause` in its own, and to the end of the slice under way. Both queues are read between slices, and that time has to stay within the 100 ms that the plan gives each pause.
-- **Exit.** The order carries the time at which the supervisor gives up. An owner that gets it then or later starts no `on_exit`.
+- **Exit.** The order carries the time at which the supervisor gives up. An owner that gets it then or later starts no `on_exit`. A process that it was asked to end gets no turn from that time on, whether `on_exit` has started or not, and rests until the `Drop`.
 - **Over.** A process whose owner has said `Exited` gets no turn again, whatever wakes it. Only `Drop` is to come.
 - **Drop.** The runner goes with all it holds. Handles, the frame, leases and transfers are given back before the task sends `Dropped` on.
 - **Deadlines.** An owner rests until a deadline that its own task sees to. With one of another task, such as the supervisor's, its core would spin until that task has dealt with it.

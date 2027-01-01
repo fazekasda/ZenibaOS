@@ -188,7 +188,7 @@ pub enum Then {
     /// release what it refers to if the operation has gone.
     Result(Completion),
     /// Carry out `Order::Exit`.
-    Exit,
+    Exit(Time),
     /// Nothing: the time for `on_exit` is over and `Order::Drop` is coming.
     AwaitDrop,
     /// Carry out `Order::Drop`.
@@ -318,7 +318,7 @@ impl Custody {
         *place = None;
         let then = match away.owed {
             Owed::Nothing => Then::Result(result.unwrap_or(LOST)),
-            Owed::Exit(until) if now < until => Then::Exit,
+            Owed::Exit(until) if now < until => Then::Exit(until),
             Owed::Exit(_) => Then::AwaitDrop,
             Owed::Drop => Then::Drop,
         };

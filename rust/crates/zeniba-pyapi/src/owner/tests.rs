@@ -411,7 +411,11 @@ fn a_pause_stops_the_turns_and_a_resume_brings_them_back() {
     let ran = system.ran;
     system.turns(10);
     assert_eq!(system.ran, ran);
-    let orders = system.supervisor.resume(id).unwrap();
+    let orders = {
+        let now = system.now();
+        system.supervisor.resume(id, now)
+    }
+    .unwrap();
     system.give(orders);
     system.turns(2);
     assert!(system.ran > ran);
@@ -675,5 +679,36 @@ fn reports_that_wait_keep_the_time_of_their_slice() {
         let mut orders = system.orders.iter();
         let asked = orders.any(|order| matches!(order, Order::ShowNotResponding { .. }));
         assert_eq!(asked, apart == 6_000, "{apart}");
+    }
+}
+
+/// The time of `Exit` holds also for an `on_exit` that was asked for in time
+/// and has its first turn, or its next one, too late.
+#[test]
+fn an_on_exit_gets_no_turn_at_the_time_of_exit() {
+    const LOOPS: &str = "import net, time\ndef bye():\n    while True:\n        \
+                         time.sleep_ms(2)\n        print('bye')\nnet.set(bye)\nprint('a')\n\
+                         while True:\n    time.sleep_ms(1)\n";
+    for started in [false, true] {
+        let mut system = System::new(&[LOOPS]);
+        let id = system.start(Place::Foreground, 0);
+        while !system.written().contains('a') {
+            system.turn();
+        }
+        let until = Time(system.now().0 + 500);
+        let exit = Order::Exit(id, until);
+        assert_eq!(system.front.order(exit, &mut system.clock), None);
+        while started && !system.written().contains("bye") {
+            system.step(true);
+        }
+        NOW.with(|now| now.set(until.0 * 1000));
+        let written = system.written();
+        assert_eq!(written.contains("bye"), started);
+        for _ in 0..5 {
+            system.front.wake(FG);
+            let did = system.front.turn(&mut system.clock, None);
+            assert_eq!(did, Did::Rest { until_us: None }, "{started}");
+        }
+        assert_eq!(system.written(), written, "{started}");
     }
 }

@@ -136,7 +136,8 @@ pub enum Order {
     Resume(ProcessId),
     /// Run it, also out of a pause, and call its `on_exit` if it has one, also
     /// when its program has ended. Call `exited` when that is done. The `Time`
-    /// is when the supervisor gives up: no `on_exit` starts then or later.
+    /// is when the supervisor gives up: no `on_exit` starts then or later, and
+    /// one that runs gets no turn from then on.
     Exit(ProcessId, Time),
     /// Stop the VM, cancel what the hardware does for it, forget its kept
     /// functions and drop its arena. For the foreground, end it on the display,
@@ -215,6 +216,9 @@ struct Process {
     dismissed: bool,
     /// The first slice without a sign of life since the last one with.
     busy_since: Option<Time>,
+    /// A busy slice counts from here at the earliest: the last sign of life,
+    /// resume or Wait. A report of a slice from before it can come after it.
+    counts_from: Time,
     /// The serial of the "not responding" page about it.
     asked: Option<u32>,
     /// It was asked to end after it had failed.
@@ -504,11 +508,11 @@ impl Supervisor {
     /// A system page covers the screen of the foreground process. For other
     /// processes this changes nothing.
     pub fn pause(&mut self, id: ProcessId) -> Result<Orders, Error> {
-        self.set_paused(id, true)
+        self.set_paused(id, true, None)
     }
 
-    pub fn resume(&mut self, id: ProcessId) -> Result<Orders, Error> {
-        self.set_paused(id, false)
+    pub fn resume(&mut self, id: ProcessId, now: Time) -> Result<Orders, Error> {
+        self.set_paused(id, false, Some(now))
     }
 
     /// A process has run. Only the foreground process can be "not
@@ -527,13 +531,15 @@ impl Supervisor {
             // shows the page, and the process may then reach its `present`.
             Slice::Alive => {
                 process.busy_since = None;
+                process.counts_from = process.counts_from.max(now);
                 if process.asked.take().is_some() {
                     orders.push(Order::WithdrawNotResponding);
                 }
             }
             Slice::Busy if process.paused => {}
             Slice::Busy => {
-                let since = *process.busy_since.get_or_insert(now);
+                let from = now.max(process.counts_from);
+                let since = *process.busy_since.get_or_insert(from);
                 if process.asked.is_none() && now.0.saturating_sub(since.0) >= NOT_RESPONDING_MS {
                     process.asked = Some(serial);
                     orders.push(Order::ShowNotResponding {
@@ -581,6 +587,7 @@ impl Supervisor {
             Answer::Wait => {
                 process.asked = None;
                 process.busy_since = None;
+                process.counts_from = process.counts_from.max(now);
             }
             Answer::Stop => {
                 self.fail(Slot::Foreground, Cause::NotResponding, now, &mut orders);
@@ -656,6 +663,7 @@ impl Supervisor {
             wearer: starter == Starter::Wearer,
             dismissed: false,
             busy_since: None,
+            counts_from: Time(0),
             asked: None,
             stopped_failing: false,
         });
@@ -705,13 +713,21 @@ impl Supervisor {
         orders.push(Order::Drop(process.id));
     }
 
-    fn set_paused(&mut self, id: ProcessId, paused: bool) -> Result<Orders, Error> {
+    /// `resumed` is the time of a resume, which a pause has none of.
+    fn set_paused(
+        &mut self,
+        id: ProcessId,
+        paused: bool,
+        resumed: Option<Time>,
+    ) -> Result<Orders, Error> {
         let process = self.live(id)?;
         let mut orders = Orders::default();
         if id.slot() == Slot::Foreground && process.paused != paused {
             process.paused = paused;
             // A pause is a sign of life.
             process.busy_since = None;
+            process.counts_from =
+                resumed.map_or(process.counts_from, |at| at.max(process.counts_from));
             if matches!(process.phase, Phase::Running) {
                 orders.push(if paused {
                     Order::Pause(id)
