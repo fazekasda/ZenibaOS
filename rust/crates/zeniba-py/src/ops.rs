@@ -1167,7 +1167,9 @@ pub fn check_iterable(cx: &mut Context<'_, '_>, value: Value) -> Result<(), Faul
     }
 }
 
-/// The item of `container` at a position, and the next position.
+/// The item of `container` at a position, and the next position. A `NULL` item
+/// is none yet: the walk has passed over deleted entries of a dictionary, and
+/// is asked again from the next position, in a later step.
 pub fn next(
     cx: &mut Context<'_, '_>,
     container: Value,

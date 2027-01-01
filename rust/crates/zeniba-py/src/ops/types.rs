@@ -1358,13 +1358,8 @@ fn view_next(
     target: Value,
     at: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
-    let found = view::next(cx.heap, target, at as usize)?;
-    // The search walks over every deleted entry in front of the next one.
-    let end = match found {
-        Some((_, next)) => next,
-        None => dict::used(cx.heap, view::dictionary(cx.heap, target)?)?,
-    };
-    cx.charge(end.saturating_sub(at as usize).saturating_mul(3));
+    let (found, read) = view::next_within(cx.heap, target, at as usize, PASSED)?;
+    cx.charge(read);
     Ok(found.map(|(item, next)| (item, next as u32)))
 }
 
@@ -1441,15 +1436,17 @@ fn dict_next(
     target: Value,
     at: u32,
 ) -> Result<Option<(Value, u32)>, Fault> {
-    let entry = dict::next_entry(cx.heap, target, at as usize)?;
-    // The search walks over every deleted entry in front of the next one.
-    let end = match entry {
-        Some((next, _, _)) => next,
-        None => dict::used(cx.heap, target)?,
-    };
-    cx.charge(end.saturating_sub(at as usize).saturating_mul(3));
-    Ok(entry.map(|(next, key, _)| (key, next as u32)))
+    let (found, read) = dict::next_entry_within(cx.heap, target, at as usize, PASSED)?;
+    cx.charge(read);
+    Ok(match found {
+        dict::Stretch::Entry(next, key, _) => Some((key, next as u32)),
+        dict::Stretch::More(next) => Some((Value::NULL, next as u32)),
+        dict::Stretch::End => None,
+    })
 }
+
+/// The deleted entries of a dictionary that a walk passes over in one step.
+const PASSED: usize = 1024;
 
 fn set_next(cx: &mut Context<'_, '_>, set: Value, at: u32) -> Result<Option<(Value, u32)>, Fault> {
     let keys = set_keys(cx, set)?;

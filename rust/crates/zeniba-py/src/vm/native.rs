@@ -620,6 +620,10 @@ impl<'m> Vm<'m> {
             Some((item, after)) => {
                 let after = i32::try_from(after).ok().and_then(Value::int);
                 Native { vm: self }.set_slot(1, after.ok_or(Fault::Corrupt)?)?;
+                // The step runs again and asks for the item again.
+                if item.is_null() {
+                    return Ok(());
+                }
                 self.receive(item, false, then)
             }
             None => self.receive(Value::NONE, true, then),

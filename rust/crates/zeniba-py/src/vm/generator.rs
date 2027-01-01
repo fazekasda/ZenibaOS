@@ -323,6 +323,7 @@ impl Vm<'_> {
             return Err(self.context().raise(Error::NoAttribute { class, name }));
         }
         match ops::next(&mut self.context(), iterator, 0)? {
+            Some((item, _)) if item.is_null() => Ok(Flow::Stay),
             Some((item, _)) => {
                 self.set_operand(0, item)?;
                 self.frame_mut()?.phase = PASS_ON;

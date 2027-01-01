@@ -660,6 +660,9 @@ impl Vm<'_> {
                 .ok_or(Fault::Corrupt)?;
             self.set_operand(1, after)?;
         }
+        if item.is_null() {
+            return Ok(Flow::Stay);
+        }
         self.load(item)
     }
 }
