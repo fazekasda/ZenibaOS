@@ -14,7 +14,7 @@ use zeniba_core::supervisor::{Cause, Slice};
 use zeniba_core::{Ipc, ProcessId, Time, TimerId};
 use zeniba_py::compile::parser::Input;
 use zeniba_py::module::ModuleList;
-use zeniba_py::{Clock, Error, Fault, Frame, Host, Status, Value, Vm, object};
+use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, object};
 
 /// Calls that wait for the process to take them.
 pub const CALL_QUEUE: usize = 8;
@@ -34,6 +34,12 @@ pub trait Platform: Any {
     fn ticks_us(&mut self) -> u64;
     /// As [`Clock::unix_ns`].
     fn unix_ns(&mut self) -> u64;
+    /// As [`Host::files`]: what this process may read. An operation that an
+    /// answer starts has a number from `1 << 31` up, as the runner counts its
+    /// own below, and its end is told with [`Runner::deliver`].
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        None
+    }
     /// As [`Host::seed`].
     fn seed(&mut self) -> u32 {
         0
@@ -79,7 +85,8 @@ impl<P: Platform> ProcessHost<P> {
 
     /// The number of a new operation that a function waits for.
     pub fn new_operation(&mut self) -> u32 {
-        self.operations = self.operations.wrapping_add(1);
+        // The numbers of the files of the platform are above.
+        self.operations = self.operations.wrapping_add(1) & 0x7FFF_FFFF;
         self.operations
     }
 
@@ -133,6 +140,10 @@ impl<P: Platform> Host for ProcessHost<P> {
 
     fn clock(&mut self) -> Option<&mut dyn Clock> {
         Some(self)
+    }
+
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        self.platform.files()
     }
 
     fn seed(&mut self) -> u32 {
@@ -193,6 +204,9 @@ pub enum Program<'a> {
     Source(&'a [u8], &'a str),
     /// A `.mpy` file.
     Image(&'a [u8]),
+    /// The path of a file of [`Platform::files`], `.py` or `.mpy`. The VM
+    /// reads it in pieces while the process loads.
+    File(&'a str),
 }
 
 /// What a slice showed. The owner tells the supervisor.
@@ -262,6 +276,15 @@ impl<'m, P: Platform> Runner<'m, P> {
         let started = match program {
             Program::Source(source, file) => vm.start_source(source, file, Input::File),
             Program::Image(image) => vm.start(image),
+            Program::File(path) => vm.start_file(path).and_then(|()| {
+                // Modules of the program lie beside its file.
+                let folder = match path.rfind('/') {
+                    Some(0) => "/",
+                    Some(end) => path.get(..end).unwrap_or_default(),
+                    None => "",
+                };
+                vm.set_arguments(&[path], &[folder])
+            }),
         };
         started.map_err(|fault| match fault {
             Fault::NoSpace => Cause::ArenaFull,
@@ -407,6 +430,10 @@ impl<'m, P: Platform> Runner<'m, P> {
             fuel -= 1;
             let status = self.vm.run(1);
             if self.vm.is_loading() {
+                // The file has not come yet.
+                if matches!(status, Status::Waiting(_)) {
+                    return Turn::Waits;
+                }
                 continue;
             }
             return match status {
