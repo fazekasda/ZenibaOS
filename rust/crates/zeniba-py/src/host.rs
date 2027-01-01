@@ -191,7 +191,7 @@ pub(crate) mod largest {
         static WORDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
-    pub(super) fn note(words: usize) {
+    pub(crate) fn note(words: usize) {
         STEP.with(|step| step.set(step.get().saturating_add(words)));
     }
 

@@ -34,6 +34,10 @@ pub(super) fn small_integer(text: &[u8]) -> Result<Option<Value>, Stop> {
     Ok(small.and_then(Value::int))
 }
 
+/// The longest text of a float. `mpy-cross` and our compiler write the `repr`
+/// of the number, of 25 bytes at most.
+const MAX_FLOAT_TEXT: usize = 64;
+
 /// A float constant, written as text. It is read in one piece, in one pass over
 /// the text.
 pub(super) fn float(
@@ -43,6 +47,11 @@ pub(super) fn float(
     end: usize,
 ) -> Result<Value, Stop> {
     let text = heap.bytes(image)?.get(start..end).ok_or(Fault::Corrupt)?;
+    if text.len() > MAX_FLOAT_TEXT {
+        return Err(LoadError::BadConstant.into());
+    }
+    // Paid for also when the text is damaged.
+    heap.note_read(text.len().div_ceil(4));
     let number = float::parse(text).map_err(|_| LoadError::BadConstant)?;
     Ok(float::new(heap, number)?)
 }

@@ -356,6 +356,15 @@ fn names_and_constants() {
     loads(&constant(&[8, 3, b'1', b'.', b'5']));
     fails(&constant(&[8, 2, b'1', b'x']), LoadError::BadConstant);
     fails(&constant(&[8, 0]), LoadError::BadConstant);
+    let float = |len: u8| {
+        [
+            &[8, len, b'1', b'.'][..],
+            &std::vec![b'0'; usize::from(len) - 2],
+        ]
+        .concat()
+    };
+    loads(&constant(&float(64)));
+    fails(&constant(&float(65)), LoadError::BadConstant);
     fails(&constant(&[9, 2, b'1', b'j']), LoadError::Complex);
 }
 

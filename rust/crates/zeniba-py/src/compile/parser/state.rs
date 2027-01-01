@@ -32,6 +32,8 @@ pub(super) enum Phase {
     Leaf,
     /// Read a long integer.
     Integer,
+    /// Copy a piece of a long literal into `pending`.
+    Copy,
     /// Make the node of the object in `pending`.
     Wrap,
     /// Make a node of the results of a rule.
@@ -50,12 +52,13 @@ pub(super) enum Phase {
     Failed,
 }
 
-const PHASES: [Phase; 14] = [
+const PHASES: [Phase; 15] = [
     Phase::Start,
     Phase::Lex,
     Phase::Grammar,
     Phase::Leaf,
     Phase::Integer,
+    Phase::Copy,
     Phase::Wrap,
     Phase::Reduce,
     Phase::Logical,

@@ -858,3 +858,63 @@ fn a_program_of_a_module() {
         "init pkg\nother pkg.other\nmain __main__ pkg.other\n",
     );
 }
+
+#[test]
+fn loading_an_image_charges_the_words_it_copies() {
+    // 30,000 bytes are 15,000 words to read and write, about 940 of fuel.
+    let source = format!("x = b'{}'\n", "a".repeat(30_000));
+    let image = super::unwrap_tests::compile(&source);
+    let mut files = drive(&[]);
+    let room = Room::default();
+    let mut arena = std::vec![0; 1024 * 1024];
+    let mut stack = std::vec![Value::NULL; room.stack];
+    let mut frames = std::vec![Frame::EMPTY; room.frames];
+    let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, &mut files).unwrap();
+    vm.start(&image).unwrap();
+    let mut slices = 0;
+    while vm.is_loading() {
+        assert_eq!(vm.run_load(100), Status::Spent);
+        slices += 1;
+    }
+    assert!(slices >= 9, "{slices}");
+}
+
+#[test]
+fn a_long_literal_keeps_its_characters() {
+    // Characters of two and three bytes lie across the ends of the pieces.
+    let source = format!("x = '{}'\n", "é€".repeat(1000));
+    writes(
+        &[("m.py", source.leak())],
+        "import m\nprint(len(m.x), m.x == 'é€' * 1000)\n",
+        "2000 True\n",
+    );
+    let mut files = drive(&[]);
+    let mut bad = format!("x = '{}", "a".repeat(2000)).into_bytes();
+    bad.extend(b"\xe2\x82'\n");
+    files.files.push(("bad.py", bad));
+    let output = ran(
+        &mut files,
+        AT_ONCE,
+        "try:\n    import bad\nexcept SyntaxError:\n    print('bad')\n",
+    );
+    assert_eq!(output, "bad\n");
+}
+
+#[test]
+fn a_program_of_a_module_goes_on_once() {
+    let files = &[
+        ("nested/__init__.py", ""),
+        ("nested/__main__/__init__.py", "print('init', __name__)\n"),
+        ("nested/__main__/__main__.py", "print('main', __name__)\n"),
+    ];
+    let expected = "init nested.__main__\nmain __main__\n";
+    starts(files, true, "nested.__main__", expected);
+    // From the package above, the `__main__` of `__main__` is not looked for.
+    starts(files, true, "nested", "init nested.__main__\n");
+}
+
+#[test]
+fn a_file_named_mpy_alone_is_a_source() {
+    starts(&[(".mpy", "print(1)\n")], false, ".mpy", "1\n");
+    starts(&[("d/.mpy", "print(2)\n")], false, "d/.mpy", "2\n");
+}

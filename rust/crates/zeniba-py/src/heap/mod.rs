@@ -160,7 +160,7 @@ pub struct Heap<'m> {
     free_words: u32,
     lists: free::Lists,
     gc: gc::Gc,
-    /// Words that dictionaries have read and no step has paid for yet.
+    /// Words that steps have read or copied and not paid for yet.
     read: core::cell::Cell<usize>,
 }
 
@@ -192,7 +192,8 @@ impl<'m> Heap<'m> {
         Ok(heap)
     }
 
-    /// Counts words that a dictionary has read, past what every look-up has.
+    /// Counts words that a dictionary has read, past what every look-up has,
+    /// or that other work has read or copied and does not charge itself.
     pub(crate) fn note_read(&self, words: usize) {
         self.read.set(self.read.get().saturating_add(words));
     }
