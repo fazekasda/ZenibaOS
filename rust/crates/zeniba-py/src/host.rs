@@ -90,6 +90,8 @@ pub struct Context<'a, 'm> {
 impl Context<'_, '_> {
     /// Pays for work on `words` words.
     pub fn charge(&mut self, words: usize) {
+        #[cfg(test)]
+        largest::note(words);
         let fuel = u32::try_from(words / WORDS_PER_FUEL).unwrap_or(u32::MAX);
         *self.fuel = self.fuel.saturating_sub(fuel);
     }
@@ -106,5 +108,32 @@ impl Context<'_, '_> {
     pub fn raise(&mut self, error: Error) -> Fault {
         *self.error = Some(error);
         Fault::Raise
+    }
+}
+
+/// The most that one step of the VM was charged in a test's thread, the sum of
+/// its charges.
+#[cfg(test)]
+pub(crate) mod largest {
+    extern crate std;
+
+    std::thread_local! {
+        static STEP: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static WORDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    pub(super) fn note(words: usize) {
+        STEP.with(|step| step.set(step.get().saturating_add(words)));
+    }
+
+    /// Ends a step.
+    pub(crate) fn end_step() {
+        let step = STEP.with(|step| step.replace(0));
+        WORDS.with(|largest| largest.set(largest.get().max(step)));
+    }
+
+    /// The largest step since the last call of this.
+    pub(crate) fn take() -> usize {
+        WORDS.with(|largest| largest.replace(0))
     }
 }

@@ -7,4 +7,8 @@ pub enum Fault {
     Raise,
     /// A broken invariant, such as a bad reference. It ends the process.
     Corrupt,
+    /// A long `bytearray` that a writer fills is full and has to hold this many
+    /// bytes. Only the frames of `vm::display` write so much into one, and
+    /// they catch it.
+    Grow(u32),
 }
