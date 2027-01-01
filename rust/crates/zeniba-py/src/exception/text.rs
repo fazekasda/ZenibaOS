@@ -861,7 +861,8 @@ pub(crate) fn write_part(
     write_part_to(cx, part, cursor, Value::NULL)
 }
 
-/// As [`write_part`], into a `bytearray` or, if `sink` is `NULL`, to the host.
+/// As [`write_part`], into a `bytearray` or to the host, for a `sink` of
+/// `NULL` or `display::PRINTED`.
 /// A piece is written whole or not at all. The cursor has moved on then also.
 pub(crate) fn write_part_to(
     cx: &mut Context<'_, '_>,
