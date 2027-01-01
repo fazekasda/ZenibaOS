@@ -39,7 +39,7 @@ use crate::string::{self, Text, buffer, str_bytes};
 use crate::text::TEXT_STEP;
 use crate::text_builtins;
 use crate::{
-    Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, list, names,
+    Class, Context, Error, Fault, Later, Reply, Value, class, dict, exception, float, list, names,
 };
 
 /// The star bits of a `*_VAR_KW` call are those of a small integer.
@@ -477,7 +477,9 @@ impl Vm<'_> {
             let value = self.at(args.start)?;
             let found = if core::ptr::eq(builtin, &number_builtins::ABS) {
                 special::unary(&mut self.context(), UnaryOp::Abs, value)?
-            } else if core::ptr::eq(builtin, &number_builtins::FLOAT) {
+            } else if core::ptr::eq(builtin, &number_builtins::FLOAT)
+                && string::buffer(&self.heap, class::native_part(&self.heap, value)?)?.is_none()
+            {
                 let (name, gives) = (names::__FLOAT__, Gives::Float);
                 special::method(&mut self.context(), value, name, &[], gives)?
             } else {
@@ -810,6 +812,34 @@ impl Vm<'_> {
     /// Whether the class of an instance has its own method for what `called`
     /// does with it.
     fn overrides(&mut self, called: Value, value: Value) -> Result<bool, Fault> {
+        let part = class::native_part(&self.heap, value)?;
+        // A text is read as one, whatever the class says, except by `int`.
+        let text = part != value && string::buffer(&self.heap, part)?.is_some();
+        let buffers = [
+            object::FLOAT_TYPE,
+            object::BYTES_TYPE,
+            object::BYTEARRAY_TYPE,
+        ];
+        if text && buffers.contains(&called) {
+            return Ok(false);
+        }
+        // Only `__int__` and `__float__` make a number of the other kind out
+        // of an instance, so its built-in base does not.
+        let number = ops::as_number(part);
+        if part != value
+            && (called == object::INT_TYPE && float::is_float(&self.heap, number)?
+                || called == object::FLOAT_TYPE && int::is_int(&self.heap, number)?)
+        {
+            return Ok(true);
+        }
+        // `reversed` loads `__reversed__` as any attribute, also one of the
+        // instance.
+        if called == object::REVERSED_TYPE
+            && class::is_instance(&self.heap, value)?
+            && attribute::method(&mut self.context(), value, names::__REVERSED__)?.is_some()
+        {
+            return Ok(true);
+        }
         let names: &[Value] = match called {
             object::LEN => &[names::__LEN__],
             object::BOOL_TYPE => &[names::__BOOL__, names::__LEN__],
@@ -818,8 +848,11 @@ impl Vm<'_> {
             object::ABS => &[names::__ABS__],
             object::HASH => &[names::__HASH__, names::__EQ__],
             object::NEXT => &[names::__NEXT__],
-            object::REVERSED_TYPE => &[names::__GETITEM__],
+            object::REVERSED_TYPE => &[names::__GETITEM__, names::__LEN__],
             object::ITER
+            | object::BYTES_TYPE
+            | object::BYTEARRAY_TYPE
+            | object::DICT_TYPE
             | object::LIST_TYPE
             | object::TUPLE_TYPE
             | object::SET_TYPE

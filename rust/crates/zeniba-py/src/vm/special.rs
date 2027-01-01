@@ -918,14 +918,28 @@ pub(crate) fn unstarted(heap: &Heap<'_>, made: Value) -> Result<bool, Fault> {
     if !(made.is_reference() && heap.kind(made)? == Kind::Adapter) {
         return Ok(false);
     }
+    if asks_getattr(heap, made)? {
+        return Ok(true);
+    }
     let mut at = 0;
     while let Some(source) = source(heap, made, at)? {
-        if adapter::waits(heap, source)? || !ops::is_iterator(heap, source)? {
+        if adapter::waits(heap, source)?
+            || asks_getattr(heap, source)?
+            || !ops::is_iterator(heap, source)?
+        {
             return Ok(true);
         }
         at += 1;
     }
     Ok(false)
+}
+
+/// Whether an iterator still has to ask `__getattr__` for `__getitem__`, which
+/// is done before the program gets it.
+fn asks_getattr(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
+    Ok(value.is_reference()
+        && heap.kind(value)? == Kind::Adapter
+        && adapter::which(heap, value)? == adapter::GETATTR_ITEM)
 }
 
 fn start_iters(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
@@ -941,7 +955,31 @@ fn start_iters(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     }
     let made = frame.slot(MADE)?;
     let at = read(frame.slot(NEXT_SOURCE)?)?;
-    let Some(source) = source(frame.context().heap, made, at)? else {
+    let found = source(frame.context().heap, made, at)?;
+    let heap = frame.context().heap;
+    let getter = match found {
+        Some(source) if asks_getattr(heap, source)? => Some(source),
+        _ => asks_getattr(heap, made)?.then_some(made),
+    };
+    if let (0, Some(getter)) = (step, getter) {
+        let [function, _] = adapter::values(frame.context().heap, getter)?;
+        frame.set_slot(0, function)?;
+        frame.set_slot(1, names::__GETITEM__)?;
+        return Ok(Step::Call {
+            arguments: 1,
+            then: 2,
+        });
+    }
+    if step == 2 {
+        // What it gave is the `__getitem__` of the walk.
+        if let Some(getter) = getter {
+            let function = frame.top()?;
+            adapter::become_getitem(frame.context().heap, getter, function)?;
+        }
+        frame.pop()?;
+        return Ok(Step::More(0));
+    }
+    let Some(source) = found else {
         return Ok(Step::Done(made));
     };
     Ok(match step {

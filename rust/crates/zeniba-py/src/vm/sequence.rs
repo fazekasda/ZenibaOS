@@ -319,17 +319,21 @@ fn adapter_next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         (0, adapter::GETATTR_ITEM) => {
             frame.set_slot(CURRENT, first)?;
             frame.set_slot(SECOND, names::__GETITEM__)?;
-            Step::More(1)
+            Step::More(12)
         }
-        (1, adapter::GETATTR_ITEM) => Step::Call {
+        // The steps after that take any kind: the call may have walked this
+        // very iterator, which makes it one of `GETITEM`.
+        (12, _) => Step::Call {
             arguments: 1,
-            then: 2,
+            then: 13,
         },
-        (2, adapter::GETATTR_ITEM) => {
+        (13, _) => {
             // What it gave is the `__getitem__` of the walk from here on.
-            let function = frame.top()?;
-            let heap = frame.context().heap;
-            adapter::become_getitem(heap, this, function)?;
+            if which == adapter::GETATTR_ITEM {
+                let function = frame.top()?;
+                let heap = frame.context().heap;
+                adapter::become_getitem(heap, this, function)?;
+            }
             frame.pop()?;
             Step::More(0)
         }

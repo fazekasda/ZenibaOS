@@ -1995,3 +1995,233 @@ ga __getitem__
 "#,
     );
 }
+
+// What the built-ins ask an instance with a built-in base for.
+#[test]
+fn built_ins_and_methods_of_a_built_in_base() {
+    check(
+        r#"def t(n, f):
+    try:
+        print(n, f())
+    except (TypeError, ValueError) as e:
+        print(n, type(e).__name__)
+def it(s):
+    return iter([7, 8])
+def rv(s):
+    return iter('mn')
+def ln(s):
+    return 1
+def gi(s, i):
+    return [30, 40][i]
+VALUES = {list: [1, 2], tuple: (1, 2), str: 'ab', dict: {0: 'a', 1: 'b'}, bytes: b'ab'}
+METHODS = {'__iter__': it, '__reversed__': rv, '__len__': ln, '__getitem__': gi}
+for base in (list, tuple, str, dict, bytes):
+    for name in sorted(METHODS):
+        if base is bytes and name != '__iter__':
+            continue
+        C = type('C', (base,), {name: METHODS[name]})
+        x = lambda: C(VALUES[base])
+        b = base.__name__ + ' ' + name
+        t(b + ' list', lambda: list(x()))
+        t(b + ' reversed', lambda: list(reversed(x())))
+        t(b + ' bytes', lambda: bytes(x()))
+        if base is not dict:
+            t(b + ' dict', lambda: dict(x()))
+u = type('L', (list,), {})([1, 2])
+u.__reversed__ = lambda: iter('u')
+print(list(reversed(u)))
+F = type('F', (str,), {'__float__': lambda s: 2.5, '__int__': lambda s: 9})
+t('str int', lambda: int(F('1')))
+t('str float', lambda: float(F('1.5')))
+t('int float', lambda: float(type('I', (int,), {})(3)))
+t('float int', lambda: int(type('G', (float,), {})(3.5)))
+"#,
+        r#"list __getitem__ list [1, 2]
+list __getitem__ reversed [40, 30]
+list __getitem__ bytes b'\x01\x02'
+list __getitem__ dict TypeError
+list __iter__ list [7, 8]
+list __iter__ reversed [2, 1]
+list __iter__ bytes b'\x07\x08'
+list __iter__ dict TypeError
+list __len__ list [1, 2]
+list __len__ reversed [1]
+list __len__ bytes b'\x01\x02'
+list __len__ dict TypeError
+list __reversed__ list [1, 2]
+list __reversed__ reversed ['m', 'n']
+list __reversed__ bytes b'\x01\x02'
+list __reversed__ dict TypeError
+tuple __getitem__ list [1, 2]
+tuple __getitem__ reversed [40, 30]
+tuple __getitem__ bytes b'\x01\x02'
+tuple __getitem__ dict TypeError
+tuple __iter__ list [7, 8]
+tuple __iter__ reversed [2, 1]
+tuple __iter__ bytes b'\x07\x08'
+tuple __iter__ dict TypeError
+tuple __len__ list [1, 2]
+tuple __len__ reversed [1]
+tuple __len__ bytes b'\x01\x02'
+tuple __len__ dict TypeError
+tuple __reversed__ list [1, 2]
+tuple __reversed__ reversed ['m', 'n']
+tuple __reversed__ bytes b'\x01\x02'
+tuple __reversed__ dict TypeError
+str __getitem__ list ['a', 'b']
+str __getitem__ reversed [40, 30]
+str __getitem__ bytes TypeError
+str __getitem__ dict ValueError
+str __iter__ list [7, 8]
+str __iter__ reversed ['b', 'a']
+str __iter__ bytes TypeError
+str __iter__ dict TypeError
+str __len__ list ['a', 'b']
+str __len__ reversed ['a']
+str __len__ bytes TypeError
+str __len__ dict ValueError
+str __reversed__ list ['a', 'b']
+str __reversed__ reversed ['m', 'n']
+str __reversed__ bytes TypeError
+str __reversed__ dict ValueError
+dict __getitem__ list [0, 1]
+dict __getitem__ reversed [40, 30]
+dict __getitem__ bytes b'\x00\x01'
+dict __iter__ list [7, 8]
+dict __iter__ reversed ['b', 'a']
+dict __iter__ bytes b'\x07\x08'
+dict __len__ list [0, 1]
+dict __len__ reversed ['a']
+dict __len__ bytes b'\x00\x01'
+dict __reversed__ list [0, 1]
+dict __reversed__ reversed ['m', 'n']
+dict __reversed__ bytes b'\x00\x01'
+bytes __iter__ list [7, 8]
+bytes __iter__ reversed [98, 97]
+bytes __iter__ bytes b'ab'
+bytes __iter__ dict TypeError
+['u']
+str int 9
+str float 1.5
+int float TypeError
+float int TypeError
+"#,
+    );
+}
+
+// An iterator asks `__getattr__` for `__getitem__` before the program has it,
+// so a walk inside that call finds no block that changes under it.
+#[test]
+fn iterators_that_getattr_gives() {
+    check(
+        r#"depth = 0
+class H:
+    def __getattr__(s, n):
+        global depth
+        if n != '__getitem__':
+            raise AttributeError(n)
+        if depth == 0:
+            depth = 1
+            try:
+                print('inner', next(it))
+            except NameError:
+                print('not yet')
+        return lambda i: [10, 20, 30][i]
+it = iter(H())
+print('outer', next(it))
+class B:
+    def __getattr__(s, n):
+        raise AttributeError(n)
+for f in (lambda: iter(B()), lambda: zip(B()), lambda: map(str, B()), lambda: enumerate(B()), lambda: filter(None, B()), lambda: list(B())):
+    try:
+        f()
+        print('made')
+    except AttributeError as e:
+        print('AttributeError', e)
+    except TypeError as e:
+        print('TypeError', e)
+class K:
+    def __getattr__(s, n):
+        print('ga', n)
+        return lambda i: [1, 2][i]
+x = iter(K())
+print('made')
+print(next(x), list(x))
+print(list(zip(K(), K())), list(map(str, K())), [v for v in K()], max(K()))
+"#,
+        r#"not yet
+outer 10
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+AttributeError __getitem__
+ga __getitem__
+made
+1 [2]
+ga __getitem__
+ga __getitem__
+ga __getitem__
+ga __getitem__
+ga __getitem__
+[(1, 1), (2, 2)] ['1', '2'] [1, 2] 2
+"#,
+    );
+}
+
+// A `StopIteration` from `throw` or `close` ends a delegation with its value.
+#[test]
+fn stop_iteration_from_throw_and_close() {
+    check(
+        r#"class It:
+    def __iter__(s):
+        return s
+    def __next__(s):
+        return 1
+    def close(s):
+        raise StopIteration(5)
+    def throw(s, e):
+        raise StopIteration(8)
+def g():
+    r = yield from It()
+    print('r', r)
+    yield 2
+def run(f):
+    x = g()
+    next(x)
+    try:
+        print(f(x))
+    except StopIteration:
+        print('stop')
+    except RuntimeError as e:
+        print(e)
+run(lambda x: x.close())
+run(lambda x: x.throw(KeyError(1)))
+run(lambda x: x.throw(GeneratorExit()))
+"#,
+        r#"r 5
+generator ignored GeneratorExit
+r 8
+2
+r 5
+2
+"#,
+    );
+}
+
+#[test]
+fn an_iterator_that_getattr_gives_walked_from_outside() {
+    poked(
+        "class H:
+    def __getattr__(s, n):
+        return lambda i: [10, 20, 30][i]
+def drop():
+    next(it, 0)
+it = iter(H())
+print(list(it))
+for x in H():
+    print(x)
+",
+    );
+}

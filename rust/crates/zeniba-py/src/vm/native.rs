@@ -647,6 +647,11 @@ impl<'m> Vm<'m> {
         self.pop_frame()?;
         if adapter {
             let class = exception::base_class_of(&self.heap, self.raised)?;
+            // A `StopIteration` from `throw` or `close` ends the delegation
+            // with its value, also after a thrown `GeneratorExit`.
+            if exception::is_subclass(class, object::STOP_ITERATION) && self.in_yield_from()? {
+                self.frame_mut()?.phase = 0;
+            }
             // As `vm.c`, which ends a `for` loop, and a `yield from` with the
             // value.
             if ends.iter().any(|&end| exception::is_subclass(class, end)) {

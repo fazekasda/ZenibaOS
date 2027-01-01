@@ -681,7 +681,13 @@ Still open, for part e or f of RS13:
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
 - `yield from` gives the `throw` of an iterator of a class the exception instance, where MicroPython passes on what `throw` of the generator got, which can be the class. A thrown `GeneratorExit` calls `close` also when it was given as the class, as in CPython.
-- `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found.
+- `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found, and neither is `__next__` of an instance with a built-in base by `next`.
+- `reversed` of a class whose `__len__` gives `True` walks one item, and a negative length walks none, where MicroPython raises.
+- A subclass of `StopIteration` that `__next__` raises reaches `next` as a `StopIteration`.
+- `dict` of an instance of a subclass of `dict` copies it, where MicroPython walks its keys and mostly raises `TypeError`.
+- `float` of an instance of a subclass of `float` without `__float__` gives its value, where MicroPython raises `TypeError`.
+- `bytearray` of an instance of a subclass of `str` raises `TypeError` without an encoding, where MicroPython takes its bytes. Of a subclass of `list` or `dict` it takes all items, where MicroPython takes as many as `__len__` says.
+- `reversed` of an instance of a subclass of `bytes` walks its bytes, where MicroPython raises `TypeError`.
 - A subclass of `IndexError` that `__getitem__` raises ends a walk.
 - A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
 - `__len__` and `__bool__` that are static methods are not supported. A static method of an operator, such as `__neg__`, is called without the instance, where MicroPython passes it.
