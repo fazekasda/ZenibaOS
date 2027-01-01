@@ -16,6 +16,11 @@ use zeniba_py::compile::parser::Input;
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, object};
 
+use crate::app::DriveWait;
+
+/// What stands in place of a traceback when a load is given up.
+const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";
+
 /// Calls that wait for the process to take them.
 pub const CALL_QUEUE: usize = 8;
 /// Bytes of the end of the last traceback that are kept.
@@ -251,6 +256,8 @@ pub struct Runner<'m, P> {
     vm: Vm<'m>,
     id: ProcessId,
     stage: Stage,
+    /// What the load has waited for the drive.
+    drive: DriveWait,
     /// The sleeps that go on, with no timer while none is free.
     sleeping: [Option<(Sleep, Option<TimerId>)>; SLEEPS],
     /// Oldest first, all `None` at the end.
@@ -294,6 +301,7 @@ impl<'m, P: Platform> Runner<'m, P> {
             vm,
             id,
             stage: Stage::Loading,
+            drive: DriveWait::new(),
             sleeping: [None; SLEEPS],
             calls: [None; CALL_QUEUE],
             calling: false,
@@ -338,14 +346,26 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// Gives the result of an operation to the process. `false` when nothing
     /// waits for it any more, so the caller releases what it refers to.
     pub fn deliver(&mut self, operation: u32, value: Value) -> bool {
-        self.vm.deliver(operation, value)
+        let taken = self.stage != Stage::Over && self.vm.deliver(operation, value);
+        if taken && self.stage == Stage::Loading {
+            self.drive.answered();
+        }
+        taken
+    }
+
+    /// When the load is given up if the drive does not answer: slice then.
+    pub fn load_deadline(&self) -> Option<Time> {
+        match self.stage {
+            Stage::Loading => self.drive.deadline(),
+            _ => None,
+        }
     }
 
     /// Runs the process for `fuel`, and until then moves timers and calls
     /// between it and `ipc`. `now` is the time of this call.
     pub fn slice(&mut self, ipc: &mut Ipc<'_>, now: Time, fuel: u32) -> Turn {
         match self.stage {
-            Stage::Loading => return self.load(fuel),
+            Stage::Loading => return self.load(now, fuel),
             Stage::Reporting(cause) => return self.report(cause, fuel),
             Stage::Ended | Stage::Over => return Turn::Waits,
             Stage::Running | Stage::Exiting => {}
@@ -425,15 +445,19 @@ impl<'m, P: Platform> Runner<'m, P> {
 
     /// One step at a time until the program is loaded, so that a failure of
     /// the load is told from one of the program.
-    fn load(&mut self, mut fuel: u32) -> Turn {
+    fn load(&mut self, now: Time, mut fuel: u32) -> Turn {
         while fuel > 0 {
             fuel -= 1;
             let status = self.vm.run(1);
-            if self.vm.is_loading() {
-                // The file has not come yet.
-                if matches!(status, Status::Waiting(_)) {
-                    return Turn::Waits;
+            // The file has not come yet.
+            if self.vm.is_loading() && matches!(status, Status::Waiting(_)) {
+                if self.drive.waits(now) {
+                    return self.give_up();
                 }
+                return Turn::Waits;
+            }
+            self.drive.went_on(now);
+            if self.vm.is_loading() {
                 continue;
             }
             return match status {
@@ -453,6 +477,19 @@ impl<'m, P: Platform> Runner<'m, P> {
             };
         }
         Turn::Ran(Slice::Busy)
+    }
+
+    /// Ends a load whose file does not come. No step of the VM follows.
+    fn give_up(&mut self) -> Turn {
+        if let Some(host) = self.host() {
+            host.error_from = 0;
+            host.error_len = 0;
+            host.error_cut = false;
+            host.keep_error(NO_ANSWER);
+            host.platform.write(NO_ANSWER);
+        }
+        self.stage = Stage::Over;
+        Turn::Finished(Err(Cause::Broken))
     }
 
     fn failure(&self, otherwise: Cause) -> Cause {

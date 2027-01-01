@@ -4,7 +4,7 @@ use core::ops::ControlFlow;
 
 use hadris_fat::embedded::{Dir, File};
 use hadris_fat_raw::fold_unicode;
-use hadris_fs::{DirCursor, ErrorKind, FileType, OpenOptions, SeekFrom};
+use hadris_fs::{DirCursor, ErrorKind, Extent, FileType, OpenOptions, SeekFrom};
 
 use super::cache::Driver;
 use super::{Error, LAYOUT};
@@ -112,6 +112,39 @@ impl<'s> Session<'s> {
             directory: found.file_type() == FileType::Dir,
             size: found.len(),
         })
+    }
+
+    /// The size of a file and a number of 30 bits for what it holds now, from
+    /// its first cluster, its size and the time of its folder entry. It takes
+    /// one of the two file slots.
+    ///
+    /// The time has steps of 2 s, and a writer without a clock leaves it the
+    /// same, so a file that is rewritten in place at its old size can keep its
+    /// number.
+    pub fn version(&mut self, path: &str) -> Result<(u32, u32), Error> {
+        let (dir, name) = self.parent(path)?;
+        let found = self.fat.metadata(dir, name)?;
+        let file = self.fat.open(dir, name, OpenOptions::new().read())?;
+        let mut first = [Extent::new(0, 0)];
+        let count = self.fat.extents(&file, 0, &mut first);
+        self.close(file)?;
+        let start = match count? {
+            0 => 0,
+            _ => first[0].offset(),
+        };
+        let size = u32::try_from(found.len()).map_err(|_| Error::Other)?;
+        let time = found.modified().map_or(0, |time| time.unix_seconds());
+        // FNV-1a.
+        let mut hash = 0x811C_9DC5_u32;
+        for byte in start
+            .to_le_bytes()
+            .into_iter()
+            .chain(size.to_le_bytes())
+            .chain(time.to_le_bytes())
+        {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+        }
+        Ok((size, (hash ^ (hash >> 30)) & 0x3FFF_FFFF))
     }
 
     /// Opens a file. Two can be open at a time.

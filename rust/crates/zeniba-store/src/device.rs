@@ -3,7 +3,7 @@
 
 use crate::flash::{Error, PAGE, Part, SECTOR};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 /// The flash service as a caller sees it that cannot yield. Offsets count from

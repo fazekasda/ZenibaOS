@@ -7,9 +7,17 @@
 
 use zeniba_core::supervisor::App;
 
+mod fat;
+mod files;
 mod manifest;
+mod probe;
+mod wait;
 
+pub use fat::FatDrive;
+pub use files::AppFiles;
 pub use manifest::{MANIFEST_MAX, Manifest, Needs};
+pub use probe::{Found, Probe, Probed};
+pub use wait::{DRIVE_MS, DriveWait};
 
 /// The folder of the drive that holds the apps.
 pub const ROOT: &str = "rust-apps";
@@ -36,6 +44,13 @@ pub enum Refused {
     Memory,
     Background,
     Needs,
+    /// There is no `main.py` and no `main.mpy`.
+    NoProgram,
+    NoBackground,
+    /// The drive failed, or a file changed while it was read.
+    Drive,
+    /// The drive did not answer within [`DRIVE_MS`].
+    NoAnswer,
 }
 
 impl Refused {
@@ -51,6 +66,10 @@ impl Refused {
             Self::Memory => "app.json: memory must be 16 to 8192 (KB)",
             Self::Background => "app.json: background must be a .py or .mpy file of the folder",
             Self::Needs => "app.json: needs can list ethernet, ip and monitor",
+            Self::NoProgram => "the folder has no main.py and no main.mpy",
+            Self::NoBackground => "app.json: the background file is missing",
+            Self::Drive => "the drive could not be read",
+            Self::NoAnswer => "the drive did not answer",
         }
     }
 }
@@ -161,5 +180,7 @@ impl Default for Apps {
     }
 }
 
+#[cfg(test)]
+mod load_tests;
 #[cfg(test)]
 mod tests;

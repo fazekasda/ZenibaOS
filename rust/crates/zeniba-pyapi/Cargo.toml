@@ -13,3 +13,7 @@ workspace = true
 zeniba-core = { path = "../zeniba-core" }
 zeniba-macros = { path = "../zeniba-macros" }
 zeniba-py = { path = "../zeniba-py" }
+zeniba-store = { path = "../zeniba-store" }
+
+[dev-dependencies]
+zeniba-store = { path = "../zeniba-store", features = ["test-support"] }
