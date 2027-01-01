@@ -189,7 +189,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        drop(vm);
         String::from_utf8(host.output).unwrap()
     }
 
