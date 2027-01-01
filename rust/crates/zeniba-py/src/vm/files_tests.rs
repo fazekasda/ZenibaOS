@@ -460,8 +460,8 @@ fn getattr_of_a_module_is_asked_for_all() {
 fn texts_that_are_longer_than_a_path_raise() {
     writes(
         &[],
-        "try:\n    execfile('a' * 600)\nexcept RuntimeError as e:\n    print(e)\ntry:\n    __import__('x', {'__name__': 'a.' * 300}, None, None, 1)\nexcept RuntimeError as e:\n    print(e)\ntry:\n    __import__('b' * 200, {'__name__': 'a' * 400 + '.m'}, None, None, 1)\nexcept RuntimeError:\n    print('joined')\ntry:\n    __import__('x', {'__name__': 'a' * 600}, None, None, 1)\nexcept ImportError as e:\n    print(e)\n",
-        "name too long\nname too long\njoined\ncan't perform relative import\n",
+        "try:\n    execfile('a' * 600)\nexcept RuntimeError as e:\n    print(e)\ntry:\n    __import__('x', {'__name__': 'a.' * 300}, None, None, 1)\nexcept RuntimeError as e:\n    print(e)\ntry:\n    __import__('b' * 200, {'__name__': 'a' * 400 + '.m'}, None, None, 1)\nexcept RuntimeError:\n    print('joined')\ntry:\n    __import__('x', {'__name__': 'a' * 600}, None, None, 1)\nexcept ImportError as e:\n    print(e)\ntry:\n    __import__('x', {'__name__': 'a' * 4097}, None, None, 1)\nexcept RuntimeError as e:\n    print(e)\n",
+        "name too long\nname too long\njoined\ncan't perform relative import\nname too long\n",
     );
 }
 

@@ -71,6 +71,9 @@ const PIECE: usize = 4096;
 const PATH_MAX: usize = 512;
 /// The longest name of a module, as that of any name.
 const NAME_MAX: usize = 255;
+/// The longest `__name__` that a relative import walks, so that its one step
+/// has a bound.
+const GLOBAL_NAME_MAX: usize = 4096;
 /// `EIO`, for a file that has become shorter.
 const EIO: i32 = 5;
 
@@ -447,6 +450,9 @@ fn setup(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             let class = ops::type_name(&context, current)?;
             return Err(context.raise(Error::NotStr(class)));
         };
+        if current.len() > GLOBAL_NAME_MAX {
+            return Err(context.raise(Error::NameTooLong));
+        }
         let mut at = current.len();
         while level != 0 && at > 0 {
             at -= 1;
