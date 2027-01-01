@@ -1052,3 +1052,70 @@ fn a_long_literal_is_copied_in_pieces() {
         assert!((256..=512).contains(&words), "{words}");
     }
 }
+
+/// Bytes of a literal that the parser copies in one step.
+const PIECE: usize = 1024;
+
+/// `x = '<head><tail>'`, whose second part starts `back` bytes before the end of
+/// the first piece of the literal.
+fn across_a_border(back: usize, tail: &[u8]) -> Vec<u8> {
+    let mut source = b"x = '".to_vec();
+    source.resize(source.len() + PIECE - back, b'a');
+    source.extend_from_slice(tail);
+    source.extend_from_slice(b"'\n");
+    source
+}
+
+fn parsed(source: &[u8]) -> Result<(), ParseError> {
+    parse_in(1 << 16, Input::File, source, 1)
+        .map(drop)
+        .map_err(|(error, _)| error)
+}
+
+#[test]
+fn a_damaged_character_at_the_border_of_a_piece_is_found() {
+    for character in ["é", "€", "𝄞"] {
+        let bytes = character.as_bytes();
+        // A lead byte with fewer bytes behind it than it says.
+        for there in 1..bytes.len() {
+            let stray = &bytes[..there];
+            let followed = [stray, b"aaaa"].concat();
+            for back in there..=bytes.len() {
+                let source = across_a_border(back, &followed);
+                assert_eq!(
+                    parsed(&source),
+                    Err(ParseError::NotUtf8),
+                    "{character} {back}"
+                );
+            }
+            // As the last bytes of a literal of two pieces.
+            let source = across_a_border(there, &[&[b'a'; PIECE][..], stray].concat());
+            assert_eq!(
+                parsed(&source),
+                Err(ParseError::NotUtf8),
+                "{character} at the end"
+            );
+        }
+    }
+    // A literal that the compiler would drop.
+    let mut dropped = b"'".to_vec();
+    dropped.resize(PIECE, b'a');
+    dropped.extend_from_slice(b"\xe2aaaa'\n");
+    assert_eq!(parsed(&dropped), Err(ParseError::NotUtf8));
+}
+
+#[test]
+fn characters_over_the_borders_of_pieces_are_whole() {
+    for character in ["é", "€", "𝄞"] {
+        for back in 0..=character.len() {
+            let tail = std::format!("{character}aaaa");
+            let source = across_a_border(back, tail.as_bytes());
+            assert_eq!(parsed(&source), Ok(()), "{character} {back}");
+        }
+        // Every border cuts a character, and each piece still gets on.
+        for shift in 0..character.len() {
+            let text = std::format!("x = '{}{}'\n", "a".repeat(shift), character.repeat(2000));
+            assert_eq!(parsed(text.as_bytes()), Ok(()), "{character} {shift}");
+        }
+    }
+}
