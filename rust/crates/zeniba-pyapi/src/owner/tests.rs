@@ -329,10 +329,18 @@ fn a_stop_at_any_turn_drops_once() {
 fn a_process_that_sleeps_rests_until_its_timer() {
     let mut system = System::new(&["import time\ntime.sleep_ms(50)\nprint('up')\n"]);
     system.start(Place::Background, 0);
+    // Until it has loaded and reached the sleep.
+    let mut locks = 0;
+    for _ in 0..20 {
+        locks = system.lock.locks;
+        system.turn();
+        if system.lock.locks == locks {
+            break;
+        }
+    }
     system.turns(5);
-    let locks = system.lock.locks;
-    system.turns(20);
     assert_eq!(system.lock.locks, locks);
+    assert!(system.now().0 < 50);
     assert_eq!(system.written(), "");
     while system.now().0 < 100 {
         system.turn();

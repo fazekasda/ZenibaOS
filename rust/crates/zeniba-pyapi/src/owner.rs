@@ -10,7 +10,7 @@
 use core::ops::ControlFlow;
 
 use zeniba_core::supervisor::{Cause, Order, Orders, Slice, Supervisor};
-use zeniba_core::turns::{self, Fuel, Next, Turns};
+use zeniba_core::turns::{self, Next, Turns};
 use zeniba_core::{Closed, Ipc, ProcessId, Slot, Time};
 use zeniba_py::Value;
 
@@ -68,7 +68,6 @@ impl<P: Platform> Held<'_, P> {
 pub struct Owner<'m, P, const N: usize> {
     held: [Option<Held<'m, P>>; N],
     turns: Turns<N>,
-    fuel: [Fuel; N],
 }
 
 impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
@@ -76,7 +75,6 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         Self {
             held: [const { None }; N],
             turns: Turns::new(),
-            fuel: [Fuel::new(); N],
         }
     }
 
@@ -86,11 +84,9 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
     // The process comes back by value, and there is no allocator to box it.
     #[allow(clippy::result_large_err, reason = "no allocator")]
     pub fn take(&mut self, runner: Runner<'m, P>) -> Result<(), Runner<'m, P>> {
-        let free = self.held.iter_mut().zip(&mut self.fuel);
-        let Some((free, fuel)) = free.into_iter().find(|(held, _)| held.is_none()) else {
+        let Some(free) = self.held.iter_mut().find(|held| held.is_none()) else {
             return Err(runner);
         };
-        *fuel = Fuel::new();
         *free = Some(Held {
             runner,
             ready: true,
@@ -181,7 +177,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
             Next::Run(at) => at,
             Next::Rest { until_us } => return Did::Rest { until_us },
         };
-        let (Some(Some(held)), Some(fuel)) = (self.held.get_mut(at), self.fuel.get_mut(at)) else {
+        let Some(Some(held)) = self.held.get_mut(at) else {
             return Did::Rest { until_us: wake_us };
         };
         let runner = &mut held.runner;
@@ -189,7 +185,6 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         // The clock and the lock are one `Shared`, and not at the same time.
         let shared = core::cell::RefCell::new(shared);
         let turn = turns::slice(
-            fuel,
             || shared.borrow_mut().clock_us(),
             |units| {
                 let turn = chunk(runner, &mut **shared.borrow_mut(), units);
