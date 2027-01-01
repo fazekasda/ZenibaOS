@@ -1,5 +1,6 @@
 //! The file operations, on one mounted volume.
 
+use core::cell::Cell;
 use core::ops::ControlFlow;
 
 use hadris_fat::embedded::{Dir, File};
@@ -15,6 +16,17 @@ pub struct Info {
     pub size: u64,
 }
 
+/// What [`Session::open_marked`] finds.
+#[derive(Debug)]
+pub enum Marked<'s> {
+    Folder,
+    File {
+        file: File<'s>,
+        size: u32,
+        mark: u32,
+    },
+}
+
 /// The volume for the calls of one [`super::Public::session`].
 ///
 /// A path is names joined by `/`, from the root, with no leading or trailing
@@ -22,6 +34,7 @@ pub struct Info {
 /// case.
 pub struct Session<'s> {
     fat: Driver<'s>,
+    last: &'s Cell<u32>,
 }
 
 /// Whether every name of `path` can be one.
@@ -52,8 +65,8 @@ fn split(path: &str) -> Result<(&str, &str), Error> {
 }
 
 impl<'s> Session<'s> {
-    pub(super) fn new(fat: Driver<'s>) -> Self {
-        Self { fat }
+    pub(super) fn new(fat: Driver<'s>, last: &'s Cell<u32>) -> Self {
+        Self { fat, last }
     }
 
     pub(super) fn finish(mut self) -> Result<(), Error> {
@@ -112,6 +125,57 @@ impl<'s> Session<'s> {
             directory: found.file_type() == FileType::Dir,
             size: found.len(),
         })
+    }
+
+    /// What is at `path`, and of a file the file itself, opened to read, with
+    /// its size and a number of 30 bits for what it holds now, from its first
+    /// cluster, its size and the time of its folder entry. The caller closes
+    /// it.
+    ///
+    /// The time has steps of 2 s, and a writer without a clock leaves it the
+    /// same, so a file that is rewritten in place at its old size can keep its
+    /// number.
+    pub fn open_marked(&mut self, path: &str) -> Result<Marked<'s>, Error> {
+        if path.is_empty() {
+            return Ok(Marked::Folder);
+        }
+        let (dir, name) = self.parent(path)?;
+        let found = self.fat.metadata(dir, name)?;
+        if found.file_type() == FileType::Dir {
+            return Ok(Marked::Folder);
+        }
+        let size = u32::try_from(found.len()).map_err(|_| Error::Other)?;
+        let time = found.modified().map_or(0, |time| time.unix_seconds());
+        let file = self.fat.open(dir, name, OpenOptions::new().read())?;
+        // The driver does not say where a file begins, and its `extents` walks
+        // a whole run of clusters. A read of one byte asks the device for the
+        // first block: after the open, the driver holds a block of the folder.
+        let start = match size {
+            0 => 0,
+            _ => {
+                let read = self
+                    .fat
+                    .read(&file, &mut [0])
+                    .and_then(|_| self.fat.seek(&file, SeekFrom::Start(0)));
+                if let Err(error) = read {
+                    self.close(file)?;
+                    return Err(error.into());
+                }
+                self.last.get()
+            }
+        };
+        // FNV-1a.
+        let mut hash = 0x811C_9DC5_u32;
+        for byte in start
+            .to_le_bytes()
+            .into_iter()
+            .chain(size.to_le_bytes())
+            .chain(time.to_le_bytes())
+        {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+        }
+        let mark = (hash ^ (hash >> 30)) & 0x3FFF_FFFF;
+        Ok(Marked::File { file, size, mark })
     }
 
     /// Opens a file. Two can be open at a time.

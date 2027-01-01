@@ -840,7 +840,7 @@ fn waits_for_a_file_of_a_slow_drive() {
         match one.slice(64) {
             Turn::Waits => {
                 waits += 1;
-                assert!(one.runner.deliver(DRIVE, Value::NONE));
+                assert!(one.runner.deliver(DRIVE, Value::NONE, Time(one.now)));
             }
             Turn::Ran(_) => {}
             turn => {
@@ -1336,9 +1336,9 @@ fn a_wait_below_on_exit_takes_no_result() {
     assert!(one.runner.vm.waits_for(operation));
     assert!(one.exit());
     assert!(!one.runner.vm.waits_for(operation));
-    assert!(!one.runner.deliver(operation, Value::NONE));
+    assert!(!one.runner.deliver(operation, Value::NONE, Time(one.now)));
     assert_eq!(one.end(), Turn::Exited);
-    assert!(!one.runner.deliver(operation, Value::NONE));
+    assert!(!one.runner.deliver(operation, Value::NONE, Time(one.now)));
 }
 
 #[test]
