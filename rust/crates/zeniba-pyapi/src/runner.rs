@@ -344,9 +344,6 @@ impl<'m, P: Platform> Runner<'m, P> {
                 Turn::Ran(if alive { Slice::Alive } else { Slice::Busy })
             }
             Status::Waiting(_) => {
-                if polls {
-                    return Turn::Ran(Slice::Alive);
-                }
                 // No room for a call: without this neither might move.
                 if self.vm.call_stuck() {
                     // Only fails for a value that is no exception type.
@@ -355,7 +352,7 @@ impl<'m, P: Platform> Runner<'m, P> {
                 }
                 // A queued call that has had to stand back comes next.
                 let next = !self.vm.in_call() && self.calls.first().is_some_and(Option::is_some);
-                if next {
+                if polls || next {
                     Turn::Ran(Slice::Alive)
                 } else {
                     Turn::Waits

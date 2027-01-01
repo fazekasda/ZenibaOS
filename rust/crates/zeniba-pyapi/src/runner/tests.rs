@@ -384,7 +384,14 @@ time.sleep_ms(100000)
 
 #[test]
 fn ends_a_wait_that_leaves_no_room_for_a_call() {
+    // With a timer for the sleep and without one.
+    assert_eq!(wait_with_no_room(false), wait_with_no_room(true));
+}
+
+/// What is written at each depth at which the program gets to wait.
+fn wait_with_no_room(full: bool) -> Vec<(usize, std::string::String)> {
     let mut stuck = 0;
+    let mut all = Vec::new();
     // Around the 32 frames of the runner.
     for depth in 24..34 {
         let source = std::format!(
@@ -407,12 +414,19 @@ except RuntimeError as e:
 "
         );
         let mut one = One::new(&source);
-        let turn = one.until(64, |turn| matches!(turn, Turn::Waits | Turn::Finished(_)));
-        if turn != Turn::Waits {
+        one.until(64, |turn| turn == Turn::Loaded);
+        let timers = if full {
+            use_up_timers(&mut one)
+        } else {
+            Vec::new()
+        };
+        // Into the sleep, which is long enough to be still there.
+        if (0..200).any(|_| matches!(one.slice(64), Turn::Finished(_))) {
             continue;
         }
         let number = one.kept();
         assert!(one.runner.call(number, Value::NONE));
+        let from = one.now;
         let end = one.end();
         assert_eq!(
             end,
@@ -427,14 +441,23 @@ except RuntimeError as e:
             "called\nawake\n" => {}
             // It had none: the runner ended the wait, with an exception that
             // has no message, and the call ran once there was room.
-            "called\nended True\n" | "ended True\ncalled\n" => stuck += 1,
+            "called\nended True\n" | "ended True\ncalled\n" => {
+                // Not only when the sleep is over.
+                assert!(one.now - from < 100, "{depth}: {}", one.now - from);
+                stuck += 1;
+            }
             // The call itself ran out of depth, and the program got that.
             "called\nended False\n" => {}
             _ => panic!("{depth}: {written}"),
         }
+        for timer in timers {
+            one.ipc.timers.cancel(timer).unwrap();
+        }
         assert_eq!(one.ipc.next_deadline(), None, "{depth}");
+        all.push((depth, written));
     }
     assert!(stuck > 0, "no depth left the call without room");
+    all
 }
 
 #[test]
