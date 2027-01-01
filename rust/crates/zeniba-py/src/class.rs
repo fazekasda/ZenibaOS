@@ -49,22 +49,6 @@ const MAX_NAME: usize = 255;
 /// The classes of a tuple that `isinstance` looks at in one step.
 pub(crate) const MATCHES_PER_STEP: usize = 16;
 
-/// The special methods that no operation calls yet. A class that defines one
-/// is refused, so no program runs on with the default.
-const NOT_YET: &[&[u8]] = &[b"__reversed__"];
-
-/// Fails for the name of a special method that does not work yet.
-pub(crate) fn check_name(cx: &mut Context<'_, '_>, name: Value) -> Result<(), Fault> {
-    let special = match string::text(cx.heap, name)? {
-        Some(Text::Str(bytes)) => bytes.starts_with(b"__") && NOT_YET.contains(&bytes),
-        _ => false,
-    };
-    match special {
-        true => ops::not_yet(cx, Later::Rs13),
-        false => Ok(()),
-    }
-}
-
 pub(crate) fn is_class(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference() && heap.kind(value)? == Kind::Class)
 }
@@ -405,13 +389,6 @@ pub(crate) fn new(
         Merged::Done => {}
         Merged::Full => return Err(cx.raise(Error::Recursion)),
         Merged::Conflict => return Err(cx.raise(Error::LayoutConflict)),
-    }
-    let names = dict::used(cx.heap, dict)?;
-    cx.charge(names.saturating_mul(LOOK_WORDS));
-    let mut from = 0;
-    while let Some((next, key, _)) = dict::next_entry(cx.heap, dict, from)? {
-        check_name(cx, key)?;
-        from = next;
     }
     make_new_static(cx, dict)?;
     let class = cx.heap.alloc(Kind::Class, CLASS_VALUES)?;

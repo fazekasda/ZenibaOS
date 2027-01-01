@@ -302,7 +302,7 @@ A step of a native frame that asks for something changes nothing. The counter mo
 
 The frame below a generator's frame is the one that resumed it. A Python frame stays at its instruction, which says what to do with the outcome: `FOR_ITER` pushes an item or leaves the loop, and `YIELD_FROM` passes an item on or takes the return value. A native frame has moved its step counter on, and gets the value with the flag that says whether it is an item. So delegation needs no Rust recursion, and each level costs a step of its own. An exception that leaves a generator's frame ends the generator, and a `StopIteration` becomes `RuntimeError` (PEP 479).
 
-**Sending and throwing.** The methods of a generator and `next` are stepped operations. A generator remembers whether it stopped at a `yield` or inside `yield from`. An exception thrown into a delegation goes on to a generator below it, one frame for each step. When that one returns instead, a thrown `GeneratorExit` is raised again in the delegator. A built-in iterator takes nothing, so the exception is raised at the `yield from`. As in MicroPython, `throw` into a generator that has ended raises `StopIteration` and not what was thrown.
+**Sending and throwing.** The methods of a generator and `next` are stepped operations. A generator remembers whether it stopped at a `yield` or inside `yield from`. An exception thrown into a delegation goes on to a generator below it, one frame for each step. When that one returns instead, a thrown `GeneratorExit` is raised again in the delegator. An iterator of a class of the program gets `send`, `throw` and `close` if it has them. A built-in iterator takes nothing, so the exception is raised at the `yield from`. As in MicroPython, `throw` into a generator that has ended raises `StopIteration` and not what was thrown.
 
 **Waiting.** A step of a native frame can say that it waits for an operation, which the host started for it and named by a number. `Vm::run` then returns `Waiting` with that number, and no fuel is used until `Vm::deliver` gives the result, which is pushed on the slots of the frame. Only small integers, `None` and `bool` can be given, so nothing from outside has to be kept alive. An operation reads anything larger from the host in its next step.
 
@@ -679,15 +679,21 @@ These are on purpose and stay.
 Still open, for part e or f of RS13:
 
 - `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
-- `reversed` of an instance, the `reverse` argument of `sort`, and `any`, `all` and `filter` of an instance with `__bool__` or `__len__` raise `NotImplementedError`.
 - Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`. It uses them in operators too, as in `1.5 + x`, `'%d' % x` and `[0] * x`. There ours asks `__radd__` or `__rmul__` of `x`, or refuses the operator.
-- `__reversed__` is refused at `class`.
 - `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
 - A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
-- `yield from` over an iterator of a class of the program passes on neither `send`, `throw` nor `close`, so its `close` is not called.
-- A `__next__` or `__getitem__` that is stored on the instance, or given by `__getattr__`, is not found.
-- `!=` and the truth of an instance of a subclass of `zip` or a like built-in that has no such operation are not as in MicroPython.
+- `yield from` gives the `throw` of an iterator of a class the exception instance, where MicroPython passes on what `throw` of the generator got, which can be the class. A thrown `GeneratorExit` calls `close` also when it was given as the class, as in CPython.
+- `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found.
+- `reversed` of a class whose `__len__` gives `True` walks one item, where MicroPython raises `TypeError`. A negative length walks none, where MicroPython asks `__getitem__` for the indices below it.
+- A subclass of `StopIteration` that `__next__` raises reaches `next` as a `StopIteration`.
+- `dict` of an instance of a subclass of `dict` copies it, where MicroPython walks its keys and mostly raises `TypeError`.
+- `float` of an instance of a subclass of `float` without `__float__` gives its value, where MicroPython raises `TypeError`.
+- `bytearray` of an instance of a subclass of `str` raises `TypeError` without an encoding, where MicroPython takes its bytes. Of a subclass of `list`, `tuple`, `set` or `dict` it takes all items, where MicroPython takes as many as `__len__` says.
+- `reversed` of an instance of a subclass of `bytes` walks its bytes, where MicroPython raises `TypeError`.
+- `in` walks an instance of a subclass of `int` or `float` with `__getitem__`, where MicroPython raises `TypeError`.
+- `bytes` of an instance of a subclass of `int` makes that many zero bytes, where MicroPython raises `MemoryError`.
+- A subclass of `zip`, `map`, `enumerate`, `reversed` or `filter` is printed as its base, where MicroPython prints the object of the class.
 - A subclass of `IndexError` that `__getitem__` raises ends a walk.
 - A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
 - `__len__` and `__bool__` that are static methods are not supported. A static method of an operator, such as `__neg__`, is called without the instance, where MicroPython passes it.
@@ -727,7 +733,7 @@ A side without an instance skips the rows for it. Row 7 differs from MicroPython
 
 `divmod` asks `__divmod__` of the left operand only, as MicroPython has no reflected one, and then divides the values of the bases. `pow` with three arguments takes the values of the bases, so `pow(x, 3, 5)` with `x` of a subclass of `int` gives what CPython gives, where MicroPython raises `TypeError`. A unary operator, `abs` included, asks the method of the class and without it uses the value of the base.
 
-**Special methods** are searched in the order only, not in the instance, as MicroPython does. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. Until a door asks, `class` and a store to a class refuse such a name with `NotImplementedError`, so that no program runs on with the default. `class::check_name` has the list. A member that a class only inherits from its built-in base is not a special method of the class. Neither is one of a class after the base in the order, when the type of the base has the slot of MicroPython for that operation (`class::has_slot`). So a mixin after `list` does not say what `==` or `len` do.
+**Special methods** are searched in the order only, not in the instance, as MicroPython does. `__next__` and `__getitem__` are the exception: MicroPython loads them like any attribute, so the instance and `__getattr__` can give them. Each operation on an instance asks for them at its own door (truth, equality, hash, length, iteration, item, operator, call). `__str__` and `__repr__` are asked for where a value is written: by `print`, `str`, `repr`, `%`, `format`, inside a container and by `compile` in `single` mode. A member that a class only inherits from its built-in base is not a special method of the class. Neither is one of a class after the base in the order, when the type of the base has the slot of MicroPython for that operation (`class::has_slot`). So a mixin after `list` does not say what `==` or `len` do.
 
 **A door that needs one value** of a method starts the frame `SPECIAL` (`vm/special.rs`): items, `len`, `hash`, `bool`, truth and `in`. The frame calls the method and turns the result into what the door gives, such as the number of `__len__` or the truth of the result of `__bool__`, which is true only for `True`. A `__call__` is the function of the call itself and needs no frame.
 

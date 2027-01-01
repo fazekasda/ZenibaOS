@@ -641,6 +641,21 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    /// Whether the adapter on top waits for the `__getattr__` that says how it
+    /// walks, its step 13 while it is not one of `GETITEM` yet.
+    fn asks_how_to_walk(&self) -> Result<bool, Fault> {
+        let frame = self.frame()?;
+        Ok(frame.phase == 13
+            && adapters::which(&self.heap, frame.generator)? == adapters::GETATTR_ITEM)
+    }
+
+    /// Whether the adapter on top waits for the `__getattr__` that gives its
+    /// `__next__`, its step 9.
+    fn looks_up_next(&self) -> Result<bool, Fault> {
+        let frame = self.frame()?;
+        Ok(frame.phase == 9 && adapters::which(&self.heap, frame.generator)? == adapters::NEXT)
+    }
+
     /// Passes the raised exception through the native frame on top, which may
     /// end with a value instead.
     pub(super) fn unwind_native(&mut self) -> Result<(), Fault> {
@@ -670,9 +685,22 @@ impl<'m> Vm<'m> {
                 return Ok(());
             }
         }
+        // The call of `__getattr__` that says how to walk is made before the
+        // first item, as `mp_getiter` does, so a `StopIteration` of it ends
+        // nothing.
+        let asking = adapter && self.asks_how_to_walk()?;
+        // A `StopIteration` while `__next__` is looked up is no end of this
+        // iterator. A `for` loop and `yield from` still end at it.
+        let looking_up = adapter && self.looks_up_next()?;
+        let ends = if looking_up { &[] } else { ends };
         self.pop_frame()?;
-        if adapter {
+        if adapter && !asking {
             let class = exception::base_class_of(&self.heap, self.raised)?;
+            // A `StopIteration` from `throw` or `close` ends the delegation
+            // with its value, also after a thrown `GeneratorExit`.
+            if exception::is_subclass(class, object::STOP_ITERATION) && self.in_yield_from()? {
+                self.frame_mut()?.phase = 0;
+            }
             // As `vm.c`, which ends a `for` loop, and a `yield from` with the
             // value.
             if ends.iter().any(|&end| exception::is_subclass(class, end)) {

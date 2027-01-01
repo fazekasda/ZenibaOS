@@ -22,6 +22,7 @@ use super::{Frame, Vm};
 use crate::code;
 use crate::heap::Kind;
 use crate::opcode::{self, Arg, Instruction};
+use crate::seq_builtins::adapter;
 use crate::{Error, Fault, Value, exception, names, object, ops};
 
 // Raw words of a generator block.
@@ -65,6 +66,13 @@ impl Vm<'_> {
             && matches!(self.heap.kind(value)?, Kind::Generator | Kind::Adapter))
     }
 
+    /// The iterator of an instance that has `__next__`.
+    fn is_of_a_class(&self, value: Value) -> Result<bool, Fault> {
+        Ok(value.is_reference()
+            && self.heap.kind(value)? == Kind::Adapter
+            && adapter::which(&self.heap, value)? == adapter::NEXT)
+    }
+
     /// Takes the next item: [`Self::resume_generator`], or for an iterator of
     /// a built-in the frame that makes its item. It ignores what is sent.
     pub(super) fn resume(&mut self, iterator: Value, sent: Sent) -> Result<bool, Fault> {
@@ -72,7 +80,14 @@ impl Vm<'_> {
             return self.resume_generator(iterator, sent);
         }
         let zero = Value::int(0).ok_or(Fault::Corrupt)?;
-        let slots = [Value::NULL, zero, iterator, zero, Value::NULL];
+        // An iterator that a class makes takes what is sent: `send`, `throw`
+        // and `close`.
+        let (how, what) = match sent {
+            Sent::Value(Value::NONE) => (zero, Value::NULL),
+            Sent::Value(value) => (Value::int(1).ok_or(Fault::Corrupt)?, value),
+            Sent::Throw(raised) => (Value::int(2).ok_or(Fault::Corrupt)?, raised),
+        };
+        let slots = [Value::NULL, zero, iterator, how, what];
         self.push_operation(object::ADAPTER_NEXT, &slots, 0, After::Next(0))?;
         self.frame_mut()?.generator = iterator;
         Ok(true)
@@ -192,7 +207,7 @@ impl Vm<'_> {
     fn throw_here(&mut self, state: u32, raised: Value) -> Result<(), Fault> {
         if state == DELEGATING {
             let iterator = self.operand(1)?;
-            if self.is_generator(iterator)? {
+            if self.is_generator(iterator)? || self.is_of_a_class(iterator)? {
                 self.set_operand(0, raised)?;
                 self.frame_mut()?.phase = THROWN;
                 return Ok(());
@@ -276,7 +291,10 @@ impl Vm<'_> {
         let thrown = self.frame()?.phase == THROWN;
         if self.is_resumable(iterator)? {
             // An iterator of a built-in takes no value.
-            if !self.is_generator(iterator)? && sent != Value::NONE {
+            if !self.is_generator(iterator)?
+                && !self.is_of_a_class(iterator)?
+                && sent != Value::NONE
+            {
                 let (class, name) = (ops::type_name(&self.context(), iterator)?, names::SEND);
                 return Err(self.context().raise(Error::NoAttribute { class, name }));
             }

@@ -148,7 +148,7 @@ pub(crate) static ANY: Stepped = Stepped {
     owner: Value::NULL,
     min: 1,
     max: 1,
-    slots: 3,
+    slots: 4,
     step: any,
     catch: None,
     calls: Calls::at(&[1, 2]),
@@ -179,10 +179,22 @@ fn search(frame: &mut Native<'_, '_>, wanted: bool) -> Result<Step, Fault> {
         }
         1 => Step::Item { then: 2 },
         _ if frame.exhausted()? => Step::Done(Value::bool(!wanted)),
-        _ => {
-            let item = frame.top()?;
-            if ops::truth(&mut frame.context(), item)? == wanted {
+        then => {
+            let top = frame.top()?;
+            // A method of its class says whether an instance is true.
+            if then == 2 && class::is_instance(frame.context().heap, top)? {
+                return Ok(Step::Operator {
+                    operation: Operation::Truth,
+                    operands: [top, Value::NULL, Value::NULL],
+                    then: 3,
+                });
+            }
+            if ops::truth(&mut frame.context(), top)? == wanted {
                 return Ok(Step::Done(Value::bool(wanted)));
+            }
+            // What it said stands above the item.
+            if then == 3 {
+                frame.pop()?;
             }
             frame.pop()?;
             Step::More(1)
@@ -207,7 +219,7 @@ fn next(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
     Ok(match frame.step()? {
         0 => {
             let mut iterator = frame.slot(0)?;
-            if class::has(&mut frame.context(), iterator, names::__NEXT__)? {
+            if ops::has_next(&mut frame.context(), iterator)? {
                 let heap = frame.context().heap;
                 iterator = adapter::new(heap, adapter::NEXT, iterator, Value::NONE)?;
                 frame.set_slot(0, iterator)?;
