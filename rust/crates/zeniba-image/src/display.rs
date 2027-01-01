@@ -54,7 +54,7 @@ fn offer(input: Input) {
 /// the loop beats far inside the limit of its party.
 pub async fn run(mut panel: Panel, mut buttons: Buttons, mut ui: SystemUi<'static>) -> ! {
     loop {
-        watchdog::beat(Party::Shell);
+        watchdog::beat(Party::Screen);
         // Commands first, so that what was said before the first send counts
         // for it.
         if let Ok(command) = COMMANDS.try_receive() {

@@ -53,21 +53,27 @@ const SECTOR_ERASE_MAX_MS: u64 = 400;
 /// Who must show a sign of life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Party {
-    /// The main loop on core 0's thread executor.
+    /// Core 0's thread executor.
     Shell,
     /// Core 1's thread executor.
     Core1,
+    /// The display, on core 0's interrupt executor.
+    Screen,
+    /// The background processes, on core 1's interrupt executor.
+    Background,
 }
 
-const PARTIES: [Party; 2] = [Party::Shell, Party::Core1];
+const PARTIES: [Party; 4] = [Party::Shell, Party::Core1, Party::Screen, Party::Background];
 /// Longest silence of each party, in the order of [`Party`].
-const LIMITS_MS: [u64; PARTIES.len()] = [3_000, 3_000];
+const LIMITS_MS: [u64; PARTIES.len()] = [3_000; 4];
 
 impl Party {
     const fn name(self) -> &'static str {
         match self {
             Party::Shell => "shell",
             Party::Core1 => "core1",
+            Party::Screen => "screen",
+            Party::Background => "background",
         }
     }
 }
@@ -79,8 +85,9 @@ const _: () = {
     assert!(PERIOD_US as u64 / 1000 > 4 * (SECTOR_ERASE_MAX_MS + CHECK_MS as u64));
     // SysTick counts down from a 24-bit value.
     assert!(config::SYS_HZ / 1000 * CHECK_MS <= 0x0100_0000);
-    let [shell, core1] = LIMITS_MS;
+    let [shell, core1, screen, background] = LIMITS_MS;
     assert!(shell > 4 * SECTOR_ERASE_MAX_MS && core1 > 4 * SECTOR_ERASE_MAX_MS);
+    assert!(screen > 4 * SECTOR_ERASE_MAX_MS && background > 4 * SECTOR_ERASE_MAX_MS);
 };
 
 static BEATS: Mutex<RefCell<Heartbeats<{ PARTIES.len() }>>> =

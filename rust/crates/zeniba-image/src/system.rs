@@ -1,0 +1,664 @@
+//! The tasks around the processes: the supervisor, the owner of processes on
+//! each core and the place of a job. `zeniba_pyapi::owner` has the rules.
+//!
+//! | Task | Core | Executor |
+//! | --- | --- | --- |
+//! | [`supervisor`] | 0 | Thread |
+//! | [`front`], the foreground process and the REPL | 0 | Thread |
+//! | [`back`], the background processes | 1 | Interrupt |
+//! | [`job`] | 1 | Thread |
+//!
+//! Only compiled: no badge has run this.
+
+use core::cell::RefCell;
+use core::mem::MaybeUninit;
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use embassy_futures::select::{Either3, Either5, select3, select5};
+use embassy_futures::yield_now;
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
+use static_cell::{ConstStaticCell, StaticCell};
+use zeniba_board::watchdog::{self, Party};
+use zeniba_board::{log, reset};
+use zeniba_core::arenas::{Arenas, Region};
+use zeniba_core::supervisor::{Answer, App, Cause, Order, Orders, Place, Starter, Supervisor};
+use zeniba_core::turns;
+use zeniba_core::{
+    Ipc, MESSAGE, POOL, ProcessId, RequestValues, Slot, TOPIC_VALUE, TOPICS, Time, TopicValues,
+    WakeSet,
+};
+use zeniba_py::{Frame as PyFrame, Value};
+use zeniba_pyapi::MODULES;
+use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
+use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
+use zeniba_ui::{
+    Answer as Pressed, Command, Event, Frame, Input, Rank, Short, Source, SystemNotice, SystemPage,
+};
+
+use crate::display::{COMMANDS, EVENTS, INPUT};
+
+/// Programs to start with the system, for a badge run. The number of each app is
+/// its place here.
+pub const TEST_APPS: &[(Place, &str)] = &[];
+/// A job for a badge run, or `None`: a step of about 250 µs that says `true`
+/// when the job is done. Core 1 gives it the rest of its time.
+const TEST_JOB: Option<fn() -> bool> = None;
+
+/// What the arenas of the apps may take together (the memory plan).
+const APPS_KB: u32 = 4096;
+/// The REPL's arena lies before them.
+pub const ARENAS_BYTES: usize = (APPS_KB as usize + 512) * 1024;
+/// Values of the stack and frames of one VM.
+const STACK: usize = 512;
+const FRAMES: usize = 32;
+const SLOTS: usize = 4;
+/// How long the system waits at most before it beats again.
+const BEAT: Duration = Duration::from_millis(250);
+const NOTICE_AFTER: Duration = Duration::from_secs(5);
+/// Messages that the supervisor keeps for one task that has no room for them.
+const OUTBOX: usize = 16;
+
+/// The `Ipc` and the lock that both cores take, for a moment each.
+pub type Lock = Mutex<CriticalSectionRawMutex, RefCell<Ipc<'static>>>;
+
+fn now() -> Time {
+    Time(Instant::now().as_millis())
+}
+
+fn with_ipc<R>(lock: &Lock, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
+    lock.lock(|ipc| with(&mut ipc.borrow_mut(), now()))
+}
+
+// --- Memory ---
+
+static IPC: StaticCell<Lock> = StaticCell::new();
+static STACKS: ConstStaticCell<[[Value; STACK]; SLOTS]> =
+    ConstStaticCell::new([[Value::NULL; STACK]; SLOTS]);
+static VM_FRAMES: ConstStaticCell<[[PyFrame; FRAMES]; SLOTS]> =
+    ConstStaticCell::new([[PyFrame::EMPTY; FRAMES]; SLOTS]);
+static HOSTS: ConstStaticCell<[MaybeUninit<ProcessHost<Badge>>; SLOTS]> =
+    ConstStaticCell::new([const { MaybeUninit::uninit() }; SLOTS]);
+
+/// The memory of the processes. One slot's part is used by one runner at a
+/// time, which the supervisor's order of `Load` and `Drop` makes sure of.
+#[derive(Clone, Copy)]
+pub struct Memory {
+    arenas: *mut u32,
+    stacks: *mut [Value; STACK],
+    frames: *mut [PyFrame; FRAMES],
+    hosts: *mut MaybeUninit<ProcessHost<Badge>>,
+}
+
+// SAFETY: the pointers are to memory for the processes alone, and each part of
+// it is used by the one task that has the runner of its slot.
+unsafe impl Send for Memory {}
+
+/// Makes `Ipc` and the memory of the processes from `psram`, which is given up
+/// for good. `None` if it is too small or not aligned. Once.
+pub fn memory(psram: &'static mut [u8]) -> Option<(&'static Lock, Memory)> {
+    let (requests, rest) = psram.split_at_mut_checked(size_of::<RequestValues>())?;
+    let (topics, rest) = rest.split_at_mut_checked(size_of::<TopicValues>())?;
+    let (pool, rest) = rest.split_at_mut_checked(POOL)?;
+    let arenas = rest.get_mut(..ARENAS_BYTES)?;
+    let requests = requests.as_chunks_mut::<MESSAGE>().0.try_into().ok()?;
+    let topics: &mut [[u8; TOPIC_VALUE]; TOPICS] =
+        topics.as_chunks_mut::<TOPIC_VALUE>().0.try_into().ok()?;
+    let arenas: &mut [u32] = bytemuck::try_cast_slice_mut(arenas).ok()?;
+    let ipc = IPC.init(Mutex::new(RefCell::new(Ipc::new(requests, topics, pool))));
+    let memory = Memory {
+        arenas: arenas.as_mut_ptr(),
+        stacks: STACKS.take().as_mut_ptr(),
+        frames: VM_FRAMES.take().as_mut_ptr(),
+        hosts: HOSTS.take().as_mut_ptr(),
+    };
+    Some((ipc, memory))
+}
+
+const fn index(slot: Slot) -> usize {
+    match slot {
+        Slot::Foreground => 0,
+        Slot::Background0 => 1,
+        Slot::Background1 => 2,
+        Slot::Repl => 3,
+    }
+}
+
+/// Makes the runner that `Order::Load` asks for.
+///
+/// # Safety
+///
+/// No runner of this slot, and none whose arena overlaps `region`, is alive.
+/// `region` is a place that [`Arenas`] of [`APPS_KB`] gave.
+unsafe fn load(
+    memory: Memory,
+    ipc: &'static Lock,
+    process: ProcessId,
+    app: App,
+    region: Region,
+) -> Result<Runner<'static, Badge>, Cause> {
+    let (_, source) = TEST_APPS.get(app.0 as usize).ok_or(Cause::Broken)?;
+    let at = index(process.slot());
+    // SAFETY: `at` is below `SLOTS` and `region` is inside the arenas. Nothing
+    // else refers to these parts, as the caller makes sure.
+    let (arena, stack, frames, host) = unsafe {
+        let words = region.offset_kb as usize * 256;
+        let arena =
+            core::slice::from_raw_parts_mut(memory.arenas.add(words), region.kb as usize * 256);
+        let host = (*memory.hosts.add(at)).write(ProcessHost::new(Badge(ipc)));
+        (
+            arena,
+            &mut *memory.stacks.add(at),
+            &mut *memory.frames.add(at),
+            host,
+        )
+    };
+    let program = Program::Source(source.as_bytes(), "app.py");
+    Runner::new(process, arena, stack, frames, host, &MODULES, program)
+}
+
+/// What a process reaches of the badge.
+pub struct Badge(&'static Lock);
+
+impl Platform for Badge {
+    fn write(&mut self, bytes: &[u8]) {
+        if let Ok(text) = core::str::from_utf8(bytes) {
+            log!("{}", text);
+        }
+    }
+
+    fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
+
+    fn ticks_us(&mut self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    fn unix_ns(&mut self) -> u64 {
+        0
+    }
+
+    fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
+        with_ipc(self.0, with)
+    }
+}
+
+// --- Between the tasks ---
+
+/// What the supervisor tells an owner.
+#[derive(Clone, Copy)]
+enum Message {
+    Order(Order),
+    Load(ProcessId, App, Region),
+}
+
+const FRONT: usize = 0;
+const BACK: usize = 1;
+static ORDERS: [Channel<CriticalSectionRawMutex, Message, 4>; 2] = [const { Channel::new() }; 2];
+static REPORTS: Channel<CriticalSectionRawMutex, Report, 4> = Channel::new();
+/// The slots whose processes something has happened for, and the signal of
+/// that to their owner.
+static WOKEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static WAKE: [Signal<CriticalSectionRawMutex, ()>; 2] = [const { Signal::new() }; 2];
+
+fn wake(set: WakeSet) {
+    for slot in Slot::ALL {
+        if set.contains(slot) {
+            let side = match slot {
+                Slot::Foreground | Slot::Repl => FRONT,
+                Slot::Background0 | Slot::Background1 => BACK,
+            };
+            if let (Some(woken), Some(signal)) = (WOKEN.get(side), WAKE.get(side)) {
+                woken.fetch_or(1 << index(slot), Ordering::Release);
+                signal.signal(());
+            }
+        }
+    }
+}
+
+// --- The owners ---
+
+/// A job runs or waits for core 1.
+static JOB_WAITS: AtomicBool = AtomicBool::new(false);
+/// When core 1's thread executor last ran, in milliseconds.
+static THREAD_RAN: AtomicU32 = AtomicU32::new(0);
+
+/// Core 1's thread executor has run.
+pub fn thread_ran() {
+    THREAD_RAN.store(now().0 as u32, Ordering::Relaxed);
+}
+
+struct Task {
+    side: usize,
+}
+
+impl Shared for Task {
+    fn clock_us(&mut self) -> u64 {
+        Instant::now().as_micros()
+    }
+
+    fn others_wait(&mut self) -> bool {
+        // On core 1 the thread executor below gets nothing while processes are
+        // busy, so it also gets its turn when it has not had one for a while.
+        let silent = (now().0 as u32).wrapping_sub(THREAD_RAN.load(Ordering::Relaxed));
+        self.side == BACK && (JOB_WAITS.load(Ordering::Relaxed) || silent >= 250)
+    }
+}
+
+/// Runs the processes of one side for ever.
+async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> ! {
+    let mut owner: Owner<'static, Badge, 2> = Owner::new();
+    let mut task = Task { side };
+    let (Some(orders), Some(woken), Some(signal)) =
+        (ORDERS.get(side), WOKEN.get(side), WAKE.get(side))
+    else {
+        core::future::pending().await
+    };
+    loop {
+        watchdog::beat(party);
+        while let Ok(message) = orders.try_receive() {
+            let report = match message {
+                Message::Order(order) => owner.order(order, &mut task),
+                Message::Load(process, app, region) => {
+                    // SAFETY: the supervisor sends `Load` for a slot only after
+                    // the drop of its last process, and places the arena where
+                    // no live one lies.
+                    match unsafe { load(memory, ipc, process, app, region) } {
+                        Ok(runner) => owner
+                            .take(runner)
+                            .err()
+                            .map(|_| Report::Finished(process, Err(Cause::NoArena))),
+                        Err(cause) => Some(Report::Finished(process, Err(cause))),
+                    }
+                }
+            };
+            if let Some(report) = report {
+                REPORTS.send(report).await;
+            }
+        }
+        // The timers and requests of both sides, as either can be due. The other
+        // owner may have seen to them already. One that the other core sets while
+        // this one sleeps is not missed: its owner rests until it.
+        let (set, deadline) = with_ipc(ipc, |ipc, now| {
+            let set = ipc.expire(now);
+            (set, ipc.next_deadline())
+        });
+        wake(set);
+        let slots = woken.swap(0, Ordering::Acquire);
+        for slot in Slot::ALL {
+            if slots & (1 << index(slot)) != 0 {
+                owner.wake(slot);
+            }
+        }
+        match owner.turn(&mut task, deadline.map(turns::micros)) {
+            Did::Ran(report) => {
+                if let Some(report) = report {
+                    REPORTS.send(report).await;
+                }
+                // On core 0 the other tasks run now. On core 1 this changes
+                // nothing for the level below, which waits for a rest.
+                yield_now().await;
+            }
+            // A wake-up or an order that has come since the reads above is
+            // still pending, and ends the sleep at once.
+            Did::Rest { until_us } => {
+                let beat = Instant::now() + BEAT;
+                let until = until_us.map_or(beat, |at| Instant::from_micros(at).min(beat));
+                if let Either3::First(()) =
+                    select3(orders.ready_to_receive(), signal.wait(), Timer::at(until)).await
+                {
+                }
+            }
+        }
+    }
+}
+
+#[embassy_executor::task]
+pub async fn front(ipc: &'static Lock, memory: Memory) {
+    own(ipc, memory, FRONT, Party::Shell).await
+}
+
+#[embassy_executor::task]
+pub async fn back(ipc: &'static Lock, memory: Memory) {
+    own(ipc, memory, BACK, Party::Background).await
+}
+
+/// The place of a library job, on core 1 below the background processes. It
+/// says what share of the time the job had.
+#[embassy_executor::task]
+pub async fn job() {
+    let Some(step) = TEST_JOB else {
+        return;
+    };
+    JOB_WAITS.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    let mut worked = Duration::from_ticks(0);
+    loop {
+        let before = Instant::now();
+        let done = step();
+        worked += before.elapsed();
+        thread_ran();
+        watchdog::beat(Party::Core1);
+        if done {
+            break;
+        }
+        yield_now().await;
+    }
+    JOB_WAITS.store(false, Ordering::Relaxed);
+    // A step that a process interrupts counts the wait as work.
+    log!(
+        "job: {} us of work in {} us",
+        worked.as_micros(),
+        start.elapsed().as_micros()
+    );
+}
+
+// --- The supervisor ---
+
+/// Messages that wait for room in a channel, oldest first. The supervisor must
+/// not wait for one task while another waits for it. None is lost or passes
+/// another: a task that takes nothing for `N` messages is stuck, and the restart
+/// ends that. The restart counts as a failed start.
+struct Outbox<T, const N: usize>([Option<T>; N]);
+
+impl<T, const N: usize> Outbox<T, N> {
+    const fn new() -> Self {
+        Self([const { None }; N])
+    }
+
+    fn push(&mut self, item: T) {
+        match self.0.iter_mut().find(|entry| entry.is_none()) {
+            Some(free) => *free = Some(item),
+            None => {
+                log!("system: an outbox is full, restarting");
+                reset::chip()
+            }
+        }
+    }
+
+    fn waits(&self) -> bool {
+        self.0.first().is_some_and(Option::is_some)
+    }
+
+    fn send<const C: usize>(&mut self, channel: &Channel<CriticalSectionRawMutex, T, C>) {
+        while let Some(item) = self.0.first_mut().and_then(Option::take) {
+            if let Err(embassy_sync::channel::TrySendError::Full(item)) = channel.try_send(item) {
+                if let Some(first) = self.0.first_mut() {
+                    *first = Some(item);
+                }
+                return;
+            }
+            self.0.rotate_left(1);
+        }
+    }
+}
+
+/// Completes when the channel of one of the waiting outboxes has room.
+async fn room(waits: [bool; 3]) {
+    let [front, back, screen] = waits;
+    let orders = |waits: bool, side: usize| async move {
+        match ORDERS.get(side) {
+            Some(channel) if waits => {
+                core::future::poll_fn(|cx| channel.poll_ready_to_send(cx)).await
+            }
+            _ => core::future::pending().await,
+        }
+    };
+    let commands = async {
+        if !screen {
+            core::future::pending::<()>().await;
+        }
+        core::future::poll_fn(|cx| COMMANDS.poll_ready_to_send(cx)).await;
+    };
+    if let Either3::First(()) = select3(orders(front, FRONT), orders(back, BACK), commands).await {}
+}
+
+struct System {
+    supervisor: Supervisor,
+    arenas: Arenas,
+    ipc: Option<&'static Lock>,
+    front: Outbox<Message, OUTBOX>,
+    back: Outbox<Message, OUTBOX>,
+    screen: Outbox<Command<'static>, OUTBOX>,
+    /// The frame, while no process and no page has it.
+    frame: Option<Frame<'static>>,
+    foreground: Option<ProcessId>,
+    /// The serials of the error page and of the "not responding" page.
+    error: u32,
+    not_responding: u32,
+}
+
+impl System {
+    fn apps(&mut self) {
+        let Some(lock) = self.ipc else {
+            return;
+        };
+        for (number, (place, _)) in TEST_APPS.iter().enumerate() {
+            let kb = match place {
+                Place::Foreground => 2048,
+                Place::Background => 1024,
+            };
+            let app = App(number as u32);
+            let started = with_ipc(lock, |ipc, now| {
+                self.supervisor
+                    .start(ipc, *place, app, kb, Starter::System, now)
+            });
+            match started {
+                Ok(orders) => self.carry(orders),
+                Err(refused) => log!("system: app {} refused: {:?}", number, refused),
+            }
+        }
+    }
+
+    fn carry(&mut self, orders: Orders) {
+        for order in orders.iter() {
+            match order {
+                Order::Load {
+                    process,
+                    app,
+                    arena_kb,
+                } => match self.arenas.place(process.slot(), arena_kb) {
+                    Ok(region) => {
+                        if process.slot() == Slot::Foreground {
+                            self.foreground = Some(process);
+                            self.screen.push(Command::Start(process));
+                        }
+                        self.send(order, Message::Load(process, app, region));
+                    }
+                    Err(unplaced) => {
+                        log!("system: no place for an arena: {:?}", unplaced);
+                        self.tell(Report::Finished(process, Err(Cause::NoArena)));
+                    }
+                },
+                Order::Drop(id) => {
+                    if self.foreground == Some(id) {
+                        self.screen.push(Command::End(id));
+                    }
+                    self.send(order, Message::Order(order));
+                }
+                Order::Pause(_) | Order::Resume(_) | Order::Exit(..) => {
+                    self.send(order, Message::Order(order));
+                }
+                Order::ShowError { serial, cause, .. } => {
+                    self.error = serial;
+                    // The traceback stays with the owner for now.
+                    let class = match cause {
+                        Cause::ArenaFull => "MemoryError",
+                        _ => "Error",
+                    };
+                    self.screen.push(Command::Show(SystemPage::Error {
+                        app: Short::new("app"),
+                        class: Short::new(class),
+                        message: Short::new(""),
+                        file: Short::new(""),
+                        line: 0,
+                    }));
+                }
+                Order::ShowNotResponding { serial, .. } => {
+                    self.not_responding = serial;
+                    self.screen.push(Command::Show(SystemPage::NotResponding {
+                        app: Short::new("app"),
+                    }));
+                }
+                Order::WithdrawError => self.screen.push(Command::Withdraw(Rank::Error)),
+                Order::WithdrawNotResponding => {
+                    self.screen.push(Command::Withdraw(Rank::NotResponding));
+                }
+                Order::NoticeFailed { .. } => self.notice("An app in the background failed."),
+                Order::NoticeGivenUp { .. } => self.notice("An app is not started any more."),
+            }
+        }
+    }
+
+    fn send(&mut self, order: Order, message: Message) {
+        match owner::to(order) {
+            To::Front => self.front.push(message),
+            To::Back => self.back.push(message),
+            To::Screen => {}
+        }
+    }
+
+    fn notice(&mut self, words: &str) {
+        let notice = SystemNotice::new("System", words);
+        self.screen.push(Command::Notify(Source::System, notice));
+    }
+
+    fn tell(&mut self, report: Report) {
+        let Some(lock) = self.ipc else {
+            return;
+        };
+        if let Report::Dropped(id) = report {
+            // Its runner is gone, so its arena is free.
+            self.arenas.release(id.slot());
+        }
+        let (orders, closed) = with_ipc(lock, |ipc, now| {
+            owner::report(&mut self.supervisor, ipc, report, now)
+        });
+        // Nothing here holds what a result of an operation refers to.
+        if let Some(closed) = closed {
+            wake(closed.wake);
+        }
+        self.carry(orders);
+    }
+
+    fn event(&mut self, event: Event<'static>) {
+        match event {
+            Event::Pause(id) => {
+                let orders = self.supervisor.pause(id).unwrap_or_default();
+                self.carry(orders);
+                // No process draws yet, so the frame is lent at once.
+                if let Some(frame) = self.frame.take() {
+                    self.screen.push(Command::Lend(id, frame));
+                }
+            }
+            Event::Resume(id, frame) => {
+                self.frame = Some(frame);
+                let orders = self.supervisor.resume(id, now()).unwrap_or_default();
+                self.carry(orders);
+            }
+            Event::Returned(frame) => self.frame = Some(frame),
+            Event::Notified(source, result) => log!("notice of {:?}: {:?}", source, result),
+            Event::Answered(rank, pressed) => self.answer(rank, pressed),
+            Event::ShowRefused(rank) => log!("page {:?} refused", rank),
+            Event::StartRefused(id) => log!("start of {:?} refused", id),
+        }
+    }
+
+    fn answer(&mut self, rank: Rank, pressed: Pressed) {
+        let serial = match rank {
+            Rank::Error => self.error,
+            Rank::NotResponding => self.not_responding,
+            Rank::Fault => return,
+        };
+        let answer = match pressed {
+            Pressed::Restart => Answer::Restart,
+            Pressed::Close => Answer::Close,
+            Pressed::Wait => Answer::Wait,
+            Pressed::Stop => Answer::Stop,
+            Pressed::Continue => return,
+        };
+        let Some(lock) = self.ipc else {
+            return;
+        };
+        let answered = with_ipc(lock, |ipc, now| {
+            self.supervisor.answer(ipc, serial, answer, now)
+        });
+        match answered {
+            Ok(orders) => self.carry(orders),
+            Err(refused) => log!("system: answer refused: {:?}", refused),
+        }
+    }
+}
+
+/// The owner of the supervisor. It starts the programs of [`TEST_APPS`], takes
+/// the reports of the owners and talks to the display.
+#[embassy_executor::task]
+pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>>) {
+    let mut system = System {
+        supervisor: Supervisor::new(APPS_KB),
+        arenas: Arenas::new(APPS_KB),
+        ipc,
+        front: Outbox::new(),
+        back: Outbox::new(),
+        screen: Outbox::new(),
+        frame,
+        foreground: None,
+        error: 0,
+        not_responding: 0,
+    };
+    let mut notice = Some(Instant::now() + NOTICE_AFTER);
+    system.apps();
+    loop {
+        if let Some(channel) = ORDERS.get(FRONT) {
+            system.front.send(channel);
+        }
+        if let Some(channel) = ORDERS.get(BACK) {
+            system.back.send(channel);
+        }
+        system.screen.send(&COMMANDS);
+        let waits = [
+            system.front.waits(),
+            system.back.waits(),
+            system.screen.waits(),
+        ];
+        let deadline = system
+            .supervisor
+            .next_deadline()
+            .map(|at| Instant::from_millis(at.0));
+        let due = async {
+            match [deadline, notice].into_iter().flatten().min() {
+                Some(at) => Timer::at(at).await,
+                None => core::future::pending().await,
+            }
+        };
+        match select5(
+            REPORTS.receive(),
+            EVENTS.receive(),
+            INPUT.receive(),
+            due,
+            room(waits),
+        )
+        .await
+        {
+            Either5::First(report) => system.tell(report),
+            Either5::Second(event) => system.event(event),
+            Either5::Third(Input::Home(_)) => {
+                let orders = system.supervisor.home(now());
+                system.carry(orders);
+            }
+            Either5::Third(input) => log!("input: {:?}", input),
+            Either5::Fourth(()) => {
+                let orders = system.supervisor.expire(now());
+                system.carry(orders);
+                if notice.is_some_and(|at| at <= Instant::now()) {
+                    notice = None;
+                    system.notice("This is a test notice.");
+                }
+            }
+            Either5::Fifth(()) => {}
+        }
+    }
+}

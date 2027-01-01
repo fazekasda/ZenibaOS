@@ -183,3 +183,13 @@ GPIO0 to 3 on PWM slices 0 and 1, 250 MHz / 65535 = 3.8 kHz. The compare value i
 ### To check on a badge
 
 Both readings against a meter, the reference's counts, which way the light sensor counts, the pin of USB power with and without a cell, and the lights.
+
+## Executors
+
+Each core has its thread executor and, above it, an interrupt executor at priority P2 (`src/executors.rs`). Core 0 runs the display on the interrupt executor, so that a process on the thread executor cannot make it miss the 7.5 ms. Core 1 runs the background processes there, and a job below them on the thread executor. The owner of the background processes rests when a job waits or the thread executor has been silent for 250 ms.
+
+Core 1 must never wake a task of core 0's interrupt executor. The watchdog has a party for the thread executor and for the interrupt executor of each core.
+
+Only compiled. No badge has run this.
+
+Two gaps are left until `zeniba-ui` says more with its answers. `Event::Answered` names the rank of a page and not the page, so the supervisor task takes it for the newest page of that rank, and an answer to an old page can act on a new one. `Input::Home` names no process, so a HOME that waits in its queue can end an app that took the foreground after the press.

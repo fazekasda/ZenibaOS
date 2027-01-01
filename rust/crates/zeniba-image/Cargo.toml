@@ -18,6 +18,8 @@ embassy-time.workspace = true
 static_cell.workspace = true
 zeniba-board = { path = "../zeniba-board" }
 zeniba-core = { path = "../zeniba-core" }
+zeniba-py = { path = "../zeniba-py" }
+zeniba-pyapi = { path = "../zeniba-pyapi" }
 zeniba-store = { path = "../zeniba-store" }
 zeniba-ui = { path = "../zeniba-ui" }
 

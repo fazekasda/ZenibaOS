@@ -8,6 +8,7 @@ pub mod buttons;
 pub mod clock;
 pub mod config;
 pub mod core1;
+pub mod executors;
 pub mod fault;
 pub mod flash;
 pub mod i2c;
