@@ -162,18 +162,25 @@ impl Path {
     }
 }
 
-/// The text of a slot that holds a `str`.
+/// The text of a slot that holds a `str`. A program can give one that is
+/// longer than a path, which raises as a path that grows too long.
 fn copy_of(frame: &mut Native<'_, '_>, slot: usize) -> Result<Path, Fault> {
     let value = frame.slot(slot)?;
     let mut path = Path::new();
-    let context = frame.context();
-    path.push(string::str_bytes(context.heap, value)?)?;
+    let pushed = path.push(string::str_bytes(frame.context().heap, value)?);
+    fitted(frame, pushed)?;
     Ok(path)
 }
 
 /// Appends and reports a path that is too long as MicroPython does.
 fn append(frame: &mut Native<'_, '_>, path: &mut Path, text: &[u8]) -> Result<(), Fault> {
-    match path.push(text) {
+    let pushed = path.push(text);
+    fitted(frame, pushed)
+}
+
+/// Gives a text that did not fit into a [`Path`] its exception.
+fn fitted(frame: &mut Native<'_, '_>, pushed: Result<(), Fault>) -> Result<(), Fault> {
+    match pushed {
         Err(Fault::Raise) => Err(frame.context().raise(Error::Recursion)),
         other => other,
     }
@@ -420,8 +427,10 @@ fn setup(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             None => None,
         };
         let mut own = Path::new();
-        if let Some(Text::Str(text)) = current {
-            own.push(text)?;
+        if let Some(Text::Str(text)) = current
+            && own.push(text).is_err()
+        {
+            return Err(context.raise(Error::Recursion));
         }
         let current = own.bytes();
         let mut at = own.len;
@@ -438,10 +447,15 @@ fn setup(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             return Err(frame.throw(error));
         }
         let mut joined = Path::new();
-        joined.push(current.get(..at).ok_or(Fault::Corrupt)?)?;
+        let mut fits = joined
+            .push(current.get(..at).ok_or(Fault::Corrupt)?)
+            .is_ok();
         if full.len != 0 {
-            joined.push(b".")?;
-            joined.push(full.bytes())?;
+            fits &= joined.push(b".").is_ok();
+            fits &= joined.push(full.bytes()).is_ok();
+        }
+        if !fits {
+            return Err(context.raise(Error::NameTooLong));
         }
         full = joined;
     }

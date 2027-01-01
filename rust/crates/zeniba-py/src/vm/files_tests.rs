@@ -455,3 +455,12 @@ fn getattr_of_a_module_is_asked_for_all() {
         "1\n2\n__all__\n",
     );
 }
+
+#[test]
+fn texts_that_are_longer_than_a_path_raise() {
+    writes(
+        &[],
+        "try:\n    execfile('a' * 600)\nexcept RuntimeError:\n    print('path')\ntry:\n    __import__('x', {'__name__': 'a.' * 300}, None, None, 1)\nexcept RuntimeError:\n    print('name')\ntry:\n    __import__('b' * 200, {'__name__': 'a' * 400 + '.m'}, None, None, 1)\nexcept RuntimeError:\n    print('joined')\n",
+        "path\nname\njoined\n",
+    );
+}
