@@ -1080,7 +1080,8 @@ pub(crate) fn is_iterator(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> 
         && matches!(
             heap.kind(value)?,
             Kind::Iterator | Kind::Generator | Kind::Adapter
-        ))
+        )
+        || handle::is_iterator(heap, value)?)
 }
 
 /// Whether an instance has `__next__`, itself or by its class, or a

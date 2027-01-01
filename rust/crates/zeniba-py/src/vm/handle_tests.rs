@@ -176,6 +176,19 @@ mod sample {
         outcome
     }
 
+    /// The other type is an iterator.
+    #[py_method(Other, name = "__next__", finish = next_done)]
+    pub fn map_next(py: Py, this: Handle<Other>) -> Result<Waits<(Handle<Other>,)>, Fault> {
+        let host = py.commit::<Board>()?;
+        host.started += 1;
+        Ok(Waits::new(host.started, (this,)))
+    }
+
+    #[py_finish]
+    pub fn next_done(_py: Py, outcome: Value, _this: Handle<Other>) -> Option<Value> {
+        (outcome != Value::NONE).then_some(outcome)
+    }
+
     /// Keeps a function for the host, which gets its number.
     #[py_fn(name = "set")]
     pub fn keep(
@@ -904,6 +917,263 @@ fn a_type_of_handles_cannot_be_called() {
     let image = image.build(Image::module(8, code.end()));
     let (_, error) = ran(8 * 1024, &image, Status::Failed);
     assert!(matches!(error, Some(Error::CannotCreate(_))));
+}
+
+/// `for x in <what the code pushed>:` with `print(x)` as the body, and the
+/// labels `at` and `at + 1`.
+fn printing_loop(image: &mut Image, code: Asm, at: u32) -> Asm {
+    let [x, print] = ["x", "print"].map(|name| image.name(name));
+    code.op(GET_ITER_STACK)
+        .label(at)
+        .forward(FOR_ITER, at + 1)
+        .with(STORE_NAME, x)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, x)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .jump(JUMP, at)
+        .label(at + 1)
+}
+
+/// Runs a program and answers its waits with `results`, one for each. What it
+/// printed, and its error.
+fn answered(image: &[u8], results: &[Value]) -> (String, Option<Error>) {
+    let mut error = None;
+    let board = board(8 * 1024, image, |vm, run| {
+        for (n, &result) in results.iter().enumerate() {
+            let operation = u32::try_from(n).unwrap() + 1;
+            assert_eq!(run(vm), Status::Waiting(operation), "{:?}", vm.error());
+            assert!(vm.deliver(operation, result));
+        }
+        let status = run(vm);
+        assert!(
+            matches!(status, Status::Finished | Status::Failed),
+            "{status:?}"
+        );
+        error = vm.error();
+    });
+    (String::from_utf8(board.written).unwrap(), error)
+}
+
+fn number(n: i32) -> Value {
+    Value::int(n).unwrap()
+}
+
+/// ```python
+/// f = sample.start()
+/// for x in f:
+///     print(x)
+/// for x in iter(f):
+///     print(x)
+/// ```
+/// `None` of `__next__` ends a loop, and the handle can be walked again.
+#[test]
+fn a_loop_over_an_iterable_handle_waits_for_each_item() {
+    let mut image = Image::new();
+    let [f, iter] = ["f", "iter"].map(|name| image.name(name));
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "start")
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, f);
+    let code = printing_loop(&mut image, code, 0)
+        .with(LOAD_NAME, iter)
+        .with(LOAD_NAME, f)
+        .with(CALL_FUNCTION, 1);
+    let code = printing_loop(&mut image, code, 2);
+    let image = image.build(Image::module(16, code.end()));
+    let none = Value::NONE;
+    let results = [number(5), number(6), none, number(7), none];
+    assert_eq!(answered(&image, &results), ("5\n6\n7\n".into(), None));
+}
+
+/// ```python
+/// f = sample.start()
+/// print(next(f))
+/// print(f.__next__())
+/// print(next(f, 'none'))
+/// next(f)
+/// ```
+#[test]
+fn next_asks_an_iterable_handle() {
+    let mut image = Image::new();
+    let [f, print, next, method, none] =
+        ["f", "print", "next", "__next__", "none"].map(|name| image.name(name));
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "start")
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, next)
+        .with(LOAD_NAME, f)
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, method)
+        .with(CALL_METHOD, 0)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, next)
+        .with(LOAD_NAME, f)
+        .with(LOAD_CONST_STRING, none)
+        .with(CALL_FUNCTION, 2)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP)
+        .with(LOAD_NAME, next)
+        .with(LOAD_NAME, f)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(16, code.end()));
+    let results = [number(1), number(2), Value::NONE, Value::NONE];
+    let (printed, error) = answered(&image, &results);
+    assert_eq!(printed, "1\n2\nnone\n");
+    assert!(matches!(error, Some(Error::StopIteration(_))), "{error:?}");
+}
+
+/// `print(list(sample.start()))`
+#[test]
+fn a_list_takes_the_items_of_an_iterable_handle() {
+    let mut image = Image::new();
+    let [print, list] = ["print", "list"].map(|name| image.name(name));
+    let code = imported(&mut image)
+        .with(LOAD_NAME, print)
+        .with(LOAD_NAME, list);
+    let code = made(&mut image, code, "start")
+        .with(CALL_FUNCTION, 1)
+        .with(CALL_FUNCTION, 1)
+        .op(POP_TOP);
+    let image = image.build(Image::module(8, code.end()));
+    let results = [number(1), number(2), Value::NONE];
+    assert_eq!(answered(&image, &results), ("[1, 2]\n".into(), None));
+}
+
+/// `for x in sample.open(): print(x)`: a type without `__next__`.
+#[test]
+fn a_handle_without_next_is_not_iterable() {
+    let mut image = Image::new();
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "open");
+    let code = printing_loop(&mut image, code, 0);
+    let image = image.build(Image::module(16, code.end()));
+    let (_, error) = answered(&image, &[]);
+    assert!(matches!(error, Some(Error::NotIterable(_))), "{error:?}");
+}
+
+/// ```python
+/// f = sample.start()
+/// f.close()
+/// for x in f:
+///     print(x)
+/// ```
+#[test]
+fn a_loop_over_a_closed_handle_raises() {
+    let mut image = Image::new();
+    let [f, close] = ["f", "close"].map(|name| image.name(name));
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "start")
+        .with(STORE_NAME, f)
+        .with(LOAD_NAME, f)
+        .with(LOAD_METHOD, close)
+        .with(CALL_METHOD, 0)
+        .op(POP_TOP)
+        .with(LOAD_NAME, f);
+    let code = printing_loop(&mut image, code, 0);
+    let image = image.build(Image::module(16, code.end()));
+    let (_, error) = answered(&image, &[]);
+    assert_eq!(error, Some(Error::Raised(object::OS_ERROR)));
+}
+
+/// ```python
+/// f = sample.start()
+/// def g():
+///     f.close()
+/// sample.set(g)
+/// for x in f:
+///     print(x)
+/// ```
+/// A kept function closes the handle while the loop waits for its item.
+#[test]
+fn a_close_during_a_loop_raises() {
+    let mut image = Image::new();
+    let [f, g, close, set, sample] =
+        ["f", "g", "close", "set", "sample"].map(|name| image.name(name));
+    let child = Func {
+        name: g,
+        n_state: 8,
+        code: Asm::default()
+            .with(LOAD_GLOBAL, f)
+            .with(LOAD_METHOD, close)
+            .with(CALL_METHOD, 0)
+            .op(POP_TOP)
+            .end(),
+        ..Func::default()
+    };
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "start")
+        .with(STORE_NAME, f)
+        .with(MAKE_FUNCTION, 0)
+        .with(STORE_NAME, g)
+        .with(LOAD_NAME, sample)
+        .with(LOAD_METHOD, set)
+        .with(LOAD_NAME, g)
+        .with(CALL_METHOD, 1)
+        .op(POP_TOP)
+        .with(LOAD_NAME, f);
+    let code = printing_loop(&mut image, code, 0);
+    let mut module = Image::module(16, code.end());
+    module.children = std::vec![child];
+    let image = image.build(module);
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        let function = vm.callback(16).unwrap();
+        assert!(vm.interrupt(function, &[]));
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        assert!(vm.deliver(1, Value::int(5).unwrap()));
+        assert_eq!(run(vm), Status::Failed);
+        assert_eq!(vm.error(), Some(Error::Raised(object::OS_ERROR)));
+    });
+    assert_eq!(board.closed, [(2, 1)]);
+    assert!(board.written.is_empty());
+}
+
+/// `for x in sample.start(): print(x)`, and `KeyboardInterrupt` while it waits.
+#[test]
+fn a_raise_ends_the_wait_of_a_loop() {
+    let mut image = Image::new();
+    let code = imported(&mut image);
+    let code = made(&mut image, code, "start");
+    let code = printing_loop(&mut image, code, 0);
+    let image = image.build(Image::module(16, code.end()));
+    let board = board(8 * 1024, &image, |vm, run| {
+        assert_eq!(run(vm), Status::Waiting(1), "{:?}", vm.error());
+        vm.raise(object::KEYBOARD_INTERRUPT).unwrap();
+        assert!(!vm.waits_for(1));
+        assert_eq!(run(vm), Status::Failed);
+        let interrupt = Error::Raised(object::KEYBOARD_INTERRUPT);
+        assert_eq!(vm.error(), Some(interrupt));
+    });
+    assert!(board.written.is_empty());
+}
+
+/// As [`collections_close_dead_handles`], with handles that are iterators.
+#[test]
+fn collections_close_dead_iterable_handles() {
+    let mut image = Image::new();
+    let n = image.name("n");
+    let code = imported(&mut image).int(1000).with(STORE_NAME, n).label(0);
+    let code = made(&mut image, code, "start")
+        .op(POP_TOP)
+        .with(LOAD_NAME, n)
+        .small(1)
+        .binary(BinaryOp::Subtract)
+        .with(STORE_NAME, n)
+        .with(LOAD_NAME, n)
+        .jump(POP_JUMP_IF_TRUE, 0);
+    let image = image.build(Image::module(8, code.end()));
+    let (board, _) = ran(4 * 1024, &image, Status::Finished);
+    assert!(!board.closed.is_empty());
+    assert!(board.closed.iter().all(|closed| closed.0 == 2));
 }
 
 fn module_with_handlers(code: Asm) -> Func {
