@@ -7,6 +7,9 @@
 //! The VM compiles sources with our compiler. `-X compiler=mpy-cross` has the
 //! stock one make the image instead, and `-X write-mpy=FILE` writes the image of
 //! ours into a file and runs that.
+//!
+//! A file and the module of `-m` are read by the VM, which compiles them with
+//! our compiler.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +19,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,7 +27,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use compile::{CompileError, Input, compile};
 use zeniba_host::args::{self, Compiler, Options, Source};
 use zeniba_host::files::DiskFiles;
-use zeniba_host::modules::{self, Found};
 use zeniba_py::compile::parser::Input as Parse;
 use zeniba_py::{Clock, Fault, Files, Frame, Host, Status, SystemExit, Value, Vm};
 
@@ -194,6 +196,11 @@ enum Program {
     Image(Vec<u8>),
     /// Python, with its name in tracebacks.
     Source(Vec<u8>, String),
+    /// A `.py` or `.mpy` file, which the VM reads itself. The name in
+    /// tracebacks is the path as it was given.
+    File(String),
+    /// The module of `-m`, which the VM looks for and reads.
+    Module(String),
 }
 
 /// The program, or the exit code after saying why there is none.
@@ -205,14 +212,21 @@ fn program(options: &Options, errors: &Cell<bool>) -> Result<Program, ExitCode> 
         })
     };
     let theirs = options.compiler == Compiler::MpyCross;
-    let file = |path: &Path| match path.extension() {
-        Some(extension) if extension == "mpy" => read(path).map(Program::Image),
-        _ if theirs => compiled(Input::File(path), options.optimise, errors).map(Program::Image),
-        // The name in tracebacks is the path as it was given.
-        _ => Ok(Program::Source(
-            read(path)?,
-            path.to_string_lossy().into_owned(),
-        )),
+    let file = |path: &Path| {
+        let image = path.extension().is_some_and(|extension| extension == "mpy");
+        match path.to_str() {
+            _ if theirs && !image => {
+                compiled(Input::File(path), options.optimise, errors).map(Program::Image)
+            }
+            // `-X write-mpy` takes the content here, and so does a path that
+            // is no UTF-8.
+            Some(path) if options.write_mpy.is_none() => Ok(Program::File(path.to_string())),
+            _ if image => read(path).map(Program::Image),
+            _ => Ok(Program::Source(
+                read(path)?,
+                path.to_string_lossy().into_owned(),
+            )),
+        }
     };
     match &options.source {
         Source::Command(text) if theirs => {
@@ -227,22 +241,12 @@ fn program(options: &Options, errors: &Cell<bool>) -> Result<Program, ExitCode> 
             say(&format!("can't open file '{}'", path.display()));
             Err(ExitCode::from(2))
         }
-        Source::Module(name) => {
-            let variable = std::env::var("MICROPYPATH").unwrap_or_default();
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            match modules::find(name, &modules::search_path(&variable, home.as_deref())) {
-                // MicroPython finds `./name` and calls it `name`.
-                Found::File(found) => file(found.strip_prefix(".").unwrap_or(&found)),
-                Found::Package => {
-                    say("running a package needs import, which the VM does not have (RS32)");
-                    Err(ExitCode::FAILURE)
-                }
-                Found::Missing => {
-                    let text = format!("ImportError: no module named '{name}'\n");
-                    write_to(io::stderr().lock(), text.as_bytes());
-                    Err(ExitCode::FAILURE)
-                }
-            }
+        // A module is imported, as any other: `-X compiler` is about a file
+        // and a command.
+        Source::Module(name) if options.write_mpy.is_none() => Ok(Program::Module(name.clone())),
+        Source::Module(_) => {
+            say("-X write-mpy does not go with -m");
+            Err(ExitCode::FAILURE)
         }
     }
 }
@@ -256,6 +260,8 @@ fn written(program: Program, path: &Path) -> Result<Program, ExitCode> {
             Some(image) => image,
             None => return Ok(program),
         },
+        // With `-X write-mpy` there is neither.
+        Program::File(_) | Program::Module(_) => return Ok(program),
     };
     fs::write(path, &image).map_err(|e| {
         say(&format!("cannot write {}: {e}", path.display()));
@@ -320,6 +326,8 @@ fn run(options: &Options) -> ExitCode {
     let started = match &program {
         Program::Image(image) => vm.start(image),
         Program::Source(source, file) => vm.start_source(source, file, Parse::File),
+        Program::File(path) => vm.start_file(path),
+        Program::Module(name) => vm.start_module(name),
     };
     match started {
         Ok(()) => {}
@@ -401,12 +409,16 @@ fn arguments(options: &Options) -> (Vec<String>, Vec<String>) {
     let argv = std::iter::once(first).chain(rest).collect();
     let variable = std::env::var("MICROPYPATH")
         .unwrap_or_else(|_| ".frozen:~/.micropython/lib:/usr/lib/micropython".to_string());
-    // As there, only an empty entry at the start goes. `~` is not replaced.
+    // As there, only an empty entry at the start goes, and `~/` is the home
+    // folder.
+    let home = std::env::var("HOME").ok();
     let entries = variable.split(':').enumerate();
     let entries = entries.filter_map(|(at, entry)| (at > 0 || !entry.is_empty()).then_some(entry));
-    let path = std::iter::once(folder)
-        .chain(entries.map(str::to_string))
-        .collect();
+    let entries = entries.map(|entry| match (entry.strip_prefix('~'), &home) {
+        (Some(rest), Some(home)) if rest.starts_with('/') => format!("{home}{rest}"),
+        _ => entry.to_string(),
+    });
+    let path = std::iter::once(folder).chain(entries).collect();
     (argv, path)
 }
 

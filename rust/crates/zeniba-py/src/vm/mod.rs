@@ -146,6 +146,8 @@ pub enum Status {
 enum State {
     /// No program yet.
     Idle,
+    /// The program is a file or a module that has no frame yet.
+    Opening,
     /// The source is being compiled and loaded.
     Compiling,
     Loading,
@@ -181,6 +183,8 @@ pub struct Vm<'m> {
     collection: Collection,
     /// The step that runs next has already caused a collection.
     collected: bool,
+    /// The program is a file or a module of which no code has run yet.
+    reading: bool,
     /// The loader and the loaded module, until the module has its frame.
     loader: Value,
     module: Value,
@@ -246,6 +250,7 @@ impl<'m> Vm<'m> {
             state: State::Idle,
             collection: Collection::Off,
             collected: false,
+            reading: false,
             loader: Value::NULL,
             module: Value::NULL,
             globals: Value::NULL,
@@ -358,6 +363,7 @@ impl<'m> Vm<'m> {
         self.raised = Value::NULL;
         self.error = None;
         self.report = None;
+        self.reading = false;
         self.state = State::Compiling;
         Ok(())
     }
@@ -380,10 +386,12 @@ impl<'m> Vm<'m> {
     /// Whether the program is still compiled or loaded, so that none of it has
     /// run.
     pub fn is_loading(&self) -> bool {
-        matches!(
-            self.state,
-            State::Compiling | State::Loading | State::Entering
-        )
+        match self.state {
+            State::Opening | State::Compiling | State::Loading | State::Entering => true,
+            // A file is read and built in the first frame.
+            State::Running => self.reading,
+            State::Idle | State::Finished | State::Failed | State::Corrupt => false,
+        }
     }
 
     /// The owner's host.
@@ -412,7 +420,11 @@ impl<'m> Vm<'m> {
                 State::Idle | State::Finished => return Status::Finished,
                 State::Failed => return Status::Failed,
                 State::Corrupt => return Status::Corrupt,
-                State::Compiling | State::Loading | State::Entering | State::Running => {}
+                State::Opening
+                | State::Compiling
+                | State::Loading
+                | State::Entering
+                | State::Running => {}
             }
             if let Some(operation) = self.blocked() {
                 return Status::Waiting(operation);
@@ -489,6 +501,7 @@ impl<'m> Vm<'m> {
             }
         }
         match self.state {
+            State::Opening => self.open_program(),
             State::Compiling => self.compile_piece(),
             State::Loading => self.load_piece(),
             State::Entering => self.enter(),
@@ -555,10 +568,13 @@ impl<'m> Vm<'m> {
         }
     }
 
-    /// Fills `sys.argv` and `sys.path`, after [`Vm::start`] or
-    /// [`Vm::start_source`] and before the first run.
+    /// Fills `sys.argv` and `sys.path`, after [`Vm::start`] or one of its
+    /// kind and before the first run.
     pub fn set_arguments(&mut self, argv: &[&str], path: &[&str]) -> Result<(), Fault> {
-        if !matches!(self.state, State::Compiling | State::Loading) {
+        if !matches!(
+            self.state,
+            State::Opening | State::Compiling | State::Loading
+        ) {
             return Err(Fault::Corrupt);
         }
         for (at, given) in [(crate::system::ARGV, argv), (crate::system::PATH, path)] {

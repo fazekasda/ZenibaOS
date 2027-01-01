@@ -176,6 +176,14 @@ impl<'m> Native<'_, 'm> {
         self.vm.start_collection()
     }
 
+    /// Code is about to run. If this frame is the program's own, which reads a
+    /// file, the program is loaded with this.
+    pub(super) fn note_code_of_program(&mut self) {
+        if self.vm.depth == 1 {
+            self.vm.reading = false;
+        }
+    }
+
     /// Raises this exception, in place of the value of the operation.
     pub(super) fn throw(&mut self, exception: Value) -> Fault {
         self.vm.raised = exception;

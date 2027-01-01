@@ -180,14 +180,24 @@ fn finish(vm: &mut Vm<'_>, how: How) -> Status {
 
 /// What the program writes, with the report of an uncaught exception.
 fn ran(files: &mut Drive, how: How, program: &str) -> String {
+    outcome(files, how, |vm| {
+        vm.start_source(program.as_bytes(), "main.py", Input::File)
+    })
+}
+
+/// The output of the program that `start` gives the VM.
+fn outcome(
+    files: &mut Drive,
+    how: How,
+    start: impl FnOnce(&mut Vm<'_>) -> Result<(), Fault>,
+) -> String {
     let room = Room::default();
     let mut arena = std::vec![0; 256 * 1024];
     let mut stack = std::vec![Value::NULL; room.stack];
     let mut frames = std::vec![Frame::EMPTY; room.frames];
     files.later = how.later;
     let mut vm = Vm::new(&mut arena, &mut stack, &mut frames, files).unwrap();
-    vm.start_source(program.as_bytes(), "main.py", Input::File)
-        .unwrap();
+    start(&mut vm).unwrap();
     vm.set_arguments(&["main.py"], &[""]).unwrap();
     match finish(&mut vm, how) {
         Status::Finished => {}
@@ -783,4 +793,68 @@ fn a_name_is_asked_for_if_it_fits_in_a_path() {
 
     let program = "import sys\nsys.path = ('d' * 600, '')\nimport n\nprint(n.x)\n";
     writes(&[("n.py", "x = 2\n")], program, "2\n");
+}
+
+/// What a program that is a file or a module writes, however it is driven.
+#[track_caller]
+fn starts(files: &[(&'static str, &str)], module: bool, what: &str, expected: &str) {
+    for how in HOWS {
+        let got = outcome(&mut drive(files), how, |vm| match module {
+            true => vm.start_module(what),
+            false => vm.start_file(what),
+        });
+        assert_eq!(
+            got, expected,
+            "fuel {} collect {} later {}",
+            how.fuel, how.collect, how.later
+        );
+    }
+}
+
+#[test]
+fn a_program_of_a_file() {
+    starts(
+        &[(
+            "app/main.py",
+            "import sys, __main__\nx = 1\nprint(__name__, __file__, __main__.x, 'x' in sys.modules)\n",
+        )],
+        false,
+        "app/main.py",
+        "__main__ app/main.py 1 False\n",
+    );
+    starts(
+        &[("bad.py", "x = 1\n1 // 0\n")],
+        false,
+        "bad.py",
+        "Traceback (most recent call last):\n  File \"bad.py\", line 2, in <module>\nZeroDivisionError: divide by zero\n",
+    );
+    starts(&[], false, "gone.py", "OSError: [Errno 2] ENOENT\n");
+}
+
+#[test]
+fn a_program_of_a_module() {
+    let files = &[
+        ("pkg/__init__.py", "print('init', __name__)\n"),
+        (
+            "pkg/run.py",
+            "import sys\nfrom . import other\nprint(__name__, sys.modules['__main__'] is sys.modules['pkg.run'])\n",
+        ),
+        ("pkg/other.py", "print('other', __name__)\n"),
+        (
+            "pkg/__main__.py",
+            "from .other import __name__ as n\nprint('main', __name__, n)\n",
+        ),
+    ];
+    starts(
+        files,
+        true,
+        "pkg.run",
+        "init pkg\nother pkg.other\n__main__ True\n",
+    );
+    starts(
+        files,
+        true,
+        "pkg",
+        "init pkg\nother pkg.other\nmain __main__ pkg.other\n",
+    );
 }
