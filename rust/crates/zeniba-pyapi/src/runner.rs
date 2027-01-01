@@ -344,11 +344,13 @@ impl<'m, P: Platform> Runner<'m, P> {
     }
 
     /// Gives the result of an operation to the process. `false` when nothing
-    /// waits for it any more, so the caller releases what it refers to.
-    pub fn deliver(&mut self, operation: u32, value: Value) -> bool {
+    /// waits for it any more, so the caller releases what it refers to. `now`
+    /// ends a wait of the load for the drive, however late the next slice
+    /// comes.
+    pub fn deliver(&mut self, operation: u32, value: Value, now: Time) -> bool {
         let taken = self.stage != Stage::Over && self.vm.deliver(operation, value);
         if taken && self.stage == Stage::Loading {
-            self.drive.answered();
+            self.drive.went_on(now);
         }
         taken
     }

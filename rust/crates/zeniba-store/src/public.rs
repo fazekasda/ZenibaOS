@@ -13,7 +13,7 @@ use hadris_fat_raw::fold_unicode;
 use hadris_fs::ErrorKind;
 
 use self::cache::{Cache, Device, DeviceError, Driver};
-pub use self::session::{Info, Session};
+pub use self::session::{Info, Marked, Session};
 pub use hadris_fat::embedded::File;
 pub use hadris_fs::OpenOptions;
 

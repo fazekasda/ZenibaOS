@@ -139,7 +139,7 @@ fn probe(files: &mut AppFiles<Drive>) -> Result<Found, Refused> {
     let mut probe = Probe::new();
     for now in 0..10_000 {
         match probe.step(files, Time(now)) {
-            Probed::Waits(operation) => assert!(probe.deliver(operation)),
+            Probed::Waits(operation) => assert!(probe.deliver(operation, Time(now))),
             Probed::Done(result) => return result,
         }
     }
@@ -220,7 +220,7 @@ impl Running {
     /// if one is due.
     fn slice(&mut self) -> Turn {
         if let Some(operation) = self.drive().asked {
-            self.runner.deliver(operation, Value::NONE);
+            self.runner.deliver(operation, Value::NONE, Time(self.now));
         }
         self.slice_at(self.now + 1)
     }
@@ -249,6 +249,19 @@ impl Running {
         assert!(orders.iter().any(|order| order == Order::Drop(self.id)));
         let _ = self.supervisor.dropped(&mut self.ipc, self.id).unwrap();
         assert_eq!(self.ipc.next_deadline(), None);
+        // The slot and all its memory are free again.
+        let orders = self
+            .supervisor
+            .start(
+                &mut self.ipc,
+                Place::Foreground,
+                App(2),
+                4096,
+                Starter::Wearer,
+                Time(self.now),
+            )
+            .unwrap();
+        loading(orders);
     }
 
     /// Says to the supervisor that the load has failed.
@@ -444,7 +457,7 @@ fn a_drive_that_never_answers_ends_the_probe_and_the_load() {
     assert_eq!(over, Probed::Done(Err(Refused::NoAnswer)));
     assert_eq!(probe.deadline(), None);
     // A late answer finds nothing.
-    assert!(!probe.deliver(operation));
+    assert!(!probe.deliver(operation, Time(100 + DRIVE_MS)));
 
     let mut running = start(files, true);
     assert_eq!(running.slice_at(100), Turn::Waits);
@@ -454,7 +467,8 @@ fn a_drive_that_never_answers_ends_the_probe_and_the_load() {
     let end = running.slice_at(100 + DRIVE_MS);
     assert_eq!(end, Turn::Finished(Err(Cause::Broken)));
     assert_eq!(running.runner.load_deadline(), None);
-    assert!(!running.runner.deliver(operation, Value::NONE));
+    let late = Time(100 + DRIVE_MS);
+    assert!(!running.runner.deliver(operation, Value::NONE, late));
     assert_eq!(running.slice_at(200 + DRIVE_MS), Turn::Waits);
     assert!(running.written().contains("did not answer"));
     assert!(!running.runner.error_text().is_empty());
@@ -478,7 +492,7 @@ fn the_waits_of_one_load_count_together() {
                 Probed::Waits(operation) => {
                     now += late;
                     app.drive.asked = None;
-                    assert!(probe.deliver(operation));
+                    assert!(probe.deliver(operation, Time(now)));
                     seen += 1;
                 }
                 Probed::Done(result) => {
@@ -516,9 +530,42 @@ fn home_ends_a_load_and_an_import_that_wait() {
     let operation = app.drive().asked.unwrap();
     app.home();
 
-    // The process is gone, and the next one of the app takes no late answer.
+    // The next process in the slot has the same drive, whose numbers go on:
+    // that of the old read is not free before the read is over.
     let mut next = start(files, true);
-    assert!(!next.runner.deliver(operation + 100, Value::NONE));
+    next.drive().operations = operation - DRIVE;
+    assert_eq!(next.slice_at(1), Turn::Waits);
+    assert_ne!(next.drive().asked, Some(operation));
+    // So the late answer finds nothing, and the new load still waits.
+    assert!(!next.runner.deliver(operation, Value::NONE, Time(1)));
+    assert_eq!(next.slice_at(2), Turn::Waits);
+    assert_eq!(next.end(), Turn::Finished(Ok(())));
+}
+
+#[test]
+fn an_answer_in_time_counts_to_when_it_came() {
+    let files: &[(&str, &[u8])] = &[("rust-apps/a/main.py", b"print(1)\n")];
+    // The next step or slice comes long after the limit.
+    let (mut app, _) = self::app(files);
+    app.drive.later = true;
+    let mut probe = Probe::new();
+    let mut step = probe.step(&mut app, Time(0));
+    let mut now = 0;
+    while let Probed::Waits(operation) = step {
+        assert!(probe.deliver(operation, Time(now)));
+        now += 2 * DRIVE_MS;
+        step = probe.step(&mut app, Time(now));
+    }
+    assert!(matches!(step, Probed::Done(Ok(_))), "{step:?}");
+
+    let mut running = start(files, true);
+    assert_eq!(running.slice_at(0), Turn::Waits);
+    let operation = running.drive().asked.unwrap();
+    assert!(running.runner.deliver(operation, Value::NONE, Time(0)));
+    let turn = running.slice_at(DRIVE_MS);
+    assert!(!matches!(turn, Turn::Finished(_)), "{turn:?}");
+    running.now = DRIVE_MS;
+    assert_eq!(running.end(), Turn::Finished(Ok(())));
 }
 
 #[test]

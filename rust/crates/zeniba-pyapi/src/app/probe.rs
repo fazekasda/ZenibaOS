@@ -67,12 +67,13 @@ impl Probe {
         }
     }
 
-    /// `true` when this was the operation that it waits for.
-    pub fn deliver(&mut self, operation: u32) -> bool {
+    /// `true` when this was the operation that it waits for. The wait ends at
+    /// `now`, however late the next step comes.
+    pub fn deliver(&mut self, operation: u32, now: Time) -> bool {
         let mine = self.waiting == Some(operation);
         if mine {
             self.waiting = None;
-            self.wait.answered();
+            self.wait.went_on(now);
         }
         mine
     }

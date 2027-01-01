@@ -3,7 +3,7 @@
 
 use zeniba_py::{Answer, Files, Stat};
 use zeniba_store::device::Flash;
-use zeniba_store::public::{Error, OpenOptions, Public, Session};
+use zeniba_store::public::{Error, Marked, Public, Session};
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
@@ -33,10 +33,10 @@ fn missing(error: &Error) -> bool {
 impl<F: Flash> Files for FatDrive<'_, F> {
     fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
         let found = self.session(path, |volume, path| {
-            Ok(match volume.stat(path)?.directory {
-                true => Stat::Folder,
-                false => {
-                    let (size, mark) = volume.version(path)?;
+            Ok(match volume.open_marked(path)? {
+                Marked::Folder => Stat::Folder,
+                Marked::File { file, size, mark } => {
+                    volume.close(file)?;
                     Stat::File { size, mark }
                 }
             })
@@ -50,15 +50,21 @@ impl<F: Flash> Files for FatDrive<'_, F> {
 
     fn read(&mut self, path: &[u8], mark: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
         let read = self.session(path, |volume, path| {
-            if volume.version(path)?.1 != mark {
+            let Marked::File {
+                file, mark: now, ..
+            } = volume.open_marked(path)?
+            else {
                 return Ok(None);
-            }
-            let file = volume.open(path, OpenOptions::new().read())?;
-            let read = volume
-                .seek(&file, offset.into())
-                .and_then(|()| volume.read(&file, into));
+            };
+            let read = match now == mark {
+                true => volume
+                    .seek(&file, offset.into())
+                    .and_then(|()| volume.read(&file, into))
+                    .map(Some),
+                false => Ok(None),
+            };
             volume.close(file)?;
-            read.map(Some)
+            read
         });
         match read {
             Ok(Some(count)) => Answer::Now(count),

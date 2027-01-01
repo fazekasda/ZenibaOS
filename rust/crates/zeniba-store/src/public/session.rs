@@ -15,6 +15,17 @@ pub struct Info {
     pub size: u64,
 }
 
+/// What [`Session::open_marked`] finds.
+#[derive(Debug)]
+pub enum Marked<'s> {
+    Folder,
+    File {
+        file: File<'s>,
+        size: u32,
+        mark: u32,
+    },
+}
+
 /// The volume for the calls of one [`super::Public::session`].
 ///
 /// A path is names joined by `/`, from the root, with no leading or trailing
@@ -114,26 +125,35 @@ impl<'s> Session<'s> {
         })
     }
 
-    /// The size of a file and a number of 30 bits for what it holds now, from
-    /// its first cluster, its size and the time of its folder entry. It takes
-    /// one of the two file slots.
+    /// What is at `path`, and of a file the file itself, opened to read, with
+    /// its size and a number of 30 bits for what it holds now, from its first
+    /// cluster, its size and the time of its folder entry. The caller closes
+    /// it.
     ///
     /// The time has steps of 2 s, and a writer without a clock leaves it the
     /// same, so a file that is rewritten in place at its old size can keep its
     /// number.
-    pub fn version(&mut self, path: &str) -> Result<(u32, u32), Error> {
+    pub fn open_marked(&mut self, path: &str) -> Result<Marked<'s>, Error> {
+        if path.is_empty() {
+            return Ok(Marked::Folder);
+        }
         let (dir, name) = self.parent(path)?;
         let found = self.fat.metadata(dir, name)?;
-        let file = self.fat.open(dir, name, OpenOptions::new().read())?;
-        let mut first = [Extent::new(0, 0)];
-        let count = self.fat.extents(&file, 0, &mut first);
-        self.close(file)?;
-        let start = match count? {
-            0 => 0,
-            _ => first[0].offset(),
-        };
+        if found.file_type() == FileType::Dir {
+            return Ok(Marked::Folder);
+        }
         let size = u32::try_from(found.len()).map_err(|_| Error::Other)?;
         let time = found.modified().map_or(0, |time| time.unix_seconds());
+        let file = self.fat.open(dir, name, OpenOptions::new().read())?;
+        let mut first = [Extent::new(0, 0)];
+        let start = match self.fat.extents(&file, 0, &mut first) {
+            Ok(0) => 0,
+            Ok(_) => first[0].offset(),
+            Err(error) => {
+                self.close(file)?;
+                return Err(error.into());
+            }
+        };
         // FNV-1a.
         let mut hash = 0x811C_9DC5_u32;
         for byte in start
@@ -144,7 +164,8 @@ impl<'s> Session<'s> {
         {
             hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
         }
-        Ok((size, (hash ^ (hash >> 30)) & 0x3FFF_FFFF))
+        let mark = (hash ^ (hash >> 30)) & 0x3FFF_FFFF;
+        Ok(Marked::File { file, size, mark })
     }
 
     /// Opens a file. Two can be open at a time.
