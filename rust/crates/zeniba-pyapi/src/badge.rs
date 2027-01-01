@@ -47,7 +47,7 @@ pub mod zeniba {
     /// The events of the app, one loop for everything: `(PRESS, button)`,
     /// `(RELEASE, button)` and, every `every` ms, `(TICK, None)`, the first at
     /// once.
-    #[py_fn]
+    #[py_fn(keywords)]
     pub fn events(
         mut py: Py,
         #[py(default = None)] every: Option<u32>,
