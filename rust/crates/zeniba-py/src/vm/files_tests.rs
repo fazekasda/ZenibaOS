@@ -534,12 +534,7 @@ fn with_a_call(files: &[(&'static str, &str)], program: &str, steps: usize) -> O
 
 /// Wherever the call comes, each body runs once.
 #[track_caller]
-fn runs_once(
-    files: &[(&'static str, &str)],
-    program: &str,
-    stride: usize,
-    expected: &[&str],
-) {
+fn runs_once(files: &[(&'static str, &str)], program: &str, stride: usize, expected: &[&str]) {
     for steps in (0..).step_by(stride) {
         let Some(output) = with_a_call(files, program, steps) else {
             assert!(steps > 20, "no call was made");
