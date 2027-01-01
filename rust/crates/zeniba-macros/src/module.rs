@@ -676,6 +676,7 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
     let key = static_name(&name, span);
     match class.and_then(|at| output.classes.get_mut(at)) {
         Some(class) => {
+            class.iterator |= role == Role::Method && name == "__next__";
             let row = quote!((#key, &#table));
             match role {
                 Role::Getter => class.getters.push(row),

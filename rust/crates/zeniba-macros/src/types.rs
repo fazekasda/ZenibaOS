@@ -92,12 +92,13 @@ pub(crate) struct Known {
     pub classes: Vec<(String, String)>,
 }
 
-/// The `T` of an `Option<T>`.
+/// The `T` of an `Option<T>`, also of one that can raise.
 pub(crate) fn in_option(ty: &Type) -> Option<&Type> {
     let (name, args) = last(ty)?;
-    match name == "Option" {
-        true => args.first().copied(),
-        false => None,
+    match name.as_str() {
+        "Option" => args.first().copied(),
+        "Result" | "PyResult" => in_option(args.first()?),
+        _ => None,
     }
 }
 
