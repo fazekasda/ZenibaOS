@@ -121,6 +121,10 @@ pub mod example {
 
 `slice` runs the program for the fuel it is given, so a stop takes effect between two slices wherever the program is. Loading goes one step at a time, so that a failed load is `Broken` and not `Exception`. A failure is told twice. `Failing` comes first, so that it counts as a failure whatever asks the process to end from then on. The traceback is then written in slices, `Finished` follows it, and its last 512 bytes stay for the error page, from a whole character.
 
+**The lock.** All processes share one `Ipc` behind a lock. The runner reaches it through `Platform::ipc`, before and after the program runs and never while it runs, so one process does not hold the others up for a slice. What is given to it is short: no call into Python, no allocation in the arena and no copy of more than a few hundred words, except one message of 512 bytes or one piece of a stream. A module keeps the same rule. The owner takes the lock itself for the calls of the supervisor.
+
+`zeniba-host` has an owner for the computer in `sim`. It runs an app with both of its programs in virtual time, and its tests in `tests/apps` compare what they write.
+
 **`on_exit`** is the last call of the VM (`Vm::end_with`). It starts as soon as the top frame lets a call in, also over a callback that hangs, then drops every frame and any exception that is not handled yet. So a program that catches everything cannot keep it from running, one that has used all its frames or its stack cannot either, and nothing wakes again. The supervisor's time limit ends an `on_exit` that does not end.
 
 **Calls.** Up to 8 calls of kept functions wait in the runner. It gives the VM one at a time, and leaves a slice to the program between two, so that calls that keep coming do not starve it. A program that waits with no room for the call gets a `RuntimeError`. A function that is released before its call has a frame is not called.

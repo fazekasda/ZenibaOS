@@ -7,13 +7,12 @@ use std::vec;
 use std::vec::Vec;
 
 use zeniba_core::supervisor::{App, Cause, Order, Orders, Place, Slice, Starter, Supervisor};
-use zeniba_core::{
-    Ipc, MESSAGE, PAGE, ProcessId, RequestValues, TOPIC_VALUE, TOPICS, Time, TimerId, TopicValues,
-};
+use zeniba_core::{Ipc, PAGE, ProcessId, Time, TimerId};
 use zeniba_py::module::ModuleList;
 use zeniba_py::{Answer, Files, Frame, Stat, Status, Value, object};
 
 use super::{Platform, ProcessHost, Program, Runner, Turn};
+use crate::testing::Shared;
 
 #[crate::py_module(name = "net")]
 mod net {
@@ -73,6 +72,7 @@ struct Board {
     slow: bool,
     asked: Option<u32>,
     bytes_read: usize,
+    ipc: Shared,
 }
 
 /// The first operation of the drive.
@@ -131,6 +131,8 @@ impl Board {
 
 impl Platform for Board {
     fn write(&mut self, bytes: &[u8]) {
+        // Output comes from a program that runs, which holds no lock.
+        drop(self.ipc.lock());
         self.written.extend_from_slice(bytes);
     }
 
@@ -148,6 +150,10 @@ impl Platform for Board {
         self.now_us * 1000
     }
 
+    fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
+        self.ipc.with(with)
+    }
+
     fn files(&mut self) -> Option<&mut dyn Files> {
         Some(self)
     }
@@ -163,27 +169,26 @@ fn runner(
     id: ProcessId,
     words: usize,
     program: Program<'_>,
+    ipc: &Shared,
 ) -> Result<Runner<'static, Board>, Cause> {
+    let board = Board {
+        ipc: ipc.clone(),
+        ..Board::default()
+    };
     Runner::new(
         id,
         leak(0xA5A5_A5A5, words),
         leak(Value::NULL, 512),
         leak(Frame::EMPTY, 32),
-        Box::leak(Box::new(ProcessHost::new(Board::default()))),
+        Box::leak(Box::new(ProcessHost::new(board))),
         &MODULES,
         program,
     )
 }
 
-fn ipc() -> Ipc<'static> {
-    let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
-    let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
-    Ipc::new(requests, topics, leak(0, 256 * PAGE))
-}
-
 /// One process without a supervisor.
 struct One {
-    ipc: Ipc<'static>,
+    ipc: Shared,
     runner: Runner<'static, Board>,
     now: u64,
 }
@@ -198,11 +203,11 @@ impl One {
     }
 
     fn of(program: Program<'_>, words: usize) -> Result<Self, Cause> {
-        let mut ipc = ipc();
+        let ipc = Shared::default();
         let mut supervisor = Supervisor::new(4096);
         let orders = supervisor
             .start(
-                &mut ipc,
+                &mut ipc.lock(),
                 Place::Foreground,
                 App(1),
                 64,
@@ -211,7 +216,7 @@ impl One {
             )
             .unwrap();
         let id = loading(orders).unwrap().0;
-        let runner = runner(id, words, program)?;
+        let runner = runner(id, words, program, &ipc)?;
         Ok(Self {
             ipc,
             runner,
@@ -223,9 +228,9 @@ impl One {
     fn slice(&mut self, fuel: u32) -> Turn {
         self.now += 1;
         let now = Time(self.now);
-        let _ = self.ipc.expire(now);
+        let _ = self.ipc.lock().expire(now);
         self.runner.host().unwrap().platform.tick(now.0);
-        self.runner.slice(&mut self.ipc, now, fuel)
+        self.ipc.slice(&mut self.runner, now, fuel)
     }
 
     /// Slices until the turn is one that `wanted` takes.
@@ -255,7 +260,7 @@ impl One {
     }
 
     fn exit(&mut self) -> bool {
-        self.runner.exit(&mut self.ipc)
+        self.runner.exit()
     }
 
     fn written(&mut self) -> std::string::String {
@@ -343,7 +348,7 @@ fn an_exit_takes_effect_wherever_the_program_is() {
             assert_eq!(one.end(), Turn::Exited, "{program}");
             assert_eq!(one.written(), "bye\n", "{program}");
             // No timer of a sleep is left.
-            assert_eq!(one.ipc.next_deadline(), None, "{program}");
+            assert_eq!(one.ipc.lock().next_deadline(), None, "{program}");
         }
     }
 }
@@ -509,9 +514,9 @@ except RuntimeError as e:
             _ => panic!("{depth}: {written}"),
         }
         for timer in timers {
-            one.ipc.timers.cancel(timer).unwrap();
+            one.ipc.lock().timers.cancel(timer).unwrap();
         }
-        assert_eq!(one.ipc.next_deadline(), None, "{depth}");
+        assert_eq!(one.ipc.lock().next_deadline(), None, "{depth}");
         all.push((depth, written));
     }
     assert!(stuck > 0, "no depth left the call without room");
@@ -524,7 +529,7 @@ fn a_sleep_ends_with_its_timer() {
     let mut one = One::new(source);
     assert_eq!(one.end(), Turn::Finished(Ok(())));
     assert!((150..250).contains(&one.now), "{}", one.now);
-    assert_eq!(one.ipc.next_deadline(), None);
+    assert_eq!(one.ipc.lock().next_deadline(), None);
 }
 
 #[test]
@@ -544,12 +549,12 @@ while True:
 ";
     let mut one = One::new(source);
     one.until(64, |turn| turn == Turn::Waits);
-    assert!(one.ipc.next_deadline().is_some());
+    assert!(one.ipc.lock().next_deadline().is_some());
     let number = one.kept();
     assert!(one.runner.call(number, Value::NONE));
     one.run(20);
     assert_eq!(one.written(), "woken\n");
-    assert_eq!(one.ipc.next_deadline(), None);
+    assert_eq!(one.ipc.lock().next_deadline(), None);
 }
 
 /// Small numbers that repeat from run to run.
@@ -575,7 +580,7 @@ const APPS: [&str; 6] = [
 
 /// A supervisor with its owner, which does what it is told.
 struct World {
-    ipc: Ipc<'static>,
+    ipc: Shared,
     supervisor: Supervisor,
     runners: Vec<(Runner<'static, Board>, bool)>,
     now: Time,
@@ -598,7 +603,7 @@ impl World {
                 Order::Load { process, app, .. } => {
                     let source = APPS[usize::try_from(app.0).unwrap()];
                     let program = Program::Source(source.as_bytes(), "app.py");
-                    let runner = runner(process, 4096, program).unwrap();
+                    let runner = runner(process, 4096, program, &self.ipc).unwrap();
                     self.runners.push((runner, false));
                     continue;
                 }
@@ -611,7 +616,7 @@ impl World {
                 Order::Exit(id) => {
                     let at = self.find(id).unwrap();
                     self.runners[at].1 = false;
-                    if self.runners[at].0.exit(&mut self.ipc) {
+                    if self.runners[at].0.exit() {
                         continue;
                     }
                     self.supervisor.exited(id).unwrap()
@@ -623,7 +628,7 @@ impl World {
                     self.closed += runner.host().unwrap().platform.open.len() as u64;
                     drop(runner.host().unwrap().platform.open.drain(..));
                     self.ended += 1;
-                    let (_, orders) = self.supervisor.dropped(&mut self.ipc, id).unwrap();
+                    let (_, orders) = self.supervisor.dropped(&mut self.ipc.lock(), id).unwrap();
                     orders
                 }
                 _ => continue,
@@ -640,15 +645,12 @@ impl World {
         let id = runner.id();
         runner.host().unwrap().platform.tick(self.now.0);
         let before = runner.host().unwrap().platform.opened;
-        let turn = runner.slice(&mut self.ipc, self.now, fuel);
+        let turn = self.ipc.slice(runner, self.now, fuel);
         for _ in before..runner.host().unwrap().platform.opened {
             // The owner gives each handle a page, as the object of a module.
-            if self
-                .ipc
-                .buffers
-                .create(&mut self.ipc.pool, id, PAGE)
-                .is_ok()
-            {
+            let mut ipc = self.ipc.lock();
+            let ipc = &mut *ipc;
+            if ipc.buffers.create(&mut ipc.pool, id, PAGE).is_ok() {
                 self.pages += 1;
             }
         }
@@ -671,7 +673,7 @@ impl World {
 #[test]
 fn three_processes_killed_at_random_points_leave_nothing() {
     let mut world = World {
-        ipc: ipc(),
+        ipc: Shared::default(),
         supervisor: Supervisor::new(4096),
         runners: Vec::new(),
         now: Time(0),
@@ -683,21 +685,22 @@ fn three_processes_killed_at_random_points_leave_nothing() {
     let mut most = 0;
     for _ in 0..30_000 {
         world.now = Time(world.now.0 + 1);
-        let _ = world.ipc.expire(world.now);
+        let _ = world.ipc.lock().expire(world.now);
         let orders = world.supervisor.expire(world.now);
         world.carry_out(orders);
         match random.below(200) {
             0..6 => {
                 let place = [Place::Foreground, Place::Background][random.below(2)];
                 let app = App(u32::try_from(random.below(APPS.len())).unwrap());
-                if let Ok(orders) = world.supervisor.start(
-                    &mut world.ipc,
+                let started = world.supervisor.start(
+                    &mut world.ipc.lock(),
                     place,
                     app,
                     16,
                     Starter::Wearer,
                     world.now,
-                ) {
+                );
+                if let Ok(orders) = started {
                     world.carry_out(orders);
                 }
             }
@@ -731,8 +734,8 @@ fn three_processes_killed_at_random_points_leave_nothing() {
         let orders = world.supervisor.expire(world.now);
         world.carry_out(orders);
     }
-    assert_eq!(world.ipc.pool.used(), 0);
-    assert_eq!(world.ipc.next_deadline(), None);
+    assert_eq!(world.ipc.lock().pool.used(), 0);
+    assert_eq!(world.ipc.lock().next_deadline(), None);
 }
 
 /// `n = 6`, `def f(x): return x * 7`, `print('image', f(n))` as `app.py`.
@@ -906,11 +909,11 @@ fn a_corrupt_vm_ends_its_process_once() {
         (Broken::Reporting, fails),
         (Broken::OnExit, exits),
     ] {
-        let mut ipc = ipc();
+        let ipc = Shared::default();
         let mut supervisor = Supervisor::new(4096);
         let orders = supervisor
             .start(
-                &mut ipc,
+                &mut ipc.lock(),
                 Place::Foreground,
                 App(1),
                 64,
@@ -920,32 +923,32 @@ fn a_corrupt_vm_ends_its_process_once() {
             .unwrap();
         let id = loading(orders).unwrap().0;
         let program = Program::Source(source.as_bytes(), "app.py");
-        let mut runner = runner(id, ARENA_WORDS, program).unwrap();
+        let mut runner = runner(id, ARENA_WORDS, program, &ipc).unwrap();
         match at {
             Broken::Loading => {
-                assert_eq!(runner.slice(&mut ipc, Time(1), 1), Turn::Ran(Slice::Busy))
+                assert_eq!(ipc.slice(&mut runner, Time(1), 1), Turn::Ran(Slice::Busy))
             }
             Broken::Running | Broken::OnExit => {
-                while runner.slice(&mut ipc, Time(1), 64) != Turn::Waits {}
-                assert!(ipc.next_deadline().is_some());
+                while ipc.slice(&mut runner, Time(1), 64) != Turn::Waits {}
+                assert!(ipc.lock().next_deadline().is_some());
                 let _ = supervisor.loaded(id).unwrap();
             }
             Broken::Reporting => {
-                while runner.slice(&mut ipc, Time(1), 1) != Turn::Loaded {}
+                while ipc.slice(&mut runner, Time(1), 1) != Turn::Loaded {}
                 let _ = supervisor.loaded(id).unwrap();
                 // The first turn after the failure only starts the report.
-                let turn = runner.slice(&mut ipc, Time(1), 64);
+                let turn = ipc.slice(&mut runner, Time(1), 64);
                 assert_eq!(turn, Turn::Failing(Cause::Exception));
                 let _ = supervisor.failing(id, Cause::Exception, Time(1)).unwrap();
             }
         }
         if matches!(at, Broken::OnExit) {
             let _ = supervisor.stop(id, Time(1)).unwrap();
-            assert!(runner.exit(&mut ipc));
-            assert_eq!(runner.slice(&mut ipc, Time(1), 64), Turn::Waits);
+            assert!(runner.exit());
+            assert_eq!(ipc.slice(&mut runner, Time(1), 64), Turn::Waits);
         }
         runner.vm.corrupt_for_tests();
-        let orders = match runner.slice(&mut ipc, Time(2), 64) {
+        let orders = match ipc.slice(&mut runner, Time(2), 64) {
             Turn::Finished(outcome) => supervisor.finished(id, outcome, Time(2)),
             Turn::Exited => supervisor.exited(id),
             turn => panic!("{at:?}: {turn:?}"),
@@ -956,12 +959,12 @@ fn a_corrupt_vm_ends_its_process_once() {
             "{at:?}"
         );
         for _ in 0..3 {
-            assert_eq!(runner.slice(&mut ipc, Time(3), 64), Turn::Waits, "{at:?}");
+            assert_eq!(ipc.slice(&mut runner, Time(3), 64), Turn::Waits, "{at:?}");
         }
-        assert!(!runner.exit(&mut ipc), "{at:?}");
-        let _ = supervisor.dropped(&mut ipc, id).unwrap();
-        assert_eq!(ipc.next_deadline(), None, "{at:?}");
-        assert_eq!(ipc.pool.used(), 0);
+        assert!(!runner.exit(), "{at:?}");
+        let _ = supervisor.dropped(&mut ipc.lock(), id).unwrap();
+        assert_eq!(ipc.lock().next_deadline(), None, "{at:?}");
+        assert_eq!(ipc.lock().pool.used(), 0);
     }
 }
 
@@ -982,15 +985,15 @@ fn a_sleep_never_takes_less_than_asked() {
             while one.written().is_empty() {
                 one.now += 1;
                 let now = Time(one.now);
-                let _ = one.ipc.expire(now);
+                let _ = one.ipc.lock().expire(now);
                 let board = &mut one.runner.host().unwrap().platform;
                 board.tick(now.0);
                 if called.is_none() {
                     board.now_us = board.now_us.wrapping_add(gap_us);
                 }
                 let ticks = board.now_us;
-                let _ = one.runner.slice(&mut one.ipc, now, 64);
-                if one.ipc.next_deadline().is_some() && called.is_none() {
+                let _ = one.ipc.slice(&mut one.runner, now, 64);
+                if one.ipc.lock().next_deadline().is_some() && called.is_none() {
                     called = Some(ticks);
                     // The time has gone on for the owner too.
                     one.now += gap_us / 1000;
@@ -1014,7 +1017,7 @@ fn a_sleep_never_takes_less_than_asked() {
 /// Takes every timer that the process has left.
 fn use_up_timers(one: &mut One) -> Vec<TimerId> {
     let id = one.runner.id();
-    core::iter::from_fn(|| one.ipc.timers.once(id, Time(0), 1_000_000).ok()).collect()
+    core::iter::from_fn(|| one.ipc.lock().timers.once(id, Time(0), 1_000_000).ok()).collect()
 }
 
 #[test]
@@ -1068,7 +1071,7 @@ print('main')
                 assert_eq!(turn, Turn::Ran(Slice::Alive), "{steps}");
                 if frees {
                     for &timer in &timers {
-                        one.ipc.timers.cancel(timer).unwrap();
+                        one.ipc.lock().timers.cancel(timer).unwrap();
                     }
                     one.until(64, |turn| turn == Turn::Waits);
                 }
@@ -1101,12 +1104,10 @@ fn a_process_ends_while_a_sleep_waits_for_a_timer() {
             assert_eq!(one.written(), "bye\n");
         }
         let id = one.runner.id();
-        let One {
-            mut ipc, runner, ..
-        } = one;
+        let One { ipc, runner, .. } = one;
         let _ = runner;
-        let _ = ipc.close_all(id).unwrap();
-        assert_eq!(ipc.next_deadline(), None);
+        let _ = ipc.lock().close_all(id).unwrap();
+        assert_eq!(ipc.lock().next_deadline(), None);
     }
 }
 
@@ -1114,9 +1115,9 @@ fn a_process_ends_while_a_sleep_waits_for_a_timer() {
 fn takes_only_the_marks_of_its_own_timers() {
     let mut one = One::new("import time\ntime.sleep_ms(20)\ntime.sleep_ms(20)\n");
     let id = one.runner.id();
-    let other = one.ipc.timers.once(id, Time(0), 3).unwrap();
+    let other = one.ipc.lock().timers.once(id, Time(0), 3).unwrap();
     assert_eq!(one.end(), Turn::Finished(Ok(())));
-    assert_eq!(one.ipc.timers.take(other), Ok(true));
+    assert_eq!(one.ipc.lock().timers.take(other), Ok(true));
 }
 
 #[test]
@@ -1151,11 +1152,11 @@ fn a_long_traceback_is_cut_between_characters() {
 
 #[test]
 fn a_stop_while_the_traceback_is_written_leaves_it_a_failure() {
-    let mut ipc = ipc();
+    let ipc = Shared::default();
     let mut supervisor = Supervisor::new(4096);
     let orders = supervisor
         .start(
-            &mut ipc,
+            &mut ipc.lock(),
             Place::Foreground,
             App(1),
             64,
@@ -1166,9 +1167,9 @@ fn a_stop_while_the_traceback_is_written_leaves_it_a_failure() {
     let id = loading(orders).unwrap().0;
     let source = "def f(n):\n    if n:\n        f(n - 1)\n    raise KeyError(n)\nf(5)\n";
     let program = Program::Source(source.as_bytes(), "app.py");
-    let mut runner = runner(id, ARENA_WORDS, program).unwrap();
+    let mut runner = runner(id, ARENA_WORDS, program, &ipc).unwrap();
     let cause = loop {
-        match runner.slice(&mut ipc, Time(1), 1) {
+        match ipc.slice(&mut runner, Time(1), 1) {
             Turn::Loaded => assert_eq!(supervisor.loaded(id).unwrap().iter().count(), 0),
             Turn::Failing(cause) => break cause,
             _ => {}
@@ -1183,16 +1184,16 @@ fn a_stop_while_the_traceback_is_written_leaves_it_a_failure() {
         0
     );
     assert_eq!(supervisor.stop(id, Time(2)).unwrap().iter().count(), 0);
-    assert!(!runner.exit(&mut ipc));
+    assert!(!runner.exit());
     let outcome = loop {
-        if let Turn::Finished(outcome) = runner.slice(&mut ipc, Time(3), 1) {
+        if let Turn::Finished(outcome) = ipc.slice(&mut runner, Time(3), 1) {
             break outcome;
         }
     };
     assert_eq!(outcome, Err(Cause::Exception));
     let orders = supervisor.finished(id, outcome, Time(3)).unwrap();
     assert!(orders.iter().eq([Order::Drop(id)]));
-    let (_, orders) = supervisor.dropped(&mut ipc, id).unwrap();
+    let (_, orders) = supervisor.dropped(&mut ipc.lock(), id).unwrap();
     let cause = Cause::Exception;
     let page = |order| matches!(order, Order::ShowError { cause: c, .. } if c == cause);
     assert!(orders.iter().any(page));

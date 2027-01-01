@@ -49,6 +49,10 @@ pub trait Platform: Any {
     fn seed(&mut self) -> u32 {
         0
     }
+    /// Locks what the processes share, runs `with` with the time of now, and
+    /// unlocks. Everyone waits meanwhile, so `with` is short: `DESIGN.md` says
+    /// how short.
+    fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R;
 }
 
 /// What the VM of one process reaches, and what its modules leave for the
@@ -366,21 +370,24 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
     }
 
-    /// Runs the process for `fuel`, and until then moves timers and calls
-    /// between it and `ipc`. `now` is the time of this call.
-    pub fn slice(&mut self, ipc: &mut Ipc<'_>, now: Time, fuel: u32) -> Turn {
+    /// Runs the process for `fuel`, and moves timers and calls between it and
+    /// [`Platform::ipc`] before and after. No lock is held while it runs.
+    pub fn slice(&mut self, fuel: u32) -> Turn {
         match self.stage {
-            Stage::Loading => return self.load(now, fuel),
+            Stage::Loading => {
+                let now = self.now();
+                return self.load(now, fuel);
+            }
             Stage::Reporting(cause) => return self.report(cause, fuel),
             Stage::Ended | Stage::Over => return Turn::Waits,
             Stage::Running | Stage::Exiting => {}
         }
-        self.wake(ipc, now);
+        self.wake();
         if self.stage == Stage::Running {
             self.next_call();
         }
         let status = self.vm.run(fuel);
-        self.sleep(ipc, now);
+        self.sleep();
         // Without a timer only the next slice can end a sleep.
         let polls = self.sleeping.iter().flatten().any(|(_, t)| t.is_none());
         let exiting = self.stage == Stage::Exiting;
@@ -428,7 +435,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     /// Runs `on_exit`, out of whatever the program does. `false` when there is
     /// none, or none may run, so the owner says `exited` at once. Else it
     /// slices until [`Turn::Exited`].
-    pub fn exit(&mut self, ipc: &mut Ipc<'_>) -> bool {
+    pub fn exit(&mut self) -> bool {
         if !matches!(self.stage, Stage::Running | Stage::Ended) {
             return false;
         }
@@ -439,11 +446,11 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
         // Nothing below goes on, so nothing of it may wake the process.
         self.calls = [None; CALL_QUEUE];
-        for (_, timer) in self.sleeping.iter_mut().filter_map(Option::take) {
-            if let Some(timer) = timer {
-                let _ = ipc.timers.cancel(timer);
-            }
-        }
+        let timers = self
+            .sleeping
+            .map(|sleep| sleep.and_then(|(_, timer)| timer));
+        self.sleeping = [None; SLEEPS];
+        self.cancel(timers);
         self.stage = Stage::Exiting;
         true
     }
@@ -528,45 +535,64 @@ impl<'m, P: Platform> Runner<'m, P> {
         Turn::Finished(Ok(()))
     }
 
+    /// The time of [`Ipc`]. `Time(0)` without a host, which no process is
+    /// without.
+    fn now(&mut self) -> Time {
+        self.host()
+            .map_or(Time(0), |host| host.platform.ipc(|_, now| now))
+    }
+
     /// Delivers the sleeps that are over. One whose timer has fired too early,
     /// or that has none, asks for one for the rest.
-    fn wake(&mut self, ipc: &mut Ipc<'_>, now: Time) {
-        let Some(ticks) = self.host().map(|host| host.platform.ticks_us()) else {
+    fn wake(&mut self) {
+        if self.sleeping.iter().all(Option::is_none) {
+            return;
+        }
+        let id = self.id;
+        let sleeping = &mut self.sleeping;
+        let Some(host) = self.vm.host().as_any().downcast_mut::<ProcessHost<P>>() else {
             return;
         };
-        for entry in &mut self.sleeping {
-            let Some((sleep, timer)) = *entry else {
-                continue;
-            };
-            // Only its own: the other marks are for who made the timer.
-            if timer.is_some_and(|timer| ipc.timers.take(timer) != Ok(true)) {
-                continue;
+        let ticks = host.platform.ticks_us();
+        let mut over = [None; SLEEPS];
+        host.platform.ipc(|ipc, now| {
+            for (entry, over) in sleeping.iter_mut().zip(&mut over) {
+                let Some((sleep, timer)) = *entry else {
+                    continue;
+                };
+                // Only its own: the other marks are for who made the timer.
+                if timer.is_some_and(|timer| ipc.timers.take(timer) != Ok(true)) {
+                    continue;
+                }
+                *entry = match sleep.left(ticks) {
+                    Some(left) => {
+                        let timer = ipc.timers.once(id, now, left.div_ceil(1000));
+                        Some((sleep, timer.ok()))
+                    }
+                    None => {
+                        *over = Some(sleep.number);
+                        None
+                    }
+                };
             }
-            *entry = match sleep.left(ticks) {
-                Some(left) => {
-                    let timer = ipc.timers.once(self.id, now, left.div_ceil(1000));
-                    Some((sleep, timer.ok()))
-                }
-                None => {
-                    self.vm.deliver(sleep.number, Value::NONE);
-                    None
-                }
-            };
+        });
+        for number in over.into_iter().flatten() {
+            self.vm.deliver(number, Value::NONE);
         }
     }
 
     /// Takes up new sleeps, and drops those whose wait has ended.
-    fn sleep(&mut self, ipc: &mut Ipc<'_>, now: Time) {
-        for entry in &mut self.sleeping {
+    fn sleep(&mut self) {
+        let mut ended = [None; SLEEPS];
+        for (entry, ended) in self.sleeping.iter_mut().zip(&mut ended) {
             if let Some((sleep, timer)) = *entry
                 && !self.vm.waits_for(sleep.number)
             {
-                if let Some(timer) = timer {
-                    let _ = ipc.timers.cancel(timer);
-                }
+                *ended = timer;
                 *entry = None;
             }
         }
+        self.cancel(ended);
         let sleeps = self.host().map(|host| core::mem::take(&mut host.sleeps));
         for sleep in sleeps.into_iter().flatten().flatten() {
             // The program and one call can sleep at once, so one is free.
@@ -574,9 +600,30 @@ impl<'m, P: Platform> Runner<'m, P> {
             if let Some(free) = free
                 && self.vm.waits_for(sleep.number)
             {
-                let timer = ipc.timers.once(self.id, now, sleep.us.div_ceil(1000));
+                let id = self.id;
+                let Some(host) = self.vm.host().as_any().downcast_mut::<ProcessHost<P>>() else {
+                    return;
+                };
+                let us = sleep.us;
+                let timer = host
+                    .platform
+                    .ipc(|ipc, now| ipc.timers.once(id, now, us.div_ceil(1000)));
                 *free = Some((sleep, timer.ok()));
             }
+        }
+    }
+
+    /// Cancels these timers, under one lock.
+    fn cancel(&mut self, timers: [Option<TimerId>; SLEEPS]) {
+        if timers.iter().all(Option::is_none) {
+            return;
+        }
+        if let Some(host) = self.host() {
+            host.platform.ipc(|ipc, _| {
+                for timer in timers.into_iter().flatten() {
+                    let _ = ipc.timers.cancel(timer);
+                }
+            });
         }
     }
 

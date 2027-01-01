@@ -10,9 +10,7 @@ use std::vec;
 use std::vec::Vec;
 
 use zeniba_core::supervisor::{App, Cause, Order, Orders, Place, Starter, Supervisor};
-use zeniba_core::{
-    Ipc, MESSAGE, PAGE, ProcessId, RequestValues, TOPIC_VALUE, TOPICS, Time, TopicValues,
-};
+use zeniba_core::{Ipc, ProcessId, Time};
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
 use zeniba_store::device::testing::{SimFlash, erased};
 use zeniba_store::flash::Part;
@@ -21,6 +19,7 @@ use zeniba_store::public::{Memory, Public};
 use super::*;
 use crate::MODULES;
 use crate::runner::{Platform, ProcessHost, Program, Runner, Turn};
+use crate::testing::Shared;
 
 const IMAGE: &[u8] = &[
     0x4d, 0x06, 0x00, 0x1f, 0x07, 0x00, 0x0c, 0x61, 0x70, 0x70, 0x2e, 0x70, 0x79, 0x00, 0x0f, 0x0a,
@@ -109,6 +108,7 @@ fn drive(files: &[(&str, &[u8])]) -> Drive {
 }
 
 struct Board {
+    ipc: Shared,
     files: AppFiles<Drive>,
     written: Vec<u8>,
     now_us: u64,
@@ -127,6 +127,10 @@ impl Platform for Board {
 
     fn unix_ns(&mut self) -> u64 {
         self.now_us * 1000
+    }
+
+    fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
+        self.ipc.with(with)
     }
 
     fn files(&mut self) -> Option<&mut dyn Files> {
@@ -152,7 +156,7 @@ fn leak<T: Clone>(value: T, len: usize) -> &'static mut [T] {
 
 /// One app with its supervisor.
 struct Running {
-    ipc: Ipc<'static>,
+    ipc: Shared,
     supervisor: Supervisor,
     id: ProcessId,
     runner: Runner<'static, Board>,
@@ -162,13 +166,11 @@ struct Running {
 impl Running {
     /// Starts the program `entry` of the folder behind `files`.
     fn new(files: AppFiles<Drive>, entry: &str) -> Self {
-        let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
-        let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
-        let mut ipc = Ipc::new(requests, topics, leak(0, 256 * PAGE));
+        let ipc = Shared::default();
         let mut supervisor = Supervisor::new(4096);
         let orders = supervisor
             .start(
-                &mut ipc,
+                &mut ipc.lock(),
                 Place::Foreground,
                 App(1),
                 64,
@@ -178,6 +180,7 @@ impl Running {
             .unwrap();
         let id = loading(orders);
         let board = Board {
+            ipc: ipc.clone(),
             files,
             written: Vec::new(),
             now_us: 0,
@@ -213,7 +216,7 @@ impl Running {
     fn slice_at(&mut self, now: u64) -> Turn {
         self.now = now;
         self.board().now_us = now * 1000;
-        self.runner.slice(&mut self.ipc, Time(now), 64)
+        self.ipc.slice(&mut self.runner, Time(now), 64)
     }
 
     /// One slice, a millisecond after the last, with the answer of the drive
@@ -247,13 +250,16 @@ impl Running {
     /// Ends the process as the supervisor orders, and nothing of it is left.
     fn drop_process(mut self, orders: Orders) {
         assert!(orders.iter().any(|order| order == Order::Drop(self.id)));
-        let _ = self.supervisor.dropped(&mut self.ipc, self.id).unwrap();
-        assert_eq!(self.ipc.next_deadline(), None);
+        let _ = self
+            .supervisor
+            .dropped(&mut self.ipc.lock(), self.id)
+            .unwrap();
+        assert_eq!(self.ipc.lock().next_deadline(), None);
         // The slot and all its memory are free again.
         let orders = self
             .supervisor
             .start(
-                &mut self.ipc,
+                &mut self.ipc.lock(),
                 Place::Foreground,
                 App(2),
                 4096,
@@ -276,7 +282,7 @@ impl Running {
     fn home(mut self) {
         let mut orders = self.supervisor.home(Time(self.now));
         if orders.iter().any(|order| order == Order::Exit(self.id)) {
-            assert!(!self.runner.exit(&mut self.ipc));
+            assert!(!self.runner.exit());
             orders = self.supervisor.exited(self.id).unwrap();
         }
         self.drop_process(orders);
@@ -502,9 +508,7 @@ fn an_answer_at_the_deadline_or_later_does_not_start_the_app() {
 
 #[test]
 fn a_second_app_starts_in_the_memory_of_a_failed_one() {
-    let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
-    let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
-    let mut ipc = Ipc::new(requests, topics, leak(0, 256 * PAGE));
+    let ipc = Shared::default();
     let mut supervisor = Supervisor::new(4096);
     let mut arena = vec![0xA5A5_A5A5; 16 * 1024];
     let mut stack = vec![Value::NULL; 512];
@@ -519,7 +523,7 @@ fn a_second_app_starts_in_the_memory_of_a_failed_one() {
         }
         let orders = supervisor
             .start(
-                &mut ipc,
+                &mut ipc.lock(),
                 Place::Foreground,
                 App(1),
                 4096,
@@ -529,6 +533,7 @@ fn a_second_app_starts_in_the_memory_of_a_failed_one() {
             .unwrap();
         let id = loading(orders);
         let mut host = ProcessHost::new(Board {
+            ipc: ipc.clone(),
             files,
             written: Vec::new(),
             now_us: 0,
@@ -544,12 +549,12 @@ fn a_second_app_starts_in_the_memory_of_a_failed_one() {
         )
         .unwrap();
         let end = (0..10_000)
-            .map(|now| runner.slice(&mut ipc, Time(now), 64))
+            .map(|now| ipc.slice(&mut runner, Time(now), 64))
             .find(|turn| matches!(turn, Turn::Finished(_)));
         assert_eq!(end, Some(Turn::Finished(wanted)));
         let _ = orders_of(&mut supervisor, id, wanted);
-        let _ = supervisor.dropped(&mut ipc, id).unwrap();
-        assert_eq!(ipc.next_deadline(), None);
+        let _ = supervisor.dropped(&mut ipc.lock(), id).unwrap();
+        assert_eq!(ipc.lock().next_deadline(), None);
         // The runner has no `Drop`: its borrows end here, and the drive goes
         // on to the next process.
         files = host.platform.files;
