@@ -58,7 +58,10 @@ impl core::fmt::Display for Refused {
             Self::ManifestDepth => "app.json is nested too deeply",
             Self::Name => "app.json: name must be 1 to 32 bytes of text",
             Self::Memory => "app.json: memory must be 16 to 8192 (KB)",
-            Self::Background => "app.json: background must be a .py or .mpy file of the folder",
+            Self::Background => {
+                "app.json: background must be letters, digits and _ of ASCII, not starting \
+                 with a digit, and .py or .mpy in lower case"
+            }
             Self::Needs => "app.json: needs can list ethernet, ip and monitor",
             Self::BackgroundIsMain => "app.json: background cannot be main.py or main.mpy",
         })
