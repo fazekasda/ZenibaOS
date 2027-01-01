@@ -1,0 +1,11 @@
+back: Traceback (most recent call last):
+back:   File "back.py", line 4, in <module>
+back: ValueError: back
+system: back ended: Failed(Exception)
+system: notice: background failed: Exception
+front: the other one is gone, on I go
+front: Traceback (most recent call last):
+front:   File "main.py", line 6, in <module>
+front: KeyError: front
+system: front ended: Failed(Exception)
+system: error page: Exception
