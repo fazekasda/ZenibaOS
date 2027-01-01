@@ -235,8 +235,7 @@ fn mapping(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 }
             } else {
                 // As MicroPython, which looks the method up on the mapping.
-                let (method, receiver) =
-                    ops::attribute(&mut context, source, names::__GETITEM__)?;
+                let (method, receiver) = ops::attribute(&mut context, source, names::__GETITEM__)?;
                 let method = match receiver.is_null() {
                     true => method,
                     false => ops::bind(context.heap, method, receiver)?,
