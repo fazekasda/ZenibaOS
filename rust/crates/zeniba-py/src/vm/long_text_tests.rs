@@ -313,3 +313,18 @@ except TypeError:\n\
         assert!(longest <= 8192, "{call}: {longest}");
     }
 }
+
+/// So does a walk by `__getattr__`, which the last class of the order has.
+#[test]
+fn many_sources_that_getattr_walks_are_taken_in_steps() {
+    let statement = "def getattr(s, n):
+    return lambda i: [1][i]
+C = type('C', (int,), {'__getattr__': getattr})
+for i in range(40):
+    C = type('C', (C,), {})
+many = [C(7)] * 160
+print(len(list(zip(*many))))";
+    let (longest, written) = drive(statement, None);
+    assert!(longest <= 8192, "{longest}");
+    assert_eq!(written, "1\n".len());
+}

@@ -121,10 +121,17 @@ pub(crate) fn method(
         return Ok(Some((own, Value::NULL)));
     }
     let class = class::of(cx.heap, value)?;
-    match class::lookup(cx, class, name)? {
-        Some(member) => convert(cx, member, value, class).map(Some),
-        None => Ok(None),
+    let Some(member) = class::lookup(cx, class, name)? else {
+        return Ok(None);
+    };
+    // A method of the built-in base gets the built-in part, as in
+    // [`of_instance`]. There is none before it is made.
+    let native = class::native(cx.heap, class)?;
+    if class::native_member(native, name) == Some(member) {
+        let part = class::native_part(cx.heap, value)?;
+        return Ok((part != value).then_some((member, part)));
     }
+    convert(cx, member, value, class).map(Some)
 }
 
 /// Whether an instance holds an attribute of this name itself.

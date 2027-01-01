@@ -862,10 +862,11 @@ impl Vm<'_> {
             return Ok(true);
         }
         // `next` loads `__next__` as any attribute. The one that the instance
-        // has from its built-in base is not another.
+        // has from its built-in base is not another. An instance with a base
+        // that is no iterator is left, so that the error names its class.
         if called == object::NEXT {
             return Ok(part != value
-                && (ops::has_getattr(&mut self.context(), value)?
+                && (!ops::is_iterator(&self.heap, part)?
                     || class::has(&mut self.context(), value, names::__NEXT__)?
                     || attribute::holds(&mut self.context(), value, names::__NEXT__)?));
         }

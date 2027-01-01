@@ -2455,3 +2455,130 @@ for f in (list, iter, lambda p: [v for v in p]):
 ",
     );
 }
+
+/// `next`, `__next__()`, `for` and `yield from` of an instance of each kind of
+/// base, with each way a program can reach for `__next__`. The output is that of
+/// MicroPython.
+#[test]
+fn the_next_of_an_instance_of_each_base() {
+    check(
+        r#"def miss(s, n):
+    raise AttributeError(n)
+def inst_miss(n):
+    raise AttributeError(n)
+def show(f):
+    try:
+        print(f(), end=';')
+    except (TypeError, AttributeError, StopIteration) as e:
+        print(type(e).__name__, end=';')
+def yf(x):
+    yield from x
+def loop(x):
+    r = []
+    for v in x:
+        r.append(v)
+        if len(r) > 2:
+            break
+    return r
+def two(x):
+    return (next(x), next(x))
+def yfl(x):
+    r = []
+    for v in yf(x):
+        r.append(v)
+        if len(r) > 2:
+            break
+    return r
+for base, args in ((zip, ([1, 2],)), (map, (str, [1, 2])), (filter, (None, [1, 2])), (enumerate, ([1, 2],)), (reversed, ([1, 2],)), (list, ([1, 2],)), (dict, ({1: 2, 3: 4},)), (int, (5,)), (object, ())):
+    for hook in ('none', 'gac', 'gai', 'nc', 'ni'):
+        ns = {}
+        if hook == 'gac':
+            ns['__getattr__'] = miss
+        if hook == 'nc':
+            ns['__next__'] = lambda s: 7
+        C = type('C', () if base is object else (base,), ns)
+        def make():
+            x = C(*args)
+            if hook == 'gai':
+                x.__getattr__ = inst_miss
+            if hook == 'ni':
+                x.__next__ = lambda: 8
+            return x
+        print(base.__name__, hook, end=': ')
+        show(lambda: two(make()))
+        show(lambda: next(make(), 'd'))
+        show(lambda: make().__next__())
+        show(lambda: loop(make()))
+        show(lambda: yfl(make()))
+        print()
+for base, v in ((list, [1]), (int, 5), (str, 'a'), (dict, {}), (zip, [1])):
+    P = type('P', (base,), {'__getitem__': lambda s, i: 1})
+    for f in (lambda: next(P(v)), lambda: next(P(v), 0), lambda: next(type('Q', (base,), {})(v))):
+        try:
+            print(f())
+        except TypeError as e:
+            print(e)
+"#,
+        "zip none: ((1,), (2,));(1,);(1,);[(1,), (2,)];[(1,), (2,)];
+zip gac: ((1,), (2,));(1,);(1,);[(1,), (2,)];[(1,), (2,)];
+zip gai: ((1,), (2,));(1,);(1,);[(1,), (2,)];[(1,), (2,)];
+zip nc: (7, 7);7;7;[(1,), (2,)];[(1,), (2,)];
+zip ni: (8, 8);8;8;[(1,), (2,)];[(1,), (2,)];
+map none: ('1', '2');1;1;['1', '2'];['1', '2'];
+map gac: ('1', '2');1;1;['1', '2'];['1', '2'];
+map gai: ('1', '2');1;1;['1', '2'];['1', '2'];
+map nc: (7, 7);7;7;['1', '2'];['1', '2'];
+map ni: (8, 8);8;8;['1', '2'];['1', '2'];
+filter none: (1, 2);1;1;[1, 2];[1, 2];
+filter gac: (1, 2);1;1;[1, 2];[1, 2];
+filter gai: (1, 2);1;1;[1, 2];[1, 2];
+filter nc: (7, 7);7;7;[1, 2];[1, 2];
+filter ni: (8, 8);8;8;[1, 2];[1, 2];
+enumerate none: ((0, 1), (1, 2));(0, 1);(0, 1);[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate gac: ((0, 1), (1, 2));(0, 1);(0, 1);[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate gai: ((0, 1), (1, 2));(0, 1);(0, 1);[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate nc: (7, 7);7;7;[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+enumerate ni: (8, 8);8;8;[(0, 1), (1, 2)];[(0, 1), (1, 2)];
+reversed none: (2, 1);2;2;[2, 1];[2, 1];
+reversed gac: (2, 1);2;2;[2, 1];[2, 1];
+reversed gai: (2, 1);2;2;[2, 1];[2, 1];
+reversed nc: (7, 7);7;7;[2, 1];[2, 1];
+reversed ni: (8, 8);8;8;[2, 1];[2, 1];
+list none: TypeError;TypeError;AttributeError;[1, 2];[1, 2];
+list gac: AttributeError;AttributeError;AttributeError;[1, 2];[1, 2];
+list gai: AttributeError;AttributeError;AttributeError;[1, 2];[1, 2];
+list nc: (7, 7);7;7;[1, 2];[1, 2];
+list ni: (8, 8);8;8;[1, 2];[1, 2];
+dict none: TypeError;TypeError;AttributeError;[1, 3];[1, 3];
+dict gac: AttributeError;AttributeError;AttributeError;[1, 3];[1, 3];
+dict gai: AttributeError;AttributeError;AttributeError;[1, 3];[1, 3];
+dict nc: (7, 7);7;7;[1, 3];[1, 3];
+dict ni: (8, 8);8;8;[1, 3];[1, 3];
+int none: TypeError;TypeError;AttributeError;TypeError;TypeError;
+int gac: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+int gai: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+int nc: (7, 7);7;7;TypeError;TypeError;
+int ni: (8, 8);8;8;TypeError;TypeError;
+object none: TypeError;TypeError;AttributeError;TypeError;TypeError;
+object gac: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+object gai: AttributeError;AttributeError;AttributeError;AttributeError;AttributeError;
+object nc: (7, 7);7;7;TypeError;TypeError;
+object ni: (8, 8);8;8;TypeError;TypeError;
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+'P' object isn't an iterator
+'P' object isn't an iterator
+'Q' object isn't an iterator
+(1,)
+(1,)
+(1,)
+",
+    );
+}
