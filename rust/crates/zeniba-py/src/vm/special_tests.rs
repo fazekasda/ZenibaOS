@@ -2582,3 +2582,44 @@ object ni: (8, 8);8;8;TypeError;TypeError;
 ",
     );
 }
+
+#[test]
+fn a_mapping_as_keywords_without_room() {
+    tight(
+        "class M:
+    def keys(s):
+        return iter(['a' + str(i) for i in range(12)])
+    def __getitem__(s, k):
+        return k * 3
+def f(**k):
+    return len(k), k['a11']
+for i in range(20):
+    assert f(**M()) == (12, 'a11a11a11')
+print('ok')
+",
+        "ok\n",
+    );
+}
+
+#[test]
+fn a_mapping_that_changes_from_outside() {
+    poked(
+        "class M:
+    def __init__(s):
+        s.k = ['a', 'b', 'c', 'd']
+    def keys(s):
+        return s.k
+    def __getitem__(s, n):
+        return len(s.k)
+m = M()
+def drop():
+    try:
+        del m.k[:]
+    except NameError:
+        pass
+def f(**k):
+    return k
+f(**m)
+",
+    );
+}

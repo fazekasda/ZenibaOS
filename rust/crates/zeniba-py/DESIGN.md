@@ -625,7 +625,6 @@ These are on purpose and stay.
 - A set display of more than eight items is filled by a frame.
 - A `__call__` that is a built-in function or a `staticmethod` is called. MicroPython refuses some of these.
 - The traceback of a `StopIteration` that a `__next__` raised to `next` has no line for `__next__`.
-- `repr` of a `super` object is `<super>`. MicroPython shows the class and the object.
 - Only a `__setattr__` or `__delattr__` of a class takes over stores and deletes, as in CPython. MicroPython uses the instance's own function when its class has some other special accessor.
 - A `__get__` that is stored to the class of a descriptor after the class that holds it was made is used.
 - A class that is a class attribute and defines `__get__` in its own body is given as it is.
@@ -678,10 +677,8 @@ These are on purpose and stay.
 
 Still open, for part e or f of RS13:
 
-- `throw` of a generator with a class of the program that has `__init__` or `__new__` raises `NotImplementedError`.
 - Only `int` and `float` call `__int__` and `__float__`. MicroPython also uses them for an index, for `range` and `hex`, and in `round` and the `math` functions, where this raises a `TypeError`. It uses them in operators too, as in `1.5 + x`, `'%d' % x` and `[0] * x`. There ours asks `__radd__` or `__rmul__` of `x`, or refuses the operator.
-- `__exit__` that returns an instance with `__bool__` or `__len__` raises `NotImplementedError`.
-- A `**` argument that is an instance with `keys` is refused with an `AttributeError`.
+- A `**` argument whose `keys` only `__getattr__` gives raises `NotImplementedError`.
 - An `__iter__` that returns an instance of a subclass of `map` or another built-in iterator is refused.
 - `yield from` gives the `throw` of an iterator of a class the exception instance, where MicroPython passes on what `throw` of the generator got, which can be the class. A thrown `GeneratorExit` calls `close` also when it was given as the class, as in CPython.
 - `send`, `throw`, `close` and `__reversed__` that only `__getattr__` gives are not found.
@@ -695,7 +692,9 @@ Still open, for part e or f of RS13:
 - `bytes` of an instance of a subclass of `int` makes that many zero bytes, where MicroPython raises `MemoryError`.
 - A subclass of `zip`, `map`, `enumerate`, `reversed` or `filter` is printed as its base, where MicroPython prints the object of the class.
 - A subclass of `IndexError` that `__getitem__` raises ends a walk.
-- A `StopIteration` with a value that `__getitem__` raises is not treated as in MicroPython.
+- `type` of a generator function is `function`, where MicroPython says `generator`.
+- An instance of a `bool` subclass on the left of `==` or `!=` asks `__ne__` or `__eq__` of the right side with `True`, where MicroPython asks `__eq__` with 1. Some error texts name `bool` where MicroPython says `int`, and `divmod` names the base of the right side instead of its class.
+- Not there: `help`, `ViperTypeError`, `__build_class__`, the `__dict__` of a built-in type, `type` as a base class and `generator.pend_throw`.
 - `__len__` and `__bool__` that are static methods are not supported. A static method of an operator, such as `__neg__`, is called without the instance, where MicroPython passes it.
 
 ## Classes

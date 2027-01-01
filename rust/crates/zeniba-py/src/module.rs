@@ -377,6 +377,12 @@ fn member_of(modules: Modules, number: usize, slot: usize) -> Option<Member> {
     Some(members.get(slot.checked_sub(1)?)?.1)
 }
 
+/// The name of member `at` of the built-in module that `value` is.
+pub(crate) fn member_name(modules: Modules, value: Value, at: usize) -> Option<Value> {
+    let (_, module) = module_of(modules, value)?;
+    Some(module.members.get(at)?.0)
+}
+
 /// What a value of the classes `Object` and `Module` stands for.
 pub(crate) enum Resolved {
     /// A static object of the VM.

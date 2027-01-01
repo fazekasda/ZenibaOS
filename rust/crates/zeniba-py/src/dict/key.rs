@@ -105,6 +105,7 @@ fn is_identity(kind: Kind) -> bool {
             | Kind::StaticMethod
             | Kind::ClassMethod
             | Kind::Super
+            | Kind::Generator
     )
 }
 

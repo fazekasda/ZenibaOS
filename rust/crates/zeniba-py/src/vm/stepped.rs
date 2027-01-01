@@ -18,7 +18,7 @@ use crate::object::{self, Calls, Stepped};
 use crate::ops::number::{self, JOB_BUDGET};
 use crate::ops::{self, BinaryOp, Operation};
 use crate::seq_builtins::adapter;
-use crate::{Error, Fault, Later, Value, class, exception, list, names};
+use crate::{Error, Fault, Value, class, exception, list, names};
 
 fn zero() -> Result<Value, Fault> {
     Value::int(0).ok_or(Fault::Corrupt)
@@ -310,10 +310,16 @@ fn throw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
                 let mut context = frame.context();
                 let new = class::lookup(&mut context, object, names::__NEW__)?;
                 let init = class::lookup(&mut context, object, names::__INIT__)?;
-                // A class that runs Python to make its instance is not yet
-                // made here.
+                // A class that runs Python to make its instance is called
+                // first, and the generator waits in the slot of the argument.
                 if new.is_some() || init.is_some() {
-                    return ops::not_yet(&mut context, Later::Rs13);
+                    let generator = frame.slot(0)?;
+                    frame.set_slot(1, generator)?;
+                    frame.set_slot(0, object)?;
+                    return Ok(Step::Call {
+                        arguments: 0,
+                        then: 3,
+                    });
                 }
                 let made = class::new_instance(context.heap, object)?;
                 if exception::is_instance(context.heap, made)? {
@@ -331,6 +337,19 @@ fn throw(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
             sent: Sent::Throw(frame.slot(1)?),
             then: 2,
         }),
+        // With what the class made.
+        3 => {
+            let (made, generator) = (frame.top()?, frame.slot(1)?);
+            let context = frame.context();
+            let raised = match exception::is_instance(context.heap, made)? {
+                true => made,
+                false => exception::new_error(context.heap, Error::NotException)?,
+            };
+            frame.set_slot(0, generator)?;
+            frame.set_slot(1, raised)?;
+            frame.pop()?;
+            Ok(Step::More(1))
+        }
         _ => outcome(frame),
     }
 }

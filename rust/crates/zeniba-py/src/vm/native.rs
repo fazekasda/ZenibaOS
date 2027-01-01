@@ -693,6 +693,7 @@ impl<'m> Vm<'m> {
         // iterator. A `for` loop and `yield from` still end at it.
         let looking_up = adapter && self.looks_up_next()?;
         let ends = if looking_up { &[] } else { ends };
+        let by_item = ends.contains(&object::INDEX_ERROR);
         self.pop_frame()?;
         if adapter && !asking {
             let class = exception::base_class_of(&self.heap, self.raised)?;
@@ -704,7 +705,10 @@ impl<'m> Vm<'m> {
             // As `vm.c`, which ends a `for` loop, and a `yield from` with the
             // value.
             if ends.iter().any(|&end| exception::is_subclass(class, end)) {
-                let value = match exception::is_subclass(class, object::STOP_ITERATION) {
+                // A walk by `__getitem__` ends without a value, as
+                // `mp_obj_new_getitem_iter` does.
+                let value = match !by_item && exception::is_subclass(class, object::STOP_ITERATION)
+                {
                     true => exception::stop_value(&self.heap, self.raised)?,
                     false => Value::NONE,
                 };

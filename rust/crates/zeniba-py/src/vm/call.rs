@@ -1035,7 +1035,8 @@ impl Vm<'_> {
 
     /// The `*` arguments of a call have to be tuples or lists. Any other
     /// iterable is made a list first, in its place, and the instruction runs
-    /// again. `None` if there is none left.
+    /// again. So is a `**` argument that is no `dict`, which is made one.
+    /// `None` if there is none left.
     fn collect_stars(&mut self, site: Site) -> Result<Option<Flow>, Fault> {
         let stars = self.operand(0)?.as_int().ok_or(Fault::Corrupt)?;
         for n in 0..site.n_pos.min(STAR_BITS) {
@@ -1048,6 +1049,19 @@ impl Vm<'_> {
                 return self
                     .collect_into_list(value, from_top, Value::INT_MAX as usize)
                     .map(Some);
+            }
+        }
+        for n in 0..site.n_kw {
+            let pair = site.first() + site.n_pos + 2 * n;
+            let total = site.operands();
+            if !self.peek_value(total - 1 - pair)?.is_null() {
+                continue;
+            }
+            let from_top = total - 1 - (pair + 1);
+            let value = self.operand(from_top)?;
+            let part = class::native_part(&self.heap, value)?;
+            if !part.is_reference() || self.heap.kind(part)? != Kind::Dict {
+                return self.collect_mapping(value, from_top).map(Some);
             }
         }
         Ok(None)

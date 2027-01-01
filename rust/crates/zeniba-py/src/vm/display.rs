@@ -251,7 +251,7 @@ fn description(cx: &mut Context<'_, '_>, value: Value) -> Result<Option<Descript
                 Some(Part::Lit(b">")),
             ]
         }
-        Some(Kind::Property | Kind::StaticMethod | Kind::ClassMethod | Kind::Super) => {
+        Some(Kind::Property | Kind::StaticMethod | Kind::ClassMethod) => {
             named(ops::type_name(cx, value)?)
         }
         Some(Kind::Closure | Kind::BoundMethod | Kind::Iterator | Kind::Adapter) => {
@@ -746,6 +746,7 @@ fn piece(frame: &mut Native<'_, '_>) -> Result<Step, Fault> {
         Kind::Range => b"range(",
         Kind::Slice => b"slice(",
         Kind::Exception => return exception_piece(frame, value, at),
+        Kind::Super => return super_piece(frame, value, at),
         Kind::BigInt if int::is_long(frame.context().heap, value)? => {
             return begin_long(frame, value);
         }
@@ -900,6 +901,23 @@ fn exception_piece(frame: &mut Native<'_, '_>, value: Value, at: usize) -> Resul
     }
     let args = exception::args(&mut frame.context(), value)?;
     show(frame, args, 2)
+}
+
+/// `<super: <class 'C'>, ...>`, with the object as `str` writes it
+/// (`super_print` of MicroPython).
+fn super_piece(frame: &mut Native<'_, '_>, value: Value, at: usize) -> Result<Step, Fault> {
+    let (of, instance) = crate::attribute::super_parts(frame.context().heap, value)?;
+    let lit: &[u8] = match at {
+        0 => b"<super: ",
+        1 => return show(frame, of, 2),
+        2 => b", ",
+        3 => return show_str(frame, instance, 2),
+        4 => b">",
+        _ => return Ok(Step::Done(Value::NONE)),
+    };
+    literal(frame, lit)?;
+    frame.set_slot(AT, small(at + 1)?)?;
+    Ok(Step::More(1))
 }
 
 fn begin_long(frame: &mut Native<'_, '_>, value: Value) -> Result<Step, Fault> {
