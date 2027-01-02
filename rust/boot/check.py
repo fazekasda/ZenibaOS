@@ -7,6 +7,8 @@ logs and shows. `rust/boot-check` builds what this needs and calls it.
   second   the same flash file: the private volume is there, not formatted again
   planted  the image with a panic after 5 s: the restart, the page of the fault,
            and the buttons that close it
+  timers   the image whose core 1 sets short timers all the time: the display
+           and the buttons go on past the limit of their watchdog party
 
 The expected screens come from `boot_screens`, which runs our compositor on the
 computer. The runner and the picture comparison are those of tools/sim.
@@ -34,7 +36,7 @@ import smoke  # noqa: E402
 BUTTONS = {"a": "A", "b": "B", "c": "C", "up": "Up", "down": "Down", "home": "Home"}
 # Virtual seconds. The notice comes after 5 s and stays for 5 s, the panic comes
 # after 5 s. A run ends at its last line, so these are only limits.
-LIMITS = {"first": 20, "second": 8, "planted": 12}
+LIMITS = {"first": 20, "second": 8, "planted": 12, "timers": 12}
 NOTICE_LIMIT = "8s"
 CRASH = re.compile(r"^crash 1: Panic core 0 after (\d+) ms, pc ([0-9a-f]{8}) lr ([0-9a-f]{8})$", re.M)
 PANIC_AT = re.compile(r"^  line (\d+) (.+)$", re.M)
@@ -49,7 +51,7 @@ PLANT_AFTER_MS = 5_000
 # A press that the compositor hands on, to an app or as HOME.
 ROUTED = re.compile(r"^input: (?:App\((\w+), Press\)|(Home)\(Press\))", re.M)
 # The names of the files that a check leaves in the folder of --keep.
-KEPT = re.compile(r"flash\.bin|(first|second|planted)[-.].*")
+KEPT = re.compile(r"flash\.bin|(first|second|planted|timers)[-.].*")
 
 
 def panic_line():
@@ -166,6 +168,22 @@ class Check:
         self.play(s, flash, "button A Release at", 1,
                   ["private volume: mounted", "public volume: mounted"])
 
+    def timers(self, flash, screens):
+        s = self.script("timers", screens)
+        s.console("public volume: mounted")
+        s.screen("test")
+        # Longer than the 3 s after which a display that stands still restarts
+        # the badge.
+        s.add("wait", "5s")
+        self.press(s, "b")
+        s.add("wait", "2s")
+        # Last, because the run ends at the line of its release.
+        self.press(s, "a")
+        log = self.play(s, flash, "button A Release at", 1,
+                        ["button B Release at", "button A Release at"])
+        if "crash " in log:
+            self.failures.append("timers: the console shows a fault")
+
     def planted(self, flash, screens):
         s = self.script("planted", screens)
         s.pixel_limit = s.console_limit = "8s"
@@ -208,6 +226,7 @@ def main():
     p.add_argument("--emulator", required=True)
     p.add_argument("--uf2", required=True)
     p.add_argument("--planted-uf2", required=True)
+    p.add_argument("--timers-uf2", required=True)
     p.add_argument("--screens", required=True, help="the boot_screens program")
     p.add_argument("--keep", required=True, help="folder for the flash files, pictures and logs")
     p.add_argument("--sandbox", required=True, metavar="BWRAP")
@@ -247,6 +266,9 @@ def run(a, host):
         planted = os.path.join(a.keep, "planted.bin")
         mkflash.build(a.planted_uf2, planted, layout=layout)
         check.planted(planted, screens)
+        timers = os.path.join(a.keep, "timers.bin")
+        mkflash.build(a.timers_uf2, timers, layout=layout)
+        check.timers(timers, screens)
 
     for failure in check.failures:
         print("boot-check: " + failure)

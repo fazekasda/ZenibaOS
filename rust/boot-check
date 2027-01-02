@@ -4,7 +4,8 @@
 #
 #   rust/boot-check [--keep DIR] [--fault wrong-reference]
 #
-# It builds the emulator, the image and a second image with a planted panic.
+# It builds the emulator, the image, a second image with a planted panic and a
+# third with short timers on core 1.
 # One build or run happens at a time on the computer: the lock is
 # ~/.cache/zeniba-heavy.lock, or the file named by ZENIBA_HEAVY_LOCK.
 set -euo pipefail
@@ -66,6 +67,7 @@ locked timeout 600 nix --extra-experimental-features 'nix-command flakes' \
   build "$rust/..#sim" --max-jobs 1 --cores 4 -o "$out/emulator"
 # The normal image last, so that it is the one left in the target folder.
 locked image planted --features zeniba-image/plant
+locked image timers --features zeniba-image/timers
 locked image image
 screens() {
   (cd "$rust" && timeout 300 cargo build --locked -p zeniba-ui --example boot_screens)
@@ -77,6 +79,7 @@ locked timeout 300 python3 -I "$rust/boot/check.py" \
   --emulator "$(readlink -f "$out/emulator")/bin/rp2350sim" \
   --uf2 "$out/image.uf2" \
   --planted-uf2 "$out/planted.uf2" \
+  --timers-uf2 "$out/timers.uf2" \
   --screens "$CARGO_TARGET_DIR/debug/examples/boot_screens" \
   --keep "$keep" \
   --sandbox "$(command -v bwrap)" \

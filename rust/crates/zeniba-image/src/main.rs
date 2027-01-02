@@ -125,6 +125,10 @@ async fn main(spawner: Spawner) {
     let background = processes;
     core1::start(p.CORE1, move |spawner| {
         system::thread_ran();
+        #[cfg(feature = "timers")]
+        if let Ok(task) = short_timers() {
+            spawner.spawn(task);
+        }
         if let (Ok(alive), Ok(task), Ok(job)) = (core1_alive(), core1_task(memory), system::job()) {
             spawner.spawn(alive);
             spawner.spawn(task);
@@ -380,6 +384,18 @@ fn log_panel(panel: &Panel) {
         stats.te_waits,
         stats.te_timeouts,
     );
+}
+
+/// A core that sets a timer also wakes what else is due in the one queue. This
+/// makes core 1 do so all the time for the tasks of core 0, such as the display.
+#[cfg(feature = "timers")]
+#[embassy_executor::task]
+async fn short_timers() {
+    let mut count: u64 = 0;
+    loop {
+        count = count.wrapping_add(1);
+        Timer::after_micros(20 + count % 97).await;
+    }
 }
 
 /// Core 1's sign of life: it runs as long as the thread executor there does.

@@ -26,6 +26,8 @@ zeniba-ui = { path = "../zeniba-ui" }
 [features]
 # A panic 5 s after the start, for the check in `rust/boot-check` only.
 plant = []
+# Short timers on core 1 without an end, for the check in `rust/boot-check` only.
+timers = []
 
 [[bin]]
 name = "zeniba-image"
