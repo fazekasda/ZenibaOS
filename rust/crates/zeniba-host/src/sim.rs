@@ -536,9 +536,10 @@ impl Sim {
                         process.paused = matches!(order, Order::Pause(_));
                     }
                 }
-                Order::Exit(id) => {
+                Order::Exit(id, until) => {
+                    let late = self.shared.now() >= until;
                     let exits = self.find(id).is_some_and(|process| {
-                        let exits = process.runner.exit();
+                        let exits = !late && process.runner.exit();
                         process.ready = exits;
                         process.ending = exits;
                         exits

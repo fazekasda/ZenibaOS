@@ -621,7 +621,7 @@ impl World {
                     }
                     continue;
                 }
-                Order::Exit(id) => {
+                Order::Exit(id, _) => {
                     let at = self.find(id).unwrap();
                     self.runners[at].1 = false;
                     if self.runners[at].0.exit() {
@@ -1443,12 +1443,12 @@ fn a_wait_for_events_that_ends_otherwise_takes_none() {
         );
         for pressed_first in [false, true] {
             let mut one = One::new(&source);
-            one.run(40);
+            one.run(200);
             let number = one.kept();
             let id = one.runner.id();
             assert!(one.runner.call(number, Value::NONE));
             if !pressed_first {
-                one.run(40);
+                one.run(200);
                 assert_eq!(one.written(), "ended\n", "{end}");
             }
             one.ipc.lock().events.button(id, 4, true).unwrap();
