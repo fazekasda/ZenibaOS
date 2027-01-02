@@ -286,7 +286,7 @@ impl Page for SystemPage {
                     colour: WHITE,
                 }
                 .draw(canvas, &words);
-                buttons(canvas, ["A Wait (HOME too)", "B Stop"]);
+                buttons(canvas, ["A Wait", "B Stop"]);
             }
             Self::Fault(record) => {
                 canvas.clear(RED);
@@ -307,7 +307,8 @@ impl Page for SystemPage {
         match (self, button) {
             (Self::Error { .. }, Button::A) => Some(Answer::Restart),
             (Self::Error { .. }, Button::B | Button::Home) => Some(Answer::Close),
-            (Self::NotResponding { .. }, Button::A | Button::Home) => Some(Answer::Wait),
+            // HOME is not taken: it ends the app, as anywhere.
+            (Self::NotResponding { .. }, Button::A) => Some(Answer::Wait),
             (Self::NotResponding { .. }, Button::B) => Some(Answer::Stop),
             (Self::Fault(_), Button::A | Button::Home) => Some(Answer::Continue),
             _ => None,

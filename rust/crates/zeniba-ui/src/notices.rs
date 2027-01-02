@@ -1,5 +1,7 @@
 //! The notices that wait, and the one that is up.
 
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use zeniba_core::Error;
 use zeniba_core::input::Micros;
 use zeniba_draw::canvas::Canvas;
@@ -26,8 +28,56 @@ const WAITING: usize = SYSTEM_WAITING + 2;
 pub const WAIT_US: u64 = 60_000_000;
 /// How long a notice stays, from when it is on the panel.
 pub const SHOW_US: u64 = 5_000_000;
-/// A background process is accepted this often.
-pub const BACKGROUND_EVERY_US: u64 = 10_000_000;
+/// A background process is accepted this often. A little under 10 s: the tick
+/// of a loop of 10 s comes more or less late, and the one after a late one is
+/// closer than that to it.
+pub const BACKGROUND_EVERY_US: u64 = 9_900_000;
+
+/// The limits of one background process, for a sender that has to answer the
+/// program before the compositor has the notice. A notice that [`Gate::take`]
+/// accepts is not refused by [`crate::Compositor::notify`] at the time that it
+/// gave, as long as [`Gate::left`] is called when the notice has left the
+/// waiting ones.
+#[derive(Default)]
+pub struct Gate {
+    /// When the last was accepted, in milliseconds that wrap.
+    last_ms: AtomicU32,
+    /// Whether one was accepted at all: every number is a time.
+    any: AtomicBool,
+    waits: AtomicBool,
+}
+
+impl Gate {
+    pub const fn new() -> Self {
+        Self {
+            last_ms: AtomicU32::new(0),
+            any: AtomicBool::new(false),
+            waits: AtomicBool::new(false),
+        }
+    }
+
+    /// The time to hand the notice on with, or `None`: one waits, or the last
+    /// was accepted too short ago. Only the process of the limits calls this.
+    pub fn take(&self, now: Micros) -> Option<Micros> {
+        let ms = now.0 / 1_000;
+        // A difference that has wrapped can only refuse one too many.
+        let short = ms as u32;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let soon = u64::from(short.wrapping_sub(last)) < BACKGROUND_EVERY_US / 1_000;
+        if self.waits.load(Ordering::Acquire) || (self.any.load(Ordering::Relaxed) && soon) {
+            return None;
+        }
+        self.last_ms.store(short, Ordering::Relaxed);
+        self.any.store(true, Ordering::Relaxed);
+        self.waits.store(true, Ordering::Release);
+        Some(Micros(ms.saturating_mul(1_000)))
+    }
+
+    /// The notice waits no more: it is up, dropped or was refused after all.
+    pub fn left(&self) {
+        self.waits.store(false, Ordering::Release);
+    }
+}
 
 struct Waiting<N> {
     notice: N,
@@ -108,6 +158,14 @@ impl<N> Notices<N> {
             *last = Some(now);
         }
         Ok(())
+    }
+
+    /// Whether a notice of `source` waits to go up.
+    pub(crate) fn waits(&self, source: Source) -> bool {
+        self.waiting
+            .iter()
+            .flatten()
+            .any(|held| held.source == source)
     }
 
     /// Drops what has had its time. Without a page, the oldest one that waits

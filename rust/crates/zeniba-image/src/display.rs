@@ -13,7 +13,8 @@ use zeniba_board::panel::{Panel, WIDTH};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_core::input::Micros;
 use zeniba_ui::{
-    Command, Delivery, Event, Input, Order, Releases, STRIP, Strip, SystemUi, carry_out, deliver,
+    Command, Delivery, Event, Gate, Input, Order, Releases, STRIP, Source, Strip, SystemUi,
+    carry_out, deliver,
 };
 
 /// How often the watchdog hears from the loop while nothing happens.
@@ -28,6 +29,22 @@ pub static EVENTS: Channel<CriticalSectionRawMutex, Event<'static>, 4> = Channel
 /// Button events of the app and HOME. One that finds this full is lost, except a
 /// release, which the task sends later.
 pub static INPUT: Channel<CriticalSectionRawMutex, Input, 8> = Channel::new();
+
+/// The limits of the notices of the two background slots. Whoever sends a
+/// [`Command::Notify`] of one takes it here first.
+pub static GATES: [Gate; 2] = [const { Gate::new() }; 2];
+
+/// Says to the gates which notices have stopped waiting since the last call.
+fn observe(ui: &SystemUi<'_>, waited: &mut [bool; 2]) {
+    let sources = [Source::Background0, Source::Background1];
+    for ((source, waited), gate) in sources.into_iter().zip(waited).zip(&GATES) {
+        let waits = ui.waits(source);
+        if *waited && !waits {
+            gate.left();
+        }
+        *waited = waits;
+    }
+}
 
 /// 40 rows in SRAM, for notices and pages.
 static STRIP_ROWS: ConstStaticCell<Strip> = ConstStaticCell::new([[0; WIDTH]; STRIP]);
@@ -58,15 +75,20 @@ fn offer(releases: &mut Releases, input: Input) {
 /// the loop beats far inside the limit of its party.
 pub async fn run(mut panel: Panel, mut buttons: Buttons, ui: &'static mut SystemUi<'static>) -> ! {
     let mut releases = Releases::new();
+    let mut waited = [false; 2];
     watchdog::resume(Party::Screen);
     loop {
         watchdog::beat(Party::Screen);
+        // After each command and each step of the compositor, as both come back
+        // here.
+        observe(ui, &mut waited);
         // What found no room goes as soon as there is some.
         releases.flush(|input| INPUT.try_send(input).is_ok());
         // Commands first, so that what was said before the first send counts
         // for it.
         if let Ok(command) = COMMANDS.try_receive() {
-            if let Some(event) = carry_out(ui, command, now()) {
+            let event = carry_out(ui, command);
+            if let Some(event) = event {
                 EVENTS.send(event).await;
             }
             continue;

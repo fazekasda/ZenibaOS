@@ -147,7 +147,9 @@ pub mod zeniba {
 
     /// Asks the wearer to look, from a background program. `title` and `text`
     /// are cut to 50 bytes. `OSError(EPERM)` in the foreground,
-    /// `OSError(EBUSY)` within 10 s of the last notice or while one waits.
+    /// `OSError(EBUSY)` within 9.9 s of the last notice or while one waits:
+    /// the program tries again later. A loop of 10 s is not refused for a tick
+    /// that comes a little early.
     #[py_fn(finish = notified)]
     pub fn notify(mut py: Py, title: Head, text: Head) -> Result<Waits<()>, Fault> {
         if py.ask_as::<ProcessState>()?.foreground {

@@ -43,10 +43,16 @@ LIMITS = {"first": 20, "second": 8, "planted": 12, "timers": 12, "app": 12}
 # one read of the drive.
 APP = {
     "app.json": '{"background": "back.py"}\n',
-    "main.py": "import time\nimport helper\nimport zeniba\nprint('app: front says %d' % helper.total())\n"
+    "main.py": "import zeniba\nimport helper\n"
+               "def bye():\n    print('app: front exits')\n"
+               "zeniba.on_exit(bye)\n"
+               "print('app: front says %d' % helper.total())\n"
                "print('app: name is %s' % zeniba.name())\n"
-               "while True:\n    time.sleep_ms(50)\n",
-    "back.py": "import time\nimport helper\nprint('app: back says %d' % helper.total())\n"
+               "for kind, button in zeniba.events():\n"
+               "    if button == zeniba.A:\n"
+               "        print('app: front got A %s' % ('down' if kind == zeniba.PRESS else 'up'))\n",
+    "back.py": "import time\nimport zeniba\nimport helper\nprint('app: back says %d' % helper.total())\n"
+               "zeniba.notify('Back', 'hello')\nprint('app: back notified')\n"
                "while True:\n    time.sleep_ms(50)\n",
     "helper.py": "".join("def f%d():\n    return %d\n" % (i, i) for i in range(1, 41))
                  + "def total():\n    return f1() + f40()\n",
@@ -203,10 +209,16 @@ class Check:
         s.console("app: front says 41")
         # For the background one, and for the line with the stacks.
         s.add("wait", "2s")
-        # HOME is the system's, whatever app is in front.
+        # The app in front gets the button.
+        self.press(s, "a")
+        s.console("app: front got A up")
+        # HOME is the system's: it ends the app, and on_exit runs first.
         self.press(s, "home")
-        log = self.play(s, flash, "input: Home(Release)", 1,
-                        ["app: front says 41", "app: back says 41", "app: name is boot-check"])
+        log = self.play(s, flash, "app: front exits", 1,
+                        ["app: front says 41", "app: back says 41", "app: back notified",
+                         "app: name is boot-check",
+                         "notice of Background0: Ok(())", "app: front got A down",
+                         "app: front got A up", "app: front exits"])
         if "crash " in log:
             self.failures.append("app: the console shows a fault")
         self.stacks("app", log)

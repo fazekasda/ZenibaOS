@@ -7,7 +7,8 @@ use zeniba_core::{Generations, Slot};
 use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, LOW_HEIGHT, LOW_WIDTH, Low, Row};
 
 use super::*;
-use crate::notices::{SHOW_US, WAIT_US};
+use crate::home_ends;
+use crate::notices::{BACKGROUND_EVERY_US, Gate, SHOW_US, WAIT_US};
 
 // An app's pixel is in 1..0x8000: which frame it is of, and its row. The
 // system's pixels are 0 or from 0x8000 on.
@@ -29,7 +30,8 @@ impl Page for TestPage {
     fn answer(&self, button: Button) -> Option<Answer> {
         match (self.rank, button) {
             (Rank::NotResponding, Button::C) => Some(Answer::Stop),
-            (Rank::NotResponding, Button::A | Button::Home) => Some(Answer::Wait),
+            (Rank::NotResponding, Button::A) => Some(Answer::Wait),
+            (Rank::NotResponding, Button::Home) => None,
             (_, Button::A | Button::Home) => Some(Answer::Close),
             _ => None,
         }
@@ -217,7 +219,7 @@ fn a_frame_under_a_notice_and_a_page() {
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Rank::NotResponding, Answer::Wait))
+        Some(Input::Answer(Rank::NotResponding, 0, Answer::Wait))
     );
     assert_eq!(ui.button(release(Button::A, AT)), None);
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
@@ -242,11 +244,11 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     for n in 0..u64::from(STRIPS) {
         assert_eq!(
             ui.button(press(Button::A, Micros(AT.0 + n))),
-            Some(Input::App(AppButton::A, Action::Press))
+            Some(Input::App(id, AppButton::A, Action::Press))
         );
         assert_eq!(
             ui.button(release(Button::A, Micros(AT.0 + n))),
-            Some(Input::App(AppButton::A, Action::Release))
+            Some(Input::App(id, AppButton::A, Action::Release))
         );
         send(&mut ui, &mut screen, Micros(AT.0 + n + 1));
     }
@@ -254,17 +256,17 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     // Late: from before the page was whole.
     assert_eq!(
         ui.button(press(Button::A, Micros(up.0 - 1))),
-        Some(Input::App(AppButton::A, Action::Press))
+        Some(Input::App(id, AppButton::A, Action::Press))
     );
     // The app got the press, so it gets the release.
     assert_eq!(
         ui.button(release(Button::A, up)),
-        Some(Input::App(AppButton::A, Action::Release))
+        Some(Input::App(id, AppButton::A, Action::Release))
     );
     assert_eq!(ui.button(press(Button::B, up)), None);
     assert_eq!(
         ui.button(press(Button::Home, up)),
-        Some(Input::Answer(Rank::Error, Answer::Close))
+        Some(Input::Answer(Rank::Error, 0, Answer::Close))
     );
     // The page took the press, so the release is nobody's.
     assert_eq!(ui.button(release(Button::Home, up)), None);
@@ -273,7 +275,7 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     send(&mut ui, &mut screen, up);
     assert_eq!(
         ui.button(press(Button::Down, up)),
-        Some(Input::App(AppButton::Down, Action::Press))
+        Some(Input::App(id, AppButton::Down, Action::Press))
     );
 }
 
@@ -298,7 +300,7 @@ fn pages_by_rank_and_the_end_of_a_process() {
     assert!(screen.all(0..HEIGHT, 0x9000));
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Rank::Fault, Answer::Close))
+        Some(Input::Answer(Rank::Fault, 0, Answer::Close))
     );
     send(&mut ui, &mut screen, AT);
     assert_eq!(screen.row(0), 0x9002);
@@ -377,7 +379,7 @@ fn stop_keeps_the_page_until_the_end() {
     for _ in 0..2 {
         assert_eq!(
             ui.button(press(Button::C, AT)),
-            Some(Input::Answer(Rank::NotResponding, Answer::Stop))
+            Some(Input::Answer(Rank::NotResponding, 0, Answer::Stop))
         );
     }
     assert!(ui.next(AT).is_none());
@@ -402,17 +404,17 @@ fn a_process_that_starts_under_a_page_leaves_it_answerable() {
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Rank::Fault, Answer::Close))
+        Some(Input::Answer(Rank::Fault, 0, Answer::Close))
     );
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
     // HOME without a page is the system's, press and release.
     assert_eq!(
         ui.button(press(Button::Home, AT)),
-        Some(Input::Home(Action::Press))
+        Some(Input::Home(Some(id), Action::Press))
     );
     assert_eq!(
         ui.button(release(Button::Home, AT)),
-        Some(Input::Home(Action::Release))
+        Some(Input::Home(Some(id), Action::Release))
     );
 }
 
@@ -441,7 +443,7 @@ fn a_late_press_does_not_reach_the_next_process() {
     assert_eq!(ui.button(release(Button::A, then)), None);
     assert_eq!(
         ui.button(press(Button::A, later)),
-        Some(Input::App(AppButton::A, Action::Press))
+        Some(Input::App(second, AppButton::A, Action::Press))
     );
 }
 
@@ -730,8 +732,8 @@ impl<'m> World<'m> {
 
     /// A button event at `at`, which may lie back.
     fn button(&self, ui: &mut Ui<'m>, event: ButtonEvent) {
-        if let Some(Input::App(_, Action::Press)) = ui.button(event) {
-            assert!(self.process.is_some());
+        if let Some(Input::App(process, _, Action::Press)) = ui.button(event) {
+            assert_eq!(Some(process), self.process);
             assert_eq!(self.shown_at(event.at), self.process);
         }
     }
@@ -844,4 +846,421 @@ fn any_order_of_events() {
             assert_eq!(world.strips, [Part::App(world.lent); STRIPS as usize]);
         }
     }
+}
+
+#[test]
+fn an_input_names_who_was_in_front_at_its_press() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let mut ids = Generations::new();
+    let first = ids.issue(Slot::Foreground);
+    let second = ids.issue(Slot::Foreground);
+    ui.start(first).unwrap();
+    assert!(ui.lend(first, Frame::High(&mut high)).is_ok());
+    send(&mut ui, &mut screen, AT);
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::App(first, AppButton::A, Action::Press))
+    );
+    assert_eq!(
+        ui.button(press(Button::Home, AT)),
+        Some(Input::Home(Some(first), Action::Press))
+    );
+    ui.end(first);
+    ui.start(second).unwrap();
+    // The release of an app that ended is nobody's.
+    assert_eq!(ui.button(release(Button::A, AT)), None);
+    assert_eq!(
+        ui.button(release(Button::Home, AT)),
+        Some(Input::Home(Some(first), Action::Release))
+    );
+}
+
+#[test]
+fn an_answer_names_its_page_and_home_does_not_answer_a_stuck_process() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let id = id();
+    ui.start(id).unwrap();
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.show_tagged(page(Rank::NotResponding), 41).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    // HOME is no answer here: it goes on, to end the process.
+    assert_eq!(
+        ui.button(press(Button::Home, AT)),
+        Some(Input::Home(Some(id), Action::Press))
+    );
+    assert_eq!(
+        ui.button(release(Button::Home, AT)),
+        Some(Input::Home(Some(id), Action::Release))
+    );
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::Answer(Rank::NotResponding, 41, Answer::Wait))
+    );
+}
+
+#[test]
+fn a_notice_that_the_gate_takes_is_not_refused_later() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut taken = 0;
+    for seed in 1..=64_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut ui = Ui::new(&mut strip, None);
+        let gate = Gate::new();
+        let mut now = Micros(1_000_000);
+        // Taken and not yet at the compositor, and whether one waited there.
+        let (mut under_way, mut waited) = (None, false);
+        for _ in 0..300 {
+            now = Micros(now.0 + random(4_000_000));
+            match random(6) {
+                0 if under_way.is_none() => under_way = gate.take(now),
+                1 => {
+                    if let Some(at) = under_way.take() {
+                        let pushed = ui.notify(Source::Background0, TestNotice(1), at);
+                        assert_eq!(pushed, Ok(()), "seed {seed}");
+                        taken += 1;
+                    }
+                }
+                2 => {
+                    let _ = ui.show_page(page(Rank::Fault));
+                }
+                3 => ui.withdraw(Rank::Fault),
+                _ => {
+                    while let Some(Order::Send(job)) = ui.next(now) {
+                        screen.take(&job.picture().unwrap());
+                        job.done(now);
+                    }
+                }
+            }
+            // As the screen task watches it, after each step.
+            let waits = ui.waits(Source::Background0);
+            if waited && !waits {
+                gate.left();
+            }
+            waited = waits;
+        }
+    }
+    assert!(taken > 200, "{taken}");
+}
+
+/// HOME on an error page, after A has asked for the app again: until a picture
+/// of the new process is on the panel, the wearer has not seen it.
+#[test]
+fn home_at_an_error_page_never_names_the_process_that_replaces_it() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    assert!(ui.show_tagged(page(Rank::Error), 1).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::Answer(Rank::Error, 1, Answer::Close))
+    );
+    let new = id();
+    ui.start(new).unwrap();
+    assert!(ui.lend(new, Frame::High(&mut high)).is_ok());
+    // The page is still on the panel while the first frame is under way.
+    let later = Micros(AT.0 + 10);
+    assert!(matches!(ui.next(later), Some(Order::Send(_))));
+    assert_eq!(
+        ui.button(press(Button::Home, later)),
+        Some(Input::Home(None, Action::Press))
+    );
+    ui.button(release(Button::Home, later));
+    let shown = Micros(AT.0 + 20);
+    send(&mut ui, &mut screen, shown);
+    // Handled late, it is still the press at the page.
+    assert_eq!(
+        ui.button(press(Button::Home, later)),
+        Some(Input::Home(None, Action::Press))
+    );
+    ui.button(release(Button::Home, later));
+    assert_eq!(
+        ui.button(press(Button::Home, shown)),
+        Some(Input::Home(Some(new), Action::Press))
+    );
+}
+
+/// HOME with no app in front, handled after a load that failed at once has put
+/// its page up.
+#[test]
+fn an_old_home_does_not_reach_a_newer_page() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let up = Micros(AT.0 + 10);
+    assert!(ui.show_tagged(page(Rank::Error), 1).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, up);
+    }
+    assert_eq!(
+        ui.button(press(Button::Home, AT)),
+        Some(Input::Home(None, Action::Press))
+    );
+    assert_eq!(
+        ui.button(release(Button::Home, up)),
+        Some(Input::Home(None, Action::Release))
+    );
+    assert_eq!(
+        ui.button(press(Button::Home, up)),
+        Some(Input::Answer(Rank::Error, 1, Answer::Close))
+    );
+}
+
+/// What the wearer can see, as the model knows it from the pixels of the panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sight {
+    Nothing,
+    App(ProcessId),
+    /// A page by its number, and the process of a "not responding" one.
+    Page(u32, Option<ProcessId>),
+}
+
+/// Pages, starts, ends and buttons that are handled late, in any order. No HOME
+/// and no answer reaches a process or a page that was not on the panel at the
+/// press.
+#[test]
+fn an_input_never_reaches_what_was_not_seen_at_its_press() {
+    const APP: u16 = 0x1000;
+    const PAGE: u16 = 0x9000;
+    let (mut from_app, mut from_stuck, mut answers) = (0, 0, 0);
+    for seed in 1..=200_u64 {
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut strip = Box::new([[0; WIDTH]; STRIP]);
+        let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+        let mut held = Some(&mut *high);
+        let mut screen = Screen::new();
+        let mut ui = Ui::new(&mut strip, None);
+        let mut ids = Generations::new();
+        let mut processes = Vec::new();
+        let mut fg = None;
+        // The number of a page is its place here, plus one.
+        let mut pages: Vec<Option<ProcessId>> = Vec::new();
+        let mut sights = Vec::from([(Micros(0), Sight::Nothing)]);
+        let mut home = None;
+        let mut now = AT;
+        for _ in 0..600 {
+            now.0 += 1 + random.below(50_000);
+            let ranks = [Rank::Fault, Rank::Error, Rank::NotResponding];
+            let rank = ranks[random.below(3) as usize];
+            match random.below(12) {
+                0 if fg.is_none() => {
+                    let new = ids.issue(Slot::Foreground);
+                    ui.start(new).unwrap();
+                    processes.push(new);
+                    fg = Some(new);
+                }
+                1 => {
+                    if let Some(old) = fg.take()
+                        && let Some(Frame::High(frame)) = ui.end(old)
+                    {
+                        held = Some(frame);
+                    }
+                }
+                2 => {
+                    if let Some(id) = fg
+                        && let Some(frame) = held.take()
+                    {
+                        let colour = APP + processes.len() as u16;
+                        frame.iter_mut().for_each(|row| row.fill(colour));
+                        if let Err(Frame::High(frame)) = ui.lend(id, Frame::High(frame)) {
+                            held = Some(frame);
+                        }
+                    }
+                }
+                3 => {
+                    let number = pages.len() as u32 + 1;
+                    let shown = TestPage {
+                        rank,
+                        colour: PAGE + number as u16,
+                    };
+                    if ui.show_tagged(shown, number).is_ok() {
+                        pages.push(fg.filter(|_| rank == Rank::NotResponding));
+                    }
+                }
+                4 => ui.withdraw(rank),
+                5 | 6 => {
+                    // Often handled late.
+                    let late = random.below(3) * random.below(100_000);
+                    let at = Micros(now.0 - late.min(now.0));
+                    let button = [Button::Home, Button::A][random.below(2) as usize];
+                    let index = sights.iter().rposition(|&(since, _)| since <= at).unwrap();
+                    let sight = sights[index].1;
+                    let pressed = random.below(2) == 0;
+                    let event = if pressed {
+                        press(button, at)
+                    } else {
+                        release(button, at)
+                    };
+                    match ui.button(event) {
+                        Some(Input::Home(process, Action::Press)) => {
+                            home = process;
+                            // What the supervisor does with it.
+                            let last = processes.last().copied();
+                            if home_ends(process, fg, last) {
+                                assert!(process.is_some(), "seed {seed}");
+                                if let Some(old) = fg.take_if(|fg| Some(*fg) == process) {
+                                    if let Some(Frame::High(frame)) = ui.end(old) {
+                                        held = Some(frame);
+                                    }
+                                } else {
+                                    ui.withdraw(Rank::Fault);
+                                    ui.withdraw(Rank::Error);
+                                }
+                            }
+                            assert!(!home_ends(None, fg, last), "seed {seed}");
+                            match sight {
+                                Sight::App(id) => {
+                                    // The compositor keeps the two last things
+                                    // that were seen. It names nobody before.
+                                    if index + 2 >= sights.len() {
+                                        assert_eq!(process, Some(id), "seed {seed}");
+                                        from_app += 1;
+                                    } else {
+                                        assert_eq!(process, None, "seed {seed}");
+                                    }
+                                }
+                                Sight::Page(_, about) => {
+                                    assert!(process.is_none() || process == about, "seed {seed}");
+                                    from_stuck += u32::from(process.is_some());
+                                }
+                                Sight::Nothing => assert_eq!(process, None, "seed {seed}"),
+                            }
+                        }
+                        Some(Input::Home(process, Action::Release)) => {
+                            assert!(process.is_none() || process == home, "seed {seed}");
+                        }
+                        Some(Input::Answer(_, number, _)) => {
+                            assert!(pressed, "seed {seed}");
+                            assert!(
+                                matches!(sight, Sight::Page(seen, _) if seen == number),
+                                "seed {seed}: {number} answered at {sight:?}"
+                            );
+                            answers += 1;
+                        }
+                        Some(Input::App(process, ..)) if pressed => {
+                            assert_eq!(sight, Sight::App(process), "seed {seed}");
+                        }
+                        _ => {}
+                    }
+                }
+                _ => match ui.next(now) {
+                    Some(Order::Send(job)) => {
+                        screen.take(&job.picture().unwrap());
+                        job.done(now);
+                        // A part of a picture is not seen as a new thing.
+                        let colour = screen.0[0][0];
+                        if screen.0.iter().flatten().all(|&pixel| pixel == colour) {
+                            let sight = if colour > PAGE {
+                                let number = u32::from(colour - PAGE);
+                                Sight::Page(number, pages[number as usize - 1])
+                            } else if colour > APP {
+                                Sight::App(processes[usize::from(colour - APP) - 1])
+                            } else {
+                                Sight::Nothing
+                            };
+                            if sights.last().is_some_and(|&(_, last)| last != sight) {
+                                sights.push((now, sight));
+                            }
+                        }
+                    }
+                    Some(Order::Resume(_, Frame::High(frame))) => held = Some(frame),
+                    _ => {}
+                },
+            }
+        }
+    }
+    assert!(
+        from_app > 100 && from_stuck > 20 && answers > 100,
+        "{from_app} {from_stuck} {answers}"
+    );
+}
+
+/// The gate's clock is 32 bits of milliseconds, and its time 0 is a time.
+#[test]
+fn the_gate_counts_its_limit_over_the_wrap() {
+    const WRAP: u64 = (1 << 32) * 1000;
+    let gate = Gate::new();
+    assert_eq!(gate.take(Micros(WRAP)), Some(Micros(WRAP)));
+    gate.left();
+    assert_eq!(gate.take(Micros(WRAP + BACKGROUND_EVERY_US - 1_000)), None);
+    assert!(gate.take(Micros(WRAP + BACKGROUND_EVERY_US)).is_some());
+}
+
+/// An app that says a notice at every tick of its 10 s loop, with the screen
+/// task handling each one later than the last.
+#[test]
+fn a_notice_every_ten_seconds_is_never_refused_when_it_was_taken() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let gate = Gate::new();
+    let mut waited = false;
+    let mut taken = 0;
+    for tick in 0..100_u64 {
+        // The tick comes a little after its time, by more or less.
+        let now = Micros(1_000 + tick * 10_000_000 + tick % 7 * 700);
+        let Some(at) = gate.take(now) else { continue };
+        taken += 1;
+        let handled = Micros(now.0 + 100_000 - tick * 900);
+        assert_eq!(
+            ui.notify(Source::Background0, TestNotice(1), at),
+            Ok(()),
+            "tick {tick}"
+        );
+        while let Some(Order::Send(job)) = ui.next(handled) {
+            screen.take(&job.picture().unwrap());
+            job.done(handled);
+        }
+        let waits = ui.waits(Source::Background0);
+        waited |= waits;
+        if !waits {
+            gate.left();
+        }
+    }
+    assert!(taken > 60, "{taken}, {waited}");
+}
+
+/// A loop of 10 s whose one tick is a little late and the next on time, which
+/// is then less than 10 s after it.
+#[test]
+fn a_tick_in_time_after_a_late_one_is_accepted() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let gate = Gate::new();
+    let late = Micros(523_000);
+    let at = gate.take(late).unwrap();
+    assert_eq!(ui.notify(Source::Background0, TestNotice(1), at), Ok(()));
+    while let Some(Order::Send(job)) = ui.next(late) {
+        screen.take(&job.picture().unwrap());
+        job.done(late);
+    }
+    gate.left();
+    let soon = Micros(late.0 + BACKGROUND_EVERY_US - 1_000);
+    assert_eq!(gate.take(soon), None);
+    assert_eq!(
+        ui.notify(Source::Background0, TestNotice(2), soon),
+        Err(Error::Busy)
+    );
+    let timely = Micros(10_522_000);
+    let at = gate.take(timely).unwrap();
+    assert_eq!(ui.notify(Source::Background0, TestNotice(2), at), Ok(()));
 }

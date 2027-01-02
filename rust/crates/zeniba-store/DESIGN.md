@@ -51,7 +51,7 @@ V1 also follows chains and counts the runs they can give a channel. No driver of
 ## Who may call a filesystem, from where
 
 - Only thread code on core 0 changes a volume, never an interrupt executor, an interrupt handler or core 1. The flash service refuses a change from elsewhere with `Error::Context`.
-- One task owns a volume and all calls go through it (`&mut self`). RS80 gives the volumes to one task on core 0's thread executor and other code asks it.
+- One task owns a volume and all calls go through it (`&mut self`). RS80 gives the volumes to one task on core 0's thread executor and other code asks it. `Public` is not `Send`, so it cannot move to another executor once that task has it.
 - A call blocks the thread executor until it is done. It beats the watchdog after each unit of a change and after each 64 KB read, so a walk that never ended would not be caught by the watchdog; the walks are bounded. Interrupts are on between two units of a change, so interrupt executors and drivers go on. A unit lasts up to 400 ms.
 - A blocking change takes the service's lock with a try and answers `Error::Busy` if it is held. Only a task of the same executor can hold it across a yield, and that task could not go on while the caller waited.
 - A read takes no lock. During a unit nothing runs that could ask.

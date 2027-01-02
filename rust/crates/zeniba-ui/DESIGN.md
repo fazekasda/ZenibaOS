@@ -38,10 +38,10 @@ Plain: a title, the facts, and what each button does.
 | Page | A | B | HOME |
 | --- | --- | --- | --- |
 | Error: app, class, message, file and line | Restart | Close | Close |
-| Not responding | Wait | Stop | Wait |
+| Not responding | Wait | Stop | no answer: ends the app |
 | Restarted after a fault: code, core, uptime, addresses, text of the record | Continue | | Continue |
 
-HOME gives the answer that loses nothing. Text is kept in the value and cut to its size, 32 bytes of a name, 48 of a class, 256 of a message and 64 of a file name. A cut shows as three dots. Text of an app is only drawn: a `\n` breaks the line, and other control characters are blocks.
+HOME gives the answer that loses nothing, but on "Not responding", where it ends the app as anywhere. Text is kept in the value and cut to its size, 32 bytes of a name, 48 of a class, 256 of a message and 64 of a file name. A cut shows as three dots. Text of an app is only drawn: a `\n` breaks the line, and other control characters are blocks.
 
 A notice is the name of the sender, which the system gives, and two lines of up to 25 characters.
 
@@ -57,7 +57,7 @@ There is one page of each rank at most, and the most urgent one is shown: a rest
 
 ## Notices
 
-- They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 10 seconds of its last accepted one.
+- They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 9.9 seconds of its last accepted one, counted at the times that the senders give. It is 9.9 and not 10 so that a loop of 10 seconds is never refused for a tick that comes a little early, and the gate and the queue take it from one constant, `BACKGROUND_EVERY_US`. A sender that has to answer at once asks a `Gate` of the background process first, which applies the same two rules, and hands the time of the acceptance on.
 - The oldest goes first and stays 5 seconds from when it is on the panel. One that was never on the panel is still dropped 60 seconds after it was accepted.
 - While a page is up they wait. One that is up then is hidden and its time goes on. One that waits for 60 seconds is dropped.
 
@@ -65,7 +65,7 @@ There is one page of each rank at most, and the most urgent one is shown: a rest
 
 A press belongs to the picture that the wearer saw.
 
-- The app gets buttons once its own frame is on the panel. A process that never presents gets none, so an app that waits for a button before its first `present` waits for ever. The author guide must say it.
+- The app gets buttons once its own frame is on the panel. The image lends a black frame to an app when it starts, so this needs no `present` of the app.
 - A page gets them with its last strip. Until then the wearer has not seen it, and a press was meant for the app.
 - The app gets them again when its frame has been sent again.
 - An event is routed by its own time, so one that is handled late still goes to what was up then. This reaches back over one change of the picture: to what was up before the present one. An older event goes to nobody. A press from the time of an earlier process reaches no app: each frame on the panel is known by its process id, and a slot comes back to a generation only after 4 billion.
@@ -80,8 +80,8 @@ A press belongs to the picture that the wearer saw.
 `zeniba-image/src/display.rs` owns the panel, the buttons and the compositor. `src/task.rs` says what goes over its three channels:
 
 - **Commands** in.
-- **Events** out: what the task asks and answers, the answers of pages with their rank, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
-- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release, which `Releases` keeps and sends before anything newer. Inputs name no process, so a press and release that are still on their way when the foreground app changes reach the new one (RS80 c, with the same gap of HOME).
+- **Events** out: what the task asks and answers, the answers of pages with their rank and the number that the page was shown with, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
+- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release and a press of HOME that names an app, which `Releases` keeps and sends before anything newer. A release arrives if and only if its press did. Each names a process, and a release goes with its press, so the reader drops what is for a process that is no longer in front. A button names the app whose frame got it. HOME names what the wearer saw: the app whose frame was on the panel, or the app of the "not responding" page on it, and no process when neither was there, as on a page that has been answered, and then it ends nothing (`home_ends`). So a HOME before the first picture of a new app is on the panel does not end that app: nothing of it was there to be seen.
 
 Whoever sends commands has to read the events. **Never await the send of a command without receiving events at the same time.** The task may be waiting to hand out an event, and then it takes no command: both sides would wait for ever.
 
@@ -109,7 +109,5 @@ The strip is 25 KB of SRAM. The saved rows are the first 25 KB of the PSRAM.
 | RS80, the executors | `next`, `deadline` and `Job`, on core 0, from the one task that owns the panel |
 
 The supervisor clears the frame before a new process gets it. A process that is paused under a page before its first `present` lends that cleared frame. It is shown when the page closes, and the process gets buttons from then on.
-
-RS33, in the author guide: an app gets no button before its first `present`.
 
 Repeats of held buttons are not routed yet. They need `Router::repeat` of the router that the compositor holds.

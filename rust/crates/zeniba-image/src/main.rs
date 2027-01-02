@@ -214,7 +214,7 @@ async fn main(spawner: Spawner) {
         Some(crash) => {
             held = Some(Frame::High(frame));
             COMMANDS
-                .try_send(Command::Show(SystemPage::Fault(crash)))
+                .try_send(Command::Show(SystemPage::Fault(crash), 0))
                 .is_ok()
         }
         None if apps => {
