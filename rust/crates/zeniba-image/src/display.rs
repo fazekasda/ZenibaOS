@@ -25,7 +25,8 @@ const IDLE_MS: u64 = 20;
 pub static COMMANDS: Channel<CriticalSectionRawMutex, Command<'static>, 4> = Channel::new();
 /// The task waits while it is full, so it loses nothing.
 pub static EVENTS: Channel<CriticalSectionRawMutex, Event<'static>, 4> = Channel::new();
-/// Button events of the app and HOME. One that finds this full is lost.
+/// Button events of the app and HOME. One that finds this full is lost, except a
+/// release, which the task sends later.
 pub static INPUT: Channel<CriticalSectionRawMutex, Input, 8> = Channel::new();
 
 /// 40 rows in SRAM, for notices and pages.

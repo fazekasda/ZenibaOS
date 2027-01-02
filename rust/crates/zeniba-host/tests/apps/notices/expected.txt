@@ -1,5 +1,5 @@
 front: [Errno 1] EPERM
-system: notice from back: Post: One letter
+system: notice from notices: Post: One letter
 back: [Errno 16] EBUSY
 system: back ended: Exited
 system: front ended: Exited

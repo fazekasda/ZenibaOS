@@ -1504,3 +1504,25 @@ fn an_iterator_keeps_its_time_among_many() {
     one.run(100);
     assert_eq!(one.written(), "made\n");
 }
+
+/// As [`an_event_belongs_to_one_wait`], with one tick of one object.
+#[test]
+fn a_tick_belongs_to_one_wait() {
+    let source = "import net, time, zeniba\ne = zeniba.events(every=100)\nnext(e)\n\
+                  def f(x):\n    time.sleep_ms(150)\n    next(e)\n    print(time.ticks_ms())\n\
+                  net.add(f)\nnext(e)\nprint(time.ticks_ms())\n";
+    let mut one = One::new(source);
+    while one.runner.host().unwrap().platform.kept.is_none() {
+        one.run(1);
+    }
+    let number = one.kept();
+    assert!(one.runner.call(number, Value::NONE));
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    let written = one.written();
+    let times: Vec<u64> = written.lines().map(|line| line.parse().unwrap()).collect();
+    let [of_call, of_main] = times[..] else {
+        panic!("{written}");
+    };
+    // The second tick, in step with the first: not the same one again.
+    assert!(of_main >= of_call + 40, "{written}");
+}

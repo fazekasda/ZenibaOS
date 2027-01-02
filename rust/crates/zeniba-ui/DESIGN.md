@@ -81,7 +81,7 @@ A press belongs to the picture that the wearer saw.
 
 - **Commands** in.
 - **Events** out: what the task asks and answers, the answers of pages with their rank, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
-- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost.
+- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release, which `Releases` keeps and sends before anything newer. Inputs name no process, so a press and release that are still on their way when the foreground app changes reach the new one (RS80 c, with the same gap of HOME).
 
 Whoever sends commands has to read the events. **Never await the send of a command without receiving events at the same time.** The task may be waiting to hand out an event, and then it takes no command: both sides would wait for ever.
 

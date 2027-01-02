@@ -364,6 +364,21 @@ impl Arg for Str {
     }
 }
 
+/// A `str` of which a function takes only the start, with [`Py::start_of`]:
+/// taking it costs the same however long it is.
+#[derive(Clone, Copy)]
+pub struct Head(Value);
+
+impl Arg for Head {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        if string::text(cx.heap, value)?.is_none() {
+            let name = type_name(cx, value)?;
+            return Err(cx.raise(Error::NotStr(name)));
+        }
+        Ok(Self(value))
+    }
+}
+
 impl Str {
     pub fn get<'h>(self, heap: &'h Heap<'_>) -> Result<&'h str, Fault> {
         let bytes = string::buffer(heap, self.0)?.ok_or(Fault::Corrupt)?;
@@ -768,6 +783,25 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     /// The text of an argument. While it is borrowed, nothing can be made.
     pub fn str(&self, text: Str) -> Result<&str, Fault> {
         text.get(self.cx.heap)
+    }
+
+    /// Copies the start of the text to `into`, as far as it fits there and is
+    /// UTF-8, and gives that.
+    pub fn start_of<'t>(&mut self, text: Head, into: &'t mut [u8]) -> Result<&'t str, Fault> {
+        let (Some(Text::Str(all)) | Some(Text::Bytes(all))) = string::text(self.cx.heap, text.0)?
+        else {
+            return Err(Fault::Corrupt);
+        };
+        let len = all.len().min(into.len());
+        let to = into.get_mut(..len).ok_or(Fault::Corrupt)?;
+        to.copy_from_slice(all.get(..len).ok_or(Fault::Corrupt)?);
+        self.cx.charge(len / 4);
+        let len = match core::str::from_utf8(to) {
+            Ok(_) => len,
+            Err(error) => error.valid_up_to(),
+        };
+        let start = to.get(..len).ok_or(Fault::Corrupt)?;
+        core::str::from_utf8(start).map_err(|_| Fault::Corrupt)
     }
 
     /// The bytes of an argument. While they are borrowed, nothing can be made.

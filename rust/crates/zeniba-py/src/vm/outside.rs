@@ -68,7 +68,8 @@ impl Vm<'_> {
 
     /// Whether a result for `operation` goes to the frame on top, which takes
     /// it before a call of [`Vm::interrupt`] starts. A wait below a call gets
-    /// its result only when that call has returned.
+    /// its result only when that call has returned. A frame that has its
+    /// result lets no call in until its second part has run.
     pub fn waits_on_top(&self, operation: u32) -> bool {
         self.waiting_frame(operation)
             .is_some_and(|n| n + 1 == self.depth)

@@ -11,9 +11,9 @@ pub mod zeniba {
 
     use zeniba_core::input::AppButton;
     use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
-    use zeniba_py::bind::{Callable, Py, Str, Waits};
+    use zeniba_py::bind::{Callable, Head, Py, Waits};
     use zeniba_py::handle::{Handle, NewHandle};
-    use zeniba_py::{Error, Fault};
+    use zeniba_py::{Error, Fault, object};
 
     use super::Value;
     use crate::process::{EVERY_MAX, NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait};
@@ -45,14 +45,14 @@ pub mod zeniba {
 
     /// The events of the app, one loop for everything: `(PRESS, button)`,
     /// `(RELEASE, button)` and, every `every` ms, `(TICK, None)`, the first at
-    /// once.
+    /// once. `ValueError` for an `every` of 0 or above 8,388,607.
     #[py_fn(keywords)]
     pub fn events(
         mut py: Py,
         #[py(default = None)] every: Option<u32>,
     ) -> Result<NewHandle<Events>, Fault> {
         if every.is_some_and(|every| every == 0 || every > EVERY_MAX) {
-            return Err(py.raise(Error::InvalidArgument));
+            return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
         }
         let every = every.unwrap_or(0);
         let handle = py.new_handle::<Events>()?;
@@ -61,7 +61,8 @@ pub mod zeniba {
         })
     }
 
-    #[py_method(Events, name = "__next__", finish = next_done)]
+    #[py_method(Events, name = "__next__", finish = next_done,
+                returns = "tuple[int, int | None]")]
     pub fn next(py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
         let state = py.commit::<ProcessState>()?;
         let operation = state.new_operation();
@@ -90,7 +91,7 @@ pub mod zeniba {
     }
 
     /// The name of the folder of the app.
-    #[py_fn]
+    #[py_fn(returns = "str")]
     pub fn name(mut py: Py) -> Result<Value, Fault> {
         let name = py.ask_as::<ProcessState>()?.name;
         py.new_str(name.as_str())
@@ -100,16 +101,21 @@ pub mod zeniba {
     /// are cut to 50 bytes. `OSError(EPERM)` in the foreground,
     /// `OSError(EBUSY)` within 10 s of the last notice or while one waits.
     #[py_fn(finish = notified)]
-    pub fn notify(mut py: Py, title: Str, text: Str) -> Result<Waits<()>, Fault> {
+    pub fn notify(mut py: Py, title: Head, text: Head) -> Result<Waits<()>, Fault> {
         if py.ask_as::<ProcessState>()?.foreground {
             return Err(py.raise(Error::NotPermitted));
         }
-        let (state, (title, text)) = py.commit_with::<ProcessState, _>((title, text))?;
+        // One byte more than is kept, so that `Short` cuts at a character.
+        let mut heads = [[0; NOTICE_TEXT + 4]; 2];
+        let [first, second] = &mut heads;
+        let title = Short::<NOTICE_TEXT>::new(py.start_of(title, first)?);
+        let text = Short::<NOTICE_TEXT>::new(py.start_of(text, second)?);
+        let state = py.commit::<ProcessState>()?;
         let operation = state.new_operation();
         state.wait(Wait::Notify {
             operation,
-            title: Short::<NOTICE_TEXT>::new(title),
-            text: Short::<NOTICE_TEXT>::new(text),
+            title,
+            text,
         });
         Ok(Waits::new(operation, ()))
     }

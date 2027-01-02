@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zeniba_core::input::AppButton;
@@ -35,6 +35,8 @@ use crate::files::DiskFiles;
 const LIMIT_MS: u64 = 60_000;
 /// A notice is refused this long after the last one.
 const NOTICE_MS: u64 = 10_000;
+/// How long a notice waits for a page to close, as `zeniba-ui`.
+const NOTICE_WAIT_MS: u64 = 60_000;
 /// Fuel of one slice.
 const FUEL: u32 = 1000;
 /// What the arenas of the apps may take together, the plan's table of PSRAM.
@@ -161,7 +163,9 @@ struct Shared {
     now: Arc<AtomicU64>,
     log: Log,
     /// The time of the last notice that was shown.
-    noticed: Arc<Mutex<Option<Time>>>,
+    noticed: Arc<Mutex<Noticed>>,
+    /// A system page covers the screen, so notices wait.
+    covered: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -228,17 +232,29 @@ impl Platform for Machine {
 
     fn notify(&mut self, title: &str, text: &str) -> bool {
         let now = self.shared.now();
+        let covered = self.shared.covered.load(Ordering::Relaxed);
         let noticed = self.shared.noticed.lock();
         let mut noticed = noticed.unwrap_or_else(PoisonError::into_inner);
-        if noticed.is_some_and(|then| now.0 < then.0 + NOTICE_MS) {
+        // As `zeniba-ui`: each background slot has its own time, and one
+        // notice of it waits at most.
+        let [first, second] = &mut *noticed;
+        let last = if self.name == "back" { first } else { second };
+        if last.is_some_and(|(then, waits)| {
+            let waits = waits && covered && now.0 < then.0 + NOTICE_WAIT_MS;
+            waits || now.0 < then.0 + NOTICE_MS
+        }) {
             return false;
         }
-        *noticed = Some(now);
-        let line = format!("notice from {}: {title}: {text}", self.name);
+        *last = Some((now, covered));
+        let line = format!("notice from {}: {title}: {text}", self.app);
         self.shared.log.line("system", &line);
         true
     }
 }
+
+/// When each background slot last had a notice accepted, and whether it had
+/// to wait.
+type Noticed = [Option<(Time, bool)>; 2];
 
 /// A process with what its owner keeps of it. It gets slices as `Owner` of
 /// `zeniba-pyapi` gives them: one that waits only when something wakes it.
@@ -310,6 +326,7 @@ impl Sim {
             now: Arc::default(),
             log: Log::default(),
             noticed: Arc::default(),
+            covered: Arc::default(),
         };
         let mut sim = Self {
             shared,
@@ -342,7 +359,8 @@ impl Sim {
     /// Runs until no process is left or nothing can happen any more.
     pub fn run(mut self, script: &[Step]) -> Run {
         let mut script: VecDeque<Step> = script.iter().copied().collect();
-        while self.any_live() {
+        // The error page stays after the last process, until HOME.
+        while self.any_live() || (self.error_page && !script.is_empty()) {
             let now = self.shared.now();
             while script.front().is_some_and(|step| step.0 <= now.0) {
                 if let Some((_, action)) = script.pop_front() {
@@ -353,10 +371,25 @@ impl Sim {
             self.wake(woken);
             let orders = self.supervisor.expire(now);
             self.carry_out(orders);
+            let front = self.live(Slot::Foreground);
+            let paused = front.is_some_and(|id| self.find(id).is_some_and(|p| p.paused));
+            let covered = paused || self.error_page;
+            // What waited under a page goes up when it closes.
+            if !covered && self.shared.covered.load(Ordering::Relaxed) {
+                let noticed = self.shared.noticed.lock();
+                let mut noticed = noticed.unwrap_or_else(PoisonError::into_inner);
+                for (_, waits) in noticed.iter_mut().flatten() {
+                    *waits = false;
+                }
+            }
+            self.shared.covered.store(covered, Ordering::Relaxed);
             for slot in SLOTS {
                 self.slice(slot);
             }
             let runnable = self.processes.iter().any(Process::runs);
+            if !self.any_live() && !self.error_page {
+                break;
+            }
             // The next time at which something happens without a process.
             let deadlines = [
                 self.shared.ipc(|ipc| ipc.next_deadline()),
@@ -653,7 +686,7 @@ mod tests {
 
     #[test]
     fn a_step_after_the_end_of_the_run_is_an_error() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/dies");
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/notices");
         let run = Sim::new(&folder).map(|sim| sim.run(&[(50_000, Action::Home)]));
         let error = run.ok().and_then(|run| run.error);
         let end = "the step at 50000 ms comes after the end of the run";
