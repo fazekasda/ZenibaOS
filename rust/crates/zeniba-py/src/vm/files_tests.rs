@@ -21,6 +21,10 @@ struct Drive {
     /// Every other call answers `Later`.
     later: bool,
     calls: u32,
+    /// The calls answered `Later` that the VM has not made again.
+    waits: Vec<u32>,
+    /// What the VM said it resumes.
+    resumed: Option<u32>,
     /// The operations that are still to be delivered.
     operations: Vec<u32>,
     /// The size that `stat` says for a file, when it is not the true one.
@@ -34,8 +38,14 @@ struct Drive {
 impl Drive {
     fn wait(&mut self) -> Option<u32> {
         self.calls += 1;
+        // What is resumed was answered `Later`, and is resumed once.
+        if let Some(operation) = self.resumed.take() {
+            let at = self.waits.iter().position(|&n| n == operation);
+            self.waits.remove(at.expect("a call that was made again"));
+        }
         (self.later && self.calls % 2 == 1).then(|| {
             self.operations.push(self.calls);
+            self.waits.push(self.calls);
             self.calls
         })
     }
@@ -52,6 +62,10 @@ fn mark(content: &[u8]) -> u32 {
 }
 
 impl Files for Drive {
+    fn resume(&mut self, operation: Option<u32>) {
+        self.resumed = operation;
+    }
+
     fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
         if let Some(operation) = self.wait() {
             return Answer::Later(operation);
@@ -171,9 +185,17 @@ fn finish(vm: &mut Vm<'_>, how: How) -> Status {
                 drive
                     .operations
                     .remove(at.expect("an operation of the host"));
+                assert!(vm.expects(operation));
                 assert!(vm.deliver(operation, Value::NONE));
+                // The result is there and the frame has not run.
+                assert!(vm.expects(operation));
             }
-            status => return status,
+            status => {
+                // The VM has said of every wait that it is resumed.
+                let drive = vm.host.as_any().downcast_mut::<Drive>().unwrap();
+                assert!(drive.waits.is_empty(), "{:?}", drive.waits);
+                return status;
+            }
         }
     }
 }

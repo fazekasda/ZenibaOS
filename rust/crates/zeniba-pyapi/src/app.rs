@@ -11,12 +11,14 @@ mod fat;
 mod files;
 mod manifest;
 mod probe;
+mod remote;
 mod wait;
 
 pub use fat::FatDrive;
 pub use files::AppFiles;
 pub use manifest::{MANIFEST_MAX, Manifest, Needs};
 pub use probe::{Found, Probe, Probed};
+pub use remote::{Ask, CHUNK, Call, Remote, Reply};
 pub use wait::{DRIVE_MS, DriveWait};
 
 /// The folder of the drive that holds the apps.

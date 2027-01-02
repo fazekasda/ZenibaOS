@@ -58,6 +58,8 @@ pub(super) struct Cache<'m, F> {
     /// The block that the driver read last: how a [`super::Session`] learns
     /// where a file begins, which the driver does not say.
     last: &'m AtomicU32,
+    /// The blocks that may still be read before a session is given up.
+    budget: u32,
 }
 
 impl<'m, F: Flash> Cache<'m, F> {
@@ -76,7 +78,12 @@ impl<'m, F: Flash> Cache<'m, F> {
             holding: false,
             boot: [0; BLOCK],
             last,
+            budget: u32::MAX,
         }
+    }
+
+    pub(super) fn limit(&mut self, blocks: u32) {
+        self.budget = blocks;
     }
 
     pub(super) fn set_start(&mut self, sector: u32) {
@@ -89,6 +96,7 @@ impl<'m, F: Flash> Cache<'m, F> {
         self.dirty = false;
         self.holding = false;
         self.failed = None;
+        self.budget = u32::MAX;
     }
 
     /// Writes the held sector if it has changes. After a failure the sector is
@@ -158,6 +166,7 @@ impl<'m, F: Flash> Cache<'m, F> {
     }
 
     fn read_one(&mut self, block: u64, out: &mut [u8]) -> Result<(), flash::Error> {
+        self.budget = self.budget.checked_sub(1).ok_or(flash::Error::Range)?;
         let (sector, offset) = self.place(block).ok_or(flash::Error::Range)?;
         if self.holding && block == 0 {
             out.copy_from_slice(self.boot.get(..out.len()).ok_or(flash::Error::Range)?);

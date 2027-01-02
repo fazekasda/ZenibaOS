@@ -7,6 +7,9 @@ use zeniba_store::public::{Error, Marked, Public, Session};
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
+/// Blocks of 512 bytes that one call may read: 512 KB, which is a folder of
+/// 16,000 entries. A longer one fails with `EIO`.
+const CALL_BLOCKS: u32 = 1024;
 
 /// The volume, with paths from its root.
 pub struct FatDrive<'m, F>(pub Public<'m, F>);
@@ -18,7 +21,8 @@ impl<F: Flash> FatDrive<'_, F> {
         calls: impl FnOnce(&mut Session<'_>, &str) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let path = core::str::from_utf8(path).map_err(|_| Error::Invalid)?;
-        self.0.session(|volume| calls(volume, path))
+        self.0
+            .bounded_session(CALL_BLOCKS, |volume| calls(volume, path))
     }
 }
 

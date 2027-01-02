@@ -170,6 +170,15 @@ pub(crate) fn stalled(names: impl Iterator<Item = &'static str>) -> ! {
     end(record)
 }
 
+/// Records that a queue of messages to a task is full, and resets the chip.
+pub fn stuck(text: &str) -> ! {
+    cortex_m::interrupt::disable();
+    let mut record = Record::new(Reason::Stuck, core_number());
+    record.uptime_ms = uptime_ms();
+    record.text.push(text);
+    end(record)
+}
+
 /// Which core writes the record: 0 for none, else the core number plus one.
 static OWNER: AtomicU8 = AtomicU8::new(0);
 

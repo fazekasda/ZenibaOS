@@ -67,6 +67,14 @@ impl Vm<'_> {
         self.waiting_frame(operation).is_some()
     }
 
+    /// Whether a frame may still ask for what `operation` was for: it waits
+    /// for it, or has its result and has not run yet. `true` may also be said
+    /// of a frame that has fetched it and not gone on.
+    pub fn expects(&self, operation: u32) -> bool {
+        let frames = self.frames.get(..self.depth).unwrap_or_default();
+        frames.iter().any(|frame| frame.wait == operation)
+    }
+
     /// Whether a result for `operation` goes to the frame on top, which takes
     /// it before a call of [`Vm::interrupt`] starts. A wait below a call gets
     /// its result only when that call has returned. A frame that has its
