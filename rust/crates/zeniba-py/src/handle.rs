@@ -601,6 +601,13 @@ impl<T> Ret for NewHandle<T> {
 }
 impl<T> Done for NewHandle<T> {}
 
+impl<T> NewHandle<T> {
+    /// The handle as a value, to go into another one.
+    pub fn made(&self) -> Value {
+        self.value
+    }
+}
+
 /// Kept over a wait, for a function that opens its object when it is over.
 impl<T: PyClass> Kept for NewHandle<T> {
     fn value(&self) -> Value {
@@ -657,6 +664,36 @@ impl<'p> Py<'p, '_, '_> {
         number: NonZeroU64,
     ) -> Result<(), Fault> {
         set_number(self.cx.heap, handle.value, number.get())
+    }
+
+    /// Opens a new handle, made with [`Py::new_handle`], for an object that
+    /// the host has already. It cannot fail, so it comes after everything that
+    /// a value needs has been made.
+    pub fn open_new<T>(&mut self, handle: &NewHandle<T>, number: NonZeroU64) -> Result<(), Fault> {
+        set_number(self.cx.heap, handle.value, number.get())
+    }
+
+    /// As [`Py::commit_open`], for two handles that one object of the host
+    /// makes.
+    pub fn commit_open_two<H: Any, A, B>(
+        self,
+        first: NewHandle<A>,
+        second: NewHandle<B>,
+        open: impl FnOnce(&mut H) -> Result<(NonZeroU64, NonZeroU64), Error>,
+    ) -> Result<(NewHandle<A>, NewHandle<B>), Fault> {
+        let cx = self.cx;
+        own::<H>(cx)?;
+        let host = bind::part::<H>(cx.host)
+            .downcast_mut()
+            .ok_or(Fault::Corrupt)?;
+        match open(host) {
+            Ok((one, two)) => {
+                set_number(cx.heap, first.value, one.get())?;
+                set_number(cx.heap, second.value, two.get())?;
+                Ok((first, second))
+            }
+            Err(error) => Err(cx.raise(error)),
+        }
     }
 
     /// A handle for an object that the host is about to open. `RuntimeError`

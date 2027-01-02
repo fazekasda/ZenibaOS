@@ -889,8 +889,9 @@ def fill(free):
             node = (node,)
     except MemoryError:
         pass
-    for i in range(free):
+    while free > 0 and node is not None:
         node = node[0]
+        free -= 1
     return node
 ";
 
@@ -1207,5 +1208,221 @@ fn an_exception_of_ipc_keeps_its_text() {
         system.output(id),
         "[Errno 2] ENOENT\n2 (2,)\n[Errno 2] ENOENT\n\
          [Errno 110] ETIMEDOUT [Errno 104] ECONNRESET [Errno 16] EBUSY\n[Errno 105] ENOBUFS\n"
+    );
+}
+
+/// Bytes go both ways, in pieces, and the reader gets the end.
+#[test]
+fn a_stream_carries_bytes_to_its_end() {
+    let server = "import ipc, time\ns = ipc.serve('x')\n\
+                  value, call = s.recv()\n\
+                  out = value['out']\n\
+                  sent = bytes(range(256)) * 40\n\
+                  mine, theirs = ipc.stream(call, 'r')\n\
+                  call.reply([theirs])\n\
+                  while sent:\n    sent = sent[out.write(sent):]\n\
+                  out.close()\n\
+                  got = b''\n\
+                  while True:\n    piece = mine.read()\n    if not piece:\n        break\n    got += piece\n\
+                  print(got)\n";
+    let client = "import ipc, time\ntime.sleep_ms(1000)\n\
+                  mine, theirs = ipc.stream('x', 'r', 4096)\n\
+                  back = ipc.request('x', {'out': theirs}, timeout_ms=30000)[0]\n\
+                  got = b''\n\
+                  while True:\n    piece = mine.read(100)\n    \
+                  assert len(piece) <= 100\n    if not piece:\n        break\n    got += piece\n\
+                  print(got == bytes(range(256)) * 40, mine.read())\n\
+                  print(back.write(b'ab'), back.write(memoryview(b'cd')), back.write(b''))\n\
+                  back.close()\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Foreground, 0);
+    let client = system.start(Place::Background, 1);
+    system.turns(40_000);
+    assert_eq!(system.output(client), "True b''\n2 2 0\n");
+    assert_eq!(system.output(server), "b'abcd'\n");
+}
+
+/// What `ipc` refuses of an offer, and what a program sees of a stream whose
+/// other side never came or has gone.
+#[test]
+fn an_offer_goes_once_and_to_whom_it_was_made_for() {
+    let server = "import ipc\ns = ipc.serve('x')\nheld = []\n\
+                  while True:\n    value, call = s.recv()\n    held.append(value)\n    \
+                  call.reply(len(held))\n";
+    let other = "import ipc, time\no = ipc.serve('y')\ntime.sleep_ms(100000)\n";
+    let client = "import ipc, time\ntime.sleep_ms(1500)\n\
+                  def why(call):\n    try:\n        call()\n    \
+                  except (ValueError, TypeError, OSError) as error:\n        \
+                  print(type(error).__name__, error)\n\
+                  mine, theirs = ipc.stream('x', 'w')\n\
+                  why(lambda: ipc.request('x', [theirs, theirs]))\n\
+                  why(lambda: ipc.publish('t', theirs))\n\
+                  why(lambda: ipc.request('y', theirs))\n\
+                  why(lambda: ipc.request('none', theirs))\n\
+                  why(lambda: ipc.request('x', mine))\n\
+                  why(lambda: mine.read())\n\
+                  print(ipc.request('x', theirs))\n\
+                  why(lambda: ipc.request('x', theirs))\n\
+                  mine, theirs = ipc.stream('x', 'w')\n\
+                  theirs.close()\n\
+                  why(lambda: ipc.request('x', theirs))\n\
+                  why(lambda: mine.write(b'a'))\n\
+                  mine, theirs = ipc.stream('y', 'r')\n\
+                  why(lambda: ipc.request('y', theirs, timeout_ms=50))\n\
+                  why(lambda: mine.read())\n\
+                  mine, theirs = ipc.stream('y', 'w')\n\
+                  why(lambda: [mine.write(b'a' * 512, timeout_ms=0) for i in range(9)])\n\
+                  why(lambda: ipc.stream('none'))\n\
+                  why(lambda: ipc.stream('x', 'q'))\n\
+                  why(lambda: ipc.stream('x', size=1))\n\
+                  why(lambda: ipc.stream(3))\n\
+                  why(lambda: ipc.stream(['x']))\n\
+                  why(lambda: [ipc.stream('x') for i in range(12)])\n";
+    let mut system = System::new(&[server, other, client]);
+    system.start(Place::Background, 0);
+    system.start(Place::Background, 1);
+    let client = system.start(Place::Foreground, 2);
+    system.turns(20_000);
+    assert_eq!(
+        system.output(client),
+        "ValueError the offer cannot go with this\nTypeError argument has wrong type\n\
+         ValueError the offer cannot go with this\nMissing [Errno 2] ENOENT\n\
+         TypeError argument has wrong type\nValueError wrong end of the stream\n1\n\
+         ValueError the offer cannot go with this\nValueError the offer cannot go with this\n\
+         PeerGone [Errno 104] ECONNRESET\nTimeout [Errno 110] ETIMEDOUT\n\
+         PeerGone [Errno 104] ECONNRESET\nTimeout [Errno 110] ETIMEDOUT\n\
+         Missing [Errno 2] ENOENT\nValueError mode is 'r' or 'w'\n\
+         ValueError size must be 4096 to 65536\nTypeError argument has wrong type\n\
+         TypeError argument has wrong type\nOSError [Errno 105] ENOBUFS\n"
+    );
+}
+
+/// A reading stream in `watch`: bytes that wait, and once that it is over.
+#[test]
+fn a_watched_stream_says_when_it_has_bytes_and_when_it_is_over() {
+    let server = "import ipc, time\ns = ipc.serve('x')\nvalue, call = s.recv()\n\
+                  out = value[0]\ncall.reply(None)\ntime.sleep_ms(50)\nout.write(b'one')\n\
+                  time.sleep_ms(50)\nout.write(b'two')\nout.close()\ntime.sleep_ms(100000)\n";
+    let client = "import ipc, time, zeniba\ntime.sleep_ms(1000)\n\
+                  mine, theirs = ipc.stream('x')\nipc.request('x', [theirs])\n\
+                  ends = 0\nfor kind, what in zeniba.events(every=20, watch=[mine]):\n    \
+                  if kind == zeniba.READY:\n        piece = mine.read(timeout_ms=0)\n        \
+                  print(piece)\n        ends += not piece\n        ticks = 0\n    \
+                  elif ends:\n        ticks += 1\n        if ticks > 3:\n            break\n\
+                  print('done', ends)\n";
+    let mut system = System::new(&[server, client]);
+    system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(20_000);
+    assert_eq!(system.output(client), "b'one'\nb'two'\nb''\ndone 1\n");
+}
+
+/// Ends in a value that cannot be made for memory, wherever it ends. A request
+/// waits and comes again with its stream whole. A reply is lost, and the other
+/// side of its stream hears that its peer has gone, once.
+#[test]
+fn an_end_in_a_value_without_memory_is_not_lost_silently() {
+    let server = std::format!(
+        "import ipc\n{FILL}
+s = ipc.serve('x')
+retried = gone = 0
+# A name that is new may need memory to be stored, so all are made first.
+node = value = call = mine = theirs = n = i = None
+for i in range(150):
+    node = fill(i)
+    try:
+        value, call = s.recv(timeout_ms=30000)
+    except MemoryError:
+        node = None
+        retried += 1
+        value, call = s.recv(timeout_ms=30000)
+    node = None
+    value[1].write(b'in')
+    value[1].close()
+    mine, theirs = ipc.stream(call, 'w')
+    assert call.reply([value[0], theirs])
+    try:
+        mine.write(b'out')
+        for n in range(100):
+            mine.write(b'x' * 512, timeout_ms=1000)
+    except ipc.PeerGone:
+        gone += 1
+    mine.close()
+print(retried > 3, gone)
+"
+    );
+    let client = std::format!(
+        "import ipc, time\ntime.sleep_ms(1000)\n{FILL}
+lost = 0
+node = value = mine = theirs = got = piece = message = i = None
+for i in range(150):
+    mine, theirs = ipc.stream('x')
+    message = [i, theirs]
+    node = fill(i)
+    try:
+        value = ipc.request('x', message, timeout_ms=30000)
+    except MemoryError:
+        value = None
+        lost += 1
+    node = None
+    got = b''
+    while True:
+        piece = mine.read(timeout_ms=1000)
+        if not piece:
+            break
+        got += piece
+    assert got == b'in', got
+    mine.close()
+    if value is not None:
+        assert value[0] == i and value[1].read(3) == b'out'
+        value[1].close()
+    value = None
+print(lost > 3)
+"
+    );
+    let leaked = |source: String| -> &'static str { Box::leak(source.into_boxed_str()) };
+    let mut system = System::new(&[leaked(server), leaked(client)]);
+    let server = system.start(Place::Foreground, 0);
+    let client = system.start(Place::Background, 1);
+    system.turns(100_000);
+    assert_eq!(
+        (
+            system.output(server).as_str(),
+            system.output(client).as_str()
+        ),
+        ("True 150\n", "True\n")
+    );
+}
+
+/// A program gets no stream to itself, and is told so.
+#[test]
+fn a_stream_goes_to_another_program() {
+    let source = "import ipc\ns = ipc.serve('me')\ntry:\n    ipc.stream('me')\n\
+                  except ValueError as error:\n    print(error)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(2000);
+    assert_eq!(system.output(id), "a stream goes to another program\n");
+}
+
+/// `stream` looks at `to` and `mode` only as far as a name and a mode go: a
+/// list of a million lists is refused at once, and a long one is not decoded.
+#[test]
+fn a_stream_takes_its_name_and_mode_at_once() {
+    let source = "import ipc\ndef why(call):\n    try:\n        call()\n    \
+                  except UnicodeError:\n        print('unicode')\n    \
+                  except Exception as error:\n        print(type(error).__name__, error)\n\
+                  many = [[[]] * 500] * 500\nwhy(lambda: ipc.stream(many))\n\
+                  why(lambda: ipc.stream(7))\nwhy(lambda: ipc.stream(b'a' * 32 + b'\\xff'))\n\
+                  why(lambda: ipc.stream(b'\\xff'))\n\
+                  why(lambda: ipc.stream('a', mode=b'r' * 32 + b'\\xff'))\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(5000);
+    let output = system.output(id);
+    assert!(output.starts_with("TypeError "), "{output}");
+    assert!(
+        output.ends_with("ValueError bad name\nunicode\nValueError mode is 'r' or 'w'\n"),
+        "{output}"
     );
 }

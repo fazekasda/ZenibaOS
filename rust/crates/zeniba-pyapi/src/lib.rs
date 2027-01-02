@@ -21,6 +21,7 @@ pub mod app;
 pub mod badge;
 pub mod owner;
 mod peers;
+mod pipes;
 pub mod process;
 pub mod runner;
 pub mod talk;

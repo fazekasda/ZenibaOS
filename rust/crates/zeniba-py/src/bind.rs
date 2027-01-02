@@ -780,6 +780,11 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Self { cx }
     }
 
+    /// `value` as a [`Head`], or `None` if it is no `str` or `bytes`.
+    pub fn as_head(&self, value: Value) -> Result<Option<Head>, Fault> {
+        Ok(string::text(self.cx.heap, value)?.map(|_| Head(value)))
+    }
+
     /// The text of an argument that is `longest` bytes at most, `None` for a
     /// longer one, of which nothing is read: it is measured before `bytes` are
     /// asked whether they are a text, and `UnicodeError` if they are not.
@@ -869,6 +874,18 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     pub fn new_bytes(&mut self, bytes: &[u8]) -> Result<Value, Fault> {
         self.cx.charge(bytes.len() / 4);
         new_bytes(self.cx.heap, bytes)
+    }
+
+    /// Puts `from` into new bytes, which become as long as it is. `from` is
+    /// not longer than they were made.
+    pub fn fill(&mut self, bytes: &NewBytes, from: &[u8]) -> Result<Value, Fault> {
+        self.cx.charge(from.len() / 4);
+        let to = self.cx.heap.bytes_mut(bytes.0)?;
+        to.get_mut(..from.len())
+            .ok_or(Fault::Corrupt)?
+            .copy_from_slice(from);
+        self.cx.heap.shrink_bytes(bytes.0, from.len())?;
+        Ok(bytes.0)
     }
 
     /// New `bytes` of length `len`, all zero, to be filled. Only these can be

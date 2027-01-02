@@ -7,10 +7,12 @@
 
 use core::num::NonZeroU64;
 
+use zeniba_core::codec::HANDLE;
 use zeniba_core::{Error, Ipc, ProcessId, Time, TimerId, WakeSet};
-use zeniba_core::{MESSAGE, News, RequestId, SubscriptionId, Target, Token};
+use zeniba_core::{MESSAGE, News, RequestId, STREAM_COPY, SubscriptionId, Target, Token};
 
-use crate::process::{Short, cancel};
+use crate::pipes::{Going, OFFERS, Pipes, Sent, handles, withdraw};
+use crate::process::{Short, WAITS, cancel, next_object};
 
 /// The longest name of a service or topic.
 pub(crate) const NAME_MAX: usize = zeniba_core::NAME_MAX;
@@ -20,6 +22,13 @@ const SUBSCRIPTIONS: usize = zeniba_core::SUBSCRIPTIONS;
 const CALLS: usize = 8;
 
 pub(crate) type Name = Short<NAME_MAX>;
+
+/// Whom a stream is made for.
+#[derive(Clone, Copy)]
+pub(crate) enum To {
+    Service(Name),
+    Call(NonZeroU64),
+}
 
 /// What `ipc` waits for.
 #[derive(Clone, Copy)]
@@ -41,7 +50,32 @@ pub(crate) enum Ask {
     Request {
         name: Name,
         timeout_ms: u32,
-        sent: Option<RequestId>,
+        /// With the offers that went with it.
+        sent: Option<(RequestId, Sent)>,
+    },
+    /// A new stream with the end `writer` for the caller. `numbers` are
+    /// those of its end and of the offer.
+    Stream {
+        to: To,
+        writer: bool,
+        capacity: u32,
+        numbers: (NonZeroU64, NonZeroU64),
+    },
+    /// Up to `len` bytes of the stream. The outcome is how many, or less than
+    /// 0, an `errno`.
+    Read {
+        stream: NonZeroU64,
+        len: usize,
+        timeout_ms: Option<u32>,
+        deadline: Option<Time>,
+    },
+    /// A piece of the chunk `slot` into the stream, with the outcome as for
+    /// [`Self::Read`].
+    Write {
+        stream: NonZeroU64,
+        slot: usize,
+        timeout_ms: Option<u32>,
+        deadline: Option<Time>,
     },
     Reply {
         call: NonZeroU64,
@@ -67,7 +101,10 @@ impl Ask {
     fn receives(&self) -> bool {
         matches!(
             self,
-            Self::Recv { .. } | Self::News { .. } | Self::Request { sent: Some(_), .. }
+            Self::Recv { .. }
+                | Self::News { .. }
+                | Self::Read { .. }
+                | Self::Request { sent: Some(_), .. }
         )
     }
 
@@ -76,6 +113,7 @@ impl Ask {
         match *self {
             Self::Recv { service, .. } => Some(service),
             Self::News { subscription, .. } => Some(subscription),
+            Self::Read { stream, .. } | Self::Write { stream, .. } => Some(stream),
             _ => None,
         }
     }
@@ -85,6 +123,12 @@ impl Ask {
 pub(crate) const OK: i32 = 0;
 /// A name or an argument that `zeniba-core` refuses: `ValueError`.
 pub(crate) const BAD_VALUE: i32 = -1;
+/// An offer that cannot go with the message.
+pub(crate) const BAD_OFFER: i32 = -2;
+/// A stream from the process to itself.
+pub(crate) const BAD_PEER: i32 = -3;
+/// `ENOMEM`: the pool has no room for a stream.
+const NO_MEMORY: i32 = 12;
 
 pub(crate) fn code(error: Error) -> i32 {
     match error {
@@ -117,6 +161,19 @@ enum Seen {
         subscription: SubscriptionId,
         sequence: u64,
     },
+    /// A reply with ends. `zeniba-core` has given it up already.
+    Reply {
+        operation: Option<u32>,
+    },
+}
+
+/// An end that a value offers, and the number of its object.
+#[derive(Clone, Copy)]
+struct Coming {
+    handle: [u8; HANDLE],
+    number: NonZeroU64,
+    /// The object has been closed or collected already.
+    closed: bool,
 }
 
 pub(crate) struct Peers {
@@ -133,9 +190,25 @@ pub(crate) struct Peers {
     seen: Seen,
     /// The program has the value, so `zeniba-core` may take it.
     made: bool,
+    pub pipes: Pipes,
+    /// The offers in the outbox.
+    pub going: Going,
+    /// The ends that the value of the inbox offers, in its order.
+    ends: [Option<Coming>; OFFERS],
+    /// What each wait of a write has to write, and how much that is.
+    pub chunks: [([u8; STREAM_COPY], usize); WAITS],
+    /// What a read took, until the program has it, and of which stream.
+    piece: [u8; STREAM_COPY],
+    piece_len: usize,
+    piece_of: Option<NonZeroU64>,
 }
 
 impl Peers {
+    #[allow(
+        clippy::inline_always,
+        reason = "built in place, not copied over the stack"
+    )]
+    #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self {
             service: None,
@@ -147,6 +220,13 @@ impl Peers {
             inbox_len: 0,
             seen: Seen::Nothing,
             made: false,
+            pipes: Pipes::new(),
+            going: [None; OFFERS],
+            ends: [None; OFFERS],
+            chunks: [([0; STREAM_COPY], 0); WAITS],
+            piece: [0; STREAM_COPY],
+            piece_len: 0,
+            piece_of: None,
         }
     }
 
@@ -174,14 +254,17 @@ impl Peers {
         }
         match core::mem::replace(&mut self.seen, Seen::Nothing) {
             Seen::Nothing => {}
-            // One that has ended meanwhile is not to be answered.
+            // One that has ended meanwhile is not to be answered, and what
+            // it offered is its sender's to withdraw.
             Seen::Request { call, id } => {
-                if ipc.requests.accept(process, id).is_ok()
-                    && let Some(call) = call
-                {
-                    self.keep(ipc, process, now, call, id);
+                if ipc.requests.accept(process, id).is_ok() {
+                    if let Some(call) = call {
+                        self.keep(ipc, process, now, call, id);
+                    }
+                    self.accept(ipc, process);
                 }
             }
+            Seen::Reply { .. } => self.accept(ipc, process),
             Seen::News {
                 subscription,
                 sequence,
@@ -189,6 +272,7 @@ impl Peers {
                 let _ = ipc.topics.seen(subscription, sequence);
             }
         }
+        self.ends = [None; OFFERS];
     }
 
     /// Notes what answers the request `id`. A full table drops one that can
@@ -219,6 +303,88 @@ impl Peers {
         self.inbox_len = length;
         self.seen = seen;
         self.made = false;
+        self.ends = [None; OFFERS];
+    }
+
+    /// Gives the ends that the value of the inbox offers the numbers of their
+    /// objects. `Limit` when the process has no room for all of them.
+    fn number_ends(
+        &mut self,
+        ipc: &Ipc<'_>,
+        process: ProcessId,
+        objects: &mut u32,
+    ) -> Result<(), Error> {
+        let room = self.pipes.room_for_ends().min(ipc.streams.room(process));
+        let inbox = self.inbox.get(..self.inbox_len).unwrap_or_default();
+        if handles(inbox).count() > room {
+            return Err(Error::Limit);
+        }
+        for (end, handle) in self.ends.iter_mut().zip(handles(inbox)) {
+            *end = Some(Coming {
+                handle,
+                number: next_object(objects),
+                closed: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Takes the ends of a value that the program has.
+    fn accept(&mut self, ipc: &mut Ipc<'_>, process: ProcessId) {
+        for end in self.ends.iter().flatten() {
+            self.pipes
+                .accept(ipc, process, &end.handle, end.number, end.closed);
+        }
+    }
+
+    /// Refuses what the value of the inbox offers, as nobody will get it. The
+    /// makers see their peer as dead.
+    fn refuse(&mut self, ipc: &mut Ipc<'_>, process: ProcessId, wake: &mut WakeSet) {
+        refuse(ipc, process, self.inbox(), wake);
+        self.seen = Seen::Nothing;
+        self.ends = [None; OFFERS];
+    }
+
+    /// The numbers of the ends in the value.
+    pub(crate) fn held(&self) -> [Option<NonZeroU64>; OFFERS] {
+        self.ends.map(|end| end.map(|end| end.number))
+    }
+
+    /// What the last read took.
+    pub(crate) fn piece(&self) -> &[u8] {
+        self.piece.get(..self.piece_len).unwrap_or_default()
+    }
+
+    /// The program has the first `count` of those bytes. The rest is for its
+    /// next read.
+    pub(crate) fn took_piece(&mut self, count: usize) {
+        let count = count.min(self.piece_len);
+        self.piece.copy_within(count..self.piece_len, 0);
+        self.piece_len -= count;
+        if self.piece_len == 0 {
+            self.piece_of = None;
+        }
+    }
+
+    /// The wait `operation` is about to make the value.
+    pub(crate) fn deliver(&mut self, operation: u32) {
+        if let Seen::Reply { operation: of } = &mut self.seen {
+            *of = Some(operation);
+        }
+    }
+
+    /// The wait that is making a reply with ends, which is gone from
+    /// `zeniba-core` already.
+    pub(crate) fn replying(&self) -> Option<u32> {
+        match self.seen {
+            Seen::Reply { operation } if !self.made => operation,
+            _ => None,
+        }
+    }
+
+    /// That wait has gone without the value.
+    pub(crate) fn lose(&mut self, ipc: &mut Ipc<'_>, process: ProcessId, wake: &mut WakeSet) {
+        self.refuse(ipc, process, wake);
     }
 
     /// A handle of `ipc` was closed or collected.
@@ -239,6 +405,13 @@ impl Peers {
         {
             *call = None;
         }
+        for end in self.ends.iter_mut().flatten() {
+            end.closed |= end.number == number;
+        }
+        self.pipes.close(number);
+        if self.piece_of == Some(number) {
+            self.piece_of = None;
+        }
     }
 
     /// Whether [`Self::tidy`] has something to do.
@@ -249,6 +422,7 @@ impl Peers {
                 .iter()
                 .flatten()
                 .any(|entry| entry.closed)
+            || self.pipes.untidy()
     }
 
     /// Gives up what has been closed.
@@ -264,6 +438,7 @@ impl Peers {
                 *entry = None;
             }
         }
+        self.pipes.tidy(ipc, &mut wake);
         wake
     }
 
@@ -286,6 +461,12 @@ impl Peers {
         now: Time,
         number: NonZeroU64,
     ) -> Option<bool> {
+        if let Some(end) = self.pipes.end(number) {
+            if self.piece_of == Some(number) {
+                return Some(true);
+            }
+            return ipc.streams.readable(end.id?);
+        }
         if self.serves(number) {
             return Some(ipc.requests.waiting(process, now));
         }
@@ -308,6 +489,7 @@ impl Peers {
         timer: &mut Option<TimerId>,
         top: bool,
         wake: &mut WakeSet,
+        objects: &mut u32,
     ) -> Option<Outcome> {
         if ask.receives() && !top {
             return None;
@@ -351,14 +533,26 @@ impl Peers {
             }
             Ask::Unpublish { name } => done(ipc.topics.withdraw(process, name.as_str()), wake),
             Ask::Reply { call } => {
-                let mut all = self.calls.iter_mut();
-                let entry = all.find(|entry| entry.is_some_and(|(of, _)| of == *call));
-                let sent = entry.and_then(Option::take).and_then(|(_, request)| {
-                    let bytes = self.outbox.get(..self.outbox_len).unwrap_or_default();
-                    ipc.requests.reply(process, request, now, bytes).ok()
-                });
+                let request = self.request_of(*call);
+                if let Some(request) = request
+                    && let Err(code) = self.check_offers(request.client(), None)
+                {
+                    return Some(Outcome::Code(code));
+                }
+                for entry in &mut self.calls {
+                    if entry.is_some_and(|(of, _)| of == *call) {
+                        *entry = None;
+                    }
+                }
+                let offers = self.pipes.spend(&self.going);
+                let bytes = self.outbox.get(..self.outbox_len).unwrap_or_default();
+                let sent = request
+                    .and_then(|request| ipc.requests.reply(process, request, now, bytes).ok());
                 let replied = sent.is_some();
-                *wake = wake.union(sent.unwrap_or(WakeSet::EMPTY));
+                match sent {
+                    Some(woken) => *wake = wake.union(woken),
+                    None => withdraw(ipc, &offers),
+                }
                 return Some(Outcome::Bool(replied));
             }
             Ask::Request {
@@ -366,28 +560,93 @@ impl Peers {
                 timeout_ms,
                 sent: sent @ None,
             } => {
+                // Without a server the request says so.
+                let server = ipc.requests.lookup(name.as_str()).map(Token::server);
+                let checked = match server {
+                    Some(server) => self.check_offers(server, Some(name.as_str())),
+                    None => Ok(()),
+                };
                 let bytes = self.outbox.get(..self.outbox_len).unwrap_or_default();
                 let target = Target::Name(name.as_str());
                 let timeout = u64::from(*timeout_ms);
-                match ipc.requests.request(process, target, bytes, now, timeout) {
+                match checked.and_then(|()| {
+                    let made = ipc.requests.request(process, target, bytes, now, timeout);
+                    made.map_err(code)
+                }) {
                     Ok((request, woken)) => {
-                        *sent = Some(request);
+                        *sent = Some((request, self.pipes.spend(&self.going)));
                         *wake = wake.union(woken);
                         return None;
                     }
-                    Err(error) => code(error),
+                    Err(code) => code,
                 }
             }
             Ask::Request {
-                sent: Some(request),
+                sent: Some((request, offers)),
                 ..
             } => match ipc.requests.take_reply(process, *request, &mut self.inbox) {
                 Ok(Some(Ok(length))) => {
                     self.show(length, Seen::Nothing);
-                    OK
+                    match self.number_ends(ipc, process, objects) {
+                        Ok(()) => {
+                            if self.ends.iter().any(Option::is_some) {
+                                self.seen = Seen::Reply { operation: None };
+                            }
+                            OK
+                        }
+                        Err(error) => {
+                            self.refuse(ipc, process, wake);
+                            code(error)
+                        }
+                    }
                 }
                 Ok(None) => return None,
-                Ok(Some(Err(error))) | Err(error) => code(error),
+                Ok(Some(Err(error))) | Err(error) => {
+                    withdraw(ipc, offers);
+                    code(error)
+                }
+            },
+            Ask::Stream {
+                to,
+                writer,
+                capacity,
+                numbers,
+            } => {
+                let made = self.peer_of(ipc, to).and_then(|(peer, name)| {
+                    if peer == process {
+                        return Err(BAD_PEER);
+                    }
+                    let capacity = *capacity as usize;
+                    let made = self
+                        .pipes
+                        .create(ipc, process, peer, name, *writer, capacity, *numbers);
+                    made.map_err(|error| match error {
+                        // No room in the pool.
+                        Error::Busy => NO_MEMORY,
+                        _ => code(error),
+                    })
+                });
+                made.map_or_else(|code| code, |()| OK)
+            }
+            Ask::Read {
+                stream,
+                len,
+                timeout_ms,
+                deadline,
+            } => match self.read(ipc, *stream, *len, wake) {
+                Ok(count) => count,
+                Err(Error::Busy) => -wait(ipc, process, now, *timeout_ms, deadline, timer)?,
+                Err(error) => -stream_errno(error),
+            },
+            Ask::Write {
+                stream,
+                slot,
+                timeout_ms,
+                deadline,
+            } => match self.write(ipc, *stream, *slot, wake) {
+                Ok(count) => count,
+                Err(Error::Busy) => -wait(ipc, process, now, *timeout_ms, deadline, timer)?,
+                Err(error) => -stream_errno(error),
             },
             Ask::Recv {
                 call,
@@ -395,11 +654,11 @@ impl Peers {
                 deadline,
                 ..
             } => {
-                let taken = match self.take_request(ipc, process, now, *call) {
-                    true => Some(OK),
-                    false => wait(ipc, process, now, *timeout_ms, deadline, timer),
-                };
-                taken?
+                let taken = self.take_request(ipc, process, now, *call, objects, wake);
+                match taken {
+                    Some(outcome) => outcome,
+                    None => wait(ipc, process, now, *timeout_ms, deadline, timer)?,
+                }
             }
             Ask::News {
                 subscription,
@@ -416,19 +675,114 @@ impl Peers {
         Some(Outcome::Code(outcome))
     }
 
+    fn request_of(&self, call: NonZeroU64) -> Option<RequestId> {
+        let mut all = self.calls.iter().flatten();
+        all.find(|(number, _)| *number == call).map(|entry| entry.1)
+    }
+
+    /// The process that a stream for `to` is made for, and the name of the
+    /// service if that is what it names.
+    fn peer_of(&self, ipc: &Ipc<'_>, to: &To) -> Result<(ProcessId, Option<Name>), i32> {
+        match to {
+            To::Service(name) => {
+                let token = ipc.requests.lookup(name.as_str());
+                let token = token.ok_or_else(|| code(Error::Missing))?;
+                Ok((token.server(), Some(*name)))
+            }
+            To::Call(call) => {
+                let request = self.request_of(*call);
+                let request = request.ok_or_else(|| code(Error::PeerGone))?;
+                Ok((request.client(), None))
+            }
+        }
+    }
+
+    /// Whether every offer of the outbox is there and for `peer`, which the
+    /// message goes to, as the service `name` if it is a request.
+    fn check_offers(&self, peer: ProcessId, name: Option<&str>) -> Result<(), i32> {
+        for number in self.going.iter().flatten() {
+            let mut offers = self.pipes.offers();
+            let offer = offers.find(|offer| offer.number == *number);
+            let offer = offer.ok_or(BAD_OFFER)?;
+            if offer.peer != peer {
+                let moved = name.is_some() && offer.name.as_ref().map(Name::as_str) == name;
+                return Err(if moved {
+                    code(Error::PeerGone)
+                } else {
+                    BAD_OFFER
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        ipc: &mut Ipc<'_>,
+        stream: NonZeroU64,
+        len: usize,
+        wake: &mut WakeSet,
+    ) -> Result<i32, Error> {
+        // What an earlier wait left, which may be more than is asked for now.
+        if self.piece_of == Some(stream) {
+            return i32::try_from(self.piece_len.min(len)).map_err(|_| Error::Invalid);
+        }
+        let end = self.pipes.end(stream).ok_or(Error::PeerGone)?;
+        let id = end.id.ok_or(Error::PeerGone)?;
+        let into = self.piece.get_mut(..len.min(STREAM_COPY));
+        let into = into.ok_or(Error::Invalid)?;
+        if into.is_empty() {
+            return Ok(0);
+        }
+        let (count, woken) = ipc.streams.read(&ipc.pool, id, into)?;
+        *wake = wake.union(woken);
+        self.piece_len = count;
+        self.piece_of = (count > 0).then_some(stream);
+        i32::try_from(count).map_err(|_| Error::Invalid)
+    }
+
+    fn write(
+        &mut self,
+        ipc: &mut Ipc<'_>,
+        stream: NonZeroU64,
+        slot: usize,
+        wake: &mut WakeSet,
+    ) -> Result<i32, Error> {
+        let end = self.pipes.end(stream).ok_or(Error::PeerGone)?;
+        let id = end.id.ok_or(Error::PeerGone)?;
+        let (chunk, len) = self.chunks.get(slot).ok_or(Error::Invalid)?;
+        let bytes = chunk.get(..*len).unwrap_or_default();
+        let (count, woken) = ipc.streams.write(&mut ipc.pool, id, bytes)?;
+        *wake = wake.union(woken);
+        i32::try_from(count).map_err(|_| Error::Invalid)
+    }
+
+    /// The outcome of a wait for a request, if one is there.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the parts of one step of the runner"
+    )]
     fn take_request(
         &mut self,
         ipc: &mut Ipc<'_>,
         process: ProcessId,
         now: Time,
         call: NonZeroU64,
-    ) -> bool {
+        objects: &mut u32,
+        wake: &mut WakeSet,
+    ) -> Option<i32> {
         let Ok(Some((id, length))) = ipc.requests.look(process, now, &mut self.inbox) else {
-            return false;
+            return None;
         };
         let call = Some(call);
         self.show(length, Seen::Request { call, id });
-        true
+        if let Err(error) = self.number_ends(ipc, process, objects) {
+            // The request cannot be received, so it is not looked at again.
+            let _ = ipc.requests.accept(process, id);
+            self.refuse(ipc, process, wake);
+            return Some(code(error));
+        }
+        Some(OK)
     }
 
     /// The outcome of a wait for the subscription, if it has one now.
@@ -460,6 +814,15 @@ pub(crate) enum Outcome {
     Bool(bool),
 }
 
+/// As [`code`] for a read or a write, where every outcome is an `errno`. The
+/// wrong end of a stream whose object is just being made is `EINVAL`.
+fn stream_errno(error: Error) -> i32 {
+    match error {
+        Error::Invalid => 22,
+        _ => code(error),
+    }
+}
+
 /// Nothing is there: `Timeout` when the time is over, else a timer for it.
 fn wait(
     ipc: &mut Ipc<'_>,
@@ -480,14 +843,35 @@ fn wait(
     None
 }
 
+/// Refuses every end that the message in `bytes` offers the process.
+fn refuse(ipc: &mut Ipc<'_>, process: ProcessId, bytes: &[u8], wake: &mut WakeSet) {
+    for handle in handles(bytes) {
+        if let Ok(woken) = ipc.streams.refuse(&mut ipc.pool, process, &handle) {
+            *wake = wake.union(woken);
+        }
+    }
+}
+
 /// What an ended wait leaves in `ipc`.
-pub(crate) fn abandon(ipc: &mut Ipc<'_>, process: ProcessId, ask: &Ask, timer: Option<TimerId>) {
+pub(crate) fn abandon(
+    ipc: &mut Ipc<'_>,
+    process: ProcessId,
+    ask: &Ask,
+    timer: Option<TimerId>,
+    wake: &mut WakeSet,
+) {
     cancel(ipc, timer);
     if let Ask::Request {
-        sent: Some(request),
+        sent: Some((request, offers)),
         ..
     } = ask
     {
+        // A reply that waits is dropped, and what it offers refused.
+        let mut bytes = [0; MESSAGE];
+        if let Ok(Some(Ok(length))) = ipc.requests.take_reply(process, *request, &mut bytes) {
+            refuse(ipc, process, bytes.get(..length).unwrap_or_default(), wake);
+        }
         let _ = ipc.requests.cancel(process, *request);
+        withdraw(ipc, offers);
     }
 }

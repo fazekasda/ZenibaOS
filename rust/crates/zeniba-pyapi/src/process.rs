@@ -7,7 +7,7 @@
 use core::num::NonZeroU64;
 
 use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
-use zeniba_core::{Ipc, ProcessId, Time, TimerId};
+use zeniba_core::{Ipc, ProcessId, Time, TimerId, WakeSet};
 
 use crate::peers::{Ask, Peers, abandon};
 
@@ -205,10 +205,15 @@ pub struct ProcessState {
     next_number: Option<NonZeroU64>,
     operations: u32,
     /// The objects of `ipc` that have been made.
-    objects: u32,
+    pub(crate) objects: u32,
 }
 
 impl ProcessState {
+    #[allow(
+        clippy::inline_always,
+        reason = "built in place, not copied over the stack"
+    )]
+    #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self {
             on_exit: None,
@@ -235,10 +240,13 @@ impl ProcessState {
 
     /// The number of a new object of `ipc`.
     pub(crate) fn new_object(&mut self) -> NonZeroU64 {
-        self.objects = self.objects.wrapping_add(1).max(1);
-        NonZeroU64::from(
-            core::num::NonZeroU32::new(self.objects).unwrap_or(core::num::NonZeroU32::MIN),
-        )
+        next_object(&mut self.objects)
+    }
+
+    /// The place that the next wait takes.
+    pub(crate) fn free_wait(&self) -> usize {
+        let mut all = self.waits.iter();
+        all.position(Option::is_none).unwrap_or_default()
     }
 
     /// Notes a wait of `ipc`, and gives its operation.
@@ -287,11 +295,11 @@ impl ProcessState {
     }
 
     /// Cancels the waits, for a process that only runs `on_exit` from now on.
-    pub(crate) fn drop_waits(&mut self, ipc: &mut Ipc<'_>, process: ProcessId) {
+    pub(crate) fn drop_waits(&mut self, ipc: &mut Ipc<'_>, process: ProcessId, wake: &mut WakeSet) {
         for entry in &mut self.waits {
             match entry.take() {
                 Some(Wait::Next { timer, .. }) => cancel(ipc, timer.map(|(timer, _)| timer)),
-                Some(Wait::Ipc { ask, timer, .. }) => abandon(ipc, process, &ask, timer),
+                Some(Wait::Ipc { ask, timer, .. }) => abandon(ipc, process, &ask, timer, wake),
                 _ => {}
             }
         }
@@ -407,6 +415,12 @@ impl ProcessState {
         }
         None
     }
+}
+
+/// The number of the next object of `ipc` after the last one in `last`.
+pub(crate) fn next_object(last: &mut u32) -> NonZeroU64 {
+    *last = last.wrapping_add(1).max(1);
+    NonZeroU64::from(core::num::NonZeroU32::new(*last).unwrap_or(core::num::NonZeroU32::MIN))
 }
 
 /// The number of a new object of `zeniba.events` with a tick every `every`

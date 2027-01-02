@@ -19,9 +19,9 @@ use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, obje
 
 use crate::app::DriveWait;
 use crate::badge::zeniba::Events;
-use crate::peers::{Outcome, abandon};
+use crate::peers::{Ask, Outcome, abandon};
 use crate::process::{ProcessState, Short, WAITS, Wait, cancel};
-use crate::talk::ipc::{Call as CallHandle, Service, Subscription};
+use crate::talk::ipc::{Call as CallHandle, Offer, Service, Stream, Subscription};
 
 /// What stands in place of a traceback when a load is given up.
 const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";
@@ -91,6 +91,11 @@ pub struct ProcessHost<P> {
 }
 
 impl<P: Platform> ProcessHost<P> {
+    #[allow(
+        clippy::inline_always,
+        reason = "built in place, not copied over the stack"
+    )]
+    #[inline(always)]
     pub const fn new(platform: P) -> Self {
         Self {
             platform,
@@ -154,7 +159,9 @@ impl<P: Platform> Host for ProcessHost<P> {
             <Events as PyClass>::KIND => {}
             <Service as PyClass>::KIND
             | <CallHandle as PyClass>::KIND
-            | <Subscription as PyClass>::KIND => self.state.close_peer(number),
+            | <Subscription as PyClass>::KIND
+            | <Stream as PyClass>::KIND
+            | <Offer as PyClass>::KIND => self.state.close_peer(number),
             _ => self.platform.close_handle(kind, number),
         }
     }
@@ -522,7 +529,14 @@ impl<'m, P: Platform> Runner<'m, P> {
         let id = self.id;
         if let Some(host) = self.host() {
             let state = &mut host.state;
-            host.platform.ipc(|ipc, _| state.drop_waits(ipc, id));
+            let wake = host.platform.ipc(|ipc, _| {
+                let mut wake = WakeSet::EMPTY;
+                state.drop_waits(ipc, id, &mut wake);
+                wake
+            });
+            if wake != WakeSet::EMPTY {
+                host.platform.wake(wake);
+            }
         }
         self.stage = Stage::Exiting;
         true
@@ -663,9 +677,16 @@ impl<'m, P: Platform> Runner<'m, P> {
         };
         let waits = host.state.waits;
         let peers = &host.state.peers;
-        if waits.iter().all(Option::is_none) && !peers.untidy() && !peers.made() {
+        // A wait that has the ends of a reply still to make.
+        let replying = peers.replying();
+        if waits.iter().all(Option::is_none)
+            && !peers.untidy()
+            && !peers.made()
+            && replying.is_none()
+        {
             return false;
         }
+        let lost = replying.is_some_and(|operation| !self.vm.expects(operation));
         let waited = waits.map(|wait| wait.filter(|wait| self.vm.waits_for(wait.operation())));
         // What the waits that have ended leave behind.
         let mut ended = [None; WAITS];
@@ -705,10 +726,13 @@ impl<'m, P: Platform> Runner<'m, P> {
             let mut wake = WakeSet::EMPTY;
             // Before a name or a subscription that it came through goes.
             state.peers.commit(ipc, id, now);
+            if lost {
+                state.peers.lose(ipc, id, &mut wake);
+            }
             for wait in ended.into_iter().flatten() {
                 match wait {
                     Wait::Next { timer, .. } => cancel(ipc, timer.map(|(timer, _)| timer)),
-                    Wait::Ipc { ask, timer, .. } => abandon(ipc, id, &ask, timer),
+                    Wait::Ipc { ask, timer, .. } => abandon(ipc, id, &ask, timer, &mut wake),
                     Wait::Notify { .. } => {}
                 }
             }
@@ -741,9 +765,26 @@ impl<'m, P: Platform> Runner<'m, P> {
                             Value::int(i32::from(kind) << 8 | i32::from(what as u8))
                         })
                     }
-                    Wait::Ipc { ask, timer, .. } => {
-                        let served = state.peers.serve(ipc, id, now, ask, timer, top, &mut wake);
+                    Wait::Ipc {
+                        operation,
+                        ask,
+                        timer,
+                        ..
+                    } => {
+                        let served = state.peers.serve(
+                            ipc,
+                            id,
+                            now,
+                            ask,
+                            timer,
+                            top,
+                            &mut wake,
+                            &mut state.objects,
+                        );
                         served.and_then(|outcome| {
+                            if matches!(ask, Ask::Request { .. }) {
+                                state.peers.deliver(*operation);
+                            }
                             cancel(ipc, *timer);
                             match outcome {
                                 Outcome::Code(code) => Value::int(code),
