@@ -323,12 +323,13 @@ fn constant(item: &ItemConst, marker: &Attribute, output: &mut Output) -> Result
     let Some((kind, stub)) = types::constant(&item.ty) else {
         return Err(Error::new(
             item.ty.span(),
-            "a constant is a bool, a small integer, an f32, a &str or a &[u8]",
+            "a constant is a bool, a small integer, an f32, a &str, a &[u8] or an exception type",
         ));
     };
     let member = match kind {
         "bool" => quote!(Value(::zeniba_py::Value::bool(#ident))),
         "int" => quote!(Value(::zeniba_py::bind::small_constant(#ident as i32))),
+        "Value" => quote!(Value(#ident)),
         kind => {
             let kind = Ident::new(kind, Span::call_site());
             quote!(#kind(#ident))

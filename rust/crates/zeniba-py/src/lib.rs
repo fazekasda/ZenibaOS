@@ -38,6 +38,7 @@ mod number_builtins;
 pub mod object;
 pub mod opcode;
 pub mod ops;
+pub mod pack;
 mod random;
 mod range;
 mod seq;
@@ -52,7 +53,7 @@ mod time;
 mod value;
 pub mod vm;
 
-pub use error::{Error, FormatText, Later};
+pub use error::{Error, FormatText, Later, Refused};
 pub use fault::Fault;
 pub use host::{Answer, Clock, Context, Files, Host, MARK_MASK, Stat};
 pub use memoryview::new_shared as new_shared_view;

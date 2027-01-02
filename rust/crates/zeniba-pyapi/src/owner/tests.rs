@@ -33,7 +33,11 @@ mod net {
     }
 }
 
-static MODULES: ModuleList = ModuleList::new(&[&net::MODULE]);
+static MODULES: ModuleList = ModuleList::new(&[
+    &net::MODULE,
+    &crate::badge::zeniba::MODULE,
+    &crate::talk::ipc::MODULE,
+]);
 
 type Written = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
@@ -43,14 +47,19 @@ struct Out {
     /// The drive answers every question with "later", and then never.
     silent: bool,
     ipc: testing::Shared,
+    woken: Woken,
 }
 
+/// The processes that a call of one of them has woken.
+type Woken = std::sync::Arc<std::sync::Mutex<zeniba_core::WakeSet>>;
+
 impl Out {
-    fn new(written: &Written, ipc: &testing::Shared) -> Self {
+    fn new(written: &Written, ipc: &testing::Shared, woken: &Woken) -> Self {
         Self {
             written: written.clone(),
             silent: false,
             ipc: ipc.clone(),
+            woken: woken.clone(),
         }
     }
 
@@ -79,6 +88,11 @@ impl Platform for Out {
     }
 
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
+
+    fn wake(&mut self, set: zeniba_core::WakeSet) {
+        let mut woken = self.woken.lock().unwrap();
+        *woken = woken.union(set);
+    }
 
     fn ticks_us(&mut self) -> u64 {
         NOW.with(|now| now.get())
@@ -162,6 +176,7 @@ struct System {
     sources: Vec<&'static str>,
     seen: Vec<Order>,
     dropped: Vec<ProcessId>,
+    woken: Woken,
 }
 
 impl System {
@@ -182,6 +197,7 @@ impl System {
             sources: sources.to_vec(),
             seen: Vec::new(),
             dropped: Vec::new(),
+            woken: Default::default(),
         }
     }
 
@@ -236,6 +252,10 @@ impl System {
         let now = self.now();
         let (orders, closed) = report(&mut self.supervisor, &mut self.ipc.lock(), said, now);
         assert_eq!(closed.is_some(), matches!(said, Report::Dropped(_)));
+        if let Some(closed) = closed {
+            let mut woken = self.woken.lock().unwrap();
+            *woken = woken.union(closed.wake);
+        }
         self.give(orders);
     }
 
@@ -256,7 +276,7 @@ impl System {
             self.outputs.push((process, written.clone(), None));
             match runner(
                 process,
-                Out::new(&written, &self.ipc),
+                Out::new(&written, &self.ipc, &self.woken),
                 Program::Source(source, "app.py"),
             ) {
                 Ok(runner) => {
@@ -276,7 +296,8 @@ impl System {
     /// One turn of one task.
     fn step(&mut self, front: bool) {
         let now = self.now();
-        let woken = self.ipc.lock().expire(now);
+        let called = core::mem::take(&mut *self.woken.lock().unwrap());
+        let woken = self.ipc.lock().expire(now).union(called);
         for slot in Slot::ALL {
             if woken.contains(slot) {
                 self.front.wake(slot);
@@ -574,7 +595,7 @@ fn a_load_that_the_drive_never_answers_is_given_up() {
     let mut system = System::new(&[]);
     let id = system.start(Place::Foreground, 0);
     let written = Written::default();
-    let mut out = Out::new(&written, &system.ipc);
+    let mut out = Out::new(&written, &system.ipc, &system.woken);
     out.silent = true;
     let made = runner(id, out, Program::File("/app.py")).unwrap();
     assert!(system.front.take(made).is_ok());
@@ -744,4 +765,447 @@ fn a_process_back_from_a_job_after_the_time_of_exit_gets_no_turn() {
         assert_eq!(did, Did::Rest { until_us: None });
     }
     assert_eq!(system.written(), written);
+}
+
+impl System {
+    /// What the process `id` has written.
+    fn output(&self, id: ProcessId) -> String {
+        let mut all = self.outputs.iter().filter(|(of, ..)| *of == id);
+        let written = all
+            .next()
+            .map(|(_, written, _)| written.lock().unwrap().clone());
+        String::from_utf8(written.unwrap_or_default()).unwrap()
+    }
+}
+
+#[test]
+fn a_request_gets_the_reply_of_the_service() {
+    let server = "import ipc\ns = ipc.serve('echo')\nwhile True:\n    value, call = s.recv()\n    \
+                  print('got', value)\n    print(call.reply([value, 1]), call.reply(2))\n";
+    let client = "import ipc, time\ntime.sleep_ms(100)\n\
+                  print(ipc.request('echo', {'a': (1.5, b'x', None, True)}))\n\
+                  try:\n    ipc.request('none', 1)\nexcept ipc.Missing as error:\n    \
+                  print('missing', error.errno)\n\
+                  try:\n    ipc.serve('echo')\nexcept ipc.Busy:\n    print('busy')\n\
+                  try:\n    ipc.serve('a b/c')\nexcept ValueError:\n    print('name')\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(1000);
+    assert_eq!(
+        system.output(client),
+        "[{'a': [1.5, b'x', None, True]}, 1]\nmissing 2\nbusy\nname\n"
+    );
+    assert_eq!(
+        system.output(server),
+        "got {'a': [1.5, b'x', None, True]}\nTrue False\n"
+    );
+}
+
+#[test]
+fn a_subscription_gets_the_values_and_hears_of_a_lost_publisher() {
+    let publisher = "import ipc, time\ntime.sleep_ms(100)\nipc.publish('level', 5)\n\
+                     time.sleep_ms(50)\nipc.publish('level', 6)\ntime.sleep_ms(50)\n";
+    let subscriber = "import ipc\ns = ipc.subscribe('level')\n\
+                      try:\n    s.recv(timeout_ms=0)\nexcept ipc.Timeout:\n    print('empty')\n\
+                      print(s.recv())\nprint(s.recv())\n\
+                      try:\n    s.recv()\nexcept ipc.PeerGone:\n    print('gone')\n\
+                      try:\n    s.recv(timeout_ms=30)\nexcept ipc.Timeout:\n    print('quiet')\n";
+    let mut system = System::new(&[publisher, subscriber]);
+    system.start(Place::Background, 0);
+    let subscriber = system.start(Place::Foreground, 1);
+    system.turns(2000);
+    assert_eq!(system.output(subscriber), "empty\n5\n6\ngone\nquiet\n");
+}
+
+/// READY promises nothing: a request can end before it is taken. `recv` with
+/// no time says so, and the loop still hears ticks and buttons.
+#[test]
+fn a_request_that_ends_after_ready_leaves_the_loop_free() {
+    let server = "import ipc, time, zeniba\ns = ipc.serve('x')\n\
+                  ticks = 0\nfor kind, what in zeniba.events(every=100, watch=[s]):\n    \
+                  if kind == zeniba.READY:\n        print(what is s)\n        \
+                  time.sleep_ms(50)\n        \
+                  try:\n            s.recv(timeout_ms=0)\n            print('got')\n        \
+                  except ipc.Timeout:\n            print('late')\n    \
+                  elif kind == zeniba.TICK:\n        ticks += 1\n        \
+                  if ticks == 20:\n            break\n    \
+                  else:\n        print('button', kind)\n\
+                  print('ticked')\n";
+    let client = "import ipc, time\ntime.sleep_ms(600)\n\
+                  try:\n    ipc.request('x', 1, timeout_ms=10)\nexcept ipc.Timeout:\n    \
+                  print('timeout')\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Foreground, 0);
+    let client = system.start(Place::Background, 1);
+    for _ in 0..20000 {
+        if system.output(server).contains("late") {
+            break;
+        }
+        system.turn();
+    }
+    assert!(
+        system.output(server).contains("late"),
+        "{}",
+        system.written()
+    );
+    for down in [true, false] {
+        let posted = system.ipc.lock().events.button(server, 0, down).unwrap();
+        *system.woken.lock().unwrap() = posted;
+        system.turns(2);
+    }
+    system.turns(20000);
+    assert_eq!(system.output(client), "timeout\n");
+    assert_eq!(
+        system.output(server),
+        "True\nlate\nbutton 1\nbutton 2\nticked\n"
+    );
+}
+
+#[test]
+fn a_closed_watched_object_is_told_once() {
+    let program = "import ipc, zeniba\ns = ipc.serve('y')\n\
+                   for watch, error in (([1], TypeError), ([s] * 9, ValueError), (s, TypeError)):\n    \
+                   try:\n        zeniba.events(watch=watch)\n    except error:\n        \
+                   print('refused')\ne = zeniba.events(every=5, watch=[s])\ns.close()\n\
+                   print([next(e)[0] for _ in range(4)])\n\
+                   try:\n    s.recv(timeout_ms=0)\nexcept OSError:\n    print('closed')\n\
+                   again = ipc.serve('y')\nprint('again')\n";
+    let mut system = System::new(&[program]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(500);
+    assert_eq!(
+        system.output(id),
+        "refused\nrefused\nrefused\n[4, 3, 3, 3]\nclosed\nagain\n"
+    );
+}
+
+/// Fills the arena until `free` small blocks of it are left.
+const FILL: &str = "
+def fill(free):
+    node = None
+    try:
+        while True:
+            node = (node,)
+    except MemoryError:
+        pass
+    for i in range(free):
+        node = node[0]
+    return node
+";
+
+/// A `recv` that fails for memory leaves what it was to get as it was,
+/// wherever the memory ends, also when the program receives something else
+/// before it asks again. With another call open, each reply goes to its own
+/// client.
+#[test]
+fn a_recv_without_memory_loses_and_mixes_up_nothing() {
+    let server = std::format!(
+        "import ipc, time\n{FILL}
+s = ipc.serve('x')
+failed = [0, 0]
+for free in range(0, 160):
+    first, call = s.recv()
+    time.sleep_ms(30)
+    node = fill(free)
+    try:
+        second, other = s.recv(timeout_ms=1000)
+    except MemoryError:
+        node = None
+        failed[0] += 1
+        second, other = s.recv(timeout_ms=1000)
+    node = None
+    t = ipc.subscribe('level')
+    node = fill(free)
+    try:
+        level = t.recv(timeout_ms=0)
+    except MemoryError:
+        node = None
+        failed[1] += 1
+        # Something else comes in between.
+        call.reply(first)
+        first, call = other.reply(second), None
+        third, call = s.recv()
+        call.reply(third)
+        first = None
+        level = t.recv(timeout_ms=0)
+    node = None
+    assert level == ['level', [1.5, 'text']], level
+    if first is not None:
+        call.reply(first)
+        other.reply(second)
+    t.close()
+print(failed[0] > 3, failed[1] > 3)
+while True:
+    value, call = s.recv()
+    call.reply(value)
+"
+    );
+    let client = |who: &str, first: &str| {
+        std::format!(
+            "import ipc, time\ntime.sleep_ms(1000)\n{first}\
+             for i in range(310):\n    \
+             sent = ['{who}', i, [1.5, 'a text', b'bytes'], {{'key': [i]}}]\n    \
+             got = ipc.request('x', sent, timeout_ms=30000)\n    \
+             if got != sent:\n        print('{who} got', got)\n\
+             print('done')\ntime.sleep_ms(1000000)\n"
+        )
+    };
+    let a = client("A", "ipc.publish('level', ['level', [1.5, 'text']])\n");
+    // The client runs out of memory too, wherever a reply finds it. A reply
+    // that cannot be made is lost, and takes up none of the requests that a
+    // program may have open.
+    let b = std::format!(
+        "import ipc, time\ntime.sleep_ms(1000)\n{FILL}
+failed = 0
+for i in range(150):
+    sent = ['B', i, [1.5, 'a text', b'bytes'], {{'key': [i]}}]
+    node = fill(i)
+    try:
+        got = ipc.request('x', sent, timeout_ms=30000)
+    except MemoryError:
+        node = None
+        failed += 1
+        got = ipc.request('x', sent, timeout_ms=30000)
+    node = None
+    if got != sent:
+        print('B got', got)
+print('done', failed > 3)
+time.sleep_ms(1000000)
+"
+    );
+    let leaked = |source: String| -> &'static str { Box::leak(source.into_boxed_str()) };
+    let mut system = System::new(&[leaked(server), leaked(a), leaked(b)]);
+    let server = system.start(Place::Foreground, 0);
+    let a = system.start(Place::Background, 1);
+    let b = system.start(Place::Background, 2);
+    system.turns(100_000);
+    assert!(
+        system.output(server).starts_with("True True\n"),
+        "{}",
+        system.output(server)
+    );
+    assert_eq!(system.output(a), "done\n");
+    assert_eq!(system.output(b), "done True\n");
+}
+
+/// A publisher that leaves after a `recv` has failed takes its value with it:
+/// the next `recv` raises, and does not then give the old value.
+#[test]
+fn a_value_that_could_not_be_made_goes_with_its_publisher() {
+    let subscriber = std::format!(
+        "import ipc, time\n{FILL}
+t = ipc.subscribe('level')
+time.sleep_ms(1000)
+node = fill(0)
+try:
+    t.recv(timeout_ms=0)
+except MemoryError:
+    print('no memory')
+node = None
+ipc.publish('failed', 1)
+time.sleep_ms(2000)
+for i in range(2):
+    try:
+        print(t.recv(timeout_ms=0))
+    except ipc.PeerGone:
+        print('gone')
+    except ipc.Timeout:
+        print('nothing')
+"
+    );
+    let publisher = "import ipc\nfailed = ipc.subscribe('failed')\n\
+                     ipc.publish('level', [1.5, 'text', [2], {'k': 3}])\nfailed.recv()\n";
+    let leaked: &'static str = Box::leak(subscriber.into_boxed_str());
+    let mut system = System::new(&[leaked, publisher]);
+    let subscriber = system.start(Place::Foreground, 0);
+    system.start(Place::Background, 1);
+    system.turns(20_000);
+    assert_eq!(system.output(subscriber), "no memory\ngone\nnothing\n");
+}
+
+/// A request that can no longer be answered makes room in the table of calls
+/// before one that can.
+#[test]
+fn a_request_that_has_time_keeps_its_call() {
+    let server = "import ipc, time\ns = ipc.serve('x')\n\
+                  value, first = s.recv()\nprint(value)\n\
+                  taken = 0\nwhile True:\n    try:\n        value, call = s.recv(timeout_ms=1000)\n    except ipc.Timeout:\n        break\n    taken += 1\n\
+                  print(taken > 8, first.reply('kept'))\n";
+    let patient = "import ipc, time\ntime.sleep_ms(1000)\n\
+                   print(ipc.request('x', 'patient', timeout_ms=60000))\n";
+    let hasty = "import ipc, time\ntime.sleep_ms(1100)\n\
+                 for i in range(12):\n    try:\n        ipc.request('x', i, timeout_ms=100)\n    \
+                 except ipc.Timeout:\n        pass\nprint('done')\n";
+    let mut system = System::new(&[server, patient, hasty]);
+    let server = system.start(Place::Foreground, 0);
+    let patient = system.start(Place::Background, 1);
+    let hasty = system.start(Place::Background, 2);
+    system.turns(20_000);
+    assert_eq!(system.output(server), "patient\nTrue True\n");
+    assert_eq!(system.output(patient), "kept\n");
+    assert_eq!(system.output(hasty), "done\n");
+}
+
+/// A refused argument says which it was.
+#[test]
+fn a_refused_argument_of_ipc_says_why() {
+    let source = "import ipc\ndef why(call):\n    try:\n        call()\n    \
+                  except ValueError as error:\n        print(error)\n\
+                  why(lambda: ipc.serve('A'))\ns = ipc.serve('a')\n\
+                  why(lambda: ipc.serve('b'))\nwhy(lambda: ipc.request('a', 1, timeout_ms=0))\n\
+                  why(lambda: ipc.publish('t', 'x' * 3000))\n\
+                  why(lambda: ipc.publish('t', {'k' * 3000: 1}))\n\
+                  why(lambda: ipc.publish('t', ['x' * 300] * 2))\n\
+                  why(lambda: ipc.subscribe('a' * 3000))\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(2000);
+    assert_eq!(
+        system.output(id),
+        "bad name\na program has one service\ntimeout_ms must be 1 to 60000\n\
+         value too long or too deep\nvalue too long or too deep\n\
+         value too long or too deep\nbad name\n"
+    );
+}
+
+/// `events` keeps what its `watch` list holds when it is made.
+#[test]
+fn a_later_change_of_the_watch_list_does_nothing() {
+    let watcher = "import ipc, time, zeniba\na = ipc.subscribe('a')\nb = ipc.subscribe('b')\n\
+                   watch = [a]\nevents = zeniba.events(watch=watch)\nwatch[0] = b\n\
+                   watch.append(b)\nipc.publish('ready', 1)\nkind, what = next(events)\n\
+                   print(kind == zeniba.READY, what is a, what.recv(timeout_ms=0))\n";
+    let publisher = "import ipc\nready = ipc.subscribe('ready')\nready.recv()\n\
+                     ipc.publish('a', 'for a')\nready.recv()\n";
+    let mut system = System::new(&[watcher, publisher]);
+    let watcher = system.start(Place::Foreground, 0);
+    system.start(Place::Background, 1);
+    system.turns(5000);
+    assert_eq!(system.output(watcher), "True True for a\n");
+}
+
+/// What is there when a wait ends is given, however late that is.
+#[test]
+fn a_value_that_is_there_after_the_time_is_given() {
+    let subscriber = "import ipc\ns = ipc.subscribe('level')\nprint('waits')\n\
+                      print(s.recv(timeout_ms=20))\n";
+    let publisher = "import ipc, time\nipc.subscribe('go').recv()\nipc.publish('level', 7)\n\
+                     time.sleep_ms(100000)\n";
+    let mut system = System::new(&[subscriber, publisher]);
+    let id = system.start(Place::Foreground, 0);
+    system.start(Place::Background, 1);
+    for _ in 0..2000 {
+        system.turn();
+        if system.output(id) == "waits\n" {
+            break;
+        }
+    }
+    // The subscriber gets no turn for far longer than its time, in which the
+    // value comes.
+    let now = system.now();
+    let woken = system.ipc.lock().topics.publish(id, "go", &[0]).unwrap();
+    let all = system.woken.lock().unwrap().union(woken);
+    *system.woken.lock().unwrap() = all;
+    for _ in 0..2000 {
+        system.step(false);
+        system.supervise();
+    }
+    assert!(system.now().0 > now.0 + 100);
+    system.turns(100);
+    assert_eq!(system.output(id), "waits\n7\n");
+}
+
+/// A dictionary that had many keys is refused, not walked in one long step. A
+/// copy of it has only the keys it has now.
+#[test]
+fn a_dictionary_with_many_deleted_keys_is_refused() {
+    let source = "import ipc\n\
+                  def with_deleted(n):\n    d = {}\n    for i in range(n):\n        d[i] = i\n    \
+                  d['kept'] = 1\n    for i in range(n):\n        del d[i]\n    return d\n\
+                  d = with_deleted(600)\nipc.publish('t', d)\nprint('published')\n\
+                  try:\n    ipc.publish('t', [d, d])\nexcept ValueError as error:\n    \
+                  print(error)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(20_000);
+    assert_eq!(system.output(id), "published\nvalue too long or too deep\n");
+}
+
+/// The 1,024 places are those of the whole value: a dictionary that has no key
+/// left uses them up like any other, and so does one that is there many times.
+#[test]
+fn deleted_keys_count_for_the_whole_value() {
+    let source = "import ipc\nd = {}\ni = 0\nwhile i < 600:\n    d[i] = i\n    i += 1\n\
+                  i = 0\nwhile i < 600:\n    del d[i]\n    i += 1\n\
+                  ipc.publish('t', d)\nprint('once')\n\
+                  for value in ([d, d], (d,) * 8):\n    try:\n        ipc.publish('t', value)\n    \
+                  except ValueError as error:\n        print(error)\n\
+                  ipc.publish('t', [dict(d)] * 8)\nipc.publish('t', [d.copy()] * 8)\n\
+                  print('copies')\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(20_000);
+    assert_eq!(
+        system.output(id),
+        "once\nvalue too long or too deep\nvalue too long or too deep\ncopies\n"
+    );
+}
+
+/// The live key before the deleted ones, and many dictionaries that have no
+/// key left: each uses up places.
+#[test]
+fn deleted_keys_behind_a_key_and_in_many_dictionaries_count() {
+    let source = "import ipc\ndef emptied(first, n):\n    d = {}\n    if first:\n        \
+                  d['kept'] = 1\n    i = 0\n    while i < n:\n        d[i] = i\n        i += 1\n    \
+                  i = 0\n    while i < n:\n        del d[i]\n        i += 1\n    return d\n\
+                  def send(value):\n    try:\n        ipc.publish('t', value)\n        \
+                  print('sent')\n    except ValueError as error:\n        print(error)\n\
+                  a = emptied(True, 600)\nsend(a)\nsend([a, a])\nsend([dict(a), a.copy()])\n\
+                  a = None\nmany = [emptied(False, 300), emptied(False, 300), \
+                  emptied(False, 300)]\nsend(many)\nmany.append(emptied(False, 300))\nsend(many)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(20_000);
+    assert_eq!(
+        system.output(id),
+        "sent\nvalue too long or too deep\nsent\nsent\nvalue too long or too deep\n"
+    );
+}
+
+/// A name that is too long is refused unread, as `bytes` too, which are not
+/// asked first whether they are a text. A short one is.
+#[test]
+fn a_long_name_of_bytes_is_not_decoded() {
+    let source = "import ipc\n\
+                  calls = (ipc.serve, ipc.subscribe, ipc.unpublish,\n         \
+                  lambda name: ipc.publish(name, 1), lambda name: ipc.request(name, 1))\n\
+                  for name in (b'a' * 32 + b'\\xff', b'\\xff'):\n    for call in calls:\n        \
+                  try:\n            call(name)\n        except UnicodeError:\n            \
+                  print('unicode')\n        except ValueError as error:\n            \
+                  print(error)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(5000);
+    assert_eq!(
+        system.output(id),
+        "bad name\n".repeat(5) + &"unicode\n".repeat(5)
+    );
+}
+
+/// Reading the number of an exception of `ipc` does not change its text.
+#[test]
+fn an_exception_of_ipc_keeps_its_text() {
+    let source = "import ipc\ntry:\n    ipc.request('none', 1)\nexcept ipc.Missing as error:\n    \
+                  print(str(error))\n    print(error.errno, error.args)\n    print(str(error))\n\
+                  print(str(ipc.Timeout(110)), str(ipc.PeerGone(104)), str(ipc.Busy(16)))\n\
+                  print(OSError(105))\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(2000);
+    assert_eq!(
+        system.output(id),
+        "[Errno 2] ENOENT\n2 (2,)\n[Errno 2] ENOENT\n\
+         [Errno 110] ETIMEDOUT [Errno 104] ECONNRESET [Errno 16] EBUSY\n[Errno 105] ENOBUFS\n"
+    );
 }

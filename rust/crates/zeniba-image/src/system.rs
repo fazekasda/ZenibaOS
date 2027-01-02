@@ -269,6 +269,10 @@ impl Platform for Badge {
         }
         taken
     }
+
+    fn wake(&mut self, set: WakeSet) {
+        wake(set);
+    }
 }
 
 const fn source_of(slot: Slot) -> Option<Source> {

@@ -62,8 +62,9 @@ kinds! {
     Tuple = 9 => Layout::Values { prefix: 0 },
     /// Raw words: see `dict`. Values: the blocks of the table.
     Dict = 10 => Layout::Values { prefix: crate::dict::RAW_WORDS as u32 },
-    /// A system object. The host hears of its death.
-    Handle = 11 => Layout::Raw,
+    /// A system object. The host hears of its death. Raw words: the number, the
+    /// type and the kind. Value: what its module attaches.
+    Handle = 11 => Layout::Values { prefix: 4 },
     /// A `Values` or `Tuple` block that is still being written.
     Filling = 12 => Layout::Filling,
     /// A function of a module: see `code`.

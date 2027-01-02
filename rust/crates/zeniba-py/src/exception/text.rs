@@ -36,7 +36,7 @@ use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
 use crate::vm::display::emit;
-use crate::{Class, Constant, Context, Error, Fault, Later, Value};
+use crate::{Class, Constant, Context, Error, Fault, Later, Refused, Value};
 use crate::{bytearray, float, format, memoryview};
 
 /// The most bytes that one step of [`write_part`] writes.
@@ -266,15 +266,23 @@ fn follow(
     Ok(Shown::Further(*at))
 }
 
-/// The name of the error number, for an `OSError` itself with one or two
-/// arguments.
+/// The name of the error number, for an `OSError` itself or one of `ipc` with
+/// one or two arguments.
 fn errno(
     cx: &Context<'_, '_>,
     exception: Value,
     args: Value,
     count: usize,
 ) -> Result<Option<&'static [u8]>, Fault> {
-    if super::base_class_of(cx.heap, exception)? != object::OS_ERROR || !(1..=2).contains(&count) {
+    let numbered = [
+        object::OS_ERROR,
+        object::IPC_TIMEOUT,
+        object::IPC_PEER_GONE,
+        object::IPC_BUSY,
+        object::IPC_MISSING,
+    ];
+    let class = super::base_class_of(cx.heap, exception)?;
+    if !numbered.contains(&class) || !(1..=2).contains(&count) {
         return Ok(None);
     }
     errno_name(cx, args)
@@ -723,9 +731,21 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::NumberTooLong => one(b"number too long"),
         Error::SeparatorTooLong => one(b"separator too long"),
         Error::EveryRange => one(b"every must be 1 to 8388607"),
+        Error::Refused(why) => one(match why {
+            Refused::Name => b"bad name",
+            Refused::SecondService => b"a program has one service",
+            Refused::Value => b"value too long or too deep",
+            Refused::Timeout => b"timeout_ms must be 1 to 60000",
+        }),
         Error::InvalidArgument => one(b"[Errno 22] EINVAL"),
         Error::Busy => one(b"[Errno 16] EBUSY"),
         Error::NotPermitted => one(b"[Errno 1] EPERM"),
+        Error::Ipc(2) => one(b"[Errno 2] ENOENT"),
+        Error::Ipc(12) => one(b"[Errno 12] ENOMEM"),
+        Error::Ipc(104) => one(b"[Errno 104] ECONNRESET"),
+        Error::Ipc(105) => one(b"[Errno 105] ENOBUFS"),
+        Error::Ipc(110) => one(b"[Errno 110] ETIMEDOUT"),
+        Error::Ipc(_) => one(b"[Errno 16] EBUSY"),
         Error::DictEmpty => one(b"popitem(): dictionary is empty"),
         Error::SetEmpty => one(b"pop from an empty set"),
         Error::BaseType(name) => around(b"type '", Text(name), b"' isn't an acceptable base type"),

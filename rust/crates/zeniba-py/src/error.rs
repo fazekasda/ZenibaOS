@@ -335,8 +335,24 @@ pub enum Error {
     Busy,
     /// `OSError: [Errno 1] EPERM`.
     NotPermitted,
+    /// An error of `ipc` with this number: one of its own types of exception
+    /// for those that have one, else `OSError`.
+    Ipc(u32),
     /// `ValueError: every must be 1 to 8388607`, of `zeniba.events`.
     EveryRange,
+    /// `ValueError` for an argument of `ipc`.
+    Refused(Refused),
+}
+
+/// What is wrong with an argument of a call of `ipc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The name of a service or topic.
+    Name,
+    SecondService,
+    /// A value that cannot go in one message.
+    Value,
+    Timeout,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -462,10 +478,18 @@ impl Error {
             | Self::NumberTooLong
             | Self::SeparatorTooLong
             | Self::EveryRange
+            | Self::Refused(_)
             | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
             Self::InvalidArgument | Self::Busy | Self::NotPermitted => object::OS_ERROR,
+            Self::Ipc(number) => match number {
+                2 => object::IPC_MISSING,
+                16 => object::IPC_BUSY,
+                104 => object::IPC_PEER_GONE,
+                110 => object::IPC_TIMEOUT,
+                _ => object::OS_ERROR,
+            },
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -704,8 +728,9 @@ impl Error {
             Self::SeparatorTooLong => none(133),
             Self::Busy => none(135),
             Self::NotPermitted => none(136),
-            // 137 is of `ipc`.
+            Self::Ipc(n) => count(137, n, 0),
             Self::EveryRange => none(138),
+            Self::Refused(why) => count(139, why as u32, 0),
         }
     }
 
@@ -882,7 +907,14 @@ impl Error {
             134 => Self::CannotMake(first),
             135 => Self::Busy,
             136 => Self::NotPermitted,
+            137 => Self::Ipc(a),
             138 => Self::EveryRange,
+            139 => Self::Refused(match a {
+                0 => Refused::Name,
+                1 => Refused::SecondService,
+                2 => Refused::Value,
+                _ => Refused::Timeout,
+            }),
             _ => return None,
         })
     }
