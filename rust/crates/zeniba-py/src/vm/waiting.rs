@@ -129,6 +129,9 @@ impl Vm<'_> {
             true => object::CALLED_NEXT_JOB,
             false => object::WAIT_JOB,
         };
+        if next {
+            keeps_receiver(&started, first)?;
+        }
         self.clear(args)?;
         self.wait_for(job, called, started, site.operands(), after)
     }
@@ -138,6 +141,7 @@ impl Vm<'_> {
         self.room_to_wait(object::NEXT_WAIT_JOB)?;
         let (called, function) = handle::next_of(&self.context(), handle)?;
         let started = function.start(&mut self.context(), &[handle], &[])?;
+        keeps_receiver(&started, Some(handle))?;
         self.wait_for(object::NEXT_WAIT_JOB, called, started, 0, After::Next(0))?;
         Ok(())
     }
@@ -174,5 +178,15 @@ impl Vm<'_> {
         frame.waiting = true;
         frame.wait = started.operation;
         Ok(flow)
+    }
+}
+
+/// The second part of `__next__` takes the first kept value, and so raises for
+/// a closed iterator only if that is the handle of the call. The types of the
+/// module say that it is a handle of this type, not which one.
+fn keeps_receiver(started: &Started, handle: Option<Value>) -> Result<(), Fault> {
+    match started.kept.first().copied() == handle {
+        true => Ok(()),
+        false => Err(Fault::Corrupt),
     }
 }

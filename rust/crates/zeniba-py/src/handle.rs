@@ -125,8 +125,16 @@ impl PyType {
                     matches!(methods[at].1.call, Call::Waits { .. }),
                     "`__next__` is a function that waits"
                 );
-                let params = methods[at].1.params;
-                assert!(params.len() == 1, "`__next__` takes the handle alone");
+                // A loop gives the handle and nothing else, and the VM
+                // looks at the first argument only.
+                let function = methods[at].1;
+                assert!(
+                    function.params.len() == 1
+                        && function.params[0].required
+                        && !function.keywords
+                        && !function.rest,
+                    "`__next__` takes the handle alone: no rest, no keywords, no default"
+                );
                 next = Some(methods[at].1);
             }
             at += 1;
