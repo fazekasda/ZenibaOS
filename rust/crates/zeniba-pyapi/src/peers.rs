@@ -8,10 +8,10 @@
 use core::num::NonZeroU64;
 
 use zeniba_core::codec::HANDLE;
-use zeniba_core::{Error, Ipc, ProcessId, StreamEnd, Time, TimerId, WakeSet};
+use zeniba_core::{Buffers, Error, Ipc, ProcessId, StreamEnd, Time, TimerId, WakeSet};
 use zeniba_core::{MESSAGE, News, RequestId, STREAM_COPY, SubscriptionId, Target, Token};
 
-use crate::pipes::{Going, OFFERS, Pipes, Sent, handles, withdraw};
+use crate::pipes::{Going, OFFERS, Pipes, Sent, handles, refuse, withdraw};
 use crate::process::{Short, WAITS, cancel, next_object};
 
 /// The longest name of a service or topic.
@@ -69,6 +69,26 @@ pub(crate) enum Ask {
         timeout_ms: Option<u32>,
         deadline: Option<Time>,
     },
+    /// A new shared buffer for the object `number`.
+    Buffer {
+        number: NonZeroU64,
+        size: u32,
+    },
+    /// The chunk `slot` into the buffer, with the outcome as for
+    /// [`Self::Read`].
+    Fill {
+        buffer: NonZeroU64,
+        slot: usize,
+    },
+    Seal {
+        buffer: NonZeroU64,
+    },
+    /// An offer of the buffer to `to`, for the object `number`.
+    Grant {
+        buffer: NonZeroU64,
+        to: To,
+        number: NonZeroU64,
+    },
     /// A piece of the chunk `slot` into the stream, with the outcome as for
     /// [`Self::Read`].
     Write {
@@ -106,6 +126,7 @@ impl Ask {
                 | Self::News { .. }
                 | Self::Read { .. }
                 | Self::Write { .. }
+                | Self::Fill { .. }
                 | Self::Request { sent: Some(_), .. }
         )
     }
@@ -116,6 +137,9 @@ impl Ask {
             Self::Recv { service, .. } => Some(service),
             Self::News { subscription, .. } => Some(subscription),
             Self::Read { stream, .. } | Self::Write { stream, .. } => Some(stream),
+            Self::Fill { buffer, .. } | Self::Seal { buffer } | Self::Grant { buffer, .. } => {
+                Some(buffer)
+            }
             _ => None,
         }
     }
@@ -178,6 +202,9 @@ struct Coming {
     closed: bool,
     /// Whether it writes, `None` for an end that offers nothing any more.
     writes: Option<bool>,
+    /// The bytes of a granted buffer, `None` for a stream and for a grant
+    /// that gives nothing any more.
+    len: Option<u32>,
 }
 
 pub(crate) struct Peers {
@@ -350,22 +377,27 @@ impl Peers {
     /// objects. `Limit` when the process has no room for all of them.
     fn number_ends(
         &mut self,
-        ipc: &Ipc<'_>,
+        ipc: &mut Ipc<'_>,
         process: ProcessId,
         objects: &mut u64,
     ) -> Result<(), Error> {
-        let room = self.pipes.room_for_ends().min(ipc.streams.room(process));
+        let ends = self.pipes.room_for_ends().min(ipc.streams.room(process));
+        let buffers = self.pipes.room_for_buffers();
+        let buffers = buffers.min(ipc.buffers.room(process));
         let inbox = self.inbox.get(..self.inbox_len).unwrap_or_default();
-        if handles(inbox).count() > room {
+        let granted = handles(inbox).filter(Buffers::is_grant).count();
+        if granted > buffers || handles(inbox).count() - granted > ends {
             return Err(Error::Limit);
         }
         for (end, handle) in self.ends.iter_mut().zip(handles(inbox)) {
             let offered = ipc.streams.offered_end(process, &handle);
+            let len = ipc.buffers.offered_length(process, &handle).ok();
             *end = Some(Coming {
                 handle,
                 number: next_object(objects),
                 closed: false,
                 writes: offered.map(|end| end == StreamEnd::Writer),
+                len: len.map(|len| len as u32),
             });
         }
         Ok(())
@@ -374,15 +406,25 @@ impl Peers {
     /// Takes the ends of a value that the program has.
     fn accept(&mut self, ipc: &mut Ipc<'_>, process: ProcessId) {
         for end in self.ends.iter().flatten() {
-            self.pipes
-                .accept(ipc, process, &end.handle, end.number, end.closed);
+            let take = match Buffers::is_grant(&end.handle) {
+                true => Pipes::accept_buffer,
+                false => Pipes::accept,
+            };
+            take(
+                &mut self.pipes,
+                ipc,
+                process,
+                &end.handle,
+                end.number,
+                end.closed,
+            );
         }
     }
 
     /// Refuses what the value of the inbox offers, as nobody will get it. The
     /// makers see their peer as dead.
     fn refuse(&mut self, ipc: &mut Ipc<'_>, process: ProcessId, wake: &mut WakeSet) {
-        refuse(ipc, process, self.inbox(), wake);
+        refuse_all(ipc, process, self.inbox(), wake);
         self.seen = Seen::Nothing;
         self.ends = [None; OFFERS];
     }
@@ -396,6 +438,18 @@ impl Peers {
         }
         let mut all = self.ends.iter().flatten();
         all.find(|end| end.number == number && !end.closed)?.writes
+    }
+
+    /// The buffer of the object `number`. One that has just come is not
+    /// accepted yet when the program first asks.
+    pub(crate) fn buffer(&self, number: NonZeroU64) -> Option<(u32, u32, bool)> {
+        if let Some(held) = self.pipes.buffer(number) {
+            return held.id.map(|_| (held.len, held.size, held.sealed));
+        }
+        let mut all = self.ends.iter().flatten();
+        let end = all.find(|end| end.number == number && !end.closed)?;
+        let len = end.len.filter(|_| self.made)?;
+        Some((len, len, true))
     }
 
     /// The numbers of the ends in the value.
@@ -491,7 +545,7 @@ impl Peers {
                 *entry = None;
             }
         }
-        self.pipes.tidy(ipc, &mut wake);
+        self.pipes.tidy(ipc, process, &mut wake);
         wake
     }
 
@@ -604,7 +658,7 @@ impl Peers {
                 let replied = sent.is_some();
                 match sent {
                     Some(woken) => *wake = wake.union(woken),
-                    None => withdraw(ipc, &offers),
+                    None => withdraw(ipc, process, &offers),
                 }
                 return Some(Outcome::Bool(replied));
             }
@@ -655,7 +709,7 @@ impl Peers {
                 }
                 Ok(None) => return None,
                 Ok(Some(Err(error))) | Err(error) => {
-                    withdraw(ipc, offers);
+                    withdraw(ipc, process, offers);
                     code(error)
                 }
             },
@@ -673,11 +727,31 @@ impl Peers {
                     let made = self
                         .pipes
                         .create(ipc, process, peer, name, *writer, capacity, *numbers);
-                    made.map_err(|error| match error {
-                        // No room in the pool.
-                        Error::Busy => NO_MEMORY,
-                        _ => code(error),
-                    })
+                    made.map_err(pool_code)
+                });
+                made.map_or_else(|code| code, |()| OK)
+            }
+            Ask::Buffer { number, size } => {
+                let made = self.pipes.make_buffer(ipc, process, *size, *number);
+                made.map_or_else(pool_code, |()| OK)
+            }
+            Ask::Fill { buffer, slot } => {
+                let (chunk, len) = self.chunks.get(*slot)?;
+                let bytes = chunk.get(..*len).unwrap_or_default();
+                match self.pipes.fill(ipc, *buffer, bytes) {
+                    // At most a chunk.
+                    Ok(count) => count as i32,
+                    Err(error) => -stream_errno(error),
+                }
+            }
+            Ask::Seal { buffer } => self.pipes.seal(ipc, *buffer).map_or_else(code, |()| OK),
+            Ask::Grant { buffer, to, number } => {
+                let made = self.peer_of(ipc, to).and_then(|(peer, name)| {
+                    if peer == process {
+                        return Err(BAD_PEER);
+                    }
+                    let made = self.pipes.grant(ipc, *buffer, peer, name, *number);
+                    made.map_err(code)
                 });
                 made.map_or_else(|code| code, |()| OK)
             }
@@ -867,6 +941,14 @@ pub(crate) enum Outcome {
     Bool(bool),
 }
 
+/// As [`code`] for what takes pages of the pool, which may have none left.
+fn pool_code(error: Error) -> i32 {
+    match error {
+        Error::Busy => NO_MEMORY,
+        _ => code(error),
+    }
+}
+
 /// As [`code`] for a read or a write, where every outcome is an `errno`.
 fn stream_errno(error: Error) -> i32 {
     match error {
@@ -895,12 +977,10 @@ fn wait(
     None
 }
 
-/// Refuses every end that the message in `bytes` offers the process.
-fn refuse(ipc: &mut Ipc<'_>, process: ProcessId, bytes: &[u8], wake: &mut WakeSet) {
+/// Refuses every offer that the message in `bytes` makes to the process.
+fn refuse_all(ipc: &mut Ipc<'_>, process: ProcessId, bytes: &[u8], wake: &mut WakeSet) {
     for handle in handles(bytes) {
-        if let Ok(woken) = ipc.streams.refuse(&mut ipc.pool, process, &handle) {
-            *wake = wake.union(woken);
-        }
+        refuse(ipc, process, &handle, wake);
     }
 }
 
@@ -921,10 +1001,10 @@ pub(crate) fn abandon(
         // A reply that waits is dropped, and what it offers refused.
         let mut bytes = [0; MESSAGE];
         if let Ok(Some(Ok(length))) = ipc.requests.take_reply(process, *request, &mut bytes) {
-            refuse(ipc, process, bytes.get(..length).unwrap_or_default(), wake);
+            refuse_all(ipc, process, bytes.get(..length).unwrap_or_default(), wake);
         }
         let _ = ipc.requests.cancel(process, *request);
-        withdraw(ipc, offers);
+        withdraw(ipc, process, offers);
     }
 }
 

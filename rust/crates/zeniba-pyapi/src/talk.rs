@@ -12,8 +12,8 @@ pub mod ipc {
 
     use zeniba_core::codec::{Item, Reader, Writer};
     use zeniba_core::{
-        MESSAGE, STREAM_COPY, STREAM_MAX, STREAM_MIN, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS,
-        valid_name,
+        BUFFER_COPY, BUFFER_PER_PROCESS, Buffers, MESSAGE, STREAM_COPY, STREAM_MAX, STREAM_MIN,
+        TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS, valid_name,
     };
     use zeniba_py::bind::{Front, Head, NewBytes, Py, Waits};
     use zeniba_py::handle::{Handle, NewHandle, PyClass};
@@ -22,7 +22,7 @@ pub mod ipc {
 
     use super::Value;
     use crate::peers::{Ask, BAD_OFFER, BAD_PEER, BAD_VALUE, NAME_MAX, Name, OK, To};
-    use crate::pipes::{Going, OFFERS};
+    use crate::pipes::{Going, OFFERS, handles};
     use crate::process::ProcessState;
 
     /// Nothing came in time.
@@ -60,6 +60,154 @@ pub mod ipc {
     /// made for, in a request or a reply.
     #[py_class(kind = 21, name = "Offer")]
     pub struct Offer;
+
+    /// A shared buffer: bytes that one program writes once and that it and
+    /// others then read. `with` or `close()` gives it up, after which a view
+    /// of it must not be read.
+    #[py_class(kind = 22, name = "Buffer")]
+    pub struct Shared;
+
+    /// A new shared buffer that takes `size` bytes, 1 to 262144, which
+    /// `write` appends and `seal` ends. `OSError(105)` for a program with 16
+    /// buffers or 262144 bytes of them, `OSError(12)` without room for the
+    /// bytes.
+    #[py_fn(finish = buffered)]
+    pub fn buffer(mut py: Py, size: u32) -> Result<Waits<(NewHandle<Shared>,)>, Fault> {
+        if size == 0 || size as usize > BUFFER_PER_PROCESS {
+            return Err(py.raise(Error::Refused(Refused::BufferSize)));
+        }
+        let handle = py.new_handle::<Shared>()?;
+        let mut operation = 0;
+        let handle = py.commit_open(handle, (), |state: &mut ProcessState, ()| {
+            let number = state.new_object();
+            operation = state.ask(Ask::Buffer { number, size });
+            Ok(number)
+        })?;
+        Ok(Waits::new(operation, (handle,)))
+    }
+
+    #[py_finish]
+    pub fn buffered(
+        mut py: Py,
+        outcome: Value,
+        handle: NewHandle<Shared>,
+    ) -> Result<NewHandle<Shared>, Fault> {
+        check(&mut py, outcome)?;
+        Ok(handle)
+    }
+
+    /// The bytes written, the size and whether it is sealed. `ValueError` for
+    /// a buffer that is gone.
+    fn held(py: &mut Py, this: Handle<Shared>) -> Result<(u32, u32, bool), Fault> {
+        match py.ask_as::<ProcessState>()?.peers.buffer(this.number()) {
+            Some(held) => Ok(held),
+            None => Err(py.raise(Error::StaleShared)),
+        }
+    }
+
+    /// Appends the start of `data`, no more than 512 bytes, and gives how many
+    /// that was: the rest is for the next call. `ValueError` once the buffer
+    /// is sealed, or for bytes when it is full.
+    #[py_method(Shared, name = "write", finish = filled, returns = "int")]
+    pub fn fill(
+        mut py: Py,
+        this: Handle<Shared>,
+        data: Front,
+    ) -> Result<Waits<(Handle<Shared>,)>, Fault> {
+        let (written, size, sealed) = held(&mut py, this)?;
+        let mut chunk = [0; BUFFER_COPY];
+        let len = py.front_of(data, &mut chunk)?;
+        if sealed || (written == size && len != 0) {
+            return Err(py.raise(Error::Refused(Refused::Full)));
+        }
+        let buffer = this.number();
+        let state = py.commit::<ProcessState>()?;
+        let slot = state.free_wait();
+        if let Some(entry) = state.peers.chunks.get_mut(slot) {
+            *entry = (chunk, len);
+        }
+        let operation = state.ask(Ask::Fill { buffer, slot });
+        Ok(Waits::new(operation, (this,)))
+    }
+
+    #[py_finish]
+    pub fn filled(mut py: Py, outcome: Value, _this: Handle<Shared>) -> Result<Value, Fault> {
+        count(&mut py, outcome)?;
+        Ok(outcome)
+    }
+
+    /// Ends the writing: from now on the buffer can be read and granted.
+    /// `ValueError` for a sealed one.
+    #[py_method(Shared, name = "seal", finish = sealed)]
+    pub fn seal(mut py: Py, this: Handle<Shared>) -> Result<Waits<(Handle<Shared>,)>, Fault> {
+        if held(&mut py, this)?.2 {
+            return Err(py.raise(Error::Refused(Refused::Full)));
+        }
+        let buffer = this.number();
+        let state = py.commit::<ProcessState>()?;
+        let operation = state.ask(Ask::Seal { buffer });
+        Ok(Waits::new(operation, (this,)))
+    }
+
+    #[py_finish]
+    pub fn sealed(mut py: Py, outcome: Value, _this: Handle<Shared>) -> Result<(), Fault> {
+        check(&mut py, outcome)
+    }
+
+    /// What `grant` keeps while it waits.
+    type Granting = (Handle<Shared>, NewHandle<Offer>);
+
+    /// An offer of this buffer to `to`, a service name or a `Call`. It goes
+    /// as the offer of a stream does. `ValueError` before the buffer is
+    /// sealed and for a grant to this program itself, `OSError(105)` for a
+    /// program with 16 buffers and grants.
+    #[py_method(Shared, name = "grant", finish = granted, returns = "Offer")]
+    pub fn grant(mut py: Py, this: Handle<Shared>, to: Value) -> Result<Waits<Granting>, Fault> {
+        if !held(&mut py, this)?.2 {
+            return Err(py.raise(Error::Refused(Refused::Unsealed)));
+        }
+        let to = target(&mut py, to)?;
+        let offer = py.new_handle::<Offer>()?;
+        let buffer = this.number();
+        let mut operation = 0;
+        let offer = py.commit_open(offer, (), |state: &mut ProcessState, ()| {
+            let number = state.new_object();
+            operation = state.ask(Ask::Grant { buffer, to, number });
+            Ok(number)
+        })?;
+        Ok(Waits::new(operation, (this, offer)))
+    }
+
+    #[py_finish]
+    pub fn granted(
+        mut py: Py,
+        outcome: Value,
+        _this: Handle<Shared>,
+        offer: NewHandle<Offer>,
+    ) -> Result<NewHandle<Offer>, Fault> {
+        check(&mut py, outcome)?;
+        Ok(offer)
+    }
+
+    /// The bytes of a sealed buffer, read where they lie: `len`, items,
+    /// slices, iteration, `bytes()`, `bytearray()` and `memoryview()` of it
+    /// work. For the rest, such as `==`, `decode` or `write`, copy it with
+    /// `bytes()` first. It must not be read once the buffer is closed.
+    #[py_method(Shared, name = "view", returns = "memoryview")]
+    pub fn view(mut py: Py, this: Handle<Shared>) -> Result<Value, Fault> {
+        let (len, _, sealed) = held(&mut py, this)?;
+        if !sealed {
+            return Err(py.raise(Error::Refused(Refused::Unsealed)));
+        }
+        py.shared_view(&this, len as usize)
+    }
+
+    /// The bytes that have been written.
+    #[py_getter(Shared, name = "size")]
+    pub fn size(mut py: Py, this: Handle<Shared>) -> Result<Value, Fault> {
+        let (len, ..) = held(&mut py, this)?;
+        py.value(len)
+    }
 
     /// What `stream` keeps while it waits.
     type Pair = (NewHandle<Stream>, NewHandle<Offer>);
@@ -121,6 +269,7 @@ pub mod ipc {
     }
 
     /// Whom a stream is for.
+    // For a stream and a grant.
     fn target(py: &mut Py, to: Value) -> Result<To, Fault> {
         match py.handle_parts(to)? {
             Some((kind, number)) if kind == <Call as PyClass>::KIND => match number {
@@ -509,9 +658,15 @@ pub mod ipc {
         Ok(state)
     }
 
-    /// The objects of the ends in a value, closed until the value is whole,
+    /// The object of an offer that came.
+    enum Taken {
+        Stream(NewHandle<Stream>),
+        Buffer(NewHandle<Shared>),
+    }
+
+    /// The objects of the offers in a value, closed until the value is whole,
     /// with their numbers.
-    type Ends = [Option<(NewHandle<Stream>, NonZeroU64)>; OFFERS];
+    type Ends = [Option<(Taken, NonZeroU64)>; OFFERS];
 
     /// The value that came, made anew.
     fn received(py: &mut Py) -> Result<(Value, Ends), Fault> {
@@ -523,15 +678,29 @@ pub mod ipc {
         let to = bytes.get_mut(..length).ok_or(Fault::Corrupt)?;
         to.copy_from_slice(inbox);
         let mut ends: Ends = [const { None }; OFFERS];
-        for (end, number) in ends.iter_mut().zip(held) {
+        let mut grants = [false; OFFERS];
+        let message = bytes.get(..length).ok_or(Fault::Corrupt)?;
+        for (grant, handle) in grants.iter_mut().zip(handles(message)) {
+            *grant = Buffers::is_grant(&handle);
+        }
+        for ((end, number), grant) in ends.iter_mut().zip(held).zip(grants) {
             if let Some(number) = number {
-                *end = Some((py.new_handle::<Stream>()?, number));
+                let taken = match grant {
+                    true => Taken::Buffer(py.new_handle::<Shared>()?),
+                    false => Taken::Stream(py.new_handle::<Stream>()?),
+                };
+                *end = Some((taken, number));
             }
         }
         let mut made = ends.iter().flatten();
         let mut reader = Reader::new(bytes.get(..length).ok_or(Fault::Corrupt)?);
         let value = py.build(&mut || match reader.read().ok().flatten()? {
-            Item::Handle(_) => made.next().map(|(end, _)| Node::Made(end.made())),
+            Item::Handle(_) => made.next().map(|(end, _)| {
+                Node::Made(match end {
+                    Taken::Stream(end) => end.made(),
+                    Taken::Buffer(buffer) => buffer.made(),
+                })
+            }),
             item => node(item),
         })?;
         Ok((value, ends))
@@ -540,7 +709,10 @@ pub mod ipc {
     /// Opens the objects, after which nothing of the value can fail.
     fn open(py: &mut Py, ends: &Ends) -> Result<(), Fault> {
         for (end, number) in ends.iter().flatten() {
-            py.open_new(end, *number)?;
+            match end {
+                Taken::Stream(end) => py.open_new(end, *number)?,
+                Taken::Buffer(buffer) => py.open_new(buffer, *number)?,
+            }
         }
         Ok(())
     }

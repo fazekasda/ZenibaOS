@@ -21,7 +21,7 @@ use crate::app::DriveWait;
 use crate::badge::zeniba::Events;
 use crate::peers::{Ask, Outcome, abandon};
 use crate::process::{ProcessState, Short, WAITS, Wait, cancel};
-use crate::talk::ipc::{Call as CallHandle, Offer, Service, Stream, Subscription};
+use crate::talk::ipc::{Call as CallHandle, Offer, Service, Shared, Stream, Subscription};
 
 /// What stands in place of a traceback when a load is given up.
 const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";
@@ -79,6 +79,8 @@ pub struct ProcessHost<P> {
     pub platform: P,
     /// What the modules reach. It lies apart, as it is large.
     pub state: &'static mut ProcessState,
+    /// The process that the runner of this host runs.
+    process: Option<ProcessId>,
     /// Sleeps that have no timer yet.
     sleeps: [Option<Sleep>; SLEEPS],
     /// The end of the last traceback, as a ring from `error_from`.
@@ -97,6 +99,7 @@ impl<P: Platform> ProcessHost<P> {
         Self {
             platform,
             state,
+            process: None,
             sleeps: [None; SLEEPS],
             error: [0; ERROR_TEXT],
             error_from: 0,
@@ -158,9 +161,31 @@ impl<P: Platform> Host for ProcessHost<P> {
             | <CallHandle as PyClass>::KIND
             | <Subscription as PyClass>::KIND
             | <Stream as PyClass>::KIND
-            | <Offer as PyClass>::KIND => self.state.close_peer(number),
+            | <Offer as PyClass>::KIND
+            | <Shared as PyClass>::KIND => self.state.close_peer(number),
             _ => self.platform.close_handle(kind, number),
         }
+    }
+
+    fn read_shared(
+        &mut self,
+        kind: u16,
+        number: NonZeroU64,
+        offset: usize,
+        into: &mut [u8],
+    ) -> Option<usize> {
+        if kind != <Shared as PyClass>::KIND {
+            return None;
+        }
+        let process = self.process?;
+        let state = &mut *self.state;
+        self.platform.ipc(|ipc, now| {
+            // A buffer that has just come is taken over here, if the runner
+            // has not had its turn since.
+            state.peers.commit(ipc, process, now);
+            let id = state.peers.pipes.buffer(number)?.id?;
+            ipc.buffers.read(&ipc.pool, id, offset, into).ok()
+        })
     }
 
     fn clock(&mut self) -> Option<&mut dyn Clock> {
@@ -314,6 +339,7 @@ impl<'m, P: Platform> Runner<'m, P> {
     ) -> Result<Self, Cause> {
         host.state.foreground = !matches!(id.slot(), Slot::Background0 | Slot::Background1);
         host.state.name = Short::new(host.platform.app_name());
+        host.process = Some(id);
         let vm = Vm::new(arena, stack, frames, host).map_err(|_| Cause::NoArena)?;
         let mut vm = vm.with_modules(modules);
         let started = match program {

@@ -261,6 +261,23 @@ impl Buffers {
         Ok(key.to_handle(HANDLE_KIND))
     }
 
+    /// The bytes of a buffer that was granted to the caller, which it has not
+    /// accepted yet. `Stale` as [`Self::accept`].
+    pub fn offered_length(
+        &mut self,
+        caller: ProcessId,
+        handle: &[u8; HANDLE],
+    ) -> Result<usize, Error> {
+        self.processes.get(caller)?;
+        let key = Key::from_handle(HANDLE_KIND, handle).ok_or(Error::Stale)?;
+        let hold = *self.holds.get_mut(key).ok_or(Error::Stale)?;
+        if !hold.offered || hold.holder != caller {
+            return Err(Error::Stale);
+        }
+        let buffer = self.buffers.get_mut(hold.buffer).ok_or(Error::Stale)?;
+        Ok(buffer.written)
+    }
+
     /// Takes the handle that was granted to the caller, once.
     ///
     /// `Stale` for bytes that grant the caller nothing, `Limit` if the caller
@@ -281,6 +298,34 @@ impl Buffers {
             process: caller,
             key,
         })
+    }
+
+    /// Gives up a grant that was made to the caller and that it cannot take.
+    /// `Stale` as [`Self::accept`].
+    pub fn refuse(
+        &mut self,
+        pool: &mut Pool<'_>,
+        caller: ProcessId,
+        handle: &[u8; HANDLE],
+    ) -> Result<(), Error> {
+        self.processes.get(caller)?;
+        let key = Key::from_handle(HANDLE_KIND, handle).ok_or(Error::Stale)?;
+        let hold = *self.holds.get_mut(key).ok_or(Error::Stale)?;
+        if !hold.offered || hold.holder != caller {
+            return Err(Error::Stale);
+        }
+        self.drop_hold(pool, key, hold.buffer);
+        Ok(())
+    }
+
+    /// Whether `handle` has the form of a grant, which a stream offer has not.
+    pub fn is_grant(handle: &[u8; HANDLE]) -> bool {
+        Key::from_handle(HANDLE_KIND, handle).is_some()
+    }
+
+    /// How many more handles the process can have.
+    pub fn room(&self, process: ProcessId) -> usize {
+        BUFFER_HANDLES.saturating_sub(self.count(process))
     }
 
     /// Gives up a grant of the caller that nobody has accepted. The handle
