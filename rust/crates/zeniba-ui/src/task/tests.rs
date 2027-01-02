@@ -39,7 +39,7 @@ fn a_command_that_is_refused_is_answered() {
         carry_out(&mut ui, Command::End(id), now),
         Some(Event::Returned(_))
     ));
-    let notice = Command::Notify(Source::System, SystemNotice::new("System", "words"));
+    let notice = Command::Notify(Source::System, SystemNotice::new("System", "words"), now);
     assert!(matches!(
         carry_out(&mut ui, notice, now),
         Some(Event::Notified(Source::System, Ok(())))

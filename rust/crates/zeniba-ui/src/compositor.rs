@@ -157,6 +157,8 @@ impl History {
 
 struct Foreground<'m> {
     id: ProcessId,
+    /// When it came to the front. An input from before is not for it.
+    since: Micros,
     /// Lent while the process waits.
     frame: Option<Frame<'m>>,
     /// The panel has taken this frame.
@@ -218,11 +220,18 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
     /// A new foreground process, which draws. `Busy` while there is one.
     /// Buttons reach it once its first frame is on the panel.
     pub fn start(&mut self, id: ProcessId) -> Result<(), Error> {
+        self.start_at(id, Micros(0))
+    }
+
+    /// [`Compositor::start`] at this time: a press from before names no
+    /// process, however late it is handled.
+    pub fn start_at(&mut self, id: ProcessId, now: Micros) -> Result<(), Error> {
         if self.fg.is_some() {
             return Err(Error::Busy);
         }
         self.fg = Some(Foreground {
             id,
+            since: now,
             frame: None,
             sent: false,
             pause_asked: false,
@@ -288,6 +297,11 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
         self.notices.push(source, notice, now)
     }
 
+    /// Whether a notice of `source` waits to go up.
+    pub fn waits(&self, source: Source) -> bool {
+        self.notices.waits(source)
+    }
+
     /// Who gets a button event. It goes by what was on the panel at its time.
     pub fn button(&mut self, event: ButtonEvent) -> Option<Input> {
         let seen = self.seen.at(event.at);
@@ -297,7 +311,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
         };
         match self.router.route(event, focus)? {
             Routed::App(button, action) => {
-                let front = self.fg.as_ref().map(|fg| fg.id);
+                let front = self.front_at(event.at);
                 let process = self.of_press(event.button, action, front)?;
                 Some(Input::App(process, button, action))
             }
@@ -306,7 +320,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                     Seen::Page(serial) if action == Action::Press => self.answer(serial, button),
                     _ => None,
                 };
-                let front = self.fg.as_ref().map(|fg| fg.id);
+                let front = self.front_at(event.at);
                 let process = self.of_press(button, action, front);
                 if button == Button::Home {
                     if action == Action::Press {
@@ -321,6 +335,11 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                 }
             }
         }
+    }
+
+    /// The process that was in front at `at`, unless it has left since.
+    fn front_at(&self, at: Micros) -> Option<ProcessId> {
+        self.fg.as_ref().filter(|fg| fg.since <= at).map(|fg| fg.id)
     }
 
     /// The process of an event of `button`: the one in front at a press, and

@@ -38,10 +38,10 @@ Plain: a title, the facts, and what each button does.
 | Page | A | B | HOME |
 | --- | --- | --- | --- |
 | Error: app, class, message, file and line | Restart | Close | Close |
-| Not responding | Wait | Stop | Wait |
+| Not responding | Wait | Stop | no answer: ends the app |
 | Restarted after a fault: code, core, uptime, addresses, text of the record | Continue | | Continue |
 
-HOME gives the answer that loses nothing. Text is kept in the value and cut to its size, 32 bytes of a name, 48 of a class, 256 of a message and 64 of a file name. A cut shows as three dots. Text of an app is only drawn: a `\n` breaks the line, and other control characters are blocks.
+HOME gives the answer that loses nothing, but on "Not responding", where it ends the app as anywhere. Text is kept in the value and cut to its size, 32 bytes of a name, 48 of a class, 256 of a message and 64 of a file name. A cut shows as three dots. Text of an app is only drawn: a `\n` breaks the line, and other control characters are blocks.
 
 A notice is the name of the sender, which the system gives, and two lines of up to 25 characters.
 
@@ -57,7 +57,7 @@ There is one page of each rank at most, and the most urgent one is shown: a rest
 
 ## Notices
 
-- They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 10 seconds of its last accepted one.
+- They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 10 seconds of its last accepted one, counted at the times that the senders give. A sender that has to answer at once asks a `Gate` of the background process first, which applies the same two rules, and hands the time of the acceptance on.
 - The oldest goes first and stays 5 seconds from when it is on the panel. One that was never on the panel is still dropped 60 seconds after it was accepted.
 - While a page is up they wait. One that is up then is hidden and its time goes on. One that waits for 60 seconds is dropped.
 
@@ -65,7 +65,7 @@ There is one page of each rank at most, and the most urgent one is shown: a rest
 
 A press belongs to the picture that the wearer saw.
 
-- The app gets buttons once its own frame is on the panel. A process that never presents gets none, so an app that waits for a button before its first `present` waits for ever. The author guide must say it.
+- The app gets buttons once its own frame is on the panel. The image lends a black frame to an app when it starts, so this needs no `present` of the app.
 - A page gets them with its last strip. Until then the wearer has not seen it, and a press was meant for the app.
 - The app gets them again when its frame has been sent again.
 - An event is routed by its own time, so one that is handled late still goes to what was up then. This reaches back over one change of the picture: to what was up before the present one. An older event goes to nobody. A press from the time of an earlier process reaches no app: each frame on the panel is known by its process id, and a slot comes back to a generation only after 4 billion.
@@ -109,7 +109,5 @@ The strip is 25 KB of SRAM. The saved rows are the first 25 KB of the PSRAM.
 | RS80, the executors | `next`, `deadline` and `Job`, on core 0, from the one task that owns the panel |
 
 The supervisor clears the frame before a new process gets it. A process that is paused under a page before its first `present` lends that cleared frame. It is shown when the page closes, and the process gets buttons from then on.
-
-RS33, in the author guide: an app gets no button before its first `present`.
 
 Repeats of held buttons are not routed yet. They need `Router::repeat` of the router that the compositor holds.

@@ -7,7 +7,7 @@ use zeniba_core::{Generations, Slot};
 use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, LOW_HEIGHT, LOW_WIDTH, Low, Row};
 
 use super::*;
-use crate::notices::{SHOW_US, WAIT_US};
+use crate::notices::{Gate, SHOW_US, WAIT_US};
 
 // An app's pixel is in 1..0x8000: which frame it is of, and its row. The
 // system's pixels are 0 or from 0x8000 on.
@@ -29,7 +29,8 @@ impl Page for TestPage {
     fn answer(&self, button: Button) -> Option<Answer> {
         match (self.rank, button) {
             (Rank::NotResponding, Button::C) => Some(Answer::Stop),
-            (Rank::NotResponding, Button::A | Button::Home) => Some(Answer::Wait),
+            (Rank::NotResponding, Button::A) => Some(Answer::Wait),
+            (Rank::NotResponding, Button::Home) => None,
             (_, Button::A | Button::Home) => Some(Answer::Close),
             _ => None,
         }
@@ -889,8 +890,134 @@ fn an_answer_names_its_page_and_home_does_not_answer_a_stuck_process() {
     for _ in 0..STRIPS {
         send(&mut ui, &mut screen, AT);
     }
+    // HOME is no answer here: it goes on, to end the process.
+    assert_eq!(
+        ui.button(press(Button::Home, AT)),
+        Some(Input::Home(Some(id), Action::Press))
+    );
+    assert_eq!(
+        ui.button(release(Button::Home, AT)),
+        Some(Input::Home(Some(id), Action::Release))
+    );
     assert_eq!(
         ui.button(press(Button::A, AT)),
         Some(Input::Answer(Rank::NotResponding, 41, Answer::Wait))
     );
+}
+
+#[test]
+fn a_notice_that_the_gate_takes_is_not_refused_later() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut taken = 0;
+    for seed in 1..=64_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut ui = Ui::new(&mut strip, None);
+        let gate = Gate::new();
+        let mut now = Micros(1_000_000);
+        // Taken and not yet at the compositor, and whether one waited there.
+        let (mut under_way, mut waited) = (None, false);
+        for _ in 0..300 {
+            now = Micros(now.0 + random(4_000_000));
+            match random(6) {
+                0 if under_way.is_none() => under_way = gate.take(now),
+                1 => {
+                    if let Some(at) = under_way.take() {
+                        let pushed = ui.notify(Source::Background0, TestNotice(1), at);
+                        assert_eq!(pushed, Ok(()), "seed {seed}");
+                        taken += 1;
+                    }
+                }
+                2 => {
+                    let _ = ui.show_page(page(Rank::Fault));
+                }
+                3 => ui.withdraw(Rank::Fault),
+                _ => {
+                    while let Some(Order::Send(job)) = ui.next(now) {
+                        screen.take(&job.picture().unwrap());
+                        job.done(now);
+                    }
+                }
+            }
+            // As the screen task watches it, after each step.
+            let waits = ui.waits(Source::Background0);
+            if waited && !waits {
+                gate.left();
+            }
+            waited = waits;
+        }
+    }
+    assert!(taken > 200, "{taken}");
+}
+
+#[test]
+fn a_home_handled_late_names_who_was_there_at_the_press() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut ui = Ui::new(&mut strip, None);
+    let mut ids = Generations::new();
+    let first = ids.issue(Slot::Foreground);
+    let second = ids.issue(Slot::Foreground);
+    let (before, start, after) = (Micros(10), Micros(20), Micros(30));
+    // Before the first process.
+    ui.start_at(first, start).unwrap();
+    assert_eq!(
+        ui.button(press(Button::Home, before)),
+        Some(Input::Home(None, Action::Press))
+    );
+    ui.button(release(Button::Home, before));
+    // Pressed under the old one, handled under the new.
+    ui.end(first);
+    ui.start_at(second, after).unwrap();
+    assert_eq!(
+        ui.button(press(Button::Home, start)),
+        Some(Input::Home(None, Action::Press))
+    );
+    assert_eq!(
+        ui.button(release(Button::Home, after)),
+        Some(Input::Home(None, Action::Release))
+    );
+    assert_eq!(
+        ui.button(press(Button::Home, after)),
+        Some(Input::Home(Some(second), Action::Press))
+    );
+}
+
+/// An app that says a notice at every tick of its 10 s loop, with the screen
+/// task handling each one later than the last.
+#[test]
+fn a_notice_every_ten_seconds_is_never_refused_when_it_was_taken() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let gate = Gate::new();
+    let mut waited = false;
+    let mut taken = 0;
+    for tick in 0..100_u64 {
+        // The tick comes a little after its time, by more or less.
+        let now = Micros(1_000 + tick * 10_000_000 + tick % 7 * 700);
+        let Some(at) = gate.take(now) else { continue };
+        taken += 1;
+        let handled = Micros(now.0 + 100_000 - tick * 900);
+        assert_eq!(
+            ui.notify(Source::Background0, TestNotice(1), at),
+            Ok(()),
+            "tick {tick}"
+        );
+        while let Some(Order::Send(job)) = ui.next(handled) {
+            screen.take(&job.picture().unwrap());
+            job.done(handled);
+        }
+        let waits = ui.waits(Source::Background0);
+        waited |= waits;
+        if !waits {
+            gate.left();
+        }
+    }
+    assert!(taken > 60, "{taken}, {waited}");
 }

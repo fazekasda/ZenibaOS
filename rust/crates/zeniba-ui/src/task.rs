@@ -25,8 +25,9 @@ pub enum Command<'m> {
     /// With the number that its answer names.
     Show(SystemPage, u32),
     Withdraw(Rank),
+    /// With the time for its limits: that of [`crate::Gate::take`], or now.
     /// The answer is [`Event::Notified`].
-    Notify(Source, SystemNotice),
+    Notify(Source, SystemNotice, Micros),
 }
 
 /// What the display asks, answers or gives back. None of these may get lost.
@@ -63,7 +64,7 @@ pub fn carry_out<'m>(
     now: Micros,
 ) -> Option<Event<'m>> {
     match command {
-        Command::Start(id) => ui.start(id).err().map(|_| Event::StartRefused(id)),
+        Command::Start(id) => ui.start_at(id, now).err().map(|_| Event::StartRefused(id)),
         Command::Lend(id, frame) => ui.lend(id, frame).err().map(Event::Returned),
         Command::End(id) => ui.end(id).map(Event::Returned),
         Command::Show(page, serial) => ui
@@ -74,8 +75,8 @@ pub fn carry_out<'m>(
             ui.withdraw(rank);
             None
         }
-        Command::Notify(source, notice) => {
-            Some(Event::Notified(source, ui.notify(source, notice, now)))
+        Command::Notify(source, notice, at) => {
+            Some(Event::Notified(source, ui.notify(source, notice, at)))
         }
     }
 }
