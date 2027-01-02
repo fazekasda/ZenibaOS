@@ -57,16 +57,43 @@ use crate::drive::{ASKS, FOUND, Looked, REPLIES};
 /// `rust-apps/` on the drive. In the background the program is the one that
 /// `app.json` names there. The number of each app is the first place of its
 /// folder here, from 1.
-#[cfg(not(feature = "test-app"))]
+#[cfg(not(any(feature = "test-app", feature = "m1")))]
 pub const TEST_APPS: &[(Place, &str)] = &[];
-#[cfg(feature = "test-app")]
+#[cfg(all(feature = "test-app", not(feature = "m1")))]
 pub const TEST_APPS: &[(Place, &str)] = &[
     (Place::Foreground, "boot-check"),
     (Place::Background, "boot-check"),
 ];
+/// The apps of `rust/apps`, and a place for a second busy program, which only
+/// the run with the job has on its drive.
+#[cfg(feature = "m1")]
+pub const TEST_APPS: &[(Place, &str)] = &[
+    (Place::Foreground, "hello"),
+    (Place::Background, "ticker"),
+    (Place::Background, "busy"),
+];
 /// A job for a badge run, or `None`: a step of about 250 µs that says `true`
 /// when the job is done. Core 1 gives it the rest of its time.
+#[cfg(not(feature = "m1-job"))]
 const TEST_JOB: Option<fn() -> bool> = None;
+#[cfg(feature = "m1-job")]
+const TEST_JOB: Option<fn() -> bool> = Some(counted_step);
+
+/// A fixed amount of work: 4,000 steps that only compute.
+#[cfg(feature = "m1-job")]
+fn counted_step() -> bool {
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    let mut sum = 0_u32;
+    for n in 0..12_000_u32 {
+        sum = core::hint::black_box(sum.wrapping_add(n));
+    }
+    core::hint::black_box(sum);
+    DONE.fetch_add(1, Ordering::Relaxed) + 1 >= 4_000
+}
+
+/// The longest turn of each side in µs since HOME, for the times of M1.
+#[cfg(feature = "m1")]
+static LONGEST: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 /// What the arenas of the apps may take together (the memory plan).
 const APPS_KB: u32 = 4096;
@@ -424,7 +451,14 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
                 owner.wake(slot);
             }
         }
-        match owner.turn(&mut task, deadline.map(turns::micros)) {
+        #[cfg(feature = "m1")]
+        let before = Instant::now();
+        let did = owner.turn(&mut task, deadline.map(turns::micros));
+        #[cfg(feature = "m1")]
+        if let Some(longest) = LONGEST.get(side) {
+            longest.fetch_max(before.elapsed().as_micros() as u32, Ordering::Relaxed);
+        }
+        match did {
             Did::Ran(report) => {
                 if let Some(report) = report {
                     REPORTS.send(report).await;
@@ -511,6 +545,9 @@ pub async fn job() {
     let Some(step) = TEST_JOB else {
         return;
     };
+    // The busy programs are loaded by then.
+    #[cfg(feature = "m1-job")]
+    Timer::after_secs(3).await;
     JOB_WAITS.store(true, Ordering::Relaxed);
     let start = Instant::now();
     let mut worked = Duration::from_ticks(0);
@@ -752,6 +789,16 @@ impl System {
             return;
         };
         if let Report::Dropped(id) = report {
+            #[cfg(feature = "m1")]
+            if id.slot() == Slot::Foreground {
+                let [front, back] = LONGEST.each_ref().map(|side| side.load(Ordering::Relaxed));
+                log!(
+                    "m1: front dropped at {} us, longest turn since HOME {} us and {} us",
+                    Instant::now().as_micros(),
+                    front,
+                    back
+                );
+            }
             // Its runner is gone, so its arena is free.
             self.arenas.release(id.slot());
         }
@@ -813,6 +860,13 @@ impl System {
             Input::Home(process, action) => {
                 log!("input: Home({:?})", action);
                 if action == Action::Press && home_ends(process, self.foreground, self.last) {
+                    #[cfg(feature = "m1")]
+                    {
+                        LONGEST
+                            .iter()
+                            .for_each(|side| side.store(0, Ordering::Relaxed));
+                        log!("m1: home at {} us", Instant::now().as_micros());
+                    }
                     let orders = self.supervisor.home(now());
                     self.carry(orders);
                 }

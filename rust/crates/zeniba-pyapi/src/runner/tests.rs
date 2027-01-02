@@ -1890,3 +1890,45 @@ fn a_call_from_outside_imports_what_the_program_is_importing() {
     }
     assert!(together > 20, "{together}");
 }
+
+/// The programs whose stop `rust/boot-check m1` times, with the steps that the
+/// VM takes from the exit to the end, a unit of fuel at a time. A count says
+/// nothing of time, but it is the same on every computer.
+#[test]
+fn the_programs_of_m1_end_in_few_steps() {
+    let programs = [
+        ("endless", include_str!("../../../../boot/stops/endless.py")),
+        ("sorting", include_str!("../../../../boot/stops/sorting.py")),
+        (
+            "generator",
+            include_str!("../../../../boot/stops/generator.py"),
+        ),
+        ("parsing", include_str!("../../../../boot/stops/parsing.py")),
+    ];
+    for (name, source) in programs {
+        let mut worst = 0;
+        // Moments after the call has begun, in slices of 997 units.
+        for moment in [1, 2, 7, 31, 97] {
+            let mut one = One::sized(source, 512 * 1024);
+            let begun = |one: &mut One| one.written().contains("stop: call");
+            for _ in 0..200_000 {
+                if begun(&mut one) {
+                    break;
+                }
+                one.slice(997);
+            }
+            assert!(begun(&mut one), "{name}: {}", one.text());
+            one.run(moment);
+            assert!(one.exit(), "{name}");
+            let mut steps = 1;
+            while one.slice(1) != Turn::Exited {
+                steps += 1;
+                assert!(steps < 100_000, "{name}");
+            }
+            assert!(one.written().ends_with("stop: bye\n"), "{name}");
+            worst = worst.max(steps);
+        }
+        std::println!("{name}: {worst} steps from the exit to the end");
+        assert!(worst < 200, "{name}: {worst}");
+    }
+}

@@ -1,6 +1,15 @@
-//! An app with both of its programs on the computer, as the badge runs them:
-//! the supervisor, one [`Ipc`] behind a lock and the two [`Owner`]s of the
-//! processes.
+//! An app with both of its programs on the computer, with the parts that the
+//! badge runs them with: the supervisor, one [`Ipc`] behind a lock and the two
+//! [`Owner`]s of the processes.
+//!
+//! It differs from the badge in these:
+//!
+//! - The two cores take turns on one clock and never run at once.
+//! - Files answer at once.
+//! - Buttons come from the start, not from the first picture of the app.
+//! - An app that does not respond is paused at once.
+//! - Orders and reports are carried out one inside the other, without queues.
+//! - The arenas are not placed, so memory never runs short between apps.
 //!
 //! Time is virtual. It goes on by [`STEP_US`] each time an owner reads its
 //! clock and jumps to the next deadline when all wait, so a run is fast and
@@ -332,8 +341,9 @@ pub struct Sim {
     front: Core,
     back: Core,
     apps: PathBuf,
-    folder: String,
-    found: Found,
+    /// The folder of each app and what it had. The number of an app is its
+    /// place here, from 1.
+    read: Vec<(String, Found)>,
 }
 
 impl Sim {
@@ -344,11 +354,7 @@ impl Sim {
         let apps = folder.parent().ok_or("the folder has no parent")?;
         let name = folder.file_name().and_then(OsStr::to_str);
         let name = name.ok_or("the folder has no name")?;
-        let mut files = files(apps, name)?;
-        let found = match Probe::new().step(&mut files, Time(0)) {
-            Probed::Done(found) => found.map_err(|refused| refused.to_string())?,
-            Probed::Waits(_) => return Err("the drive did not answer".to_owned()),
-        };
+        let found = probe(apps, name)?;
         let requests: &mut RequestValues = Box::leak(Box::new([[0; MESSAGE]; 16]));
         let topics: &mut TopicValues = Box::leak(Box::new([[0; TOPIC_VALUE]; TOPICS]));
         let world = World {
@@ -366,23 +372,36 @@ impl Sim {
             front: Owner::new(),
             back: Owner::new(),
             apps: apps.to_owned(),
-            folder: name.to_owned(),
-            found,
+            read: vec![(name.to_owned(), found)],
         };
-        sim.start(Place::Foreground)?;
+        sim.start(Place::Foreground, 1)?;
         if found.manifest.background.is_some() {
-            sim.start(Place::Background)?;
+            sim.start(Place::Background, 1)?;
         }
         Ok(sim)
     }
 
-    fn start(&mut self, place: Place) -> Result<(), String> {
+    /// Starts the background program of a second app too, whose folder lies
+    /// beside that of the first.
+    pub fn behind(mut self, name: &str) -> Result<Self, String> {
+        let found = probe(&self.apps, name)?;
+        if found.manifest.background.is_none() {
+            return Err("app.json names no background".to_owned());
+        }
+        self.read.push((name.to_owned(), found));
+        let number = self.read.len() as u32;
+        self.start(Place::Background, number)?;
+        Ok(self)
+    }
+
+    fn start(&mut self, place: Place, number: u32) -> Result<(), String> {
         let now = self.world.now();
-        let kb = self.found.memory_kb(place);
+        let found = self.read.get(number as usize - 1).ok_or("no such app")?;
+        let kb = found.1.memory_kb(place);
         let supervisor = &mut self.supervisor;
         let orders = self
             .world
-            .ipc(|ipc| supervisor.start(ipc, place, App(1), kb, Starter::Wearer, now));
+            .ipc(|ipc| supervisor.start(ipc, place, App(number), kb, Starter::Wearer, now));
         let orders = orders.map_err(|refused| format!("refused: {refused:?}"))?;
         self.carry_out(orders);
         Ok(())
@@ -399,8 +418,6 @@ impl Sim {
                     self.act(action);
                 }
             }
-            let woken = self.world.ipc(|ipc| ipc.expire(now));
-            self.wake(woken);
             let orders = self.supervisor.expire(now);
             self.carry_out(orders);
             let front = self.live(Slot::Foreground);
@@ -567,6 +584,10 @@ impl Sim {
 
     /// A turn of the owner of `slot`: `false` with its time when it rests.
     fn turn(&mut self, slot: Slot, wake_us: Option<u64>) -> (bool, Option<u64>) {
+        // Each owner of the badge does this before its turn.
+        let now = self.world.now();
+        let woken = self.world.ipc(|ipc| ipc.expire(now));
+        self.wake(woken);
         // Also what a report or an order has woken since the last turn.
         self.pass_wakes();
         let mut clock = Clock(self.world.clone());
@@ -613,9 +634,11 @@ impl Sim {
             };
             match order {
                 Order::Load {
-                    process, arena_kb, ..
+                    process,
+                    app,
+                    arena_kb,
                 } => {
-                    self.load(process, arena_kb);
+                    self.load(process, app, arena_kb);
                     continue;
                 }
                 Order::Pause(id) => self.screen.paused = Some(id),
@@ -661,18 +684,22 @@ impl Sim {
         }
     }
 
-    fn load(&mut self, id: ProcessId, arena_kb: u32) {
-        let background = self.found.manifest.background;
-        let file = match (id.slot(), &background) {
-            (Slot::Foreground, _) | (_, None) => self.found.entry,
+    fn load(&mut self, id: ProcessId, app: App, arena_kb: u32) {
+        let number = (app.0 as usize).wrapping_sub(1);
+        let Some((folder, found)) = self.read.get(number).cloned() else {
+            self.report(Report::Finished(id, Err(Cause::Broken)));
+            return;
+        };
+        let file = match (id.slot(), &found.manifest.background) {
+            (Slot::Foreground, _) | (_, None) => found.entry,
             (_, Some(file)) => file.as_str(),
         };
-        let runner = files(&self.apps, &self.folder).ok().and_then(|files| {
+        let runner = files(&self.apps, &folder).ok().and_then(|files| {
             let machine = Machine {
                 name: name(id.slot()),
                 world: self.world.clone(),
                 files,
-                app: self.folder.clone(),
+                app: folder.clone(),
                 line: Vec::new(),
             };
             Runner::new(
@@ -694,6 +721,15 @@ impl Sim {
         if !taken {
             self.report(Report::Finished(id, Err(Cause::NoArena)));
         }
+    }
+}
+
+/// What the folder of an app has.
+fn probe(apps: &Path, folder: &str) -> Result<Found, String> {
+    let mut files = files(apps, folder)?;
+    match Probe::new().step(&mut files, Time(0)) {
+        Probed::Done(found) => found.map_err(|refused| refused.to_string()),
+        Probed::Waits(_) => Err("the drive did not answer".to_owned()),
     }
 }
 

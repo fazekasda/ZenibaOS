@@ -3,6 +3,10 @@
 # and checks its log and its screens. See rust/boot/check.py.
 #
 #   rust/boot-check [--keep DIR] [--fault wrong-reference]
+#   rust/boot-check m1 [--keep DIR]
+#
+# `m1` checks milestone M1 instead, see rust/boot/m1.py. It takes long, and CI
+# does not run it.
 #
 # It builds the emulator, the image, a second image with a planted panic and a
 # third with short timers on core 1 and a fourth that loads an app from the
@@ -23,11 +27,13 @@ fi
 
 keep=
 fault=()
+mode=
 while (($#)); do
   case $1 in
     --keep) keep=${2:?} && shift 2 ;;
     --fault) fault=(--fault "${2:?}") && shift 2 ;;
-    *) echo "usage: rust/boot-check [--keep DIR] [--fault wrong-reference]" >&2 && exit 2 ;;
+    m1) mode=m1 && shift ;;
+    *) echo "usage: rust/boot-check [m1] [--keep DIR] [--fault wrong-reference]" >&2 && exit 2 ;;
   esac
 done
 if [[ -z $keep ]]; then
@@ -66,6 +72,17 @@ image() {
 
 locked timeout 600 nix --extra-experimental-features 'nix-command flakes' \
   build "$rust/..#sim" --max-jobs 1 --cores 4 -o "$out/emulator"
+if [[ $mode == m1 ]]; then
+  locked image m1 --features zeniba-image/m1
+  locked image m1-job --features zeniba-image/m1-job
+  locked timeout 1800 python3 -I "$rust/boot/m1.py" \
+    --emulator "$(readlink -f "$out/emulator")/bin/rp2350sim" \
+    --uf2 "$out/m1.uf2" \
+    --job-uf2 "$out/m1-job.uf2" \
+    --keep "$keep" \
+    --sandbox "$(command -v bwrap)"
+  exit
+fi
 # The normal image last, so that it is the one left in the target folder.
 locked image planted --features zeniba-image/plant
 locked image timers --features zeniba-image/timers

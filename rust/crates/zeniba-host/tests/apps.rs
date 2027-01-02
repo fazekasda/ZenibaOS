@@ -34,3 +34,17 @@ fn every_app_writes_what_it_is_expected_to() {
     }
     assert!(failed.is_empty(), "{}", failed.join(""));
 }
+
+/// The two test apps of `rust/apps`, which are also the first examples for
+/// authors: `hello` in front and `ticker` behind it.
+#[test]
+fn hello_talks_to_ticker() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let steps = "250 press a\n260 release a\n350 home\n450 stop back";
+    let run = Sim::new(&root.join("../../apps/hello"))
+        .and_then(|sim| sim.behind("ticker"))
+        .and_then(|sim| Ok(sim.run(&script(steps)?)));
+    let run = run.map(|run| (run.written, run.error));
+    let expected = fs::read_to_string(root.join("tests/hello-ticker.txt"));
+    assert_eq!(run, Ok((expected.unwrap_or_default(), None)));
+}

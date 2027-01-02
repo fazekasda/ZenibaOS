@@ -1,0 +1,15 @@
+front: hello: ticks None, answer None
+back: ticker: 1 at 15 ms
+system: notice from ticker: Ticker: 1 ticks
+front: hello: ticks 1, answer None
+back: ticker: 2 at 115 ms
+front: hello: ticks 2, answer None
+back: ticker: 3 at 215 ms
+front: hello: ticks 3, answer None
+front: hello: ticks 3, answer 3
+back: ticker: 4 at 315 ms
+front: hello: ticks 4, answer 3
+front: hello: bye
+system: front ended: Home
+back: ticker: 5 at 414 ms
+system: back ended: Stopped
