@@ -8,7 +8,7 @@
 use core::num::NonZeroU64;
 
 use zeniba_core::codec::HANDLE;
-use zeniba_core::{Error, Ipc, ProcessId, Time, TimerId, WakeSet};
+use zeniba_core::{Error, Ipc, ProcessId, StreamEnd, Time, TimerId, WakeSet};
 use zeniba_core::{MESSAGE, News, RequestId, STREAM_COPY, SubscriptionId, Target, Token};
 
 use crate::pipes::{Going, OFFERS, Pipes, Sent, handles, withdraw};
@@ -96,14 +96,16 @@ pub(crate) enum Ask {
 }
 
 impl Ask {
-    /// Whether it takes something for the program, which only the wait on top
-    /// may do. A request is sent at once and its reply taken so.
-    fn receives(&self) -> bool {
+    /// Whether it takes something for the program or hands its bytes on, which
+    /// only the wait on top may do: a call of a function that runs meanwhile
+    /// can close the object. A request is sent at once and its reply taken so.
+    fn only_on_top(&self) -> bool {
         matches!(
             self,
             Self::Recv { .. }
                 | Self::News { .. }
                 | Self::Read { .. }
+                | Self::Write { .. }
                 | Self::Request { sent: Some(_), .. }
         )
     }
@@ -174,6 +176,8 @@ struct Coming {
     number: NonZeroU64,
     /// The object has been closed or collected already.
     closed: bool,
+    /// Whether it writes, `None` for an end that offers nothing any more.
+    writes: Option<bool>,
 }
 
 pub(crate) struct Peers {
@@ -348,7 +352,7 @@ impl Peers {
         &mut self,
         ipc: &Ipc<'_>,
         process: ProcessId,
-        objects: &mut u32,
+        objects: &mut u64,
     ) -> Result<(), Error> {
         let room = self.pipes.room_for_ends().min(ipc.streams.room(process));
         let inbox = self.inbox.get(..self.inbox_len).unwrap_or_default();
@@ -356,10 +360,12 @@ impl Peers {
             return Err(Error::Limit);
         }
         for (end, handle) in self.ends.iter_mut().zip(handles(inbox)) {
+            let offered = ipc.streams.offered_end(process, &handle);
             *end = Some(Coming {
                 handle,
                 number: next_object(objects),
                 closed: false,
+                writes: offered.map(|end| end == StreamEnd::Writer),
             });
         }
         Ok(())
@@ -379,6 +385,17 @@ impl Peers {
         refuse(ipc, process, self.inbox(), wake);
         self.seen = Seen::Nothing;
         self.ends = [None; OFFERS];
+    }
+
+    /// Whether the stream of the object `number` is a writing end, `None` if
+    /// that is not known. One that has just come is not accepted yet when the
+    /// program first asks.
+    pub(crate) fn writes(&self, number: NonZeroU64) -> Option<bool> {
+        if let Some(end) = self.pipes.end(number) {
+            return end.writer;
+        }
+        let mut all = self.ends.iter().flatten();
+        all.find(|end| end.number == number && !end.closed)?.writes
     }
 
     /// The numbers of the ends in the value.
@@ -525,9 +542,9 @@ impl Peers {
         timer: &mut Option<TimerId>,
         top: bool,
         wake: &mut WakeSet,
-        objects: &mut u32,
+        objects: &mut u64,
     ) -> Option<Outcome> {
-        if ask.receives() && !top {
+        if ask.only_on_top() && !top {
             return None;
         }
         let done = |result: Result<WakeSet, Error>, wake: &mut WakeSet| match result {
@@ -804,7 +821,7 @@ impl Peers {
         process: ProcessId,
         now: Time,
         call: NonZeroU64,
-        objects: &mut u32,
+        objects: &mut u64,
         wake: &mut WakeSet,
     ) -> Option<i32> {
         let Ok(Some((id, length))) = ipc.requests.look(process, now, &mut self.inbox) else {
@@ -850,8 +867,7 @@ pub(crate) enum Outcome {
     Bool(bool),
 }
 
-/// As [`code`] for a read or a write, where every outcome is an `errno`. The
-/// wrong end of a stream whose object is just being made is `EINVAL`.
+/// As [`code`] for a read or a write, where every outcome is an `errno`.
 fn stream_errno(error: Error) -> i32 {
     match error {
         Error::Invalid => 22,

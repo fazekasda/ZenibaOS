@@ -32,6 +32,14 @@ mod net {
             Ok(host.state.on_exit.replace(number))
         })
     }
+
+    /// Keeps a function that the test calls.
+    #[py_fn]
+    pub fn add(py: Py, function: Callable) -> Result<(), Fault> {
+        py.commit_callback(function, (), |host: &mut ProcessHost<Out>, number, ()| {
+            Ok(host.platform.kept.replace(number))
+        })
+    }
 }
 
 static MODULES: ModuleList = ModuleList::new(&[
@@ -49,6 +57,8 @@ struct Out {
     silent: bool,
     ipc: testing::Shared,
     woken: Woken,
+    /// The function that `net.add` kept.
+    kept: Option<u32>,
 }
 
 /// The processes that a call of one of them has woken.
@@ -61,6 +71,7 @@ impl Out {
             silent: false,
             ipc: ipc.clone(),
             woken: woken.clone(),
+            kept: None,
         }
     }
 
@@ -1429,4 +1440,70 @@ fn a_stream_takes_its_name_and_mode_at_once() {
         output.ends_with("ValueError bad name\nunicode\nValueError mode is 'r' or 'w'\n"),
         "{output}"
     );
+}
+
+/// A stream that has just come is known to be a writing end, so it is refused
+/// as one, not watched and said to be ready with nothing to read.
+#[test]
+fn a_writing_end_that_has_just_come_is_not_watched() {
+    let server = "import ipc, zeniba\ns = ipc.serve('x')\nend, call = s.recv()\n\
+                  try:\n    zeniba.events(watch=[end])\n    print('watched')\n\
+                  except ValueError:\n    print('writes')\n";
+    let client = "import ipc, time\ntime.sleep_ms(1000)\nmine, theirs = ipc.stream('x')\n\
+                  try:\n    ipc.request('x', theirs, timeout_ms=100)\nexcept OSError:\n    pass\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    system.start(Place::Foreground, 1);
+    system.turns(10_000);
+    assert_eq!(system.output(server), "writes\n");
+}
+
+/// A `write` that waits does not go out while a call of a function runs, so
+/// one that raises because the call closed the stream has sent nothing.
+#[test]
+fn a_write_that_raises_has_sent_nothing() {
+    let server = "import ipc, time\ns = ipc.serve('x')\nend, call = s.recv()\ncall.reply(1)\n\
+                  time.sleep_ms(1000)\ntotal = 0\nwhile True:\n    piece = end.read()\n    \
+                  if not piece:\n        break\n    total += len(piece)\nprint(total)\n";
+    let client = "import ipc, time, net\ntime.sleep_ms(100)\nmine, theirs = ipc.stream('x', 'w')\n\
+                  ipc.request('x', theirs)\ndef late(_):\n    time.sleep_ms(3000)\n    \
+                  mine.close()\nnet.add(late)\nfor i in range(8):\n    mine.write(bytes(512))\n\
+                  print('full')\ntry:\n    mine.write(bytes(512))\n    print('wrote')\n\
+                  except OSError:\n    print('closed')\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    for _ in 0..10_000 {
+        system.turn();
+        if system.output(client) == "full\n" {
+            break;
+        }
+    }
+    for _ in 0..10 {
+        system.turn();
+    }
+    let runner = system.front.runner(client).unwrap();
+    let late = runner.host().unwrap().platform.kept.unwrap();
+    assert!(runner.call(late, Value::NONE));
+    // Nothing else would give it a turn to start the call.
+    system.front.wake(client.slot());
+    for _ in 0..10 {
+        system.turn();
+    }
+    system.turns(20_000);
+    assert_eq!(system.output(client), "full\nclosed\n");
+    assert_eq!(system.output(server), "4096\n");
+}
+
+/// No bytes asked for would look like the end of the stream.
+#[test]
+fn a_read_of_no_bytes_is_refused() {
+    let server = "import ipc, time\ns = ipc.serve('x')\ntime.sleep_ms(100000)\n";
+    let client = "import ipc, time\ntime.sleep_ms(1000)\nmine, theirs = ipc.stream('x')\n\
+                  try:\n    mine.read(0)\nexcept ValueError as error:\n    print(error)\n";
+    let mut system = System::new(&[server, client]);
+    system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(5000);
+    assert_eq!(system.output(client), "n must be at least 1\n");
 }

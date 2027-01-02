@@ -408,6 +408,21 @@ impl Arg for Buffer {
     }
 }
 
+/// An argument with a buffer of which a function takes only the start, with
+/// [`Py::front_of`]: taking it costs the same however long it is.
+#[derive(Clone, Copy)]
+pub struct Front(Value);
+
+impl Arg for Front {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        memoryview::refuse_unreadable(cx, value)?;
+        match string::buffer(cx.heap, value)? {
+            Some(_) => Ok(Self(value)),
+            None => Err(cx.raise(Error::BufferRequired)),
+        }
+    }
+}
+
 /// A `str` has a buffer.
 impl From<Str> for Buffer {
     fn from(text: Str) -> Self {
@@ -846,6 +861,17 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     /// The bytes of an argument. While they are borrowed, nothing can be made.
     pub fn bytes(&self, buffer: Buffer) -> Result<&[u8], Fault> {
         buffer.get(self.cx.heap)
+    }
+
+    /// Copies the start of `data` into `into`, as much as fits, and says how
+    /// much that is.
+    pub fn front_of(&mut self, data: Front, into: &mut [u8]) -> Result<usize, Fault> {
+        let all = string::buffer(self.cx.heap, data.0)?.ok_or(Fault::Corrupt)?;
+        let len = all.len().min(into.len());
+        let to = into.get_mut(..len).ok_or(Fault::Corrupt)?;
+        to.copy_from_slice(all.get(..len).ok_or(Fault::Corrupt)?);
+        self.cx.charge(len / 4);
+        Ok(len)
     }
 
     /// Pays for work on `words` words.

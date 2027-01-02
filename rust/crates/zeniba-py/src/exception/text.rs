@@ -741,6 +741,7 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
             Refused::End => b"wrong end of the stream",
             Refused::Mode => b"mode is 'r' or 'w'",
             Refused::Size => b"size must be 4096 to 65536",
+            Refused::Count => b"n must be at least 1",
         }),
         Error::InvalidArgument => one(b"[Errno 22] EINVAL"),
         Error::Busy => one(b"[Errno 16] EBUSY"),

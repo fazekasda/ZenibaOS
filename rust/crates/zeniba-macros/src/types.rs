@@ -114,7 +114,7 @@ pub(crate) fn stub_taken(ty: &Type, known: &Known) -> Option<String> {
         None => return stub(ty, known),
     };
     Some(match name.as_str() {
-        "Buffer" => BUFFER.into(),
+        "Buffer" | "Front" => BUFFER.into(),
         "Head" => "str".into(),
         "Writable" => "bytearray | memoryview".into(),
         "Option" => format!("{} | None", stub_taken(args.first()?, known)?),

@@ -15,7 +15,7 @@ pub mod ipc {
         MESSAGE, STREAM_COPY, STREAM_MAX, STREAM_MIN, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS,
         valid_name,
     };
-    use zeniba_py::bind::{Buffer, Head, NewBytes, Py, Waits};
+    use zeniba_py::bind::{Front, Head, NewBytes, Py, Waits};
     use zeniba_py::handle::{Handle, NewHandle, PyClass};
     use zeniba_py::pack::Node;
     use zeniba_py::{Error, Fault, Refused, object};
@@ -139,7 +139,8 @@ pub mod ipc {
 
     /// The next bytes of the stream: at least one, and no more than `n` or
     /// than 512, which may be fewer than have been written, as from a socket.
-    /// `b""` at the end. `ipc.PeerGone` if the writer died. Without
+    /// `b""` at the end, and `ValueError` for an `n` of 0, which would look
+    /// like it. `ipc.PeerGone` if the writer died. Without
     /// `timeout_ms` it waits for bytes, and with 0 it takes only what is
     /// there: `ipc.Timeout`.
     #[py_method(Stream, name = "read", keywords, finish = read_bytes, returns = "bytes")]
@@ -150,6 +151,9 @@ pub mod ipc {
         #[py(default = None)] timeout_ms: Option<u32>,
     ) -> Result<Waits<Reading>, Fault> {
         direction(&mut py, this, false)?;
+        if n == 0 {
+            return Err(py.raise(Error::Refused(Refused::Count)));
+        }
         let len = usize::try_from(n).map_or(STREAM_COPY, |n| n.min(STREAM_COPY));
         let bytes = py.zeroed_bytes(len)?;
         let stream = this.number();
@@ -184,24 +188,19 @@ pub mod ipc {
 
     /// Writes the start of `data`, no more than 512 bytes, and gives how many
     /// that was: the rest is for the next call. It waits while the stream is
-    /// full. `ipc.PeerGone` if the reader has gone.
+    /// full, and while a call of a function runs. `ipc.PeerGone` if the reader
+    /// has gone, `OSError` if the stream is closed meanwhile. A `write` that
+    /// raises has sent nothing.
     #[py_method(Stream, name = "write", keywords, finish = written, returns = "int")]
     pub fn write(
         mut py: Py,
         this: Handle<Stream>,
-        data: Buffer,
+        data: Front,
         #[py(default = None)] timeout_ms: Option<u32>,
     ) -> Result<Waits<(Handle<Stream>,)>, Fault> {
         direction(&mut py, this, true)?;
         let mut chunk = [0; STREAM_COPY];
-        let from = py.bytes(data)?;
-        let len = from.len().min(STREAM_COPY);
-        let from = from.get(..len).ok_or(Fault::Corrupt)?;
-        chunk
-            .get_mut(..len)
-            .ok_or(Fault::Corrupt)?
-            .copy_from_slice(from);
-        py.charge(len / 4);
+        let len = py.front_of(data, &mut chunk)?;
         let stream = this.number();
         let state = py.commit::<ProcessState>()?;
         let slot = state.free_wait();
@@ -225,8 +224,7 @@ pub mod ipc {
 
     /// `ValueError` for the end that does the other thing.
     fn direction(py: &mut Py, this: Handle<Stream>, writes: bool) -> Result<(), Fault> {
-        let end = py.ask_as::<ProcessState>()?.peers.pipes.end(this.number());
-        match end.and_then(|end| end.writer) {
+        match py.ask_as::<ProcessState>()?.peers.writes(this.number()) {
             Some(writer) if writer != writes => Err(py.raise(Error::Refused(Refused::End))),
             _ => Ok(()),
         }
@@ -316,7 +314,9 @@ pub mod ipc {
     }
 
     /// Sends `value` to the service `name` and waits for its reply, which it
-    /// gives. `ipc.Missing`, `ipc.Busy`, `ipc.Timeout` or `ipc.PeerGone`.
+    /// gives. `ipc.Missing`, `ipc.Busy`, `ipc.Timeout` or `ipc.PeerGone`. A
+    /// server without room for a stream end of `value` raises `OSError(105)`
+    /// in its `recv`, and this call waits until its time is over.
     /// A dictionary that lost many keys may be too long to send: send a copy,
     /// `dict(d)` or `d.copy()`.
     #[py_fn(keywords, finish = replied)]

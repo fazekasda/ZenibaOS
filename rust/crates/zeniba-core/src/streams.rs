@@ -243,6 +243,19 @@ impl Streams {
         Ok((id, key.to_handle(HANDLE_KIND)))
     }
 
+    /// Which end `handle` offers the caller, which has not accepted it yet.
+    /// `None` for a handle that offers it nothing.
+    pub fn offered_end(&self, caller: ProcessId, handle: &[u8; HANDLE]) -> Option<StreamEnd> {
+        self.processes.get(caller).ok()?;
+        let key = Key::from_handle(HANDLE_KIND, handle)?;
+        let (_, stream) = self.streams.iter().find(|(of, _)| *of == key)?;
+        if stream.writer == Side::Offered(caller) {
+            Some(StreamEnd::Writer)
+        } else {
+            (stream.reader == Side::Offered(caller)).then_some(StreamEnd::Reader)
+        }
+    }
+
     /// Takes the end that was offered to the caller, once.
     ///
     /// `Stale` for a handle that offers the caller nothing, `Limit` if the
