@@ -82,7 +82,7 @@ pub mod zeniba {
         let what = (kind != TICK).then_some(button);
         let event = py.value((kind, what))?;
         let kind = u16::try_from(kind).map_err(|_| Fault::Corrupt)?;
-        if let Some(number) = py.ask_as::<ProcessState>()?.next_number(kind) {
+        if let Some(number) = py.ask_as::<ProcessState>()?.next_number() {
             py.renumber(&this, number)?;
         }
         py.commit::<ProcessState>()?.taken(kind);

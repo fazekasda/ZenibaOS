@@ -199,18 +199,19 @@ impl ProcessState {
         }
     }
 
-    /// The number that the object gets when the event of this kind is taken.
-    pub(crate) fn next_number(&self, kind: u16) -> Option<NonZeroU64> {
-        self.next_number.filter(|_| kind == TICK)
+    /// The number that the object gets when the event is taken, if it gets
+    /// another one.
+    pub(crate) fn next_number(&self) -> Option<NonZeroU64> {
+        self.next_number
     }
 
     /// The program has the event of this kind.
     pub(crate) fn taken(&mut self, kind: u16) {
         self.ticked = kind == TICK;
-        match kind {
-            TICK => self.next_number = None,
-            _ => self.pending = None,
+        if !self.ticked {
+            self.pending = None;
         }
+        self.next_number = None;
     }
 
     /// Cancels the waits, for a process that only runs `on_exit` from now on.
@@ -243,6 +244,7 @@ impl ProcessState {
                 self.pending = Some((event.kind, event.arg));
             }
         }
+        self.next_number = None;
         let ticks = Ticks::of(number);
         let clock = now.0 as u32;
         let mut left = ticks.left(clock);
@@ -261,6 +263,13 @@ impl ProcessState {
             }
             if fired && !stale {
                 left = Some(0);
+                // Should a button go first, the object keeps that its tick is
+                // due: the timer no longer says so.
+                let due = Ticks {
+                    fresh: true,
+                    ..ticks
+                };
+                self.next_number = Some(due.number());
             }
         }
         if left == Some(0) && (self.pending.is_none() || !self.ticked) {
