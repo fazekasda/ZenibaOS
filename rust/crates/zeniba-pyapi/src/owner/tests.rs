@@ -879,3 +879,192 @@ fn a_closed_watched_object_is_told_once() {
         "refused\nrefused\nrefused\n[4, 3, 3, 3]\nclosed\nagain\n"
     );
 }
+
+/// Fills the arena until `free` small blocks of it are left.
+const FILL: &str = "
+def fill(free):
+    node = None
+    try:
+        while True:
+            node = (node,)
+    except MemoryError:
+        pass
+    for i in range(free):
+        node = node[0]
+    return node
+";
+
+/// A `recv` that fails for memory leaves what it was to get as it was,
+/// wherever the memory ends, also when the program receives something else
+/// before it asks again. With another call open, each reply goes to its own
+/// client.
+#[test]
+fn a_recv_without_memory_loses_and_mixes_up_nothing() {
+    let server = std::format!(
+        "import ipc, time\n{FILL}
+s = ipc.serve('x')
+failed = [0, 0]
+for free in range(0, 160):
+    first, call = s.recv()
+    time.sleep_ms(30)
+    node = fill(free)
+    try:
+        second, other = s.recv(timeout_ms=1000)
+    except MemoryError:
+        node = None
+        failed[0] += 1
+        second, other = s.recv(timeout_ms=1000)
+    node = None
+    t = ipc.subscribe('level')
+    node = fill(free)
+    try:
+        level = t.recv(timeout_ms=0)
+    except MemoryError:
+        node = None
+        failed[1] += 1
+        # Something else comes in between.
+        call.reply(first)
+        first, call = other.reply(second), None
+        third, call = s.recv()
+        call.reply(third)
+        first = None
+        level = t.recv(timeout_ms=0)
+    node = None
+    assert level == ['level', [1.5, 'text']], level
+    if first is not None:
+        call.reply(first)
+        other.reply(second)
+    t.close()
+print(failed[0] > 3, failed[1] > 3)
+while True:
+    value, call = s.recv()
+    call.reply(value)
+"
+    );
+    let client = |who: &str, first: &str| {
+        std::format!(
+            "import ipc, time\ntime.sleep_ms(1000)\n{first}\
+             for i in range(310):\n    \
+             sent = ['{who}', i, [1.5, 'a text', b'bytes'], {{'key': [i]}}]\n    \
+             got = ipc.request('x', sent, timeout_ms=30000)\n    \
+             if got != sent:\n        print('{who} got', got)\n\
+             print('done')\ntime.sleep_ms(1000000)\n"
+        )
+    };
+    let a = client("A", "ipc.publish('level', ['level', [1.5, 'text']])\n");
+    // The client runs out of memory too, wherever a reply finds it. A reply
+    // that cannot be made is lost, and takes up none of the requests that a
+    // program may have open.
+    let b = std::format!(
+        "import ipc, time\ntime.sleep_ms(1000)\n{FILL}
+failed = 0
+for i in range(150):
+    sent = ['B', i, [1.5, 'a text', b'bytes'], {{'key': [i]}}]
+    node = fill(i)
+    try:
+        got = ipc.request('x', sent, timeout_ms=30000)
+    except MemoryError:
+        node = None
+        failed += 1
+        got = ipc.request('x', sent, timeout_ms=30000)
+    node = None
+    if got != sent:
+        print('B got', got)
+print('done', failed > 3)
+time.sleep_ms(1000000)
+"
+    );
+    let leaked = |source: String| -> &'static str { Box::leak(source.into_boxed_str()) };
+    let mut system = System::new(&[leaked(server), leaked(a), leaked(b)]);
+    let server = system.start(Place::Foreground, 0);
+    let a = system.start(Place::Background, 1);
+    let b = system.start(Place::Background, 2);
+    system.turns(100_000);
+    assert!(
+        system.output(server).starts_with("True True\n"),
+        "{}",
+        system.output(server)
+    );
+    assert_eq!(system.output(a), "done\n");
+    assert_eq!(system.output(b), "done True\n");
+}
+
+/// A publisher that leaves after a `recv` has failed takes its value with it:
+/// the next `recv` raises, and does not then give the old value.
+#[test]
+fn a_value_that_could_not_be_made_goes_with_its_publisher() {
+    let subscriber = std::format!(
+        "import ipc, time\n{FILL}
+t = ipc.subscribe('level')
+time.sleep_ms(1000)
+node = fill(0)
+try:
+    t.recv(timeout_ms=0)
+except MemoryError:
+    print('no memory')
+node = None
+ipc.publish('failed', 1)
+time.sleep_ms(2000)
+for i in range(2):
+    try:
+        print(t.recv(timeout_ms=0))
+    except ipc.PeerGone:
+        print('gone')
+    except ipc.Timeout:
+        print('nothing')
+"
+    );
+    let publisher = "import ipc\nfailed = ipc.subscribe('failed')\n\
+                     ipc.publish('level', [1.5, 'text', [2], {'k': 3}])\nfailed.recv()\n";
+    let leaked: &'static str = Box::leak(subscriber.into_boxed_str());
+    let mut system = System::new(&[leaked, publisher]);
+    let subscriber = system.start(Place::Foreground, 0);
+    system.start(Place::Background, 1);
+    system.turns(20_000);
+    assert_eq!(system.output(subscriber), "no memory\ngone\nnothing\n");
+}
+
+/// A request that can no longer be answered makes room in the table of calls
+/// before one that can.
+#[test]
+fn a_request_that_has_time_keeps_its_call() {
+    let server = "import ipc, time\ns = ipc.serve('x')\n\
+                  value, first = s.recv()\nprint(value)\n\
+                  taken = 0\nwhile True:\n    try:\n        value, call = s.recv(timeout_ms=1000)\n    except ipc.Timeout:\n        break\n    taken += 1\n\
+                  print(taken > 8, first.reply('kept'))\n";
+    let patient = "import ipc, time\ntime.sleep_ms(1000)\n\
+                   print(ipc.request('x', 'patient', timeout_ms=60000))\n";
+    let hasty = "import ipc, time\ntime.sleep_ms(1100)\n\
+                 for i in range(12):\n    try:\n        ipc.request('x', i, timeout_ms=100)\n    \
+                 except ipc.Timeout:\n        pass\nprint('done')\n";
+    let mut system = System::new(&[server, patient, hasty]);
+    let server = system.start(Place::Foreground, 0);
+    let patient = system.start(Place::Background, 1);
+    let hasty = system.start(Place::Background, 2);
+    system.turns(20_000);
+    assert_eq!(system.output(server), "patient\nTrue True\n");
+    assert_eq!(system.output(patient), "kept\n");
+    assert_eq!(system.output(hasty), "done\n");
+}
+
+/// A refused argument says which it was.
+#[test]
+fn a_refused_argument_of_ipc_says_why() {
+    let source = "import ipc\ndef why(call):\n    try:\n        call()\n    \
+                  except ValueError as error:\n        print(error)\n\
+                  why(lambda: ipc.serve('A'))\ns = ipc.serve('a')\n\
+                  why(lambda: ipc.serve('b'))\nwhy(lambda: ipc.request('a', 1, timeout_ms=0))\n\
+                  why(lambda: ipc.publish('t', 'x' * 3000))\n\
+                  why(lambda: ipc.publish('t', {'k' * 3000: 1}))\n\
+                  why(lambda: ipc.publish('t', ['x' * 300] * 2))\n\
+                  why(lambda: ipc.subscribe('a' * 3000))\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(2000);
+    assert_eq!(
+        system.output(id),
+        "bad name\na program has one service\ntimeout_ms must be 1 to 60000\n\
+         value too long or too deep\nvalue too long or too deep\n\
+         value too long or too deep\nbad name\n"
+    );
+}

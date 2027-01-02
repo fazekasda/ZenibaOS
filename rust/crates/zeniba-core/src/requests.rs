@@ -253,6 +253,21 @@ impl<'m> Requests<'m> {
         now: Time,
         into: &mut [u8; MESSAGE],
     ) -> Result<Option<(RequestId, usize)>, Error> {
+        let found = self.look(server, now, into)?;
+        if let Some((id, _)) = found {
+            self.accept(server, id)?;
+        }
+        Ok(found)
+    }
+
+    /// What [`Self::take`] would hand out, which stays waiting: for a server
+    /// that takes a request only once it has made its value.
+    pub fn look(
+        &self,
+        server: ProcessId,
+        now: Time,
+        into: &mut [u8; MESSAGE],
+    ) -> Result<Option<(RequestId, usize)>, Error> {
         self.processes.get(server)?;
         let oldest = self
             .requests()
@@ -264,11 +279,34 @@ impl<'m> Requests<'m> {
         let Some(id) = oldest else {
             return Ok(None);
         };
-        let request = self.get_mut(id)?;
-        request.state = State::Serving;
-        let length = request.length;
+        let mut all = self.requests();
+        let found = all.find(|(other, _)| *other == id);
+        let length = found.map(|(_, request)| request.length);
+        let length = length.ok_or(Error::Stale)?;
         self.load(id, length, into);
         Ok(Some((id, length)))
+    }
+
+    /// Takes a request that [`Self::look`] showed. `Stale` if it no longer
+    /// waits for this server.
+    pub fn accept(&mut self, server: ProcessId, id: RequestId) -> Result<(), Error> {
+        self.processes.get(server)?;
+        let request = self.get_mut(id)?;
+        if request.server != server || request.state != State::Queued {
+            return Err(Error::Stale);
+        }
+        request.state = State::Serving;
+        Ok(())
+    }
+
+    /// Whether the server can still reply to the request.
+    pub fn open(&self, server: ProcessId, id: RequestId, now: Time) -> bool {
+        self.requests().any(|(other, request)| {
+            other == id
+                && request.server == server
+                && request.state == State::Serving
+                && request.deadline > now
+        })
     }
 
     /// Whether [`Self::take`] has a request for the server.

@@ -656,7 +656,8 @@ impl<'m, P: Platform> Runner<'m, P> {
             return false;
         };
         let waits = host.state.waits;
-        if waits.iter().all(Option::is_none) && !host.state.peers.untidy() {
+        let peers = &host.state.peers;
+        if waits.iter().all(Option::is_none) && !peers.untidy() && !peers.made() {
             return false;
         }
         let waited = waits.map(|wait| wait.filter(|wait| self.vm.waits_for(wait.operation())));
@@ -696,6 +697,8 @@ impl<'m, P: Platform> Runner<'m, P> {
         let state = &mut host.state;
         let wake = host.platform.ipc(|ipc, now| {
             let mut wake = WakeSet::EMPTY;
+            // Before a name or a subscription that it came through goes.
+            state.peers.commit(ipc, id, now);
             for wait in ended.into_iter().flatten() {
                 match wait {
                     Wait::Next { timer, .. } => cancel(ipc, timer.map(|(timer, _)| timer)),

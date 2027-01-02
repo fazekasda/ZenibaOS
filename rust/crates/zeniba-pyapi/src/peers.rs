@@ -104,13 +104,19 @@ struct Open<T> {
     closed: bool,
 }
 
-/// Whose value the inbox holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum From {
-    Nobody,
-    Service(NonZeroU64),
-    Topic(NonZeroU64),
-    Reply,
+/// What the inbox shows of `zeniba-core` and has not taken from there.
+#[derive(Clone, Copy)]
+enum Seen {
+    Nothing,
+    /// The request for the object `call`, `None` once that is closed.
+    Request {
+        call: Option<NonZeroU64>,
+        id: RequestId,
+    },
+    News {
+        subscription: SubscriptionId,
+        sequence: u64,
+    },
 }
 
 pub(crate) struct Peers {
@@ -120,9 +126,13 @@ pub(crate) struct Peers {
     /// The bytes that the next call sends.
     pub outbox: [u8; MESSAGE],
     pub outbox_len: usize,
+    /// The value that is being made, which is in the inbox from the look at
+    /// it to the end of the second part of its wait, in one slice.
     inbox: [u8; MESSAGE],
     inbox_len: usize,
-    from: From,
+    seen: Seen,
+    /// The program has the value, so `zeniba-core` may take it.
+    made: bool,
 }
 
 impl Peers {
@@ -135,7 +145,8 @@ impl Peers {
             outbox_len: 0,
             inbox: [0; MESSAGE],
             inbox_len: 0,
-            from: From::Nobody,
+            seen: Seen::Nothing,
+            made: false,
         }
     }
 
@@ -146,7 +157,68 @@ impl Peers {
 
     /// The program has the value.
     pub(crate) fn taken(&mut self) {
-        self.from = From::Nobody;
+        self.made = true;
+    }
+
+    /// Whether [`Self::commit`] has something to do.
+    pub(crate) fn made(&self) -> bool {
+        self.made
+    }
+
+    /// Takes from `zeniba-core` what the program has by now. It comes before
+    /// anything else that is done there for the process. A value that could
+    /// not be made has stayed where it was.
+    pub(crate) fn commit(&mut self, ipc: &mut Ipc<'_>, process: ProcessId, now: Time) {
+        if !core::mem::take(&mut self.made) {
+            return;
+        }
+        match core::mem::replace(&mut self.seen, Seen::Nothing) {
+            Seen::Nothing => {}
+            // One that has ended meanwhile is not to be answered.
+            Seen::Request { call, id } => {
+                if ipc.requests.accept(process, id).is_ok()
+                    && let Some(call) = call
+                {
+                    self.keep(ipc, process, now, call, id);
+                }
+            }
+            Seen::News {
+                subscription,
+                sequence,
+            } => {
+                let _ = ipc.topics.seen(subscription, sequence);
+            }
+        }
+    }
+
+    /// Notes what answers the request `id`. A full table drops one that can
+    /// no longer be answered, else the oldest.
+    fn keep(
+        &mut self,
+        ipc: &Ipc<'_>,
+        process: ProcessId,
+        now: Time,
+        call: NonZeroU64,
+        id: RequestId,
+    ) {
+        // The numbers grow, so the smallest is the oldest.
+        let free = self.calls.iter_mut().min_by_key(|entry| match entry {
+            None => (0, 0),
+            Some((number, of)) => {
+                let open = ipc.requests.open(process, *of, now);
+                (1 + u8::from(open), number.get())
+            }
+        });
+        if let Some(free) = free {
+            *free = Some((call, id));
+        }
+    }
+
+    /// The inbox gets a value.
+    fn show(&mut self, length: usize, seen: Seen) {
+        self.inbox_len = length;
+        self.seen = seen;
+        self.made = false;
     }
 
     /// A handle of `ipc` was closed or collected.
@@ -161,6 +233,11 @@ impl Peers {
             if entry.is_some_and(|(of, _)| of == number) {
                 *entry = None;
             }
+        }
+        if let Seen::Request { call, .. } = &mut self.seen
+            && *call == Some(number)
+        {
+            *call = None;
         }
     }
 
@@ -210,12 +287,10 @@ impl Peers {
         number: NonZeroU64,
     ) -> Option<bool> {
         if self.serves(number) {
-            let held = self.from == From::Service(number);
-            return Some(held || ipc.requests.waiting(process, now));
+            return Some(ipc.requests.waiting(process, now));
         }
         let id = self.subscription(number)?;
-        let held = self.from == From::Topic(number);
-        Some(held || ipc.topics.waiting(id).unwrap_or(false))
+        Some(ipc.topics.waiting(id).unwrap_or(false))
     }
 
     /// Does what `ask` says as far as it can now. `top` says whether the wait
@@ -308,20 +383,19 @@ impl Peers {
                 ..
             } => match ipc.requests.take_reply(process, *request, &mut self.inbox) {
                 Ok(Some(Ok(length))) => {
-                    self.inbox_len = length;
-                    self.from = From::Reply;
+                    self.show(length, Seen::Nothing);
                     OK
                 }
                 Ok(None) => return None,
                 Ok(Some(Err(error))) | Err(error) => code(error),
             },
             Ask::Recv {
-                service,
                 call,
                 timeout_ms,
                 deadline,
+                ..
             } => {
-                let taken = match self.take_request(ipc, process, now, *service, *call) {
+                let taken = match self.take_request(ipc, process, now, *call) {
                     true => Some(OK),
                     false => wait(ipc, process, now, *timeout_ms, deadline, timer),
                 };
@@ -347,50 +421,33 @@ impl Peers {
         ipc: &mut Ipc<'_>,
         process: ProcessId,
         now: Time,
-        service: NonZeroU64,
         call: NonZeroU64,
     ) -> bool {
-        // One that an earlier wait left, else the oldest that waits.
-        let request = match self.from {
-            From::Service(of) if of == service => {
-                let all = self.calls.iter_mut().flatten();
-                let held = all.max_by_key(|(number, _)| *number);
-                if let Some(held) = held {
-                    held.0 = call;
-                }
-                return true;
-            }
-            _ => ipc.requests.take(process, now, &mut self.inbox),
-        };
-        let Ok(Some((id, length))) = request else {
+        let Ok(Some((id, length))) = ipc.requests.look(process, now, &mut self.inbox) else {
             return false;
         };
-        self.inbox_len = length;
-        self.from = From::Service(service);
-        // The numbers grow, so the smallest is the oldest.
-        let free = self
-            .calls
-            .iter_mut()
-            .min_by_key(|entry| entry.map_or(0, |(number, _)| number.get()));
-        if let Some(free) = free {
-            *free = Some((call, id));
-        }
+        let call = Some(call);
+        self.show(length, Seen::Request { call, id });
         true
     }
 
     /// The outcome of a wait for the subscription, if it has one now.
     fn take_news(&mut self, ipc: &mut Ipc<'_>, number: NonZeroU64) -> Option<i32> {
         let id = self.subscription(number)?;
-        if !ipc.topics.waiting(id).unwrap_or(false) {
-            return (self.from == From::Topic(number)).then_some(OK);
-        }
-        match ipc.topics.take_of(id, &mut self.inbox) {
-            Ok(Some(News::Value { length, .. })) => {
-                self.inbox_len = length;
-                self.from = From::Topic(number);
+        match ipc.topics.look_of(id, &mut self.inbox) {
+            Ok(Some(News::Value { length, sequence })) => {
+                let seen = Seen::News {
+                    subscription: id,
+                    sequence,
+                };
+                self.show(length, seen);
                 Some(OK)
             }
-            Ok(Some(News::PeerGone)) => Some(code(Error::PeerGone)),
+            // An exception is not made from the value, so it is taken now.
+            Ok(Some(News::PeerGone)) => {
+                let _ = ipc.topics.take_of(id, &mut self.inbox);
+                Some(code(Error::PeerGone))
+            }
             Ok(None) => None,
             Err(error) => Some(code(error)),
         }

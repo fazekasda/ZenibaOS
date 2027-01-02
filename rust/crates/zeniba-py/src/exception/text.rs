@@ -36,7 +36,7 @@ use crate::object;
 use crate::ops::{self, BinaryOp, UnaryOp};
 use crate::string::{self, Text};
 use crate::vm::display::emit;
-use crate::{Class, Constant, Context, Error, Fault, Later, Value};
+use crate::{Class, Constant, Context, Error, Fault, Later, Refused, Value};
 use crate::{bytearray, float, format, memoryview};
 
 /// The most bytes that one step of [`write_part`] writes.
@@ -723,6 +723,12 @@ fn error_part(error: Error, n: usize) -> Option<Part> {
         Error::NumberTooLong => one(b"number too long"),
         Error::SeparatorTooLong => one(b"separator too long"),
         Error::EveryRange => one(b"every must be 1 to 8388607"),
+        Error::Refused(why) => one(match why {
+            Refused::Name => b"bad name",
+            Refused::SecondService => b"a program has one service",
+            Refused::Value => b"value too long or too deep",
+            Refused::Timeout => b"timeout_ms must be 1 to 60000",
+        }),
         Error::InvalidArgument => one(b"[Errno 22] EINVAL"),
         Error::Busy => one(b"[Errno 16] EBUSY"),
         Error::NotPermitted => one(b"[Errno 1] EPERM"),

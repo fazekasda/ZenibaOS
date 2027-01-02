@@ -4,7 +4,7 @@
 use crate::bind::Py;
 use crate::heap::Kind;
 use crate::string::{self, Text};
-use crate::{Error, Fault, Value, dict, float, int, list, object, seq};
+use crate::{Error, Fault, Refused, Value, dict, float, int, list, seq};
 
 /// Containers inside one another, counting the outermost.
 pub const DEPTH: usize = 8;
@@ -46,6 +46,7 @@ impl Py<'_, '_, '_> {
     pub fn walk(
         &mut self,
         value: Value,
+        longest: usize,
         each: &mut dyn FnMut(Node<'_>) -> bool,
     ) -> Result<(), Fault> {
         let mut open = [CLOSED; DEPTH];
@@ -53,10 +54,10 @@ impl Py<'_, '_, '_> {
         let mut next = Some(value);
         loop {
             if let Some(value) = next.take() {
-                let container = self.leaf_or_container(value, each)?;
+                let container = self.leaf_or_container(value, longest, each)?;
                 if let Some(dict) = container {
                     let Some(level) = open.get_mut(depth) else {
-                        return Err(self.raise(Error::Raised(object::VALUE_ERROR)));
+                        return Err(self.raise(Error::Refused(Refused::Value)));
                     };
                     *level = Open {
                         container: value,
@@ -92,9 +93,16 @@ impl Py<'_, '_, '_> {
                 let Some(Text::Str(key)) = string::text(self.cx.heap, key)? else {
                     return Err(self.raise(Error::WrongArgumentType));
                 };
+                // Before the check of the text, which reads all of it.
+                if key.len() > longest {
+                    return Err(self.raise(Error::Refused(Refused::Value)));
+                }
+                let words = key.len() / 4;
                 let key = core::str::from_utf8(key).map_err(|_| Fault::Corrupt)?;
-                if !each(Node::Key(key)) {
-                    return Err(self.raise(Error::Raised(object::VALUE_ERROR)));
+                let taken = each(Node::Key(key));
+                self.charge(words);
+                if !taken {
+                    return Err(self.raise(Error::Refused(Refused::Value)));
                 }
             }
             next = Some(value);
@@ -108,7 +116,7 @@ impl Py<'_, '_, '_> {
     ) -> Result<(), Fault> {
         match each(node) {
             true => Ok(()),
-            false => Err(self.raise(Error::Raised(object::VALUE_ERROR))),
+            false => Err(self.raise(Error::Refused(Refused::Value))),
         }
     }
 
@@ -117,6 +125,7 @@ impl Py<'_, '_, '_> {
     fn leaf_or_container(
         &mut self,
         value: Value,
+        longest: usize,
         each: &mut dyn FnMut(Node<'_>) -> bool,
     ) -> Result<Option<bool>, Fault> {
         let heap = &*self.cx.heap;
@@ -126,6 +135,11 @@ impl Py<'_, '_, '_> {
         } else if value == Value::TRUE || value == Value::FALSE {
             Node::Bool(value == Value::TRUE)
         } else if let Some(text) = string::text(heap, value)? {
+            // Before the check of the text, which reads all of it.
+            let (Text::Str(all) | Text::Bytes(all)) = text;
+            if all.len() > longest {
+                return Err(self.raise(Error::Refused(Refused::Value)));
+            }
             match text {
                 Text::Str(bytes) => {
                     Node::Str(core::str::from_utf8(bytes).map_err(|_| Fault::Corrupt)?)
@@ -142,11 +156,11 @@ impl Py<'_, '_, '_> {
         } else if let Some((_, len)) = seq::items(heap, value)? {
             container = Some(false);
             let len = u16::try_from(len);
-            Node::List(len.map_err(|_| self.raise(Error::Raised(object::VALUE_ERROR)))?)
+            Node::List(len.map_err(|_| self.raise(Error::Refused(Refused::Value)))?)
         } else if value.is_reference() && heap.kind(value)? == Kind::Dict {
             container = Some(true);
             let len = u16::try_from(dict::len(heap, value)?);
-            Node::Dict(len.map_err(|_| self.raise(Error::Raised(object::VALUE_ERROR)))?)
+            Node::Dict(len.map_err(|_| self.raise(Error::Refused(Refused::Value)))?)
         } else {
             return Err(self.raise(Error::WrongArgumentType));
         };
@@ -159,7 +173,7 @@ impl Py<'_, '_, '_> {
         self.charge(words);
         match taken {
             true => Ok(container),
-            false => Err(self.raise(Error::Raised(object::VALUE_ERROR))),
+            false => Err(self.raise(Error::Refused(Refused::Value))),
         }
     }
 

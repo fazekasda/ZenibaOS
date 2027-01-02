@@ -9,14 +9,14 @@ pub mod ipc {
     //! Talking to other programs of the badge.
 
     use zeniba_core::codec::{Item, Reader, Writer};
-    use zeniba_core::{MESSAGE, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS};
+    use zeniba_core::{MESSAGE, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS, valid_name};
     use zeniba_py::bind::{Py, Str, Waits};
     use zeniba_py::handle::{Handle, NewHandle};
     use zeniba_py::pack::Node;
-    use zeniba_py::{Error, Fault, object};
+    use zeniba_py::{Error, Fault, Refused, object};
 
     use super::Value;
-    use crate::peers::{Ask, BAD_VALUE, NAME_MAX, Name, OK};
+    use crate::peers::{Ask, BAD_VALUE, Name, OK};
     use crate::process::ProcessState;
 
     /// Nothing came in time.
@@ -129,7 +129,7 @@ pub mod ipc {
         let name = name_of(&mut py, name)?;
         let timeout_ms = timeout_ms.unwrap_or(TIMEOUT_DEFAULT_MS as u32);
         if timeout_ms == 0 || u64::from(timeout_ms) > TIMEOUT_MAX_MS {
-            return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
+            return Err(py.raise(Error::Refused(Refused::Timeout)));
         }
         let state = send(py, value)?;
         let operation = state.ask(Ask::Request {
@@ -237,8 +237,8 @@ pub mod ipc {
 
     fn name_of(py: &mut Py, name: Str) -> Result<Name, Fault> {
         let text = py.str(name)?;
-        if text.len() > NAME_MAX {
-            return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
+        if !valid_name(text) {
+            return Err(py.raise(Error::Refused(Refused::Name)));
         }
         Ok(Name::new(text))
     }
@@ -247,9 +247,9 @@ pub mod ipc {
     fn send<'p>(mut py: Py<'p, '_, '_>, value: Value) -> Result<&'p mut ProcessState, Fault> {
         let mut bytes = [0; MESSAGE];
         let mut writer = Writer::new(&mut bytes);
-        py.walk(value, &mut |node| writer.put(item(node)).is_ok())?;
+        py.walk(value, MESSAGE, &mut |node| writer.put(item(node)).is_ok())?;
         let Ok(length) = writer.finish() else {
-            return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
+            return Err(py.raise(Error::Refused(Refused::Value)));
         };
         let state = py.commit::<ProcessState>()?;
         state.peers.outbox = bytes;
@@ -271,7 +271,8 @@ pub mod ipc {
     fn check(py: &mut Py, outcome: Value) -> Result<(), Fault> {
         match outcome.as_int().ok_or(Fault::Corrupt)? {
             OK => Ok(()),
-            BAD_VALUE => Err(py.raise(Error::Raised(object::VALUE_ERROR))),
+            // Names and values are checked before, so one thing is left.
+            BAD_VALUE => Err(py.raise(Error::Refused(Refused::SecondService))),
             number => {
                 let number = u32::try_from(number).map_err(|_| Fault::Corrupt)?;
                 Err(py.raise(Error::Ipc(number)))

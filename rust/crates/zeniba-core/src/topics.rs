@@ -267,35 +267,71 @@ impl<'m> Topics<'m> {
         id: SubscriptionId,
         into: &mut [u8; TOPIC_VALUE],
     ) -> Result<Option<News>, Error> {
-        let mut subscription = self.subscription(id)?;
+        let news = self.look_of(id, into)?;
+        match news {
+            Some(News::Value { sequence, .. }) => self.seen(id, sequence)?,
+            Some(News::PeerGone) => {
+                self.mark(id, |subscription| subscription.lost = false)?;
+            }
+            None => {}
+        }
+        Ok(news)
+    }
+
+    /// What [`Self::take_of`] would hand out, which stays news: for a
+    /// subscriber that takes a value only once it has made it.
+    pub fn look_of(
+        &self,
+        id: SubscriptionId,
+        into: &mut [u8; TOPIC_VALUE],
+    ) -> Result<Option<News>, Error> {
+        let subscription = self.subscription(id)?;
         if !self.has_news(&subscription) {
             return Ok(None);
         }
-        let SubscriptionId { process, key } = id;
-        let news = if subscription.lost {
-            subscription.lost = false;
-            News::PeerGone
-        } else {
-            let Some((index, topic)) = self.find(subscription.name) else {
-                return Ok(None);
-            };
-            let value = self.values.get(index).and_then(|v| v.get(..topic.length));
-            if let Some((from, to)) = value.zip(into.get_mut(..topic.length)) {
-                to.copy_from_slice(from);
-            }
-            subscription.seen = topic.sequence;
-            News::Value {
-                length: topic.length,
-                sequence: topic.sequence,
-            }
+        if subscription.lost {
+            return Ok(Some(News::PeerGone));
+        }
+        let Some((index, topic)) = self.find(subscription.name) else {
+            return Ok(None);
         };
+        let value = self.values.get(index).and_then(|v| v.get(..topic.length));
+        if let Some((from, to)) = value.zip(into.get_mut(..topic.length)) {
+            to.copy_from_slice(from);
+        }
+        Ok(Some(News::Value {
+            length: topic.length,
+            sequence: topic.sequence,
+        }))
+    }
+
+    /// The subscriber has the value with this `sequence`, which
+    /// [`Self::look_of`] showed. A publisher that has gone meanwhile is still
+    /// to be told.
+    pub fn seen(&mut self, id: SubscriptionId, sequence: u64) -> Result<(), Error> {
+        self.mark(id, |subscription| {
+            if !subscription.lost {
+                subscription.seen = sequence;
+            }
+        })
+    }
+
+    /// Changes the subscription, which has had its turn with this.
+    fn mark(
+        &mut self,
+        id: SubscriptionId,
+        change: impl FnOnce(&mut Subscription),
+    ) -> Result<(), Error> {
+        let mut subscription = self.subscription(id)?;
+        change(&mut subscription);
+        let SubscriptionId { process, key } = id;
         let own = self.processes.get_mut(process)?;
         subscription.turn = own.turns;
         own.turns = own.turns.saturating_add(1);
         if let Some(stored) = own.subscriptions.get_mut(key) {
             *stored = subscription;
         }
-        Ok(Some(news))
+        Ok(())
     }
 
     fn subscription(&self, id: SubscriptionId) -> Result<Subscription, Error> {
