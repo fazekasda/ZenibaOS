@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut ui = SystemUi::new(&mut strip, None);
         let id = Generations::new().issue(Slot::Foreground);
         ui.start(id).map_err(|_| "the start was refused")?;
-        ui.lend(id, Frame::High(&mut frame))
+        ui.lend(id, Frame::new(&mut frame))
             .map_err(|_| "the frame was refused")?;
         if notice {
             // The notice of `zeniba-image`.

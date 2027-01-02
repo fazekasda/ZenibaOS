@@ -11,7 +11,7 @@ use zeniba_core::{Error, ProcessId};
 use zeniba_draw::canvas::Canvas;
 use zeniba_draw::picture::{HEIGHT, Picture, Row, WIDTH};
 
-use crate::frame::{Frame, STRIP, STRIPS, Strip};
+use crate::frame::{Frame, STRIP, STRIPS, Strip, copy_top};
 use crate::notices::{Notice, Notices, Source};
 
 /// A system page: the whole panel. It can draw any part of itself at any time.
@@ -525,7 +525,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
         let frame = self.fg.as_ref().and_then(|fg| fg.frame.as_ref());
         let saved = match (frame, self.panel) {
             (Some(frame), _) => {
-                frame.copy_top(self.strip);
+                copy_top(frame, self.strip);
                 false
             }
             (None, Panel::App) if self.saved.is_some() => true,
@@ -603,7 +603,7 @@ impl<P: Page, N: Notice> Job<'_, '_, P, N> {
                     fg.sent = true;
                     ui.seen.set(Seen::App(fg.id), now);
                     if let (Some(saved), Some(frame)) = (&mut ui.saved, &fg.frame) {
-                        frame.copy_top(saved);
+                        copy_top(frame, saved);
                     }
                 }
                 ui.panel = Panel::App;

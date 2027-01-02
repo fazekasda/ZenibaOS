@@ -212,13 +212,13 @@ async fn main(spawner: Spawner) {
     let mut held = None;
     let said = match crash {
         Some(crash) => {
-            held = Some(Frame::High(frame));
+            held = Some(Frame::new(frame));
             COMMANDS
                 .try_send(Command::Show(SystemPage::Fault(crash), 0))
                 .is_ok()
         }
         None if apps => {
-            held = Some(Frame::High(frame));
+            held = Some(Frame::new(frame));
             true
         }
         None => {
@@ -227,7 +227,7 @@ async fn main(spawner: Spawner) {
             let id = Generations::new().issue(Slot::Foreground);
             COMMANDS.try_send(Command::Start(id)).is_ok()
                 && COMMANDS
-                    .try_send(Command::Lend(id, Frame::High(frame)))
+                    .try_send(Command::Lend(id, Frame::new(frame)))
                     .is_ok()
         }
     };

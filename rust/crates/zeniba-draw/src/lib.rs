@@ -6,6 +6,7 @@
 pub mod backlight;
 pub mod canvas;
 mod font;
+pub mod frame;
 pub mod picture;
 pub mod text;
 

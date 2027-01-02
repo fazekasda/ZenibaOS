@@ -819,7 +819,7 @@ impl System {
     fn lend(&mut self, id: ProcessId) {
         if let Some(mut frame) = self.frame.take() {
             if self.unshown.take_if(|unshown| *unshown == id).is_some() {
-                frame.clear();
+                frame.reset();
             }
             self.screen.push(Command::Lend(id, frame));
         }
