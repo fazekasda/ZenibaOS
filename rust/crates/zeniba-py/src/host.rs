@@ -196,8 +196,6 @@ impl Context<'_, '_> {
     }
 }
 
-/// The most that one step of the VM was charged in a test's thread, the sum of
-/// its charges.
 /// A drive that is lent.
 impl<F: Files + ?Sized> Files for &mut F {
     fn resume(&mut self, operation: Option<u32>) {
@@ -213,6 +211,8 @@ impl<F: Files + ?Sized> Files for &mut F {
     }
 }
 
+/// The most that one step of the VM was charged in a test's thread, the sum of
+/// its charges.
 #[cfg(test)]
 pub(crate) mod largest {
     extern crate std;
