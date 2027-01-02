@@ -38,6 +38,9 @@ LIMITS = {"first": 20, "second": 8, "planted": 12}
 NOTICE_LIMIT = "8s"
 CRASH = re.compile(r"^crash 1: Panic core 0 after (\d+) ms, pc ([0-9a-f]{8}) lr ([0-9a-f]{8})$", re.M)
 PANIC_AT = re.compile(r"^  line (\d+) (.+)$", re.M)
+# How deep the stacks have been, and the bytes that must stay free on each.
+STACKS = re.compile(r"^stack: core 0 (\d+) of (\d+), core 1 (\d+) of (\d+)$", re.M)
+STACK_MARGIN = 4096
 # What the record of the planted panic must say. The page is drawn from the
 # logged values, so they are checked here first.
 IMAGE_MAIN = "crates/zeniba-image/src/main.rs"
@@ -141,6 +144,19 @@ class Check:
         for bad in ("crash ", "starts that failed", "no change is possible"):
             if bad in log:
                 self.failures.append("first: the console shows %r" % bad)
+        self.stacks("first", log)
+
+    def stacks(self, run, log):
+        marks = STACKS.findall(log)
+        if not marks:
+            self.failures.append("%s: the console does not say how deep the stacks were" % run)
+            return
+        # They only grow, so the last line has the deepest marks.
+        deep0, size0, deep1, size1 = map(int, marks[-1])
+        print("boot-check: %s: stacks: core 0 %d of %d, core 1 %d of %d" % (run, deep0, size0, deep1, size1))
+        for core, deep, size in ((0, deep0, size0), (1, deep1, size1)):
+            if size - deep < STACK_MARGIN:
+                self.failures.append("%s: core %d has %d bytes of stack left" % (run, core, size - deep))
 
     def second(self, flash, screens):
         s = self.script("second", screens)

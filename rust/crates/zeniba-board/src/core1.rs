@@ -38,7 +38,7 @@ use embassy_time::Instant;
 use static_cell::{ConstStaticCell, StaticCell};
 
 use crate::config::CORE1_STACK_BYTES;
-use crate::fault;
+use crate::{fault, stack};
 
 /// `memory.x` puts it above its guard.
 #[unsafe(link_section = ".core1_stack")]
@@ -70,6 +70,7 @@ pub fn start(core1: Peri<'static, CORE1>, init: impl FnOnce(Spawner) + Send + 's
     // refers to the stack. The section is not set up at start, so it is written
     // before it becomes a reference.
     let stack = unsafe { (*place).write(Stack::new()) };
+    stack::paint_core1(&mut stack.mem);
     spawn_core1(core1, stack, move || {
         fault::init();
         move_vectors(VECTORS.take());

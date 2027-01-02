@@ -21,7 +21,7 @@ use zeniba_board::i2c::{self, Clock, ClockPort, SystemClock, Time};
 use zeniba_board::panel::{self, Panel, Picture};
 use zeniba_board::power::{self, Battery, Power};
 use zeniba_board::watchdog::{self, Party};
-use zeniba_board::{clock, core1, executors, fault, flash, log, psram, reset};
+use zeniba_board::{clock, core1, executors, fault, flash, log, psram, reset, stack};
 use zeniba_core::{Generations, Slot};
 use zeniba_store::private::{Memory, Private};
 use zeniba_store::public::{self, Public};
@@ -68,6 +68,8 @@ static PICOTOOL_ENTRIES: [EntryAddr; 3] = [
     entry = "cortex_m_rt::entry"
 )]
 async fn main(spawner: Spawner) {
+    // Before anything goes deep, see `stack::depths`.
+    stack::paint_core0();
     // Core 1 does the same before its first task, see `core1::start`.
     fault::init();
     watchdog::arm();
@@ -243,15 +245,34 @@ async fn main(spawner: Spawner) {
 
 /// The display, above everything on core 0's thread executor.
 #[embassy_executor::task]
-async fn screen(panel: Panel, buttons: Buttons, ui: SystemUi<'static>) {
+async fn screen(panel: Panel, buttons: Buttons, ui: &'static mut SystemUi<'static>) {
     display::run(panel, buttons, ui).await
 }
 
 /// Core 0's sign of life: it runs as long as the thread executor there does.
+/// Every second it also logs how deep the stacks have been, when that has
+/// changed.
 #[embassy_executor::task]
 async fn shell_alive() {
+    let mut said = None;
+    let mut beats: u32 = 0;
     loop {
         watchdog::beat(Party::Shell);
+        beats = beats.wrapping_add(1);
+        if beats.is_multiple_of((1000 / BEAT_MS) as u32) {
+            let [core0, core1] = stack::depths();
+            if said != Some([core0, core1]) {
+                said = Some([core0, core1]);
+                // `rust/boot-check` reads this line.
+                log!(
+                    "stack: core 0 {} of {}, core 1 {} of {}",
+                    core0.deepest,
+                    core0.size,
+                    core1.deepest,
+                    core1.size
+                );
+            }
+        }
         Timer::after_millis(BEAT_MS).await;
     }
 }

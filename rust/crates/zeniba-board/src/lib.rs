@@ -20,4 +20,5 @@ pub mod panel;
 pub mod power;
 pub mod psram;
 pub mod reset;
+pub mod stack;
 pub mod watchdog;
