@@ -1582,7 +1582,10 @@ print('item')
 /// which is no `int`.
 #[test]
 fn a_closed_handle_raises_whatever_ends_the_wait() {
-    for wait in ["h = sample.open()\n    h.readinto()", "h = sample.bool()\n    for x in h:\n        print(x)"] {
+    for wait in [
+        "h = sample.open()\n    h.readinto()",
+        "h = sample.bool()\n    for x in h:\n        print(x)",
+    ] {
         let source = std::format!(
             "
 import sample
