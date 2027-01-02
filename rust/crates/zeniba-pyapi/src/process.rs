@@ -28,6 +28,7 @@ pub(crate) const READY: u16 = 4;
 pub(crate) const WATCHED: usize = 8;
 
 /// What one place of a `watch` list holds now.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Watched {
     Nothing,
@@ -36,6 +37,7 @@ pub(crate) enum Watched {
 }
 
 /// A text of the program, cut at a whole character.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) struct Short<const N: usize> {
     bytes: [u8; N],
@@ -69,6 +71,7 @@ impl<const N: usize> Short<N> {
 }
 
 /// A wait of a module, which the runner ends.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) enum Wait {
     /// The next event of the object that the waiting frame keeps. Its number,
@@ -181,6 +184,7 @@ impl Ticks {
 }
 
 /// The state of the modules of one process. A new process gets a new one.
+#[cfg_attr(test, derive(Debug))]
 pub struct ProcessState {
     /// The number of the function that runs when the process ends.
     pub on_exit: Option<u32>,
@@ -220,6 +224,41 @@ impl Default for ProcessState {
 }
 
 impl ProcessState {
+    /// Puts something into every field, for the test of [`Self::reset`].
+    #[cfg(test)]
+    fn fill_all(&mut self, ids: &crate::testing::Ids) {
+        let Self {
+            on_exit,
+            alive,
+            foreground,
+            name,
+            waits,
+            pending,
+            ticked,
+            turn,
+            peers,
+            next_number,
+            operations,
+            objects,
+        } = self;
+        *on_exit = Some(1);
+        *alive = true;
+        *foreground = false;
+        *name = Short::new("name");
+        waits.fill(Some(Wait::Next {
+            operation: 1,
+            timer: Some((ids.timer, 1)),
+            watched: [Watched::Object(None); WATCHED],
+        }));
+        *pending = Some((1, 1));
+        *ticked = false;
+        *turn = 1;
+        peers.fill_all(ids);
+        *next_number = Some(NonZeroU64::MIN);
+        *operations = 1;
+        *objects = 1;
+    }
+
     /// A `const`, so that the image links the state of each slot into its
     /// place: it is too large to be built on a stack and moved there.
     pub const fn new() -> Self {
@@ -484,7 +523,12 @@ pub(crate) fn cancel(ipc: &mut Ipc<'_>, timer: Option<TimerId>) {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::boxed::Box;
+
     use super::*;
+    use crate::testing::Ids;
 
     /// A number of 32 bits would come round to an end that is still open.
     #[test]
@@ -497,5 +541,17 @@ mod tests {
         ];
         let first = u64::from(u32::MAX);
         assert_eq!(numbers.map(NonZeroU64::get), [first, first + 1, first + 2]);
+    }
+
+    /// The state of a slot is reset where it lies, and the next process finds
+    /// nothing of the last one.
+    #[test]
+    fn nothing_is_left_of_a_full_state_that_is_reset() {
+        let new = std::format!("{:?}", ProcessState::new());
+        let mut state = Box::new(ProcessState::new());
+        state.fill_all(&Ids::new());
+        assert_ne!(std::format!("{state:?}"), new);
+        state.reset();
+        assert_eq!(std::format!("{state:?}"), new);
     }
 }

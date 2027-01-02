@@ -5,10 +5,13 @@ use core::num::NonZeroU32;
 use crate::codec::HANDLE;
 use crate::id::following;
 
-/// Names one use of one entry.
+/// Names one use of one entry. The two parts of the sequence are 48 bits, so
+/// that a kept key does not name a later use in the life of a badge: at a
+/// million uses a second of one entry they take 8 years.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     index: u8,
+    wraps: u16,
     sequence: NonZeroU32,
 }
 
@@ -24,24 +27,32 @@ impl Key {
     /// one table from being taken for those of another.
     pub(crate) fn to_handle(self, kind: u8) -> [u8; HANDLE] {
         let [a, b, c, d] = self.sequence.get().to_le_bytes();
-        [kind, self.index, a, b, c, d, 0, 0, 0, 0, 0, 0]
+        let [e, f] = self.wraps.to_le_bytes();
+        [kind, self.index, a, b, c, d, e, f, 0, 0, 0, 0]
     }
 
     /// `None` for bytes that `to_handle` of this kind cannot make. The key may
     /// still name nothing.
     pub(crate) fn from_handle(kind: u8, handle: &[u8; HANDLE]) -> Option<Self> {
-        let [made_by, index, a, b, c, d, rest @ ..] = *handle;
-        if made_by != kind || rest != [0; 6] {
+        let [made_by, index, a, b, c, d, e, f, rest @ ..] = *handle;
+        if made_by != kind || rest != [0; 4] {
             return None;
         }
         let sequence = NonZeroU32::new(u32::from_le_bytes([a, b, c, d]))?;
-        Some(Self { index, sequence })
+        let wraps = u16::from_le_bytes([e, f]);
+        Some(Self {
+            index,
+            wraps,
+            sequence,
+        })
     }
 }
 
 struct Entry<T> {
     /// Of the present use, or of the last one if the entry is free.
     sequence: u32,
+    /// How often `sequence` has come round.
+    wraps: u16,
     value: Option<T>,
 }
 
@@ -59,6 +70,7 @@ impl<T, const N: usize> Table<T, N> {
             entries: [const {
                 Entry {
                     sequence: 0,
+                    wraps: 0,
                     value: None,
                 }
             }; N],
@@ -71,15 +83,22 @@ impl<T, const N: usize> Table<T, N> {
             .zip(self.entries.iter_mut())
             .find(|(_, entry)| entry.value.is_none())?;
         let sequence = following(entry.sequence);
+        if sequence.get() <= entry.sequence {
+            entry.wraps = entry.wraps.wrapping_add(1);
+        }
         entry.sequence = sequence.get();
         entry.value = Some(value);
-        Some(Key { index, sequence })
+        Some(Key {
+            index,
+            wraps: entry.wraps,
+            sequence,
+        })
     }
 
     fn entry_mut(&mut self, key: Key) -> Option<&mut Entry<T>> {
         self.entries
             .get_mut(usize::from(key.index))
-            .filter(|entry| entry.sequence == key.sequence.get())
+            .filter(|entry| entry.sequence == key.sequence.get() && entry.wraps == key.wraps)
     }
 
     pub(crate) fn get_mut(&mut self, key: Key) -> Option<&mut T> {
@@ -112,7 +131,15 @@ impl<T, const N: usize> Table<T, N> {
             .filter_map(|(index, entry)| {
                 let sequence = NonZeroU32::new(entry.sequence)?;
                 let value = entry.value.as_ref()?;
-                Some((Key { index, sequence }, value))
+                let wraps = entry.wraps;
+                Some((
+                    Key {
+                        index,
+                        wraps,
+                        sequence,
+                    },
+                    value,
+                ))
             })
     }
 
@@ -151,8 +178,13 @@ mod tests {
         assert_eq!(Key::from_handle(1, &handle), Some(key));
         assert_eq!(Key::from_handle(2, &handle), None);
         let mut padded = handle;
-        padded[11] = 1;
+        padded[8] = 1;
         assert_eq!(Key::from_handle(1, &padded), None);
+        let mut wrapped = handle;
+        wrapped[7] = 1;
+        let other = Key::from_handle(1, &wrapped).unwrap();
+        assert_eq!(other.to_handle(1), wrapped);
+        assert_eq!(table.get_mut(other), None);
         assert_eq!(
             Key::from_handle(1, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             None
@@ -169,5 +201,18 @@ mod tests {
         let key = table.insert(1).unwrap();
         assert_eq!(key.sequence, NonZeroU32::MIN);
         assert_eq!(table.remove(key), Some(1));
+    }
+
+    #[test]
+    fn a_key_stays_stale_after_32_bits_of_uses() {
+        let mut table: Table<u8, 1> = Table::new();
+        let first = table.insert(1).unwrap();
+        table.remove(first);
+        // As after every other number of 32 bits.
+        table.entries[0].sequence = u32::MAX;
+        let again = table.insert(2).unwrap();
+        assert_eq!(again.sequence, first.sequence);
+        assert_eq!(table.get_mut(first), None);
+        assert_eq!(table.get_mut(again), Some(&mut 2));
     }
 }
