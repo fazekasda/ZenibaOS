@@ -63,17 +63,28 @@ APP = {
                "        break\n"
                "    got += part\n"
                "print('app: front read %d bytes, sum %d' % (len(got), sum(got)))\n"
+               "with ipc.request('boot-check', None) as buf:\n"
+               "    print('app: front sees %d shared bytes, sum %d' % (buf.size, sum(buf.view())))\n"
                "for kind, button in zeniba.events():\n"
                "    if button == zeniba.A:\n"
                "        print('app: front got A %s' % ('down' if kind == zeniba.PRESS else 'up'))\n",
     "back.py": "import ipc\nimport time\nimport zeniba\nimport helper\nprint('app: back says %d' % helper.total())\n"
                "zeniba.notify('Back', 'hello')\nprint('app: back notified')\n"
-               "end, call = ipc.serve('boot-check').recv()\n"
+               "service = ipc.serve('boot-check')\n"
+               "end, call = service.recv()\n"
                "call.reply(None)\n"
                "data = memoryview(bytes(range(250)) * 24)\n"
                "while data:\n"
                "    data = data[end.write(data):]\n"
                "end.close()\n"
+               "buf = ipc.buffer(2000)\n"
+               "data = memoryview(bytes(range(200)) * 10)\n"
+               "while data:\n"
+               "    data = data[buf.write(data):]\n"
+               "buf.seal()\n"
+               "value, call = service.recv()\n"
+               "call.reply(buf.grant(call))\n"
+               "buf.close()\n"
                "while True:\n    time.sleep_ms(50)\n",
     "helper.py": "".join("def f%d():\n    return %d\n" % (i, i) for i in range(1, 41))
                  + "def total():\n    return f1() + f40()\n",
@@ -227,7 +238,7 @@ class Check:
 
     def app(self, flash, screens):
         s = self.script("app", screens)
-        s.console("app: front read 6000 bytes, sum 747000")
+        s.console("app: front sees 2000 shared bytes, sum 199000")
         # For the background one, and for the line with the stacks.
         s.add("wait", "2s")
         # The app in front gets the button.
@@ -238,6 +249,7 @@ class Check:
         log = self.play(s, flash, "app: front exits", 1,
                         ["app: front says 41", "app: back says 41", "app: back notified",
                          "app: name is boot-check", "app: front read 6000 bytes, sum 747000",
+                         "app: front sees 2000 shared bytes, sum 199000",
                          "notice of Background0: Ok(())", "app: front got A down",
                          "app: front got A up", "app: front exits"])
         if "crash " in log:

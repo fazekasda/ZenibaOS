@@ -237,8 +237,9 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 | `bytes(view)`, `bytearray(view)`, `extend`, `+=`, a store to a slice | Stepped by the VM. Each read of 512 bytes goes through the lock of `Ipc` |
 | Iteration, `sum`, `list` | One item in a step |
 | `==`, `str`, `decode`, `write` of a view, `97 in view` | `NotImplementedError`, nothing is read |
-| `b'ab' in view` | `False`, by iteration |
-| `hash`, `+` | `TypeError` |
+| `b'ab' in view` | `False` at once, nothing is read |
+| `b'a' + view` | `NotImplementedError`, nothing is read |
+| `hash(view)`, `view + b''` | `TypeError` |
 
 **The end of a process.** `Pool::free` links a whole block back at once, so the pages cost nothing by themselves. At most 64 buffer handles end with one process, and for each `close_all` looks through the table of 64 handles twice: some 8,000 looks. At an estimated 10 to 20 cycles a look and 250 MHz this is 0.3 to 0.6 ms for the buffers at the very worst, and a program with a few buffers stays far below 0.1 ms. It is not measured. The lock of `Ipc` is a critical section: meanwhile the core of the system task takes no interrupt, and the other core waits at its next critical section.
 

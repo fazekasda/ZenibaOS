@@ -1549,7 +1549,8 @@ fn a_buffer_says_what_it_refuses() {
                   view = buf.view()\nwhy(lambda: view == b'abcd')\n\
                   why(lambda: view == view)\nwhy(lambda: 97 in view)\n\
                   why(lambda: hash(view))\nwhy(lambda: str(view, 'utf-8'))\n\
-                  why(lambda: view + b'')\nwhy(lambda: ipc.publish('t', view))\n\
+                  why(lambda: view + b'')\nwhy(lambda: b'a' + view)\nprint(b'ab' in view)\n\
+                  why(lambda: ipc.publish('t', view))\n\
                   why(lambda: buf.write(view))\nprint(list(view[1:3]))\n\
                   buf.close()\nwhy(lambda: view[0])\nwhy(lambda: bytes(view))\n\
                   why(lambda: buf.size)\n";
@@ -1570,6 +1571,7 @@ fn a_buffer_says_what_it_refuses() {
          TypeError unsupported type for __hash__: 'memoryview'\n\
          NotImplementedError copy a shared buffer with bytes() first\n\
          TypeError unsupported types for __add__: 'memoryview', 'bytes'\n\
+         NotImplementedError copy a shared buffer with bytes() first\nFalse\n\
          TypeError argument has wrong type\n\
          NotImplementedError copy a shared buffer with bytes() first\n[98, 99]\n\
          ValueError the shared buffer is gone\nValueError the shared buffer is gone\n\

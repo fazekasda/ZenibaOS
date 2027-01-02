@@ -70,7 +70,8 @@ pub mod ipc {
     /// A new shared buffer that takes `size` bytes, 1 to 262144, which
     /// `write` appends and `seal` ends. `OSError(105)` for a program with 16
     /// buffers or 262144 bytes of them, `OSError(12)` without room for the
-    /// bytes.
+    /// bytes. A dropped buffer counts until the next collection, so give one
+    /// up with `with` or `close()`.
     #[py_fn(finish = buffered)]
     pub fn buffer(mut py: Py, size: u32) -> Result<Waits<(NewHandle<Shared>,)>, Fault> {
         if size == 0 || size as usize > BUFFER_PER_PROCESS {
@@ -160,7 +161,8 @@ pub mod ipc {
     /// An offer of this buffer to `to`, a service name or a `Call`. It goes
     /// as the offer of a stream does. `ValueError` before the buffer is
     /// sealed and for a grant to this program itself, `OSError(105)` for a
-    /// program with 16 buffers and grants.
+    /// program with 16 buffers and grants, or with 8 offers that it has not
+    /// sent, of streams and buffers together.
     #[py_method(Shared, name = "grant", finish = granted, returns = "Offer")]
     pub fn grant(mut py: Py, this: Handle<Shared>, to: Value) -> Result<Waits<Granting>, Fault> {
         if !held(&mut py, this)?.2 {
@@ -268,8 +270,7 @@ pub mod ipc {
         py.value((mine, offer))
     }
 
-    /// Whom a stream is for.
-    // For a stream and a grant.
+    /// Whom a stream or a grant is for.
     fn target(py: &mut Py, to: Value) -> Result<To, Fault> {
         match py.handle_parts(to)? {
             Some((kind, number)) if kind == <Call as PyClass>::KIND => match number {
