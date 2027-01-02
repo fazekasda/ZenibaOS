@@ -54,6 +54,8 @@ pub struct Probe {
     manifest: Manifest,
     text: [u8; MANIFEST_MAX],
     waiting: Option<u32>,
+    /// The operation whose answer has come, until the call is made again.
+    delivered: Option<u32>,
     wait: DriveWait,
 }
 
@@ -64,6 +66,7 @@ impl Probe {
             manifest: Manifest::default(),
             text: [0; MANIFEST_MAX],
             waiting: None,
+            delivered: None,
             wait: DriveWait::new(),
         }
     }
@@ -75,7 +78,7 @@ impl Probe {
         let in_time = self.wait.deadline().is_none_or(|end| now < end);
         let mine = in_time && self.waiting == Some(operation);
         if mine {
-            self.waiting = None;
+            self.delivered = self.waiting.take();
             self.wait.went_on(now);
         }
         mine
@@ -99,6 +102,8 @@ impl Probe {
             if let Stage::Done(result) = self.stage {
                 return Probed::Done(result);
             }
+            // The first call after an answer is the one that it was for.
+            files.resume(self.delivered.take());
             match self.call(files) {
                 Ok(None) => self.wait.went_on(now),
                 Ok(Some(operation)) => {

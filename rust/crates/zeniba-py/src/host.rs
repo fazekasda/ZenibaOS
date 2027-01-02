@@ -33,6 +33,22 @@ pub enum Answer<T> {
     Failed(i32),
 }
 
+/// Which field of the report of a failure [`Vm::print_exception`] writes.
+///
+/// [`Vm::print_exception`]: crate::Vm::print_exception
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportPart {
+    /// Words of the report itself.
+    Other,
+    /// A line of the traceback begins, the outermost first.
+    Frame,
+    File,
+    Line,
+    /// The name of the class of the exception.
+    Class,
+    Message,
+}
+
 /// What is at a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stat {
@@ -72,6 +88,9 @@ pub trait Files {
     /// operation of a call that was answered `Later`, when its result has come
     /// and the call is made again now. `None` when the calls are new ones. A
     /// drive that answers at once need not care.
+    ///
+    /// Every caller of these methods that can be answered `Later` must say it,
+    /// or a drive that keeps calls takes each for a new one.
     fn resume(&mut self, operation: Option<u32>) {
         let _ = operation;
     }
@@ -131,6 +150,11 @@ pub trait Host: Send {
     /// A seed for `random`, different on each call where the host can.
     fn seed(&mut self) -> u32 {
         0
+    }
+    /// What the next calls of `write` of a report are, for a host that keeps
+    /// the facts of a failure.
+    fn report_part(&mut self, part: ReportPart) {
+        let _ = part;
     }
     /// How other crates reach their own type.
     fn as_any(&mut self) -> &mut dyn Any;

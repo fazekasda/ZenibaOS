@@ -19,6 +19,7 @@ pub use zeniba_macros::py_module;
 
 pub mod app;
 pub mod badge;
+pub mod failure;
 pub mod owner;
 mod peers;
 pub mod process;
@@ -26,6 +27,7 @@ pub mod runner;
 pub mod talk;
 #[cfg(test)]
 mod testing;
+pub mod whole;
 
 /// `MODULES` and `STUBS` of a list of Rust modules with [`py_module`].
 macro_rules! modules {

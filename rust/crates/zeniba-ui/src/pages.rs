@@ -262,14 +262,17 @@ impl Page for SystemPage {
                 // A name that was cut keeps the line number after its dots.
                 let dots = if file.cut { DOTS } else { "" };
                 let place = formatted::<96>(format_args!("{}{dots}, line {line}", file.as_str()));
-                Block {
-                    y: 170,
-                    pitch: SMALL_PITCH,
-                    scale: 1,
-                    lines: 2,
-                    colour: GREY,
+                // Not every error has a line.
+                if *line != 0 {
+                    Block {
+                        y: 170,
+                        pitch: SMALL_PITCH,
+                        scale: 1,
+                        lines: 2,
+                        colour: GREY,
+                    }
+                    .draw(canvas, &place);
                 }
-                .draw(canvas, &place);
                 buttons(canvas, ["A Restart", "B Close (HOME too)"]);
             }
             Self::NotResponding { app } => {

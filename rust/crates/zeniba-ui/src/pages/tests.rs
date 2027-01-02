@@ -157,3 +157,17 @@ fn a_cut_app_name_says_so() {
     assert!(reads(&page, 40, "€€€€€€€€€€... does not"));
     assert!(reads(&page, 58, "answer."));
 }
+
+#[test]
+fn the_error_page_shows_every_line_of_a_message() {
+    let page = whole(&SystemPage::error(
+        "app",
+        "E",
+        "first\nsecond\n\nfourth",
+        "f",
+        1,
+    ));
+    for (line, words) in [(0, "first"), (1, "second"), (3, "fourth")] {
+        assert!(reads(&page, 58 + line * PITCH as usize, words), "{words}");
+    }
+}

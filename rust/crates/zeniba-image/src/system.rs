@@ -44,6 +44,7 @@ use zeniba_pyapi::MODULES;
 use zeniba_pyapi::app::{AppFiles, Found, Remote};
 use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
+use zeniba_pyapi::whole::Whole;
 use zeniba_ui::{
     Answer as Pressed, Command, Event, Frame, Input, Rank, Short, Source, SystemNotice, SystemPage,
     home_ends,
@@ -196,6 +197,7 @@ unsafe fn load(
             files,
             folder,
             slot: process.slot(),
+            output: Whole::new(),
         };
         let host = (*memory.hosts.add(at)).write(ProcessHost::new(badge));
         (
@@ -216,6 +218,8 @@ pub struct Badge {
     files: AppFiles<&'static mut Remote>,
     folder: &'static str,
     slot: Slot,
+    /// Of what the program writes.
+    output: Whole,
 }
 
 /// Notices of background processes, for the supervisor to hand to the screen.
@@ -223,11 +227,55 @@ pub struct Badge {
 static NOTICES: Channel<CriticalSectionRawMutex, (Source, SystemNotice, Micros), 2> =
     Channel::new();
 
+/// The error page of the foreground process that failed last, made by its
+/// owner from the facts of the failure. The supervisor shows it if it is that
+/// of the process it asks a page for.
+static FAILED: Mutex<CriticalSectionRawMutex, RefCell<Option<(ProcessId, SystemPage)>>> =
+    Mutex::new(RefCell::new(None));
+
+/// The class that a failure has when no traceback says one.
+fn class_of(cause: Cause) -> &'static str {
+    match cause {
+        Cause::ArenaFull => "MemoryError",
+        _ => "Error",
+    }
+}
+
+/// The page of a failure of which nothing is known but its cause.
+fn bare_page(folder: &str, cause: Cause) -> SystemPage {
+    SystemPage::error(folder, class_of(cause), "", "", 0)
+}
+
+/// Keeps the page of a foreground process that has just failed.
+fn keep_page(owner: &mut Owner<'static, Badge, 2>, report: Report) {
+    let Report::Finished(id, Err(cause)) = report else {
+        return;
+    };
+    if id.slot() != Slot::Foreground {
+        return;
+    }
+    let Some(runner) = owner.runner(id) else {
+        return;
+    };
+    let Some(folder) = runner.host().map(|host| host.platform.folder) else {
+        return;
+    };
+    let page = match runner.facts() {
+        Some(failure) => SystemPage::error(
+            folder,
+            failure.class.as_str(),
+            failure.message.as_str(),
+            failure.file.as_str(),
+            failure.line,
+        ),
+        None => bare_page(folder, cause),
+    };
+    FAILED.lock(|kept| *kept.borrow_mut() = Some((id, page)));
+}
+
 impl Platform for Badge {
     fn write(&mut self, bytes: &[u8]) {
-        if let Ok(text) = core::str::from_utf8(bytes) {
-            log!("{}", text);
-        }
+        self.output.take(bytes, |text| log!("{}", text));
     }
 
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
@@ -420,6 +468,9 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
         match owner.turn(&mut task, deadline.map(turns::micros)) {
             Did::Ran(report) => {
                 if let Some(report) = report {
+                    // Before the report: the supervisor asks for the page
+                    // because of it.
+                    keep_page(&mut owner, report);
                     REPORTS.send(report).await;
                 }
                 // On core 0 the other tasks run now. On core 1 this changes
@@ -587,6 +638,14 @@ async fn room(waits: [bool; 3]) {
     if let Either3::First(()) = select3(orders(front, FRONT), orders(back, BACK), commands).await {}
 }
 
+/// The folder of the app with this number.
+fn folder_of(app: App) -> &'static str {
+    let number = (app.0 as usize).checked_sub(1);
+    number
+        .and_then(|at| TEST_APPS.get(at))
+        .map_or("app", |(_, folder)| folder)
+}
+
 /// Whether two names are one folder of the drive, which ignores case. Only
 /// that of ASCII letters is ignored here: the drive keeps apart some names that
 /// the full rules of Unicode would join, and the names of [`TEST_APPS`] are
@@ -694,25 +753,24 @@ impl System {
                 Order::Pause(_) | Order::Resume(_) | Order::Exit(..) => {
                     self.send(order, Message::Order(order));
                 }
-                Order::ShowError { serial, cause, .. } => {
-                    // The traceback stays with the owner for now.
-                    let class = match cause {
-                        Cause::ArenaFull => "MemoryError",
-                        _ => "Error",
-                    };
-                    let page = SystemPage::Error {
-                        app: Short::new("app"),
-                        class: Short::new(class),
-                        message: Short::new(""),
-                        file: Short::new(""),
-                        line: 0,
-                    };
+                Order::ShowError {
+                    serial,
+                    process,
+                    app,
+                    cause,
+                } => {
+                    // A process that never ran has no traceback.
+                    let kept = FAILED.lock(|kept| {
+                        kept.borrow_mut()
+                            .take_if(|(of, _)| *of == process)
+                            .map(|(_, page)| page)
+                    });
+                    let page = kept.unwrap_or_else(|| bare_page(folder_of(app), cause));
+                    log!("system: error page of {}", folder_of(app));
                     self.screen.push(Command::Show(page, serial));
                 }
-                Order::ShowNotResponding { serial, .. } => {
-                    let page = SystemPage::NotResponding {
-                        app: Short::new("app"),
-                    };
+                Order::ShowNotResponding { serial, app, .. } => {
+                    let page = SystemPage::not_responding(folder_of(app));
                     self.screen.push(Command::Show(page, serial));
                 }
                 Order::WithdrawError => self.screen.push(Command::Withdraw(Rank::Error)),

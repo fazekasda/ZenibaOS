@@ -120,12 +120,12 @@ impl<'m> Native<'_, 'm> {
         Err(Fault::Raise)
     }
 
-    /// The slots in use, which is the number of arguments in the first step.
     /// The operation of the last wait of this frame.
     pub(crate) fn waited(&self) -> Result<u32, Fault> {
         Ok(self.vm.frame()?.wait)
     }
 
+    /// The slots in use, which is the number of arguments in the first step.
     pub(crate) fn len(&self) -> Result<usize, Fault> {
         Ok(usize::from(self.vm.frame()?.sp))
     }

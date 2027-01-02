@@ -4,7 +4,10 @@ use zeniba_py::{Answer, Files, Stat};
 
 use std::vec::Vec;
 
+use zeniba_core::Time;
+
 use super::*;
+use crate::app::{AppFiles, Probe, Probed};
 
 /// A volume of files in memory, which answers at once.
 struct Volume(&'static [u8], &'static [u8]);
@@ -273,4 +276,24 @@ fn calls_replies_cancels_and_new_processes_in_any_order() {
             assert_eq!(held, kept, "seed {seed}");
         }
     }
+}
+
+#[test]
+fn a_probe_over_a_remote_drive_ends() {
+    let mut volume = Volume(b"rust-apps/a/main.py", b"pass");
+    let mut files = AppFiles::new(Remote::new(), "a").unwrap();
+    let mut probe = Probe::new();
+    for now in 0..100 {
+        match probe.step(&mut files, Time(now)) {
+            Probed::Done(found) => {
+                assert_eq!(found.unwrap().entry, "main.py");
+                return;
+            }
+            Probed::Waits(operation) => {
+                carry(&mut files.drive, &mut volume);
+                assert!(probe.deliver(operation, Time(now)));
+            }
+        }
+    }
+    panic!("the probe does not end");
 }
