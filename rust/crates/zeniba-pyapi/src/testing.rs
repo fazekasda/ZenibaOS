@@ -8,7 +8,11 @@ use std::boxed::Box;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::vec;
 
-use zeniba_core::{Ipc, MESSAGE, PAGE, RequestValues, TOPIC_VALUE, TOPICS, Time, TopicValues};
+use zeniba_core::{
+    BufferId, Generations, Ipc, MESSAGE, PAGE, ProcessId, RequestId, RequestValues, STREAM_MIN, Slot,
+    StreamEnd, StreamId, SubscriptionId, TOPIC_VALUE, TOPICS, Target, Time, TimerId, Token,
+    TopicValues,
+};
 
 use crate::runner::{Platform, Runner, Turn};
 
@@ -50,5 +54,47 @@ impl Shared {
     pub fn slice<P: Platform>(&self, runner: &mut Runner<'_, P>, now: Time, fuel: u32) -> Turn {
         self.set(now);
         runner.slice(fuel)
+    }
+}
+
+/// An id of each kind that the state of a process keeps.
+pub(crate) struct Ids {
+    pub token: Token,
+    pub subscription: SubscriptionId,
+    pub request: RequestId,
+    pub timer: TimerId,
+    pub stream: StreamId,
+    pub buffer: BufferId,
+    pub process: ProcessId,
+}
+
+impl Ids {
+    pub fn new() -> Self {
+        let shared = Shared::default();
+        let mut ids = Generations::new();
+        let (process, peer) = (ids.issue(Slot::Foreground), ids.issue(Slot::Background0));
+        let mut ipc = shared.lock();
+        let ipc = &mut *ipc;
+        ipc.start(process).unwrap();
+        ipc.start(peer).unwrap();
+        let token = ipc.requests.register(peer, "peer").unwrap();
+        let target = Target::Token(token);
+        let (request, _) = ipc
+            .requests
+            .request(process, target, &[], Time(0), 1)
+            .unwrap();
+        let (stream, _) = ipc
+            .streams
+            .create(&mut ipc.pool, process, StreamEnd::Reader, STREAM_MIN, peer)
+            .unwrap();
+        Self {
+            token,
+            subscription: ipc.topics.subscribe(process, "topic").unwrap(),
+            request,
+            timer: ipc.timers.once(process, Time(0), 1).unwrap(),
+            stream,
+            buffer: ipc.buffers.create(&mut ipc.pool, process, 1).unwrap(),
+            process,
+        }
     }
 }

@@ -24,6 +24,7 @@ const CALLS: usize = 8;
 pub(crate) type Name = Short<NAME_MAX>;
 
 /// Whom a stream is made for.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) enum To {
     Service(Name),
@@ -31,6 +32,7 @@ pub(crate) enum To {
 }
 
 /// What `ipc` waits for.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) enum Ask {
     Serve {
@@ -167,6 +169,7 @@ pub(crate) fn code(error: Error) -> i32 {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 struct Open<T> {
     number: NonZeroU64,
@@ -175,6 +178,7 @@ struct Open<T> {
 }
 
 /// What the inbox shows of `zeniba-core` and has not taken from there.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 enum Seen {
     Nothing,
@@ -194,6 +198,7 @@ enum Seen {
 }
 
 /// An end that a value offers, and the number of its object.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 struct Coming {
     handle: [u8; HANDLE],
@@ -207,6 +212,7 @@ struct Coming {
     len: Option<u32>,
 }
 
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Peers {
     service: Option<Open<Token>>,
     subscriptions: [Option<Open<SubscriptionId>>; SUBSCRIPTIONS],
@@ -235,6 +241,60 @@ pub(crate) struct Peers {
 }
 
 impl Peers {
+    /// Puts something into every field, for the test of [`Self::reset`].
+    #[cfg(test)]
+    pub(crate) fn fill_all(&mut self, ids: &crate::testing::Ids) {
+        let Self {
+            service,
+            subscriptions,
+            calls,
+            outbox,
+            outbox_len,
+            inbox,
+            inbox_len,
+            seen,
+            made,
+            pipes,
+            going,
+            ends,
+            chunks,
+            piece,
+            piece_len,
+            piece_of,
+        } = self;
+        let number = NonZeroU64::MIN;
+        *service = Some(Open {
+            number,
+            id: ids.token,
+            closed: true,
+        });
+        subscriptions.fill(Some(Open {
+            number,
+            id: ids.subscription,
+            closed: true,
+        }));
+        calls.fill(Some((number, ids.request)));
+        outbox.fill(1);
+        *outbox_len = 1;
+        inbox.fill(1);
+        *inbox_len = 1;
+        *seen = Seen::Reply { operation: Some(1) };
+        *made = true;
+        pipes.fill_all(ids);
+        going.fill(Some(number));
+        ends.fill(Some(Coming {
+            handle: [1; HANDLE],
+            number,
+            closed: true,
+            writes: Some(true),
+            len: Some(1),
+        }));
+        chunks.fill(([1; STREAM_COPY], 1));
+        piece.fill(1);
+        *piece_len = 1;
+        *piece_of = Some(number);
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             service: None,

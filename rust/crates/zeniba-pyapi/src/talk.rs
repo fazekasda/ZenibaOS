@@ -291,8 +291,7 @@ pub mod ipc {
     /// `b""` at the end, and `ValueError` for an `n` of 0, which would look
     /// like it. `ipc.PeerGone` if the writer died. Without
     /// `timeout_ms` it waits for bytes, and with 0 it takes only what is
-    /// there: `ipc.Timeout`. A `read` ended by `KeyboardInterrupt` may have
-    /// taken bytes, which are then lost.
+    /// there: `ipc.Timeout`.
     #[py_method(Stream, name = "read", keywords, finish = read_bytes, returns = "bytes")]
     pub fn read(
         mut py: Py,

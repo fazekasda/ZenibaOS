@@ -22,6 +22,7 @@ pub(crate) const OFFERS: usize = STREAM_ENDS;
 /// closed take a place until the next look of the runner.
 pub(crate) const HELD: usize = BUFFER_HANDLES;
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) struct End {
     pub number: NonZeroU64,
@@ -32,6 +33,7 @@ pub(crate) struct End {
     closed: bool,
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) struct Held {
     pub number: NonZeroU64,
@@ -44,6 +46,7 @@ pub(crate) struct Held {
     closed: bool,
 }
 
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) struct Offer {
     pub number: NonZeroU64,
@@ -57,6 +60,7 @@ pub(crate) struct Offer {
 }
 
 /// What takes back an offer that has gone.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Clone, Copy)]
 pub(crate) enum Offered {
     Stream(StreamId),
@@ -68,6 +72,7 @@ pub(crate) type Sent = [Option<Offered>; OFFERS];
 /// The numbers of the offers in a message that is to go.
 pub(crate) type Going = [Option<NonZeroU64>; OFFERS];
 
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct Pipes {
     ends: [Option<End>; ENDS],
     offers: [Option<Offer>; OFFERS],
@@ -84,6 +89,39 @@ pub(crate) fn handles(bytes: &[u8]) -> impl Iterator<Item = [u8; HANDLE]> {
 }
 
 impl Pipes {
+    /// Puts something into every field, for the test of [`Self::reset`].
+    #[cfg(test)]
+    pub(crate) fn fill_all(&mut self, ids: &crate::testing::Ids) {
+        let Self {
+            ends,
+            offers,
+            buffers,
+        } = self;
+        let number = NonZeroU64::MIN;
+        ends.fill(Some(End {
+            number,
+            id: Some(ids.stream),
+            writer: Some(true),
+            closed: true,
+        }));
+        offers.fill(Some(Offer {
+            number,
+            stream: Some(ids.stream),
+            peer: ids.process,
+            handle: [1; HANDLE],
+            name: Some(Name::new("name")),
+            closed: true,
+        }));
+        buffers.fill(Some(Held {
+            number,
+            id: Some(ids.buffer),
+            len: 1,
+            size: 1,
+            sealed: true,
+            closed: true,
+        }));
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             ends: [None; ENDS],
