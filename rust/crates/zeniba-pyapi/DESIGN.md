@@ -213,6 +213,7 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - **`read` and `write`** move one piece of at most 512 bytes in a step, so a `read` may give fewer bytes than were written. `read` allocates its `bytes` before it waits and only fills them after, so it cannot fail once the bytes have left the stream. `read(0)` is `ValueError`. A `read` ended by `KeyboardInterrupt` may have taken bytes, which are then lost: one buffer keeps them for the next `read` of that stream, and a read of another stream takes the buffer.
 - **A `write` takes turns** as a `read` does: only the wait on top moves bytes, so while a call of a function runs, a waiting `write` waits on. A call that closes the stream so ends the `write` with `OSError` before anything has gone, and a `write` that raises has sent nothing.
 - **`READY`** for a reading end: bytes wait, or the writer has ended and this was not told yet. A writing end is `ValueError` in `watch`, also one that has just come.
+- **Test:** `peers/tests.rs` is a seeded model of two processes that make, send, drop, time out, reply, end and collect, which after each step checks that the ends and the pool pages of `zeniba-core` are those of the model.
 
 ## Apps
 

@@ -927,3 +927,6 @@ pub(crate) fn abandon(
         withdraw(ipc, offers);
     }
 }
+
+#[cfg(test)]
+mod tests;
