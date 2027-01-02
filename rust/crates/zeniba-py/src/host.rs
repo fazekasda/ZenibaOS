@@ -191,6 +191,17 @@ impl Context<'_, '_> {
 
 /// The most that one step of the VM was charged in a test's thread, the sum of
 /// its charges.
+/// A drive that is lent.
+impl<F: Files + ?Sized> Files for &mut F {
+    fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
+        (**self).stat(path)
+    }
+
+    fn read(&mut self, path: &[u8], mark: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
+        (**self).read(path, mark, offset, into)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod largest {
     extern crate std;

@@ -7,17 +7,18 @@
 //! | [`front`], the foreground process and the REPL | 0 | Thread |
 //! | [`back`], the background processes | 1 | Interrupt |
 //! | [`job`] | 1 | Thread |
+//! | [`drive::drive`](crate::drive::drive), the public volume | 0 | Thread |
 //!
-//! The boot check starts these tasks with no program. With programs set by hand
-//! they have run in the emulator (`zeniba-board/DESIGN.md`). No badge has run
-//! this.
+//! The boot check starts these tasks, and once with an app in each place. With
+//! programs set by hand more has run in the emulator
+//! (`zeniba-board/DESIGN.md`). No badge has run this.
 
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use embassy_futures::select::{Either3, Either5, select3, select5};
+use embassy_futures::select::{Either, Either3, Either5, select, select3, select5};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -26,7 +27,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use static_cell::{ConstStaticCell, StaticCell};
 use zeniba_board::watchdog::{self, Party};
-use zeniba_board::{log, reset};
+use zeniba_board::{fault, log};
 use zeniba_core::arenas::{Arenas, Region};
 use zeniba_core::input::Action;
 use zeniba_core::supervisor::{Answer, App, Cause, Order, Orders, Place, Starter, Supervisor};
@@ -35,8 +36,9 @@ use zeniba_core::{
     Ipc, MESSAGE, POOL, ProcessId, RequestValues, Slot, TOPIC_VALUE, TOPICS, Time, TopicValues,
     WakeSet,
 };
-use zeniba_py::{Frame as PyFrame, Value};
+use zeniba_py::{Files, Frame as PyFrame, Value};
 use zeniba_pyapi::MODULES;
+use zeniba_pyapi::app::{AppFiles, Found, Remote};
 use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
 use zeniba_ui::{
@@ -44,10 +46,18 @@ use zeniba_ui::{
 };
 
 use crate::display::{COMMANDS, EVENTS, INPUT};
+use crate::drive::{ASKS, FOUND, Looked, REPLIES};
 
-/// Programs to start with the system, for a badge run. The number of each app is
-/// its place here.
+/// Apps to start with the system, for a badge run: where, and the folder under
+/// `rust-apps/` on the drive. In the background the program is the one that
+/// `app.json` names there. The number of each app is its place here, from 1.
+#[cfg(not(feature = "test-app"))]
 pub const TEST_APPS: &[(Place, &str)] = &[];
+#[cfg(feature = "test-app")]
+pub const TEST_APPS: &[(Place, &str)] = &[
+    (Place::Foreground, "boot-check"),
+    (Place::Background, "boot-check"),
+];
 /// A job for a badge run, or `None`: a step of about 250 µs that says `true`
 /// when the job is done. Core 1 gives it the rest of its time.
 const TEST_JOB: Option<fn() -> bool> = None;
@@ -87,6 +97,9 @@ static STACKS: ConstStaticCell<[[Value; STACK]; SLOTS]> =
     ConstStaticCell::new([[Value::NULL; STACK]; SLOTS]);
 static VM_FRAMES: ConstStaticCell<[[PyFrame; FRAMES]; SLOTS]> =
     ConstStaticCell::new([[PyFrame::EMPTY; FRAMES]; SLOTS]);
+// Apart from the hosts: its replies are large, and a host is built on a stack.
+static REMOTES: ConstStaticCell<[Remote; SLOTS]> =
+    ConstStaticCell::new([const { Remote::new() }; SLOTS]);
 static HOSTS: ConstStaticCell<[MaybeUninit<ProcessHost<Badge>>; SLOTS]> =
     ConstStaticCell::new([const { MaybeUninit::uninit() }; SLOTS]);
 
@@ -98,6 +111,7 @@ pub struct Memory {
     stacks: *mut [Value; STACK],
     frames: *mut [PyFrame; FRAMES],
     hosts: *mut MaybeUninit<ProcessHost<Badge>>,
+    remotes: *mut Remote,
 }
 
 // SAFETY: the pointers are to memory for the processes alone, and each part of
@@ -123,6 +137,7 @@ pub fn memory(psram: &'static mut [u8]) -> Option<(&'static Lock, Memory)> {
         stacks: STACKS.take().as_mut_ptr(),
         frames: VM_FRAMES.take().as_mut_ptr(),
         hosts: HOSTS.take().as_mut_ptr(),
+        remotes: REMOTES.take().as_mut_ptr(),
     };
     Some((ipc, memory))
 }
@@ -136,7 +151,8 @@ const fn index(slot: Slot) -> usize {
     }
 }
 
-/// Makes the runner that `Order::Load` asks for.
+/// Makes the runner that `Order::Load` asks for, for the app of which `found`
+/// says what its folder had.
 ///
 /// # Safety
 ///
@@ -148,8 +164,18 @@ unsafe fn load(
     process: ProcessId,
     app: App,
     region: Region,
+    found: &Found,
 ) -> Result<Runner<'static, Badge>, Cause> {
-    let (_, source) = TEST_APPS.get(app.0 as usize).ok_or(Cause::Broken)?;
+    let number = (app.0 as usize).checked_sub(1).ok_or(Cause::Broken)?;
+    let (_, folder) = TEST_APPS.get(number).ok_or(Cause::Broken)?;
+    let path = match process.slot() {
+        Slot::Foreground => Some(found.entry),
+        Slot::Background0 | Slot::Background1 => {
+            found.manifest.background.as_ref().map(|file| file.as_str())
+        }
+        Slot::Repl => None,
+    };
+    let path = path.ok_or(Cause::Broken)?;
     let at = index(process.slot());
     // SAFETY: `at` is below `SLOTS` and `region` is inside the arenas. Nothing
     // else refers to these parts, as the caller makes sure.
@@ -157,7 +183,10 @@ unsafe fn load(
         let words = region.offset_kb as usize * 256;
         let arena =
             core::slice::from_raw_parts_mut(memory.arenas.add(words), region.kb as usize * 256);
-        let host = (*memory.hosts.add(at)).write(ProcessHost::new(Badge(ipc)));
+        let remote = &mut *memory.remotes.add(at);
+        remote.clear();
+        let files = AppFiles::new(remote, folder).map_err(|_| Cause::Broken)?;
+        let host = (*memory.hosts.add(at)).write(ProcessHost::new(Badge { ipc, files }));
         (
             arena,
             &mut *memory.stacks.add(at),
@@ -165,12 +194,16 @@ unsafe fn load(
             host,
         )
     };
-    let program = Program::Source(source.as_bytes(), "app.py");
+    let program = Program::File(path);
     Runner::new(process, arena, stack, frames, host, &MODULES, program)
 }
 
 /// What a process reaches of the badge.
-pub struct Badge(&'static Lock);
+pub struct Badge {
+    ipc: &'static Lock,
+    /// The folder of the app. Its calls are carried to [`crate::drive`].
+    files: AppFiles<&'static mut Remote>,
+}
 
 impl Platform for Badge {
     fn write(&mut self, bytes: &[u8]) {
@@ -189,8 +222,12 @@ impl Platform for Badge {
         0
     }
 
+    fn files(&mut self) -> Option<&mut dyn Files> {
+        Some(&mut self.files)
+    }
+
     fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
-        with_ipc(self.0, with)
+        with_ipc(self.ipc, with)
     }
 }
 
@@ -200,11 +237,19 @@ impl Platform for Badge {
 #[derive(Clone, Copy)]
 enum Message {
     Order(Order),
-    Load(ProcessId, App, Region),
+    Load(ProcessId, App, Region, Found),
 }
 
 const FRONT: usize = 0;
 const BACK: usize = 1;
+
+/// The side whose owner has the process of `slot`.
+pub const fn side(slot: Slot) -> usize {
+    match slot {
+        Slot::Foreground | Slot::Repl => FRONT,
+        Slot::Background0 | Slot::Background1 => BACK,
+    }
+}
 static ORDERS: [Channel<CriticalSectionRawMutex, Message, 4>; 2] = [const { Channel::new() }; 2];
 static REPORTS: Channel<CriticalSectionRawMutex, Report, 4> = Channel::new();
 /// The slots whose processes something has happened for, and the signal of
@@ -215,10 +260,7 @@ static WAKE: [Signal<CriticalSectionRawMutex, ()>; 2] = [const { Signal::new() }
 fn wake(set: WakeSet) {
     for slot in Slot::ALL {
         if set.contains(slot) {
-            let side = match slot {
-                Slot::Foreground | Slot::Repl => FRONT,
-                Slot::Background0 | Slot::Background1 => BACK,
-            };
+            let side = side(slot);
             if let (Some(woken), Some(signal)) = (WOKEN.get(side), WAKE.get(side)) {
                 woken.fetch_or(1 << index(slot), Ordering::Release);
                 signal.signal(());
@@ -260,9 +302,12 @@ impl Shared for Task {
 async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> ! {
     let mut owner: Owner<'static, Badge, 2> = Owner::new();
     let mut task = Task { side };
-    let (Some(orders), Some(woken), Some(signal)) =
-        (ORDERS.get(side), WOKEN.get(side), WAKE.get(side))
-    else {
+    let (Some(orders), Some(woken), Some(signal), Some(replies)) = (
+        ORDERS.get(side),
+        WOKEN.get(side),
+        WAKE.get(side),
+        REPLIES.get(side),
+    ) else {
         core::future::pending().await
     };
     loop {
@@ -270,11 +315,11 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
         while let Ok(message) = orders.try_receive() {
             let report = match message {
                 Message::Order(order) => owner.order(order, &mut task),
-                Message::Load(process, app, region) => {
+                Message::Load(process, app, region, found) => {
                     // SAFETY: the supervisor sends `Load` for a slot only after
                     // the drop of its last process, and places the arena where
                     // no live one lies.
-                    match unsafe { load(memory, ipc, process, app, region) } {
+                    match unsafe { load(memory, ipc, process, app, region, &found) } {
                         Ok(runner) => owner
                             .take(runner)
                             .err()
@@ -287,6 +332,17 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
                 REPORTS.send(report).await;
             }
         }
+        while let Ok((process, operation, reply)) = replies.try_receive() {
+            // A process that has gone meanwhile has no one to tell.
+            let expected = owner
+                .runner(process)
+                .and_then(Runner::host)
+                .is_some_and(|host| host.platform.files.drive.reply(operation, reply));
+            if expected {
+                owner.deliver(process, operation, Value::NONE, now());
+            }
+        }
+        let left = send_asks(&mut owner);
         // The timers and requests of both sides, as either can be due. The other
         // owner may have seen to them already. One that the other core sets while
         // this one sleeps is not missed: its owner rests until it.
@@ -315,13 +371,50 @@ async fn own(ipc: &'static Lock, memory: Memory, side: usize, party: Party) -> !
             Did::Rest { until_us } => {
                 let beat = Instant::now() + BEAT;
                 let until = until_us.map_or(beat, |at| Instant::from_micros(at).min(beat));
-                if let Either3::First(()) =
-                    select3(orders.ready_to_receive(), signal.wait(), Timer::at(until)).await
-                {
-                }
+                let room = async {
+                    match left {
+                        true => core::future::poll_fn(|cx| ASKS.poll_ready_to_send(cx)).await,
+                        false => core::future::pending().await,
+                    }
+                };
+                if let Either5::First(()) = select5(
+                    orders.ready_to_receive(),
+                    signal.wait(),
+                    replies.ready_to_receive(),
+                    room,
+                    Timer::at(until),
+                )
+                .await
+                {}
             }
         }
     }
+}
+
+/// Sends the file requests that the processes have made to the drive. `true`
+/// when one may be left for want of room.
+fn send_asks(owner: &mut Owner<'static, Badge, 2>) -> bool {
+    for runner in owner.runners() {
+        let process = runner.id();
+        let Some(host) = runner.host() else {
+            continue;
+        };
+        let remote = &mut host.platform.files.drive;
+        loop {
+            if ASKS.is_full() {
+                return true;
+            }
+            let Some((operation, ask)) = remote.take() else {
+                break;
+            };
+            // The other core can have taken the room.
+            if ASKS.try_send((process, operation, ask)).is_err() {
+                remote.keep(operation);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[embassy_executor::task]
@@ -369,7 +462,7 @@ pub async fn job() {
 /// Messages that wait for room in a channel, oldest first. The supervisor must
 /// not wait for one task while another waits for it. None is lost or passes
 /// another: a task that takes nothing for `N` messages is stuck, and the restart
-/// ends that. The restart counts as a failed start.
+/// ends that. It leaves a record, and the restart counts as a failed start.
 struct Outbox<T, const N: usize>([Option<T>; N]);
 
 impl<T, const N: usize> Outbox<T, N> {
@@ -382,7 +475,7 @@ impl<T, const N: usize> Outbox<T, N> {
             Some(free) => *free = Some(item),
             None => {
                 log!("system: an outbox is full, restarting");
-                reset::chip()
+                fault::stuck("an outbox of the system is full")
             }
         }
     }
@@ -434,36 +527,43 @@ struct System {
     /// The frame, while no process and no page has it.
     frame: Option<Frame<'static>>,
     foreground: Option<ProcessId>,
+    /// What the folder of each app had, for its starts.
+    found: [Option<Found>; TEST_APPS.len()],
     /// The serials of the error page and of the "not responding" page.
     error: u32,
     not_responding: u32,
 }
 
 impl System {
-    /// Starts the programs of [`TEST_APPS`], without `front` only those of the
-    /// background.
-    fn apps(&mut self, front: bool) {
-        let Some(lock) = self.ipc else {
+    /// Starts the app of [`TEST_APPS`] whose folder the drive task has read.
+    fn start(&mut self, (number, found): Looked) {
+        let number = usize::from(number);
+        let (Some(lock), Some((place, folder))) = (self.ipc, TEST_APPS.get(number)) else {
             return;
         };
-        for (number, (place, _)) in TEST_APPS.iter().enumerate() {
-            if !front && *place == Place::Foreground {
-                log!("system: app {} not started after a fault", number);
-                continue;
+        let found = match found {
+            Ok(found) if *place == Place::Background && found.manifest.background.is_none() => {
+                log!("system: app {}: app.json names no background", folder);
+                return;
             }
-            let kb = match place {
-                Place::Foreground => 2048,
-                Place::Background => 1024,
-            };
-            let app = App(number as u32);
-            let started = with_ipc(lock, |ipc, now| {
-                self.supervisor
-                    .start(ipc, *place, app, kb, Starter::System, now)
-            });
-            match started {
-                Ok(orders) => self.carry(orders),
-                Err(refused) => log!("system: app {} refused: {:?}", number, refused),
+            Ok(found) => found,
+            Err(refused) => {
+                log!("system: app {}: {}", folder, refused);
+                return;
             }
+        };
+        if let Some(kept) = self.found.get_mut(number) {
+            *kept = Some(found);
+        }
+        let app = App(number as u32 + 1);
+        let kb = found.memory_kb(*place);
+        let started = with_ipc(lock, |ipc, now| {
+            self.supervisor
+                .start(ipc, *place, app, kb, Starter::System, now)
+        });
+        match started {
+            Ok(orders) => self.carry(orders),
+            Err(refused) => log!("system: app {} refused: {:?}", folder, refused),
         }
     }
 
@@ -474,19 +574,26 @@ impl System {
                     process,
                     app,
                     arena_kb,
-                } => match self.arenas.place(process.slot(), arena_kb) {
-                    Ok(region) => {
-                        if process.slot() == Slot::Foreground {
-                            self.foreground = Some(process);
-                            self.screen.push(Command::Start(process));
+                } => {
+                    let number = (app.0 as usize).wrapping_sub(1);
+                    let Some(found) = self.found.get(number).copied().flatten() else {
+                        self.tell(Report::Finished(process, Err(Cause::Broken)));
+                        continue;
+                    };
+                    match self.arenas.place(process.slot(), arena_kb) {
+                        Ok(region) => {
+                            if process.slot() == Slot::Foreground {
+                                self.foreground = Some(process);
+                                self.screen.push(Command::Start(process));
+                            }
+                            self.send(order, Message::Load(process, app, region, found));
                         }
-                        self.send(order, Message::Load(process, app, region));
+                        Err(unplaced) => {
+                            log!("system: no place for an arena: {:?}", unplaced);
+                            self.tell(Report::Finished(process, Err(Cause::NoArena)));
+                        }
                     }
-                    Err(unplaced) => {
-                        log!("system: no place for an arena: {:?}", unplaced);
-                        self.tell(Report::Finished(process, Err(Cause::NoArena)));
-                    }
-                },
+                }
                 Order::Drop(id) => {
                     if self.foreground == Some(id) {
                         self.screen.push(Command::End(id));
@@ -610,17 +717,10 @@ impl System {
     }
 }
 
-/// The owner of the supervisor. With `apps` it starts the programs of
-/// [`TEST_APPS`], which a safe start leaves out, and after a fault not the one
-/// in front. It takes
-/// the reports of the owners and talks to the display.
+/// The owner of the supervisor. It starts the apps that the drive task reports,
+/// takes the reports of the owners and talks to the display.
 #[embassy_executor::task]
-pub async fn supervisor(
-    ipc: Option<&'static Lock>,
-    frame: Option<Frame<'static>>,
-    apps: bool,
-    front: bool,
-) {
+pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>>) {
     let mut system = System {
         supervisor: Supervisor::new(APPS_KB),
         arenas: Arenas::new(APPS_KB),
@@ -630,13 +730,11 @@ pub async fn supervisor(
         screen: Outbox::new(),
         frame,
         foreground: None,
+        found: [None; TEST_APPS.len()],
         error: 0,
         not_responding: 0,
     };
     let mut notice = Some(Instant::now() + NOTICE_AFTER);
-    if apps {
-        system.apps(front);
-    }
     loop {
         if let Some(channel) = ORDERS.get(FRONT) {
             system.front.send(channel);
@@ -660,18 +758,17 @@ pub async fn supervisor(
                 None => core::future::pending().await,
             }
         };
-        match select5(
+        let tasks = select5(
             REPORTS.receive(),
             EVENTS.receive(),
             INPUT.receive(),
             due,
             room(waits),
-        )
-        .await
-        {
-            Either5::First(report) => system.tell(report),
-            Either5::Second(event) => system.event(event),
-            Either5::Third(input) => {
+        );
+        match select(tasks, FOUND.receive()).await {
+            Either::First(Either5::First(report)) => system.tell(report),
+            Either::First(Either5::Second(event)) => system.event(event),
+            Either::First(Either5::Third(input)) => {
                 // The boot check reads these lines.
                 log!("input: {:?}", input);
                 if let Input::Home(Action::Press) = input {
@@ -679,13 +776,14 @@ pub async fn supervisor(
                     system.carry(orders);
                 }
             }
-            Either5::Fourth(()) => {
+            Either::First(Either5::Fourth(())) => {
                 if notice.is_some_and(|at| at <= Instant::now()) {
                     notice = None;
                     system.notice("This is a test notice.");
                 }
             }
-            Either5::Fifth(()) => {}
+            Either::First(Either5::Fifth(())) => {}
+            Either::Second(found) => system.start(found),
         }
         // After every wake: reports that keep coming must not hold off a
         // deadline. Nothing else ends a process that an owner has stopped.

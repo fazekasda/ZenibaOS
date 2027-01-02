@@ -107,6 +107,11 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         Ok(())
     }
 
+    /// Every process that it holds.
+    pub fn runners(&mut self) -> impl Iterator<Item = &mut Runner<'m, P>> {
+        self.held.iter_mut().flatten().map(|held| &mut held.runner)
+    }
+
     /// The process of `id`, to call into it. [`Self::wake`] it then.
     pub fn runner(&mut self, id: ProcessId) -> Option<&mut Runner<'m, P>> {
         self.held_mut(id).map(|held| &mut held.runner)

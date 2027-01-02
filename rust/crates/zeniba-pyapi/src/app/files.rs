@@ -7,7 +7,7 @@ use super::{FOLDER_MAX, ROOT, Refused, Text, is_folder_name};
 
 const EACCES: i32 = 13;
 /// `rust-apps/`, a folder name and `/`, and the longest path of the VM.
-const FULL: usize = ROOT.len() + FOLDER_MAX + 2 + 512;
+pub(super) const FULL: usize = ROOT.len() + FOLDER_MAX + 2 + 512;
 const HOME: usize = ROOT.len() + 1 + FOLDER_MAX;
 
 /// The files of one app: its own folder of the drive `D`, which takes paths

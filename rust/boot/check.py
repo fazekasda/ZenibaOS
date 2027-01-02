@@ -9,6 +9,8 @@ logs and shows. `rust/boot-check` builds what this needs and calls it.
            and the buttons that close it
   timers   the image whose core 1 sets short timers all the time: the display
            and the buttons go on past the limit of their watchdog party
+  app      the image that loads an app in the foreground and in the background
+           from its folder of the drive, each with an import
 
 The expected screens come from `boot_screens`, which runs our compositor on the
 computer. The runner and the picture comparison are those of tools/sim.
@@ -36,7 +38,18 @@ import smoke  # noqa: E402
 BUTTONS = {"a": "A", "b": "B", "c": "C", "up": "Up", "down": "Down", "home": "Home"}
 # Virtual seconds. The notice comes after 5 s and stays for 5 s, the panic comes
 # after 5 s. A run ends at its last line, so these are only limits.
-LIMITS = {"first": 20, "second": 8, "planted": 12, "timers": 12}
+LIMITS = {"first": 20, "second": 8, "planted": 12, "timers": 12, "app": 12}
+# The folder that the image with `test-app` loads. The helper is longer than
+# one read of the drive.
+APP = {
+    "app.json": '{"background": "back.py"}\n',
+    "main.py": "import time\nimport helper\nprint('app: front says %d' % helper.total())\n"
+               "while True:\n    time.sleep_ms(50)\n",
+    "back.py": "import time\nimport helper\nprint('app: back says %d' % helper.total())\n"
+               "while True:\n    time.sleep_ms(50)\n",
+    "helper.py": "".join("def f%d():\n    return %d\n" % (i, i) for i in range(1, 41))
+                 + "def total():\n    return f1() + f40()\n",
+}
 NOTICE_LIMIT = "8s"
 CRASH = re.compile(r"^crash 1: Panic core 0 after (\d+) ms, pc ([0-9a-f]{8}) lr ([0-9a-f]{8})$", re.M)
 PANIC_AT = re.compile(r"^  line (\d+) (.+)$", re.M)
@@ -51,7 +64,7 @@ PLANT_AFTER_MS = 5_000
 # A press that the compositor hands on, to an app or as HOME.
 ROUTED = re.compile(r"^input: (?:App\((\w+), Press\)|(Home)\(Press\))", re.M)
 # The names of the files that a check leaves in the folder of --keep.
-KEPT = re.compile(r"flash\.bin|(first|second|planted|timers)[-.].*")
+KEPT = re.compile(r"flash\.bin|(first|second|planted|timers|app)[-.].*")
 
 
 def panic_line():
@@ -184,6 +197,19 @@ class Check:
         if "crash " in log:
             self.failures.append("timers: the console shows a fault")
 
+    def app(self, flash, screens):
+        s = self.script("app", screens)
+        s.console("app: front says 41")
+        # For the background one, and for the line with the stacks.
+        s.add("wait", "2s")
+        # HOME is the system's, whatever app is in front.
+        self.press(s, "home")
+        log = self.play(s, flash, "input: Home(Release)", 1,
+                        ["app: front says 41", "app: back says 41"])
+        if "crash " in log:
+            self.failures.append("app: the console shows a fault")
+        self.stacks("app", log)
+
     def planted(self, flash, screens):
         s = self.script("planted", screens)
         s.pixel_limit = s.console_limit = "8s"
@@ -227,6 +253,7 @@ def main():
     p.add_argument("--uf2", required=True)
     p.add_argument("--planted-uf2", required=True)
     p.add_argument("--timers-uf2", required=True)
+    p.add_argument("--app-uf2", required=True)
     p.add_argument("--screens", required=True, help="the boot_screens program")
     p.add_argument("--keep", required=True, help="folder for the flash files, pictures and logs")
     p.add_argument("--sandbox", required=True, metavar="BWRAP")
@@ -244,6 +271,24 @@ def main():
             sys.exit("boot-check: use a new folder for --keep, or that of an earlier check: %s has %s"
                      % (a.keep, other[0]))
         return run(a, host)
+
+
+def app_flash(uf2, path, layout, host):
+    """A new flash file whose drive holds the app of [`APP`]."""
+    mkflash.build(uf2, path, layout=layout)
+    offset = mkflash.read_layout(layout)[1]["ZF_PUBLIC_OFFSET"]
+    drive = "%s@@%d" % (path, offset)
+    source = os.path.join(host, "app")
+    os.mkdir(source)
+    files = []
+    for name, text in APP.items():
+        files.append(os.path.join(source, name))
+        with open(files[-1], "x") as f:
+            f.write(text)
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": source, "MTOOLS_SKIP_CHECK": "1"}
+    folder = "::rust-apps/boot-check"
+    for command in (["mmd", "-i", drive, "::rust-apps", folder], ["mcopy", "-i", drive, *files, folder + "/"]):
+        subprocess.run(command, env=env, check=True, stdin=subprocess.DEVNULL, timeout=30)
 
 
 def run(a, host):
@@ -269,6 +314,9 @@ def run(a, host):
         timers = os.path.join(a.keep, "timers.bin")
         mkflash.build(a.timers_uf2, timers, layout=layout)
         check.timers(timers, screens)
+        app = os.path.join(a.keep, "app.bin")
+        app_flash(a.app_uf2, app, layout, host)
+        check.app(app, screens)
 
     for failure in check.failures:
         print("boot-check: " + failure)
