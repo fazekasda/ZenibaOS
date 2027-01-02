@@ -856,6 +856,11 @@ impl<'m, P: Platform> Runner<'m, P> {
         self.host().is_some_and(|host| host.state.screen.away())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fuel_left(&self) -> u32 {
+        self.vm.fuel_left()
+    }
+
     /// What Ctrl-C of the REPL does to a program.
     #[cfg(test)]
     pub(crate) fn keyboard_interrupt(&mut self) {

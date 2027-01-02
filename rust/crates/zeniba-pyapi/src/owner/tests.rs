@@ -1519,3 +1519,48 @@ while True:
     assert_eq!(screen.holders(), 1);
     screen.drop_process();
 }
+
+/// The fuel of a slice that runs `call` on the frame, and on to the end.
+fn fuel_of(call: &str) -> u32 {
+    let source = std::format!(
+        "import draw\nf = draw.frame()\nlong = 'W' * 20000\nf.present()\n{call}\nprint('done')\n"
+    );
+    let mut screen = Screen::new(&source);
+    for _ in 0..2000 {
+        screen.turn();
+        screen.take(true);
+        screen.give();
+    }
+    screen.back();
+    screen.give();
+    let runner = screen.owner.runner(screen.id).unwrap();
+    runner.slice(1_000_000);
+    let spent = 1_000_000 - runner.fuel_left();
+    for _ in 0..50 {
+        screen.turn();
+    }
+    assert_eq!(screen.written(), "done\n", "{call}");
+    screen.drop_process();
+    spent
+}
+
+/// `text` is one step, so what it costs is bounded by the screen and not by
+/// the string or the numbers.
+#[test]
+fn text_costs_no_more_than_a_full_screen() {
+    let full = fuel_of("f.clear()");
+    let nothing = fuel_of("f.clear");
+    assert!(full - nothing >= 320 * 240 / 2 / 16, "{full} {nothing}");
+    for call in [
+        "f.text(long, 0, 0)",
+        "f.text(long, -800000, 0)",
+        "f.text(long, -800000, 0, 1, 1000)",
+        "f.text(long, 0, 0, 1, 2147483647)",
+        "f.text(long, -1073741824, -1073741824, 1, 2147483647)",
+        "f.text(long, 2147483647, 2147483647, 1, 2147483647)",
+        "f.text(long, -1073741824, 0)",
+    ] {
+        let spent = fuel_of(call);
+        assert!(spent <= full + 16, "{call}: {spent} {full}");
+    }
+}

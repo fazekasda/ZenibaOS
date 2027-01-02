@@ -51,8 +51,9 @@ pub mod draw {
 
     /// The screen, 320 by 240 pixels, or with `low` 160 by 120, each shown
     /// doubled. Waits until the app has it. Another `low` than before clears
-    /// it to black, the same one leaves the picture. `OSError(EPERM)` in the
-    /// background.
+    /// it to black, the same one leaves the picture. `OSError(EPERM)`,
+    /// errno 1, in the background, and from a call to draw in `on_exit`
+    /// while a page covers the screen.
     #[py_fn(finish = framed, keywords)]
     pub fn frame(
         mut py: Py,
