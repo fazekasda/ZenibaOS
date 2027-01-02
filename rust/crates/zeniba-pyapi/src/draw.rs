@@ -8,6 +8,8 @@ use crate::py_module;
 /// smallest size in a line.
 const TEXT_MAX: usize = 256;
 
+// `modules!` takes a module by its path, and `draw` is the name in Python.
+#[allow(clippy::module_inception, reason = "named for the Python module")]
 #[py_module(name = "draw")]
 pub mod draw {
     //! Draws the screen of the app in front.
