@@ -1740,3 +1740,19 @@ fn two_waits_match_a_model() {
         }
     }
 }
+
+/// After 25 days the clock of the ticks takes a due time as far ahead. The
+/// timer that has fired says that the tick is due.
+#[test]
+fn a_tick_comes_after_a_pause_of_weeks() {
+    let source = "import zeniba\ne = zeniba.events(every=100)\nnext(e)\n\
+                  for _ in range(3):\n    print(next(e)[0])\n";
+    let mut one = One::new(source);
+    let mut asleep = false;
+    one.owned_until(&mut asleep, 20);
+    assert!(asleep);
+    one.now += 25 * 86_400_000;
+    let end = one.now + 1000;
+    one.owned_until(&mut asleep, end);
+    assert_eq!(one.written(), "3\n3\n3\n");
+}

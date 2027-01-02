@@ -245,10 +245,23 @@ impl ProcessState {
         }
         let ticks = Ticks::of(number);
         let clock = now.0 as u32;
-        let left = ticks.left(clock);
-        // A read of the same object by another wait has moved the tick.
-        if timer.is_some_and(|(_, due)| left.is_none() || due != ticks.due) {
-            cancel(ipc, timer.take().map(|(timer, _)| timer));
+        let mut left = ticks.left(clock);
+        if let Some((id, due)) = *timer {
+            // A fired timer is never kept, and the tick that it was set for
+            // is due: after 24 days the clock takes that as far ahead. One
+            // set for another time is stale, as another wait of the object
+            // has taken its tick.
+            let fired = ipc.timers.take(id) == Ok(true);
+            let stale = left.is_none() || due != ticks.due;
+            if stale && !fired {
+                let _ = ipc.timers.cancel(id);
+            }
+            if stale || fired {
+                *timer = None;
+            }
+            if fired && !stale {
+                left = Some(0);
+            }
         }
         if left == Some(0) && (self.pending.is_none() || !self.ticked) {
             self.next_number = Some(ticks.after(clock).number());

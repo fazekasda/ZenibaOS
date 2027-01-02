@@ -154,8 +154,7 @@ What the next tasks use:
 | --- | --- |
 | The object's number, in its handle | `every` and when the next tick is due. 0 once it is closed |
 | An entry of `waits` | The operation, and the timer |
-| That timer | A wake-up, with the due time it was set for |
-
+| That timer | A wake-up, with the due time it was set for. Once fired it is dropped, and its tick is due |
 The runner reads the number from the handle that the waiting frame keeps (`Vm::waiting_handle`), so one object is never taken for another.
 
 | What happens | Number | Entry | Timer |
