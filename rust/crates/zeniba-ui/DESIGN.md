@@ -80,8 +80,8 @@ A press belongs to the picture that the wearer saw.
 `zeniba-image/src/display.rs` owns the panel, the buttons and the compositor. `src/task.rs` says what goes over its three channels:
 
 - **Commands** in.
-- **Events** out: what the task asks and answers, the answers of pages with their rank, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
-- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release, which `Releases` keeps and sends before anything newer. Inputs name no process, so a press and release that are still on their way when the foreground app changes reach the new one (RS80 c, with the same gap of HOME).
+- **Events** out: what the task asks and answers, the answers of pages with their rank and the number that the page was shown with, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
+- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release, which `Releases` keeps and sends before anything newer. Each names the process that was in front at the press, and a release goes with its press, so the reader drops what is for a process that is no longer in front. HOME on the "not responding" page is not an answer: it comes here and ends the app.
 
 Whoever sends commands has to read the events. **Never await the send of a command without receiving events at the same time.** The task may be waiting to hand out an event, and then it takes no command: both sides would wait for ever.
 
