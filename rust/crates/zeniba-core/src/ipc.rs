@@ -38,6 +38,8 @@ pub struct Ipc<'m> {
     pub events: Events,
     /// The memory of streams and buffers.
     pub pool: Pool<'m>,
+    /// The memory has been given. No process starts without it.
+    lent: bool,
 }
 
 impl<'m> Ipc<'m> {
@@ -52,6 +54,7 @@ impl<'m> Ipc<'m> {
             requests: Requests::new(requests),
             topics: Topics::new(topics),
             pool: Pool::new(pool),
+            lent: true,
             ..Self::empty()
         }
     }
@@ -69,20 +72,27 @@ impl<'m> Ipc<'m> {
             timers: Timers::new(),
             events: Events::new(),
             pool: Pool::empty(),
+            lent: false,
         }
     }
 
-    /// Gives an [`Self::empty`] one its memory, as for [`Self::new`]. Once,
-    /// before the first process starts.
+    /// Gives an [`Self::empty`] one its memory, as for [`Self::new`]. Until
+    /// then [`Self::start`] refuses, so nothing is sent that has no place.
+    /// `Busy` if it has its memory: that may be in use.
     pub fn lend(
         &mut self,
         requests: &'m mut RequestValues,
         topics: &'m mut TopicValues,
         pool: &'m mut [u8],
-    ) {
+    ) -> Result<(), Error> {
+        if self.lent {
+            return Err(Error::Busy);
+        }
+        self.lent = true;
         self.requests.lend(requests);
         self.topics.lend(topics);
         self.pool.lend(pool);
+        Ok(())
     }
 
     /// The earliest time at which [`Self::expire`] has something to do.
@@ -99,8 +109,12 @@ impl<'m> Ipc<'m> {
         self.requests.expire(now).union(self.timers.expire(now))
     }
 
-    /// `Busy` while the slot still holds a process that was not closed.
+    /// `Busy` while the slot still holds a process that was not closed,
+    /// `Invalid` before the memory is lent.
     pub fn start(&mut self, process: ProcessId) -> Result<(), Error> {
+        if !self.lent {
+            return Err(Error::Invalid);
+        }
         // The parts begin and end together, so only the first can refuse.
         self.requests.start(process)?;
         self.topics.start(process)?;

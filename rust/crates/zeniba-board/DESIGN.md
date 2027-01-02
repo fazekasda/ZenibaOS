@@ -188,7 +188,7 @@ Both readings against a meter, the reference's counts, which way the light senso
 
 Each core has its thread executor and, above it, an interrupt executor at priority P2 (`src/executors.rs`). Core 0 runs the display on the interrupt executor, so that a process on the thread executor cannot make it miss the 7.5 ms. Core 1 runs the background processes there, and a job below them on the thread executor. The owner of the background processes rests when a job waits or the thread executor has been silent for 250 ms.
 
-Core 1 must never wake a task of core 0's interrupt executor. The watchdog has a party for the thread executor and for the interrupt executor of each core.
+Either core can wake any task of the other, also by chance: setting a timer wakes what else is due in the one queue. So both cores take their FIFO interrupt (`src/core1.rs`). The watchdog has a party for the thread executor and for the interrupt executor of each core.
 
 `rust/boot-check` boots this with no program: the display on the interrupt executor, the tasks at rest and the four parties of the watchdog. What runs a process is only compiled. No badge has run this.
 

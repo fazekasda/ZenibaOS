@@ -97,7 +97,8 @@ async fn main(spawner: Spawner) {
         log!("flash: the ROM cannot be kept off the PSRAM, no change is possible");
     }
     if start.safe {
-        // RS31 and RS40 leave out apps and Wi-Fi then. There are none yet.
+        // No app starts, so that one which breaks the start cannot hold the
+        // badge in a loop. RS40 leaves out Wi-Fi too.
         log!("safe start");
     }
     if let Some(crash) = crash {
@@ -195,6 +196,7 @@ async fn main(spawner: Spawner) {
     // Said before the display runs, so that it is what it sends first. The
     // channel is empty and has room for both.
     let ui = display::compositor(saved);
+    let apps = !start.safe && !system::TEST_APPS.is_empty();
     // With programs to run, the supervisor has the frame from the start.
     let mut held = None;
     let said = match crash {
@@ -204,7 +206,7 @@ async fn main(spawner: Spawner) {
                 .try_send(Command::Show(SystemPage::Fault(crash)))
                 .is_ok()
         }
-        None if !system::TEST_APPS.is_empty() => {
+        None if apps => {
             held = Some(Frame::High(frame));
             true
         }
@@ -221,7 +223,7 @@ async fn main(spawner: Spawner) {
     if !said {
         log!("display: the first commands did not fit");
     }
-    if let Ok(task) = system::supervisor(processes.map(|(ipc, _)| ipc), held) {
+    if let Ok(task) = system::supervisor(processes.map(|(ipc, _)| ipc), held, apps) {
         spawner.spawn(task);
     }
     if let Some((ipc, memory)) = processes

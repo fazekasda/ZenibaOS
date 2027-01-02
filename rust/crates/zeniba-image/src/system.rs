@@ -114,7 +114,7 @@ pub fn memory(psram: &'static mut [u8]) -> Option<(&'static Lock, Memory)> {
         topics.as_chunks_mut::<TOPIC_VALUE>().0.try_into().ok()?;
     let arenas: &mut [u32] = bytemuck::try_cast_slice_mut(arenas).ok()?;
     let ipc = IPC.take();
-    ipc.lend(requests, topics, pool);
+    ipc.lend(requests, topics, pool).ok()?;
     let ipc = LOCK.init(Mutex::new(RefCell::new(ipc)));
     let memory = Memory {
         arenas: arenas.as_mut_ptr(),
@@ -602,10 +602,15 @@ impl System {
     }
 }
 
-/// The owner of the supervisor. It starts the programs of [`TEST_APPS`], takes
+/// The owner of the supervisor. With `apps` it starts the programs of
+/// [`TEST_APPS`], which a safe start leaves out. It takes
 /// the reports of the owners and talks to the display.
 #[embassy_executor::task]
-pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>>) {
+pub async fn supervisor(
+    ipc: Option<&'static Lock>,
+    frame: Option<Frame<'static>>,
+    apps: bool,
+) {
     let mut system = System {
         supervisor: Supervisor::new(APPS_KB),
         arenas: Arenas::new(APPS_KB),
@@ -619,7 +624,9 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
         not_responding: 0,
     };
     let mut notice = Some(Instant::now() + NOTICE_AFTER);
-    system.apps();
+    if apps {
+        system.apps();
+    }
     loop {
         if let Some(channel) = ORDERS.get(FRONT) {
             system.front.send(channel);

@@ -1,9 +1,7 @@
 //! The interrupt executor of each core, above its thread executor.
 //!
 //! What runs there goes before everything on the thread executor of its core.
-//! `core1` says which way of waking the other core is safe: core 1 must never
-//! wake a task of core 0's interrupt executor, so such a task waits only for
-//! what core 0 sends.
+//! Either core can wake them, see `core1`.
 
 use embassy_executor::SendSpawner;
 use embassy_rp::executor::InterruptExecutor;
