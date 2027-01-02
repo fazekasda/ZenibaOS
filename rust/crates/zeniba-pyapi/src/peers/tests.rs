@@ -120,7 +120,7 @@ struct Model {
     /// The bytes that one stream takes in the pool.
     page: usize,
     /// How often each kind of thing happened.
-    seen: [u32; 8],
+    seen: [u32; 10],
     requests: u64,
 }
 
@@ -134,7 +134,7 @@ impl Model {
             now: 1,
             state: seed,
             page: 4096,
-            seen: [0; 8],
+            seen: [0; 10],
             requests: 0,
         };
         for at in 0..2 {
@@ -351,19 +351,41 @@ impl Model {
     }
 
     /// The program takes the ends of the value that it has made, or does not
-    /// make it.
-    fn taken(&mut self, at: usize, offered: &[usize]) {
+    /// make it. It may close an end or the `Call` again before the value is
+    /// taken from `zeniba-core`. Says whether the `Call` is still open.
+    fn taken(&mut self, at: usize, offered: &[usize], call: Option<NonZeroU64>) -> bool {
         let numbers = self.processes[at].peers.held();
+        self.processes[at].peers.taken();
+        let mut closed = [false; OFFERS];
+        for (number, closed) in numbers.iter().zip(&mut closed).take(offered.len()) {
+            if self.below(3) == 0 {
+                self.processes[at].peers.close(number.unwrap());
+                *closed = true;
+                self.seen[8] += 1;
+            }
+        }
+        let call = call.filter(|_| self.below(4) == 0);
+        if let Some(call) = call {
+            self.processes[at].peers.close(call);
+            self.seen[9] += 1;
+        }
         let process = &mut self.processes[at];
-        process.peers.taken();
         let now = Time(self.now);
         let mut ipc = self.ipc.lock();
         process.peers.commit(&mut ipc, process.id, now);
         drop(ipc);
-        for (number, &stream) in numbers.iter().flatten().zip(offered) {
-            self.processes[at].ends.push((*number, stream, false));
+        for ((number, &stream), closed) in numbers.iter().flatten().zip(offered).zip(closed) {
             self.streams[stream].accept();
+            if !closed {
+                self.processes[at].ends.push((*number, stream, false));
+            } else if self.streams[stream].there {
+                self.streams[stream].close(false);
+            }
         }
+        self.tidy(at);
+        let mut kept = self.processes[at].peers.calls.iter().flatten();
+        assert!(!kept.any(|(number, _)| Some(*number) == call));
+        call.is_none()
     }
 
     /// The client looks for its reply, or gives the request up.
@@ -405,7 +427,7 @@ impl Model {
                 assert_eq!(code, OK);
                 if self.below(3) > 0 {
                     self.seen[2] += u32::from(!offered.is_empty());
-                    self.taken(at, &offered);
+                    self.taken(at, &offered, None);
                 } else {
                     // No memory for the value.
                     let process = &mut self.processes[at];
@@ -469,13 +491,14 @@ impl Model {
             // Its time is over before it is taken from `zeniba-core`.
             1 => {
                 self.pass();
-                self.taken(at, &[]);
+                self.taken(at, &[], None);
             }
             _ => {
                 self.processes[other].pending.as_mut().unwrap().taken = true;
                 self.seen[6] += u32::from(!offered.is_empty());
-                self.taken(at, &offered);
-                self.processes[at].calls.push((call, life, serial));
+                if self.taken(at, &offered, Some(call)) {
+                    self.processes[at].calls.push((call, life, serial));
+                }
             }
         }
     }
@@ -568,7 +591,7 @@ impl Model {
 
 #[test]
 fn the_ends_and_the_offers_are_those_of_a_model() {
-    let mut seen = [0; 8];
+    let mut seen = [0; 10];
     for seed in 1..=400u64 {
         let mut model = Model::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for step in 0..600 {
