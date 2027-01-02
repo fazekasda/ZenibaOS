@@ -30,6 +30,7 @@ The unit tests run on the computer. Write them in the pure crates. The image run
 | `crates/zeniba-host/` | Runs one script in the VM with the arguments of the Unix program of MicroPython |
 | `suite`, `suite.d/` | The MicroPython test suite against `zeniba-host`, and the lists of tests that do not pass |
 | `boot-check`, `boot/` | The boot check |
+| `GUIDE.md` | How to write an app |
 | `crates/zeniba-image/memory.x` | Memory map and the limits for flash and static SRAM |
 | `audit/` | The [audits](audit/README.md) |
 | `target/report/` | Report and link map of the last full check |

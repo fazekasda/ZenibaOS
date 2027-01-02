@@ -108,6 +108,6 @@ The strip is 25 KB of SRAM. The saved rows are the first 25 KB of the PSRAM.
 | RS33, the modules | Nothing directly. `present` and `zeniba.notify` reach the compositor through the supervisor and the display task |
 | RS80, the executors | `next`, `deadline` and `Job`, on core 0, from the one task that owns the panel |
 
-The supervisor clears the frame before a new process gets it. A process that is paused under a page before its first `present` lends that cleared frame. It is shown when the page closes, and the process gets buttons from then on.
+The supervisor clears the frame before a new process gets it. A process that has not called `draw.frame` when a page comes leaves that cleared frame to the display. It is shown when the page closes, and the process gets buttons from then on.
 
 Repeats of held buttons are not routed yet. They need `Router::repeat` of the router that the compositor holds.
