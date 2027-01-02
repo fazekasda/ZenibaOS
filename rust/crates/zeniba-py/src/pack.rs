@@ -9,8 +9,9 @@ use crate::{Error, Fault, Refused, Value, dict, float, int, list, seq};
 
 /// Containers inside one another, counting the outermost.
 pub const DEPTH: usize = 8;
-/// Entries of dictionaries that one walk looks at, deleted ones included. The
-/// walk is one step, and a dictionary that had many keys keeps their places.
+/// Entries of dictionaries that one walk looks at, deleted ones included, all
+/// the dictionaries of the value together and one that is there twice as often.
+/// The walk is one step, and a dictionary that had many keys keeps their places.
 const ENTRIES: usize = 1024;
 
 /// One step through a value. A container is its `List` or `Dict`, what it
@@ -82,11 +83,10 @@ impl Py<'_, '_, '_> {
                     let (found, words) =
                         dict::next_entry_within(heap, level.container, position, entries)?;
                     self.cx.charge(words);
+                    // Every place that was looked at, deleted ones too.
+                    entries = entries.saturating_sub(words / dict::ENTRY_WORDS);
                     match found {
-                        Stretch::Entry(next, key, value) => {
-                            entries = entries.saturating_sub(next.saturating_sub(position));
-                            Some((next, Some(key), value))
-                        }
+                        Stretch::Entry(next, key, value) => Some((next, Some(key), value)),
                         Stretch::More(_) => {
                             return Err(self.raise(Error::Refused(Refused::Value)));
                         }

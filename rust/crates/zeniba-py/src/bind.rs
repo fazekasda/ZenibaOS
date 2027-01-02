@@ -781,13 +781,20 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     }
 
     /// The text of an argument that is `longest` bytes at most, `None` for a
-    /// longer one, of which nothing is read.
-    pub fn short_str(&self, text: Str, longest: usize) -> Result<Option<&str>, Fault> {
-        let bytes = string::buffer(self.cx.heap, text.0)?.ok_or(Fault::Corrupt)?;
-        if bytes.len() > longest {
+    /// longer one, of which nothing is read: it is measured before `bytes` are
+    /// asked whether they are a text, and `UnicodeError` if they are not.
+    pub fn short_str(&mut self, text: Head, longest: usize) -> Result<Option<&str>, Fault> {
+        let (Some(Text::Str(all)) | Some(Text::Bytes(all))) = string::text(self.cx.heap, text.0)?
+        else {
+            return Err(Fault::Corrupt);
+        };
+        if all.len() > longest {
             return Ok(None);
         }
-        text.get(self.cx.heap).map(Some)
+        if core::str::from_utf8(all).is_err() {
+            return Err(self.raise(Error::Raised(object::UNICODE_ERROR)));
+        }
+        Str(text.0).get(self.cx.heap).map(Some)
     }
 
     /// A tuple of the items that `value` has now, of which there are `N` at

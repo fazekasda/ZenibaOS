@@ -10,7 +10,7 @@ pub mod ipc {
 
     use zeniba_core::codec::{Item, Reader, Writer};
     use zeniba_core::{MESSAGE, TIMEOUT_DEFAULT_MS, TIMEOUT_MAX_MS, valid_name};
-    use zeniba_py::bind::{Py, Str, Waits};
+    use zeniba_py::bind::{Head, Py, Waits};
     use zeniba_py::handle::{Handle, NewHandle};
     use zeniba_py::pack::Node;
     use zeniba_py::{Error, Fault, Refused, object};
@@ -47,7 +47,7 @@ pub mod ipc {
     /// Answers under `name` from now on. `ipc.Busy` if another program does,
     /// `ValueError` for a bad name or a second one.
     #[py_fn(finish = served)]
-    pub fn serve(mut py: Py, name: Str) -> Result<Waits<(NewHandle<Service>,)>, Fault> {
+    pub fn serve(mut py: Py, name: Head) -> Result<Waits<(NewHandle<Service>,)>, Fault> {
         let name = name_of(&mut py, name)?;
         let handle = py.new_handle::<Service>()?;
         let mut operation = 0;
@@ -71,7 +71,7 @@ pub mod ipc {
 
     /// Follows the topic `name`, which need not exist yet.
     #[py_fn(finish = subscribed)]
-    pub fn subscribe(mut py: Py, name: Str) -> Result<Waits<(NewHandle<Subscription>,)>, Fault> {
+    pub fn subscribe(mut py: Py, name: Head) -> Result<Waits<(NewHandle<Subscription>,)>, Fault> {
         let name = name_of(&mut py, name)?;
         let handle = py.new_handle::<Subscription>()?;
         let mut operation = 0;
@@ -94,9 +94,10 @@ pub mod ipc {
     }
 
     /// Sets the value of the topic `name`, of which this program is then the
-    /// one publisher. `ipc.Busy` if another program is.
+    /// one publisher. `ipc.Busy` if another program is. A dictionary that lost
+    /// many keys may be too long to send: send a copy, `dict(d)` or `d.copy()`.
     #[py_fn(finish = done)]
-    pub fn publish(mut py: Py, name: Str, value: Value) -> Result<Waits<()>, Fault> {
+    pub fn publish(mut py: Py, name: Head, value: Value) -> Result<Waits<()>, Fault> {
         let name = name_of(&mut py, name)?;
         let state = send(py, value)?;
         let operation = state.ask(Ask::Publish { name });
@@ -105,7 +106,7 @@ pub mod ipc {
 
     /// Gives the topic up. `ipc.Missing` if this program does not publish it.
     #[py_fn(finish = done)]
-    pub fn unpublish(mut py: Py, name: Str) -> Result<Waits<()>, Fault> {
+    pub fn unpublish(mut py: Py, name: Head) -> Result<Waits<()>, Fault> {
         let name = name_of(&mut py, name)?;
         let state = py.commit::<ProcessState>()?;
         let operation = state.ask(Ask::Unpublish { name });
@@ -119,10 +120,12 @@ pub mod ipc {
 
     /// Sends `value` to the service `name` and waits for its reply, which it
     /// gives. `ipc.Missing`, `ipc.Busy`, `ipc.Timeout` or `ipc.PeerGone`.
+    /// A dictionary that lost many keys may be too long to send: send a copy,
+    /// `dict(d)` or `d.copy()`.
     #[py_fn(keywords, finish = replied)]
     pub fn request(
         mut py: Py,
-        name: Str,
+        name: Head,
         value: Value,
         #[py(default = None)] timeout_ms: Option<u32>,
     ) -> Result<Waits<()>, Fault> {
@@ -193,7 +196,9 @@ pub mod ipc {
     }
 
     /// Answers the request with `value`. `False` if it has ended: its time is
-    /// over, the client has gone or it was answered before.
+    /// over, the client has gone or it was answered before. A dictionary that
+    /// lost many keys may be too long to send: send a copy, `dict(d)` or
+    /// `d.copy()`.
     #[py_method(Call, name = "reply", finish = answered, returns = "bool")]
     pub fn reply(
         py: Py,
@@ -241,7 +246,7 @@ pub mod ipc {
         Ok(value)
     }
 
-    fn name_of(py: &mut Py, name: Str) -> Result<Name, Fault> {
+    fn name_of(py: &mut Py, name: Head) -> Result<Name, Fault> {
         let text = py.short_str(name, NAME_MAX)?;
         match text.filter(|text| valid_name(text)).map(Name::new) {
             Some(name) => Ok(name),

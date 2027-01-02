@@ -185,7 +185,7 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - **`watch`.** `events(every, watch)` takes up to 8 services and subscriptions, which the handle keeps. `READY` is a level: it comes again while something waits. A closed object gives it once. It promises nothing, as a request can end before it is taken, so a loop takes with `timeout_ms=0`, which raises `ipc.Timeout` and does not wait.
 - **Time.** What is there when the runner checks the wait is given, also after `timeout_ms`; `ipc.Timeout` comes only when nothing is there. So a `recv` that a callback held up past its time gives what has come meanwhile.
 - **`watch` is copied** by `events()`, so a later change of the list does nothing, and `READY` names the object that was looked at.
-- **One walk** looks at 1,024 entries of dictionaries at most, deleted ones included, as it is one step. A dictionary with more is `ValueError`.
+- **One walk** looks at 1,024 entries of dictionaries at most, deleted ones included, as it is one step, and refuses with `ValueError` what has more. The 1,024 are those of the whole value: every dictionary in it uses them, one that is there twice uses its own twice. Deleted entries keep their places until the dictionary grows, so one with few keys can meet the limit. `dict(d)` or `d.copy()` makes one without the old places.
 - **Turns.** Buttons take turns with the rest, where the tick and the watched objects go round, so one busy client hides none of them.
 - **Wake-ups.** What a call does for another process goes to `Platform::wake`, and the wake set of `close_all` is the owner's to pass on.
 

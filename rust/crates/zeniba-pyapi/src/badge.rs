@@ -20,7 +20,10 @@ pub mod zeniba {
         EVERY_MAX, NOTICE_TEXT, ProcessState, READY as READY_KIND, Short, TICK as TICK_KIND,
         WATCHED, Wait, Watched, new_events,
     };
-    use crate::talk::ipc::{Service, Subscription};
+    #[py_class(module = "ipc")]
+    use crate::talk::ipc::Service;
+    #[py_class(module = "ipc")]
+    use crate::talk::ipc::Subscription;
 
     /// A button went down.
     #[py_const]
@@ -92,7 +95,7 @@ pub mod zeniba {
     }
 
     #[py_method(Events, name = "__next__", finish = next_done,
-                returns = "tuple[int, int | ipc.Service | ipc.Subscription | None]")]
+                returns = "tuple[int, int | Service | Subscription | None]")]
     pub fn next(mut py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
         let mut watched = [Watched::Nothing; WATCHED];
         if let Some(list) = py.attached(&this)? {

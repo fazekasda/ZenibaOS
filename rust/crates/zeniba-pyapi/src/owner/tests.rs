@@ -1116,7 +1116,8 @@ fn a_value_that_is_there_after_the_time_is_given() {
     assert_eq!(system.output(id), "waits\n7\n");
 }
 
-/// A dictionary that had many keys is refused, not walked in one long step.
+/// A dictionary that had many keys is refused, not walked in one long step. A
+/// copy of it has only the keys it has now.
 #[test]
 fn a_dictionary_with_many_deleted_keys_is_refused() {
     let source = "import ipc\n\
@@ -1129,6 +1130,67 @@ fn a_dictionary_with_many_deleted_keys_is_refused() {
     let id = system.start(Place::Foreground, 0);
     system.turns(20_000);
     assert_eq!(system.output(id), "published\nvalue too long or too deep\n");
+}
+
+/// The 1,024 places are those of the whole value: a dictionary that has no key
+/// left uses them up like any other, and so does one that is there many times.
+#[test]
+fn deleted_keys_count_for_the_whole_value() {
+    let source = "import ipc\nd = {}\ni = 0\nwhile i < 600:\n    d[i] = i\n    i += 1\n\
+                  i = 0\nwhile i < 600:\n    del d[i]\n    i += 1\n\
+                  ipc.publish('t', d)\nprint('once')\n\
+                  for value in ([d, d], (d,) * 8):\n    try:\n        ipc.publish('t', value)\n    \
+                  except ValueError as error:\n        print(error)\n\
+                  ipc.publish('t', [dict(d)] * 8)\nipc.publish('t', [d.copy()] * 8)\n\
+                  print('copies')\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(20_000);
+    assert_eq!(
+        system.output(id),
+        "once\nvalue too long or too deep\nvalue too long or too deep\ncopies\n"
+    );
+}
+
+/// The live key before the deleted ones, and many dictionaries that have no
+/// key left: each uses up places.
+#[test]
+fn deleted_keys_behind_a_key_and_in_many_dictionaries_count() {
+    let source = "import ipc\ndef emptied(first, n):\n    d = {}\n    if first:\n        \
+                  d['kept'] = 1\n    i = 0\n    while i < n:\n        d[i] = i\n        i += 1\n    \
+                  i = 0\n    while i < n:\n        del d[i]\n        i += 1\n    return d\n\
+                  def send(value):\n    try:\n        ipc.publish('t', value)\n        \
+                  print('sent')\n    except ValueError as error:\n        print(error)\n\
+                  a = emptied(True, 600)\nsend(a)\nsend([a, a])\nsend([dict(a), a.copy()])\n\
+                  a = None\nmany = [emptied(False, 300), emptied(False, 300), \
+                  emptied(False, 300)]\nsend(many)\nmany.append(emptied(False, 300))\nsend(many)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(20_000);
+    assert_eq!(
+        system.output(id),
+        "sent\nvalue too long or too deep\nsent\nsent\nvalue too long or too deep\n"
+    );
+}
+
+/// A name that is too long is refused unread, as `bytes` too, which are not
+/// asked first whether they are a text. A short one is.
+#[test]
+fn a_long_name_of_bytes_is_not_decoded() {
+    let source = "import ipc\n\
+                  calls = (ipc.serve, ipc.subscribe, ipc.unpublish,\n         \
+                  lambda name: ipc.publish(name, 1), lambda name: ipc.request(name, 1))\n\
+                  for name in (b'a' * 32 + b'\\xff', b'\\xff'):\n    for call in calls:\n        \
+                  try:\n            call(name)\n        except UnicodeError:\n            \
+                  print('unicode')\n        except ValueError as error:\n            \
+                  print(error)\n";
+    let mut system = System::new(&[source]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(5000);
+    assert_eq!(
+        system.output(id),
+        "bad name\n".repeat(5) + &"unicode\n".repeat(5)
+    );
 }
 
 /// Reading the number of an exception of `ipc` does not change its text.
