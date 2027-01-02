@@ -164,7 +164,7 @@ The system owns the panel. An app never sees the driver.
 - **Overlay.** The compositor can put its own rows over the app's while it sends the frame, so an app cannot remove or draw over them. Each `present` also saves the top 40 rows of the app's frame to PSRAM. If the app does not draw, the system can show a notice there and put the old rows back without the app's help.
 - **System pages.** An error, a question or the HOME menu uses the whole panel. The process is paused at its next `present`, or after 100 ms wherever it is. The page is drawn and sent in strips of 40 rows, so the app's frame stays untouched. When the process goes on, that frame is sent again. If it was paused in the middle of drawing, the half-drawn frame shows until its next `present`.
 - **Buttons follow the picture.** A notice leaves them to the app. A system page takes them all. HOME always belongs to the system.
-- **Who may notify.** The system: battery, Wi-Fi, USB, a failed background process. Background processes through `zeniba.notify(title, text)`, with their name shown by the system, at most one every 10 seconds, and the wearer can switch them off for each app.
+- **Who may notify.** The system: battery, Wi-Fi, USB, a failed background process. Background processes through `zeniba.notify(title, text)`, with their name shown by the system, at most one every 10 seconds, and the wearer can switch them off for each app. The system accepts one up to 0.1 s early, so that a loop of 10 seconds is not refused.
 
 ### Communication
 

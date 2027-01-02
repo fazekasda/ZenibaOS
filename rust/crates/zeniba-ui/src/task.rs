@@ -79,56 +79,89 @@ pub fn carry_out<'m>(ui: &mut SystemUi<'m>, command: Command<'m>) -> Option<Even
 
 /// The releases and the press of HOME that the input channel had no room for.
 /// Whoever sends inputs keeps one of these, so that no button stays held for
-/// ever and HOME is not lost. Any other press may be lost, and a release
-/// without a press changes nothing.
+/// ever and HOME is not lost. A release arrives if and only if its press did,
+/// and any other press may be lost.
 #[derive(Default)]
 pub struct Releases {
     /// Oldest first, all `None` at the end. One place for the release of each
-    /// button, and one for a press of HOME.
-    waiting: [Option<Input>; BUTTONS + 1],
+    /// button of an app, and three for HOME: the release of a press that has
+    /// arrived, a press and its release.
+    waiting: [Option<Input>; BUTTONS + 2],
+    /// Whether the press of each button that is held has been sent or is
+    /// kept. Only then is its release worth sending.
+    down: [bool; BUTTONS],
 }
 
 impl Releases {
     pub const fn new() -> Self {
         Self {
-            waiting: [None; BUTTONS + 1],
+            waiting: [None; BUTTONS + 2],
+            down: [false; BUTTONS],
         }
     }
 
     /// Sends `input` behind what is kept. `send` says whether it took it.
     /// `false` when the input is lost.
     pub fn send(&mut self, input: Input, mut send: impl FnMut(Input) -> bool) -> bool {
-        if self.flush(&mut send) && send(input) {
-            return true;
+        // HOME has the place behind the buttons of an app.
+        let (button, action) = match input {
+            Input::App(_, button, action) => (button as usize, action),
+            Input::Home(_, action) => (BUTTONS - 1, action),
+            Input::Answer(..) => return self.flush(&mut send) && send(input),
+        };
+        let Some(down) = self.down.get(button).copied() else {
+            return false;
+        };
+        // The release of a press that was lost is dropped. It must not take
+        // the place of the release of an older press, which may be kept.
+        if action == Action::Release && !down {
+            return false;
         }
-        // Releases end what an app was told, and HOME is the way out of an app.
-        // A newer one takes the place of an older one, which was for what has
-        // left the panel. A newer press of HOME takes the older release too, so
-        // that no release comes before its press.
-        match input {
-            Input::App(_, button, Action::Release) => self
-                .remove(|kept| matches!(kept, Input::App(_, of, Action::Release) if of == button)),
-            Input::Home(_, Action::Release) => {
-                self.remove(|kept| matches!(kept, Input::Home(_, Action::Release)));
-            }
-            Input::Home(_, Action::Press) => self.remove(|kept| matches!(kept, Input::Home(..))),
-            Input::App(..) | Input::Home(..) | Input::Answer(..) => return false,
+        let sent = self.flush(&mut send) && send(input);
+        let there = sent
+            || match (input, action) {
+                (_, Action::Release) => self.keep(input),
+                // A press of HOME that names nobody ends nothing, so it must
+                // not push out one that names an app.
+                (Input::Home(Some(_), _), Action::Press) => {
+                    self.forget_home_press();
+                    self.keep(input)
+                }
+                _ => false,
+            };
+        match action {
+            Action::Press => self.set_down(button, there),
+            Action::Release => self.set_down(button, false),
+            Action::Repeat => {}
         }
-        match self.waiting.iter_mut().find(|kept| kept.is_none()) {
-            Some(free) => {
-                *free = Some(input);
-                true
-            }
-            None => false,
+        there
+    }
+
+    fn set_down(&mut self, button: usize, down: bool) {
+        if let Some(held) = self.down.get_mut(button) {
+            *held = down;
         }
     }
 
-    /// Takes out what is `gone`, and closes the gaps.
-    fn remove(&mut self, gone: impl Fn(Input) -> bool) {
-        let mut left = [None; BUTTONS + 1];
-        let kept = self.waiting.iter().flatten().filter(|&&kept| !gone(kept));
-        for (to, &from) in left.iter_mut().zip(kept) {
-            *to = Some(from);
+    fn keep(&mut self, input: Input) -> bool {
+        let free = self.waiting.iter_mut().find(|kept| kept.is_none());
+        free.map(|free| *free = Some(input)).is_some()
+    }
+
+    /// Takes out a press of HOME that waits, and its release. A newer press is
+    /// of what the wearer saw later. A release in front of the kept press
+    /// stays: its press has arrived.
+    fn forget_home_press(&mut self) {
+        let mut left = [None; BUTTONS + 2];
+        let mut places = left.iter_mut();
+        let mut gone = false;
+        for &kept in self.waiting.iter().flatten() {
+            gone |= matches!(kept, Input::Home(_, Action::Press));
+            if !(gone && matches!(kept, Input::Home(..)))
+                && let Some(place) = places.next()
+            {
+                *place = Some(kept);
+            }
         }
         self.waiting = left;
     }
@@ -147,6 +180,19 @@ impl Releases {
         }
         true
     }
+}
+
+/// Whether a press of HOME that names `saw` ends the app, with `front` in
+/// front and `last` the last one that was: the app that the wearer saw, if it
+/// is still there, or if it has just ended with nothing after it, as a HOME in
+/// the last slice of a failing app is to leave it. A HOME that saw no app ends
+/// nothing, whatever came since.
+pub fn home_ends(
+    saw: Option<ProcessId>,
+    front: Option<ProcessId>,
+    last: Option<ProcessId>,
+) -> bool {
+    saw.is_some() && (saw == front || (front.is_none() && saw == last))
 }
 
 /// An answer of a page must arrive. A button event of the app or of HOME goes

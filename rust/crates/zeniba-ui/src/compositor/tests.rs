@@ -7,6 +7,7 @@ use zeniba_core::{Generations, Slot};
 use zeniba_draw::picture::{COLUMN_BYTES, HEIGHT, High, LOW_HEIGHT, LOW_WIDTH, Low, Row};
 
 use super::*;
+use crate::home_ends;
 use crate::notices::{BACKGROUND_EVERY_US, Gate, SHOW_US, WAIT_US};
 
 // An app's pixel is in 1..0x8000: which frame it is of, and its row. The
@@ -1111,6 +1112,20 @@ fn an_input_never_reaches_what_was_not_seen_at_its_press() {
                     match ui.button(event) {
                         Some(Input::Home(process, Action::Press)) => {
                             home = process;
+                            // What the supervisor does with it.
+                            let last = processes.last().copied();
+                            if home_ends(process, fg, last) {
+                                assert!(process.is_some(), "seed {seed}");
+                                if let Some(old) = fg.take_if(|fg| Some(*fg) == process) {
+                                    if let Some(Frame::High(frame)) = ui.end(old) {
+                                        held = Some(frame);
+                                    }
+                                } else {
+                                    ui.withdraw(Rank::Fault);
+                                    ui.withdraw(Rank::Error);
+                                }
+                            }
+                            assert!(!home_ends(None, fg, last), "seed {seed}");
                             match sight {
                                 Sight::App(id) => {
                                     // The compositor keeps the two last things

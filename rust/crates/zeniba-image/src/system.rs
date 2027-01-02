@@ -46,6 +46,7 @@ use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
 use zeniba_ui::{
     Answer as Pressed, Command, Event, Frame, Input, Rank, Short, Source, SystemNotice, SystemPage,
+    home_ends,
 };
 
 use crate::display::{COMMANDS, EVENTS, GATES, INPUT};
@@ -800,14 +801,7 @@ impl System {
             }
             Input::Home(process, action) => {
                 log!("input: Home({:?})", action);
-                // The app that the wearer saw, if it is still in front, or if
-                // it has just ended with nothing after it: a HOME in the last
-                // slice of a failing app is to leave it. A HOME that saw no
-                // app has nothing to end, whatever came since.
-                let there = process.is_some()
-                    && (process == self.foreground
-                        || (self.foreground.is_none() && process == self.last));
-                if action == Action::Press && there {
+                if action == Action::Press && home_ends(process, self.foreground, self.last) {
                     let orders = self.supervisor.home(now());
                     self.carry(orders);
                 }
