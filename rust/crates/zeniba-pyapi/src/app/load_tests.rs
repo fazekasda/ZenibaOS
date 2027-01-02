@@ -9,6 +9,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use crate::process::ProcessState;
 use zeniba_core::supervisor::{App, Cause, Order, Orders, Place, Starter, Supervisor};
 use zeniba_core::{Ipc, ProcessId, Time};
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
@@ -192,7 +193,10 @@ impl Running {
             leak(0xA5A5_A5A5, 16 * 1024),
             leak(Value::NULL, 512),
             leak(Frame::EMPTY, 32),
-            Box::leak(Box::new(ProcessHost::new(board))),
+            Box::leak(Box::new(ProcessHost::new(
+                board,
+                Box::leak(Box::new(ProcessState::new())),
+            ))),
             &MODULES,
             Program::File(entry),
         )
@@ -537,12 +541,15 @@ fn a_second_app_starts_in_the_memory_of_a_failed_one() {
             )
             .unwrap();
         let id = loading(orders);
-        let mut host = ProcessHost::new(Board {
-            ipc: ipc.clone(),
-            files,
-            written: Vec::new(),
-            now_us: 0,
-        });
+        let mut host = ProcessHost::new(
+            Board {
+                ipc: ipc.clone(),
+                files,
+                written: Vec::new(),
+                now_us: 0,
+            },
+            Box::leak(Box::new(ProcessState::new())),
+        );
         let mut runner = Runner::new(
             id,
             &mut arena,

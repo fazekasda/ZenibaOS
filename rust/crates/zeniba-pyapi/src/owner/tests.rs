@@ -7,6 +7,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use crate::process::ProcessState;
 use zeniba_core::Event;
 use zeniba_core::jobs::{Custody, Do, Then};
 use zeniba_core::supervisor::{App, Cause, Place, Starter, State};
@@ -121,7 +122,10 @@ fn runner(id: ProcessId, out: Out, program: Program<'_>) -> Result<Runner<'stati
         leak(0, 16 * 1024),
         leak(Value::NULL, 512),
         leak(Frame::EMPTY, 32),
-        Box::leak(Box::new(ProcessHost::new(out))),
+        Box::leak(Box::new(ProcessHost::new(
+            out,
+            Box::leak(Box::new(ProcessState::new())),
+        ))),
         &MODULES,
         program,
     )

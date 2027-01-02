@@ -204,11 +204,6 @@ pub(crate) struct Peers {
 }
 
 impl Peers {
-    #[allow(
-        clippy::inline_always,
-        reason = "built in place, not copied over the stack"
-    )]
-    #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self {
             service: None,
@@ -228,6 +223,47 @@ impl Peers {
             piece_len: 0,
             piece_of: None,
         }
+    }
+
+    /// As [`Self::new`], in place: see [`crate::process::ProcessState::new`].
+    pub(crate) fn reset(&mut self) {
+        let Self {
+            service,
+            subscriptions,
+            calls,
+            outbox,
+            outbox_len,
+            inbox,
+            inbox_len,
+            seen,
+            made,
+            pipes,
+            going,
+            ends,
+            chunks,
+            piece,
+            piece_len,
+            piece_of,
+        } = self;
+        *service = None;
+        subscriptions.fill(None);
+        calls.fill(None);
+        outbox.fill(0);
+        *outbox_len = 0;
+        inbox.fill(0);
+        *inbox_len = 0;
+        *seen = Seen::Nothing;
+        *made = false;
+        pipes.reset();
+        going.fill(None);
+        ends.fill(None);
+        for (chunk, len) in chunks {
+            chunk.fill(0);
+            *len = 0;
+        }
+        piece.fill(0);
+        *piece_len = 0;
+        *piece_of = None;
     }
 
     /// The value that came.

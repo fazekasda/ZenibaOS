@@ -27,6 +27,7 @@ use zeniba_core::{
 use zeniba_py::{Answer, Files, Frame, Stat, Value};
 use zeniba_pyapi::MODULES;
 use zeniba_pyapi::app::{AppFiles, Found, Probe, Probed, ROOT};
+use zeniba_pyapi::process::ProcessState;
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner, Turn};
 
 use crate::files::DiskFiles;
@@ -649,7 +650,10 @@ impl Sim {
                 leak(0, arena_kb as usize * 256),
                 leak(Value::NULL, STACK_VALUES),
                 leak(Frame::EMPTY, FRAMES),
-                Box::leak(Box::new(ProcessHost::new(machine))),
+                Box::leak(Box::new(ProcessHost::new(
+                    machine,
+                    Box::leak(Box::new(ProcessState::new())),
+                ))),
                 &MODULES,
                 Program::File(file),
             )

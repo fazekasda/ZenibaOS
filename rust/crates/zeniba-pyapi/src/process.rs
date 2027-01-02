@@ -208,13 +208,20 @@ pub struct ProcessState {
     pub(crate) objects: u32,
 }
 
+// The state of each slot is static SRAM. Growth past this is to be chosen, not
+// met on the badge.
+const _: () = assert!(core::mem::size_of::<ProcessState>() <= 6 * 1024);
+
+impl Default for ProcessState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProcessState {
-    #[allow(
-        clippy::inline_always,
-        reason = "built in place, not copied over the stack"
-    )]
-    #[inline(always)]
-    pub(crate) const fn new() -> Self {
+    /// A `const`, so that the image links the state of each slot into its
+    /// place: it is too large to be built on a stack and moved there.
+    pub const fn new() -> Self {
         Self {
             on_exit: None,
             alive: false,
@@ -229,6 +236,38 @@ impl ProcessState {
             operations: 0,
             objects: 0,
         }
+    }
+
+    /// As [`Self::new`], for the next process of the slot, field by field for
+    /// the same reason.
+    pub(crate) fn reset(&mut self) {
+        // Every field is named, so that a new one cannot be forgotten.
+        let Self {
+            on_exit,
+            alive,
+            foreground,
+            name,
+            waits,
+            pending,
+            ticked,
+            turn,
+            peers,
+            next_number,
+            operations,
+            objects,
+        } = self;
+        *on_exit = None;
+        *alive = false;
+        *foreground = true;
+        *name = Short::EMPTY;
+        waits.fill(None);
+        *pending = None;
+        *ticked = true;
+        *turn = 0;
+        peers.reset();
+        *next_number = None;
+        *operations = 0;
+        *objects = 0;
     }
 
     /// The number of a new operation that a function waits for.

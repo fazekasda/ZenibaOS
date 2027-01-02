@@ -12,6 +12,7 @@ use zeniba_py::module::ModuleList;
 use zeniba_py::{Answer, Files, Frame, Stat, Status, Value, object};
 
 use super::{Platform, ProcessHost, Program, Runner, Turn};
+use crate::process::ProcessState;
 use crate::testing::Shared;
 
 #[crate::py_module(name = "net")]
@@ -190,7 +191,10 @@ fn runner(
         leak(0xA5A5_A5A5, words),
         leak(Value::NULL, 512),
         leak(Frame::EMPTY, 32),
-        Box::leak(Box::new(ProcessHost::new(board))),
+        Box::leak(Box::new(ProcessHost::new(
+            board,
+            Box::leak(Box::new(ProcessState::new())),
+        ))),
         &MODULES,
         program,
     )
