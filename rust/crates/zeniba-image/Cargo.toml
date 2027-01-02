@@ -28,6 +28,9 @@ zeniba-ui = { path = "../zeniba-ui" }
 plant = []
 # Short timers on core 1 without an end, for the check in `rust/boot-check` only.
 timers = []
+# An app in each place, loaded from the drive, for the check in `rust/boot-check`
+# only.
+test-app = []
 
 [[bin]]
 name = "zeniba-image"

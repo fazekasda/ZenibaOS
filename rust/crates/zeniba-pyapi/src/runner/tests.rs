@@ -73,6 +73,8 @@ struct Board {
     /// Every answer of the drive comes later, as the operation after the last.
     slow: bool,
     asked: Option<u32>,
+    /// With it, the drive is this one instead.
+    remote: Option<Box<crate::app::Remote>>,
     bytes_read: usize,
     ipc: Shared,
 }
@@ -160,7 +162,10 @@ impl Platform for Board {
     }
 
     fn files(&mut self) -> Option<&mut dyn Files> {
-        Some(self)
+        match self.remote {
+            Some(ref mut remote) => Some(remote.as_mut()),
+            None => Some(self),
+        }
     }
 }
 
@@ -1802,4 +1807,82 @@ fn a_button_does_not_hide_the_tick_of_a_pause_of_weeks() {
     let end = one.now + 1000;
     one.owned_until(&mut asleep, end);
     assert_eq!(one.written(), "3\n1\n3\n2\n");
+}
+
+#[test]
+fn a_call_from_outside_imports_what_the_program_is_importing() {
+    // Long enough for several reads, and quick to compile.
+    let helper = std::format!("v = 1\n#{}\n", "-".repeat(1200));
+    let helper: &'static [u8] = helper.leak().as_bytes();
+    let calls = ["import helper", "execfile('helper.py')"];
+    // Runs in which both imports waited for the drive at once.
+    let mut together = 0;
+    for (call, delay) in calls.into_iter().flat_map(|call| [(call, 1), (call, 3)]) {
+        let source = std::format!(
+            "import net\ndef f(x):\n    {call}\n    print('outer')\nnet.add(f)\n\
+             import helper\nfor i in range(100):\n    pass\nprint('main', helper.v)\n"
+        );
+        // The call starts at many points of the import of the program.
+        for at in 0..100 {
+            // From a file, so that `sys.path` has the folder of the drive.
+            let mut one = One::of(Program::File("app.py"), ARENA_WORDS).unwrap();
+            one.runner.host().unwrap().platform.remote = Some(Box::default());
+            let mut volume = Board::default();
+            volume.files.push(("helper.py", helper.to_vec()));
+            volume.files.push(("app.py", source.clone().into_bytes()));
+            let mut replies: Vec<(usize, u32, crate::app::Reply)> = Vec::new();
+            let mut called = false;
+            let mut end = None;
+            // The slice at which the function to call was there.
+            let mut kept = None;
+            let mut both = false;
+            for slice in 0..20_000 {
+                if !called
+                    && let Some(number) = one.runner.host().unwrap().platform.kept
+                    && slice >= *kept.get_or_insert(slice) + at
+                {
+                    called = one.runner.call(number, Value::NONE);
+                }
+                let turn = one.slice(8);
+                if matches!(turn, Turn::Finished(_)) {
+                    end = Some(turn);
+                    break;
+                }
+                // What the owner of a process does with its drive.
+                let remote = one.runner.host().unwrap().platform.remote.as_mut();
+                let held = remote.unwrap().operations();
+                let gone = held.map(|held| held.filter(|&held| !one.runner.expects(held)));
+                let remote = one.runner.host().unwrap().platform.remote.as_mut();
+                let remote = remote.unwrap();
+                both |= remote.operations().iter().flatten().count() > 1;
+                for operation in gone.into_iter().flatten() {
+                    remote.forget(operation);
+                }
+                while let Some((operation, ask)) = remote.take() {
+                    replies.push((slice + delay, operation, ask.reply(&mut volume)));
+                }
+                let mut due = Vec::new();
+                replies.retain(|&(when, operation, reply)| {
+                    let now = when <= slice;
+                    if now && remote.reply(operation, reply) {
+                        due.push(operation);
+                    }
+                    !now
+                });
+                for operation in due {
+                    let now = Time(one.now);
+                    one.runner.deliver(operation, Value::NONE, now);
+                }
+            }
+            together += usize::from(both);
+            let written = one.written();
+            let case = std::format!("{call}, delay {delay}, at {at}: {written}");
+            assert_eq!(end, Some(Turn::Finished(Ok(()))), "{case}");
+            assert!(
+                written.contains("outer") && written.contains("main 1"),
+                "{case}"
+            );
+        }
+    }
+    assert!(together > 20, "{together}");
 }

@@ -68,6 +68,13 @@ pub const MARK_MASK: u32 = 0x3FFF_FFFF;
 /// A mark of 30 bits is a fingerprint, not a version: two contents can have
 /// the same one, and then the change goes unnoticed.
 pub trait Files {
+    /// Said by the VM before the calls of one of its steps: `Some` with the
+    /// operation of a call that was answered `Later`, when its result has come
+    /// and the call is made again now. `None` when the calls are new ones. A
+    /// drive that answers at once need not care.
+    fn resume(&mut self, operation: Option<u32>) {
+        let _ = operation;
+    }
     fn stat(&mut self, path: &[u8]) -> Answer<Stat>;
     /// Copies bytes of the file from `offset` on into `into` and says how
     /// many, 0 behind the end. A failed call may have written to `into`.
@@ -186,6 +193,21 @@ impl Context<'_, '_> {
     pub fn raise(&mut self, error: Error) -> Fault {
         *self.error = Some(error);
         Fault::Raise
+    }
+}
+
+/// A drive that is lent.
+impl<F: Files + ?Sized> Files for &mut F {
+    fn resume(&mut self, operation: Option<u32>) {
+        (**self).resume(operation);
+    }
+
+    fn stat(&mut self, path: &[u8]) -> Answer<Stat> {
+        (**self).stat(path)
+    }
+
+    fn read(&mut self, path: &[u8], mark: u32, offset: u32, into: &mut [u8]) -> Answer<usize> {
+        (**self).read(path, mark, offset, into)
     }
 }
 

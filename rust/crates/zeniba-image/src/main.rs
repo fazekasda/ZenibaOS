@@ -7,6 +7,7 @@
 #![no_main]
 
 mod display;
+mod drive;
 mod system;
 
 use core::hint::black_box;
@@ -233,7 +234,10 @@ async fn main(spawner: Spawner) {
     if !said {
         log!("display: the first commands did not fit");
     }
-    if let Ok(task) = system::supervisor(processes.map(|(ipc, _)| ipc), held, apps, front) {
+    if let Ok(task) = system::supervisor(processes.map(|(ipc, _)| ipc), held) {
+        spawner.spawn(task);
+    }
+    if let Ok(task) = drive::drive(public, apps, front) {
         spawner.spawn(task);
     }
     if let Some((ipc, memory)) = processes

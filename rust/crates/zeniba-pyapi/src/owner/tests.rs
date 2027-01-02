@@ -1122,8 +1122,8 @@ fn a_dictionary_with_many_deleted_keys_is_refused() {
     let source = "import ipc\n\
                   def with_deleted(n):\n    d = {}\n    for i in range(n):\n        d[i] = i\n    \
                   d['kept'] = 1\n    for i in range(n):\n        del d[i]\n    return d\n\
-                  ipc.publish('t', with_deleted(600))\nprint('published')\n\
-                  try:\n    ipc.publish('t', [with_deleted(600), with_deleted(600)])\nexcept ValueError as error:\n    \
+                  d = with_deleted(600)\nipc.publish('t', d)\nprint('published')\n\
+                  try:\n    ipc.publish('t', [d, d])\nexcept ValueError as error:\n    \
                   print(error)\n";
     let mut system = System::new(&[source]);
     let id = system.start(Place::Foreground, 0);

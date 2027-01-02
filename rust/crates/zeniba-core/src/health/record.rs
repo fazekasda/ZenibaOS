@@ -61,6 +61,8 @@ pub enum Reason {
     Stall = 9,
     /// The watchdog timer ran out, so nothing could write a record.
     Watchdog = 10,
+    /// A task has taken no message for so long that the queue to it is full.
+    Stuck = 11,
 }
 
 impl Reason {
@@ -76,6 +78,7 @@ impl Reason {
             8 => Self::Unexpected,
             9 => Self::Stall,
             10 => Self::Watchdog,
+            11 => Self::Stuck,
             _ => return None,
         })
     }

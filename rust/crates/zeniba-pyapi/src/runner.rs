@@ -378,6 +378,12 @@ impl<'m, P: Platform> Runner<'m, P> {
         let _ = self.vm.release_callback(function);
     }
 
+    /// Whether the program may still ask for what `operation` was for. A drive
+    /// that keeps calls forgets those that are not expected.
+    pub fn expects(&self, operation: u32) -> bool {
+        self.vm.expects(operation)
+    }
+
     /// Gives the result of an operation to the process. `false` when nothing
     /// waits for it any more, so the caller releases what it refers to. `now`
     /// ends a wait of the load for the drive, however late the next slice
