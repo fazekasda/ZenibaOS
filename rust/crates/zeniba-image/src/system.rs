@@ -14,6 +14,7 @@
 //! (`zeniba-board/DESIGN.md`). No badge has run this.
 
 use core::cell::RefCell;
+use core::fmt::Write as _;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -30,7 +31,9 @@ use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{fault, log};
 use zeniba_core::arenas::{Arenas, Region};
 use zeniba_core::input::Action;
-use zeniba_core::supervisor::{Answer, App, Cause, Order, Orders, Place, Starter, Supervisor};
+use zeniba_core::supervisor::{
+    Answer, App, Cause, Order, Orders, Place, Refused, Starter, Supervisor,
+};
 use zeniba_core::turns;
 use zeniba_core::{
     Ipc, MESSAGE, POOL, ProcessId, RequestValues, Slot, TOPIC_VALUE, TOPICS, Time, TopicValues,
@@ -42,7 +45,8 @@ use zeniba_pyapi::app::{AppFiles, Found, Remote};
 use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
 use zeniba_ui::{
-    Answer as Pressed, Command, Event, Frame, Input, Rank, Short, Source, SystemNotice, SystemPage,
+    Answer as Pressed, BACKGROUND_EVERY_US, Command, Event, Frame, Input, Rank, Short, Source,
+    SystemNotice, SystemPage,
 };
 
 use crate::display::{COMMANDS, EVENTS, INPUT};
@@ -187,7 +191,12 @@ unsafe fn load(
         let remote = &mut *memory.remotes.add(at);
         remote.clear();
         let files = AppFiles::new(remote, folder).map_err(|_| Cause::Broken)?;
-        let badge = Badge { ipc, files, folder };
+        let badge = Badge {
+            ipc,
+            files,
+            folder,
+            slot: process.slot(),
+        };
         let host = (*memory.hosts.add(at)).write(ProcessHost::new(badge));
         (
             arena,
@@ -206,7 +215,14 @@ pub struct Badge {
     /// The folder of the app. Its calls are carried to [`crate::drive`].
     files: AppFiles<&'static mut Remote>,
     folder: &'static str,
+    slot: Slot,
 }
+
+/// Notices of background processes, for the supervisor to hand to the screen.
+static NOTICES: Channel<CriticalSectionRawMutex, (Source, SystemNotice), 2> = Channel::new();
+/// When each background slot last had a notice taken, in milliseconds. 0 is
+/// never.
+static NOTIFIED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 impl Platform for Badge {
     fn write(&mut self, bytes: &[u8]) {
@@ -235,6 +251,31 @@ impl Platform for Badge {
 
     fn app_name(&self) -> &str {
         self.folder
+    }
+
+    fn notify(&mut self, title: &str, text: &str) -> bool {
+        let (source, at) = match self.slot {
+            Slot::Background0 => (Source::Background0, 0),
+            Slot::Background1 => (Source::Background1, 1),
+            Slot::Foreground | Slot::Repl => return false,
+        };
+        let Some(last) = NOTIFIED.get(at) else {
+            return false;
+        };
+        // The answer to the program is at once, so the rate is kept here too.
+        let time = (now().0 as u32).max(1);
+        let before = last.load(Ordering::Relaxed);
+        if before != 0 && u64::from(time.wrapping_sub(before)) < BACKGROUND_EVERY_US / 1_000 {
+            return false;
+        }
+        let mut words = Short::<64>::new("");
+        let _ = write!(words, "{title}: {text}");
+        let notice = SystemNotice::new(self.folder, words.as_str());
+        let taken = NOTICES.try_send((source, notice)).is_ok();
+        if taken {
+            last.store(time, Ordering::Relaxed);
+        }
+        taken
     }
 }
 
@@ -544,11 +585,10 @@ struct System {
     /// The frame, while no process and no page has it.
     frame: Option<Frame<'static>>,
     foreground: Option<ProcessId>,
+    /// The process in front that has not been lent the frame yet.
+    unshown: Option<ProcessId>,
     /// What the folder of each app had, for its starts.
     found: [Option<Found>; TEST_APPS.len()],
-    /// The serials of the error page and of the "not responding" page.
-    error: u32,
-    not_responding: u32,
 }
 
 impl System {
@@ -608,6 +648,10 @@ impl System {
                             if process.slot() == Slot::Foreground {
                                 self.foreground = Some(process);
                                 self.screen.push(Command::Start(process));
+                                // No input reaches an app before a picture
+                                // of it is on the panel.
+                                self.unshown = Some(process);
+                                self.lend(process);
                             }
                             self.send(order, Message::Load(process, app, region, found));
                         }
@@ -620,6 +664,7 @@ impl System {
                 Order::Drop(id) => {
                     if self.foreground == Some(id) {
                         self.screen.push(Command::End(id));
+                        self.foreground = None;
                     }
                     self.send(order, Message::Order(order));
                 }
@@ -627,25 +672,25 @@ impl System {
                     self.send(order, Message::Order(order));
                 }
                 Order::ShowError { serial, cause, .. } => {
-                    self.error = serial;
                     // The traceback stays with the owner for now.
                     let class = match cause {
                         Cause::ArenaFull => "MemoryError",
                         _ => "Error",
                     };
-                    self.screen.push(Command::Show(SystemPage::Error {
+                    let page = SystemPage::Error {
                         app: Short::new("app"),
                         class: Short::new(class),
                         message: Short::new(""),
                         file: Short::new(""),
                         line: 0,
-                    }));
+                    };
+                    self.screen.push(Command::Show(page, serial));
                 }
                 Order::ShowNotResponding { serial, .. } => {
-                    self.not_responding = serial;
-                    self.screen.push(Command::Show(SystemPage::NotResponding {
+                    let page = SystemPage::NotResponding {
                         app: Short::new("app"),
-                    }));
+                    };
+                    self.screen.push(Command::Show(page, serial));
                 }
                 Order::WithdrawError => self.screen.push(Command::Withdraw(Rank::Error)),
                 Order::WithdrawNotResponding => {
@@ -688,38 +733,88 @@ impl System {
         self.carry(orders);
     }
 
+    fn lend(&mut self, id: ProcessId) {
+        if let Some(mut frame) = self.frame.take() {
+            if self.unshown.take_if(|unshown| *unshown == id).is_some() {
+                frame.clear();
+            }
+            self.screen.push(Command::Lend(id, frame));
+        }
+    }
+
+    /// An input of the buttons. One for a process that is gone or no longer in
+    /// front is dropped.
+    fn input(&mut self, input: Input) {
+        // The boot check reads these lines.
+        match input {
+            Input::App(process, button, action) => {
+                log!("input: App({:?}, {:?})", button, action);
+                let down = match action {
+                    Action::Press => true,
+                    Action::Release => false,
+                    Action::Repeat => return,
+                };
+                let Some(lock) = self.ipc else {
+                    return;
+                };
+                if self.foreground != Some(process) {
+                    return;
+                }
+                // A full queue loses the press, and with it the release.
+                let woken = with_ipc(lock, |ipc, _| {
+                    ipc.events.button(process, button as u32, down)
+                });
+                if let Ok(woken) = woken {
+                    wake(woken);
+                }
+            }
+            Input::Home(process, action) => {
+                log!("input: Home({:?})", action);
+                if action == Action::Press && process == self.foreground {
+                    let orders = self.supervisor.home(now());
+                    self.carry(orders);
+                }
+            }
+            // These come as events.
+            Input::Answer(..) => {}
+        }
+    }
+
     fn event(&mut self, event: Event<'static>) {
         match event {
             Event::Pause(id) => {
                 let orders = self.supervisor.pause(id).unwrap_or_default();
                 self.carry(orders);
                 // No process draws yet, so the frame is lent at once.
-                if let Some(frame) = self.frame.take() {
-                    self.screen.push(Command::Lend(id, frame));
-                }
+                self.lend(id);
             }
             Event::Resume(id, frame) => {
                 self.frame = Some(frame);
                 let orders = self.supervisor.resume(id, now()).unwrap_or_default();
                 self.carry(orders);
             }
-            Event::Returned(frame) => self.frame = Some(frame),
+            Event::Returned(frame) => {
+                self.frame = Some(frame);
+                if let Some(id) = self.unshown
+                    && self.foreground == Some(id)
+                {
+                    self.lend(id);
+                }
+            }
             Event::Notified(source, result) => log!("notice of {:?}: {:?}", source, result),
-            Event::Answered(rank, pressed) => {
+            Event::Answered(rank, serial, pressed) => {
                 log!("page {:?} answered: {:?}", rank, pressed);
-                self.answer(rank, pressed);
+                if rank != Rank::Fault {
+                    self.answer(serial, pressed);
+                }
             }
             Event::ShowRefused(rank) => log!("page {:?} refused", rank),
             Event::StartRefused(id) => log!("start of {:?} refused", id),
         }
     }
 
-    fn answer(&mut self, rank: Rank, pressed: Pressed) {
-        let serial = match rank {
-            Rank::Error => self.error,
-            Rank::NotResponding => self.not_responding,
-            Rank::Fault => return,
-        };
+    /// The wearer answered the page with this serial. An old one does nothing.
+    fn answer(&mut self, serial: u32, pressed: Pressed) {
         let answer = match pressed {
             Pressed::Restart => Answer::Restart,
             Pressed::Close => Answer::Close,
@@ -735,7 +830,17 @@ impl System {
         });
         match answered {
             Ok(orders) => self.carry(orders),
-            Err(refused) => log!("system: answer refused: {:?}", refused),
+            Err(refused) => {
+                log!("system: answer refused: {:?}", refused);
+                // The page is closed already, so the reason needs a notice.
+                match refused {
+                    Refused::Memory { .. } => self.notice("Not restarted: not enough memory."),
+                    Refused::Busy | Refused::Failures | Refused::Invalid => {
+                        self.notice("The app was not restarted.");
+                    }
+                    Refused::Stale => {}
+                }
+            }
         }
     }
 }
@@ -753,9 +858,8 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
         screen: Outbox::new(),
         frame,
         foreground: None,
+        unshown: None,
         found: [None; TEST_APPS.len()],
-        error: 0,
-        not_responding: 0,
     };
     let mut notice = Some(Instant::now() + NOTICE_AFTER);
     loop {
@@ -788,17 +892,10 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
             due,
             room(waits),
         );
-        match select(tasks, FOUND.receive()).await {
+        match select(tasks, select(FOUND.receive(), NOTICES.receive())).await {
             Either::First(Either5::First(report)) => system.tell(report),
             Either::First(Either5::Second(event)) => system.event(event),
-            Either::First(Either5::Third(input)) => {
-                // The boot check reads these lines.
-                log!("input: {:?}", input);
-                if let Input::Home(Action::Press) = input {
-                    let orders = system.supervisor.home(now());
-                    system.carry(orders);
-                }
-            }
+            Either::First(Either5::Third(input)) => system.input(input),
             Either::First(Either5::Fourth(())) => {
                 if notice.is_some_and(|at| at <= Instant::now()) {
                     notice = None;
@@ -806,7 +903,10 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
                 }
             }
             Either::First(Either5::Fifth(())) => {}
-            Either::Second(found) => system.start(found),
+            Either::Second(Either::First(found)) => system.start(found),
+            Either::Second(Either::Second((source, notice))) => {
+                system.screen.push(Command::Notify(source, notice));
+            }
         }
         // After every wake: reports that keep coming must not hold off a
         // deadline. Nothing else ends a process that an owner has stopped.

@@ -95,7 +95,12 @@ fn every_page_draws_itself_in_strips_and_has_its_answers() {
         assert_eq!(page.rank(), rank);
         assert_eq!(page.answer(Button::A), a);
         assert_eq!(page.answer(Button::B), b);
-        assert!(page.answer(Button::Home).is_some());
+        // HOME answers every page but the one of a stuck process: there it
+        // ends the app.
+        assert_eq!(
+            page.answer(Button::Home).is_some(),
+            rank != Rank::NotResponding
+        );
         for button in [Button::C, Button::Up, Button::Down] {
             assert_eq!(page.answer(button), None);
         }

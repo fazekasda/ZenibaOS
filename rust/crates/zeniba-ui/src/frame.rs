@@ -20,6 +20,16 @@ pub enum Frame<'m> {
 }
 
 impl Frame<'_> {
+    /// Black, for a process that gets the memory of another.
+    pub fn clear(&mut self) {
+        match self {
+            Self::High(rows) => rows.iter_mut().for_each(|row| row.fill(0)),
+            Self::Low(rows) => rows.iter_mut().for_each(|row| row.fill(0)),
+        }
+    }
+}
+
+impl Frame<'_> {
     pub(crate) fn picture(&self) -> Picture<'_> {
         match self {
             Self::High(rows) => Picture::high(rows),

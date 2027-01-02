@@ -20,7 +20,7 @@ fn a_command_that_is_refused_is_answered() {
     let now = Micros(1);
 
     // Nobody is there to not respond.
-    let page = Command::Show(SystemPage::not_responding("app"));
+    let page = Command::Show(SystemPage::not_responding("app"), 7);
     assert!(matches!(
         carry_out(&mut ui, page, now),
         Some(Event::ShowRefused(Rank::NotResponding))
@@ -50,19 +50,22 @@ fn a_command_that_is_refused_is_answered() {
 #[test]
 fn only_events_of_buttons_may_be_dropped() {
     assert!(matches!(
-        deliver(Input::Answer(Rank::Fault, Answer::Continue)),
-        Delivery::Event(Event::Answered(Rank::Fault, Answer::Continue))
+        deliver(Input::Answer(Rank::Fault, 7, Answer::Continue)),
+        Delivery::Event(Event::Answered(Rank::Fault, 7, Answer::Continue))
     ));
-    let app = Input::App(AppButton::A, Action::Press);
-    for input in [app, Input::Home(Action::Release)] {
+    let id = Generations::new().issue(Slot::Foreground);
+    let app = Input::App(id, AppButton::A, Action::Press);
+    for input in [app, Input::Home(None, Action::Release)] {
         assert!(matches!(deliver(input), Delivery::Input(same) if same == input));
     }
 }
 
 #[test]
 fn a_release_without_room_is_kept_and_goes_first() {
-    let press = |button| Input::App(button, Action::Press);
-    let release = |button| Input::App(button, Action::Release);
+    let mut ids = Generations::new();
+    let (first, second) = (ids.issue(Slot::Foreground), ids.issue(Slot::Foreground));
+    let press = |button| Input::App(first, button, Action::Press);
+    let release = |button| Input::App(first, button, Action::Release);
     let mut releases = Releases::new();
     let full = |_| false;
     assert!(!releases.send(press(AppButton::A), full), "a press is lost");
@@ -84,4 +87,17 @@ fn a_release_without_room_is_kept_and_goes_first() {
     ];
     assert_eq!(sent, [Some(order[0]), Some(order[1]), Some(order[2]), None]);
     assert!(releases.flush(full), "nothing is left");
+
+    // A newer release of a button replaces the one that waits.
+    assert!(releases.send(release(AppButton::A), full));
+    let newer = Input::App(second, AppButton::A, Action::Release);
+    assert!(releases.send(newer, full));
+    let mut sent = [None; 2];
+    let mut count = 0;
+    assert!(releases.flush(|input| {
+        sent[count] = Some(input);
+        count += 1;
+        true
+    }));
+    assert_eq!(sent, [Some(newer), None]);
 }

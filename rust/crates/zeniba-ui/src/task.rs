@@ -22,7 +22,8 @@ pub enum Command<'m> {
     Lend(ProcessId, Frame<'m>),
     /// The frame comes back as [`Event::Returned`] if it was lent.
     End(ProcessId),
-    Show(SystemPage),
+    /// With the number that its answer names.
+    Show(SystemPage, u32),
     Withdraw(Rank),
     /// The answer is [`Event::Notified`].
     Notify(Source, SystemNotice),
@@ -37,8 +38,9 @@ pub enum Event<'m> {
     /// the foreground process.
     Returned(Frame<'m>),
     Notified(Source, Result<(), Error>),
-    /// The wearer answered the page of this rank.
-    Answered(Rank, Answer),
+    /// The wearer answered the page of this rank, which was shown with this
+    /// number.
+    Answered(Rank, u32, Answer),
     /// A page was not taken: one of its rank is up, or it says that a process
     /// does not respond and there is none.
     ShowRefused(Rank),
@@ -64,8 +66,8 @@ pub fn carry_out<'m>(
         Command::Start(id) => ui.start(id).err().map(|_| Event::StartRefused(id)),
         Command::Lend(id, frame) => ui.lend(id, frame).err().map(Event::Returned),
         Command::End(id) => ui.end(id).map(Event::Returned),
-        Command::Show(page) => ui
-            .show_page(page)
+        Command::Show(page, serial) => ui
+            .show_tagged(page, serial)
             .err()
             .map(|page| Event::ShowRefused(page.rank())),
         Command::Withdraw(rank) => {
@@ -102,15 +104,20 @@ impl Releases {
         }
         if !matches!(
             input,
-            Input::App(_, Action::Release) | Input::Home(Action::Release)
+            Input::App(_, _, Action::Release) | Input::Home(_, Action::Release)
         ) {
             return false;
         }
-        // A second release of a button that waits says nothing new.
+        // A newer release of a button that waits takes its place: its press
+        // came later, so the older one is for a process that has left the front.
+        let button = |input: Input| match input {
+            Input::App(_, button, _) => Some(button),
+            Input::Home(..) | Input::Answer(..) => None,
+        };
         let free = self
             .waiting
             .iter_mut()
-            .find(|kept| kept.is_none_or(|kept| kept == input));
+            .find(|kept| kept.is_none_or(|kept| button(kept) == button(input)));
         match free {
             Some(free) => {
                 *free = Some(input);
@@ -140,8 +147,10 @@ impl Releases {
 /// lost when its reader is far behind.
 pub fn deliver<'m>(input: Input) -> Delivery<'m> {
     match input {
-        Input::Answer(rank, answer) => Delivery::Event(Event::Answered(rank, answer)),
-        Input::App(..) | Input::Home(_) => Delivery::Input(input),
+        Input::Answer(rank, serial, answer) => {
+            Delivery::Event(Event::Answered(rank, serial, answer))
+        }
+        Input::App(..) | Input::Home(..) => Delivery::Input(input),
     }
 }
 

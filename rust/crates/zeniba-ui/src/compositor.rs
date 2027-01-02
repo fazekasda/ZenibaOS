@@ -4,7 +4,9 @@
 //! hands out one order at a time. A send borrows the compositor, so nothing
 //! changes while it lasts.
 
-use zeniba_core::input::{Action, AppButton, Button, ButtonEvent, Focus, Micros, Routed, Router};
+use zeniba_core::input::{
+    Action, AppButton, BUTTONS, Button, ButtonEvent, Focus, Micros, Routed, Router,
+};
 use zeniba_core::{Error, ProcessId};
 use zeniba_draw::canvas::Canvas;
 use zeniba_draw::picture::{HEIGHT, Picture, Row, WIDTH};
@@ -46,15 +48,16 @@ pub enum Answer {
     Continue,
 }
 
-/// What a button event means.
+/// What a button event means. A release names what its press named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// For the foreground process.
-    App(AppButton, Action),
-    /// The page of this rank was answered.
-    Answer(Rank, Answer),
-    /// HOME, where no page took it.
-    Home(Action),
+    /// For this process, which was in front at the press.
+    App(ProcessId, AppButton, Action),
+    /// The page of this rank was answered, which was put up with this number.
+    Answer(Rank, u32, Answer),
+    /// HOME, where no page took it, and the process that was in front at the
+    /// press.
+    Home(Option<ProcessId>, Action),
 }
 
 /// A row of the panel that cannot be told without reading the panel: the app
@@ -163,8 +166,8 @@ struct Foreground<'m> {
 
 pub struct Compositor<'m, P: Page, N: Notice> {
     fg: Option<Foreground<'m>>,
-    /// By rank, each with its serial number.
-    pages: [Option<(P, u32)>; RANKS],
+    /// By rank, each with its serial number and the number of its sender.
+    pages: [Option<(P, u32, u32)>; RANKS],
     serial: u32,
     notices: Notices<N>,
     /// Holds a notice or a part of a page, never both at one time.
@@ -180,6 +183,8 @@ pub struct Compositor<'m, P: Page, N: Notice> {
     router: Router,
     /// A page took the last press of HOME, so its release is nobody's.
     home_taken: bool,
+    /// Who was in front at the press of each button that is held.
+    pressed: [Option<ProcessId>; BUTTONS],
 }
 
 impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
@@ -206,6 +211,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             },
             router: Router::new(),
             home_taken: false,
+            pressed: [None; BUTTONS],
         }
     }
 
@@ -251,6 +257,12 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
     /// one of its rank is there, or if it is "not responding" and there is no
     /// process that could respond.
     pub fn show_page(&mut self, page: P) -> Result<(), P> {
+        self.show_tagged(page, 0)
+    }
+
+    /// [`Compositor::show_page`] with a number of the sender, which the answer
+    /// of the page names.
+    pub fn show_tagged(&mut self, page: P, tag: u32) -> Result<(), P> {
         if page.rank() == Rank::NotResponding && self.fg.is_none() {
             return Err(page);
         }
@@ -261,7 +273,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             return Err(page);
         }
         self.serial = self.serial.wrapping_add(1);
-        *slot = Some((page, self.serial));
+        *slot = Some((page, self.serial, tag));
         Ok(())
     }
 
@@ -284,12 +296,18 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             _ => Focus::System,
         };
         match self.router.route(event, focus)? {
-            Routed::App(button, action) => Some(Input::App(button, action)),
+            Routed::App(button, action) => {
+                let front = self.fg.as_ref().map(|fg| fg.id);
+                let process = self.of_press(event.button, action, front)?;
+                Some(Input::App(process, button, action))
+            }
             Routed::System(button, action) => {
                 let answer = match seen {
                     Seen::Page(serial) if action == Action::Press => self.answer(serial, button),
                     _ => None,
                 };
+                let front = self.fg.as_ref().map(|fg| fg.id);
+                let process = self.of_press(button, action, front);
                 if button == Button::Home {
                     if action == Action::Press {
                         self.home_taken = answer.is_some();
@@ -298,24 +316,43 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                     }
                 }
                 match answer {
-                    Some((rank, answer)) => Some(Input::Answer(rank, answer)),
-                    None => (button == Button::Home).then_some(Input::Home(action)),
+                    Some((rank, tag, answer)) => Some(Input::Answer(rank, tag, answer)),
+                    None => (button == Button::Home).then_some(Input::Home(process, action)),
                 }
             }
         }
     }
 
-    fn answer(&mut self, serial: u32, button: Button) -> Option<(Rank, Answer)> {
+    /// The process of an event of `button`: the one in front at a press, and
+    /// for the release the one of its press.
+    fn of_press(
+        &mut self,
+        button: Button,
+        action: Action,
+        front: Option<ProcessId>,
+    ) -> Option<ProcessId> {
+        let held = self.pressed.get_mut(button as usize)?;
+        match action {
+            Action::Press => {
+                *held = front;
+                front
+            }
+            Action::Release => held.take(),
+            Action::Repeat => *held,
+        }
+    }
+
+    fn answer(&mut self, serial: u32, button: Button) -> Option<(Rank, u32, Answer)> {
         for slot in &mut self.pages {
-            if let Some((page, held)) = slot
+            if let Some((page, held, tag)) = slot
                 && *held == serial
             {
                 let answer = page.answer(button)?;
-                let rank = page.rank();
+                let (rank, tag) = (page.rank(), *tag);
                 if answer != Answer::Stop {
                     *slot = None;
                 }
-                return Some((rank, answer));
+                return Some((rank, tag, answer));
             }
         }
         None
@@ -349,7 +386,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                 out.fill(0);
                 if let Surface::Page(serial) = surface {
                     let held = self.pages.iter().flatten().find(|held| held.1 == serial);
-                    let (page, _) = held.ok_or(Unavailable)?;
+                    let (page, ..) = held.ok_or(Unavailable)?;
                     page.paint(&mut Canvas::at(core::slice::from_mut(out), 0, y as i32));
                 }
                 Ok(())
@@ -380,7 +417,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             .iter()
             .flatten()
             .next()
-            .map(|&(_, serial)| serial);
+            .map(|&(_, serial, _)| serial);
         self.notices.tick(now, page.is_some());
         match page {
             Some(serial) => self.page_order(serial),
@@ -495,7 +532,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
         self.painted = None;
         self.strip.as_flattened_mut().fill(0);
         if let Surface::Page(serial) = surface
-            && let Some((page, _)) = self.pages.iter().flatten().find(|held| held.1 == serial)
+            && let Some((page, ..)) = self.pages.iter().flatten().find(|held| held.1 == serial)
         {
             let top = i32::from(n) * STRIP as i32;
             page.paint(&mut Canvas::at(self.strip, 0, top));

@@ -217,7 +217,7 @@ fn a_frame_under_a_notice_and_a_page() {
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Rank::NotResponding, Answer::Wait))
+        Some(Input::Answer(Rank::NotResponding, 0, Answer::Wait))
     );
     assert_eq!(ui.button(release(Button::A, AT)), None);
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
@@ -242,11 +242,11 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     for n in 0..u64::from(STRIPS) {
         assert_eq!(
             ui.button(press(Button::A, Micros(AT.0 + n))),
-            Some(Input::App(AppButton::A, Action::Press))
+            Some(Input::App(id, AppButton::A, Action::Press))
         );
         assert_eq!(
             ui.button(release(Button::A, Micros(AT.0 + n))),
-            Some(Input::App(AppButton::A, Action::Release))
+            Some(Input::App(id, AppButton::A, Action::Release))
         );
         send(&mut ui, &mut screen, Micros(AT.0 + n + 1));
     }
@@ -254,17 +254,17 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     // Late: from before the page was whole.
     assert_eq!(
         ui.button(press(Button::A, Micros(up.0 - 1))),
-        Some(Input::App(AppButton::A, Action::Press))
+        Some(Input::App(id, AppButton::A, Action::Press))
     );
     // The app got the press, so it gets the release.
     assert_eq!(
         ui.button(release(Button::A, up)),
-        Some(Input::App(AppButton::A, Action::Release))
+        Some(Input::App(id, AppButton::A, Action::Release))
     );
     assert_eq!(ui.button(press(Button::B, up)), None);
     assert_eq!(
         ui.button(press(Button::Home, up)),
-        Some(Input::Answer(Rank::Error, Answer::Close))
+        Some(Input::Answer(Rank::Error, 0, Answer::Close))
     );
     // The page took the press, so the release is nobody's.
     assert_eq!(ui.button(release(Button::Home, up)), None);
@@ -273,7 +273,7 @@ fn buttons_change_with_the_last_strip_and_go_by_their_time() {
     send(&mut ui, &mut screen, up);
     assert_eq!(
         ui.button(press(Button::Down, up)),
-        Some(Input::App(AppButton::Down, Action::Press))
+        Some(Input::App(id, AppButton::Down, Action::Press))
     );
 }
 
@@ -298,7 +298,7 @@ fn pages_by_rank_and_the_end_of_a_process() {
     assert!(screen.all(0..HEIGHT, 0x9000));
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Rank::Fault, Answer::Close))
+        Some(Input::Answer(Rank::Fault, 0, Answer::Close))
     );
     send(&mut ui, &mut screen, AT);
     assert_eq!(screen.row(0), 0x9002);
@@ -377,7 +377,7 @@ fn stop_keeps_the_page_until_the_end() {
     for _ in 0..2 {
         assert_eq!(
             ui.button(press(Button::C, AT)),
-            Some(Input::Answer(Rank::NotResponding, Answer::Stop))
+            Some(Input::Answer(Rank::NotResponding, 0, Answer::Stop))
         );
     }
     assert!(ui.next(AT).is_none());
@@ -402,17 +402,17 @@ fn a_process_that_starts_under_a_page_leaves_it_answerable() {
     assert!(ui.next(AT).is_none());
     assert_eq!(
         ui.button(press(Button::A, AT)),
-        Some(Input::Answer(Rank::Fault, Answer::Close))
+        Some(Input::Answer(Rank::Fault, 0, Answer::Close))
     );
     assert_eq!(send(&mut ui, &mut screen, AT), (0, HEIGHT));
     // HOME without a page is the system's, press and release.
     assert_eq!(
         ui.button(press(Button::Home, AT)),
-        Some(Input::Home(Action::Press))
+        Some(Input::Home(Some(id), Action::Press))
     );
     assert_eq!(
         ui.button(release(Button::Home, AT)),
-        Some(Input::Home(Action::Release))
+        Some(Input::Home(Some(id), Action::Release))
     );
 }
 
@@ -441,7 +441,7 @@ fn a_late_press_does_not_reach_the_next_process() {
     assert_eq!(ui.button(release(Button::A, then)), None);
     assert_eq!(
         ui.button(press(Button::A, later)),
-        Some(Input::App(AppButton::A, Action::Press))
+        Some(Input::App(second, AppButton::A, Action::Press))
     );
 }
 
@@ -730,8 +730,8 @@ impl<'m> World<'m> {
 
     /// A button event at `at`, which may lie back.
     fn button(&self, ui: &mut Ui<'m>, event: ButtonEvent) {
-        if let Some(Input::App(_, Action::Press)) = ui.button(event) {
-            assert!(self.process.is_some());
+        if let Some(Input::App(process, _, Action::Press)) = ui.button(event) {
+            assert_eq!(Some(process), self.process);
             assert_eq!(self.shown_at(event.at), self.process);
         }
     }
@@ -844,4 +844,53 @@ fn any_order_of_events() {
             assert_eq!(world.strips, [Part::App(world.lent); STRIPS as usize]);
         }
     }
+}
+
+#[test]
+fn an_input_names_who_was_in_front_at_its_press() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let mut ids = Generations::new();
+    let first = ids.issue(Slot::Foreground);
+    let second = ids.issue(Slot::Foreground);
+    ui.start(first).unwrap();
+    assert!(ui.lend(first, Frame::High(&mut high)).is_ok());
+    send(&mut ui, &mut screen, AT);
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::App(first, AppButton::A, Action::Press))
+    );
+    assert_eq!(
+        ui.button(press(Button::Home, AT)),
+        Some(Input::Home(Some(first), Action::Press))
+    );
+    ui.end(first);
+    ui.start(second).unwrap();
+    // The release of an app that ended is nobody's.
+    assert_eq!(ui.button(release(Button::A, AT)), None);
+    assert_eq!(
+        ui.button(release(Button::Home, AT)),
+        Some(Input::Home(Some(first), Action::Release))
+    );
+}
+
+#[test]
+fn an_answer_names_its_page_and_home_does_not_answer_a_stuck_process() {
+    let mut strip = Box::new([[0; WIDTH]; STRIP]);
+    let mut high = Box::new([[0; WIDTH]; HEIGHT]);
+    let mut screen = Screen::new();
+    let mut ui = Ui::new(&mut strip, None);
+    let id = id();
+    ui.start(id).unwrap();
+    assert!(ui.lend(id, Frame::High(&mut high)).is_ok());
+    assert!(ui.show_tagged(page(Rank::NotResponding), 41).is_ok());
+    for _ in 0..STRIPS {
+        send(&mut ui, &mut screen, AT);
+    }
+    assert_eq!(
+        ui.button(press(Button::A, AT)),
+        Some(Input::Answer(Rank::NotResponding, 41, Answer::Wait))
+    );
 }
