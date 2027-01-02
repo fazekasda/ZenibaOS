@@ -57,7 +57,7 @@ There is one page of each rank at most, and the most urgent one is shown: a rest
 
 ## Notices
 
-- They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 10 seconds of its last accepted one, counted at the times that the senders give. A sender that has to answer at once asks a `Gate` of the background process first, which applies the same two rules, and hands the time of the acceptance on.
+- They wait in a queue: three of the system and one of each background process. A full queue answers `Busy`, and so does a background process within 9.9 seconds of its last accepted one, counted at the times that the senders give. It is 9.9 and not 10 so that a loop of 10 seconds is never refused for a tick that comes a little early, and the gate and the queue take it from one constant, `BACKGROUND_EVERY_US`. A sender that has to answer at once asks a `Gate` of the background process first, which applies the same two rules, and hands the time of the acceptance on.
 - The oldest goes first and stays 5 seconds from when it is on the panel. One that was never on the panel is still dropped 60 seconds after it was accepted.
 - While a page is up they wait. One that is up then is hidden and its time goes on. One that waits for 60 seconds is dropped.
 
@@ -81,7 +81,7 @@ A press belongs to the picture that the wearer saw.
 
 - **Commands** in.
 - **Events** out: what the task asks and answers, the answers of pages with their rank and the number that the page was shown with, refused starts and pages, and frames that come back. The task waits while this channel is full, so none is lost.
-- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release, which `Releases` keeps and sends before anything newer. Each names the process that was in front at the press, and a release goes with its press, so the reader drops what is for a process that is no longer in front. HOME on the "not responding" page is not an answer: it comes here and ends the app.
+- **Input** out: button events of the app and HOME. The task does not wait on this channel: an input that finds it full is lost, except a release and a press of HOME, which `Releases` keeps and sends before anything newer. Each names a process, and a release goes with its press, so the reader drops what is for a process that is no longer in front. A button names the app whose frame got it. HOME names what the wearer saw: the app whose frame was on the panel, or the app of the "not responding" page on it, and no process when neither was there, as on a page that has been answered, and then it ends nothing. So a HOME before the first picture of a new app is on the panel does not end that app: nothing of it was there to be seen.
 
 Whoever sends commands has to read the events. **Never await the send of a command without receiving events at the same time.** The task may be waiting to hand out an event, and then it takes no command: both sides would wait for ever.
 

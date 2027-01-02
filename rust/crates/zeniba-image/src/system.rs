@@ -582,11 +582,12 @@ async fn room(waits: [bool; 3]) {
     if let Either3::First(()) = select3(orders(front, FRONT), orders(back, BACK), commands).await {}
 }
 
-/// Whether two names are one folder of the drive, which ignores case.
+/// Whether two names are one folder of the drive, which ignores case. Only
+/// that of ASCII letters is ignored here: the drive keeps apart some names that
+/// the full rules of Unicode would join, and the names of [`TEST_APPS`] are
+/// ASCII.
 fn same_folder(one: &str, other: &str) -> bool {
-    one.chars()
-        .flat_map(char::to_uppercase)
-        .eq(other.chars().flat_map(char::to_uppercase))
+    one.eq_ignore_ascii_case(other)
 }
 
 struct System {
@@ -799,11 +800,13 @@ impl System {
             }
             Input::Home(process, action) => {
                 log!("input: Home({:?})", action);
-                // Also one of the app that has just ended with nothing
-                // after it: a HOME in the last slice of a failing app is to
-                // leave it.
-                let there = process == self.foreground
-                    || (self.foreground.is_none() && process == self.last);
+                // The app that the wearer saw, if it is still in front, or if
+                // it has just ended with nothing after it: a HOME in the last
+                // slice of a failing app is to leave it. A HOME that saw no
+                // app has nothing to end, whatever came since.
+                let there = process.is_some()
+                    && (process == self.foreground
+                        || (self.foreground.is_none() && process == self.last));
                 if action == Action::Press && there {
                     let orders = self.supervisor.home(now());
                     self.carry(orders);

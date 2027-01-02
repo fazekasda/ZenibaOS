@@ -87,7 +87,7 @@ pub async fn run(mut panel: Panel, mut buttons: Buttons, ui: &'static mut System
         // Commands first, so that what was said before the first send counts
         // for it.
         if let Ok(command) = COMMANDS.try_receive() {
-            let event = carry_out(ui, command, now());
+            let event = carry_out(ui, command);
             if let Some(event) = event {
                 EVENTS.send(event).await;
             }

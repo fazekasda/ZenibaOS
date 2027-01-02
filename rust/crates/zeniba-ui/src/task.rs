@@ -58,13 +58,9 @@ pub enum Delivery<'m> {
 }
 
 /// Carries out one command. Returns what to tell the system.
-pub fn carry_out<'m>(
-    ui: &mut SystemUi<'m>,
-    command: Command<'m>,
-    now: Micros,
-) -> Option<Event<'m>> {
+pub fn carry_out<'m>(ui: &mut SystemUi<'m>, command: Command<'m>) -> Option<Event<'m>> {
     match command {
-        Command::Start(id) => ui.start_at(id, now).err().map(|_| Event::StartRefused(id)),
+        Command::Start(id) => ui.start(id).err().map(|_| Event::StartRefused(id)),
         Command::Lend(id, frame) => ui.lend(id, frame).err().map(Event::Returned),
         Command::End(id) => ui.end(id).map(Event::Returned),
         Command::Show(page, serial) => ui
@@ -81,19 +77,21 @@ pub fn carry_out<'m>(
     }
 }
 
-/// The releases that the input channel had no room for. Whoever sends inputs
-/// keeps one of these, so that no button stays held for ever. A press may be
-/// lost, and a release without a press changes nothing.
+/// The releases and the press of HOME that the input channel had no room for.
+/// Whoever sends inputs keeps one of these, so that no button stays held for
+/// ever and HOME is not lost. Any other press may be lost, and a release
+/// without a press changes nothing.
 #[derive(Default)]
 pub struct Releases {
-    /// Oldest first, all `None` at the end. One place for each button.
-    waiting: [Option<Input>; BUTTONS],
+    /// Oldest first, all `None` at the end. One place for the release of each
+    /// button, and one for a press of HOME.
+    waiting: [Option<Input>; BUTTONS + 1],
 }
 
 impl Releases {
     pub const fn new() -> Self {
         Self {
-            waiting: [None; BUTTONS],
+            waiting: [None; BUTTONS + 1],
         }
     }
 
@@ -103,29 +101,36 @@ impl Releases {
         if self.flush(&mut send) && send(input) {
             return true;
         }
-        if !matches!(
-            input,
-            Input::App(_, _, Action::Release) | Input::Home(_, Action::Release)
-        ) {
-            return false;
+        // Releases end what an app was told, and HOME is the way out of an app.
+        // A newer one takes the place of an older one, which was for what has
+        // left the panel. A newer press of HOME takes the older release too, so
+        // that no release comes before its press.
+        match input {
+            Input::App(_, button, Action::Release) => self
+                .remove(|kept| matches!(kept, Input::App(_, of, Action::Release) if of == button)),
+            Input::Home(_, Action::Release) => {
+                self.remove(|kept| matches!(kept, Input::Home(_, Action::Release)));
+            }
+            Input::Home(_, Action::Press) => self.remove(|kept| matches!(kept, Input::Home(..))),
+            Input::App(..) | Input::Home(..) | Input::Answer(..) => return false,
         }
-        // A newer release of a button that waits takes its place: its press
-        // came later, so the older one is for a process that has left the front.
-        let button = |input: Input| match input {
-            Input::App(_, button, _) => Some(button),
-            Input::Home(..) | Input::Answer(..) => None,
-        };
-        let free = self
-            .waiting
-            .iter_mut()
-            .find(|kept| kept.is_none_or(|kept| button(kept) == button(input)));
-        match free {
+        match self.waiting.iter_mut().find(|kept| kept.is_none()) {
             Some(free) => {
                 *free = Some(input);
                 true
             }
             None => false,
         }
+    }
+
+    /// Takes out what is `gone`, and closes the gaps.
+    fn remove(&mut self, gone: impl Fn(Input) -> bool) {
+        let mut left = [None; BUTTONS + 1];
+        let kept = self.waiting.iter().flatten().filter(|&&kept| !gone(kept));
+        for (to, &from) in left.iter_mut().zip(kept) {
+            *to = Some(from);
+        }
+        self.waiting = left;
     }
 
     /// Sends what is kept, as far as there is room. `true` when nothing is
@@ -144,8 +149,9 @@ impl Releases {
     }
 }
 
-/// An answer of a page must arrive. A button event of the app or of HOME may be
-/// lost when its reader is far behind.
+/// An answer of a page must arrive. A button event of the app or of HOME goes
+/// through the input channel, which may lose some presses when its reader is
+/// far behind ([`Releases`]).
 pub fn deliver<'m>(input: Input) -> Delivery<'m> {
     match input {
         Input::Answer(rank, serial, answer) => {

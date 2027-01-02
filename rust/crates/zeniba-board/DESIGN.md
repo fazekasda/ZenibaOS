@@ -198,4 +198,4 @@ The image fills both stacks with a mark at the start, and each core reads how de
 
 An input names the process that was in front at the press, and an answer the serial of its page. The supervisor task drops an input for another process and an answer for an old page. An app in front is lent the frame, black, when it starts: no button goes to it before a picture of it is on the panel. A restart that is refused is said in a notice.
 
-A notice of a background app is answered at once. The image asks a gate, which refuses while one waits or within 10 s, and the compositor counts the 10 s from the time that the gate gave, so it does not refuse what the app was told is taken.
+A notice of a background app is answered at once. The image asks a gate, which refuses while one waits or within 9.9 s of the last, and the compositor counts the same 9.9 s from the time that the gate gave, so it does not refuse what the app was told is taken.

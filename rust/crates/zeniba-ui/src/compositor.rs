@@ -55,8 +55,10 @@ pub enum Input {
     App(ProcessId, AppButton, Action),
     /// The page of this rank was answered, which was put up with this number.
     Answer(Rank, u32, Answer),
-    /// HOME, where no page took it, and the process that was in front at the
-    /// press.
+    /// HOME, where no page took it, and the process that the wearer saw at the
+    /// press: the one whose frame was on the panel, or the one that the "not
+    /// responding" page on it was about. `None` when neither was there, and
+    /// then HOME has nothing to end.
     Home(Option<ProcessId>, Action),
 }
 
@@ -157,8 +159,6 @@ impl History {
 
 struct Foreground<'m> {
     id: ProcessId,
-    /// When it came to the front. An input from before is not for it.
-    since: Micros,
     /// Lent while the process waits.
     frame: Option<Frame<'m>>,
     /// The panel has taken this frame.
@@ -187,6 +187,8 @@ pub struct Compositor<'m, P: Page, N: Notice> {
     home_taken: bool,
     /// Who was in front at the press of each button that is held.
     pressed: [Option<ProcessId>; BUTTONS],
+    /// The last "not responding" page, by its serial, and its process.
+    stuck: Option<(u32, ProcessId)>,
 }
 
 impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
@@ -214,24 +216,18 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             router: Router::new(),
             home_taken: false,
             pressed: [None; BUTTONS],
+            stuck: None,
         }
     }
 
     /// A new foreground process, which draws. `Busy` while there is one.
     /// Buttons reach it once its first frame is on the panel.
     pub fn start(&mut self, id: ProcessId) -> Result<(), Error> {
-        self.start_at(id, Micros(0))
-    }
-
-    /// [`Compositor::start`] at this time: a press from before names no
-    /// process, however late it is handled.
-    pub fn start_at(&mut self, id: ProcessId, now: Micros) -> Result<(), Error> {
         if self.fg.is_some() {
             return Err(Error::Busy);
         }
         self.fg = Some(Foreground {
             id,
-            since: now,
             frame: None,
             sent: false,
             pause_asked: false,
@@ -282,6 +278,11 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             return Err(page);
         }
         self.serial = self.serial.wrapping_add(1);
+        if page.rank() == Rank::NotResponding
+            && let Some(fg) = &self.fg
+        {
+            self.stuck = Some((self.serial, fg.id));
+        }
         *slot = Some((page, self.serial, tag));
         Ok(())
     }
@@ -309,9 +310,15 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
             (Some(fg), Seen::App(id)) if fg.id == id => Focus::App,
             _ => Focus::System,
         };
+        // Who the wearer saw.
+        let saw = match seen {
+            Seen::App(id) => Some(id),
+            Seen::Page(serial) => self.stuck.filter(|&(of, _)| of == serial).map(|(_, id)| id),
+            Seen::Other => None,
+        };
         match self.router.route(event, focus)? {
             Routed::App(button, action) => {
-                let front = self.front_at(event.at);
+                let front = self.fg.as_ref().map(|fg| fg.id);
                 let process = self.of_press(event.button, action, front)?;
                 Some(Input::App(process, button, action))
             }
@@ -320,8 +327,7 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                     Seen::Page(serial) if action == Action::Press => self.answer(serial, button),
                     _ => None,
                 };
-                let front = self.front_at(event.at);
-                let process = self.of_press(button, action, front);
+                let process = self.of_press(button, action, saw);
                 if button == Button::Home {
                     if action == Action::Press {
                         self.home_taken = answer.is_some();
@@ -335,11 +341,6 @@ impl<'m, P: Page, N: Notice> Compositor<'m, P, N> {
                 }
             }
         }
-    }
-
-    /// The process that was in front at `at`, unless it has left since.
-    fn front_at(&self, at: Micros) -> Option<ProcessId> {
-        self.fg.as_ref().filter(|fg| fg.since <= at).map(|fg| fg.id)
     }
 
     /// The process of an event of `button`: the one in front at a press, and

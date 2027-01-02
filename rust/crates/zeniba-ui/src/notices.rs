@@ -28,8 +28,10 @@ const WAITING: usize = SYSTEM_WAITING + 2;
 pub const WAIT_US: u64 = 60_000_000;
 /// How long a notice stays, from when it is on the panel.
 pub const SHOW_US: u64 = 5_000_000;
-/// A background process is accepted this often.
-pub const BACKGROUND_EVERY_US: u64 = 10_000_000;
+/// A background process is accepted this often. A little under 10 s: the tick
+/// of a loop of 10 s comes more or less late, and the one after a late one is
+/// closer than that to it.
+pub const BACKGROUND_EVERY_US: u64 = 9_900_000;
 
 /// The limits of one background process, for a sender that has to answer the
 /// program before the compositor has the notice. A notice that [`Gate::take`]
@@ -38,8 +40,10 @@ pub const BACKGROUND_EVERY_US: u64 = 10_000_000;
 /// waiting ones.
 #[derive(Default)]
 pub struct Gate {
-    /// When the last was accepted, in milliseconds that may wrap. 0 is never.
+    /// When the last was accepted, in milliseconds that wrap.
     last_ms: AtomicU32,
+    /// Whether one was accepted at all: every number is a time.
+    any: AtomicBool,
     waits: AtomicBool,
 }
 
@@ -47,6 +51,7 @@ impl Gate {
     pub const fn new() -> Self {
         Self {
             last_ms: AtomicU32::new(0),
+            any: AtomicBool::new(false),
             waits: AtomicBool::new(false),
         }
     }
@@ -55,13 +60,15 @@ impl Gate {
     /// was accepted too short ago. Only the process of the limits calls this.
     pub fn take(&self, now: Micros) -> Option<Micros> {
         let ms = now.0 / 1_000;
-        let short = (ms as u32).max(1);
+        // A difference that has wrapped can only refuse one too many.
+        let short = ms as u32;
         let last = self.last_ms.load(Ordering::Relaxed);
         let soon = u64::from(short.wrapping_sub(last)) < BACKGROUND_EVERY_US / 1_000;
-        if self.waits.load(Ordering::Acquire) || (last != 0 && soon) {
+        if self.waits.load(Ordering::Acquire) || (self.any.load(Ordering::Relaxed) && soon) {
             return None;
         }
         self.last_ms.store(short, Ordering::Relaxed);
+        self.any.store(true, Ordering::Relaxed);
         self.waits.store(true, Ordering::Release);
         Some(Micros(ms.saturating_mul(1_000)))
     }
