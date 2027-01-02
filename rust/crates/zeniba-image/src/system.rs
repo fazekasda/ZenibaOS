@@ -192,6 +192,10 @@ impl Platform for Badge {
     fn ipc<R>(&mut self, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
         with_ipc(self.0, with)
     }
+
+    fn wake(&mut self, set: WakeSet) {
+        wake(set);
+    }
 }
 
 // --- Between the tasks ---

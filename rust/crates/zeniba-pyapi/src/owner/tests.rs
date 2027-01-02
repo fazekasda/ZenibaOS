@@ -33,7 +33,11 @@ mod net {
     }
 }
 
-static MODULES: ModuleList = ModuleList::new(&[&net::MODULE]);
+static MODULES: ModuleList = ModuleList::new(&[
+    &net::MODULE,
+    &crate::badge::zeniba::MODULE,
+    &crate::talk::ipc::MODULE,
+]);
 
 type Written = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
@@ -43,14 +47,19 @@ struct Out {
     /// The drive answers every question with "later", and then never.
     silent: bool,
     ipc: testing::Shared,
+    woken: Woken,
 }
 
+/// The processes that a call of one of them has woken.
+type Woken = std::sync::Arc<std::sync::Mutex<zeniba_core::WakeSet>>;
+
 impl Out {
-    fn new(written: &Written, ipc: &testing::Shared) -> Self {
+    fn new(written: &Written, ipc: &testing::Shared, woken: &Woken) -> Self {
         Self {
             written: written.clone(),
             silent: false,
             ipc: ipc.clone(),
+            woken: woken.clone(),
         }
     }
 
@@ -79,6 +88,11 @@ impl Platform for Out {
     }
 
     fn close_handle(&mut self, _: u16, _: NonZeroU64) {}
+
+    fn wake(&mut self, set: zeniba_core::WakeSet) {
+        let mut woken = self.woken.lock().unwrap();
+        *woken = woken.union(set);
+    }
 
     fn ticks_us(&mut self) -> u64 {
         NOW.with(|now| now.get())
@@ -162,6 +176,7 @@ struct System {
     sources: Vec<&'static str>,
     seen: Vec<Order>,
     dropped: Vec<ProcessId>,
+    woken: Woken,
 }
 
 impl System {
@@ -182,6 +197,7 @@ impl System {
             sources: sources.to_vec(),
             seen: Vec::new(),
             dropped: Vec::new(),
+            woken: Default::default(),
         }
     }
 
@@ -236,6 +252,10 @@ impl System {
         let now = self.now();
         let (orders, closed) = report(&mut self.supervisor, &mut self.ipc.lock(), said, now);
         assert_eq!(closed.is_some(), matches!(said, Report::Dropped(_)));
+        if let Some(closed) = closed {
+            let mut woken = self.woken.lock().unwrap();
+            *woken = woken.union(closed.wake);
+        }
         self.give(orders);
     }
 
@@ -256,7 +276,7 @@ impl System {
             self.outputs.push((process, written.clone(), None));
             match runner(
                 process,
-                Out::new(&written, &self.ipc),
+                Out::new(&written, &self.ipc, &self.woken),
                 Program::Source(source, "app.py"),
             ) {
                 Ok(runner) => {
@@ -276,7 +296,8 @@ impl System {
     /// One turn of one task.
     fn step(&mut self, front: bool) {
         let now = self.now();
-        let woken = self.ipc.lock().expire(now);
+        let called = core::mem::take(&mut *self.woken.lock().unwrap());
+        let woken = self.ipc.lock().expire(now).union(called);
         for slot in Slot::ALL {
             if woken.contains(slot) {
                 self.front.wake(slot);
@@ -574,7 +595,7 @@ fn a_load_that_the_drive_never_answers_is_given_up() {
     let mut system = System::new(&[]);
     let id = system.start(Place::Foreground, 0);
     let written = Written::default();
-    let mut out = Out::new(&written, &system.ipc);
+    let mut out = Out::new(&written, &system.ipc, &system.woken);
     out.silent = true;
     let made = runner(id, out, Program::File("/app.py")).unwrap();
     assert!(system.front.take(made).is_ok());
@@ -744,4 +765,117 @@ fn a_process_back_from_a_job_after_the_time_of_exit_gets_no_turn() {
         assert_eq!(did, Did::Rest { until_us: None });
     }
     assert_eq!(system.written(), written);
+}
+
+impl System {
+    /// What the process `id` has written.
+    fn output(&self, id: ProcessId) -> String {
+        let mut all = self.outputs.iter().filter(|(of, ..)| *of == id);
+        let written = all
+            .next()
+            .map(|(_, written, _)| written.lock().unwrap().clone());
+        String::from_utf8(written.unwrap_or_default()).unwrap()
+    }
+}
+
+#[test]
+fn a_request_gets_the_reply_of_the_service() {
+    let server = "import ipc\ns = ipc.serve('echo')\nwhile True:\n    value, call = s.recv()\n    \
+                  print('got', value)\n    print(call.reply([value, 1]), call.reply(2))\n";
+    let client = "import ipc, time\ntime.sleep_ms(100)\n\
+                  print(ipc.request('echo', {'a': (1.5, b'x', None, True)}))\n\
+                  try:\n    ipc.request('none', 1)\nexcept ipc.Missing as error:\n    \
+                  print('missing', error.errno)\n\
+                  try:\n    ipc.serve('echo')\nexcept ipc.Busy:\n    print('busy')\n\
+                  try:\n    ipc.serve('a b/c')\nexcept ValueError:\n    print('name')\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Background, 0);
+    let client = system.start(Place::Foreground, 1);
+    system.turns(1000);
+    assert_eq!(
+        system.output(client),
+        "[{'a': [1.5, b'x', None, True]}, 1]\nmissing 2\nbusy\nname\n"
+    );
+    assert_eq!(
+        system.output(server),
+        "got {'a': [1.5, b'x', None, True]}\nTrue False\n"
+    );
+}
+
+#[test]
+fn a_subscription_gets_the_values_and_hears_of_a_lost_publisher() {
+    let publisher = "import ipc, time\ntime.sleep_ms(100)\nipc.publish('level', 5)\n\
+                     time.sleep_ms(50)\nipc.publish('level', 6)\ntime.sleep_ms(50)\n";
+    let subscriber = "import ipc\ns = ipc.subscribe('level')\n\
+                      try:\n    s.recv(timeout_ms=0)\nexcept ipc.Timeout:\n    print('empty')\n\
+                      print(s.recv())\nprint(s.recv())\n\
+                      try:\n    s.recv()\nexcept ipc.PeerGone:\n    print('gone')\n\
+                      try:\n    s.recv(timeout_ms=30)\nexcept ipc.Timeout:\n    print('quiet')\n";
+    let mut system = System::new(&[publisher, subscriber]);
+    system.start(Place::Background, 0);
+    let subscriber = system.start(Place::Foreground, 1);
+    system.turns(2000);
+    assert_eq!(system.output(subscriber), "empty\n5\n6\ngone\nquiet\n");
+}
+
+/// READY promises nothing: a request can end before it is taken. `recv` with
+/// no time says so, and the loop still hears ticks and buttons.
+#[test]
+fn a_request_that_ends_after_ready_leaves_the_loop_free() {
+    let server = "import ipc, time, zeniba\ns = ipc.serve('x')\n\
+                  ticks = 0\nfor kind, what in zeniba.events(every=100, watch=[s]):\n    \
+                  if kind == zeniba.READY:\n        print(what is s)\n        \
+                  time.sleep_ms(50)\n        \
+                  try:\n            s.recv(timeout_ms=0)\n            print('got')\n        \
+                  except ipc.Timeout:\n            print('late')\n    \
+                  elif kind == zeniba.TICK:\n        ticks += 1\n        \
+                  if ticks == 20:\n            break\n    \
+                  else:\n        print('button', kind)\n\
+                  print('ticked')\n";
+    let client = "import ipc, time\ntime.sleep_ms(600)\n\
+                  try:\n    ipc.request('x', 1, timeout_ms=10)\nexcept ipc.Timeout:\n    \
+                  print('timeout')\n";
+    let mut system = System::new(&[server, client]);
+    let server = system.start(Place::Foreground, 0);
+    let client = system.start(Place::Background, 1);
+    for _ in 0..20000 {
+        if system.output(server).contains("late") {
+            break;
+        }
+        system.turn();
+    }
+    assert!(
+        system.output(server).contains("late"),
+        "{}",
+        system.written()
+    );
+    for down in [true, false] {
+        let posted = system.ipc.lock().events.button(server, 0, down).unwrap();
+        *system.woken.lock().unwrap() = posted;
+        system.turns(2);
+    }
+    system.turns(20000);
+    assert_eq!(system.output(client), "timeout\n");
+    assert_eq!(
+        system.output(server),
+        "True\nlate\nbutton 1\nbutton 2\nticked\n"
+    );
+}
+
+#[test]
+fn a_closed_watched_object_is_told_once() {
+    let program = "import ipc, zeniba\ns = ipc.serve('y')\n\
+                   for watch, error in (([1], TypeError), ([s] * 9, ValueError), (s, TypeError)):\n    \
+                   try:\n        zeniba.events(watch=watch)\n    except error:\n        \
+                   print('refused')\ne = zeniba.events(every=5, watch=[s])\ns.close()\n\
+                   print([next(e)[0] for _ in range(4)])\n\
+                   try:\n    s.recv(timeout_ms=0)\nexcept OSError:\n    print('closed')\n\
+                   again = ipc.serve('y')\nprint('again')\n";
+    let mut system = System::new(&[program]);
+    let id = system.start(Place::Foreground, 0);
+    system.turns(500);
+    assert_eq!(
+        system.output(id),
+        "refused\nrefused\nrefused\n[4, 3, 3, 3]\nclosed\nagain\n"
+    );
 }

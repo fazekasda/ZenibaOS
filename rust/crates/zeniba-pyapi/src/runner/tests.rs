@@ -144,6 +144,8 @@ impl Platform for Board {
         assert_eq!(self.open.len() + 1, before, "closed once");
     }
 
+    fn wake(&mut self, _: zeniba_core::WakeSet) {}
+
     fn ticks_us(&mut self) -> u64 {
         self.now_us += self.ticks_step;
         self.now_us

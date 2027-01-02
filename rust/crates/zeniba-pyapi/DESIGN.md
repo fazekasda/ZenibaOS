@@ -173,6 +173,20 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 
 - **`on_exit`** is a kept function. `Runner::exit` starts it and cancels the ticks first.
 
+## The module `ipc`
+
+`talk` is the module and `peers` is what the runner serves for it: services, requests, topics and subscriptions of `zeniba-core`. Streams, buffers, offers and grants are not there yet.
+
+- **Every call waits for the runner**, also `serve` and `publish`, which `Ipc` answers at once. So all access to `Ipc` is in `Runner::serve`, and the lock is not held while the program runs.
+- **Values** go as the codec of `zeniba-core` writes them, 512 bytes at most: `None`, `bool`, `int`, `float`, `str`, `bytes`, `list`, `tuple` (which arrives as a list) and `dict` with `str` keys, 8 deep.
+- **Errors** are `ipc.Timeout` (110), `ipc.PeerGone` (104), `ipc.Busy` (16) and `ipc.Missing` (2), which are kinds of `OSError`. A limit of `zeniba-core` is `OSError(105)`, and a name or value that it refuses `ValueError`.
+- **Nothing is lost.** What a `recv` takes stays in `Peers` until the second part has made the value, so a wait that ends otherwise leaves it for the next one of the same object. Only the wait on top takes something.
+- **One inbox.** A process holds one value that has come and that the program does not have yet.
+- **A request** is refused or sent at once, and its reply is awaited for `timeout_ms`, 2,000 by default. A wait that ends otherwise cancels it. `reply` says `False` for one that has ended. A process keeps the ids of the last 8 requests that it has not answered.
+- **`watch`.** `events(every, watch)` takes up to 8 services and subscriptions, which the handle keeps. `READY` is a level: it comes again while something waits. A closed object gives it once. It promises nothing, as a request can end before it is taken, so a loop takes with `timeout_ms=0`, which raises `ipc.Timeout` and does not wait.
+- **Turns.** Buttons take turns with the rest, where the tick and the watched objects go round, so one busy client hides none of them.
+- **Wake-ups.** What a call does for another process goes to `Platform::wake`, and the wake set of `close_all` is the owner's to pass on.
+
 ## Apps
 
 An app is a folder directly under `rust-apps/` on the drive with a `main.py` or a `main.mpy`, and an optional `app.json`. `app` holds what is pure and of a fixed size, so the launcher (RS61) and the loader can use it without a process.

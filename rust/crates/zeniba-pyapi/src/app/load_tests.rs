@@ -115,6 +115,8 @@ struct Board {
 }
 
 impl Platform for Board {
+    fn wake(&mut self, _: zeniba_core::WakeSet) {}
+
     fn write(&mut self, bytes: &[u8]) {
         self.written.extend_from_slice(bytes);
     }

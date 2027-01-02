@@ -12,13 +12,15 @@ pub mod zeniba {
     use zeniba_core::input::AppButton;
     use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
     use zeniba_py::bind::{Callable, Head, Py, Waits};
-    use zeniba_py::handle::{Handle, NewHandle};
-    use zeniba_py::{Error, Fault};
+    use zeniba_py::handle::{Handle, NewHandle, PyClass};
+    use zeniba_py::{Error, Fault, object};
 
     use super::Value;
     use crate::process::{
-        EVERY_MAX, NOTICE_TEXT, ProcessState, Short, TICK as TICK_KIND, Wait, new_events,
+        EVERY_MAX, NOTICE_TEXT, ProcessState, READY as READY_KIND, Short, TICK as TICK_KIND,
+        WATCHED, Wait, Watched, new_events,
     };
+    use crate::talk::ipc::{Service, Subscription};
 
     /// A button went down.
     #[py_const]
@@ -29,6 +31,9 @@ pub mod zeniba {
     /// The time of `every` has passed.
     #[py_const]
     pub const TICK: i32 = TICK_KIND as i32;
+    /// A watched object has something.
+    #[py_const]
+    pub const READY: i32 = READY_KIND as i32;
 
     #[py_const]
     pub const A: i32 = AppButton::A as i32;
@@ -49,27 +54,60 @@ pub mod zeniba {
     /// `(RELEASE, button)` and, every `every` ms, `(TICK, None)`, the first at
     /// once. `ValueError` for an `every` of 0 or above 8,388,607,
     /// `OverflowError` below 0 or from 2**32 on.
+    ///
+    /// `watch` is a list or tuple of up to 8 services and subscriptions:
+    /// `(READY, object)` while it has something to receive, and once when it
+    /// is closed.
     #[py_fn(keywords)]
     pub fn events(
         mut py: Py,
         #[py(default = None)] every: Option<u32>,
+        #[py(default = Value::NONE)] watch: Value,
     ) -> Result<NewHandle<Events>, Fault> {
         if every.is_some_and(|every| every == 0 || every > EVERY_MAX) {
             return Err(py.raise(Error::EveryRange));
         }
         let every = every.unwrap_or(0);
+        if watch != Value::NONE {
+            let length = py.sequence(watch)?;
+            if length > WATCHED {
+                return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
+            }
+            for at in 0..length {
+                let item = py.item(watch, at)?;
+                let kind = py.handle_parts(item)?.map(|parts| parts.0);
+                let watchable = [<Service as PyClass>::KIND, <Subscription as PyClass>::KIND];
+                if !kind.is_some_and(|kind| watchable.contains(&kind)) {
+                    return Err(py.raise(Error::Raised(object::TYPE_ERROR)));
+                }
+            }
+        }
         let handle = py.new_handle::<Events>()?;
+        if watch != Value::NONE {
+            py.attach(&handle, watch)?;
+        }
         py.commit_open(handle, (), |_: &mut ProcessState, ()| Ok(new_events(every)))
     }
 
     #[py_method(Events, name = "__next__", finish = next_done,
                 returns = "tuple[int, int | None]")]
-    pub fn next(py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
+    pub fn next(mut py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
+        let mut watched = [Watched::Nothing; WATCHED];
+        if let Some(list) = py.attached(&this)? {
+            let length = py.sequence(list)?.min(WATCHED);
+            for (at, place) in watched.iter_mut().enumerate().take(length) {
+                let item = py.item(list, at)?;
+                if let Some((_, number)) = py.handle_parts(item)? {
+                    *place = Watched::Object(number);
+                }
+            }
+        }
         let state = py.commit::<ProcessState>()?;
         let operation = state.new_operation();
         state.wait(Wait::Next {
             operation,
             timer: None,
+            watched,
         });
         Ok(Waits::new(operation, (this,)))
     }
@@ -79,8 +117,14 @@ pub mod zeniba {
     pub fn next_done(mut py: Py, outcome: Value, this: Handle<Events>) -> Result<Value, Fault> {
         let code = outcome.as_int().ok_or(Fault::Corrupt)?;
         let (kind, button) = (code >> 8, code & 0xFF);
-        let what = (kind != TICK).then_some(button);
-        let event = py.value((kind, what))?;
+        let event = if kind == READY {
+            let list = py.attached(&this)?.ok_or(Fault::Corrupt)?;
+            let object = py.item(list, usize::try_from(button).unwrap_or_default())?;
+            py.value((kind, object))?
+        } else {
+            let what = (kind != TICK).then_some(button);
+            py.value((kind, what))?
+        };
         let kind = u16::try_from(kind).map_err(|_| Fault::Corrupt)?;
         if let Some(number) = py.ask_as::<ProcessState>()?.next_number() {
             py.renumber(&this, number)?;
