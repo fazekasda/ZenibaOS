@@ -51,13 +51,38 @@ impl<'m> Ipc<'m> {
         Self {
             requests: Requests::new(requests),
             topics: Topics::new(topics),
+            pool: Pool::new(pool),
+            ..Self::empty()
+        }
+    }
+
+    /// Without the lent memory, which [`Self::lend`] gives it. It is a
+    /// constant, so that the image links it into its place: it is larger than
+    /// half of a stack.
+    pub const fn empty() -> Self {
+        Self {
+            requests: Requests::empty(),
+            topics: Topics::empty(),
             streams: Streams::new(),
             buffers: Buffers::new(),
             operations: Operations::new(),
             timers: Timers::new(),
             events: Events::new(),
-            pool: Pool::new(pool),
+            pool: Pool::empty(),
         }
+    }
+
+    /// Gives an [`Self::empty`] one its memory, as for [`Self::new`]. Once,
+    /// before the first process starts.
+    pub fn lend(
+        &mut self,
+        requests: &'m mut RequestValues,
+        topics: &'m mut TopicValues,
+        pool: &'m mut [u8],
+    ) {
+        self.requests.lend(requests);
+        self.topics.lend(topics);
+        self.pool.lend(pool);
     }
 
     /// The earliest time at which [`Self::expire`] has something to do.

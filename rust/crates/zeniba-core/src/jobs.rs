@@ -187,10 +187,9 @@ pub enum Then {
     /// Give this result to the operation that the process waits for, and
     /// release what it refers to if the operation has gone.
     Result(Completion),
-    /// Carry out `Order::Exit`.
+    /// Carry out `Order::Exit`, also when its time has passed: the owner then
+    /// starts no `on_exit` and gives the process no turn.
     Exit(Time),
-    /// Nothing: the time for `on_exit` is over and `Order::Drop` is coming.
-    AwaitDrop,
     /// Carry out `Order::Drop`.
     Drop,
 }
@@ -213,7 +212,7 @@ pub struct Returned {
 #[derive(Clone, Copy)]
 enum Owed {
     Nothing,
-    /// `on_exit`, if the process is back before this time.
+    /// `on_exit`, until this time.
     Exit(Time),
     Drop,
 }
@@ -305,21 +304,15 @@ impl Custody {
         }
     }
 
-    /// The worker has given the process of `op` back at `now`, with the result
+    /// The worker has given the process of `op` back, with the result
     /// of [`Back`]. `None` for a process that was not lent for it.
-    pub fn returned(
-        &mut self,
-        op: OpId,
-        result: Option<Completion>,
-        now: Time,
-    ) -> Option<Returned> {
+    pub fn returned(&mut self, op: OpId, result: Option<Completion>) -> Option<Returned> {
         let place = op.process().slot().of_mut(&mut self.away);
         let away = place.filter(|away| away.op == op)?;
         *place = None;
         let then = match away.owed {
             Owed::Nothing => Then::Result(result.unwrap_or(LOST)),
-            Owed::Exit(until) if now < until => Then::Exit(until),
-            Owed::Exit(_) => Then::AwaitDrop,
+            Owed::Exit(until) => Then::Exit(until),
             Owed::Drop => Then::Drop,
         };
         Some(Returned {

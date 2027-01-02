@@ -16,7 +16,9 @@ fn the_end_of_a_process_reaches_every_part_and_hands_back_its_results() {
     let mut requests = [[0; MESSAGE]; 16];
     let mut topics = [[0; TOPIC_VALUE]; TOPICS];
     let mut pool = vec![0; 16 * PAGE];
-    let mut ipc = Ipc::new(&mut requests, &mut topics, &mut pool);
+    // As the image does it, which has to keep an `Ipc` off its stack.
+    let mut ipc = Ipc::empty();
+    ipc.lend(&mut requests, &mut topics, &mut pool);
     let mut generations = Generations::new();
     let client = generations.issue(FG);
     let server = generations.issue(WK);

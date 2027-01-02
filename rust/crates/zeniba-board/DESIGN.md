@@ -190,6 +190,6 @@ Each core has its thread executor and, above it, an interrupt executor at priori
 
 Core 1 must never wake a task of core 0's interrupt executor. The watchdog has a party for the thread executor and for the interrupt executor of each core.
 
-Only compiled. No badge has run this.
+`rust/boot-check` boots this with no program: the display on the interrupt executor, the tasks at rest and the four parties of the watchdog. What runs a process is only compiled. No badge has run this.
 
 Two gaps are left until `zeniba-ui` says more with its answers. `Event::Answered` names the rank of a page and not the page, so the supervisor task takes it for the newest page of that rank, and an answer to an old page can act on a new one. `Input::Home` names no process, so a HOME that waits in its queue can end an app that took the foreground after the press.

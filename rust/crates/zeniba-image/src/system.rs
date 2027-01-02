@@ -8,7 +8,7 @@
 //! | [`back`], the background processes | 1 | Interrupt |
 //! | [`job`] | 1 | Thread |
 //!
-//! Only compiled: no badge has run this.
+//! The boot check starts these tasks with no program. No badge has run this.
 
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
@@ -26,6 +26,7 @@ use static_cell::{ConstStaticCell, StaticCell};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_board::{log, reset};
 use zeniba_core::arenas::{Arenas, Region};
+use zeniba_core::input::Action;
 use zeniba_core::supervisor::{Answer, App, Cause, Order, Orders, Place, Starter, Supervisor};
 use zeniba_core::turns;
 use zeniba_core::{
@@ -64,7 +65,7 @@ const NOTICE_AFTER: Duration = Duration::from_secs(5);
 const OUTBOX: usize = 16;
 
 /// The `Ipc` and the lock that both cores take, for a moment each.
-pub type Lock = Mutex<CriticalSectionRawMutex, RefCell<Ipc<'static>>>;
+pub type Lock = Mutex<CriticalSectionRawMutex, RefCell<&'static mut Ipc<'static>>>;
 
 fn now() -> Time {
     Time(Instant::now().as_millis())
@@ -76,7 +77,10 @@ fn with_ipc<R>(lock: &Lock, with: impl FnOnce(&mut Ipc<'_>, Time) -> R) -> R {
 
 // --- Memory ---
 
-static IPC: StaticCell<Lock> = StaticCell::new();
+// Apart from the lock and constant, so that it is never on a stack: it is larger
+// than half of the stack of core 0.
+static IPC: ConstStaticCell<Ipc<'static>> = ConstStaticCell::new(Ipc::empty());
+static LOCK: StaticCell<Lock> = StaticCell::new();
 static STACKS: ConstStaticCell<[[Value; STACK]; SLOTS]> =
     ConstStaticCell::new([[Value::NULL; STACK]; SLOTS]);
 static VM_FRAMES: ConstStaticCell<[[PyFrame; FRAMES]; SLOTS]> =
@@ -109,7 +113,9 @@ pub fn memory(psram: &'static mut [u8]) -> Option<(&'static Lock, Memory)> {
     let topics: &mut [[u8; TOPIC_VALUE]; TOPICS] =
         topics.as_chunks_mut::<TOPIC_VALUE>().0.try_into().ok()?;
     let arenas: &mut [u32] = bytemuck::try_cast_slice_mut(arenas).ok()?;
-    let ipc = IPC.init(Mutex::new(RefCell::new(Ipc::new(requests, topics, pool))));
+    let ipc = IPC.take();
+    ipc.lend(requests, topics, pool);
+    let ipc = LOCK.init(Mutex::new(RefCell::new(ipc)));
     let memory = Memory {
         arenas: arenas.as_mut_ptr(),
         stacks: STACKS.take().as_mut_ptr(),
@@ -561,7 +567,10 @@ impl System {
             }
             Event::Returned(frame) => self.frame = Some(frame),
             Event::Notified(source, result) => log!("notice of {:?}: {:?}", source, result),
-            Event::Answered(rank, pressed) => self.answer(rank, pressed),
+            Event::Answered(rank, pressed) => {
+                log!("page {:?} answered: {:?}", rank, pressed);
+                self.answer(rank, pressed);
+            }
             Event::ShowRefused(rank) => log!("page {:?} refused", rank),
             Event::StartRefused(id) => log!("start of {:?} refused", id),
         }
@@ -645,14 +654,15 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
         {
             Either5::First(report) => system.tell(report),
             Either5::Second(event) => system.event(event),
-            Either5::Third(Input::Home(_)) => {
-                let orders = system.supervisor.home(now());
-                system.carry(orders);
+            Either5::Third(input) => {
+                // The boot check reads these lines.
+                log!("input: {:?}", input);
+                if let Input::Home(Action::Press) = input {
+                    let orders = system.supervisor.home(now());
+                    system.carry(orders);
+                }
             }
-            Either5::Third(input) => log!("input: {:?}", input),
             Either5::Fourth(()) => {
-                let orders = system.supervisor.expire(now());
-                system.carry(orders);
                 if notice.is_some_and(|at| at <= Instant::now()) {
                     notice = None;
                     system.notice("This is a test notice.");
@@ -660,5 +670,9 @@ pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>
             }
             Either5::Fifth(()) => {}
         }
+        // After every wake: reports that keep coming must not hold off a
+        // deadline. Nothing else ends a process that an owner has stopped.
+        let orders = system.supervisor.expire(now());
+        system.carry(orders);
     }
 }

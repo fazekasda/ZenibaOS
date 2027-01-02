@@ -74,15 +74,27 @@ pub struct Pool<'m> {
     accounts: [Account; PROCESSES],
 }
 
+/// Pages that `memory` holds and the pool uses.
+const fn pages(memory: &[u8]) -> u16 {
+    let pages = memory.len() / PAGE;
+    (if pages < PAGES { pages } else { PAGES }) as u16
+}
+
 impl<'m> Pool<'m> {
     /// The memory may hold anything. A rest of less than a page stays unused.
     pub const fn new(memory: &'m mut [u8]) -> Self {
-        let pages = memory.len() / PAGE;
-        let total = if pages < PAGES { pages } else { PAGES };
+        let mut this = Self::empty();
+        this.total = pages(memory);
+        this.memory = memory;
+        this
+    }
+
+    /// Without memory, see [`crate::Ipc::empty`].
+    pub(crate) const fn empty() -> Self {
         Self {
-            memory,
+            memory: &mut [],
             next: [0; PAGES],
-            total: total as u16,
+            total: 0,
             fresh: 0,
             used: 0,
             free: 0,
@@ -93,6 +105,11 @@ impl<'m> Pool<'m> {
                 pages: 0,
             }; PROCESSES],
         }
+    }
+
+    pub(crate) fn lend(&mut self, memory: &'m mut [u8]) {
+        self.total = pages(memory);
+        self.memory = memory;
     }
 
     /// A block of at least `bytes` bytes, counted against `owner`, who is a
