@@ -72,11 +72,13 @@ pub(crate) fn finish(item: &ItemFn) -> Result<(Finish, TokenStream)> {
             __args: &[::zeniba_py::Value; ::zeniba_py::bind::MAX_PARAMS],
             _: &[::zeniba_py::Value],
         ) -> ::core::result::Result<::zeniba_py::Value, ::zeniba_py::Fault> {
-            let __outcome = <#outcome as ::zeniba_py::bind::Arg>::take(__cx, __args[0])?;
+            // The kept values first: a closed handle raises `OSError`,
+            // whatever the host has delivered to end the wait.
             #(
                 let #locals =
                     <#kept as ::zeniba_py::bind::Kept>::take_kept(__cx, __args[#at])?;
             )*
+            let __outcome = <#outcome as ::zeniba_py::bind::Arg>::take(__cx, __args[0])?;
             let __result = ::zeniba_py::bind::done(#ident(
                 ::zeniba_py::bind::Py::new(__cx),
                 __outcome,
