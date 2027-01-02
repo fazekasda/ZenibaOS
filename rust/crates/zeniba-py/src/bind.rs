@@ -408,6 +408,21 @@ impl Arg for Buffer {
     }
 }
 
+/// An argument with a buffer of which a function takes only the start, with
+/// [`Py::front_of`]: taking it costs the same however long it is.
+#[derive(Clone, Copy)]
+pub struct Front(Value);
+
+impl Arg for Front {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        memoryview::refuse_unreadable(cx, value)?;
+        match string::buffer(cx.heap, value)? {
+            Some(_) => Ok(Self(value)),
+            None => Err(cx.raise(Error::BufferRequired)),
+        }
+    }
+}
+
 /// A `str` has a buffer.
 impl From<Str> for Buffer {
     fn from(text: Str) -> Self {
@@ -780,6 +795,11 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         Self { cx }
     }
 
+    /// `value` as a [`Head`], or `None` if it is no `str` or `bytes`.
+    pub fn as_head(&self, value: Value) -> Result<Option<Head>, Fault> {
+        Ok(string::text(self.cx.heap, value)?.map(|_| Head(value)))
+    }
+
     /// The text of an argument that is `longest` bytes at most, `None` for a
     /// longer one, of which nothing is read: it is measured before `bytes` are
     /// asked whether they are a text, and `UnicodeError` if they are not.
@@ -843,6 +863,17 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         buffer.get(self.cx.heap)
     }
 
+    /// Copies the start of `data` into `into`, as much as fits, and says how
+    /// much that is.
+    pub fn front_of(&mut self, data: Front, into: &mut [u8]) -> Result<usize, Fault> {
+        let all = string::buffer(self.cx.heap, data.0)?.ok_or(Fault::Corrupt)?;
+        let len = all.len().min(into.len());
+        let to = into.get_mut(..len).ok_or(Fault::Corrupt)?;
+        to.copy_from_slice(all.get(..len).ok_or(Fault::Corrupt)?);
+        self.cx.charge(len / 4);
+        Ok(len)
+    }
+
     /// Pays for work on `words` words.
     pub fn charge(&mut self, words: usize) {
         self.cx.charge(words);
@@ -869,6 +900,18 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     pub fn new_bytes(&mut self, bytes: &[u8]) -> Result<Value, Fault> {
         self.cx.charge(bytes.len() / 4);
         new_bytes(self.cx.heap, bytes)
+    }
+
+    /// Puts `from` into new bytes, which become as long as it is. `from` is
+    /// not longer than they were made.
+    pub fn fill(&mut self, bytes: &NewBytes, from: &[u8]) -> Result<Value, Fault> {
+        self.cx.charge(from.len() / 4);
+        let to = self.cx.heap.bytes_mut(bytes.0)?;
+        to.get_mut(..from.len())
+            .ok_or(Fault::Corrupt)?
+            .copy_from_slice(from);
+        self.cx.heap.shrink_bytes(bytes.0, from.len())?;
+        Ok(bytes.0)
     }
 
     /// New `bytes` of length `len`, all zero, to be filled. Only these can be

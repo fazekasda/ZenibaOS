@@ -353,6 +353,18 @@ pub enum Refused {
     /// A value that cannot go in one message.
     Value,
     Timeout,
+    /// An offer that cannot go with this message.
+    Offer,
+    /// A stream from a program to itself.
+    Itself,
+    /// A read of a writing end or a write of a reading one.
+    End,
+    /// The `mode` of a stream.
+    Mode,
+    /// The `size` of a stream.
+    Size,
+    /// A read of no bytes.
+    Count,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -913,7 +925,13 @@ impl Error {
                 0 => Refused::Name,
                 1 => Refused::SecondService,
                 2 => Refused::Value,
-                _ => Refused::Timeout,
+                3 => Refused::Timeout,
+                4 => Refused::Offer,
+                5 => Refused::Itself,
+                6 => Refused::End,
+                7 => Refused::Mode,
+                8 => Refused::Size,
+                _ => Refused::Count,
             }),
             _ => return None,
         })

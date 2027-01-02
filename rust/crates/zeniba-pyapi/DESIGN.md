@@ -182,12 +182,37 @@ The runner reads the number from the handle that the waiting frame keeps (`Vm::w
 - **Errors** are `ipc.Timeout` (110), `ipc.PeerGone` (104), `ipc.Busy` (16) and `ipc.Missing` (2), which are kinds of `OSError`. A limit of `zeniba-core` is `OSError(105)`, and a name or value that it refuses `ValueError`.
 - **Nothing is lost.** A `recv` only looks at a request or a value of a topic and leaves it in `zeniba-core`. `Peers` takes it there at the next look of the runner, once the second part has made the value. A `recv` that raises `MemoryError`, or whose wait ends otherwise, so leaves it as it was, and also what answers a request. A request whose time runs out meanwhile is over, and its `reply` says `False`. Only the wait on top looks. Two things are taken at once and can be lost: a reply, which no other call could get, and the `PeerGone` of a subscription.
 - **A request** is refused or sent at once, and its reply is awaited for `timeout_ms`, 2,000 by default. A wait that ends otherwise cancels it. `reply` says `False` for one that has ended. A process keeps the ids of 8 requests that it has not answered: when there are more, one that can no longer be answered goes first, else the oldest.
-- **`watch`.** `events(every, watch)` takes up to 8 services and subscriptions, which the handle keeps. `READY` is a level: it comes again while something waits. A closed object gives it once. It promises nothing, as a request can end before it is taken, so a loop takes with `timeout_ms=0`, which raises `ipc.Timeout` and does not wait.
+- **`watch`.** `events(every, watch)` takes up to 8 services, subscriptions and reading streams, which the handle keeps. `READY` is a level: it comes again while something waits. A closed object gives it once. It promises nothing, as a request can end before it is taken, so a loop takes with `timeout_ms=0`, which raises `ipc.Timeout` and does not wait.
 - **Time.** What is there when the runner checks the wait is given, also after `timeout_ms`; `ipc.Timeout` comes only when nothing is there. So a `recv` that a callback held up past its time gives what has come meanwhile.
 - **`watch` is copied** by `events()`, so a later change of the list does nothing, and `READY` names the object that was looked at.
 - **One walk** looks at 1,024 entries of dictionaries at most, deleted ones included, as it is one step, and refuses with `ValueError` what has more. The 1,024 are those of the whole value: every dictionary in it uses them, one that is there twice uses its own twice. Deleted entries keep their places until the dictionary grows, so one with few keys can meet the limit. `dict(d)` or `d.copy()` makes one without the old places.
 - **Turns.** Buttons take turns with the rest, where the tick and the watched objects go round, so one busy client hides none of them.
 - **Wake-ups.** What a call does for another process goes to `Platform::wake`, and the wake set of `close_all` is the owner's to pass on.
+
+## Streams and offers
+
+`ipc.stream(to, mode, size)` gives `(mine, theirs)`: an end of a stream and an **offer** of the other end. `to` is a service name or a `Call`, of another program. An offer is sent once, in a request or a reply, and only to the process it was made for. A process has 16 end objects at most, and `zeniba-core` gives it 8 ends of live streams.
+
+**Who owns an offer.** Each row has one owner, who frees it once. "Withdraw" frees the whole stream, so `mine` then raises `ipc.PeerGone`.
+
+| The offer is | Owner | What ends it |
+| --- | --- | --- |
+| Made, not sent | The `Offer` object of the sender | `close`, a collection: withdraw. The sender ends: `close_all` |
+| In a value with it twice, sent again, sent to another process, published | The sender still | `ValueError` or `TypeError`, nothing is sent. A call that was answered or dropped already has no process to check against: `reply` withdraws the offer and says `False` |
+| In a request that was refused (`Missing`, `Busy`) | The sender still | It may be sent again |
+| In a queued request, also one that the server looked at and could not make | The request | Timeout, `PeerGone`, a cancel: withdraw |
+| In a reply, not yet taken | The reply | A wait of the client that ends otherwise takes the reply and refuses the offer |
+| `reply` said `False` | Nobody | Withdrawn at once |
+| In a value that the program has | Its `Stream` object | `close`, a collection, the process ends |
+| Refused by the receiver (no room for an end) | Nobody | The sender's end sees `PeerGone`, and `recv` or `request` raises |
+| The receiver ends before it took the message | Nobody | `zeniba-core` ends offers to a dead process |
+
+- A spent offer stays as an object, which cannot be sent again.
+- **Accepting** is by the runner, when it takes the message from `zeniba-core`, which it does once the program has the value (see **Nothing is lost** above). The handle objects are made closed and get their numbers when the whole value has been built, so a build that runs again after `MemoryError` leaves no second owner behind.
+- **A request** with an offer that a `recv` could not make for memory stays queued, offer and all, and the next `recv` gets it whole. **A reply** is taken from `zeniba-core` at once: when its wait ends without the value, what it offers is refused.
+- **`read` and `write`** move one piece of at most 512 bytes in a step, so a `read` may give fewer bytes than were written. `read` allocates its `bytes` before it waits and only fills them after, so it cannot fail once the bytes have left the stream. `read(0)` is `ValueError`. A `read` ended by `KeyboardInterrupt` may have taken bytes, which are then lost: one buffer keeps them for the next `read` of that stream, and a read of another stream takes the buffer.
+- **A `write` takes turns** as a `read` does: only the wait on top moves bytes, so while a call of a function runs, a waiting `write` waits on. A call that closes the stream so ends the `write` with `OSError` before anything has gone, and a `write` that raises has sent nothing.
+- **`READY`** for a reading end: bytes wait, or the writer has ended and this was not told yet. A writing end is `ValueError` in `watch`, also one that has just come.
 
 ## Apps
 

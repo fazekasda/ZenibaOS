@@ -243,6 +243,19 @@ impl Streams {
         Ok((id, key.to_handle(HANDLE_KIND)))
     }
 
+    /// Which end `handle` offers the caller, which has not accepted it yet.
+    /// `None` for a handle that offers it nothing.
+    pub fn offered_end(&self, caller: ProcessId, handle: &[u8; HANDLE]) -> Option<StreamEnd> {
+        self.processes.get(caller).ok()?;
+        let key = Key::from_handle(HANDLE_KIND, handle)?;
+        let (_, stream) = self.streams.iter().find(|(of, _)| *of == key)?;
+        if stream.writer == Side::Offered(caller) {
+            Some(StreamEnd::Writer)
+        } else {
+            (stream.reader == Side::Offered(caller)).then_some(StreamEnd::Reader)
+        }
+    }
+
     /// Takes the end that was offered to the caller, once.
     ///
     /// `Stale` for a handle that offers the caller nothing, `Limit` if the
@@ -390,6 +403,50 @@ impl Streams {
         stream.release(pool);
         self.streams.remove(id.key);
         Ok(())
+    }
+
+    /// Gives up an offer that was made to the caller and that it cannot take.
+    /// The maker sees its peer as dead. `Stale` as [`Self::accept`].
+    pub fn refuse(
+        &mut self,
+        pool: &mut Pool<'_>,
+        caller: ProcessId,
+        handle: &[u8; HANDLE],
+    ) -> Result<WakeSet, Error> {
+        self.processes.get(caller)?;
+        let key = Key::from_handle(HANDLE_KIND, handle).ok_or(Error::Stale)?;
+        let stream = self.streams.get_mut(key).ok_or(Error::Stale)?;
+        let mut wake = WakeSet::EMPTY;
+        if stream.writer == Side::Offered(caller) {
+            stream.end_writer(Side::Gone, &mut wake);
+        } else if stream.reader == Side::Offered(caller) {
+            stream.end_reader(pool, &mut wake);
+        } else {
+            return Err(Error::Stale);
+        }
+        if stream.finished() {
+            self.streams.remove(key);
+        }
+        Ok(wake)
+    }
+
+    /// How many more offers the process can accept.
+    pub fn room(&self, process: ProcessId) -> usize {
+        STREAM_ENDS.saturating_sub(self.count(process))
+    }
+
+    /// For the reading end: `Some(true)` when bytes wait, `Some(false)` when
+    /// more may come, `None` when none will.
+    pub fn readable(&self, id: StreamId) -> Option<bool> {
+        self.processes.get(id.process).ok()?;
+        let (_, stream) = self.streams.iter().find(|(key, _)| *key == id.key)?;
+        if stream.reader != Side::Held(id.process) {
+            return None;
+        }
+        match (stream.length, stream.writer) {
+            (0, Side::Closed | Side::Gone) => None,
+            (length, _) => Some(length > 0),
+        }
     }
 
     /// The stream of an end that is open, and which end it is.

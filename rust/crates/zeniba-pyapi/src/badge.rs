@@ -23,6 +23,8 @@ pub mod zeniba {
     #[py_class(module = "ipc")]
     use crate::talk::ipc::Service;
     #[py_class(module = "ipc")]
+    use crate::talk::ipc::Stream;
+    #[py_class(module = "ipc")]
     use crate::talk::ipc::Subscription;
 
     /// A button went down.
@@ -58,10 +60,10 @@ pub mod zeniba {
     /// once. `ValueError` for an `every` of 0 or above 8,388,607,
     /// `OverflowError` below 0 or from 2**32 on.
     ///
-    /// `watch` is a list or tuple of up to 8 services and subscriptions:
-    /// `(READY, object)` while it has something to receive, and once when it
-    /// is closed. They are those of this call: to change the list later does
-    /// nothing.
+    /// `watch` is a list or tuple of up to 8 services, subscriptions and
+    /// reading streams: `(READY, object)` while it has something to receive,
+    /// and once when it is closed or, for a stream, over. They are those of
+    /// this call: to change the list later does nothing.
     #[py_fn(keywords)]
     pub fn events(
         mut py: Py,
@@ -79,10 +81,21 @@ pub mod zeniba {
             }
             for at in 0..length {
                 let item = py.item(watch, at)?;
-                let kind = py.handle_parts(item)?.map(|parts| parts.0);
-                let watchable = [<Service as PyClass>::KIND, <Subscription as PyClass>::KIND];
+                let parts = py.handle_parts(item)?;
+                let kind = parts.map(|parts| parts.0);
+                let watchable = [
+                    <Service as PyClass>::KIND,
+                    <Subscription as PyClass>::KIND,
+                    <Stream as PyClass>::KIND,
+                ];
                 if !kind.is_some_and(|kind| watchable.contains(&kind)) {
                     return Err(py.raise(Error::Raised(object::TYPE_ERROR)));
+                }
+                if let Some((kind, Some(number))) = parts
+                    && kind == <Stream as PyClass>::KIND
+                    && py.ask_as::<ProcessState>()?.peers.writes(number) == Some(true)
+                {
+                    return Err(py.raise(Error::Raised(object::VALUE_ERROR)));
                 }
             }
         }
@@ -95,7 +108,7 @@ pub mod zeniba {
     }
 
     #[py_method(Events, name = "__next__", finish = next_done,
-                returns = "tuple[int, int | Service | Subscription | None]")]
+                returns = "tuple[int, int | Service | Subscription | Stream | None]")]
     pub fn next(mut py: Py, this: Handle<Events>) -> Result<Waits<(Handle<Events>,)>, Fault> {
         let mut watched = [Watched::Nothing; WATCHED];
         if let Some(list) = py.attached(&this)? {

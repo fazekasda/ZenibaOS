@@ -1,6 +1,8 @@
 //! Values as a module sends them to another program: a walk over a value of
 //! Python, and the value that such a walk was made of. Neither recurses.
 
+use core::num::NonZeroU64;
+
 use crate::bind::Py;
 use crate::dict::Stretch;
 use crate::heap::Kind;
@@ -28,6 +30,13 @@ pub enum Node<'a> {
     Dict(u16),
     Key(&'a str),
     End,
+    /// A handle, as a walk finds it, with no number once it is closed.
+    Handle {
+        kind: u16,
+        number: Option<NonZeroU64>,
+    },
+    /// A value that was made before, which a builder takes as it is.
+    Made(Value),
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +181,8 @@ impl Py<'_, '_, '_> {
             }
         } else if float::is_float(heap, value)? {
             Node::Float(f64::from(float::get(heap, value)?))
+        } else if let Some((kind, number)) = self.handle_parts(value)? {
+            Node::Handle { kind, number }
         } else if let Some((_, len)) = seq::items(heap, value)? {
             container = Some(false);
             let len = u16::try_from(len);
@@ -209,6 +220,8 @@ impl Py<'_, '_, '_> {
             let node = next().ok_or(Fault::Corrupt)?;
             self.charge(1);
             let value = match node {
+                Node::Handle { .. } => return Err(Fault::Corrupt),
+                Node::Made(value) => value,
                 Node::None => Value::NONE,
                 Node::Bool(value) => Value::bool(value),
                 Node::Int(value) => int::from_i64(self.cx.heap, value)?,

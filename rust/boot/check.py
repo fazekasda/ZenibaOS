@@ -43,16 +43,37 @@ LIMITS = {"first": 20, "second": 8, "planted": 12, "timers": 12, "app": 12}
 # one read of the drive.
 APP = {
     "app.json": '{"background": "back.py"}\n',
-    "main.py": "import zeniba\nimport helper\n"
+    "main.py": "import ipc\nimport time\nimport zeniba\nimport helper\n"
                "def bye():\n    print('app: front exits')\n"
                "zeniba.on_exit(bye)\n"
                "print('app: front says %d' % helper.total())\n"
                "print('app: name is %s' % zeniba.name())\n"
+               # Bytes from the other program, more than the stream holds.
+               "while True:\n"
+               "    try:\n"
+               "        mine, theirs = ipc.stream('boot-check', 'r', size=4096)\n"
+               "        break\n"
+               "    except ipc.Missing:\n"
+               "        time.sleep_ms(50)\n"
+               "ipc.request('boot-check', theirs)\n"
+               "got = bytearray()\n"
+               "while True:\n"
+               "    part = mine.read(512)\n"
+               "    if not part:\n"
+               "        break\n"
+               "    got += part\n"
+               "print('app: front read %d bytes, sum %d' % (len(got), sum(got)))\n"
                "for kind, button in zeniba.events():\n"
                "    if button == zeniba.A:\n"
                "        print('app: front got A %s' % ('down' if kind == zeniba.PRESS else 'up'))\n",
-    "back.py": "import time\nimport zeniba\nimport helper\nprint('app: back says %d' % helper.total())\n"
+    "back.py": "import ipc\nimport time\nimport zeniba\nimport helper\nprint('app: back says %d' % helper.total())\n"
                "zeniba.notify('Back', 'hello')\nprint('app: back notified')\n"
+               "end, call = ipc.serve('boot-check').recv()\n"
+               "call.reply(None)\n"
+               "data = memoryview(bytes(range(250)) * 24)\n"
+               "while data:\n"
+               "    data = data[end.write(data):]\n"
+               "end.close()\n"
                "while True:\n    time.sleep_ms(50)\n",
     "helper.py": "".join("def f%d():\n    return %d\n" % (i, i) for i in range(1, 41))
                  + "def total():\n    return f1() + f40()\n",
@@ -206,7 +227,7 @@ class Check:
 
     def app(self, flash, screens):
         s = self.script("app", screens)
-        s.console("app: front says 41")
+        s.console("app: front read 6000 bytes, sum 747000")
         # For the background one, and for the line with the stacks.
         s.add("wait", "2s")
         # The app in front gets the button.
@@ -216,7 +237,7 @@ class Check:
         self.press(s, "home")
         log = self.play(s, flash, "app: front exits", 1,
                         ["app: front says 41", "app: back says 41", "app: back notified",
-                         "app: name is boot-check",
+                         "app: name is boot-check", "app: front read 6000 bytes, sum 747000",
                          "notice of Background0: Ok(())", "app: front got A down",
                          "app: front got A up", "app: front exits"])
         if "crash " in log:

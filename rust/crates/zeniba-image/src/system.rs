@@ -43,6 +43,7 @@ use zeniba_py::{Files, Frame as PyFrame, Value};
 use zeniba_pyapi::MODULES;
 use zeniba_pyapi::app::{AppFiles, Found, Remote};
 use zeniba_pyapi::owner::{self, Did, Owner, Report, Shared, To};
+use zeniba_pyapi::process::ProcessState;
 use zeniba_pyapi::runner::{Platform, ProcessHost, Program, Runner};
 use zeniba_ui::{
     Answer as Pressed, Command, Event, Frame, Input, Rank, Short, Source, SystemNotice, SystemPage,
@@ -102,7 +103,10 @@ static STACKS: ConstStaticCell<[[Value; STACK]; SLOTS]> =
     ConstStaticCell::new([[Value::NULL; STACK]; SLOTS]);
 static VM_FRAMES: ConstStaticCell<[[PyFrame; FRAMES]; SLOTS]> =
     ConstStaticCell::new([[PyFrame::EMPTY; FRAMES]; SLOTS]);
-// Apart from the hosts: its replies are large, and a host is built on a stack.
+// Apart from the hosts, as are the states: they are large, and a host is built
+// on a stack.
+static STATES: ConstStaticCell<[ProcessState; SLOTS]> =
+    ConstStaticCell::new([const { ProcessState::new() }; SLOTS]);
 static REMOTES: ConstStaticCell<[Remote; SLOTS]> =
     ConstStaticCell::new([const { Remote::new() }; SLOTS]);
 static HOSTS: ConstStaticCell<[MaybeUninit<ProcessHost<Badge>>; SLOTS]> =
@@ -116,6 +120,7 @@ pub struct Memory {
     stacks: *mut [Value; STACK],
     frames: *mut [PyFrame; FRAMES],
     hosts: *mut MaybeUninit<ProcessHost<Badge>>,
+    states: *mut ProcessState,
     remotes: *mut Remote,
 }
 
@@ -142,6 +147,7 @@ pub fn memory(psram: &'static mut [u8]) -> Option<(&'static Lock, Memory)> {
         stacks: STACKS.take().as_mut_ptr(),
         frames: VM_FRAMES.take().as_mut_ptr(),
         hosts: HOSTS.take().as_mut_ptr(),
+        states: STATES.take().as_mut_ptr(),
         remotes: REMOTES.take().as_mut_ptr(),
     };
     Some((ipc, memory))
@@ -197,7 +203,8 @@ unsafe fn load(
             folder,
             slot: process.slot(),
         };
-        let host = (*memory.hosts.add(at)).write(ProcessHost::new(badge));
+        let state = &mut *memory.states.add(at);
+        let host = (*memory.hosts.add(at)).write(ProcessHost::new(badge, state));
         (
             arena,
             &mut *memory.stacks.add(at),
