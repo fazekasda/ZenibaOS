@@ -123,7 +123,7 @@ pub mod example {
 
 **The lock.** All processes share one `Ipc` behind a lock. The runner reaches it through `Platform::ipc`, before and after the program runs and never while it runs, so one process does not hold the others up for a slice. What is given to it is short: no call into Python, no allocation in the arena and no copy of more than a few hundred words, except one message of 512 bytes or one piece of a stream. A module keeps the same rule. The task of the supervisor takes the lock itself for its calls.
 
-`zeniba-host` has an owner for the computer in `sim`. It runs an app with both of its programs in virtual time, gives slices by wake sets, and its tests in `tests/apps` compare what they write.
+`zeniba-host` runs an app with both of its programs on two `Owner`s in `sim`, as the badge does, in virtual time that goes on by a fixed step at each reading of the clock. Its tests in `tests/apps` compare what they write.
 
 **`on_exit`** is the last call of the VM (`Vm::end_with`). It starts as soon as the top frame lets a call in, also over a callback that hangs, then drops every frame and any exception that is not handled yet. So a program that catches everything cannot keep it from running, one that has used all its frames or its stack cannot either, and nothing wakes again. The supervisor's time limit ends an `on_exit` that does not end.
 
