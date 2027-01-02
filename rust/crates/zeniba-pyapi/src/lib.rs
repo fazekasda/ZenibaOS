@@ -18,7 +18,9 @@
 pub use zeniba_macros::py_module;
 
 pub mod app;
+pub mod badge;
 pub mod owner;
+pub mod process;
 pub mod runner;
 #[cfg(test)]
 mod testing;
@@ -35,7 +37,7 @@ macro_rules! modules {
     };
 }
 
-modules!();
+modules!(badge::zeniba);
 
 #[cfg(test)]
 mod tests;

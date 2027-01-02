@@ -331,6 +331,12 @@ pub enum Error {
     SeparatorTooLong,
     /// `OSError: [Errno 22] EINVAL`.
     InvalidArgument,
+    /// `OSError: [Errno 16] EBUSY`.
+    Busy,
+    /// `OSError: [Errno 1] EPERM`.
+    NotPermitted,
+    /// `ValueError: every must be 1 to 8388607`, of `zeniba.events`.
+    EveryRange,
 }
 
 /// What is wrong with a format string of `format` or `%`.
@@ -455,10 +461,11 @@ impl Error {
             | Self::JsonSyntax
             | Self::NumberTooLong
             | Self::SeparatorTooLong
+            | Self::EveryRange
             | Self::SeparatorsLength(_) => object::VALUE_ERROR,
             Self::TicksOverflow => object::OVERFLOW_ERROR,
             Self::MktimeLength => object::TYPE_ERROR,
-            Self::InvalidArgument => object::OS_ERROR,
+            Self::InvalidArgument | Self::Busy | Self::NotPermitted => object::OS_ERROR,
             Self::DictChanged | Self::NameTooLong => object::RUNTIME_ERROR,
             Self::PopEmpty => object::INDEX_ERROR,
             Self::NotTupleOrList(_) => object::TYPE_ERROR,
@@ -695,6 +702,10 @@ impl Error {
             Self::InvalidArgument => none(131),
             Self::NumberTooLong => none(132),
             Self::SeparatorTooLong => none(133),
+            Self::Busy => none(135),
+            Self::NotPermitted => none(136),
+            // 137 is of `ipc`.
+            Self::EveryRange => none(138),
         }
     }
 
@@ -869,6 +880,9 @@ impl Error {
             132 => Self::NumberTooLong,
             133 => Self::SeparatorTooLong,
             134 => Self::CannotMake(first),
+            135 => Self::Busy,
+            136 => Self::NotPermitted,
+            138 => Self::EveryRange,
             _ => return None,
         })
     }

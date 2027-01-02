@@ -33,7 +33,7 @@ pub mod turns;
 mod model_tests;
 
 pub use buffers::{BUFFER_COPY, BUFFER_HANDLES, BufferId, Buffers};
-pub use events::{EVENTS, Event, Events};
+pub use events::{BUTTON_PRESS, BUTTON_RELEASE, EVENTS, Event, Events};
 pub use id::{Generations, PROCESSES, ProcessId, Slot, WakeSet};
 pub use ipc::{Closed, Ipc};
 pub use name::{NAME_MAX, valid_name};

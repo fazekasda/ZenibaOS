@@ -13,7 +13,7 @@ use zeniba_board::panel::{Panel, WIDTH};
 use zeniba_board::watchdog::{self, Party};
 use zeniba_core::input::Micros;
 use zeniba_ui::{
-    Command, Delivery, Event, Input, Order, STRIP, Strip, SystemUi, carry_out, deliver,
+    Command, Delivery, Event, Input, Order, Releases, STRIP, Strip, SystemUi, carry_out, deliver,
 };
 
 /// How often the watchdog hears from the loop while nothing happens.
@@ -25,7 +25,8 @@ const IDLE_MS: u64 = 20;
 pub static COMMANDS: Channel<CriticalSectionRawMutex, Command<'static>, 4> = Channel::new();
 /// The task waits while it is full, so it loses nothing.
 pub static EVENTS: Channel<CriticalSectionRawMutex, Event<'static>, 4> = Channel::new();
-/// Button events of the app and HOME. One that finds this full is lost.
+/// Button events of the app and HOME. One that finds this full is lost, except a
+/// release, which the task sends later.
 pub static INPUT: Channel<CriticalSectionRawMutex, Input, 8> = Channel::new();
 
 /// 40 rows in SRAM, for notices and pages.
@@ -44,9 +45,9 @@ fn now() -> Micros {
     Micros(Instant::now().as_micros())
 }
 
-/// Puts an input into [`INPUT`], if there is room.
-fn offer(input: Input) {
-    if INPUT.try_send(input).is_err() {
+/// Puts an input into [`INPUT`], if there is room, and a release later if not.
+fn offer(releases: &mut Releases, input: Input) {
+    if !releases.send(input, |input| INPUT.try_send(input).is_ok()) {
         log!("display: an input was lost");
     }
 }
@@ -56,9 +57,12 @@ fn offer(input: Input) {
 /// change can stretch it by 400 ms. So a command waits no longer than that, and
 /// the loop beats far inside the limit of its party.
 pub async fn run(mut panel: Panel, mut buttons: Buttons, ui: &'static mut SystemUi<'static>) -> ! {
+    let mut releases = Releases::new();
     watchdog::resume(Party::Screen);
     loop {
         watchdog::beat(Party::Screen);
+        // What found no room goes as soon as there is some.
+        releases.flush(|input| INPUT.try_send(input).is_ok());
         // Commands first, so that what was said before the first send counts
         // for it.
         if let Ok(command) = COMMANDS.try_receive() {
@@ -100,7 +104,7 @@ pub async fn run(mut panel: Panel, mut buttons: Buttons, ui: &'static mut System
             );
             match ui.button(event).map(deliver) {
                 Some(Delivery::Event(event)) => EVENTS.send(event).await,
-                Some(Delivery::Input(input)) => offer(input),
+                Some(Delivery::Input(input)) => offer(&mut releases, input),
                 None => {}
             }
         }

@@ -364,6 +364,21 @@ impl Arg for Str {
     }
 }
 
+/// A `str` of which a function takes only the start, with [`Py::start_of`]:
+/// taking it costs the same however long it is.
+#[derive(Clone, Copy)]
+pub struct Head(Value);
+
+impl Arg for Head {
+    fn take(cx: &mut Context<'_, '_>, value: Value) -> Result<Self, Fault> {
+        if string::text(cx.heap, value)?.is_none() {
+            let name = type_name(cx, value)?;
+            return Err(cx.raise(Error::NotStr(name)));
+        }
+        Ok(Self(value))
+    }
+}
+
 impl Str {
     pub fn get<'h>(self, heap: &'h Heap<'_>) -> Result<&'h str, Fault> {
         let bytes = string::buffer(heap, self.0)?.ok_or(Fault::Corrupt)?;
@@ -770,6 +785,25 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         text.get(self.cx.heap)
     }
 
+    /// Copies the start of the text to `into`, as far as it fits there and is
+    /// UTF-8, and gives that.
+    pub fn start_of<'t>(&mut self, text: Head, into: &'t mut [u8]) -> Result<&'t str, Fault> {
+        let (Some(Text::Str(all)) | Some(Text::Bytes(all))) = string::text(self.cx.heap, text.0)?
+        else {
+            return Err(Fault::Corrupt);
+        };
+        let len = all.len().min(into.len());
+        let to = into.get_mut(..len).ok_or(Fault::Corrupt)?;
+        to.copy_from_slice(all.get(..len).ok_or(Fault::Corrupt)?);
+        self.cx.charge(len / 4);
+        let len = match core::str::from_utf8(to) {
+            Ok(_) => len,
+            Err(error) => error.valid_up_to(),
+        };
+        let start = to.get(..len).ok_or(Fault::Corrupt)?;
+        core::str::from_utf8(start).map_err(|_| Fault::Corrupt)
+    }
+
     /// The bytes of an argument. While they are borrowed, nothing can be made.
     pub fn bytes(&self, buffer: Buffer) -> Result<&[u8], Fault> {
         buffer.get(self.cx.heap)
@@ -847,11 +881,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
     /// As [`Py::ask`], with the owner's own type of host. `RuntimeError` for
     /// another host.
     pub fn ask_as<T: Any>(&mut self) -> Result<&T, Fault> {
-        if !self.cx.host.as_any_ref().is::<T>() {
-            return Err(self.cx.raise(Error::Raised(object::RUNTIME_ERROR)));
-        }
-        let host = self.cx.host.as_any_ref().downcast_ref();
-        host.ok_or(Fault::Corrupt)
+        shown::<T>(self.cx)
     }
 
     /// The owner's host, to change something. No value can be made
@@ -866,7 +896,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let cx = self.cx;
         own::<T>(cx)?;
         let lent = args.lend(cx.heap)?;
-        let host = cx.host.as_any().downcast_mut();
+        let host = part::<T>(cx.host).downcast_mut();
         Ok((host.ok_or(Fault::Corrupt)?, lent))
     }
 
@@ -896,7 +926,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
                 return Err(fault);
             }
         };
-        let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
+        let host = part::<H>(cx.host).downcast_mut().ok_or(Fault::Corrupt)?;
         match keep(host, number, lent) {
             Ok(old) => {
                 // A host may still hold a number of an earlier VM, which this
@@ -919,7 +949,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let cx = self.cx;
         own::<T>(cx)?;
         cx.callbacks.release(number);
-        let host = cx.host.as_any().downcast_mut();
+        let host = part::<T>(cx.host).downcast_mut();
         host.ok_or(Fault::Corrupt)
     }
 
@@ -929,19 +959,17 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let cx = self.cx;
         own::<T>(cx)?;
         let target = memoryview::writable_contents(cx.heap, buffer.0)?;
-        let host = cx.host.as_any().downcast_mut();
+        let host = part::<T>(cx.host).downcast_mut();
         Ok((host.ok_or(Fault::Corrupt)?, target))
     }
 
     /// As [`Py::ask_as`] with arguments from the arena, such as a path to ask
     /// about. Both are borrowed, so nothing can be made while they are held.
     pub fn ask_with<T: Any, L: Lend>(&mut self, args: L) -> Result<(&T, L::Out<'_>), Fault> {
-        if !self.cx.host.as_any_ref().is::<T>() {
-            return Err(self.cx.raise(Error::Raised(object::RUNTIME_ERROR)));
-        }
+        shown::<T>(self.cx)?;
         let lent = args.lend(self.cx.heap)?;
-        let host = self.cx.host.as_any_ref().downcast_ref();
-        Ok((host.ok_or(Fault::Corrupt)?, lent))
+        let host = find::<T>(&*self.cx.host).ok_or(Fault::Corrupt)?;
+        Ok((host, lent))
     }
 
     /// The host and new bytes for it to write into: the memory is taken first,
@@ -953,7 +981,7 @@ impl<'p, 'a, 'm> Py<'p, 'a, 'm> {
         let cx = self.cx;
         own::<T>(cx)?;
         let target = cx.heap.bytes_mut(bytes.0)?;
-        let host = cx.host.as_any().downcast_mut();
+        let host = part::<T>(cx.host).downcast_mut();
         Ok((host.ok_or(Fault::Corrupt)?, target))
     }
 }
@@ -1005,12 +1033,46 @@ macro_rules! lend_tuples {
 lend_tuples!(A 0, B 1);
 lend_tuples!(A 0, B 1, C 2);
 
-/// The host, if it is of type `T`.
-pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
-    if !cx.host.as_any_ref().is::<T>() {
+/// What of the host is of type `T`: itself or its module state.
+pub(crate) fn part<T: Any>(host: &mut dyn Host) -> &mut dyn Any {
+    match host.module_state_ref().is_some_and(|state| state.is::<T>()) {
+        true => match host.module_state() {
+            Some(state) => state,
+            // It was there a line ago.
+            None => {
+                let nothing: &mut [u8; 0] = &mut [];
+                nothing
+            }
+        },
+        false => host.as_any(),
+    }
+}
+
+/// What of the host is of type `T`, to ask only.
+fn find<T: Any>(host: &dyn Host) -> Option<&T> {
+    let state = host.module_state_ref();
+    let state = state.and_then(|state| state.downcast_ref::<T>());
+    state.or_else(|| host.as_any_ref().downcast_ref())
+}
+
+/// As [`own`], to ask only.
+fn shown<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p T, Fault> {
+    if find::<T>(&*cx.host).is_none() {
         return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
     }
-    Ok(cx.host.as_any())
+    find(&*cx.host).ok_or(Fault::Corrupt)
+}
+
+/// The host or its module state, if it is of type `T`.
+pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
+    let state = cx
+        .host
+        .module_state_ref()
+        .is_some_and(|state| state.is::<T>());
+    if !state && !cx.host.as_any_ref().is::<T>() {
+        return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
+    }
+    Ok(part::<T>(cx.host))
 }
 
 /// `bytes` that a function has just made and may still write to.

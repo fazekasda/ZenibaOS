@@ -41,7 +41,7 @@ mod net {
     #[py_fn]
     pub fn set(py: Py, function: Callable) -> Result<(), Fault> {
         py.commit_callback(function, (), |host: &mut ProcessHost<Board>, number, ()| {
-            Ok(host.on_exit.replace(number))
+            Ok(host.state.on_exit.replace(number))
         })
     }
 
@@ -54,7 +54,7 @@ mod net {
     }
 }
 
-static MODULES: ModuleList = ModuleList::new(&[&net::MODULE]);
+static MODULES: ModuleList = ModuleList::new(&[&net::MODULE, &crate::badge::zeniba::MODULE]);
 
 #[derive(Default)]
 struct Board {
@@ -339,6 +339,7 @@ fn an_exit_takes_effect_wherever_the_program_is() {
         "try:\n    while True:\n        pass\nfinally:\n    print('no')\n",
         "import time\ntime.sleep(100)\n",
         "l = list(range(2000))\nwhile True:\n    sorted(l)\n",
+        "import zeniba\nfor event in zeniba.events(every=1000):\n    pass\n",
     ];
     for program in programs {
         let source =
@@ -1216,7 +1217,7 @@ fn exit_after(source: &str, steps: usize) -> Option<std::string::String> {
             return None;
         }
     }
-    if one.runner.host().unwrap().on_exit.is_none() {
+    if one.runner.host().unwrap().state.on_exit.is_none() {
         return Some("unset".into());
     }
     assert!(one.exit(), "{steps}");
@@ -1425,4 +1426,359 @@ fn a_slice_tells_whether_it_used_its_fuel_or_only_looked() {
         assert!(!one.runner.used_its_fuel());
         assert_eq!(one.runner.polls(), full);
     }
+}
+
+/// Closed, and an exception at the waiting line: neither takes an event, and
+/// the next wait gets it.
+#[test]
+fn a_wait_for_events_that_ends_otherwise_takes_none() {
+    let ends = [
+        ("e.close()", "OSError", "zeniba.events()"),
+        ("raise ValueError", "ValueError", "e"),
+    ];
+    for (end, error, again) in ends {
+        let source = std::format!(
+            "import net, zeniba\ne = zeniba.events()\ndef f(x):\n    {end}\nnet.add(f)\n\
+             try:\n    next(e)\nexcept {error}:\n    print('ended')\nprint(next({again}))\n"
+        );
+        let mut one = One::new(&source);
+        one.run(200);
+        let number = one.kept();
+        let id = one.runner.id();
+        assert!(one.runner.call(number, Value::NONE));
+        one.run(200);
+        assert_eq!(one.written(), "ended\n", "{end}");
+        let _ = one.ipc.lock().events.button(id, 4, true).unwrap();
+        assert_eq!(one.end(), Turn::Finished(Ok(())), "{end}");
+        assert_eq!(one.written(), "ended\n(1, 4)\n", "{end}");
+    }
+}
+
+/// The program waits below a call that sleeps and then asks for itself: one
+/// press is the event of one of them.
+#[test]
+fn an_event_belongs_to_one_wait() {
+    let source = "import net, time, zeniba\na = zeniba.events()\nb = zeniba.events()\n\
+                  def f(x):\n    time.sleep_ms(50)\n    print('call', next(b))\n\
+                  net.add(f)\nprint('main', next(a))\n";
+    let mut one = One::new(source);
+    one.run(200);
+    let number = one.kept();
+    let id = one.runner.id();
+    assert!(one.runner.call(number, Value::NONE));
+    one.run(10);
+    let _ = one.ipc.lock().events.button(id, 4, true).unwrap();
+    one.run(300);
+    assert_eq!(one.written(), "call (1, 4)\n");
+    let _ = one.ipc.lock().events.button(id, 4, false).unwrap();
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "call (1, 4)\nmain (2, 4)\n");
+}
+
+/// Buttons and ticks take turns, so neither hides the other.
+#[test]
+fn edges_that_wait_do_not_hide_the_tick() {
+    let source = "import time, zeniba\ne = zeniba.events(every=10)\nnext(e)\ntime.sleep_ms(500)\n\
+                  print([next(e)[0] for _ in range(4)])\n";
+    let mut one = One::new(source);
+    one.run(200);
+    let id = one.runner.id();
+    for button in 0..4 {
+        let _ = one.ipc.lock().events.button(id, button, true).unwrap();
+    }
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "[1, 3, 1, 1]\n");
+}
+
+/// Iterators without `every` need no place, and many with it keep their own
+/// time.
+#[test]
+fn an_iterator_keeps_its_time_among_many() {
+    let source = "import time, zeniba\nfirst = zeniba.events(every=10000)\nnext(first)\n\
+                  loops = [zeniba.events(every=20000) for _ in range(9)]\n\
+                  for loop in loops:\n    next(loop)\n\
+                  print('made')\nprint(next(first))\n";
+    let mut one = One::new(source);
+    one.run(400);
+    assert_eq!(one.written(), "made\n");
+    one.run(100);
+    assert_eq!(one.written(), "made\n");
+}
+
+/// As [`an_event_belongs_to_one_wait`], with one tick of one object.
+#[test]
+fn a_tick_belongs_to_one_wait() {
+    let source = "import net, time, zeniba\ne = zeniba.events(every=100)\nnext(e)\n\
+                  def f(x):\n    time.sleep_ms(150)\n    next(e)\n    print(time.ticks_ms())\n\
+                  net.add(f)\nnext(e)\nprint(time.ticks_ms())\n";
+    let mut one = One::new(source);
+    while one.runner.host().unwrap().platform.kept.is_none() {
+        one.run(1);
+    }
+    let number = one.kept();
+    assert!(one.runner.call(number, Value::NONE));
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    let written = one.written();
+    let times: Vec<u64> = written.lines().map(|line| line.parse().unwrap()).collect();
+    let [of_call, of_main] = times[..] else {
+        panic!("{written}");
+    };
+    // The second tick, in step with the first: not the same one again.
+    assert!(of_main >= of_call + 40, "{written}");
+}
+
+impl One {
+    /// Runs until `end` ms as an owner does: a slice only after one that left
+    /// something to do, or when a deadline wakes the process. Meanwhile the
+    /// clock jumps.
+    fn owned_until(&mut self, asleep: &mut bool, end: u64) {
+        let slot = self.runner.id().slot();
+        while self.now < end {
+            if *asleep {
+                let next = self.ipc.lock().next_deadline().map_or(end, |at| at.0);
+                self.now = next.min(end).max(self.now + 1);
+            } else {
+                self.now += 1;
+            }
+            let now = Time(self.now);
+            if !self.ipc.lock().expire(now).contains(slot) && *asleep {
+                continue;
+            }
+            self.runner.host().unwrap().platform.tick(now.0);
+            let turn = self.ipc.slice(&mut self.runner, now, 4096);
+            if matches!(turn, Turn::Finished(_)) {
+                assert_eq!(turn, Turn::Finished(Ok(())), "{}", self.written());
+                return;
+            }
+            *asleep = turn == Turn::Waits;
+        }
+    }
+
+    fn times(&mut self) -> Vec<u64> {
+        let written = self.written();
+        written.lines().map(|line| line.parse().unwrap()).collect()
+    }
+}
+
+/// An object is not taken for another, however many are made after it.
+#[test]
+fn closing_another_object_does_not_end_a_wait() {
+    let source = "import net, zeniba\ne = zeniba.events()\n\
+                  def f(x):\n    for _ in range(254):\n        zeniba.events()\n    \
+                  zeniba.events().close()\nnet.add(f)\nprint(next(e))\n";
+    let mut one = One::new(source);
+    one.run(200);
+    let number = one.kept();
+    let id = one.runner.id();
+    assert!(one.runner.call(number, Value::NONE));
+    one.run(400);
+    assert_eq!(one.written(), "");
+    let _ = one.ipc.lock().events.button(id, 4, true).unwrap();
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    assert_eq!(one.written(), "(1, 4)\n");
+}
+
+/// A call takes the tick that a wait below it has set its timer for. The wait
+/// is still woken for the next one.
+#[test]
+fn a_wait_below_a_call_that_takes_its_tick_wakes() {
+    let source = "import net, time, zeniba\ne = zeniba.events(every=100)\nnext(e)\n\
+                  def f(x):\n    time.sleep_ms(150)\n    print(next(e)[0])\n\
+                  net.add(f)\nprint(next(e)[0])\n";
+    let mut one = One::new(source);
+    let mut asleep = false;
+    one.owned_until(&mut asleep, 20);
+    let number = one.kept();
+    assert!(one.runner.call(number, Value::NONE));
+    asleep = false;
+    one.owned_until(&mut asleep, 1000);
+    assert_eq!(one.written(), "3\n3\n");
+}
+
+/// Ticks that were missed are skipped, and the rhythm stays.
+#[test]
+fn missed_ticks_keep_the_rhythm() {
+    let source = "import time, zeniba\ne = zeniba.events(every=100)\nnext(e)\n\
+                  print(time.ticks_ms())\ntime.sleep_ms(250)\nfor _ in range(3):\n    \
+                  next(e)\n    print(time.ticks_ms())\n";
+    let mut one = One::new(source);
+    let mut asleep = false;
+    one.owned_until(&mut asleep, 600);
+    let times = one.times();
+    let [first, late, third, fourth] = times[..] else {
+        panic!("{times:?}");
+    };
+    assert!(late - first >= 249, "{times:?}");
+    assert!((298..=303).contains(&(third - first)), "{times:?}");
+    assert!((398..=403).contains(&(fourth - first)), "{times:?}");
+}
+
+/// What the model of [`two_waits_match_a_model`] knows.
+#[derive(Default)]
+struct Model {
+    /// Bytes of the output that have been read.
+    read: usize,
+    /// How often each object has been replaced.
+    made: [u64; 2],
+    /// When the object that is there now was made, and its ticks.
+    ticks: [(u64, u64); 2],
+    /// When the last two ticks of each object that is there now were shown.
+    last: [[u64; 2]; 2],
+    /// How many events each button has given.
+    buttons: [u32; 5],
+    waited: u32,
+}
+
+impl Model {
+    const EVERY: [u64; 2] = [40, 70];
+
+    fn read(&mut self, one: &mut One, seed: u64) {
+        let written = one.written();
+        for line in written[self.read..].lines() {
+            let mut words = line.split(' ');
+            let kind = words.next().unwrap();
+            let mut number = || words.next().unwrap().parse::<u64>().unwrap();
+            let object = number() as usize;
+            // How often the object had been replaced when it was read.
+            let of = number();
+            let context = || std::format!("seed {seed}, {line:?} at {}", self.read);
+            match kind {
+                "new" => {
+                    self.made[object] = of;
+                    self.ticks[object] = (number(), 0);
+                    self.last[object] = [0; 2];
+                }
+                "wait" => self.waited += 1,
+                // Only a close ends a wait without an event.
+                "closed" => assert!(of < self.made[object], "{}", context()),
+                "button" => {
+                    let _at = number();
+                    self.buttons[number() as usize] += 1;
+                }
+                // Old objects have no say: a call can replace one before
+                // its last tick is shown.
+                "tick" if of < self.made[object] => {}
+                "tick" => {
+                    // The first tick comes at once and each later one a step
+                    // of the rhythm after it, so no more fit in the time. A
+                    // call can run before a tick is shown, which only makes
+                    // `now` later.
+                    let now = number();
+                    let (made, count) = &mut self.ticks[object];
+                    *count += 1;
+                    self.last[object] = [self.last[object][1], now];
+                    let fit = (now - *made) / Self::EVERY[object] + 1;
+                    assert!(*count <= fit, "{}\n{}", context(), written);
+                }
+                _ => panic!("{}", context()),
+            }
+        }
+        self.read = written.len();
+    }
+}
+
+/// The program waits for two objects in turn, and calls above it read them,
+/// replace them, sleep and make many more, while buttons are pressed and the
+/// process is paused. The process is sliced only when it is woken.
+#[test]
+fn two_waits_match_a_model() {
+    let source = "import net, time, zeniba\nevery = (40, 70)\n\
+        o = [(zeniba.events(every=e), 0) for e in every]\n\
+        def read(i):\n    \
+            e, made = o[i]\n    \
+            try:\n        kind, what = next(e)\n    \
+            except OSError:\n        print('closed', i, made)\n        return\n    \
+            print('tick' if kind == 3 else 'button', i, made, time.ticks_ms(), what)\n\
+        def f(x):\n    i = x % 2\n    a = x // 2\n    \
+            if a == 0:\n        read(i)\n    \
+            elif a == 1:\n        e, made = o[i]\n        e.close()\n        \
+            o[i] = (zeniba.events(every=every[i]), made + 1)\n        \
+            print('new', i, made + 1, time.ticks_ms())\n    \
+            elif a == 2:\n        time.sleep_ms(100)\n    \
+            else:\n        for _ in range(254):\n            zeniba.events()\n\
+        net.add(f)\n\
+        while True:\n    for i in (0, 1):\n        print('wait', i, 0)\n        read(i)\n";
+    for seed in 1..=24u64 {
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut below = move |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % n
+        };
+        let mut one = One::new(source);
+        let mut asleep = false;
+        one.owned_until(&mut asleep, 20);
+        let number = one.kept();
+        let id = one.runner.id();
+        let mut model = Model::default();
+        let mut presses = [0; 5];
+        for step in 0..150 {
+            match below(8) {
+                0..=3 => {
+                    let argument = Value::int(below(8) as i32).unwrap();
+                    asleep &= !one.runner.call(number, argument);
+                }
+                4 => {
+                    let button = below(5) as u32;
+                    for down in [true, false] {
+                        let wake = one.ipc.lock().events.button(id, button, down);
+                        asleep &= !wake.unwrap().contains(id.slot());
+                        presses[button as usize] += 1;
+                    }
+                }
+                // The process is not sliced for a while.
+                5 if asleep => one.now += below(300),
+                _ => {}
+            }
+            let end = one.now + 1 + below(120);
+            one.owned_until(&mut asleep, end);
+            model.read(&mut one, seed);
+            // Without anything from outside the program goes on, whatever
+            // has happened: nothing it waits for is lost.
+            if step % 10 == 9 {
+                let before = model.waited;
+                // Calls that are queued sleep one after another.
+                let end = one.now + 1000;
+                one.owned_until(&mut asleep, end);
+                model.read(&mut one, seed);
+                assert!(model.waited > before + 4, "seed {seed}, step {step}");
+                assert_eq!(model.buttons, presses, "seed {seed}, step {step}");
+                // With nothing else to do, the ticks of the slower object
+                // come in its rhythm.
+                let [before, now] = model.last[1];
+                if before > 0 {
+                    let apart = (now - before) % Model::EVERY[1];
+                    assert!(!(3..=67).contains(&apart), "seed {seed}, step {step}");
+                }
+            }
+        }
+    }
+}
+
+/// After 25 days the clock of the ticks takes a due time as far ahead. The
+/// timer that has fired says that the tick is due.
+#[test]
+fn a_tick_comes_after_a_pause_of_weeks() {
+    let source = "import zeniba\ne = zeniba.events(every=100)\nnext(e)\n\
+                  for _ in range(3):\n    print(next(e)[0])\n";
+    let mut one = One::new(source);
+    let mut asleep = false;
+    one.owned_until(&mut asleep, 20);
+    assert!(asleep);
+    one.now += 25 * 86_400_000;
+    let end = one.now + 1000;
+    one.owned_until(&mut asleep, end);
+    assert_eq!(one.written(), "3\n3\n3\n");
+}
+
+#[test]
+fn a_bad_interval_says_what_is_wrong() {
+    let mut one = One::new(
+        "import zeniba\nfor every in (0, 8388608):\n    try:\n        zeniba.events(every)\n    \
+         except ValueError as error:\n        print(error)\n",
+    );
+    assert_eq!(one.end(), Turn::Finished(Ok(())));
+    let line = "every must be 1 to 8388607\n";
+    assert_eq!(one.written(), std::format!("{line}{line}"));
 }

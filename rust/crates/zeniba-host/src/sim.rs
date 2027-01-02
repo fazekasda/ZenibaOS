@@ -15,9 +15,10 @@ use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use zeniba_core::input::AppButton;
 use zeniba_core::supervisor::{App, Order, Orders, Place, Starter, State, Supervisor};
 use zeniba_core::{
     Ipc, MESSAGE, POOL, ProcessId, RequestValues, Slot, TOPIC_VALUE, TOPICS, Time, TopicValues,
@@ -32,6 +33,10 @@ use crate::files::DiskFiles;
 
 /// A run that takes longer in virtual time is given up.
 const LIMIT_MS: u64 = 60_000;
+/// A notice is refused this long after the last one.
+const NOTICE_MS: u64 = 10_000;
+/// How long a notice waits for a page to close, as `zeniba-ui`.
+const NOTICE_WAIT_MS: u64 = 60_000;
 /// Fuel of one slice.
 const FUEL: u32 = 1000;
 /// What the arenas of the apps may take together, the plan's table of PSRAM.
@@ -47,6 +52,11 @@ const SLOTS: [Slot; 3] = [Slot::Foreground, Slot::Background0, Slot::Background1
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Home,
+    /// A system page covers the screen of the foreground program.
+    Pause,
+    /// A button of the badge goes down or up.
+    Press(u32),
+    Release(u32),
     /// As from the process list.
     StopFront,
     StopBack,
@@ -56,8 +66,9 @@ pub enum Action {
 pub type Step = (u64, Action);
 
 /// A script has one step in a line, such as `500 stop back`, `600 home` or
-/// `700 stop front`, in the order of their times. Empty lines and `#` are
-/// skipped. The error is the line that is none of these, or goes back in time.
+/// `700 stop front`, `800 pause`,
+/// `900 press a` or `950 release down`, in the order of their times. Empty lines
+/// and `#` are skipped. The error is the line that is none of these, or goes back in time.
 pub fn script(text: &str) -> Result<Vec<Step>, String> {
     let lines = text.lines().map(str::trim);
     let mut last = 0;
@@ -67,9 +78,10 @@ pub fn script(text: &str) -> Result<Vec<Step>, String> {
             let step = line.split_once(' ').and_then(|(at, what)| {
                 let action = match what.trim() {
                     "home" => Action::Home,
+                    "pause" => Action::Pause,
                     "stop front" => Action::StopFront,
                     "stop back" => Action::StopBack,
-                    _ => return None,
+                    what => button(what)?,
                 };
                 let at = at.parse().ok().filter(|&at| at >= last)?;
                 last = at;
@@ -78,6 +90,24 @@ pub fn script(text: &str) -> Result<Vec<Step>, String> {
             step.ok_or_else(|| line.to_owned())
         })
         .collect()
+}
+
+/// `press` or `release` and the name of a button.
+fn button(what: &str) -> Option<Action> {
+    let (how, name) = what.split_once(' ')?;
+    let button = match name {
+        "a" => AppButton::A,
+        "b" => AppButton::B,
+        "c" => AppButton::C,
+        "up" => AppButton::Up,
+        "down" => AppButton::Down,
+        _ => return None,
+    } as u32;
+    match how {
+        "press" => Some(Action::Press(button)),
+        "release" => Some(Action::Release(button)),
+        _ => None,
+    }
 }
 
 /// The output of all processes, in whole lines.
@@ -132,6 +162,10 @@ struct Shared {
     /// Virtual ms since the start.
     now: Arc<AtomicU64>,
     log: Log,
+    /// The time of the last notice that was shown.
+    noticed: Arc<Mutex<Noticed>>,
+    /// A system page covers the screen, so notices wait.
+    covered: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -149,6 +183,8 @@ struct Machine {
     name: &'static str,
     shared: Shared,
     files: AppFiles<Drive>,
+    /// The folder of the app.
+    app: String,
     /// A line that has no end yet.
     line: Vec<u8>,
 }
@@ -189,7 +225,36 @@ impl Platform for Machine {
     fn files(&mut self) -> Option<&mut dyn Files> {
         Some(&mut self.files)
     }
+
+    fn app_name(&self) -> &str {
+        &self.app
+    }
+
+    fn notify(&mut self, title: &str, text: &str) -> bool {
+        let now = self.shared.now();
+        let covered = self.shared.covered.load(Ordering::Relaxed);
+        let noticed = self.shared.noticed.lock();
+        let mut noticed = noticed.unwrap_or_else(PoisonError::into_inner);
+        // As `zeniba-ui`: each background slot has its own time, and one
+        // notice of it waits at most.
+        let [first, second] = &mut *noticed;
+        let last = if self.name == "back" { first } else { second };
+        if last.is_some_and(|(then, waits)| {
+            let waits = waits && covered && now.0 < then.0 + NOTICE_WAIT_MS;
+            waits || now.0 < then.0 + NOTICE_MS
+        }) {
+            return false;
+        }
+        *last = Some((now, covered));
+        let line = format!("notice from {}: {title}: {text}", self.app);
+        self.shared.log.line("system", &line);
+        true
+    }
 }
+
+/// When each background slot last had a notice accepted, and whether it had
+/// to wait.
+type Noticed = [Option<(Time, bool)>; 2];
 
 /// A process with what its owner keeps of it. It gets slices as `Owner` of
 /// `zeniba-pyapi` gives them: one that waits only when something wakes it.
@@ -233,6 +298,8 @@ pub struct Run {
 pub struct Sim {
     shared: Shared,
     supervisor: Supervisor,
+    /// The error page of a failed program is up.
+    error_page: bool,
     processes: Vec<Process>,
     apps: PathBuf,
     folder: String,
@@ -258,10 +325,13 @@ impl Sim {
             ipc: Arc::new(Mutex::new(Ipc::new(requests, topics, leak(0, POOL)))),
             now: Arc::default(),
             log: Log::default(),
+            noticed: Arc::default(),
+            covered: Arc::default(),
         };
         let mut sim = Self {
             shared,
             supervisor: Supervisor::new(APPS_KB),
+            error_page: false,
             processes: Vec::new(),
             apps: apps.to_owned(),
             folder: name.to_owned(),
@@ -289,7 +359,8 @@ impl Sim {
     /// Runs until no process is left or nothing can happen any more.
     pub fn run(mut self, script: &[Step]) -> Run {
         let mut script: VecDeque<Step> = script.iter().copied().collect();
-        while self.any_live() {
+        // The error page stays after the last process, until HOME.
+        while self.any_live() || (self.error_page && !script.is_empty()) {
             let now = self.shared.now();
             while script.front().is_some_and(|step| step.0 <= now.0) {
                 if let Some((_, action)) = script.pop_front() {
@@ -300,10 +371,25 @@ impl Sim {
             self.wake(woken);
             let orders = self.supervisor.expire(now);
             self.carry_out(orders);
+            let front = self.live(Slot::Foreground);
+            let paused = front.is_some_and(|id| self.find(id).is_some_and(|p| p.paused));
+            let covered = paused || self.error_page;
+            // What waited under a page goes up when it closes.
+            if !covered && self.shared.covered.load(Ordering::Relaxed) {
+                let noticed = self.shared.noticed.lock();
+                let mut noticed = noticed.unwrap_or_else(PoisonError::into_inner);
+                for (_, waits) in noticed.iter_mut().flatten() {
+                    *waits = false;
+                }
+            }
+            self.shared.covered.store(covered, Ordering::Relaxed);
             for slot in SLOTS {
                 self.slice(slot);
             }
             let runnable = self.processes.iter().any(Process::runs);
+            if !self.any_live() && !self.error_page {
+                break;
+            }
             // The next time at which something happens without a process.
             let deadlines = [
                 self.shared.ipc(|ipc| ipc.next_deadline()),
@@ -379,10 +465,16 @@ impl Sim {
     fn act(&mut self, action: Action) {
         let now = self.shared.now();
         let slots: &[Slot] = match action {
-            Action::Home | Action::StopFront => &[Slot::Foreground],
+            Action::Home
+            | Action::Pause
+            | Action::Press(_)
+            | Action::Release(_)
+            | Action::StopFront => &[Slot::Foreground],
             Action::StopBack => &[Slot::Background0, Slot::Background1],
         };
-        if !slots.iter().any(|&slot| self.live(slot).is_some()) {
+        // HOME also closes the error page of a program that has gone.
+        let closes = action == Action::Home && self.error_page;
+        if !closes && !slots.iter().any(|&slot| self.live(slot).is_some()) {
             let text = format!("no program for {action:?} at {} ms", now.0);
             self.shared.log.line("system", &text);
             return;
@@ -391,12 +483,34 @@ impl Sim {
             let orders = self.supervisor.home(now);
             return self.carry_out(orders);
         }
+        match action {
+            Action::Press(button) => return self.button(button, true),
+            Action::Release(button) => return self.button(button, false),
+            _ => {}
+        }
         for &slot in slots {
             if let Some(id) = self.live(slot) {
-                let orders = self.supervisor.stop(id, now);
+                let orders = match action {
+                    Action::Pause => self.supervisor.pause(id),
+                    _ => self.supervisor.stop(id, now),
+                };
                 self.carry_out(orders.unwrap_or_default());
             }
         }
+    }
+
+    /// A button of the badge, for the foreground program. The one that a
+    /// system page covers hears no press.
+    fn button(&mut self, button: u32, down: bool) {
+        let Some(id) = self.live(Slot::Foreground) else {
+            return;
+        };
+        if down && self.find(id).is_some_and(|process| process.paused) {
+            return;
+        }
+        // A press without room for it is dropped, and its release with it.
+        let woken = self.shared.ipc(|ipc| ipc.events.button(id, button, down));
+        self.wake(woken.unwrap_or(WakeSet::EMPTY));
     }
 
     fn find(&mut self, id: ProcessId) -> Option<&mut Process> {
@@ -422,7 +536,9 @@ impl Sim {
         process.ran |= process.runner.ran();
         match turn {
             Turn::Failing(_) => process.ending = true,
-            Turn::Waits | Turn::Finished(_) | Turn::Exited => {
+            // An `on_exit` that waits is still ending.
+            Turn::Waits => process.ready = false,
+            Turn::Finished(_) | Turn::Exited => {
                 process.ready = false;
                 process.ending = false;
             }
@@ -468,6 +584,7 @@ impl Sim {
                 }
                 Order::Drop(id) => self.drop_process(id),
                 Order::ShowError { cause, .. } => {
+                    self.error_page = true;
                     let text = format!("error page: {cause:?}");
                     self.shared.log.line("system", &text);
                 }
@@ -486,7 +603,11 @@ impl Sim {
                     let text = "notice: the app is not started any more";
                     self.shared.log.line("system", text);
                 }
-                Order::WithdrawError | Order::WithdrawNotResponding => {}
+                Order::WithdrawError => {
+                    self.error_page = false;
+                    self.shared.log.line("system", "error page closed");
+                }
+                Order::WithdrawNotResponding => {}
             }
         }
     }
@@ -502,6 +623,7 @@ impl Sim {
                 name: name(id.slot()),
                 shared: self.shared.clone(),
                 files,
+                app: self.folder.clone(),
                 line: Vec::new(),
             };
             Runner::new(
@@ -564,7 +686,7 @@ mod tests {
 
     #[test]
     fn a_step_after_the_end_of_the_run_is_an_error() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/dies");
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/apps/notices");
         let run = Sim::new(&folder).map(|sim| sim.run(&[(50_000, Action::Home)]));
         let error = run.ok().and_then(|run| run.error);
         let end = "the step at 50000 ms comes after the end of the run";
@@ -579,8 +701,10 @@ mod tests {
             (10, Action::StopFront),
             (20, Action::StopBack),
         ];
+        let pressed = [(1, Action::Press(4)), (2, Action::Release(0))];
+        assert_eq!(script("1 press a\n2 release down"), Ok(pressed.to_vec()));
         assert_eq!(script(text), Ok(steps.to_vec()));
-        for bad in ["home", "x home", "5 sleep", "5"] {
+        for bad in ["home", "x home", "5 sleep", "5", "5 press x"] {
             assert_eq!(script(bad), Err(bad.to_owned()));
         }
         assert_eq!(script("9 home\n5 home"), Err("5 home".to_owned()));

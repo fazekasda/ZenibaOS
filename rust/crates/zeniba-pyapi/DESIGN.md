@@ -137,8 +137,40 @@ What the next tasks use:
 
 - **Executors and jobs (RS80).** `Runner::slice` is what an executor runs, and `Turn::Waits` lets it sleep until the next deadline of `Ipc` or a result. A slice that says `Ran(Alive)` only because of a sleep without a timer uses almost no fuel, so the executor pauses about 1 ms between such slices. The system is a `Platform`. Jobs of the hardware are cancelled on `Drop`.
 - **Loading from the drive (RS32).** `Program::File` names a file that `Platform::files` gives, and the VM reads it in pieces while the process loads. `Turn::Waits` before `Loaded` says that the drive has not answered yet. `Program::Source` and `Program::Image` copy their bytes in `Runner::new`, in one step, so they are for what is short or already in memory. The runner ends a load whose file does not come ("Apps"). A program of a file has the folder of that file as its `sys.path`. A program of a source or an image has an empty one, so its `import` finds only the built-in modules, also for a name that the program has put into `sys.modules`.
-- **Modules `zeniba` and `ipc` (RS33).** They take `ProcessHost<P>` as their host. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
+- **Modules `zeniba` and `ipc` (RS33).** They reach `ProcessState` through `Host::module_state`. `new_operation` numbers what they wait for, `on_exit` holds the number of that function and `alive` is set by `present` and by taking an event. `Runner::call`, `deliver` and `release` are their way in. A module takes the marks of its own timers with `Timers::take`, by the ids that it keeps, and nothing calls `take_fired` for a Python process, which would take the marks of sleeps. `deliver` answers `false` when nothing waits, and the caller then releases what the result refers to. What was delivered and never fetched belongs to the process in `Ipc`, and goes at `dropped`. A module whose result holds more than that has to decide when it goes earlier.
 - **Leases (RS38).** A lease belongs to the process id, `Runner::id`, and ends with `Drop`.
+
+## The module `zeniba`
+
+`badge` is the module and `process` is what it shares with the runner, which `module_state` gives to the wrappers beside the host of the platform. A function only notes what it waits for. `Runner` serves the notes before and after a run: it shows a notice with `Platform::notify`, outside the lock of `Ipc`, and then takes the lock once for the timers and events.
+
+- **Events.** `events(every)` makes an object whose number holds the interval and when the next tick is due, so each keeps its own time and there is no limit to how many there are. The first tick comes at once and sets the rhythm. Ticks that nobody took are skipped, and the next one is the next in the rhythm. A loop left with `break` wakes nobody. `every` is at most 8,388,607 ms, and an object that nobody asks for 24 days may wait up to that long again. A button and a due tick take turns.
+- **Nothing is lost.** An event stays in `ProcessState` until the second part of `__next__` has made its value. A wait that ends otherwise, by an exception or a close, leaves it for the next one. A close ends the wait, whose second part then raises `OSError`.
+- **One at a time.** With two waits, of the program and of a call above it, only the one on top gets an event, and the VM takes it before anything else runs.
+
+**Where the state of a wait is.** The runner keeps no copy of anything about the object, so there is nothing to bring up to date when another wait reads it.
+
+| State | Holds |
+| --- | --- |
+| The object's number, in its handle | `every` and when the next tick is due. 0 once it is closed |
+| An entry of `waits` | The operation, and the timer |
+| That timer | A wake-up, with the due time it was set for. Once fired it is dropped, and its tick is due |
+The runner reads the number from the handle that the waiting frame keeps (`Vm::waiting_handle`), so one object is never taken for another.
+
+| What happens | Number | Entry | Timer |
+| --- | --- | --- | --- |
+| `__next__` starts | | Added | None yet |
+| The runner looks at the wait on top and finds nothing | | | One set for another due time is cancelled. One is set if there is none |
+| It finds an event and delivers it | | Removed | Cancelled |
+| The second part takes the event | A tick: the next due time. A button: unchanged | | |
+| `close` | 0 | Removed at the next look, and the second part raises | Cancelled |
+| Collection | A handle that a frame keeps is not collected | | |
+| The wait ends early, by an exception | | Removed at the next look. The event stays | Cancelled |
+| The process is not sliced for a while | The ticks in between are skipped when one is taken | | Fires late |
+| Two waits on one object | Both read the one number | One each | One each. The wait below finds its timer stale when it is on top again |
+| `Runner::exit` | | All removed | Cancelled |
+
+- **`on_exit`** is a kept function. `Runner::exit` starts it and cancels the ticks first.
 
 ## Apps
 

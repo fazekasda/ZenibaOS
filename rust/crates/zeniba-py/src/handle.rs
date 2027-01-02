@@ -20,7 +20,7 @@ use core::any::Any;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 
-use crate::bind::MAX_PARAMS;
+use crate::bind::{self, MAX_PARAMS};
 use crate::bind::{Arg, Call, Done, Function, Kept, Lend, NewBytes, Param, Py, Ret, own};
 use crate::heap::{Heap, Kind};
 use crate::memoryview;
@@ -336,6 +336,11 @@ pub(crate) fn is(heap: &Heap<'_>, value: Value) -> Result<bool, Fault> {
     Ok(value.is_reference() && heap.kind(value)? == Kind::Handle)
 }
 
+/// The number of a handle, 0 once it is closed. `None` for any other value.
+pub(crate) fn number(heap: &Heap<'_>, value: Value) -> Result<Option<u64>, Fault> {
+    Ok(parts(heap, value)?.map(|block| block.number))
+}
+
 /// The kind and number of a dead handle that the host has not closed yet.
 pub(crate) fn dead(payload: &[u32]) -> Option<(u16, NonZeroU64)> {
     let number = NonZeroU64::new(number_of(payload)?)?;
@@ -634,6 +639,17 @@ impl<'p> Py<'p, '_, '_> {
         memoryview::new_shared(self.cx.heap, handle.block(), len)
     }
 
+    /// Gives an open handle another number, which the host from then on knows
+    /// the object by. For a host that keeps the state of an object in its
+    /// number.
+    pub fn renumber<T: PyClass>(
+        &mut self,
+        handle: &Handle<T>,
+        number: NonZeroU64,
+    ) -> Result<(), Fault> {
+        set_number(self.cx.heap, handle.value, number.get())
+    }
+
     /// A handle for an object that the host is about to open. `RuntimeError`
     /// if no module of this VM has the type.
     pub fn new_handle<T: PyClass>(&mut self) -> Result<NewHandle<T>, Fault> {
@@ -679,7 +695,9 @@ impl<'p> Py<'p, '_, '_> {
         let cx = self.cx;
         own::<H>(cx)?;
         let lent = args.lend(cx.heap)?;
-        let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
+        let host = bind::part::<H>(cx.host)
+            .downcast_mut()
+            .ok_or(Fault::Corrupt)?;
         match open(host, lent) {
             Ok(number) => {
                 set_number(cx.heap, handle.value, number.get())?;
@@ -700,7 +718,9 @@ impl<'p> Py<'p, '_, '_> {
         let cx = self.cx;
         own::<H>(cx)?;
         let target = cx.heap.bytes_mut(bytes.value())?;
-        let host = cx.host.as_any().downcast_mut().ok_or(Fault::Corrupt)?;
+        let host = bind::part::<H>(cx.host)
+            .downcast_mut()
+            .ok_or(Fault::Corrupt)?;
         match open(host, target) {
             Ok(number) => set_number(cx.heap, handle.value, number.get()),
             Err(error) => Err(cx.raise(error)),

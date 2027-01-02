@@ -58,3 +58,30 @@ fn only_events_of_buttons_may_be_dropped() {
         assert!(matches!(deliver(input), Delivery::Input(same) if same == input));
     }
 }
+
+#[test]
+fn a_release_without_room_is_kept_and_goes_first() {
+    let press = |button| Input::App(button, Action::Press);
+    let release = |button| Input::App(button, Action::Release);
+    let mut releases = Releases::new();
+    let full = |_| false;
+    assert!(!releases.send(press(AppButton::A), full), "a press is lost");
+    assert!(releases.send(release(AppButton::A), full));
+    assert!(releases.send(release(AppButton::B), full));
+    assert!(releases.send(release(AppButton::A), full));
+    let mut sent = [None; 4];
+    let mut count = 0;
+    let mut take = |input| {
+        sent[count] = Some(input);
+        count += 1;
+        true
+    };
+    assert!(releases.send(press(AppButton::C), &mut take));
+    let order = [
+        release(AppButton::A),
+        release(AppButton::B),
+        press(AppButton::C),
+    ];
+    assert_eq!(sent, [Some(order[0]), Some(order[1]), Some(order[2]), None]);
+    assert!(releases.flush(full), "nothing is left");
+}

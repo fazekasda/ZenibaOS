@@ -400,6 +400,8 @@ struct Options {
     name: Option<String>,
     keywords: bool,
     finish: Option<Ident>,
+    /// What the stub says is returned, where the Rust type does not tell.
+    returns: Option<String>,
 }
 
 fn options(marker: &Attribute) -> Result<Options> {
@@ -417,6 +419,13 @@ fn options(marker: &Attribute) -> Result<Options> {
             Meta::NameValue(pair) if pair.path.is_ident("finish") => match &pair.value {
                 Expr::Path(path) => options.finish = Some(path.path.require_ident()?.clone()),
                 other => return Err(Error::new_spanned(other, "name a `#[py_finish]`")),
+            },
+            Meta::NameValue(pair) if pair.path.is_ident("returns") => match &pair.value {
+                Expr::Lit(lit) => match &lit.lit {
+                    syn::Lit::Str(text) => options.returns = Some(text.value()),
+                    _ => return Err(Error::new_spanned(lit, "a type is a string")),
+                },
+                other => return Err(Error::new_spanned(other, "a type is a string")),
             },
             Meta::NameValue(pair) if pair.path.is_ident("name") => match &pair.value {
                 Expr::Lit(lit) => match &lit.lit {
@@ -623,7 +632,13 @@ fn function(item: &mut ItemFn, marker: &Attribute, role: Role, output: &mut Outp
             &output.known,
         )?,
     };
-    let mut block = line;
+    let mut block = match &options.returns {
+        Some(returns) => {
+            let head = line.rsplit_once(" -> ").map_or("", |(head, _)| head);
+            format!("{head} -> {returns}:\n")
+        }
+        None => line,
+    };
     let body = docstring(&doc(&item.attrs), "    ");
     match body.is_empty() {
         true => block.push_str("    ...\n"),

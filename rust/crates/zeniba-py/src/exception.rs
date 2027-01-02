@@ -313,6 +313,8 @@ pub(crate) fn args(cx: &mut Context<'_, '_>, exception: Value) -> Result<Value, 
         Some(Error::StopIteration(value)) => Some(value).filter(|&value| value != Value::NONE),
         // The number, so `errno` has it and the text has its name.
         Some(Error::InvalidArgument) => Some(Value::int(22).ok_or(Fault::Corrupt)?),
+        Some(Error::Busy) => Some(Value::int(16).ok_or(Fault::Corrupt)?),
+        Some(Error::NotPermitted) => Some(Value::int(1).ok_or(Fault::Corrupt)?),
         Some(error) => text::message_str(cx, error)?,
         None => return Err(Fault::Corrupt),
     };

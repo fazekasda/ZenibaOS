@@ -28,7 +28,7 @@ mod net {
     #[py_fn]
     pub fn set(py: Py, function: Callable) -> Result<(), Fault> {
         py.commit_callback(function, (), |host: &mut ProcessHost<Out>, number, ()| {
-            Ok(host.on_exit.replace(number))
+            Ok(host.state.on_exit.replace(number))
         })
     }
 }
@@ -561,7 +561,7 @@ fn a_sign_of_life_in_one_chunk_counts_for_the_slice() {
         other => panic!("{other:?}"),
     };
     assert_eq!(turn(&mut system), Slice::Busy);
-    system.front.runner(id).unwrap().host().unwrap().alive = true;
+    system.front.runner(id).unwrap().host().unwrap().state.alive = true;
     let readings = system.clock.readings;
     assert_eq!(turn(&mut system), Slice::Alive);
     let chunks = system.clock.readings - readings - 3;

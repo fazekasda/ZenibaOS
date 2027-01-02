@@ -129,6 +129,15 @@ pub trait Host: Send {
     fn as_any(&mut self) -> &mut dyn Any;
     /// The same to ask only, see `bind::Py::ask`.
     fn as_any_ref(&self) -> &dyn Any;
+    /// A second type that modules reach as they reach the host, for a host
+    /// whose own type they cannot name.
+    fn module_state(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
+    /// The same to ask only.
+    fn module_state_ref(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 /// What an operation of the VM may use.
