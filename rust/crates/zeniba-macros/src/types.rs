@@ -92,6 +92,16 @@ pub(crate) struct Known {
     pub classes: Vec<(String, String)>,
 }
 
+/// The `T` of an `Option<T>`, also of one that can raise.
+pub(crate) fn in_option(ty: &Type) -> Option<&Type> {
+    let (name, args) = last(ty)?;
+    match name.as_str() {
+        "Option" => args.first().copied(),
+        "Result" | "PyResult" => in_option(args.first()?),
+        _ => None,
+    }
+}
+
 /// The type of a parameter in a stub: a buffer takes more than what a result of
 /// the same type gives.
 pub(crate) fn stub_taken(ty: &Type, known: &Known) -> Option<String> {

@@ -57,6 +57,9 @@ pub(crate) enum Step {
     /// Call what is in slot 0 with the `arguments` behind it. What it gives is
     /// pushed.
     Call { arguments: usize, then: u8 },
+    /// Drop the frame and give the frame below, which asked for the next item
+    /// of an iterator, this one, or the end for `None`.
+    Yield(Value),
     /// Wait for the result of an operation, which is pushed.
     Wait { operation: u32, then: u8 },
     /// An operator, or one of the other [`Operation`]s, on values that the
@@ -396,6 +399,14 @@ impl<'m> Vm<'m> {
                     return Err(self.context().raise(Error::StopIteration(value)));
                 }
                 self.deliver_end(value)?;
+            }
+            Step::Yield(value) => {
+                self.pop_frame()?;
+                if value == Value::NONE {
+                    self.deliver_end(value)?;
+                } else {
+                    self.receive_yield(value)?;
+                }
             }
             Step::More(then) => self.frame_mut()?.phase = then,
             Step::Item { then } => self.next_item(then)?,

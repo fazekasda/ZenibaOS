@@ -27,6 +27,8 @@ pub(crate) struct Class {
     doc: Vec<String>,
     /// The `def` lines of its methods and getters.
     pub stubs: String,
+    /// It has a method `__next__`.
+    pub iterator: bool,
 }
 
 struct Args {
@@ -84,6 +86,7 @@ pub(crate) fn class(item: &ItemStruct, marker: &Attribute, module: &str) -> Resu
         getters: Vec::new(),
         doc: doc(&item.attrs),
         stubs: String::new(),
+        iterator: false,
     })
 }
 
@@ -135,6 +138,10 @@ impl Class {
             "    def close(self) -> None: ...\n    def __enter__(self) -> {name}: ...\n    \
              def __exit__(self, *args: object) -> None: ...\n"
         ));
+        // A type with `__next__` is an iterator, which gives itself.
+        if self.iterator {
+            text.push_str(&format!("    def __iter__(self) -> {name}: ...\n"));
+        }
         text.push_str(&self.stubs);
         text
     }

@@ -20,6 +20,7 @@ use super::native::Sent;
 use super::step::Flow;
 use super::{Frame, Vm};
 use crate::code;
+use crate::handle;
 use crate::heap::Kind;
 use crate::opcode::{self, Arg, Instruction};
 use crate::seq_builtins::adapter;
@@ -59,11 +60,12 @@ impl Vm<'_> {
         Ok(value.is_reference() && self.heap.kind(value)? == Kind::Generator)
     }
 
-    /// A generator, or an iterator that a built-in made: what gives its items
-    /// from a frame.
+    /// A generator, an iterator that a built-in made, or a handle that is an
+    /// iterator: what gives its items from a frame.
     pub(super) fn is_resumable(&self, value: Value) -> Result<bool, Fault> {
         Ok(value.is_reference()
-            && matches!(self.heap.kind(value)?, Kind::Generator | Kind::Adapter))
+            && matches!(self.heap.kind(value)?, Kind::Generator | Kind::Adapter)
+            || handle::is_iterator(&self.heap, value)?)
     }
 
     /// The iterator of an instance that has `__next__`.
@@ -73,11 +75,20 @@ impl Vm<'_> {
             && adapter::which(&self.heap, value)? == adapter::NEXT)
     }
 
-    /// Takes the next item: [`Self::resume_generator`], or for an iterator of
-    /// a built-in the frame that makes its item. It ignores what is sent.
+    /// Takes the next item: [`Self::resume_generator`], for a handle the frame
+    /// that waits for it, or for an iterator of a built-in the frame that makes
+    /// its item. It ignores what is sent.
     pub(super) fn resume(&mut self, iterator: Value, sent: Sent) -> Result<bool, Fault> {
         if self.is_generator(iterator)? {
             return self.resume_generator(iterator, sent);
+        }
+        if handle::is_iterator(&self.heap, iterator)? {
+            // A delegation passes on neither a value nor an exception.
+            if !matches!(sent, Sent::Value(Value::NONE)) {
+                return Err(Fault::Corrupt);
+            }
+            self.next_of_handle(iterator)?;
+            return Ok(true);
         }
         let zero = Value::int(0).ok_or(Fault::Corrupt)?;
         // An iterator that a class makes takes what is sent: `send`, `throw`
