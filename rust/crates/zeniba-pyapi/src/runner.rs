@@ -18,8 +18,8 @@ use zeniba_py::module::ModuleList;
 use zeniba_py::{Clock, Error, Fault, Files, Frame, Host, Status, Value, Vm, object};
 
 use crate::app::DriveWait;
-use crate::process::{ProcessState, Short, WAITS, Wait};
 use crate::badge::zeniba::Events;
+use crate::process::{ProcessState, Short, WAITS, Wait};
 
 /// What stands in place of a traceback when a load is given up.
 const NO_ANSWER: &[u8] = b"OSError: the drive did not answer\n";

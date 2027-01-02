@@ -1031,7 +1031,10 @@ fn shown<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p T, Fault> {
 
 /// The host or its module state, if it is of type `T`.
 pub(crate) fn own<'p, T: Any>(cx: &'p mut Context<'_, '_>) -> Result<&'p mut dyn Any, Fault> {
-    let state = cx.host.module_state_ref().is_some_and(|state| state.is::<T>());
+    let state = cx
+        .host
+        .module_state_ref()
+        .is_some_and(|state| state.is::<T>());
     if !state && !cx.host.as_any_ref().is::<T>() {
         return Err(cx.raise(Error::Raised(object::RUNTIME_ERROR)));
     }

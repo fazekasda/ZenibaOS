@@ -9,9 +9,8 @@ use crate::py_module;
 pub mod zeniba {
     //! What an app hears of the badge.
 
-
-    use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
     use zeniba_core::input::AppButton;
+    use zeniba_core::{BUTTON_PRESS, BUTTON_RELEASE};
     use zeniba_py::bind::{Callable, Py, Str, Waits};
     use zeniba_py::handle::{Handle, NewHandle};
     use zeniba_py::{Error, Fault};
@@ -76,11 +75,7 @@ pub mod zeniba {
 
     /// The runner gives the kind and the button in one small number.
     #[py_finish]
-    pub fn next_done(
-        mut py: Py,
-        outcome: Value,
-        this: Handle<Events>,
-    ) -> Result<Value, Fault> {
+    pub fn next_done(mut py: Py, outcome: Value, this: Handle<Events>) -> Result<Value, Fault> {
         let code = outcome.as_int().ok_or(Fault::Corrupt)?;
         let (kind, button) = (code >> 8, code & 0xFF);
         let what = (kind != TICK).then_some(button);

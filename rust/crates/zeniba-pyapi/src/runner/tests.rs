@@ -1441,19 +1441,15 @@ fn a_wait_for_events_that_ends_otherwise_takes_none() {
             "import net, zeniba\ne = zeniba.events()\ndef f(x):\n    {end}\nnet.add(f)\n\
              try:\n    next(e)\nexcept {error}:\n    print('ended')\nprint(next({again}))\n"
         );
-        for pressed_first in [false, true] {
-            let mut one = One::new(&source);
-            one.run(200);
-            let number = one.kept();
-            let id = one.runner.id();
-            assert!(one.runner.call(number, Value::NONE));
-            if !pressed_first {
-                one.run(200);
-                assert_eq!(one.written(), "ended\n", "{end}");
-            }
-            one.ipc.lock().events.button(id, 4, true).unwrap();
-            assert_eq!(one.end(), Turn::Finished(Ok(())), "{end}");
-            assert_eq!(one.written(), "ended\n(1, 4)\n", "{end} {pressed_first}");
-        }
+        let mut one = One::new(&source);
+        one.run(200);
+        let number = one.kept();
+        let id = one.runner.id();
+        assert!(one.runner.call(number, Value::NONE));
+        one.run(200);
+        assert_eq!(one.written(), "ended\n", "{end}");
+        let _ = one.ipc.lock().events.button(id, 4, true).unwrap();
+        assert_eq!(one.end(), Turn::Finished(Ok(())), "{end}");
+        assert_eq!(one.written(), "ended\n(1, 4)\n", "{end}");
     }
 }

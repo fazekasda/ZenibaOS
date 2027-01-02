@@ -222,7 +222,10 @@ impl ProcessState {
         if every > 0 && ticks.timer.is_none() {
             ticks.timer = ipc.timers.every(process, now, every).ok();
         }
-        if ticks.timer.is_some_and(|timer| ipc.timers.take(timer) == Ok(true)) {
+        if ticks
+            .timer
+            .is_some_and(|timer| ipc.timers.take(timer) == Ok(true))
+        {
             ticks.due = true;
         }
         let tick = ticks.due.then_some((TICK, 0));

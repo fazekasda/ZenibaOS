@@ -679,7 +679,9 @@ impl<'p> Py<'p, '_, '_> {
         let cx = self.cx;
         own::<H>(cx)?;
         let lent = args.lend(cx.heap)?;
-        let host = bind::part::<H>(cx.host).downcast_mut().ok_or(Fault::Corrupt)?;
+        let host = bind::part::<H>(cx.host)
+            .downcast_mut()
+            .ok_or(Fault::Corrupt)?;
         match open(host, lent) {
             Ok(number) => {
                 set_number(cx.heap, handle.value, number.get())?;
@@ -700,7 +702,9 @@ impl<'p> Py<'p, '_, '_> {
         let cx = self.cx;
         own::<H>(cx)?;
         let target = cx.heap.bytes_mut(bytes.value())?;
-        let host = bind::part::<H>(cx.host).downcast_mut().ok_or(Fault::Corrupt)?;
+        let host = bind::part::<H>(cx.host)
+            .downcast_mut()
+            .ok_or(Fault::Corrupt)?;
         match open(host, target) {
             Ok(number) => set_number(cx.heap, handle.value, number.get()),
             Err(error) => Err(cx.raise(error)),
