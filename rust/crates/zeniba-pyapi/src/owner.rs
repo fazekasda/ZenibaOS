@@ -12,6 +12,7 @@ use core::ops::ControlFlow;
 use zeniba_core::supervisor::{Cause, Order, Orders, Slice, Supervisor};
 use zeniba_core::turns::{self, Next, Turns};
 use zeniba_core::{Closed, Ipc, ProcessId, Slot, Time};
+use zeniba_draw::frame::Frame;
 use zeniba_py::Value;
 
 use crate::runner::{Platform, Runner, Turn};
@@ -68,15 +69,31 @@ struct Held<'m, P> {
 }
 
 impl<P: Platform> Held<'_, P> {
-    fn runs(&self) -> bool {
-        !self.over && self.ready && (!self.paused || self.ending)
+    /// Whether it gets a turn. A program with a `Frame` object gets none while
+    /// the frame is away, so that its calls to draw never wait. One that ends
+    /// runs all the same.
+    fn runs(&mut self) -> bool {
+        !self.over && self.ready && (self.ending || (!self.paused && !self.runner.held_back()))
     }
+}
+
+/// What the owner of the foreground tells who keeps the frame of the screen.
+pub enum FrameOut {
+    /// The process has called `draw.frame` and wants the frame, now and each
+    /// time that it has been away.
+    Want(ProcessId),
+    /// The frame of this process, to be shown.
+    Lend(ProcessId, Frame<'static>),
+    /// The frame of a process that has ended.
+    Free(Frame<'static>),
 }
 
 /// The processes of one task, `N` at most.
 pub struct Owner<'m, P, const N: usize> {
     held: [Option<Held<'m, P>>; N],
     turns: Turns<N>,
+    /// A frame that has been taken from a process and not from here.
+    out: Option<FrameOut>,
 }
 
 impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
@@ -84,6 +101,7 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         Self {
             held: [const { None }; N],
             turns: Turns::new(),
+            out: None,
         }
     }
 
@@ -121,12 +139,19 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
     /// nothing. `Order::Load` is the task's own, as it makes the process; if it
     /// cannot, it reports `Finished` with the cause.
     ///
-    /// `Order::Drop` takes the runner away with all it holds: handles, the
-    /// frame, leases and transfers are given back before the task sends
-    /// `Dropped` on.
+    /// `Order::Drop` takes the runner away with all it holds: handles, leases
+    /// and transfers are given back before the task sends `Dropped` on. The
+    /// frame comes out of [`Self::frame_out`], after this and after
+    /// `Order::Pause`.
     pub fn order(&mut self, order: Order, shared: &mut impl Shared) -> Option<Report> {
         match order {
-            Order::Pause(id) => self.held_mut(id)?.paused = true,
+            Order::Pause(id) => {
+                let held = self.held_mut(id)?;
+                held.paused = true;
+                if let Some(frame) = held.runner.take_frame() {
+                    self.out = Some(FrameOut::Lend(id, frame));
+                }
+            }
             Order::Resume(id) => self.held_mut(id)?.paused = false,
             Order::Exit(id, until) => {
                 let late = time(shared.clock_us()) >= until;
@@ -142,16 +167,81 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
             }
             // Also of a process that was never made.
             Order::Drop(id) => {
-                for held in &mut self.held {
-                    if held.as_ref().is_some_and(|held| held.runner.id() == id) {
-                        *held = None;
-                    }
-                }
+                self.release(id);
                 return Some(Report::Dropped(id));
             }
             _ => {}
         }
         None
+    }
+
+    /// The one way that a runner leaves the owner, which takes its frame out
+    /// first: nothing else could get it back.
+    fn release(&mut self, id: ProcessId) {
+        // A frame of it that is on its way out is for nobody now.
+        self.out = match self.out.take() {
+            Some(FrameOut::Lend(of, frame)) if of == id => Some(FrameOut::Free(frame)),
+            out => out,
+        };
+        for held in &mut self.held {
+            if let Some(ended) = held
+                && ended.runner.id() == id
+            {
+                if let Some(frame) = ended.runner.take_frame() {
+                    self.out = Some(FrameOut::Free(frame));
+                }
+                *held = None;
+            }
+        }
+    }
+
+    /// The frame has come to the process `id`. Gives it back if there is no
+    /// such process, or one that runs no more.
+    pub fn give_frame(
+        &mut self,
+        id: ProcessId,
+        frame: Frame<'static>,
+    ) -> Result<(), Frame<'static>> {
+        match self.held_mut(id) {
+            Some(held) if !held.over => {
+                held.runner.give_frame(frame);
+                held.ready = true;
+                Ok(())
+            }
+            _ => Err(frame),
+        }
+    }
+
+    /// What is to be said about the frame, until it gives `None`. Ask after
+    /// the orders and after each turn. What cannot be passed on goes back with
+    /// [`Self::frame_unsent`], and comes again.
+    pub fn frame_out(&mut self) -> Option<FrameOut> {
+        if let Some(out) = self.out.take() {
+            return Some(out);
+        }
+        for held in self.held.iter_mut().flatten() {
+            let id = held.runner.id();
+            if let Some(frame) = held.runner.presented() {
+                return Some(FrameOut::Lend(id, frame));
+            }
+            if held.runner.wants_frame() {
+                return Some(FrameOut::Want(id));
+            }
+        }
+        None
+    }
+
+    /// `out` was not passed on. A want stays with its process, and `self.out`
+    /// only ever holds the frame itself.
+    pub fn frame_unsent(&mut self, out: FrameOut) {
+        match out {
+            FrameOut::Want(id) => {
+                if let Some(held) = self.held_mut(id) {
+                    held.runner.still_wants_frame();
+                }
+            }
+            out => self.out = Some(out),
+        }
     }
 
     /// Something has happened for the process in `slot`: a timer, a message or
@@ -199,8 +289,8 @@ impl<'m, P: Platform, const N: usize> Owner<'m, P, N> {
         }
         let ready = core::array::from_fn(|at| {
             self.held
-                .get(at)
-                .and_then(Option::as_ref)
+                .get_mut(at)
+                .and_then(Option::as_mut)
                 .is_some_and(Held::runs)
         });
         let at = match self.turns.next(ready, now, wake_us, load_us) {

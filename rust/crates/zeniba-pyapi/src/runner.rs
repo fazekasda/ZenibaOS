@@ -851,10 +851,15 @@ impl<'m, P: Platform> Runner<'m, P> {
         }
     }
 
-    /// Whether the program has a `Frame` and the frame is away: it gets no
-    /// turn then, unless it is ending.
+    /// Whether the program has a `Frame` and the frame is away.
     pub(crate) fn held_back(&mut self) -> bool {
-        self.stage != Stage::Exiting && self.host().is_some_and(|host| host.state.screen.away())
+        self.host().is_some_and(|host| host.state.screen.away())
+    }
+
+    /// What Ctrl-C of the REPL does to a program.
+    #[cfg(test)]
+    pub(crate) fn keyboard_interrupt(&mut self) {
+        let _ = self.vm.raise(object::KEYBOARD_INTERRUPT);
     }
 
     /// The frame has come to the program.
