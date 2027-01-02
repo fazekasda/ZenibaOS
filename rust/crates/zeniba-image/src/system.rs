@@ -354,9 +354,9 @@ pub async fn job() {
         yield_now().await;
     }
     JOB_WAITS.store(false, Ordering::Relaxed);
-    // A step that a process interrupts counts the wait as work.
+    // The time of a step counts what interrupted it, so the share reads high.
     log!(
-        "job: {} us of work in {} us",
+        "job: {} us in steps, interrupted time included, of {} us",
         worked.as_micros(),
         start.elapsed().as_micros()
     );
@@ -606,11 +606,7 @@ impl System {
 /// [`TEST_APPS`], which a safe start leaves out. It takes
 /// the reports of the owners and talks to the display.
 #[embassy_executor::task]
-pub async fn supervisor(
-    ipc: Option<&'static Lock>,
-    frame: Option<Frame<'static>>,
-    apps: bool,
-) {
+pub async fn supervisor(ipc: Option<&'static Lock>, frame: Option<Frame<'static>>, apps: bool) {
     let mut system = System {
         supervisor: Supervisor::new(APPS_KB),
         arenas: Arenas::new(APPS_KB),

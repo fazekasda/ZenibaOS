@@ -14,7 +14,11 @@ const WK: Slot = Slot::Background0;
 #[test]
 fn the_end_of_a_process_reaches_every_part_and_hands_back_its_results() {
     // Declared first: the `Ipc` below borrows it as long as the others.
-    let mut second = ([[0; MESSAGE]; 16], [[0; TOPIC_VALUE]; TOPICS], vec![0; PAGE]);
+    let mut second = (
+        [[0; MESSAGE]; 16],
+        [[0; TOPIC_VALUE]; TOPICS],
+        vec![0; PAGE],
+    );
     let mut requests = [[0; MESSAGE]; 16];
     let mut topics = [[0; TOPIC_VALUE]; TOPICS];
     let mut pool = vec![0; 16 * PAGE];
